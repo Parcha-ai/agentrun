@@ -9,6 +9,7 @@ import { checkCapabilities, DecisionProviderError } from "@parcha/agentrun-dsl";
 import type { DecisionCapabilities, DecisionContext, DecisionOutcome, DecisionProvider, DecisionRequest, ProviderAnswer, SystemOneQuestion } from "@parcha/agentrun-dsl";
 import { parallelCitations } from "./evidence.js";
 import { openrouterProvider, type OpenRouterOptions } from "./openrouter.js";
+import { isConnectFailure, retryAfterMs } from "./retry-evidence.js";
 
 /** Parallel's list price for one `fast` decision request, up to 100 questions: $1 per 1,000 requests
  *  (https://docs.parallel.ai/resources/pricing, read 2026-11-20). */
@@ -50,12 +51,9 @@ export interface ParallelOptions {
 
 const isRecord = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
 const unit = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 1;
-/** Failures a request meets before it is sent: no DNS answer, no connection, no TLS handshake. Any other is after. */
-const BEFORE_SENDING = new Set(["ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "ENETUNREACH", "EHOSTUNREACH", "UND_ERR_CONNECT_TIMEOUT",
-  "CERT_HAS_EXPIRED", "DEPTH_ZERO_SELF_SIGNED_CERT", "SELF_SIGNED_CERT_IN_CHAIN", "UNABLE_TO_VERIFY_LEAF_SIGNATURE", "ERR_TLS_CERT_ALTNAME_INVALID"]);
 const neverSent = (error: unknown): boolean => {
   const cause = isRecord(error) ? error.cause : undefined;
-  return isRecord(cause) && typeof cause.code === "string" && BEFORE_SENDING.has(cause.code);
+  return isRecord(cause) && typeof cause.code === "string" && isConnectFailure(cause.code);
 };
 
 /** A question as Parallel takes it: a choice option with no description is described by its own name, and a noul's
@@ -105,15 +103,6 @@ function readResponse(body: unknown, questions: Record<string, SystemOneQuestion
     answers: { ...answers }, evidence, model: typeof body.mode === "string" ? `parallel-${body.mode}` : null, usage,
     cost_usd: PARALLEL_LIST_PRICE_USD, cost_basis: "estimate", provider_request_id: typeof body.decision_id === "string" ? body.decision_id : null,
   };
-}
-
-/** The wait a Retry-After header asks for, in milliseconds: a number of seconds, or an HTTP date (a past one is 0). */
-function retryAfterMs(response: Response): number | undefined {
-  const value = response.headers.get("retry-after")?.trim();
-  if (!value) return undefined;
-  if (/^\d+(?:\.\d+)?$/.test(value)) return Math.round(Number(value) * 1000);
-  const at = Date.parse(value);
-  return Number.isFinite(at) ? Math.max(0, at - Date.now()) : undefined;
 }
 
 export function parallelProvider(options: ParallelOptions = {}): DecisionProvider {

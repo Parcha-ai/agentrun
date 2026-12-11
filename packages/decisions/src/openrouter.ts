@@ -11,6 +11,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { checkCapabilities, DecisionProviderError, imageDimensions } from "@parcha/agentrun-dsl";
 import type { DecisionCapabilities, DecisionContext, DecisionImage, DecisionOutcome, DecisionProvider, DecisionRequest, ProviderAnswer } from "@parcha/agentrun-dsl";
 import { urlCitations } from "./evidence.js";
+import { isConnectFailure, retryAfterMs } from "./retry-evidence.js";
 
 const KEY_VARIABLE = "OPENROUTER_API_KEY";
 const BASE_URL = "https://openrouter.ai/api";
@@ -69,26 +70,14 @@ export class CatalogUnreadable extends Error {
 
 const isRecord = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
 const isCount = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
-/** Failures a request meets before it is sent: no DNS answer, no connection, no TLS handshake. Any other is after. */
-const BEFORE_SENDING = new Set(["ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "ENETUNREACH", "EHOSTUNREACH", "UND_ERR_CONNECT_TIMEOUT",
-  "CERT_HAS_EXPIRED", "DEPTH_ZERO_SELF_SIGNED_CERT", "SELF_SIGNED_CERT_IN_CHAIN", "UNABLE_TO_VERIFY_LEAF_SIGNATURE", "ERR_TLS_CERT_ALTNAME_INVALID"]);
 const neverSent = (error: unknown): boolean => {
   for (let cause: unknown = error, depth = 0; isRecord(cause) || cause instanceof Error; cause = (cause as { cause?: unknown }).cause, depth++) {
     const code = (cause as { code?: unknown }).code;
-    if (typeof code === "string" && BEFORE_SENDING.has(code)) return true;
+    if (typeof code === "string" && isConnectFailure(code)) return true;
     if (depth >= 4) break;
   }
   return false;
 };
-
-/** The wait a Retry-After header asks for, in milliseconds: a number of seconds, or an HTTP date (a past one is 0). */
-function retryAfterMs(response: Response): number | undefined {
-  const value = response.headers.get("retry-after")?.trim();
-  if (!value) return undefined;
-  if (/^\d+(?:\.\d+)?$/.test(value)) return Math.round(Number(value) * 1000);
-  const at = Date.parse(value);
-  return Number.isFinite(at) ? Math.max(0, at - Date.now()) : undefined;
-}
 
 /** The request body. OpenRouter takes JSON only (a multipart body is refused, "invalid content-type"): each image goes in
  *  `assets` under its token as `{ type: "image", format, data_base64 }`, the file in standard base64 with no `data:` prefix. */

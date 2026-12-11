@@ -6,6 +6,7 @@ import { checkCapabilities, DecisionProviderError } from "@parcha/agentrun-dsl";
 import type { DecisionCapabilities, DecisionContext, DecisionOutcome, DecisionProvider, DecisionRequest, ProviderAnswer } from "@parcha/agentrun-dsl";
 import { raced } from "./openrouter.js";
 import { claudeFacts, takesEffort, temperatureFor, type TemperatureRecord, temperatureRecord } from "./claude-models.js";
+import { isConnectFailure, retryAfterMs } from "./retry-evidence.js";
 
 const KEY_VARIABLE = "ANTHROPIC_API_KEY";
 const BASE_VARIABLE = "ANTHROPIC_BASE_URL";
@@ -58,24 +59,13 @@ export interface AnthropicOptions {
 const isRecord = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
 const isCount = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
 const isUnit = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 1;
-/** Failures a request meets before it is sent: no DNS answer, no connection, no TLS handshake. Any other is after. */
-const BEFORE_SENDING = new Set(["ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "ENETUNREACH", "EHOSTUNREACH", "UND_ERR_CONNECT_TIMEOUT",
-  "CERT_HAS_EXPIRED", "DEPTH_ZERO_SELF_SIGNED_CERT", "SELF_SIGNED_CERT_IN_CHAIN", "UNABLE_TO_VERIFY_LEAF_SIGNATURE", "ERR_TLS_CERT_ALTNAME_INVALID"]);
 const neverSent = (error: unknown): boolean => {
   for (let cause: unknown = error, depth = 0; (isRecord(cause) || cause instanceof Error) && depth <= 4; cause = (cause as { cause?: unknown }).cause, depth++) {
     const code = (cause as { code?: unknown }).code;
-    if (typeof code === "string" && BEFORE_SENDING.has(code)) return true;
+    if (typeof code === "string" && isConnectFailure(code)) return true;
   }
   return false;
 };
-
-function retryAfterMs(response: Response): number | undefined {
-  const value = response.headers.get("retry-after")?.trim();
-  if (!value) return undefined;
-  if (/^\d+(?:\.\d+)?$/.test(value)) return Math.round(Number(value) * 1000);
-  const at = Date.parse(value);
-  return Number.isFinite(at) ? Math.max(0, at - Date.now()) : undefined;
-}
 
 const optionsOf = (question: DecisionRequest["questions"][string]) => (question.type === "choice" ? Object.keys(question.criteria) : []);
 
