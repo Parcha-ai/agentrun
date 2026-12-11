@@ -900,6 +900,37 @@ test("exec reads a daemon's long line from the toolbox's 1 KiB frames by joining
 	assert.deepEqual(Buffer.concat(read), line.subarray(3), "the whole line, read once, its prefix taken off");
 });
 
+test("exec drains a backlog of the log stream's lines in time linear in its length: never shifting a long queue line by line", async () => {
+	const live = liveCommand();
+	const proc = await live.provider.host.exec(REF.id, ["computerd", "stdio"], { timeoutMs: 60_000 });
+	let bytes = 0;
+	proc.stdout.on("data", (chunk) => (bytes += chunk.length));
+	const ended = new Promise((done) => proc.stdout.once("end", done));
+	await live.opened;
+	// The stream has no backpressure: lines that come while the reader is behind wait in the command's queue, here 50,000
+	// of them at once. A shift() of a queue that long moves every line after the one it takes, held on the event loop.
+	const n = 50_000;
+	const line = frame(1, `${"x".repeat(200)}\n`);
+	const burst = Buffer.concat(Array.from({ length: n }, () => line));
+	for (let at = 0; at < burst.length; at += 1024) live.send(burst.subarray(at, at + 1024));
+	const realShift = Array.prototype.shift;
+	let moved = 0;
+	Array.prototype.shift = function (...args) {
+		if (this.length > 1_000) moved += this.length - 1;
+		return realShift.apply(this, args);
+	};
+	try {
+		live.end(0);
+		await ended;
+	} finally {
+		Array.prototype.shift = realShift;
+	}
+	// Shifted off one by one, about n * n / 2 (1.25 billion) moves: seconds of a held loop.
+	assert.ok(moved <= 2 * n, `${moved} lines moved to drain ${n}`);
+	assert.equal(bytes, n * (line.length - 3), "every line read, once");
+	assert.equal(await proc.wait(), 0);
+});
+
 test("exec's stdin goes to Daytona in whole lines, since its input call ends each with a newline; end() sends what is left, and kill removes the session", async () => {
 	const live = liveCommand();
 	const proc = await live.provider.host.exec(REF.id, ["computerd", "stdio"], { timeoutMs: 1_000 });

@@ -830,10 +830,11 @@ class DaytonaHost implements MachineHost {
 	async *#events(command: Command): AsyncGenerator<FramedEvent> {
 		let exited = false;
 		try {
-			for (;;) {
-				const next = command.output.shift();
-				if (next !== undefined) yield next;
-				else if (command.ended) break;
+			// Read by index, the queue emptied once read whole: a shift() of a long backlog moves every line after it, time
+			// quadratic in its length, on the runner's event loop.
+			for (let at = 0; ; ) {
+				if (at < command.output.length) yield command.output[at++]!;
+				else if (((command.output.length = at = 0), command.ended)) break;
 				else await new Promise<void>((done) => (command.wake = done));
 			}
 			if (command.failure) throw command.failure;
