@@ -215,17 +215,14 @@ export type ViewerPublication = LiveHandover & { readonly resourceId: string };
 export type ViewerSeam = { put(handover: ViewerPublication): Promise<boolean>; drop(receipt: ViewerReceipt): Promise<void> };
 
 type Publication = ViewerReceipt & {
-  resourceId: string | undefined;
+  resourceId: string;
   pending: Promise<unknown>;
   accepted: boolean;
   dropping?: Promise<void>;
 };
 
 /** The publications owned by this host or connection, including puts that have yet to be acknowledged. */
-export function viewerPublications<P extends LiveHandover & { resourceId?: string }>(seam: {
-  put(handover: P): Promise<boolean>;
-  drop(receipt: ViewerReceipt): Promise<void>;
-} | undefined) {
+export function viewerPublications(seam: ViewerSeam | undefined) {
   const byReceipt = new Map<string, Publication>();
   const keyOf = ({ tag, id }: ViewerReceipt) => JSON.stringify([tag, id]);
   let closed = false;
@@ -245,7 +242,7 @@ export function viewerPublications<P extends LiveHandover & { resourceId?: strin
     }
   };
   return {
-    async put(handover: P): Promise<boolean> {
+    async put(handover: ViewerPublication): Promise<boolean> {
       if (!seam || closed) return false;
       const { id, tag, resourceId } = handover;
       const key = keyOf(handover);
@@ -265,8 +262,7 @@ export function viewerPublications<P extends LiveHandover & { resourceId?: strin
       }
     },
     drop,
-    unknown: () => [...byReceipt.values()].some((entry) => entry.resourceId === undefined),
-    async ended(tag: string, resourceId: string | undefined): Promise<void> {
+    async ended(tag: string, resourceId: string): Promise<void> {
       await Promise.all([...byReceipt.values()].filter((entry) => entry.tag === tag && entry.resourceId === resourceId).map(drop));
     },
     async released(): Promise<void> {

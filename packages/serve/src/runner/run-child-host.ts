@@ -20,7 +20,7 @@ import type { Duplex } from "node:stream";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { ROOT_CONVERSATION_ID, type ConversationId, type StorageWrite } from "@earendil-works/pi-durable";
+import type { ConversationId } from "@earendil-works/pi-durable";
 import { copyEnv, encode, SECRET_NAMES, SECRETS_FD_ENV, SECRETS_LEN_ENV } from "../secrets.js";
 import { forRun } from "./run-env.js";
 import { helperEnv } from "../helper-env.js";
@@ -29,7 +29,6 @@ import { monidCaller, type MonidCall } from "./monid-run.js";
 import { genAiTracing, type GenAiTracing, tracePosts } from "../otel/tracer.js";
 import { agentOfRun } from "../otel/genai.js";
 import { dropLiveViewer, handoverAt, openViewerListener, putLiveViewer, viewerPublications, VIEWER_FD_ENV, type ViewerListener } from "../browser-live.js";
-import { BROWSER_SESSION_ENDED } from "../browser-sessions.js";
 import { CALENDAR_EVENTS } from "../calendar/names.js";
 import { EMAIL_SEND } from "../email/names.js";
 import { openCalendar } from "../calendar/address.js";
@@ -710,7 +709,7 @@ async function journalRead(store: Store, args: readonly unknown[], cap?: PageCap
  *  learning end reads them whole to refuse a secret in them); what a stage writes beside them (the run's row, its
  *  summary, the rows a person is shown) is cut by the runner's redactor, which holds the server's secrets the process's
  *  own does not. A stage whose apply throws is held and fails the next commit, as the store would have. */
-export function journalTarget(journal: ReturnType<LoopDeps["journal"]>, cut: HeldRedact, carried: () => Redact | undefined, cap?: PageCap, committed?: (batches: readonly (readonly StorageWrite[])[], stored: number) => Promise<void> | undefined) {
+export function journalTarget(journal: ReturnType<LoopDeps["journal"]>, cut: HeldRedact, carried: () => Redact | undefined, cap?: PageCap) {
   let staged: unknown;
   /** The stage being cut (off the event loop, run-cut-pool.ts): a commit after it waits for it, so it lands in order. */
   let staging: Promise<void> = Promise.resolve();
@@ -724,10 +723,7 @@ export function journalTarget(journal: ReturnType<LoopDeps["journal"]>, cut: Hel
           throw error;
         }
         const seqs: [number, unknown][] = [];
-        const batches = args[0] as readonly (readonly StorageWrite[])[];
-        const result = await journal.commit(batches, (index, seq) => void seqs.push([index, seq]), BACKGROUND_CONTEXT);
-        const legacyViewerEnds = committed?.(batches, result.stored);
-        if (legacyViewerEnds) await legacyViewerEnds;
+        const result = await journal.commit(args[0] as never, (index, seq) => void seqs.push([index, seq]), BACKGROUND_CONTEXT);
         return { result: dataOnly(result), seqs };
       }
       case "stage": {
@@ -962,7 +958,7 @@ async function namesBrowserResource(store: Store, claim: Claim, tag: string, res
 /** Held (held.ts) for one claim, on the runner: each answer the claim's own, read with the runner's seal key from the
  *  runner's own reads of the claim; every argument from the run's process is checked or ignored. `bigs`: the run's pieced
  *  writes (big-writes.ts), let go at the claim's release and, by the caller, when the run's channel ends. */
-export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, reads: ClaimReads, cut: RunnerCut, log: (line: string) => void, bigs: RunBigWrites = runBigWrites()): { held: Held; ledger: RunnerLedger; inputs(): Promise<void>; release(): Promise<void>; projectEnd?(): Promise<void>; legacyViewerEnds(batches: readonly (readonly StorageWrite[])[], stored: number): Promise<void> | undefined } {
+export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, reads: ClaimReads, cut: RunnerCut, log: (line: string) => void, bigs: RunBigWrites = runBigWrites()): { held: Held; ledger: RunnerLedger; inputs(): Promise<void>; release(): Promise<void>; projectEnd?(): Promise<void> } {
   const { claim, run, launch, revision, claimed } = reads;
   // The runner's own ledger of the paid steps it makes for the claim (runner-ledger.ts): every booking the run's process
   // hands (with a channel call, with its computer's ask) is used only behind it.
@@ -975,7 +971,6 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     put: (handover) => putLiveViewer(store, sealKey, claim, handover),
     drop: (receipt) => dropLiveViewer(store, claim, receipt),
   });
-  let legacyViewer = false;
   const granted = ((revision.body as { tools?: unknown }).tools as readonly string[] | undefined) ?? [];
   const admitAuxiliary = sourceAuxiliaryAdmitter(store, { data: deps.data, sealKey, env: deps.env, control: { ...deps.mountControl, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) } });
   // No hand-back on these readers: a plan they give the run's process is wrapped as it crosses (handed, below).
@@ -1352,10 +1347,6 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       const handover = reads.viewer && handoverAt(said, reads.viewer);
       if (!handover) return false;
       const { resourceId } = said;
-      if (resourceId === undefined) {
-        legacyViewer = true;
-        return viewers.put(handover);
-      }
       if (typeof resourceId !== "string" || !resourceId || !(await namesBrowserResource(store, claim, handover.tag, resourceId))) return false;
       return viewers.put({ ...handover, resourceId });
     },
@@ -1561,19 +1552,6 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       for (const release of releases.reverse()) await Promise.resolve(release()).catch((error: unknown) => { failed = true; log(`run ${claim.runId}: a release on its runner failed: ${(error as Error)?.message ?? error}`); });
       if (projectIO && !failed && !projectFailed && !projectGate?.uncertain && !projectSignal.aborted) await (await projectIO).settled();
     })(),
-    legacyViewerEnds(batches, stored) {
-      if (!legacyViewer || !viewers.unknown()) return;
-      const tags = new Set<string>();
-      for (const writes of batches.slice(0, stored)) {
-        for (const write of writes) {
-          if (write.type !== "entry" || write.value.conversationId !== ROOT_CONVERSATION_ID || write.value.kind !== BROWSER_SESSION_ENDED) continue;
-          const data = write.value.data;
-          if (isObject(data) && typeof data.tag === "string" && typeof data.provider_session_id === "string") tags.add(data.tag);
-        }
-      }
-      if (tags.size > 0) return Promise.all([...tags].map((tag) => viewers.ended(tag, undefined)
-        .catch(() => log("runner: a legacy browser view could not be closed")))).then(() => undefined);
-    },
     ...(projectGate ? { projectEnd: async () => {
       if (projectCapture && !projectCaptureDone) projectStop.abort(new Error("The project host is ending."));
       projectReleased = true;
@@ -2314,7 +2292,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           // it, a record larger than a page in pieces. The channel's end lets go of what it held for the run's process.
           pages = pageCapOf(channel.maxFrame, claim.runId, log);
           channel.expose("store", (method, args) => storeCall(deps.store, method, args, bound, log, pages));
-          channel.expose("journal", journalTarget(loopDeps.journal(claim), cut, () => cut.carried(claim.runId), pages, heldSide.legacyViewerEnds));
+          channel.expose("journal", journalTarget(loopDeps.journal(claim), cut, () => cut.carried(claim.runId), pages));
           const posts = traced;
           if (posts) channel.expose("trace", (method, args) => posts.post(method, args));
           channel.expose("held", (method, args) => {

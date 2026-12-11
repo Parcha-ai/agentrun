@@ -4,11 +4,10 @@ import { test } from "node:test";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import * as faux from "@earendil-works/pi-ai/providers/faux";
-import { createRegistry, Harness, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
+import { createRegistry, Harness } from "@earendil-works/pi-durable";
 import { createBrowserExtension } from "@parcha/pi-browser/durable";
 import { createLiveView, liveViewProvider } from "@parcha/pi-browser/live-view";
 import { FakeBackend, fakeDriver, fixturePage } from "@parcha/pi-browser/testing";
-import { BROWSER_SESSION_ENDED } from "../dist/browser-sessions.js";
 import { dropLiveViewer, liveViewerLink, putLiveViewer, sessionHandovers } from "../dist/browser-live.js";
 import { heldFor } from "../dist/runner/run-child-host.js";
 import { heldRedactor } from "../dist/runner/redact.js";
@@ -228,8 +227,7 @@ test("a child publication must match the bound session's resource", { timeout: 3
   }, heldRedactor((text) => text), () => {});
   const receipt = { tag, id: randomBytes(16).toString("base64url") };
   const offered = { ...receipt, token: randomBytes(32).toString("base64url"), port: 9 };
-  const side = child();
-  const owner = side.held;
+  const owner = child().held;
   const first = await run.link();
   assert.equal(await owner.liveViewerPut({ ...offered, resourceId: "other-resource" }), false, "a mismatched resource is refused");
   assert.deepEqual(await run.link(), first);
@@ -240,18 +238,12 @@ test("a child publication must match the bound session's resource", { timeout: 3
   const newer = { ...offered, id: randomBytes(16).toString("base64url"), resourceId };
   assert.equal(await owner.liveViewerPut(newer), true);
   await owner.liveViewerDrop(receipt);
-  assert.match((await run.link()).viewer, new RegExp(newer.id), "an exact drop cannot resolve the latest viewer by tag");
+  assert.match((await run.link())?.viewer ?? "", new RegExp(newer.id), "an exact drop cannot resolve the latest viewer by tag");
   await owner.liveViewerDrop({ tag, id: newer.id });
   assert.equal(await run.link(), undefined);
-  assert.equal(await owner.liveViewerPut(offered), true, "a skewed child can publish with unknown resource");
-  await owner.liveViewerDrop(tag);
-  assert.ok(await run.link(), "a bare tag cannot delete a legacy publication");
-  const end = (id) => [[{ type: "entry", value: { kind: BROWSER_SESSION_ENDED, conversationId: ROOT_CONVERSATION_ID, data: { tag, provider_session_id: id } } }]];
-  await side.legacyViewerEnds(end(resourceId), 0);
-  await side.legacyViewerEnds(end(null), 1);
-  assert.ok(await run.link(), "uncommitted and null-resource releases cannot delete it");
-  await side.legacyViewerEnds(end(resourceId), 1);
-  assert.equal(await run.link(), undefined, "a committed terminal record closes an unknown-resource handover");
+  assert.equal(await owner.liveViewerPut(offered), false, "a put missing its resource ID is refused");
+  assert.equal(await owner.liveViewerPut({ ...offered, resourceId: null }), false, "a null resource ID is refused");
+  assert.equal(await run.link(), undefined, "a refused put stores no viewer");
 });
 
 test("teardown keeps a same-tag handover owned by another publisher", { timeout: 30_000 }, async (t) => {
