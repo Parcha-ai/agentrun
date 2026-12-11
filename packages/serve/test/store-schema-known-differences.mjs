@@ -20,10 +20,24 @@ const DIALECT_DIFFERENCES = [
   { path: "learning_proposals.triggers", remove: ["learning_list_changed"], reason: "PostgreSQL combines INSERT and UPDATE in one deferred trigger. SQLite needs a trigger for each event." },
 ];
 
-// These shapes are intentional. The runner columns share the signed int32
+// These shapes are intentional. The runner integer columns share the signed int32
 // storage range (-2147483648 through 2147483647) and NULL. The supported
 // domains below are narrower. Direct store writes have no separate int32 guard.
 export const INTENDED_DIFFERENCES = [
+  {
+    label: "D1",
+    path: "minted_tokens.columns.refused.collation",
+    sqlite: "binary",
+    postgres: "default",
+    reason: "This text explains a refused dial. From 0045 on, PostgreSQL migrations must work with the previous release, which rules out changing the column type to set its collation.",
+  },
+  {
+    label: "D2",
+    path: "runners.columns.refused.collation",
+    sqlite: "binary",
+    postgres: "default",
+    reason: "This text explains why a runner refused work. From 0045 on, PostgreSQL migrations must work with the previous release, which rules out changing the column type to set its collation.",
+  },
   {
     label: "D3",
     path: "runners.columns.port.type",
@@ -71,8 +85,6 @@ export const INTENDED_DIFFERENCES = [
 
 // Each drift entry is removed when its fix lands.
 export const KNOWN_DIFFERENCES = [
-  { label: "D1", path: "minted_tokens.columns.refused.collation", sqlite: "binary", postgres: "default", reason: "Migration 0019 omitted COLLATE C." },
-  { label: "D2", path: "runners.columns.refused.collation", sqlite: "binary", postgres: "default", reason: "Migration 0020 omitted COLLATE C." },
   { label: "D6", path: "learning_items.checks", add: ["version >= 1"], reason: "Migration 0032 checks item versions. SQLite's learning-items DDL omits that check." },
   { label: "D7", path: "learning_items.checks", add: ["( writers is null or json_valid ( writers ) )"], reason: "Migration 0032 checks writers JSON. SQLite's learning-items DDL omits that check." },
   { label: "D8", path: "learning_saves.checks", add: ["version >= 1"], reason: "Migration 0032 checks save versions. SQLite's learning-saves DDL omits that check." },
