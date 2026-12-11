@@ -47,8 +47,8 @@ function ledger() {
   return { admits, settles, paid: { admit: async (request) => (admits.push(request), {}), settle: async (id, usd) => void settles.push(usd) } };
 }
 const NO_DEFAULT = { ruleFor: async () => ({ why: "is not read in this test" }), sizeFor: async () => ({ why: "states no default for its input's image_size" }), worstFor: async () => ({ why: "is not read in this test" }) };
-function job(book, base, fetch, { waits = [], now } = {}) {
-  const deps = { base, key: () => KEY, wait: async (ms) => void waits.push(ms), fetch, work: localWorkspace(mkdtempSync(join(tmpdir(), "fal-429-"))), models: [MODEL], lengths: NO_DEFAULT, estimate: true, ...(now ? { now } : {}) };
+function job(book, base, fetch, { waits = [], now, signal } = {}) {
+  const deps = { base, key: () => KEY, wait: async (ms) => void waits.push(ms), fetch, work: localWorkspace(mkdtempSync(join(tmpdir(), "fal-429-"))), models: [MODEL], lengths: NO_DEFAULT, estimate: true, ...(now ? { now } : {}), ...(signal ? { signal } : {}) };
   return bookedIn({ call: "call-1", paid: book.paid }, () => falJob({ model: MODEL, input: { prompt: "a zebra", image_size: "square_hd" } }, deps));
 }
 
@@ -87,8 +87,8 @@ test("a 429 with a Retry-After of 1 s is waited out and asked once more: a price
   assert.ok(Math.abs(book.admits[0].holdUsd - 0.003) < 1e-9, `priced from the retry: ${book.admits[0].holdUsd}`);
 });
 
-test("a short Retry-After whose retry is a 429 again is kept, never asked a third time; one with no Retry-After is kept 30 s; the most kept is 120 s", async () => {
-  for (const [retryAfter, keptS, hits] of [["2", 2, 2], [undefined, 30, 1], ["600", 120, 1]]) {
+test("a short Retry-After whose retry is a 429 again is kept, never asked a third time; one with no Retry-After is kept 30 s; the most kept is 120 s, the least 5 s", async () => {
+  for (const [retryAfter, keptS, hits] of [["2", 5, 2], ["0", 5, 2], [undefined, 30, 1], ["600", 120, 1]]) {
     forgetGatewayPrices();
     const base = baseOf();
     const gw = gateway(base, [TOO_MANY(retryAfter)]);
@@ -125,4 +125,49 @@ test("Retry-After reads as delay-seconds or an HTTP-date", () => {
   assert.equal(retryAfterOf("Fri, 11 Dec 2026 18:00:45 GMT", now), 45);
   assert.equal(retryAfterOf("Fri, 11 Dec 2026 17:59:00 GMT", now), 0);
   for (const bad of [null, "", "soon", "-5", "1.5"]) assert.equal(retryAfterOf(bad, now), undefined, String(bad));
+});
+
+test("a 429 with Retry-After 0, twice, costs one job two price reads, not four: the job's later asks find it kept", async () => {
+  forgetGatewayPrices();
+  const base = baseOf();
+  const gw = gateway(base, [TOO_MANY("0")]);
+  const book = ledger();
+  const answer = await job(book, base, gw.fetch);
+  assert.equal(answer.ok, true, JSON.stringify(answer));
+  assert.equal(gw.hits(), 2, "the read and its one retry");
+});
+
+test("a 429 whose body is cut is kept for its Retry-After all the same", async () => {
+  forgetGatewayPrices();
+  const base = baseOf();
+  const cut = () => new Response(new ReadableStream({ start(controller) { controller.error(new Error("connection reset")); } }), { status: 429, headers: { "retry-after": "30" } });
+  const gw = gateway(base, [cut]);
+  const first = ledger();
+  assert.equal((await job(first, base, gw.fetch)).ok, true);
+  assert.equal(gw.hits(), 1, "not asked again at once");
+  assert.match(first.admits[0].basis, /retry after 30s/);
+  await job(ledger(), base, gw.fetch);
+  assert.equal(gw.hits(), 1, "a later job reads nothing while it is kept");
+});
+
+test("a job that stops while it waits on another job's price read stops waiting; the read goes on for the first", async () => {
+  forgetGatewayPrices();
+  const base = baseOf();
+  let release;
+  const held = new Promise((resolve) => (release = resolve));
+  const gw = gateway(base, [() => held.then(() => json(PRICE))]);
+  const firstBook = ledger();
+  const first = job(firstBook, base, gw.fetch);
+  await new Promise((resolve) => setImmediate(resolve));
+  const stop = new AbortController();
+  const second = job(ledger(), base, gw.fetch, { signal: stop.signal });
+  await new Promise((resolve) => setImmediate(resolve));
+  stop.abort();
+  const settled = await Promise.race([second.then(() => "stopped"), new Promise((resolve) => setTimeout(() => resolve("still waiting"), 500))]);
+  assert.equal(settled, "stopped", "the stopped job does not wait for the read");
+  release();
+  const answer = await first;
+  assert.equal(answer.ok, true, JSON.stringify(answer));
+  assert.ok(Math.abs(firstBook.admits[0].holdUsd - 0.003) < 1e-9, "the first job is priced from the read");
+  assert.equal(gw.hits(), 1);
 });

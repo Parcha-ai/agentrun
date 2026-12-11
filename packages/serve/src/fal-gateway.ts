@@ -419,16 +419,26 @@ async function ask(deps: FalJobDeps, key: string, method: "GET" | "POST", url: s
   const callId = callIdOf(response);
   const cost = costOf(response);
   const billableUnits = billableUnitsOf(response);
+  const retryAfterS = response.status === 429 ? retryAfterOf(response.headers.get("retry-after"), (deps.now ?? Date.now)()) : undefined;
   let read: { text: string; over?: true };
   try {
     read = await boundedText(response);
   } catch (error) {
-    // The answer's head arrived (its status and any charge it states) and its body was cut: both are kept, so a submit
-    // the gateway took and charged is booked at that charge, never at a guess.
-    throw new AnswerCut(error, response.status, cost, billableUnits);
+    // The answer's head arrived (its status, any charge it states and a 429's Retry-After) and its body was cut: all are
+    // kept, so a submit the gateway took and charged is booked at that charge, never at a guess, and a 429 is kept.
+    throw new AnswerCut(error, response.status, cost, billableUnits, retryAfterS);
   }
-  const retryAfterS = response.status === 429 ? retryAfterOf(response.headers.get("retry-after"), (deps.now ?? Date.now)()) : undefined;
   return { status: response.status, ...read, ...(callId ? { callId } : {}), ...(cost === undefined ? {} : { cost }), billableUnits, ...(retryAfterS === undefined ? {} : { retryAfterS }) };
+}
+
+/** `read`'s answer, or none once `signal` stops: the read itself is not stopped. */
+function untilStopped<T>(read: Promise<T | undefined>, signal: AbortSignal): Promise<T | undefined> {
+  if (signal.aborted) return Promise.resolve(undefined);
+  return new Promise((resolve) => {
+    const stop = () => resolve(undefined);
+    signal.addEventListener("abort", stop, { once: true });
+    read.then((answer) => resolve(answer), () => resolve(undefined)).finally(() => signal.removeEventListener("abort", stop));
+  });
 }
 
 /** How long a 429's Retry-After asks to wait, in whole seconds from `now`: delay-seconds or an HTTP-date, 0 or more;
@@ -448,7 +458,7 @@ export function retryAfterOf(said: string | null, now: number): number | undefin
  *  `status`, the charge it states (`cost`, FAL_COST_HEADER) and the units fal says it billed (`billableUnits`,
  *  FAL_BILLABLE_UNITS_HEADER), as a whole answer's are read. */
 class AnswerCut extends Error {
-  constructor(cause: unknown, readonly status: number, readonly cost: number | undefined, readonly billableUnits: number | null) {
+  constructor(cause: unknown, readonly status: number, readonly cost: number | undefined, readonly billableUnits: number | null, readonly retryAfterS?: number) {
     super(String((cause as Error)?.message ?? cause));
   }
 }
@@ -487,6 +497,9 @@ const priceReads = new Map<string, Promise<PriceAnswer>>();
 type PriceAnswer = Record<string, unknown> | undefined;
 /** How long a 429 with no Retry-After keeps price reads of its endpoint unsent, and the most one with a Retry-After does. */
 export const FAL_PRICE_LIMIT_DEFAULT_S = 30;
+/** The least a kept 429 keeps its endpoint's reads unsent, whatever its Retry-After (0, or a date past): a job asks its
+ *  price more than once (at its own input, its default size, its worst case), and none of those asks reads it again. */
+export const FAL_PRICE_LIMIT_MIN_S = 5;
 export const FAL_PRICE_LIMIT_MAX_S = 120;
 /** The longest Retry-After a price read waits out to ask once more; a longer one is not waited for. */
 export const FAL_PRICE_RETRY_MAX_S = 2;
@@ -524,8 +537,9 @@ async function liveQuote(deps: FalJobDeps, key: string, model: string, input: Re
     if (until !== undefined && now() < until) return limited(Math.ceil((until - now()) / 1000));
     if (until !== undefined) priceLimits.delete(slot);
     // Jobs asked together share the read under way: one read, and one 429, for all of them.
+    // A job that stops while it waits on another job's read stops waiting (no answer), and the read goes on for the rest.
     const shared = priceReads.get(slot);
-    if (shared) return shared;
+    if (shared) return untilStopped(shared, signal);
     const mine = readOnce(endpoint, slot);
     priceReads.set(slot, mine);
     try {
@@ -538,17 +552,22 @@ async function liveQuote(deps: FalJobDeps, key: string, model: string, input: Re
     try {
       const at = gateway ? `${deps.base}${FAL_PRICING_PATH}` : FAL_PRICING;
       const url = `${at}?${new URLSearchParams({ endpoint_id: endpoint })}`;
-      let answer = await ask(deps, key, "GET", url);
+      // A 429 whose body was cut is a 429 all the same: its status and Retry-After arrived.
+      const askPrice = () => ask(deps, key, "GET", url).catch((error: unknown) => {
+        if (error instanceof AnswerCut && error.status === 429) return { status: 429, text: "", billableUnits: null, ...(error.retryAfterS === undefined ? {} : { retryAfterS: error.retryAfterS }) };
+        throw error;
+      });
+      let answer: Awaited<ReturnType<typeof ask>> = await askPrice();
       // A 429: asked once more after its Retry-After where that is short (FAL_PRICE_RETRY_MAX_S); a longer one, or a
       // second 429, keeps the endpoint's reads unsent for it (priceLimits).
       if (answer.status === 429) {
         const wait = answer.retryAfterS;
         if (wait !== undefined && wait <= FAL_PRICE_RETRY_MAX_S) {
           await (deps.wait ?? ((ms: number, stop?: AbortSignal) => sleep(ms, undefined, stop ? { signal: stop } : {})))(wait * 1000, signal);
-          answer = await ask(deps, key, "GET", url);
+          answer = await askPrice();
         }
         if (answer.status === 429) {
-          const seconds = Math.min(FAL_PRICE_LIMIT_MAX_S, answer.retryAfterS ?? FAL_PRICE_LIMIT_DEFAULT_S);
+          const seconds = Math.max(FAL_PRICE_LIMIT_MIN_S, Math.min(FAL_PRICE_LIMIT_MAX_S, answer.retryAfterS ?? FAL_PRICE_LIMIT_DEFAULT_S));
           if (priceLimits.size >= GATEWAY_PRICES_MAX) priceLimits.delete(priceLimits.keys().next().value!);
           priceLimits.set(slot, now() + seconds * 1000);
           return limited(seconds);
