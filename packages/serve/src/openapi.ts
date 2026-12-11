@@ -41,7 +41,6 @@ import { TAKE_OVER_MINUTES } from "./computer-routes.js";
 import { VIEWER_CREDENTIAL_MS } from "./viewer-credential.js";
 import { HELD_KINDS, HOLD_MAX_MINUTES, HOLD_MINUTES } from "./computer-held.js";
 import { CALL_GRACE_MS, CALL_MAX_MS, CALL_MS, PROTOCOL_METHODS } from "./computer-channel.js";
-import { LAUNCH_LOST, SETUP_LOST } from "./files.js";
 import { WORKFLOW_FAILED_REASON } from "./workflow-run.js";
 import { CAPACITY_REASON, START_REFUSED_REASON, UNREACHED_REASON } from "./computer-capacity.js";
 import { CAP_CUT, OUTPUT_LIMIT } from "./runner/loop-contract.js";
@@ -5267,6 +5266,10 @@ const RUN_TOOL_KEYS: Json = {
   description: `The run's own tool keys, by name: a value for each tool key its revision reads (its tools', its workflow nodes' and decision providers', and those its template declares), which its tools use in place of the server's key of that name. Sealed into the run's launch, opened at each claim for its tools alone, erased from the store by the write that ends the run's turn; never in its saved body, its timeline, its view, a log or an Idempotency-Key's fingerprint, and cut from what the run writes. 422 at \`keys.<NAME>\` for a name that is not a tool key, or one no tool of the run's revision reads (a model key goes in \`model_key\`), and 422 \`invalid\` there for a value under ${MIN_SECRET} characters (no cut could hold it) or one with a character that is not visible ASCII (a space, a control character, anything past ASCII). On a server started with AGENTRUN_RUN_KEYS=1, a run of an agent made from a template that declares a tool key the server does not hold is 409 \`agent_not_runnable\` at \`keys.<NAME>\` without it.`,
   "x-agentrun-serve": "runkeys/1",
 };
+
+/** Historical failure reasons retained in the public RunError schema. */
+const LAUNCH_LOST = "server_lost_at_launch";
+const SETUP_LOST = "server_lost_at_setup";
 
 const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
   "Features/files": {

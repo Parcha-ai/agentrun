@@ -62,8 +62,7 @@ export const PI_PANE_TOOLS = ["read", "write", "edit", "bash"] as const;
  *  `_` made `_`). */
 export const piMcpToolName = (server: string, tool: string) => `mcp__${server}__${tool}`.replace(/[^A-Za-z0-9_]/g, "_");
 
-/** pi's output files (the whole text of a result it cut: bash's pi-bash-<hex>.log, an MCP tool's pi-mcp-<hex><ext>), as
- *  pi names them in its TMPDIR (utils/output-files.ts). */
+/** The filenames pi uses in its TMPDIR for full Bash or MCP results after it truncates the inline result. */
 export const PI_SPILL_NAME = /^pi-[a-z]+-[0-9a-f]{16}(\.[A-Za-z0-9]{1,16})?$/;
 /** Where in the sandbox an output file of pi's is kept, so the model's read and bash reach it by the path it is told. */
 export const BOX_SPILL_DIR = "/tmp";

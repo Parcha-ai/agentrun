@@ -66,7 +66,7 @@ export type ComputerSetting = { readonly kind: string; readonly provider?: strin
  *  `exec` (computer-setting.ts refuses it on any other kind at save), so a computer without programs is one of those. */
 export const noPrograms = <C extends { readonly kind: string; readonly exec?: boolean }>(computer: C | undefined): computer is Extract<C, { readonly kind: "desktop" | "phone" }> => computer?.exec === false;
 
-/** The computer module's kind registry (src/kinds.ts), by its own names: the setting kinds, why a machine does not serve
+/** The computer module's kind registry (packages/computer/src/kinds.ts), by its own names: the setting kinds, why a machine does not serve
  *  one (servingRefusals, whose words a refusal here carries), and the providers. */
 export type KindRegistry = {
   readonly SETTING_KINDS: Readonly<Record<ComputerSettingKind, SettingKindSpec>>;

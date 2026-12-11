@@ -22,7 +22,7 @@ import { pairedOf } from "../dist/workspace/attached-computers.js";
 import { fauxComputers } from "../dist/faux-computers.js";
 import { SERVER_ID_KEY } from "../dist/workspace/agent-computer.js";
 import { computerKeptWords, computerReadyWords, computerReplacedNote } from "../dist/workspace/computer-deps.js";
-import { computerLapsedWords, endKept, KEEP_MS, KEPT_DELETE_MS, keptKeyOf, readKept, sweepKept, writeKept } from "../dist/workspace/computer-kept.js";
+import { computerLapsedWords, endKept, KEEP_MS, KEPT_DELETE_MS, keptKeyOf, readKept, sweepKept } from "../dist/workspace/computer-kept.js";
 import { startJanitor, sweepKeptComputers, sweepServerComputers } from "../dist/workspace/computer-janitor.js";
 import { SpecHolds } from "../dist/runner/spec-holds.js";
 import { ARCHIL_API_KEY_ROW, agentDiskKey, clearArchilSettings, saveArchilSettings } from "../dist/archil-settings.js";
@@ -898,7 +898,7 @@ test("a kept computer's delete that hangs is bounded: the pass goes on to the ne
   await (await one.claim(3)).park();
   // A second run's kept desktop, its run no longer in the store.
   one.account.computers.set("c9", { id: "c9", labels: {} });
-  await writeKept(one.store.settings, "run-2", { provider: "e2b", kind: "desktop", id: "c9", name: "c9", epoch: 1, until: T0 + KEEP_MS });
+  await one.store.settings.put(keptKeyOf("run-2"), { provider: "e2b", kind: "desktop", id: "c9", name: "c9", epoch: 1, until: T0 + KEEP_MS });
   one.clock.now = T0 + KEEP_MS;
   let hang = true;
   const provider = { ...one.account.provider, release: (ref, how) => (hang && ref.id === "c1" ? new Promise(() => {}) : one.account.provider.release(ref, how)) };
@@ -920,7 +920,7 @@ test("the janitor's wake at a kept computer's time, come while a provider sweep 
   await putSealedKey(store, sealKey, "E2B_API_KEY", "fake-test-key");
   const account = vendor(root, DESKTOP_GROUPS);
   account.computers.set("c1", { id: "c1", labels: {} });
-  await writeKept(store.settings, "run-1", { provider: "e2b", kind: "desktop", id: "c1", name: "c1", epoch: 3, until: Date.now() + 100 });
+  await store.settings.put(keptKeyOf("run-1"), { provider: "e2b", kind: "desktop", id: "c1", name: "c1", epoch: 3, until: Date.now() + 100 });
   // The provider sweep's list takes 2.5 s; the wake comes at about 1.1 s, while it runs.
   const slow = { ...account.provider, list: async (labels) => { await new Promise((resolve) => setTimeout(resolve, 2_500)); return account.provider.list(labels); } };
   const logged = [];
@@ -1689,18 +1689,17 @@ test("a keeper's end at its time finishes its row marked ending by another claim
   const ends = (store, ended) => endKept(store.settings, "run-1", kept, async () => void ended.push(kept.id));
 
   const marked = memoryStore();
-  const written = await writeKept(marked.settings, "run-1", kept);
-  await marked.settings.put(key, { ...written, ending: true });
+  await marked.settings.put(key, { ...kept, ending: true });
   const ended = [];
   assert.equal(await ends(marked, ended), true, "the end finds its row marked ending, and finishes it");
   assert.deepEqual(ended, ["c1"], "its machine deleted");
-  assert.equal(JSON.stringify(await marked.settings.get(key)), JSON.stringify({ ...written, ended: true }), "its row reads ended");
+  assert.equal(JSON.stringify(await marked.settings.get(key)), JSON.stringify({ ...kept, ended: true }), "its row reads ended");
 
   const taken = memoryStore();
   const none = [];
   assert.equal(await ends(taken, none), false, "a row taken since: the end deletes nothing");
   const over = memoryStore();
-  await writeKept(over.settings, "run-1", { ...kept, id: "c2", name: "c2", epoch: 5 });
+  await over.settings.put(key, { ...kept, id: "c2", name: "c2", epoch: 5 });
   assert.equal(await ends(over, none), false, "a row another park wrote since: the end deletes nothing");
   assert.deepEqual(none, []);
   assert.equal((await readKept(over.settings, "run-1")).id, "c2", "that row stands");
@@ -1948,7 +1947,7 @@ test("a claim's own end or park lets its final writes through: the epoch one pas
 test("a kept computer holding the run's folder another way is not taken back: as any kind or provider mismatch, the claim's launch deletes it as an older claim's and makes a new one, its row and mount token left to its keep's end", async () => {
   const one = await syncedServer();
   const made = await one.account.provider.create({ labels: { "agentrun.run": "run-1", "agentrun.epoch": "3", "agentrun.run.server": one.whose.server, "agentrun.run.start": String(one.whose.startedAt) }, mount: { kind: "archil", disk: "dsk-1", region: "aws-us-east-1", folder: "acme/r1/work" } });
-  await writeKept(one.store.settings, "run-1", { provider: "daytona", kind: "sandbox", id: made.value.id, name: made.value.name, epoch: 3, until: T0 + KEEP_MS, folder: "archil", started: STARTED });
+  await one.store.settings.put(keptKeyOf("run-1"), { provider: "daytona", kind: "sandbox", id: made.value.id, name: made.value.name, epoch: 3, until: T0 + KEEP_MS, started: STARTED, folder: "archil" });
   const resumed = await one.claim(5, { hadComputer: async () => true });
   assert.deepEqual(creates(one.account), ["c1", "c2"], "a new sandbox");
   assert.deepEqual(deletes(one.account), ["c1"], "the kept one deleted, never attached");

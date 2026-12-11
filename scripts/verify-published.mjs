@@ -194,10 +194,7 @@ export function registryConsumers(packages, rootLock) {
   return { together, views };
 }
 
-// A canary from main, published under npm's `canary` dist-tag: <core>-canary.<run>.g<sha7>, one suffix on every package of the plan.
-const CANARY = /^\d+\.\d+\.\d+(-canary\.\d+\.g[0-9a-f]{7,40})$/;
-
-export async function verifyPublished(root, selected, { allowAbsent = false, canary = false, fetchImpl = fetch, wait, now } = {}) {
+export async function verifyPublished(root, selected, { allowAbsent = false, fetchImpl = fetch, wait, now } = {}) {
   assert.ok([...releasePackages, 'all'].includes(selected));
   assert.ok(!allowAbsent || selected !== 'all', 'Absence probes select exactly one package');
   const receiptPath = join(root, `.release/published-${selected}.json`);
@@ -209,20 +206,12 @@ export async function verifyPublished(root, selected, { allowAbsent = false, can
     assert.equal(plan.status, 'passed');
     assert.equal(plan.registry, 'https://registry.npmjs.org/');
     assert.deepEqual(plan.packages.map(pkg => pkg.directory), releasePackages);
-    const suffixes = new Set();
     for (const pkg of plan.packages) {
       assert.equal(pkg.name, releasePackageNames[pkg.directory]);
-      if (canary) {
-        const match = CANARY.exec(pkg.version);
-        assert.ok(match, `${pkg.name}@${pkg.version} is not a canary (x.y.z-canary.<run>.g<sha>)`);
-        suffixes.add(match[1]);
-        continue;
-      }
       // A package on its own version line (@parcha/agentrun) carries a plain version; every other one the workspace's beta.
       const own = ownVersionPackages.includes(pkg.directory);
       assert.match(pkg.version, own ? /^\d+\.\d+\.\d+$/ : /^\d+\.\d+\.\d+-beta\.\d+$/, `${pkg.name}@${pkg.version} is not on its version line (${own ? 'x.y.z' : 'x.y.z-beta.N'})`);
     }
-    assert.ok(suffixes.size <= 1, `a canary plan has one canary suffix on every package, not ${[...suffixes].join(', ')}`);
     const results = [];
     for (const pkg of plan.packages.filter(pkg => selected === 'all' || selected === pkg.directory)) {
       const metadataResponse = await registryResponse(`${plan.registry}${encodeURIComponent(pkg.name)}/${pkg.version}`, { fetchImpl, wait, now, retryNotFound: !allowAbsent });
@@ -289,19 +278,18 @@ export async function verifyPublished(root, selected, { allowAbsent = false, can
   }
 }
 
-/** The command's arguments (`argv` as process.argv): `--package <directory|all>`, then `--allow-absent` and `--canary` in any
- *  order, each at most once (--canary: the plan is a canary from main, not a release), or `--pins` (wait for the release packages
- *  one package pins), then optionally `--self` (and for that package too; see waitForPins). Anything else throws the usage line. */
+/** Accept a single package or `all`, optionally with `--allow-absent`. For pin verification, accept one package and
+ *  `--pins`, optionally with `--self` to include that package. */
 export function commandArgs(argv) {
-  const usage = 'Usage: node scripts/verify-published.mjs --package dsl|jev|pi-browser|serve|all [--allow-absent] [--canary] | --package <one> --pins [--self]';
+  const usage = 'Usage: node scripts/verify-published.mjs --package dsl|jev|pi-browser|serve|all [--allow-absent] | --package <one> --pins [--self]';
   const flags = argv.slice(4);
   const pins = flags[0] === '--pins' && (flags.length === 1 || (flags.length === 2 && flags[1] === '--self')) && argv[3] !== 'all';
-  assert.ok(argv[2] === '--package' && argv.length >= 4 && (pins || (flags.every(flag => ['--allow-absent', '--canary'].includes(flag)) && new Set(flags).size === flags.length)), usage);
-  return { selected: argv[3], allowAbsent: flags.includes('--allow-absent'), canary: flags.includes('--canary'), pins, self: pins && flags.includes('--self') };
+  assert.ok(argv[2] === '--package' && argv.length >= 4 && (pins || flags.length === 0 || (flags.length === 1 && flags[0] === '--allow-absent')), usage);
+  return { selected: argv[3], allowAbsent: flags.includes('--allow-absent'), pins, self: pins && flags.includes('--self') };
 }
 
 if (isMain(import.meta)) {
-  const { selected, allowAbsent, canary, pins, self } = commandArgs(process.argv);
+  const { selected, allowAbsent, pins, self } = commandArgs(process.argv);
   const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
   if (pins) {
     try {
@@ -312,7 +300,7 @@ if (isMain(import.meta)) {
       process.exitCode = 1;
     }
   } else try {
-    const result = await verifyPublished(root, selected, { allowAbsent, canary });
+    const result = await verifyPublished(root, selected, { allowAbsent });
     if (result.status === 'absent') {
       console.log(`Registry confirms ${selected} is absent at the release version.`);
       process.exitCode = 3;

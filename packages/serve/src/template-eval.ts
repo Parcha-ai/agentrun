@@ -2443,12 +2443,10 @@ async function sameAsLocal(ctx: Ctx, one: EvalCase, agent: Json, used: Readonly<
   if (differs.length) throw new ApiFailure(`the server's ${pkg.name} package is not this folder's: it differs in ${[...new Set(differs)].sort().join(", ")}. The eval would measure the server's copy: run it without --server, or on a server that ships this version`);
 }
 
-/** The pins a case's apply fills (from its parameters) set on the in-process server before it applies, as an owner sets
- *  them (deploy/walk.md): the server's pin holds the call to the case's own target beside the agent's own, as it does in
- *  production. Another server's (--server) settings are its owner's, left as they are, and so are those of the owner's
- *  folder (--on-data): there the agent's own pin alone holds the write. No permission is written on any: every eval
- *  applies with approvals never (runOnce), so a granted tool runs with no one to answer and a tool the case did not grant
- *  is refused. */
+/** Apply the case's filled pins to the in-process evaluation server. Each server-side pin constrains the tool's
+ *  target alongside the agent's own pin. Leave tool settings alone when evaluating against an existing server or
+ *  data directory. Evaluations use `approvals: never`, so granted tools can run without someone to approve them
+ *  and tools the case did not grant are refused. */
 async function serverPins(ctx: Ctx, one: EvalCase): Promise<void> {
   const { api, pkg, options } = ctx;
   if (options.server || options.data !== undefined) return;

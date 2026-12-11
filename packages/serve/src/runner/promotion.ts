@@ -592,11 +592,9 @@ async function decide(deps: PromotionDeps, workflow: LearnedWorkflow, digest: st
   return startCheck(deps, workflow, digest, from);
 }
 
-/** The loop's numbers (learning-setting.ts) of the run the claim runs: the settings its start asked to learn with (its
- *  launch's `learning.settings`, learning-setting.ts runLearningOf), else its revision's definition's `learning`, each one
- *  left out at its default, and the answer paths its check compares on (its agree_on; none, the whole answer). A read
- *  that fails throws: no check is saved on defaults (a bar with no agree_on would compare the whole answer for the
- *  check's life); the claim's gate leaves the run to its agent and the next claim reads it again (#3182 review). */
+/** Read the loop settings from the run's launch or, if the launch specifies none, its revision. Omitted values use
+ *  their defaults. The `agree_on` setting selects the answer paths to compare. If the read fails, leave the run to its
+ *  agent and retry on a later claim. Saving a check on defaults could make it compare the whole answer for its lifetime. */
 async function loopOfRevision(deps: Pick<PromotionDeps, "store" | "revisionId"> & Partial<Pick<PromotionDeps, "launch">>): Promise<{ readonly loop: CheckLoop; readonly early: boolean }> {
   // With `early`: whether that `learning` drafts before its check (learning-setting.ts draftsEarly).
   const setting = await learningOfRevision(deps, deps.launch);

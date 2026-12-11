@@ -786,8 +786,8 @@ export class HostedProvider implements ComputerProvider {
 	#dialed(): { attach: string; daemon: string; dial: HostedDial } | { problem: string; lacks: "relay" | "public_url" } {
 		if (this.#dial === undefined) {
 			// No dial: a runner in a process of its own (serve's runner subcommand, the image's server-and-runner) that relays
-			// no socket. The fixes are the ones a paired computer's refusal names (serve's workspace/attached-computers.ts
-			// RELAY_FIX, then ONE_PROCESS_FIX).
+			// no socket. The remedies match the paired-computer refusal in packages/serve/src/workspace/attached-computers.ts
+			// (RELAY_FIX, then ONE_PROCESS_FIX).
 			return {
 				problem: `${this.#label} machines dial in to this server, and this runner runs in a process of its own and relays no machine's socket: give the runner AGENTRUN_PUBLIC_URL (this server's public address), or start the image with the server options alone, without server-and-runner (outside the image: agentrun-serve without --no-runner)`,
 				lacks: "relay",

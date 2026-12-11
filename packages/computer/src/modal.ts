@@ -54,8 +54,7 @@ export interface ModalProviderOptions extends Omit<HostedOptions, "desktop" | "m
 /** A GPU as the SDK takes it: the type, then :count past one ("T4", "H100:8"). */
 const modalGpu = ({ type, count }: GpuSpec) => (count === 1 ? type : `${type}:${count}`);
 
-/** The SDK's default server (modal-client@64880502:js/src/config.ts:143, which writes https's own port, :443), as
- *  httpsBase hands it to the client. */
+/** The Modal SDK's default API endpoint at revision 64880502. HTTPS uses port 443 when the endpoint omits the port. */
 export const MODAL_DEFAULT_SERVER_URL = "https://api.modal.com";
 
 /** What modalClient gives the SDK's ModalClient: the token, explicitly, so the SDK fills none of it in. */
@@ -175,7 +174,7 @@ const MODAL_TIMEOUTS: Partial<HostedTimeouts> = { requestMs: 60_000, createMs: 6
 
 const isNumber = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
 
-/** The SDK names its errors (js/src/errors.ts); a call that failed on the wire carries a gRPC status code. */
+/** Classify Modal SDK errors by name or, for transport errors, by gRPC status code. */
 function codeOf(error: unknown): ComputerErrorCode {
 	const { name, code } = (error ?? {}) as { name?: unknown; code?: unknown };
 	if (name === "NotFoundError" || code === 5) return "not_found";
