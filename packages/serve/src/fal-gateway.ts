@@ -407,7 +407,7 @@ const overWords = `larger than ${FAL_ANSWER_MAX_BYTES / (1024 * 1024)} MiB, more
 /** One request on the job's key (the gateway's on the run's key as a bearer, fal's own on the server's key as fal names
  *  it): its status and text, read only to FAL_ANSWER_MAX_BYTES (`over` past that). A redirect is an error, never followed
  *  with the key. */
-async function ask(deps: FalJobDeps, key: string, method: "GET" | "POST", url: string, body?: unknown, ms = FAL_REQUEST_MS): Promise<{ status: number; text: string; over?: true; callId?: string; cost?: number; billableUnits: number | null }> {
+async function ask(deps: FalJobDeps, key: string, method: "GET" | "POST", url: string, body?: unknown, ms = FAL_REQUEST_MS): Promise<{ status: number; text: string; over?: true; callId?: string; cost?: number; billableUnits: number | null; retryAfterS?: number }> {
   const signal = AbortSignal.any([AbortSignal.timeout(ms), ...(deps.signal ? [deps.signal] : [])]);
   const response = await (deps.fetch ?? fetch)(url, {
     method,
@@ -427,7 +427,21 @@ async function ask(deps: FalJobDeps, key: string, method: "GET" | "POST", url: s
     // the gateway took and charged is booked at that charge, never at a guess.
     throw new AnswerCut(error, response.status, cost, billableUnits);
   }
-  return { status: response.status, ...read, ...(callId ? { callId } : {}), ...(cost === undefined ? {} : { cost }), billableUnits };
+  const retryAfterS = response.status === 429 ? retryAfterOf(response.headers.get("retry-after"), (deps.now ?? Date.now)()) : undefined;
+  return { status: response.status, ...read, ...(callId ? { callId } : {}), ...(cost === undefined ? {} : { cost }), billableUnits, ...(retryAfterS === undefined ? {} : { retryAfterS }) };
+}
+
+/** How long a 429's Retry-After asks to wait, in whole seconds from `now`: delay-seconds or an HTTP-date, 0 or more;
+ *  undefined for none or one that does not read. */
+export function retryAfterOf(said: string | null, now: number): number | undefined {
+  const text = said?.trim();
+  if (!text) return undefined;
+  if (/^\d+$/.test(text)) return Number(text);
+  // An HTTP-date names its day and month in letters; anything else (a sign, a fraction) does not read, though Date.parse
+  // takes some of it.
+  if (!/^[A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(text)) return undefined;
+  const at = Date.parse(text);
+  return Number.isFinite(at) ? Math.max(0, Math.ceil((at - now) / 1000)) : undefined;
 }
 
 /** An answer whose status and headers arrived and whose body was cut (a dropped connection, a timeout mid-body): its
@@ -463,7 +477,25 @@ const gatewayPrices = new Map<string, { unitPrice: number; unit: string; at: num
 /** The most prices kept: past it, the oldest is dropped. */
 const GATEWAY_PRICES_MAX = 2000;
 /** Forgets every price kept (tests). */
-export const forgetGatewayPrices = (): void => gatewayPrices.clear();
+/** fal's 429s for price reads, by base and endpoint: until when (ms) no read of that endpoint's price is sent, as the
+ *  answer's Retry-After asks (FAL_PRICE_LIMIT_DEFAULT_S when it names none, at most FAL_PRICE_LIMIT_MAX_S). fal's pricing
+ *  API limits an account's reads, and every run's reads count against it: a job asked meanwhile is answered at once as
+ *  rate-limited, and goes on as any job whose price could not be read does (sent unpriced on the model gateway). */
+const priceLimits = new Map<string, number>();
+/** The reads of a price under way, by base and endpoint: jobs asked together share one read, and so one 429. */
+const priceReads = new Map<string, Promise<PriceAnswer>>();
+type PriceAnswer = Record<string, unknown> | undefined;
+/** How long a 429 with no Retry-After keeps price reads of its endpoint unsent, and the most one with a Retry-After does. */
+export const FAL_PRICE_LIMIT_DEFAULT_S = 30;
+export const FAL_PRICE_LIMIT_MAX_S = 120;
+/** The longest Retry-After a price read waits out to ask once more; a longer one is not waited for. */
+export const FAL_PRICE_RETRY_MAX_S = 2;
+
+export const forgetGatewayPrices = (): void => {
+  gatewayPrices.clear();
+  priceLimits.clear();
+  priceReads.clear();
+};
 
 /** A job's price at fal's list price for `input` (fal-price.ts falMeter, as the MCP route prices a fal job), its unit
  *  price read from fal's pricing API: direct, on the server's own fal key; on the gateway, through its pricing route
@@ -480,14 +512,48 @@ async function liveQuote(deps: FalJobDeps, key: string, model: string, input: Re
   const answered = (price: { unitPrice: number; unit: string }) => ({ structuredContent: { prices: [{ endpoint_id: model, unit_price: price.unitPrice, unit: price.unit, currency: "USD" }] } });
   // The meter's get_pricing, answered by fal's pricing API (through the gateway, or fal's own): the same body fal's MCP
   // server answers it with. None (an error, a lost or unreadable answer) is no price, asked once more by the meter and
-  // never kept.
-  const pricing = async (_tool: string, args: Record<string, unknown>): Promise<Record<string, unknown> | undefined> => {
+  // never kept; a 429 is the exception (priceLimits): waited out once where short, else kept for its Retry-After.
+  // A 429 is kept for its Retry-After (priceLimits) and answered `final`: the meter does not ask it again at once.
+  const limited = (seconds: number) => ({ isError: true, final: true, content: [{ type: "text", text: `429: fal is rate-limiting price reads, retry after ${seconds}s` }] });
+  const pricing = async (_tool: string, args: Record<string, unknown>): Promise<PriceAnswer> => {
     const endpoint = String(args.endpoint_id);
+    const slot = `${gateway ? deps.base : "direct"} ${endpoint}`;
     const kept = gateway ? gatewayPrices.get(`${deps.base} ${endpoint}`) : undefined;
     if (kept && now() - kept.at < PRICE_TTL_MS) return answered(kept);
+    const until = priceLimits.get(slot);
+    if (until !== undefined && now() < until) return limited(Math.ceil((until - now()) / 1000));
+    if (until !== undefined) priceLimits.delete(slot);
+    // Jobs asked together share the read under way: one read, and one 429, for all of them.
+    const shared = priceReads.get(slot);
+    if (shared) return shared;
+    const mine = readOnce(endpoint, slot);
+    priceReads.set(slot, mine);
+    try {
+      return await mine;
+    } finally {
+      if (priceReads.get(slot) === mine) priceReads.delete(slot);
+    }
+  };
+  const readOnce = async (endpoint: string, slot: string): Promise<PriceAnswer> => {
     try {
       const at = gateway ? `${deps.base}${FAL_PRICING_PATH}` : FAL_PRICING;
-      const answer = await ask(deps, key, "GET", `${at}?${new URLSearchParams({ endpoint_id: endpoint })}`);
+      const url = `${at}?${new URLSearchParams({ endpoint_id: endpoint })}`;
+      let answer = await ask(deps, key, "GET", url);
+      // A 429: asked once more after its Retry-After where that is short (FAL_PRICE_RETRY_MAX_S); a longer one, or a
+      // second 429, keeps the endpoint's reads unsent for it (priceLimits).
+      if (answer.status === 429) {
+        const wait = answer.retryAfterS;
+        if (wait !== undefined && wait <= FAL_PRICE_RETRY_MAX_S) {
+          await (deps.wait ?? ((ms: number, stop?: AbortSignal) => sleep(ms, undefined, stop ? { signal: stop } : {})))(wait * 1000, signal);
+          answer = await ask(deps, key, "GET", url);
+        }
+        if (answer.status === 429) {
+          const seconds = Math.min(FAL_PRICE_LIMIT_MAX_S, answer.retryAfterS ?? FAL_PRICE_LIMIT_DEFAULT_S);
+          if (priceLimits.size >= GATEWAY_PRICES_MAX) priceLimits.delete(priceLimits.keys().next().value!);
+          priceLimits.set(slot, now() + seconds * 1000);
+          return limited(seconds);
+        }
+      }
       // Not a price: the status and the gateway's own words go with it (scrubbed of the key with the refusal), so a job
       // refused or held for it says why fal's price could not be read.
       if (answer.over) return { isError: true, content: [{ type: "text", text: `${answer.status}: an answer ${overWords}` }] };
