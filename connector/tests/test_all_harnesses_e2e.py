@@ -186,11 +186,11 @@ def _write_all_eight_fixtures(root: Path, project: Path):
     agy_dir.mkdir(parents=True)
     (agy_dir / "transcript.jsonl").write_text("\n".join([
         json.dumps({"step_index": 0, "type": "USER_INPUT", "created_at": now_iso, "cwd": str(project), "content": "Check tests"}),
-        json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "created_at": now_iso, "model": "gemini-4-neon",
+        json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "created_at": now_iso, "model": "gemini-2.5-pro",
                     "input_tokens": 200, "cache_read_tokens": 40, "output_tokens": 50,
                     "tool_calls": [{"name": "run_command", "args": {"CommandLine": "pytest"}}]}),
         json.dumps({"step_index": 2, "type": "GENERIC", "created_at": now_iso, "content": "10 passed"}),
-        json.dumps({"step_index": 3, "type": "PLANNER_RESPONSE", "created_at": now_iso, "model": "gemini-4-neon",
+        json.dumps({"step_index": 3, "type": "PLANNER_RESPONSE", "created_at": now_iso, "model": "gemini-2.5-pro",
                     "input_tokens": 250, "cache_read_tokens": 100, "output_tokens": 30,
                     "content": "All 10 tests pass."}),
     ]) + "\n")
@@ -371,7 +371,7 @@ class AllHarnessesE2ETest(TestCase):
 
     def test_extra_harness_details_do_not_loop_past_4096_entries(self):
         big_entries = [(AT, f"id-{i}", 0, {"type": "user", "text": f"line {i}"}) for i in range(4120)]
-        cand = SimpleNamespace(id="ext-big", harness="pi", native_id="pi-big", project_path=str(self.project), usage_path="/tmp/fake.jsonl")
+        cand = SimpleNamespace(id="ext-big", harness="opencode", native_id="oc-big", project_path=str(self.project), usage_path="/tmp/fake.db")
         emitted = []
         cursor = {}
         with mock.patch("agentrun_connector.session_details.extract_extra_entries", return_value=big_entries):
@@ -446,4 +446,301 @@ class AllHarnessesE2ETest(TestCase):
         self.assertEqual(reg_body["selections"][0]["harness"], "claude")
         adapter_harnesses = [a["harness"] for a in reg_body["adapters"]]
         self.assertIn("pi", adapter_harnesses)
+
+    def test_cli_refuses_unadvertised_harness_instead_of_sending_invalid_adapters(self):
+        from agentrun_connector import cli
+
+        posted = []
+
+        def fake_request(origin, token, method, path, body=None):
+            if path.startswith("/connectors/capabilities"):
+                return {"supported_harnesses": ["claude", "codex"]}
+            if path == "/identity":
+                return {"workspace_ids": ["ws-1"]}
+            if path == "/connectors":
+                posted.append(body)
+                return {
+                    "connector": {"id": "conn-1", "ingestion_mode": "polling", "selections_revision": 1},
+                    "credential": "tok-conn",
+                    "credential_expires_at": "2026-12-31T00:00:00Z",
+                }
+            raise AssertionError(f"Unexpected {method} {path}")
+
+        args = SimpleNamespace(
+            origin="https://agentrun.example",
+            workspace_id="ws-1",
+            select=[],
+            subscribe_project=[],
+            subscribe_harness=["pi"],
+            name="laptop",
+            yes=True,
+            no_start=True,
+            telemetry=False,
+            share_session_details=False,
+            queue_limit=1000,
+            queue_byte_limit=1_000_000,
+            refresh_seconds=30,
+            interval=30.0,
+            state_dir=str(self.root / "state-old-srv"),
+            credential_env=None,
+            credential_file=None,
+            device_auth=False,
+        )
+        state = State(self.root / "state-old-srv")
+        with (
+            mock.patch.object(cli, "enrollment_credential", return_value="tok-user"),
+            mock.patch.object(cli, "request", side_effect=fake_request),
+            mock.patch.object(cli, "stop"),
+        ):
+            with self.assertRaisesRegex(ValueError, "unsupported_harness"):
+                cli.connect(args, state)
+        self.assertEqual(posted, [])
+
+    def test_long_jsonl_sessions_advance_past_per_poll_read_window_for_usage_and_details(self):
+        from agentrun_connector import harnesses, session_details
+
+        now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        long_file = self.root / "pi" / "sessions" / "--long--" / "20261210_pi-long.jsonl"
+        long_file.parent.mkdir(parents=True, exist_ok=True)
+        lines = [
+            json.dumps({"type": "session", "id": "pi-long", "cwd": str(self.project), "timestamp": now_iso}),
+            json.dumps({"type": "model_change", "provider": "anthropic", "modelId": "claude-sonnet-5-5", "timestamp": now_iso}),
+        ]
+        # Write 40 turns (~24 KiB total) so reading must span multiple chunks when MAX_READ_BYTES=1024.
+        for i in range(40):
+            pad = f"padding-{i}-" + ("x" * 320)
+            lines.append(json.dumps({
+                "type": "message", "id": f"u-{i}", "timestamp": now_iso,
+                "message": {"role": "user", "content": f"Turn {i} {pad}"},
+            }))
+            lines.append(json.dumps({
+                "type": "message", "id": f"a-{i}", "timestamp": now_iso,
+                "message": {
+                    "role": "assistant", "content": [{"type": "text", "text": f"Answer {i} {pad}"}],
+                    "usage": {"input": 10 + i, "output": 5, "cacheRead": 0, "cacheWrite": 0, "cost": {"total": 0.001}},
+                },
+            }))
+        long_file.write_text("\n".join(lines) + "\n")
+
+        cand = SimpleNamespace(
+            id="ext-pi-long", harness="pi", native_id="pi-long",
+            project_path=str(self.project), usage_path=str(long_file),
+            activity="working", model=None,
+        )
+        long_state = self.root / "state-long-jsonl"
+        long_state.mkdir()
+        queue = Queue(long_state)
+        self.addCleanup(queue.close)
+        since = time.time() - 3600
+
+        with mock.patch.object(harnesses, "MAX_READ_BYTES", 1024), mock.patch.object(session_details, "MAX_READ_BYTES", 1024):
+            usage_events = []
+            for _ in range(15):
+                queue.observe("src-pi", cand, collect_usage=True, collect_cost=True, since=since, usage_workspace="c" * 64)
+                while True:
+                    batch = queue.batch()
+                    if not batch:
+                        break
+                    usage_events.extend(e for e in batch if e.get("usage"))
+                    queue.acknowledge({e["event_id"] for e in batch})
+            self.assertEqual(len(usage_events), 40)
+
+            # Append a 41st turn after reaching EOF and confirm the next poll picks it up.
+            with long_file.open("a") as fh:
+                fh.write(json.dumps({
+                    "type": "message", "id": "a-tail", "timestamp": now_iso,
+                    "message": {
+                        "role": "assistant", "content": [{"type": "text", "text": "Tail answer"}],
+                        "usage": {"input": 77, "output": 9, "cacheRead": 0, "cacheWrite": 0, "cost": {"total": 0.002}},
+                    },
+                }) + "\n")
+            queue.observe("src-pi", cand, collect_usage=True, collect_cost=True, since=since, usage_workspace="c" * 64)
+            tail_usage = [e for e in queue.batch() if e.get("usage")]
+            self.assertEqual(len(tail_usage), 1)
+            self.assertEqual(tail_usage[0]["usage"]["input_tokens"], 77)
+
+            # Stream session details across the same small window and confirm every turn including Tail answer arrives.
+            cursor = {}
+            texts = []
+            for _ in range(60):
+                page, next_cursor = read_page(cand, cursor, ())
+                texts.extend(d["text"] for _, d in page)
+                if next_cursor == cursor:
+                    break
+                cursor = next_cursor
+            self.assertTrue(any("Answer 39" in t for t in texts))
+            self.assertIn("Tail answer", texts)
+
+    def test_legacy_opencode_json_sessions_report_usage_and_details(self):
+        legacy_root = self.root / "opencode-legacy"
+        sess_dir = legacy_root / "storage" / "session" / "proj-1"
+        msg_dir = legacy_root / "storage" / "message" / "oc-legacy-1"
+        part_u_dir = legacy_root / "storage" / "part" / "msg-u1"
+        part_a_dir = legacy_root / "storage" / "part" / "msg-a1"
+        for d in (sess_dir, msg_dir, part_u_dir, part_a_dir):
+            d.mkdir(parents=True)
+        (sess_dir / "oc-legacy-1.json").write_text(json.dumps({
+            "id": "oc-legacy-1",
+            "version": "1.3.20",
+            "directory": str(self.project),
+            "title": "Legacy OpenCode session",
+            "time": {"created": NOW_MS, "updated": NOW_MS},
+        }))
+        (msg_dir / "msg-u1.json").write_text(json.dumps({
+            "id": "msg-u1", "role": "user", "time": {"created": NOW_MS},
+        }))
+        (part_u_dir / "part-u1.json").write_text(json.dumps({
+            "id": "part-u1", "type": "text", "text": "Inspect legacy files", "time": {"start": NOW_MS},
+        }))
+        (msg_dir / "msg-a1.json").write_text(json.dumps({
+            "id": "msg-a1", "role": "assistant", "providerID": "anthropic", "modelID": "claude-sonnet-5-5",
+            "time": {"created": NOW_MS + 10, "completed": NOW_MS + 20},
+        }))
+        (part_a_dir / "part-a1.json").write_text(json.dumps({
+            "id": "part-a1", "type": "text", "text": "Legacy answer.", "time": {"start": NOW_MS + 11},
+        }))
+        (part_a_dir / "part-a2.json").write_text(json.dumps({
+            "id": "part-a2", "type": "tool", "callID": "tc-leg-1", "tool": "bash",
+            "state": {"status": "completed", "input": {"cmd": "ls"}, "output": "ok"},
+            "time": {"start": NOW_MS + 12},
+        }))
+        (part_a_dir / "part-a3.json").write_text(json.dumps({
+            "id": "part-a3", "type": "step-finish", "cost": 0.0044,
+            "tokens": {"input": 100, "output": 40, "reasoning": 15, "cache": {"read": 20, "write": 5}},
+            "time": {"start": NOW_MS + 15},
+        }))
+        # Symlink inside part dir must be ignored.
+        outside = self.root / "outside-oc.json"
+        outside.write_text(json.dumps({"id": "part-bad", "type": "text", "text": "ESCAPED_SECRET"}))
+        (part_a_dir / "part-z-link.json").symlink_to(outside)
+
+        with mock.patch.dict(os.environ, {"OPENCODE_DATA_DIR": str(legacy_root)}):
+            state = State(self.root / "state-oc-legacy")
+            with mock.patch("agentrun_connector.adapters.command_json", return_value=None):
+                cands = [c for c in discover(state) if c.harness == "opencode" and c.native_id == "oc-legacy-1"]
+            self.assertEqual(len(cands), 1)
+            cand = cands[0]
+            queue = Queue(self.root / "state-oc-legacy")
+            self.addCleanup(queue.close)
+            queue.observe("src-oc", cand, collect_usage=True, collect_cost=True, since=time.time() - 3600, usage_workspace="d" * 64)
+            usage_events = [e for e in queue.batch() if e.get("usage")]
+            self.assertEqual(len(usage_events), 1)
+            self.assertEqual(usage_events[0]["usage"]["input_tokens"], 125)
+            self.assertEqual(usage_events[0]["usage"]["output_tokens"], 55)
+            self.assertAlmostEqual(usage_events[0]["usage"]["cost_usd"], 0.0044, places=5)
+
+            page, _ = read_page(cand, {}, ())
+            types = [d["type"] for _, d in page]
+            self.assertEqual(types, ["user", "assistant", "tool_call", "tool_result"])
+            self.assertNotIn("ESCAPED_SECRET", json.dumps(page))
+
+    def test_opencode_reasoning_tokens_respect_1_3_16_split_and_total(self):
+        oc_dir = self.root / "opencode-versions"
+        oc_dir.mkdir()
+        db_path = oc_dir / "opencode.db"
+        conn = sqlite3.connect(db_path)
+        conn.executescript("""
+          CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, title TEXT, version TEXT, time_updated INTEGER, time_busy INTEGER, time_idle INTEGER);
+          CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT, time_created INTEGER);
+        """)
+        conn.execute("INSERT INTO session_v2 VALUES (?,?,?,?,?,?,?)", ("oc-pre", str(self.project), "Pre", "1.3.15", NOW_MS, 0, NOW_MS))
+        conn.execute("INSERT INTO session_v2 VALUES (?,?,?,?,?,?,?)", ("oc-post", str(self.project), "Post", "1.3.16", NOW_MS, 0, NOW_MS))
+        conn.execute("INSERT INTO session_v2 VALUES (?,?,?,?,?,?,?)", ("oc-total", str(self.project), "Total", "1.3.16", NOW_MS, 0, NOW_MS))
+        # Pre-1.3.16: output (50) already includes reasoning (20) -> expect output_tokens == 50.
+        conn.execute("INSERT INTO session_message VALUES (?,?,?,?)", (
+            "m-pre", "oc-pre", json.dumps({
+                "role": "assistant", "providerID": "anthropic", "modelID": "claude-sonnet-5-5",
+                "tokens": {"input": 100, "output": 50, "reasoning": 20, "cache": {"read": 10, "write": 5}},
+            }), NOW_MS,
+        ))
+        # >=1.3.16: output (50) excludes reasoning (20) -> expect output_tokens == 70.
+        conn.execute("INSERT INTO session_message VALUES (?,?,?,?)", (
+            "m-post", "oc-post", json.dumps({
+                "role": "assistant", "providerID": "anthropic", "modelID": "claude-sonnet-5-5",
+                "tokens": {"input": 100, "output": 50, "reasoning": 20, "cache": {"read": 10, "write": 5}},
+            }), NOW_MS,
+        ))
+        # Explicit tokens.total == 165 (100 + 50 + 10 + 5) overrides adding reasoning again -> expect output_tokens == 50.
+        conn.execute("INSERT INTO session_message VALUES (?,?,?,?)", (
+            "m-total", "oc-total", json.dumps({
+                "role": "assistant", "providerID": "anthropic", "modelID": "claude-sonnet-5-5",
+                "tokens": {"input": 100, "output": 50, "reasoning": 20, "total": 165, "cache": {"read": 10, "write": 5}},
+            }), NOW_MS,
+        ))
+        conn.commit()
+        conn.close()
+
+        with mock.patch.dict(os.environ, {"OPENCODE_DATA_DIR": str(oc_dir)}):
+            oc_ver_state = self.root / "state-oc-ver"
+            oc_ver_state.mkdir()
+            queue = Queue(oc_ver_state)
+            self.addCleanup(queue.close)
+            since = time.time() - 3600
+            out_by_id = {}
+            for sid in ("oc-pre", "oc-post", "oc-total"):
+                cand = SimpleNamespace(
+                    id=f"ext-{sid}", harness="opencode", native_id=sid,
+                    project_path=str(self.project), usage_path=str(db_path), activity="idle", model=None,
+                )
+                queue.observe("src-oc", cand, collect_usage=True, collect_cost=True, since=since, usage_workspace="e" * 64)
+                batch = queue.batch()
+                u = [e["usage"] for e in batch if e.get("usage")]
+                self.assertEqual(len(u), 1, sid)
+                out_by_id[sid] = u[0]["output_tokens"]
+                queue.acknowledge({e["event_id"] for e in batch})
+        self.assertEqual(out_by_id["oc-pre"], 50)
+        self.assertEqual(out_by_id["oc-post"], 70)
+        self.assertEqual(out_by_id["oc-total"], 50)
+
+    def test_goose_preexisting_session_seeds_baseline_instead_of_counting_historical_usage(self):
+        goose_dir = self.root / "goose-pre"
+        (goose_dir / "sessions").mkdir(parents=True)
+        db_path = goose_dir / "sessions" / "sessions.db"
+        now = time.time()
+        created_before = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 7200))
+        updated_after = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 10))
+        since = now - 600
+
+        conn = sqlite3.connect(db_path)
+        conn.executescript("""
+          CREATE TABLE sessions (id TEXT PRIMARY KEY, working_dir TEXT, description TEXT, created_at TEXT, updated_at TEXT, model TEXT, accumulated_input_tokens INTEGER, accumulated_output_tokens INTEGER, total_cost_usd REAL);
+        """)
+        conn.execute("INSERT INTO sessions VALUES (?,?,?,?,?,?,?,?,?)", (
+            "goose-old", str(self.project), "Old session", created_before, updated_after,
+            "anthropic/claude-sonnet-5-5", 10000, 2000, 0.50,
+        ))
+        conn.commit()
+        conn.close()
+
+        with mock.patch.dict(os.environ, {"GOOSE_PATH_ROOT": str(goose_dir)}):
+            goose_pre_state = self.root / "state-goose-pre"
+            goose_pre_state.mkdir()
+            queue = Queue(goose_pre_state)
+            self.addCleanup(queue.close)
+            cand = SimpleNamespace(
+                id="ext-goose-old", harness="goose", native_id="goose-old",
+                project_path=str(self.project), usage_path=str(db_path), activity="idle", model=None,
+            )
+            # First observation of a pre-existing session seeds baseline -> ZERO historical usage reported.
+            queue.observe("src-goose", cand, collect_usage=True, collect_cost=True, since=since, usage_workspace="f" * 64)
+            first_batch = queue.batch()
+            self.assertEqual([e for e in first_batch if e.get("usage")], [])
+            queue.acknowledge({e["event_id"] for e in first_batch})
+
+            # Subsequent turn adds +300 input, +80 output, +$0.02 -> only the post-baseline delta is reported.
+            conn = sqlite3.connect(db_path)
+            conn.execute(
+                "UPDATE sessions SET updated_at = ?, accumulated_input_tokens = ?, accumulated_output_tokens = ?, total_cost_usd = ? WHERE id = ?",
+                (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)), 10300, 2080, 0.52, "goose-old"),
+            )
+            conn.commit()
+            conn.close()
+
+            queue.observe("src-goose", cand, collect_usage=True, collect_cost=True, since=since, usage_workspace="f" * 64)
+            second_batch = queue.batch()
+            usage_events = [e["usage"] for e in second_batch if e.get("usage")]
+            self.assertEqual(len(usage_events), 1)
+            self.assertEqual(usage_events[0]["input_tokens"], 300)
+            self.assertEqual(usage_events[0]["output_tokens"], 80)
+            self.assertAlmostEqual(usage_events[0]["cost_usd"], 0.02, places=5)
 

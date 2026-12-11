@@ -290,12 +290,15 @@ def _connect(args, state):
             pass
     advertised = capabilities.get("supported_harnesses") if isinstance(capabilities, dict) else None
     if isinstance(advertised, list) and advertised:
-        registered_harnesses = [h for h in ALL_HARNESSES if h in advertised]
+        supported = [h for h in ALL_HARNESSES if h in advertised]
+        if any(source["harness"] not in supported for source in selections):
+            raise ValueError("unsupported_harness")
+        registered_harnesses = supported
     else:
         registered_harnesses = ["claude", "codex"]
-    for source in selections:
-        if source["harness"] not in registered_harnesses and source["harness"] in ALL_HARNESSES:
-            registered_harnesses.append(source["harness"])
+        for source in selections:
+            if source["harness"] not in registered_harnesses and source["harness"] in ALL_HARNESSES:
+                registered_harnesses.append(source["harness"])
     body = {"workspace_id": workspace, "installation_id": state.data["installation_id"],
             "display_name": args.name, "cli_version": __version__,
             "ingestion_mode": mode,
