@@ -13,6 +13,7 @@ import { createServer } from "node:http";
 import { join } from "node:path";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
+import { atTestEnd, dropSchema, freshSchema, PG_URL } from "./store-target.mjs";
 import { builtConsole, call, cookieOf, follow, scratch, serve, withEnv } from "./support.mjs";
 
 const { journalRecords } = await import("../dist/runner/journal-reader.js");
@@ -39,10 +40,10 @@ const until = async (done, what, ms = 30_000) => {
 /** A signed-in owner's server with the faux browser, and a run of an agent with the browser and ask_person on `input`.
  *  `env`: more of the run's switches (FAUX_BROWSER_PERSON_MS: the person's windows, the wait's bound among them).
  *  `hook`: the server's outbound webhook, set before the run starts. */
-async function asking(t, input, env = {}, hook = undefined) {
+async function asking(t, input, env = {}, hook = undefined, runner = {}) {
   const log = join(await scratch(t), "browser.jsonl");
   withEnv(t, { BROWSERBASE_API_KEY: "fake-test-key", BROWSERBASE_PROJECT_ID: "fake-project", FAUX_BROWSER_LOG: log, ...env }, KEYS);
-  const server = await serve(t, { accounts: true, openSetup: true, console: await builtConsole(t), fauxBrowser: FAUX_BROWSER, faux: BROWSE_ASK_BROWSE, webhookPrivateTargets: true });
+  const server = await serve(t, { accounts: true, openSetup: true, console: await builtConsole(t), fauxBrowser: FAUX_BROWSER, faux: BROWSE_ASK_BROWSE, webhookPrivateTargets: true, ...runner });
   const origin = `http://127.0.0.1:${server.port}`;
   const made = await call(server.port, { method: "POST", path: "/v2/setup", headers: { ...json, origin }, body: { password: PASSWORD } });
   assert.equal(made.status, 201, made.text);
@@ -231,3 +232,79 @@ test("a second question in the same claim is told too: run.needs_input once for 
   await released(w, "ended");
   assert.equal(needs().length, 2, "one notice per ask");
 });
+
+
+// Watch the real runner and gate the real Store call before it enters a transaction.
+for (const child of [false, true]) {
+  for (const stalled of [false, true]) {
+    const what = stalled ? "a hung browser wait mark warns and gives the park back" : "a park keeps its claim until its browser wait mark commits";
+    test(`${what} (${child ? "child" : "in-process"})`, { timeout: 25_000 }, async (t) => {
+      if (PG_URL) {
+        const schema = await freshSchema();
+        withEnv(t, { AGENTRUN_STORE_URL: PG_URL, AGENTRUN_STORE_SCHEMA: schema });
+        atTestEnd(() => dropSchema(schema));
+      }
+      const began = Promise.withResolvers();
+      const continueWrite = Promise.withResolvers();
+      const marked = Promise.withResolvers();
+      const next = Promise.withResolvers();
+      const order = [];
+      t.after(continueWrite.resolve);
+      const warning = t.mock.method(console, "warn", () => {});
+      const bound = 887;
+      let loopReturned = false;
+      const timer = global.setTimeout;
+      t.mock.method(global, "setTimeout", (callback, delay, ...args) => {
+        if (loopReturned && delay === bound) next.resolve();
+        return timer(callback, delay, ...args);
+      });
+      const w = await asking(t, "Browse the example page.", { FAUX_BROWSER_PERSON_MS: "3000,60000" }, undefined, {
+        ...(child ? { childRuns: {} } : {}),
+        runnerTiming: { cleanupMs: bound, releaseMarginMs: 0 },
+        watchRunnerLoop(loop) {
+          const start = loop.start.bind(loop);
+          loop.start = async (...args) => {
+            const end = await start(...args);
+            loopReturned = end.state === "parked";
+            return end;
+          };
+        },
+        watchRunnerStore(store) {
+          const put = store.settings.put.bind(store.settings);
+          const gate = async (write) => {
+            began.resolve();
+            await continueWrite.promise;
+            const result = await write();
+            if (result !== false) order.push("marked");
+            marked.resolve(result !== false);
+            return result;
+          };
+          const move = store.settings.moveBrowserWait;
+          if (move) store.settings.moveBrowserWait = (id, event) => event.kind === "mark" ? gate(() => move.call(store.settings, id, event)) : move.call(store.settings, id, event);
+          else store.settings.put = (key, value) => key.startsWith("browser_wait_ended:") ? gate(() => put(key, value)) : put(key, value);
+          const release = store.release.bind(store);
+          store.release = (claim, options) => {
+            order.push("give-back");
+            next.resolve();
+            return release(claim, options);
+          };
+        },
+      });
+      try {
+        await began.promise;
+        // Observe either the bounded join beginning or a premature give-back.
+        await next.promise;
+        if (!stalled) continueWrite.resolve();
+        await released(w, "parked");
+        const notices = warning.mock.calls.flatMap(({ arguments: args }) => args.map(String)).filter((line) => line.includes(w.runId) && /browser wait/i.test(line));
+        assert.deepEqual(order, stalled ? ["give-back"] : ["marked", "give-back"], "mark and give-back order");
+        assert.equal(notices.length, stalled ? 1 : 0, "warn once for a wait mark that did not drain");
+        assert.equal((await w.computer()).ended?.why, stalled ? undefined : "The browser was released after 1 min waiting for you");
+        assert.ok((await w.records()).entries.some((entry) => entry.data?.summary === "The browser was released after 1 min waiting for you"));
+      } finally {
+        continueWrite.resolve();
+      }
+      assert.equal(await marked.promise, !stalled, "the released claim cannot write the late mark");
+    });
+  }
+}
