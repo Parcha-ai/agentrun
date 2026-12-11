@@ -82,8 +82,8 @@ test("the stored token is printed on the boot that made it, and on no later one"
   assert.equal(second.seen.out.includes(token) || second.seen.out.includes(token.slice(0, 12)), false, "the second boot prints no token value");
 });
 
-const LINE = /^at=\S+ event=(boxes|harness_offers|cost_heal|run_listing_relist|request|auth_failed|run_started|run_ended|step)( [a-z_]+=("[^"]*"|\S+))*$/;
-const fields = (line) => Object.fromEntries([...line.matchAll(/([a-z_]+)=("[^"]*"|\S+)/g)].map(([, k, v]) => [k, v.replace(/^"|"$/g, "")]));
+const LINE = /^at=\S+ event=(boxes|harness_offers|cost_heal|run_listing_relist|request|auth_failed|run_started|run_ended|step)( [a-z_][a-z0-9_]*=("[^"]*"|\S+))*$/;
+const fields = (line) => Object.fromEntries([...line.matchAll(/([a-z_][a-z0-9_]*)=("[^"]*"|\S+)/g)].map(([, k, v]) => [k, v.replace(/^"|"$/g, "")]));
 
 /** Waits for a line of `event`: the runner says a run's end after the run is final, so a test that saw it complete reads the log after. */
 async function lineOf(lines, event) {
@@ -112,8 +112,8 @@ test("one log line per request (method, path without its query, status, ms), per
   assert.ok(requests.every((r) => !r.path.includes("?")), "no query");
   assert.ok(requests.some((r) => r.method === "POST" && r.path === "/agents/calc/runs".replace(/^/, "/v2") && r.status === "202"));
   assert.deepEqual(of("auth_failed").map((a) => [a.route, a.reason]), [["/v2/agents", "wrong_token"], ["/v2/runs", "no_credential"], ["/", "wrong_launch_code"]]);
-  assert.deepEqual(of("run_started").map((r) => [r.run, r.agent, r.kind]), [[run.run_id, "calc", "agentic"]]);
-  assert.deepEqual(of("run_ended").map((r) => [r.run, r.agent, r.status, r.cost_usd]), [[run.run_id, "calc", "completed", "0"]]);
+  assert.deepEqual(of("run_started").map((r) => [r.run, r.agent, r.kind, r.run_outcomes_v1]), [[run.run_id, "calc", "agentic", "1"]]);
+  assert.deepEqual(of("run_ended").map((r) => [r.run, r.agent, r.status, r.cost_usd, r.run_outcomes_v1]), [[run.run_id, "calc", "completed", "0", "1"]]);
   // One line at start says which boxes this server has (boxes.ts): with AGENTRUN_BOXES=none (the tests', support.mjs), none.
   assert.deepEqual(of("boxes").map((b) => [b.available, b.unavailable]), [["none", BOX_IDS.join(",")]]);
   // One line at start says whether it relisted the failed runs' listings (run-listing.ts): a new store's first start does, and has none to mark.

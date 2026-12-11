@@ -15,7 +15,7 @@ const FAUX_HARNESS = new URL("./fixtures/faux-harness.mjs", import.meta.url).pat
 const MODEL = "faux/faux-1";
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // A logfmt line's fields: a quoted value holds no quote (print.ts value), so it ends at the next one.
-const fields = (line) => Object.fromEntries([...line.matchAll(/([a-z_]+)=("[^"]*"|\S+)/g)].map(([, k, v]) => [k, v.replace(/^"|"$/g, "")]));
+const fields = (line) => Object.fromEntries([...line.matchAll(/([a-z_][a-z0-9_]*)=("[^"]*"|\S+)/g)].map(([, k, v]) => [k, v.replace(/^"|"$/g, "")]));
 
 /** The fields of run `runId`'s run_ended line, once the runner has said it. */
 async function endedLine(lines, runId) {
@@ -38,6 +38,30 @@ async function failed(server, lines, id, content, extra = {}) {
   const view = (await api("GET", `/runs/${run.body.run_id}`)).body;
   return { line, error: view.error };
 }
+
+test("a scoped run logs start and terminal outcome labels without workspace or failure text", { timeout: 90_000 }, async (t) => {
+  const lines = [];
+  const server = await serve(t, { apiOnly: true, harnessTable: fauxTable(FAUX_HARNESS), log: (line) => lines.push(line) });
+  const workspace = "org:outcome-fixture";
+  const scoped = (method, path, body) => server.api(method, path, body, { "agentrun-workspace": workspace });
+  const created = await scoped("POST", "/agents", agent("outcome-fixture", {
+    harness: "codex", instructions: "Fail with: fixture error words",
+  }));
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+
+  const queued = await scoped("POST", `/agents/${created.body.agent_id}/runs`, { input: { content: "hi" } });
+  assert.equal(queued.status, 202, JSON.stringify(queued.body));
+  const id = queued.body.run_id;
+  await follow(scoped, id, ["failed"], { deadlineMs: 55_000 });
+  const end = await endedLine(lines, id);
+  const start = lines.find((line) => line.includes(" event=run_started ") && line.includes(` run=${id} `));
+  assert.ok(start);
+  assert.equal(fields(start).run_outcomes_v1, "1");
+  assert.deepEqual([fields(start).analytics, fields(start).harness, fields(start).model], ["hosted", "codex", "unknown"]);
+  assert.deepEqual([end.analytics, end.harness, end.model, end.failure_code, end.cause],
+    ["hosted", "codex", "unknown", "run_failed", "harness_error"]);
+  assert.ok(!start.includes(workspace) && !end.whole.includes(workspace) && !end.whole.includes("fixture error words"));
+});
 
 test("a run whose model's provider refused it: run_ended says model_error, and its error says it beside the provider's words", { timeout: 90_000 }, async (t) => {
   const lines = [];
