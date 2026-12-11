@@ -39,8 +39,8 @@ const floorAt = (version) => Math.max(...migrationsIn().filter((m) => m.version 
 /** The later release's migration, one past this build's last: additive unless `breaking`. */
 function later(breaking, version = KNOWN + 1) {
   const sql = breaking
-    ? `-- A later release's cleanup.\n-- runners: breaking\nCREATE TABLE skew_later_${version} (id TEXT PRIMARY KEY);\nUPDATE store_meta SET schema_version = ${version} WHERE singleton = 1;\n`
-    : `-- A later release's additive step.\nALTER TABLE runs ADD COLUMN IF NOT EXISTS skew_note_${version} TEXT;\nUPDATE store_meta SET schema_version = ${version} WHERE singleton = 1;\n`;
+    ? `-- A later release's cleanup.\n-- runners: breaking\nCREATE TABLE skew_later_${version} (id TEXT COLLATE "C" PRIMARY KEY);\nUPDATE store_meta SET schema_version = ${version} WHERE singleton = 1;\n`
+    : `-- A later release's additive step.\nALTER TABLE runs ADD COLUMN IF NOT EXISTS skew_note_${version} TEXT COLLATE "C";\nUPDATE store_meta SET schema_version = ${version} WHERE singleton = 1;\n`;
   return { version, name: breaking ? "later_breaking" : "later_additive", sql, sha256: createHash("sha256").update(sql).digest("hex"), breaking };
 }
 

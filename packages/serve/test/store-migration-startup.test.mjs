@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import { openStore } from "../dist/store/open.js";
-import { migrate, migrationsIn, validateChecks } from "../dist/store/postgres/migrate.js";
+import { migrate, migrationFindings, migrationsIn, runnerFloorOf, validateChecks } from "../dist/store/postgres/migrate.js";
 import { client, dropSchema, freshSchema, PG_URL, postgresOnly } from "./store-target.mjs";
 
 const pgOnly = postgresOnly("Postgres migration startup");
@@ -64,11 +64,149 @@ const track = (conn, intercept) => {
 
 async function snapshot(conn, schema) {
   return {
+    floor: await runnerFloorOf(conn, schema),
+    indexes: (await conn.query("SELECT indexdef FROM pg_indexes WHERE schemaname = $1 ORDER BY 1", [schema])).rows,
+    constraints: (await conn.query("SELECT conname, convalidated, pg_get_constraintdef(oid) FROM pg_constraint WHERE connamespace = $1::regnamespace ORDER BY oid", [schema])).rows,
     ledger: (await conn.query(`SELECT * FROM ${schema}.schema_migrations ORDER BY version`)).rows,
     runs: (await conn.query(`SELECT * FROM ${schema}.runs ORDER BY id`)).rows,
     catalog: (await conn.query("SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = $1 ORDER BY 1, 2", [schema])).rows,
   };
 }
+
+const mark = "-- runners: breaking\n";
+const check = "ALTER TABLE run_attempts ADD CONSTRAINT run_attempts_died_check CHECK (probe > 0)";
+const fk = "ALTER TABLE run_attempts ADD CONSTRAINT run_attempts_fault_check FOREIGN KEY (parent) REFERENCES runs(id)";
+const batch = `-- backfill: batched
+WITH batch AS (SELECT id FROM runs ORDER BY id LIMIT 2)
+UPDATE runs AS target SET probe = 1 FROM batch WHERE target.id = batch.id`;
+const journal = `-- backfill: batched
+WITH batch AS (SELECT run_id, id FROM pi_entries ORDER BY run_id, id LIMIT 1)
+UPDATE pi_entries AS target SET probe = 1 FROM batch WHERE target.run_id = batch.run_id AND target.id = batch.id`;
+
+const refusals = {
+  RUNNER_BREAKING: ["ALTER TABLE agentrun.runs ADD attempt BIGINT NOT NULL"],
+  CONSTRAINT_VALIDATION: [
+    mark + check, mark + fk, check + " NOT VALID", fk + " NOT VALID",
+    mark + check.replace("run_attempts ", "runs ") + " NOT VALID",
+    mark + check.replace("run_attempts ", "other.run_attempts ") + " NOT VALID",
+    mark + check.replace("run_attempts_died_check", "other") + " NOT VALID",
+    mark + "ALTER TABLE runs ADD CHECK (epoch >= 0) NOT VALID",
+    mark + "ALTER TABLE runs ADD x int, ADD COLUMN y int CHECK (y > 0)",
+    mark + "ALTER TABLE runs ADD COLUMN parent integer REFERENCES others(id)",
+    "ALTER TABLE run_attempts VALIDATE CONSTRAINT run_attempts_died_check",
+  ],
+  EXISTING_UNIQUE: [
+    mark + "ALTER TABLE runs ADD CONSTRAINT u UNIQUE (epoch)",
+    mark + "ALTER TABLE runs ADD COLUMN x integer UNIQUE",
+    mark + "ALTER TABLE runs ADD UNIQUE USING INDEX runs_by_agent",
+  ],
+  TEXT_COLLATION: [
+    "CREATE TABLE x (a TEXT, b TEXT COLLATE \"C\")",
+    'CREATE TABLE IF NOT EXISTS "x;y" ("a""b" pg_catalog.text DEFAULT \'x\'::text)',
+    'ALTER TABLE "runs" ADD COLUMN "a,b" text COLLATE "POSIX"',
+    'ALTER TABLE runs ADD a TEXT DEFAULT \'COLLATE "C"\', ADD b TEXT COLLATE "C"',
+    'ALTER TABLE runs ADD a text CHECK ((a COLLATE "C") <> \'\')',
+    mark + "ALTER TABLE runs ALTER COLUMN summary SET DATA TYPE TEXT USING summary::text",
+  ],
+  UNBOUNDED_UPDATE: [
+    "UPDATE runs SET epoch = 1 WHERE epoch >= 0",
+    'WITH x AS (SELECT 1) UPDATE ONLY s."runs" SET epoch = 1',
+    "WITH x AS (UPDATE pi_documents SET id = 1 RETURNING *) SELECT * FROM x",
+    "UPDATE pi_entries SET head = null", "-- backfill: batched\nUPDATE runs SET epoch = (SELECT 1 LIMIT 1)",
+    batch.slice(batch.indexOf("WITH")), batch.replace("LIMIT 2", "LIMIT 1001"), batch.replace("LIMIT 2", "LIMIT 0"),
+    batch.replace("ORDER BY id", "ORDER BY epoch"), batch + " OR true", journal.replace("target.run_id = batch.run_id AND ", ""),
+  ],
+  BLOCKING_INDEX: [
+    "CREATE INDEX i ON runs (epoch)", 'CREATE UNIQUE INDEX IF NOT EXISTS i ON ONLY s."runs" (epoch) WHERE epoch > 0',
+    "CREATE INDEX /* CONCURRENTLY */ i ON runs (epoch)",
+    'CREATE INDEX i ON "runs" ((coalesce(summary, \'CONCURRENTLY\')))',
+  ],
+  CONCURRENT_INDEX: ["CREATE INDEX CONCURRENTLY i ON runs (epoch)"],
+};
+
+test("CI admits neighboring safe statements", () => {
+  for (const sql of [
+    mark + check + " NOT VALID", mark + fk + " NOT VALID", batch, journal,
+    'CREATE TABLE x (id TEXT COLLATE "C" UNIQUE, n int CHECK (n > 0), p int REFERENCES y(id))',
+    'ALTER TABLE "runs" ADD "a,b" TEXT COLLATE "C", ADD "x;y" text COLLATE "C" DEFAULT \'x\'::text',
+    mark + 'ALTER TABLE runs ALTER summary TYPE TEXT COLLATE "C"',
+    "CREATE INDEX i ON run_attempts (epoch)", "UPDATE store_meta SET schema_version = 50 WHERE singleton = 1",
+    "SELECT $$UPDATE runs SET id = 1;$$, 'CREATE INDEX i ON runs (id)'",
+    '/* outer /* inner */ UPDATE runs */ ALTER TABLE runs ADD "drop" text COLLATE "C"',
+  ]) assert.deepEqual(migrationFindings([migration(50, "safe", sql)]), [], sql);
+});
+
+test("neither a previous statement's marker nor a published file exempts a preflight", () => {
+  assert.match(migrationFindings([migration(50, "batch", "-- backfill: batched\nSELECT 1;" + batch.slice(batch.indexOf("WITH")))])[0], /statement 2 .*UNBOUNDED_UPDATE/);
+  assert.match(migrationFindings([{ ...shipped[25], check: "UPDATE runs SET epoch = 0" }])[0], /0026_run_disk.check.sql statement 1 .*UNBOUNDED_UPDATE/);
+});
+
+test("published exceptions require the exact version and digest", () => {
+  for (const version of [19, 20, 23, 26, 33, 43]) {
+    const { sql, name } = shipped[version - 1];
+    for (const changed of [migration(version, name, sql + " "), migration(50, name, sql)]) {
+      assert.ok(migrationFindings([changed]).length, name);
+    }
+  }
+});
+
+for (const [rule, violations] of Object.entries(refusals)) {
+  test(`CI refuses ${rule} at the statement that needs changing`, () => {
+    for (const sql of violations) {
+      const findings = migrationFindings([migration(50, "unsafe", sql)]);
+      assert.ok(findings.some((f) => f.includes(rule) && f.includes("0050_unsafe.sql") && f.includes("statement 1")), sql);
+    }
+  });
+
+  test(`pending ${rule} stops before preflight and ledger repair with the CI finding`, pgOnly, async (t) => {
+    const { schema, conn } = await setup(t);
+    await restore(conn, schema);
+    await conn.query("ALTER TABLE schema_migrations DROP COLUMN runners_breaking");
+    const before = await snapshot(conn, schema);
+    const first = migration(41, "first", "CREATE TABLE migration_first (id integer)", "SELECT 1 WHERE false");
+    for (const sql of violations) {
+      const candidate = migration(42, "candidate", (sql.startsWith(mark) ? mark : "") + "SELECT 'private;value';\n" + sql);
+      const seen = track(conn);
+      const pending = [first, candidate];
+      await assert.rejects(migrate(seen, schema, at, [...release, ...pending]), (error) => {
+        assert.equal(error.name, "MigrationLintError", sql);
+        const findings = migrationFindings(pending);
+        assert.ok(findings.some((f) => f.includes(rule) && f.includes("0042_candidate.sql") && f.includes("statement 2") && error.message.includes(f)), sql);
+        assert.doesNotMatch(error.message, /private|SELECT|ALTER TABLE|UPDATE runs/i);
+        return true;
+      });
+      assert.ok(!seen.queries.some((q) => [first.check, first.sql, candidate.sql].includes(q) || /^(ALTER|CREATE|INSERT)/.test(q)));
+    }
+    assert.deepEqual(await snapshot(conn, schema), before);
+  });
+}
+
+test("registered constraints bind at commit and validate separately, and only the selected keys change once", pgOnly, async (t) => {
+  const { schema, conn, connect } = await setup(t);
+  await restore(conn, schema);
+  const observer = await connect();
+  const columns = migration(41, "columns", `ALTER TABLE runs ADD probe integer;
+    ALTER TABLE pi_entries ADD probe integer;
+    ALTER TABLE run_attempts ADD probe integer, ADD parent TEXT COLLATE "C"`);
+  const constraints = migration(42, "checks", mark + check + " NOT VALID; " + fk + " NOT VALID");
+  const files = [...release, columns, constraints];
+  await assert.rejects(migrate(conn, schema, at, [...files, migration(43, "early", "ALTER TABLE run_attempts VALIDATE CONSTRAINT run_attempts_died_check")]), /CONSTRAINT_VALIDATION/);
+  files.push(migration(43, "batch", batch + ";\n" + journal));
+  const seen = track(conn);
+  for (let i = 0; i < 2; i++) assert.equal(await migrate(seen, schema, at, files), 43);
+  for (const file of files.slice(-3)) assert.equal(seen.queries.filter((q) => q === file.sql).length, 1);
+  for (const [table, order, size] of [["runs", "id", 2], ["pi_entries", "run_id, id", 1]]) {
+    const { rows } = await observer.query(`SELECT probe FROM ${table} ORDER BY ${order}`);
+    assert.ok(rows.length > size);
+    assert.deepEqual(rows.map((r) => r.probe), rows.map((_, i) => i < size ? 1 : null));
+  }
+  const flags = async () => (await observer.query("SELECT convalidated FROM pg_constraint WHERE conrelid = 'run_attempts'::regclass AND conname IN ('run_attempts_died_check','run_attempts_fault_check')")).rows.map((r) => r.convalidated);
+  assert.deepEqual(await flags(), [false, false]);
+  await assert.rejects(observer.query("UPDATE run_attempts SET probe = -1"), { code: "23514" });
+  await assert.rejects(observer.query("UPDATE run_attempts SET parent = 'absent'"), { code: "23503" });
+  assert.deepEqual(await validateChecks(conn, schema), []);
+  assert.deepEqual(await flags(), [true, true]);
+});
 
 test("migration lock refusal leaves no queued writer and the next open applies the pending files once", { ...pgOnly, timeout: 25_000 }, async (t) => {
   const { schema, conn, connect } = await setup(t);

@@ -150,8 +150,8 @@ const iso = (ms: number): string => new Date(ms).toISOString();
 
 /** What a view last made of a run's text, by store and slot (a run's answer, or its input): the text it read (`input`),
  *  the digest of the values it was redacted of (`key`) and what that gave (`out`), so a second view of the same text and
- *  values reads nothing again (main's runs.ts servedOnce: a console polls a run's view, and an answer or an input can be
- *  large). Kept by store, bounded in bytes (answerBudget), the least recently used first: each run takes two slots and
+ *  values reads nothing again (main's runs.ts servedOnce: a console polls a run's view, and an answer, an output or an
+ *  input can be large). Kept by store, bounded in bytes (answerBudget), the least recently used first: each run takes three slots and
  *  every reader of a store reads its runs in turn, so a bound by count would drop each run's slots before it came round
  *  again. A slot costs 2 bytes per UTF-16 unit of its name, its text, its key and a string it made, and CUT_ENTRY. What a
  *  read made is kept only while no run's text was forgotten since `since` (servedSince, taken before the read began), so
@@ -170,13 +170,13 @@ function keptOnce<T>(store: Store, slot: string, input: string, values: readonly
   served.set(slot, { input, key, out });
   return out;
 }
-/** Run `runId`'s text dropped from what the readers of `store` last served: its view's slots (its answer's, its input's),
+/** Run `runId`'s text dropped from what the readers of `store` last served: its view's slots (its answer's, its input's, its output's),
  *  the decision receipts its graph keeps (graph-view.ts forgetGraphReceipts), its kept answers (kept-answers.ts) and its
  *  whole answer rows (store-reads/journal.ts forgetServedAnswers), so a purged or deleted run's text stays in no memory of
  *  this process (agent-delete.ts). What it dropped, by slot and key. */
 export function forgetServed(store: Store, runId: string): string[] {
   const served = servedByStore.get(store.origin);
-  const dropped = [`answer ${runId}`, `input ${runId}`].filter((slot) => served?.has(slot));
+  const dropped = [`answer ${runId}`, `input ${runId}`, `output ${runId}`].filter((slot) => served?.has(slot));
   for (const slot of dropped) served!.delete(slot);
   const person = forgetPersonText(store, runId) ? [`person ${runId}`] : [];
   const receipts = forgetGraphReceipts(store, runId) ? [`receipts ${runId}`] : [];
@@ -186,6 +186,10 @@ export function forgetServed(store: Store, runId: string): string[] {
 /** A run's answer as served: redactedAnswer's, once per answer and held value set. */
 const servedOnce = (store: Store, runId: string, input: string, values: readonly string[], since: number): string =>
   keptOnce(store, `answer ${runId}`, input, values, since, () => redactedAnswer(input, values));
+/** A run's output as served: redactedOutputWhole's, once per output and held value set. Kept as its JSON, and read back
+ *  anew each time, so no reader of one view changes what the next is served. */
+const outputOnce = (store: Store, runId: string, output: unknown, values: readonly string[], since: number): unknown =>
+  JSON.parse(keptOnce(store, `output ${runId}`, JSON.stringify(output), values, since, () => JSON.stringify(redactedOutputWhole(output, values))));
 /** Whether a run's input is served (store-view's `input`): only when the cut a run's words get, read whole first
  *  (redactedOutputWhole: a held value split across two of its fields withholds it), leaves it exactly as given, so "Run
  *  again" never sends an altered task. Read once per input and held value set. */
@@ -1035,8 +1039,11 @@ export async function runViewOverStore(store: Store, runId: string, deps: ViewDe
 }
 
 /** GET /runs/{id}'s answer for a run already read (storeRunOf). `read.withheld` is set to whether the answer withholds the
- *  run because this server could not read back the sign-in it was handed (its cut, or its error's words). */
-async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: StoreRun & { readonly since: number }, read?: { withheld: boolean }): Promise<Record<string, unknown>> {
+ *  run because this server could not read back the sign-in it was handed (its cut, or its error's words). `part`
+ *  "summary": the view only a summary is taken of (summaryOfView: a listing, an end's notice), its `result` and `input`
+ *  null: they are never cut or read, as the summary keeps neither. A listing and a notice are built on the server's
+ *  event loop on each change of a run, and a large output read whole for each held value held it for seconds. */
+async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: StoreRun & { readonly since: number }, read?: { withheld: boolean }, part: "view" | "summary" = "view"): Promise<Record<string, unknown>> {
   const { row, runRow, launch, view, unshown, values, output, review: kept, structured, outputSchema, outputSelects } = run;
   const { status, state } = statusOf(view, factsOf(run));
   const terminal = isTerminalStatus(status);
@@ -1057,7 +1064,8 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
   // "[redacted]" (redactedOutputWhole), else each string in it cut of the values the run holds, its shape kept; none
   // while the run's sign-in can't be read back.
   const ownOutput = row.kind === "workflow" ? output : status === "completed" && structured && "value" in structured ? structured.value : null;
-  const servedOutput = !unshown && ownOutput !== null && ownOutput !== undefined ? redactedOutputWhole(ownOutput, values) : null;
+  const served = part === "view";
+  const servedOutput = served && !unshown && ownOutput !== null && ownOutput !== undefined ? outputOnce(store, runId, ownOutput, values, run.since) : null;
   // A run its cap ended once its cost passed it (spend_cap_reached) keeps the answer it paid for, as main kept it: the
   // response that crossed the cap was answered and billed, so its text is the run's answer, cut as it came. So does a run
   // whose answer was cut at the model's output limit, or at the output its cap left (loop-contract's cutAnswerEnd): the
@@ -1067,7 +1075,7 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
   const limitCut = status === "completed" && run.stop === OUTPUT_LIMIT;
   const keepsCut = (status === "failed" && (overCapMessage(row.summary ?? null) !== undefined || cutAnswerEnd(row.summary))) || limitCut;
   // A text the timeline cut at its cap is read whole from the journal and served as an answer row is (wholeAnswerFor).
-  const capRow = keepsCut && !unshown ? cutTurnRowOf(run.rows) : undefined;
+  const capRow = served && keepsCut && !unshown ? cutTurnRowOf(run.rows) : undefined;
   let capAnswer = capRow?.text ?? null;
   if (capRow?.kind === "text_block" && capAnswer !== null && (capAnswer.length >= CAPS.text || capAnswer.endsWith("...") || capAnswer === "[redacted]")) {
     const whole = (await runTimeline(store, runId, BACKGROUND_CONTEXT, { settled: true, caps: { text: Number.POSITIVE_INFINITY } })).find((r) => r.id === capRow.id)?.text;
@@ -1079,13 +1087,13 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
   // A completed run whose answer the model's output limit cut says so beside it (its end's stop, never words): the answer
   // is the model's own text as it came, and `cut` names the limit and what the answer used (openapi cutanswer/1).
   const cut = limitCut ? { cut: { reason: OUTPUT_LIMIT, output_tokens: typeof run.cutTokens === "number" && Number.isSafeInteger(run.cutTokens) && run.cutTokens > 0 ? run.cutTokens : null, message: cutNote(run.cutTokens) } } : {};
-  const servedFinal = status === "completed" ? servedAnswer(limitCut ? capAnswer ?? finalAnswer : finalAnswer) : null;
+  const servedFinal = served && status === "completed" ? servedAnswer(limitCut ? capAnswer ?? finalAnswer : finalAnswer) : null;
   // What a console shows first (run-artifact.ts, openapi artifact/1): named by the run's output schema, its workflow's
   // output, or its answer, read off what is served here, so nothing a cut withheld is named. Its file is looked at only on
   // a run's own read (deps.artifactFile).
-  const named = status === "completed" && !unshown ? runArtifactOf({ kind: row.kind === "workflow" ? "workflow" : "agentic", schema: outputSchema, output: servedOutput, finalAnswer: servedFinal, selects: outputSelects }) : undefined;
+  const named = served && status === "completed" && !unshown ? runArtifactOf({ kind: row.kind === "workflow" ? "workflow" : "agentic", schema: outputSchema, output: servedOutput, finalAnswer: servedFinal, selects: outputSelects }) : undefined;
   const artifact = named && deps.artifactFile ? await withArtifactFile(named, (path) => deps.artifactFile!(runId, path)) : named;
-  const result = status === "completed" ? { output: servedOutput, final_answer: servedFinal, ...outputError, ...cut, ...(artifact ? { artifact } : {}) } : keepsCut ? { output: null, final_answer: servedAnswer(capAnswer) } : null;
+  const result = !served ? null : status === "completed" ? { output: servedOutput, final_answer: servedFinal, ...outputError, ...cut, ...(artifact ? { artifact } : {}) } : keepsCut ? { output: null, final_answer: servedAnswer(capAnswer) } : null;
   // A failed run's reason: the model error it ended on, in the model's own words (endErrorOf: a provider's refusal, rendered
   // from its pi.assistant error entry), else the run row's summary. A workflow's is its newest model error, when it has one.
   // It reads as the run's Timeline error row does (run-cut.ts runErrorWordsOf, main's errorWords): a refused key in plain
@@ -1143,7 +1151,7 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
     // "Run again" sends again. Null when the cut a run's words get would change it (inputWhole: a held value, a long run
     // with no whitespace), or when the scrubber would cut any of it (personClean: a run whose message held a secret-shaped
     // value offers no input back), for a withheld run, and for one whose launch holds no input object.
-    input: !unshown && isObject(launch?.input) && inputWhole(store, runId, launch?.input, values, run.since) && (await personClean(store, runId, launch?.input, run.since)) ? launch?.input : null,
+    input: served && !unshown && isObject(launch?.input) && inputWhole(store, runId, launch?.input, values, run.since) && (await personClean(store, runId, launch?.input, run.since)) ? launch?.input : null,
     file_ids: [...(launch?.files ?? [])],
     place: launch?.place ?? { mode: "runner" },
     // The runner holding the run now, when one does (a running run with a live claim): its id, the claim's count (up one each
@@ -1240,8 +1248,8 @@ async function toolQuotasRead(store: Store, runId: string, launch: RunLaunch, re
 
 /** The run list's answer from the store, byte-identical to runs.ts's summary: the view's subset a list shows. */
 export async function summaryOverStore(store: Store, runId: string, deps: ViewDeps): Promise<Record<string, unknown> | undefined> {
-  const view = await viewOverStore(store, runId, deps);
-  return view && summaryOfView(view);
+  const run = await storeRunOf(store, runId, deps);
+  return run && summaryOfView(await viewOfRun(store, runId, deps, run, undefined, "summary"));
 }
 
 /** What a list shows of a run's view (summaryOverStore). */
@@ -1279,7 +1287,7 @@ export async function listingOverStore(store: Store, runId: string, deps: ViewDe
   // that moves no row (its pending, its giving up), so the list leaves it out, never showing one it no longer is. The
   // repaired cost and path themselves move the row, and the list shows them.
   const { repair: _repair, ...listed } = run;
-  const { factory: activity, computer: _computer, ...summary } = summaryOfView(await viewOfRun(store, runId, deps, listed, read));
+  const { factory: activity, computer: _computer, ...summary } = summaryOfView(await viewOfRun(store, runId, deps, listed, read, "summary"));
   const status = String(summary.status);
   const terminal = isTerminalStatus(status);
   const asks = terminal ? [] : [run.browserAsk?.expires_at, run.computerAsk?.expires_at].map((at) => (typeof at === "string" ? Date.parse(at) : Number.NaN)).filter((at) => Number.isFinite(at));

@@ -5,7 +5,7 @@
 // works with the release before it.
 //
 // --plan reads and writes nothing, in one READ ONLY transaction: it lists the pending files, refuses an applied file whose
-// text is not this build's and a pending one the lint refuses (as migrate would), runs each pending file's check
+// text is not this build's and a pending one the migration policy refuses (as migrate would), runs each pending file's check
 // (NNNN_name.check.sql) and prints each refusal. A check that cannot run on the schema as it is now (it reads what an
 // earlier pending file makes) is printed as not run: migrate runs it after that file, and refuses then, applying nothing.
 // Without --plan it applies the pending files with the server's own migrate() (one transaction, the migration lock,
@@ -17,7 +17,7 @@
 import { parseArgs } from "node:util";
 import type pg from "pg";
 import { STORE_CONNECT_TIMEOUT_MS } from "./postgres/connection.js";
-import { fileOf, ledgerOf, migrate, type Migration, migrationsIn, newerSchemaWords, pendingWords, placeOf, RUNNERS_BREAKING, unmarkedBreakingMigrations, validateChecks, versionOf } from "./postgres/migrate.js";
+import { fileOf, ledgerOf, migrate, type Migration, migrationFindings, migrationsIn, newerSchemaWords, pendingWords, placeOf, validateChecks, versionOf } from "./postgres/migrate.js";
 import { migrationLimits, type MigrationLimits } from "./postgres/migration-limits.js";
 import { storeTarget } from "./open.js";
 
@@ -49,8 +49,9 @@ export async function planMigrations(client: pg.ClientBase, schema: string, migr
     const { top, pending, unknown } = await ledgerOf(client, schema, migrations);
     const refusals: { file: string; refusal: string }[] = [];
     const unchecked: { file: string; why: string }[] = [];
-    for (const { file, breaking } of unmarkedBreakingMigrations(pending)) {
-      refusals.push({ file, refusal: `the lint refuses it (${[...new Set(breaking.map(({ why }) => why))].join(", ")}): make the change additive or mark it with ${RUNNERS_BREAKING}` });
+    // The migration policy migrate applies before any pending SQL (migrationFindings): each finding a refusal of its file.
+    for (const migration of pending) {
+      for (const finding of migrationFindings([migration])) refusals.push({ file: fileOf(migration), refusal: `the migration policy refuses it: ${finding}` });
     }
     // As migrate runs them: unqualified names are the store's. A store with no schema yet has no rows for a check to read.
     await client.query(`SET LOCAL search_path TO ${schema}`);

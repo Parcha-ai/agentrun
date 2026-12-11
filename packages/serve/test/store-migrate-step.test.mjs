@@ -23,7 +23,7 @@ const at = 1_750_000_000_000;
 
 const migration = (version, name, sql, check) => ({ version, name, sql, sha256: createHash("sha256").update(sql).digest("hex"), breaking: /^-- runners: breaking$/m.test(sql), ...(check ? { check } : {}) });
 /** The later release's additive migration, one past this build's last. */
-const later = (version = KNOWN + 1) => migration(version, "later_additive", `-- A later release's additive step.\nALTER TABLE runs ADD COLUMN IF NOT EXISTS later_note_${version} TEXT;\n`);
+const later = (version = KNOWN + 1) => migration(version, "later_additive", `-- A later release's additive step.\nALTER TABLE runs ADD COLUMN IF NOT EXISTS later_note_${version} TEXT COLLATE "C";\n`);
 
 /** A scratch schema dropped at the test's end, with a test client that is in no schema. */
 async function schemaFor(t) {
@@ -218,7 +218,7 @@ test("a server and a runner refuse a schema whose file k is not this build's tex
 
 test("a server refuses a schema a later release took past its runner floor (a breaking migration), as a runner does", ONLY, async (t) => {
   const { schema, sql } = await schemaFor(t);
-  await migrate(sql, schema, at, [...SHIPPED, migration(KNOWN + 1, "later_breaking", "-- runners: breaking\nCREATE TABLE later_breaking (id TEXT PRIMARY KEY);\n")]);
+  await migrate(sql, schema, at, [...SHIPPED, migration(KNOWN + 1, "later_breaking", `-- runners: breaking\nCREATE TABLE later_breaking (id TEXT COLLATE "C" PRIMARY KEY);\n`)]);
   for (const env of [{}, { AGENTRUN_MIGRATE: "off" }]) {
     const said = [];
     await assert.rejects(openPostgresStore({ url: PG_URL, schema, env, warn: (words) => said.push(words) }), (error) => error instanceof SchemaVersionUnknown && error.found === KNOWN + 1 && error.known === KNOWN);
@@ -272,10 +272,10 @@ test("migrate --plan writes nothing: one READ ONLY transaction, no schema, ledge
     `Refused: ${fileOf(extra[0])}: and a second reason`,
     "2 refusals: agentrun-serve migrate would apply nothing.",
   ]);
-  // The lint's refusal too, as migrate makes it, before anything is applied.
+  // The migration policy's refusal too, as migrate makes it, before anything is applied.
   const linted = await planMigrations(sql, schema, [...SHIPPED, migration(KNOWN + 1, "drops", "DROP TABLE runs CASCADE;")]);
   assert.deepEqual(linted.refusals.map(({ file }) => file), [`${String(KNOWN + 1).padStart(4, "0")}_drops.sql`]);
-  assert.match(linted.refusals[0].refusal, /the lint refuses it.*-- runners: breaking/);
+  assert.match(linted.refusals[0].refusal, /the migration policy refuses it: .*_drops\.sql statement 1 \[RUNNER_BREAKING\]/);
   assert.deepEqual(await snapshot(sql, schema), before);
 });
 

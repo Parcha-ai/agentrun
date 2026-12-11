@@ -513,6 +513,12 @@ line of JSON, and changes nothing. A running server reports the same values in `
 `agentrun-serve store-schema --build` prints only the build's own versions, with no store. A server whose build is
 older than the store opens it while the store's runner floor is at most its version, and refuses it past that.
 
+Before applying any pending SQL, startup checks the whole pending set against the
+[migration rules](../CONTRIBUTING.md#changing-the-stores-postgres-schema). A refusal names the file,
+statement number, rule and remedy. Use a corrected build and leave applied files unchanged.
+The marked batch limit bounds how many rows one statement can update. The time a full backfill holds
+locks depends on how it runs. All pending files share a transaction, and its locks last until it ends.
+
 On SIGTERM a runner claims nothing more and lets each busy run finish its turn for up to `--drain-timeout` (default 6 s),
 so a model request in flight is not cut and sent again; then it stops the loops left where they can resume and hands
 their runs back. A loop that does not stop is given up 25 s after that. A browser's release, or a lost create's recovery
