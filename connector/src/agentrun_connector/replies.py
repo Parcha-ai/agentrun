@@ -4,13 +4,16 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
+import threading
 import time
 
 from .harnesses import ALL_HARNESSES, normalize_harness
 from .session_details import clean, clipped
 
 DEFAULT_REPLY_TIMEOUT = 180
+MAX_CAPTURE_CHARS = 2 * 1024 * 1024
 
 HARNESS_BINARIES = {
     "claude": ("claude",),
@@ -43,8 +46,25 @@ def resolve_binary(harness):
     return None
 
 
+def _validate_native_id(native_id):
+    if native_id is None:
+        return None
+    if (
+        not isinstance(native_id, str)
+        or not native_id
+        or native_id.startswith("-")
+        or len(native_id) > 512
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in native_id)
+    ):
+        raise ValueError("invalid_native_id")
+    return native_id
+
+
 def _build_command(harness, binary, prompt, *, native_id=None, usage_path=None):
     """Build (argv, stdin_text) for resuming or starting a session in the given harness."""
+    if not isinstance(prompt, str) or "\x00" in prompt:
+        raise ValueError("invalid_prompt")
+    native_id = _validate_native_id(native_id)
     if harness == "claude":
         cmd = [binary, "--print", "--output-format", "stream-json", "--verbose"]
         if native_id:
@@ -56,40 +76,46 @@ def _build_command(harness, binary, prompt, *, native_id=None, usage_path=None):
         return [binary, "exec", "--json", "--skip-git-repo-check", "--color", "never", "-"], prompt
     if harness == "pi":
         cmd = [binary, "-p", "--mode", "json"]
-        session_ref = usage_path if (usage_path and Path(usage_path).is_file()) else native_id
+        session_ref = None
+        if isinstance(usage_path, str) and usage_path and "\x00" not in usage_path:
+            candidate_path = Path(usage_path)
+            if candidate_path.is_file() and not str(candidate_path).startswith("-"):
+                session_ref = str(candidate_path)
+        if session_ref is None:
+            session_ref = native_id
         if session_ref:
             cmd.extend(["--session", session_ref])
-        cmd.append(prompt)
+        cmd.extend(["--", prompt])
         return cmd, None
     if harness == "opencode":
         cmd = [binary, "run", "--format", "json"]
         if native_id:
             cmd.extend(["--session", native_id])
-        cmd.append(prompt)
+        cmd.extend(["--", prompt])
         return cmd, None
     if harness == "goose":
         cmd = [binary, "run"]
         if native_id:
             cmd.extend(["--name", native_id, "--resume"])
-        cmd.extend(["--text", prompt])
+        cmd.append(f"--text={prompt}")
         return cmd, None
     if harness == "cursor":
         cmd = [binary, "-p", "--output-format", "stream-json"]
         if native_id:
             cmd.extend(["--resume", native_id])
-        cmd.append(prompt)
+        cmd.extend(["--", prompt])
         return cmd, None
     if harness == "antigravity":
         cmd = [binary, "-p", "--output-format", "stream-json"]
         if native_id:
             cmd.extend(["--conversation", native_id])
-        cmd.append(prompt)
+        cmd.extend(["--", prompt])
         return cmd, None
     if harness == "copilot":
         cmd = [binary]
         if native_id:
             cmd.extend(["--resume", native_id])
-        cmd.extend(["-p", prompt])
+        cmd.append(f"--prompt={prompt}")
         return cmd, None
     raise ValueError("unsupported_harness")
 
@@ -185,6 +211,66 @@ def _parse_stream_output(harness, stdout_text):
     }
 
 
+def _drain_stream(stream, chunks):
+    remaining = MAX_CAPTURE_CHARS
+    try:
+        while True:
+            piece = stream.read(8192)
+            if not piece:
+                break
+            if remaining > 0:
+                chunks.append(piece[:remaining])
+                remaining -= len(piece[:remaining])
+    except (OSError, ValueError):
+        pass
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
+
+
+def _write_stdin(stream, text):
+    try:
+        stream.write(text)
+        stream.flush()
+    except (OSError, ValueError):
+        pass
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
+
+
+def _terminate_process(process):
+    if process is None:
+        return
+    if process.poll() is None:
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except OSError:
+            try:
+                process.terminate()
+            except OSError:
+                pass
+        grace_deadline = time.monotonic() + 2.0
+        while process.poll() is None and time.monotonic() < grace_deadline:
+            time.sleep(0.05)
+        if process.poll() is None:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except OSError:
+                try:
+                    process.kill()
+                except OSError:
+                    pass
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+
+
 def execute_reply(
     harness,
     prompt,
@@ -194,6 +280,8 @@ def execute_reply(
     usage_path=None,
     secrets=(),
     timeout=None,
+    stopping=None,
+    on_tick=None,
 ):
     """Run one reply or new prompt on the local CLI harness and return a redacted result dict."""
     canonical = normalize_harness(harness)
@@ -202,7 +290,9 @@ def execute_reply(
     binary = resolve_binary(canonical)
     if not binary:
         return {"status": "failed", "error": f"Harness CLI not installed on this machine: {canonical}"}
-    cwd = project_path if (project_path and Path(project_path).is_dir()) else str(Path.cwd())
+    if not project_path or not isinstance(project_path, str) or not Path(project_path).is_dir():
+        return {"status": "failed", "error": "Working directory is not available on this machine."}
+    cwd = project_path
     try:
         argv, stdin_text = _build_command(canonical, binary, prompt, native_id=native_id, usage_path=usage_path)
     except ValueError as exc:
@@ -210,7 +300,13 @@ def execute_reply(
 
     run_timeout = float(timeout or os.environ.get("AGENTRUN_REPLY_TIMEOUT_SECONDS", DEFAULT_REPLY_TIMEOUT))
     started = time.monotonic()
+    deadline = started + run_timeout
     process = None
+    out_chunks = []
+    err_chunks = []
+    threads = []
+    cancelled = False
+    timed_out = False
     try:
         process = subprocess.Popen(
             argv,
@@ -221,34 +317,63 @@ def execute_reply(
             text=True,
             encoding="utf-8",
             errors="replace",
+            start_new_session=True,
         )
-        stdout, stderr = process.communicate(input=stdin_text, timeout=run_timeout)
-        elapsed_ms = int((time.monotonic() - started) * 1000)
-        parsed = _parse_stream_output(canonical, stdout or "")
-        reply_text, _ = clipped(clean(parsed["reply_text"] or "", secrets))
-        if process.returncode != 0:
-            err_raw = (stderr or stdout or f"{canonical} exited with status {process.returncode}").strip()
-            err_clean, _ = clipped(clean(err_raw[:2000], secrets))
-            return {
-                "status": "failed",
-                "error": err_clean,
-                "reply_text": reply_text,
-                "native_session_id": parsed["native_session_id"] or native_id,
-                "model": parsed["model"],
-                "elapsed_ms": elapsed_ms,
-            }
+        out_thread = threading.Thread(target=_drain_stream, args=(process.stdout, out_chunks), daemon=True)
+        err_thread = threading.Thread(target=_drain_stream, args=(process.stderr, err_chunks), daemon=True)
+        out_thread.start()
+        err_thread.start()
+        threads.extend([out_thread, err_thread])
+        if stdin_text is not None and process.stdin is not None:
+            in_thread = threading.Thread(target=_write_stdin, args=(process.stdin, stdin_text), daemon=True)
+            in_thread.start()
+            threads.append(in_thread)
+
+        while process.poll() is None:
+            if stopping is not None and stopping():
+                cancelled = True
+                break
+            now = time.monotonic()
+            if now >= deadline:
+                timed_out = True
+                break
+            if on_tick is not None and on_tick() is True:
+                cancelled = True
+                break
+            time.sleep(min(0.05, max(0.0, deadline - now)))
+    except OSError as exc:
+        return {"status": "failed", "error": clean(str(exc), secrets)[:500]}
+    finally:
+        _terminate_process(process)
+        for thread in threads:
+            thread.join(timeout=1.0)
+
+    if cancelled:
+        return {"status": "failed", "error": f"{canonical} reply cancelled by daemon stop.", "cancelled": True}
+    if timed_out:
+        return {"status": "failed", "error": f"{canonical} reply timed out after {int(run_timeout)}s"}
+
+    elapsed_ms = int((time.monotonic() - started) * 1000)
+    stdout = "".join(out_chunks)
+    stderr = "".join(err_chunks)
+    parsed = _parse_stream_output(canonical, stdout)
+    reply_text, _ = clipped(clean(parsed["reply_text"] or "", secrets))
+    if process.returncode != 0:
+        err_raw = (stderr or stdout or f"{canonical} exited with status {process.returncode}").strip()
+        err_clean, _ = clipped(clean(err_raw, secrets)[:2000])
         return {
-            "status": "completed",
+            "status": "failed",
+            "error": err_clean,
             "reply_text": reply_text,
             "native_session_id": parsed["native_session_id"] or native_id,
             "model": parsed["model"],
-            "usage": parsed["usage"],
             "elapsed_ms": elapsed_ms,
         }
-    except subprocess.TimeoutExpired:
-        if process is not None:
-            process.kill()
-            process.wait()
-        return {"status": "failed", "error": f"{canonical} reply timed out after {int(run_timeout)}s"}
-    except OSError as exc:
-        return {"status": "failed", "error": clean(str(exc), secrets)[:500]}
+    return {
+        "status": "completed",
+        "reply_text": reply_text,
+        "native_session_id": parsed["native_session_id"] or native_id,
+        "model": parsed["model"],
+        "usage": parsed["usage"],
+        "elapsed_ms": elapsed_ms,
+    }

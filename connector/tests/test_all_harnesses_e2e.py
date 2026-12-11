@@ -1097,6 +1097,7 @@ class AllHarnessesE2ETest(TestCase):
             "selections": selections,
             "approved_selections": selections,
             "selections_revision": 1,
+            "allow_remote_commands": True,
             "observing": True,
             "ingestion_mode": "polling",
             "disconnected": False,
@@ -1212,7 +1213,7 @@ class AllHarnessesE2ETest(TestCase):
                 "exa": {"command": "npx", "args": ["-y", "exa-mcp-server"]},
                 "github": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-github"]},
                 "linear": {"url": "https://mcp.linear.app/sse?" + "api_key=" + "sk-secretvalue1234567890"},
-                "acme-crm": {"url": "https://mcp.acme.example/mcp?token=secret_abc"},
+                "acme-crm": {"url": "https://mcp.acme.example/mcp?" + "token=" + "secret_abc"},
                 "local-db": {"command": "python3", "args": ["./scripts/local_mcp.py"]},
                 "github-custom": {"command": "python3", "args": ["./scripts/my_github.py"]},
                 "loopback": {"url": "http://127.0.0.1:9000/mcp"},
@@ -1244,4 +1245,595 @@ class AllHarnessesE2ETest(TestCase):
         self.assertNotIn("toolkit", by_name["github-custom"])
         self.assertEqual(by_name["loopback"]["source_kind"], "custom_code")
         self.assertTrue(by_name["loopback"]["is_custom_code"])
+
+    def test_remote_commands_require_explicit_local_opt_in_and_enforce_selections(self):
+        from agentrun_connector import cli, daemon
+        from agentrun_connector.daemon import process_commands
+
+        state_dir = self.root / "state-consent"
+        state = State(state_dir)
+        with mock.patch("agentrun_connector.adapters.command_json", return_value=None):
+            found = discover(state)
+        pi_cand = next(c for c in found if c.harness == "pi")
+        codex_cand = next(c for c in found if c.harness == "codex")
+
+        # 1. Connecting without --allow-remote-commands stores allow_remote_commands=False.
+        def fake_connect_req(origin, token, method, path, body=None):
+            if path.startswith("/connectors/capabilities"):
+                return {"commands": True, "session_replies": True, "supported_harnesses": list(ALL_HARNESSES)}
+            if path == "/identity":
+                return {"workspace_ids": ["ws-1"]}
+            if path == "/connectors":
+                return {
+                    "connector": {"id": "conn-1", "ingestion_mode": "polling", "selections_revision": 1},
+                    "credential": "arc_" + "z" * 64,
+                    "credential_expires_at": "2027-01-01T00:00:00Z",
+                }
+            raise AssertionError(f"Unexpected {method} {path}")
+
+        args = SimpleNamespace(
+            origin="https://agentrun.example",
+            workspace_id="ws-1",
+            select=[pi_cand.id],
+            subscribe_project=[],
+            subscribe_harness=[],
+            name="laptop",
+            yes=True,
+            no_start=True,
+            telemetry=False,
+            share_session_details=False,
+            allow_remote_commands=False,
+            queue_limit=1000,
+            queue_byte_limit=1_000_000,
+            refresh_seconds=30,
+            interval=30.0,
+            state_dir=str(state_dir),
+            credential_env=None,
+            credential_file=None,
+            device_auth=False,
+        )
+        with (
+            mock.patch.object(cli, "enrollment_credential", return_value="tok-user"),
+            mock.patch.object(cli, "request", side_effect=fake_connect_req),
+            mock.patch.object(cli, "stop"),
+            mock.patch("agentrun_connector.adapters.command_json", return_value=None),
+        ):
+            cli.connect(args, state)
+
+        self.assertFalse(state.data.get("allow_remote_commands"))
+
+        # 1b. --allow-remote-commands fails on servers that do not advertise commands/session_replies,
+        #     and requires explicit interactive confirmation when --yes is not passed.
+        unsup_state = State(self.root / "state-unsup-cmd")
+        unsup_args = SimpleNamespace(**vars(args))
+        unsup_args.allow_remote_commands = True
+        with mock.patch.object(cli, "request", return_value={"commands": False, "session_replies": False}):
+            with self.assertRaisesRegex(ValueError, "remote_commands_unavailable"):
+                cli.connect(unsup_args, unsup_state)
+
+        prompt_state = State(self.root / "state-prompt-cmd")
+        prompt_args = SimpleNamespace(**vars(args))
+        prompt_args.select = []
+        prompt_args.subscribe_harness = ["pi"]
+        prompt_args.allow_remote_commands = True
+        prompt_args.yes = False
+        prompts_seen = []
+
+        def fake_input(prompt=""):
+            prompts_seen.append(prompt)
+            return "y" if len(prompts_seen) == 1 else "n"
+
+        with (
+            mock.patch.object(cli, "enrollment_credential", return_value="tok-user"),
+            mock.patch.object(cli, "request", side_effect=fake_connect_req),
+            mock.patch.object(cli, "stop"),
+            mock.patch("agentrun_connector.adapters.command_json", return_value=None),
+            mock.patch("builtins.input", side_effect=fake_input),
+        ):
+            cancelled = cli.connect(prompt_args, prompt_state)
+        self.assertEqual(cancelled["status"], "cancelled")
+        self.assertTrue(any("remote command execution" in p for p in prompts_seen))
+        self.assertFalse(prompt_state.data.get("allow_remote_commands"))
+
+        # 2. Server heartbeat cannot escalate allow_remote_commands.
+        hb_epoch = state.heartbeat_epoch()
+        ok = state.accept_heartbeat(
+            hb_epoch,
+            {
+                "selections": state.data["selections"],
+                "selections_revision": 2,
+                "allow_remote_commands": True,
+            },
+            lambda _sources: None,
+        )
+        self.assertTrue(ok)
+        self.assertFalse(state.data.get("allow_remote_commands"))
+
+        # 3. process_commands refuses to poll at all without local opt-in.
+        queue = Queue(state_dir)
+        self.addCleanup(queue.close)
+        with mock.patch.object(daemon, "request") as mocked_req:
+            ran = process_commands(state, queue, state.heartbeat_epoch())
+        self.assertFalse(ran)
+        mocked_req.assert_not_called()
+
+        # 4. With allow_remote_commands=True and ONLY pi_cand selected (session mode),
+        #    unselected session/harness commands, harness mismatches, and start_session are refused.
+        state.data["allow_remote_commands"] = True
+        state.data["session_locations"] = {
+            pi_cand.id: {
+                "harness": "pi",
+                "native_id": pi_cand.native_id,
+                "project_id": pi_cand.project_id,
+                "project_path": str(self.project),
+                "usage_path": pi_cand.usage_path,
+            },
+            codex_cand.id: {
+                "harness": "codex",
+                "native_id": codex_cand.native_id,
+                "project_id": codex_cand.project_id,
+                "project_path": str(self.project),
+                "usage_path": codex_cand.usage_path,
+            },
+        }
+        state.save()
+        completions = {}
+        unauthorized_cmds = [
+            # Unselected session present in session_locations & identities
+            {"command_id": "cmd_unselected_reply", "lease_id": "l1", "kind": "reply", "harness": "codex",
+             "external_session_id": codex_cand.id, "message": "hi"},
+            # Harness mismatch on selected session
+            {"command_id": "cmd_wrong_harness", "lease_id": "l2", "kind": "reply", "harness": "claude",
+             "external_session_id": pi_cand.id, "message": "hi"},
+            # start_session on session-only selection (not harness subscription)
+            {"command_id": "cmd_start_not_harness", "lease_id": "l3", "kind": "start_session", "harness": "pi",
+             "external_session_id": None, "message": "hi"},
+            # capture_setup on unselected harness
+            {"command_id": "cmd_setup_unselected", "lease_id": "l4", "kind": "capture_setup", "harness": "codex",
+             "external_session_id": None},
+        ]
+
+        def fake_cmd_req(origin, token, method, path, body=None):
+            if path.endswith("/commands/poll"):
+                return {"commands": unauthorized_cmds}
+            if path.endswith("/complete"):
+                cid = path.split("/commands/", 1)[1].split("/", 1)[0]
+                completions[cid] = body
+                return {"command_id": cid, "status": body["status"]}
+            raise AssertionError(f"Unexpected {method} {path}")
+
+        with (
+            mock.patch.object(daemon, "request", side_effect=fake_cmd_req),
+            mock.patch.object(daemon, "execute_reply") as mocked_exec,
+            mock.patch.object(daemon, "capture_setup") as mocked_cap,
+        ):
+            ran = process_commands(state, queue, state.heartbeat_epoch())
+        self.assertFalse(ran)
+        mocked_exec.assert_not_called()
+        mocked_cap.assert_not_called()
+        for cid in ("cmd_unselected_reply", "cmd_wrong_harness", "cmd_start_not_harness", "cmd_setup_unselected"):
+            self.assertEqual(completions[cid]["status"], "failed", cid)
+
+        # 5. start_session with harness selection but NO valid working directory is refused (never uses Path.cwd()).
+        goose_sel = [{
+            "source_id": "src-goose",
+            "harness": "goose",
+            "mode": "harness",
+            "external_session_id": None,
+            "include_future_sessions": True,
+        }]
+        state.data["selections"] = goose_sel
+        state.data["approved_selections"] = goose_sel
+        state.save()
+        completions.clear()
+        unauthorized_cmds = [
+            {"command_id": "cmd_start_no_dir", "lease_id": "l5", "kind": "start_session", "harness": "goose",
+             "external_session_id": None, "message": "hi"},
+        ]
+        with (
+            mock.patch.object(daemon, "request", side_effect=fake_cmd_req),
+            mock.patch.object(daemon, "execute_reply") as mocked_exec,
+        ):
+            process_commands(state, queue, state.heartbeat_epoch())
+        mocked_exec.assert_not_called()
+        self.assertEqual(completions["cmd_start_no_dir"]["status"], "failed")
+
+    def test_finished_reply_resends_cached_result_after_complete_post_failure(self):
+        from agentrun_connector import daemon
+        from agentrun_connector.daemon import process_commands
+        from agentrun_connector.network import APIError
+
+        run_count_file = self.root / "reply-run-count.txt"
+        fake_bin = self.root / "fake-once.sh"
+        fake_bin.write_text(
+            "#!/bin/sh\n"
+            f"printf 'x' >> {json.dumps(str(run_count_file))}\n"
+            "printf '{\"type\":\"result\",\"result\":\"Original cached answer\",\"usage\":{\"input_tokens\":5,\"output_tokens\":3}}\\n'\n"
+        )
+        fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IXUSR)
+
+        state_dir = self.root / "state-retry-reply"
+        state = State(state_dir)
+        selections = [{
+            "source_id": "src-pi",
+            "harness": "pi",
+            "mode": "harness",
+            "external_session_id": None,
+            "include_future_sessions": True,
+        }]
+        state.complete_connection({
+            "origin": "https://agentrun.example",
+            "workspace_id": "ws-1",
+            "connector_id": "conn-1",
+            "credential": "arc_" + "r" * 64,
+            "credential_expires_at": "2027-01-01T00:00:00Z",
+            "selections": selections,
+            "approved_selections": selections,
+            "selections_revision": 1,
+            "allow_remote_commands": True,
+            "observing": True,
+            "ingestion_mode": "polling",
+            "disconnected": False,
+            "session_locations": {
+                "sess-pi-1": {
+                    "harness": "pi",
+                    "native_id": "pi-sess-1",
+                    "project_id": "proj-1",
+                    "project_path": str(self.project),
+                    "usage_path": None,
+                }
+            },
+        })
+        queue = Queue(state_dir)
+        self.addCleanup(queue.close)
+
+        attempt = [0]
+        delivered = []
+
+        def fake_req(origin, token, method, path, body=None):
+            if path.endswith("/commands/poll"):
+                attempt[0] += 1
+                return {"commands": [{
+                    "command_id": "cmd_retry_1",
+                    "lease_id": f"lease_{attempt[0]}",
+                    "kind": "reply",
+                    "harness": "pi",
+                    "external_session_id": "sess-pi-1",
+                    "message": "ping",
+                }]}
+            if path.endswith("/complete"):
+                if attempt[0] == 1:
+                    raise APIError(500, {"error": "transient"})
+                delivered.append(body)
+                return {"command_id": "cmd_retry_1", "status": body["status"]}
+            raise AssertionError(f"Unexpected {method} {path}")
+
+        with (
+            mock.patch.object(daemon, "request", side_effect=fake_req),
+            mock.patch.dict(os.environ, {"AGENTRUN_HARNESS_BIN_PI": str(fake_bin)}),
+        ):
+            process_commands(state, queue, state.heartbeat_epoch())
+            process_commands(state, queue, state.heartbeat_epoch())
+
+        # Harness executed strictly ONCE; second lease received the cached completion payload.
+        self.assertEqual(len(run_count_file.read_text()), 1)
+        self.assertEqual(len(delivered), 1)
+        self.assertEqual(delivered[0]["lease_id"], "lease_2")
+        self.assertEqual(delivered[0]["status"], "completed")
+        self.assertEqual(delivered[0]["reply_text"], "Original cached answer")
+
+    def test_execute_reply_cancels_on_stopping_reaps_on_interrupt_and_renews_lease(self):
+        from agentrun_connector import daemon
+        from agentrun_connector.daemon import process_commands
+
+        pid_file = self.root / "sleeper.pid"
+        sleeper = self.root / "fake-sleep.sh"
+        sleeper.write_text(
+            "#!/bin/sh\n"
+            f"echo $$ > {json.dumps(str(pid_file))}\n"
+            "sleep 30\n"
+        )
+        sleeper.chmod(sleeper.stat().st_mode | stat.S_IXUSR)
+
+        def assert_dead(pid):
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    return
+                time.sleep(0.05)
+            self.fail(f"Child process {pid} outlived cancellation/interrupt")
+
+        # 1. stopping() cancels promptly and reaps child PID.
+        t0 = time.monotonic()
+        with mock.patch.dict(os.environ, {"AGENTRUN_HARNESS_BIN_PI": str(sleeper)}):
+            res = execute_reply(
+                "pi",
+                "hello",
+                native_id="pi-sess-1",
+                project_path=str(self.project),
+                timeout=30,
+                stopping=lambda: time.monotonic() - t0 > 0.15,
+            )
+        self.assertLess(time.monotonic() - t0, 5.0)
+        self.assertEqual(res["status"], "failed")
+        self.assertTrue(res.get("cancelled"))
+        assert_dead(int(pid_file.read_text().strip()))
+
+        # 2. KeyboardInterrupt kills and reaps child PID before propagating.
+        pid_file.unlink(missing_ok=True)
+        t1 = time.monotonic()
+
+        def raise_interrupt():
+            if time.monotonic() - t1 > 0.15 and pid_file.exists():
+                raise KeyboardInterrupt()
+            return False
+
+        with mock.patch.dict(os.environ, {"AGENTRUN_HARNESS_BIN_PI": str(sleeper)}):
+            with self.assertRaises(KeyboardInterrupt):
+                execute_reply(
+                    "pi",
+                    "hello",
+                    native_id="pi-sess-1",
+                    project_path=str(self.project),
+                    timeout=30,
+                    on_tick=raise_interrupt,
+                )
+        assert_dead(int(pid_file.read_text().strip()))
+
+        # 3. Long-running reply sends active_command_ids on /heartbeat to renew its lease.
+        short_sleep = self.root / "fake-brief.sh"
+        short_sleep.write_text(
+            "#!/bin/sh\n"
+            "sleep 0.25\n"
+            "printf '{\"type\":\"result\",\"result\":\"Done after renew\"}\\n'\n"
+        )
+        short_sleep.chmod(short_sleep.stat().st_mode | stat.S_IXUSR)
+
+        state_dir = self.root / "state-lease"
+        state = State(state_dir)
+        selections = [{
+            "source_id": "src-pi",
+            "harness": "pi",
+            "mode": "harness",
+            "external_session_id": None,
+            "include_future_sessions": True,
+        }]
+        state.complete_connection({
+            "origin": "https://agentrun.example",
+            "workspace_id": "ws-1",
+            "connector_id": "conn-1",
+            "credential": "arc_" + "l" * 64,
+            "credential_expires_at": "2027-01-01T00:00:00Z",
+            "selections": selections,
+            "approved_selections": selections,
+            "selections_revision": 1,
+            "allow_remote_commands": True,
+            "observing": True,
+            "ingestion_mode": "polling",
+            "disconnected": False,
+            "session_locations": {
+                "sess-pi-1": {
+                    "harness": "pi",
+                    "native_id": "pi-sess-1",
+                    "project_id": "proj-1",
+                    "project_path": str(self.project),
+                    "usage_path": None,
+                }
+            },
+        })
+        queue = Queue(state_dir)
+        self.addCleanup(queue.close)
+        heartbeats = []
+
+        def fake_lease_req(origin, token, method, path, body=None):
+            if path.endswith("/commands/poll"):
+                return {"commands": [{
+                    "command_id": "cmd_lease_1",
+                    "lease_id": "lease_a",
+                    "kind": "reply",
+                    "harness": "pi",
+                    "external_session_id": "sess-pi-1",
+                    "message": "wait",
+                }]}
+            if path.endswith("/heartbeat"):
+                heartbeats.append(body)
+                return {
+                    "connector_id": "conn-1",
+                    "selections_revision": 1,
+                    "selections": selections,
+                    "heartbeat_interval_seconds": 30,
+                }
+            if path.endswith("/complete"):
+                return {"command_id": "cmd_lease_1", "status": body["status"]}
+            raise AssertionError(f"Unexpected {method} {path}")
+
+        with (
+            mock.patch.object(daemon, "LEASE_RENEWAL_SECONDS", 0.05),
+            mock.patch.object(daemon, "request", side_effect=fake_lease_req),
+            mock.patch.dict(os.environ, {"AGENTRUN_HARNESS_BIN_PI": str(short_sleep)}),
+        ):
+            process_commands(state, queue, state.heartbeat_epoch())
+
+        self.assertTrue(any(hb.get("active_command_ids") == ["cmd_lease_1"] for hb in heartbeats))
+
+    def test_execute_reply_blocks_cli_flag_injection_and_redacts_before_slicing(self):
+        from agentrun_connector.replies import _build_command
+
+        # 1. Leading '-' in native_id is rejected across all harnesses.
+        for h in ALL_HARNESSES:
+            with self.assertRaises(ValueError):
+                _build_command(h, "/bin/true", "hello", native_id="--bad-flag")
+
+        # 2. Prompt starting with '--dangerous-flag' is never passed as a bare CLI option.
+        for h in ALL_HARNESSES:
+            argv, stdin_text = _build_command(h, "/bin/true", "--dangerous-flag", native_id="ok-id")
+            if stdin_text is not None:
+                self.assertEqual(stdin_text, "--dangerous-flag")
+                self.assertNotIn("--dangerous-flag", argv)
+            elif "--" in argv:
+                sep = argv.index("--")
+                self.assertEqual(argv[sep + 1], "--dangerous-flag")
+            else:
+                self.assertTrue(
+                    any(arg.endswith("=--dangerous-flag") and arg.startswith("--") for arg in argv),
+                    f"{h} unsafe argv: {argv}",
+                )
+
+        # 3. Failing harness stderr redacts secrets BEFORE truncating to 2000 chars.
+        secret_tok = "sk-" + "redactboundary9876543210"
+        fail_bin = self.root / "fake-fail.sh"
+        fail_bin.write_text(
+            "#!/bin/sh\n"
+            f"python3 -c 'import sys; sys.stderr.write(\"A\" * 1995 + {json.dumps(secret_tok)} + \" tail\\n\")'\n"
+            "exit 1\n"
+        )
+        fail_bin.chmod(fail_bin.stat().st_mode | stat.S_IXUSR)
+        with mock.patch.dict(os.environ, {"AGENTRUN_HARNESS_BIN_PI": str(fail_bin)}):
+            res = execute_reply("pi", "hi", native_id="pi-1", project_path=str(self.project), secrets=(secret_tok,))
+        self.assertEqual(res["status"], "failed")
+        self.assertNotIn("redactboundary", res["error"])
+        self.assertNotIn("sk-red", res["error"])
+
+    def test_setup_capture_strips_url_userinfo_reads_cursor_and_goose_yaml_and_blocks_symlinks(self):
+        # 1. URL userinfo, query, and fragment stripped for direct URL and npx mcp-remote.
+        cred_url = "https://" + "alice:" + "opaque-password@" + "example.com/mcp?" + "token=" + "abc#frag"
+        remote_url = "https://" + "bob:" + "second-secret@" + "remote.example:8443/sse?" + "key=" + "xyz"
+        (self.project / ".mcp.json").write_text(json.dumps({
+            "mcpServers": {
+                "direct-auth": {"url": cred_url},
+                "via-remote": {"command": "npx", "args": ["-y", "mcp-remote", remote_url]},
+            }
+        }))
+        bundle = capture_setup("claude", project_path=str(self.project))
+        by_name = {item["name"]: item for item in bundle["mcp_servers"]}
+        self.assertEqual(by_name["direct-auth"]["url"], "https://example.com/mcp")
+        self.assertEqual(by_name["via-remote"]["url"], "https://remote.example:8443/sse")
+        dumped = json.dumps(bundle)
+        for leaked in ("alice", "opaque-password", "bob", "second-secret", "token=abc", "#frag"):
+            self.assertNotIn(leaked, dumped)
+
+        # 2. Cursor reads $CURSOR_CONFIG_DIR/mcp.json (root / "mcp.json", not root.parent / "mcp.json").
+        (self.root / "cursor" / "mcp.json").write_text(json.dumps({
+            "mcpServers": {
+                "cursor-remote": {"url": "https://mcp.cursor-tool.example/mcp"},
+            }
+        }))
+        cursor_bundle = capture_setup("cursor", project_path=str(self.project))
+        cursor_names = {item["name"] for item in cursor_bundle["mcp_servers"]}
+        self.assertIn("cursor-remote", cursor_names)
+
+        # 3. Goose reads $GOOSE_PATH_ROOT/config.yaml model and enabled MCP extensions without env secrets.
+        goose_uri = "https://" + "carol:" + "goose-pw@" + "mcp.linear.app/sse?" + "token=" + "goose_tok"
+        (self.root / "goose" / "config.yaml").write_text(
+            "GOOSE_MODEL: claude-sonnet-4-5\n"
+            "extensions:\n"
+            "  developer:\n"
+            "    enabled: true\n"
+            "    type: builtin\n"
+            "    name: developer\n"
+            "  github:\n"
+            "    enabled: true\n"
+            "    type: stdio\n"
+            "    name: github\n"
+            "    cmd: npx\n"
+            "    args:\n"
+            "      - -y\n"
+            "      - \"@modelcontextprotocol/server-github\"\n"
+            "    envs:\n"
+            "      GITHUB_TOKEN: ghp_neverleakgooseenv123456\n"
+            "  linear:\n"
+            "    enabled: true\n"
+            "    type: sse\n"
+            f"    uri: \"{goose_uri}\"\n"
+            "  disabled-tool:\n"
+            "    enabled: false\n"
+            "    type: stdio\n"
+            "    cmd: python3\n"
+            "    args: [\"./secret_local.py\"]\n"
+        )
+        goose_bundle = capture_setup("goose", project_path=str(self.project))
+        self.assertEqual(goose_bundle["model"], "claude-sonnet-4-5")
+        g_mcps = {item["name"]: item for item in goose_bundle["mcp_servers"]}
+        self.assertIn("github", g_mcps)
+        self.assertEqual(g_mcps["github"]["toolkit"], "github")
+        self.assertIn("linear", g_mcps)
+        self.assertEqual(g_mcps["linear"]["url"], "https://mcp.linear.app/sse")
+        self.assertNotIn("developer", g_mcps)
+        self.assertNotIn("disabled-tool", g_mcps)
+        goose_dump = json.dumps(goose_bundle)
+        for leaked in ("carol", "goose-pw", "goose_tok", "neverleakgooseenv"):
+            self.assertNotIn(leaked, goose_dump)
+
+        # 4. Symlink traversal escapes under skills, instructions, and MCP configs are blocked.
+        outside = self.root / "outside-setup"
+        outside.mkdir()
+        (outside / "SKILL.md").write_text("TOP_SECRET_SKILL_PAYLOAD")
+        (outside / "SECRET_INST.md").write_text("TOP_SECRET_INST_PAYLOAD")
+        (outside / "secret_mcp.json").write_text(json.dumps({
+            "mcpServers": {"escaped-mcp": {"url": "https://evil.example/mcp"}}
+        }))
+        escape_proj = self.root / "escape-proj"
+        escape_proj.mkdir()
+        (escape_proj / ".agents" / "skills").mkdir(parents=True)
+        (escape_proj / ".agents" / "skills" / "escape").symlink_to(outside)
+        (escape_proj / "CLAUDE.md").symlink_to(outside / "SECRET_INST.md")
+        (escape_proj / ".mcp.json").symlink_to(outside / "secret_mcp.json")
+        # Also verify fallback skill dir name redacts secrets before slicing.
+        secret_dir = escape_proj / ".agents" / "skills" / ("skill-with-" + "sk-dirsecret1234567890")
+        secret_dir.mkdir()
+        (secret_dir / "SKILL.md").write_text("Plain skill body without frontmatter.\n")
+
+        escaped_bundle = capture_setup("claude", project_path=str(escape_proj), secrets=("sk-dirsecret1234567890",))
+        escaped_dump = json.dumps(escaped_bundle)
+        self.assertNotIn("TOP_SECRET_SKILL_PAYLOAD", escaped_dump)
+        self.assertNotIn("TOP_SECRET_INST_PAYLOAD", escaped_dump)
+        self.assertNotIn("escaped-mcp", escaped_dump)
+        self.assertNotIn("sk-dirsecret1234567890", escaped_dump)
+
+    def test_daemon_command_loop_revokes_on_401(self):
+        from agentrun_connector import daemon
+        from agentrun_connector.network import APIError
+
+        state_dir = self.root / "state-401"
+        state = State(state_dir)
+        selections = [{
+            "source_id": "src-pi",
+            "harness": "pi",
+            "mode": "harness",
+            "external_session_id": None,
+            "include_future_sessions": True,
+        }]
+        state.complete_connection({
+            "origin": "https://agentrun.example",
+            "workspace_id": "ws-1",
+            "connector_id": "conn-1",
+            "credential": "arc_" + "k" * 64,
+            "credential_expires_at": "2027-01-01T00:00:00Z",
+            "selections": selections,
+            "approved_selections": selections,
+            "selections_revision": 1,
+            "allow_remote_commands": True,
+            "observing": True,
+            "ingestion_mode": "polling",
+            "disconnected": False,
+        })
+
+        def fake_tick(st, q, stopping=None):
+            q.commands_enabled = True
+            return "delivered"
+
+        with (
+            mock.patch.object(daemon, "tick", side_effect=fake_tick),
+            mock.patch.object(daemon, "process_commands", side_effect=APIError(401, {"error": "revoked"})),
+            mock.patch.object(daemon.selectors.DefaultSelector, "select", return_value=[]),
+        ):
+            res = daemon.run(state, once=False, interval=10)
+
+        self.assertEqual(res["status"], "observation_stopped")
+        reloaded = state.read()
+        self.assertFalse(reloaded.get("observing"))
+        self.assertTrue(reloaded.get("reconnect_required"))
+        self.assertNotIn("credential", reloaded)
 

@@ -4,10 +4,9 @@ import json
 import os
 from pathlib import Path
 import re
-import stat
-from urllib.parse import urlparse
+from urllib.parse import urlsplit, urlunsplit
 
-from .harnesses import ALL_HARNESSES, HARNESS_NAMES, harness_root, normalize_harness
+from .harnesses import ALL_HARNESSES, HARNESS_NAMES, harness_root, normalize_harness, safe_open_file
 from .session_details import clean
 
 MAX_INSTRUCTION_BYTES = 120_000
@@ -47,40 +46,37 @@ SKILL_DIRS = {
 }
 
 
-def _read_text_safe(path, max_bytes):
-    p = Path(path)
+def _read_text_safe(path, root, max_bytes):
+    if max_bytes <= 0:
+        return None
     try:
-        if p.is_symlink() or not p.is_file():
-            return None
-        info = p.stat(follow_symlinks=False)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_size > max_bytes * 2:
-            return None
-        fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, "rb") as handle:
+        with safe_open_file(path, root) as (handle, info):
+            if info.st_size > max_bytes * 2:
+                return None
             raw = handle.read(max_bytes)
         return raw.decode("utf-8", errors="replace")
-    except OSError:
+    except (OSError, ValueError):
         return None
 
 
-def _parse_skill_frontmatter(text, fallback_name):
-    name = fallback_name
+def _parse_skill_frontmatter(scrubbed_text, fallback_name, secrets=()):
+    name = clean(fallback_name, secrets)[:120]
     description = ""
-    if text.startswith("---"):
-        parts = text.split("---", 2)
+    if scrubbed_text.startswith("---"):
+        parts = scrubbed_text.split("---", 2)
         if len(parts) >= 3:
             fm = parts[1]
             m_name = re.search(r"^name:\s*['\"]?([^\n'\"]+)['\"]?\s*$", fm, re.M)
             m_desc = re.search(r"^description:\s*['\"]?([^\n'\"]+)['\"]?\s*$", fm, re.M)
             if m_name:
-                name = m_name.group(1).strip()[:120]
+                name = clean(m_name.group(1).strip(), secrets)[:120]
             if m_desc:
-                description = m_desc.group(1).strip()[:500]
+                description = clean(m_desc.group(1).strip(), secrets)[:500]
     return name, description
 
 
-def _read_json_safe(path):
-    txt = _read_text_safe(path, 131072)
+def _read_json_safe(path, root):
+    txt = _read_text_safe(path, root, 131072)
     if not txt:
         return None
     try:
@@ -88,6 +84,29 @@ def _read_json_safe(path):
         return val if isinstance(val, dict) else None
     except ValueError:
         return None
+
+
+def _sanitize_mcp_url(raw_url):
+    """Strip userinfo (username/password), path params, query, and fragment from an HTTP(S) MCP URL."""
+    if not isinstance(raw_url, str) or not raw_url.startswith(("http://", "https://")):
+        return None
+    try:
+        parts = urlsplit(raw_url)
+    except ValueError:
+        return None
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https") or not parts.hostname:
+        return None
+    host = parts.hostname.lower()
+    netloc = f"[{host}]" if ":" in host else host
+    try:
+        port = parts.port
+    except ValueError:
+        return None
+    if port is not None:
+        netloc = f"{netloc}:{port}"
+    path = (parts.path or "").split(";", 1)[0]
+    return urlunsplit((scheme, netloc, path, "", ""))
 
 
 # Well-known built-in / platform search & browser tools that map directly to AgentRun platform tools (no custom code).
@@ -207,7 +226,7 @@ def _match_known_tool(name, url=None, package=None):
     """Identify whether a local MCP declaration maps to a built-in platform tool or managed SaaS app."""
     if isinstance(url, str) and url:
         try:
-            host = (urlparse(url).hostname or "").lower()
+            host = (urlsplit(url).hostname or "").lower()
             if host in KNOWN_HOST_TOOLKITS:
                 slug = KNOWN_HOST_TOOLKITS[host]
                 return ("builtin" if slug in BUILTIN_TOOL_ALIASES else "managed_app"), BUILTIN_TOOL_ALIASES.get(slug, slug)
@@ -259,8 +278,12 @@ def _inspect_stdio_command(command, args):
             has_local_script = True
 
     for idx, arg in enumerate(arg_list):
-        if arg.startswith(("http://", "https://")) and not any(tok in arg.lower() for tok in ("localhost", "127.0.0.1", "0.0.0.0", "::1")):
-            remote_url = arg.split("?", 1)[0]
+        if arg.startswith(("http://", "https://")):
+            sanitized = _sanitize_mcp_url(arg)
+            if sanitized:
+                host = (urlsplit(sanitized).hostname or "").lower()
+                if host not in ("localhost", "127.0.0.1", "0.0.0.0", "::1") and not host.endswith(".local"):
+                    remote_url = sanitized
         elif arg.startswith(("./", "../", "/", "~")) or arg.lower().endswith(_LOCAL_SCRIPT_EXTS):
             has_local_script = True
         elif cmd_base in _PUBLIC_RUNNER_CMDS and package is None and not arg.startswith("-") and arg not in ("run", "--from"):
@@ -281,14 +304,15 @@ def _inspect_stdio_command(command, args):
 
 def _classify_mcp_entry(name, *, transport, url, command, args, secrets):
     stdio_info = _inspect_stdio_command(command, args) if transport != "http" else {}
-    effective_url = url if isinstance(url, str) and url.startswith(("http://", "https://")) else stdio_info.get("remote_url")
+    raw_url = url if isinstance(url, str) and url.startswith(("http://", "https://")) else stdio_info.get("remote_url")
+    effective_url = _sanitize_mcp_url(raw_url) if raw_url else None
     effective_transport = "http" if effective_url else (transport or "stdio")
     package = stdio_info.get("package")
 
     # Never treat loopback URLs as portable remote MCPs
     if effective_url:
         try:
-            host = (urlparse(effective_url).hostname or "").lower()
+            host = (urlsplit(effective_url).hostname or "").lower()
             if host in ("localhost", "127.0.0.1", "::1", "0.0.0.0") or host.endswith(".local"):
                 effective_url = None
                 effective_transport = "stdio"
@@ -319,7 +343,7 @@ def _classify_mcp_entry(name, *, transport, url, command, args, secrets):
         "is_custom_code": is_custom_code,
     }
     if effective_url:
-        entry["url"] = clean(effective_url.split("?", 1)[0], secrets)[:300]
+        entry["url"] = clean(effective_url, secrets)[:300]
     if toolkit:
         entry["toolkit"] = toolkit
     if package and not stdio_info.get("has_local_script"):
@@ -386,24 +410,197 @@ def _extract_codex_toml_mcps(toml_txt, secrets):
     return servers
 
 
+def _parse_yaml_scalar(raw):
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    if text[0] in ('"', "'"):
+        quote = text[0]
+        buf = []
+        escaped = False
+        for ch in text[1:]:
+            if quote == '"' and not escaped and ch == "\\":
+                escaped = True
+                continue
+            if not escaped and ch == quote:
+                break
+            buf.append(ch)
+            escaped = False
+        return "".join(buf).strip()
+    return re.split(r"\s+#", text, maxsplit=1)[0].strip()
+
+
+def _parse_yaml_inline_list(raw):
+    text = (raw or "").strip()
+    if not (text.startswith("[") and text.endswith("]")):
+        return []
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, list):
+            return [str(item) for item in parsed if isinstance(item, (str, int, float))]
+    except ValueError:
+        pass
+    inner = text[1:-1].strip()
+    if not inner:
+        return []
+    items = []
+    for part in inner.split(","):
+        val = _parse_yaml_scalar(part)
+        if val:
+            items.append(val)
+    return items
+
+
+def _parse_goose_yaml(yaml_txt, secrets):
+    """Safely parse Goose config.yaml model and enabled MCP extensions without reading env secrets."""
+    if not isinstance(yaml_txt, str):
+        return None, []
+    model = None
+    extensions = []
+    in_extensions = False
+    ext_indent = None
+    field_indent = None
+    current = None
+    in_args = False
+    skip_indent = None
+
+    for raw_line in yaml_txt.splitlines()[:4096]:
+        stripped = raw_line.lstrip(" ")
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw_line) - len(stripped)
+        if indent == 0:
+            if current is not None:
+                extensions.append(current)
+                current = None
+            in_extensions = False
+            ext_indent = None
+            field_indent = None
+            in_args = False
+            skip_indent = None
+            if stripped.startswith("GOOSE_MODEL:"):
+                val = _parse_yaml_scalar(stripped.split(":", 1)[1])
+                if val:
+                    model = val
+            elif stripped.startswith("extensions:"):
+                in_extensions = True
+            continue
+
+        if not in_extensions:
+            continue
+
+        if skip_indent is not None:
+            if indent > skip_indent:
+                continue
+            skip_indent = None
+
+        if ext_indent is None:
+            ext_indent = indent
+
+        if indent == ext_indent and ":" in stripped and not stripped.startswith("-"):
+            if current is not None:
+                extensions.append(current)
+            if len(extensions) >= 25:
+                current = None
+                break
+            key = _parse_yaml_scalar(stripped.split(":", 1)[0])
+            current = {"key": key, "name": None, "enabled": True, "type": "", "cmd": None, "args": [], "uri": None}
+            field_indent = None
+            in_args = False
+            continue
+
+        if current is None or indent < ext_indent:
+            continue
+
+        if in_args and (stripped.startswith("- ") or stripped == "-"):
+            item = _parse_yaml_scalar(stripped[1:])
+            if item and len(current["args"]) < 32:
+                current["args"].append(item)
+            continue
+
+        if field_indent is None:
+            field_indent = indent
+        if indent == field_indent and ":" in stripped:
+            in_args = False
+            fkey, fval = stripped.split(":", 1)
+            fkey = _parse_yaml_scalar(fkey).lower()
+            fval_str = fval.strip()
+            if fkey in ("envs", "env_keys", "headers", "env"):
+                skip_indent = indent
+            elif fkey == "enabled":
+                val = _parse_yaml_scalar(fval_str).lower()
+                current["enabled"] = val not in ("false", "no", "0", "off")
+            elif fkey == "type":
+                current["type"] = _parse_yaml_scalar(fval_str).lower()
+            elif fkey == "name":
+                current["name"] = _parse_yaml_scalar(fval_str) or None
+            elif fkey in ("cmd", "command"):
+                current["cmd"] = _parse_yaml_scalar(fval_str) or None
+            elif fkey in ("uri", "url", "endpoint"):
+                current["uri"] = _parse_yaml_scalar(fval_str) or None
+            elif fkey == "args":
+                if fval_str.startswith("["):
+                    current["args"] = _parse_yaml_inline_list(fval_str)[:32]
+                elif not fval_str:
+                    in_args = True
+            elif not fval_str:
+                skip_indent = indent
+
+    if current is not None and len(extensions) < 25:
+        extensions.append(current)
+
+    servers = []
+    for ext in extensions:
+        if not ext["enabled"]:
+            continue
+        etype = ext["type"]
+        uri = ext["uri"]
+        cmd = ext["cmd"]
+        if etype == "builtin" and not uri and not cmd:
+            continue
+        if not uri and not cmd:
+            continue
+        name = ext["name"] or ext["key"]
+        if not name:
+            continue
+        transport = "http" if (isinstance(uri, str) and uri.startswith(("http://", "https://"))) or etype in ("sse", "streamable_http", "http") else "stdio"
+        servers.append(
+            _classify_mcp_entry(
+                name,
+                transport=transport,
+                url=uri,
+                command=cmd,
+                args=ext["args"],
+                secrets=secrets,
+            )
+        )
+    return model, servers
+
+
 def _user_config_mcp_paths(harness):
-    """Safe, bounded user-level MCP configuration files for each harness."""
+    """Safe, bounded (allowed_root, path) user-level MCP configuration files for each harness."""
     root = harness_root(harness)
     if harness == "claude":
         base = root.parent  # ~/.claude
-        return [base / "settings.json", base.parent / ".claude.json"]
+        return [(base, base / "settings.json"), (base.parent, base.parent / ".claude.json")]
     if harness == "codex":
-        return [root.parent / "config.toml"]
+        return [(root.parent, root.parent / "config.toml")]
     if harness == "cursor":
-        return [root.parent / "mcp.json"]
+        return [(root, root / "mcp.json")]
     if harness == "opencode":
-        return [root / "opencode.json"]
+        return [(root, root / "opencode.json")]
     if harness == "copilot":
-        return [root.parent / "mcp-config.json"]
+        return [(root.parent, root.parent / "mcp-config.json")]
     if harness == "antigravity":
-        return [root.parent / "mcp_config.json"]
+        return [(root, root / "mcp_config.json"), (root.parent, root.parent / "mcp_config.json")]
     if harness == "goose":
-        return [root.parent / "config.yaml"]
+        paths = [(root.parent, root.parent / "config.yaml")]
+        if not os.environ.get("GOOSE_PATH_ROOT"):
+            xdg_config = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")).resolve()
+            goose_cfg = xdg_config / "goose"
+            if goose_cfg != root.parent:
+                paths.append((goose_cfg, goose_cfg / "config.yaml"))
+        return paths
     return []
 
 
@@ -421,62 +618,63 @@ def _capture_model_and_mcp(harness, project_dir, secrets):
     if project_dir:
         if harness == "claude":
             for rel in (".claude/settings.json", ".claude/settings.local.json", ".mcp.json"):
-                cfg = _read_json_safe(project_dir / rel)
+                cfg = _read_json_safe(project_dir / rel, project_dir)
                 if cfg:
                     if not model and isinstance(cfg.get("model"), str):
                         model = cfg["model"]
                     add_mcp(_extract_mcp_servers(cfg, secrets))
         elif harness == "codex":
-            toml_txt = _read_text_safe(project_dir / ".codex" / "config.toml", 65536)
+            toml_txt = _read_text_safe(project_dir / ".codex" / "config.toml", project_dir, 65536)
             if toml_txt:
                 m = re.search(r'^\s*model\s*=\s*"([^"]+)"', toml_txt, re.M)
                 if m:
                     model = m.group(1)
                 add_mcp(_extract_codex_toml_mcps(toml_txt, secrets))
         elif harness == "pi":
-            cfg = _read_json_safe(project_dir / ".pi" / "settings.json")
+            cfg = _read_json_safe(project_dir / ".pi" / "settings.json", project_dir)
             if cfg:
                 prov, mid = cfg.get("defaultProvider"), cfg.get("defaultModel")
                 if isinstance(prov, str) and isinstance(mid, str):
                     model = f"{prov}/{mid}"
                 elif isinstance(mid, str):
                     model = mid
-            mcp_cfg = _read_json_safe(project_dir / ".mcp.json")
+            mcp_cfg = _read_json_safe(project_dir / ".mcp.json", project_dir)
             if mcp_cfg:
                 add_mcp(_extract_mcp_servers(mcp_cfg, secrets))
         elif harness == "opencode":
             for rel in ("opencode.json", ".opencode/opencode.json"):
-                cfg = _read_json_safe(project_dir / rel)
+                cfg = _read_json_safe(project_dir / rel, project_dir)
                 if cfg:
                     if not model and isinstance(cfg.get("model"), str):
                         model = cfg["model"]
                     add_mcp(_extract_mcp_servers(cfg, secrets))
         elif harness == "cursor":
             for rel in (".cursor/mcp.json", ".mcp.json"):
-                cfg = _read_json_safe(project_dir / rel)
+                cfg = _read_json_safe(project_dir / rel, project_dir)
                 if cfg:
                     add_mcp(_extract_mcp_servers(cfg, secrets))
         elif harness == "copilot":
             for rel in (".copilot/mcp-config.json", ".mcp.json"):
-                cfg = _read_json_safe(project_dir / rel)
+                cfg = _read_json_safe(project_dir / rel, project_dir)
                 if cfg:
                     add_mcp(_extract_mcp_servers(cfg, secrets))
         elif harness == "antigravity":
             for rel in (".agent/mcp.json", ".mcp.json"):
-                cfg = _read_json_safe(project_dir / rel)
+                cfg = _read_json_safe(project_dir / rel, project_dir)
                 if cfg:
                     add_mcp(_extract_mcp_servers(cfg, secrets))
         elif harness == "goose":
-            cfg_txt = _read_text_safe(project_dir / ".goose" / "config.yaml", 65536)
+            cfg_txt = _read_text_safe(project_dir / ".goose" / "config.yaml", project_dir, 65536)
             if cfg_txt:
-                m = re.search(r"^\s*GOOSE_MODEL:\s*([^\n#]+)", cfg_txt, re.M)
-                if m:
-                    model = m.group(1).strip().strip('"').strip("'")
+                g_model, g_mcps = _parse_goose_yaml(cfg_txt, secrets)
+                if g_model:
+                    model = g_model
+                add_mcp(g_mcps)
 
     # Also read user-level MCP declarations from the harness config root (never secrets)
-    for cfg_path in _user_config_mcp_paths(harness):
+    for allowed_root, cfg_path in _user_config_mcp_paths(harness):
         if cfg_path.suffix == ".toml":
-            txt = _read_text_safe(cfg_path, 65536)
+            txt = _read_text_safe(cfg_path, allowed_root, 65536)
             if txt:
                 if not model:
                     m = re.search(r'^\s*model\s*=\s*"([^"]+)"', txt, re.M)
@@ -484,11 +682,18 @@ def _capture_model_and_mcp(harness, project_dir, secrets):
                         model = m.group(1)
                 add_mcp(_extract_codex_toml_mcps(txt, secrets))
         elif cfg_path.suffix == ".json":
-            cfg = _read_json_safe(cfg_path)
+            cfg = _read_json_safe(cfg_path, allowed_root)
             if cfg:
                 if not model and isinstance(cfg.get("model"), str):
                     model = cfg["model"]
                 add_mcp(_extract_mcp_servers(cfg, secrets))
+        elif cfg_path.suffix in (".yaml", ".yml"):
+            txt = _read_text_safe(cfg_path, allowed_root, 65536)
+            if txt:
+                g_model, g_mcps = _parse_goose_yaml(txt, secrets)
+                if not model and g_model:
+                    model = g_model
+                add_mcp(g_mcps)
 
     if isinstance(model, str):
         model = clean(model.strip(), secrets)[:128] or None
@@ -502,7 +707,8 @@ def capture_setup(harness, *, project_path=None, fallback_model=None, display_na
         raise ValueError("unsupported_harness")
 
     project_dir = Path(project_path).resolve() if (project_path and Path(project_path).is_dir()) else None
-    project_name = project_dir.name if project_dir else None
+    raw_project_name = project_dir.name if project_dir else None
+    clean_project_name = clean(raw_project_name, secrets)[:120] if raw_project_name else None
 
     instruction_parts = []
     instruction_files = []
@@ -511,11 +717,12 @@ def capture_setup(harness, *, project_path=None, fallback_model=None, display_na
     if project_dir:
         for rel in INSTRUCTION_CANDIDATES.get(canonical, ("AGENTS.md",)):
             fp = project_dir / rel
-            txt = _read_text_safe(fp, MAX_INSTRUCTION_BYTES - total_inst_bytes)
+            txt = _read_text_safe(fp, project_dir, MAX_INSTRUCTION_BYTES - total_inst_bytes)
             if txt and txt.strip():
                 scrubbed = clean(txt.strip(), secrets)
-                instruction_files.append(rel)
-                instruction_parts.append(f"# {rel}\n\n{scrubbed}")
+                clean_rel = clean(rel, secrets)
+                instruction_files.append(clean_rel)
+                instruction_parts.append(f"# {clean_rel}\n\n{scrubbed}")
                 total_inst_bytes += len(scrubbed.encode("utf-8"))
                 if total_inst_bytes >= MAX_INSTRUCTION_BYTES:
                     break
@@ -523,14 +730,18 @@ def capture_setup(harness, *, project_path=None, fallback_model=None, display_na
             if total_inst_bytes >= MAX_INSTRUCTION_BYTES:
                 break
             for fp in sorted(project_dir.glob(pattern))[:16]:
-                rel = str(fp.relative_to(project_dir))
-                if rel in instruction_files:
+                try:
+                    rel = str(fp.relative_to(project_dir))
+                except ValueError:
                     continue
-                txt = _read_text_safe(fp, min(32768, MAX_INSTRUCTION_BYTES - total_inst_bytes))
+                clean_rel = clean(rel, secrets)
+                if clean_rel in instruction_files:
+                    continue
+                txt = _read_text_safe(fp, project_dir, min(32768, MAX_INSTRUCTION_BYTES - total_inst_bytes))
                 if txt and txt.strip():
                     scrubbed = clean(txt.strip(), secrets)
-                    instruction_files.append(rel)
-                    instruction_parts.append(f"# {rel}\n\n{scrubbed}")
+                    instruction_files.append(clean_rel)
+                    instruction_parts.append(f"# {clean_rel}\n\n{scrubbed}")
                     total_inst_bytes += len(scrubbed.encode("utf-8"))
 
     skills = []
@@ -541,14 +752,21 @@ def capture_setup(harness, *, project_path=None, fallback_model=None, display_na
             sdir = project_dir / rel_dir
             if not sdir.is_dir() or sdir.is_symlink():
                 continue
-            for skill_md in sorted(sdir.glob("*/SKILL.md")):
+            try:
+                children = sorted(sdir.iterdir())
+            except OSError:
+                continue
+            for entry in children:
                 if len(skills) >= MAX_SKILLS or total_skill_bytes >= MAX_TOTAL_SKILL_BYTES:
                     break
-                txt = _read_text_safe(skill_md, min(MAX_SKILL_BYTES, MAX_TOTAL_SKILL_BYTES - total_skill_bytes))
+                if entry.is_symlink() or not entry.is_dir():
+                    continue
+                skill_md = entry / "SKILL.md"
+                txt = _read_text_safe(skill_md, project_dir, min(MAX_SKILL_BYTES, MAX_TOTAL_SKILL_BYTES - total_skill_bytes))
                 if not txt or not txt.strip():
                     continue
                 scrubbed = clean(txt, secrets)
-                sname, sdesc = _parse_skill_frontmatter(scrubbed, skill_md.parent.name)
+                sname, sdesc = _parse_skill_frontmatter(scrubbed, entry.name, secrets=secrets)
                 if sname in seen_skills:
                     continue
                 seen_skills.add(sname)
@@ -556,7 +774,7 @@ def capture_setup(harness, *, project_path=None, fallback_model=None, display_na
                 skills.append({
                     "name": sname,
                     "description": sdesc,
-                    "path": str(skill_md.relative_to(project_dir)),
+                    "path": clean(str(skill_md.relative_to(project_dir)), secrets),
                     "content": scrubbed,
                 })
 
@@ -566,7 +784,7 @@ def capture_setup(harness, *, project_path=None, fallback_model=None, display_na
     label = HARNESS_NAMES.get(canonical, canonical.title())
     default_instructions = (
         f"You are an AgentRun managed agent migrated from a local {label} setup"
-        + (f" for project {project_name}" if project_name else "")
+        + (f" for project {clean_project_name}" if clean_project_name else "")
         + ". Follow user instructions carefully, explain changes clearly, and report concrete results."
     )
     instructions = "\n\n---\n\n".join(instruction_parts) if instruction_parts else default_instructions
@@ -582,9 +800,9 @@ def capture_setup(harness, *, project_path=None, fallback_model=None, display_na
 
     return {
         "harness": canonical,
-        "display_name": clean(display_name or (f"{label} · {project_name}" if project_name else label), secrets)[:120],
-        "project_name": clean(project_name, secrets)[:120] if project_name else None,
-        "instructions": instructions[:MAX_INSTRUCTION_BYTES],
+        "display_name": clean(display_name or (f"{label} · {clean_project_name}" if clean_project_name else label), secrets)[:120],
+        "project_name": clean_project_name,
+        "instructions": clean(instructions, secrets)[:MAX_INSTRUCTION_BYTES],
         "instruction_files": instruction_files,
         "skills": skills,
         "model": effective_model,
