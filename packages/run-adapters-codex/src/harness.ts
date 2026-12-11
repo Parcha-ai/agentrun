@@ -297,11 +297,29 @@ interface TurnOutcome {
   capCut?: CapCut;
 }
 
-/** The end of a turn whose script the code-mode host did not run (CodeModeDeps.hostFailed; after a crash, unrunInLastTurn). */
+/** app-server's log filter (RUST_LOG): Codex's own default, errors alone, and the code-mode host's stderr, which Codex logs
+ *  at debug ("code-mode host stderr: ..."), and nowhere else. A host that exits before Codex's handshake (a jail that
+ *  refused to start it, say) says why only there; Codex's own answer is a transport error. Measured on the pinned Codex,
+ *  the filter adds those lines and nothing else. The model's commands never see it: their environment is the policy's
+ *  (`inherit = "core"`). */
+export const CODEX_LOG_FILTER = 'error,codex_core::code_mode_host=debug';
+
+/** What the code-mode host said on its stderr, read off app-server's stderr as Codex logs it (CODEX_LOG_FILTER): its last
+ *  three distinct lines, joined, capped at 240 characters; undefined when it said nothing. */
+export function hostSaid(stderr: string): string | undefined {
+  const lines = [...stderr.matchAll(/code-mode host stderr: (.*)$/gm)].map((m) => m[1]!.trim()).filter((line) => line !== '');
+  const last = [...new Set(lines.reverse())].slice(0, 3).reverse();
+  return last.length ? last.join(' | ').slice(0, 240) : undefined;
+}
+
+/** The end of a turn whose script the code-mode host did not run (CodeModeDeps.hostFailed; after a crash, unrunInLastTurn),
+ *  with what the host said on its stderr first, when it said anything: Codex's own words for a host that did not start
+ *  are a transport error, and they come after. */
 /** The outcomes hostFailedEnd made: a session turn keeps one across the Codex turns its carried steers run (`turn`). */
 const hostFailures = new WeakSet<TurnOutcome>();
-const hostFailedEnd = (said: string): TurnOutcome => {
-  const outcome: TurnOutcome = { status: 'failed', error: `codex-code-mode-host did not run the model's script: ${said}`.slice(0, 500) };
+const hostFailedEnd = (said: string, stderr?: string): TurnOutcome => {
+  const host = stderr === undefined ? undefined : hostSaid(stderr);
+  const outcome: TurnOutcome = { status: 'failed', error: `codex-code-mode-host did not run the model's script: ${host ? `the host said ${JSON.stringify(host)}; ` : ''}${said}`.slice(0, 500) };
   hostFailures.add(outcome);
   return outcome;
 };
@@ -575,6 +593,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         XDG_STATE_HOME: `${home}/.local/state`,
         XDG_CACHE_HOME: dirs.cache,
         NO_COLOR: '1',
+        RUST_LOG: CODEX_LOG_FILTER,
         // app-server runs git itself, outside bwrap, with the key in its env:
         // no repository (the Drive's `.git/config` is the model's to write,
         // `core.fsmonitor` among it) and no global or system config (the
@@ -1449,7 +1468,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         if (said) journal.message({ type: 'message', role: 'assistant', text: said });
         active = undefined;
         // A script the code-mode host did not run: the turn was stopped for it, and fails naming the host.
-        if (t.hostFailed !== undefined) return hostFailedEnd(t.hostFailed);
+        if (t.hostFailed !== undefined) return hostFailedEnd(t.hostFailed, proc?.stderrTail());
         // Its answer cut at the output limit: the turn was interrupted for it, and ended there, its answer unfinished.
         if (t.cut) return { status: 'completed', stopReason: 'length', ...(t.cut.outputTokens !== undefined ? { outputTokens: t.cut.outputTokens } : {}), ...(t.cut.capCut ? { capCut: t.cut.capCut } : {}) };
         const status = result.status === 'completed' ? 'completed' : result.status === 'interrupted' ? 'interrupted' : 'failed';
@@ -1558,7 +1577,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
           // A script of the turn the code-mode host did not run: Codex ended it completed before the interrupt reached it, and the
           // crash took the failed end the live turn was given. It ends failed here as it did there.
           const unrun = await code.unrunInLastTurn(lines);
-          await endTurn(unrun === undefined ? { status: 'completed' } : hostFailedEnd(unrun));
+          await endTurn(unrun === undefined ? { status: 'completed' } : hostFailedEnd(unrun, proc?.stderrTail()));
         } else {
           let text = note.text;
           if (owed.length) {
