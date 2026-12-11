@@ -631,3 +631,17 @@ test("a provider's failure status is read from each harness's own envelope at th
   assert.equal(providerStatus("the harness could not reach its door"), undefined);
   assert.equal(providerStatus(undefined), undefined);
 });
+
+test("the model proxy's own words for a provider's refusal of the model carry its status, read on every CLI harness; never from a provider's words", async () => {
+  const { providerStatus, keyRefusal } = await import("../dist/key-refusal.js");
+  const { modelRefusedWords } = await import("@parcha/agentrun-kernel/host");
+  for (const status of [400, 404]) {
+    const said = modelRefusedWords("fireworks/glm-5.2", status);
+    for (const harness of ["", "claude-agent: ", "codex: ", "opencode: ", "agy: "]) assert.equal(providerStatus(`${harness}${said}`), status, `${harness}${said}`);
+    // Not a refused key: the run's error stays the proxy's words.
+    assert.equal(keyRefusal(`claude-agent: ${said}`, { who: "Anthropic", field: "ANTHROPIC_API_KEY" }), undefined);
+  }
+  // Only at the head of the run's error, as the proxy ends the turn: the same words quoted later are the provider's.
+  assert.equal(providerStatus(`codex: the turn broke: ${modelRefusedWords("m", 404)}`), undefined);
+  assert.equal(providerStatus("claude-agent: the model provider does not serve m (HTTP 200): name a model it serves"), undefined);
+});
