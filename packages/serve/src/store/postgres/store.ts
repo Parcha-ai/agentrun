@@ -8,7 +8,7 @@ import { ledgerPasses } from "../sqlite/run-patch.js";
 import { storeOver } from "../sqlite/store.js";
 import { migrationLimits } from "./migration-limits.js";
 import { PgConnection, SCHEMA_NAME } from "./connection.js";
-import { ledgerOf, migrate, migrateMode, migrationsIn, newerSchemaWords, placeOf, refuseBelowFloor, runnerFloorOf, StoreAwaitsMigration, validateChecks, versionOf } from "./migrate.js";
+import { AppliedMigrationChanged, ledgerOf, migrate, migrateMode, migrationsIn, newerSchemaWords, placeOf, refuseBelowFloor, runnerFloorOf, StoreAwaitsMigration, validateChecks, versionOf } from "./migrate.js";
 
 /** How long Store.schemaState waits for the database before it is Unanswered and its connection is dropped (ms): under
  *  the runner's 10 s floor read, so a read that hangs never outlasts the next one. */
@@ -87,11 +87,22 @@ export async function openPostgresStore(options: PostgresStoreOptions): Promise<
     ...(options.ownerWaitMs === undefined ? {} : { ownerWaitMs: options.ownerWaitMs }),
     ...(options.warn ? { onOwnerWait: options.warn } : {}),
     ...(options.onOwnerLost ? { onOwnerLost: options.onOwnerLost } : {}),
-    // Taken back after a loss: the schema must still be at least the version this build opened (a later release's
-    // migrate may have moved it ahead meanwhile, which this build runs on, as at its open).
+    // Taken back after a loss: the schema must still be one this build's open would take. At least the version this
+    // build opened (a later release's migrate may have moved it ahead meanwhile, which this build runs on, as at its
+    // open), every applied file this build has still its text (AppliedMigrationChanged), and the runner floor at most
+    // this build's version.
     ownerCheck: async (client) => {
-      const found = await versionOf(client, schema);
-      return found !== null && found >= known ? undefined : `the schema is at version ${found ?? "none"} now, and this build knows ${known}`;
+      let found: number | null;
+      try {
+        found = (await ledgerOf(client, schema, migrations)).top;
+      } catch (error) {
+        if (error instanceof AppliedMigrationChanged) return error.message;
+        throw error;
+      }
+      if (found === null || found < known) return `the schema is at version ${found ?? "none"} now, and this build knows ${known}`;
+      if (found === known) return undefined;
+      const floor = (await runnerFloorOf(client, schema)).runnerFloor ?? found;
+      return floor <= known ? undefined : `the schema is at version ${found} now, its runner floor ${floor} past this build's ${known}`;
     },
   });
   // The schema's runner floor now (its version where none is marked), against which a runner's row is of an earlier build.
@@ -133,16 +144,24 @@ export async function openPostgresStore(options: PostgresStoreOptions): Promise<
       }
       for (const words of left) options.warn?.(words);
     } else {
-      const state = await connection.withClient(async (client) => {
+      const { state, unknown } = await connection.withClient(async (client) => {
         // Every applied file this build has must be this build's text (AppliedMigrationChanged), as the server checks.
-        await ledgerOf(client, schema, migrations);
-        return runnerFloorOf(client, schema);
+        const { unknown } = await ledgerOf(client, schema, migrations);
+        return { state: await runnerFloorOf(client, schema), unknown };
       });
       const found = state.version;
       if (found !== null && found < known) throw new StoreAwaitsServer(`bring this store from version ${found} to ${known}`);
       if (found === null) throw new SchemaVersionUnknown(placeOf(schema), found, known);
-      // Ahead of this build: additive migrations leave the floor where it was, and this runner runs on them.
+      // Ahead of this build: additive migrations leave the floor where it was, and this runner runs on them, saying which
+      // it does not know.
       refuseBelowFloor(schema, state, known);
+      if (found > known) {
+        try {
+          options.warn?.(`${newerSchemaWords(schema, found, known, unknown)}. Its runner floor is ${state.runnerFloor ?? found}, so this runner runs on them until a later migration raises the floor`);
+        } catch {
+          // The notice is advisory.
+        }
+      }
     }
     if(role==="server")await backfillNativeCommandOwners(connection);
     // Every run an earlier build ended gets its ledger row once, here, and every run a follow-up opened again its row

@@ -55,6 +55,11 @@ export const RUNNERS_BREAKING = "-- runners: breaking";
  *  without the header) is the first the lint reads: additive, a nullable column and a NOT NULL one with a default. */
 export const LAST_UNMARKED = 22;
 
+/** The newest migration written before the rule that every migration works with the release before it (CONTRIBUTING.md):
+ *  one up to it may break that release's server or runners, which stop before it is applied (the server did, its owner
+ *  lock held by the new one). From the next on, the release before keeps serving while one is applied. */
+export const LAST_BEFORE_COMPATIBLE = 44;
+
 /** Whether `sql`'s leading comment (its first lines, each a `--` comment or blank) holds RUNNERS_BREAKING. */
 export function marksBreaking(sql: string): boolean {
   for (const line of sql.split("\n")) {
@@ -290,7 +295,7 @@ export class StoreAwaitsMigration extends Error {
   readonly known: number;
   readonly pending: readonly string[];
   constructor(schema: string, found: number | null, known: number, pending: readonly Migration[]) {
-    super(`${placeOf(schema)} is ${found === null ? "not set up yet" : `at migration ${found}`}, and this build knows ${known}. ${MIGRATE_ENV}=off, so this server applies no migration: ${pending.length === 1 ? "pending" : "pending are"} ${pendingWords(pending)}. Apply them with this build's agentrun-serve migrate, given the server's AGENTRUN_STORE_URL and AGENTRUN_STORE_SCHEMA (agentrun-serve migrate --plan lists them and runs their checks first, writing nothing), then start the server again.`);
+    super(`${placeOf(schema)} is ${found === null ? "not set up yet" : `at migration ${found}`}, and this build knows ${known}. ${MIGRATE_ENV}=off, so this server applies no migration: ${pending.length === 1 ? "pending is" : `pending are ${pending.length} files,`} ${pending.map(fileOf).join(", ")}. Apply them with this build's agentrun-serve migrate, given the server's AGENTRUN_STORE_URL and AGENTRUN_STORE_SCHEMA (agentrun-serve migrate --plan lists them and runs their checks first, writing nothing), then start the server again.`);
     this.found = found;
     this.known = known;
     this.pending = pending.map(fileOf);
@@ -299,8 +304,10 @@ export class StoreAwaitsMigration extends Error {
 
 /** Applies every pending migration to `schema`, in one transaction under the schema's migration lock, at `at` (ms). An
  *  applied file whose text changed since is refused (AppliedMigrationChanged); a schema ahead of this build has nothing
- *  pending, and nothing is written to it. Answers the version it leaves: this build's, or the schema's when it is ahead. */
-export async function migrate(client: pg.ClientBase, schema: string, at: number, migrations: readonly Migration[] = migrationsIn(), warn?: (message: string) => void, limits = migrationLimits()): Promise<number> {
+ *  pending, and nothing is written to it. Answers the version it leaves: this build's, or the schema's when it is ahead.
+ *  `applied` is told the files this call applied, read under the lock (none when another process applied them first),
+ *  before its transaction commits: a commit that fails throws after it. */
+export async function migrate(client: pg.ClientBase, schema: string, at: number, migrations: readonly Migration[] = migrationsIn(), warn?: (message: string) => void, limits = migrationLimits(), applied?: (files: readonly Migration[]) => void): Promise<number> {
   schemaName(schema);
   let warned = false;
   const warnOnce = warn ? (words: string): void => {
@@ -310,7 +317,7 @@ export async function migrate(client: pg.ClientBase, schema: string, at: number,
   } : undefined;
   for (let attempt = 1; ; attempt++) {
     try {
-      return await migrateOnce(client, schema, at, migrations, warnOnce, limits);
+      return await migrateOnce(client, schema, at, migrations, warnOnce, limits, applied);
     } catch (error) {
       if (!(error instanceof MigrationLimitError && error.transient)) throw error;
       if (attempt >= limits.attempts) throw exhausted(error, limits);
@@ -319,7 +326,7 @@ export async function migrate(client: pg.ClientBase, schema: string, at: number,
   }
 }
 
-async function migrateOnce(client: pg.ClientBase, schema: string, at: number, migrations: readonly Migration[], warn: ((message: string) => void) | undefined, limits: MigrationLimits): Promise<number> {
+async function migrateOnce(client: pg.ClientBase, schema: string, at: number, migrations: readonly Migration[], warn: ((message: string) => void) | undefined, limits: MigrationLimits, applied?: (files: readonly Migration[]) => void): Promise<number> {
   const known = migrations.at(-1)!.version;
   let step = "migration lock";
   return migrationTransaction(client, limits, "statement", () => `${placeOf(schema)}: ${step}`, async () => {
@@ -328,7 +335,10 @@ async function migrateOnce(client: pg.ClientBase, schema: string, at: number, mi
     const { exists, ledger, top, pending } = await ledgerOf(client, schema, migrations);
     // Ahead of this build (a later release migrated it; this is its rollback): nothing to apply, and nothing written. The
     // caller says so, once it knows whether it runs on it.
-    if (top !== null && top > known) return top;
+    if (top !== null && top > known) {
+      applied?.([]);
+      return top;
+    }
     const issues = migrationFindings(pending);
     if (issues.length > 0) {
       throw new MigrationLintError(`${placeOf(schema)} refuses pending migrations ${issues.join(" ")} No migration was applied.`);
@@ -361,6 +371,7 @@ async function migrateOnce(client: pg.ClientBase, schema: string, at: number, mi
       await client.query(migration.sql);
       await client.query("INSERT INTO schema_migrations (version, name, sha256, applied_at, runners_breaking) VALUES ($1, $2, $3, $4, $5)", [migration.version, migration.name, migration.sha256, at, migration.breaking ?? marksBreaking(migration.sql)]);
     }
+    applied?.(pending);
     return known;
   });
 }

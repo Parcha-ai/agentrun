@@ -6,18 +6,23 @@
 //
 // --plan reads and writes nothing, in one READ ONLY transaction: it lists the pending files, refuses an applied file whose
 // text is not this build's and a pending one the migration policy refuses (as migrate would), runs each pending file's check
-// (NNNN_name.check.sql) and prints each refusal. A check that cannot run on the schema as it is now (it reads what an
-// earlier pending file makes) is printed as not run: migrate runs it after that file, and refuses then, applying nothing.
+// (NNNN_name.check.sql) and prints each refusal. Each check goes as one statement (the extended protocol, which refuses
+// more), so none can end the transaction and write after it. A check that cannot run on the schema as it is now (it reads
+// what an earlier pending file makes, or ran past its time) is printed as not checked, and fails the plan: the plan
+// passes only when every check ran. On a store not set up yet no check runs (no table has a row), and the plan says so.
+// It names the pending files written before the rule that a migration works with the release before it (0044 and
+// before): the servers and runners of that release stop before migrate applies them.
 // Without --plan it applies the pending files with the server's own migrate() (one transaction, the migration lock,
 // checksums, the lint and the checks), then validates the checks a migration added NOT VALID (validateChecks), as the
-// server's open does.
+// server's open does, and prints the files it applied (none when another migrate applied them first).
 //
-// Exit 0 once planned with no refusal, or applied; 1 on a refusal, or when the store could not be read or migrated; 2 for
-// bad arguments, or a store that is not Postgres (the SQLite store's server upgrades it at its start: store/open.ts).
+// Exit 0 once planned with no refusal and every check run, or applied; 1 on a refusal or a check not run, or when the
+// store could not be read or migrated; 2 for bad arguments, or a store that is not Postgres (the SQLite store's server
+// upgrades it at its start: store/open.ts).
 import { parseArgs } from "node:util";
 import type pg from "pg";
 import { STORE_CONNECT_TIMEOUT_MS } from "./postgres/connection.js";
-import { fileOf, ledgerOf, migrate, type Migration, migrationFindings, migrationsIn, newerSchemaWords, pendingWords, placeOf, validateChecks, versionOf } from "./postgres/migrate.js";
+import { fileOf, LAST_BEFORE_COMPATIBLE, ledgerOf, migrate, type Migration, migrationFindings, migrationsIn, newerSchemaWords, pendingWords, placeOf, validateChecks } from "./postgres/migrate.js";
 import { migrationLimits, type MigrationLimits } from "./postgres/migration-limits.js";
 import { storeTarget } from "./open.js";
 
@@ -35,11 +40,18 @@ export interface MigrationPlan {
   readonly refusals: readonly { readonly file: string; readonly refusal: string }[];
   /** Checks that could not run on the schema as it is now, and why: migrate runs each after the files before it. */
   readonly unchecked: readonly { readonly file: string; readonly why: string }[];
+  /** Checks not run because the store is not set up yet: no table has a row for one to refuse. */
+  readonly skipped: readonly string[];
+  /** Pending files written before the rule that a migration works with the release before it (LAST_BEFORE_COMPATIBLE and
+   *  before): that release's servers and runners stop before migrate applies them. */
+  readonly beforeCompatible: readonly string[];
 }
 
 /** The plan for `schema` on `client`, in one READ ONLY transaction rolled back at its end: nothing is written, whatever a
- *  check's text says (Postgres refuses a write in it, 25006, and that check is reported as not run). Each check runs under
- *  a savepoint, so one that fails leaves the next to run. An applied file whose text is not this build's is thrown
+ *  check's text says. Postgres refuses a write in it (25006); each check goes as one statement on the extended protocol,
+ *  so a COMMIT and a write after it in one check are refused together (42601), and a check that is a COMMIT alone ends
+ *  the transaction, whose savepoint is then gone, so the plan throws before any other statement. Each check runs under a
+ *  savepoint, so one that fails leaves the next to run. An applied file whose text is not this build's is thrown
  *  (AppliedMigrationChanged), as migrate throws it. */
 export async function planMigrations(client: pg.ClientBase, schema: string, migrations: readonly Migration[] = migrationsIn(), limits: MigrationLimits = migrationLimits()): Promise<MigrationPlan> {
   const build = migrations.at(-1)!.version;
@@ -55,20 +67,26 @@ export async function planMigrations(client: pg.ClientBase, schema: string, migr
     }
     // As migrate runs them: unqualified names are the store's. A store with no schema yet has no rows for a check to read.
     await client.query(`SET LOCAL search_path TO ${schema}`);
+    const checkFile = (migration: Migration): string => fileOf(migration).replace(/\.sql$/, ".check.sql");
+    const skipped = top === null ? pending.filter((migration) => migration.check !== undefined).map(checkFile) : [];
     for (const migration of top === null ? [] : pending) {
       if (migration.check === undefined) continue;
-      const file = fileOf(migration).replace(/\.sql$/, ".check.sql");
+      const file = checkFile(migration);
       await client.query("SAVEPOINT agentrun_plan_check");
+      let rows: { refusal?: unknown }[];
       try {
-        const { rows } = await client.query<{ refusal?: unknown }>(migration.check);
-        for (const row of rows) refusals.push({ file: fileOf(migration), refusal: String(row.refusal) });
-        await client.query("RELEASE SAVEPOINT agentrun_plan_check");
+        ({ rows } = await client.query<{ refusal?: unknown }>({ text: migration.check, queryMode: "extended" } as pg.QueryConfig));
       } catch (error) {
         await client.query("ROLLBACK TO SAVEPOINT agentrun_plan_check");
         unchecked.push({ file, why: (error as Error)?.message ?? String(error) });
+        continue;
       }
+      // Throws when the check ended the transaction (its savepoint gone with it): the plan stops there.
+      await client.query("RELEASE SAVEPOINT agentrun_plan_check");
+      for (const row of rows) refusals.push({ file: fileOf(migration), refusal: String(row.refusal) });
     }
-    return { version: top, build, pending: pending.map(fileOf), unknown, refusals, unchecked };
+    const beforeCompatible = top === null ? [] : pending.filter((migration) => migration.version <= LAST_BEFORE_COMPATIBLE).map(fileOf);
+    return { version: top, build, pending: pending.map(fileOf), unknown, refusals, unchecked, skipped, beforeCompatible };
   } finally {
     await client.query("ROLLBACK").catch(() => undefined);
   }
@@ -81,16 +99,25 @@ export function planLines(schema: string, plan: MigrationPlan): string[] {
   if (plan.version !== null && plan.version > plan.build) lines.push(`${newerSchemaWords(schema, plan.version, plan.build, plan.unknown)}.`);
   if (plan.pending.length === 0) lines.push("Nothing to apply.");
   else lines.push(`Pending (${plan.pending.length}):`, ...plan.pending.map((file) => `  ${file}`));
+  if (plan.skipped.length > 0) lines.push(`Checks not run, the store not set up yet (no table has a row to refuse): ${plan.skipped.join(", ")}.`);
+  if (plan.beforeCompatible.length > 0) lines.push(`Written before migrations worked with the release before them: ${plan.beforeCompatible.join(", ")}. Stop that release's servers and runners before agentrun-serve migrate applies them.`);
   for (const { file, why } of plan.unchecked) lines.push(`Not checked: ${file}: ${why}. migrate runs it after the files before it, and refuses then, applying nothing.`);
   for (const { file, refusal } of plan.refusals) lines.push(`Refused: ${file}: ${refusal}`);
-  if (plan.pending.length > 0) lines.push(plan.refusals.length === 0 ? "No refusal: agentrun-serve migrate applies these." : `${plan.refusals.length} refusal${plan.refusals.length === 1 ? "" : "s"}: agentrun-serve migrate would apply nothing.`);
+  if (plan.pending.length > 0) {
+    const refused = plan.refusals.length === 0 ? "" : `${plan.refusals.length} refusal${plan.refusals.length === 1 ? "" : "s"}: agentrun-serve migrate would apply nothing.`;
+    const unrun = plan.unchecked.length === 0 ? "" : `${plan.unchecked.length} check${plan.unchecked.length === 1 ? "" : "s"} not run: this plan cannot say agentrun-serve migrate applies these.`;
+    lines.push(refused || unrun ? [refused, unrun].filter(Boolean).join(" ") : "No refusal: agentrun-serve migrate applies these.");
+  }
   return lines;
 }
 
+/** The longest wait a Node timer keeps (ms): a longer one fires at once. */
+const TIMER_MAX_MS = 2_147_483_647;
+
 /** How long the command waits for any one answer from the database (ms): past every limit a statement or a lock has
  *  (migrationLimits), so it fires only for a database that took the connection and went silent, and fails the command
- *  instead of holding the deploy. */
-export const answerMs = (limits: MigrationLimits): number => Math.max(limits.lock, limits.statement, limits.validation) + 10_000;
+ *  instead of holding the deploy. At most a Node timer's longest wait, which a limit near its own maximum reaches. */
+export const answerMs = (limits: MigrationLimits): number => Math.min(TIMER_MAX_MS, Math.max(limits.lock, limits.statement, limits.validation) + 10_000);
 
 async function connect(url: string, plan: boolean, limits: MigrationLimits): Promise<pg.Client> {
   const { default: postgres } = await import("pg");
@@ -151,15 +178,15 @@ export async function migrateMain(argv: readonly string[], defaultDataDir: strin
     if (plan) {
       const found = await planMigrations(client, schema, migrations, limits);
       for (const line of planLines(schema, found)) console.log(line);
-      return found.refusals.length === 0 ? 0 : 1;
+      return found.refusals.length === 0 && found.unchecked.length === 0 ? 0 : 1;
     }
-    const before = await boundedRead(client, limits, () => versionOf(client!, schema));
     const warn = (words: string) => console.error(`agentrun-serve migrate: ${words}`);
-    const found = await migrate(client, schema, Date.now(), migrations, warn, limits);
+    // What this process applied, read under the migration lock: none when another migrate applied them first.
+    let applied: readonly Migration[] = [];
+    const found = await migrate(client, schema, Date.now(), migrations, warn, limits, (files) => (applied = files));
     const left = await validateChecks(client, schema, undefined, limits);
     for (const words of left) warn(words);
     if (found > known) warn(`${newerSchemaWords(schema, found, known, (await boundedRead(client, limits, () => ledgerOf(client!, schema, migrations))).unknown)}.`);
-    const applied = found > known ? [] : migrations.slice(before ?? 0, found);
     console.log(applied.length === 0
       ? `${placeOf(schema)} is at migration ${found}; this build knows ${known}. Nothing to apply.`
       : `${placeOf(schema)} is at migration ${found}: applied ${pendingWords(applied)}.`);

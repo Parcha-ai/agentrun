@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { AppliedMigrationChanged, migrate, migrateMode, migrationsIn, openPostgresStore, openStore, SchemaVersionUnknown, StoreAwaitsMigration } from "../dist/store/index.js";
 import { fileOf } from "../dist/store/postgres/migrate.js";
-import { migrateMain, planLines, planMigrations } from "../dist/store/migrate-command.js";
+import { answerMs, migrateMain, planLines, planMigrations } from "../dist/store/migrate-command.js";
 import { readStoreSchema } from "../dist/store/store-schema.js";
 import { client, dropSchema, freshSchema, PG_URL, postgresOnly } from "./store-target.mjs";
 
@@ -135,7 +135,7 @@ test("with AGENTRUN_MIGRATE=off, a server on a schema behind its build refuses t
     assert.ok(error instanceof StoreAwaitsMigration, String(error));
     assert.equal(error.found, KNOWN - 2);
     assert.deepEqual(error.pending, SHIPPED.slice(-2).map(fileOf));
-    assert.equal(error.message, `the Postgres schema ${schema} is at migration ${KNOWN - 2}, and this build knows ${KNOWN}. AGENTRUN_MIGRATE=off, so this server applies no migration: pending are ${SHIPPED.slice(-2).map(fileOf).join(", ")}. Apply them with this build's agentrun-serve migrate, given the server's AGENTRUN_STORE_URL and AGENTRUN_STORE_SCHEMA (agentrun-serve migrate --plan lists them and runs their checks first, writing nothing), then start the server again.`);
+    assert.equal(error.message, `the Postgres schema ${schema} is at migration ${KNOWN - 2}, and this build knows ${KNOWN}. AGENTRUN_MIGRATE=off, so this server applies no migration: pending are 2 files, ${SHIPPED.slice(-2).map(fileOf).join(", ")}. Apply them with this build's agentrun-serve migrate, given the server's AGENTRUN_STORE_URL and AGENTRUN_STORE_SCHEMA (agentrun-serve migrate --plan lists them and runs their checks first, writing nothing), then start the server again.`);
     return true;
   });
   assert.deepEqual(await snapshot(sql, schema), before, "nothing written: no ledger row, no column, no table");
@@ -157,7 +157,7 @@ test("with AGENTRUN_MIGRATE=off, a server on an empty database refuses, naming e
   const { schema, sql } = await schemaFor(t);
   await assert.rejects(openPostgresStore({ url: PG_URL, schema, env: { AGENTRUN_MIGRATE: "off" } }), (error) => error instanceof StoreAwaitsMigration && error.found === null
     && error.message.startsWith(`the Postgres schema ${schema} is not set up yet, and this build knows ${KNOWN}.`)
-    && error.message.includes(`pending are ${KNOWN} files, ${fileOf(SHIPPED[0])} to ${fileOf(SHIPPED.at(-1))}.`));
+    && error.message.includes(`pending are ${KNOWN} files, ${SHIPPED.map(fileOf).join(", ")}.`));
   assert.deepEqual((await sql.query("SELECT 1 FROM pg_namespace WHERE nspname = $1", [schema])).rows, [], "no schema made");
 });
 
@@ -173,8 +173,10 @@ test("a server and a runner that know migrations 1..k open and serve a schema a 
     const server = await openPostgresStore({ url: PG_URL, schema, env, warn: (words) => said.push(words) });
     try {
       assert.ok(said.includes(`the Postgres schema ${schema} is at migration ${KNOWN + 1}, ahead of this build's ${KNOWN}: a later release applied ${fileOf(later())}, which this build does not know. This server runs on them: every migration from 0045 on works with the release before it.`), said.join(" | "));
-      const runner = await openPostgresStore({ url: PG_URL, schema, role: "runner" });
+      const runnerSaid = [];
+      const runner = await openPostgresStore({ url: PG_URL, schema, role: "runner", warn: (words) => runnerSaid.push(words) });
       try {
+        assert.ok(runnerSaid.some((words) => words.startsWith(`the Postgres schema ${schema} is at migration ${KNOWN + 1}, ahead of this build's ${KNOWN}: a later release applied ${fileOf(later())}, which this build does not know. Its runner floor is `)), runnerSaid.join(" | "));
         const id = `run-${env.AGENTRUN_MIGRATE ?? "auto"}`;
         await server.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" });
         assert.equal((await runner.runs.get(id))?.state, "queued", "the runner reads what the server wrote");
@@ -238,7 +240,10 @@ test("migrate --plan writes nothing: one READ ONLY transaction, no schema, ledge
   // No schema yet: every file pending, no check run (no rows to read), and nothing made.
   const empty = tracked(sql);
   const fresh = await planMigrations(empty, schema, build);
-  assert.deepEqual(fresh, { version: null, build: KNOWN + 3, pending: build.map(fileOf), unknown: [], refusals: [], unchecked: [] });
+  const checks = build.filter((m) => m.check !== undefined).map((m) => fileOf(m).replace(/\.sql$/, ".check.sql"));
+  assert.ok(checks.length >= 5, "the shipped checks and the three here");
+  assert.deepEqual(fresh, { version: null, build: KNOWN + 3, pending: build.map(fileOf), unknown: [], refusals: [], unchecked: [], skipped: checks, beforeCompatible: [] });
+  assert.ok(planLines(schema, fresh).includes(`Checks not run, the store not set up yet (no table has a row to refuse): ${checks.join(", ")}.`), "the plan says which checks it did not run");
   assert.equal(empty.queries[0], "BEGIN TRANSACTION READ ONLY");
   assert.equal(empty.queries.at(-1), "ROLLBACK");
   assert.ok(!empty.queries.some((text) => /CREATE|ALTER|INSERT|UPDATE|DELETE|pg_advisory/.test(text)), empty.queries.join("\n"));
@@ -270,7 +275,7 @@ test("migrate --plan writes nothing: one READ ONLY transaction, no schema, ledge
     `Not checked: ${String(KNOWN + 3).padStart(4, "0")}_reads_later_table.check.sql: ${plan.unchecked[1].why}. migrate runs it after the files before it, and refuses then, applying nothing.`,
     `Refused: ${fileOf(extra[0])}: run-1 holds a row this cannot take: end it first`,
     `Refused: ${fileOf(extra[0])}: and a second reason`,
-    "2 refusals: agentrun-serve migrate would apply nothing.",
+    "2 refusals: agentrun-serve migrate would apply nothing. 2 checks not run: this plan cannot say agentrun-serve migrate applies these.",
   ]);
   // The migration policy's refusal too, as migrate makes it, before anything is applied.
   const linted = await planMigrations(sql, schema, [...SHIPPED, migration(KNOWN + 1, "drops", "DROP TABLE runs CASCADE;")]);
@@ -289,6 +294,7 @@ test("agentrun-serve migrate --plan through its command: exit 0 with the pending
     `the Postgres schema ${schema} is at migration ${KNOWN - 1}; this build knows ${KNOWN}.`,
     "Pending (1):",
     `  ${fileOf(SHIPPED.at(-1))}`,
+    `Written before migrations worked with the release before them: ${fileOf(SHIPPED.at(-1))}. Stop that release's servers and runners before agentrun-serve migrate applies them.`,
     "No refusal: agentrun-serve migrate applies these.",
   ].join("\n"));
   assert.deepEqual(await snapshot(sql, schema), before);
@@ -297,4 +303,60 @@ test("agentrun-serve migrate --plan through its command: exit 0 with the pending
   const done = await main(t, schema, ["--plan"]);
   assert.equal(done.code, 0);
   assert.equal(done.out, `the Postgres schema ${schema} is at migration ${KNOWN}; this build knows ${KNOWN}.\nNothing to apply.`);
+});
+
+test("migrate --plan writes nothing even when a check commits: a COMMIT and a write in one check are refused together, and a check that is a COMMIT alone stops the plan before any other statement", ONLY, async (t) => {
+  const { schema, sql } = await schemaFor(t);
+  await migrate(sql, schema, at, SHIPPED);
+  const before = await snapshot(sql, schema);
+  const commitsThenWrites = migration(KNOWN + 1, "commits_then_writes", "CREATE TABLE plan_c1 (id integer);",
+    `COMMIT; UPDATE ${schema}.schema_migrations SET name = 'tampered' WHERE version = 1; SELECT 'never' AS refusal`);
+  const plan = await planMigrations(sql, schema, [...SHIPPED, commitsThenWrites]);
+  assert.deepEqual(plan.unchecked.map(({ file }) => file), [`${String(KNOWN + 1).padStart(4, "0")}_commits_then_writes.check.sql`]);
+  assert.match(plan.unchecked[0].why, /multiple commands/, "the extended protocol takes one statement");
+  assert.deepEqual(await snapshot(sql, schema), before, "nothing written");
+
+  const commitsAlone = migration(KNOWN + 1, "commits_alone", "CREATE TABLE plan_c2 (id integer);", "COMMIT");
+  const writesAfter = migration(KNOWN + 2, "writes_after", "CREATE TABLE plan_c3 (id integer);", `UPDATE ${schema}.schema_migrations SET name = 'tampered' WHERE version = 1 RETURNING 'never' AS refusal`);
+  await assert.rejects(planMigrations(sql, schema, [...SHIPPED, commitsAlone, writesAfter]), /savepoint|transaction block/i);
+  assert.deepEqual(await snapshot(sql, schema), before, "the check after the COMMIT never ran");
+});
+
+test("agentrun-serve migrate --plan exits 1 when a check could not run: the plan passes only when every check ran", ONLY, async (t) => {
+  const { schema, sql } = await schemaFor(t);
+  // 0043's check on a store at 0042, the table it reads held by another transaction past the lock limit: it cannot run.
+  const at43 = SHIPPED.findIndex((m) => m.version === 43);
+  assert.ok(SHIPPED[at43].check?.includes("FROM pi_documents"), "0043's check reads pi_documents");
+  await migrate(sql, schema, at, SHIPPED.slice(0, at43));
+  const before = await snapshot(sql, schema);
+  const holder = await client();
+  t.after(() => holder.end());
+  await holder.query(`BEGIN; LOCK TABLE ${schema}.pi_documents IN ACCESS EXCLUSIVE MODE`);
+  try {
+    const plan = await main(t, schema, ["--plan"], { AGENTRUN_STORE_MIGRATION_LOCK_MS: "200" });
+    assert.equal(plan.code, 1, plan.out);
+    assert.match(plan.out, /^Not checked: 0043_effect_key_separator\.check\.sql: .*lock timeout/m);
+    assert.match(plan.out, /1 check not run: this plan cannot say agentrun-serve migrate applies these\.$/);
+  } finally {
+    await holder.query("ROLLBACK");
+  }
+  assert.deepEqual(await snapshot(sql, schema), before);
+});
+
+test("two migrate commands at once on a schema behind: the one that applies says so, the one that waited says nothing was left to apply, and the ledger has each version once", ONLY, async (t) => {
+  const { schema, sql } = await schemaFor(t);
+  await migrate(sql, schema, at, SHIPPED.slice(0, -2));
+  const other = await client();
+  t.after(() => other.end());
+  const told = [[], []];
+  await Promise.all([sql, other].map((c, i) => migrate(c, schema, at, SHIPPED, undefined, undefined, (files) => (told[i] = files.map(fileOf)))));
+  assert.deepEqual(told.map((files) => files.length).sort(), [0, 2], JSON.stringify(told));
+  assert.deepEqual(told.find((files) => files.length > 0), SHIPPED.slice(-2).map(fileOf));
+  const versions = (await sql.query(`SELECT count(*)::int AS n, count(DISTINCT version)::int AS d FROM ${schema}.schema_migrations`)).rows[0];
+  assert.deepEqual(versions, { n: KNOWN, d: KNOWN });
+});
+
+test("the command's answer wait is never past a Node timer's longest, which fires at once", () => {
+  assert.equal(answerMs({ lock: 2_147_483_647, statement: 30_000, validation: 30_000 }), 2_147_483_647);
+  assert.equal(answerMs({ lock: 5_000, statement: 30_000, validation: 30_000 }), 40_000);
 });

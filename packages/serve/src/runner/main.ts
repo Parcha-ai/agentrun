@@ -335,8 +335,9 @@ export async function startRunnerProcess(options: RunnerProcessOptions): Promise
   const warn = options.warn ?? ((message: string) => void process.stderr.write(`agentrun-serve runner: ${message}\n`));
   const env = options.env ?? process.env;
   const { store, kind, schema } = await openRunnerStore(options.dataDir, env, warn, options.storeUrl);
-  // A store a later server migrated, additively: said once, so a runner behind its server is seen where it runs.
-  const opened = await store.schemaState?.().catch(() => undefined);
+  // A store a later server migrated, additively: said once, so a runner behind its server is seen where it runs. The
+  // Postgres store's open says it, naming the migrations this runner does not know (store/postgres/store.ts).
+  const opened = kind === "postgres" ? undefined : await store.schemaState?.().catch(() => undefined);
   if (opened?.version != null && opened.version > schema) warn(`the store is at schema version ${opened.version}, ahead of this runner's ${schema}; its runner floor is ${opened.runnerFloor}, so this runner runs on it until a later migration raises the floor`);
   // The default budget, with the claim reserve against what the container holds (memory-pressure.ts claimReserve): each
   // run claimed reserves what it has still to grow of its weight while it starts.

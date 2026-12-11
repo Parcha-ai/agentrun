@@ -493,11 +493,14 @@ runners. To review and apply migrations as a step of their own, before the new s
 `AGENTRUN_STORE_SCHEMA`:
 
 ```sh
-agentrun-serve migrate --plan   # reads only: the pending files, each one's check, every refusal (exit 1 on any)
+agentrun-serve migrate --plan   # reads only: the pending files, each one's check, every refusal (exit 1 on any, or on a check not run)
 agentrun-serve migrate          # applies them: one transaction under the migration lock, then validates new checks
 ```
 
-`migrate` takes no owner lock, so the server of the release before keeps serving while it runs. A server opens a store
+`migrate` takes no owner lock, so the server of the release before keeps serving while it runs, which is safe for the
+migrations from 0045 on: each works with the release before it. A file numbered 0044 or before may not (the server that
+applied it held the owner lock, so the release before had stopped), and `migrate --plan` names each such pending file:
+stop the release before's servers and runners before `migrate` applies it. A server opens a store
 a later release migrated, as long as the store's runner floor is at most its own version: it logs the versions it does
 not know and runs, so rolling the server back needs no database restore. Every migration after 0044 works with the
 release before it, and none raises the floor. Every process still refuses a store whose applied file differs from its

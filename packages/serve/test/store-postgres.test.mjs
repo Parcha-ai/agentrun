@@ -122,6 +122,30 @@ test("a server that takes its lost owner lock back on a schema a later build mig
   await assert.rejects(server.agents.get("agent-1"), (error) => error === lost[0], "every call refused");
 });
 
+test("a server that takes its lost owner lock back checks the schema as its open does: an applied file changed meanwhile, or a runner floor past its build, gives the lock up for good, in words", ONLY, async (t) => {
+  const known = migrationsIn().at(-1).version;
+  const file = (m) => `${String(m.version).padStart(4, "0")}_${m.name}.sql`;
+  const cases = [
+    ["an applied file's sha256 changed (a restore of another store's ledger)", (schema) => sql(schema, "UPDATE schema_migrations SET sha256 = $1 WHERE version = $2", "0".repeat(64), known),
+      new RegExp(`applied ${file(migrationsIn().at(-1))} \\(sha256 000000000000\\) where this build has`)],
+    ["a later release's migration raised the runner floor past this build", (schema) => sql(schema, "INSERT INTO schema_migrations (version, name, sha256, applied_at, runners_breaking) VALUES ($1, 'later_breaking', 'x', 0, true)", known + 1),
+      new RegExp(`the schema is at version ${known + 1} now, its runner floor ${known + 1} past this build's ${known}`)],
+  ];
+  for (const [what, change, words] of cases) {
+    const schema = await schemaFor(t);
+    const lost = [];
+    const server = await openPostgresStore({ url: PG_URL, schema, onOwnerLost: (error) => lost.push(error) });
+    t.after(() => server.close());
+    await server.agents.put({ id: "agent-1", name: "Agent" });
+    await killOwner(schema);
+    await change(schema);
+    for (const deadline = Date.now() + 10_000; lost.length === 0 && Date.now() < deadline; ) await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(lost.length, 1, `${what}: told once`);
+    assert.match(lost[0].message, words, what);
+    await assert.rejects(server.agents.get("agent-1"), (error) => error === lost[0], `${what}: every call refused`);
+  }
+});
+
 test("a store closed while its taken-back owner lock's schema check is in flight lets the lock go: the fresh owner connection is never installed, and another server takes the schema", ONLY, async (t) => {
   const schema = await schemaFor(t);
   await (await openPostgresStore({ url: PG_URL, schema })).close();

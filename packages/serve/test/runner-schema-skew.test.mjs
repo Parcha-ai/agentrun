@@ -112,15 +112,16 @@ test("a ledger an earlier server kept, with no breaking marks, has its version a
   assert.deepEqual(await runnerFloorOf(sql, schema), { version: KNOWN, runnerFloor: floorAt(KNOWN) });
 });
 
-test("after an additive migration, a runner of the earlier build opens the schema ahead of it and runs a run to its end", ONLY, async (t) => {
+test("after additive migrations, a runner of the earlier build opens the schema ahead of it, names every migration it does not know, and runs a run to its end", ONLY, async (t) => {
   const { schema, sql } = await schemaFor(t);
   await setUp(schema, ["run-1"]);
-  await migrateTo(sql, schema, [later(false)]);
+  await migrateTo(sql, schema, [later(false), later(false, KNOWN + 2)]);
   const said = [];
   const started = await runner(t, schema, { name: "runner-old", createLoop: fauxLoops({ turns: 2, turnMs: 10 }).createLoop, warn: (line) => said.push(line) });
   let closed = false;
   t.after(() => (closed ? undefined : started.close()));
-  assert.ok(said.some((line) => line.includes(`the store is at schema version ${KNOWN + 1}, ahead of this runner's ${KNOWN}; its runner floor is ${floorAt(KNOWN)}`)), said.join(" | "));
+  const file = (version) => `${String(version).padStart(4, "0")}_later_additive.sql`;
+  assert.deepEqual(said.filter((line) => line.includes("ahead of this build")), [`the Postgres schema ${schema} is at migration ${KNOWN + 2}, ahead of this build's ${KNOWN}: a later release applied ${file(KNOWN + 1)}, ${file(KNOWN + 2)}, which this build does not know. Its runner floor is ${floorAt(KNOWN)}, so this runner runs on them until a later migration raises the floor`], said.join(" | "));
   await until(async () => (await row(sql, schema, "run-1")).state === "ended", "the run ends on the newer schema", 15_000);
   await until(async () => (await row(sql, schema, "run-1")).runner === null, "its release");
   await started.close();

@@ -213,8 +213,10 @@ a deploy step of its own, before the server of this build starts: in one transac
 applied file's text checked against this build's and each pending file's check run first, then it validates the checks a
 migration added NOT VALID. A server started with AGENTRUN_MIGRATE=off applies none itself, and refuses a store behind its
 build, naming the pending files. --plan writes nothing (one READ ONLY transaction): it lists the pending files, runs each
-one's check and prints every refusal. Exit 0 once applied, or planned with no refusal; 1 on a refusal, or when the store
-could not be read or migrated; 2 for bad arguments, or the SQLite store, whose server upgrades it at its start.
+one's check and prints every refusal and every check it could not run, and names each pending file numbered 0044 or
+before, whose release before stops first. Exit 0 once applied, or planned with no refusal and every check run; 1 on a
+refusal or a check not run, or when the store could not be read or migrated; 2 for bad arguments, or the SQLite store,
+whose server upgrades it at its start.
 
 \`agentrun-serve recensus RUN\` counts the files of run RUN again when its end wrote "unscanned" (its census came too late
 or failed, and the runner's one retry did too), so its files read again with ?cut=run, in a share and in an export. Its end
