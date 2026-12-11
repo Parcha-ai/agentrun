@@ -11,7 +11,7 @@ import { arch, platform, totalmem } from "node:os";
 import { ApiError } from "./errors.js";
 import { isLoopbackName } from "./host-check.js";
 import { asksOllama, FAUX_ENV } from "./model.js";
-import { ollamaBase, ollamaModels, ollamaPull, type OllamaPullLine, ollamaVersion } from "./ollama-provider.js";
+import { OLLAMA_DOWNLOAD, ollamaBase, ollamaModels, ollamaPull, type OllamaPullLine, ollamaVersion } from "./ollama-provider.js";
 import { logLine } from "./print.js";
 import { registerSecretPage, registerSecretWrite } from "./secret-writes.js";
 import { isObject, unknownFields } from "./validate.js";
@@ -44,8 +44,8 @@ export const QWEN3_DEFAULT = "qwen3:8b";
 export const INKLING = "inkling-2-mini";
 /** The first Ollama that runs INKLING. */
 export const INKLING_OLLAMA = "0.40.17";
-/** Where Ollama is installed from. */
-export const OLLAMA_DOWNLOAD = "https://ollama.com/download";
+/** Where Ollama is installed from (ollama-provider.ts). */
+export { OLLAMA_DOWNLOAD };
 
 const GIB = 1024 ** 3;
 /** The least memory (total RAM; Apple silicon's unified memory) each tag is offered on, in GiB: its weights at Ollama's

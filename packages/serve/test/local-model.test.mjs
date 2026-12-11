@@ -8,7 +8,7 @@ import { fakeOllama } from "./fixtures/fake-ollama.mjs";
 import { serve, withEnv } from "./support.mjs";
 
 const { INKLING, INKLING_OLLAMA, LOCAL_MODEL_TAGS, OLLAMA_DOWNLOAD, QWEN3_DEFAULT, RAM_FLOOR_GIB, localModelView, nvidiaOf, ollamaElsewhere, pullRefusal, recommendLocalModel, versionAtLeast } = await import("../dist/local-model.js");
-const { PULL_LINE_MAX, ollamaClock, ollamaPull } = await import("../dist/ollama-provider.js");
+const { PULL_LINE_MAX, ollamaClock, ollamaPull, ollamaTooOld } = await import("../dist/ollama-provider.js");
 
 // The suites turn every Ollama off (support.mjs, OLLAMA_OFF_ENV); this file asks its own fakes alone.
 delete process.env.AGENTRUN_SERVE_FAUX_NO_OLLAMA;
@@ -316,6 +316,56 @@ test("a pull Ollama stops streaming ends failed once nothing came for the stall 
   const again = await api("POST", "/settings/local-model/pull", { tag: QWEN3_DEFAULT });
   assert.equal(again.status, 202, JSON.stringify(again.body));
   assert.deepEqual(ollama.got.pull, [QWEN3_DEFAULT, QWEN3_DEFAULT]);
+});
+
+// Ollama's words for a model that needs a newer Ollama, as it says them. The registry's, which every Ollama passes on from
+// its manifest request (pull model manifest: <status>: <body>), names no version; Ollama's own check, from 0.40.0
+// (server/images.go checkPullRequires), names the version needed and the one running.
+const REGISTRY_TOO_OLD = "pull model manifest: 412: \n\nThe model you are attempting to pull requires a newer version of Ollama.\n\nPlease download the latest version at:\n\n\thttps://ollama.com/download\n\n";
+const REGISTRY_PRERELEASE = "pull model manifest: 412: \nThe model you are attempting to pull requires a newer version of Ollama that may be in pre-release.\n\nPlease see https://github.com/ollama/ollama/releases for more details.\n\n";
+const OWN_TOO_OLD = "model requires ollama version v0.41.0 or newer (current version is v0.40.5)";
+
+test("ollamaTooOld: Ollama's refusal of a model that needs a newer Ollama, in words naming the Ollama running; the version needed only where Ollama names it", () => {
+  assert.equal(ollamaTooOld(REGISTRY_TOO_OLD, INKLING, "0.24.0"), `Ollama 0.24.0 is too old for ${INKLING}. Update Ollama from ${OLLAMA_DOWNLOAD}, then pull ${INKLING} again.`);
+  assert.equal(ollamaTooOld(REGISTRY_TOO_OLD, INKLING, undefined), `The Ollama here is too old for ${INKLING}. Update Ollama from ${OLLAMA_DOWNLOAD}, then pull ${INKLING} again.`);
+  assert.equal(ollamaTooOld(REGISTRY_PRERELEASE, INKLING, "0.40.5"), `Ollama 0.40.5 is too old for ${INKLING}. Update Ollama from ${OLLAMA_DOWNLOAD}, then pull ${INKLING} again. The version it needs may still be a pre-release: see https://github.com/ollama/ollama/releases.`);
+  // Ollama's own words name both versions, and its running version is the one it checked against.
+  assert.equal(ollamaTooOld(OWN_TOO_OLD, INKLING, "9.9.9"), `Ollama 0.40.5 is too old for ${INKLING}, which needs Ollama 0.41.0 or newer. Update Ollama from ${OLLAMA_DOWNLOAD}, then pull ${INKLING} again.`);
+  // Any other failure is no such refusal: it keeps Ollama's words.
+  for (const other of ["pull model manifest: file does not exist", "pull model manifest: 401: unauthorized", "this model requires MLX support, but the MLX runtime is not available", ""]) assert.equal(ollamaTooOld(other, INKLING, "0.24.0"), undefined, other);
+});
+
+test("a pull of a model the Ollama here is too old for ends failed, naming that Ollama's version and where to update, never Ollama's raw 412", { timeout: 120_000 }, async (t) => {
+  withEnv(t, {}, OWNER);
+  const ollama = await fakeOllama(t, { models: [], version: "0.24.0", pullErrors: { [INKLING]: REGISTRY_TOO_OLD } });
+  withEnv(t, { OLLAMA_HOST: ollama.host });
+  const { api } = await serve(t, { faux: undefined, runner: false, machine: async () => APPLE(32) });
+  assert.equal((await api("POST", "/settings/local-model/pull", { tag: INKLING })).status, 202);
+  const failed = await until(async () => {
+    const pull = (await api("GET", "/settings/local-model")).body.pull;
+    return pull?.state !== "pulling" ? pull : undefined;
+  }, "the refused pull's end");
+  assert.equal(failed.state, "failed");
+  assert.equal(failed.error, `Ollama 0.24.0 is too old for ${INKLING}. Update Ollama from ${OLLAMA_DOWNLOAD}, then pull ${INKLING} again.`);
+  assert.deepEqual(ollama.got.pull, [INKLING]);
+});
+
+test("ollamaPull: Ollama's own too-old refusal names the version needed; any other refusal keeps Ollama's words", async () => {
+  const env = { OLLAMA_HOST: "http://127.0.0.1:9" };
+  const asked = [];
+  const answering = (error) => async (url) => {
+    asked.push(new URL(url).pathname);
+    return url.endsWith("/api/version") ? Response.json({ version: "0.40.5" }) : new Response(`${JSON.stringify({ status: "pulling manifest" })}\n${JSON.stringify({ error })}\n`, { status: 200 });
+  };
+  await assert.rejects(ollamaPull(env, INKLING, () => {}, { fetch: answering(OWN_TOO_OLD) }), { message: `Ollama 0.40.5 is too old for ${INKLING}, which needs Ollama 0.41.0 or newer. Update Ollama from ${OLLAMA_DOWNLOAD}, then pull ${INKLING} again.` });
+  // The registry's refusal asks the version running, since its words name none.
+  asked.length = 0;
+  await assert.rejects(ollamaPull(env, INKLING, () => {}, { fetch: answering(REGISTRY_TOO_OLD) }), { message: `Ollama 0.40.5 is too old for ${INKLING}. Update Ollama from ${OLLAMA_DOWNLOAD}, then pull ${INKLING} again.` });
+  assert.deepEqual(asked, ["/api/pull", "/api/version"]);
+  // Another refusal: Ollama's words, and no version asked.
+  asked.length = 0;
+  await assert.rejects(ollamaPull(env, INKLING, () => {}, { fetch: answering("pull model manifest: file does not exist") }), { message: "pull model manifest: file does not exist" });
+  assert.deepEqual(asked, ["/api/pull"]);
 });
 
 test("ollamaPull: a stream that moves is let run past the stall deadline; one that sends no newline stops at the line cap", { timeout: 60_000 }, async () => {
