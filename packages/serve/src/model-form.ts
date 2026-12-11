@@ -119,7 +119,10 @@ export async function pickerCandidates(env: NodeJS.ProcessEnv, harness: string):
   // Signed in to a ChatGPT plan, its models first for a harness that runs on it (`chatgpt/<model-id>`).
   const plan = PLAN_HARNESSES.includes(harness) && signedIn(env) ? (planOf(env)?.models ?? []).map((id) => `${PLAN_PROVIDER}/${id}`) : [];
   const offered = await Promise.all(FEATURED.filter((p) => vendors.includes(p.vendor)).map(async (p) => (await pickableOf(p.vendor)).map((id) => formOf(env, p.vendor, id))));
-  return [...plan, ...offered.flat()];
+  // A vendor's model in OpenRouter's form that OpenRouter does not serve yet (an `unreleased` openrouter row of
+  // local-models.ts) is not offered, though its vendor's own key would be.
+  const { isUnreleased } = await import("./local-models.js");
+  return [...plan, ...offered.flat().filter((ref) => !(ref.startsWith("openrouter/") && isUnreleased("openrouter", ref.slice("openrouter/".length))))];
 }
 
 /** A model a person may pick that runs at $0 (local-models.ts isFree, the kernel's freeModel on its catalog price: all

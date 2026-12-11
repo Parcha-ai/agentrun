@@ -118,10 +118,10 @@ const mustReasoned = <M extends { id: string }>(list: readonly M[], ids: readonl
 const ZERO = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } as const;
 
 /** GPT-6.3 Sol and Astra, USD per million tokens, with the higher price of a request whose input passes 272k tokens.
- *  OpenAI has published no price for either: each is its GPT-6.2 sibling's list price (pi-ai 1.8.0's openai entry). */
+ *  Astra's is OpenAI's published list (Standard, 30-minute cache write), the same as GPT-6.2 Astra's. OpenAI has published
+ *  no price for Sol: it is GPT-6.2 Sol's list price (pi-ai 1.8.0's openai entry). */
 // TODO(model-watch): placeholder = gpt-6.2-sol rates; replace with the vendor's published list at launch
 const GPT_6_3_SOL_PRICE = { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5, tiers: [{ inputTokensAbove: 272_000, input: 4, output: 15, cacheRead: 0.2, cacheWrite: 5 }] };
-// TODO(model-watch): placeholder = gpt-6.2-astra rates; replace with the vendor's published list at launch
 const GPT_6_3_ASTRA_PRICE = { input: 8, output: 40, cacheRead: 0.4, cacheWrite: 10, tiers: [{ inputTokensAbove: 272_000, input: 16, output: 60, cacheRead: 0.8, cacheWrite: 20 }] };
 
 /** Models serve lists that pi-ai's catalog does not, each a copy of `like` (a catalog entry on the same provider and wire:
@@ -143,27 +143,30 @@ const GPT_6_3_ASTRA_PRICE = { input: 8, output: 40, cacheRead: 0.4, cacheWrite: 
  *  200K is not carried over. Meta states no output ceiling for 1.1, so it takes 1.0's (524,288). A bare `muse-ember-1.1`
  *  on the model gateway is priced at this row, the one entry the catalog lists under that id (model.ts catalogPrice).
  *
- *  GPT-6.3 Sol and Astra, on OpenAI's provider and OpenRouter's, before OpenAI launches them (`unreleased`): so the model
- *  gateway can serve either on launch day with a price in place, without a capped run on it refused at launch for having
- *  none. Their price, window and output ceiling are the GPT-6.2 sibling's until OpenAI publishes its own.
+ *  GPT-6.3 Sol and Astra, on OpenAI's provider and OpenRouter's, so the model gateway serves either with a price in place,
+ *  and a capped run on one is not refused for having none. A row is `unreleased` (priced, never offered) until its
+ *  provider serves the model: Sol everywhere, as OpenAI has not launched it, and Astra on OpenRouter, which does not list
+ *  it yet. Astra's price is OpenAI's published list; its window and output ceiling are GPT-6.2 Astra's, as OpenAI states
+ *  the same ones for both (1.05M, priced higher above 272k input tokens; 128k out). Sol's are GPT-6.2 Sol's until OpenAI
+ *  publishes its own.
  *
  *  pi-ai 1.8.0 lists every other model this list held (GPT-6.2 Sol and Astra, Gemini 4 Neon, Carbon and Hydrogen, ERNIE
  *  5.5 Flash Preview free): its own entry stands for each, and Vertex's Gemini 4 price is set in PRICE_OVERRIDES. */
 export const ADDED_MODELS: readonly { readonly provider: string; readonly id: string; readonly like: string; readonly name: string; readonly input: readonly ("text" | "image")[]; readonly contextWindow: number; readonly maxTokens: number; readonly cost: Model<Api>["cost"]; readonly mustReason: boolean; readonly unreleased?: true }[] = [
   { provider: "openrouter", id: "inclusionai/ling-3.2-flash:free", like: "inclusionai/ling-3.1-flash", name: "inclusionAI: Ling 3.2 Flash (free)", input: ["text"], contextWindow: 1_048_576, maxTokens: 262_144, cost: ZERO, mustReason: false },
   { provider: "meta", id: "muse-ember-1.1", like: "muse-ember-1.0", name: "Muse Ember 1.1", input: ["text", "image"], contextWindow: 1_048_576, maxTokens: 524_288, cost: { input: 0.07, output: 0.35, cacheRead: 0.002, cacheWrite: 0 }, mustReason: false },
-  // GPT-6.3 Sol and Astra, ahead of OpenAI's launch: each a copy of its GPT-6.2 sibling on the same provider (wire, thinking
-  // levels, input kinds), at the sibling's window, output ceiling and price, and `unreleased`: priced, never offered.
-  // TODO(model-watch): placeholder = gpt-6.2-<tier> context window and output ceiling; replace with the vendor's published figures at launch.
+  // GPT-6.3 Sol and Astra: each a copy of its GPT-6.2 sibling on the same provider (wire, thinking levels, input kinds,
+  // window, output ceiling). `unreleased` rows are priced and never offered.
+  // TODO(model-watch): Sol's window, output ceiling and price are GPT-6.2 Sol's; replace with the vendor's published figures at its launch.
   { provider: "openai", id: "gpt-6.3-sol", like: "gpt-6.2-sol", name: "GPT-6.3 Sol", input: ["text", "image"], contextWindow: 272_000, maxTokens: 128_000, cost: GPT_6_3_SOL_PRICE, mustReason: false, unreleased: true },
-  { provider: "openai", id: "gpt-6.3-astra", like: "gpt-6.2-astra", name: "GPT-6.3 Astra", input: ["text", "image"], contextWindow: 272_000, maxTokens: 128_000, cost: GPT_6_3_ASTRA_PRICE, mustReason: false, unreleased: true },
+  { provider: "openai", id: "gpt-6.3-astra", like: "gpt-6.2-astra", name: "GPT-6.3 Astra", input: ["text", "image"], contextWindow: 272_000, maxTokens: 128_000, cost: GPT_6_3_ASTRA_PRICE, mustReason: false },
   { provider: "openrouter", id: "openai/gpt-6.3-sol", like: "openai/gpt-6.2-sol", name: "OpenAI: GPT-6.3 Sol", input: ["text", "image"], contextWindow: 1_050_000, maxTokens: 128_000, cost: GPT_6_3_SOL_PRICE, mustReason: false, unreleased: true },
   { provider: "openrouter", id: "openai/gpt-6.3-astra", like: "openai/gpt-6.2-astra", name: "OpenAI: GPT-6.3 Astra", input: ["text", "image"], contextWindow: 1_050_000, maxTokens: 128_000, cost: GPT_6_3_ASTRA_PRICE, mustReason: false, unreleased: true },
 ];
 
 /** Whether `provider`'s model `id` is an ADDED_MODELS row marked `unreleased`: in the catalog, so a run that names it (bare
  *  on the model gateway, or on its provider's key) is held and booked at a price from its first request, but never
- *  offered in the Model picker (model-form.ts pickableOf). Its vendor has not launched it: the mark comes off at launch. */
+ *  offered in the Model picker (model-form.ts pickableOf). Its provider does not serve it yet: the mark comes off when it does. */
 export const isUnreleased = (provider: string, id: string): boolean => ADDED_MODELS.some((row) => row.unreleased && row.provider === provider && row.id === id);
 
 /** `list` with ADDED_MODELS appended, each built on its `like` entry in `list` (one whose `like` the list lacks is left
