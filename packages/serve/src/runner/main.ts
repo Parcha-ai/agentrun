@@ -73,6 +73,7 @@ import { keepPresence, type Presence } from "./presence.js";
 import { diskFreeGate } from "./disk-free.js";
 import { checkLines, checkRunnerEnv, type CheckRow, STORE_URL_ENV } from "./runner-check.js";
 import { metricLine, startRunnerGauge } from "./runner-metrics.js";
+import { heldSnapshot } from "../open-steps.js";
 import { STALL_PROFILE_ENV, startStallProfile } from "../stall-profile.js";
 import { cgroupFields, cgroupReport } from "./cgroup-report.js";
 import { takeHostPeers } from "./host-peers.js";
@@ -863,8 +864,9 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
   });
   const gauge = startRunnerGauge({ runner: started.runner.name, held: () => started.runner.held().length, slots: holds.loops, write: (line) => outLine(line, null), memory: () => containerMemory(), memoryEnds: ender.ends });
   // Its stall profile (stall-profile.ts), as the server's: a `runner_stall_profile` line naming the code that held its loop
-  // (a held loop delays every run's step and the claim renewals of all of them). AGENTRUN_STALL_PROFILE=0 turns it off.
-  const stallProfile = process.env[STALL_PROFILE_ENV]?.trim() !== "0" ? startStallProfile({ write: (line) => outLine(line, "warn"), event: "runner_stall_profile", fields: { runner: started.runner.name } }) : undefined;
+  // (a held loop delays every run's step and the claim renewals of all of them), with the steps its runs had open and its
+  // memory before and after the hold. AGENTRUN_STALL_PROFILE=0 turns it off.
+  const stallProfile = process.env[STALL_PROFILE_ENV]?.trim() !== "0" ? startStallProfile({ write: (line) => outLine(line, "warn"), event: "runner_stall_profile", fields: { runner: started.runner.name }, snapshot: heldSnapshot }) : undefined;
   // Whether each run could have a cgroup of its own where it runs (cgroup-report.ts), said once, read only: on the
   // stream the ready line is written to, so it is before it wherever stdout is (a file's lines from outLine are queued).
   console.log(logLine("runner_cgroup", { runner: started.runner.name, ...cgroupFields(cgroupReport()) }));

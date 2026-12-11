@@ -2,7 +2,7 @@ import { observerSnapshot } from "./observer-snapshot.js";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual, types as utilTypes } from "node:util";
 import { predicateMatches, getPath, MECHANICAL_PREDICATE_NAMES, quoteCheck, type AcceptPredicate } from "./predicates.js";
-import { DECISION_NODE_FIELDS, DECISION_TIMEOUT_MAX_MS, WORKFLOW_NODE_KINDS, NODE_FIELDS, HOST_NODE_FIELDS, IGNORED_NODE_FIELDS, WORKFLOW_PREDICATES, FIELD_TYPES, THINKING_LEVELS, MODEL_TIERS, AGENT_CONTEXTS, CALL_TRANSPORTS, CALL_RETRY_CLASSES, EFFECT_FAILURE_CODES, PROSE_ARTIFACT_TYPES, isPrototypeName, type WorkflowNodeKind } from "./vocabulary.js";
+import { DECISION_NODE_FIELDS, WORKFLOW_NODE_KINDS, NODE_FIELDS, HOST_NODE_FIELDS, IGNORED_NODE_FIELDS, WORKFLOW_PREDICATES, THINKING_LEVELS, MODEL_TIERS, AGENT_CONTEXTS, CALL_TRANSPORTS, CALL_RETRY_CLASSES, EFFECT_FAILURE_CODES, PROSE_ARTIFACT_TYPES, isPrototypeName, type WorkflowNodeKind } from "./vocabulary.js";
 import { validateAnswers, answerConfidence, answersSidecar, answersToValue, compileQuestions, refusedQuestions, SYSTEM_ONE_LIMITS, type AnswersSidecar, type CompiledQuestions, type ConfidenceSource, type SystemOneAnswer, type SystemOneQuestion } from "./system-one.js";
 import { chargedCost, DecisionProviderError, type CostBasis, type DecisionEvidence, type DecisionProvider } from "./decision-provider.js";
 import { DECISION_ERROR_MAX, DECISION_RECEIPT_VERSION, DECISION_INTERRUPTED, DECISION_REFUSED, DECISION_STATE_MAX_BYTES, type DecisionImageDigest, type DecisionKind, type DecisionReceipt, type DecisionRule, type DecisionStateSent } from "./decision-receipts.js";
@@ -11,6 +11,8 @@ import { riskyPatterns } from "./pattern-screen.js";
 import { formatPointerWarning, parsePointerWarning } from "./pointer-warning.js";
 import { compileTransform, compileTransformSyntax } from "./code-exec.js";
 import { workflowShapeIssues } from "./workflow-shape.js";
+import { decisionFieldProblems, negated, predicateShapeErrors, resultPathMissing, unusedImageTokens } from "./workflow-predicate-diagnostics.js";
+import { checkTerminalRendering, containsReportNode, workflowWarnings } from "./workflow-validation.js";
 import { resolveSchemaForWorkflow } from "./schema-references.js";
 import { isRecord } from "./record.js";
 export { resolveSchemaForWorkflow } from "./schema-references.js";
@@ -563,99 +565,7 @@ export class EffectFailure extends Error {
   }
 }
 
-function containsReportNode(node: WorkflowNode | undefined): boolean {
-  if (!node || typeof node !== "object") return false;
-  if (node.node === "report" || node.node === "artifact") return true;
-  if (node.node === "chain") return (node.steps || []).some(containsReportNode);
-  if (node.node === "parallel") return (node.branches || []).some(containsReportNode);
-  if (node.node === "map" || node.node === "loop") return containsReportNode(node.body);
-  if (node.node === "route") return routeBodies(node).some(containsReportNode);
-  return false;
-}
 const PREDICATES: ReadonlySet<string> = new Set(WORKFLOW_PREDICATES);
-
-/** Whether one dotted state path is the other or lies under it. */
-const pathsOverlap = (a: string, b: string): boolean => a === b || a.startsWith(`${b}.`) || b.startsWith(`${a}.`);
-
-function predicateShapeErrors(pred: { predicate: string; path?: string; values?: unknown; n?: unknown; type?: unknown; of?: unknown; instructions?: unknown; gte?: unknown; state?: unknown; field?: unknown; pages?: unknown }): string[] {
-  const out: string[] = [];
-  if (pred.predicate === "in") {
-    if (!String(pred.path || "").trim()) out.push("in needs a path");
-    if (!Array.isArray(pred.values) || !pred.values.length || pred.values.some((v) => !["string", "number", "boolean"].includes(typeof v))) out.push("in needs a non-empty values list of strings, numbers, or booleans");
-  }
-  if (pred.predicate === "gte" || pred.predicate === "lt") {
-    if (!String(pred.path || "").trim()) out.push(`${pred.predicate} needs a path`);
-    if (typeof pred.n !== "number" || !Number.isFinite(pred.n)) out.push(`${pred.predicate} needs a finite number n`);
-  }
-  if (pred.predicate === "field_type") {
-    if (!String(pred.path || "").trim()) out.push("field_type needs a path");
-    if (!(FIELD_TYPES as readonly unknown[]).includes(pred.type)) out.push(`field_type needs a type of ${FIELD_TYPES.join("|")}, not ${JSON.stringify(pred.type) ?? "none"}`);
-  }
-  if (pred.predicate === "quote_missing") {
-    const path = String(pred.path || "").trim();
-    if (!path) out.push("quote_missing needs a path (the quote, or the list of them)");
-    if (pred.field !== undefined && !(typeof pred.field === "string" && pred.field.trim())) out.push("quote_missing.field must name the quote in each item: a non-empty path");
-    const pages = pred.pages;
-    if (!Array.isArray(pages) || !pages.length || pages.some((page) => typeof page !== "string" || !page.trim())) out.push("quote_missing needs pages: a non-empty list of state paths holding the text of the pages this run fetched");
-    // A page path that is the quotes, or holds them, or sits inside them, finds every quote in itself.
-    else if (path) for (const page of pages as string[]) if (pathsOverlap(page, path)) out.push(`quote_missing reads its quotes as a page: pages names "${page}", which overlaps path "${path}"`);
-  }
-  if (pred.predicate === "not" && !isRecord(pred.of)) out.push(`not needs "of", one mechanical predicate`);
-  if (pred.predicate === "ask") {
-    if (typeof pred.instructions !== "string" || !pred.instructions.trim()) out.push("ask needs instructions (the yes/no question)");
-    // A yes/no gate sits above the fence: at 0.5 or below it would hold on an answer that is not a
-    // yes, and a dry run's synthesized 0.5 could satisfy it.
-    if (pred.gte !== undefined && !(typeof pred.gte === "number" && pred.gte > 0.5 && pred.gte <= 1)) out.push("ask.gte must be in (0.5, 1]");
-    if (pred.state !== undefined && !isRecord(pred.state)) out.push("ask.state must be an object map");
-    for (const problem of decisionFieldProblems(pred as unknown as Record<string, unknown>)) out.push(`ask.${problem}`);
-    // Without a state the question sees the whole workflow state, which a token may sit in: only a given state is checked.
-    if (pred.state !== undefined) for (const token of unusedImageTokens((pred as { images?: unknown }).images, [pred.state, pred.instructions, (pred as { criteria?: unknown }).criteria])) out.push(`ask.images token ${JSON.stringify(token)} appears in neither its state nor its question`);
-  }
-  return out;
-}
-
-/** The problems with a decision's provider, model and timeoutMs, each naming its field; the schema refuses an evidence
- *  mode it does not list. */
-function decisionFieldProblems(raw: Record<string, unknown>): string[] {
-  const out: string[] = [];
-  if (raw.provider !== undefined && !(typeof raw.provider === "string" && /^[a-z][a-z0-9_:.-]*$/.test(raw.provider))) out.push("provider must name a decision provider: lowercase letters, digits and _ : . -");
-  if (raw.model !== undefined && !(typeof raw.model === "string" && raw.model.trim())) out.push("model must be a non-empty string");
-  if (raw.timeoutMs !== undefined && !(Number.isSafeInteger(raw.timeoutMs) && (raw.timeoutMs as number) > 0 && (raw.timeoutMs as number) <= DECISION_TIMEOUT_MAX_MS)) {
-    out.push(`timeoutMs must be a whole number of milliseconds from 1 to ${DECISION_TIMEOUT_MAX_MS}`);
-  }
-  if (raw.images !== undefined) {
-    const images = raw.images;
-    if (!isRecord(images) || !Object.keys(images).length) out.push("images must be a non-empty object map of token -> image reference");
-    else for (const [token, reference] of Object.entries(images as Record<string, unknown>)) {
-      if (!token.trim() || /["\\\u0000-\u001f]/.test(token)) out.push(`images token ${JSON.stringify(token)} must be plain, non-empty text (no quotes, backslashes or control characters)`);
-      if (typeof reference !== "string" || !reference.trim()) out.push(`images.${token} must be an image reference: a non-empty string, such as "{item.page_image}"`);
-    }
-  }
-  return out;
-}
-
-/** The predicate under any number of `not`s: the one that reads a value. */
-function negated(pred: unknown): unknown {
-  while (pred && typeof pred === "object" && (pred as { predicate?: unknown }).predicate === "not") pred = (pred as { of?: unknown }).of;
-  return pred;
-}
-
-/** The image tokens of a decision node that appear in none of `texts` (its state, its questions' text): a provider sends an
- *  image only where the request names it. */
-function unusedImageTokens(images: unknown, texts: unknown[]): string[] {
-  if (!isRecord(images)) return [];
-  const haystack = JSON.stringify(texts) ?? "";
-  return Object.keys(images).filter((token) => token.trim() && !haystack.includes(JSON.stringify(token).slice(1, -1)));
-}
-
-function resultPathMissing(shape: unknown, dotted: string): boolean {
-  let cursor: any = shape;
-  for (const segment of dotted.split(".")) {
-    if (!isRecord(cursor) || !(segment in cursor)) return true;
-    cursor = cursor[segment];
-  }
-  return false;
-}
 
 /** Whether a field's schema lists the value itself: its own `const`, or a member of its own `enum`, or the same in the
  *  schema a local `$ref` names in the root schema's `definitions` or `$defs`, or in any `anyOf` or `oneOf` branch, at any
@@ -750,33 +660,6 @@ const pointerKey = (key: string): string => key.replace(/~/g, "~0").replace(/\//
 
 /** The names `retry.on` accepts: a call's retry classes and the effect-failure codes. */
 const RETRY_ON_NAMES: readonly string[] = [...CALL_RETRY_CLASSES, ...EFFECT_FAILURE_CODES];
-
-/** Advice the validator gives without refusing: a shape that runs and costs more than it needs to. A map with no
- *  `resultPath` whose body writes no `as` returns each item's whole state, which holds the list the map ran over: the
- *  map's result, and every state after it, grow with the square of its items. */
-function workflowWarnings(workflow: Workflow): string[] {
-  const warnings: string[] = [];
-  // Warnings are given for a document the validator refuses too, so a field may be missing or of the wrong kind.
-  const list = (value: unknown): WorkflowNode[] => (Array.isArray(value) ? value : []);
-  const visit = (node: WorkflowNode | undefined): void => {
-    if (!node || typeof node !== "object") return;
-    switch (node.node) {
-      case "chain": list(node.steps).forEach(visit); break;
-      case "parallel": list(node.branches).forEach(visit); break;
-      case "map":
-        if (node.resultPath === undefined && node.body && typeof node.body === "object" && !(node.body as { as?: unknown }).as) {
-          warnings.push(`map "${node.label}": each item's result is its whole state, including ${node.itemsPath}; set resultPath (or an as in the body) for a large map`);
-        }
-        visit(node.body); break;
-      case "loop": visit(node.body); break;
-      case "route": if (node.branches && typeof node.branches === "object") Object.values(node.branches).forEach((branch) => visit(branch?.body)); break;
-      case "workflow": visit(node.workflow?.root); break;
-      default: break;
-    }
-  };
-  visit(workflow.root);
-  return warnings;
-}
 
 /** Whether a workflow can run, checked without running it: `errors` refuse it, `warnings` advise and never refuse.
  *  Set `executeCode: false` for untrusted author feedback: check syntax and mechanical contracts without evaluating
@@ -1276,7 +1159,7 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
           else if (holdsDollar(node.failedAs)) fail("STATE_KEY_RESERVED", ptrOf(path), `${path} (${node.label}): failedAs must not name an engine-owned "$" state key ("${node.failedAs}")`);
           else if (node.failedAs === node.as) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${node.label}): failedAs must differ from as: the map writes its results and its failed items under two keys`);
         } else if (node.failedAs !== undefined) fail("NODE_KEY_UNKNOWN", ptrOf(path), `${path} (${node.label}): failedAs is written only with onItemFailure "collect"`);
-        if (containsReportNode(node.body)) fail("STRUCTURE_INVALID", ptrOf(path), `${path} (${node.label}): a report node cannot live inside a map body — the report is the workflow's ONE terminal rendering (a mapped copy lands in the item results, never at state.report_markdown)`);
+        if (containsReportNode(node.body, routeBodies)) fail("STRUCTURE_INVALID", ptrOf(path), `${path} (${node.label}): a report node cannot live inside a map body — the report is the workflow's ONE terminal rendering (a mapped copy lands in the item results, never at state.report_markdown)`);
         if (!reachability) { walk(node.body, `${path}.body`, `${ptr}/body`); return; }
         {
           // Each item runs the body on the state before the map with `item` and `item_index`; past the map the state holds
@@ -1303,7 +1186,7 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
         return;
       case "parallel":
         if (!Array.isArray(node.branches) || node.branches.length < 2) fail("STRUCTURE_INVALID", ptrOf(path), `${path} (${node.label}): parallel needs at least two branches`);
-        if (containsReportNode(node)) fail("STRUCTURE_INVALID", ptrOf(path), `${path} (${node.label}): a report node cannot live inside a parallel branch — the report is rendered once, after every branch has landed`);
+        if (containsReportNode(node, routeBodies)) fail("STRUCTURE_INVALID", ptrOf(path), `${path} (${node.label}): a report node cannot live inside a parallel branch — the report is rendered once, after every branch has landed`);
         {
           const writers = new Map<string, number>();
           (node.branches || []).forEach((branch, i) => {
@@ -1330,7 +1213,7 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
       case "loop":
         if (!Number.isInteger(node.maxIters) || node.maxIters < 1) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${node.label}): maxIters must be an integer >= 1`);
         if (node.expect_iters !== undefined && (!Number.isInteger(node.expect_iters) || node.expect_iters < 1)) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${node.label}): expect_iters must be an integer >= 1`);
-        if (containsReportNode(node.body)) fail("STRUCTURE_INVALID", ptrOf(path), `${path} (${node.label}): a report node cannot live inside a loop body — the report is rendered once, after the record is final`);
+        if (containsReportNode(node.body, routeBodies)) fail("STRUCTURE_INVALID", ptrOf(path), `${path} (${node.label}): a report node cannot live inside a loop body — the report is rendered once, after the record is final`);
         checkPredicate(node.until, node.label, path, "until");
         {
           // `until` reads the state after the body: the keys before the loop plus every key the body writes.
@@ -1442,7 +1325,7 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
             if (!(typeof u?.gte === "number" && u.gte > 0 && u.gte <= 1)) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${label}): unsure.gte must be in (0, 1]`);
           }
         }
-        if (containsReportNode(node)) fail("STRUCTURE_INVALID", ptrOf(path), `${path} (${label}): a report node cannot live inside a route branch — the report is rendered once, after the record is final`);
+        if (containsReportNode(node, routeBodies)) fail("STRUCTURE_INVALID", ptrOf(path), `${path} (${label}): a report node cannot live inside a route branch — the report is rendered once, after the record is final`);
         if (node.as !== undefined && (typeof node.as !== "string" || !node.as.trim())) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${label}): as must be a state key when present`);
         checkRequires({ label, requires: node.requires }, path);
         // The route writes its choice under `as` (and a judged route its answers under `<as>$answers`) before the branch runs.
@@ -1487,7 +1370,7 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
         const steps = childSteps(child);
         if (!child || typeof child !== "object" || !steps || !steps.length) fail("STRUCTURE_INVALID", ptrOf(path), `${path} (${label}): the child workflow must contain a root node`);
         else {
-          if (containsReportNode(child.root)) fail("STRUCTURE_INVALID", ptrOf(path), `${path} (${label}): a child cannot render a report or deliver an artifact; the parent owns the terminal`);
+          if (containsReportNode(child.root, routeBodies)) fail("STRUCTURE_INVALID", ptrOf(path), `${path} (${label}): a child cannot render a report or deliver an artifact; the parent owns the terminal`);
           if (typeof child.input?.schemaId !== "string" || !Object.hasOwn(child.schemas, child.input.schemaId)) fail("WORKFLOW_FIELD_INVALID", `${ptrOf(path)}/workflow`, `${path} (${label}): the child must declare input.schemaId in its own schemas`);
           const validated = validateWorkflow(child, { executeCode: opts?.executeCode, inputKeys: Object.keys(node.input && typeof node.input === "object" ? node.input : {}), ...(opts?.tools ? { tools: opts.tools } : {}), ...(opts?.reservedNames ? { reservedNames: opts.reservedNames } : {}) });
           if (!validated.ok) for (const issue of validated.issues) fail(issue.code, `${ptr}/workflow${issue.path}`, `${path} (${label}) child: ${issue.message}`);
@@ -1577,48 +1460,7 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
     }
   };
   walk(workflow?.root, "root", "/root");
-  {
-    const countReports = (node: WorkflowNode | undefined): number => {
-      if (!node || typeof node !== "object") return 0;
-      if (node.node === "report" || node.node === "artifact") return 1;
-      if (node.node === "chain") return (node.steps || []).reduce((n, s) => n + countReports(s), 0);
-      if (node.node === "parallel") return (node.branches || []).reduce((n, b) => n + countReports(b), 0);
-      if (node.node === "map" || node.node === "loop") return countReports(node.body);
-      if (node.node === "route") return routeBodies(node).reduce((n, b) => n + countReports(b), 0);
-      return 0;
-    };
-    const total = countReports(workflow?.root);
-    if (total > 1) fail("STRUCTURE_INVALID", "/root", `root: at most ONE terminal node (report or artifact) — a second rendering overwrites the first at its fixed state key`);
-    else if (total === 1) {
-      const rootSteps = workflow?.root?.node === "chain" ? (workflow.root as Extract<WorkflowNode, { node: "chain" }>).steps || [] : [workflow?.root as WorkflowNode];
-      const lastStep = rootSteps[rootSteps.length - 1];
-      if (!lastStep || ((lastStep as WorkflowNode).node !== "report" && (lastStep as WorkflowNode).node !== "artifact")) {
-        fail("STRUCTURE_INVALID", "/root", `root: the terminal node (report or artifact) must be the LAST step of the root chain — rendered earlier it ships a record that later nodes still change`);
-      }
-    }
-  }
-  {
-    // Each placement with its pointer: one node object a TypeScript author placed twice is two nodes of the document.
-    const llmNodes: { node: LlmNode; ptr: string }[] = [];
-    const collect = (node: WorkflowNode, ptr: string): void => {
-      if (!node || typeof node !== "object") return;
-      if (node.node === "agent" || node.node === "decide" || node.node === "extract" || node.node === "report") llmNodes.push({ node, ptr });
-      if (node.node === "chain") (node.steps || []).forEach((step, i) => collect(step, `${ptr}/steps/${i}`));
-      if (node.node === "parallel") (node.branches || []).forEach((branch, i) => collect(branch, `${ptr}/branches/${i}`));
-      if (node.node === "map" || node.node === "loop") collect(node.body, `${ptr}/body`);
-      if (node.node === "route") for (const [name, branch] of Object.entries(node.branches || {})) if (branch?.body) collect(branch.body, `${ptr}/branches/${pointerKey(name)}/body`);
-    };
-    collect(workflow?.root, "/root");
-    if (llmNodes.some(({ node }) => node.node === "report")) {
-      for (const { node, ptr } of llmNodes) {
-        if (node.node === "report" || node.node === "agent") continue;
-        const properties = ((Object.hasOwn(workflow.schemas, node.out) ? workflow.schemas[node.out] : undefined) as { properties?: Record<string, unknown> } | undefined)?.properties;
-        if (properties && Object.prototype.hasOwnProperty.call(properties, "report_markdown")) {
-          fail("STRUCTURE_INVALID", ptr, `root (${node.label}): a ${node.node} node must not emit report_markdown — the report node owns the report; drop the field from schema "${node.out}"`);
-        }
-      }
-    }
-  }
+  checkTerminalRendering(workflow, routeBodies, pointerKey, fail);
   if (reachability && !reachability.unknowable && !mayEscalate && workflow?.output?.path) {
     const head = workflow.output.path.split(".")[0];
     if (!reached(head)) unreached("STATE_PATH_UNPRODUCED", "", `output: path "${workflow.output.path}" has no input or upstream producer; select the final node's as key (or label when as is omitted)`);

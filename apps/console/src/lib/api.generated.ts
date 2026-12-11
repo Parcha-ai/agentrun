@@ -945,7 +945,7 @@ export interface components {
     state: components["RunState"];
     poll_after_ms: number;
   };
-  Meter: "tokens" | "agent_time" | "browser_time" | "disk" | "tools" | "learning";
+  Meter: "tokens" | "agent_time" | "browser_time" | "disk" | "tools" | "learning" | "compute_time";
   NextAction: components["RequestAction"] | components["PersonAction"];
   PersonAction: {
     type: "person";

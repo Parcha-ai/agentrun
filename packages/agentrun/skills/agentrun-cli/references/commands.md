@@ -1136,9 +1136,9 @@ Route: `POST /workspace/archil/test`.
 
 Sign in to a server, with a device code when it offers one, else a token read from stdin, and keep the token with the server's address in the config file.
 
-Route: `GET /capabilities, then its device sign-in; else GET /agents?limit=1, to check a token from stdin`.
+Route: `GET /capabilities, then its device sign-in and GET /caller where it serves it; else GET /agents?limit=1, to check a token from stdin`.
 
-- `--to URL|cloud` (string, this CLI's own): the server, /v2 added when its address's path holds none; cloud is AgentRun cloud (AGENTRUN_CLOUD_URL, else https://api.agentrun.ai). When its capabilities offer a device sign-in, prints an address and a code to approve there, else reads the token from stdin
+- `--to URL|cloud` (string, this CLI's own): the server, /v2 added when its address's path holds none; cloud is AgentRun cloud (AGENTRUN_CLOUD_URL, else https://api.agentrun.ai). When its capabilities offer a device sign-in, prints an address and a code to approve there, opens it where a browser opens, and on success names the workspace signed in to; else reads the token from stdin
 - `--base-url URL` (string, this CLI's own): the server, /v2 added as for --to (default AGENTRUN_BASE_URL); the token from stdin, or on a terminal a device sign-in when the server offers one
 - `--share URL` (string, this CLI's own): a share host (agentrun share RUN --to URL publishes there): its token from stdin, checked at URL/r/v2/shares and kept in the config file's own share entry; the server's address and token stay as they are
 

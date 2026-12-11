@@ -25,7 +25,7 @@
 // is one of this server's own and a command there would run on the server itself, and none in Mode 2 on a region with no
 // serverless exec. runShellOf reads it off a setting before anything starts (the tool plane shows bash unavailable by
 // it), and the claim's runTools takes the same rule over the computer it started.
-import { noExecWords } from "../archil-settings.js";
+import { NO_SHELL_WORDS } from "../archil-settings.js";
 import { missingSettings, missingSettingsWords, type ProviderSettings } from "../computer-keys.js";
 import { hostToolDefs, type ShellPlace } from "@parcha/agentrun-kernel/kernel";
 import { asksSize, type BrowserFeatures, type BrowserFile, type BrowserSessionUsage, type BrowserSpec, type CallerImage, type ComputerClient, type ComputerSettingKind, connectOf, dialImages, dialVolumes, type GpuSpec, type Group, type HelloResult, imageChoice, imageChoicesOf, type KindCapabilities, type MountKind, type MountReadBack, type MountSpec, mountsOf, offerOf, type ProviderEntry, type Result, type SettingKindSpec, type SyncAsked, syncingClient } from "@parcha/agentrun-computer";
@@ -46,6 +46,7 @@ import { ArchilClaimRefused } from "./archil-claim.js";
 import { restartWith } from "../start-switches.js";
 import { stderrLog } from "./computer-intervals.js";
 import { isOwnWords, providerFailed, type ProviderTell } from "./provider-error-words.js";
+import { openStep } from "../open-steps.js";
 import { stepMarks, stepNow } from "../step-marks.js";
 
 /** The setting kind (what an agent is given, not a computer's capabilities().kind), a machine's kind and groups, and one
@@ -526,16 +527,15 @@ export const APART_SHELL_NOTES: Readonly<Record<Exclude<ShellPlace, "computer">,
  *  second one: the file tools always, bash with a shell, the five background tools on a computer. */
 export const hostToolsOf = (shell: ShellPlace): string[] => hostToolDefs({ maxExecS: 600, shell }).map((def) => def.name);
 
-/** The choice of no computer on a Mode 2 server whose Archil region `region` has no serverless exec (shellPlaceOf's
- *  `noExec`): no shell, why, and the fix, in place of SHELL_NOTES.none. */
-export const noExecShellNote = (region: string): string =>
-  `No computer on this server: the agent gets the file tools only, no shell, since ${noExecWords(region)}. Give it a sandbox computer (a box) to run bash, or leave bash out of its tools.`;
+/** The choice of no computer on a Mode 2 server whose Archil region has no serverless exec (shellPlaceOf's `noExec`):
+ *  no shell, why, and the fix, in place of SHELL_NOTES.none, in its owner's words, not the infrastructure's. */
+export const NO_EXEC_SHELL_NOTE = `No computer: the agent gets the file tools only, since ${NO_SHELL_WORDS}. Give it a sandbox computer to use bash, or leave bash out of its tools.`;
 
 /** A computer choice as an agent's settings show it: where its runs have their shell (runShellOf), the host tools that
  *  gives, and what it leaves out, in words (none for a computer that mounts the folder). */
 export function shellChoiceOf(setting: ComputerSetting, mode: 1 | 2, registry: Pick<KindRegistry, "SETTING_KINDS" | "servingRefusals" | "PROVIDERS">, noExec: string | undefined): { shell: ShellPlace; host_tools: string[]; shell_note?: string } {
   const shell = runShellOf(setting, mode, registry, noExec);
-  const note = (): string => (setting.kind !== "none" ? APART_SHELL_NOTES[shell as Exclude<ShellPlace, "computer">] : shell === "none" && mode === 2 && noExec !== undefined ? noExecShellNote(noExec) : SHELL_NOTES[shell as Exclude<ShellPlace, "computer">]);
+  const note = (): string => (setting.kind !== "none" ? APART_SHELL_NOTES[shell as Exclude<ShellPlace, "computer">] : shell === "none" && mode === 2 && noExec !== undefined ? NO_EXEC_SHELL_NOTE : SHELL_NOTES[shell as Exclude<ShellPlace, "computer">]);
   return { shell, host_tools: hostToolsOf(shell), ...(shell === "computer" ? {} : { shell_note: note() }) };
 }
 
@@ -758,6 +758,8 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         // in serve's words (notingStore); the computer's is sorted here.
         let diskSaid: string | undefined;
         const noted = notingStore(store, (words) => { diskSaid ??= words; });
+        // Open while it runs, for a runner's stall profile.
+        const open = openStep(told.runId, "computer.folder");
         try {
           const at = stepNow();
           held.folder = again ? await pullFolder(noted, own, signal) : await holdSynced(noted, own, stored!, signal);
@@ -768,6 +770,8 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
           const thrown = failure(error, lead, "claim-sync");
           if (!again && !isOwnWords(error) && UNANSWERED.has((error as { code?: unknown } | null)?.code)) unansweredPushes.add(thrown);
           throw thrown;
+        } finally {
+          open.close();
         }
       };
       // A sandbox the claim asks to start at the run's first call of it: its folder's steps run then (LazyStart), none now.
@@ -807,7 +811,7 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
           }
         }
         // Each sync a step mark (computer.sync), with the call that asked it.
-        const synced = syncOf(held, mark);
+        const synced = syncOf(held, mark, told.runId);
         sync = launched.lazy ? async (asked) => ((await unmade()) ? { ok: true, value: undefined } : synced(asked)) : synced;
       }
       const checked = mounts ? { ...check, ...(again ? { epoch: again.epoch } : {}), ...(folder === "sync" ? { sync: true as const } : {}) } : undefined;
