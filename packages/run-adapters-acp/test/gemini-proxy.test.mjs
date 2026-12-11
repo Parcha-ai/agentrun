@@ -1219,3 +1219,16 @@ test("agy's gateway counts a stopped request's input at LiteLLM's Gemini countTo
   assert.equal(geminiPolicy({ model: 'gemini-4-neon' }).countStoppedInput, geminiStoppedCounter);
   assert.equal(geminiPolicy({ model: 'gemini-4-neon', auth: 'x-goog-api-key' }).countStoppedInput, undefined);
 });
+
+test("a failed count of a stopped request's input fails no turn: only a generation endpoint's answer can be the turn's", async () => {
+  const { watchTurnFailures } = await import('@parcha/agentrun-harness-acp');
+  const halts = [];
+  const base = async () => new Response('{"error":{"code":404}}', { status: 404, headers: { 'content-type': 'application/json' } });
+  const watched = watchTurnFailures((reason) => halts.push(reason.message), base);
+  // The count carries the turn's contents and tools, as the turn's own request does.
+  const body = JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'hi' }] }], tools: [{ functionDeclarations: [{ name: 'f' }] }] });
+  await watched('https://gateway.invalid/v1beta/models/gemini-4-neon:countTokens', { method: 'POST', body });
+  assert.deepEqual(halts, [], 'a count that answered 404 halts nothing');
+  await watched('https://gateway.invalid/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse', { method: 'POST', body });
+  assert.equal(halts.length, 1, "the turn's own request that answered 404 still fails the turn");
+});

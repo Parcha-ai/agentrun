@@ -637,6 +637,14 @@ const NO_ANSWER_STATUS = 502;
  *  ends clean, does. A stream that began 200 and ends in an error event fails it (streamFailureOf). A fetch
  *  that throws counts as the proxy's 502, unless the proxy aborted it (a stall, which ends the turn itself, or agy gone).
  *  A refusal of the spent budget is the policy's (gatewayFinal) and is left to it. */
+/** Whether a fetch goes to a generation endpoint (`:generateContent`, `:streamGenerateContent`): only those can be the
+ *  turn's request. A count of a stopped request's input (geminiStoppedCounter, `:countTokens`) carries the turn's
+ *  contents and tools, but its answer is no turn's, and its failure fails no turn. */
+const generates = (input: string | URL | Request): boolean => {
+  const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+  return /:(?:streamGenerateContent|generateContent)(?:\?|$)/.test(url);
+};
+
 export function watchTurnFailures(halt: (reason: Error) => void, base: typeof fetch = fetch): typeof fetch {
   let failedInARow = 0;
   const failed = (status: number, how: TurnFailure = {}) => {
@@ -648,7 +656,7 @@ export function watchTurnFailures(halt: (reason: Error) => void, base: typeof fe
     let turn = false;
     try {
       const body = typeof init?.body === "string" ? (JSON.parse(init.body) as unknown) : undefined;
-      turn = isPlain(body) && answersTurn(body);
+      turn = generates(input) && isPlain(body) && answersTurn(body);
     } catch {
       turn = false;
     }
