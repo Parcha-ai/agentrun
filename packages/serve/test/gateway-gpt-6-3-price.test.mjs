@@ -1,7 +1,7 @@
 // GPT-6.3 Sol and Astra (local-models.ts ADDED_MODELS): pi-ai's catalog lists neither, so serve adds both, and a model
 // gateway serving one has its price from the first request: a capped run on it is let through the launch check
 // (unpricedModels, blockersOf) instead of refused with "has no price here". Astra is offered in the Model picker on
-// OpenAI's key; Sol (not launched) is offered nowhere, and neither is on OpenRouter's key, which does not list them yet.
+// OpenAI's key and OpenRouter's; Sol (not launched) is offered on neither.
 // No network: the gateway is a stand-in on loopback (fixtures/faux-gateway.mjs) and the keys are dummies.
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -57,8 +57,8 @@ test("catalogWindow: gpt-6.3's OpenAI catalog window through the gateway, never 
   for (const [id, named] of [["gpt-6.3-sol", undefined], ["gpt-6.3-astra", "openai"], ["openai/gpt-6.3-sol", undefined], ["gpt-6-3-astra", undefined]]) assert.equal(catalogWindow(catalog, id, named), 272_000, id);
 });
 
-test("the Model picker offers gpt-6.3-astra on OpenAI's key only, and gpt-6.3-sol nowhere, beside their GPT-6.2 siblings", async () => {
-  for (const [env, launched] of [[{ OPENAI_API_KEY: KEYS.OPENAI_API_KEY }, ["gpt-6.3-astra"]], [{ OPENROUTER_API_KEY: KEYS.OPENROUTER_API_KEY }, []]]) {
+test("the Model picker offers gpt-6.3-astra and never gpt-6.3-sol, on OpenAI's key and OpenRouter's, beside their GPT-6.2 siblings", async () => {
+  for (const [env, launched] of [[{ OPENAI_API_KEY: KEYS.OPENAI_API_KEY }, ["gpt-6.3-astra"]], [{ OPENROUTER_API_KEY: KEYS.OPENROUTER_API_KEY }, ["gpt-6.3-astra"]]]) {
     for (const harness of ["pi", "codex", "opencode"]) {
       const offered = await pickerCandidates(env, harness);
       const what = `${Object.keys(env)[0]} on ${harness}`;

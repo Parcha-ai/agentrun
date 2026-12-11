@@ -144,11 +144,10 @@ const GPT_6_3_ASTRA_PRICE = { input: 8, output: 40, cacheRead: 0.4, cacheWrite: 
  *  on the model gateway is priced at this row, the one entry the catalog lists under that id (model.ts catalogPrice).
  *
  *  GPT-6.3 Sol and Astra, on OpenAI's provider and OpenRouter's, so the model gateway serves either with a price in place,
- *  and a capped run on one is not refused for having none. A row is `unreleased` (priced, never offered) until its
- *  provider serves the model: Sol everywhere, as OpenAI has not launched it, and Astra on OpenRouter, which does not list
- *  it yet. Astra's price is OpenAI's published list; its window and output ceiling are GPT-6.2 Astra's, as OpenAI states
- *  the same ones for both (1.05M, priced higher above 272k input tokens; 128k out). Sol's are GPT-6.2 Sol's until OpenAI
- *  publishes its own.
+ *  and a capped run on one is not refused for having none. Sol's rows are `unreleased` (priced, never offered): OpenAI has
+ *  not launched it. Astra's price is OpenAI's published list, which OpenRouter lists too; its window and output ceiling
+ *  are GPT-6.2 Astra's, as OpenAI states the same ones for both (1.05M, priced higher above 272k input tokens; 128k out).
+ *  Sol's are GPT-6.2 Sol's until OpenAI publishes its own.
  *
  *  pi-ai 1.8.0 lists every other model this list held (GPT-6.2 Sol and Astra, Gemini 4 Neon, Carbon and Hydrogen, ERNIE
  *  5.5 Flash Preview free): its own entry stands for each, and Vertex's Gemini 4 price is set in PRICE_OVERRIDES. */
@@ -161,7 +160,7 @@ export const ADDED_MODELS: readonly { readonly provider: string; readonly id: st
   { provider: "openai", id: "gpt-6.3-sol", like: "gpt-6.2-sol", name: "GPT-6.3 Sol", input: ["text", "image"], contextWindow: 272_000, maxTokens: 128_000, cost: GPT_6_3_SOL_PRICE, mustReason: false, unreleased: true },
   { provider: "openai", id: "gpt-6.3-astra", like: "gpt-6.2-astra", name: "GPT-6.3 Astra", input: ["text", "image"], contextWindow: 272_000, maxTokens: 128_000, cost: GPT_6_3_ASTRA_PRICE, mustReason: false },
   { provider: "openrouter", id: "openai/gpt-6.3-sol", like: "openai/gpt-6.2-sol", name: "OpenAI: GPT-6.3 Sol", input: ["text", "image"], contextWindow: 1_050_000, maxTokens: 128_000, cost: GPT_6_3_SOL_PRICE, mustReason: false, unreleased: true },
-  { provider: "openrouter", id: "openai/gpt-6.3-astra", like: "openai/gpt-6.2-astra", name: "OpenAI: GPT-6.3 Astra", input: ["text", "image"], contextWindow: 1_050_000, maxTokens: 128_000, cost: GPT_6_3_ASTRA_PRICE, mustReason: false, unreleased: true },
+  { provider: "openrouter", id: "openai/gpt-6.3-astra", like: "openai/gpt-6.2-astra", name: "OpenAI: GPT-6.3 Astra", input: ["text", "image"], contextWindow: 1_050_000, maxTokens: 128_000, cost: GPT_6_3_ASTRA_PRICE, mustReason: false },
 ];
 
 /** Whether `provider`'s model `id` is an ADDED_MODELS row marked `unreleased`: in the catalog, so a run that names it (bare
