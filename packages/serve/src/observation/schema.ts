@@ -15,7 +15,8 @@ const usage = object({
   total_tokens: count,
   cache_hit_rate: { type: ["number", "null"], minimum: 0, maximum: 1 },
   overflow: { type: "boolean" },
-});
+  cost_usd: { type: "number", minimum: 0 },
+}, undefined, ["cost_usd"]);
 const connection = { enum: ["online", "offline", "disconnected"] };
 const activity = {
   enum: [

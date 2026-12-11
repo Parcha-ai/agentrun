@@ -5,6 +5,7 @@ from functools import lru_cache
 import hashlib
 import heapq
 import json
+import math
 import os
 from pathlib import Path
 import stat
@@ -197,33 +198,51 @@ def claude_record(db, line, candidate, since):
     saved = json.loads(prior[0]) if prior else {}
     previous = saved.get('counts', saved)
     baseline = saved.get('baseline', {})
+    prev_cost = saved.get('cost_usd')
+    base_cost = saved.get('baseline_cost_usd', 0.0)
     for field, value in previous.items():
         counts[field] = max(counts.get(field, 0), value)
     if counts['input_tokens'] + counts['output_tokens'] > MAX_COUNTER:
         return None
+    cost_val = record.get('costUSD') if isinstance(record.get('costUSD'), (int, float)) else (
+        record.get('total_cost_usd') if isinstance(record.get('total_cost_usd'), (int, float)) else None
+    )
+    reported_cost = (
+        round(float(cost_val), 8)
+        if cost_val is not None and not isinstance(cost_val, bool) and math.isfinite(float(cost_val)) and 0 <= float(cost_val) <= 100_000
+        else None
+    )
+    merged_cost = reported_cost
+    if prev_cost is not None:
+        merged_cost = max(merged_cost or 0.0, float(prev_cost))
     delta = {field: value - previous.get(field, 0) for field, value in counts.items()}
-    if not any(delta.values()):
+    delta_cost = round(max(0.0, merged_cost - float(prev_cost if prev_cost is not None else base_cost or 0.0)), 8) if merged_cost is not None else None
+    cost_changed = delta_cost is not None and (prev_cost is None or delta_cost > 0)
+    if not any(delta.values()) and not cost_changed:
         return None
     before_pairing = when.timestamp() < since
     if before_pairing and not saved.get('reported'):
-        baseline = counts
+        baseline = dict(counts)
+        base_cost = merged_cost or 0.0
     state = {'counts': counts, 'baseline': baseline, 'reported': bool(saved.get('reported')) or not before_pairing}
+    if merged_cost is not None:
+        state['cost_usd'] = merged_cost
+        state['baseline_cost_usd'] = base_cost
     db.execute('INSERT OR REPLACE INTO claude_requests VALUES (?,?,?)', (key, candidate.id, json.dumps(state)))
     if before_pairing:
         return None
     # A request that straddles enrollment may already have accrued input and
     # output. Absolute receipts cover only the part observed after consent.
     cumulative = {field: value - baseline.get(field, 0) for field, value in counts.items()}
-    if cumulative['input_tokens'] + cumulative['output_tokens'] == 0:
+    net_cost = round(max(0.0, merged_cost - float(base_cost or 0.0)), 8) if merged_cost is not None else None
+    if cumulative['input_tokens'] + cumulative['output_tokens'] == 0 and not (net_cost is not None and net_cost > 0):
         return None
     for reading in (delta, cumulative):
         if reading.get('cache_read_tokens', 0) + reading.get('cache_write_tokens', 0) > reading['input_tokens']:
             reading.pop('cache_read_tokens', None)
             reading.pop('cache_write_tokens', None)
-    cost_val = record.get('costUSD') if isinstance(record.get('costUSD'), (int, float)) else (
-        record.get('total_cost_usd') if isinstance(record.get('total_cost_usd'), (int, float)) else None
-    )
-    extra_cost = {'cost_usd': round(float(cost_val), 8)} if cost_val is not None and not isinstance(cost_val, bool) and 0 <= float(cost_val) <= 100_000 else {}
-    return {'record_key': key, 'request_usage': {'model': message['model'], **cumulative, **extra_cost},
+    req_cost = {'cost_usd': net_cost} if net_cost is not None else {}
+    delta_cost_field = {'cost_usd': delta_cost} if delta_cost is not None else {}
+    return {'record_key': key, 'request_usage': {'model': message['model'], **cumulative, **req_cost},
             'occurred_at': when.astimezone(timezone.utc).isoformat().replace('+00:00', 'Z'),
-            'usage': {'model': message['model'], **delta, **extra_cost}}
+            'usage': {'model': message['model'], **delta, **delta_cost_field}}
