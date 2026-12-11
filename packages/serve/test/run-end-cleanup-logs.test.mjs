@@ -6,7 +6,7 @@ import { ARCHIL_API_KEY_ROW, saveArchilSettings } from "../dist/archil-settings.
 import { launchBody } from "../dist/run-launch.js";
 import { putSealedKey } from "../dist/server-keys.js";
 import { startJanitor, sweepServerComputers } from "../dist/workspace/computer-janitor.js";
-import { readKept, writeKept } from "../dist/workspace/computer-kept.js";
+import { keptKeyOf, readKept } from "../dist/workspace/computer-kept.js";
 import { serverIdOf } from "../dist/workspace/agent-computer.js";
 import { runEndComputers } from "../dist/workspace/run-end-computers.js";
 import { archilControlFetch } from "./archil-control-fake.mjs";
@@ -38,7 +38,7 @@ test("run-end logs cut provider credentials and keep their cleanup outcomes", as
   await putSealedKey(store, sealKey, "BROWSERBASE_PROJECT_ID", "fixture-project");
   await putSealedKey(store, sealKey, ARCHIL_API_KEY_ROW, KEY);
   await saveArchilSettings(store, { region: "aws-us-east-1", s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" });
-  await writeKept(store.settings, RUN, { provider: "e2b", id: "kept", name: "kept", kind: "desktop", epoch, started: startedAt, until: clock.now + 1000, folder: "archil", disk: DISK });
+  await store.settings.put(keptKeyOf(RUN), { provider: "e2b", kind: "desktop", id: "kept", name: "kept", epoch, until: clock.now + 1000, started: startedAt, folder: "archil", disk: DISK });
   const archil = archilControlFetch({
     existing: [{ type: "token", identifier: "tok", nickname: `agentrun:${RUN}:${epoch}`, disk: DISK }],
     answer: ({ method, path }) => method === "DELETE" && path === `/api/disks/${DISK}/users/token`

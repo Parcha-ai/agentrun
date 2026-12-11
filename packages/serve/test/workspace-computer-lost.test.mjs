@@ -18,7 +18,7 @@ import { readBackOf } from "@parcha/agentrun-computer";
 import { putSealedKey } from "../dist/server-keys.js";
 import { accountOf, imageKey } from "../dist/image-builds.js";
 import { archilWorkspace, computerForClaim, localWorkspace, runKey } from "../dist/workspace/index.js";
-import { KEEP_MS, readKept, writeKept } from "../dist/workspace/computer-kept.js";
+import { KEEP_MS, keptKeyOf, readKept } from "../dist/workspace/computer-kept.js";
 import { bookedIn } from "../dist/paid-calls.js";
 import { runHands } from "../dist/workspace/run-tools.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -120,7 +120,7 @@ async function claim({ signal, runs, recreates, kept = false, synced, archil, ke
   const held = new Map();
   if (kept) {
     held.set("c0", fakeComputer(root));
-    await writeKept(store.settings, "run-1", { provider: "modal", kind: "sandbox", id: "c0", name: "c0", epoch: 2, until: Date.now() + KEEP_MS, folder: "archil", started: STARTED });
+    await store.settings.put(keptKeyOf("run-1"), { provider: "modal", kind: "sandbox", id: "c0", name: "c0", epoch: 2, until: Date.now() + KEEP_MS, started: STARTED, folder: "archil" });
   }
   const provider = {
     id: "fake",
