@@ -190,9 +190,9 @@ function windowsPaths(text: string): (readonly [number, number])[] {
 }
 const DECODED: Readonly<Record<string, string>> = { '"': '"', "\\": "\\", "/": "/", b: "\b", f: "\f", n: "\n", r: "\r", t: "\t" };
 
-/** One reading of a text: `text` is the decoded text passed to rules, with remaining escapes and control
- *  characters blanked except for tabs and line breaks. The held rule reads `source`, the text before that
- *  blanking. `depth` counts how many times the input was decoded; `escapes` records the spans of
+/** One reading of a text: `text` is the decoded text passed to rules. Every escape still in it is blanked, and every
+ *  control character except a tab or a line break reads as a blank. The held rule reads `source`, the text before
+ *  that blanking. `depth` counts how many times the input was decoded; `escapes` records the spans of
  *  the escapes it blanked (a backslash it left as a typed path's separator is no escape: a hit is never widened
  *  over it); `at` maps an offset in it to the input's (`at(text.length)` is the input's length). */
 export type View = {
@@ -1482,7 +1482,7 @@ function blankRuns(text: string, start: number, last: number): number {
 }
 
 /** Every place a form (one MIN_SECRET long or more, with no blank of its own) stands in `text` split by one run
- *  of blanks (a line wrapped, a space typed into it;: two runs are words, `alpha beta gamma`): the span from its
+ *  of blanks (a line wrapped, a space typed into it; two runs are words, `alpha beta gamma`): the span from its
  *  first character to its last, the blanks between included, so a cut over it takes the form whole. Each blank's
  *  offset is kept, not a copy of the text's: an offset in the text with its blanks taken out maps back by a
  *  search over them. */
@@ -1654,10 +1654,10 @@ const npmSet = (text: string): Hit[] => {
 /** An npm key's value: a slot code does not fill. */
 const npmAuth = (m: RegExpExecArray): Hit | undefined => flagValue(valueHit(m, 2, 3, m[1]!));
 
-/** NAME=value, as a shell or .env writes it: a key-shaped name or one of PASSWORD_NAMES. An upper-case name (an
- *  environment variable's) is cut whatever its value; any other (a keyword argument, `token=tok`) when its value
- *  is a quoted literal, or as its line's whole (`.properties`, `my.cnf`). Never after `?` or `&` (a URL's
- *  parameter: url-credential reads those) or `-` (a flag). */
+/** NAME=value, as a shell or .env writes it: a key-shaped name or one of PASSWORD_NAMES. An upper-case name's
+ *  value is cut whatever its shape, quoted or bare. For other names the value must be a quoted literal or the
+ *  whole value on its line (`.properties`, `my.cnf`). The placeholder check applies as it does for every label.
+ *  This rule skips names after `?` or `&` (url-credential reads those parameters) or `-` (a flag). */
 const ASSIGN = new RegExp(String.raw`(?<![A-Za-z0-9_$?&])([A-Za-z_][A-Za-z0-9_]{0,63})=(?!=)${VALUE}`, "gd");
 /** name = value, name: value, "name": "value" (TOML, INI, YAML, JSON, an object literal): the name may be quoted
  *  and hold a `-`. A quoted value is cut wherever it stands; a bare one runs to its line's end, and its slot is
@@ -1700,7 +1700,7 @@ const ENV_ASSIGN = new RegExp(String.raw`(?<![A-Za-z0-9_$.])(?:os\.environ|ENV|p
 const envAssign = (m: RegExpExecArray): Hit | undefined => {
   const name = m[2] ?? m[3]!;
   if (!secretName(name, m[7] === undefined)) return undefined;
-  // A bare name such as password in os.environ is a variable. Any other value is the
+  // A bare value that is a name, as in `os.environ["PGPASSWORD"] = password`, is a variable's. Any other value is the
   // environment's, as NAME=value's is (code: false): the code-shape guesses are read here, never after the value (a
   // JSON string's end and its object's `}` after it read as an entry's end).
   if (m[7] !== undefined && (codeName(m[7]) || referenceStart(m.input, m[7], m.indices![7]![1]))) return undefined;
@@ -1789,7 +1789,7 @@ const ENV_PREFIX_STATEMENT = /^(?:[ \t]{1,8}[A-Za-z_][A-Za-z0-9_]{0,63}=[^\s;&|]
 /** Whether the name=value at [at, end) is a shell's environment on its line: "command" when it prefixes a command
  *  or a shell's `&&`/`||` follows it, or a `;` does after a prompt, `env`, `sudo` or `export` (a slot code does
  *  not fill); "statement" when a `;` follows it with no such mark (code and shell statements share this form;
- *  code shapes remain references there); else undefined. */
+ *  code's shapes stay no value there); else undefined. */
 const commandEnv = (text: string, at: number, end: number, lines: LineBounds): "command" | "statement" | undefined => {
   const from = lines.start(at);
   const to = lines.end(end);
