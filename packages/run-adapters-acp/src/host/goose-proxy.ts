@@ -355,8 +355,8 @@ export function gooseProxy(options: GooseProxyOptions): AcpProxy {
       // The proxy stopped a request the provider sent nothing on for its stall bound: the turn ends in its words.
       onFinal: (message) => session.halt(new Error(message)),
       // The key is in Goose's environment, which every process of its user can read: the proxy checks that it comes from
-      // the Goose process (admit), never from its children. Logged only, unless the host's environment asks to enforce it
-      // (PEER_CHECK_ENV).
+      // the Goose process (admit), never from its children. Enforced, unless the host's environment asks for log only or
+      // off (PEER_CHECK_ENV).
       peers: { mode: peerModeOf(process.env), ...(session.runId !== undefined ? { session: session.runId } : {}) },
     }, randomBytes(32).toString("base64url"));
     return { env: { ANTHROPIC_HOST: proxy.url, ANTHROPIC_API_KEY: proxy.key }, close: () => proxy.close(), admit: (pid) => proxy.admitProcess(pid) };
