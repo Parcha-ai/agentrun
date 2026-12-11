@@ -7080,7 +7080,9 @@ were reached. Nothing is priced here, and nothing is rounded to a billing increm
   booking's (`not_booked`: an imported, native or SDK run, or a CLI run whose model requests went past its proxy). A
   host that bills in credits answers `credits` (`credits/1`) for a run it billed that way, with `credits_charged`,
   `credits_held` and `charge_state` beside it, as on the run's `cost`; this server bills in dollars and never does. A
-  learning run a follow-up opened again has lines (`runusage/6`; before, `reopened` and none): its job's and every
+  host whose booking settles after the run ends answers `settling` (`runusage/10`) for an ended run until it does, with
+  no lines and `total.usd` null beside what is known so far; this server's booking is final at the end, so it never
+  does. A learning run a follow-up opened again has lines (`runusage/6`; before, `reopened` and none): its job's and every
   follow-up turn's up to its latest end, each round's end-of-run turn left out. Each end's lines hold the last end's and
   what the follow-up added, so a reader that bills each end bills the difference.
 - `compute_time` (`runusage/4`): one line per computer provider and resource (`resource`: `vcpu`, `memory`, `gpu` with

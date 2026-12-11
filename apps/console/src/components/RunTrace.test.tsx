@@ -593,6 +593,9 @@ describe("the Dev tools tab", () => {
     act(() => root?.unmount());
     const credit = await open(TRACE_CLI, { readUsage: async () => ({ ...running, reason: "credits" as const, credits_charged: 43, credits_held: 3, charge_state: "held" as const }), view: "breakdown" });
     expect(credit.querySelector("section[aria-label='Where the cost went']")!.textContent).toContain("This run is billed in credits, so it has no dollar figure to split by line.");
+    act(() => root?.unmount());
+    const settling = await open(TRACE_CLI, { readUsage: async () => ({ ...running, ended_at: USAGE_CLI.ended_at, total: { usd: null, so_far_usd: 0, unpriced: 1 }, reason: "settling" as const }), view: "breakdown" });
+    expect(settling.querySelector("section[aria-label='Where the cost went']")!.textContent).toContain("The run has ended. Cost by line appears once its charges settle, within a few minutes.");
   });
 
   it("a usage read that fails leaves the trace's own split, and no error", async () => {

@@ -462,6 +462,7 @@ function lineParts(lines: readonly UsageLine[]) {
 /** Why a run has no usage lines, in one sentence. */
 const NO_LINES: Record<NonNullable<RunUsage["reason"]>, string> = {
   running: "Cost by line appears when the run ends.",
+  settling: "The run has ended. Cost by line appears once its charges settle, within a few minutes.",
   not_booked: "This run's cost is its harness's own figure, so it can't be split by line.",
   credits: "This run is billed in credits, so it has no dollar figure to split by line.",
 };

@@ -6893,7 +6893,7 @@ export type GetRunUsageResponse = {
     billable: boolean;
   }> | null;
   infra_usd: number | null;
-  reason: "running" | "not_booked" | "credits" | null;
+  reason: "running" | "settling" | "not_booked" | "credits" | null;
   credits_charged?: number;
   credits_held?: number;
   charge_state?: "held" | "settled" | "released" | null;

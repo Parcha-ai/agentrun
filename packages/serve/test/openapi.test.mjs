@@ -901,13 +901,23 @@ test("a run billed in credits is in the document as credits/1, for a host that b
   }
   assert.deepEqual(usage.properties.charge_state.enum, ["held", "settled", "released", null]);
   assert.ok(!usage.required.includes("charge_state"));
-  assert.deepEqual(usage.properties.reason.enum, ["running", "not_booked", "credits", null]);
-  const credit = { usd: null, basis: "charge", charge_state: "held", cap_usd: null, credits_charged: 43, credits_held: 3 };
+  assert.deepEqual(usage.properties.reason.enum, ["running", "settling", "not_booked", "credits", null]);
+  const credit ={ usd: null, basis: "charge", charge_state: "held", cap_usd: null, credits_charged: 43, credits_held: 3 };
   const dollar = { usd: 0.25, basis: "charge", charge_state: "settled", cap_usd: 1 };
   for (const answer of [credit, dollar]) assert.deepEqual(schemaProblems(doc, { $ref: "#/components/schemas/Cost" }, answer), [], JSON.stringify(answer));
   assert.notDeepEqual(schemaProblems(doc, { $ref: "#/components/schemas/Cost" }, { ...credit, credits_held: -1 }), [], "a negative figure is refused");
   const unbooked = { run_id: "01a00000-0000-7000-8000-000000000000", ended_at: "2026-01-01T00:00:00.000Z", currency: "USD", total: null, lines: null, browser_sessions: null, browser_sends: null, computer_intervals: null, infra_usd: null, reason: "not_booked" };
   for (const answer of [unbooked, { ...unbooked, reason: "credits", credits_charged: 43, credits_held: 3, charge_state: "held" }]) assert.deepEqual(schemaProblems(doc, usage, answer), [], JSON.stringify(answer));
+});
+
+test("an ended run whose booking a host has not settled yet reads `settling` (runusage/10): no lines, `total.usd` null beside what is known so far; this server never answers it", async (t) => {
+  const { baseUrl } = await serve(t);
+  const doc = await (await fetch(`${baseUrl}/openapi.json`)).json();
+  const usage = doc.paths["/runs/{run_id}/usage"].get.responses["200"].content["application/json"].schema;
+  assert.equal(usage.properties.reason["x-agentrun-serve"], "runusage/10");
+  assert.match(usage.properties.reason.description, /This server never answers `settling`/);
+  const settling = { run_id: "01a00000-0000-7000-8000-000000000000", ended_at: "2026-01-01T00:00:00.000Z", currency: "USD", total: { usd: null, so_far_usd: 0, unpriced: 1 }, lines: null, browser_sessions: null, browser_sends: null, computer_intervals: null, infra_usd: null, reason: "settling" };
+  assert.deepEqual(schemaProblems(doc, usage, settling), []);
 });
 
 test("what /usage and an agentic run's pause answer is in the document: the report's unpriced_runs, and 501 on pause and resume", async (t) => {
