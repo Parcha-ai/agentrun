@@ -107,6 +107,15 @@ type Connector = {
   receipts: Record<string, Receipt>;
   receipt_floor: number;
 };
+type ConnectorEdit<T> =
+  & { apply: (row: Connector) => T }
+  & (
+    | { kind: "re-enrol" | "rotate" | "revoke" }
+    | { kind: "select"; request: Record<string, unknown> }
+    | { kind: "heartbeat" | "ingest"; credential: string }
+  );
+type ConnectorSweep = { kind: "sweep"; scanned: Connector };
+
 export class ObservationError extends Error {
   constructor(
     readonly status: number,
@@ -330,10 +339,14 @@ export class Observations {
     if (!r) refuse(404, "connector_not_found");
     return r;
   }
+  private lifecycle(row: Connector) {
+    if (row.state === "revoked") return "revoked";
+    return Date.parse(row.credential_expires_at) <= this.now() ? "expired" : "active";
+  }
   private authorize(row: Connector, credential: string) {
     if (
       row.state !== "active" ||
-      Date.parse(row.credential_expires_at) <= this.now() ||
+      this.lifecycle(row) === "expired" ||
       !credential.startsWith("arc_") ||
       !timingSafeEqual(
         Buffer.from(hash(credential)),
@@ -349,21 +362,30 @@ export class Observations {
     if (!r) refuse(401, "connector_unauthorized");
     this.authorize(r, credential);
   }
-  private async change<T>(
-    connectorId: string,
-    edit: (row: Connector) => T,
-    credential?: string,
-  ): Promise<T> {
+  private change<T>(connectorId: string, event: ConnectorEdit<T>): Promise<T>;
+  private change(connectorId: string, event: ConnectorSweep): Promise<boolean>;
+  private async change<T>(connectorId: string, event: ConnectorEdit<T> | ConnectorSweep): Promise<T | boolean> {
     for (let tries = 0; tries < 30; tries++) {
-      const previous = await this.row(connectorId);
-      if (credential !== undefined) this.authorize(previous, credential);
+      const previous = tries === 0 && event.kind === "sweep" ? event.scanned : await this.row(connectorId);
+      if (event.kind === "heartbeat" || event.kind === "ingest") this.authorize(previous, event.credential);
       const next = structuredClone(previous);
-      const answer = edit(next);
+      if (event.kind === "re-enrol" && next.state !== "revoked")
+        refuse(409, "connector_reauthentication_required", { connector_id: connectorId });
+      if (event.kind === "select" && event.request.selections_revision !== next.selections_revision)
+        refuse(409, "connector_selection_revision_mismatch", { selections_revision: next.selections_revision });
+      const answer = event.kind === "sweep" ? pruneConnector(next, this.now()) : event.apply(next);
+      if (event.kind === "sweep" && answer === false) return false;
       next.updated_at = this.stamp();
       if (await this.store.settings.replaceIf(key(connectorId), previous, next))
         return answer;
     }
     return refuse(503, "connector_busy");
+  }
+  private connectionState(row: Connector) {
+    const state = this.lifecycle(row);
+    if (state === "revoked") return "disconnected";
+    if (state === "expired") return "offline";
+    return row.last_heartbeat_at && Date.parse(row.last_heartbeat_at) + OFFLINE > this.now() ? "online" : "offline";
   }
   private summary(row: Connector) {
     return {
@@ -386,15 +408,7 @@ export class Observations {
       receipt_count: Object.keys(row.receipts).length,
       receipt_capacity: MAX_RECEIPTS,
       storage_full: Object.keys(row.receipts).length >= MAX_RECEIPTS,
-      connection_state:
-        row.state === "revoked"
-          ? "disconnected"
-          : Date.parse(row.credential_expires_at) <= this.now()
-            ? "offline"
-            : row.last_heartbeat_at &&
-                Date.parse(row.last_heartbeat_at) + OFFLINE > this.now()
-              ? "online"
-              : "offline",
+      connection_state: this.connectionState(row),
     };
   }
   async register(input: unknown) {
@@ -451,9 +465,7 @@ export class Observations {
       // Re-enrollment is an owner grant. A revoked connector can adopt the newly approved
       // mode, but a concurrent active connection cannot be silently replaced. Keep its
       // receipts and history; fresh credentials and revision fence all previous uploads.
-      return this.change(connectorId, (row) => {
-        if (row.state !== "revoked")
-          refuse(409, "connector_reauthentication_required", { connector_id: connectorId });
+      return this.change(connectorId, { kind: "re-enrol", apply: (row) => {
         for (const s of selected) {
           const f = fingerprint(s);
           if (Object.hasOwn(row.source_bindings, s.source_id) && row.source_bindings[s.source_id] !== f)
@@ -477,7 +489,7 @@ export class Observations {
         row.state = "active";
         row.last_heartbeat_at = null;
         return { connector: this.summary(row), credential, credential_expires_at: row.credential_expires_at };
-      });
+      } });
     }
     const row: Connector = {
       id: connectorId,
@@ -524,7 +536,7 @@ export class Observations {
   }
   async rotate(connectorId: string) {
     const credential = "arc_" + randomBytes(48).toString("base64url");
-    return this.change(connectorId, (row) => {
+    return this.change(connectorId, { kind: "rotate", apply: (row) => {
       row.state = "active";
       row.credential_hash = hash(credential);
       row.credential_expires_at = new Date(this.now() + 90 * DAY).toISOString();
@@ -534,23 +546,19 @@ export class Observations {
         credential,
         credential_expires_at: row.credential_expires_at,
       };
-    });
+    } });
   }
   async revoke(connectorId: string) {
-    return this.change(connectorId, (row) => {
+    return this.change(connectorId, { kind: "revoke", apply: (row) => {
       row.state = "revoked";
       return this.summary(row);
-    });
+    } });
   }
   async select(connectorId: string, input: unknown) {
     const b = obj(input);
     exact(b, ["selections_revision", "selections"]);
     const selected = selections(b.selections);
-    return this.change(connectorId, (row) => {
-      if (b.selections_revision !== row.selections_revision)
-        refuse(409, "connector_selection_revision_mismatch", {
-          selections_revision: row.selections_revision,
-        });
+    return this.change(connectorId, { kind: "select", request: b, apply: (row) => {
       checkMode(row, selected);
       for (const s of selected) {
         const f = fingerprint(s);
@@ -573,7 +581,7 @@ export class Observations {
         row.selections_revision++;
       }
       return this.summary(row);
-    });
+    } });
   }
   async heartbeat(connectorId: string, credential: string, input: unknown) {
     const b = obj(input);
@@ -581,7 +589,7 @@ export class Observations {
     if (!safeInt(b.dropped_events ?? 0)) refuse(422, "connector_invalid");
     return this.change(
       connectorId,
-      (row) => {
+      { kind: "heartbeat", credential, apply: (row) => {
         row.last_heartbeat_at = this.stamp();
         row.dropped_events = Math.max(
           row.dropped_events,
@@ -593,8 +601,7 @@ export class Observations {
           selections: row.selections,
           heartbeat_interval_seconds: 30,
         };
-      },
-      credential,
+      } },
     );
   }
   async events(connectorId: string, credential: string, input: unknown) {
@@ -689,7 +696,7 @@ export class Observations {
   ) {
     return this.change(
       connectorId,
-      (row) => {
+      { kind: "ingest", credential, apply: (row) => {
         if (row.ingestion_mode !== mode)
           refuse(409, "connector_ingestion_mode_mismatch");
         if (row.selections_revision !== revision)
@@ -831,8 +838,7 @@ export class Observations {
         if (mode === "otlp" && events.length)
           row.last_heartbeat_at = this.stamp();
         return { accepted_event_ids: events.map((e) => e.event_id) };
-      },
-      credential,
+      } },
     );
   }
   async otlp(
@@ -958,24 +964,7 @@ export class Observations {
   async sweep() {
     let changed = 0;
     for (const scanned of await this.rows()) {
-      let settled = false;
-      for (let attempt = 0; attempt < 30; attempt++) {
-        const previous = attempt === 0 ? scanned : await this.row(scanned.id);
-        const next = structuredClone(previous);
-        if (!pruneConnector(next, this.now())) {
-          settled = true;
-          break;
-        }
-        next.updated_at = this.stamp();
-        if (
-          await this.store.settings.replaceIf(key(scanned.id), previous, next)
-        ) {
-          changed++;
-          settled = true;
-          break;
-        }
-      }
-      if (!settled) refuse(503, "connector_busy");
+      if (await this.change(scanned.id, { kind: "sweep", scanned })) changed++;
     }
     return { pruned_connectors: changed };
   }
