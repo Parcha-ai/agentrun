@@ -1,0 +1,192 @@
+import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { test } from "node:test";
+import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
+import { createModels } from "@earendil-works/pi-ai/models";
+import * as faux from "@earendil-works/pi-ai/providers/faux";
+import { createRegistry, Harness } from "@earendil-works/pi-durable";
+import { createBrowserExtension } from "@parcha/pi-browser/durable";
+import { createLiveView, liveViewProvider } from "@parcha/pi-browser/live-view";
+import { FakeBackend, fakeDriver, fixturePage } from "@parcha/pi-browser/testing";
+import { dropLiveViewer, liveViewerLink, putLiveViewer, sessionHandovers } from "../dist/browser-live.js";
+import { queued, storeOn } from "./store-helpers.mjs";
+
+const KEY = randomBytes(32);
+const START = "https://example.test/start";
+
+async function viewerRun(t, { fail = null, onStatus } = {}) {
+  const { store } = await storeOn(t);
+  await queued(store, "run-1");
+  const [claim] = await store.runs.claimMany("runner-a", 1, { leaseMs: 60_000 });
+  const backend = new FakeBackend({ start: START, pages: { [START]: fixturePage(START, "Start.") } });
+  const view = createLiveView({ hostOrigin: null, viewer: { html: "", js: "", css: "" } });
+  const calls = [];
+  const changes = [];
+  const browserProvider = liveViewProvider({
+    ...backend.provider,
+    async create(spec, signal) {
+      calls.push("create");
+      if (fail === 401 || fail === 403) {
+        const status = fail;
+        fail = null;
+        throw Object.assign(new Error("refused"), { status });
+      }
+      return backend.provider.create(spec, signal);
+    },
+    async status(ref, signal) {
+      calls.push("status");
+      return onStatus ? onStatus(ref) : backend.provider.status(ref, signal);
+    },
+    async release(ref, signal) {
+      calls.push(["release", view.known(ref.tag)]);
+      await backend.provider.release(ref, signal);
+    },
+  }, view);
+  const handovers = sessionHandovers({
+    put: (handover) => putLiveViewer(store, KEY, claim, handover),
+    drop: (tag) => dropLiveViewer(store, claim, tag),
+  });
+  let check = false;
+  const browser = createBrowserExtension({
+    provider: () => browserProvider,
+    driver: fakeDriver(backend),
+    evidence: { file: async () => null },
+    beforeCreate: async () => {
+      if (fail === "barrier") {
+        fail = null;
+        throw new Error("barrier refused");
+      }
+    },
+    onSession: async (row, change) => {
+      changes.push({ change, tag: row.session.tag, resourceId: row.session.resourceId, liveView: row.liveView, reason: row.session.releaseReason });
+      await handovers.changed(row, change);
+    },
+    tools: { browser_read: async (_args, port) => {
+      const ended = check ? await port.ended() : false;
+      if (!check) await port.session();
+      return { content: [{ type: "text", text: ended ? "ended" : "read" }] };
+    } },
+  });
+  const model = faux.fauxProvider({ models: [{ id: "faux-1" }] });
+  const models = createModels();
+  models.setProvider(model.provider);
+  const registry = createRegistry();
+  registry.install(browser.extension);
+  const harness = await Harness.open(store.journal(claim), { models, registry, onReport: () => {} }, ctx);
+  t.after(async () => {
+    await harness.close(ctx);
+    await browser.close();
+    await view.close();
+  });
+  const root = await harness.root(ctx, { agent: { model: { provider: "faux", modelId: "faux-1" } }, init: async (tx, id) => {
+    Object.assign(await tx.doc(browser.docs.Config, id), {
+      label: "run", run: "run-1", policy: { proxies: false, verified: false, captcha: false, geolocation: null, region: null, contextId: null, sessionTimeoutS: 1800, idleReleaseS: 0, batchTimeoutMs: 60_000 },
+    });
+  } });
+  await browser.reconcile(harness, () => true, ctx);
+  const turn = async (ended = false) => {
+    check = ended;
+    model.setResponses([
+      faux.fauxAssistantMessage([faux.fauxToolCall("browser_read", {})], { stopReason: "toolUse" }),
+      faux.fauxAssistantMessage([faux.fauxText("done")], { stopReason: "stop" }),
+    ]);
+    await (await root.submit({ type: "input", content: "check" }, ctx)).wait(ctx);
+  };
+  const release = async () => {
+    await browser.release(root, "close", ctx);
+    await browser.drain(harness, ctx);
+  };
+  const link = () => liveViewerLink(store, KEY, claim.runId, async () => true);
+  const reopen = async (tag, fullscreen) => {
+    await handovers.reopened(tag, fullscreen);
+    return link();
+  };
+  return { browserProvider, calls, changes, link, release, reopen, turn, view };
+}
+
+for (const fail of ["barrier", 401, 403]) {
+  test(`create failure ${fail} emits without a view and permits the next launch`, { timeout: 30_000 }, async (t) => {
+    const run = await viewerRun(t, { fail });
+    const unrelated = await run.view.open("unrelated", "ws://127.0.0.1:9/devtools/browser/test");
+    const standing = await run.reopen("unrelated", unrelated.fullscreen);
+    assert.ok(standing);
+    await run.turn();
+    assert.deepEqual(run.changes.map(({ change, resourceId, liveView, reason }) => [change, resourceId, liveView, reason]), [["released", null, null, "create_failed"]]);
+    assert.deepEqual(run.calls, fail === "barrier" ? [] : ["create"]);
+    assert.equal(run.view.tracked().sessions, 1, "the unrelated viewer remains the only open view");
+    assert.deepEqual(await run.link(), standing, "the failed create leaves the unrelated handover readable");
+    await run.turn();
+    assert.equal(run.changes.at(-1).change, "launched");
+    assert.ok(run.changes.at(-1).liveView, "the next launch can hand over a view");
+  });
+}
+
+test("explicit release closes the local viewer before calling the provider and notifying the host", { timeout: 30_000 }, async (t) => {
+  const run = await viewerRun(t);
+  await run.turn();
+  const [opened] = run.changes;
+  assert.ok(run.view.known(opened.tag));
+  assert.ok(await run.link());
+  await run.release();
+  assert.deepEqual(run.calls.filter(Array.isArray), [["release", null]]);
+  assert.deepEqual(run.changes.map(({ change, tag, resourceId }) => [change, tag, resourceId]), [["launched", opened.tag, opened.resourceId], ["released", opened.tag, opened.resourceId]]);
+  assert.equal(run.changes.at(-1).liveView, null);
+  assert.equal(await run.link(), undefined);
+});
+
+test("status loss reports the durable resource and leaves the local viewer open", { timeout: 30_000 }, async (t) => {
+  const run = await viewerRun(t, { onStatus: () => Promise.resolve("gone") });
+  await run.turn();
+  const [opened] = run.changes;
+  await run.turn(true);
+  assert.deepEqual(run.calls, ["create", "status"]);
+  assert.deepEqual(run.changes.at(-1), { change: "released", tag: opened.tag, resourceId: opened.resourceId, liveView: null, reason: "ended" });
+  assert.deepEqual(run.view.known(opened.tag), opened.liveView);
+  assert.equal(await run.link(), undefined);
+});
+
+async function replaceView(run, { tag, resourceId }) {
+  const ref = { id: resourceId, tag };
+  const first = await run.link();
+  assert.ok(first);
+  await run.browserProvider.release(ref);
+  const reopened = await run.browserProvider.liveView(ref);
+  assert.ok(reopened);
+  const replacement = await run.reopen(tag, reopened.fullscreen);
+  assert.ok(replacement);
+  assert.notDeepEqual(replacement, first);
+  return replacement;
+}
+
+test("terminal status read after replacement closes the replacement", { timeout: 30_000 }, async (t) => {
+  const run = await viewerRun(t, { onStatus: () => Promise.resolve("gone") });
+  await run.turn();
+  const [opened] = run.changes;
+  await replaceView(run, opened);
+  await run.turn(true);
+  assert.deepEqual(run.changes.at(-1), { change: "released", tag: opened.tag, resourceId: opened.resourceId, liveView: null, reason: "ended" });
+  assert.ok(run.view.known(opened.tag));
+  assert.equal(await run.link(), undefined, "the replacement was the viewer when this status check started");
+});
+
+test("a delayed terminal release leaves a replacement viewer for the same durable resource", { timeout: 30_000 }, async (t) => {
+  const entered = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  const run = await viewerRun(t, {
+    onStatus: () => { entered.resolve(); return finish.promise; },
+  });
+  await run.turn();
+  const [opened] = run.changes;
+  const ending = run.turn(true);
+  let replacement;
+  try {
+    await Promise.race([entered.promise, ending.then(() => assert.fail("the status check was never called"))]);
+    replacement = await replaceView(run, opened);
+  } finally {
+    finish.resolve("gone");
+    await ending;
+  }
+  assert.deepEqual(run.changes.at(-1), { change: "released", tag: opened.tag, resourceId: opened.resourceId, liveView: null, reason: "ended" });
+  assert.ok(run.view.known(opened.tag));
+  assert.deepEqual(await run.link(), replacement, "the older release must leave the replacement viewer readable");
+});
