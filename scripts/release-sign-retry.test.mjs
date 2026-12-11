@@ -91,12 +91,12 @@ test('release-prebuilt takes an attestation a re-run made: any attempt of the qu
   assert.deepEqual(await queueBundles({ repository: 'Parcha-ai/agentrun', run: 7, digest: 'a'.repeat(64), api }), [own]);
 });
 
-// A fake gh on PATH: `gh api` answers run.json for the run and jobs.json for its jobs (either may fail), and `gh run rerun` is
+// A fake gh on PATH: `gh api` answers archives-run.txt for the run and jobs.json for its jobs (either may fail), and `gh run rerun` is
 // recorded; anything else exits 9.
 const runStep = ({ run = {}, jobs, runFails = false, jobsFails = false, runId = '7' }) => {
   const dir = mkdtempSync(join(tmpdir(), 'release-sign-retry-'));
   try {
-    writeFileSync(join(dir, 'run.json'), JSON.stringify({ ...queueRun, status: 'completed', ...run }));
+    writeFileSync(join(dir, 'archives-run.txt'), JSON.stringify({ ...queueRun, status: 'completed', ...run }));
     writeFileSync(join(dir, 'jobs.json'), JSON.stringify({ jobs }));
     writeFileSync(join(dir, 'gh'), `#!/bin/bash
 echo "$*" >> "$FAKE_DIR/all"
@@ -104,7 +104,7 @@ if [ "$1" = api ]; then
   case "$2" in
     */attempts/1/jobs*) ${jobsFails ? 'echo "HTTP 502" >&2; exit 1' : 'cat "$FAKE_DIR/jobs.json"'} ;;
     */jobs*) exit 9 ;;
-    *) ${runFails ? 'echo "HTTP 502" >&2; exit 1' : 'cat "$FAKE_DIR/run.json"'} ;;
+    *) ${runFails ? 'echo "HTTP 502" >&2; exit 1' : 'cat "$FAKE_DIR/archives-run.txt"'} ;;
   esac
 elif [ "$1" = run ] && [ "$2" = rerun ]; then echo "$*" >> "$FAKE_DIR/calls"
 else exit 9; fi
