@@ -36,10 +36,12 @@ const KNOWN = migrationsIn().at(-1).version;
  *  LAST_UNMARKED and before. */
 const floorAt = (version) => Math.max(...migrationsIn().filter((m) => m.version <= version && (m.breaking || m.version <= LAST_UNMARKED)).map((m) => m.version));
 
-/** The later release's migration, one past this build's last: additive unless `breaking`. */
+/** The later release's migration, one past this build's last: additive unless `breaking`. A file after 0044 may not carry
+ *  the runners: breaking header (the migration policy refuses it), so a breaking one sets the ledger's runners_breaking
+ *  flag, which is all a floor reads, through Migration.breaking. */
 function later(breaking, version = KNOWN + 1) {
   const sql = breaking
-    ? `-- A later release's cleanup.\n-- runners: breaking\nCREATE TABLE skew_later_${version} (id TEXT COLLATE "C" PRIMARY KEY);\nUPDATE store_meta SET schema_version = ${version} WHERE singleton = 1;\n`
+    ? `-- A later release's cleanup.\nCREATE TABLE skew_later_${version} (id TEXT COLLATE "C" PRIMARY KEY);\nUPDATE store_meta SET schema_version = ${version} WHERE singleton = 1;\n`
     : `-- A later release's additive step.\nALTER TABLE runs ADD COLUMN IF NOT EXISTS skew_note_${version} TEXT COLLATE "C";\nUPDATE store_meta SET schema_version = ${version} WHERE singleton = 1;\n`;
   return { version, name: breaking ? "later_breaking" : "later_additive", sql, sha256: createHash("sha256").update(sql).digest("hex"), breaking };
 }

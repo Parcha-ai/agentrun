@@ -3,7 +3,9 @@ import { alterTable, breakingIn, clauses, identifier, relation, statements, type
 
 const remedy = {
   RUNNER_BREAKING: "Make the change additive or mark it with -- runners: breaking.",
-  CONSTRAINT_VALIDATION: "Mark with -- runners: breaking, add a named CHECK or FOREIGN KEY NOT VALID and register the table and constraint in VALIDATED_AT_OPEN for separate post-commit validation.",
+  COMPATIBLE_BREAKING: "Make the change additive: the previous release keeps running on the schema this file leaves, so split the change into steps across releases (CONTRIBUTING.md).",
+  RUNNERS_MARKER: "Remove -- runners: breaking: from 0045 on a migration works with the previous release, so it raises no runner floor. Make the change additive (CONTRIBUTING.md).",
+  CONSTRAINT_VALIDATION: "Add a named CHECK or FOREIGN KEY NOT VALID on the unqualified table, register the table and constraint in VALIDATED_AT_OPEN for validation after commit, and confirm in review that the previous release's writes satisfy it.",
   EXISTING_UNIQUE: "Defer existing-table UNIQUE until a concurrent index execution mode can verify the index before attachment.",
   TEXT_COLLATION: 'Declare each scalar TEXT column with COLLATE "C".',
   UNBOUNDED_UPDATE: "Use a resumable backfill at server open like backfillNativeCommandOwners, or a marked single batch of at most 1000 primary keys.",
@@ -88,7 +90,10 @@ function textWithoutC(clause: string[], type: number): boolean {
   return clause[type + 1] !== "collate" || clause[type + 2] !== '"C"';
 }
 
-function alter(action: string[], table: string, marked: boolean, checks: readonly Check[], rules: Set<Rule>) {
+// A CHECK or foreign key on an existing table needs no runner marker: it binds the previous release's writes as well, so
+// review confirms that those writes already satisfy it. NOT VALID keeps the ALTER to the catalog, and validateChecks
+// scans the rows after the migration's transaction commits.
+function alter(action: string[], table: string, checks: readonly Check[], rules: Set<Rule>) {
   if (action[0] === "validate" && action[1] === "constraint") rules.add("CONSTRAINT_VALIDATION");
   if (action[0] === "alter") {
     let i = action[1] === "column" ? 3 : 2;
@@ -103,17 +108,37 @@ function alter(action: string[], table: string, marked: boolean, checks: readonl
   if (!action.some((word) => ["check", "foreign", "references"].includes(word))) return;
   const registered = action[1] === "constraint" && ["check", "foreign"].includes(action[3]) &&
     checks.some((c) => c.table === table && c.name === identifier(action[2]));
-  if (!marked || !registered || action.slice(-2).join(" ") !== "not valid") rules.add("CONSTRAINT_VALIDATION");
+  if (!registered || action.slice(-2).join(" ") !== "not valid") rules.add("CONSTRAINT_VALIDATION");
 }
 
-function policy(statement: Statement, marked: boolean, checks: readonly Check[]) {
-  const words = statement.words.map((w) => w.startsWith('"') ? w : w.toLowerCase());
-  const rules = new Set<Rule>();
-  if (words[0] === "alter" && words[1] === "table") {
-    const { table, actions, qualified } = alterTable(words);
-    // validateChecks resolves a registered table in the configured store schema only.
-    for (const action of actions) alter(action, table, marked, qualified ? [] : checks, rules);
+const lower = (words: readonly string[]) => words.map((w) => w.startsWith('"') ? w : w.toLowerCase());
+
+function alterRules(words: string[], checks: readonly Check[], rules: Set<Rule>) {
+  const { table, actions, qualified } = alterTable(words);
+  // validateChecks resolves a registered table in the configured store schema only.
+  for (const action of actions) alter(action, table, qualified ? [] : checks, rules);
+}
+
+// A constraint is added again unharmed only from a body that finds it first (a DO block, as 0041's), so read each ALTER
+// TABLE in a dollar-quoted body, nested ones included, for the constraint rules. Its other statements need review.
+function bodyRules(bodies: readonly string[], checks: readonly Check[], rules: Set<Rule>) {
+  for (const nested of bodies.flatMap(statements)) {
+    const words = lower(nested.words);
+    for (const [i, word] of words.entries()) {
+      if (word !== "alter" || words[i + 1] !== "table") continue;
+      const found = new Set<Rule>();
+      alterRules(words.slice(i), checks, found);
+      for (const rule of found) if (rule === "CONSTRAINT_VALIDATION" || rule === "EXISTING_UNIQUE") rules.add(rule);
+    }
+    bodyRules(nested.bodies, checks, rules);
   }
+}
+
+function policy(statement: Statement, checks: readonly Check[]) {
+  const words = lower(statement.words);
+  const rules = new Set<Rule>();
+  if (words[0] === "alter" && words[1] === "table") alterRules(words, checks, rules);
+  bodyRules(statement.bodies, checks, rules);
   if (words[0] === "create") {
     const index = words[1] === "unique" ? 2 : 1;
     if (words[index] === "index") {
@@ -135,12 +160,17 @@ function policy(statement: Statement, marked: boolean, checks: readonly Check[])
   return rules;
 }
 
-export function findings(file: string, sql: string, version: number, marked: boolean, checkBreaking: boolean, checks: readonly Check[]): string[] {
+/** The policy's refusals of one migration file (or its check), each naming the file, the statement and the rule.
+ *  `compatible`: the file comes after LAST_BEFORE_COMPATIBLE, so it works with the previous release and may not carry
+ *  the runner marker; a breaking statement in it is refused whatever its header says. */
+export function findings(file: string, sql: string, version: number, marked: boolean, checkBreaking: boolean, checks: readonly Check[], compatible = false): string[] {
   const history = published.find(([v]) => v === version);
   const allowed = history && history[1] === createHash("sha256").update(sql).digest("hex") ? history.slice(2) : [];
-  return statements(sql).flatMap((statement, i) => {
-    const rules = policy(statement, marked, checks);
-    if (checkBreaking && !marked && breakingIn(statement).length) rules.add("RUNNER_BREAKING");
-    return [...rules].filter((rule) => !allowed.includes(rule)).map((rule) => `${file} statement ${i + 1} [${rule}] ${remedy[rule]}`);
-  });
+  const header = compatible && marked ? [`${file} leading comment [RUNNERS_MARKER] ${remedy.RUNNERS_MARKER}`] : [];
+  return [...header, ...statements(sql).flatMap((statement, i) => {
+    const rules = policy(statement, checks);
+    if (checkBreaking && (compatible || !marked) && breakingIn(statement).length) rules.add("RUNNER_BREAKING");
+    return [...rules].filter((rule) => !allowed.includes(rule))
+      .map((rule) => `${file} statement ${i + 1} [${rule}] ${remedy[rule === "RUNNER_BREAKING" && compatible ? "COMPATIBLE_BREAKING" : rule]}`);
+  })];
 }

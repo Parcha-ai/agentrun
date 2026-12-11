@@ -220,7 +220,8 @@ test("a server and a runner refuse a schema whose file k is not this build's tex
 
 test("a server refuses a schema a later release took past its runner floor (a breaking migration), as a runner does", ONLY, async (t) => {
   const { schema, sql } = await schemaFor(t);
-  await migrate(sql, schema, at, [...SHIPPED, migration(KNOWN + 1, "later_breaking", `-- runners: breaking\nCREATE TABLE later_breaking (id TEXT COLLATE "C" PRIMARY KEY);\n`)]);
+  // A file after 0044 may not carry the runners: breaking header, so the ledger's flag, which the floor reads, is set directly.
+  await migrate(sql, schema, at, [...SHIPPED, { ...migration(KNOWN + 1, "later_breaking", `CREATE TABLE later_breaking (id TEXT COLLATE "C" PRIMARY KEY);\n`), breaking: true }]);
   for (const env of [{}, { AGENTRUN_MIGRATE: "off" }]) {
     const said = [];
     await assert.rejects(openPostgresStore({ url: PG_URL, schema, env, warn: (words) => said.push(words) }), (error) => error instanceof SchemaVersionUnknown && error.found === KNOWN + 1 && error.known === KNOWN);

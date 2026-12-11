@@ -5,7 +5,8 @@
 // a column they never write made NOT NULL) fails their runs. Such a change lands in two releases: the additive half first,
 // and the destructive cleanup one release later, marked, which raises the runner floor.
 //
-// The migration policy also checks explicit constraint additions. Procedural bodies and dynamic SQL need review.
+// The migration policy also checks explicit constraint additions, and those an ALTER TABLE makes in a dollar-quoted body
+// (a DO block that finds the constraint first). Other procedural statements and dynamic SQL need review.
 
 /** One statement of a migration an earlier build's runner cannot run beside, and why. */
 export interface BreakingStatement {
@@ -17,6 +18,8 @@ export interface BreakingStatement {
 export interface Statement {
   readonly words: string[];
   readonly batched: boolean;
+  /** The text of each dollar-quoted body in it (a DO block's or a function's), which `words` reads as one string. */
+  readonly bodies: string[];
 }
 
 // Keep quoted identifiers as single tokens. Neither their punctuation nor anything in a string or
@@ -24,10 +27,12 @@ export interface Statement {
 export function statements(sql: string): Statement[] {
   const found: Statement[] = [];
   let words: string[] = [];
+  let bodies: string[] = [];
   let batched = false;
   function finish() {
-    if (words.length) found.push({ words, batched });
+    if (words.length) found.push({ words, batched, bodies });
     words = [];
+    bodies = [];
     batched = false;
   }
   const token = /\s+|--[^\r\n]*|\/\*|\$(?:[a-z_]\w*)?\$|"(?:[^"]|"")*"|e'(?:\\[\s\S]|''|[^'\\])*'|'(?:''|[^'])*'|[a-z_\u0080-\uffff][\w$\u0080-\uffff]*|\d+|./giy;
@@ -52,6 +57,7 @@ export function statements(sql: string): Statement[] {
       if (!depth) token.lastIndex = delimiter.lastIndex;
     } else if (word.startsWith("$") && word.length > 1) {
       const end = sql.indexOf(word, token.lastIndex);
+      bodies.push(sql.slice(token.lastIndex, end < 0 ? sql.length : end));
       token.lastIndex = end < 0 ? sql.length : end + word.length;
       words.push("''");
     } else if (word.endsWith("'")) words.push("''");

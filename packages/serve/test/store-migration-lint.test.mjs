@@ -86,10 +86,12 @@ test("the lint finds a drop, a rename, a type change, a column made NOT NULL and
 test("qualified tables still require the breaking marker when ADD omits COLUMN", () => {
   for (const table of ["agentrun.runs", 'IF EXISTS ONLY "my schema" . "runs"', "runs *"]) {
     const sql = `ALTER TABLE ${table} ADD attempt BIGINT NOT NULL`;
-    const lint = (sql) => migrationFindings([{ version: 50, name: "attempt", sql }]);
+    const lint = (sql, version = 50) => migrationFindings([{ version, name: "attempt", sql }]);
     assert.match(lint(sql)[0] ?? "", /0050_attempt.sql statement 1 .*RUNNER_BREAKING/, table);
     assert.deepEqual(lint(sql + " DEFAULT 0"), []);
-    assert.deepEqual(lint(`${RUNNERS_BREAKING}\n${sql}`), []);
+    // The marker admits it up to 0044 only: after, the file works with the previous release.
+    assert.deepEqual(lint(`${RUNNERS_BREAKING}\n${sql}`, 44), []);
+    assert.match(lint(`${RUNNERS_BREAKING}\n${sql}`).join(" "), /RUNNERS_MARKER.*statement 1 .*RUNNER_BREAKING/, table);
   }
 });
 

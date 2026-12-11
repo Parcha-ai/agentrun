@@ -13,7 +13,8 @@
 // that an earlier build's runner cannot run beside (it drops or renames something, changes a column's type, makes a
 // column NOT NULL, adds one NOT NULL without a default) says so on a line of its leading comment, RUNNERS_BREAKING, and
 // the server records it (schema_migrations.runners_breaking): the floor rises to its version. migration-lint.ts finds such
-// statements, and both startup and CI refuse an unmarked breaking migration past LAST_UNMARKED.
+// statements, and both startup and CI refuse an unmarked breaking migration past LAST_UNMARKED. Past
+// LAST_BEFORE_COMPATIBLE they refuse the header and every breaking statement: those files work with the previous release.
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import type pg from "pg";
@@ -57,7 +58,8 @@ export const LAST_UNMARKED = 22;
 
 /** The newest migration written before the rule that every migration works with the release before it (CONTRIBUTING.md):
  *  one up to it may break that release's server or runners, which stop before it is applied (the server did, its owner
- *  lock held by the new one). From the next on, the release before keeps serving while one is applied. */
+ *  lock held by the new one). From the next on, the release before keeps serving while one is applied, and the migration
+ *  policy refuses RUNNERS_BREAKING and every breaking statement in such a file. */
 export const LAST_BEFORE_COMPATIBLE = 44;
 
 /** Whether `sql`'s leading comment (its first lines, each a `--` comment or blank) holds RUNNERS_BREAKING. */
@@ -81,7 +83,7 @@ export function migrationFindings(migrations: readonly Migration[]) {
     const marked = marksBreaking(m.sql) && m.breaking !== false;
     return [
       ...m.check ? findings(file.replace(/\.sql$/, ".check.sql"), m.check, 0, false, true, VALIDATED_AT_OPEN) : [],
-      ...findings(file, m.sql, m.version, marked, m.version > LAST_UNMARKED, VALIDATED_AT_OPEN),
+      ...findings(file, m.sql, m.version, marked, m.version > LAST_UNMARKED, VALIDATED_AT_OPEN, m.version > LAST_BEFORE_COMPATIBLE),
     ];
   });
 }

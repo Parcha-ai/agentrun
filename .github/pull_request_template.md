@@ -20,3 +20,4 @@ needs no database restore.
 - [ ] Works with the previous release: its server and runners read and write the schema this file leaves
 - [ ] No drop, rename, column type change, NOT NULL without a default, or rewrite of existing data
 - [ ] No `-- runners: breaking` header
+- [ ] A new CHECK or foreign key on an existing table is named, added `NOT VALID` and registered in `VALIDATED_AT_OPEN`, and the previous release's writes already satisfy it (say how you checked; the reviewer confirms)
