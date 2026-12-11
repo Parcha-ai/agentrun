@@ -60,6 +60,21 @@ type ResultBlock = { type?: string; tool_use_id?: string; is_error?: boolean; co
 
 /** The CLI's own refusal of a call, before any hook or tool server sees it (a tool the session doesn't have, say). */
 const CLI_REFUSAL = /<tool_use_error>([\s\S]*?)<\/tool_use_error>/;
+
+/** The CLI's envelope for a failed API request: `API Error: <status>`, alone or after its sign-in words. */
+const API_STATUS = /\bAPI Error: \d{3}\b/;
+
+/**
+ * A failed turn's words with the HTTP status its last API request failed with (the result's `api_error_status`, 400 to
+ * 599), in the CLI's own envelope at their start: `API Error: 404 There's an issue with the selected model (…)`. The CLI
+ * words some failures with no status at all (a 404 for the model is "There's an issue with the selected model"), so a
+ * reader of the turn's error (serve's providerStatus) could not tell the model's provider failed it. Words that already
+ * carry the envelope, and a turn with no such status, are kept as they are.
+ */
+export function withApiStatus(said: string, status: unknown): string {
+  if (typeof status !== 'number' || !Number.isInteger(status) || status < 400 || status > 599 || API_STATUS.test(said)) return said;
+  return `API Error: ${status} ${said}`;
+}
 // The SDK's message union, structurally (the SDK is a peer dependency).
 type SdkMessage = { type: string; subtype?: string; parent_tool_use_id?: string | null; [k: string]: unknown };
 
@@ -146,7 +161,8 @@ export class TranscriptBuilder {
     if (m.type === 'result') {
       const isError = m.is_error === true || m.subtype !== 'success';
       const errors = Array.isArray(m.errors) ? (m.errors as unknown[]).map(String) : [];
-      const error = isError ? (typeof m.result === 'string' && m.result) || errors.join('; ') || String(m.subtype) : undefined;
+      const said = isError ? (typeof m.result === 'string' && m.result) || errors.join('; ') || String(m.subtype) : undefined;
+      const error = said === undefined ? undefined : withApiStatus(said, m.api_error_status);
       const consumed = Array.isArray(m.user_message_uuids)
         ? (m.user_message_uuids as unknown[]).map(String)
         : typeof m.user_message_uuid === 'string'

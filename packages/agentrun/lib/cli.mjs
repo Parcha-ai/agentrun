@@ -57,9 +57,14 @@ export function words(argv) {
   return found;
 }
 
-const HELP = () => {
+/** Every command: `keep` (served's) narrows the list to the ones the named server serves, and `note` says what it left
+ *  out or why it could not tell. */
+const HELP = ({ keep = () => true, note } = {}) => {
   const groups = new Map();
-  for (const { command, summary } of [...COMMANDS, WAIT, ...LOCAL]) groups.set(command[0], command.length === 1 ? [summary] : [...(groups.get(command[0]) ?? []), command[1]].sort());
+  for (const entry of [...COMMANDS, WAIT, ...LOCAL].filter(keep)) {
+    const { command, summary } = entry;
+    groups.set(command[0], command.length === 1 ? [summary] : [...(groups.get(command[0]) ?? []), command[1]].sort());
+  }
   const width = Math.max(...[...groups.keys()].map((noun) => noun.length));
   return [
     "Usage: npx @parcha/agentrun <command> [args] [--base-url URL] [--data DIR]",
@@ -67,10 +72,15 @@ const HELP = () => {
     "Commands (agentrun <command> --help for a command's arguments):",
     ...[...groups].map(([noun, verbs]) => `  ${noun.padEnd(width)}  ${verbs.join(", ")}`),
     `  ${"api".padEnd(width)}  METHOD PATH [${BODY}] [--header 'NAME: VALUE'], any route, PATH under the base URL (/agents)`,
+    ...(note ? ["", note] : []),
     "",
     "Any other NAME, when it comes first: agentrun NAME [args] runs the program agentrun-NAME from an absolute folder of",
     "PATH with the rest of the arguments and passes on its exit code, as git runs git-NAME; a tool adds a command by",
     "installing agentrun-NAME.",
+    "",
+    "With a server named by --base-url, AGENTRUN_BASE_URL or a sign-in, help lists only the commands that server serves,",
+    "read from its GET /openapi.json (AgentRun cloud serves fewer than a server of your own); agentrun help --all lists",
+    "every command.",
     "",
     "The server: --base-url, else AGENTRUN_BASE_URL, else base_url in $XDG_CONFIG_HOME/agentrun/config.json, else the",
     "server started on this machine with the data directory (--data, default ~/.agentrun); /v2 is added to an address",
@@ -93,6 +103,44 @@ const HELP = () => {
     "the timeline's pages as they come, one JSON object per line, until the run ends: 0 completed, 1 failed or cancelled.",
   ].join("\n");
 };
+
+/** How long help waits for the named server's document before it lists every command. */
+const SERVED_MS = 5_000;
+
+/** The commands the server a command would talk to serves, for help: `{ keep, note }`, keep true for a command whose
+ *  operation the server's own document (GET /openapi.json, which answers anyone) holds and does not mark
+ *  x-agentrun-serve-unsupported, and for a command with no operation of its own. Only a server named by --base-url,
+ *  AGENTRUN_BASE_URL or a sign-in is read, and no token is sent; for the server on this machine, `--all`, or a setting
+ *  that cannot be read, every command is kept. A document not read keeps every command too, its note saying why. */
+async function served(argv, env) {
+  const values = parseArgs({ args: argv, options: { ...GLOBAL, all: { type: "boolean" } }, allowPositionals: true, strict: false }).values;
+  if (values.all === true) return {};
+  let base;
+  try {
+    const named = namedOf(values, env, configOf(env));
+    base = named && checkedBase(named.given);
+  } catch {
+    return {};
+  }
+  if (!base) return {};
+  const all = "agentrun help --all lists every command.";
+  let doc;
+  try {
+    const response = await fetch(`${base}/openapi.json`, { headers: { accept: "application/json", "user-agent": CLI_USER_AGENT }, signal: AbortSignal.timeout(SERVED_MS) });
+    if (!response.ok) return { note: `Every command is listed: the server at ${base} did not give its commands (GET /openapi.json answered ${response.status}).` };
+    doc = await response.json();
+  } catch (error) {
+    return { note: `Every command is listed: the server at ${base} did not give its commands (${error?.cause?.code ?? error?.name}).` };
+  }
+  const ops = new Set();
+  for (const item of Object.values(doc?.paths ?? {})) {
+    for (const op of Object.values(item ?? {})) if (typeof op?.operationId === "string" && !op["x-agentrun-serve-unsupported"]) ops.add(op.operationId);
+  }
+  if (!ops.size) return { note: `Every command is listed: the server at ${base} answered GET /openapi.json with no operations.` };
+  const keep = (entry) => typeof entry.operationId !== "string" || ops.has(entry.operationId);
+  const hidden = [...COMMANDS, ...LOCAL].filter((entry) => !keep(entry)).length;
+  return { keep, note: hidden ? `${hidden} command${hidden === 1 ? " is" : "s are"} not listed: the server at ${base} does not serve ${hidden === 1 ? "it" : "them"} (its /openapi.json). ${all}` : undefined };
+}
 
 const usageOf = (entry) => `agentrun ${entry.command.join(" ")}${entry.pathParams.map((name) => ` ${name.toUpperCase()}`).join("")}`;
 const helpOf = (entry, flags) => {
@@ -126,7 +174,7 @@ function commandHelp(entry) {
   return entry.example === undefined ? help : `${help}\n\nExample:\n  ${usageOf(entry)} --body '${JSON.stringify(entry.example).replace(/'/g, "'\\''")}'`;
 }
 
-const nounHelp = (noun, entries) => [`Usage: agentrun ${noun} <verb> [args]`, "", ...entries.map((entry) => `  ${usageOf(entry).padEnd(40)}  ${entry.summary}`)].join("\n");
+const nounHelp = (noun, entries, { keep = () => true, note } = {}) => [`Usage: agentrun ${noun} <verb> [args]`, "", ...entries.filter(keep).map((entry) => `  ${usageOf(entry).padEnd(40)}  ${entry.summary}`), ...(note ? ["", note] : [])].join("\n");
 
 /** `file`'s JSON, or undefined when there is none. Never its text in a message: it may hold a key. */
 function readJson(file, text) {
@@ -194,13 +242,29 @@ function localToken({ data, record, env }) {
 
 /** Where the request goes and the token it carries. A token goes only with the address it came with: the local
  *  server's own token is never sent to another server. The local token is localToken's. */
-function targetOf(values, env) {
-  const data = resolve(values.data ?? join(homedir(), ".agentrun"));
+/** The CLI config file and what it holds: `{}` when there is none, refused (exit 4) when it is not a CLI config. */
+function configOf(env) {
   const configFile = join(env.XDG_CONFIG_HOME || join(homedir(), ".config"), "agentrun", "config.json");
   const config = readJson(configFile, privateFile(configFile)) ?? {};
   if (["base_url", "api_key"].some((field) => config[field] !== undefined && typeof config[field] !== "string")) {
     throw new Exit(4, `${configFile} is not a CLI config (base_url and api_key, when there, are strings); refusing it.`);
   }
+  return { configFile, config };
+}
+
+/** The setting that names the server's address (--base-url, else AGENTRUN_BASE_URL, else the config's base_url), its
+ *  value, and how to name another with it: what a refusal points at. Undefined when none does: the server on this
+ *  machine. */
+function namedOf(values, env, { configFile, config }) {
+  if (values["base-url"] !== undefined) return { setting: "--base-url", given: values["base-url"], fix: "pass --base-url the server's address" };
+  if (env.AGENTRUN_BASE_URL !== undefined) return { setting: "AGENTRUN_BASE_URL", given: env.AGENTRUN_BASE_URL, fix: "set AGENTRUN_BASE_URL to the server's address" };
+  if (config.base_url !== undefined) return { setting: `base_url in ${configFile}`, given: config.base_url, fix: "sign in to the right server with `agentrun login --to URL`" };
+  return undefined;
+}
+
+function targetOf(values, env) {
+  const data = resolve(values.data ?? join(homedir(), ".agentrun"));
+  const { configFile, config } = configOf(env);
   const recordFile = join(data, ".server.json");
   const record = readJson(recordFile, privateFile(recordFile));
   // A record whose base_url baseOf refuses is refused as a malformed one is, exit 4: the file is wrong, not the usage.
@@ -209,12 +273,8 @@ function targetOf(values, env) {
   }
   const stale = record && `The server recorded in ${recordFile} (pid ${record.pid}) is not running; start it with \`npx @parcha/agentrun\` or set AGENTRUN_BASE_URL.`;
   const local = baseOf(record?.base_url ?? DEFAULT_BASE_URL, `base_url in ${recordFile}`);
-  // The setting that names the address, and how to name another with it: what a refusal points at.
-  const named = values["base-url"] !== undefined ? { setting: "--base-url", fix: "pass --base-url the server's address" }
-    : env.AGENTRUN_BASE_URL !== undefined ? { setting: "AGENTRUN_BASE_URL", fix: "set AGENTRUN_BASE_URL to the server's address" }
-    : config.base_url !== undefined ? { setting: `base_url in ${configFile}`, fix: "sign in to the right server with `agentrun login --to URL`" }
-    : undefined;
-  const base = named ? baseOf(values["base-url"] ?? env.AGENTRUN_BASE_URL ?? config.base_url, named.setting) : local;
+  const named = namedOf(values, env, { configFile, config });
+  const base = named ? baseOf(named.given, named.setting) : local;
   // The config's token goes only to the API base its address names, by the same rule: kept with or without /v2, the
   // same server. apiBase changes no origin, so a token never reaches another one.
   let token = env.AGENTRUN_API_KEY || (config.base_url && base === apiBase(config.base_url) ? config.api_key : undefined);
@@ -1028,7 +1088,7 @@ export function external(file, args, env, io, platform = process.platform) {
 
 async function run(argv, env, io) {
   const [noun, verb] = words(argv);
-  if (noun === undefined || noun === "help") return io.stdout.write(`${HELP()}\n`), 0;
+  if (noun === undefined || noun === "help") return io.stdout.write(`${HELP(await served(argv, env))}\n`), 0;
   if (noun === "api") return api(argv, env, io);
   if (noun === WAIT.command[0] && verb === WAIT.command[1]) return wait(argv, env, io);
   // A command's own verb first (deploy rollback), then the command of one word (deploy, its verb being its argument).
@@ -1044,7 +1104,7 @@ async function run(argv, env, io) {
   }
   const entry = entries.find((e) => e.command.length === 1 || e.command[1] === verb);
   if (entry) return command(entry, argv, env, io);
-  if (verb === undefined) return io.stdout.write(`${nounHelp(noun, listed)}\n`), 0;
+  if (verb === undefined) return io.stdout.write(`${nounHelp(noun, listed, await served(argv, env))}\n`), 0;
   throw usageError(`agentrun ${noun} has no verb ${verb}.\n\n${nounHelp(noun, listed)}`);
 }
 
