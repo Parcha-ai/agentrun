@@ -16,8 +16,10 @@ from .adapters import observe
 from .harnesses import ALL_HARNESSES, EXTRA_HARNESSES
 from .network import APIError, request
 from .queue import Queue, destination
+from .replies import execute_reply
 from .learning_association import discover_learning
 from .session_details import secret_values
+from .setup_capture import capture_setup
 
 
 def lock(directory):
@@ -73,12 +75,14 @@ def tick(state, queue, stopping=None):
             queue.usage_cost_enabled = usage.get('cost_usd') is True or capabilities.get('usage_cost') is True or capabilities.get('session_details') is True
             queue.session_labels_enabled = capabilities.get('session_labels') is True
             queue.session_details_enabled = capabilities.get('session_details') is True
+            queue.commands_enabled = capabilities.get('commands') is True or capabilities.get('session_replies') is True
             queue.learning_associations_enabled = (capabilities.get('cli_learning') or {}).get('session_association') is True
         except (APIError, OSError):
             queue.usage_harnesses = set()
             queue.usage_cost_enabled = False
             queue.session_labels_enabled = False
             queue.session_details_enabled = False
+            queue.commands_enabled = False
             queue.learning_associations_enabled = False
         queue.usage_capability_checked_at = time.monotonic()
     try:
@@ -131,6 +135,20 @@ def tick(state, queue, stopping=None):
     candidates = observe(state, stopping=stopping, usage_since=usage_since)
     learning_reports = {}
     detail_sessions = []
+    session_locations = {}
+    for candidate in candidates:
+        native_id = getattr(candidate, "native_id", None)
+        project_path = getattr(candidate, "project_path", None)
+        usage_path = getattr(candidate, "usage_path", None)
+        if native_id and (project_path or usage_path):
+            session_locations[candidate.id] = {
+                "harness": candidate.harness,
+                "native_id": native_id,
+                "project_path": project_path,
+                "usage_path": usage_path,
+                "model": getattr(candidate, "model", None),
+                "display_name": getattr(candidate, "display_name", None),
+            }
     if getattr(queue, 'learning_associations_enabled', False):
         cache = {}
         for candidate in candidates:
@@ -138,7 +156,7 @@ def tick(state, queue, stopping=None):
                 return "observation_stopped"
             learning_reports[candidate.id] = discover_learning(candidate, api_origin, cache)
 
-    def enqueue(_latest):
+    def enqueue(latest):
         # A failed session can still have final counters since its last poll.
         # Keep reading its checkpointed tail while selected, under the same
         # 32 MiB rotating budget as the loaded sessions.
@@ -173,6 +191,14 @@ def tick(state, queue, stopping=None):
                 if candidate.id in learning_reports:
                     options.update(cli_learning=learning_reports[candidate.id], connector_id=epoch['connector_id'])
                 queue.observe(source["source_id"], candidate, **options)
+        if session_locations:
+            merged = dict(latest.get("session_locations", {}))
+            merged.update(session_locations)
+            if len(merged) > 512:
+                for stale_key in list(merged.keys())[:-512]:
+                    merged.pop(stale_key, None)
+            if merged != latest.get("session_locations"):
+                return {"session_locations": merged}
 
     if not state.apply_connection_epoch(epoch, enqueue):
         return "connection_changed"
@@ -208,6 +234,52 @@ def tick(state, queue, stopping=None):
             if detail_status is None:
                 return "connection_changed"
             details_pending = detail_status == "pending"
+        if getattr(queue, 'commands_enabled', False):
+            ran_commands = process_commands(state, queue, epoch, stopping)
+            if ran_commands is None:
+                return "connection_changed"
+            if ran_commands:
+                # Immediately observe & flush updated native transcripts and usage after a reply executes.
+                post_candidates = observe(state, stopping=stopping, usage_since=usage_since)
+                post_details = []
+                def post_enqueue(_latest):
+                    for candidate in post_candidates:
+                        matching = [source for source in selected if source["harness"] == candidate.harness and
+                                    ((source["mode"] == "session" and source["external_session_id"] == candidate.id) or
+                                     (source["include_future_sessions"] and (source["mode"] == "harness" or
+                                      (source["mode"] == "project" and source["source_id"] == candidate.project_id))))]
+                        if matching:
+                            source = matching[0]
+                            detail_source = next((item for item in matching if item.get('share_session_details') is True), None)
+                            if detail_source and detail_enabled and getattr(candidate, 'usage_path', None):
+                                post_details.append((detail_source['source_id'], candidate))
+                            opts = {}
+                            if candidate.harness in usage_harnesses and getattr(candidate, 'usage_path', None):
+                                opts.update(collect_usage=True, collect_cost=getattr(queue, 'usage_cost_enabled', False),
+                                            since=min(since[item['source_id']] for item in matching))
+                                if getattr(queue, 'measurement_ids', False):
+                                    opts['usage_workspace'] = usage_scope
+                            queue.observe(source["source_id"], candidate, **opts)
+                if state.apply_connection_epoch(epoch, post_enqueue):
+                    for _ in range(10):
+                        ev = []
+                        if not state.apply_connection_epoch(epoch, lambda _latest: ev.extend(queue.batch())):
+                            return "connection_changed"
+                        if not ev:
+                            break
+                        ack = request(api_origin, token, "POST", prefix + "/events",
+                                      {"selections_revision": epoch["selections_revision"], "events": ev})
+                        acknowledged = {e["event_id"] for e in ev}.intersection(ack["accepted_event_ids"])
+                        if not state.apply_connection_epoch(epoch, lambda _latest: queue.acknowledge(acknowledged)):
+                            return "connection_changed"
+                        if not acknowledged:
+                            break
+                    if post_details and not queue.count():
+                        post_detail_status = deliver_details(state, queue, epoch, post_details, stopping)
+                        if post_detail_status is None:
+                            return "connection_changed"
+                        if post_detail_status == "pending":
+                            details_pending = True
         delivery = []
 
         def finished(_latest):
@@ -257,6 +329,134 @@ def deliver_details(state, queue, epoch, sessions, stopping):
             return None
         pending.append((source, candidate))
     return "pending" if pending else "delivered"
+
+
+def _resolve_session_target(state, harness, external_session_id):
+    """Look up local (native_id, project_path, usage_path, model) for a session or harness."""
+    locations = state.data.get("session_locations", {})
+    detail_files = state.data.get("detail_files", {})
+    if external_session_id:
+        loc = locations.get(external_session_id) or detail_files.get(external_session_id)
+        if isinstance(loc, dict):
+            return loc
+        # Reverse-lookup identities table as fallback
+        prefix = f"{harness}:"
+        for key, opaque in state.data.get("identities", {}).items():
+            if opaque == external_session_id and key.startswith(prefix):
+                return {"harness": harness, "native_id": key[len(prefix):], "project_path": None, "usage_path": None}
+        return None
+    # Harness-level lookup (for start_session or capture_setup): prefer most recently seen session of this harness
+    for loc in reversed(list(locations.values())):
+        if isinstance(loc, dict) and loc.get("harness") == harness:
+            return loc
+    return {"harness": harness, "native_id": None, "project_path": None, "usage_path": None}
+
+
+def process_commands(state, queue, epoch, stopping=None):
+    """Lease and execute queued interactive commands (reply, start_session, capture_setup).
+
+    Returns True if at least one reply/start command ran, False if none ran, or None if connection changed.
+    """
+    if stopping is not None and stopping():
+        return False
+    prefix = "/connectors/" + epoch["connector_id"]
+    try:
+        polled = request(epoch["origin"], epoch["credential"], "POST", prefix + "/commands/poll", {"limit": 4})
+    except APIError as error:
+        if error.status in {404, 405, 501}:
+            queue.commands_enabled = False
+            return False
+        raise
+    commands = polled.get("commands") if isinstance(polled, dict) else None
+    if not isinstance(commands, list) or not commands:
+        return False
+
+    secrets = secret_values(epoch["credential"])
+    ran_turn = False
+    for cmd in commands:
+        if stopping is not None and stopping():
+            break
+        if not state.apply_connection_epoch(epoch, lambda _: None):
+            return None
+        cmd_id = cmd.get("command_id")
+        lease_id = cmd.get("lease_id")
+        kind = cmd.get("kind")
+        harness = cmd.get("harness")
+        ext_session = cmd.get("external_session_id")
+        if not isinstance(cmd_id, str) or not isinstance(lease_id, str):
+            continue
+
+        if kind == "capture_setup":
+            target = _resolve_session_target(state, harness, ext_session) or {}
+            try:
+                bundle = capture_setup(
+                    harness,
+                    project_path=target.get("project_path"),
+                    fallback_model=target.get("model"),
+                    display_name=target.get("display_name"),
+                    secrets=secrets,
+                )
+                body = {"lease_id": lease_id, "status": "completed", "setup_bundle": bundle}
+            except (ValueError, OSError) as exc:
+                body = {"lease_id": lease_id, "status": "failed", "error": str(exc)[:500]}
+            try:
+                request(epoch["origin"], epoch["credential"], "POST", f"{prefix}/commands/{cmd_id}/complete", body)
+            except (APIError, OSError):
+                pass
+            continue
+
+        if kind in ("reply", "start_session"):
+            if not queue.mark_command_started(cmd_id):
+                try:
+                    request(
+                        epoch["origin"],
+                        epoch["credential"],
+                        "POST",
+                        f"{prefix}/commands/{cmd_id}/complete",
+                        {"lease_id": lease_id, "status": "failed", "error": "Command already dispatched locally; duplicate execution refused."},
+                    )
+                except (APIError, OSError):
+                    pass
+                continue
+            target = _resolve_session_target(state, harness, ext_session if kind == "reply" else None)
+            if kind == "reply" and (not target or not target.get("native_id")):
+                queue.mark_command_finished(cmd_id, "failed")
+                try:
+                    request(
+                        epoch["origin"],
+                        epoch["credential"],
+                        "POST",
+                        f"{prefix}/commands/{cmd_id}/complete",
+                        {"lease_id": lease_id, "status": "failed", "error": "Local session could not be resolved on this machine."},
+                    )
+                except (APIError, OSError):
+                    pass
+                continue
+            result = execute_reply(
+                harness,
+                str(cmd.get("message") or ""),
+                native_id=target.get("native_id") if (kind == "reply" and target) else None,
+                project_path=target.get("project_path") if target else None,
+                usage_path=target.get("usage_path") if target else None,
+                secrets=secrets,
+            )
+            queue.mark_command_finished(cmd_id, result["status"])
+            payload = {"lease_id": lease_id, "status": result["status"]}
+            if result.get("reply_text"):
+                payload["reply_text"] = result["reply_text"]
+            if result.get("model"):
+                payload["model"] = result["model"]
+            if result.get("usage"):
+                payload["usage"] = result["usage"]
+            if result.get("error"):
+                payload["error"] = result["error"]
+            try:
+                request(epoch["origin"], epoch["credential"], "POST", f"{prefix}/commands/{cmd_id}/complete", payload)
+            except (APIError, OSError):
+                pass
+            if result["status"] == "completed":
+                ran_turn = True
+    return ran_turn
 
 
 def retry(state, error=None, expected=None):
@@ -351,6 +551,8 @@ def run(state, once=False, interval=30, ready_fd=None):
         queue.usage_harnesses = set()
         queue.usage_cost_enabled = False
         queue.session_labels_enabled = False
+        queue.session_details_enabled = False
+        queue.commands_enabled = False
         queue.learning_associations_enabled = False
         queue.usage_capability_checked_at = 0
         if not once:
@@ -381,13 +583,33 @@ def run(state, once=False, interval=30, ready_fd=None):
             with selectors.DefaultSelector() as selector:
                 selector.register(listener, selectors.EVENT_READ)
                 delay = max(interval, state.data.get("retry_after_seconds", 0))
-                if selector.select(delay * random.uniform(1.0, 1.1)):
-                    client, _ = listener.accept()
-                    client.settimeout(1)
-                    if client.recv(32) == b"stop\n":
-                        stopper = client
+                wait_until = time.monotonic() + delay * random.uniform(1.0, 1.1)
+                stop_requested = False
+                while True:
+                    remaining = wait_until - time.monotonic()
+                    if remaining <= 0:
                         break
-                    client.close()
+                    step = min(remaining, 2.0) if getattr(queue, 'commands_enabled', False) and state.data.get("failures", 0) == 0 else remaining
+                    if selector.select(step):
+                        client, _ = listener.accept()
+                        client.settimeout(1)
+                        if client.recv(32) == b"stop\n":
+                            stopper = client
+                            stop_requested = True
+                            break
+                        client.close()
+                    elif getattr(queue, 'commands_enabled', False) and state.data.get("failures", 0) == 0 and not stopping():
+                        try:
+                            state.data = state.read()
+                            if state.data.get("observing"):
+                                cmd_epoch = state.heartbeat_epoch()
+                                ran = process_commands(state, queue, cmd_epoch, stopping)
+                                if ran or ran is None:
+                                    break
+                        except (APIError, OSError):
+                            pass
+                if stop_requested:
+                    break
         return {"status": "stopped"}
     finally:
         if queue is not None:
