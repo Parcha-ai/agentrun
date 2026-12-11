@@ -38,6 +38,7 @@ test('receipt moves retain raw fields and apply only to the intended receipt', a
     ['checkpointed', checkpoint],
     ['submitted', { ...checkpoint, submitted: true }],
     ['retired', { ...checkpoint, expired: true }],
+    ['submitted', { ...checkpoint, expired: true, submitted: true }],
   ];
   for (const [kind, raw] of rows) {
     assert.equal(receiptOf(raw).kind, kind);
@@ -47,7 +48,9 @@ test('receipt moves retain raw fields and apply only to the intended receipt', a
     assert.equal(moveReceipt(raw, { kind: 'checkpoint', saved: { ...checkpoint, receipt: { run_id: 'other' } } }).row, raw);
     assert.equal(moveReceipt(raw, { kind: 'invalidate', turn: { id: 'other' } }).row, raw);
     assert.deepEqual(moveReceipt(raw, { kind: 'accept', runId: 'run' }), { kind: 'submitted', row: { ...raw, submitted: true } });
-    assert.deepEqual(moveReceipt(raw, { kind: 'checkpoint', saved: checkpoint }).row, checkpoint);
+    const stale = moveReceipt(raw, { kind: 'checkpoint', saved: checkpoint });
+    if (kind === 'retired' || kind === 'submitted') assert.equal(stale.row, raw);
+    else assert.deepEqual(stale.row, checkpoint);
   }
   const expired = moveReceipt(checkpoint, { kind: 'retire', runId: 'run', reason: 'deadline' });
   assert.equal(expired.row.shadow, checkpoint.shadow);

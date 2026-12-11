@@ -36,7 +36,9 @@ export function moveReceipt(row: TurnRecord, move: ReceiptMove): ReceiptDisposit
   const runId = move.kind === 'checkpoint' ? move.saved.receipt.run_id : move.runId;
   if (row.receipt.run_id !== runId) return current;
   switch (move.kind) {
-    case 'checkpoint': return receiptOf({ ...move.saved });
+    case 'checkpoint':
+      // A stale snapshot cannot replace a terminal row. The running submission can still finish.
+      return current.kind === 'retired' || current.kind === 'submitted' ? current : receiptOf({ ...move.saved });
     case 'accept': return receiptOf({ ...row, submitted: true });
     case 'retire': return retired(row, move.reason);
   }

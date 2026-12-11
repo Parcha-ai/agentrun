@@ -198,11 +198,13 @@ for (const hold of ['events', 'complete']) {
     };
 
     const finishing = f.finish();
+    let retiredRow;
     try {
       await arrived.promise;
       wall = port.learningState.turns[0].expiresAt + 1;
       await reconcile();
       assert.deepEqual(phases(), [[true, undefined, undefined]]);
+      retiredRow = port.learningState.turns[0];
     } finally {
       resume.resolve();
       await finishing;
@@ -210,7 +212,9 @@ for (const hold of ['events', 'complete']) {
 
     const after = phases();
     const sdk = sdkOf(f);
-    assert.deepEqual(after, [checkpoint ? [undefined, undefined, 'complete'] : [true, true, undefined]]);
+    assert.deepEqual(after, [checkpoint ? [true, undefined, undefined] : [true, true, undefined]]);
+    if (checkpoint) assert.equal(port.learningState.turns[0], retiredRow, 'the stale checkpoint leaves the original row');
+    else assert.deepEqual(port.learningState.turns[0], { ...retiredRow, submitted: true });
     assert.deepEqual(sdk.slice(2).map(([path]) => path.split('/').at(-1)), checkpoint ? ['events', 'events', 'complete'] : ['events', 'complete']);
     assert.ok(sdk.slice(1).every(([, , key]) => key));
     assert.equal(f.starts.length, 1);
@@ -219,6 +223,7 @@ for (const hold of ['events', 'complete']) {
     capture(`in-flight ${hold}`, { sdk, history: f.historyReads.slice(), warnings: warnings.slice(), instructions });
 
     const slots = [];
+    let pendingBeforeThird = pending();
     if (checkpoint) {
       const row = port.learningState.turns[0];
       for (let i = 0; i < 7; i++) slots.push({
@@ -226,7 +231,8 @@ for (const hold of ['events', 'complete']) {
         receipt: { ...row.receipt, run_id: `other-${i}` }, source: { ...row.source, turnId: `other-${i}` },
       });
       port.learningState.turns.push(...slots);
-      assert.equal(pending(), 8, 'the revived row occupies a pending slot');
+      pendingBeforeThird = pending();
+      assert.equal(pendingBeforeThird, 7, 'the delayed checkpoint did not consume the open slot');
     }
     const warningCount = warnings.length;
     await reconcile();
@@ -234,9 +240,8 @@ for (const hold of ['events', 'complete']) {
     assert.deepEqual(thirdSdk, [], 'the third reconcile sends no SDK requests');
     assert.equal(port.learningState.turns[0].expired, true);
     const thirdWarnings = warnings.slice(warningCount);
-    assert.equal(thirdWarnings.length, checkpoint ? 1 : 0);
+    assert.deepEqual(thirdWarnings, []);
     if (checkpoint) {
-      assert.match(thirdWarnings[0], /exceeded its evidence lifetime/);
       assert.equal(pending(), 7);
       await f.start('eighth');
       assert.equal(pending(), 8);
@@ -244,7 +249,7 @@ for (const hold of ['events', 'complete']) {
       assert.equal(await f.start('ninth'), '');
       assert.equal(f.starts.length, 2);
     }
-    capture(`receipt ${hold}`, { writes, after, thirdWarnings, thirdSdk, history: f.historyReads, warnings, requests: sdkOf(f) });
+    capture(`receipt ${hold}`, { writes, after, pendingBeforeThird, thirdWarnings, thirdSdk, history: f.historyReads, warnings, requests: sdkOf(f) });
   });
 }
 
@@ -296,4 +301,23 @@ test('not_continuable retires the receipt and no subsequent reconcile resends it
   await reconcile();
   assert.equal(f.completions.length, 1);
   capture('refused', { rows: port.learningState.turns, warnings, requests: sdkOf(f) });
+});
+
+test('an active receipt still checkpoints its shadow before that evidence is sent', async (t) => {
+  t.mock.method(Date, 'now', () => +epoch);
+  let nativeCallbacks = 0;
+  const f = fixture({ ...await shadowFixture(() => { nativeCallbacks++; return 'unexpected'; }), now: epoch });
+  const fetch = port.config.fetch;
+  const atUpload = [];
+  port.config.fetch = (url, init) => {
+    if (new URL(url).pathname.endsWith('/events') && JSON.parse(init.body).events?.some(event => event.type === 'workflow_check')) {
+      atUpload.push(phases());
+    }
+    return fetch(url, init);
+  };
+  await f.start('active');
+  await f.finish();
+  assert.deepEqual(atUpload, [[[undefined, undefined, 'complete']]]);
+  assert.deepEqual(phases(), [[undefined, true, 'complete']]);
+  assert.equal(nativeCallbacks, 0);
 });
