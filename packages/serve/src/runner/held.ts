@@ -11,6 +11,7 @@ import type { Tier } from "../model.js";
 import type { RunSignIn } from "../sign-ins-store.js";
 import type { PlaneBrowsers } from "./plane-browser.js";
 import type { LiveHandover } from "../browser-live.js";
+import type { BrowserHoldWriter } from "../browser-hold.js";
 import type { ComputerHoldChange } from "./computer-journal.js";
 import type { ApprovalPrice, ToolEffect } from "../tool-gate.js";
 import type { OpenedAccount } from "../email/account.js";
@@ -161,6 +162,8 @@ export interface Held {
   /** The host's keys of the decision providers `providers` (claim-secrets.ts hostDecisionKeys): of the providers the
    *  claim's learned workflows' questions name, as the runner chose them (learnedFirst), alone. */
   decisionKeys(providers: readonly string[]): Promise<Record<string, string>>;
+  /** The writer for one binding of the claim's browser take. Its receipts stay in the parent. */
+  browserHold(): Promise<BrowserHoldWriter>;
   /** A browser session's viewer handed over, and taken back (browser-live.ts). */
   liveViewerPut(handover: LiveHandover): Promise<boolean>;
   liveViewerDrop(tag?: string): Promise<void>;

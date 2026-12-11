@@ -218,7 +218,7 @@ test("a host that won't let the runner start its helper (spawn EPERM, thrown at 
 // ---------------------------------------------------------------------------------------------------------------------
 // The store, as a run's process reaches it: bound to its claim.
 
-test("the store a run's process reaches is bound to its claim: another run's journal, run or claim, another agent's revision, a row not its own run's browser rows, and a call off the list are refused unread; its own browser rows are written", async () => {
+test("the store a run's process reaches refuses foreign data unread and allows its own ended browser wait", async () => {
   const called = [];
   const saved = new Map();
   const store = {
@@ -244,7 +244,7 @@ test("the store a run's process reaches is bound to its claim: another run's jou
   await assert.rejects(call("runs.get", ["run-other"]), /of another run or agent/);
   await assert.rejects(call("runs.update", [{ runId: "run-own", epoch: 2 }, {}]), /of another run or agent/);
   await assert.rejects(call("settings.set", ["k", "v"]), /may not call the store's settings\.set/);
-  // The only rows it writes: its own run's browser wait and browser take; another run's, or any other row, never.
+  // Its own ended browser wait is the only settings row it may write.
   await assert.rejects(call("settings.put", ["browser_hold:run-other", {}]), /of another run or agent/);
   await assert.rejects(call("settings.remove", ["browser_wait_ended:run-other"]), /of another run or agent/);
   await assert.rejects(call("settings.put", ["tool-settings", {}]), /of another run or agent/);
@@ -253,18 +253,12 @@ test("the store a run's process reaches is bound to its claim: another run's jou
   await assert.rejects(call("agents.revision", ["rev-other"]), /only its own agent's revisions/);
   assert.deepEqual(await call("runs.get", ["run-own"]), { id: "run-own" });
   assert.deepEqual(await call("agents.revision", ["rev-own"]), { id: "rev-own", agentId: "agent-own" });
-  // Its own browser's rows, which the server reads for the run's Screen tab and computer state: written, read, removed.
-  const rows = { "browser_hold:run-own": { session: "s1", at: "x", epoch: 3 }, "browser_wait_ended:run-own": { at: "x", why: "y", epoch: 3 } };
-  for (const [key, row] of Object.entries(rows)) {
-    await call("settings.put", [key, row]);
-    await call("settings.get", [key]);
-    await call("settings.remove", [key]);
-  }
-  // Each remove reads the row first (one a later claim wrote is not its to remove), then removes it only while it is the
-  // one read.
-  const rowCalls = (key) => [`settings.put ${key}`, `settings.get ${key}`, `settings.get ${key}`, `settings.removeIf ${key}`];
-  assert.deepEqual(called.slice(-8), [...rowCalls("browser_hold:run-own"), ...rowCalls("browser_wait_ended:run-own")]);
-  assert.equal(saved.size, 0, "each row removed");
+  const key = "browser_wait_ended:run-own";
+  await call("settings.put", [key, { at: "x", why: "y", epoch: 3 }]);
+  await call("settings.get", [key]);
+  await call("settings.remove", [key]);
+  assert.deepEqual(called.slice(-4), [`settings.put ${key}`, `settings.get ${key}`, `settings.get ${key}`, `settings.removeIf ${key}`]);
+  assert.equal(saved.size, 0, "the ended wait was removed");
   assert.ok(lines.some((line) => /asked the store for readJournal, which a run's process may not/.test(line)), lines.join("\n"));
   assert.ok(lines.some((line) => /asked for another agent's revision/.test(line)), lines.join("\n"));
 });
@@ -316,10 +310,10 @@ test("a run's process writes its own browser rows only as its claim's: the claim
   assert.deepEqual(written, [], "a refused row reached the store");
   const hold = { session: "s1", at, epoch: 3 };
   const ended = { at, why: "The browser was released while the run waited for you: the cap has no room.", epoch: 3 };
-  await call("settings.put", [HOLD, hold]);
+  await assert.rejects(call("settings.put", [HOLD, hold]), /may not call the store's settings\.put/);
   await call("settings.put", [ENDED, ended]);
-  await call("settings.remove", [HOLD]);
-  assert.deepEqual(written, [[HOLD, hold], [ENDED, ended], [HOLD]], "the claim's own rows, of their shape, are written and removed");
+  await call("settings.remove", [ENDED]);
+  assert.deepEqual(written, [[ENDED, ended], [ENDED]], "the claim's ended wait is written and removed");
 });
 
 test("a run's process removes its own browser rows only as its claim's: a row a later claim wrote stays, its own or an earlier claim's goes", async () => {
@@ -350,11 +344,11 @@ test("a run's process removes its own browser rows only as its claim's: a row a 
   // Its own claim's row, and one an earlier claim left behind, go; a key with no row is left as it is.
   rows.set(HOLD, { session: "s1", at, epoch: 3 });
   rows.set(ENDED, { at, why: "gone", epoch: 2 });
-  await call("settings.remove", [HOLD]);
+  await assert.rejects(call("settings.remove", [HOLD]), /may not call the store's settings\.remove/);
   await call("settings.remove", [ENDED]);
-  await call("settings.remove", [HOLD]);
-  assert.deepEqual(removed.slice(0, 2), [HOLD, ENDED]);
-  assert.equal(rows.size, 0);
+  await call("settings.remove", [ENDED]);
+  assert.deepEqual(removed, [ENDED]);
+  assert.deepEqual(rows, new Map([[HOLD, { session: "s1", at, epoch: 3 }]]));
 });
 
 test("a run's process lists no runs: another caller's run of the same agent, its summary and labels, is never handed to it", async () => {

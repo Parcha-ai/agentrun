@@ -1798,6 +1798,10 @@ export type AgentComputerRecordChange =
   | { readonly kind: "replace"; readonly expected: string; readonly value: unknown }
   | { readonly kind: "remove"; readonly expected: string };
 
+export type BrowserHoldChange =
+  | { readonly kind: "publish"; readonly claim: Claim; readonly expected: string | undefined; readonly value: string }
+  | { readonly kind: "clear"; readonly expected: string };
+
 export interface Settings {
   /** The value saved under `key`, or undefined when none is (a value saved as null reads as null, told apart from none). */
   get(key: string): Promise<unknown | undefined>;
@@ -1808,6 +1812,10 @@ export interface Settings {
   /** Sole writer of the agent's computer record. Compare the hold's exact bytes before publishing, replacing or
    *  removing it. A replace or removal also compares the exact record bytes supplied by the reader. */
   moveAgentComputerRecord(agentId: string, expectedHold: string, change: AgentComputerRecordChange): Promise<boolean>;
+  /** Exact stored JSON of a run's browser take. The text can predate the current writer. */
+  browserHoldText(runId: string): Promise<string | undefined>;
+  /** Compares the exact text (or absence) of a run's browser take before writing. Publishing needs a live claim. */
+  moveBrowserHold(runId: string, change: BrowserHoldChange): Promise<boolean>;
   /** Saves `value` under `key` only when the key has no row yet; the value saved after (this one, or the one there before).
    *  With `capacity`, count and insert share a namespace lock and transaction across store handles. Every raw key under
    *  the exact prefix counts, without decoding values. An existing key wins even at capacity; undefined means a new key
