@@ -171,14 +171,14 @@ type OfferRequest = Omit<RouteRequest, "prefer" | "region">;
  * `entry`'s size catalog for a computer of `kind` (sizes.ts sizeCatalog): its descriptor's sizes, the size of each
  * exact type among its configurations that serve the kind, and its GPU types (gpus), each with what comes with one GPU
  * where the provider fixes that and sizes nothing per call (perGpu, as sizeOf fits a GPU computer). A sandbox's and a
- * desktop's alone (SIZED_KINDS): no other kind takes a size. The default size is the default image's: none where the
- * operator names an image of their own here (namedImage), or `image`, another the request names, whose size the
- * provider does not declare.
+ * desktop's alone (SIZED_KINDS): no other kind takes a size. The default size applies when the selected image is the
+ * kind's default, including when the operator explicitly names that same image.
  */
 export function providerSizes(entry: Pick<ProviderEntry, "sizes" | "capabilities" | "namedImage" | "defaultImage">, kind: ComputerSettingKind, image?: string): SizeCatalog {
 	if (!(SIZED_KINDS as readonly string[]).includes(kind)) return { types: [] };
 	const own = entry.sizes?.[kind as SizedKind];
-	const other = entry.namedImage !== undefined || (image !== undefined && image !== entry.defaultImage?.[kind]);
+	const selected = image ?? entry.namedImage;
+	const other = selected !== undefined && selected !== entry.defaultImage?.[kind];
 	const sizes = own?.default !== undefined && other ? { ...own, default: undefined } : own;
 	const serving = entry.capabilities.filter((one) => servingRefusals(one, kind).length === 0);
 	const typed = serving.filter((one) => one.type !== undefined && one.size !== undefined).map((one) => ({ name: one.type!, ...one.size! }));

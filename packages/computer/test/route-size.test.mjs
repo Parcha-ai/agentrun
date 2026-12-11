@@ -77,6 +77,17 @@ test("a desktop is sized by its own catalog: a provider sizing sandboxes alone g
 	assert.throws(() => entry("ph", { sizes: { phone: RANGE } }), /sizes keeps no phone: only a sandbox or a desktop is sized/);
 });
 
+test("a declared default size applies when the operator names that same image", () => {
+	const desktop = entry("fixed", {
+		defaultImage: { desktop: "fixed-image" },
+		sizes: { desktop: { default: { name: "default", cpus: 2, memoryGb: 4, diskGb: 10 } } },
+	}, [DESKTOP]);
+	const ask = { cpus: 2, memoryGb: 4 };
+	const known = { ...desktop, namedImage: "fixed-image" };
+	assert.deepEqual(route(ask, [known], "desktop").picks[0]?.size, { via: "default", name: "default", cpus: 2, memoryGb: 4, diskGb: 10 });
+	assert.deepEqual(route(ask, [{ ...desktop, namedImage: "custom-image" }], "desktop").picks, []);
+});
+
 test("an exact type's size is in its provider's catalog, and a size that fits it picks that type's configuration and pinned image", () => {
 	const typed = entry("daytonaish", { sizes: { sandbox: { default: { name: "2c-4g", cpus: 2, memoryGb: 4 } } } }, [SANDBOX, { ...SANDBOX, type: "cpu-4x8", image: "snap-build", size: { cpus: 4, memoryGb: 8, diskGb: 20 } }]);
 	assert.deepEqual(providerSizes(typed, "sandbox").types.map(({ name, via }) => [name, via]), [["cpu-4x8", "configuration"], ["2c-4g", "default"]]);

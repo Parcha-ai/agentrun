@@ -785,6 +785,27 @@ test("a walk keeps the size asked: each next provider gets its own fit of it, an
 const NAMED_IMAGES = { AGENTRUN_E2B_TEMPLATE: "my-template", AGENTRUN_DAYTONA_SNAPSHOT: "my-snapshot" };
 const namedHere = async () => (await registryHere({ PROVIDERS }, async (name) => NAMED_IMAGES[name])).PROVIDERS;
 
+test("Daytona desktop discovery and start price the shipped box snapshot's fixed size", async () => {
+  const { recipeHash } = await import("../../computer/box/recipe.mjs");
+  const snapshot = `agentrun-box-${recipeHash()}`;
+  const here = async (image) => (await registryHere({ PROVIDERS }, async (name) => name === "AGENTRUN_DAYTONA_SNAPSHOT" ? image : undefined)).PROVIDERS;
+  const routes = fakeRoutes({ script: { daytona: [UP] }, kind: "desktop", ready: ["daytona"], providers: () => here(snapshot), table: [] });
+  const ask = async (extra = {}) => (await routes.route("listComputerProviders", { query: new URLSearchParams({ kind: "desktop", ...extra }) })).body;
+  const fixed = { via: "default", name: "default", cpus: 2, memory_gb: 4, disk_gb: 10 };
+  assert.deepEqual((await ask()).picks.find((one) => one.provider === "daytona")?.size, fixed);
+  assert.deepEqual((await ask({ image: snapshot, cpus: "2", memory_gb: "4" })).picks.find((one) => one.provider === "daytona")?.size, fixed);
+  assert.equal((await ask({ cpus: "3" })).picks.some((one) => one.provider === "daytona"), false);
+
+  const answer = await routes.route("startHeldComputer", { body: { kind: "desktop", provider: "daytona", needs: { image: snapshot, cpus: 2, memory_gb: 4 } } });
+  assert.equal(answer.status, 201);
+  assert.deepEqual(answer.body.size, fixed);
+  assert.deepEqual(routes.bodies[0].definition.computer, { kind: "desktop", provider: "daytona", image: snapshot }, "a snapshot start sends no mutable size");
+
+  const custom = fakeRoutes({ kind: "desktop", ready: ["daytona"], providers: () => here("agentrun-box-ffffffffffff"), table: [] });
+  const customList = await custom.route("listComputerProviders", { query: new URLSearchParams({ kind: "desktop" }) });
+  assert.equal(customList.body.picks.find((one) => one.provider === "daytona")?.size, null, "an operator's unknown snapshot has no assumed capacity");
+});
+
 test("an image the operator names here (E2B's template, Daytona's snapshot) is offered first, routed by and started, as a run's start takes it", async () => {
   const routes = fakeRoutes({ script: { e2b: [UP], daytona: [UP] }, kind: "sandbox", ready: ["daytona", "e2b", "modal"], providers: namedHere, table: [] });
   const ask = async (query) => (await routes.route("listComputerProviders", { query: new URLSearchParams(query) })).body;

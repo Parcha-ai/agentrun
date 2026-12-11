@@ -152,6 +152,7 @@ export {
 	DAYTONA_GPU_SNAPSHOT,
 	type DaytonaGpuSnapshot,
 	DESCRIPTORS,
+	daytonaBoxDesktopSize,
 	daytonaGpu,
 	daytonaGpuSnapshot,
 	DOCKER,
