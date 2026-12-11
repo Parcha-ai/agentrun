@@ -194,6 +194,10 @@ const judgeInput = {
 
 const messagesReply = (text, stop_reason = "end_turn") => Response.json({ content: [{ type: "text", text }], stop_reason });
 const validReply = (v = "pass") => messagesReply(JSON.stringify(verdict(v)));
+const malformedVerdict = {
+	verdict: "unknown", locus: "none", decisive_step: null, checks_agree: false,
+	rationale: "The grader's answer was not the JSON asked for.", confidence: "low",
+};
 const unparseableAnswers = [
 	["completed prose", () => messagesReply("I think it passed.")],
 	["max_tokens", () => messagesReply('{"verdict":', "max_tokens")],
@@ -272,23 +276,17 @@ for (const [name, reply] of unparseableAnswers) {
 		const { judge, calls } = messagesFixture(reply);
 		const result = await judge.grade(judgeInput);
 		capture(t, calls, result);
-		assert.equal(calls.length, 2, "the grader sends a corrective Messages POST");
-		assert.deepEqual(result, verdict("pass"));
-		const corrected = JSON.parse(calls[1].request.body).messages;
-		assert.equal(corrected[1].role, "assistant");
-		assert.deepEqual(corrected[2], { role: "user", content: "Answer with the one JSON object the instructions ask for, and nothing else." });
+		assert.equal(calls.length, 1, "a completed grader answer gets exactly one Messages POST");
+		assert.deepEqual(result, malformedVerdict);
 	});
 }
 
-test("the Messages judge returns unknown when correction still yields no verdict", async (t) => {
+test("the Messages judge returns unknown when the endpoint cannot supply a verdict", async (t) => {
 	const malformed = () => messagesReply("No grade.");
 	const { judge, calls } = messagesFixture(malformed, undefined, malformed);
 	const result = await judge.grade(judgeInput);
-	assert.equal(calls.length, 2);
-	assert.deepEqual(result, {
-		verdict: "unknown", locus: "none", decisive_step: null, checks_agree: false,
-		rationale: "The grader's answer was not the JSON asked for, twice.", confidence: "low",
-	});
+	assert.deepEqual(result, malformedVerdict);
+	assert.equal(calls.length, 1);
 	capture(t, calls, result);
 });
 
@@ -310,6 +308,26 @@ for (const [name, reply, signal, error] of [
 	});
 }
 
+test("cancellation during a 2xx body read keeps its error without resending", { timeout: 5_000 }, async (t) => {
+	const controller = new AbortController();
+	const reason = new Error("judge stopped during body");
+	const reading = Promise.withResolvers();
+	const { judge, calls } = messagesFixture(() => new Response(new ReadableStream({
+		start(stream) {
+			controller.signal.addEventListener("abort", () => stream.error(reason), { once: true });
+		},
+		pull() {
+			reading.resolve();
+		},
+	}, { highWaterMark: 0 })));
+	const rejected = assert.rejects(judge.grade(judgeInput, controller.signal), (error) => error === reason);
+	await reading.promise;
+	controller.abort(reason);
+	await rejected;
+	capture(t, calls, { error: reason.message });
+	assert.equal(calls.length, 1, "a cancelled body cannot cause another POST");
+});
+
 test("a completed malformed answer is recorded once for a judged passing check", async (t) => {
 	const s = store();
 	const worlds = [];
@@ -330,8 +348,12 @@ test("a completed malformed answer is recorded once for a judged passing check",
 	assert.equal(worlds.length, 1, "the grader's verdict does not retry the bench episode");
 	assert.equal(result.stage1, "pass");
 	assert.equal(result.by, "grader");
-	assert.equal(grades.length, 1);
-	assert.equal(result.outcome, "pass");
-	assert.equal(result.grade.verdict, "pass");
-	assert.deepEqual(queue, []);
+	assert.equal(result.outcome, "fail", "malformed is an unknown verdict in the report");
+	assert.deepEqual(grades, [{ judge: judge.id, ...malformedVerdict }]);
+	assert.equal(result.grade.verdict, "unknown");
+	assert.equal(result.queue, "the grader can't tell");
+	assert.equal(queue.length, 1);
+	assert.equal(queue[0].reason, result.queue);
+	assert.deepEqual(queue[0].grade, malformedVerdict);
+	assert.equal(calls.length, 1);
 });

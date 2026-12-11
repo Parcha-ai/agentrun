@@ -173,11 +173,10 @@ export interface MessagesJudgeOptions {
 
 type GradeAnswer =
 	| { kind: "graded"; verdict: GraderVerdict }
-	| { kind: "malformed"; text: string };
+	| { kind: "malformed" };
 
 /** A grader over an Anthropic Messages endpoint: the prompt as the system, the run as text, then the images. It reads
- *  everything in one turn (no tools), so a verdict costs one request. An answer that isn't the JSON asked for is asked
- *  for again once; then the verdict is unknown, which goes to the human queue. */
+ *  everything in one turn (no tools). An unusable answer returns an unknown verdict for human review. */
 export function messagesJudge(options: MessagesJudgeOptions): Judge {
 	const prompt = graderPrompt();
 	const call = options.fetch ?? fetch;
@@ -194,11 +193,14 @@ export function messagesJudge(options: MessagesJudgeOptions): Judge {
 			redirect: "error",
 			signal,
 		});
-		const body = (await response.json().catch(() => undefined)) as { content?: { type: string; text?: string }[]; error?: { message?: string } } | undefined;
+		const body = (await response.json().catch(() => {
+			if (response.ok) signal?.throwIfAborted();
+			return undefined;
+		})) as { content?: { type: string; text?: string }[]; error?: { message?: string } } | undefined;
 		if (!response.ok) throw new Error(`the grader's endpoint answered ${response.status}: ${clip(body?.error?.message ?? "", 300)}`);
 		const text = (body?.content ?? []).filter((one) => one.type === "text").map((one) => one.text ?? "").join("");
 		const verdict = parseVerdict(text);
-		return verdict ? { kind: "graded", verdict } : { kind: "malformed", text };
+		return verdict ? { kind: "graded", verdict } : { kind: "malformed" };
 	}
 	return {
 		id,
@@ -208,14 +210,9 @@ export function messagesJudge(options: MessagesJudgeOptions): Judge {
 				content.push({ type: "text", text: `Screenshot: ${image.label}` });
 				content.push({ type: "image", source: { type: "base64", media_type: image.media, data: image.bytes.toString("base64") } });
 			}
-			const messages: unknown[] = [{ role: "user", content }];
-			for (let attempt = 0; attempt < 2; attempt += 1) {
-				const answer = await requestGrade(messages, signal);
-				if (answer.kind === "graded") return answer.verdict;
-				messages.push({ role: "assistant", content: answer.text || "(empty)" });
-				messages.push({ role: "user", content: "Answer with the one JSON object the instructions ask for, and nothing else." });
-			}
-			return { verdict: "unknown", locus: "none", decisive_step: null, checks_agree: false, rationale: "The grader's answer was not the JSON asked for, twice.", confidence: "low" };
+			const answer = await requestGrade([{ role: "user", content }], signal);
+			if (answer.kind === "graded") return answer.verdict;
+			return { verdict: "unknown", locus: "none", decisive_step: null, checks_agree: false, rationale: "The grader's answer was not the JSON asked for.", confidence: "low" };
 		},
 	};
 }
