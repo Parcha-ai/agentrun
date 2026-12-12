@@ -37,7 +37,7 @@ import { createClaimPhase } from "./loop/claim-phase.js";
 import { createClaimTurn, firstWorkflowIn, type Served, waitForPlacement, workflowAnswer } from "./loop/claim-turn.js";
 import { claimMcpLifetime } from "./loop/claim-mcp.js";
 import { observeTrace } from "./loop/observe.js";
-import { createTurnMessages, steerFailure, type TurnEnd } from "./loop/turn-messages.js";
+import { createTurnMessages, deferUntilRunEnd, deliveryRace, steerFailure, type TurnEnd } from "./loop/turn-messages.js";
 import { foldCapRaiseState } from "./cap-raise-state.js";
 
 /** The root entries a claim writes before its turn, whatever the run's turns are (its session's key, a phase row, a
@@ -645,8 +645,6 @@ export function pendingPauseOf(entries: readonly { readonly kind?: string; reado
   }
   return undefined;
 }
-/** How long a turn's end waits for the runner to hand on the rows it has not yet (LoopDeps.deliverNow). */
-const DELIVER_NOW_MS = 5_000;
 /** How long a server note (the replaced computer's, a wrap-up), once a request took it, waits for that request's
  *  admission before a later request may take it. A request that leaves before its admission gives it back as it goes
  *  (ModelPort.noteReturned): this is only the backstop for a path that never does. A proxy's token count and admission
@@ -1350,15 +1348,14 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   /** The `reopen` of a CLI run parked on its question (its turn cut there: no steer reaches its idle session), while it is
    *  set: the person's answer is the claim's turn, and a trigger's message is no answer. */
   let askReopen: { sent?: Promise<void>; placed?: () => void } | undefined;
-  const { rememberIdle, takeIdle, idleTurnOf, turnOfRequest } = createTurnMessages({
+  const { rememberIdle, takeIdle, idleTurnOf, turnOfRequest, afterTurn, sendAfterTurn } = createTurnMessages({
     get gate() { return gate; },
     get context() { return context; },
+    get cliRecord() { return cliRecord; },
+    get session() { return session; },
+    get specNow() { return specNow; },
+    flush: () => deps.flush(),
   });
-  /** The messages a harness with no mid-turn steer (a CLI's: claude-agent, codex, opencode) took while its turn ran, in the
-   *  order they came: each is sent as a turn of its own once the turn in flight ends, its row taken once the session holds
-   *  it (sendAfterTurn) (#2174: refused here, a message the API had accepted was lost). Kept across a pass's restart; a row still here
-   *  when the claim ends is untaken, so the run's next claim takes it again, or the run's end refuses it in the end's words. */
-  const afterTurn: { commandId: number; text: string; requestId: string; origin?: MessageOrigin }[] = [];
   /** The request ids of the messages placed as steers into a turn in flight (a harness that steers: pi), in order. pi
    *  answers one in the turn it steered, or, placed as that turn answered, in a run of its own right after it: the turn's
    *  end waits on each one's submission (turnOfRequest) before the run may end, so the run never reads completed with a
@@ -1891,14 +1888,14 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // person's answer and the run ended with its question unasked. Held here, that turn's end parks on the question first,
     // and the row, untaken, runs as a turn of its own after the answer.
     if (!session.steer || (followUp && session.state === "open_turn") || (cliRecord && (followUp || askedLast))) {
-      if (turnsOver) return { later: "the run has answered and is ending: the message waits for the run's end" };
+      if (turnsOver) return deferUntilRunEnd();
       afterTurn.push({ commandId: command.id, text, requestId, ...(origin ? { origin } : {}) });
       return { taken: true };
     }
     if (cliRecord) return steerCli(session, cliRecord, gate, command.id, text, requestId, origin);
     // The claim's last turn has ended and nothing more is sent (turnsOver): a steer placed now would start a turn the run's
     // end then cuts, so it waits for the run's end, as a CLI's message does.
-    if (turnsOver && !askedLast) return { later: "the run has answered and is ending: the message waits for the run's end" };
+    if (turnsOver && !askedLast) return deferUntilRunEnd();
     // A person's answer to the question the last turn ended on (a parked ask's, its run claimed again by it): the row's
     // waiting summary goes in its commit, as an in-claim wait's answer clears it. Left until the end commit, the answer's
     // turn reads running, held and "Waiting for your reply", and the server tells run.needs_input for that ask again.
@@ -1929,7 +1926,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
    *  the steer under the row's request id: the next claim's steer() of the same row places nothing again, its resumed turn
    *  carries the steer if the CLI never had it, and the record is written once. Neither lost nor sent twice. */
   const steerCli = async (theSession: AdapterSession, theRecord: CliRecord, theGate: Gate, commandId: number, text: string, requestId: string, origin?: MessageOrigin): Promise<CommandOutcome> => {
-    if (turnsOver) return { later: "the run has answered and is ending: the message waits for the run's end" };
+    if (turnsOver) return deferUntilRunEnd();
     const taken = theGate.expect(writesEntry(origin ? KINDS.input : KINDS.message, (data) => data.requestId === requestId), { take: [commandId] });
     taken.catch(() => undefined);
     // Waited on before it is placed: the model may take it before steer() resolves.
@@ -1960,32 +1957,6 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     await steer.recorded;
     cliSteers.delete(requestId);
     return theSession.turnEnd();
-  };
-
-  /** A message the turn in flight could not take (afterTurn), sent as a turn of its own. Its row is taken only once the
-   *  session holds the prompt (send resolves once it is placed): in the commit that writes it on the run's record, right
-   *  after the send (a CLI's session writes no submission to the run's journal), or, for an adapter keeping its own record,
-   *  in its submission's commit. A runner lost before that leaves the row untaken, so the next claim sends it again: a
-   *  message may be sent twice after a crash, never lost. Its turn's end is what this gives. */
-  const sendAfterTurn = async (theGate: Gate, next: (typeof afterTurn)[number]): Promise<TurnEnd> => {
-    // Its intent mark, durable before the send (the flush): a runner lost between the send and the take leaves the mark,
-    // and the next claim's send of the same row says it is sent again (CliRecord.sending), never silently paid twice.
-    if (cliRecord) {
-      await cliRecord.sending(next.commandId);
-      await deps.flush();
-    }
-    const origin = next.origin === undefined ? undefined : JSON.stringify(next.origin);
-    const match = !cliRecord
-      ? writesSubmission(next.requestId)
-      : origin !== undefined
-        ? writesEntry(KINDS.input, (data) => JSON.stringify(data.origin) === origin)
-        : writesEntry(KINDS.message, (data) => data.role === "person" && data.text === next.text);
-    const taken = theGate.expect(match, { take: [next.commandId] });
-    taken.catch(() => undefined);
-    await session!.send(next.text, { id: next.requestId, ...(next.origin ? { origin: next.origin } : {}) });
-    await specNow?.hooks?.afterMessageSent?.();
-    await cliRecord?.message(next.text, next.origin);
-    return session!.turnEnd();
   };
 
   /** The output contract's one retry (AdapterRunSpec.outputSchema): the server's message saying why the answer missed the
@@ -3964,9 +3935,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // A failed CLI turn: a message the person sent while it ran may not have reached the loop yet (the runner's next
           // poll), and the run's status is its last turn's end, so it is handed on now (bounded), as a finished turn's is.
           if (!cutOff && !over && !refused && outcome.status === "failed" && spec.record === "loop" && afterTurn.length === 0 && steeredIn.length === 0 && deps.deliverNow && !loopStop.snapshot.reason) {
-            let bound: NodeJS.Timeout | undefined;
-            await Promise.race([deps.deliverNow().catch(() => undefined), new Promise<void>((resolve) => (bound = setTimeout(resolve, DELIVER_NOW_MS)))]);
-            clearTimeout(bound);
+            const { race, clear } = deliveryRace(deps.deliverNow());
+            await race;
+            clear();
             // A stop or cancel among the delivered rows: the run ends stopped in its words, never failed. Read past the
             // narrowing TypeScript did before the delivery.
             const cutBy = loopStop.snapshot.reason as StopReason | undefined;
@@ -4058,9 +4029,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // message sent while the turn worked is one of the run's turns below, never refused by its end. Bounded: a
             // command that waits on this loop cannot hold its end.
             if (!cut && afterTurn.length === 0 && steeredIn.length === 0 && deps.deliverNow) {
-              let bound: NodeJS.Timeout | undefined;
-              await Promise.race([deps.deliverNow().catch(() => undefined), new Promise<void>((resolve) => (bound = setTimeout(resolve, DELIVER_NOW_MS)))]);
-              clearTimeout(bound);
+              const { race, clear } = deliveryRace(deps.deliverNow());
+              await race;
+              clear();
               // A stop or cancel among them: the run ends stopped in its words, its row taken, never completed. Its turn
               // has ended, so there is nothing to settle. Read past the narrowing TypeScript did before the delivery.
               const cutBy = loopStop.snapshot.reason as StopReason | undefined;
