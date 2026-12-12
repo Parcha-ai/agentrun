@@ -21,7 +21,7 @@ a stream keeps its last 8 MiB), so the SDK's chunking and waiting run as they do
 
 The fake keeps the server's rules a launcher's tests rely on: a start under the same idempotency key is the same
 computer; `limits.max_seconds` ends a computer at its cap (fake.advance moves the clock), its commands killed and
-`ended_by` "cap"; a computer let go reads as the server reads it, state "ended" with its `ended_by` ("release" or "cap")
+`ended_by` "expired"; a computer let go reads as the server reads it, state "ended" with its `ended_by` ("release" or "expired")
 and run_status "cancelled", is listed a day after its end (as the server lists it), and refuses every call.
 `unsupported` plays an older server that refuses some of
 the contract's features ("name", "max_seconds", "volumes", "image", "port"), as NotSupportedYet."""
@@ -43,6 +43,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union, cast
 
@@ -101,6 +102,7 @@ MAX_PUSHES = 8
 """How many uploads (tar.push.begin, not yet ended) the computer keeps open at once."""
 
 ENDED_LISTED_S = 24 * 3600
+MAX_SECONDS = 24 * 3600
 """How long a computer let go is still listed after its end, as the server lists it: a day."""
 
 _SIGNALS = {"TERM": signals.SIGTERM, "INT": signals.SIGINT, "HUP": signals.SIGHUP, "KILL": signals.SIGKILL}
@@ -217,6 +219,9 @@ class _FakeBackend:
         if refused:
             error = {"code": "input_invalid", "message": "the request is not valid", "fields": [{"field": f, "reason": r, "message": f"The body keeps no field {f}."} for f, r in refused]}
             raise AgentRunRefused("POST /computers/held", 422, "input_invalid", error)
+        seconds = body.get("limits", {}).get("max_seconds", MAX_SECONDS)
+        if not 1 <= seconds <= MAX_SECONDS or int(seconds) != seconds:
+            raise AgentRunRefused("POST /computers/held", 422, "input_invalid", {"code": "input_invalid", "message": f"limits.max_seconds must be a whole number from 1 to {MAX_SECONDS}"})
         if idempotency_key in fake.keys:
             return {"id": fake.keys[idempotency_key], "kind": body["kind"], "state": "starting", "provider": "fake", "tried": []}
         id = f"fake-{len(fake.machines) + 1}"
@@ -233,9 +238,10 @@ class _FakeBackend:
             image = {"ref": spec.get("from"), "id": "fake-im-" + hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()[:16]}
         info: JsonObject = {"id": id, "provider": "fake", "kind": body["kind"], "state": "started", "until": None, "image": image,
                             "gpu": needs.get("gpu"), "size": None, "size_file": None, "run_status": "running", "gpu_seconds": 0}
-        for key in ("name", "limits"):
-            if key in body:
-                info[key] = body[key]
+        if "name" in body:
+            info["name"] = body["name"]
+        info["limits"] = {"max_seconds": seconds}
+        info["expires_at"] = datetime.fromtimestamp(time.time() + fake.offset + seconds, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
         fake.machines[id] = _Machine(id, root, info, fake.now())
         fake.keys[idempotency_key] = id
         return {"id": id, "kind": body["kind"], "state": "starting", "provider": "fake", "tried": []}
@@ -395,10 +401,10 @@ class _FakeBackend:
         if machine.info["state"] == "ended":
             return machine
         alive = self.now() - machine.born
-        cap = machine.info.get("limits", {}).get("max_seconds")
-        if cap is not None and alive >= cap:
+        cap = machine.info["limits"]["max_seconds"]
+        if alive >= cap:
             alive = cap
-            self._end(machine, "cap", machine.born + cap)
+            self._end(machine, "expired", machine.born + cap)
         machine.info["gpu_seconds"] = int(alive) * (machine.info["gpu"] or {"count": 0})["count"]
         return machine
 

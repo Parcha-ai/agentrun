@@ -5,7 +5,7 @@ import {cliPolicyOf} from "./sdk/runs.js";
 // model sees do not change. runs.ts still answers the API from files; this is the store-backed path the server cut switches
 // onto. viewOverStore answers the run read, summaryOverStore the run list, momentOverStore the one acceptance each act reads.
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { budgetStopOf, cutTurnRowOf, rootModelError, withFailureReason } from "./end-evidence.js";
+import { budgetStopOf, cutTurnRowOf, recordedCapRow, rootModelError, showsCapAnswer, type StopEvidence, stopEvidenceOf, withFailureReason } from "./end-evidence.js";
 import { CAPS, type EntryLike, isMessageRow, type TimelineEvent } from "./timeline/index.js";
 import { runLink } from "./console-links.js";
 import { redacted, redactedAnswer, redactedOutput, redactedOutputWhole, withoutLoopback } from "./key-refusal.js";
@@ -345,9 +345,8 @@ interface StoreRun {
   readonly output: unknown;
   /** An escalated workflow run's review, as its end kept it (EndData.review); undefined when it kept none. */
   readonly review?: EndData["review"];
-  /** That the answer the run ended on was cut at the model's output limit, as the end it is served by kept it (EndData.stop
-   *  and its outputTokens; a look-back's kept end's): undefined when it kept none. */
-  readonly stop?: EndData["stop"];
+  /** The answer stop from the served job end, including a kept end during look-back. */
+  readonly stop?: StopEvidence;
   /** A failed run's class, as the end it is served by kept it (EndData.cause): undefined when it kept none. */
   readonly failureCause?: FailureCause;
   readonly cutTokens?: number;
@@ -767,8 +766,8 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   // An escalated workflow run's review, as its end kept it (the escalate node's kind, label and summary).
   const review = (end?.data as EndData | undefined)?.review;
   // Why a failed run failed, as the end it is served by kept it: a look-back's kept end (its job's), else its newest end.
-  const servedEnd: Pick<EndData, "stop" | "outputTokens" | "cause"> | undefined = lookingBack ?? (records.entries.findLast((entry) => entry.kind === KINDS.end)?.data as EndData | undefined);
-  const stop = servedEnd?.stop;
+  const servedEnd: Pick<EndData, "state" | "stop" | "outputTokens" | "cause"> | undefined = lookingBack ?? (records.entries.findLast((entry) => entry.kind === KINDS.end)?.data as EndData | undefined);
+  const stop = stopEvidenceOf(records.entries, servedEnd, lookingBack !== undefined);
   // Its class, when its end kept one this server knows (a run's process writes its end: anything else is not served).
   const failureCause = isFailureCause(servedEnd?.cause) ? servedEnd.cause : undefined;
   const cutTokens = stop ? servedEnd?.outputTokens : undefined;
@@ -1107,10 +1106,15 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
   // model wrote it and never finished, and the run still reads failed in the cut's words, so it is never taken for done.
   // Its answer is its last turn's (cutTurnRowOf), never the row's summary, which holds the cap's or the cut's words.
   // A completed run that ended on an answer the model's output limit cut (its end's stop) serves that answer the same way.
-  const limitCut = status === "completed" && run.stop === OUTPUT_LIMIT;
+  const limitCut = status === "completed" && run.stop?.reason === OUTPUT_LIMIT;
   const keepsCut = (status === "failed" && (overCapMessage(row.summary ?? null) !== undefined || cutAnswerEnd(row.summary))) || limitCut;
   // A text the timeline cut at its cap is read whole from the journal and served as an answer row is (wholeAnswerFor).
-  const capRow = served && keepsCut && !unshown ? cutTurnRowOf(run.rows) : undefined;
+  // Keep the legacy read exactly as it was, including a cut with no text.
+  // Only a full run read can recover more text from a recorded cap cut.
+  const capRow = !served || unshown ? undefined
+    : keepsCut ? cutTurnRowOf(run.rows)
+    : status === "failed" && run.stop?.capCutAt !== undefined ? recordedCapRow(run.rows, run.stop.capCutAt)
+    : undefined;
   let capAnswer = capRow?.text ?? null;
   if (capRow?.kind === "text_block" && capAnswer !== null && (capAnswer.length >= CAPS.text || capAnswer.endsWith("...") || capAnswer === "[redacted]")) {
     const whole = (await runTimeline(store, runId, BACKGROUND_CONTEXT, { settled: true, caps: { text: Number.POSITIVE_INFINITY } })).find((r) => r.id === capRow.id)?.text;
@@ -1128,7 +1132,6 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
   // a run's own read (deps.artifactFile).
   const named = served && status === "completed" && !unshown ? runArtifactOf({ kind: row.kind === "workflow" ? "workflow" : "agentic", schema: outputSchema, output: servedOutput, finalAnswer: servedFinal, selects: outputSelects }) : undefined;
   const artifact = named && deps.artifactFile ? await withArtifactFile(named, (path) => deps.artifactFile!(runId, path)) : named;
-  const result = !served ? null : status === "completed" ? { output: servedOutput, final_answer: servedFinal, ...outputError, ...cut, ...(artifact ? { artifact } : {}) } : keepsCut ? { output: null, final_answer: servedAnswer(capAnswer) } : null;
   // A failed run's reason: the model error it ended on, in the model's own words (endErrorOf: a provider's refusal, rendered
   // from its pi.assistant error entry), else the run row's summary. A workflow's is its newest model error, when it has one.
   // It reads as the run's Timeline error row does (run-cut.ts runErrorWordsOf, main's errorWords): a refused key in plain
@@ -1139,9 +1142,13 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
   const errorWords = status === "failed" && !unshown ? await runErrorWordsOf({ ...deps, keyEnv: deps.keyEnv ?? (() => process.env) }, store, runId, { workflow: row.kind === "workflow" }).catch(withheldWhenNotRead) : undefined;
   const withheld = unshown || errorWords === "unreadable";
   if (read) read.withheld = withheld;
-  const rowError = errorOfRow(failedReason, run.stop);
+  const rowError = errorOfRow(failedReason, run.stop?.reason);
   const ownError = withFailureReason(rowError, row.kind === "workflow", errorRow, run, failedReason);
   const error = status === "failed" ? (withheld ? { code: "run_failed", message: WITHHELD_SIGN_IN, retryable: false } : servedRunErrorWith(errorWords ?? shownWords, ownError)) : null;
+  // Check the served failure after the specific decoders and the sign-in cut.
+  // A changed summary with no paid text still has a null result.
+  const keepsAnswer = keepsCut || showsCapAnswer(error, capAnswer);
+  const result = !served ? null : status === "completed" ? { output: servedOutput, final_answer: servedFinal, ...outputError, ...cut, ...(artifact ? { artifact } : {}) } : keepsAnswer ? { output: null, final_answer: servedAnswer(capAnswer) } : null;
   const review = endedAtMs === null ? null : servedReviewWith(shownWords, unshown, reviewAt(reviewOfRow(row.state, row.summary ?? null, kept), iso(endedAtMs)));
   // The card the run shows while it waits, in the order the file-backed view (runs.ts) picks them: a tool call parked for a
   // person's approval (approvalOf, its arguments shown through the run's redactor), else a run parked at its cap (the budget
@@ -1345,7 +1352,7 @@ export function keptFactory(listing: KeptListing, serverSecrets: readonly string
 }
 
 /** Whether `listing` is cut of the server's secrets as they are now, and built by a server that knew every field its
- *  item carries now. A list builds any other again before it shows it (server.ts runsPage): the run's view cuts a value
+ *  item carries now. A list builds any other again before it shows it (routes/run-list.ts runsPage): the run's view cuts a value
  *  whole where it holds a secret (a note's name reads [redacted]), which cutting the built item again could not do. */
 export function builtOfNow(listing: KeptListing, serverSecrets: readonly string[]): boolean {
   return listing.cut === secretsDigest(serverSecrets) && LISTING_SINCE.every((field) => field in listing.item) && !capEndUnnamed(listing.item);

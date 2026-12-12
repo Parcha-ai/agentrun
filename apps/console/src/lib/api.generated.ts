@@ -759,7 +759,7 @@ export interface components {
     tool_permissions?: boolean;
     webhooks?: {
       routes: boolean;
-      events: ("run.needs_input" | "run.ended" | "trigger.failed")[];
+      events: ("run.needs_input" | "run.ended" | "trigger.failed" | "computer.released" | "computer.process_exited")[];
       signing: "standard-webhooks/v1";
       at_rest: "sealed";
       env?: boolean;
@@ -3523,7 +3523,7 @@ export interface operations {
       provider: string | null;
       kind: string | null;
       state: "starting" | "waiting" | "ended" | null;
-      ended_by: "release" | "cancel" | "cap" | "idle" | "lost" | null;
+      ended_by: "release" | "cancel" | "expired" | "idle" | "lost" | null;
       until: string | null;
       image: {
         ref: string;
@@ -3545,6 +3545,7 @@ export interface operations {
       limits: {
         max_seconds: number;
       } | null;
+      expires_at: string | null;
       age_s: number | null;
       gpu_seconds: number;
       run_status: components["RunStatus"];
@@ -3558,6 +3559,8 @@ export interface operations {
       }[];
       processes?: {
         process_id: string;
+        argv: string[];
+        started_at: number;
         exit_code: number | null;
         signal: string | null;
         ended_by: "itself" | "release" | "cap" | "idle" | null;
@@ -3575,6 +3578,7 @@ export interface operations {
       limits: {
         max_seconds: number;
       } | null;
+      expires_at: string | null;
       age_s: number | null;
       gpu_seconds: number;
       tried: {
@@ -6014,7 +6018,7 @@ export interface operations {
         provider: string | null;
         kind: string | null;
         state: "starting" | "waiting" | "ended";
-        ended_by: "release" | "cancel" | "cap" | "idle" | "lost" | null;
+        ended_by: "release" | "cancel" | "expired" | "idle" | "lost" | null;
         until: string | null;
         size: {
           via: "range" | "type" | "configuration" | "default";
@@ -6027,6 +6031,7 @@ export interface operations {
         limits: {
           max_seconds: number;
         } | null;
+        expires_at: string | null;
         age_s: number | null;
         gpu_seconds: number;
       }[];
@@ -7072,7 +7077,7 @@ export interface operations {
     answer: {
       attempts: {
         webhook_id: string;
-        type: "run.needs_input" | "run.ended" | "trigger.failed" | "webhook.test";
+        type: "run.needs_input" | "run.ended" | "trigger.failed" | "computer.released" | "computer.process_exited" | "webhook.test";
         at: string;
         status_code: number | null;
         latency_ms: number;
@@ -7724,7 +7729,7 @@ export interface operations {
     body: never;
     answer: {
       webhook_id: string;
-      type: "run.needs_input" | "run.ended" | "trigger.failed" | "webhook.test";
+      type: "run.needs_input" | "run.ended" | "trigger.failed" | "computer.released" | "computer.process_exited" | "webhook.test";
       at: string;
       status_code: number | null;
       latency_ms: number;
@@ -7831,6 +7836,8 @@ export interface operations {
       run_status: components["RunStatus"];
       processes: {
         process_id: string;
+        argv: string[];
+        started_at: number;
         exit_code: number | null;
         signal: string | null;
         ended_by: "itself" | "release" | "cap" | "idle" | null;
@@ -8785,6 +8792,7 @@ export interface operations {
       limits: {
         max_seconds: number;
       } | null;
+      expires_at: string | null;
       age_s: number | null;
       gpu_seconds: number;
       why: {
@@ -8874,6 +8882,7 @@ export interface operations {
       limits: {
         max_seconds: number;
       } | null;
+      expires_at: string | null;
       age_s: number | null;
       gpu_seconds: number;
       tried: {
@@ -9075,7 +9084,7 @@ export interface operations {
     body: never;
     answer: {
       webhook_id: string;
-      type: "run.needs_input" | "run.ended" | "trigger.failed" | "webhook.test";
+      type: "run.needs_input" | "run.ended" | "trigger.failed" | "computer.released" | "computer.process_exited" | "webhook.test";
       at: string;
       status_code: number | null;
       latency_ms: number;

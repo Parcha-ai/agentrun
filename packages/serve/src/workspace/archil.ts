@@ -587,6 +587,34 @@ class ArchilWorkspace implements Workspace {
     return [...entries.values()].sort((a, b) => byName(a.name, b.name));
   }
 
+  /** Everything under `dir`, flat: the disk's recursive listing of its prefix, a page (up to 1,000 keys) a call, so a
+   *  folder of many folders is a few calls, not one a folder. A folder is its own entry where the disk keeps its key
+   *  ("<key>/"). `after` is the disk's start-after, so a caller passing a folder by starts the next listing past it. */
+  async *listDeep(dir: string, { after }: { readonly after?: string } = {}): AsyncGenerator<readonly Entry[]> {
+    const rel = relativeSegments(dir).join("/");
+    const prefix = `${this.#key(rel)}/`;
+    let token: string | undefined;
+    const seen = new Set<string>();
+    do {
+      let page: ArchilListPage;
+      try {
+        page = await this.#disk.listPage(prefix, { recursive: true, ...(token !== undefined ? { token } : after !== undefined ? { startAfter: `${prefix}${after}` } : {}) });
+      } catch (error) {
+        throw this.#failed(error, rel, "list");
+      }
+      const entries: Entry[] = [];
+      for (const { key, size, mtimeMs } of page.objects) {
+        if (!key.startsWith(prefix) || key === prefix) continue;
+        const name = key.slice(prefix.length);
+        entries.push(name.endsWith("/") ? { name: name.slice(0, -1), kind: "dir", size: 0, mtimeMs: mtimeMs ?? 0 } : { name, kind: "file", size, mtimeMs: mtimeMs ?? 0 });
+      }
+      yield entries;
+      token = page.next;
+      if (token !== undefined && seen.has(token)) break;
+      if (token !== undefined) seen.add(token);
+    } while (token !== undefined);
+  }
+
   async mkdir(dir: string): Promise<void> {
     const rel = relativeSegments(dir).join("/");
     try {

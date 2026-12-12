@@ -2,6 +2,7 @@
 
 from datetime import datetime, timezone
 import json
+import hashlib
 import os
 import sqlite3
 import time
@@ -11,7 +12,9 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field
 
 from .codex_usage import read_usage
+from .native_usage import claude_usage
 from .session_labels import label
+from .session_details import read_page
 
 
 MAX_SEQUENCE = (1 << 53) - 1  # The receiver accepts JSON safe integers.
@@ -46,6 +49,8 @@ class Event(BaseModel):
     occurred_at: str
     metadata: Metadata
     usage: dict | None = None
+    usage_id: str | None = None
+    usage_mode: Literal['cumulative_request'] | None = None
 
 
 class Queue:
@@ -61,7 +66,11 @@ class Queue:
           CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, source TEXT NOT NULL, payload TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS observations (session TEXT PRIMARY KEY, activity TEXT NOT NULL, sequence INTEGER NOT NULL, observed_at REAL NOT NULL);
           CREATE TABLE IF NOT EXISTS counters (name TEXT PRIMARY KEY, value INTEGER NOT NULL);
+          CREATE TABLE IF NOT EXISTS usage_sources (source TEXT PRIMARY KEY, since REAL NOT NULL);
+          CREATE TABLE IF NOT EXISTS claude_offsets (path TEXT PRIMARY KEY, session TEXT NOT NULL, device INTEGER NOT NULL, inode INTEGER NOT NULL, offset INTEGER NOT NULL, skipping INTEGER NOT NULL);
+          CREATE TABLE IF NOT EXISTS claude_requests (request TEXT PRIMARY KEY, session TEXT NOT NULL, counts TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS usage_checkpoints (session TEXT PRIMARY KEY, source TEXT NOT NULL, state TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS detail_checkpoints (session TEXT PRIMARY KEY, source TEXT NOT NULL, state TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS metadata_labels (session TEXT PRIMARY KEY, labels TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
           INSERT OR IGNORE INTO counters VALUES ('dropped', 0);
@@ -81,7 +90,8 @@ class Queue:
                     if previous is None or previous[0] != binding:
                         self.db.execute("DELETE FROM events")
                         self.db.execute("DELETE FROM observations")
-                        self.db.execute("DELETE FROM usage_checkpoints")
+                        for table in ('usage_sources', 'usage_checkpoints', 'claude_offsets', 'claude_requests', 'detail_checkpoints'):
+                            self.db.execute('DELETE FROM ' + table)
                         self.db.execute("DELETE FROM metadata_labels")
                         self.db.execute("UPDATE counters SET value=0 WHERE name='dropped'")
                         self.db.execute("INSERT OR REPLACE INTO settings VALUES ('destination',?)", (binding,))
@@ -92,22 +102,32 @@ class Queue:
     def close(self):
         self.db.close()
 
-    def _enqueue(self, source_id, candidate, occurred_at, usage=None, labels=None, cli_learning=None, connector_id=None):
+    def begin_usage(self, sources, since):
+        with self.db:
+            self.db.executemany("INSERT OR IGNORE INTO usage_sources VALUES (?,?)", [(source, since) for source in sources])
+
+    def usage_sources(self):
+        return dict(self.db.execute("SELECT source,since FROM usage_sources"))
+
+    def next_sequence(self):
         allocated = self.db.execute("UPDATE counters SET value=value+1 WHERE name='sequence' AND typeof(value)='integer' AND value>=0 AND value<?", (MAX_SEQUENCE,))
         if allocated.rowcount != 1:
             held = self.db.execute("SELECT value FROM counters WHERE name='sequence'").fetchone()
             if held is None or checkpoint(held[0]) != MAX_SEQUENCE:
                 raise ValueError("invalid_observation_checkpoint")
             raise ValueError("observation_sequence_exhausted")
-        sequence = self.db.execute("SELECT value FROM counters WHERE name='sequence'").fetchone()[0]
+        return self.db.execute("SELECT value FROM counters WHERE name='sequence'").fetchone()[0]
+
+    def _enqueue(self, source_id, candidate, occurred_at, usage=None, labels=None, cli_learning=None, connector_id=None, usage_id=None, usage_mode=None):
+        sequence = self.next_sequence()
         event = Event(event_id=str(uuid4()), source_id=source_id, external_session_id=candidate.id,
                       sequence=sequence, occurred_at=occurred_at,
                       metadata=Metadata(activity=candidate.activity, harness=candidate.harness, **(labels or {}),
-                                        cli_learning=cli_learning.metadata(connector_id, source_id, candidate.id, sequence) if cli_learning else None), usage=usage)
+                                        cli_learning=cli_learning.metadata(connector_id, source_id, candidate.id, sequence) if cli_learning else None), usage=usage, usage_id=usage_id, usage_mode=usage_mode)
         self.db.execute("INSERT INTO events VALUES (?,?,?)", (event.event_id, source_id, event.model_dump_json(exclude_none=True)))
         return sequence
 
-    def observe(self, source_id, candidate, collect_usage=False, collect_labels=False, cli_learning=None, connector_id=None):
+    def observe(self, source_id, candidate, collect_usage=False, collect_labels=False, cli_learning=None, connector_id=None, since=None, usage_workspace=None):
         with self.db:
             # Acquire the writer lock before reading counters or native checkpoints.
             # A crash cannot commit a cursor while losing its queued usage deltas.
@@ -127,15 +147,28 @@ class Queue:
             signature_fields = {**labels, **({'cli_learning': cli_learning.signature()} if cli_learning else {})}
             signature = json.dumps(signature_fields, sort_keys=True) if signature_fields else ''
             usage_events = []
-            if collect_usage and candidate.harness == 'codex':
-                saved = self.db.execute("SELECT state FROM usage_checkpoints WHERE session=?", (candidate.id,)).fetchone()
-                state, usage_events = read_usage(candidate, json.loads(saved[0]) if saved else None)
-                if state is not None:
-                    self.db.execute("INSERT OR REPLACE INTO usage_checkpoints VALUES (?,?,?)", (candidate.id, source_id, json.dumps(state)))
+            if collect_usage:
+                if candidate.harness == 'claude':
+                    usage_events = claude_usage(self.db, candidate, since)
+                    self.db.execute("INSERT OR REPLACE INTO usage_checkpoints VALUES (?,?,?)", (candidate.id, source_id, '{}'))
+                else:
+                    saved = self.db.execute("SELECT state FROM usage_checkpoints WHERE session=?", (candidate.id,)).fetchone()
+                    state, usage_events = read_usage(candidate, json.loads(saved[0]) if saved else None, since=since, measurement_ids=usage_workspace is not None)
+                    if state is not None:
+                        self.db.execute("INSERT OR REPLACE INTO usage_checkpoints VALUES (?,?,?)", (candidate.id, source_id, json.dumps(state)))
                 # Coalesce increments within each actual UTC day/model. Source dates
                 # remain truthful without flooding the receiver after a busy interval.
                 grouped = {}
                 for event in usage_events:
+                    if usage_workspace is not None:
+                        identity = [usage_workspace, candidate.harness, event['record_key']]
+                        digest = hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+                        cumulative = event.get('request_usage')
+                        self._enqueue(source_id, candidate, event['occurred_at'], cumulative or event['usage'],
+                                      labels, cli_learning, connector_id, digest, 'cumulative_request' if cumulative else None)
+                        continue
+                    if event['usage']['input_tokens'] + event['usage']['output_tokens'] == 0:
+                        continue
                     day = datetime.fromisoformat(event['occurred_at'].replace('Z', '+00:00')).astimezone(timezone.utc).date().isoformat()
                     usage = event['usage']; key = (day, usage['model'], tuple(sorted(usage)))
                     if key not in grouped:
@@ -181,13 +214,39 @@ class Queue:
         with self.db:
             self.db.executemany("DELETE FROM events WHERE id=?", [(identifier,) for identifier in identifiers])
 
+    def detail_page(self, source, candidate, secrets):
+        # The native file holds the payload until the receiver acknowledges the whole page.
+        # Retries allocate fresh delivery sequences and retain the stable native entry IDs.
+        saved = self.db.execute("SELECT state FROM detail_checkpoints WHERE session=? AND source=?", (candidate.id, source)).fetchone()
+        before = json.loads(saved[0]) if saved else {}
+        items, after = read_page(candidate, before, secrets)
+        with self.db:
+            events = [dict(event_id=str(uuid4()), source_id=source, external_session_id=candidate.id,
+                           sequence=self.next_sequence(), type="session_observed", occurred_at=stamp,
+                           metadata=dict(harness=candidate.harness, activity=candidate.activity), detail=detail)
+                      for stamp, detail in items]
+        return events, after if after != before else None
+
+    def accept_detail_page(self, source, session, cursor):
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO detail_checkpoints VALUES (?,?,?)", (session, source, json.dumps(cursor)))
+
+    def clear_detail_checkpoints(self):
+        with self.db:
+            self.db.execute("DELETE FROM detail_checkpoints")
+
     def retain_sources(self, sources):
         with self.db:
             # Serialize with observation writes before reading the rows to remove. Consent
             # pruning never rewinds the durable global sequence checkpoint.
             self.db.execute("UPDATE counters SET value=value WHERE name='sequence'")
+            removed_sources = [(source,) for source in self.usage_sources() if source not in sources]
+            removed_details = [(session,) for session, source in self.db.execute("SELECT session,source FROM detail_checkpoints") if source not in sources]
+            self.db.executemany("DELETE FROM detail_checkpoints WHERE session=?", removed_details)
+            self.db.executemany("DELETE FROM usage_sources WHERE source=?", removed_sources)
             removed_usage = [(session,) for session, source in self.db.execute("SELECT session,source FROM usage_checkpoints") if source not in sources]
-            self.db.executemany("DELETE FROM usage_checkpoints WHERE session=?", removed_usage)
+            for table in ('usage_checkpoints', 'claude_offsets', 'claude_requests'):
+                self.db.executemany('DELETE FROM ' + table + ' WHERE session=?', removed_usage)
             removed = [(identifier, json.loads(payload)["external_session_id"])
                        for identifier, source, payload in self.db.execute("SELECT id, source, payload FROM events")
                        if source not in sources]

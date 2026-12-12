@@ -8,8 +8,8 @@
 // Files, pushes and waits go through the same protocol calls a server takes, under the computer's rules (a push makes
 // only files, directories and symlinks, never through a symlink; a stream keeps its last 8 MiB). A start under the same
 // idempotency key is the same computer; `limits.max_seconds` ends a computer at its cap (advance() moves the clock),
-// `ended_by` "cap"; a computer let go reads as the server reads it, state "ended" with its `ended_by` ("release" or
-// "cap") and run_status "cancelled", is listed a day after its end (as the server lists it), and refuses every call.
+// `ended_by` "expired"; a computer let go reads as the server reads it, state "ended" with its `ended_by` ("release" or
+// "expired") and run_status "cancelled", is listed a day after its end (as the server lists it), and refuses every call.
 // `unsupported` plays an older server that refuses some of
 // the contract's features, as NotSupportedYet.
 import { type ChildProcess, spawn } from "node:child_process";
@@ -29,6 +29,7 @@ export const RING_BYTES = 8 << 20;
 export const MAX_PUSHES = 8;
 /** How long a computer let go is still listed after its end, as the server lists it: a day. */
 export const ENDED_LISTED_MS = 24 * 60 * 60_000;
+const MAX_SECONDS = 24 * 3600;
 
 /** What a responder's command did; `hang` keeps it running until it is signalled, released, or capped. */
 export interface FakeResult {
@@ -296,6 +297,10 @@ class FakeBackend implements Backend {
     if (refused.length) {
       throw new AgentRunRefused("POST /computers/held", 422, "input_invalid", { code: "input_invalid", message: "the request is not valid", fields: refused.map(([, [field, reason]]) => ({ field, reason, message: `The body keeps no field ${field}.` })) });
     }
+    const seconds = (body.limits as { max_seconds?: number } | undefined)?.max_seconds ?? MAX_SECONDS;
+    if (!Number.isSafeInteger(seconds) || seconds < 1 || seconds > MAX_SECONDS) {
+      throw new AgentRunRefused("POST /computers/held", 422, "input_invalid", { code: "input_invalid", message: `limits.max_seconds must be a whole number from 1 to ${MAX_SECONDS}` });
+    }
     const known = this.keys.get(key);
     if (known) return { id: known, kind: body.kind, state: "starting", provider: "fake", tried: [] };
     const id = `fake-${this.machines.size + 1}`;
@@ -308,8 +313,9 @@ class FakeBackend implements Backend {
     }
     const spec = needs.image;
     const image = spec && typeof spec === "object" ? { ref: (spec as Json).from, id: `fake-im-${createHash("sha256").update(JSON.stringify(spec)).digest("hex").slice(0, 16)}` } : (spec ?? null);
-    const info: Json = { id, provider: "fake", kind: body.kind, state: "started", until: null, image, gpu: needs.gpu ?? null, size: null, size_file: null, run_status: "running", gpu_seconds: 0, ...(body.name !== undefined ? { name: body.name } : {}), ...(body.limits !== undefined ? { limits: body.limits } : {}) };
-    this.machines.set(id, new Machine(id, root, info, this.now()));
+    const born = this.now();
+    const info: Json = { id, provider: "fake", kind: body.kind, state: "started", until: null, image, gpu: needs.gpu ?? null, size: null, size_file: null, run_status: "running", gpu_seconds: 0, ...(body.name !== undefined ? { name: body.name } : {}), limits: { max_seconds: seconds }, expires_at: new Date(born + seconds * 1000).toISOString() };
+    this.machines.set(id, new Machine(id, root, info, born));
     this.keys.set(key, id);
     return { id, kind: body.kind, state: "starting", provider: "fake", tried: [] };
   }
@@ -459,10 +465,10 @@ class FakeBackend implements Backend {
   tick(machine: Machine): Machine {
     if (machine.info.state === "ended") return machine;
     let alive = (this.now() - machine.born) / 1000;
-    const cap = (machine.info.limits as { max_seconds?: number } | undefined)?.max_seconds;
-    if (cap !== undefined && alive >= cap) {
+    const cap = (machine.info.limits as { max_seconds: number }).max_seconds;
+    if (alive >= cap) {
       alive = cap;
-      this.end(machine, "cap", machine.born + cap * 1000);
+      this.end(machine, "expired", machine.born + cap * 1000);
     }
     machine.info.gpu_seconds = Math.floor(alive) * ((machine.info.gpu as { count: number } | null)?.count ?? 0);
     return machine;

@@ -1,5 +1,5 @@
 import { legacyCapRefusal, proxyAnswerOf, requestOutcomeOf } from "./legacy-cap-refusal.js";
-import { BROWSER_OPENERS, BROWSER_STEPS, callFailed, endsTurn, failedWith, inputPreview, labelOf, outcomeOf, refusedLabel, savedPaths, saysFailure, type LabelFn, type ToolResultView } from "./labels.js";
+import { BROWSER_OPENERS, BROWSER_STEPS, callFailed, endsTurn, failedWith, inputPreview, isCatalogTool, labelOf, outcomeOf, refusedLabel, savedPaths, saysFailure, type LabelFn, type ToolResultView } from "./labels.js";
 import { cut, firstLine, firstSentence, json, obj, saidSummary, scrubbedCut, scrubUrls, str, utf8Bytes, type Obj } from "./util.js";
 import { BESIDE_SUFFIX, NOTE_SUFFIX, originMatcher, TRIGGER_LABELS, type TriggerSource } from "./origin.js";
 import type { ComputerCallRow } from "./computer.js";
@@ -330,6 +330,10 @@ export type TimelineOptions = {
    *  withholds them whole: the call's rows read it as one with no arguments, or its output's preview, summary and a
    *  `calls` read's text read "[redacted]". Default: none withheld. */
   holds?: (text: string) => boolean;
+  /** Whether a number in a call's arguments shows a held value (a key that is all digits): where a row shows the arguments
+   *  as they are (a catalog tool's input preview, a `calls` read's `tool_input` when `calls.held` is not given), such a
+   *  number reads "[redacted]". Default: none held. */
+  held?: (value: number | bigint) => boolean;
   /** For a reader that grades the run (a template eval): each `tool_use` row carries its call's arguments whole
    *  (`tool_input`), and each `tool_result` row the head of its output to `result` characters (`tool_result_text`; a
    *  web call's every url, each of its strings redacted on its own), made safe by `redact`, a redactor that reads that
@@ -1008,15 +1012,27 @@ function createProjector(options: TimelineOptions) {
   };
   /** The `tool_use` row of a call: its summary and preview from `args`, as its rows show them (argsOf), and a `calls`
    *  read's `tool_input` from `raw`, the arguments as the call came; `fields` is what differs between a stored call and
-   *  a nested one. Arguments argsOf withholds whole preview as "[redacted]". */
+   *  a nested one. */
   const useRow = (conv: number, rowId: string, callId: string, name: string, args: Obj, raw: Obj, fields: Partial<TimelineEvent>) =>
-    make("tool_use", conv, rowId, { summary: label(name, args), tool_name: name, tool_use_id: callId, tool_input_preview: withheldArgs.has(args) ? "[redacted]" : inputPreview(args, caps.preview), ...inputOf(args, raw), ...fields });
+    make("tool_use", conv, rowId, { summary: label(name, args), tool_name: name, tool_use_id: callId, tool_input_preview: previewOf(name, args), ...inputOf(args, raw), ...fields });
+  /** A call's input preview from `args`, as its rows show them (argsOf): "[redacted]" for arguments argsOf withholds whole;
+   *  else the value of the first key a preview reads (inputPreview); else, for a catalog tool's call (an MCP server's,
+   *  monid's), whose arguments are its own, the arguments as compact JSON, `{}` for none, read as a `calls` read's
+   *  `tool_input` reads them (inputShown: each name through `redact`, a number `held` names as "[redacted]") to the
+   *  preview's bound, which make() cuts it at. A built-in tool's call with none of those keys has none: what a computer
+   *  act types is never shown. */
+  const previewOf = (name: string, args: Obj): string | null => {
+    if (withheldArgs.has(args)) return "[redacted]";
+    const known = inputPreview(args, caps.preview);
+    if (known !== null || !isCatalogTool(labelled(name))) return known;
+    return JSON.stringify(inputShown(args, caps.preview, (text) => text, redactText, options.held ?? options.calls?.held));
+  };
   /** A `calls` read's `tool_input` (inputShown), at most `calls.result` characters of names and values a row: the raw arguments
    *  through `calls.input`, else the arguments as the rows show them. None when the arguments themselves are withheld:
    *  argsOf reads `raw` whole through `holds`, so a value split across two of the raw strings withholds both. */
   const inputOf = (args: Obj, raw: Obj): { tool_input?: Obj } => {
     if (!options.calls || withheldArgs.has(args)) return {};
-    const { result, input, held } = options.calls;
+    const { result, input, held = options.held } = options.calls;
     const shown = obj(input ? inputShown(raw, result, input, options.redact, held) : inputShown(args, result, (text) => text, options.redact, held));
     return shown ? { tool_input: shown } : {};
   };
@@ -1342,6 +1358,13 @@ function createProjector(options: TimelineOptions) {
         add(make("phase", conv, `${base}${BESIDE_SUFFIX}`, { summary: `AgentRun: ${firstLine(text)}`, text, origin: "server" }));
         add(make("user_message", conv, base, { summary: `You: ${firstLine(said)}`, text: shownMessage(said, caps.text) }));
       } else add(make("phase", conv, base, { summary: `AgentRun: ${firstLine(text)}`, text, origin: "server" }));
+      // A CLI may have recovered several times internally. Once its last
+      // fragment moves into a continuation, earlier texts are provisional.
+      const earlier = provisional.get(conv);
+      if (earlier && origin.kind === "server" && origin.reason === "output_continue") {
+        earlier.kind = "text_block";
+        touch(earlier);
+      }
       provisional.delete(conv);
     } else if (message?.role === "user" && (entry.kind === "pi.user" || !entry.kind.startsWith("pi."))) {
       const author = str(obj(entry.data)?.author);

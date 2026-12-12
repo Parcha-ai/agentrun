@@ -354,8 +354,7 @@ export function capModelOf(route: ModelRoute): CapModel {
     : null;
   // The cap reads a request's provider overhead by the route's own wire (providerInputOverhead), and whose allowance it
   // draws by the route's charger (ModelRoute.chargedBy).
-  // A gateway model raised past the ceiling it had (model.ts gatewayBaseCeiling): booked with no usage, and cut by the cap,
-  // as it was at that ceiling.
+  // Keep the previous no-usage booking for gateway models with a raised output ceiling.
   const base = gatewayBaseCeiling(route.named?.split("/")[0] ?? "", route.outputCeiling);
   return { id: route.model, api: route.provider.api, price, outputCeiling: route.outputCeiling ?? null, ...(route.local ? { local: true } : {}), ...(route.chargedBy === undefined ? {} : { chargedBy: route.chargedBy }), ...(base === undefined ? {} : { baseCeiling: base }) };
 }
@@ -1376,11 +1375,12 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
     ...(body.outputSchema !== undefined ? { outputSchema: body.outputSchema } : {}),
     ...(cap ? { cap } : {}),
     // Its routes, as its GenAI trace names them (otel/genai.ts): the session's, and each tier's by its name.
-    // And the agent the run is of (its id and name; the loop cuts them).
+    // And the agent the run is of (its id and name) and its launch's caller (the loop cuts them).
     trace: {
       ...traceOfRoute(route),
       routes: new Map([...tierRoutes].map(([tier, routed]) => [tier, traceOfRoute(routed)])),
       agent: await agentOfRun(deps.store.agents, runRow.agentId),
+      ...(launch.caller ? { caller: launch.caller } : {}),
     },
     // The run's MCP for a harness with its own client (mcp-run.ts), with its monid endpoints beside it (monid-run.ts):
     // the catalog tools the session mounts; absent when none.

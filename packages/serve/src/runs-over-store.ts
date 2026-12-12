@@ -588,9 +588,9 @@ export interface StartDeps {
   refuseRunToolDenies?(): Promise<void>;
   /** The create body's field issues, before the agent is read (server.ts runBodyIssues). */
   runBodyIssues(body: Json): InputIssue[];
-  /** The revision a run starts on (server.ts pinnedOf): the body's pin, else the agent's current; undefined when none. */
+  /** The revision a run starts on (routes/run-input.ts pinnedOf): the body's pin, else the agent's current; undefined when none. */
   pinnedOf(entry: AgentEntry, body: Json): Promise<{ revision: Revision; version: number } | undefined>;
-  /** A run's input against its revision's input schema (server.ts inputIssuesOf). */
+  /** A run's input against its revision's input schema (routes/run-input.ts inputIssuesOf). */
   inputIssuesOf(revision: Revision, input: Json): Promise<InputIssue[]>;
   /** The issues told from the revision they would start on, with its hints (server.ts explainRun). */
   explainRun(issues: InputIssue[], body: Json, revision: Revision | null | undefined): Promise<InputIssue[]>;

@@ -11,12 +11,13 @@ import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { wireName } from "../catalog.js";
 import { TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { Hearing } from "../heard.js";
-import { redacted, redactedAnswer, withheldWhole } from "../key-refusal.js";
+import { heldNumber, redacted, redactedAnswer, withheldWhole } from "../key-refusal.js";
 import { LEARNED_NODES_MAX, learnedCallEntries } from "../learned-nodes.js";
 import { type ComputerCallRecord, computerCallsOf, shownName } from "../computer-calls.js";
 import { labelled, type Reflect, reflects } from "../reflect-range.js";
 import { reflectRanges } from "../runner/end-of-run.js";
 import { journalEntries, journalRecords, recordOf } from "../runner/journal-reader.js";
+import { joinedAnswers } from "../runner/output-continuation.js";
 import { endedAnswer, KINDS } from "../runner/journal-kinds.js";
 import { bookedSpend, cliModelWorked, costIsBooked, costWordsOf } from "../runner/metrics.js";
 import type { JournalReadOptions, RunRow, Store } from "../store/store.js";
@@ -274,7 +275,7 @@ export async function runTimeline(store: Store, runId: string, context: Context,
     const kept = slot && rendersKept.get(store.origin)?.get(slot.key);
     if (kept && kept.at === at) return [...kept.rows];
     timelineRenders.seen?.(runId);
-    const rows = feedbackMarked(await timelineOfYielding(withPaidCosts(withFeedback(piShaped(shown))), asked), entries);
+    const rows = feedbackMarked(await timelineOfYielding(withPaidCosts(withFeedback(joinedAnswers(piShaped(shown)))), asked), entries);
     if (slot && at !== undefined) keepRender(store, slot, at, rows);
     return rows;
   };
@@ -588,11 +589,11 @@ function forgetCuts(origin: Store, runId: string): void {
  *  "unreadable" (its rows withheld, read under no values). */
 export type RowCut = { readonly values: readonly string[]; readonly censusDigest?: string } | "unreadable";
 
-/** The row redactor (`redact`) and the whole-text check (`holds`) of run `runId`'s rows under its `cut` (run-cut.ts
- *  runCutValues), as a reader's TimelineOptions takes them: each text cut once per cut, its values in their order and its
+/** The row redactor (`redact`), the whole-text check (`holds`) and the held-number check (`held`) of run `runId`'s rows
+ *  under its `cut` (run-cut.ts runCutValues), as a reader's TimelineOptions takes them: each text cut once per cut, its values in their order and its
  *  census mode (cutsKept), what was cut kept only while no run's text was forgotten since `since` (servedSince, taken
  *  before the read began). */
-export function rowCutsOnce(store: Store, runId: string, cut: RowCut, since: number): { redact: (text: string) => string; holds: (text: string) => boolean } {
+export function rowCutsOnce(store: Store, runId: string, cut: RowCut, since: number): { redact: (text: string) => string; holds: (text: string) => boolean; held: (value: number | bigint) => boolean } {
   const origin = store.origin;
   const values = cut === "unreadable" ? [] : cut.values;
   const mode = cut === "unreadable" ? "unreadable" : (cut.censusDigest ?? "none");
@@ -645,11 +646,13 @@ export function rowCutsOnce(store: Store, runId: string, cut: RowCut, since: num
   const cutters = {
     redact: (text: string) => once("redact", text, () => redacted(text, values)),
     holds: (text: string) => once("holds", text, () => withheldWhole(text, values)),
+    held: (value: number | bigint) => heldNumber(value, values),
   };
-  // Each names the set it cuts by (cutOfRedactor), so a render by these two alone is kept under that set (rendersKept).
+  // Each names the set it cuts by (cutOfRedactor), so a render by these three alone is kept under that set (rendersKept).
   const named = { set, since };
   cutOfRedactor.set(cutters.redact, named);
   cutOfRedactor.set(cutters.holds, named);
+  cutOfRedactor.set(cutters.held, named);
   return cutters;
 }
 
@@ -695,9 +698,9 @@ export function journalRevisionOf(entries: readonly EntryLike[]): string {
  *  options, or undefined when it is not kept (rendersKept). */
 function renderSlotOf(store: Store, given: TimelineOptions, asked: TimelineOptions, cwd: string | undefined, keep: number | undefined): { readonly key: string; readonly since: number } | undefined {
   const cut = given.redact && cutOfRedactor.get(given.redact);
-  if (!cut || !given.holds || cutOfRedactor.get(given.holds) !== cut) return undefined;
+  if (!cut || !given.holds || cutOfRedactor.get(given.holds) !== cut || !given.held || cutOfRedactor.get(given.held) !== cut) return undefined;
   for (const [name, value] of Object.entries(asked)) {
-    if (name === "redact" || name === "holds" || (name === "path" && !given.path)) continue;
+    if (name === "redact" || name === "holds" || name === "held" || (name === "path" && !given.path)) continue;
     if (typeof value === "function" || name === "calls" || name === "labels") return undefined;
   }
   if (servedSince(store) !== cut.since) return undefined;

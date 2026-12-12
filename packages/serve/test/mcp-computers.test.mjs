@@ -12,6 +12,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { delimiter, join } from "node:path";
 import { test } from "node:test";
 import { gzipSync } from "node:zlib";
+import Ajv2020 from "ajv/dist/2020.js";
 import { readBackOf, tarOf } from "@parcha/agentrun-computer";
 import { MODEL_KEYS } from "../dist/model.js";
 import { claimSeam, heldServer, letGoSeen, mcpClient, SANDBOX_HELLO } from "./computers-held-fixture.mjs";
@@ -36,6 +37,48 @@ const recording = (answer = () => answered({})) => {
   const sent = [];
   return { sent, context: { call: async (request) => (sent.push(request), answer(request)), origin: "http://serve.test", version: "0", requestId: "req_test" } };
 };
+
+test("computer output schemas validate tool results, including MCP additions and refusals", async (t) => {
+  const { mcp } = await onServer(t);
+  const { tools } = (await mcp.request("tools/list")).result;
+  const ajv = new Ajv2020({ strict: false, validateFormats: false });
+  const schemas = new Map();
+  for (const name of COMPUTER_TOOLS) {
+    const { outputSchema } = tools.find((one) => one.name === name);
+    assert.equal(outputSchema?.type, "object", name);
+    const valid = ajv.compile(outputSchema);
+    assert.equal(valid({}), false, name);
+    assert.ok(valid({ error: { code: "input_invalid", message: "invalid argument" } }), name);
+    schemas.set(name, valid);
+  }
+  const check = async (name, args, answer) => {
+    const result = answer ? await tool(name).run(args, { ...recording(() => answered(answer)).context, client: {} }) : await mcp.tool(name, args);
+    const valid = schemas.get(name);
+    assert.ok(valid(result.structuredContent), `${name}: ${JSON.stringify(valid.errors)}`);
+    return result.structuredContent;
+  };
+  await check("computers_providers", {});
+  await check("computers_providers", { kind: "desktop" });
+  const { id } = await check("computers_start", { kind: "desktop" });
+  await check("computers_list", {});
+  await check("computers_call", { id, method: "screen.shot" }, { ok: true, value: { size: 8, data: "iVBORw0KGgo=", eof: true } });
+  await check("computers_call", { id, method: "process.wait", params: { timeoutMs: 90_000 } }, { ok: true, value: {} });
+  const long = await check("computers_call", { id, method: "files.list" }, { ok: true, value: { path: "x".repeat(70_000) } });
+  assert.equal(long.truncated, true);
+  await check("computers_exec", { id, argv: ["true"] }, { id, process_id: "p1", pid: 1 });
+  await check("computers_push", { id, to: "/app", tar_base64: "eA==" }, { id, to: "/app", files_hash: "a".repeat(64), files: 1, bytes: 1, entries: 1, unchanged: false });
+  await check("computers_port", { id, port: 80 }, { id, port: 80, url: "https://example.test", auth: { type: "provider_token", header: "x-token", value: "test" } });
+  await check("computers_volumes", {}, { volumes: [{ name: "data", provider: "fake", size_bytes: null, created_at: new Date().toISOString(), mounted_by: [id] }] });
+  await check("computers_volume_delete", { name: "data" }, { name: "data", provider: "fake", deleted: true });
+  await check("computers_release", { id }, { id, released: true, run_status: "cancelled", processes: [{ process_id: "p1", argv: ["true"], started_at: 1000, exit_code: 0, signal: null, ended_by: "itself" }] });
+  const release = tool("computers_release");
+  const requested = await release.run({ id }, { call: () => new Promise(() => {}), timing: { startMs: 1 } });
+  assert.equal(requested.structuredContent.released, "requested");
+  assert.ok(schemas.get("computers_release")(requested.structuredContent));
+  await check("computers_release", { id });
+  assert.match((await check("computers_search", { query: "start" })).text, /computers/);
+  assert.match((await check("computers_code", { code: "return 42;" })).text, /42/);
+});
 
 test("each tool sends exactly its route: its arguments as the route's query, body and Idempotency-Key", async () => {
   const gpu = { type: "H100", count: 2 };
@@ -267,6 +310,40 @@ test("computers_start with an idempotency_key, retried, answers the computer the
   assert.notEqual(fresh.id, first.id, "a new key starts another");
   assert.equal(await runs(), 4);
   await mcp.tool("computers_release", { id: fresh.id });
+});
+
+test("computers_providers prices a phone without inventing a benchmark, and both tools explain when the plan's only phone is in use", async (t) => {
+  const bin = await scratch(t);
+  await writeFile(join(bin, "adb"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  withEnv(t, { PATH: [bin, process.env.PATH].join(delimiter), PHONE_HARNESS_API_KEY: "fake", PHONE_HARNESS_SESSION_LIMIT: "1" });
+  const server = await serve(t, { faux: undefined, computerForClaim: async () => { throw new Error("no phone should be rented"); } });
+  const mcp = mcpClient(server);
+  const provider = "phone-harness";
+  const phones = async () => (await mcp.tool("computers_providers", { kind: "phone" })).structuredContent;
+  const ledger = server.store.computerLedger;
+  const deadline = new Date(Date.now() + 60_000).toISOString();
+  await ledger.put(provider, "released", {}, { deadline, released: new Date().toISOString() });
+  await ledger.put(provider, "expired", {}, { deadline: new Date(0).toISOString() });
+  const { picks: [pick] } = await phones();
+  await t.test("the list price without a measurement", () => {
+    assert.deepEqual([pick.provider, pick.usd_per_hour, pick.unmeasured, pick.boot_ms], [provider, 3, true, null]);
+  });
+
+  await ledger.put(provider, "occupied", {}, { deadline });
+  const full = await phones();
+  assert.deepEqual(full.picks, []);
+  const words = /one phone.*in use/i;
+  assert.match(full.skipped.find((one) => one.provider === provider).reason, words);
+  for (const asked of ["auto", provider]) {
+    const { error } = (await mcp.tool("computers_start", { kind: "phone", provider: asked }, { ok: false })).structuredContent;
+    assert.equal(error.code, "computer_unavailable");
+    assert.match(error.message, words);
+  }
+  delete process.env.PHONE_HARNESS_SESSION_LIMIT;
+  assert.equal((await phones()).picks[0].provider, provider, "do not assume an account limit for other plans");
+  process.env.PHONE_HARNESS_SESSION_LIMIT = "1";
+  await ledger.remove(provider, "occupied");
+  assert.equal((await phones()).picks[0].provider, provider);
 });
 
 test("on a server whose operator names E2B's template and Daytona's snapshot: computers_providers takes and lists them, the providers being as a run's start reads them", async (t) => {

@@ -1036,6 +1036,8 @@ export interface GeminiProvider {
   auth?: "bearer" | "x-goog-api-key";
   /** Headers sent with every model request (a gateway's spend tags): agy can neither set nor override them. */
   headers?: Readonly<Record<string, string>>;
+  /** The upstream is a LiteLLM gateway, as the host's configuration says (ModelProxyOptions.gateway). */
+  gateway?: "litellm";
 }
 
 export interface GeminiProxyOptions {
@@ -1066,6 +1068,7 @@ export function geminiProxy(options: GeminiProxyOptions): AcpProxy {
       credential: async () => (await options.provider.credential()) ?? "",
       ...(options.price ? { price: options.price } : {}),
       ...(options.provider.headers ? { headers: options.provider.headers } : {}),
+      ...(options.provider.gateway ? { gateway: options.provider.gateway } : {}),
       ...(options.log ? { log: options.log } : {}),
       // Behind a gateway: where agy gives up on its turn's request, the run fails (watchTurnFailures).
       // The replies agy cuts off kept for its next requests (interruptedReplies).

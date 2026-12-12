@@ -12,7 +12,7 @@
 // before is not kept after, nor after a later start replaces the clear (its row keeps the clear's time, `clearedAt`).
 // Every `at` is the clock of the process that wrote it (a claim's runner, the server): the order
 // of two ends is as good as those clocks agree, best effort.
-import { CAPACITY_WORDS, CapacityRefused, isRateLimited, RATE_LIMITED_WORDS, RateLimited } from "../computer-capacity.js";
+import { CapacityRefused, isRateLimited, RATE_LIMITED_WORDS, RateLimited } from "../computer-capacity.js";
 import type { Settings } from "../store/index.js";
 import { isProviderError, providerErrorWords, type ProviderErrorClass } from "./provider-error-words.js";
 
@@ -78,7 +78,7 @@ const CAUSE_DEPTH = 5;
  *  serve's capacity words, and one for its rate limit in serve's rate-limit words; the provider's failure (its Result's failure, marked; what its call threw, byProvider; or
  *  either as the cause of serve's words over it) in its class's sentence; anything else none. */
 function failedOf(error: unknown, note: StartNote): { readonly words: string; readonly class: LastStartClass } | undefined {
-  if (error instanceof CapacityRefused) return { words: `${note.label} could not start a ${note.kind} computer: ${CAPACITY_WORDS}.`, class: "capacity" };
+  if (error instanceof CapacityRefused) return { words: `${note.label} could not start a ${note.kind} computer: ${error.words(note.kind)}.`, class: "capacity" };
   if (error instanceof RateLimited) return { words: `${note.label} could not start a ${note.kind} computer: ${RATE_LIMITED_WORDS}.`, class: "rate_limited" };
   let provider: unknown;
   for (let at = error, depth = 0; at !== undefined && at !== null && depth < CAUSE_DEPTH; at = (at as { cause?: unknown }).cause, depth++) {

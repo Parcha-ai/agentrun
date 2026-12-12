@@ -186,8 +186,7 @@ async function chosenCapModel(entry: HarnessEntry, env: NodeJS.ProcessEnv, chose
   const listed = chosen.models.getModel(priced.provider, priced.modelId) as { cost?: Partial<CapPrice>; maxTokens?: number } | undefined;
   const capped = capModelOf(priced.modelId, wire, listed, chosen.unpriced.has(priced.modelId) || listed === undefined, priced.provider === PLAN_PROVIDER || priced.provider === CLAUDE_LOGIN_PROVIDER || !modelWire(wire));
   const chargedBy = capped.plan ? undefined : routeChargerOf(wire, env, chosen.model, entry.id);
-  // A gateway model raised past the ceiling it had (model.ts gatewayBaseCeiling): booked with no usage, and cut by the
-  // cap, as it was at that ceiling.
+  // Keep the previous no-usage booking for gateway models with a raised output ceiling.
   const base = capped.plan ? undefined : gatewayBaseCeiling(chosen.model.provider, capped.outputCeiling);
   const based = base === undefined ? capped : { ...capped, baseCeiling: base };
   const charged = chargedBy === undefined ? based : { ...based, chargedBy };
@@ -1202,8 +1201,8 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     ...(body.outputSchema !== undefined ? { outputSchema: body.outputSchema } : {}),
     ...(cap ? { cap } : {}),
     // Its model, as its GenAI trace names it (otel/genai.ts); its requests' host is its CLI's own to choose. And the agent
-    // the run is of (its id and name; the loop cuts them).
-    trace: { ...routeTrace({ named: `${chosen.model.provider}/${chosen.model.modelId}`, model: chosen.model.modelId }), agent: await agentOfRun(deps.store.agents, runRow.agentId) },
+    // the run is of (its id and name) and its launch's caller (the loop cuts them).
+    trace: { ...routeTrace({ named: `${chosen.model.provider}/${chosen.model.modelId}`, model: chosen.model.modelId }), agent: await agentOfRun(deps.store.agents, runRow.agentId), ...(launch.caller ? { caller: launch.caller } : {}) },
     // The run's MCP for a harness with its own client (mcp-run.ts), with its monid endpoints beside it (monid-run.ts):
     // the catalog tools the session mounts; absent when none.
     ...(catalog ? { mcp: catalog } : {}),

@@ -256,12 +256,9 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
           const more = input === undefined ? undefined : priced({ ...sized, inputTokens: input + tokens });
           return now?.asked !== undefined && more?.asked !== undefined ? raiseFrom - now.cost(now.asked) + more.cost(more.asked) : undefined;
         };
-        // A model whose ceiling was raised above the one its host held it at (CapModel.baseCeiling): a request the cap still
-        // sent with that much output (or all it asked, where it asked fewer) is sent as it was at that ceiling, so an
-        // answer cut there is the model's output limit's, never the cap's. A share's sizing is its own (sharedOutput).
+        // Any spend clamp can cut the answer, even above the no-usage booking ceiling.
         const base = baseOf(sized.model);
-        const baseSent = !shareCut && base !== undefined && judged.outputTokensMax !== undefined && judged.outputTokensMax >= Math.min(base, asked.outputAsked ?? base);
-        const capCut = raiseFrom === undefined || baseSent ? undefined : { capUsd, raiseToUsd: raiseFigure(capUsd, raiseFrom), ...(again ? { again } : {}) };
+        const capCut = raiseFrom === undefined ? undefined : { capUsd, raiseToUsd: raiseFigure(capUsd, raiseFrom), ...(again ? { again } : {}) };
         // On a run with rates, what is held and booked for it is its provider's dollars: the host's figure at its rate.
         const modelRate = sized.rate;
         const provided = modelRate === undefined ? { holdUsd: judged.heldUsd, stoppedUsd: judged.stoppedUsd } : { holdUsd: judged.heldUsd / modelRate, stoppedUsd: (streamed: number, read?: InputRead, seenOnly?: boolean) => judged.stoppedUsd(streamed, read, seenOnly) / modelRate };

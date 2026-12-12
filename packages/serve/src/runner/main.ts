@@ -33,6 +33,7 @@ import { HARNESS_MODULES_ENV, HARNESS_MODULES_SETTING, HARNESS_RECIPES_ENV, HARN
 import { DEFAULT_PORT, maxRunsOf } from "../host.js";
 import { FAUX_ENV, FAUX_PREFIX, withoutFaux } from "../model.js";
 import { errLine, flushLines, LINES_FLUSH_MS, outLine } from "../line-out.js";
+import { type KeeperLine, RENEW_KEEPER_ENV, type RenewKeeper, startRenewKeeper } from "./renew-keeper.js";
 import { captureCrash } from "../sentry.js";
 import { durationMs, logLine, runLine } from "../print.js";
 import { bootSealKey } from "../seal-key.js";
@@ -161,7 +162,7 @@ export class RunnerRefused extends Error {
 /** The store, opened as a runner, its kind and its schema version: refused when its schema is one this build does not
  *  know, not set up yet, or not yet upgraded by its server. The one place the runner opens its store (store/open.ts:
  *  Postgres when AGENTRUN_STORE_URL names one, else SQLite in the data directory). */
-export async function openRunnerStore(dataDir: string, env: NodeJS.ProcessEnv, warn: (message: string) => void, url: string | undefined): Promise<{ store: Store; kind: string; schema: number; schemaName: string }> {
+export async function openRunnerStore(dataDir: string, env: NodeJS.ProcessEnv, warn: (message: string) => void, url: string | undefined): Promise<{ store: Store; kind: string; schema: number; schemaName: string; postgres?: { readonly url: string; readonly schema: string } }> {
   // The store module owns where the store is (design: only the store adapter knows a file or a schema). The URL is this
   // process's secret (as the launcher handed it over), unless a test hands one.
   const target = url === undefined ? storeTarget(dataDir, env) : storeTarget(dataDir, env, url);
@@ -172,6 +173,7 @@ export async function openRunnerStore(dataDir: string, env: NodeJS.ProcessEnv, w
     const store = await openStore({ dataDir, role: "runner", env, warn, ...(url === undefined ? {} : { url }) });
     return {
       store, kind: target.kind,
+      ...(target.kind === "postgres" ? { postgres: { url: target.url, schema: target.schema } } : {}),
       schema: target.kind === "sqlite" ? SCHEMA_VERSION : migrationsIn().at(-1)!.version,
       schemaName: target.kind === "sqlite" ? "main" : target.schema,
     };
@@ -341,7 +343,7 @@ const runnerWarn = (message: string) => void process.stderr.write(`agentrun-serv
 export async function startRunnerProcess(options: RunnerProcessOptions): Promise<RunnerProcess> {
   const warn = options.warn ?? runnerWarn;
   const env = options.env ?? process.env;
-  const { store, kind, schema, schemaName } = await openRunnerStore(options.dataDir, env, warn, options.storeUrl);
+  const { store, kind, schema, schemaName, postgres } = await openRunnerStore(options.dataDir, env, warn, options.storeUrl);
   // A store a later server migrated, additively: said once, so a runner behind its server is seen where it runs. The
   // Postgres store's open says it, naming the migrations this runner does not know (store/postgres/store.ts).
   const opened = await store.schemaState?.().catch((error) => warnSchemaUnread("startup", schemaName, error, warn));
@@ -350,6 +352,7 @@ export async function startRunnerProcess(options: RunnerProcessOptions): Promise
   // run claimed reserves what it has still to grow of its weight while it starts.
   const memory = options.memory ?? { ...runnerMemory(store, undefined, env, options.processMib ?? 0), ...claimReserve() };
   let runner: Runner;
+  let keeper: RenewKeeper | undefined;
   let seal: Awaited<ReturnType<typeof bootSealKey>> | undefined;
   let janitor: ReturnType<typeof startJanitor> | undefined;
   let relay: RunnerRelay | undefined;
@@ -362,6 +365,16 @@ export async function startRunnerProcess(options: RunnerProcessOptions): Promise
     // or records a key.
     seal = await bootSealKey(store, options.dataDir, { given: handedSecret(SEAL_KEY_ENV) ?? env[SEAL_KEY_ENV], role: "runner" });
     const name = options.name ?? runnerName();
+    // Its claims renewed while its event loop is held (renew-keeper.ts), on Postgres, where another runner takes a run
+    // whose lease ran out within a poll. Off with AGENTRUN_RENEW_KEEPER=off.
+    // A keeper that cannot start leaves the runner as it was without one, said once.
+    if (postgres && env[RENEW_KEEPER_ENV]?.trim() !== "off") {
+      try {
+        keeper = startRenewKeeper({ ...postgres, onLine: keeperLine(name) });
+      } catch (error) {
+        keeperLine(name)({ kind: "error", message: `the renew keeper could not start: ${error instanceof Error ? error.message : String(error)}` });
+      }
+    }
     // One incarnation for this process: its word in the store that it is there (presence.ts) and its relay's minted
     // tokens and proofs name the same one, so the server's "restarted since" and the runner's row speak of one process.
     // The presence first, then the relay says where it answers on the presence's row.
@@ -418,8 +431,10 @@ export async function startRunnerProcess(options: RunnerProcessOptions): Promise
       claimPause: gates.claimPause,
       claimGate: gates.claimGate,
       onBeat: heartbeat(options.dataDir, name, options.now ?? Date.now),
+      ...(keeper ? { keeper } : {}),
     });
   } catch (error) {
+    await keeper?.close();
     await seeding?.stop();
     await janitor?.close();
     await relay?.close();
@@ -444,17 +459,23 @@ export async function startRunnerProcess(options: RunnerProcessOptions): Promise
       let renewalsStopped: Promise<void> | undefined;
       const stopRenewing = (by?: number) => (renewalsStopped ??= stopRenewals(store, renewalDrainFor(by)));
       // The renewals' drain and the store's close run whatever the steps before them throw (closeStoreAfter).
-      await closeStoreAfter(async () => {
-        // The janitor's sweep is cut and waited for on its own bound, beside the runner's close, never before it.
-        // A seed's make under way is killed and waited for beside them: nothing of it outlives the runner.
-        await Promise.all([janitor?.close(), runner.close(stopRenewing), seeded?.stop()]);
-        // Its relay after its runs: a run's release revokes its machine's token through it. Then its word that it is
-        // there: it claims no more.
-        await relayed?.close();
-        await kept.close();
-        // A first-use install its claims started, stopped as they let go: its npm ends before this process can.
-        await claimInstallsStopped();
-      }, () => stopRenewing(), store);
+      try {
+        await closeStoreAfter(async () => {
+          // The janitor's sweep is cut and waited for on its own bound, beside the runner's close, never before it.
+          // A seed's make under way is killed and waited for beside them: nothing of it outlives the runner.
+          await Promise.all([janitor?.close(), runner.close(stopRenewing), seeded?.stop()]);
+          // Its relay after its runs: a run's release revokes its machine's token through it. Then its word that it is
+          // there: it claims no more.
+          await relayed?.close();
+          await kept.close();
+          // A first-use install its claims started, stopped as they let go: its npm ends before this process can.
+          await claimInstallsStopped();
+        }, () => stopRenewing(), store);
+      } finally {
+        // After the runner's close, whatever it threw: a drain's held loop is covered too, and every claim it let go
+        // moved its epoch.
+        await keeper?.close();
+      }
       held.release();
     })());
   // A floor above this runner closes it at once: it claims nothing from the read that saw the floor on, drains and hands
@@ -469,6 +490,14 @@ export async function startRunnerProcess(options: RunnerProcessOptions): Promise
     close,
   };
 }
+
+/** The keeper's lines (renew-keeper.ts): `runner_renew_keeper` with what it did, a warning when it renewed in the held
+ *  loop's place (`kept`, with how long the loop had been held) or failed (`error`). */
+const keeperLine = (runner: string) => (line: KeeperLine): void => {
+  if (line.kind === "ready") return outLine(logLine("runner_renew_keeper", { runner, state: "ready" }), "info");
+  if (line.kind === "kept") return outLine(logLine("runner_renew_keeper", { runner, state: "kept", claims: line.claims, renewed: line.renewed, fenced: line.fenced, busy: line.busy, held_ms: line.heldMs }), "warn");
+  outLine(logLine("runner_renew_keeper", { runner, state: "error", error: line.message }), "warn");
+};
 
 /** The least time between two reads of the runner floor that the store's hints ask for (Store.watchSchema): a busy
  *  store's file changes at each commit, this runner's own included, so its hints are read at most once a second. */

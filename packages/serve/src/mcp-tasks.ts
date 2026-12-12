@@ -4,7 +4,7 @@
 // token, so the routes' access checks are the task's and the store stays the truth. A run is a kind on every endpoint:
 // a client that declares the extension gets a task from runs_start in place of the queued run. Another kind of long
 // work is another entry of the kinds tasksExtension is given, with its own prefix: mcp.ts gives it the computer tools'
-// (`exec:`, a command in the background on a held computer, mcp-computers.ts EXEC_TASKS).
+// (`start:` for a pending start and `exec:` for a background command, mcp-computers.ts).
 import type { Extension, Failure } from "./mcp.js";
 import type { Context } from "./mcp-tool.js";
 import { sentence } from "./errors.js";

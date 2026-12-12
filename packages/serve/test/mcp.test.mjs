@@ -15,8 +15,8 @@ const COMPUTER_TOOLS = ["computers_providers", "computers_start", "computers_cal
 const TOOLS = ["whoami", "agents_list", "agents_create", "agents_revise", "runs_start", "runs_get", "runs_events", "runs_files", "runs_respond", "runs_cancel", ...COMPUTER_TOOLS];
 /** The protocol versions the endpoint speaks, newest first. */
 const PROTOCOL_VERSIONS = ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
-/** The tools whose structured content is the endpoint's own shape, so they declare it. */
-const OUTPUT_SCHEMAS = ["whoami", "runs_files"];
+/** The tools that declare the shape of their structured content. */
+const OUTPUT_SCHEMAS = ["whoami", "runs_files", ...COMPUTER_TOOLS];
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const INIT = { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "test", version: "1" } };
 /** A password for a test's owner, plainly no secret (as owner-auth.test.mjs makes them). */

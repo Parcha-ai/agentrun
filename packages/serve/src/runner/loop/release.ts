@@ -1,0 +1,166 @@
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { type Harness, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
+import type { ParkCause } from "../../workspace/computer-kept.js";
+import { KINDS } from "../journal-kinds.js";
+import { type LoopDeps, type LoopEnd, RELEASE_MARGIN_MS, releaseBoundMs } from "../loop-contract.js";
+import type { Gate } from "../loop.js";
+
+type PassRelease = (how: { readonly parked?: ParkCause }) => Promise<void>;
+type ReleaseHook = (harness: Harness) => void | Promise<void>;
+
+/** An end, a host hook and a shutdown hold share a default bound. Each
+ *  applies the close window differently and reads it at its own time. */
+export function createReleaseWindow(deps: Pick<LoopDeps, "releaseBy" | "releaseBoundMs" | "releaseMarginMs">, live: {
+  readonly gate: Gate | undefined;
+  readonly settled: Promise<LoopEnd> | undefined;
+  readonly specNow: {
+    readonly lifecycle?: {
+      readonly beforeRelease: readonly ReleaseHook[];
+      readonly releaseCut?: readonly ReleaseHook[];
+    };
+  } | undefined;
+  readonly parked: ParkCause | undefined;
+  clearParked(): void;
+  readonly hostReleased: boolean;
+}) {
+  const bound = (): number => deps.releaseBoundMs ?? releaseBoundMs();
+
+  // A restart replaces the pass's resources. The host hooks belong to
+  // the claim and outlive that restart.
+  let releaseNow: PassRelease | undefined;
+
+  function releasePass(said: (error: unknown) => string) {
+    // Take both fields before calling out. A reentrant close must not
+    // release twice or pass this park cause to the next binding.
+    const release = releaseNow;
+    const parked = live.parked;
+    releaseNow = undefined;
+    live.clearParked();
+    return release?.(parked ? { parked } : {}).catch((error: unknown) => console.warn(`[runner] its run's release failed: ${said(error)}`));
+  }
+
+  /** Each end's cut not yet come (endCut), set again when the close's window becomes known. */
+  const endCuts = new Set<() => void>();
+  /** While the tool hosts' release runs: sets its cut again by its bound and LoopDeps.releaseBy as they read now (a
+   *  shutdown that comes while it runs, its close's window then known). */
+  let releaseRearm: (() => void) | undefined;
+  /** A cut for the run's end's computer calls (AdapterRun.endCut), from now: at the close's releaseBy (its window less
+   *  its reserve, the point the tool hosts' release is cut by), or with no close the release's bound from now
+   *  (releaseBoundMs). A shutdown or a close that comes while the end runs sets it again by the window (stop, closing), as it does
+   *  the release's (releaseRearm). So an end on a daemon that never answers (it died mid-run) stops there, and the
+   *  claim's release after it (its cut written, the run handed back, the computer let go) lands inside the window. */
+  const endCut = (): AbortSignal => {
+    const began = Date.now();
+    const cut = new AbortController();
+    const by = (): number => deps.releaseBy?.() ?? began + bound();
+    let timer: NodeJS.Timeout | undefined;
+    const arm = (): void => {
+      clearTimeout(timer);
+      if (Date.now() < by()) {
+        timer = setTimeout(arm, by() - Date.now());
+        timer.unref();
+        return;
+      }
+      endCuts.delete(arm);
+      cut.abort(new Error(`the run's end did not finish within ${by() - began} ms`));
+    };
+    endCuts.add(arm);
+    arm();
+    return cut.signal;
+  };
+  /** Ends the hold a shutdown's stop puts on the claim's journal (holdForRelease), while it stands. */
+  let releaseHold: (() => void) | undefined;
+
+  function hookTimer(began: number) {
+    const boundMs = (): number => Math.max(0, Math.min(bound(), (deps.releaseBy?.() ?? Infinity) - began));
+    let timer: NodeJS.Timeout | undefined;
+    // The cut comes once Date.now() reads the bound passed, the clock its record reads: a timer runs on the monotonic
+    // clock, which Date.now() may read behind when the timer comes, and the rest is waited for then.
+    const late = new Promise<"late">((resolve) => {
+      const arm = (): void => {
+        clearTimeout(timer);
+        timer = setTimeout(() => (Date.now() - began >= boundMs() ? resolve("late") : arm()), Math.max(0, began + boundMs() - Date.now()));
+      };
+      releaseRearm = arm;
+      arm();
+    });
+    function clear() {
+      clearTimeout(timer);
+      releaseRearm = undefined;
+    }
+    return { late, clear, boundMs };
+  }
+
+  /** The release runs inside the journal gate. Stop hooks run in order.
+   *  After a cut the current hosts book in parallel, within one margin. */
+  function hooksFor(on: Harness) {
+    function invoke(fn: ReleaseHook, name: "beforeRelease" | "releaseCut") {
+      const warn = (error: unknown) => console.warn(`[runner] a tool host's ${name} failed: ${(error as Error)?.message ?? String(error)}`);
+      return Promise.resolve().then(() => fn(on)).catch(warn);
+    }
+
+    return async function release(): Promise<void> {
+      const hooks = live.specNow?.lifecycle?.beforeRelease ?? [];
+      if (hooks.length === 0) return;
+      const began = Date.now();
+      let finished = 0;
+      let cut = false;
+      const running = (async () => {
+        for (const stop of hooks) {
+          if (cut) return;
+          await invoke(stop, "beforeRelease");
+          finished += 1;
+        }
+      })();
+      const { late, clear, boundMs } = hookTimer(began);
+      const ended = await Promise.race([running.then(() => "done" as const), late]);
+      clear();
+      if (ended === "done") return;
+      cut = true;
+      const bound = boundMs();
+      const data = { bound_ms: bound, after_ms: Date.now() - began, hooks: hooks.length, finished };
+      console.warn(`[runner] the run's tool hosts did not let it go within ${bound} ms (${finished} of ${hooks.length} finished): the loop goes on without them`);
+      const books = live.specNow?.lifecycle?.releaseCut ?? [];
+      if (books.length > 0) {
+        let bookTimer: NodeJS.Timeout | undefined;
+        const booking = Promise.all(books.map((book) => invoke(book, "releaseCut")));
+        await Promise.race([booking, new Promise<void>((resolve) => (bookTimer = setTimeout(resolve, deps.releaseMarginMs ?? RELEASE_MARGIN_MS)))]);
+        clearTimeout(bookTimer);
+      }
+      await on.commit((tx) => tx.appendEntry(ROOT_CONVERSATION_ID, { kind: KINDS.releaseCut, data }), BACKGROUND_CONTEXT).catch((error: unknown) => console.warn(`[runner] the release's cut could not be written: ${(error as Error)?.message ?? String(error)}`));
+    };
+  }
+
+  /** A shutdown's stop seals the claim's journal while the run may still be making a commit it began before (its claim's
+   *  open booking what an earlier claim left, a turn's step): a commit refused there fails the run's Session, and its tool
+   *  hosts' release with it. So the stop holds the journal open (Gate.through) from the seal until the release has run
+   *  (releaseHost returns) or the close's window ends (LoopDeps.releaseBy; the release's bound from the stop when no close
+   *  set one), whichever comes first, and once the loop has ended in any case: the seal refuses every commit after that.
+   *  Only while the release is still owed: one already under way takes its own commits through the seal. */
+  const holdForRelease = (): void => {
+    const journal = live.gate;
+    const finished = live.settled;
+    if (!journal || journal.sealed || live.hostReleased || releaseHold || !finished) return;
+    const by = deps.releaseBy?.() ?? Date.now() + bound();
+    let end = (): void => {};
+    const ended = new Promise<void>((resolve) => (end = resolve));
+    const timer = setTimeout(() => releaseHold?.(), Math.max(0, by - Date.now()));
+    timer.unref();
+    releaseHold = () => {
+      clearTimeout(timer);
+      releaseHold = undefined;
+      end();
+    };
+    void journal.through(() => ended);
+    const over = (): void => releaseHold?.();
+    void finished.then(over, over);
+  };
+
+  return {
+    endCuts, endCut, hookTimer, hooksFor, holdForRelease,
+    bindPass(release: PassRelease | undefined) { releaseNow = release; },
+    releasePass,
+    get releaseRearm() { return releaseRearm; },
+    get releaseHold() { return releaseHold; },
+  };
+}

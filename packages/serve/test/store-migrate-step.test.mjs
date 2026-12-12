@@ -286,18 +286,22 @@ test("migrate --plan writes nothing: one READ ONLY transaction, no schema, ledge
 
 test("agentrun-serve migrate --plan through its command: exit 0 with the pending files listed and the schema left as it was, then nothing pending once migrate applied them", ONLY, async (t) => {
   const { schema, sql } = await schemaFor(t);
-  await migrate(sql, schema, at, SHIPPED.slice(0, -1));
-  const before = await snapshot(sql, schema);
-  const plan = await main(t, schema, ["--plan"]);
-  assert.equal(plan.code, 0, plan.err);
-  assert.equal(plan.out, [
-    `the Postgres schema ${schema} is at migration ${KNOWN - 1}; this build knows ${KNOWN}.`,
-    "Pending (1):",
-    `  ${fileOf(SHIPPED.at(-1))}`,
-    `Written before migrations worked with the release before them: ${fileOf(SHIPPED.at(-1))}. Stop that release's servers and runners before agentrun-serve migrate applies them.`,
-    "No refusal: agentrun-serve migrate applies these.",
-  ].join("\n"));
-  assert.deepEqual(await snapshot(sql, schema), before);
+  // Only migrations through 0044 require stopping the previous release. Check both sides of that boundary.
+  for (const version of [43, 44]) {
+    await migrate(sql, schema, at, SHIPPED.slice(0, version));
+    const before = await snapshot(sql, schema);
+    const plan = await main(t, schema, ["--plan"]);
+    assert.equal(plan.code, 0, plan.err);
+    const pending = SHIPPED.slice(version).map(fileOf);
+    assert.equal(plan.out, [
+      `the Postgres schema ${schema} is at migration ${version}; this build knows ${KNOWN}.`,
+      `Pending (${pending.length}):`,
+      ...pending.map((file) => `  ${file}`),
+      ...(version === 43 ? ["Written before migrations worked with the release before them: 0044_computer_owed.sql. Stop that release's servers and runners before agentrun-serve migrate applies them."] : []),
+      "No refusal: agentrun-serve migrate applies these.",
+    ].join("\n"));
+    assert.deepEqual(await snapshot(sql, schema), before);
+  }
   const applied = await main(t, schema, []);
   assert.equal(applied.code, 0, applied.err);
   const done = await main(t, schema, ["--plan"]);

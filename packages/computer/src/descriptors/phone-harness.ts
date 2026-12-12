@@ -14,13 +14,14 @@ export const PHONE_HARNESS = defineProvider({
 	label: "Phone harness",
 	keys: [{ name: "PHONE_HARNESS_API_KEY", option: "apiKey", required: true }],
 	metered: true,
+	usdPerHour: 0.05 * 60, // The phone harness bills five cents a minute (README, Phone harness).
 	mounts: [],
 	// The vendor's own network, open: it cannot be closed or narrowed.
 	network: ["open"],
 	capabilities: [{ kind: "android", groups: [...PHONE_GROUPS], isolation: "vm" }],
 	defaultImage: { phone: PHONE_IMAGE },
 	// The phones it rents, by session: the server's store backs this ledger, so a phone is never lost across restarts.
-	ledger: { option: "ledger" },
+	ledger: { option: "ledger", sessionLimitEnv: "PHONE_HARNESS_SESSION_LIMIT" },
 	// The phone is driven by adb from the server's machine (the module's adb option, adb on PATH by default). Google
 	// builds platform-tools for x86-64 Linux, macOS and x86-64 Windows alone.
 	hostCommand: { command: "adb", from: "Android platform-tools", builds: ["linux-x64", "darwin-x64", "darwin-arm64", "win32-x64"] },

@@ -162,7 +162,8 @@ test("the real jail's probe: the tier it holds on (CI: B, required), or none wit
 });
 
 // A CLI that runs without the jail runs in the network-only jail where that holds (holdNetwork): its network held, its
-// line saying so; open, with why, where the host can't give it, or where the CLI can't run in it (one that listens).
+// line saying so, a CLI that listens too (the jail makes its listening sockets); open, with why, where the host can't
+// give it, a host that can't make a listener nothing connects to among them.
 // Any other failure of the network-only jail's probe fails the pane, as the jail's own does.
 test("a CLI without the jail: its network held where the network-only jail holds, open with why where it can't, and any other failure fails the pane", { timeout: 60_000 }, async (t) => {
   const root = scratch(t, "pane-network");
@@ -190,9 +191,15 @@ test("a CLI without the jail: its network held where the network-only jail holds
   assert.match(paneIsolationLine(open), /; network: open: gate: a network-only pane's network can't be held here: the sockets' listener: EBUSY.*nothing ran\)$/);
   const missing = await holdNetwork(await paneIsolation(join(root, "no-jail"), probe), join(root, "no-jail"), probe);
   assert.match(missing.network.why, /^no jail at .*no-jail \(ENOENT\)$/);
-  // A CLI that listens: never probed, its network open in its own words.
-  const listens = await holdNetwork({ tier: "none", why: "it listens" }, script("never-run", "exit 99"), probe, "it listens, and the network-only jail takes no listening socket either");
-  assert.deepEqual(listens.network, { held: false, why: "it listens, and the network-only jail takes no listening socket either" });
+  // A CLI that listens: probed with its listening sockets (--listen), held where the jail makes them; open, in the
+  // jail's words, where the host can't make a listener nothing connects to (no TCP-MD5 in its kernel).
+  const listens = await holdNetwork(none, hostCant, { ...probe, listens: 2 });
+  assert.deepEqual(listens.network, { held: true });
+  assert.deepEqual(JSON.parse(readFileSync(join(root, "jail-args.json"), "utf8")).listens, 2, "the probe asked for its listeners");
+  const noMD5 = script("no-md5", `if [ "$2" = "--network-only" ]; then echo "agentrun-jail: gate: a network-only pane's network can't be held here: a listener no peer connects to: TCP_MD5SIG_EXT: ENOPROTOOPT: protocol not available; nothing ran" >&2; exit 126; fi\nexec ${JSON.stringify(REFUSING_JAIL)} "$@"`);
+  const open5 = await holdNetwork(await paneIsolation(noMD5, { ...probe, listens: 2 }), noMD5, { ...probe, listens: 2 });
+  assert.ok(!inJail(open5));
+  assert.match(paneIsolationLine(open5), /; network: open: gate: a network-only pane's network can't be held here: a listener no peer connects to: TCP_MD5SIG_EXT: ENOPROTOOPT.*nothing ran\)$/);
   // A CLI in the jail at a tier is never asked about its network.
   assert.deepEqual(await holdNetwork({ tier: "B" }, script("never-run-b", "exit 99"), probe), { tier: "B" });
 
@@ -210,6 +217,10 @@ test("the network-only jail's arguments: --network-only, no read or write, its p
   const args = paneJailArgs({ program: "/opt/claude/bin/claude", args: ["--x"], cwd: "/w", env: { PATH: "/usr/bin", SECRET_KEY: "s3cr3t-value" }, read: ["/opt/claude"], write: ["/w"], connect: [41000, 41000, 41001] }, 4242, true);
   assert.deepEqual(args, ["pane", "--network-only", "--parent", "4242", "--connect", "41000", "--connect", "41001", "--keep-env", "PATH", "--keep-env", "SECRET_KEY", "--", "/opt/claude/bin/claude", "--x"]);
   assert.ok(!args.join(" ").includes("s3cr3t-value"));
+  // A CLI that listens: the network-only jail makes its listening sockets; the jail at a tier is never asked to.
+  const listening = { program: "/opt/agy/agy", args: [], cwd: "/w", env: {}, read: ["/opt/agy"], write: ["/w"], connect: [41000], listens: 2 };
+  assert.deepEqual(paneJailArgs(listening, 4242, true).slice(0, 6), ["pane", "--network-only", "--parent", "4242", "--listen", "2"]);
+  assert.ok(!paneJailArgs(listening, 4242, false).includes("--listen"));
 });
 
 test("a CLI whose network is held starts in the network-only jail, with its ports and its environment by name alone", { timeout: 30_000 }, async (t) => {
@@ -270,6 +281,38 @@ test("the real network-only jail: a CLI without the jail reaches its own port al
   assert.deepEqual(bare.answers.slice(0, 2), ["connected", "connected"]);
   const held = await reach(cli({ tier: "none", why: "a host with neither tier", network: { held: true } }));
   assert.deepEqual(held.answers, ["connected", "EACCES", "EACCES"], held.said);
+
+  // A CLI that listens (--listen 2): its two listens are the jail's listeners, each port read back, and nothing outside
+  // the pane can connect to them while it runs.
+  if (!(await paneNetwork(JAIL, { ...probe, listens: 2 })).held) return t.diagnostic("this host can't make a listener no peer connects to");
+  const listener = `const net = require("node:net"); const ports = [];
+for (let i = 0; i < 2; i++) { const s = net.createServer(); s.on("error", (e) => { console.log(JSON.stringify(e.code)); process.exit(1); }); s.listen(0, "127.0.0.1", () => { ports.push(s.address().port); if (ports.length === 2) console.log(JSON.stringify(ports)); }); }
+process.stdin.on("data", () => process.exit(0));`;
+  const listening = spawnPane({ program: process.execPath, args: ["-e", listener], cwd: work, env: {}, read: [], write: [], connect: [own], listens: 2 }, { tier: "none", why: "a host with neither tier", network: { held: true } }, JAIL);
+  let printed = "";
+  listening.stdout.on("data", (d) => (printed += d));
+  let said = "";
+  listening.stderr.on("data", (d) => (said += d));
+  t.after(() => listening.kill("SIGKILL"));
+  for (const end = Date.now() + 15_000; !printed.includes("\n"); await new Promise((resolve) => setTimeout(resolve, 20))) {
+    if (Date.now() > end) assert.fail(`it never listened: ${printed} ${said}`);
+  }
+  const ports = JSON.parse(printed.trim());
+  assert.ok(Array.isArray(ports) && ports.length === 2 && ports.every((port) => port > 0), `${printed} ${said}`);
+  const { createConnection } = await import("node:net");
+  for (const port of ports) {
+    const answer = await new Promise((resolve) => {
+      const s = createConnection({ host: "127.0.0.1", port });
+      const done = (a) => (s.destroy(), resolve(a));
+      s.once("connect", () => done("connected"));
+      s.once("error", (e) => done(e.code));
+      s.setTimeout(1000, () => done("ETIMEDOUT"));
+    });
+    assert.equal(answer, "ETIMEDOUT", `a connect from outside to its listener on ${port}`);
+  }
+  assert.match(said, /listening: 2 sockets the jail made, on loopback, which no peer can connect to/);
+  listening.stdin.end("done\n");
+  assert.deepEqual(await once(listening, "exit"), [0, null]);
 });
 
 // On a host like one that can't give the jail (Linux below 6.12, no uid of the pane's own), the pane's own probes: the

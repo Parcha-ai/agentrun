@@ -71,11 +71,11 @@ async function claimer(t, sdk, Provider = ModalProvider, extra = {}) {
   await putSealedKey(store, sealKey, "MODAL_TOKEN_ID", "fake-test-modal-token-id-0001");
   await putSealedKey(store, sealKey, "MODAL_TOKEN_SECRET", "fake-test-modal-token-secret-0001");
   const lines = [];
-  const claim = async (runId) => {
+  const claim = async (runId, image = SPEC) => {
     const workspace = archilWorkspace(new FakeArchilDisk(), `agents/a/runs/${runId}/work`, { region: "aws-us-east-1", mountToken: async () => `tok-${randomBytes(16).toString("hex")}` });
     try {
       // A computer held with no agent (`extra.noFolder`) starts at the claim; an agent's sandbox at its first use.
-      const answer = await computerForClaim({ runId, epoch: 1, server: "0123456789ab", startedAt: 1_764_547_200_000, computer: { kind: "sandbox", provider: "modal", image: SPEC } }, store, {
+      const answer = await computerForClaim({ runId, epoch: 1, server: "0123456789ab", startedAt: 1_764_547_200_000, computer: { kind: "sandbox", provider: "modal", ...(image === null ? {} : { image }) } }, store, {
         mode: 2, kinds: KINDS, sealKey,
         providers: { modal: async ({ app }) => new Provider({ sdk: sdk.sdk, app, daemonPath: DAEMON_PATH }) },
         spec: computerSpecOf({}), workspace, check: { readBackOf, epoch: 1 }, log: (line) => lines.push(line), ...extra,
@@ -122,6 +122,18 @@ test("a stale pin heals: a start whose pinned image the vendor no longer has dro
   // The provider list's last start (provider-last-start.ts) keeps the rebuild's failure, the provider's, in serve's words.
   const kept = await store.settings.get("computer.last_start.modal");
   assert.deepEqual({ ...kept, at: typeof kept?.at }, { at: "number", ok: false, words: "Modal answered with an error. The server log has the details.", class: "other" }, JSON.stringify(kept));
+});
+
+test("a held claim with no image asked keeps the provider's prepared image for the run", async (t) => {
+  class Prepared extends ModalProvider {
+    async prepareImage() { return { ok: true, value: "im-prepared" }; }
+  }
+  const sdk = recorder();
+  const held = await claimer(t, sdk, Prepared, { noFolder: true });
+  const runId = "01a1d0b9-3e8b-7352-9497-a407e2909f35";
+  await held.claim(runId, null);
+  assert.equal(sdk.opened[0], "im-prepared", held.lines.join("\n"));
+  assert.equal(await startedImage(held.store.settings, runId), "im-prepared");
 });
 
 test("a held computer's claim (noFolder) keeps the image its run started from, by run, as the held read says it: the build's, then the pin's, then a heal's rebuild; an agent's run keeps none", async (t) => {

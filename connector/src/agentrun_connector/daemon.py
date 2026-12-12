@@ -3,6 +3,7 @@
 import fcntl
 import os
 import random
+import re
 import selectors
 import select
 import signal
@@ -15,6 +16,7 @@ from .adapters import observe
 from .network import APIError, request
 from .queue import Queue, destination
 from .learning_association import discover_learning
+from .session_details import secret_values
 
 
 def lock(directory):
@@ -54,22 +56,31 @@ def tick(state, queue, stopping=None):
     api_origin, token = state.data["origin"], state.data["credential"]
     prefix = "/connectors/" + state.data["connector_id"]
     online = True
+    usage_scope = None
     checked = getattr(queue, 'usage_capability_checked_at', None)
     if checked is not None and (checked == 0 or time.monotonic() - checked > 300):
         try:
-            capabilities = request(api_origin, None, 'GET', '/connectors/capabilities')
-            queue.polling_usage_enabled = (capabilities.get('token_usage') or {}).get('polling') is True
+            capabilities = request(api_origin, None, 'GET', '/connectors/capabilities?usage_ids=true')
+            usage = capabilities.get('token_usage') or {}
+            supported = usage.get('supported_harnesses', ['codex'])
+            queue.usage_harnesses = {h for h in ('codex', 'claude') if h in supported} if usage.get('polling') is True and isinstance(supported, list) else set()
+            queue.measurement_ids = usage.get('measurement_ids') is True
+            if queue.measurement_ids and usage.get('cumulative_request') is not True:
+                queue.usage_harnesses.discard('claude')
             queue.session_labels_enabled = capabilities.get('session_labels') is True
+            queue.session_details_enabled = capabilities.get('session_details') is True
             queue.learning_associations_enabled = (capabilities.get('cli_learning') or {}).get('session_association') is True
         except (APIError, OSError):
-            queue.polling_usage_enabled = False
+            queue.usage_harnesses = set()
             queue.session_labels_enabled = False
+            queue.session_details_enabled = False
             queue.learning_associations_enabled = False
         queue.usage_capability_checked_at = time.monotonic()
     try:
         response = request(api_origin, token, "POST", prefix + "/heartbeat", {"dropped_events": queue.dropped()})
         if not state.accept_heartbeat(heartbeat, response, queue.retain_sources):
             return "connection_changed"
+        usage_scope = response.get('usage_scope')
     except APIError as error:
         if error.status == 401:
             return revoked(state, connection)
@@ -82,14 +93,39 @@ def tick(state, queue, stopping=None):
             return "connection_changed"
     if not state.data.get("observing"):
         return "observation_stopped"
+    if getattr(queue, 'measurement_ids', False) and (not isinstance(usage_scope, str) or not re.fullmatch(r'[a-f0-9]{64}', usage_scope)):
+        # The receiver supplies one canonical scope across the same workspace's aliases.
+        # Leave native checkpoints and unacknowledged receipts intact until it answers.
+        if online:
+            state.apply_connection_epoch(state.heartbeat_epoch(), lambda _:
+                {"delivery_state": "configuration_refresh_required", "retry_after_seconds": 5})
+        return "usage_scope_unavailable"
     # Discovery may refresh State while another enrollment publishes. Its candidates
     # still belong to this immutable consent, never to the refreshed revision.
     epoch = state.heartbeat_epoch()
     selected = epoch["selections"]
     if stopping is not None and stopping():
         return "observation_stopped"
-    candidates = observe(state, stopping=stopping)
+    usage_harnesses = getattr(queue, 'usage_harnesses', set())
+    since = {}
+    detail_enabled = getattr(queue, 'session_details_enabled', False)
+    sources = {source['source_id'] for source in selected if source['harness'] in usage_harnesses or
+               (detail_enabled and source.get('share_session_details') is True)}
+    if sources:
+        def enable(_latest):
+            queue.begin_usage(sources, time.time())
+            since.update(queue.usage_sources())
+        if not state.apply_connection_epoch(epoch, enable):
+            return "connection_changed"
+    usage_since = {}
+    for source in selected:
+        harness = source['harness']
+        if source['source_id'] in sources:
+            start = since[source['source_id']]
+            usage_since[harness] = min(start, usage_since.get(harness, start))
+    candidates = observe(state, stopping=stopping, usage_since=usage_since)
     learning_reports = {}
+    detail_sessions = []
     if getattr(queue, 'learning_associations_enabled', False):
         cache = {}
         for candidate in candidates:
@@ -101,20 +137,31 @@ def tick(state, queue, stopping=None):
         # A failed session can still have final counters since its last poll.
         # Keep reading its checkpointed tail while selected, under the same
         # 32 MiB rotating budget as the loaded sessions.
-        eligible = [candidate.id for candidate in candidates if candidate.harness == 'codex' and
-                    candidate.activity in {'working', 'waiting_input', 'idle', 'failed'} and getattr(candidate, 'usage_path', None)]
+        eligible = [candidate.id for candidate in candidates if candidate.harness in usage_harnesses and getattr(candidate, 'usage_path', None)]
         cursor = getattr(queue, 'usage_cursor', 0) % max(1, len(eligible))
         selected_usage = set((eligible[cursor:] + eligible[:cursor])[:32])
         queue.usage_cursor = cursor + 32
         for candidate in candidates:
-            source = next((source for source in selected if source["harness"] == candidate.harness and
-                           ((source["mode"] == "session" and source["external_session_id"] == candidate.id) or
-                            (source["include_future_sessions"] and (source["mode"] == "harness" or
-                             (source["mode"] == "project" and source["source_id"] == candidate.project_id))))), None)
-            if source:
+            matching = [source for source in selected if source["harness"] == candidate.harness and
+                        ((source["mode"] == "session" and source["external_session_id"] == candidate.id) or
+                         (source["include_future_sessions"] and (source["mode"] == "harness" or
+                          (source["mode"] == "project" and source["source_id"] == candidate.project_id))))]
+            if matching:
+                source = matching[0]
+                detail_source = next((item for item in matching if item.get('share_session_details') is True), None)
+                if detail_source and detail_enabled:
+                    record = candidate
+                    if not getattr(record, 'usage_path', None) and detail_source['mode'] == 'session':
+                        saved = state.data.get('detail_files', {}).get(record.id)
+                        if saved:
+                            record = candidate.model_copy(update=saved)
+                    if getattr(record, 'usage_path', None):
+                        detail_sessions.append((detail_source['source_id'], record))
                 options = {}
-                if getattr(queue, 'polling_usage_enabled', False) and candidate.id in selected_usage:
-                    options['collect_usage'] = True
+                if candidate.id in selected_usage:
+                    options.update(collect_usage=True, since=min(since[item['source_id']] for item in matching))
+                    if getattr(queue, 'measurement_ids', False):
+                        options['usage_workspace'] = usage_scope
                 if getattr(queue, 'session_labels_enabled', False):
                     options['collect_labels'] = True
                 if candidate.id in learning_reports:
@@ -149,10 +196,16 @@ def tick(state, queue, stopping=None):
                 return "connection_changed"
             if not acknowledged:
                 break
+        details_pending = False
+        if detail_sessions and not queue.count():
+            detail_status = deliver_details(state, queue, epoch, detail_sessions, stopping)
+            if detail_status is None:
+                return "connection_changed"
+            details_pending = detail_status == "pending"
         delivery = []
 
         def finished(_latest):
-            delivery.append("queued" if queue.count() else "delivered")
+            delivery.append("queued" if queue.count() or details_pending else "delivered")
             return {"retry_after_seconds": 0, "failures": 0, "delivery_state": delivery[0]}
 
         if not state.apply_connection_epoch(epoch, finished):
@@ -168,6 +221,36 @@ def tick(state, queue, stopping=None):
         if not retry(state, expected=epoch):
             return "connection_changed"
         return "queued"
+
+
+def deliver_details(state, queue, epoch, sessions, stopping):
+    # Each accepted page advances one file independently. Round robin keeps a long
+    # conversation from starving a newly attached session or blocking heartbeat refresh.
+    cursor = getattr(queue, 'detail_cursor', 0) % len(sessions)
+    pending = sessions[cursor:] + sessions[:cursor]
+    secrets = secret_values(epoch['credential'])
+    deadline = time.monotonic() + 10
+    for _ in range(20):
+        if not pending or time.monotonic() >= deadline or stopping and stopping():
+            break
+        source, candidate = pending.pop(0)
+        queue.detail_cursor = getattr(queue, 'detail_cursor', 0) + 1
+        if not state.apply_connection_epoch(epoch, lambda _: None):
+            return None
+        events, after = queue.detail_page(source, candidate, secrets)
+        if after is None:
+            continue
+        if events:
+            if not state.apply_connection_epoch(epoch, lambda _: None):
+                return None
+            ack = request(epoch['origin'], epoch['credential'], 'POST', '/connectors/' + epoch['connector_id'] + '/events',
+                          {'selections_revision': epoch['selections_revision'], 'events': events})
+            if set(ack['accepted_event_ids']) != {event['event_id'] for event in events}:
+                raise OSError('partial_session_details_acknowledgement')
+        if not state.apply_connection_epoch(epoch, lambda _: queue.accept_detail_page(source, candidate.id, after)):
+            return None
+        pending.append((source, candidate))
+    return "pending" if pending else "delivered"
 
 
 def retry(state, error=None, expected=None):
@@ -259,7 +342,7 @@ def run(state, once=False, interval=30, ready_fd=None):
             queue = Queue(state.directory, max_events=state.data.get("queue_limit", 1000),
                           max_bytes=state.data.get("queue_byte_limit", 1_000_000), refresh_seconds=state.data.get("refresh_seconds", 60),
                           binding=destination(state))
-        queue.polling_usage_enabled = False
+        queue.usage_harnesses = set()
         queue.session_labels_enabled = False
         queue.learning_associations_enabled = False
         queue.usage_capability_checked_at = 0

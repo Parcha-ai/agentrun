@@ -74,6 +74,9 @@ const HELP = ({ keep = () => true, note } = {}) => {
     `  ${"api".padEnd(width)}  METHOD PATH [${BODY}] [--header 'NAME: VALUE'], any route, PATH under the base URL (/agents)`,
     ...(note ? ["", note] : []),
     "",
+    "agentrun connect [--origin URL] pairs selected Codex and Claude Code sessions with a workspace.",
+    "agentrun connect status shows delivery, and agentrun connect disconnect ends observation.",
+    "",
     "Any other NAME, when it comes first: agentrun NAME [args] runs the program agentrun-NAME from an absolute folder of",
     "PATH with the rest of the arguments and passes on its exit code, as git runs git-NAME; a tool adds a command by",
     "installing agentrun-NAME.",
@@ -177,7 +180,7 @@ function commandHelp(entry) {
 const nounHelp = (noun, entries, { keep = () => true, note } = {}) => [`Usage: agentrun ${noun} <verb> [args]`, "", ...entries.filter(keep).map((entry) => `  ${usageOf(entry).padEnd(40)}  ${entry.summary}`), ...(note ? ["", note] : [])].join("\n");
 
 /** `file`'s JSON, or undefined when there is none. Never its text in a message: it may hold a key. */
-function readJson(file, text) {
+export function readJson(file, text) {
   if (text === undefined) return undefined;
   try {
     return JSON.parse(text);
@@ -188,7 +191,7 @@ function readJson(file, text) {
 
 /** `file`'s text when it is a regular file of this user's that no one else may read or write, through no link; undefined
  *  when there is none. A file that fails that is refused: another user could have written it. */
-function privateFile(file) {
+export function privateFile(file) {
   let fd;
   try {
     // O_NONBLOCK: a FIFO planted there opens at once, and fstat refuses it, rather than the open waiting for a writer.
@@ -773,6 +776,7 @@ async function command(entry, argv, env, io) {
   if (entry.operationId === "stopRun") return stopAndSettle(client, req, args[0]);
   if (entry.operationId === "listWorkspaceDiskFiles") return diskListed(client, req);
   if (!waits && starting) return keyedStart(client, req);
+  if (!waits && entry.operationId === "applyTemplate") return appliedTemplate(client, req, values, args[0]);
   if (!waits) {
     const code = await send(client, req);
     // Whoever reads the answer (a person, or a coding agent running this) is told whose text it holds, on a pipe too.
@@ -785,6 +789,65 @@ async function command(entry, argv, env, io) {
 }
 
 const IDEMPOTENCY_KEY = "Idempotency-Key";
+
+/** `template apply TEMPLATE`: the answer as `send` prints it, then on stderr: when it would make, or made, another agent
+ *  from a template that already made one here, what to do instead (twinLine); and when the apply left the package's MCP
+ *  tools ungranted (its not_granted warning), the line that grants them to the agent it made or updated (grantLine). */
+async function appliedTemplate(client, req, values, template) {
+  const { response, bytes, code } = await request(client, req);
+  if (code !== undefined) return code;
+  const printedCode = printed(client, req, response, bytes);
+  const answer = jsonOf(bytes)?.value;
+  const sent = req.body === undefined ? undefined : jsonOf(req.body)?.value;
+  for (const line of [twinLine(answer, sent, values, template), grantLine(answer, sent, values)]) if (line) client.io.stderr.write(`${line}\n`);
+  return printedCode;
+}
+
+/** A word as a shell reads it: as it is when it holds nothing a shell treats specially, else in single quotes. */
+const shellWord = (word) => (/^[\w@%+=:,./-]+$/.test(word) ? word : `'${word.replace(/'/g, "'\\''")}'`);
+
+/** What an apply's body (`sent`) chose beyond the apply itself, by name, as the server's appliedChoices names them: each
+ *  parameter named, never its value (one may be a token), its server picks, its overrides. */
+const choicesOf = (sent) => (sent && typeof sent === "object" && !Array.isArray(sent) ? Object.entries(sent) : []).flatMap(([key, value]) => {
+  if (["grants", "agent_id", "dry_run", "revision", "sha"].includes(key) || value === undefined || value === null) return [];
+  if (key !== "parameters" || typeof value !== "object" || Array.isArray(value)) return [key];
+  return Object.keys(value).length ? [`parameters (${Object.keys(value).join(", ")})`] : [];
+});
+
+/** The --base-url and --data the command was given (`values`), as flags for a line to run against the same server. */
+const targetFlags = (values) => ["base-url", "data"].flatMap((name) => (typeof values[name] === "string" ? [` --${name} ${shellWord(values[name])}`] : [])).join("");
+
+/** The line for an apply of `template` that makes another agent from a package that already made one here with the
+ *  same parameters: a dry run's plan with `twins` names them and the apply onto the first, with what the request chose
+ *  (choicesOf) to send again; an apply that made one anyway (its `duplicate` warning) names the agent it made and how to
+ *  archive it. None otherwise. */
+function twinLine(answer, sent, values, template) {
+  if (!answer || typeof answer !== "object" || typeof template !== "string") return undefined;
+  const target = targetFlags(values);
+  const plan = answer.plan;
+  const twins = plan && plan.action === "create" && Array.isArray(plan.twins) ? plan.twins.filter((one) => typeof one === "string") : [];
+  if (twins.length) {
+    const choices = choicesOf(sent);
+    const again = choices.length ? ` Send this apply's ${choices.join(", ")} again with it, in --body.` : "";
+    return `This apply would make another agent from the ${template} template: ${twins.join(", ")} ${twins.length === 1 ? "was" : "were"} already made from it here with these parameters. To run one, run it; to update ${twins.length === 1 ? "it" : "the first"} to the template instead: agentrun template apply ${shellWord(template)} --agent-id ${shellWord(twins[0])} --grant-all${target}${again}`;
+  }
+  const duplicate = (Array.isArray(answer.warnings) ? answer.warnings : []).some((one) => one?.reason === "duplicate");
+  if (!duplicate || typeof answer.agent_id !== "string") return undefined;
+  return `Agent ${answer.agent_id} is another agent from the ${template} template: its duplicate warning names the one already here, which an apply with --agent-id updates instead. If you meant to use that one, archive this one: agentrun agents archive ${shellWord(answer.agent_id)}${target}`;
+}
+
+/** The line an apply's answer (`applied`) that warns not_granted ends with: the same template applied onto the agent it
+ *  made (so no second agent is made) with every MCP tool the package lists granted, on the server this one went to (its
+ *  --base-url and --data, from `values`). What the request chose (choicesOf) is named, to send again: an update without
+ *  it does not keep it. None for a plan, or an apply that granted what it should. */
+function grantLine(applied, sent, values) {
+  if (!applied || typeof applied.agent_id !== "string" || typeof applied.template !== "string") return undefined;
+  if (!(Array.isArray(applied.warnings) ? applied.warnings : []).some((one) => one?.reason === "not_granted")) return undefined;
+  const target = targetFlags(values);
+  const choices = choicesOf(sent);
+  const again = choices.length ? ` Send this apply's ${choices.join(", ")} again with it, in --body: an apply without them does not keep them.` : "";
+  return `Agent ${applied.agent_id} can't call the template's MCP tools it was not granted. To grant them all to it: agentrun template apply ${shellWord(applied.template)} --agent-id ${shellWord(applied.agent_id)} --grant-all${target}${again}`;
+}
 
 /** The line a failed start ends with: its key, to send it again with and get the run it may have made, never a second. */
 const keyLine = (key) => `This start's Idempotency-Key is ${key}: send it again with --idempotency-key ${key} to get the run it may have started rather than a second one.`;
