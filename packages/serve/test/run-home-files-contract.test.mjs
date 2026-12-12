@@ -52,7 +52,7 @@ async function fixed(path, text) {
 }
 
 test("home and workspace disk list exactly 2,000 files and truncate only at 2,001", async (t) => {
-  withEnv(t, { ARCHIL_API_KEY: "fixture-disk" }, ["ARCHIL_API_KEY", "AGENTRUN_ARCHIL_REGION", "AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE"]);
+  withEnv(t, { ARCHIL_API_KEY: "fake-test-key" }, ["ARCHIL_API_KEY", "AGENTRUN_ARCHIL_REGION", "AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE"]);
   const region = "aws-us-east-1";
   const control = archilControlFetch({ region, strict: true });
   const disk = new FakeArchilDisk();
