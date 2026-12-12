@@ -49,6 +49,30 @@ test("a held Daytona type joins the setting identity and launches its pinned sna
 
 // ---- Over HTTP ----
 
+test("the image a held computer started from stays readable for the day it reads ended: a start's sweep marks its row once the run is over and drops it a day after the mark", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-12T00:00:00Z") });
+  const walks = memoryWalks();
+  await keepStartedImage({ put: (key, value) => walks.putIfAbsent(key, value) }, "run-a", "snapshot-a");
+  let over = false;
+  const deps = { providers: async () => [], ready: async () => ({ ok: true }), table: [], now: () => new Date(), timing: { pollMs: 5, startMs: 60 }, walks, runOver: async () => over, ...NO_RUNNER_FACTS };
+  // Each start sweeps first; with no provider here it is then refused, which this test does not read.
+  const sweep = () => heldComputersRoute("startHeldComputer", async () => assert.fail("no run is made"), deps, { query: new URLSearchParams(), body: { kind: "desktop" } }).catch(() => undefined);
+  const row = () => walks.get("computers.started-image.run-a");
+  const HOUR = 60 * 60_000;
+  t.mock.timers.tick(3 * HOUR);
+  await sweep();
+  assert.deepEqual(await row(), { id: "snapshot-a" }, "its computer is held: kept as it was");
+  over = true;
+  await sweep();
+  assert.deepEqual(await row(), { id: "snapshot-a", over: Date.now() }, "its run is over: marked, kept");
+  t.mock.timers.tick(23 * HOUR);
+  await sweep();
+  assert.equal((await row())?.id, "snapshot-a", "within the day the ended computer is read: kept");
+  t.mock.timers.tick(2 * HOUR);
+  await sweep();
+  assert.equal(await row(), undefined, "a day after the mark: gone");
+});
+
 test("GET /computers/providers ranks as computers_providers does: the same answer, by kind or for each kind; a parameter not right is 422 naming it", async (t) => {
   const { server } = await heldServer(t);
   const mcp = async (args) => {
