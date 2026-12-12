@@ -78,6 +78,7 @@ import { endingDeletes, figuresOf, type IntervalWrites, intervalWrites, stderrLo
 import { byProvider, noteStart, type StartNote } from "./provider-last-start.js";
 import { bookOwed, type ComputeLedger, type ComputeMeter, computeMeter, type ComputeMeterOptions, teeMeter } from "../compute-cost.js";
 import { bounded, deleteKept, dropKept, endKept, finishedKept, heldElsewhere, keepKept, KEEP_MS, KEPT_DELETE_MS, type Kept, keptBy, type KeptHolder, keptTaken, type ParkCause, type ParkedEnd, pinnedOf, readKept, restoreKept, takeKept } from "./computer-kept.js";
+import { expiryResult, keeperResult, type KeptResult, noKeptReason, provesReplacement, replacementOf, restoredResult } from "./kept-result.js";
 import { type ProviderLedger, storeLedger } from "./computer-ledger.js";
 import { type Left, leaveComputer, takeLeft } from "./computer-left.js";
 import { type BrowserHolds, type ClaimBrowser, type ClaimSide, type ComputerSetting, type ComputerSettingKind, type ComputerSize, type KindCapabilities, type KindRegistry, type LaunchedComputer, type LazyStart, type ProviderEntry, providerKeys, pushUnanswered, registryHere, resolveComputer, runShellOf, type ShellPlace, type UnheldOptions, type UnheldSession } from "./resolve-computer.js";
@@ -1628,17 +1629,8 @@ export async function computerForClaim(
   let kept = store.settings && launch.epoch > 1 ? await readKept(store.settings, launch.runId).catch(() => undefined) : undefined;
   if (kept?.started !== launch.startedAt) kept = undefined;
   /** The kept computer's time passed before this claim: the new one says so (Replaced.lapsed). */
-  let lapsed = false;
-  /** The kept computer was pinned to another runner, gone by this claim, and this claim could not reach it: the new one
-   *  says so (Replaced.lost). */
-  let lost = false;
-  /** The same, but that runner was still there, and this claim gave its row back for it to end (Replaced.elsewhere). */
-  let heldThere = false;
-  /** The kept computer's provider refused to attach it again: the new one says so (Replaced.refused), in serve's words. */
-  let refused = false;
-  /** The kept row as this claim gave it back marked ending (restoreKept), where it did: the launch's release of the
-   *  older claims' computers that deletes its machine marks it ended (finishedKept), so the run's end removes it. */
-  let givenBack: Kept | undefined;
+  const expiredAt = (record: Kept) => (at: number) => at >= record.until;
+  let keptResult: KeptResult = noKeptReason;
   /** What a park of this claim keeps (ClaimComputer.park): a desktop, a phone or a sandbox it made through its provider, or took
    *  back, with its provider, its connection's close and the claim epoch its labels carry; `pinned`: only this runner can
    *  reach it again (computer-kept.ts pinnedOf), so the park names this claim's holder on its row. `disk`: the Archil disk
@@ -2007,21 +1999,20 @@ export async function computerForClaim(
       // machine, so no claim takes that one back as the run's. A runner still there (refusing claims or not, or one whose
       // word was only late) ends it at its time (endKept finishes a row so marked) or at its janitor's pass; once it is
       // gone, or where any runner reaches it, any janitor's pass does. A give-back the store fails every try leaves the
-      // row marked taking, ended at its time all the same, and is said on the log. Then who is there is read for the new
-      // one's words alone (Replaced.elsewhere, lost): true when that runner is there (or the read failed) and the row reads
-      // ending, so that runner ends it; false when it is gone; undefined when who is there was never read (the row not
-      // taken, or not pinned elsewhere) or the give-back never landed, and the words name neither.
+      // row marked taking, ended at its time all the same, and is said on the log. The keeper read is only for
+      // the replacement's words. A failed read counts as present, but only a restored row can be left for that
+      // runner to end. A keeper we never looked up is unknown.
       const giveBack = async (): Promise<boolean | undefined> => {
         const row = taking;
         if (!row) return undefined;
         taking = undefined;
         await reached?.close().catch(() => undefined);
         const restored = await restoreKept(settings, launch.runId, row);
-        if (restored) givenBack = row;
+        if (restored) keptResult = restoredResult(keptResult, row);
         if (!restored) deps.log?.(`run ${launch.runId}'s kept ${record.kind} ${record.name} could not be marked ending: the store did not take the write, so its row stays marked taking and it ends at its time`);
         if (!elsewhere) return undefined;
         const there = await heldElsewhere({ ...(store.runners ? { runners: store.runners } : {}), ...(launch.holder ? { self: launch.holder } : {}) })(record);
-        return there ? (restored ? true : undefined) : false;
+        return there;
       };
       try {
         // Its end begun before its time: a claim that could not reach it went on on a new machine and gave its row back so,
@@ -2029,21 +2020,21 @@ export async function computerForClaim(
         // taking it back (taking). It is the run's no more, and it did not lapse: a new one, said as any replaced one is.
         // Once its time passed (a clock that can't be read counts so): it lapsed, said so.
         if (record.ending || record.ended || record.taking !== undefined) {
-          lapsed = await storeClock().then((at) => at >= record.until, () => true);
+          keptResult = expiryResult(await storeClock().then(expiredAt(record), () => true));
           return undefined;
         }
         // Its time over (on the store's clock, which stamped it): a new one, said lapsed. Marked under this claim's fence,
         // so a claim that lost the run takes nothing.
         const fence = (launch.claim ?? { runId: launch.runId, epoch: launch.epoch }) as Claim;
         if ((await storeClock()) >= record.until) {
-          lapsed = true;
+          keptResult = expiryResult(true);
           return undefined;
         }
         // Its row changed since this claim read it: its end began first (its keeper's at its time, or a stop's end that
         // marked it ending between its two reads of the run, run-end-computers.ts), or another claim marked it. Said as
         // a row read ending is: lapsed only once its time passed, else a new one said as any replaced one is.
         if (!(taking = await takeKept(settings, launch.runId, record, launch.epoch, fence))) {
-          lapsed = await storeClock().then((at) => at >= record.until, () => true);
+          keptResult = expiryResult(await storeClock().then(expiredAt(record), () => true));
           return undefined;
         }
         const provider = await vendorProvider(entry, keys, configuration);
@@ -2051,12 +2042,11 @@ export async function computerForClaim(
         if (!taken || "refused" in taken) {
           // The provider's words name host paths and its settings: the runner's log alone hears them.
           if (taken) {
-            refused = true;
+            keptResult = { reason: "unknown", refused: true };
             (deps.log ?? stderrLog)(`run ${launch.runId}'s kept ${record.kind} ${record.name} could not be taken back, so the claim goes on on a new one: ${taken.refused}`);
           }
           const there = await giveBack();
-          heldThere = there === true;
-          lost = there === false;
+          keptResult = keeperResult(keptResult, there);
           return undefined;
         }
         reached = taken;
@@ -2065,7 +2055,7 @@ export async function computerForClaim(
         if (!(await keptTaken(settings, launch.runId, taking))) {
           taking = undefined;
           await taken.close().catch(() => undefined);
-          lapsed = await storeClock().then((at) => at >= record.until, () => true);
+          keptResult = expiryResult(await storeClock().then(expiredAt(record), () => true));
           return undefined;
         }
         // Metered again from here, with what its interval says it was made with: the time it was kept is no claim's.
@@ -2090,8 +2080,7 @@ export async function computerForClaim(
         // back while that runner is there, said so. Never taken (its clock read or its take threw): who is there was never
         // read, so the new one says neither.
         const there = await giveBack().catch(() => undefined);
-        heldThere = there === true;
-        lost = there === false && !lapsed;
+        keptResult = keeperResult(keptResult, there);
         return undefined;
       }
     },
@@ -2168,7 +2157,7 @@ export async function computerForClaim(
         // A paired computer is no computer of the run's own: it has no interval. A kept machine this claim gave back (it
         // could not take it) that the release of the older claims' computers deletes has its row marked ended there: no
         // janitor's pass is left to wait for, and the run's end removes the row (forgetEnded).
-        const ended = givenBack;
+        const ended = keptResult.receipt;
         const keptGone = !pairedRow && ended && store.settings ? { id: ended.id, gone: async () => void (await finishedKept(store.settings!, launch.runId, ended)) } : undefined;
         const creating = pairedRow ? spec : { ...spec, labels: claimLabels(launch) };
         const fresh = await saying(noteStart(providerLaunch(provider, launch, creating, signal, pairedRow ? { writes: intervalWrites(undefined), entry: entry.id, kind } : { writes, entry: entry.id, kind, ...(meter ? { meter } : {}), ...(keptGone ? { keptGone } : {}) }, deps.log ?? stderrLog, (words) => (deps.stopRun ?? stopRun)(words), { ...(pairedRow ? { retry: NO_LAUNCH_RETRY } : deps.launchRetry ? { retry: deps.launchRetry } : {}), secrets: [...(tell.secrets ?? []), ...Object.values(keys)], attaches, heal: healOf(entry, provider, keys), ...(deps.archilTakeOver ? { takeOver: deps.archilTakeOver } : {}) }), pairedRow ? undefined : startNote(entry, kind, signal)));
@@ -2182,7 +2171,9 @@ export async function computerForClaim(
         startedHere = !pairedRow;
         if (!pairedRow) ownKind = kind as MadeKind;
         if (!pairedRow && (kind === "desktop" || kind === "phone" || kind === "sandbox")) keepable = { provider, entry: entry.id, kind, computer: held, pinned: pinnedHere(entry, configuration), epoch: launch.epoch, disk: undefined };
-        if (!pairedRow && (releasedOlder || journalSays || lost || heldThere || refused)) replaced = { kind: kind as MadeKind, folderKept: deps.mode === 2 && mount !== undefined, ...(lost ? { lost: true as const } : heldThere ? { elsewhere: true as const } : lapsed ? { lapsed: true as const } : {}), ...(refused ? { refused: true as const } : {}) };
+        if (!pairedRow && (releasedOlder || journalSays || provesReplacement(keptResult))) {
+          replaced = replacementOf(keptResult, kind as MadeKind, deps.mode === 2 && mount !== undefined);
+        }
       }
       made = { id: launched.id, machine: launched.machine, ...(launched.watch ? { watch: launched.watch, ...(kind === "desktop" || kind === "phone" ? { gone: goneOf(provider, launched.id, listedUnder, kind) } : {}) } : {}) };
       madeBy = entry;
