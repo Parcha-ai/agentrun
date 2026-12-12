@@ -54,6 +54,7 @@ import { cleanText, type Dialect, settledBody } from "../dialect.js";
 import { inMemory } from "./memory.js";
 import { prepareUpgradeSnapshot } from "./upgrade-snapshot.js";
 import { dropAgentLearning, dropRunLearning, learningRows } from "./learning-rows.js";
+import { upgradeLearningChecks } from "./learning-upgrade.js";
 import { Connection, DEFAULT_BUSY_TIMEOUT_MS, type SqliteExecutor, type SqliteValue, type Statement, type StoreConnection, type Tx } from "./connection.js";
 import { createRunIn } from "../run-create.js";
 import { activeRun, costAgentic, costPersonStop, liveRun, NOT_A_LEARNING_RUN, NOT_A_SHADOW_RUN } from "../run-life-sql.js";
@@ -119,6 +120,8 @@ export type SqliteStoreOptions = (
   now?: () => number;
   /** How long a write waits for another process's lock before StoreBusy. */
   busyTimeoutMs?: number;
+  /** Time for the learning table rebuild from schema 19 to 20, in ms. */
+  upgradeDeadlineMs?: number;
   /** Startup progress sent to the server's existing notices. */
   warn?: (message: string) => void;
 };
@@ -624,6 +627,9 @@ export async function openSqliteStore(options: SqliteStoreOptions): Promise<Stor
     if (upgrading && role === "runner") throw new StoreAwaitsServer(`bring this store from version ${found} to ${SCHEMA_VERSION}`);
     if (role === "runner" && found !== null && found > SCHEMA_VERSION) throw new RunnerBelowFloor(file, found, SCHEMA_VERSION, found);
     if (found !== SCHEMA_VERSION && !upgrading) throw new SchemaVersionUnknown(file, found, SCHEMA_VERSION);
+    // Refuse an invalid 19 before even the first same-version column repair.
+    // Older stores reach this step after their own upgrades below.
+    if (role === "server" && found === 19) await upgradeLearningChecks(connection, options);
     const columns = new Set((await connection.all<{ name: string }>("SELECT name FROM pragma_table_info('revisions')")).map((column) => column.name));
     // Every column a runner of this build needs that an earlier build of this version may lack (SQLITE_RUNNER_NEEDS), read
     // at once: the same list store-schema reports from. Each check below says the same, where the server adds it.
@@ -843,7 +849,7 @@ export async function openSqliteStore(options: SqliteStoreOptions): Promise<Stor
         const minted = new Set((await connection.all<{ name: string }>("SELECT name FROM pragma_table_info('minted_tokens')")).map((column) => column.name));
         await connection.write(relayUpgrade(minted).map((sql) => ({ sql })), { full: true });
       }
-      if (upgrading && found !== null) {
+      if (upgrading && found !== null && found <= 18) {
         const named = async (table: string) => new Set((await connection.all<{ name: string }>(`SELECT name FROM pragma_table_info('${table}')`)).map((column) => column.name));
         if (found <= 13) await connection.write(purgeUpgrade(await named("runs"), await named("agents")).map((sql) => ({ sql })), { full: true });
         if (found <= 14) await connection.write(diskUpgrade(await named("runs")).map((sql) => ({ sql })), { full: true });
@@ -851,13 +857,14 @@ export async function openSqliteStore(options: SqliteStoreOptions): Promise<Stor
         // ledgerUpgrade writes 16, the rows step 17 after it, and the split's step 18, last.
         if (found <= 16) await connection.write(learningRowsUpgrade().map((sql) => ({ sql })), { full: true });
         if (found <= 17) await connection.write(splitUpgrade(await named("runners")).map((sql) => ({ sql })), { full: true });
-        // splitUpgrade writes 18; the workflow journals' keys, 19, last. Any NUL key (an escaped \u0000 in key_value)
+        // splitUpgrade writes 18 and the workflow journals' keys step writes 19. Any NUL key (an escaped \u0000 in key_value)
         // is read here; effectKeyUpgrade keeps the one that joins the journal key and the id.
         const nulKeyed = await connection.all<{ run_id: string; id: number; key_value: string; record: string }>(
           `SELECT run_id, id, key_value, record FROM ${PI_TABLE.documents} WHERE kind IN (${EFFECT_KEY_KINDS.map(() => "?").join(", ")}) AND family = 1 AND instr(key_value, '\\u0000') > 0`,
           ...EFFECT_KEY_KINDS,
         );
         await connection.write(effectKeyUpgrade(nulKeyed), { full: true });
+        await upgradeLearningChecks(connection, options);
       }
       // Every run an earlier build ended gets its ledger row once, here, on the schema this build reads, and every run a
       // follow-up opened again has its row recorded again under this build's split: marked done only when no runner of 17
