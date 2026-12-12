@@ -11,6 +11,7 @@ import assert from "node:assert/strict";
 import { mkdir, writeFile } from "node:fs/promises";
 import { delimiter, join } from "node:path";
 import { test } from "node:test";
+import Ajv2020 from "ajv/dist/2020.js";
 import { gzipSync } from "node:zlib";
 import { readBackOf, tarOf } from "@parcha/agentrun-computer";
 import { MODEL_KEYS } from "../dist/model.js";
@@ -36,6 +37,44 @@ const recording = (answer = () => answered({})) => {
   const sent = [];
   return { sent, context: { call: async (request) => (sent.push(request), answer(request)), origin: "http://serve.test", version: "0", requestId: "req_test" } };
 };
+
+test("computer output schemas validate tool results, including MCP additions and refusals", async (t) => {
+  const { mcp } = await onServer(t);
+  const { tools } = (await mcp.request("tools/list")).result;
+  const ajv = new Ajv2020({ strict: false, validateFormats: false });
+  const schemas = new Map();
+  for (const name of COMPUTER_TOOLS) {
+    const { outputSchema } = tools.find((one) => one.name === name);
+    assert.equal(outputSchema?.type, "object", name);
+    const valid = ajv.compile(outputSchema);
+    assert.equal(valid({}), false, name);
+    assert.ok(valid({ error: { code: "input_invalid", message: "invalid argument" } }), name);
+    schemas.set(name, valid);
+  }
+  const check = async (name, args, answer) => {
+    const result = answer ? await tool(name).run(args, { ...recording(() => answered(answer)).context, client: {} }) : await mcp.tool(name, args);
+    const valid = schemas.get(name);
+    assert.ok(valid(result.structuredContent), `${name}: ${JSON.stringify(valid.errors)}`);
+    return result.structuredContent;
+  };
+  await check("computers_providers", {});
+  await check("computers_providers", { kind: "desktop" });
+  const { id } = await check("computers_start", { kind: "desktop" });
+  await check("computers_list", {});
+  await check("computers_call", { id, method: "screen.shot" });
+  await check("computers_call", { id, method: "process.wait", params: { timeoutMs: 90_000 } }, { ok: true, value: {} });
+  const long = await check("computers_call", { id, method: "files.list" }, { ok: true, value: { path: "x".repeat(70_000) } });
+  assert.equal(long.truncated, true);
+  await check("computers_exec", { id, argv: ["true"] }, { id, process_id: "p1", pid: 1 });
+  await check("computers_push", { id, to: "/app", tar_base64: "eA==" }, { id, to: "/app", files_hash: "a".repeat(64), files: 1, bytes: 1, entries: 1, unchanged: false });
+  await check("computers_port", { id, port: 80 }, { id, port: 80, url: "https://example.test", auth: { type: "provider_token", header: "x-token", value: "test" } });
+  await check("computers_volumes", {}, { volumes: [{ name: "data", provider: "fake", size_bytes: null, created_at: new Date().toISOString(), mounted_by: [id] }] });
+  await check("computers_volume_delete", { name: "data" }, { name: "data", provider: "fake", deleted: true });
+  await check("computers_release", { id }, { id, released: true, run_status: "cancelled", processes: [{ process_id: "p1", exit_code: 0, signal: null, ended_by: "itself" }] });
+  await check("computers_release", { id });
+  assert.match((await check("computers_search", { query: "start" })).text, /computers/);
+  assert.match((await check("computers_code", { code: "return 42;" })).text, /42/);
+});
 
 test("each tool sends exactly its route: its arguments as the route's query, body and Idempotency-Key", async () => {
   const gpu = { type: "H100", count: 2 };

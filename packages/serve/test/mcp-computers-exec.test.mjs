@@ -11,8 +11,8 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import Ajv2020 from "ajv/dist/2020.js";
-import { claimSeam, heldServer } from "./computers-held-fixture.mjs";
-import { scratch } from "./support.mjs";
+import { claimSeam, heldServer, tableNow } from "./computers-held-fixture.mjs";
+import { scratch, serve } from "./support.mjs";
 
 const { computerTools, EXEC_TASKS } = await import("../dist/mcp-computers.js");
 const { EXEC_TAIL, WAIT_MS } = await import("../dist/computer-exec.js");
@@ -67,6 +67,54 @@ function caller(server, capabilities = DECLARES) {
     assert.fail(`task ${taskId} never reached ${wanted}`);
   };
   return { post, result, tool, until };
+}
+
+for (const fails of [false, true]) {
+  test(`served: a slow computers_start task follows its first run through ${fails ? "a refusal" : "a provider change"}`, { timeout: 120_000 }, async (t) => {
+    const seam = claimSeam(await scratch(t), { full: ["faux-dial"] });
+    const gate = Promise.withResolvers();
+    const server = await serve(t, {
+      mcpRouteTable: tableNow(), mcpTiming: { startMs: 1_000, stepMs: 200 },
+      computerForClaim: async (...args) => {
+        await gate.promise;
+        return seam.computerForClaim(...args);
+      },
+    });
+    const mcp = caller(server);
+    const args = { kind: "desktop", idempotency_key: "slow", ...(fails ? { provider: "faux-dial" } : {}) };
+    const start = await mcp.tool("computers_start", args);
+    const { taskId } = start;
+    try {
+      holds("CreateTaskResult", start);
+      assert.equal(start.status, "working");
+      const listed = (await mcp.tool("computers_list", {})).structuredContent;
+      assert.equal(taskId, `start:${listed.computers[0].id}`);
+      const working = await mcp.result("tasks/get", { taskId }, "GetTaskResult");
+      assert.deepEqual([working.status, working.createdAt], ["working", start.createdAt]);
+      assert.equal((await caller(server, {}).post("tasks/get", { taskId })).error.code, -32021);
+    } finally {
+      gate.resolve();
+    }
+    const done = await mcp.until(taskId, ["completed"]);
+    assert.equal(done.createdAt, start.createdAt);
+    const value = done.result.structuredContent;
+    const valid = ajv.compile(computerTools().find((one) => one.name === "computers_start").outputSchema);
+    assert.ok(valid(value), JSON.stringify(valid.errors));
+    assert.deepEqual(JSON.parse(done.result.content[0].text), value);
+    if (fails) {
+      assert.equal(done.result.isError, true);
+      assert.equal(value.error.code, "computer_unavailable");
+      return;
+    }
+    assert.equal(done.result.isError, undefined);
+    assert.equal(value.provider, "faux-desktop");
+    assert.notEqual(taskId, `start:${value.id}`, "use the provider that came up");
+    const replay = await mcp.tool("computers_start", args);
+    assert.equal(replay.resultType, "complete", "an immediate answer stays inline");
+    assert.deepEqual({ ...value, age_s: replay.structuredContent.age_s }, replay.structuredContent);
+    assert.equal(seam.boxes.length, 1);
+    await mcp.tool("computers_release", { id: value.id });
+  });
 }
 
 /** A fake process on `box`, as process.start, process.list, process.read and process.signal answer it: `state` is
@@ -132,6 +180,8 @@ test("served: computers_exec answers a client without tasks the process's id and
   acked(await mcp.result("tasks/update", { taskId: exec.taskId, inputResponses: { any: { action: "accept" } } }, "UpdateTaskResult"));
   state.running = false;
   const ended = await mcp.until(exec.taskId, ["completed"]);
+  const valid = ajv.compile(computerTools().find((one) => one.name === "computers_exec").outputSchema);
+  assert.ok(valid(ended.result.structuredContent), JSON.stringify(valid.errors));
   assert.deepEqual(ended.result.structuredContent, { ok: true, value: { process: "p7", exitCode: 0, signal: null, ended_by: "itself", stdout: "line 1\nline 2\n", stderr: "warn\n", stdout_bytes: 14, stderr_bytes: 5, encoding: "utf8" } }, JSON.stringify(ended.result));
   // Its end is kept from that read on (as a GET's is), for a day: ttlMs is from the task's creation to then.
   const endedKept = await (await read("p7")).json();
