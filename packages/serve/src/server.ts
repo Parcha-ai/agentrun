@@ -137,13 +137,13 @@ import { screenWaitEnded } from "./browser-wait-ended.js";
 import { durationMs, logLine, requestLevel } from "./print.js";
 import { stepMarks, stepNow } from "./step-marks.js";
 import { type RunMoment, type State, type Status } from "./run-view.js";
-import { isRunStatus, STATUSES } from "./run-status.js";
+import { archivedParam, type ReadSources, runListFilters, runReadRoutes, runsOnly } from "./routes/run-read.js";
 import { harnessBehind, keepPresence, messageFieldsKnown, offersRunnersRun, type Presence, refusedEnd, refuseRunToolDeniesWhileEarlierRunner, runnersRefused, runToolDeniesKnown } from "./runner/presence.js";
 import { openRoundsOf } from "./learning-rounds.js";
 import { approve, archiveRun, cancel, idempotencyMismatch, message, MESSAGE_MODES, type MessageMode, modeNotExpected, modeOf, takesAs, pause as pauseRunOverStore, prepareLaunch, raiseBudgets, raiseCap, resume as resumeRunOverStore, RUN_ID_RESERVATION_STALE_MS, runExists, type StartDeps, type StartedRun, startInline, type StartOptions, startRun, stop as stopRunOverStore } from "./runs-over-store.js";
-import { capOfBody, ceilingIssues, type KnownProviders, limitsBody, limitsIssues, rateOfLimits, runLimitsOf } from "./run-limits.js";
+import { capOfBody, ceilingIssues, type KnownProviders, limitsBody, limitsIssues } from "./run-limits.js";
 import { warnSchemaUnread } from "./store-schema-warning.js";
-import { builtOfNow, factsOverStore, keptFactory, listedItem, liveOf, lookingBackEnd, momentOverStore, billableUsdOf, runCostOverStore, runViewOverStore, summaryOverStore, timelineOverStore, type ViewDeps, viewOverStore, withheldOverStore } from "./store-view.js";
+import { builtOfNow, factsOverStore, keptFactory, listedItem, liveOf, lookingBackEnd, momentOverStore, summaryOverStore, timelineOverStore, type ViewDeps, viewOverStore, withheldOverStore } from "./store-view.js";
 import { healEndedCosts } from "./cost-heal.js";
 import { reconcileProjectCheckpoints } from "./source-sync/checkpoints.js";
 import { acknowledgeProjects } from "./source-sync/checkpoint-gate.js";
@@ -154,7 +154,7 @@ import { heldWaitRereadMsOf, type WaitSubscriber, Waits } from "./held-waits.js"
 import { type ServedTimelineDeps, servedTimelineRows } from "./run-timeline-served.js";
 import { servedRunTrace } from "./run-trace.js";
 import { keptRunUsage, purgedRunUsage, servedRunUsage } from "./run-usage.js";
-import { KeptAnswers, type Sources } from "./kept-answers.js";
+import { KeptAnswers } from "./kept-answers.js";
 import { servedRunDiff, servedRunLearning } from "./run-learning-served.js";
 import { agentPointers, cutHanded, handedSecretValues, launchOf, launchValuesOf, RETIRED_MAX, retiredValues, WITHHELD_LEARNING, WITHHELD_MESSAGE } from "./handed-values.js";
 import { listRollouts, runRollouts } from "./rollouts.js";
@@ -169,7 +169,7 @@ import { exportOffLoop } from "./export-pool.js";
 import { SHARE_HOST_ROUTES, shareHost } from "./share-host.js";
 import { fixedOperationsOf, requestSpans, type RequestSpans, templatesOf } from "./otel/request-spans.js";
 import { triggerTargets, type TriggerTargetDeps } from "./trigger-targets.js";
-import { labelFilter, labelsIssues } from "./run-labels.js";
+import { labelsIssues } from "./run-labels.js";
 import { toolQuotasIssues } from "./tool-quotas.js";
 import { runDeniedWords, runToolSettingsIssues } from "./run-tool-settings.js";
 import { listRuns as listRunsOverStore, readRun as readRunOverStore, runOfOrigin as runOfOriginOverStore } from "./store-reads/runs.js";
@@ -220,15 +220,14 @@ import { recordDataRoot } from "./runner/disk-free.js";
 import { recordRunEnv, runFacingNames, STORE_URL_ENV } from "./runner/runner-check.js";
 import { DRAIN_TIMEOUT } from "./runner/beside.js";
 import { runnerName } from "./runner/runner.js";
-import { analyticsFilter, analyticsView, statsView, utcOf } from "./stats.js";
+import { analyticsFilter, analyticsView, statsView } from "./stats.js";
 import { loggedReads, within, WRAPPED_WAIT_MS, wrappedView } from "./wrapped.js";
 import { type CostBasis, joinedBasis } from "./runner/metrics.js";
 import { unifiedUsage } from "./unified-usage.js";
 import { agentLoopOverStore } from "./store-reads/loop.js";
 import { printable } from "./learn/index.js";
 import { agentCostOverStore, agentLearningOverStore, costStopOverStore, learningCountsOverStore, learningSpendOverStore, runLearningEnd } from "./store-reads/learning.js";
-import { costCsv, learningCostQuery, learningSpendOf, RUN_PATHS } from "./learning-cost.js";
-import { type Receipt, receiptOverStore, type ReceiptView, withLearningCost } from "./learning-receipt.js";
+import { costCsv, learningCostQuery, RUN_PATHS } from "./learning-cost.js";
 import { keyOf, SEAL_KEY_ENV, TOOL_FIELDS } from "./tool-keys.js";
 import { toolKeysOverStore } from "./tool-keys-store.js";
 import { KEY_REFUSALS_KEY, keyRefusalsOf } from "./key-refusals.js";
@@ -2695,42 +2694,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const body = revision.body as { computer?: ComputerSetting; place?: Place; tools?: readonly unknown[] };
     return shellOf(settingOfDefinition(body)?.computer ?? computerOfPlace(await fallbackPlace(revision.kind, revision.kind === "agentic" ? (body.tools ?? []) : [])));
   };
-  /** The run read's costs (A8, store-reads/learning.ts runAllInOverStore): `cost.usd` its own spend, the
-   *  job's (its compile turn is learning's), null while unknown; what learning spent for it
-   *  (`learning_usd`) and the two (`all_in_usd`), with what makes up `learning_usd` (`compile_usd`, `followup_usd`,
-   *  `shadow_usd`, `check_usd`, `share_usd`): the figures the agent's cost page gives the run (learn/ledger.ts figuresOf, one formula).
-   *  A cost known only as a bound keeps its bound, and all-in is unknown.
-   *  `tools_usd`: the part of `usd` its paid tool calls cost (store-view.ts toolsUsdOverStore), read with `usd` at one
-   *  moment (store-view.ts runCostOverStore). `billable_usd`: `usd` less its absorbed lines' cost (the infrastructure's,
-   *  run-usage.ts absorbedUsdOf), what a caller bills: `usd` itself with none, null only when `usd` is or an absorbed
-   *  line's cost is unknown. A bound stays a bound. `atWork`: what the view's own read found absorbed while the run was at
-   *  work (store-view.ts runViewOverStore), so a run at work subtracts only time its `usd` holds. */
-  const allInViewOf = async (from: Store, runId: string, view: Record<string, unknown>, atWork?: number | null): Promise<Record<string, unknown>> => {
-    const cost = (view.cost ?? {}) as { usd?: unknown; upper_bound?: unknown };
-    const own = typeof cost.usd === "number" && cost.upper_bound !== true ? cost.usd : null;
-    const { all, tools_usd, absorbed_usd } = await runCostOverStore(from, runId, own, atWork);
-    if (!all) return {};
-    // A bound stays the view's bound. Otherwise usd is the job's (its ledger row's, the same figure the cost series
-    // gives): known as it answered even when its compile turn's cost is not; the row's while the run is at work.
-    const { learning_usd, all_in_usd, compile_usd, followup_usd, shadow_usd, check_usd, share_usd } = all;
-    const usd = cost.upper_bound === true ? cost.usd : all.usd;
-    const billable_usd = billableUsdOf(usd, absorbed_usd);
-    // The learning it spent under its own cap and key, split at that cap (learning-cost.ts learningSpendOf): what fit
-    // after its job is billable, what went past it absorbed, the server's. The cap bounds the agent's work, never its
-    // learning, so a caller bills `billable_usd` and never `absorbed_usd`. A job known only as a bound splits nothing.
-    // `bill_usd` takes the job's `billable_usd` at most up to the cap: a cache miss can book the job alone past it.
-    // An end whose cost or metrics its runner still reads again (`repair: "pending"`, runner/end-repair.ts) splits nothing
-    // yet: what the repair writes may still move it, so its bill is held (null) until the repair lands, never $0.
-    const capUsd = typeof (cost as { cap_usd?: unknown }).cap_usd === "number" ? (cost as { cap_usd: number }).cap_usd : null;
-    const rate = rateOfLimits(runLimitsOf((cost as { limits?: unknown }).limits))?.(undefined);
-    const held = cost.upper_bound === true || (cost as { repair?: unknown }).repair === "pending";
-    const learning_spend = learningSpendOf({ capUsd, usd: held ? null : all.usd, billableUsd: billable_usd, ...(rate !== undefined ? { rate } : {}), lines: { compile: compile_usd, followup: followup_usd, check: check_usd, shadow: shadow_usd } });
-    // The view's own figure was known (the run's whole cost: its job and its compile turn together), but its end could
-    // not split the job's part from learning's (a job request booked after its compile turn read the job's cost, reflect-
-    // hook.ts), so `usd` reads null from the job's row: said in `unknown` (costunknown/2: `job_unsplit`), never a bare null.
-    const unsplit = cost.upper_bound !== true && own !== null && all.usd === null && (cost as { unknown?: unknown }).unknown === undefined && (cost as { unpriced?: unknown }).unpriced === undefined ? { unknown: "job_unsplit" as const } : {};
-    return { cost: { ...cost, ...(cost.upper_bound === true ? {} : { usd: all.usd }), ...unsplit, tools_usd, billable_usd, learning_usd, all_in_usd, compile_usd, followup_usd, shadow_usd, check_usd, share_usd, learning_spend } };
-  };
   // The agents accessor the routes call, over the one store (module A): the agents-store functions, with the run-row reads
   // the server makes (store-reads) under `.store`. `.request` is a thin pass-through — the store runs its own transactions,
   // so a call needs no outer serialization. The old Agents class and its per-agent home store are gone.
@@ -3168,7 +3131,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const keyEnv = () => withSavedGateway(own(withSecrets(process.env, "all", storedKeys)), savedGateway);
   // What a run's answers are read from beside the store: the server's own, or, for an answer that may be kept, the same
   // noted as they are read (kept-answers.ts).
-  type ReadSources = Sources & Required<Pick<ViewDeps, "serverSecrets" | "signIns" | "keyEnv" | "statuses" | "recordings" | "artifactFile">>;
   const viewDepsFor = (origin: string, from: ReadSources = readSources): ViewDeps => ({ origin, serverSecrets: from.serverSecrets, signIns: from.signIns, sealKey, keyEnv: from.keyEnv, statuses: from.statuses });
   // A run's recordings folder on its Archil disk (Mode 2), read-only, where its runner puts each finished file
   // (recordings-disk.ts); null in Mode 1.
@@ -3204,28 +3166,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     return noted;
   });
   const runReadDepsFor = (origin: string, from?: ReadSources): ViewDeps => ({ ...viewDepsFor(origin, from), recordings: (from ?? readSources).recordings, artifactFile: (from ?? readSources).artifactFile });
-  /** A run as GET /v2/runs/{run_id} answers it, its links at `origin`. */
-  const runRead = async (runId: string, origin: string, from: ReadSources = readSources): Promise<Record<string, unknown> | undefined> => {
-    const read = await runViewOverStore(from.store, runId, runReadDepsFor(origin, from));
-    if (!read) return undefined;
-    const { view, absorbedAtWork, withheld } = read;
-    const whole = { ...view, ...(await runComputerRead(from.store, runId, view, { context: ctx })), ...(await allInViewOf(from.store, runId, view, absorbedAtWork)) };
-    return { ...whole, learning_receipt: withheld ? null : await learningReceiptOf(runId, whole, from) };
-  };
-  /** The run read's learning receipt (learning-receipt.ts): what learning did on the run in one line, from the read's own
-   *  fields and its records, its learning cost the read's `cost.learning_usd`; workflow names cut as the learning reads
-   *  cut them. Null when it has none, and when the agent's learning can't be shown here (learningShown's 403). */
-  const learningReceiptOf = async (runId: string, whole: Record<string, unknown>, from: ReadSources): Promise<Receipt | null> => {
-    const agentId = typeof whole.agent_id === "string" ? whole.agent_id : undefined;
-    if (agentId === undefined) return null;
-    try {
-      const receipt = await receiptOverStore(from.store, runId, whole as ReceiptView, { learning, shown: () => learningShown(agentId, from) });
-      return withLearningCost(receipt, (whole.cost as { learning_usd?: number | null } | undefined)?.learning_usd);
-    } catch (error) {
-      if (error instanceof ApiError) return null;
-      throw error;
-    }
-  };
   const ownOriginOf = (): string => options.publicUrl ?? url;
   // The run read routes (a run's files, its browser state, its workflow graph) over the one store (run-reads-over-store):
   // a run's files through the server's read-only Workspace of its folder (serverRunWorkspace, no runner claim), its view
@@ -5842,52 +5782,13 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     return issues;
   }
 
+  const { runRead, getRun, getRunGraph, lightRunsPage } = runReadRoutes({
+    readSources, keptAnswers, ctx, learning, learningShown, runReadDepsFor, needRun,
+    graphOf: (id) => runGraphView(store, id, runReadsDeps),
+    scopeOf, limitOf, cursorOf, nextCursor, send, sendJson,
+  });
+
   /** A page of runs from the store, newest first: `agent`, `revision` and `status` narrow it. */
-  /** A list's `archived`: true lists only what is archived, false (the default) only what is not. */
-  function archivedParam(url: URL): boolean {
-    const value = url.searchParams.get("archived");
-    if (value !== null && value !== "true" && value !== "false") throw new ApiError("bad_request", "archived is true or false");
-    return value === "true";
-  }
-
-  /** GET /runs' `source`, once: a source's name (claude-code, codex, ...) keeps the runs imported from it, `live` the runs not imported. */
-  function sourceParam(url: URL): string | undefined {
-    const given = url.searchParams.getAll("source");
-    if (given.length === 0) return undefined;
-    if (given.length > 1 || !/^[a-z][a-z0-9-]{0,31}$/.test(given[0]!)) throw new ApiError("bad_request", "source is one source's name (claude-code, codex, ...), or live; once");
-    return given[0];
-  }
-
-  /** GET /runs' `from` and `to`, each once: ISO instants with a zone (the server reads no time zone of its own), the window
-   *  [from, to) of the runs' starts, in ms. Either one alone; a `from` after `to` is 400, one equal to it an empty window. */
-  function windowParams(url: URL): { startedFrom?: number; startedBefore?: number } {
-    const instant = (name: "from" | "to"): number | undefined => {
-      const given = url.searchParams.getAll(name);
-      if (given.length === 0) return undefined;
-      // As the analytics' bounds read (stats.ts utcOf): an RFC 3339 date-time that exists, to the ms.
-      const iso = given.length === 1 ? utcOf(given[0]!) : undefined;
-      if (iso === undefined) throw new ApiError("bad_request", `${name} is one RFC 3339 date-time with its zone (2026-11-01T00:00:00Z, or an offset such as +01:00), to the millisecond; once`);
-      return Date.parse(iso);
-    };
-    const from = instant("from"), to = instant("to");
-    if (from !== undefined && to !== undefined && from > to) throw new ApiError("bad_request", "from is at or before to: the window [from, to) of the runs' starts");
-    return { ...(from !== undefined ? { startedFrom: from } : {}), ...(to !== undefined ? { startedBefore: to } : {}) };
-  }
-
-  /** GET /runs' `model`, once: a model as a run's metrics name it, `provider/model`. */
-  function modelParam(url: URL): string | undefined {
-    const given = url.searchParams.getAll("model");
-    if (given.length === 0) return undefined;
-    if (given.length > 1 || !/^[^\u0000-\u001f\u007f]{1,256}$/.test(given[0]!)) throw new ApiError("bad_request", "model is one model as a run's metrics name it (provider/model); once");
-    return given[0];
-  }
-
-  /** GET /runs' own filters: `source`, the window (`from`, `to`) and `model`. */
-  function runsOnly(url: URL): Pick<ListedFilter, "source" | "startedFrom" | "startedBefore" | "model"> {
-    const source = sourceParam(url), model = modelParam(url);
-    return { ...(source !== undefined ? { source } : {}), ...windowParams(url), ...(model !== undefined ? { model } : {}) };
-  }
-
   async function runsPage(url: URL, filter: { agent?: string; revision?: string }, origin: string, only: Pick<ListedFilter, "source" | "startedFrom" | "startedBefore" | "model"> = {}) {
     const vd = viewDepsFor(origin);
     // The Agent Factory's page, from the rows too: each run's list item and what its listing keeps for the factory
@@ -5922,12 +5823,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     });
     const limit = limitOf(url.searchParams.get("limit"));
     const offset = cursorOf(url.searchParams.get("cursor"));
-    const status = url.searchParams.get("status");
-    if (status !== null && !isRunStatus(status)) throw new ApiError("bad_request", `status is one of ${STATUSES.join(", ")}`);
-    for (const [key, value] of Object.entries(filter)) if (value !== undefined && !ID.test(value)) throw new ApiError("bad_request", `${key} is an id`);
-    const archived = archivedParam(url);
-    // `label=<key>:<value>`, once: only the runs holding it (run-labels.ts), filtered in the store.
-    const labels = labelFilter(url.searchParams.getAll("label"));
+    const { status, archived, labels } = runListFilters(url, filter);
     // The page from the runs' rows alone (store/schema.ts RUN_LISTING_COLUMNS): filtered (`status` on the listing's status),
     // ordered and cut to the page in one query, so a list costs the same at ten runs and at thousands, however long their
     // journals. An audit's shadow run is no row of the list (learn/audit.ts): it is read by id, and its cost is its served
@@ -5982,22 +5878,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       if (kept) runs.push(listedItem(kept, origin, row.archivedAt ?? agentArchivedAt, secrets));
     }
     return { runs, next_cursor: nextCursor(offset + limit, offset + limit + (page.more ? 1 : 0)) };
-  }
-
-  /** GET /runs?status=working&view=light (runslight/1): the runs last listed working, from their rows alone
-   *  (Runs.lastWorking), for a host that polls which of its runs still work. Where the list above builds every working run
-   *  whose listing is behind, which is nearly all of them while they work, this builds none. */
-  async function lightRunsPage(url: URL) {
-    const taken = new Set(["view", "status", "limit", "cursor"]);
-    const keys = [...url.searchParams.keys()];
-    if (url.searchParams.get("view") !== "light" || url.searchParams.get("status") !== "working" || keys.some((key) => !taken.has(key)) || new Set(keys).size !== keys.length) {
-      throw new ApiError("bad_request", "view is light, with status=working, and takes no other filter but limit and cursor; each once");
-    }
-    const limit = limitOf(url.searchParams.get("limit"));
-    const offset = cursorOf(url.searchParams.get("cursor"));
-    const { rows, more } = await store.runs.lastWorking({ ...scopeOf(), limit, offset });
-    const working = rows.map((run) => ({ run_id: run.id, agent_id: run.agentId, status: "working", state: run.state, cost: { usd: run.costUsd, cap_usd: run.capUsd }, behind: run.behind, held: run.held }));
-    return { runs: [], working, next_cursor: nextCursor(offset + limit, offset + limit + (more ? 1 : 0)) };
   }
 
   /** `ended`: the run's row is in a final state, so its page may be a kept one (kept-answers.ts). */
@@ -7132,19 +7012,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const revision = url.searchParams.get("revision") ?? undefined;
         return send(res, 200, await runsPage(url, { ...(agent ? { agent } : {}), ...(revision ? { revision } : {}) }, linkOrigin(req), runsOnly(url)));
       }
-      case "getRun": {
-        if (ended) {
-          const origin = linkOrigin(req);
-          return sendJson(res, 200, await keptAnswers.read(id, `run ${origin}`, async (from) => {
-            const run = await runRead(id, origin, from);
-            if (!run) throw new ApiError("not_found", `no run ${id}`);
-            return { body: run, final: run.poll_after_ms === 0 };
-          }));
-        }
-        const run = await runRead(id, linkOrigin(req));
-        if (!run) throw new ApiError("not_found", `no run ${id}`);
-        return send(res, 200, run);
-      }
+      case "getRun":
+        return getRun(res, id, linkOrigin(req), ended);
       case "getTimeline":
         if (!ended) await needRun(id);
         // Awaited, not dropped: a throw from the timeline (a run gone mid-stream, a bad page) reaches the router's catch,
@@ -7708,10 +7577,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         return send(res, 200, { ok: issues.length === 0, issues, warnings });
       }
       case "getRunGraph":
-        await needRun(id);
-        // The workflow run's graph from its journal over the store (run-reads-over-store): an agentic run has none (404),
-        // a run whose output is withheld is refused (403), as the route refused it.
-        return send(res, 200, await runGraphView(store, id, runReadsDeps));
+        return getRunGraph(res, id);
       case "getRunUsage":
         // The run's lines from its booking (run-usage.ts), the figures its cost.usd joins: none, with why, while it is at work
         // or where its figure is not its booking's.
