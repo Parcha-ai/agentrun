@@ -63,7 +63,24 @@ test("the router: a size picks only providers whose catalog holds it, each pick 
 		modal: { via: "range", cpus: 2 },
 		plans: { via: "type", name: "mid", cpus: 2, memoryGb: 8 },
 	});
-	assert.deepEqual(route({}, [modal, none]).picks.map((pick) => Object.hasOwn(pick, "size")), [false, false], "no size asked: no size on a pick, and none skipped for it");
+	assert.deepEqual(route({}, [modal, none]).picks.map((pick) => pick.size), [{ via: "range", cpus: 0.25, memoryGb: 0.25 }, undefined]);
+});
+
+test("without a size the router ranks the default or smallest offer at the table price", () => {
+	const providers = [by.modal, by.groundbox, by.render, by.agent37, by.daytona];
+	const at = "2026-01-01T00:00:00Z";
+	const table = providers.map(({ id }, i) => ({ provider: id, kind: "sandbox", measuredAt: at, measuredFrom: "us", conformancePassedAt: at, bootMs: 10 + i, usdPerHour: (5 - i) / 10 }));
+	const { picks, skipped } = routeComputer({ kind: "sandbox", prefer: "cheap" }, everyone(providers), table, { maxAgeDays: 7 });
+	assert.deepEqual(skipped, []);
+	assert.deepEqual(picks.map(({ provider, size, why }) => [provider, size, why.usdPerHour]), [
+		["daytona", { via: "default", name: "default", cpus: 1, memoryGb: 1 }, 0.1],
+		["agent37", { via: "type", name: "cpu-2x4", cpus: 2, memoryGb: 4, diskGb: 4 }, 0.2],
+		["render", { via: "type", name: "1c-2g", cpus: 1, memoryGb: 2, diskGb: 40 }, 0.3],
+		["groundbox", { via: "range", cpus: 1, memoryGb: 1 }, 0.4],
+		["modal", { via: "default", name: "default", cpus: 2, memoryGb: 4 }, 0.5],
+	]);
+	const plans = entry("plans", { sizes: { sandbox: { types: [...PLANS.types].reverse() } } });
+	assert.equal(route({}, [plans]).picks[0].size.name, "small", "fewest CPUs and memory regardless of list order");
 });
 
 test("a desktop is sized by its own catalog: a provider sizing sandboxes alone gives a desktop none to pick", () => {

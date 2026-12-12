@@ -621,6 +621,20 @@ test("a sized computer's start writes the size it got to SIZE_FILE on it, once i
   assert.ok(!refusing.calls.some((one) => one.endsWith("/cancel") || one.endsWith("/computer/release")), "nothing let go");
 });
 
+test("without a size, providers and start agree on the smallest named plan or range and send it to create", async () => {
+  for (const [provider, size] of [
+    ["agent37", { via: "type", name: "cpu-2x4", cpus: 2, memory_gb: 4, disk_gb: 4 }],
+    ["groundbox", { via: "range", cpus: 1, memory_gb: 1 }],
+  ]) {
+    const routes = fakeRoutes({ script: { [provider]: [UP] }, kind: "sandbox", ready: [provider], providers: async () => PROVIDERS, table: [] });
+    const listed = await routes.route("listComputerProviders", { query: new URLSearchParams({ kind: "sandbox" }) });
+    assert.deepEqual(listed.body.picks[0].size, size);
+    const started = await routes.route("startHeldComputer", { body: { kind: "sandbox" } });
+    assert.deepEqual(started.body.size, size);
+    assert.deepEqual(routes.bodies[0].definition.computer, { kind: "sandbox", provider, cpus: size.cpus, memory_mb: size.memory_gb * 1024 });
+  }
+});
+
 test("a start that asks no size, on a provider whose catalog says the size it gives with none asked (its default), answers that size via default, writes it to SIZE_FILE and reads it back; one whose catalog says none answers size null and writes nothing", async () => {
   // Daytona's default snapshot: 1 CPU, 1 GB (descriptors/daytona.ts sizes.sandbox.default). Modal's create with no
   // CPUs or memory asked: 2 CPUs, 4 GiB (modal.ts create, DEFAULT_CPUS and DEFAULT_MEMORY_MB).
