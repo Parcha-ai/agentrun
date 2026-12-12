@@ -1,6 +1,10 @@
 import { isFinalRunState } from "./run-states.js";
 import type { RunRow } from "./store.js";
 
+/** The stored evidence for an idle local turn. The SQL projections use the same
+ *  state, outcome and revision kind, with the import check in each query's scope. */
+export const PERSON_STOP = { state: "stopped", outcome: "stopped", kind: "agentic" } as const;
+
 // Classifiers that only distinguish a person's stop already have these three columns.
 // A clocked read of a running row also needs the claim and its backoff.
 type Evidence = Pick<RunRow, "state" | "outcome" | "importedFrom">;
@@ -33,8 +37,8 @@ function tagOf(row: Evidence | (Evidence & Claim), kind: string, now?: number): 
     case "ended":
     case "failed":
       return row.state;
-    case "stopped":
-      return row.outcome === "stopped" && kind === "agentic" && row.importedFrom === null ? "idle" : "cancelled";
+    case PERSON_STOP.state:
+      return row.outcome === PERSON_STOP.outcome && kind === PERSON_STOP.kind && row.importedFrom === null ? "idle" : "cancelled";
     case "running":
       return now !== undefined && "runner" in row && ready(row, now) ? "ready" : "running";
     default:
