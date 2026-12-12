@@ -575,9 +575,8 @@ test("POST /computers/held with a size: the router picks a provider that holds i
   const medium = (await daytona.route("startHeldComputer", { body: { kind: "sandbox", needs: { size: "daytona-medium" } } })).body;
   assert.deepEqual(daytona.bodies[0].definition.computer, { kind: "sandbox", provider: "daytona", image: "daytona-medium" }, "an exact type's size: its pinned snapshot, no CPUs sent");
   assert.deepEqual(medium.size, { via: "configuration", name: "daytona-medium", cpus: 2, memory_gb: 4, disk_gb: 8 });
-  // A size asked, not an image: the type's pinned snapshot is how the size is made, said under size alone.
-  assert.equal(medium.image, null, "no image asked: the kind's default, as the answer says it, never the sized type's snapshot");
-  assert.equal((await daytona.route("getHeldComputer", { id: medium.id })).body.image, null, "its read says the same");
+  assert.deepEqual(medium.image, { ref: "daytona-medium", id: "daytona-medium" }, "the size selected its pinned snapshot");
+  assert.deepEqual((await daytona.route("getHeldComputer", { id: medium.id })).body.image, medium.image);
   const byImage = fakeRoutes({ script: { daytona: [UP] }, kind: "sandbox", ready: ["daytona"], providers: async () => PROVIDERS, table: [] });
   const started = (await byImage.route("startHeldComputer", { body: { kind: "sandbox", needs: { image: "daytona-medium" } } })).body;
   assert.deepEqual(started.size, { via: "configuration", name: "daytona-medium", cpus: 2, memory_gb: 4, disk_gb: 8 }, "its image's exact type: that type's size, not the provider's default");
@@ -1433,6 +1432,20 @@ test("a provider whose machines dial this server takes no caller image, a name, 
   // Its own image (none asked) still starts there.
   const own = await routes.route("startHeldComputer", { body: { kind: "sandbox", provider: "modal" } });
   assert.equal(own.status, 201, JSON.stringify(own.body));
+});
+
+test("a start without an image reports the image its claim prepared, including on replay and read", async () => {
+  const routes = fakeRoutes({ script: { modal: [STARTING, UP] }, kind: "sandbox", ready: ["modal"], providers: async () => PROVIDERS, table: [] });
+  const ask = { body: { kind: "sandbox", wait: false }, key: "prepared" };
+  const pending = await routes.route("startHeldComputer", ask);
+  assert.equal(pending.status, 202);
+  assert.equal(pending.body.image, null);
+  await keepStartedImage({ put: (key, value) => routes.walks.putIfAbsent(key, value) }, pending.body.id, "im-prepared");
+  const up = await routes.route("startHeldComputer", ask);
+  assert.equal(up.status, 201);
+  assert.deepEqual(up.body.image, { ref: "im-prepared", id: "im-prepared" });
+  assert.deepEqual((await routes.route("getHeldComputer", { id: up.body.id })).body.image, up.body.image);
+  assert.equal(routes.bodies.length, 1);
 });
 
 test("needs.image as a spec: routed to a provider that builds one, its run's setting naming the spec and its walk label the spec's built name; the 202 and every read say {ref, id}, id null until the claim pins its build, then the pinned id; a bad spec or a spec for a desktop is a 422 by field, no run made", async () => {
