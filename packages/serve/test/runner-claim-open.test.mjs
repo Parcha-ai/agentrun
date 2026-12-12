@@ -64,11 +64,20 @@ test("two phases and a computer share the creating commit in queue order", async
     ["lookup", "before"], ["lookup", "before"], ["lookup", "before"],
     ["root", "after"], ["root", "after"],
   ]);
-  assert.equal(pass.rootMaking, h.making.promise);
+  const receivers = [];
+  const caught = h.making.promise.catch;
+  h.making.promise.catch = function (onRejected) {
+    receivers.push(this);
+    return caught.call(this, onRejected);
+  };
+  const ready = pass.waitForRoot();
+  assert.equal(receivers.length, 1);
+  assert.equal(receivers[0], h.making.promise);
   assert.equal(pass.phaseWrites.size, 2);
   assert.deepEqual(pass.takeForCreation(), [computer, phase("one"), phase("two", T0 + 1)]);
   assert.equal(pass.rootMade, true);
   h.making.resolve();
+  await ready;
   await h.finish();
   assert.equal(pass.phaseWrites.size, 0);
   h.phase("three");
