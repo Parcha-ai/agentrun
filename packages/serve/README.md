@@ -337,6 +337,7 @@ own) and an `execute_tool {tool}` span per tool call. Every span says which agen
 | --- | --- |
 | `gen_ai.agent.name` | The agent's name as you gave it (`billing-helper`). An agent with no name has none, never the harness in its place, and its span is `invoke_agent` alone. |
 | `gen_ai.agent.id` | The agent's id, the one its API routes take. |
+| `agentrun.caller` | Who the run was started for, as its launch keeps it ([Workspaces](#workspaces)): `token:<id>` for a server token, `token:<id>/<name>` for the person a backend names in `AgentRun-Caller` on one (`token:default/user:1234`), `key:<id>` for a key made in the console, `trigger:<id>` for a trigger's run. Ids alone, never a credential; it goes through the runner's redactor all the same. A run with no caller (one started before callers were kept, or by the server itself) has none. The conventions have no attribute for it. |
 | `agentrun.harness` | The harness that ran it (`pi`, `claude-agent`, `codex`); `workflow` for a workflow's run; a backend SDK run's runtime (`claude-agent-sdk`, `codex-sdk`, `eve`, `external`, `claude-code-cli`, `codex-cli`) and a native job's (`claude-code`, `codex`), as the stats file them. The conventions have no attribute for it. |
 | `gen_ai.conversation.id`, `agentrun.run.id`, `session.id` | The run's id. |
 | `gen_ai.operation.name` | `invoke_agent`, `chat` or `execute_tool`. |
