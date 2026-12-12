@@ -2168,7 +2168,11 @@ model with no price set that the catalog does not list in any form; null while `
   answer's uncached input as cache writes on OpenAI's Responses API, as a LiteLLM proxy whose deployments set
   `cache_creation_input_token_cost` does while the usage it streams back reports no writes: such an answer's uncached input
   is then priced at the model's cache-write price where that is above its input price (gpt-6-sol: $2.50 against $2). Unset,
-  an answer is priced as its usage reports it. With no price set, a model id pi-ai's catalog knows (`gpt-6-luna`, say)
+  an answer is priced as its usage reports it. `AGENT_MODEL_GATEWAY_KIND=litellm` says the gateway is LiteLLM, which writes no
+  record of a stream its client stopped: a stopped request on it then counts the tokens seen of it, not the stop's
+  allowance, a stop before the first token included (its input counted by the provider through the gateway where the wire
+  can, else its byte bound). Unset, only a response's own LiteLLM call id says so, and a stop before the first token keeps
+  its bound. With no price set, a model id pi-ai's catalog knows (`gpt-6-luna`, say)
   takes the catalog's list price; one it lists only with its version's separators written the other way (a gateway's
   `gpt-6-1-terra` for the catalog's `gpt-6.1-terra`, `claude-haiku-5.5` for `claude-haiku-5-5`) takes that entry's price,
   only when every entry of that form lists one price (else none), and the id sent to the gateway stays as named; any

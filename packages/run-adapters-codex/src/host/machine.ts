@@ -94,6 +94,7 @@ export interface LocalMachineOptions {
     credentialRefused?: ModelProxyOptions["credentialRefused"];
     /** Headers the host adds to every forwarded request (a gateway's spend-logs metadata). */
     headers?: ModelProxyOptions["headers"];
+    gateway?: ModelProxyOptions["gateway"];
     log?: ModelProxyOptions["log"];
     fetch?: typeof fetch;
     /** How long the provider may send nothing on a request before the proxy stops it (ModelProxyOptions.stallMs). */
@@ -490,6 +491,7 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
         credential: async () => (await route.credential()) ?? "",
         ...(options.proxy.credentialRefused ? { credentialRefused: options.proxy.credentialRefused } : {}),
         ...(options.proxy.headers ? { headers: options.proxy.headers } : {}),
+        ...(options.proxy.gateway ? { gateway: options.proxy.gateway } : {}),
         ...(price ? { price } : {}),
         ...(options.proxy.log ? { log: options.proxy.log } : {}),
         ...(options.proxy.fetch ? { fetch: options.proxy.fetch } : {}),
