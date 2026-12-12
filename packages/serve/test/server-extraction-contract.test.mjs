@@ -261,8 +261,8 @@ test("the served contract and run reads stay stable with accounts and in API-onl
   t.mock.timers.enable({ apis: ["Date"], now });
   const accounts = await serve(t, { runner: false, accounts: true, openSetup: true });
 
-  // Capture the first start before another server in this process can
-  // append a second default_place to the served schema (GRE-6251).
+  // Capture the first start. Another call to openapiDocument in this process
+  // currently appends default_place again to the shared places.required.
   const document = await response(accounts, "/openapi.json", 200, { authenticated: false });
   assert.equal(document.length, 2_008_306);
   assert.equal(digest(document), "64259706d7eb7eb4b54431803d7d421ea07587c7623bd8bd5305d19cb7def669");
