@@ -36,6 +36,15 @@ export const approvalOf = (command: Command): string | undefined => {
 export const quiet: KernelHooks = { beforeIntent: async () => {}, beforeResult: async () => {} };
 /** How long a loop waits for pi to close a Session it no longer writes through. */
 export const CLOSE_MS = 2_000;
+
+/** The session has started closing or interrupting. The caller clears
+ *  the timer as soon as either side of the race finishes. */
+export function closeRace(closing: Promise<unknown>) {
+  let timer: NodeJS.Timeout | undefined;
+  const race = Promise.race([closing, new Promise<void>((resolve) => (timer = setTimeout(resolve, CLOSE_MS)))]);
+  return { race, clear() { clearTimeout(timer); } };
+}
+
 /** How long a person's stop waits for the turn to settle, by default. */
 export const STOP_SETTLE_MS = 30_000;
 /** How long a park waits, by default, for the calls already running beside the parked one to end before it seals: as long

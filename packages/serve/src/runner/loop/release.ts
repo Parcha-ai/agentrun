@@ -1,9 +1,11 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { type Harness, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
+import type { ParkCause } from "../../workspace/computer-kept.js";
 import { KINDS } from "../journal-kinds.js";
 import { type LoopDeps, type LoopEnd, RELEASE_MARGIN_MS, releaseBoundMs } from "../loop-contract.js";
 import type { Gate } from "../loop.js";
 
+type PassRelease = (how: { readonly parked?: ParkCause }) => Promise<void>;
 type ReleaseHook = (harness: Harness) => void | Promise<void>;
 
 /** An end, a host hook and a shutdown hold share a default bound. Each
@@ -17,9 +19,25 @@ export function createReleaseWindow(deps: Pick<LoopDeps, "releaseBy" | "releaseB
       readonly releaseCut?: readonly ReleaseHook[];
     };
   } | undefined;
+  readonly parked: ParkCause | undefined;
+  clearParked(): void;
   readonly hostReleased: boolean;
 }) {
   const bound = (): number => deps.releaseBoundMs ?? releaseBoundMs();
+
+  // A restart replaces the pass's resources. The host hooks belong to
+  // the claim and outlive that restart.
+  let releaseNow: PassRelease | undefined;
+
+  function releasePass(said: (error: unknown) => string) {
+    // Take both fields before calling out. A reentrant close must not
+    // release twice or pass this park cause to the next binding.
+    const release = releaseNow;
+    const parked = live.parked;
+    releaseNow = undefined;
+    live.clearParked();
+    return release?.(parked ? { parked } : {}).catch((error: unknown) => console.warn(`[runner] its run's release failed: ${said(error)}`));
+  }
 
   /** Each end's cut not yet come (endCut), set again when the close's window becomes known. */
   const endCuts = new Set<() => void>();
@@ -140,6 +158,8 @@ export function createReleaseWindow(deps: Pick<LoopDeps, "releaseBy" | "releaseB
 
   return {
     endCuts, endCut, hookTimer, hooksFor, holdForRelease,
+    bindPass(release: PassRelease | undefined) { releaseNow = release; },
+    releasePass,
     get releaseRearm() { return releaseRearm; },
     get releaseHold() { return releaseHold; },
   };

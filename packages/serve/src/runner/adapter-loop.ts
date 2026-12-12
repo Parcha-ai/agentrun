@@ -117,7 +117,7 @@ import { ADAPTER_API } from "../turn-end.js";
 import { providerStatus } from "../key-refusal.js";
 import { answerText, reflectRequestId } from "./end-of-run.js";
 import { END_CUT_FIELD } from "./metrics.js";
-import { agentEntriesOf, approvalOf, BOOKING_WRITE_MS, CLOSE_MS, END_PATCH_MS, END_SIBLINGS_MS, END_PATCH_UNKNOWN, endRepairMs, PARK_SIBLINGS_MS, REAL_TIMER, type BoundTimer, readAgain, STOP_SETTLE_MS, commandRequest, cutOf, cutWords, DEFAULT_RESTART_LIMIT, entriesOf, findData, Gate, heldReporter, INPUT_REQUEST, Interrupted, KernelFault, lastAnswerText, Parked, quiet, restartLimited, saidNothing, cutBlank, writesEntry, writesSubmission } from "./loop.js";
+import { agentEntriesOf, approvalOf, BOOKING_WRITE_MS, CLOSE_MS, closeRace, END_PATCH_MS, END_SIBLINGS_MS, END_PATCH_UNKNOWN, endRepairMs, PARK_SIBLINGS_MS, REAL_TIMER, type BoundTimer, readAgain, STOP_SETTLE_MS, commandRequest, cutOf, cutWords, DEFAULT_RESTART_LIMIT, entriesOf, findData, Gate, heldReporter, INPUT_REQUEST, Interrupted, KernelFault, lastAnswerText, Parked, quiet, restartLimited, saidNothing, cutBlank, writesEntry, writesSubmission } from "./loop.js";
 import { outputMiss, outputRetryWords } from "../answer-json.js";
 import type { PiRun, PiSessionIO, PreIntentAnswer, PreIntentCall } from "./adapters/pi.js";
 import { answerOnce, HAND_BACK, handBackOf } from "./hand-back.js";
@@ -1231,6 +1231,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     get gate() { return gate; },
     get settled(): Promise<LoopEnd> | undefined { return loopStop.snapshot.settled; },
     get specNow() { return specNow; },
+    get parked() { return parkedNow; },
+    clearParked() { parkedNow = undefined; },
     get hostReleased() { return hostReleased; },
   });
   const { endCut } = releaseWindow;
@@ -1322,8 +1324,6 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     const journal = gate;
     await (journal ? journal.through(release, shutDown) : release());
   };
-  /** The current pass's spec's release, until it is called (closeSession). */
-  let releaseNow: AdapterRunSpec["release"];
   const projectWork = new ProjectDrain();
   /** Aborted when the run's end begins (writeEnd), after a stop that kept the computer has waited out its hold: an owner's
    *  channel call still running is cut then, so the end, a project checkpoint's drain among it, never waits out a call's
@@ -2435,7 +2435,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         capJudges = true;
         specBuilt();
         // The spec's resources are the pass's from here: a claim lost in any write below still lets them go (closeSession).
-        releaseNow = spec.release;
+        releaseWindow.bindPass(spec.release);
         // A root a phase made while the spec was built (on this claim or an earlier one lost before this point) took none
         // of the spec's onConversation writes: they are made now, in a commit of their own, before anything of the
         // session's. A root still being made is waited for first (made from here on, its creating commit takes them itself).
@@ -4643,9 +4643,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   async function interrupted(reason: string): Promise<LoopEnd> {
     gate?.seal(new Interrupted(reason));
     if (session) {
-      let timer: NodeJS.Timeout | undefined;
-      await Promise.race([session.interrupt().catch(() => {}), new Promise<void>((resolve) => (timer = setTimeout(resolve, CLOSE_MS)))]);
-      clearTimeout(timer);
+      const { race, clear } = closeRace(session.interrupt().catch(() => {}));
+      await race;
+      clear();
     }
     return { state: "interrupted" };
   }
@@ -4845,9 +4845,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     const open = session;
     if (!open) return;
     session = undefined;
-    let timer: NodeJS.Timeout | undefined;
-    await Promise.race([open.close().catch(() => {}), new Promise<void>((resolve) => (timer = setTimeout(resolve, CLOSE_MS)))]);
-    clearTimeout(timer);
+    const { race, clear } = closeRace(open.close().catch(() => {}));
+    await race;
+    clear();
   }
 
   async function closeSession(): Promise<void> {
@@ -4856,20 +4856,14 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // A request held at a cut turn goes with its session, refused, never left pending.
     askCut.done();
     const closing = Promise.all([session?.close().catch(() => {}), harness?.close(BACKGROUND_CONTEXT).catch(() => {})]);
-    let timer: NodeJS.Timeout | undefined;
-    await Promise.race([closing, new Promise<void>((resolve) => (timer = setTimeout(resolve, CLOSE_MS)))]);
-    clearTimeout(timer);
+    const { race, clear } = closeRace(closing);
+    await race;
+    clear();
     session = undefined;
     // The pass's MCP credentials go with it.
     mcp.close();
     phaseNow = undefined;
-    // The pass's resources go once nothing more is written through them (AdapterRunSpec.release), once each.
-    // A park's keeps the run's computer (keepAtPark).
-    const release = releaseNow;
-    const parked = parkedNow;
-    releaseNow = undefined;
-    parkedNow = undefined;
-    await release?.(parked ? { parked } : {}).catch((error: unknown) => console.warn(`[runner] its run's release failed: ${said(error)}`));
+    await releaseWindow.releasePass(said);
   }
 
   const { endOfRunStep, cutRows, keptOnRoot } = lookBackSteps({
