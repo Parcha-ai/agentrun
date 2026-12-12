@@ -108,14 +108,14 @@ const someoneWrote = (entries: readonly EntryRecord[]): boolean => {
 import { failureOf } from "./failure-of.js";
 import { type AlsoRow, type Claim, ClaimRefused, type Command, type CommandOutcome, deniedText, type EndOfRunAnswer, type EndRepair, type EndOfRunKept, type EndOfRunTurn, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, CAP_CUT, CONTINUE_WORDS, NO_ANSWER_WORDS, noAnswerEnd, noteOf, OUTPUT_LIMIT, RELEASE_MARGIN_MS, releaseBoundMs, stopEnd, type StopReason } from "./loop-contract.js";
 import { LoopStop } from "./loop/loop-stop.js";
-import { firstPiKeep, jobEndEntry, jobEndKept, keepJobEnd, keptBy, lookBackAtOpen, reflectionOpen, replayCliAsk } from "./loop/look-back.js";
+import { type AskOptions, jobEndEntry, jobEndKept, keepJobEnd, lookBackAtOpen, lookBackSteps, reflectionOpen, replayCliAsk } from "./loop/look-back.js";
 import { carriedRecordCut, type HeldRedact, mustHold, requestCut } from "./redact.js";
 import { deniedText as setToDenyText, ENDED_WHILE_WAITING, refusedText, STOPPED_WHILE_WAITING } from "../refusal-words.js";
 import { ADAPTER_API } from "../turn-end.js";
 import { providerStatus } from "../key-refusal.js";
 import { answerText, reflectRequestId } from "./end-of-run.js";
 import { END_CUT_FIELD } from "./metrics.js";
-import { agentEntriesOf, approvalOf, BOOKING_WRITE_MS, CLOSE_MS, CUT_STEP_MS, END_PATCH_MS, END_SIBLINGS_MS, END_PATCH_UNKNOWN, endRepairMs, PARK_SIBLINGS_MS, REAL_TIMER, type BoundTimer, readAgain, STOP_SETTLE_MS, commandRequest, cutOf, cutWords, DEFAULT_RESTART_LIMIT, entriesOf, findData, Gate, heldReporter, INPUT_REQUEST, Interrupted, KernelFault, lastAnswerText, Parked, quiet, restartLimited, saidNothing, cutBlank, writesEntry, writesSubmission } from "./loop.js";
+import { agentEntriesOf, approvalOf, BOOKING_WRITE_MS, CLOSE_MS, END_PATCH_MS, END_SIBLINGS_MS, END_PATCH_UNKNOWN, endRepairMs, PARK_SIBLINGS_MS, REAL_TIMER, type BoundTimer, readAgain, STOP_SETTLE_MS, commandRequest, cutOf, cutWords, DEFAULT_RESTART_LIMIT, entriesOf, findData, Gate, heldReporter, INPUT_REQUEST, Interrupted, KernelFault, lastAnswerText, Parked, quiet, restartLimited, saidNothing, cutBlank, writesEntry, writesSubmission } from "./loop.js";
 import { outputMiss, outputRetryWords } from "../answer-json.js";
 import type { PiRun, PiSessionIO, PreIntentAnswer, PreIntentCall } from "./adapters/pi.js";
 import { answerOnce, HAND_BACK, handBackOf } from "./hand-back.js";
@@ -5030,100 +5030,32 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     await release?.(parked ? { parked } : {}).catch((error: unknown) => console.warn(`[runner] its run's release failed: ${said(error)}`));
   }
 
-  /** What a round's first ask kept, read before the hook can skip or close its resumed turn: the CLI's record, or pi's
-   *  durable root entry. A different round's snapshot never prices this one. */
-  async function keptOf(claim: Claim): Promise<(round: number) => EndOfRunKept | undefined> {
-    const record = cliRecord;
-    const entries = !record && gate && root ? await entriesOf(gate.journal, root.id, context) : [];
-    return (round) => {
-      const requestId = reflectRequestId(claim.runId, false, round);
-      if (record) return record.keptOf(requestId);
-      return keptBy(firstPiKeep(entries, requestId));
-    };
-  }
-
-  /** The end-of-run step (its spec's endOfRun; none without one), asked once: the rows to stage with the end; `stopped` when a person's stop
-   *  came during it; `interrupted` when the claim was lost or the runner is closing (no end is written, and the next claim
-   *  asks it again). A step that throws on its own writes the end without rows: the run's end never waits on it. `over`:
-   *  the claim's overCap, read after each turn the step asks (askEndOfRun). */
-  async function endOfRunStep(claim: Claim, spec: AdapterRunSpec, outcome: "completed" | "failed", over: () => Promise<string | undefined>, endedAt?: number): Promise<{ kind: "rows"; also: readonly AlsoRow[] } | { kind: "stopped"; commandId: number } | { kind: "interrupted" }> {
-    const cut = (): { kind: "stopped"; commandId: number } | { kind: "interrupted" } | undefined => {
-      const { reason: stopReason } = loopStop.snapshot;
-      if (stopReason?.kind === "command") return { kind: "stopped", commandId: stopReason.commandId };
-      if (stopReason || deps.signal.aborted) return { kind: "interrupted" };
-      return undefined;
-    };
-    const step = spec.endOfRun;
-    if (!step) return { kind: "rows", also: [] };
-    if (!spec.agentId) throw new Error("the run's spec names no agent, so its end-of-run step cannot be asked");
-    // Every request from here is learning's, between the step's asks too, until the claim ends (reflecting).
-    reflecting = true;
-    // The step's signal, as its contract says (loop-contract.ts EndOfRunTurn): aborted by what cuts askEndOfRun's turn, a
-    // person's stop or cancel (stopAbort), a lost claim or a shutdown (deps.signal) and the session closing, so a request
-    // the step sends of its own (a replay's grader, compare-end.ts) is cut with the run, never waited on.
-    const closed = new AbortController();
-    void harness?.closed.then(() => closed.abort(new Error("the Session closed")), () => closed.abort(new Error("the Session closed")));
-    const signal = AbortSignal.any([deps.signal, stopAbort.signal, closed.signal]);
-    try {
-      const rows = await step({ runId: claim.runId, agentId: spec.agentId, claim, outcome, ...(endedAt !== undefined ? { endedAt } : {}), signal, ask: (prompt, opts) => askEndOfRun(claim, over, prompt, opts.deadlineMs, opts.again === true, opts.round ?? 1, opts.keep, opts.step), keptOf: await keptOf(claim) });
-      // A replay's or a shadow's grader verdict (runner/compare-end.ts), on its root before its end: its metrics carry it
-      // (workflow-first.ts pathMetrics), where the check and the audit read it.
-      const on = harness;
-      if (rows?.compared && !cut() && on) await on.commit((tx) => tx.appendEntry(ROOT_CONVERSATION_ID, { kind: KINDS.compared, data: rows.compared as unknown as JsonValue }), context);
-      return cut() ?? { kind: "rows", also: rows?.also ?? [] };
-    } catch (error) {
-      return cut() ?? (console.warn(`[runner] ${claim.runId}: its end-of-run step failed: ${said(error)}`), { kind: "rows", also: [] });
-    }
-  }
-
-  /** What a run cut before it could look back keeps beside its end (its spec's endOfRun with `cut`, never asking): a
-   *  person's stop, before or during the end-of-run turn, or a fault. Bounded (CUT_STEP_MS): a step that reads a stalled
-   *  store, or throws, keeps nothing, and the end is never held up by it. */
-  async function cutRows(claim: Claim, spec: AdapterRunSpec, cut: "stopped" | "stopped-looking" | "faulted"): Promise<readonly AlsoRow[]> {
-    const step = spec.endOfRun;
-    if (!step || !spec.agentId) return [];
-    const refuse = () => Promise.reject(new Error("a cut run's end-of-run step asks nothing"));
-    let timer: NodeJS.Timeout | undefined;
-    const late = new Promise<"late">((resolve) => (timer = setTimeout(() => resolve("late"), CUT_STEP_MS)));
-    try {
-      const pending = async () => step({ runId: claim.runId, agentId: spec.agentId!, claim, outcome: "failed", cut, signal: deps.signal, ask: refuse, keptOf: await keptOf(claim) });
-      const rows = await Promise.race([pending(), late]);
-      if (rows === "late") {
-        console.warn(`[runner] ${claim.runId}: its end-of-run step gave no answer within ${CUT_STEP_MS / 1000} s; the end is written without it`);
-        return [];
-      }
-      return rows?.also ?? [];
-    } catch (error) {
-      console.warn(`[runner] ${claim.runId}: its end-of-run step failed: ${said(error)}`);
-      return [];
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-
-  /** What end-of-run turn `requestId` kept as it was first asked, for a harness that keeps its own record (pi): the first
-   *  ask's `keep` on the run's root (KINDS.endOfRunKept), an earlier claim's when it asked first, else `keep`, written
-   *  there now, before the turn's first request leaves. A CLI's record keeps it with the turn's prompt (answering). */
-  async function keptOnRoot(on: Harness, journal: Gate["journal"], conversation: Conversation, requestId: string, keep: EndOfRunKept | undefined): Promise<EndOfRunKept | undefined> {
-    const first = firstPiKeep(await entriesOf(journal, conversation.id, context), requestId);
-    if (first) return keptBy(first);
-    if (!keep) return undefined;
-    await on.commit((tx) => tx.appendEntry(conversation.id, { kind: KINDS.endOfRunKept, data: { requestId, kept: keep } as unknown as JsonValue }), context);
-    return keep;
-  }
+  const { endOfRunStep, cutRows, keptOnRoot } = lookBackSteps({
+    get harness() { return harness; },
+    get context() { return context; },
+    get root() { return root; },
+    get journal() { return gate?.journal; },
+    get record() { return cliRecord; },
+    get reason() { return loopStop.snapshot.reason; },
+    get signal() { return deps.signal; },
+    get stop() { return stopAbort.signal; },
+    said, ask: askEndOfRun,
+    begin() { reflecting = true; },
+  });
 
   /** The end-of-run turn: one more turn through the run's session, its request id one per round of the run (a repeat is
    *  answered from its submission, so a later claim never asks the model again; a follow-up's end is the next `round`,
    *  asked anew), its writes under work/.learning/ refused while it runs. `again`: its re-ask, a request of its own (one
    *  per round too). Aborted at `deadlineMs`. A stop or a lost claim cuts it: it throws, and the step sees why. `over`:
    *  the claim's overCap, read once the turn's booking settled. */
-  async function askEndOfRun(claim: Claim, over: () => Promise<string | undefined>, prompt: string, deadlineMs: number, again = false, round = 1, keep?: EndOfRunKept, step?: string): Promise<EndOfRunAnswer> {
+  async function askEndOfRun(claim: Claim, over: () => Promise<string | undefined>, prompt: string, opts: AskOptions): Promise<EndOfRunAnswer> {
+    const { deadlineMs, again, round, keep, step } = opts;
     if (!session || !harness || !gate || !root) throw new Error("the run's session is not open");
     const on = harness;
     const modelPass = bookingPass ?? modelPasses.get(gate)!;
     const conversation = root;
     const theSession = session;
-    const requestId = reflectRequestId(claim.runId, again, round, step);
+    const requestId = reflectRequestId(claim.runId, again === true, round ?? 1, step);
     const theRecord = cliRecord;
     let timer: NodeJS.Timeout | undefined;
     try {
