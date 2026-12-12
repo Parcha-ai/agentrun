@@ -14,6 +14,7 @@ import { claimSeam, DAY_MS, heldServer, letGoSeen, memoryWalks, tableNow } from 
 import { scratch, startRun } from "./support.mjs";
 
 const { attemptBody, attemptId, EXEC_KEEP_MS, HELD_CAP_WORDS, heldComputersRoute, KEY_SPACE, runOverIn, SIZE_FILE, sizeEnv, WALK } = await import("../dist/computers-held.js");
+const { uuidv7Ms } = await import("../dist/ids.js");
 const { fauxComputers } = await import("../dist/faux-computers.js");
 const { ApiError } = await import("../dist/errors.js");
 const { registryHere } = await import("../dist/workspace/index.js");
@@ -375,16 +376,17 @@ test("the walk: a provider whose computer is not up in time has its run cancelle
   assert.ok(!routes.calls.includes(`POST /runs/${first}/computer/release`), "a hold still starting has no computer to release");
   assert.ok(!routes.calls.some((one) => one.startsWith(`POST /runs/${second}/`)), "the second is left held");
   assert.deepEqual(routes.bodies[1].labels, routes.bodies[0].labels, "every attempt carries the walk");
-  assert.deepEqual([...routes.runs.values()].map((one) => one.agentless), [{}, {}], "every attempt is made with no agent, and with no cap when its start gave none");
+  const cap = { at: uuidv7Ms(first) + DAY_MS, seconds: 86_400 };
+  assert.deepEqual([...routes.runs.values()].map((one) => one.agentless), [{ cap }, { cap }], "the default deadline covers every attempt");
 });
 
-test("the walk: a start whose limits.max_seconds pass before its computer is up is over there: the attempt on its way is let go, no next provider is made, and the refusal says ended_by cap", async () => {
+test("the walk: a start whose limits.max_seconds pass before its computer is up is over there: the attempt on its way is let go, no next provider is made, and the refusal says ended_by expired", async () => {
   // The first provider's computer never comes up, well within the start's own startMs: only the cap ends the walk.
   const routes = fakeRoutes({ script: { "faux-dial": [STARTING], "faux-desktop": [UP] } });
   const started = Date.now();
   await assert.rejects(routes.route("startHeldComputer", { body: { kind: "desktop", limits: { max_seconds: 1 } } }, { pollMs: 20, startMs: 60_000 }), (error) => {
     assert.equal(error.code, "computer_unavailable", error.message);
-    assert.equal(error.extra.details.ended_by, "cap", JSON.stringify(error.extra.details));
+    assert.equal(error.extra.details.ended_by, "expired", JSON.stringify(error.extra.details));
     assert.match(error.message, /limits\.max_seconds of 1 s passed before it came up/);
     return true;
   });
@@ -890,6 +892,11 @@ test("only a start's first attempt is made under its key: a retry while the walk
   assert.deepEqual([retried.status, retried.body.id, retried.body.provider, retried.headers["idempotent-replayed"]], [202, started.body.id, "faux-desktop", "true"], JSON.stringify(retried.body));
   const done = await routes.route("startHeldComputer", { body: { kind: "desktop" }, key: "job-1" });
   assert.deepEqual([done.status, done.body.why, done.body.id], [201, "replayed", attemptId(started.body.id, 1)], JSON.stringify(done.body));
+  const expires = new Date(uuidv7Ms(started.body.id) + DAY_MS).toISOString();
+  for (const answer of [started, retried, done]) {
+    assert.equal(answer.body.expires_at, expires, "one 24-hour lifetime from the first attempt");
+    assert.deepEqual(answer.body.limits, { max_seconds: 86_400 });
+  }
   assert.equal(routes.bodies.length, 2, "two attempts, one each");
   assert.deepEqual(routes.keys, Array(4).fill(`${KEY_SPACE}job-1`), "a read-back before each start, and the first attempt's create: no other is keyed");
   assert.equal(routes.bodies[1].run_id, attemptId(started.body.id, 1));
