@@ -155,7 +155,7 @@ import type { ClaimMcp } from "./mcp-run.js";
 import { inFlightAt, type RequestFigures, reserveFor, stepAndAnswerFor, type WrapUpRead, wrappingUp, wrapUpTaken, wrapUpText } from "../wrap-up.js";
 import { LEARNED_CARD_FIELDS, LEARNED_CLIP, LEARNED_WORKFLOW_TOOL, learnedApprovedTools } from "../learned-workflow.js";
 import { failedRecord, LEARNED_ALLOWED, LEARNED_NODES, learnedCallRan, refusedRecord } from "../learned-nodes.js";
-import { warnHoldShort } from "../print.js";
+import { warnHoldShort, warnNoUsage } from "../print.js";
 import { type StepMarks, stepMarks, stepNow } from "../step-marks.js";
 import { type FeedbackData, feedbackOf, jobEndOpen, pendingFeedbackOf } from "./feedback-round.js";
 import { handbackText, servedAnswerOf, servedAnswerText, WORKFLOW_FIRST, WORKFLOW_FIRST_CALL, type WorkflowFirst, type WorkflowFirstData, type WorkflowRevise } from "./workflow-first.js";
@@ -3045,6 +3045,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // A request that billed more input than the bound its hold was priced on (the booking's holdShort): one warn
             // line, ids and figures only (print.ts warnHoldShort). Its booking, the hold and the cap are as they were.
             warnHoldShort(claim.runId, spec.adapter.id, event);
+            // A model request booked with no usage reported: one warn line (print.ts warnNoUsage), to count how often
+            // providers drop usage, by model and harness.
+            warnNoUsage(claim.runId, spec.adapter.id, event);
             // The session's first answer the model gave to one of its own requests (ownTurns, as the counted port admits them,
             // below), never the provider's error inside one (the client drops it and asks again; the answer note's rule):
             // measured from its first request.
