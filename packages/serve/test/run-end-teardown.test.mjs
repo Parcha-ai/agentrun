@@ -38,7 +38,7 @@ const run$ = promisify(execFile);
 const SEAL_KEY = Buffer.alloc(32, 7);
 /** A lease short enough that a killed runner's claim runs out within the test, and long enough that a live runner's
  *  renews keep it on a loaded host (at 2 s, a load of 100 let live claims lapse: three in a row fail the run). */
-const TIMING = { leaseMs: 5_000, renewEveryMs: 1_000, stopMarginMs: 2_000, pollMs: 20, commandPollMs: 30, interruptBackoffMs: 20 };
+const TIMING = { leaseMs: 5_000, renewEveryMs: 1_000, stopMarginMs: 2_000, pollMs: 20, commandPollMs: 30, interruptBackoffMs: 20, computerBackoffMs: 20 };
 after(closeOpenSessions);
 /** A model turn that runs a bash through codemode: the run's first tool call that uses its sandbox, which makes it. */
 const BASH = { call: "codemode", args: { script: "return await tools.bash({ command: 'true' });" } };
@@ -426,18 +426,33 @@ for (const { name: hostName, make, skip } of HOSTS) {
     await run.teardown("failed");
   });
 
-  test(`${hostName}: a run failed by the claim after a runner killed mid-create (its start's sweep of that claim's parts failed) leaves no container once its end is said`, opts, async (t) => {
+  test(`${hostName}: a run whose resumed claim's sweep of the killed claim's parts failed once is handed back, and the next claim finishes it with no container left`, opts, async (t) => {
     const run = await opened(t, make);
     await run.lose("runner-a");
-    // The next claim's start lets go of the earlier claims' computers and parts: its sweep fails once, so the claim fails
-    // the run, and the run's end is the one left to remove them.
+    // The next claim's start lets go of the earlier claims' computers and parts before its own: its sweep fails once, a
+    // refused start, so the claim hands the run back and the claim after it sweeps and finishes the turn.
     run.host.front.failSweeps(1);
     await run.start("runner-b", { fetch: DONE() });
     const end = await run.theEnd();
-    assert.equal(end.status, "failed");
+    assert.equal(end.status, "ended", `its summary: ${end.summary}`);
     assert.equal(run.host.front.sweepsLeft(), 0, "the claim's sweep failed");
     assert.deepEqual(end.left, [], `logged: ${JSON.stringify(run.logged)}`);
-    await run.teardown("failed (its claim's sweep failed)");
+    await run.teardown("completed (its first resumed claim's sweep failed)");
+  });
+
+  test(`${hostName}: a run failed once every resumed claim's sweep of the killed claim's parts failed leaves no container once its end is said`, opts, async (t) => {
+    const run = await opened(t, make);
+    await run.lose("runner-a");
+    // Each resumed claim's sweep fails, so each hands the run back, until the refusals pass the turn's budget and the
+    // last claim fails the run: the run's end is the one left to remove them.
+    run.host.front.failSweeps(4);
+    await run.start("runner-b", { fetch: DONE() });
+    const end = await run.theEnd();
+    assert.equal(end.status, "failed");
+    assert.match(end.summary, /^computer_unavailable: /);
+    assert.equal(run.host.front.sweepsLeft(), 0, "every resumed claim's sweep failed");
+    assert.deepEqual(end.left, [], `logged: ${JSON.stringify(run.logged)}`);
+    await run.teardown("failed (its claims' sweeps failed)");
   });
 
   test(`${hostName}: a run cancelled through its loop after a runner killed mid-create leaves no container`, opts, async (t) => {

@@ -44,11 +44,11 @@ const until = async (done, what, ms = 60_000) => {
 };
 
 /** Docker's stand-in: each claim's sandbox made over the run's folder it binds and deleted at its release. Once `refuse`
- *  is set, that many creates after it answer capacity's refusal and make nothing. */
+ *  is set, that many creates after it answer capacity's refusal and make nothing. `asked`: when each create came. */
 function sandboxes() {
   const held = new Map();
   const made = [];
-  const docker = { held, made, refuse: 0, refused: 0 };
+  const docker = { held, made, asked: [], refuse: 0, refused: 0 };
   docker.provider = {
     id: "fake",
     version: "0",
@@ -60,6 +60,7 @@ function sandboxes() {
       return { ok: true, value: listed.map((one) => ({ ref: one.ref, labels: one.labels, state: "running", network: "none" })) };
     },
     async create(spec) {
+      docker.asked.push(Date.now());
       if (docker.refused < docker.refuse) {
         docker.refused += 1;
         return { ok: false, error: { code: "limit", message: VENDOR } };
@@ -148,6 +149,16 @@ async function cutMidTurn(t) {
   return { server, docker, start, events, released, settled };
 }
 
+/** Each refused start held the run back before the next claim's try: the backoff, then twice it, then four times it. The
+ *  creates after the first claim's own, in order. */
+function waitedDoubling(tries) {
+  assert.equal(tries.length, RUN_COMPUTER_REFUSED_RESUMES + 1, JSON.stringify(tries));
+  for (let i = 1; i < tries.length; i += 1) {
+    const least = TIMING.computerBackoffMs * 2 ** (i - 1);
+    assert.ok(tries[i] - tries[i - 1] >= least, `try ${i + 1} came ${tries[i] - tries[i - 1]} ms after try ${i}, before its ${least} ms backoff`);
+  }
+}
+
 test("a resumed claim whose provider refuses its sandbox for capacity hands the run back; once the provider makes one, the run finishes with its answer", { timeout: 120_000 }, async (t) => {
   const run = await cutMidTurn(t);
   const refusals = RUN_COMPUTER_REFUSED_RESUMES;
@@ -164,6 +175,7 @@ test("a resumed claim whose provider refuses its sandbox for capacity hands the 
   assert.equal(handedBack.length, refusals, JSON.stringify(handedBack));
   assert.match(handedBack[0].message, new RegExp(`try 1 of ${RUN_COMPUTER_REFUSED_RESUMES} this turn`));
   assert.ok(after.length >= 1, "the resume asked the model once its sandbox was up");
+  waitedDoubling(run.docker.asked.slice(1));
   const served = await viewOverStore(run.server, RUN, { origin: "https://run.test", serverSecrets: () => [] });
   assert.equal(served.status, "completed", JSON.stringify(served.error));
   assert.equal(served.error ?? null, null);
@@ -177,6 +189,7 @@ test("a resumed claim whose provider keeps refusing past the turn's budget ends 
   assert.equal(run.docker.refused, RUN_COMPUTER_REFUSED_RESUMES + 1, "one try more than the budget hands back");
   assert.deepEqual(run.docker.made, ["c1"]);
   assert.deepEqual(run.released("runner-b"), [...Array(RUN_COMPUTER_REFUSED_RESUMES).fill("interrupted"), "failed"]);
+  waitedDoubling(run.docker.asked.slice(1));
   const served = await viewOverStore(run.server, RUN, { origin: "https://run.test", serverSecrets: () => [] });
   assert.deepEqual(served.error, { code: "computer_unavailable", message: OURS, retryable: true, details: { reason: "capacity" } }, JSON.stringify(served.error));
   assert.doesNotMatch(JSON.stringify(served), /Total memory/, "nothing of the vendor's words is served");
