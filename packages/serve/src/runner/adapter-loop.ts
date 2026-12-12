@@ -33,13 +33,14 @@ import { connectedLaterWords } from "../mcp-probe.js";
 import { durableWait } from "../workflow/pi-versions.js";
 import { type GenAiTracing, type RunTrace, serveVersion } from "../otel/tracer.js";
 import { requestModel, type SpecTrace } from "../otel/genai.js";
+import { claimMcpLifetime } from "./loop/claim-mcp.js";
 import { observeTrace } from "./loop/observe.js";
 import { foldCapRaiseState } from "./cap-raise-state.js";
 
 /** The root entries a claim writes before its turn, whatever the run's turns are (its session's key, a phase row, a
  *  takeover's note, its computer's hold, the learning seed it laid, the computer it made): read past when a claim asks
  *  whether the run's root ends on its end (a fresh reopen). */
-const CLAIM_BOOKKEEPING: ReadonlySet<string> = new Set([KINDS.sessionKey, HOST_PHASE, RUN_RESUMED, KINDS.learningLaid, KINDS.computerMade, "computer.hold", HELD_KIND, CALL_KIND, COMPUTER_CALLS, REQUEST_STARTED, REQUEST_ENDED]);
+const CLAIM_BOOKKEEPING: ReadonlySet<string> = new Set([KINDS.sessionKey, HOST_PHASE, RUN_RESUMED, KINDS.learningLaid, KINDS.computerMade, "computer.hold", HELD_KIND, CALL_KIND, PROCESS_WATCH, COMPUTER_CALLS, REQUEST_STARTED, REQUEST_ENDED]);
 
 /** What the run's learned workflow did when it ran first: answered (`text` its answer) or handed the job back (`text`
  *  the agent's first input, runner/workflow-first.ts handbackText). */
@@ -122,9 +123,9 @@ import { answerOnce, HAND_BACK, handBackOf } from "./hand-back.js";
 import { isComputerCommand, type JournalHold, journalHold } from "./computer-journal.js";
 import { endsOn, type HeldSpec, isHeldCommand, type JournalHeld, journalHeld, runningOn } from "./held-run.js";
 import { HELD_KIND, heldWords } from "../computer-held.js";
-import { CALL_KIND, COMPUTER_CALL, callBudgetMs } from "../computer-channel.js";
+import { CALL_KIND, COMPUTER_CALL, PROCESS_WATCH, callBudgetMs } from "../computer-channel.js";
 import { COMPUTER_CALLS, type ComputerCallRecord, recordingCalls } from "../computer-calls.js";
-import { channelCallOf, type LoopComputer, runChannelCall } from "./computer-channel.js";
+import { type ChannelAnswer, channelCallOf, type LoopComputer, runChannelCall } from "./computer-channel.js";
 import type { ParkCause } from "../workspace/computer-kept.js";
 import type { ScriptComputer } from "../workspace/run-tools.js";
 import { COMPUTER_HANDOVER_KIND, COMPUTER_HOLD_KIND } from "../computer-commands.js";
@@ -1217,7 +1218,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   const observation = observeTrace(options.tracing, {
     get redact() { return deps.redact; },
     get log() { return options.log; },
-    mcp: (name) => mcp?.catalogOf(specNow?.facts?.hostName?.(name) ?? name) !== undefined,
+    mcp: (name) => mcp.current?.catalogOf(specNow?.facts?.hostName?.(name) ?? name) !== undefined,
     run,
   });
   const { markOnce } = observation;
@@ -1607,9 +1608,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   /** The allowances the run is held to after a raise of its budgets that names them (RaiseData.allowances), read and kept
    *  as raisedCapUsd is, else none and the spec's (its launch's) hold. */
   let raisedAllowances: RaiseData["allowances"];
-  /** The pass's MCP (spec.mcp), until the pass ends; and whether a command row came since its credentials were last made
-   *  fresh (a parked token may have expired meanwhile). */
-  let mcp: ClaimMcp | undefined;
+  const mcp = claimMcpLifetime();
   /** The pass's phase row (AdapterRun.phase), until the pass ends; and whether a message of the pass was left for the
    *  run's next turn, as one handing the credential of a server its claim left out (steer): every message after it waits
    *  too, and the timeline says so once a pass (connectedLaterWords). */
@@ -1618,7 +1617,6 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   /** The calls of this run a person was asked about (their ask in the journal, on this claim or read on a resume), set as
    *  the ask is read: one of them the gate lets through was let through by a person's answer. */
   const askedCalls = new Set<string>();
-  let mcpStale = false;
 
   /** Marks the raise's follow-up the server's (MESSAGE_ORIGIN, timeline/origin.ts) before it is sent: its own commit, the
    *  input's user entry left as pi writes it (its submission, which a re-claim answers from, unchanged), so the Timeline
@@ -1777,13 +1775,38 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     if (refusal) return { refused: refusal };
     const call = channelCallOf(command);
     if ("refused" in call) return call;
+    const run = () => runChannelCall(pass.computer, call, AbortSignal.any([deps.signal, AbortSignal.timeout(callBudgetMs(call))]), now, callsEnd.signal);
+    const keepAnswer = (kind: typeof PROCESS_WATCH | typeof CALL_KIND, done: ChannelAnswer) => {
+      const data = kind === PROCESS_WATCH ? { by: command.id } : { by: command.id, at: done.at, ...done.record };
+      unsettledCalls.add(async () => {
+        // Written through the pass open now: the one the call ran in, or, when a fault closed that one meanwhile, the
+        // claim's next. None open (between passes): it waits for the next pass to open.
+        const [liveGate, livePass] = [gate, channelNow];
+        if (!liveGate || liveGate.sealed || !livePass) return false;
+        const landed = liveGate.expect(writesEntry(kind, (data) => data.by === command.id), { take: [command.id], answer: { command: command.id, value: done.answer } });
+        landed.catch(() => undefined);
+        await livePass.commit([{ kind, data }]);
+        await landed;
+        return true;
+      });
+      settleCalls();
+    };
+    // The server follows an exit without making an owner's call, so a webhook never resets the idle
+    // clock or holds a release open. The wait completes off the delivery turn, as a call does below.
+    // It skips the person's hold: a wait for a process to end drives nothing, so it never keeps a
+    // take-over pending, and an exit while the person holds the computer is still noticed.
+    if (call.method === "process.wait" && (command.body as { watchExit?: boolean }).watchExit) {
+      const { hold: _personHold, ...unheld } = pass.computer;
+      void runChannelCall(unheld, call, AbortSignal.any([deps.signal, AbortSignal.timeout(callBudgetMs(call))]), now, callsEnd.signal).then((done) => keepAnswer(PROCESS_WATCH, done));
+      return { taken: true };
+    }
     void (async () => {
       // The hold's idle count stands still while the call runs, and starts again when the last one ends.
       theHeld?.callStarted();
       liveCalls += 1;
-      let done: Awaited<ReturnType<typeof runChannelCall>>;
+      let done: ChannelAnswer;
       try {
-        done = await projectCall(() => runChannelCall(pass.computer, call, AbortSignal.any([deps.signal, AbortSignal.timeout(callBudgetMs(call))]), now, callsEnd.signal));
+        done = await projectCall(run);
         // A process the owner started in the background keeps a held computer while it runs (runner/held-run.ts).
         const started = done.answer.ok && call.method === "process.start" ? (done.answer.value as { id?: unknown } | undefined)?.id : undefined;
         const argv = (call.params as { argv?: unknown } | undefined)?.argv;
@@ -1792,18 +1815,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         liveCalls -= 1;
         theHeld?.callEnded(now());
       }
-      unsettledCalls.add(async () => {
-        // Written through the pass open now: the one the call ran in, or, when a fault closed that one meanwhile, the
-        // claim's next. None open (between passes): it waits for the next pass to open.
-        const [liveGate, livePass] = [gate, channelNow];
-        if (!liveGate || liveGate.sealed || !livePass) return false;
-        const landed = liveGate.expect(writesEntry(CALL_KIND, (data) => data.by === command.id), { take: [command.id], answer: { command: command.id, value: done.answer } });
-        landed.catch(() => undefined);
-        await livePass.commit([{ kind: CALL_KIND, data: { by: command.id, at: done.at, ...done.record } }]);
-        await landed;
-        return true;
-      });
-      settleCalls();
+      keepAnswer(CALL_KIND, done);
     })().catch(() => undefined);
     return { taken: true };
   };
@@ -1864,7 +1876,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // still new would wait for a first input that never comes. It is the first message to reach here while the reopen
     // is unsent (`by`): one after it, though that message was refused or left, is no reopen's and is checked.
     if (leftForNextTurn) return { later: "a message before this one runs as the run's next turn: this one runs after it" };
-    const claimMcp = mcp;
+    const claimMcp = mcp.current;
     const leftOut = claimMcp?.leftOut;
     const claimTurn = reopen !== undefined && !reopen.sent && reopen !== waitTurn ? reopen : undefined;
     if (claimTurn) claimTurn.by ??= command.id;
@@ -2170,7 +2182,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       gate?.seal(new Interrupted("its claim's signal aborted"));
       if (!shutDown()) ledgerAbort.abort(deps.signal.reason);
       // A lost claim's MCP credentials go at once, a call still out among them.
-      mcp?.release();
+      mcp.release();
     };
     if (deps.signal.aborted) ledgerAbort.abort(deps.signal.reason);
     deps.signal.addEventListener("abort", signalAbort, { once: true });
@@ -2520,7 +2532,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         }
         const traceOn = (observation.ready ?? (await observation.pending)).now;
         observation.open(traceOn, claim.runId, claimedAt, spec);
-        mcp = spec.mcp;
+        mcp.bind(spec.mcp);
         specNow = spec;
         modelPass.spec = spec;
         specKnown = true;
@@ -3171,7 +3183,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // set since the first attempt refuses the rerun, in words saying the earlier attempt may have taken effect.
             if ((toolContext.attempt ?? 0) > 0 && spec.gate) {
               // By the name the gate before the intent asks it by: an MCP tool by its catalog name.
-              const name = mcp?.catalogOf(tool.name) ?? tool.name;
+              const name = mcp.current?.catalogOf(tool.name) ?? tool.name;
               const asked = spec.gate.askedAs?.(name) ?? name;
               // With the person's approval as answerOf below reads it (approvedOf), as the gate before the intent is asked: an
               // approved rerun is one that runs now, so a tool quota's check puts it to the host before it runs.
@@ -3189,7 +3201,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               const bySetting = now === "allow" && (await askStands(toolContext.callId));
               if (now === "ask" || bySetting) {
                 const call = { callId: toolContext.callId, tool: name, args: cardOf(name, shown, (args ?? {}) as Record<string, unknown>), ...(because !== undefined ? { because } : {}) };
-                const price = mcp?.priceOf(name) ?? null;
+                const price = mcp.current?.priceOf(name) ?? null;
                 const answer = bySetting ? await allowedBySetting(call, price, asked) : await answerOf(call, price, asked);
                 if (answer === "park") return await heldUntilAborted(toolContext.signal);
                 if (!answer.approved) return { text: refusedText(asked, answer.note?.trim() ? answer.note : undefined, "unknown"), isError: true };
@@ -3268,7 +3280,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // runs scripts in its own code mode, which reaches only the tools it is handed (Codex's exec), and on a run whose
         // codemode is set to deny, so the computer is never out of the model's reach.
         const listedFor = ({ deferred: _, ...tool }: HostTool): HostTool => tool;
-        const own: HostTool[] = [...spec.session.tools, ...(mcp?.tools ?? [])].map((tool) => (!hostCodemode && tool.deferred ? listedFor(tool) : tool)).map(hosted);
+        const own: HostTool[] = [...spec.session.tools, ...(mcp.current?.tools ?? [])].map((tool) => (!hostCodemode && tool.deferred ? listedFor(tool) : tool)).map(hosted);
         // The harness's own tools beside them (pi's subagent, its browser's): found and called by name as the host's are,
         // run by the harness as its own nested calls. Never called here: a nested call reaches them through the harness.
         const native: HostTool[] = (spec.adapter.ownTools ?? []).filter((one) => !own.some((tool) => tool.name === one.name)).map((one) => ({
@@ -3290,7 +3302,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         const offered = deferred && !facts?.ownToolSearch;
         const metas = metaTools({
           tools: () => [...own, ...native],
-          granted: async (name) => !settingOf || (await settingOf(mcp?.catalogOf(name) ?? name).catch(() => "deny" as const)) !== "deny",
+          granted: async (name) => !settingOf || (await settingOf(mcp.current?.catalogOf(name) ?? name).catch(() => "deny" as const)) !== "deny",
           codemode: hostCodemode,
           discovery: { search: offered, call: offered },
           ...(facts?.hostName ? { hostName: facts.hostName } : {}),
@@ -3319,9 +3331,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             let issued = false;
             try {
               // A command row since the MCP credentials were made fresh: made fresh again before this request.
-              if (mcpStale && mcp) {
-                mcpStale = false;
-                await mcp.fresh();
+              const refresh = mcp.takeRefresh();
+              if (refresh) {
+                await refresh.fresh();
                 requireAdmission();
               }
               // The request holds its note until it ends. A refusal or a dropped note gives it back.
@@ -3559,7 +3571,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               // sent mark is committed before it is sent. A fault before the bridge writes its intent leaves no intent: the
               // CLI's re-issue asks again and sends it once. One after the intent is any bridged host tool's: told interrupted,
               // never run twice.
-              if (mcp?.catalogOf(call.tool) !== undefined) {
+              if (mcp.current?.catalogOf(call.tool) !== undefined) {
                 await record.park(call.callId, call.tool, call.args ?? {}, replaySafe(call.tool)).catch((error: unknown) => {
                   if (!gate?.sealed) throw error;
                 });
@@ -3913,7 +3925,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             const tool = tools.find((one) => one.name === name);
             if (!tool) return { text: `${name} is no tool of this run.`, isError: true, refused: true, fresh: true };
             const callId = `${outer}/${key}`;
-            const catalog = mcp?.catalogOf(name) ?? name;
+            const catalog = mcp.current?.catalogOf(name) ?? name;
             const asked = spec.gate?.askedAs?.(catalog) ?? catalog;
             // Counted as any call of the run is (ranOf, approvedOf): a tool quota's `most` holds a served workflow's calls
             // too, one the approved card named among those that run now (cardedOf), so it keeps its slot.
@@ -4430,7 +4442,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     const gated = async (call: PreIntentCall, part: (step: string, startedAt: number) => void): Promise<PreIntentAnswer> => {
       if (projectWork.closed) return { deny: "The project is finishing its checkpoint; no new call can start." };
       // An MCP tool is asked about by its catalog name (`mcp:<server>/<tool>`), as its settings and its card name it.
-      const tool = mcp?.catalogOf(call.tool) ?? call.tool;
+      const tool = mcp.current?.catalogOf(call.tool) ?? call.tool;
       const kernelCall: ToolCall = { callId: call.callId, tool: tool as never, args: call.args };
       const intentAt = stepNow();
       await hooks.beforeIntent(kernelCall);
@@ -4444,7 +4456,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       // A catalog tool the run will not send now (a monid endpoint off for its provider's long rate limit:
       // ClaimMcp.refusalOf) is refused in its words before the gate is asked, so no one is asked to approve a call that
       // would not be sent.
-      const off = mcp?.refusalOf?.(tool);
+      const off = mcp.current?.refusalOf?.(tool);
       if (off !== undefined) return { deny: off };
       // A CLI bridge's call run again after an attempt that may have been sent: its refusals say so (RAN_UNKNOWN).
       const replayed = call.replayed === true;
@@ -4492,10 +4504,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       // The call on the record before its ask (beforeAsk), with the input its model gave it.
       await beforeAsk?.(call);
       // Its price on the card: a catalog tool's (an MCP tool's, a monid endpoint's pinned price), else none.
-      const price = mcp?.priceOf(tool) ?? null;
+      const price = mcp.current?.priceOf(tool) ?? null;
       // Marked destructive when the tool is, or when any MCP tool the one allow lets run is (the card's `mcp_calls`, a
       // learned workflow's MCP actions set to ask): that allow takes the second confirm too.
-      const destructive = [asked, ...learnedApprovedTools(shown)].some((name) => mcp?.effectOf(name) === "destructive");
+      const destructive = [asked, ...learnedApprovedTools(shown)].some((name) => mcp.current?.effectOf(name) === "destructive");
       const card = { ...call, tool, args, ...(because !== undefined ? { because } : {}) };
       const answer = bySetting ? await allowedBySetting(card, price, asked) : await answerOf(card, price, asked, destructive);
       if (answer === "park") return { park: true };
@@ -4540,7 +4552,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   /** An ask's answer: one in the journal stands; else the approve or deny the runner hands over on a resume; else ask and
    *  park (the ask entry with the run parked, in one commit). The ask is main's approval card: the call's input, when it
    *  was asked and its `price`; asked again on a resume, it is the same request. */
-  async function answerOf(call: AskedCall, price: ApprovalPrice | null, asked: string = call.tool, destructive = mcp?.effectOf(asked) === "destructive"): Promise<AnswerData | "park"> {
+  async function answerOf(call: AskedCall, price: ApprovalPrice | null, asked: string = call.tool, destructive = mcp.current?.effectOf(asked) === "destructive"): Promise<AnswerData | "park"> {
     const [on, theGate] = [harness!, gate!];
     const conversation = await on.root(context);
     const entries = await entriesOf(theGate.journal, conversation.id, context);
@@ -4954,8 +4966,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     clearTimeout(timer);
     session = undefined;
     // The pass's MCP credentials go with it.
-    mcp?.release();
-    mcp = undefined;
+    mcp.close();
     phaseNow = undefined;
     // The pass's resources go once nothing more is written through them (AdapterRunSpec.release), once each.
     // A park's keeps the run's computer (keepAtPark).
@@ -5534,7 +5545,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       // A command row resumes a loop that may have sat past a token's life: its MCP credentials are made fresh again
       // before its next model request.
       if (command.kind === "steer" || command.kind === "approve" || command.kind === "deny" || command.kind === "raise") {
-        mcpStale = true;
+        mcp.markStale();
         // The run's own model key, read again from its launch before the command reaches the session: the message's key
         // was written with its command row, so the next request's credential (which the model proxy reads before its
         // beforeRequest hook) is the message's, a first key or a replacement. Fail-closed: a read that keeps failing

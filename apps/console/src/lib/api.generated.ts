@@ -759,7 +759,7 @@ export interface components {
     tool_permissions?: boolean;
     webhooks?: {
       routes: boolean;
-      events: ("run.needs_input" | "run.ended" | "trigger.failed")[];
+      events: ("run.needs_input" | "run.ended" | "trigger.failed" | "computer.released" | "computer.process_exited")[];
       signing: "standard-webhooks/v1";
       at_rest: "sealed";
       env?: boolean;
@@ -7075,7 +7075,7 @@ export interface operations {
     answer: {
       attempts: {
         webhook_id: string;
-        type: "run.needs_input" | "run.ended" | "trigger.failed" | "webhook.test";
+        type: "run.needs_input" | "run.ended" | "trigger.failed" | "computer.released" | "computer.process_exited" | "webhook.test";
         at: string;
         status_code: number | null;
         latency_ms: number;
@@ -7727,7 +7727,7 @@ export interface operations {
     body: never;
     answer: {
       webhook_id: string;
-      type: "run.needs_input" | "run.ended" | "trigger.failed" | "webhook.test";
+      type: "run.needs_input" | "run.ended" | "trigger.failed" | "computer.released" | "computer.process_exited" | "webhook.test";
       at: string;
       status_code: number | null;
       latency_ms: number;
@@ -9080,7 +9080,7 @@ export interface operations {
     body: never;
     answer: {
       webhook_id: string;
-      type: "run.needs_input" | "run.ended" | "trigger.failed" | "webhook.test";
+      type: "run.needs_input" | "run.ended" | "trigger.failed" | "computer.released" | "computer.process_exited" | "webhook.test";
       at: string;
       status_code: number | null;
       latency_ms: number;

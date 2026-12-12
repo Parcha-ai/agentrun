@@ -109,7 +109,8 @@ import { purgedRun } from "./purged-workflow.js";
 import { removeWorkflowTemp } from "./runner/workflow-temp.js";
 import { answerLlms, mcpEndpoint } from "./mcp.js";
 import type { McpTiming } from "./mcp-tool.js";
-import { type ComputersDeps, execStarted, heldComputersRoute, heldMaxSeconds, heldRunOf, refusePastCap, runOverIn, sizedOf, sizeEnv } from "./computers-held.js";
+import { callComputer } from "./computer-channel.js";
+import { COMPUTER_LABEL, computerEnd, type ComputersDeps, execStarted, heldComputersRoute, heldMaxSeconds, heldRunOf, refusePastCap, runOverIn, sizedOf, sizeEnv, startedProcesses, waitForExit } from "./computers-held.js";
 import { MAX_PUSH_BYTES, pushAnswer } from "./computers-push.js";
 import { execRoute, sizedCall, valueOf } from "./computer-exec.js";
 import { portRoute } from "./computer-ports.js";
@@ -277,7 +278,8 @@ import { hereOf, Marketplace, marketplaceUrlOf } from "./marketplace.js";
 import { templateInstallLink, templateLink, templatesLink } from "./console-links.js";
 import { typeOf } from "./file-types.js";
 import { GITHUB_HOSTS, IMPORT_LIMITS } from "./template-source.js";
-import { checkDefinitionBody, DEFAULT_INPUT_SCHEMA, type DefinitionBody, definitionBodyIssues, EXTERNAL_NAME, ID, IDEMPOTENCY_TTL_S, inputIssues, inputSchemaOf, isObject, type Json, runIdIssues, stable, unknownFields } from "./validate.js";
+import { externalIssues, inputIssuesOf, runRevisionSelector, workflowInputIssues } from "./routes/run-input.js";
+import { checkDefinitionBody, DEFAULT_INPUT_SCHEMA, type DefinitionBody, definitionBodyIssues, ID, IDEMPOTENCY_TTL_S, inputIssues, inputSchemaOf, isObject, type Json, runIdIssues, stable, unknownFields } from "./validate.js";
 import { agentTools, BROWSER_VENDOR_IDS, browserKeyRow, webKeyRow, DEFAULT_BROWSER_VENDOR, isUnavailable, keptVendor, loadToolSettings, type Plane, recheckPlane, settingsIssues, type ToolSettingsMap, whyUnavailable, withDefaults } from "./tool-plane.js";
 import { wakeAnsweredBySetting } from "./settings-wake.js";
 import { toolSettingsOverStore } from "./tool-settings-store.js";
@@ -290,7 +292,7 @@ import { diskFilePath, LISTED_BY_DEFAULT } from "./workspace-disk-files.js";
 import { recordingsOf, recordingsWorkspace } from "./run-recordings.js";
 import { keptRecordingsReader, recordingsOnBoth } from "./recordings-disk.js";
 import { recordingsFolder } from "./workspace/paths.js";
-import { heldRoute, holdIssues } from "./computer-held-routes.js";
+import { heldRoute, holdIssues, runComputerRead } from "./computer-held-routes.js";
 import { COMPUTER_ROUTES, computerHoldOf, computerRoute, runComputerKind } from "./computer-routes.js";
 import { entriesOf, runOver } from "./computer-commands.js";
 import { heldIn } from "./computer-held.js";
@@ -2981,6 +2983,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     clearInterval(localSourceTimer);
     await localSourceSweep;
   });
+  const pinnedOf = runRevisionSelector(agents.revision);
   const startDeps: StartDeps = {
     project: { ...sourceProjects, place: async given => {
       try { return await sourceProjects.place(given); }
@@ -5294,29 +5297,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     return explain(issues, openapi, schema, { examples: dsl ? [] : examplesOf("createRun"), body, check });
   }
 
-  /** A run's input: an agentic run's what its revision's input schema in force takes (`{content: string}` with none), a
-   *  workflow run's what its workflow's input schema takes. */
-  async function inputIssuesOf(revision: Revision, input: Json) {
-    if (revision.kind === "agentic") return inputIssues(input, inputSchemaOf((revision.body as { inputSchema?: unknown }).inputSchema));
-    const { validateWorkflow } = await import("@parcha/agentrun-dsl");
-    return workflowInputIssues(validateWorkflow, revision, input);
-  }
-
-  /** A workflow run's input against its workflow's input schema, as the DSL checks it before the first node. */
-  function workflowInputIssues(validateWorkflow: typeof import("@parcha/agentrun-dsl").validateWorkflow, revision: Revision, input: Json): InputIssue[] {
-    if (revision.kind !== "workflow") return [];
-    // The revision is stored: a reserved name its save would now refuse is no reason to refuse its run.
-    const checked = validateWorkflow(revision.body.workflow, { executeCode: false, input, reservedNames: "warn" });
-    if (checked.ok) return [];
-    return checked.issues.map((i) => {
-      // An input problem has no path of its own; its message names the schema's path and why (the DSL's schemaProblems
-      // reports schema paths, never the input's data), so it is said as it is, and the field carries that path (#1926).
-      const said = !i.path && i.code === "INPUT_INVALID" && i.message ? i.message.replace(/^input:\s*/, "") : `${i.code}${i.path ? ` at ${i.path}` : ""}`;
-      const at = i.path || /^(#\/\S*?):\s/.exec(said)?.[1];
-      return { field: `input${at ? ` at ${at}` : ""}`, reason: "invalid", message: `the workflow does not take this input: ${said}` };
-    });
-  }
-
   /** Where a person opens a page an answer to `req` names (a run's or an agent's console_url, console-links.ts): the
    *  server's public URL when it has one; else the address the request reached it at, which passed the Host check (a
    *  tunnel's own port, say); else, with no Host, its own. Links made outside a request (the owner's, the webhooks') are
@@ -5641,26 +5621,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     return { ...view, warnings: [unreadFilesWarning()] };
   }
 
-  /** An inline run's `external`, field by field: its source and kind (no colon, which the reference's key splits on), its
-   *  id in its source (text), and its version there (text or a whole number). */
-  function externalIssues(external: unknown): InputIssue[] {
-    if (external === undefined) return [{ field: "external", reason: "missing", message: "external is the agent's reference in the system that owns it: {source, kind, id, version}" }];
-    if (!isObject(external)) return [{ field: "external", reason: "wrong_type", message: "external is an object: {source, kind, id, version}" }];
-    const issues: InputIssue[] = unknownFields(external, ["source", "kind", "id", "version"]).map((issue) => ({ ...issue, field: `external.${issue.field}`, message: `external keeps no field ${issue.field}.` }));
-    for (const key of ["source", "kind"] as const) {
-      const value = external[key];
-      if (value === undefined) issues.push({ field: `external.${key}`, reason: "missing", message: `external.${key} is required` });
-      else if (typeof value !== "string") issues.push({ field: `external.${key}`, reason: "wrong_type", message: `external.${key} is text` });
-      else if (!EXTERNAL_NAME.test(value)) issues.push({ field: `external.${key}`, reason: "bad_format", message: `external.${key} does not match ${EXTERNAL_NAME.source}` });
-    }
-    if (external.id === undefined) issues.push({ field: "external.id", reason: "missing", message: "external.id is required" });
-    else if (typeof external.id !== "string" || external.id.length < 1 || external.id.length > 255) issues.push({ field: "external.id", reason: "wrong_type", message: "external.id is the agent's id in its source: text of 1 to 255 characters" });
-    const { version } = external;
-    if (version === undefined) issues.push({ field: "external.version", reason: "missing", message: "external.version is required" });
-    else if (!((typeof version === "string" && version.length >= 1 && version.length <= 128) || (Number.isSafeInteger(version) && (version as number) >= 0))) issues.push({ field: "external.version", reason: "wrong_type", message: "external.version is the agent's version in its source: text of 1 to 128 characters, or a whole number" });
-    return issues;
-  }
-
   /** A run of `entry`'s agent from a create's body, checked as POST /agents/{id}/runs checks it: that route's, and a
    *  trigger's firing's, which names itself as the run's `trigger`. Under `origin`, a key that already started a run
    *  gets that run (the agent store's run_origins). */
@@ -5694,15 +5654,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  id's reservation or the store's refusal (runs-over-store.ts reserveRunId, refusedStart). */
   async function refuseTakenRunId(body: Json): Promise<void> {
     if (typeof body.run_id === "string" && (await store.runs.get(body.run_id))) throw runExists(body.run_id);
-  }
-
-  /** The revision a run of `entry` starts on: the one `body.revision` pins, else the agent's current; undefined when the
-   *  pin names none, or the agent has no revision. */
-  async function pinnedOf(entry: AgentEntry, body: Json): Promise<{ revision: Revision; version: number } | undefined> {
-    const found = typeof body.revision === "string" ? await agents.revision(entry.agent.id, body.revision) : entry.revision && { revision: entry.revision, version: entry.version };
-    // A store RevisionRow is the same revision the run path reads as a pi Revision (its body is the revision body JSON); the
-    // run write half (StartDeps) types it as Revision, so the row is handed across as one.
-    return found ? { revision: found.revision as unknown as Revision, version: found.version } : undefined;
   }
 
   /** A run create's body as POST /agents/{id}/runs checks it before it reads the agent: each field issue. */
@@ -7076,7 +7027,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
           const started = await execRoute(onComputer, run.run_id, await bodyOf(req), sizeEnv(sizedOf(run)));
           // Kept as started, so the computer's release keeps its end for its task and GET; killed and refused when that
           // release began first (computers-held.ts execStarted).
-          if (typeof started.process_id === "string") await execStarted(heldComputers, run, started.process_id, onComputer);
+          if (typeof started.process_id === "string") {
+            await execStarted(heldComputers, run, started.process_id, onComputer);
+            watchProcess(run.run_id, run.labels ?? {}, started.process_id);
+          }
           return send(res, 200, started, { "cache-control": "no-store" });
         }
         if (found.name === "pushHeldComputer") {
@@ -8093,7 +8047,14 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "saveWebhook": {
         // Never through `idempotent`: its record would keep the answer, and the first one holds the secret.
         // Its minted secret to the owner's session alone (trigger-secrets-shown.ts); the token gets its metadata and the words.
-        const saved = await webhooks.save(await bodyOf(req));
+        const body = await bodyOf(req);
+        const listening = webhooks.hears("computer.process_exited");
+        const saved = await webhooks.save(body);
+        if (!listening) {
+          // The setting is saved. A failed read must not cost the owner the one response carrying the secret.
+          void store.runs.list({ state: "running" }).then(watchStartedProcesses)
+            .catch((error: Error) => log?.(logLine("webhook", { condition: "process_list_unread", error: error.message })));
+        }
         return send(res, saved.created ? 201 : 200, webhookSaved(saved.view, saved.secret, mayHoldSecrets(req)));
       }
       case "rotateWebhookSecret": {
@@ -8327,6 +8288,33 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     runOwner: (runId) => store.runs.workspace(runId),
     // Read with no caller's scope: the sweep judges every workspace's rows (computers-held.ts sweepWalks).
     runOver: runOverIn(store.runs) };
+  // A process can end while the computer stays up and its owner never polls. Wait through the
+  // computer's own channel. The run's end supplies any exits still outstanding, including release kills.
+  async function watchStartedProcesses(rows: readonly RunRow[]): Promise<void> {
+    if (closing || !webhooks.hears("computer.process_exited")) return;
+    for (const row of rows) {
+      if (row.state !== "running" || row.labels[COMPUTER_LABEL.key] !== COMPUTER_LABEL.value) continue;
+      for (const processId of await startedProcesses(heldComputers, row.id)) watchProcess(row.id, row.labels, processId);
+    }
+  }
+  const watching = new Set<string>();
+  function watchProcess(run_id: string, labels: Record<string, string>, processId: string): void {
+    const key = `${run_id}:${processId}`;
+    const listening = () => !closing && webhooks.hears("computer.process_exited");
+    if (!listening() || watching.has(key)) return;
+    watching.add(key);
+    void waitForExit(heldComputers, { run_id, labels }, processId, async (method, params) =>
+      valueOf(method, await callComputer(store, run_id, { method, params }, { watchExit: true })), listening)
+      .then(async (exit) => {
+        if (!exit) return;
+        const at = new Date().toISOString();
+        while (listening() && await webhooks.emitComputer("computer.process_exited", exit, at) === "unsaved") {
+          await new Promise((resolve) => setTimeout(resolve, 1_000).unref());
+        }
+      })
+      .catch((error: Error) => { if (!closing) log?.(logLine("webhook", { condition: "process_exit_unread", run: run_id, error: error.message })); })
+      .finally(() => watching.delete(key));
+  }
   /** Deletes `provider`'s named volume `name` with this server's keys for it: unbuildable here 503, its refusal 424. */
   async function deleteComputerVolume(provider: string, name: string): Promise<{ deleted: boolean }> {
     const made = await computersOf().providerFor(provider, undefined).catch((error: unknown) => {
@@ -8771,6 +8759,18 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const row = await store.runs.get(id);
     const summary = row && (await summaryOverStore(store, id, viewDepsFor(ownOriginOf())));
     if (!row || !summary) return null;
+    // This read also runs during webhook catch-up. Save the computer's notices before run.ended
+    // so an interrupted write is retried on the next read, including after a restart.
+    if (row.endedAt !== null && row.labels[COMPUTER_LABEL.key] === COMPUTER_LABEL.value && webhooks.hears("computer.released")) {
+      const at = new Date(row.endedAt).toISOString();
+      const end = await computerEnd(heldComputers, { run_id: id, labels: row.labels, status: String(summary.status), ...await runComputerRead(store, id, summary) });
+      if (end) {
+        for (const process of end.processes) {
+          if (await webhooks.emitComputer("computer.process_exited", { id, ...process }, at) === "unsaved") throw new Error("its computer.process_exited is not saved yet");
+        }
+        if (await webhooks.emitComputer("computer.released", end.released, at) === "unsaved") throw new Error("its computer.released is not saved yet");
+      }
+    }
     return { ...endOf(row), notice: { run_id: id, agent_id: row.agentId, agent_name: await agentNameOf(row.agentId), status: String(summary.status), title: typeof summary.title === "string" ? summary.title : "" } };
   });
   /** The run-end read's look at a run: its end from its row alone when it has none, or one told already; else its
@@ -8952,6 +8952,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const unsaved = await webhooks.catchUp(ends, (id) => endNotice(id).catch((error: Error) => (endsLeft.add(id), Promise.reject(error))));
     for (const id of unsaved) endsLeft.add(id);
     for (const id of await slack.catchUp(ends, (id) => endNotice(id).catch((error: Error) => (endsLeft.add(id), Promise.reject(error))))) endsLeft.add(id);
+    await watchStartedProcesses(rows);
     // A run that stands at a person's stop waits too (tellWait reads its view: one its stop ended reads no wait).
     for (const row of rows) if (!closing && (letGo(row) || stopRow(row)) && !(await tellWait(row).catch((error: Error) => (sayUnread(row.id, error.message), false)))) waitsLeft.add(row.id);
   };
