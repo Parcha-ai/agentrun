@@ -42,6 +42,7 @@ import type { AddressInfo } from "node:net";
 import proxyaddr from "proxy-addr";
 import { API_ONLY_ROUTES, WORKSPACE_ROUTES, apiOnlyMcpPreview, apiOnlyMcpSave, apiOnlyRefusal, apiOnlyTriggerEdit, apiOnlyTriggerMade, apiOnlyTriggerSkipped, apiOnlyTurnsOn, servedApiOnly, servedScoped, servesConnectedLearning } from "./api-only.js";
 import { launchHookOffLine } from "./launch-hook-off.js";
+import { scrubberCheckLine } from "./scrubber-check.js";
 import { triggersInWorkspace } from "./trigger-scope.js";
 import { FETCH_GROUP_HEADER, FETCH_GROUP_NAME, fetchGroupOf, fetchGroupRefusal } from "./fetch-group.js";
 import { BROWSER_SENDS_HEADER, BROWSER_SENDS_NAME, BROWSER_SENDS_NOTE_HEADER, BROWSER_SENDS_NOTE_NAME, type BrowserSendLimits, browserSendsOf, browserSendsRefusal } from "./browser-sends.js";
@@ -1938,6 +1939,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // makes here (launch-hook-off.ts). capabilities' features.launch_hook says it too.
   const hookOff = launchHookOffLine(options.apiOnly === true, options.launchHook !== undefined);
   if (hookOff) log ? log(hookOff) : void process.stderr.write(`agentrun-serve: ${hookOff}\n`);
+  // The person scrubber checked once, after the start (scrubber-check.ts): a scrubber that can't count says so here, at
+  // error level, rather than as runs withheld one by one.
+  void scrubberCheckLine().then((line) => (log ? log(line) : void process.stderr.write(`agentrun-serve: ${line}\n`)));
   // The registry as the request being served reaches it (mcp-workspace.ts): a scoped request's workspace servers alone, by
   // their names; an unscoped one's (and this server's own work's) the shared servers alone.
   const mcpStore = mcpView(store, requestNames);
