@@ -606,10 +606,20 @@ async function endsOf(deps: ComputersDeps, runId: string) {
     .sort((a, b) => a.process_id.localeCompare(b.process_id, "en", { numeric: true }));
 }
 
-/** The background commands to follow again after a server restart. A release takes their ends itself. */
+/** The background commands to follow when the server starts or its webhook comes on. A release takes their ends itself. */
 export async function startedProcesses(deps: ComputersDeps, id: string): Promise<readonly string[]> {
   const gate = gateOf(await deps.walks.get(gateKey(id)));
   return gate.releasing ? [] : gate.started;
+}
+
+// A broken client connection answers "gone" too (runChannelCall). A confirmed deletion is final.
+function retryWait(error: unknown): boolean {
+  if (!(error instanceof ApiError)) return false;
+  if (error.code === "unavailable") return true;
+  const failure = error.extra.details?.computer_error;
+  if (!isObject(failure)) return false;
+  return failure.code === "timeout" || failure.code === "unreachable" || failure.rateLimited === true
+    || (failure.code === "gone" && failure.goneReason !== "provider_deleted");
 }
 
 /** Wait for just the exit, without reading argv or either output stream. Once a release or cap takes over,
@@ -620,7 +630,16 @@ export async function waitForExit(deps: ComputersDeps, run: Pick<RunRead, "run_i
   while (listening()) {
     const timeoutMs = Math.min(WAIT_MS, cap - Date.now());
     if (timeoutMs <= 0) return;
-    const answer = await call("process.wait", { id: processId, timeoutMs });
+    let answer: Json;
+    try {
+      answer = await call("process.wait", { id: processId, timeoutMs });
+    } catch (error) {
+      if (!retryWait(error)) throw error;
+      if (!listening()) return;
+      await sleep(1_000);
+      if (!listening() || Date.now() >= cap || (await deps.runOver(id)) !== false || gateOf(await deps.walks.get(gateKey(id))).releasing) return;
+      continue;
+    }
     if (Date.now() >= cap || gateOf(await deps.walks.get(gateKey(id))).releasing) return;
     if (answer.running === false) return {
       id, process_id: processId, exit_code: typeof answer.exitCode === "number" ? answer.exitCode : null,

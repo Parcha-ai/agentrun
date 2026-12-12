@@ -123,7 +123,7 @@ import { endsOn, type HeldSpec, isHeldCommand, type JournalHeld, journalHeld, ru
 import { HELD_KIND, heldWords } from "../computer-held.js";
 import { CALL_KIND, COMPUTER_CALL, PROCESS_WATCH, callBudgetMs } from "../computer-channel.js";
 import { COMPUTER_CALLS, type ComputerCallRecord, recordingCalls } from "../computer-calls.js";
-import { channelCallOf, type LoopComputer, runChannelCall } from "./computer-channel.js";
+import { type ChannelAnswer, channelCallOf, type LoopComputer, runChannelCall } from "./computer-channel.js";
 import type { ParkCause } from "../workspace/computer-kept.js";
 import type { ScriptComputer } from "../workspace/run-tools.js";
 import { COMPUTER_HANDOVER_KIND, COMPUTER_HOLD_KIND } from "../computer-commands.js";
@@ -1805,25 +1805,35 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     if (refusal) return { refused: refusal };
     const call = channelCallOf(command);
     if ("refused" in call) return call;
+    const run = () => runChannelCall(pass.computer, call, AbortSignal.any([deps.signal, AbortSignal.timeout(callBudgetMs(call))]), now, callsEnd.signal);
+    const keepAnswer = (kind: typeof PROCESS_WATCH | typeof CALL_KIND, done: ChannelAnswer) => {
+      const data = kind === PROCESS_WATCH ? { by: command.id } : { by: command.id, at: done.at, ...done.record };
+      unsettledCalls.add(async () => {
+        // Written through the pass open now: the one the call ran in, or, when a fault closed that one meanwhile, the
+        // claim's next. None open (between passes): it waits for the next pass to open.
+        const [liveGate, livePass] = [gate, channelNow];
+        if (!liveGate || liveGate.sealed || !livePass) return false;
+        const landed = liveGate.expect(writesEntry(kind, (data) => data.by === command.id), { take: [command.id], answer: { command: command.id, value: done.answer } });
+        landed.catch(() => undefined);
+        await livePass.commit([{ kind, data }]);
+        await landed;
+        return true;
+      });
+      settleCalls();
+    };
     // The server follows an exit without making an owner's call, so a webhook never resets the idle
     // clock or holds a release open. The wait completes off the delivery turn, as a call does below.
     if (call.method === "process.wait" && (command.body as { watchExit?: boolean }).watchExit) {
-      void runChannelCall(pass.computer, call, AbortSignal.any([deps.signal, AbortSignal.timeout(callBudgetMs(call))]), now, callsEnd.signal).then(async ({ answer }) => {
-        if (theGate.sealed) return;
-        const landed = theGate.expect(writesEntry(PROCESS_WATCH, (data) => data.by === command.id), { take: [command.id], answer: { command: command.id, value: answer } });
-        landed.catch(() => undefined);
-        await pass.commit([{ kind: PROCESS_WATCH, data: { by: command.id } }]);
-        await landed;
-      }).catch(() => undefined);
+      void run().then((done) => keepAnswer(PROCESS_WATCH, done));
       return { taken: true };
     }
     void (async () => {
       // The hold's idle count stands still while the call runs, and starts again when the last one ends.
       theHeld?.callStarted();
       liveCalls += 1;
-      let done: Awaited<ReturnType<typeof runChannelCall>>;
+      let done: ChannelAnswer;
       try {
-        done = await projectCall(() => runChannelCall(pass.computer, call, AbortSignal.any([deps.signal, AbortSignal.timeout(callBudgetMs(call))]), now, callsEnd.signal));
+        done = await projectCall(run);
         // A process the owner started in the background keeps a held computer while it runs (runner/held-run.ts).
         const started = done.answer.ok && call.method === "process.start" ? (done.answer.value as { id?: unknown } | undefined)?.id : undefined;
         const argv = (call.params as { argv?: unknown } | undefined)?.argv;
@@ -1832,18 +1842,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         liveCalls -= 1;
         theHeld?.callEnded(now());
       }
-      unsettledCalls.add(async () => {
-        // Written through the pass open now: the one the call ran in, or, when a fault closed that one meanwhile, the
-        // claim's next. None open (between passes): it waits for the next pass to open.
-        const [liveGate, livePass] = [gate, channelNow];
-        if (!liveGate || liveGate.sealed || !livePass) return false;
-        const landed = liveGate.expect(writesEntry(CALL_KIND, (data) => data.by === command.id), { take: [command.id], answer: { command: command.id, value: done.answer } });
-        landed.catch(() => undefined);
-        await livePass.commit([{ kind: CALL_KIND, data: { by: command.id, at: done.at, ...done.record } }]);
-        await landed;
-        return true;
-      });
-      settleCalls();
+      keepAnswer(CALL_KIND, done);
     })().catch(() => undefined);
     return { taken: true };
   };

@@ -8533,7 +8533,14 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "saveWebhook": {
         // Never through `idempotent`: its record would keep the answer, and the first one holds the secret.
         // Its minted secret to the owner's session alone (trigger-secrets-shown.ts); the token gets its metadata and the words.
-        const saved = await webhooks.save(await bodyOf(req));
+        const body = await bodyOf(req);
+        const listening = webhooks.hears("computer.process_exited");
+        const saved = await webhooks.save(body);
+        if (!listening) {
+          // The setting is saved. A failed read must not cost the owner the one response carrying the secret.
+          void store.runs.list({ state: "running" }).then(watchStartedProcesses)
+            .catch((error: Error) => log?.(logLine("webhook", { condition: "process_list_unread", error: error.message })));
+        }
         return send(res, saved.created ? 201 : 200, webhookSaved(saved.view, saved.secret, mayHoldSecrets(req)));
       }
       case "rotateWebhookSecret": {
@@ -8769,6 +8776,13 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     runOver: runOverIn(store.runs) };
   // A process can end while the computer stays up and its owner never polls. Wait through the
   // computer's own channel. The run's end supplies any exits still outstanding, including release kills.
+  async function watchStartedProcesses(rows: readonly RunRow[]): Promise<void> {
+    if (closing || !webhooks.hears("computer.process_exited")) return;
+    for (const row of rows) {
+      if (row.state !== "running" || row.labels[COMPUTER_LABEL.key] !== COMPUTER_LABEL.value) continue;
+      for (const processId of await startedProcesses(heldComputers, row.id)) watchProcess(row.id, row.labels, processId);
+    }
+  }
   const watching = new Set<string>();
   function watchProcess(run_id: string, labels: Record<string, string>, processId: string): void {
     const key = `${run_id}:${processId}`;
@@ -9424,10 +9438,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const unsaved = await webhooks.catchUp(ends, (id) => endNotice(id).catch((error: Error) => (endsLeft.add(id), Promise.reject(error))));
     for (const id of unsaved) endsLeft.add(id);
     for (const id of await slack.catchUp(ends, (id) => endNotice(id).catch((error: Error) => (endsLeft.add(id), Promise.reject(error))))) endsLeft.add(id);
-    for (const row of rows) {
-      if (row.state !== "running" || row.labels[COMPUTER_LABEL.key] !== COMPUTER_LABEL.value || !webhooks.hears("computer.process_exited")) continue;
-      for (const processId of await startedProcesses(heldComputers, row.id)) watchProcess(row.id, row.labels, processId);
-    }
+    await watchStartedProcesses(rows);
     // A run that stands at a person's stop waits too (tellWait reads its view: one its stop ended reads no wait).
     for (const row of rows) if (!closing && (letGo(row) || stopRow(row)) && !(await tellWait(row).catch((error: Error) => (sayUnread(row.id, error.message), false)))) waitsLeft.add(row.id);
   };
