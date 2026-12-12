@@ -56,7 +56,8 @@ import { prepareUpgradeSnapshot } from "./upgrade-snapshot.js";
 import { dropAgentLearning, dropRunLearning, learningRows } from "./learning-rows.js";
 import { upgradeLearningChecks } from "./learning-upgrade.js";
 import { Connection, DEFAULT_BUSY_TIMEOUT_MS, type SqliteExecutor, type SqliteValue, type Statement, type StoreConnection, type Tx } from "./connection.js";
-import { applyRunPatch, BY_HAND_BEFORE, EXACT_COST_USD, ledgerPasses, NOT_A_LEARNING_RUN, recordLedger, refuseLeftovers, REOPEN_SET, reopenableWhere, RUN_COLUMNS, runOf, SIGN_IN_HANDED_LOCK, type RunRecord } from "./run-patch.js";
+import { activeRun, costAgentic, costPersonStop, liveRun, NOT_A_LEARNING_RUN, NOT_A_SHADOW_RUN } from "../run-life-sql.js";
+import { applyRunPatch, BY_HAND_BEFORE, EXACT_COST_USD, ledgerPasses, recordLedger, refuseLeftovers, REOPEN_SET, reopenableWhere, RUN_COLUMNS, runOf, SIGN_IN_HANDED_LOCK, type RunRecord } from "./run-patch.js";
 import { launchDiskOf, readableJson,readLaunch, readLearningStarts, readSeededBefore, readUsageMetadata, writeLaunch, writeLaunchLearning, writeRecensus, writeLaunchSealed } from "./run-launch.js";
 import { canonical } from "../agent-body.js";
 import { mcpRecordKeys } from "../mcp-record-keys.js";
@@ -132,9 +133,6 @@ type TriggerRecord = {
   catchup_window_s: number | null; failures_in_a_row: number; disabled: string | null; max_active_runs: number | null; created_at: number; updated_at: number;
   template_id: string | null;
 };
-/** No audit's shadow run (learn/audit.ts SHADOW_PREFIX "audit."): the prefix compared as it is, which LIKE does not on
- *  SQLite (it folds case). */
-const NOT_A_SHADOW_RUN = "substr(runs.id, 1, 6) <> 'audit.'";
 /** A runs list's `model` (ListedFilter.model, `provider/model`) as SQL taking the model as its one `?`: the runs that sent at
  *  least one request to it, a key of the requests their metrics count per model (metrics.models), exactly (no prefix, no case
  *  folding). A run with no metrics yet sent none. */
@@ -1978,7 +1976,7 @@ class SqliteStore implements Store {
         if (scope !== undefined) {
           where.push("imported_from IS NULL");
           where.push(scope === "active"
-            ? `(state IN ('queued', 'running', 'parked') OR (state = 'stopped' AND outcome = 'stopped' AND ${NOT_A_LEARNING_RUN} AND ${NOT_A_SHADOW_RUN} AND EXISTS (SELECT 1 FROM revisions WHERE revisions.id = runs.revision_id AND revisions.kind = 'agentic')))`
+            ? activeRun
             : "((state = 'ended' AND outcome = 'escalated') OR state = 'failed') AND archived_at IS NULL AND NOT EXISTS (SELECT 1 FROM agents WHERE agents.id = runs.agent_id AND agents.archived_at IS NOT NULL)");
         }
         if (before !== undefined) {
@@ -2080,8 +2078,7 @@ class SqliteStore implements Store {
       },
       counts: async (agentId) => {
         const [row] = await db.all<{ count: number; live: number | null }>(
-          `SELECT COUNT(*) AS count, SUM(CASE WHEN runs.state IN ('queued', 'running', 'parked')
-               OR (runs.state = 'stopped' AND runs.outcome = 'stopped' AND runs.imported_from IS NULL AND revisions.kind = 'agentic') THEN 1 ELSE 0 END) AS live
+          `SELECT COUNT(*) AS count, SUM(CASE WHEN ${liveRun} THEN 1 ELSE 0 END) AS live
              FROM runs JOIN revisions ON revisions.id = runs.revision_id
              WHERE runs.agent_id = ? AND ${NOT_A_SHADOW_RUN} AND runs.${NOT_A_LEARNING_RUN} AND runs.purged_at IS NULL`,
           agentId,
@@ -2174,7 +2171,6 @@ class SqliteStore implements Store {
       // The journal is asked of one run at a time, never in the list's own statement: a statement over every such run's
       // journal grows with the store until no bound lets it answer. A record is parsed only when its text names the kind.
       costUnknown: async ({ limit, after, stopped = () => false }) => {
-        const agentic = "COALESCE((SELECT kind FROM revisions WHERE revisions.id = runs.revision_id), 'agentic') = 'agentic'";
         const booked = async (runId: string): Promise<boolean> => (await db.get(
           `SELECT 1 AS booked FROM ${PI_TABLE.entries} AS entry WHERE entry.run_id = ?
             AND CASE WHEN entry.record LIKE ? THEN ${d.jsonText(readableJson(d, "entry.record"), ["kind"])} = ? ELSE FALSE END LIMIT 1`,
@@ -2184,8 +2180,8 @@ class SqliteStore implements Store {
         for (let from = after; ; ) {
           const rows = await db.all<{ id: string }>(
             `SELECT id FROM runs WHERE ${COST_UNKNOWN}
-              AND NOT (state = 'stopped' AND COALESCE(outcome, '') = 'stopped' AND ${agentic})
-              AND NOT (${agentic} AND EXISTS (SELECT 1 FROM run_launch WHERE run_launch.run_id = runs.id AND ${d.jsonText(readableJson(d, "run_launch.body"), ["native"])} IS NOT NULL))
+              AND NOT (${costPersonStop})
+              AND NOT (${costAgentic} AND EXISTS (SELECT 1 FROM run_launch WHERE run_launch.run_id = runs.id AND ${d.jsonText(readableJson(d, "run_launch.body"), ["native"])} IS NOT NULL))
               ${from === undefined ? "" : "AND id > ? "}ORDER BY id LIMIT ?`,
             ...(from === undefined ? [] : [from]), limit,
           );

@@ -266,8 +266,9 @@ test("a run on a sandbox in a process of its own: one bash call, and every step 
     assert.ok(!line.includes("fake-test-key"), `a line carries a key: ${line}`);
   }
   for (const line of steps) for (const word of [PROMPT, COMMAND, "Work.", gw.url]) assert.ok(!line.includes(word), `a step line carries ${word}: ${line}`);
-  for (const mark of marks) for (const [name, value] of Object.entries(mark.fields)) assert.match(`${name}=${value}`, /^(vendor=[a-z0-9-]+|count=\d+|mode=[a-z0-9_]+|from=[a-z_]+|epoch=\d+|kept=1|lazy=1|ordinal=\d+|caller=[a-z_]+)$/, `a step's fields are labels and counts: ${name}=${value}`);
+  for (const mark of marks) for (const [name, value] of Object.entries(mark.fields)) assert.match(`${name}=${value}`, /^(vendor=[a-z0-9-]+|count=\d+|mode=[a-z0-9_]+|from=[a-z_]+|epoch=\d+|kept=1|lazy=1|ordinal=\d+|caller=[a-z_]+|bytes=\d+|files=\d+)$/, `a step's fields are labels and counts: ${name}=${value}`);
   assert.deepEqual(marks.find((mark) => mark.step === "computer.provider_attach").fields, { ordinal: "1", caller: "setup" }, "the claim's first read of its machine, by the sandbox's set-up");
+  assert.deepEqual(marks.find((mark) => mark.step === "runner.inputs").fields, { bytes: String(Buffer.byteLength(JSON.stringify({ content: PROMPT }))), files: "0" }, "the inputs step says its input's size in bytes and how many uploads it placed");
 });
 
 const FIXTURE = [
