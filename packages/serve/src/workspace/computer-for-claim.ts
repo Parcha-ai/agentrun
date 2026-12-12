@@ -1748,6 +1748,7 @@ export async function computerForClaim(
     stepMarks(launch.runId, tell.log)("computer.image", at, { vendor: entry.id });
     const from = ready ?? asked.image;
     if (from === undefined) throw ownWords(`${entry.label} names no image for its ${kind} computer and prepares none`);
+    if (image === undefined) await keptStarted(from);
     // The run's own size (its setting's, resolve-computer.ts) over the operator's for every computer (dockerLimitsOf).
     return { ...asked, image: from, labels: claimLabels(launch), ...(gpu ? { gpu } : {}), ...(volumes ? { volumes: { ...volumes } } : {}), ...(size?.cpus === undefined ? {} : { cpus: size.cpus }), ...(size?.memoryMb === undefined ? {} : { memoryMb: size.memoryMb }) };
   };

@@ -1794,7 +1794,7 @@ agentrun computers release "$ID"
   is not seen stops the start there (409 `computer_cleanup_unconfirmed`, with its id to `DELETE`). No provider left is
   409 `computer_unavailable`, with what it skipped or tried, and so is a start whose computer is not up 375 s after it
   began: no other provider is tried after that. The answer is 201 once the computer is up: its `id`, the
-  provider, `until` (when it is let go if no call comes), its image and GPUs as its run reads them, and why it was
+  provider, `until` (when it is let go if no call comes), its starting image (including a provider default), its GPUs, and why it was
   picked. With `wait: false` it is 202 at once, and each `GET /v2/computers/held/{id}` moves the start on, 202 while
   it starts and 200 once it is up. An `Idempotency-Key` makes a retry answer the same computer and start none, two
   sent at once too; a retry that asks another computer is 409 `idempotency_mismatch`, and once that computer is let go
