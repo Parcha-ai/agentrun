@@ -214,11 +214,13 @@ agentrun team run --map "$MAPPER" --inputs inputs.jsonl --reduce "$REDUCER" --wa
 
 It reads both agents and checks every line against the map agent's input form before any run starts, so a bad line
 costs no run: each one is named, and nothing starts. Then it starts one run of the map agent per line, 4 at a time
-(`--concurrency`, up to 16). A start refused for the workspace rather than its line waits and is sent again with the
-same key: at the concurrency limit, or with the balance held by the batch's own runs, until one ends; at the plan's run
-rate, as long as the server's `retry_after_ms` says. Then it uploads
-their results as `results.jsonl`, one `{line, run_id, status, result}` per line in input order. One run of the reducer
-gets that file in `file_ids`. `--on-item-failure` is the map node's `onItemFailure`:
+(`--concurrency`, up to 16). A start refused for the workspace rather than its line waits and is sent again: at the
+concurrency limit, until a run ends; at the plan's run rate, as long as the server's `retry_after_ms` says, both with
+the same key. A start refused because runs going hold the balance waits for one of the batch's to end; the server
+keeps that refusal under its key, so the start goes again under a new one, `<key>-h<n>`, and a later run of the
+command walks the same keys to the run one of them started. A balance held by a run outside the batch fails the line.
+Then it uploads their results as `results.jsonl`, one `{line, run_id, status, result}` per line in input order. One
+run of the reducer gets that file in `file_ids`. `--on-item-failure` is the map node's `onItemFailure`:
 
 - `fail` (the default) starts no reduce while any line has no completed run. It names those lines, exits 1 (8 when
   they only wait on a person), and prints the command to resume.

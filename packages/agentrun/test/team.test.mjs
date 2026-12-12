@@ -14,10 +14,11 @@ import { cli, scratch } from "./support.mjs";
 const SCHEMA = { type: "object", required: ["company"], properties: { company: { type: "string" }, depth: { type: "string", enum: ["quick", "deep"] } }, additionalProperties: false };
 
 /** The fake: agents `mapper` (SCHEMA), `plain` (no input_schema) and `reducer`; every request kept. */
-async function fake(t, { limitOnce = false, workMs = 0, heldByOther = false, holdLagMs = 0, rateOnce = 0, endedAgoMs = 0 } = {}) {
+async function fake(t, { limitOnce = false, workMs = 0, heldByOther = false, holdLagMs = 0, rateOnce = 0 } = {}) {
   // control.heldByOther may be turned on mid-test: the balance held by a run outside any batch from then on.
   const control = { heldByOther };
   const rated = new Set();
+  const heldKeys = new Map();
   const runs = new Map();
   const keys = new Map();
   const files = new Map();
@@ -35,6 +36,12 @@ async function fake(t, { limitOnce = false, workMs = 0, heldByOther = false, hol
     const send = (status, value, headers = {}) => res.writeHead(status, { "content-type": "application/json", ...headers }).end(JSON.stringify(value));
     if (req.headers.authorization !== `Bearer ${token}`) return send(401, { error: { code: "unauthorized", message: "no key" } });
     let m;
+    if (req.method === "GET" && path === "/runs" && url.searchParams.get("scope") === "active") {
+      // The workspace's runs going: the batch's, and when the balance is held outside the batch, that run.
+      const going = [...runs.values()].filter((run) => run.status === "working" || run.status === "queued");
+      if (control.heldByOther) going.push({ run_id: "outside-1", agent_id: "other", status: "working" });
+      return send(200, { runs: going.slice(0, Number(url.searchParams.get("limit") ?? 100)), next_cursor: null });
+    }
     if (req.method === "GET" && path === "/runs") {
       const [key, value] = (url.searchParams.get("label") ?? "").split(":");
       const agent = url.searchParams.get("agent");
@@ -56,6 +63,11 @@ async function fake(t, { limitOnce = false, workMs = 0, heldByOther = false, hol
         return send(429, { error: { code: "rate_limited", message: "at the limit", retryable: true, retry_after_ms: 50, details: { reason: "concurrency_limit_exceeded", in_flight: 4, limit: 4 } } });
       }
       if (keys.has(key)) return send(202, runs.get(keys.get(key)), { "idempotent-replayed": "true" });
+      // Hosted keeps a held refusal under its key and gives it again to that key for good, with no replay mark.
+      if (heldKeys.has(key)) {
+        seen.heldReplays = (seen.heldReplays ?? 0) + 1;
+        return send(402, heldKeys.get(key));
+      }
       // The plan's run rate: each agent's first start is refused once, with a wait past the bound runs start waits.
       if (rateOnce && !rated.has(agentId)) {
         rated.add(agentId);
@@ -66,7 +78,9 @@ async function fake(t, { limitOnce = false, workMs = 0, heldByOther = false, hol
       // its hold is let go holdLagMs after it ends (hosted settles the run's spend first).
       if (control.heldByOther || [...runs.values()].some((run) => run.status === "working" || Date.now() - run.endedAt < holdLagMs)) {
         seen.held = (seen.held ?? 0) + 1;
-        return send(402, { error: { code: "insufficient_credits", message: "Another run in this workspace is holding $19.93 of its $19.94. It frees when that run ends, or add credits.", retryable: false, details: { reason: "quota_exceeded", held_elsewhere: true } } });
+        const refusal = { error: { code: "insufficient_credits", message: "Another run in this workspace is holding $19.93 of its $19.94. It frees when that run ends, or add credits.", retryable: false, details: { reason: "quota_exceeded", held_elsewhere: true } } };
+        heldKeys.set(key, refusal);
+        return send(402, refusal);
       }
       const start = JSON.parse(body.toString("utf8"));
       const id = `run-${runs.size + 1}`;
@@ -77,7 +91,7 @@ async function fake(t, { limitOnce = false, workMs = 0, heldByOther = false, hol
       const ended = fails ? "failed" : "completed";
       const run = { run_id: id, agent_id: agentId, created_at: new Date(Date.now() + runs.size).toISOString(), labels: start.labels, status: workMs ? "working" : ended, input: start.input, file_ids: start.file_ids ?? [], result: fails ? null : { final_answer: `done ${text}` }, ...(fails ? { error: { code: "model_failed", message: "the model failed" } } : {}) };
       if (!workMs) run.endedAt = Date.now();
-      if (!workMs) run.ended_at = new Date(run.endedAt - endedAgoMs).toISOString();
+      if (!workMs) run.ended_at = new Date(run.endedAt).toISOString();
       runs.set(id, run);
       keys.set(key, id);
       if (workMs) setTimeout(() => ((run.status = ended), (run.endedAt = Date.now()), (run.ended_at = new Date(run.endedAt).toISOString())), workMs);
@@ -314,13 +328,18 @@ test("a workspace whose balance one run holds: the batch narrows to one at a tim
   assert.equal(seen.starts.at(-1).agent, "reducer");
 });
 
-test("a hold let go a moment after the batch's run ends: the next line is sent again until it clears, one run each", { timeout: 60_000 }, async (t) => {
+test("a start refused as held with no run going goes again under a new key (the server keeps the old key's refusal), and a resume walks to its run", { timeout: 60_000 }, async (t) => {
   const { seen, agentrun, inputs } = await fake(t, { holdLagMs: 400 });
   const out = await agentrun(["--map", "mapper", "--inputs", inputs([1, 2].map((n) => JSON.stringify({ company: `Co ${n}` }))), "--reduce", "reducer", "--batch", "b10", "--concurrency", "1"]);
   assert.equal(out.code, 0, out.err);
   assert.ok(seen.held >= 1, "line 2's first start came while line 1's hold was still held");
   assert.doesNotMatch(out.err, /insufficient_credits/, "the refusal while the hold clears is not the line's");
-  assert.match(out.err, /^Line 2: the workspace's balance still reads as held, and a run of this batch ended \d+ s ago/m);
+  assert.match(out.err, /^Line 2: the workspace's balance read as held with no run going .*under a new key, map-b10-2-[0-9a-f]{32}-h1\./m);
+  const mapped = seen.starts.filter((s) => s.agent === "mapper").length;
+  const resumed = await agentrun(["--map", "mapper", "--inputs", inputs([1, 2].map((n) => JSON.stringify({ company: `Co ${n}` }))), "--reduce", "reducer", "--batch", "b10", "--concurrency", "1"]);
+  assert.equal(resumed.code, 0, resumed.err);
+  assert.ok(seen.heldReplays >= 1, "the resume walked past a refusal the server kept");
+  assert.equal(seen.starts.filter((s) => s.agent === "mapper").length, mapped, "the resume replays line 2's run: nothing started");
   assert.deepEqual(seen.starts.filter((s) => s.agent === "mapper").map((s) => s.labels["team-line"]), ["1", "2"]);
 });
 
@@ -351,8 +370,8 @@ test("the resume command keeps the server and every option, quoted for a shell",
   assert.match(resume, /^agentrun team run --map mapper --inputs \S+ --reduce reducer --batch b13 --concurrency 2 --on-item-failure fail --reduce-input 'Sum it up, don'\\''t pad' --base-url http:\/\/127\.0\.0\.1:\d+\/v2$/);
 });
 
-test("a replayed run that ended long ago holds nothing now: a held start after it fails at once, no hold wait", { timeout: 20_000 }, async (t) => {
-  const { control, agentrun, inputs } = await fake(t, { endedAgoMs: 600_000 });
+test("after a replayed line, a start held by a run outside the batch fails at once: no new key, no wait", { timeout: 20_000 }, async (t) => {
+  const { control, agentrun, inputs } = await fake(t);
   const acme = JSON.stringify({ company: "Acme" });
   assert.equal((await agentrun(["--map", "mapper", "--inputs", inputs([acme]), "--reduce", "reducer", "--batch", "b16"])).code, 0);
   control.heldByOther = true;
@@ -360,7 +379,7 @@ test("a replayed run that ended long ago holds nothing now: a held start after i
   const out = await agentrun(["--map", "mapper", "--inputs", inputs([acme, JSON.stringify({ company: "Initech" })]), "--reduce", "reducer", "--batch", "b16", "--concurrency", "1"]);
   assert.equal(out.code, 1, out.err);
   assert.match(out.err, /^Line 2: no run: insufficient_credits: /m);
-  assert.doesNotMatch(out.err, /still reads as held/, "line 1's run ended 10 minutes ago: no wait for its hold");
+  assert.doesNotMatch(out.err, /read as held with no run going/, "a run outside the batch is going: no new key, no wait");
   assert.ok(Date.now() - began < 10_000);
 });
 
