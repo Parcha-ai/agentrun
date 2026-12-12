@@ -108,7 +108,7 @@ const injectionQuestion: NoulQuestion = {
 /** The page guard's one request for a page: its URL, status and first GUARD_CHARS characters, and the same two
  *  questions for every page. */
 export function pageGuardRequest(url: string, status: number, text: string): DecisionAsk {
-  return { label: "web_fetch page guard", kind: "judge", state: { page: { url, status_code: status, text: text.slice(0, GUARD_CHARS) } }, questions: { wall: wallQuestion, injection: injectionQuestion } };
+  return { label: "web_fetch page guard", kind: "judge", state: { page: { url, status_code: status, text: cutAt(text, GUARD_CHARS) } }, questions: { wall: wallQuestion, injection: injectionQuestion } };
 }
 
 const keyed = <T>(prefix: string, items: readonly T[], first: number): Record<string, T> => Object.fromEntries(items.map((item, i) => [`${prefix}${first + i}`, item]));
