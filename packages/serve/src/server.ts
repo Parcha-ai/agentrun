@@ -112,7 +112,7 @@ import { purgedRun } from "./purged-workflow.js";
 import { removeWorkflowTemp } from "./runner/workflow-temp.js";
 import { answerLlms, mcpEndpoint } from "./mcp.js";
 import type { McpTiming } from "./mcp-tool.js";
-import { type ComputersDeps, execStarted, heldComputersRoute, heldRunOf, refusePastCap, runOverIn, sizedOf, sizeEnv } from "./computers-held.js";
+import { type ComputersDeps, execStarted, heldComputersRoute, heldMaxSeconds, heldRunOf, refusePastCap, runOverIn, sizedOf, sizeEnv } from "./computers-held.js";
 import { MAX_PUSH_BYTES, pushAnswer } from "./computers-push.js";
 import { execRoute, sizedCall, valueOf } from "./computer-exec.js";
 import { portRoute } from "./computer-ports.js";
@@ -1697,6 +1697,7 @@ async function whileReplaced<T>(take: () => Promise<T> | T, held: (error: unknow
 
 async function startHolding(options: ServeOptions, data: string, checked: { maxRuns: number; minFreeBytes: number; listerTimes: { minMs: number; passMs: number }; learning: LearningMode; boxAllow: readonly string[] | "none"; templates: Package[]; ollamaHost: string | undefined; notOwn: readonly string[]; lookup: Lookup; boundLoopback: boolean }, stops: Array<() => Promise<void>>): Promise<Serve> {
   const { maxRuns, minFreeBytes, learning, boxAllow, templates, ollamaHost, notOwn, lookup } = checked;
+  const maxHeldSeconds = heldMaxSeconds(process.env.AGENTRUN_HELD_MAX_SECONDS);
   // Read again once it listens, from the address it is bound to.
   let boundLoopback = checked.boundLoopback;
   // Whom this server serves, from its own options and what it holds (serves-others.ts): the API-only profile, a public
@@ -8746,7 +8747,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // holds no run's folder, so a vendor's sandbox is ready in Mode 1 too, where an agent's run (Settings' `ready`) is not.
   // Its server settings too, as the claim's registry reads them (settingOptions): a provider whose machines dial this
   // server offers no caller image (descriptor.ts dialImages), so no start of one is made to be refused at its claim.
-  const heldComputers: ComputersDeps = { providers: async () => {
+  const heldComputers: ComputersDeps = { maxSeconds: maxHeldSeconds, providers: async () => {
     const settings = archilProviderSettings(await loadArchilSettings(store, process.env).catch(() => undefined));
     return (await registryHere({ PROVIDERS: options.faux ? fauxOf().kinds.PROVIDERS : COMPUTER_PROVIDERS }, runnerKeys(), (provider) => settingOptions(provider, settings))).PROVIDERS;
   }, ready: (setting) => computerReady(setting, { noFolder: true }), table: options.mcpRouteTable ?? ROUTE_TABLE, now: () => new Date(), walks: store.settings,

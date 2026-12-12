@@ -3091,7 +3091,7 @@ export type GetHeldComputerResponse = {
   provider: string | null;
   kind: string | null;
   state: "starting" | "waiting" | "ended" | null;
-  ended_by: "release" | "cancel" | "cap" | "idle" | "lost" | null;
+  ended_by: "release" | "cancel" | "expired" | "idle" | "lost" | null;
   until: string | null;
   image: {
     ref: string;
@@ -3113,6 +3113,7 @@ export type GetHeldComputerResponse = {
   limits: {
     max_seconds: number;
   } | null;
+  expires_at: string | null;
   age_s: number | null;
   gpu_seconds: number;
   run_status: RunStatus;
@@ -3143,6 +3144,7 @@ export type GetHeldComputerResponse = {
   limits: {
     max_seconds: number;
   } | null;
+  expires_at: string | null;
   age_s: number | null;
   gpu_seconds: number;
   tried: Array<{
@@ -3192,7 +3194,7 @@ export type ListHeldComputersResponse = {
     provider: string | null;
     kind: string | null;
     state: "starting" | "waiting" | "ended";
-    ended_by: "release" | "cancel" | "cap" | "idle" | "lost" | null;
+    ended_by: "release" | "cancel" | "expired" | "idle" | "lost" | null;
     until: string | null;
     size: {
       via: "range" | "type" | "configuration" | "default";
@@ -3205,6 +3207,7 @@ export type ListHeldComputersResponse = {
     limits: {
       max_seconds: number;
     } | null;
+    expires_at: string | null;
     age_s: number | null;
     gpu_seconds: number;
   }>;
@@ -3473,6 +3476,7 @@ export type StartHeldComputerResponse = {
   limits: {
     max_seconds: number;
   } | null;
+  expires_at: string | null;
   age_s: number | null;
   gpu_seconds: number;
   why: {
@@ -3562,6 +3566,7 @@ export type StartHeldComputerResponse = {
   limits: {
     max_seconds: number;
   } | null;
+  expires_at: string | null;
   age_s: number | null;
   gpu_seconds: number;
   tried: Array<{

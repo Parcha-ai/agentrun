@@ -1804,14 +1804,18 @@ agentrun computers release "$ID"
 - **Use.** `POST /v2/computers/held/{id}/call` sends one [computer protocol](../../spec/computer) call, answered as
   `POST /v2/runs/{id}/computer/call` answers it; each call holds the computer for its minutes again.
   `GET /v2/computers/held` lists the ones still held and the ones let go in the last day (`state: "ended"`, with
-  `ended_by`: `release`, `cancel` for a `POST /v2/runs/{id}/cancel` of its run, `cap`, `idle` or `lost`), so a client
+  `ended_by`: `release`, `cancel` for a `POST /v2/runs/{id}/cancel` of its run, `expired`, `idle` or `lost`), so a client
   that lost its ids finds what ran; `?name=` lists one name's.
 - **Name and bound it.** `name` (64 characters at most) labels the computer on every answer and in the list.
-  `limits.max_seconds` is its whole lifetime from its start: then it is let go whatever runs on it, each command still
-  running killed and its end kept (`ended_by: "cap"`), and a call or `/exec` past it is 409 `computer_not_live`. No
-  computer is made past it, and a start not up by then is let go and refused (409 `computer_unavailable`, its details
-  `ended_by: "cap"`), so a slow start bills no longer than the cap. It bounds time, and so what a GPU computer costs;
-  no money cap applies to a held computer. Every answer, `GET` and the
+  The server sets a maximum lifetime of 24 hours by default. Operators can set `AGENTRUN_HELD_MAX_SECONDS` to a
+  whole number from 1 to 604800 before starting the server. A caller can shorten the lifetime with
+  `limits.max_seconds` (`max_seconds` on `computers_start`). A longer request returns 422.
+  The start, read and list answers show the effective `limits.max_seconds` and the fixed deadline `expires_at`.
+  Time starts with the first attempt. Retries, calls and running processes never move that deadline.
+  The idle deadline `until` can come sooner. At expiry the runner releases the computer (`ended_by: "expired"`),
+  kills running commands and keeps their ends (`ended_by: "cap"`). A late call or `/exec` returns 409
+  `computer_not_live`. A start still pending at expiry returns 409 `computer_unavailable` with
+  `ended_by: "expired"` in its details. No money cap applies to a held computer. Every answer, `GET` and the
   list say its `age_s` and `gpu_seconds` (seconds from its provider's create to its delete, or to now while held,
   times its GPUs): live while it is held, final once it is gone.
 - **Run long.** `POST /v2/computers/held/{id}/exec` with `{argv, cwd?, env?}` starts a command in the background

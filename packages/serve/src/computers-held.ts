@@ -54,13 +54,13 @@
 // under one is answered only when it is a computer these routes hold (heldStart): any other is refused, never released
 // or cancelled.
 //
-// What bounds a computer: the token on every call, the hold's idle minutes (computer-held.ts), its lifetime cap where its
-// start gave one (`limits.max_seconds`: its runner lets it go that long after the start, whatever runs on it, and a call
+// What bounds a computer: the token on every call, the hold's idle minutes (computer-held.ts), its lifetime cap
+// (the server's or a shorter `limits.max_seconds`: its runner lets it go that long after the start, whatever runs on it, and a call
 // or exec past it is refused here first; runner/held-run.ts), its release, and the janitor, which ends any computer
 // past its deadline or whose run is over. No money cap does (HELD_CAP_WORDS): a start that asks one is refused.
 //
 // Every answer of a computer says its `name` (the caller's, a label: GET /computers/held?name= finds it), its `limits`,
-// `age_s` and `gpu_seconds` (its provider's create to its delete, times its GPUs: jobOf). A computer let go reads and
+// `expires_at`, `age_s` and `gpu_seconds` (its provider's create to its delete, times its GPUs: jobOf). A computer let go reads and
 // lists as `state: "ended"` with `ended_by` for a day after (ENDED_LISTED_MS), so a client that lost its ids finds what
 // ran, how it ended, and its GPU-seconds.
 import { createHash } from "node:crypto";
@@ -102,6 +102,8 @@ export interface ComputersDeps {
   readonly providers: () => Promise<readonly ProviderEntry[]>;
   readonly ready: (setting: { readonly kind: string; readonly provider: string }) => Promise<{ readonly ok: true } | { readonly refused: string }>;
   readonly table: readonly RouteRow[];
+  /** The maximum lifetime of a new held computer, in seconds, from the first attempt. */
+  readonly maxSeconds?: number;
   readonly now: () => Date;
   /** The store's settings, where a walk's record is (walkKey): read, set and removed by compare-and-set alone, and swept
    *  by age (sweepWalks). */
@@ -163,10 +165,22 @@ export const COMPUTER_LABEL = { key: "agentrun.mcp", value: "computer" } as cons
 export const WALK = { first: "agentrun.computer.walk", plan: "agentrun.computer.plan", route: "agentrun.computer.route", region: "agentrun.computer.region", isolation: "agentrun.computer.isolation", image: "agentrun.computer.image", size: "agentrun.computer.size", sized: "agentrun.computer.sized" } as const;
 /** The labels a start's own words put on every attempt of its walk: the caller's name for the computer (GET
  *  /computers/held?name= finds it by it), and its lifetime cap in seconds. */
-export const JOB = { name: "agentrun.computer.name", maxSeconds: "agentrun.computer.max_seconds" } as const;
+export const JOB = { name: "agentrun.computer.name", maxSeconds: "agentrun.computer.max_seconds", defaultSeconds: "agentrun.computer.default_seconds" } as const;
 /** The most characters of a computer's name, and the most seconds its `limits.max_seconds` may be (a week). */
 export const MAX_NAME = 64;
 export const MAX_SECONDS = 7 * 24 * 60 * 60;
+const DEFAULT_SECONDS = DAY_MS / 1000;
+
+/** Read once at server startup. Every attempt carries the same limit to its runner. */
+export function heldMaxSeconds(value: string | undefined): number {
+  if (value === undefined) return DEFAULT_SECONDS;
+  const seconds = Number(value);
+  if (!/^\d+$/.test(value.trim()) || !Number.isSafeInteger(seconds) || seconds < 1 || seconds > MAX_SECONDS) {
+    throw new Error(`AGENTRUN_HELD_MAX_SECONDS must be a whole number from 1 to ${MAX_SECONDS}`);
+  }
+  return seconds;
+}
+
 /** How long an ended computer is listed (GET /computers/held) and read after it ended: a day, as its commands' ends are
  *  kept (EXEC_KEEP_MS). */
 const ENDED_LISTED_MS = 24 * 60 * 60_000;
@@ -291,7 +305,7 @@ const volumesIssue = (volumes: unknown, kind: unknown): InputIssue | undefined =
 
 /** Why a held computer takes no `max_cost_usd`: a run's cap stops it at its next model request, and a held computer's
  *  run has no agent, so none ever comes, and its time goes on past any cap. Refused, never taken and left not to bite. */
-export const HELD_CAP_WORDS = `A held computer takes no max_cost_usd: a cap stops a run at its next model request, and a held computer's run has no agent, so its time would go on past the cap. Bound its time instead: limits.max_seconds (1 to ${MAX_SECONDS}) lets it go that many seconds after its start, whatever runs on it; it is also let go once no call comes for hold_minutes, and by DELETE /v2/computers/held/{id} when you are done.`;
+export const HELD_CAP_WORDS = `A held computer takes no max_cost_usd: a cap stops a run at its next model request, and a held computer's run has no agent, so its time would go on past the cap. Use limits.max_seconds to shorten the server lifetime limit (default ${DEFAULT_SECONDS} seconds). The computer expires even with active work. It is also let go once no call comes for hold_minutes, and by DELETE /v2/computers/held/{id} when you are done.`;
 
 /** A computer's name as a start gives it and a list filters by it: text of 1 to MAX_NAME characters (code points), no
  *  control character, whole characters (a label's value: run-labels.ts). */
@@ -309,7 +323,7 @@ function imageIssues(image: unknown, kind: unknown): InputIssue[] {
 
 /** What POST /computers/held asks: its body, checked (422 by field). */
 type StartAsk = { kind: string; named: string; needs: Needs; prefer: Prefer; region?: string; minutes?: number; wait: boolean; name?: string; maxSeconds?: number };
-function startAsk(body: Json): StartAsk {
+function startAsk(body: Json, ceiling: number): StartAsk {
   const needs = body.needs === undefined ? {} : body.needs;
   const limits = body.limits === undefined ? {} : body.limits;
   const issues = [
@@ -318,7 +332,7 @@ function startAsk(body: Json): StartAsk {
     ...(isObject(limits)
       ? [
           ...Object.keys(limits).filter((key) => key !== "max_seconds").map((key) => issue(`limits.${key}`, "not_allowed", key === "max_cost_usd" ? HELD_CAP_WORDS : `limits keeps no field ${key}: max_seconds`)),
-          limits.max_seconds === undefined || (Number.isSafeInteger(limits.max_seconds) && (limits.max_seconds as number) >= 1 && (limits.max_seconds as number) <= MAX_SECONDS) ? undefined : issue("limits.max_seconds", "not_an_option", `limits.max_seconds is a whole number of seconds from 1 to ${MAX_SECONDS}: the computer is let go that long after its start, whatever runs on it`),
+          limits.max_seconds === undefined || (Number.isSafeInteger(limits.max_seconds) && (limits.max_seconds as number) >= 1 && (limits.max_seconds as number) <= ceiling) ? undefined : issue("limits.max_seconds", "not_an_option", `limits.max_seconds is a whole number of seconds from 1 to ${ceiling} on this server: the computer is let go that long after its start, whatever runs on it`),
         ]
       : [issue("limits", "wrong_type", "limits is an object: {max_seconds?}")]),
     kindIssue("kind", body.kind),
@@ -774,10 +788,11 @@ export function attemptBody(kind: string, provider: string, setting: HeldSetting
   };
 }
 
-/** The seconds of a walk's lifetime cap, from its labels (JOB.maxSeconds); undefined for none. */
-const maxSecondsOf = (labels: Record<string, string> | undefined): number | undefined => {
-  const seconds = Number(labels?.[JOB.maxSeconds]);
-  return Number.isSafeInteger(seconds) && seconds > 0 ? seconds : undefined;
+/** Each walk records either the caller's limit or the server default at creation. A keyed retry compares only
+ *  the caller's arguments (differs), even when the operator has changed the default since. */
+export const maxSecondsOf = (labels: Record<string, unknown> | undefined): number | undefined => {
+  const seconds = Number(labels?.[JOB.maxSeconds] ?? labels?.[JOB.defaultSeconds]);
+  return Number.isSafeInteger(seconds) && seconds > 0 && seconds <= MAX_SECONDS ? seconds : undefined;
 };
 /** When a computer is let go at its cap (ms), from its walk's labels: its `limits.max_seconds` after its start (the walk's
  *  first run id's time, which every attempt of it shares); undefined for none. */
@@ -975,8 +990,8 @@ function differs(run: RunRead, ask: StartAsk): string | undefined {
   const imageKey = (image: CallerImage | undefined) => (image === undefined ? undefined : askedImageKey(image));
   const same = had.kind === ask.kind && (ask.named === "auto" || had.provider === ask.named) && imageKey(needs.image) === imageKey(ask.needs.image) && needs.gpu?.type === ask.needs.gpu?.type && needs.gpu?.count === ask.needs.gpu?.count && needs.isolation === ask.needs.isolation && sizeAskOf(needs) === sizeAskOf(ask.needs)
     && JSON.stringify(needs.volumes ?? null) === JSON.stringify(ask.needs.volumes ?? null)
-    && run.labels?.[JOB.name] === ask.name && maxSecondsOf(run.labels) === ask.maxSeconds;
-  const job = `${run.labels?.[JOB.name] === undefined ? "" : ` named ${JSON.stringify(run.labels[JOB.name])}`}${maxSecondsOf(run.labels) === undefined ? "" : ` for at most ${maxSecondsOf(run.labels)} s`}`;
+    && run.labels?.[JOB.name] === ask.name && run.labels?.[JOB.maxSeconds] === ask.maxSeconds?.toString();
+  const job = `${run.labels?.[JOB.name] === undefined ? "" : ` named ${JSON.stringify(run.labels[JOB.name])}`}${run.labels?.[JOB.maxSeconds] === undefined ? "" : ` for at most ${run.labels[JOB.maxSeconds]} s`}`;
   return same ? undefined : `${computerWords(String(had.kind), String(had.provider), needs)}${job}`;
 }
 
@@ -1107,7 +1122,7 @@ function overWords(walk: Walk, replay: boolean) {
     late: (all: Json[], walkMs: number): Step => over(replay ? `the computer started with this key is let go, or never came up: ${words(all)}. A new key starts another` : `no ${walk.kind} computer came up within the start's ${walkMs / 1000} s: ${words(all)}`, all),
     capped: (all: Json[], seconds: number): Step => ({
       state: "over",
-      refusal: new ApiError("computer_unavailable", `this ${walk.kind} computer's limits.max_seconds of ${seconds} s passed before it came up, so none is held: ${words(all)}${replay ? ". A new key starts another" : ""}`, { details: { tried: all, ended_by: "cap" } }),
+      refusal: new ApiError("computer_unavailable", `this ${walk.kind} computer's limits.max_seconds of ${seconds} s passed before it came up, so none is held: ${words(all)}${replay ? ". A new key starts another" : ""}`, { details: { tried: all, ended_by: "expired" } }),
     }),
     unconfirmed: (run: RunRead, provider: string, left: string, all: Json[]): Step => ({
       state: "over",
@@ -1206,7 +1221,7 @@ async function moveOn(call: Dispatch, deps: ComputersDeps, walk: Walk, n: number
 }
 
 /** A walk that ends with no computer up: let go by DELETE (its record stopped, which the sweep removes), or past its
- *  deadline or its cap (its record removed here; ended_by cap for the cap). Each attempt not ended is let go (a DELETE's
+ *  deadline or its cap (its record removed here; ended_by expired for the cap). Each attempt not ended is let go (a DELETE's
  *  own work, again where it was cut short), and the walk is over. */
 async function endStep(call: Dispatch, deps: ComputersDeps, walk: Walk, replay: boolean, why: "stopped" | "late", record?: WalkRecord): Promise<Step> {
   const startMs = startMsOf(deps, needsOf(walk.first));
@@ -1229,8 +1244,8 @@ async function endStep(call: Dispatch, deps: ComputersDeps, walk: Walk, replay: 
 
 /** Why a computer was let go, as its run's hold says it (computer-held.ts heldIn `why`, computer-held-routes.ts
  *  heldField): by DELETE (`release`), by a cancel of its run (POST /runs/{id}/cancel: `cancel`), at its
- *  `limits.max_seconds` (`cap`), with no call for its hold_minutes (`idle`), or with the runner that held it (`lost`). */
-const ENDED_BY: Readonly<Record<string, string>> = { release: "release", cancel: "cancel", cap: "cap", timeout: "idle", lost: "lost" };
+ *  `limits.max_seconds` (`expired`), with no call for its hold_minutes (`idle`), or with the runner that held it (`lost`). */
+const ENDED_BY: Readonly<Record<string, string>> = { release: "release", cancel: "cancel", cap: "expired", timeout: "idle", lost: "lost" };
 
 /** Whether computer `run` was let go: its run ended, or its hold reads released. */
 const isEnded = (run: RunRead): boolean => isTerminalStatus(run.status) || run.computer?.held?.state === "released";
@@ -1244,8 +1259,8 @@ function untilOf(run: RunRead): string | null {
   return cap !== undefined && cap < Date.parse(held) ? new Date(cap).toISOString() : held;
 }
 
-/** What every answer of computer `run` says of it beside what it got: its name (null for none), its `limits` as its start
- *  gave them (null for none), its age (age_s: whole seconds from its run's making to now while it is held, to its run's
+/** What every answer of computer `run` says of it beside what it got: its name (null for none), its effective `limits` and
+ *  fixed `expires_at`, its age (age_s: whole seconds from its run's making to now while it is held, to its run's
  *  end once it ended, so a read a day later says how long it lived) and its GPU-seconds (gpu_seconds:
  *  for each computer its run made, from its provider's create to its proven delete, or to now while none is, times the
  *  GPUs it was made with; whole seconds, 0 for none: live while it is held, final once it was deleted). Read from the
@@ -1258,10 +1273,12 @@ async function jobOf(deps: ComputersDeps, run: RunRead, starting = false): Promi
   const end = Date.parse(run.ended_at ?? "");
   const upTo = !starting && isEnded(run) && Number.isFinite(end) ? end : now;
   const seconds = maxSecondsOf(run.labels);
+  const expires = capAtOf(run.labels);
   const gpuMs = (await deps.intervals(run.run_id)).reduce((sum, one) => sum + Math.max(0, (one.endedAt ?? now) - one.startedAt) * (one.gpuCount ?? 0), 0);
   return {
     name: run.labels?.[JOB.name] ?? null,
     limits: seconds === undefined ? null : { max_seconds: seconds },
+    expires_at: expires === undefined ? null : new Date(expires).toISOString(),
     age_s: Number.isFinite(made) ? Math.max(0, Math.floor((upTo - made) / 1000)) : null,
     gpu_seconds: Math.round(gpuMs / 1000),
   };
@@ -1326,7 +1343,8 @@ async function replayAnswer(call: Dispatch, deps: ComputersDeps, made: string, a
 /** POST /computers/held: a computer of the kind asked, from the best provider here that gives what is needed, or the one
  *  named. A retry under `key` answers the walk its first call made, starting none. */
 async function startAnswer(call: Dispatch, deps: ComputersDeps, body: Json, key: string | undefined): Promise<HeldAnswer> {
-  const ask = startAsk(body);
+  const ceiling = deps.maxSeconds ?? DEFAULT_SECONDS;
+  const ask = startAsk(body, ceiling);
   if (key !== undefined && (key.length < 1 || key.length > MAX_KEY)) throw new ApiError("bad_request", `Idempotency-Key is 1 to ${MAX_KEY} characters`);
   await sweepWalks(deps);
 
@@ -1363,7 +1381,8 @@ async function startAnswer(call: Dispatch, deps: ComputersDeps, body: Json, key:
     ...(ask.region === undefined ? {} : { [WALK.region]: ask.region }), ...(ask.needs.isolation === undefined ? {} : { [WALK.isolation]: ask.needs.isolation }),
     // A spec by its built name (its digest's): the label holds a line, and needsOf reads the spec back off the run.
     ...(ask.needs.image === undefined ? {} : { [WALK.image]: callerImageKey(ask.needs.image) }), ...(sizeAsk === undefined ? {} : { [WALK.size]: sizeAsk }),
-    ...(ask.name === undefined ? {} : { [JOB.name]: ask.name }), ...(ask.maxSeconds === undefined ? {} : { [JOB.maxSeconds]: String(ask.maxSeconds) }),
+    ...(ask.name === undefined ? {} : { [JOB.name]: ask.name }),
+    ...(ask.maxSeconds === undefined ? { [JOB.defaultSeconds]: String(ceiling) } : { [JOB.maxSeconds]: String(ask.maxSeconds) }),
   };
   // The first provider's own setting for the needs (its exact type and pinned image, its size), as the router read it.
   // A named provider this server has none of starts what was asked, and its run refuses it in its words.
