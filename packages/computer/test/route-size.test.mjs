@@ -63,10 +63,10 @@ test("the router: a size picks only providers whose catalog holds it, each pick 
 		modal: { via: "range", cpus: 2 },
 		plans: { via: "type", name: "mid", cpus: 2, memoryGb: 8 },
 	});
-	assert.deepEqual(route({}, [modal, none]).picks.map((pick) => pick.size), [{ via: "range", cpus: 0.25, memoryGb: 0.25 }, undefined]);
+	assert.deepEqual(route({}, [modal, plans, none]).picks.map((pick) => pick.size), [undefined, undefined, undefined]);
 });
 
-test("without a size the router ranks the default or smallest offer at the table price", () => {
+test("without a size the router ranks declared defaults at the table price", () => {
 	const providers = [by.modal, by.groundbox, by.render, by.agent37, by.daytona];
 	const at = "2026-01-01T00:00:00Z";
 	const table = providers.map(({ id }, i) => ({ provider: id, kind: "sandbox", measuredAt: at, measuredFrom: "us", conformancePassedAt: at, bootMs: 10 + i, usdPerHour: (5 - i) / 10 }));
@@ -74,13 +74,30 @@ test("without a size the router ranks the default or smallest offer at the table
 	assert.deepEqual(skipped, []);
 	assert.deepEqual(picks.map(({ provider, size, why }) => [provider, size, why.usdPerHour]), [
 		["daytona", { via: "default", name: "default", cpus: 1, memoryGb: 1 }, 0.1],
-		["agent37", { via: "type", name: "cpu-2x4", cpus: 2, memoryGb: 4, diskGb: 4 }, 0.2],
-		["render", { via: "type", name: "1c-2g", cpus: 1, memoryGb: 2, diskGb: 40 }, 0.3],
-		["groundbox", { via: "range", cpus: 1, memoryGb: 1 }, 0.4],
+		["agent37", { via: "default", name: "cpu-2x4", cpus: 2, memoryGb: 4, diskGb: 4 }, 0.2],
+		["render", { via: "default", name: "2c-4g", cpus: 2, memoryGb: 4, diskGb: 40 }, 0.3],
+		["groundbox", { via: "default", name: "default", cpus: 2, memoryGb: 4 }, 0.4],
 		["modal", { via: "default", name: "default", cpus: 2, memoryGb: 4 }, 0.5],
 	]);
-	const plans = entry("plans", { sizes: { sandbox: { types: [...PLANS.types].reverse() } } });
-	assert.equal(route({}, [plans]).picks[0].size.name, "small", "fewest CPUs and memory regardless of list order");
+});
+
+test("a default plan is still sent as a named type when requested, and listed once", () => {
+	for (const [id, name, cpus, memoryGb] of [
+		["agent37", "cpu-2x4", 2, 4],
+		["render", "2c-4g", 2, 4],
+		["cloudflare", "standard-3", 2, 8],
+		["northflank", "nf-compute-200", 2, 4],
+		["vercel", "cpu-2x4", 2, 4],
+	]) {
+		const provider = by[id];
+		const [plan] = provider.sizes.sandbox.types.filter((one) => one.name === name);
+		assert.deepEqual(provider.sizes.sandbox.default, plan, id);
+		assert.equal(providerSizes(provider, "sandbox").types.filter((one) => one.name === name).length, 1, id);
+		assert.deepEqual(route({}, [provider]).picks[0].size, { via: "default", ...plan }, id);
+		for (const ask of [{ size: name }, { cpus, memoryGb }]) {
+			assert.deepEqual(route(ask, [provider]).picks[0].size, { via: "type", ...plan }, id);
+		}
+	}
 });
 
 test("a desktop is sized by its own catalog: a provider sizing sandboxes alone gives a desktop none to pick", () => {

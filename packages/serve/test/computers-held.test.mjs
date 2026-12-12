@@ -621,17 +621,26 @@ test("a sized computer's start writes the size it got to SIZE_FILE on it, once i
   assert.ok(!refusing.calls.some((one) => one.endsWith("/cancel") || one.endsWith("/computer/release")), "nothing let go");
 });
 
-test("without a size, providers and start agree on the smallest named plan or range and send it to create", async () => {
+test("without a size or declared default, a start leaves CPU and memory to the provider", async () => {
+  for (const provider of ["archil", "smolcloud", "fly", "maritime", "instabox"]) {
+    const routes = fakeRoutes({ script: { [provider]: [UP] }, kind: "sandbox", ready: [provider], providers: async () => PROVIDERS, table: [] });
+    const started = await routes.route("startHeldComputer", { body: { kind: "sandbox" } });
+    assert.deepEqual(routes.bodies[0].definition.computer, { kind: "sandbox", provider }, provider);
+    assert.equal(started.body.size, null, provider);
+  }
+});
+
+test("without a size, providers and start agree on the declared plan without overriding the adapter's create", async () => {
   for (const [provider, size] of [
-    ["agent37", { via: "type", name: "cpu-2x4", cpus: 2, memory_gb: 4, disk_gb: 4 }],
-    ["groundbox", { via: "range", cpus: 1, memory_gb: 1 }],
+    ["render", { via: "default", name: "2c-4g", cpus: 2, memory_gb: 4, disk_gb: 40 }],
+    ["agent37", { via: "default", name: "cpu-2x4", cpus: 2, memory_gb: 4, disk_gb: 4 }],
   ]) {
     const routes = fakeRoutes({ script: { [provider]: [UP] }, kind: "sandbox", ready: [provider], providers: async () => PROVIDERS, table: [] });
     const listed = await routes.route("listComputerProviders", { query: new URLSearchParams({ kind: "sandbox" }) });
-    assert.deepEqual(listed.body.picks[0].size, size);
     const started = await routes.route("startHeldComputer", { body: { kind: "sandbox" } });
+    assert.deepEqual(routes.bodies[0].definition.computer, { kind: "sandbox", provider }, provider);
+    assert.deepEqual(listed.body.picks[0].size, size);
     assert.deepEqual(started.body.size, size);
-    assert.deepEqual(routes.bodies[0].definition.computer, { kind: "sandbox", provider, cpus: size.cpus, memory_mb: size.memory_gb * 1024 });
   }
 });
 
