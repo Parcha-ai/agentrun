@@ -8,8 +8,7 @@ type PhaseEvent =
 /** Readiness belongs to the claim. The request role can change on
  *  each pass, before its adapter starts recovering the session. */
 export function createClaimPhase(live: { readonly settled: Promise<LoopEnd> | undefined }) {
-  /** The first open with a known root lets commands read the journal.
-   *  Calling the same resolver on a retry leaves earlier waiters alone. */
+  /** Resolved once the claim's Harness is open and its root known: a command's check reads the journal through it. */
   let opened: () => void = () => {};
   const ready = new Promise<void>((resolve) => (opened = resolve));
 
@@ -20,8 +19,10 @@ export function createClaimPhase(live: { readonly settled: Promise<LoopEnd> | un
     return Promise.race([ready, over()]);
   }
 
-  // The first request on a resumed look-back already belongs to learning.
-  // Keep the role between asks, including while the step reads an answer.
+  /** From the end-of-run step's start (or a claim that found its turn open: lookingBackOpen, from its session's open)
+   *  until the claim ends: a steer is left for the end, and every request is learning's, never the job's: the cap's wrap-up note is never told to it,
+   *  and a refusal of one never parks the run (learningRefused). Held between the step's asks too: a turn a takeover
+   *  resumed may send its next request while the step still reads an earlier answer. */
   let reflecting = false;
   function move(event: PhaseEvent) {
     switch (event.type) {
