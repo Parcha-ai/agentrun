@@ -6,9 +6,10 @@
 //   at=<the step's end, ISO> event=step run=<run id> step=<dotted name> ms=<its length>
 //
 // so the step began `ms` before `at`. A point in time (the runner hearing of a run, a model request leaving) is a step
-// of ms=0. A step may carry a few more fields: a vendor's label (`vendor`), a count (`count`, `pages`), an ordinal, a fixed
-// word of the code's own (`caller`, `why`: a site or a computerd method's name). Never a key, a token, a prompt, a path, a
-// command or a file's name or contents: run ids, step names, labels, fixed words, counts and ms alone.
+// of ms=0. A step may carry a few more fields: a vendor's label (`vendor`), a count or a size (`count`, `pages`, `files`,
+// `bytes`), an ordinal, a fixed word of the code's own (`caller`, `why`: a site or a computerd method's name). Never a key,
+// a token, a prompt, a path, a command or a file's name or contents: run ids, step names, labels, fixed words, counts and
+// ms alone.
 //
 // Marks are lines, not telemetry: AGENTRUN_TELEMETRY=0 leaves them on. They add no await and no call: a mark reads the
 // clock and writes one line on the log its site already has (a server's, a runner's, or a run's process's, which posts
