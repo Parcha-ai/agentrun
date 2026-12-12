@@ -33,6 +33,7 @@ import { connectedLaterWords } from "../mcp-probe.js";
 import { durableWait } from "../workflow/pi-versions.js";
 import { type GenAiTracing, type RunTrace, serveVersion } from "../otel/tracer.js";
 import { requestModel, type SpecTrace } from "../otel/genai.js";
+import { createClaimOpen } from "./loop/claim-open.js";
 import { createClaimPhase } from "./loop/claim-phase.js";
 import { claimMcpLifetime } from "./loop/claim-mcp.js";
 import { observeTrace } from "./loop/observe.js";
@@ -2082,8 +2083,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
      *  harness's own log (its process's stderr) may never reach the runner's, and its error says why the run failed. */
     const turnFailedLine = (harnessId: string, said: string, then: string): void =>
       options.log?.(`run ${claim.runId}: its ${harnessId} turn failed (${then}): ${said ? cutWhole(deps.redact(said), TURN_ERROR_MAX) : "no error given"}`);
-    /** The run's own computer was recorded in its journal on this claim (AdapterRun.computerMade): once per claim. */
-    let computerTold = false;
+    const beginPass = createClaimOpen({ get context() { return context; }, said });
     try {
       passes: for (let restarts = 0; ; restarts += 1) {
         fault = undefined;
@@ -2103,18 +2103,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         if (deps.signal.aborted) gate.seal(new Interrupted("its claim's signal aborted"));
         const registry = createRegistry();
         let models: Models = createModels();
-        // The root entries told before the run's root exists (AdapterRun.phase, computerMade), written in the root's
-        // creating commit.
-        const beforeRoot: { kind: string; data: JsonValue }[] = [];
-        let rootMade = false;
+        const opening = beginPass();
         // A root made by a phase while the spec was built (below), before the spec's own lifecycle was known: its
         // onConversation writes for the root are owed (RootWritesOwed, on the root), made once the spec is (after specOf).
         let specKnown = false;
-        /** The root a phase is making, awaited before the owed writes are read. */
-        let rootMaking: Promise<unknown> | undefined;
-        /** The phases still being written: a spec that fails waits for them, so its end lands after them, on the root the
-         *  first made (a computer that could not start says why on a phase the moment before). */
-        const phaseWrites = new Set<Promise<void>>();
         harness = await Harness.open(gate.journal, {
           models: () => unsentWhile(models, leftForNextClaim), registry, settings: () => ({ restartLimit, retry: { ...retry, ...specNow?.retry }, stream }), onReport: () => {},
           // A tool host's onConversation, in each agent conversation's creating commit (the spec's, once it is known: the
@@ -2122,8 +2114,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           conversationCreated: async (tx, record) => {
             if (!agentConversation(record)) return;
             if (Number(record.id) === Number(ROOT_CONVERSATION_ID)) {
-              rootMade = true;
-              for (const entry of beforeRoot.splice(0)) await tx.appendEntry(record.id, entry);
+              for (const entry of opening.takeForCreation()) await tx.appendEntry(record.id, entry);
               if (!specKnown) {
                 (await tx.doc(RootWritesOwed, record.id)).owed = true;
                 return;
@@ -2329,43 +2320,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           judges: () => capJudges,
           judged: () => specSet,
         };
-        // A phase of the host's, on the run's timeline while its step runs. Said before the root exists (the claim's computer
-        // waiting on its image build, inside specOf), it makes the root then, the row in its creating commit (above), so a
-        // person sees the row during the wait, and a failed step keeps it (run()'s catch writes the end on that root). The
-        // session opens onto that root later and sets its agent there (pi.ts configures it on every open). Else at once.
-        const phasing = harness;
-        const phase = (summary: string): void => {
-          const data = { summary, at: Date.now() };
-          const write = (async () => {
-            if (!rootMade && !(await phasing.conversation(ROOT_CONVERSATION_ID, context)) && !rootMade) {
-              beforeRoot.push({ kind: HOST_PHASE, data });
-              rootMaking = phasing.root(context);
-              await rootMaking;
-              // The root was made by another write meanwhile (its creating commit took none of these): written now.
-              const left = beforeRoot.splice(0);
-              if (left.length === 0) return;
-              await phasing.commit(async (tx) => {
-                for (const one of left) await tx.appendEntry(ROOT_CONVERSATION_ID, one);
-              }, context);
-              return;
-            }
-            await phasing.commit((tx) => tx.appendEntry(ROOT_CONVERSATION_ID, { kind: HOST_PHASE, data }), context);
-          })().catch((error: unknown) => console.warn(`[runner] a phase row was not written: ${said(error)}`));
-          phaseWrites.add(write);
-          void write.finally(() => phaseWrites.delete(write));
-        };
-        // The claim's own computer, recorded once per claim (AdapterRun.computerMade): in the root's creating commit when
-        // there is no root yet (each request's flush makes it durable first), else at once.
-        const computerMade = async (kind: string): Promise<void> => {
-          if (computerTold) return;
-          computerTold = true;
-          const entry = { kind: KINDS.computerMade, data: { computer: kind } };
-          if (!rootMade && !(await phasing.conversation(ROOT_CONVERSATION_ID, context)) && !rootMade) {
-            beforeRoot.push(entry);
-            return;
-          }
-          await phasing.commit((tx) => tx.appendEntry(ROOT_CONVERSATION_ID, entry), context);
-        };
+        const { phase, computerMade } = opening.bind(harness);
         phaseNow = phase;
         leftForNextTurn = false;
         const rowSummaryOn = (kind: string, test: (data: Record<string, unknown>) => boolean, summary: string | null): void => {
@@ -2384,8 +2339,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         let claimedByWaits = false;
         if (restarts === 0) {
           const entry = claimedByEntry(claim.runner);
-          if (!rootMade && !(await harness.conversation(ROOT_CONVERSATION_ID, context)) && !rootMade) {
-            beforeRoot.push(entry);
+          if (!opening.rootMade && opening.queueIfMissing(await harness.conversation(ROOT_CONVERSATION_ID, context), entry)) {
             claimedByWaits = true;
           } else if (!(await saidClaimedBy(claim.runner))) await harness.commit((tx) => tx.appendEntry(ROOT_CONVERSATION_ID, entry), context);
         }
@@ -2409,12 +2363,12 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // root with why (said: cut of every secret the runner holds), as run()'s catch writes it once the session's root
           // is known, so the timeline keeps the phase row and reads the failure after it. Every phase said before the
           // failure is written first, the root it makes with it (each one's own catch keeps a failed write from throwing).
-          await Promise.all([...phaseWrites]);
-          await rootMaking?.catch(() => undefined);
+          await Promise.all([...opening.phaseWrites]);
+          await opening.rootMaking?.catch(() => undefined);
           // A setup that failed before any root (a model its build refuses, a computer that won't start): the root is made
           // now, its creating commit taking the row naming the claim's runner, and the end goes on it with why.
-          if (claimedByWaits && !rootMade && claim.from !== "parked" && !gate.sealed && !deps.signal.aborted) await harness.root(context).catch(() => undefined);
-          if (rootMade && claim.from !== "parked" && !gate.sealed && !deps.signal.aborted) {
+          if (claimedByWaits && !opening.rootMade && claim.from !== "parked" && !gate.sealed && !deps.signal.aborted) await harness.root(context).catch(() => undefined);
+          if (opening.rootMade && claim.from !== "parked" && !gate.sealed && !deps.signal.aborted) {
             // Its class: what the run needed before its harness started (`setup`), unless the error names its own.
             const ended = await writeEnd(harness, await harness.root(context), gate, { state: "failed", summary: said(error), cause: failureOf(error, "setup") }, []).catch(() => undefined);
             if (ended) return ended;
@@ -2435,7 +2389,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // A root a phase made while the spec was built (on this claim or an earlier one lost before this point) took none
         // of the spec's onConversation writes: they are made now, in a commit of their own, before anything of the
         // session's. A root still being made is waited for first (made from here on, its creating commit takes them itself).
-        await rootMaking?.catch(() => undefined);
+        await opening.rootMaking?.catch(() => undefined);
         if (await harness.conversation(ROOT_CONVERSATION_ID, context)) {
           await harness.commit(async (tx) => {
             const owed = await tx.doc(RootWritesOwed, ROOT_CONVERSATION_ID);
