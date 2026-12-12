@@ -103,8 +103,8 @@ import { IMPORT_ASKED, IMPORT_HEAP_MB, type ImportCandidate, MAX_CANDIDATES } fr
 import type { ImportAnswer, ImportTask } from "./import-worker.js";
 import { answerStoreCall, type StoreCall } from "./import-proxy.js";
 import { inLearningQueue, SAID_MAX, secretsShown, type LearningMode, learningOf, learnsOf, RUN_LEARNING_USE, seedOf } from "./learning.js";
-import { askReplay, checkWaitsOf, type ReplayAsk, ReplayRefused, replayView } from "./runner/promotion.js";
-import { agentLearning, changeWorkflow, correctionsView, correctionsWrite, learningLog, pendingCount, readLearnedFile, sendText, statusesOf, textBody, workflowAtDigest, workflowRevisions } from "./learning-routes.js";
+import { checkWaitsOf, type ReplayAsk } from "./runner/promotion.js";
+import { agentLearning, changeWorkflow, correctionsView, correctionsWrite, pendingCount, sendText, statusesOf, textBody, workflowAtDigest } from "./learning-routes.js";
 import type { DraftDecisions } from "./learn/workflow-draft.js";
 import { purgedRun } from "./purged-workflow.js";
 import { removeWorkflowTemp } from "./runner/workflow-temp.js";
@@ -140,6 +140,7 @@ import { agentWriteRoutes } from "./routes/agent-writes.js";
 import { cursorOf, limitOf, nextCursor } from "./routes/pagination.js";
 import { fileRoutes } from "./routes/files.js";
 import { agentReadRoutes } from "./routes/agents.js";
+import { learningReadRoutes } from "./routes/learning-reads.js";
 import { runCommandRoutes } from "./routes/run-commands.js";
 import { runListRoutes } from "./routes/run-list.js";
 import { type ReadSources, runReadRoutes } from "./routes/run-read.js";
@@ -230,7 +231,7 @@ import { unifiedUsage } from "./unified-usage.js";
 import { agentLoopOverStore } from "./store-reads/loop.js";
 import { printable } from "./learn/index.js";
 import { agentCostOverStore, agentLearningOverStore, costStopOverStore, learningCountsOverStore, runLearningEnd } from "./store-reads/learning.js";
-import { costCsv, learningCostQuery, RUN_PATHS } from "./learning-cost.js";
+import { RUN_PATHS } from "./learning-cost.js";
 import { keyOf, SEAL_KEY_ENV, TOOL_FIELDS } from "./tool-keys.js";
 import { toolKeysOverStore } from "./tool-keys-store.js";
 import { KEY_REFUSALS_KEY, keyRefusalsOf } from "./key-refusals.js";
@@ -4744,15 +4745,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       return { launch, revisionId: revision.id };
     },
   });
-  /** `act`, its ReplayRefused answered as the API's: 404 not_found, or 409 replay_conflict, in its words. */
-  const replayAsked = async <T>(act: () => Promise<T>): Promise<T> => {
-    try {
-      return await act();
-    } catch (error) {
-      if (error instanceof ReplayRefused) throw new ApiError(error.kind === "missing" ? "not_found" : "replay_conflict", error.message);
-      throw error;
-    }
-  };
 
   /** A template package applied: its parameters and the owner's grants checked (422), then the secrets and required MCP
    *  servers it names (409, nothing made; an MCP server it can do without is skipped, with a warning), then its
@@ -5692,6 +5684,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     store, list: agents.list, agentRevisions, revisionView, settings,
     getEnv: () => env, getCaps: () => caps, needAgent, linkOrigin,
     agentExtra, metaSeen, shellOfRevision, runBlockersOf, send,
+  });
+  const learningReads = learningReadRoutes({
+    store, agentCostOverStore, COMPILE_AFTER_MAX, needAgent, needRunnableAgent, bodyOf,
+    agentWrite, learningShown, replayAskOf, send,
+    replayKeyRefusal: () => noServerKeyFor(env, "An owner's replay"),
   });
   const { runRead, getRun, getRunGraph } = runReadRoutes({
     readSources, keptAnswers, ctx, learning, learningShown, runReadDepsFor, needRun,
@@ -7611,18 +7608,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         return send(res, 200, { ...await agentLearning(store, id, await learningShown(id), counts, impact, (workflow) => servingStateOf(records, workflow, costStop), (workflow) => waits.get(workflow)), learning_model: await learningModelOf(modelEnv, entry.revision) });
       }
       case "getLearningCost": {
-        await needAgent(id);
-        // The agent's cost per run over the one store (agentCostOverStore): each ended run's figures and path, aggregates only.
-        const { limit, csv } = learningCostQuery(url);
-        const read = await agentCostOverStore(store, id, limit);
-        // Each workflow's name as the other learning reads show it: one that holds a secret or a sign-in's value is cut.
-        const shown = await learningShown(id);
-        const cost = { ...read, runs: read.runs.map((run) => (run.workflow === null ? run : { ...run, workflow: shown.name(run.workflow) })), workflows: read.workflows.map((one) => ({ ...one, workflow: shown.name(one.workflow) })), bill: { ...read.bill, revisions: read.bill.revisions.map((one) => ({ ...one, workflow: shown.name(one.workflow) })), holds: read.bill.holds.map((one) => ({ ...one, workflow: shown.name(one.workflow), reason: shown.text(one.reason) })) } };
-        if (csv) {
-          res.writeHead(200, { "content-type": "text/csv; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff", "content-disposition": `attachment; filename="${id}-cost-per-run.csv"` });
-          return void res.end(costCsv(cost.runs));
-        }
-        return send(res, 200, { agent: id, ...cost });
+        return await learningReads.getLearningCost(res, url, id);
       }
       case "listLearningPromotions": {
         const entry = await needAgent(id);
@@ -7693,8 +7679,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         return send(res, 200, { agent: id, completed_runs: read.completed_runs, compiles });
       }
       case "listLearningLog":
-        await needAgent(id);
-        return send(res, 200, await learningLog(store, id, url.searchParams, await learningShown(id)));
+        return await learningReads.listLearningLog(res, url, id);
       case "getLearningCorrections": {
         await needAgent(id);
         // corrections.md whole, as every run of the agent is served it under # Learned, with its ETag in the body and the header.
@@ -7720,11 +7705,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         return void res.end();
       }
       case "listLearnedWorkflowRevisions":
-        await needAgent(id);
-        return send(res, 200, await workflowRevisions(store, id, second!, url.searchParams, await learningShown(id)));
+        return await learningReads.listLearnedWorkflowRevisions(res, url, id, second);
       case "readLearningFile":
-        await needAgent(id);
-        return sendText(res, 200, await readLearnedFile(store, id, second!, await learningShown(id)));
+        return await learningReads.readLearningFile(res, id, second);
       case "retireLearningFile":
       case "approveLearningFile":
       case "restoreLearningFile": {
@@ -7738,30 +7721,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         return sendText(res, written.status, { ...written, text: secretsShown(refuse).text(written.text) });
       }
       case "startLearnedWorkflowReplay": {
-        const body = await bodyOf(req);
-        // An archived agent starts no run: refused before the replay is reserved, as a person's start is.
-        const entry = await needRunnableAgent(id);
-        const extra = unknownFields(body, BODY_FIELDS.startLearnedWorkflowReplay);
-        if (extra.length) throw invalid(extra);
-        const inputs = body.inputs === undefined ? "held" : body.inputs;
-        if (inputs !== "held" && !(typeof inputs === "number" && Number.isInteger(inputs) && inputs >= 1 && inputs <= COMPILE_AFTER_MAX)) {
-          throw new ApiError("bad_request", `inputs is "held" (the runs the revision was last checked on, the default) or a whole number from 1 to ${COMPILE_AFTER_MAX}: that many of the agent's newest completed runs.`);
-        }
-        const [, , name, digest] = found.pattern.exec(path)!.map((part) => decodeURIComponent(part));
-        // Its replay runs are started by no caller, with no model key: none to spend on a server that holds none.
-        const keyless = noServerKeyFor(env, "An owner's replay");
-        if (keyless) throw new ApiError("not_continuable", keyless);
-        // Reserved in the agent's promotions record, in its delete turn (agentWrite), as every write to its learning is.
-        const started = await agentWrite(id, () => replayAsked(() => askReplay(replayAskOf(entry), name!, digest!, inputs as "held" | number)));
-        return send(res, 202, started, { location: `/v2/agents/${encodeURIComponent(id)}/learning/workflows/${encodeURIComponent(name!)}/revisions/${encodeURIComponent(digest!)}/replays/${started.replay}` });
+        return await learningReads.startLearnedWorkflowReplay(req, res, id, found.pattern, path);
       }
       case "getLearnedWorkflowReplay": {
-        const entry = await needAgent(id);
-        const [, , name, digest, replayId] = found.pattern.exec(path)!.map((part) => decodeURIComponent(part));
-        const view = await replayAsked(() => replayView(replayAskOf(entry), name!, digest!, replayId!));
-        // Its words cut as the promotions list cuts a record's (promotionsShown).
-        const shown = await learningShown(id);
-        return send(res, 200, { ...view, workflow: shown.name(view.workflow), ...(view.reason !== undefined ? { reason: shown.text(view.reason) } : {}) });
+        return await learningReads.getLearnedWorkflowReplay(res, id, found.pattern, path);
       }
       case "getRunLearning": {
         const run = await needRun(id);
