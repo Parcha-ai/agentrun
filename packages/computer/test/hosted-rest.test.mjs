@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import test from "node:test";
-import { allPages, httpCode, httpsBase, keyBase, rest } from "../dist/hosted/rest.js";
+import { allPages, httpCode, httpsBase, keyBase, rateResetMs, rest } from "../dist/hosted/rest.js";
 
 const answers = (...replies) => {
 	const calls = [];
@@ -308,4 +308,56 @@ test("a failure that is the vendor's answer carries its HTTP status; one with no
 	assert.equal(gateway.error.status, 502);
 	const dropped = await client(answers(new TypeError("socket hang up")).fetch).api.call("POST", "https://api.example.test/sandbox");
 	assert.equal(Object.hasOwn(dropped.error, "status"), false, JSON.stringify(dropped.error));
+});
+
+test("a rate window (retry.limited): a 429 is sent again past the attempts, each pause its reset or Retry-After with jitter, until the pauses would pass the call's bound; other answers keep the attempts", async () => {
+	const limited = (headers = {}) => async () => new Response("", { status: 429, headers });
+	const sequence = (...replies) => {
+		const calls = [];
+		return { calls, fetch: async (url) => (calls.push(String(url)), replies[Math.min(calls.length - 1, replies.length - 1)]()) };
+	};
+	const ok200 = async () => new Response("{}", { status: 200 });
+	const paced = (fetch, limitedOptions = { resetMs: rateResetMs, jitter: () => 0 }, timeoutMs = 60_000) => {
+		const pauses = [];
+		return { pauses, api: rest({ base: "https://api.example.test", headers: () => ({}), vendor: "acme", fetch, timeoutMs, retry: { attempts: 3, baseMs: 2, pause: async (ms) => void pauses.push(ms), limited: limitedOptions }, explain: ({ status }) => ({ ...(status === 429 ? { rateLimited: true } : {}) }) }) };
+	};
+	// Five 429s, then an answer: past the three attempts, each pause the window's reset.
+	const five = sequence(...Array.from({ length: 5 }, () => limited({ "x-ratelimit-reset": "4" })), ok200);
+	const one = paced(five.fetch);
+	assert.equal((await one.api.call("GET", "https://api.example.test/r", { retry: true })).ok, true);
+	assert.deepEqual(one.pauses, [4_000, 4_000, 4_000, 4_000, 4_000]);
+	// Retry-After longer than the reset wins; jitter is added, the pause never past what is left of the bound.
+	const after = paced(sequence(limited({ "x-ratelimit-reset": "1", "retry-after": "3" }), ok200).fetch, { resetMs: rateResetMs, jitter: (ms) => ms / 10 });
+	await after.api.call("GET", "https://api.example.test/r", { retry: true });
+	assert.deepEqual(after.pauses, [3_300]);
+	// Past the bound: the 429 as it was answered, rateLimited, its words naming the waits.
+	const storm = paced(sequence(limited({ "x-ratelimit-reset": "25" })).fetch);
+	const failed = await storm.api.call("GET", "https://api.example.test/r", { retry: true });
+	assert.deepEqual([failed.ok, failed.error.code, failed.error.status, failed.error.rateLimited], [false, "limit", 429, true]);
+	assert.match(failed.error.message, /still refused after 3 tries and 50 s of waits for its rate limit, the next wait \(25 s\) past the call's bound of 60 s/);
+	assert.deepEqual(storm.pauses, [25_000, 25_000]);
+	// A call not retried is sent once, 429 or not; a 5xx keeps the three attempts.
+	const single = paced(sequence(limited({ "x-ratelimit-reset": "1" })).fetch);
+	assert.equal((await single.api.call("POST", "https://api.example.test/w")).ok, false);
+	assert.deepEqual(single.pauses, []);
+	const down = sequence(async () => new Response("", { status: 503 }));
+	const fives = paced(down.fetch);
+	assert.equal((await fives.api.call("GET", "https://api.example.test/r", { retry: true })).ok, false);
+	assert.equal(down.calls.length, 3);
+	// No rate window: a 429 keeps the attempts, as before.
+	const plain = sequence(limited());
+	const { api } = client(plain.fetch);
+	assert.equal((await api.call("GET", "https://api.example.test/r", { retry: true })).ok, false);
+	assert.equal(plain.calls.length, 3);
+});
+
+test("rateResetMs reads seconds until the reset, or a Unix time in seconds, and nothing else", () => {
+	const of = (value) => rateResetMs(new Headers(value === undefined ? {} : { "x-ratelimit-reset": value }));
+	assert.equal(of("24"), 24_000);
+	assert.equal(of("1.5"), 1_500);
+	assert.equal(of(undefined), undefined);
+	assert.equal(of("soon"), undefined);
+	const at = of(String(Math.floor(Date.now() / 1000) + 10));
+	assert.ok(at > 8_000 && at <= 10_000, String(at));
+	assert.equal(of(String(Math.floor(Date.now() / 1000) - 10)), 0);
 });

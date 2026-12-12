@@ -12,7 +12,7 @@
 // before is not kept after, nor after a later start replaces the clear (its row keeps the clear's time, `clearedAt`).
 // Every `at` is the clock of the process that wrote it (a claim's runner, the server): the order
 // of two ends is as good as those clocks agree, best effort.
-import { CAPACITY_WORDS, CapacityRefused } from "../computer-capacity.js";
+import { CAPACITY_WORDS, CapacityRefused, isRateLimited, RATE_LIMITED_WORDS, RateLimited } from "../computer-capacity.js";
 import type { Settings } from "../store/index.js";
 import { isProviderError, providerErrorWords, type ProviderErrorClass } from "./provider-error-words.js";
 
@@ -37,8 +37,8 @@ export const lastStartKey = (provider: string): string => `computer.last_start.$
 
 const PREFIX = lastStartKey("");
 
-/** How a failed start is sorted: the provider's error class, or a refusal for capacity. */
-export type LastStartClass = ProviderErrorClass | "capacity";
+/** How a failed start is sorted: the provider's error class, a refusal for capacity, or its rate limit past the waits. */
+export type LastStartClass = ProviderErrorClass | "capacity" | "rate_limited";
 
 /** A provider's last start as it is kept: when it ended (ms), and on a failure serve's words for it and its class. A row
  *  written over a clear keeps when the clear was (`clearedAt`), so a start under the keys before it is still not kept. */
@@ -75,10 +75,11 @@ const KEEP_TRIES = 3;
 const CAUSE_DEPTH = 5;
 
 /** How a start's failure is kept, or undefined for one that is no failure of the provider's: a capacity refusal in
- *  serve's capacity words; the provider's failure (its Result's failure, marked; what its call threw, byProvider; or
+ *  serve's capacity words, and one for its rate limit in serve's rate-limit words; the provider's failure (its Result's failure, marked; what its call threw, byProvider; or
  *  either as the cause of serve's words over it) in its class's sentence; anything else none. */
 function failedOf(error: unknown, note: StartNote): { readonly words: string; readonly class: LastStartClass } | undefined {
   if (error instanceof CapacityRefused) return { words: `${note.label} could not start a ${note.kind} computer: ${CAPACITY_WORDS}.`, class: "capacity" };
+  if (error instanceof RateLimited) return { words: `${note.label} could not start a ${note.kind} computer: ${RATE_LIMITED_WORDS}.`, class: "rate_limited" };
   let provider: unknown;
   for (let at = error, depth = 0; at !== undefined && at !== null && depth < CAUSE_DEPTH; at = (at as { cause?: unknown }).cause, depth++) {
     if (isProviderError(at) || raisedByProvider(at)) {
@@ -87,6 +88,7 @@ function failedOf(error: unknown, note: StartNote): { readonly words: string; re
     }
   }
   if (provider === undefined) return undefined;
+  if (isRateLimited(provider)) return { words: `${note.label} could not start a ${note.kind} computer: ${RATE_LIMITED_WORDS}.`, class: "rate_limited" };
   const said = providerErrorWords(provider, { provider: note.label, kind: note.kind });
   return { words: said.words, class: said.class };
 }
