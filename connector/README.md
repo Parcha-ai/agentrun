@@ -75,8 +75,8 @@ and destinations advertising measurement IDs can recognize the same native usage
 For receivers that support cumulative requests, Claude updates a single workspace-scoped receipt per response,
 so a resumed session or a second observer can deliver its final counters in any order. Codex uses its native
 per-response records when available and otherwise reads changes in the session counters.
-The timestamp, model and numeric counts accompany the session's opaque identifier. Prompts, tool results and raw
-request identifiers stay on the machine. A session that records no counters supplies no token total. Missing
+The timestamp, model and numeric counts accompany the session's opaque identifier. The default selection shares
+activity and counters. A session that records no counters supplies no token total. Missing
 records, dropped queue entries, a bounded read gap or a rotated Codex file can leave partial coverage.
 
 Receivers advertising `session_labels: true` also receive bounded native session titles and project basenames
@@ -84,6 +84,14 @@ for the selected sessions. Delegated sessions can use their native task basename
 previews, prompts and full paths are never used as labels; unsafe names fall back to a harness label and a stable
 ID suffix. An idle session's renamed title is refreshed without waiting for its activity to change. Older receivers
 continue receiving the original activity metadata, without these additional fields.
+
+To share conversations with the workspace, run `agentrun connect --share-session-details` and select the
+Codex or Claude Code sessions, projects, or harnesses to share. On a compatible destination, the polling
+connector sends retained user and assistant text plus tool calls, arguments and results for those selections.
+A project or harness selection also covers future matching sessions. Long entries are marked as truncated.
+The connector redacts recognized credential values and patterns; other sensitive content in messages and
+tool output can be visible to workspace members. Reconnect with the desired selections and omit the flag
+to end future transcript sharing. Previously delivered entries follow the destination's retention policy.
 
 Receivers advertising `cli_learning.session_association: true` can also show learning status beside an
 observed session. The source checks the exact project (or an enclosing project) and runtime against existing

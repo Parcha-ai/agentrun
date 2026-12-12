@@ -25,6 +25,7 @@ class Selection(Envelope):
     mode: Literal["session", "project", "harness"]
     external_session_id: Identifier | None
     include_future_sessions: bool
+    share_session_details: bool = Field(default=False, exclude_if=lambda enabled: not enabled)
 
 
 class Identity(Envelope):
@@ -45,6 +46,7 @@ class Capabilities(Envelope):
     privacy: dict
     token_usage: dict | None = None
     session_labels: bool = False
+    session_details: bool = False
     cli_learning: dict | None = None
 
 
