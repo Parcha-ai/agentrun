@@ -77,7 +77,7 @@ const mark = "-- runners: breaking\n";
 const check = "ALTER TABLE run_attempts ADD CONSTRAINT run_attempts_died_check CHECK (probe > 0)";
 const fk = "ALTER TABLE run_attempts ADD CONSTRAINT run_attempts_fault_check FOREIGN KEY (parent) REFERENCES runs(id)";
 // As 0041 adds its check: in a body that finds it first, so a store that lost its record of the file applies it again.
-const guarded = (sql) => `DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'x') THEN ${sql}; END IF; END $$`;
+const guarded = (sql) => `DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'run_attempts'::regclass AND conname = '${/CONSTRAINT (\w+)/.exec(sql)[1]}') THEN ${sql}; END IF; END $$`;
 const batch = `-- backfill: batched
 WITH batch AS (SELECT id FROM runs ORDER BY id LIMIT 2)
 UPDATE runs AS target SET probe = 1 FROM batch WHERE target.id = batch.id`;
@@ -97,8 +97,10 @@ const refusals = {
     mark + "ALTER TABLE runs ADD COLUMN parent integer REFERENCES others(id)",
     "ALTER TABLE run_attempts VALIDATE CONSTRAINT run_attempts_died_check",
     // A body that finds the constraint first is read too, and so is dynamic SQL in it.
+    "CREATE OR REPLACE PROCEDURE verify_rows() LANGUAGE plpgsql AS $$ BEGIN ALTER TABLE run_attempts VALIDATE CONSTRAINT run_attempts_died_check; END $$",
     guarded(check), guarded(check.replace("run_attempts_died_check", "other") + " NOT VALID"),
-    "DO $$ BEGIN EXECUTE $q$ALTER TABLE run_attempts VALIDATE CONSTRAINT run_attempts_died_check$q$; END $$",
+    ...["$$ BEGIN EXECUTE $q$VALIDATE$q$; END $$", "'BEGIN VALIDATE; END'", "E'BEGIN\\nVALIDATE; END'", "'BEGIN EXECUTE ''VALIDATE''; END'"]
+      .map((body) => `DO ${body.replace("VALIDATE", "ALTER TABLE run_attempts VALIDATE CONSTRAINT run_attempts_died_check")}`),
   ],
   EXISTING_UNIQUE: [
     mark + "ALTER TABLE runs ADD CONSTRAINT u UNIQUE (epoch)",
@@ -132,6 +134,10 @@ const refusals = {
 test("CI admits neighboring safe statements", () => {
   for (const sql of [
     check + " NOT VALID", fk + " NOT VALID", guarded(check + " NOT VALID"), batch, journal,
+    fk + " NOT VALID DEFERRABLE INITIALLY DEFERRED",
+    guarded(fk + " NOT VALID DEFERRABLE INITIALLY DEFERRED"),
+    // Text, in no body: nothing runs it.
+    "COMMENT ON TABLE run_attempts IS $$ALTER TABLE run_attempts VALIDATE CONSTRAINT run_attempts_died_check$$",
     'CREATE TABLE x (id TEXT COLLATE "C" UNIQUE, n int CHECK (n > 0), p int REFERENCES y(id))',
     'ALTER TABLE "runs" ADD "a,b" TEXT COLLATE "C", ADD "x;y" text COLLATE "C" DEFAULT \'x\'::text',
     "CREATE INDEX i ON run_attempts (epoch)", "UPDATE store_meta SET schema_version = 50 WHERE singleton = 1",
@@ -151,7 +157,7 @@ test("after 0044 a registered CHECK or foreign key added NOT VALID passes with n
   for (const sql of [check + " NOT VALID", fk + " NOT VALID", guarded(check + " NOT VALID"), `${check} NOT VALID;\n${fk} NOT VALID`]) {
     assert.deepEqual(lint(45, sql), [], sql);
     const marked = lint(45, mark + sql);
-    assert.deepEqual(marked, ["0045_constraint.sql leading comment [RUNNERS_MARKER] Remove -- runners: breaking: from 0045 on a migration works with the previous release, so it raises no runner floor. Make the change additive (CONTRIBUTING.md)."], sql);
+    assert.deepEqual(marked, ["0045_constraint.sql leading comment [RUNNERS_MARKER] Remove -- runners: breaking. From 0045 on, every migration must work with the previous release (CONTRIBUTING.md)."], sql);
     assert.deepEqual(lint(44, mark + sql), [], `0044 and before keep the marker: ${sql}`);
   }
   for (const sql of [check, guarded(fk), check.replace("run_attempts_died_check", "other") + " NOT VALID", "ALTER TABLE run_attempts VALIDATE CONSTRAINT run_attempts_died_check",
@@ -159,7 +165,7 @@ test("after 0044 a registered CHECK or foreign key added NOT VALID passes with n
     assert.ok(lint(45, sql).some((f) => /^0045_constraint\.sql statement \d \[CONSTRAINT_VALIDATION\] .*confirm in review that the previous release's writes satisfy it\.$/.test(f)), sql);
   }
   // A breaking statement after 0044 is refused with or without the marker, and its remedy no longer offers the marker.
-  assert.deepEqual(lint(45, "ALTER TABLE runs DROP COLUMN labels"), ["0045_constraint.sql statement 1 [RUNNER_BREAKING] Make the change additive: the previous release keeps running on the schema this file leaves, so split the change into steps across releases (CONTRIBUTING.md)."]);
+  assert.deepEqual(lint(45, "ALTER TABLE runs DROP COLUMN labels"), ["0045_constraint.sql statement 1 [RUNNER_BREAKING] Make the change additive. The previous release keeps running on this schema, so split the change across releases (CONTRIBUTING.md)."]);
   assert.match(lint(45, mark + "ALTER TABLE runs DROP COLUMN labels").join(" "), /RUNNERS_MARKER.*RUNNER_BREAKING/);
   assert.match(lint(44, "ALTER TABLE runs DROP COLUMN labels").join(" "), /RUNNER_BREAKING\] Make the change additive or mark it with -- runners: breaking\.$/);
 });
@@ -243,7 +249,7 @@ test("after 0044 an unmarked NOT VALID CHECK and foreign key apply, bind every w
   const columns = migration(41, "columns", `ALTER TABLE run_attempts ADD probe integer, ADD parent TEXT COLLATE "C"`);
   const spacers = [42, 43, 44].map((version) => migration(version, `spacer_${version}`, "SELECT 1"));
   const files = [...release, columns, ...spacers];
-  const constraints = `${guarded(check + " NOT VALID")};\n${fk} NOT VALID`;
+  const constraints = `${guarded(check + " NOT VALID")};\n${guarded(fk + " NOT VALID DEFERRABLE INITIALLY IMMEDIATE")}`;
   const before = await snapshot(conn, schema);
   // Refused before any pending file runs: the marker, and validation in the same transaction.
   for (const [sql, rule] of [[mark + constraints, /0045_constraints\.sql leading comment \[RUNNERS_MARKER\]/],
@@ -262,6 +268,15 @@ test("after 0044 an unmarked NOT VALID CHECK and foreign key apply, bind every w
   await assert.rejects(observer.query("UPDATE run_attempts SET parent = 'absent'"), { code: "23503" });
   assert.deepEqual(await validateChecks(conn, schema), []);
   assert.deepEqual(await flags(), [true, true]);
+  // A store that lost its record of the file applies it again unharmed.
+  await conn.query(`DELETE FROM ${schema}.schema_migrations WHERE version = 45`);
+  assert.equal(await migrate(conn, schema, at, [...files, migration(45, "constraints", constraints)]), 45);
+  assert.deepEqual(await flags(), [true, true]);
+});
+
+test("deeply nested literals in a body are read without exhausting the stack", () => {
+  const tags = Array.from({ length: 10_000 }, (_, i) => `$t${i}$`);
+  for (const sql of [`SELECT ${tags.join("")}${[...tags].reverse().join("")}`, `DO ${tags.join(" EXECUTE ")}`]) assert.deepEqual(migrationFindings([migration(45, "nested", sql)]), []);
 });
 
 test("migration lock refusal leaves no queued writer and the next open applies the pending files once", { ...pgOnly, timeout: 25_000 }, async (t) => {

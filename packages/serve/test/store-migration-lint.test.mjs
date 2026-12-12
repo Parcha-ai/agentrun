@@ -1,9 +1,5 @@
-// The migration lint: the server migrates first, under runners of the earlier release that keep running, so a Postgres
-// migration is additive unless it says otherwise. Each shipped migration past LAST_UNMARKED that drops, renames, changes
-// a column's type, makes a column NOT NULL or adds one NOT NULL with no default carries the `-- runners: breaking` header
-// (migrate.ts RUNNERS_BREAKING), which raises the runner floor when it is applied; one that does not fails here. The
-// SQLite store has no migration files: its schema is built in code (schema.ts) and a SQLite runner opens only its own
-// version (its floor is its version), so there is nothing of it to lint.
+// CI checks shipped files with the startup policy. A breaking statement requires a marker in 0023 through 0044.
+// From 0045 on, both are refused. The SQLite store builds its schema in code and has no migration files to lint.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { LAST_UNMARKED, marksBreaking, migrationsIn, RUNNERS_BREAKING } from "../dist/store/index.js";
@@ -65,6 +61,7 @@ test("the lint finds a drop, a rename, a type change, a column made NOT NULL and
     "ALTER TABLE runs ALTER COLUMN labels DROP DEFAULT;",
     "ALTER TABLE runs RENAME COLUMN labels TO tags;",
     "ALTER TABLE runs RENAME TO jobs;",
+    "ALTER TABLE runs SET SCHEMA elsewhere;",
     "ALTER TABLE runs ALTER COLUMN cost TYPE NUMERIC;",
     "ALTER TABLE runs ALTER cost SET DATA TYPE NUMERIC USING cost::numeric;",
     "ALTER TABLE runs ALTER COLUMN labels SET NOT NULL;",
@@ -83,7 +80,7 @@ test("the lint finds a drop, a rename, a type change, a column made NOT NULL and
   }
 });
 
-test("qualified tables still require the breaking marker when ADD omits COLUMN", () => {
+test("a required column on a qualified table is breaking even when ADD omits COLUMN", () => {
   for (const table of ["agentrun.runs", 'IF EXISTS ONLY "my schema" . "runs"', "runs *"]) {
     const sql = `ALTER TABLE ${table} ADD attempt BIGINT NOT NULL`;
     const lint = (sql, version = 50) => migrationFindings([{ version, name: "attempt", sql }]);
