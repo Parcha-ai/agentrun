@@ -1506,10 +1506,9 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       // process starts: their hold is the server's alone. The claim's first use of its Workspace, so its open (Mode 2's
       // start sweep) comes before the run's process can write there.
       const workspace = await runWorkspace();
-      const files = filesToCopy(launch);
       // A computer held with no agent has none: nothing is written in its Workspace.
-      if (!agentless) await placeRunInputs(deps.data, claim.runId, workspace, files, messageText(launch.input), rootMade);
-      return inputsPlaced(launch.input, agentless ? 0 : files.length);
+      const copied = agentless ? 0 : await placeRunInputs(deps.data, claim.runId, workspace, filesToCopy(launch), messageText(launch.input), rootMade);
+      return inputsPlaced(launch.input, copied);
     }),
     release: () => projectRelease ??= (async () => {
       projectReleased = true; projectGate?.close();
@@ -1527,7 +1526,8 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
 }
 
 /** What a run's inputs step placed, for its step mark (step-marks.ts: counts alone): `bytes`, its input's size as JSON in
- *  UTF-8 bytes, and `files`, how many of its uploads were copied into its Workspace. */
+ *  UTF-8 bytes, and `files`, how many of its uploads this step copied into its Workspace (none on a resumed claim, which
+ *  finds them there: uploads.ts copyRunFiles). */
 export type InputsPlaced = { readonly bytes: number; readonly files: number };
 export const inputsPlaced = (input: unknown, files: number): InputsPlaced => ({ bytes: Buffer.byteLength(JSON.stringify(input ?? null) ?? "null"), files });
 
