@@ -55,7 +55,8 @@ import { SIGN_IN_KEY, vendorsOver } from "./sign-ins.js";
 import { answerIn, answerOnce } from "./runner/hand-back.js";
 import { waitingAsk } from "./browser-commands.js";
 import { type Redact, runnerSecrets } from "./runner/redact.js";
-import { HANDOVER_WAITING, type HandoverAnswered } from "./runner/journal-kinds.js";
+import { handoverWait, waitingHandoverId } from "./runner/wait-cause.js";
+import { HANDOVER_WAITING, type HandoverAnswered, KINDS } from "./runner/journal-kinds.js";
 import type { ViewerSeam, LiveViewerStore } from "./browser-live.js";
 import { provenFor, type RunnerLive } from "./live-reach.js";
 import { waitEndedWriter } from "./browser-wait-ended.js";
@@ -63,6 +64,7 @@ import { browserHoldWriter } from "./browser-hold.js";
 import type { Claim, Store } from "./store/store.js";
 import { type RunSignIn, runSignIn, verifyRunSignIn } from "./sign-ins-store.js";
 import { held } from "./runner/held.js";
+import { browserNoPerson, NO_PERSON_WORDS } from "./browser-no-person.js";
 
 export const ASK_TOOL = "ask_person";
 /** Under `--faux` only: a module whose default export gives the browser's `{ computer, driver }` for the run's
@@ -647,7 +649,11 @@ const browserTool: ToolEntry = {
     const childHold = atRunner?.browserHold().catch(() => undefined);
     const waitWriter = atRunner ? await atRunner.browserWait().catch(() => undefined)
       : host.store && host.claim ? waitEndedWriter(host.store.settings, host.claim) : undefined;
+    // On a server where no person can answer a hand-over (an API-only one: browser-no-person.ts), the agent's ask is refused
+    // at once, telling it to go on without one, and the run never waits on it.
+    const noPerson = await browserNoPerson(host.store);
     const hands = person.personHands({
+      ...(noPerson ? { noPerson: NO_PERSON_WORDS } : {}),
       gates,
       personTime: (what, seconds, options) => spend.personTime(what, seconds, options),
       carry: (tag, seconds) => spend.carry(tag, seconds),
@@ -667,10 +673,10 @@ const browserTool: ToolEntry = {
       note: async (kind, data) => {
         // A hand-over's waiting entry, on the runner: the row says the run waits on the person in its browser from that
         // commit (the server tells run.needs_input by it), and no more from its answer's, whoever writes it.
-        if (kind === "agent.handover" && data.state === "waiting" && typeof data.id === "string" && host.rowSummaryOn) {
-          const id = data.id;
-          host.rowSummaryOn(kind, (entry) => entry.id === id && entry.state === "waiting", HANDOVER_WAITING);
-          host.rowSummaryOn(kind, (entry) => entry.id === id && entry.state !== "waiting", null);
+        const id = waitingHandoverId(kind, data);
+        if (id !== undefined && host.rowSummaryOn) {
+          host.rowSummaryOn(kind, (entry) => handoverWait(entry, id) === "open", HANDOVER_WAITING);
+          host.rowSummaryOn(kind, (entry) => handoverWait(entry, id) === "resolved", null);
         }
         await opened?.commit(async (tx) => void (await tx.appendEntry(ROOT_CONVERSATION_ID, { kind, data })), context);
       },
@@ -823,12 +829,8 @@ const browserTool: ToolEntry = {
             cursor = page.next;
           }
         }, context);
-        const waitingIdOf = (entry: { kind: string; data?: unknown }) => {
-          const data = entry.data as { state?: unknown; id?: unknown } | undefined;
-          return entry.kind === "agent.handover" && data?.state === "waiting" && typeof data.id === "string" ? data.id : undefined;
-        };
-        const waiting = new Set(entries.map(waitingIdOf).filter((id): id is string => id !== undefined));
-        for (const id of waiting) if (!answerIn(entries, id)) host.rowSummaryOn("agent.handover", (entry) => entry.id === id && entry.state !== "waiting", null);
+        const waiting = new Set(entries.map((entry) => waitingHandoverId(entry.kind, entry.data)).filter((id): id is string => id !== undefined));
+        for (const id of waiting) if (!answerIn(entries, id)) host.rowSummaryOn(KINDS.handover, (entry) => handoverWait(entry, id) === "resolved", null);
       }
       // Its charges move what the process counts once each is committed, reconcile's own among them.
       spend.watch(harness, (browser.docs.Inventory as unknown as { definition: { kind: string } }).definition.kind);

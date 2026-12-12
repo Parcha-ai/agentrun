@@ -137,6 +137,7 @@ import { heardOf, keyRefusalsWriter, runnerWords } from "../key-refusals.js";
 import { servesOthers } from "../serves-others.js";
 import { KNOWS_NOTHING } from "../claude-skill-args.js";
 import { serveFile, servePath } from "../serve-file.js";
+import { BROWSER_NO_PERSON_KEY } from "../browser-no-person.js";
 
 /** The image's helper that starts a run's process as its slot's uid (packages/serve/runas). */
 export const RUNAS_HELPER = "/usr/local/bin/agentrun-runas";
@@ -559,8 +560,9 @@ export function servedAskOf(asked: unknown, run: { readonly agentId: string; rea
 }
 
 /** The settings a run's process may read, the server's own configuration its loop and tools read: its tool settings,
- *  its Archil settings (no credential), its MCP hosts and server names, its Claude-login mode and its approvers. */
-const SHARED_SETTINGS: ReadonlySet<string> = new Set(["tool-settings", "archil", "mcp.private_oauth_hosts", "mcp.server_own", "claude_login", "approvers"]);
+ *  its Archil settings (no credential), its MCP hosts and server names, its Claude-login mode, its approvers, and
+ *  whether a person can answer the agent's browser hand-over here (browser-no-person.ts). */
+const SHARED_SETTINGS: ReadonlySet<string> = new Set(["tool-settings", "archil", "mcp.private_oauth_hosts", "mcp.server_own", "claude_login", "approvers", BROWSER_NO_PERSON_KEY]);
 
 /** The settings of the claim's own run and agent a run's process may read: its run's Archil disk, SDK record, kept
  *  computer, browser wait and browser take, and its agent's Archil disk. Every other row (another run's or agent's)

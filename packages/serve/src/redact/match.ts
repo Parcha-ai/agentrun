@@ -1230,6 +1230,16 @@ const CASED_PREFIXES: ReadonlySet<string> = new Set(["N", "E", "X", "L", "u8"]);
 /** JSON's punctuation between its values. */
 const STRUCTURE = only("{}[],:");
 
+/** Whether a run outside a string can end at `code` (partsOf): a quote, whitespace, JSON's punctuation, or at level 1 a
+ *  "\", which unitAt reads as an escape. */
+const endsRun = (code: number, level: 0 | 1): boolean => code === 0x22 || (level === 1 && code === 0x5c) || isSpace(code) || STRUCTURE(code);
+
+/** Whether each character of `text` is Latin-1 (below U+0100). */
+function latin1(text: string): boolean {
+  for (let k = 0; k < text.length; k++) if (text.charCodeAt(k) > 0xff) return false;
+  return true;
+}
+
 /** The character of a JSON text at `at` (before `to`) as `level` reads it, and where it ends: at level 0 each raw
  *  character is itself; at level 1, the text of a string, an escape is the character it stands for ("\" and one
  *  character, "\u" and four hex digits), so a string written in that string has its quotes as "\"". */
@@ -1317,6 +1327,11 @@ function partsOf(text: string, from: number, to: number, level: 0 | 1, out: Part
       } else if (bare < 0) [bare, lone] = [at, char];
       else lone = lone.length === 1 ? lone + char : "";
       at = end;
+      // The rest of a run no longer an operator, to the next character that could end it, read as unitAt reads it:
+      // each unit is itself, but an escape at level 1, and the quoted join's apostrophes and words are left to the loop.
+      if (bare >= 0 && lone === "" && kind !== "quoted") {
+        for (let code = text.charCodeAt(at); at < to && !endsRun(code, level); code = text.charCodeAt(++at)) scanned.chars++;
+      }
       continue;
     }
     endBare(at);
@@ -1324,7 +1339,18 @@ function partsOf(text: string, from: number, to: number, level: 0 | 1, out: Part
     [string, operators] = [true, []];
     // The string: to its closing quote, each escape (a "\" and the character after it) passed over whole.
     let close = end;
-    while (close < to) {
+    // A string at level 0, where each unit is the character itself: read to its closing quote as the loop below does.
+    if (level === 0 && char === '"') {
+      while (close < to) {
+        const unit = text.charCodeAt(close);
+        scanned.chars++;
+        if (unit === 0x22) break;
+        if (unit === 0x5c && close + 1 < to) {
+          scanned.chars++;
+          close += 2;
+        } else close++;
+      }
+    } else while (close < to) {
       const inner = unitAt(text, close, to, level);
       if (inner.char === char) break;
       if (char === "'" && !main && (inner.char === "\n" || inner.char === "\r")) {
@@ -1737,11 +1763,19 @@ function textOf(text: string, spec: ViewSpec, separates: boolean): string | unde
     if (count > 0) pieces.push(bytes.toString("latin1", 0, count));
     count = 0;
   };
+  // A stretch that squeezes to Latin-1 characters no more than its own (an accented Latin letter squeezes to its ASCII
+  // letter) goes on in `bytes`, which then never holds more than the characters read; any other is a piece of its own.
   const flushGroup = () => {
     scanned.chars += group.length;
-    flushBytes();
-    pieces.push(squeezed(group));
+    const out = squeezed(group);
+    const made = group.length;
     group = "";
+    if (out.length <= made && latin1(out)) {
+      for (let k = 0; k < out.length; k++) bytes[count++] = out.charCodeAt(k);
+      return;
+    }
+    flushBytes();
+    pieces.push(out);
   };
   const read = (code: number) => {
     if (code >= 128) {
