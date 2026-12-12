@@ -76,6 +76,46 @@ on this machine.
 
 The CLI's own credential then stays with your server, on this machine, and never enters the box.
 
+## On AgentRun Cloud: find a tool in the catalog
+
+AgentRun Cloud lists every tool your API key may grant in one catalog, `GET /v2/tools/catalog` (the hosted MCP server
+has the same list as its `tools_catalog` tool). Each entry gives the `grant` to put in an agent's `tools`, where it
+comes from (`source`), its `categories`, whether it runs now (`available`, with `unavailable_reason` when not) and its
+price, or `price_unavailable` saying why it has none.
+
+| `source` | What it lists |
+| --- | --- |
+| `builtin` | The server's own tools, such as `web_search` and `web_fetch` |
+| `fal` | fal's generation models, granted as `fal` with the model's id in `tool_settings.fal.models` |
+| `monid` | Monid's data provider endpoints, granted as `monid:<provider>/<endpoint>` |
+| `composio` | The apps you connected through Composio |
+| `contextforge` | The hosted data and research tools offered to your account (social networks, finance, legal, maritime and more), granted as `mcp:<server>/<tool>` |
+| `custom` | Your own custom MCP and OpenAPI Connections, and your team's, never another team's; they run on the Connection's own credentials |
+
+Filter with `source` (one or several, comma-separated), `q` (words every entry matches), `category` (one category,
+whole, such as `social`) and `grant` (exactly one grant). Page with `limit` and `cursor`. A source still loading gives
+`retry_after_s`: read the catalog again after that many seconds before deciding a tool is missing. A source not offered
+to your account says `available: false`.
+
+Put each `grant` in the agent's definition exactly as listed. A grant your key is not offered, or one that cannot run
+for your account now, is refused with a 422 naming `definition.tools[i]`, and reading the agent back gives the same
+grants you saved.
+
+### Recipe: a social research agent
+
+1. List the social tools, with `BASE` your workspace's API address and `TOKEN` its API key:
+
+   ```sh
+   curl -sS "$BASE/v2/tools/catalog?category=social&limit=100" -H "authorization: Bearer $TOKEN"
+   ```
+
+2. Pick the entries for the networks the agent watches. Prefer the `contextforge` entries, and your own `custom`
+   Connections where they fit. Use Monid endpoints for other data, not for social networks. Skip an entry with
+   `available: false`: its `unavailable_reason` says what it needs.
+3. Create the agent with those grants in `tools`, beside `web_search` and `web_fetch` for pages the tools don't cover,
+   and say in its instructions which accounts or topics it follows and what it returns.
+4. Start one run by hand and read its result before you put the agent on a schedule.
+
 ## Never do this
 
 - Put a long-lived token (a personal access token, an API key) in the box: in a file, a command or the agent's
