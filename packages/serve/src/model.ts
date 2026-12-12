@@ -955,11 +955,15 @@ export type Listed = { provider: string; cost: ModelCost; thinkingLevelMap?: Thi
 export async function catalogPrices(): Promise<Map<string, Listed[]>> {
   const { builtinModels } = await import("@earendil-works/pi-ai/providers/all");
   const out = new Map<string, Listed[]>();
-  for (const model of withLocalModels(builtinModels()).getModels()) {
+  const models = builtinModels();
+  // A gateway can fail over to OpenRouter. Its published ceiling applies there,
+  // while the direct OpenRouter client keeps its own lower local override.
+  const backup = models.getModel("openrouter", "particle-ai/particle-1");
+  for (const model of withLocalModels(models).getModels()) {
     const { input = 0, output = 0, cacheRead = 0, cacheWrite = 0, tiers } = (model as { cost?: Partial<ModelCost> }).cost ?? {};
     const listed = out.get(model.id) ?? out.set(model.id, []).get(model.id)!;
     const window = (model as { contextWindow?: unknown }).contextWindow;
-    const most = (model as { maxTokens?: unknown }).maxTokens;
+    const most = backup && model.provider === backup.provider && model.id === backup.id ? backup.maxTokens : (model as { maxTokens?: unknown }).maxTokens;
     const whole = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value > 0;
     listed.push({ provider: model.provider, cost: { input, output, cacheRead, cacheWrite, ...(tiers ? { tiers } : {}) }, ...(model.thinkingLevelMap ? { thinkingLevelMap: model.thinkingLevelMap } : {}), ...(whole(window) ? { contextWindow: window } : {}), ...(whole(most) ? { maxTokens: most } : {}) });
   }
@@ -1039,7 +1043,7 @@ function raisedEntry(catalog: ReadonlyMap<string, readonly Listed[]>, id: string
   const segments = id.split("/");
   const own = segments.at(-1)!;
   const prefix = segments.at(-2) ?? named;
-  const said = prefix === MODEL_PROVIDER ? undefined : prefix;
+  const said = prefix === MODEL_PROVIDER && (segments.length === 1 || own === "particle-1") ? undefined : prefix;
   const vendor = said ?? [...RAISED_WINDOWS.keys()].find((key) => RAISED_WINDOWS.get(key)!.test(own));
   if (!windowRaised(vendor, own)) return undefined;
   return [own, ...flippedForms(own)].flatMap((form) => catalog.get(form) ?? []).find((listed) => listed.provider === vendor && listed.contextWindow);
@@ -1084,7 +1088,10 @@ export function catalogOutput(catalog: ReadonlyMap<string, readonly Listed[]>, i
  *  hold bounds on every other route, including other providers of the same model. */
 export function gatewayOutputCeiling(catalog: ReadonlyMap<string, readonly Listed[]>, id: string, named: string | undefined): number {
   const entry = raisedEntry(catalog, id, named);
-  if (entry?.provider === "particle" && entry.maxTokens && entry.contextWindow) return Math.min(entry.maxTokens, entry.contextWindow);
+  if (entry?.provider === "particle" && entry.maxTokens && entry.contextWindow) {
+    const backup = catalog.get("particle-ai/particle-1")?.find((item) => item.provider === "openrouter");
+    return Math.min(entry.maxTokens, entry.contextWindow, backup?.maxTokens ?? GATEWAY_OUTPUT_MOST);
+  }
   const listed = catalogOutput(catalog, id, named);
   return listed === undefined ? GATEWAY_OUTPUT : Math.max(GATEWAY_OUTPUT, Math.min(listed, GATEWAY_OUTPUT_MOST));
 }
