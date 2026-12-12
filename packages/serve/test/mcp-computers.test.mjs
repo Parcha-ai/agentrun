@@ -296,6 +296,9 @@ test("computers_providers prices a phone without inventing a benchmark, and both
     assert.equal(error.code, "computer_unavailable");
     assert.match(error.message, words);
   }
+  delete process.env.PHONE_HARNESS_SESSION_LIMIT;
+  assert.equal((await phones()).picks[0].provider, provider, "do not assume an account limit for other plans");
+  process.env.PHONE_HARNESS_SESSION_LIMIT = "1";
   await ledger.remove(provider, "occupied");
   assert.equal((await phones()).picks[0].provider, provider);
 });

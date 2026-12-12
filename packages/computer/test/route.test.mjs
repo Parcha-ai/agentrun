@@ -232,6 +232,14 @@ test("rows from the request's region rank first, then the rest; of a provider's 
 	}
 });
 
+test("a flat list price fills a missing price for a measured provider and never replaces a sweep price", () => {
+	const providers = [entry("flat", [SANDBOX], { usdPerHour: 3 }), entry("other", [SANDBOX], { usdPerHour: 5 })];
+	const table = [row("flat"), row("other", { usdPerHour: 2 })];
+	const { picks } = routeComputer({ kind: "sandbox", prefer: "cheap" }, everyone(providers), table, OPTIONS);
+	assert.deepEqual(picks.map((one) => [one.provider, one.why.usdPerHour]), [["other", 2], ["flat", 3]]);
+	assert.equal(table[0].usdPerHour, undefined);
+});
+
 test("a provider with no row is picked last, unmeasured, after even a slow measured one", () => {
 	const providers = ["zeta", "slow", "alpha"].map((id) => entry(id, [SANDBOX]));
 	const { picks, skipped } = routeComputer({ kind: "sandbox", prefer: "cheap", region: "us-east" }, everyone(providers), [row("slow", { bootMs: 60_000, measuredFrom: "eu-west" })], OPTIONS);

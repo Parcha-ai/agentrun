@@ -66,6 +66,7 @@
 import { createHash } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { asksSize, builtImageName, type CallerImage, callerImageKey, checkVolumes, type ComputerSettingKind, configurationOf, connectOf, type GpuSpec, type ImageSpec, imageChoice, imageChoicesOf, imageSpecDigest, imageSpecIssues, isImageSpec, ISOLATION_NEEDS, keptImageSpec, offerOf, type ProviderEntry, providerSizes, type RoutePick, type RouteRequest, type RouteRow, type RouteSetting, routeComputer, selectingImage, servingRefusals, SIZED_KINDS, type SizeFit, WORK } from "@parcha/agentrun-computer";
+import { PHONE_IN_USE } from "./computer-capacity.js";
 import { BODY_FIELDS } from "./body-fields.js";
 import { endOf, endsBefore, ExecError, type ExecRead, killExec, type ProcessCall, readExec } from "./computer-exec.js";
 import { PUSH_PREFIX } from "./computers-push.js";
@@ -653,9 +654,9 @@ function sizesOf(entry: ProviderEntry, kind: ComputerSettingKind, image: CallerI
 
 /** A pick as these routes answer it: its numbers, where and when they were measured, how many whole days before `now` that
  *  was (age_days, shown only: it never reorders or removes a pick), its last conformance pass, and why it is demoted when
- *  the sweep measured it with no pass (nulls for a provider the table has no row of); and what it offers (offersOf). */
+ *  the sweep measured it with no pass (a flat list price may be known even without a row); and what it offers (offersOf). */
 function pickOf(pick: RoutePick, offers: Json, now: Date): Json {
-  if (pick.unmeasured) return { provider: pick.provider, unmeasured: true, in_region: false, boot_ms: null, rtt_ms: null, usd_per_hour: null, measured_from: null, measured_at: null, age_days: null, conformance_passed_at: null, demoted: null, ...offers };
+  if (pick.unmeasured) return { provider: pick.provider, unmeasured: true, in_region: false, boot_ms: null, rtt_ms: null, usd_per_hour: pick.usdPerHour ?? null, measured_from: null, measured_at: null, age_days: null, conformance_passed_at: null, demoted: null, ...offers };
   const row = pick.why;
   const measured = Date.parse(row.measuredAt);
   const ageDays = Number.isFinite(measured) ? Math.max(0, Math.floor((now.getTime() - measured) / DAY_MS)) : null;
@@ -1342,17 +1343,24 @@ async function startAnswer(call: Dispatch, deps: ComputersDeps, body: Json, key:
   let candidates: { provider: string; why: Json | "named" | "volumes" }[];
   if (named === "auto") {
     const [{ picks, skipped }] = (await routeOf(call, deps, [ask.kind], ask.prefer, ask.region, ask.needs)) as [Routed];
-    if (picks.length === 0) throw new ApiError("computer_unavailable", `no provider can give a ${ask.kind} computer${needsWords(ask.needs)} here`, { details: { skipped } });
+    if (picks.length === 0) {
+      const message = skipped.some((one) => one.reason === PHONE_IN_USE) ? PHONE_IN_USE : `no provider can give a ${ask.kind} computer${needsWords(ask.needs)} here`;
+      throw new ApiError("computer_unavailable", message, { details: { skipped } });
+    }
     // Volumes are made on the provider that first mounts them: one pick alone, so no fallback makes them on another.
     candidates = picks.slice(0, ask.needs.volumes === undefined ? MAX_TRIES : 1).map((one) => ({ provider: String(one.provider), why: one }));
   } else {
-    // Named: its offer alone is checked here; whether it can run here is the run's to refuse, in its words. In a workspace
+    // Named: check the offer and a known session limit here. Other refusals are the run's to give. In a workspace
     // (a backend's tenant), only a provider of the server's held list: never an operator's paired computer (cmp-...) or
     // any other name its run would resolve on the server's own, refused before anything is made.
     const entry = (await deps.providers()).find((one) => one.id === named);
     if (!entry && workspaceNow() !== undefined) throw invalid([issue("provider", "not_an_option", `${named} is not one of this server's providers for a held computer: in a workspace one starts on a provider GET /v2/computers/providers lists alone, or on auto`)]);
     const offered = entry && attemptOf(entry, ask.kind as ComputerSettingKind, ask.needs);
     if (offered && "reason" in offered) throw new ApiError("computer_unavailable", `${named} can't give a ${ask.kind} computer${needsWords(ask.needs)}: ${offered.reason}`, { details: { provider: named, reason: offered.reason } });
+    if (entry?.ledger?.sessionLimitEnv) {
+      const ready = await deps.ready({ kind: ask.kind, provider: named });
+      if ("refused" in ready && ready.refused === PHONE_IN_USE) throw new ApiError("computer_unavailable", ready.refused, { details: { provider: named, reason: "capacity" } });
+    }
     candidates = [{ provider: named, why: home === undefined ? "named" : "volumes" }];
   }
   const first = uuidv7();

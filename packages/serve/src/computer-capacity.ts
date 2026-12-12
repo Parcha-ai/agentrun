@@ -1,6 +1,6 @@
 // A computer's create its provider refused for capacity: the computer package's code `limit` on a create, which each
 // provider maps from its vendor's own answer (Daytona's 400 "Total memory limit exceeded", a 402, 429 or 507, Agent37's
-// no_capacity). The run is told in the server's words alone, the same for every provider, and may be started again; the
+// no_capacity). The run is told in the server's words alone, including a known one-phone limit, and may be started again; the
 // vendor's words (its body, which can link the operator's own dashboard) go to the server's log with the run's id. The
 // run's end begins with its code, so a reader of the run's summary serves it as the error computer_unavailable,
 // retryable (store-view.ts errorOfRow), as a lost sandbox's end is served (computer-lost.ts).
@@ -12,6 +12,8 @@ import { asOwnWords, DOWN_ANSWERED, DOWN_UNREACHED, providerError } from "./work
 
 /** The server's words for a provider at capacity: what the run's error and its Timeline say. */
 export const CAPACITY_WORDS = "the computer provider is at capacity; try again shortly or choose another computer";
+
+export const PHONE_IN_USE = "this plan has one phone and it is in use. Try again after it is released";
 
 /** The run's error's `details.reason` for a create refused for capacity: what a client matches, not the words. */
 export const CAPACITY_REASON = "capacity";
@@ -40,9 +42,13 @@ export const isRateLimited = (error: unknown): boolean => typeof error === "obje
  *  as serve's own words (provider-error-words.ts), so a site that says a provider's failure passes it as it is. */
 export class CapacityRefused extends Error {
   override name = "CapacityRefused";
-  constructor() {
+  constructor(readonly sessionLimit?: number) {
     super(CAPACITY_WORDS);
     asOwnWords(this);
+  }
+
+  words(kind: string): string {
+    return kind === "phone" && this.sessionLimit === 1 ? PHONE_IN_USE : CAPACITY_WORDS;
   }
 }
 
@@ -62,18 +68,18 @@ export function createRefusal(error: ComputerError, runId: string, provider: str
     return new RateLimited();
   }
   log(`run ${runId}: ${provider} refused its computer's create for capacity: ${redactSecrets(error.message, secrets, Number.POSITIVE_INFINITY)}`);
-  return new CapacityRefused();
+  return new CapacityRefused(error.sessionLimit);
 }
 
 const CAPACITY_END = `${COMPUTER_UNAVAILABLE_CODE}: `;
-const CAPACITY_TAIL = `: ${CAPACITY_WORDS}.`;
+const CAPACITY_TAILS = [CAPACITY_WORDS, PHONE_IN_USE].map((words) => `: ${words}.`);
 
 /** The run's end once `label`'s `kind` computer could not be made for capacity. */
-export const capacityEnd = (label: string, kind: string): string => `${CAPACITY_END}${label} could not start a ${kind} computer${CAPACITY_TAIL}`;
+export const capacityEnd = (label: string, kind: string, refusal?: CapacityRefused): string => `${CAPACITY_END}${label} could not start a ${kind} computer: ${refusal?.words(kind) ?? CAPACITY_WORDS}.`;
 
 /** The message of a run's end in capacityEnd's words: what follows its code; undefined for any other summary. */
 export const capacityEndMessage = (summary: string | null | undefined): string | undefined =>
-  typeof summary === "string" && summary.startsWith(CAPACITY_END) && summary.endsWith(CAPACITY_TAIL) ? summary.slice(CAPACITY_END.length) : undefined;
+  typeof summary === "string" && summary.startsWith(CAPACITY_END) && CAPACITY_TAILS.some((tail) => summary.endsWith(tail)) ? summary.slice(CAPACITY_END.length) : undefined;
 
 const RATE_LIMITED_TAIL = `: ${RATE_LIMITED_WORDS}.`;
 

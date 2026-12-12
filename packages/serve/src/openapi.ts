@@ -1779,11 +1779,11 @@ const HELD_SIZES = {
 /** A pick of the router's, as GET /computers/providers answers it (computers-held.ts pickOf). */
 const HELD_PICK = closed({
   provider: { type: "string", description: "The provider's id, as GET /computers lists it." },
-  unmeasured: { type: "boolean", description: "True for a provider the measured table has no row of: ranked after every measured one, its numbers null." },
+  unmeasured: { type: "boolean", description: "True for a provider the measured table has no row of: its benchmark numbers are null, but a flat list price may be known." },
   in_region: { type: "boolean", description: "Whether it was measured in the region asked." },
   boot_ms: { type: ["number", "null"], minimum: 0, description: "How long its computer took to come up, measured." },
   rtt_ms: { type: ["number", "null"], minimum: 0, description: "A call's round trip, measured." },
-  usd_per_hour: { type: ["number", "null"], minimum: 0, description: "What an hour of its computer costs, as measured." },
+  usd_per_hour: { type: ["number", "null"], minimum: 0, description: "The measured hourly price in USD, or the flat list price if known." },
   measured_from: { type: ["string", "null"], description: "Where the numbers were measured from." },
   measured_at: { type: ["string", "null"], description: "When they were measured." },
   age_days: { type: ["integer", "null"], minimum: 0, description: "How many whole days before now, on this server's clock, they were measured. Shown only: it never reorders or removes a pick." },

@@ -91,7 +91,7 @@ export interface RouteOptions {
 export type RoutePick =
 	{ readonly provider: string; readonly setting?: RouteSetting; readonly size?: SizeFit } & (
 		| { readonly unmeasured: false; readonly inRegion: boolean; readonly why: RouteRow; readonly demoted?: string }
-		| { readonly unmeasured: true }
+		| { readonly unmeasured: true; readonly usdPerHour?: number }
 	);
 
 /** A provider not picked, and why, in one sentence. */
@@ -137,9 +137,10 @@ export function routeComputer(request: RouteRequest, candidates: RouteCandidates
 		const conformance = rows.length > 0 ? conformanceOf(request.kind, rows, sweptAt, options) : undefined;
 		const reason = candidates.ready(entry.id) ?? conformance?.stale;
 		if (reason !== undefined) skipped.push({ provider: entry.id, reason });
-		else if (rows.length === 0) unmeasured.push({ ...pick, unmeasured: true });
+		else if (rows.length === 0) unmeasured.push({ ...pick, unmeasured: true, ...(entry.usdPerHour === undefined ? {} : { usdPerHour: entry.usdPerHour }) });
 		else {
-			const why = latest(rows.filter((row) => row.measuredFrom === request.region)) ?? latest(rows)!;
+			const row = latest(rows.filter((one) => one.measuredFrom === request.region)) ?? latest(rows)!;
+			const why = row.usdPerHour === undefined && entry.usdPerHour !== undefined ? { ...row, usdPerHour: entry.usdPerHour } : row;
 			const inRegion = request.region !== undefined && why.measuredFrom === request.region;
 			if (conformance?.unpassed === undefined) measured.push({ ...pick, unmeasured: false, inRegion, why });
 			else demoted.push({ ...pick, unmeasured: false, inRegion, why, demoted: conformance.unpassed });
