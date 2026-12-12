@@ -28,7 +28,7 @@
 import { NO_SHELL_WORDS } from "../archil-settings.js";
 import { missingSettings, missingSettingsWords, type ProviderSettings } from "../computer-keys.js";
 import { hostToolDefs, type ShellPlace } from "@parcha/agentrun-kernel/kernel";
-import { asksSize, type BrowserFeatures, type BrowserFile, type BrowserSessionUsage, type BrowserSpec, type CallerImage, type ComputerClient, type ComputerSettingKind, connectOf, dialImages, dialVolumes, type GpuSpec, type Group, type HelloResult, imageChoice, imageChoicesOf, type KindCapabilities, type MountKind, type MountReadBack, type MountSpec, mountsOf, offerOf, type ProviderEntry, type Result, type SettingKindSpec, type SyncAsked, syncingClient, withConfiguredImage } from "@parcha/agentrun-computer";
+import { asksSize, type BrowserFeatures, type BrowserFile, type BrowserSessionUsage, type BrowserSpec, type CallerImage, callerImageKey, type ComputerClient, type ComputerSettingKind, connectOf, dialImages, dialVolumes, type GpuSpec, type Group, type HelloResult, imageChoice, imageChoicesOf, type KindCapabilities, type MountKind, type MountReadBack, type MountSpec, mountsOf, offerOf, type ProviderEntry, type Result, type SettingKindSpec, type SyncAsked, startingImage, syncingClient, withConfiguredImage } from "@parcha/agentrun-computer";
 
 /** A sandbox's or a desktop's size as its create takes it (ComputerSpec.cpus, ComputerSpec.memoryMb). */
 export type ComputerSize = { readonly cpus?: number; readonly memoryMb?: number };
@@ -619,6 +619,11 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
     const refused = gpuRefused(gpu, configuration.gpu, folder ? { kind: folder } : undefined, entry.label);
     if (refused?.folder) return { refused: refused.words };
     if (refused) return { refused: `${aLabel(entry.label, true)} sandbox can't have this agent's GPUs: ${refused.words}. Change the GPUs or the provider for this agent's computer in ${SETTINGS}.` };
+    // A setting that names an image its GPUs never start from (Daytona's box snapshot) is refused here, in the router's
+    // words, before the claim's spec puts the provider's own GPU image in place of one named none (gpuStartingImage).
+    const images = configuration.gpu?.images;
+    const starting = setting.image === undefined ? undefined : caller !== undefined ? callerImageKey(caller) : startingImage(entry, configuration, kind);
+    if (images !== undefined && starting !== undefined && !images.includes(starting)) return { refused: `${aLabel(entry.label, true)} sandbox can't have this agent's GPUs: a GPU computer here starts from ${images.join(" or ")} alone, not ${JSON.stringify(starting)}. Change the image or the provider for this agent's computer in ${SETTINGS}.` };
   }
 
   // Its named volumes, a sandbox's alone: only where the configuration the setting selected mounts them.
