@@ -67,6 +67,8 @@ test("the fact's reader: no store, a store that cannot be read, or another value
   const store = { settings: { get: async (key) => held.get(key), put: async (key, value) => void held.set(key, value), remove: async (key) => void held.delete(key) } };
   assert.equal(await browserNoPerson(undefined), false);
   assert.equal(await browserNoPerson({ settings: { get: async () => { throw new Error("down"); } } }), false);
+  assert.equal(await browserNoPerson({ settings: { get: () => { throw new Error("thrown at once"); } } }), false);
+  assert.equal(await browserNoPerson({}), false, "a store with no settings (a test's partial one)");
   held.set(BROWSER_NO_PERSON_KEY, { api_only: "yes" });
   assert.equal(await browserNoPerson(store), false);
   await holdBrowserNoPerson(store, true);

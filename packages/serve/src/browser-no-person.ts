@@ -23,10 +23,13 @@ export async function holdBrowserNoPerson(store: SettingsWriter, apiOnly: boolea
   else await store.settings.remove(BROWSER_NO_PERSON_KEY);
 }
 
-/** Whether the store says no person can answer a hand-over here. No store, or one that cannot be read, says nothing:
- *  the ask is taken as before. */
-export async function browserNoPerson(store: SettingsReader | undefined): Promise<boolean> {
-  if (!store) return false;
-  const held = await store.settings.get(BROWSER_NO_PERSON_KEY).catch(() => undefined);
-  return isObject(held) && held.api_only === true;
+/** Whether the store says no person can answer a hand-over here. No store, one with no settings, or one that cannot be
+ *  read says nothing: the ask is taken as before. */
+export async function browserNoPerson(store: Partial<SettingsReader> | undefined): Promise<boolean> {
+  try {
+    const held = await store?.settings?.get(BROWSER_NO_PERSON_KEY);
+    return isObject(held) && held.api_only === true;
+  } catch {
+    return false;
+  }
 }
