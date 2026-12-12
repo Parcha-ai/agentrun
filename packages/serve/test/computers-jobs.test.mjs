@@ -47,10 +47,10 @@ function processes(box, { startMs = 0 } = {}) {
   return { procs, signals };
 }
 
-/** Reads until `check` holds, every 100 ms, for at most `ms`. */
+/** Reads until `check` holds, every 100 ms, for at most `ms`; `words` may be a function, read when it never does. */
 async function until(check, words, ms = 30_000) {
   for (const end = Date.now() + ms; Date.now() < end; await new Promise((resolve) => setTimeout(resolve, 100))) if (await check()) return;
-  assert.fail(`never: ${words}`);
+  assert.fail(`never: ${typeof words === "function" ? words() : words}`);
 }
 
 test("served: a computer started with a name and limits.max_seconds says them on every answer; at its cap the runner lets it go, killing the command still running and keeping its end as the cap's; it reads and lists ended for a day, found by its name", { timeout: 120_000 }, async (t) => {
@@ -109,7 +109,10 @@ test("served: a held computer whose run is cancelled (POST /runs/{id}/cancel) wh
   const id = started.body.id;
   assert.equal((await server.api("POST", `/runs/${id}/cancel`, {})).status, 202);
   await until(async () => (await server.api("GET", `/runs/${id}`)).body.status === "cancelled", "the run ends cancelled");
-  assert.equal((await server.api("GET", `/runs/${id}`)).body.computer.held.why, "cancel");
+  // The run reads cancelled from the cancel's 202 on, before the runner writes its stopped row, and until then its hold
+  // says no why: read it until it says cancel. A run that never says it still fails, with what it last said.
+  let last;
+  await until(async () => (last = (await server.api("GET", `/runs/${id}`)).body).computer?.held?.why === "cancel", () => `the run's hold says cancel; last read: ${JSON.stringify({ status: last?.status, computer: last?.computer })}`, 10_000);
   const read = (await server.api("GET", `/computers/held/${id}`)).body;
   assert.deepEqual([read.state, read.ended_by], ["ended", "cancel"], JSON.stringify(read));
   const listed = (await server.api("GET", "/computers/held?name=cancelled-job")).body.computers;
