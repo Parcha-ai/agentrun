@@ -19,8 +19,8 @@ export function createApprovalReads(live: {
   /** The calls this run's journal had asked about and not answered when the claim first read it (askStands). */
   let standing: Promise<ReadonlySet<string>> | undefined;
 
-  function inboxAnswer(call: { readonly callId: string }): Command | undefined {
-    return inbox.find((command) => (command.kind === "approve" || command.kind === "deny") && approvalOf(command) === call.callId);
+  function inboxAnswer(callId: string): Command | undefined {
+    return inbox.find((command) => (command.kind === "approve" || command.kind === "deny") && approvalOf(command) === callId);
   }
 
   /** Whether a person approved the call `callId`, as answerOf reads it: its answer in the journal stands; else the
@@ -31,7 +31,7 @@ export function createApprovalReads(live: {
     const known = findData<AnswerData>(await entriesOf(live.gate!.journal, conversation.id, live.context), KINDS.answer, (data) => data.callId === callId);
     if (known) return known.approved;
     await (live.delivered ?? Promise.resolve());
-    return inbox.find((command) => (command.kind === "approve" || command.kind === "deny") && approvalOf(command) === callId)?.kind === "approve";
+    return inboxAnswer(callId)?.kind === "approve";
   }
 
   /** Whether a person was asked about this call and has not answered yet (an ask in the journal, no answer): its card is

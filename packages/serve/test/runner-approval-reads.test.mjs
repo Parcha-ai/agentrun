@@ -66,24 +66,23 @@ test("without a journal answer the first matching command after delivery wins", 
   assert.equal(await approvedOf("absent"), false);
 });
 
-test("an inbox lookup checks kind, approval and call ID in order and leaves the row in place", () => {
+test("an inbox lookup checks kind before reading approval and leaves the row in place", () => {
   const { live, inboxAnswer } = claim();
   const reads = [];
-  const call = { get callId() { reads.push("call"); return "a"; } };
   const row = (kind, approval) => ({
     get kind() { reads.push(kind); return kind; },
     get body() { reads.push(approval); return { approval }; },
   });
-  assert.equal(inboxAnswer(call), undefined);
+  assert.equal(inboxAnswer("a"), undefined);
   assert.deepEqual(reads, []);
   const first = row("deny", "a");
   const next = row("approve", "a");
   live.inbox.push(row("stop", "a"), row("approve", "b"), first, next);
-  assert.equal(inboxAnswer(call), first);
-  assert.deepEqual(reads, ["stop", "stop", "approve", "b", "call", "deny", "deny", "a", "call"]);
+  assert.equal(inboxAnswer("a"), first);
+  assert.deepEqual(reads, ["stop", "stop", "approve", "b", "deny", "deny", "a"]);
   assert.equal(live.inbox.length, 4);
   live.inbox.splice(2, 1);
-  assert.equal(inboxAnswer(call), next);
+  assert.equal(inboxAnswer("a"), next);
 });
 
 test("a claim shares its first unanswered set across concurrent reads and replacement passes", async () => {

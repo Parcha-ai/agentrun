@@ -4272,7 +4272,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       return "park";
     }
     for (;;) {
-      const row = inboxAnswer(call);
+      const row = inboxAnswer(call.callId);
       if (row) {
         inbox.splice(inbox.indexOf(row), 1);
         const approved = row.kind === "approve";
@@ -4316,7 +4316,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // Decided only once the claim's stored commands are with the loop (deps.delivered): pi's recovery starts tool tasks while
     // the session opens, before command() can put a person's stored deny into the inbox, and the setting must not win over it.
     await (deps.delivered ?? Promise.resolve());
-    const row = inboxAnswer(call);
+    const row = inboxAnswer(call.callId);
     if (row?.kind === "deny") return answerOf(call, price, asked);
     const conversation = await harness!.root(context);
     const data: AnswerData = { callId: call.callId, approved: true, decision: "allow", answeredAt: isoNow(), by: "setting" };
@@ -4334,7 +4334,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   async function deniedBySetting(call: PreIntentCall, asked: string): Promise<AnswerData | "park"> {
     // As allowedBySetting: decided only once the claim's stored commands are with the loop.
     await (deps.delivered ?? Promise.resolve());
-    const row = inboxAnswer(call);
+    const row = inboxAnswer(call.callId);
     if (row?.kind === "deny") return answerOf(call, null, asked);
     const conversation = await harness!.root(context);
     const answeredAt = isoNow();
