@@ -67,7 +67,7 @@ import { createHash } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { asksSize, builtImageName, type CallerImage, callerImageKey, checkVolumes, type ComputerSettingKind, configurationOf, connectOf, type GpuSpec, type ImageSpec, imageChoice, imageChoicesOf, imageSpecDigest, imageSpecIssues, isImageSpec, ISOLATION_NEEDS, keptImageSpec, offerOf, type ProviderEntry, providerSizes, type RoutePick, type RouteRequest, type RouteRow, type RouteSetting, routeComputer, selectingImage, servingRefusals, SIZED_KINDS, type SizeFit, WORK } from "@parcha/agentrun-computer";
 import { BODY_FIELDS } from "./body-fields.js";
-import { endOf, endsBefore, ExecError, type ExecRead, killExec, type ProcessCall, readExec } from "./computer-exec.js";
+import { endOf, endsBefore, ExecError, type ExecRead, killExec, type ProcessCall, readExec, WAIT_MS } from "./computer-exec.js";
 import { PUSH_PREFIX } from "./computers-push.js";
 import { type Agentless, HELD_KINDS, HOLD_MAX_MINUTES } from "./computer-held.js";
 import { ApiError, type InputIssue, invalid } from "./errors.js";
@@ -594,7 +594,7 @@ async function keepEnds(call: Dispatch, deps: ComputersDeps, runId: string, star
 /** What became of each command started on computer `runId` whose end is kept, by its release or a GET (deps.walks) or by
  *  its runner as it let the computer go at its cap or idle minutes (deps.runnerEnds): a release answer's and an ended
  *  computer's `processes`. */
-async function endsOf(deps: ComputersDeps, runId: string): Promise<Json[]> {
+async function endsOf(deps: ComputersDeps, runId: string) {
   const rows = await deps.walks.all({ prefix: execPrefix(runId) });
   const ends = new Map<string, Json>(Object.entries(await deps.runnerEnds(runId)));
   for (const row of rows) {
@@ -604,6 +604,48 @@ async function endsOf(deps: ComputersDeps, runId: string): Promise<Json[]> {
   return [...ends]
     .map(([process_id, end]) => ({ process_id, exit_code: end.exit_code ?? null, signal: end.signal ?? null, ended_by: end.ended_by ?? null }))
     .sort((a, b) => a.process_id.localeCompare(b.process_id, "en", { numeric: true }));
+}
+
+/** The background commands to follow when the server starts or its webhook comes on. A release takes their ends itself. */
+export async function startedProcesses(deps: ComputersDeps, id: string): Promise<readonly string[]> {
+  const gate = gateOf(await deps.walks.get(gateKey(id)));
+  return gate.releasing ? [] : gate.started;
+}
+
+// A broken client connection answers "gone" too (runChannelCall). A confirmed deletion is final.
+function retryWait(error: unknown): boolean {
+  if (!(error instanceof ApiError)) return false;
+  if (error.code === "unavailable") return true;
+  const failure = error.extra.details?.computer_error;
+  if (!isObject(failure)) return false;
+  return failure.code === "timeout" || failure.code === "unreachable" || failure.rateLimited === true
+    || (failure.code === "gone" && failure.goneReason !== "provider_deleted");
+}
+
+/** Wait for just the exit, without reading argv or either output stream. Once a release or cap takes over,
+ *  leave the exit to the run-end follower, which knows whether the computer killed the process. */
+export async function waitForExit(deps: ComputersDeps, run: Pick<RunRead, "run_id" | "labels">, processId: string, call: ProcessCall, listening: () => boolean) {
+  const id = run.run_id;
+  const cap = capAtOf(run.labels) ?? Infinity;
+  while (listening()) {
+    const timeoutMs = Math.min(WAIT_MS, cap - Date.now());
+    if (timeoutMs <= 0) return;
+    let answer: Json;
+    try {
+      answer = await call("process.wait", { id: processId, timeoutMs });
+    } catch (error) {
+      if (!retryWait(error)) throw error;
+      if (!listening()) return;
+      await sleep(1_000);
+      if (!listening() || Date.now() >= cap || (await deps.runOver(id)) !== false || gateOf(await deps.walks.get(gateKey(id))).releasing) return;
+      continue;
+    }
+    if (Date.now() >= cap || gateOf(await deps.walks.get(gateKey(id))).releasing) return;
+    if (answer.running === false) return {
+      id, process_id: processId, exit_code: typeof answer.exitCode === "number" ? answer.exitCode : null,
+      signal: typeof answer.signal === "string" ? answer.signal : null, ended_by: "itself",
+    };
+  }
 }
 
 /** GET /computers/held/{id}/exec/{process_id}: a command on the computer. Its end kept (keptOf: by its computer's
@@ -1407,6 +1449,22 @@ const readOf = async (call: Dispatch, deps: ComputersDeps, run: RunRead): Promis
  *  An attempt that never came up says none, even one whose provider made it a computer it never connected to (an
  *  interval proves its create, not that it was ready): its start goes on to the next provider. */
 const cameUpAndWent = (run: RunRead): boolean => isEnded(run) && run.computer?.held?.why !== undefined;
+
+/** A released computer's webhook data. Only closed provider intervals give final usage. A failed start
+ *  never held a computer, even when the provider recorded an interval. */
+export async function computerEnd(deps: ComputersDeps, run: RunRead) {
+  if (!heldStart(run) || !cameUpAndWent(run)) return;
+  const id = run.run_id;
+  const intervals = await deps.intervals(id);
+  const known = intervals.length > 0 && intervals.every((one) => one.endedAt !== null);
+  const seconds = (gpu: boolean) => Math.round(intervals.reduce((sum, one) =>
+    sum + Math.max(0, one.endedAt! - one.startedAt) * (gpu ? one.gpuCount ?? 0 : 1), 0) / 1000);
+  return {
+    released: { id, provider: run.computer?.provider ?? null, ended_by: ENDED_BY[run.computer!.held!.why!],
+      ...(known ? { gpu_seconds: seconds(true), compute_seconds: seconds(false) } : {}) },
+    processes: await endsOf(deps, id),
+  };
+}
 
 /** GET /computers/held/{id}: the computer's read. A walk's first run is stepped once first: while the walk starts, 202
  *  with where it is; once up, its computer's read (`id` the run of the provider it came up on) with `tried`; once over,

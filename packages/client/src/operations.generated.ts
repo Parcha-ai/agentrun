@@ -1776,7 +1776,7 @@ export type Features = {
   tool_permissions?: boolean;
   webhooks?: {
     routes: boolean;
-    events: Array<"run.needs_input" | "run.ended" | "trigger.failed">;
+    events: Array<"run.needs_input" | "run.ended" | "trigger.failed" | "computer.released" | "computer.process_exited">;
     signing: "standard-webhooks/v1";
     at_rest: "sealed";
     env?: boolean;
@@ -9078,7 +9078,7 @@ export type GetUsageResponse = Usage;
 export type ListWebhookDeliveriesResponse = {
   attempts: Array<{
     webhook_id: string;
-    type: "run.needs_input" | "run.ended" | "trigger.failed" | "webhook.test";
+    type: "run.needs_input" | "run.ended" | "trigger.failed" | "computer.released" | "computer.process_exited" | "webhook.test";
     at: string;
     status_code: number | null;
     latency_ms: number;
@@ -9107,7 +9107,7 @@ export type GetWebhookResponse = {
 /** Send a message of the log again, once now, under the same webhook-id and body (POST /settings/webhook/deliveries/{webhook_id}/redeliver). */
 export type RedeliverWebhookResponse = {
   webhook_id: string;
-  type: "run.needs_input" | "run.ended" | "trigger.failed" | "webhook.test";
+  type: "run.needs_input" | "run.ended" | "trigger.failed" | "computer.released" | "computer.process_exited" | "webhook.test";
   at: string;
   status_code: number | null;
   latency_ms: number;
@@ -9171,7 +9171,7 @@ export type SaveWebhookResponse = {
 /** Send a `webhook.test` message now, once, and say how it went (POST /settings/webhook/test). */
 export type TestWebhookResponse = {
   webhook_id: string;
-  type: "run.needs_input" | "run.ended" | "trigger.failed" | "webhook.test";
+  type: "run.needs_input" | "run.ended" | "trigger.failed" | "computer.released" | "computer.process_exited" | "webhook.test";
   at: string;
   status_code: number | null;
   latency_ms: number;

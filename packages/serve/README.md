@@ -4168,6 +4168,16 @@ its browser, desktop or phone, or a stopped turn) and `run.ended` when it ends
 (completed, failed or cancelled, once the run's end is written). A [schedule](#schedules) whose firing fails sends a third,
 `trigger.failed`; a server with no triggers never sends one.
 
+For a computer started with `POST /v2/computers/held` or `computers_start`, both messages use the computer's `id`.
+
+- `computer.process_exited` reports `id`, `process_id`, `exit_code`, `signal` and `ended_by` for a background command
+  started with `computers_exec`. An exit on its own says `itself`. A command killed when the computer is let go says
+  `release`, `cap` or `idle`. The exit code and signal can be null. Read the output with
+  `GET /v2/computers/held/{id}/exec/{process_id}`.
+- `computer.released` reports `id`, `provider` and `ended_by` when the computer is let go. When the provider's
+  intervals are complete, `compute_seconds` counts the time from creation to deletion and `gpu_seconds` counts
+  that time multiplied by the number of GPUs, both rounded to whole seconds.
+
 The server follows the store's run-change feed: each run that reaches its end, or that its runner lets go waiting on a
 person, is told once, in order, whichever runner wrote it, so a receiver that reads the run back on its message
 (`GET /v2/runs/{id}`) reads it as the message says. The end's time is the store's, so the row's `ended_at` and the
@@ -4189,7 +4199,7 @@ the webhook was set is never sent.
             "url": "https://agents.example.com/#/runs/…", "pending": { "kind": "question" } } }
 ```
 
-A message is thin: ids, the agent's name, the status, the title and a link to the run on the page; never a tool's
+A run message is thin: ids, the agent's name, the status, the title and a link to the run on the page; never a tool's
 arguments, an output or an input, which the API reads (`GET /v2/runs/{id}`). `agent_name` is the agent's name as the
 message is built (a rename after it is not sent again), or its id when it has none. The title is the run's own, as the store holds it: a trigger's
 run is titled from its trigger, `<Source> <name>` and the event when its source names one ("Webhook reviews:
@@ -4989,12 +4999,12 @@ runtime alternative too. Purged runs retain numeric counters but no private sour
 remain conservative alternatives to potentially overlapping source views. Otherwise an unproven remainder is
 counted in `unknown_runs` coverage rather than silently discarded or guessed as zero.
 Historical identity remains valid when learning is
-disabled or revoked. Archiving a learning profile does not disconnect its observed source. Multiple collectors
-reporting the same verified session use the copy with the largest reported total for each UTC day, then the freshest
-receipt and stable session id. Disjoint days remain included; overlapping same-day copies are never added because
-the server retains daily aggregates rather than request identities. This may leave unknown coverage when collectors
-hold disjoint requests within the same day; their aggregate intersection cannot be inferred. The selected figure
-is then a lower bound, not a complete count of that session.
+disabled or revoked. Archiving a learning profile does not disconnect its observed source. With compatible
+polling connectors, each native request contributes once to the workspace, even when collectors watch the
+same files. Later cumulative Claude Code readings update that request on its earliest reported UTC day.
+Distinct identified requests from different collectors can therefore contribute on the same day. For older
+reports that carry only aggregate counts, the server chooses the largest coherent view of a verified session
+on each day. Its coverage can be incomplete.
 Unbound observations have no native identity proof and remain distinct. Display names and project labels never
 establish identity, so an unbound collector cannot deduplicate a separately recorded run.
 
