@@ -920,7 +920,7 @@ async function namesBrowserResource(store: Store, claim: Claim, tag: string, res
 /** Held (held.ts) for one claim, on the runner: each answer the claim's own, read with the runner's seal key from the
  *  runner's own reads of the claim; every argument from the run's process is checked or ignored. `bigs`: the run's pieced
  *  writes (big-writes.ts), let go at the claim's release and, by the caller, when the run's channel ends. */
-export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, reads: ClaimReads, cut: RunnerCut, log: (line: string) => void, bigs: RunBigWrites = runBigWrites()): { held: Held; ledger: RunnerLedger; inputs(): Promise<void>; release(): Promise<void>; projectEnd?(): Promise<void> } {
+export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, reads: ClaimReads, cut: RunnerCut, log: (line: string) => void, bigs: RunBigWrites = runBigWrites()): { held: Held; ledger: RunnerLedger; inputs(): Promise<InputsPlaced>; release(): Promise<void>; projectEnd?(): Promise<void> } {
   const { claim, run, launch, revision, claimed } = reads;
   // The runner's own ledger of the paid steps it makes for the claim (runner-ledger.ts): every booking the run's process
   // hands (with a channel call, with its computer's ask) is used only behind it.
@@ -1506,8 +1506,10 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       // process starts: their hold is the server's alone. The claim's first use of its Workspace, so its open (Mode 2's
       // start sweep) comes before the run's process can write there.
       const workspace = await runWorkspace();
+      const files = filesToCopy(launch);
       // A computer held with no agent has none: nothing is written in its Workspace.
-      if (!agentless) await placeRunInputs(deps.data, claim.runId, workspace, filesToCopy(launch), messageText(launch.input), rootMade);
+      if (!agentless) await placeRunInputs(deps.data, claim.runId, workspace, files, messageText(launch.input), rootMade);
+      return inputsPlaced(launch.input, agentless ? 0 : files.length);
     }),
     release: () => projectRelease ??= (async () => {
       projectReleased = true; projectGate?.close();
@@ -1523,6 +1525,11 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     } } : {}),
   };
 }
+
+/** What a run's inputs step placed, for its step mark (step-marks.ts: counts alone): `bytes`, its input's size as JSON in
+ *  UTF-8 bytes, and `files`, how many of its uploads were copied into its Workspace. */
+export type InputsPlaced = { readonly bytes: number; readonly files: number };
+export const inputsPlaced = (input: unknown, files: number): InputsPlaced => ({ bytes: Buffer.byteLength(JSON.stringify(input ?? null) ?? "null"), files });
 
 /** `env`'s string values. */
 const stringsOf = (env: NodeJS.ProcessEnv): Record<string, string> => Object.fromEntries(Object.getOwnPropertyNames(env).flatMap((name) => (typeof env[name] === "string" ? [[name, env[name]!]] : [])));
@@ -2212,8 +2219,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           // server's alone), then given to the slot with its folders. Its Archil claim and workspace open are steps of their
           // own inside it (heldFor: claim.archil, workspace.open).
           at = stepNow();
-          await heldSide.inputs();
-          mark("runner.inputs", at);
+          const placed = await heldSide.inputs();
+          mark("runner.inputs", at, placed);
           if (isolation.kind === "uid" && slot !== undefined) {
             at = stepNow();
             await layRunFolders(isolation, deps.data, runRow.agentId, claim.runId, slot);
