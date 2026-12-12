@@ -10,6 +10,17 @@ import { fallbackFailure } from "./end-evidence.js";
 import { type EndData } from "./runner/journal-kinds.js";
 import { freeCeilingMessage, overCapMessage, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
 
+/** Whether `summary` ends a run because its computer could not be started: its provider at capacity, not reached past
+ *  its launch's tries, rate-limiting its start past the waits, or refusing it for any other reason (computer-capacity.ts).
+ *  Never a computer this server can't offer (computer-unoffered.ts) nor one lost past its recreates (computer-lost.ts),
+ *  which no later try mends. A run whose turn was cut and is resumed on a claim that met one is handed back to try again
+ *  (runner.ts computerRefusedBack), since it started that computer before. */
+export const computerStartRefused = (summary: string | null): boolean =>
+  capacityEndMessage(summary) !== undefined ||
+  unreachedEndMessage(summary) !== undefined ||
+  rateLimitedEndMessage(summary) !== undefined ||
+  (unofferedEndMessage(summary) === undefined && lostEndMessage(summary) === undefined && startRefusedEndMessage(summary) !== undefined);
+
 /** A failed run's error from its row (its own words are the summary; the store keeps no code or detail apart). A run
  *  its cap ended once its cost passed it (the kernel's overCapEnd) is code spend_cap_reached, its message the words after
  *  the code, as main served it, `limit` `usd`; one that reached its limit of requests on free models (freeCeilingEnd) is
