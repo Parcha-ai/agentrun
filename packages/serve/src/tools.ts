@@ -790,9 +790,8 @@ const browserTool: ToolEntry = {
       record: (send) => (opened ? opened.commit((tx) => recordSend(tx, send), context).then(() => undefined) : Promise.reject(new Error("the run's journal is not open"))),
       log: runLog,
     });
-    // A durable browser call has the claim ledger on its host even outside the adapter loop's booking context.
     const browser = createBrowserExtension({ provider, decisions: {
-      guardRead: (page, signal) => bookedIn(host.ledger && { ...host.ledger, call: page.callId }, () => webOf(host.env).guardRead(page, signal)),
+      guardRead: (page, signal) => webOf(host.env).guardRead(page, signal),
     }, driver: parts.driver as never, evidence: evidenceIn(work) as never, ...files, gates, handoff: hands.handoff, onSession: onSessions as never, signIns: kept !== undefined, beforeCreate: spend.opening, redact: { values: heldHere }, prices: { sessionUsdPerHour: price.usdPerHour, sessionMinimumS: price.minimumS }, onCharge: spend.onCharge, onRaceReleased: raceReleased, sends: sends.meter });
     // On the runner, every answer the browser's tools give passes the run's one redactor inside the call, so what pi stores
     // (its result record) and what the model reads hold no value the runner or the claim holds.

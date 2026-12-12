@@ -118,6 +118,12 @@ export function jevGatewayBase(env: NodeJS.ProcessEnv): string | undefined {
  *  model gateway on each run's own model key ("gateway"). TypeSafe's key, set, always wins. */
 export const jevRoute = (env: NodeJS.ProcessEnv): "typesafe" | "openrouter" | "gateway" | undefined => jevKey(env)?.route ?? (jevGatewayBase(env) ? "gateway" : undefined);
 
+/** The server's configured route for operator-paid page checks. A gateway can rank on a run key only. */
+export function pageGuardStatus(env: NodeJS.ProcessEnv) {
+  const { mode } = pageGuardFrom(env);
+  return { mode, route: !webJevOff(env) && isSet(env[JEV_KEY_ENV]) ? "direct" : "unavailable" } as const;
+}
+
 /** Where a claim's environment holds the run's own model key for Jev on the gateway route: a reader, asked at each
  *  request, never the key itself (claim-secrets.ts layJevRunKey lays it). A symbol, so no spawn, no JSON and no list of
  *  the environment's variables carries it, as the ChatGPT sign-in's reader (chatgpt-plan.ts withPlan). */
@@ -220,9 +226,10 @@ export type DecisionNeeds = { providers: readonly string[]; parallelWeb: boolean
 export function jevWebWhy(env: NodeJS.ProcessEnv, tool: "web_search" | "web_fetch" | "browser" = "web_search"): string | undefined {
   if (webJevOff(env)) return `Jev off (${WEB_JEV_OFF_ENV})`;
   const route = jevRoute(env);
-  const guards = pageGuardFrom(env).mode !== "off";
-  const guard = `Jev (${JEV_MODEL}) checks the URL and first 16,000 characters of each page read with TypeSafe${route === "gateway" ? " through the model gateway on the run's own key" : " on the server's key"}`;
-  if (tool === "browser") return guards && (route === "gateway" || route === "typesafe") ? guard : undefined;
+  const status = pageGuardStatus(env);
+  const guards = status.mode !== "off" && status.route === "direct";
+  const guard = `Jev (${JEV_MODEL}) checks the URL and first 16,000 characters of each page read with TypeSafe at the operator's expense`;
+  if (tool === "browser") return guards ? guard : undefined;
   const plain = guards ? guard : "a fetch without an objective sends TypeSafe nothing";
   if (route === "typesafe") {
     return tool === "web_search"
