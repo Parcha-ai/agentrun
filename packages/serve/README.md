@@ -6613,16 +6613,13 @@ answer, a run's input among them, is kept and replayed as it was. A record an ea
 is rewritten at the start, and the log says how many.
 
 A completed agentic run's `result` is `{output: null, final_answer}`; a completed workflow run's is
-`{output: <the workflow's output>, final_answer: null}`. A completed run whose final answer the model's own output limit
-cut also has `cut`: `{reason: "output_limit", output_tokens, message}` (`output_tokens` null when the harness reports no
-count; `message` says it, e.g. "The answer was cut at the model's output limit (32000 tokens)."). `final_answer` is then
-the text the model wrote before the cut, never with the note in it. `cut` is absent on every other run, never null; its
-`reason` is a closed set, `output_limit` alone today. An answer cut at the output the run's spend cap left still fails
-the run (`run_failed`, in the cap's words, with `details.reason` `cap_cut`, read from the answer's stop on every harness
-AgentRun caps: pi, Claude Agents, Codex, Goose and agy). An answer the model's output limit cut before it wrote any text
-(all of its output went to its reasoning) is no answer: the run fails (`run_failed`, "the model stopped at its output
-limit before finishing its answer", `details.reason` `output_limit`, failure class `limit`), never completed with nothing
-to serve, and it is not asked to go on.
+`{output: <the workflow's output>, final_answer: null}`. When an agent reaches the model's output limit, the runner can ask
+it to continue up to twice per run, in the same session and within the remaining budget. Each new request is billed
+normally. The runner joins the fragments before checking the output schema and serving `final_answer`.
+
+If the answer is still cut, the result includes `cut` with `reason: "output_limit"`, `output_tokens` for the last cut
+(null when unknown) and a message. If no text was produced, the run fails with `run_failed` and
+`details.reason: "output_limit"`. A spend cut stops immediately with `details.reason: "cap_cut"`.
 
 Every completed run's `result` also has `artifact` (`x-agentrun-serve: "artifact/1"`): `{main, embeds, problem}`, the
 deliverable a console shows first. What names it travels with the agent, never a guess from a file's name:

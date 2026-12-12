@@ -69,6 +69,15 @@ test("pi on Particle: an answer cut at the output its cap left it fails the run 
   assert.deepEqual(run.error.details, { reason: "cap_cut" }, `the cap's cut, read from the answer's stop: ${JSON.stringify(run.error)}`);
 });
 
+test("a 48k spend clamp on the raised model ends the run without a continuation", async (t) => {
+  const { api, endpoint } = await cutGateway(t);
+  const run = await ended(api, "limit-cut-48k", { max_cost_usd: 0.048 });
+  assert.equal(endpoint.bodies.length, 1);
+  const sent = endpoint.bodies[0].max_output_tokens;
+  assert.ok(sent > GATEWAY_OUTPUT && sent <= 48_000, String(sent));
+  assert.equal(run.error?.details?.reason, "cap_cut");
+});
+
 test("a $0.20 cap admits Particle, books actual usage and stops on a spend cut above 32k", async (t) => {
   const { api, endpoint } = await cutGateway(t);
   const run = await ended(api, "small-balance", { max_cost_usd: 0.20 });
