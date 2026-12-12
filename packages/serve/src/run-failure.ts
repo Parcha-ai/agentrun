@@ -6,7 +6,7 @@ import type { CapLimit } from "./cap.js";
 import { refusedEndMessage, RUNNER_REFUSED_CODE } from "./runner/presence.js";
 import { HARNESS_NOT_ALLOWED, notAllowedEndMessage } from "./harness-allow.js";
 import { codeNodeEndOf } from "./runner/code-nodes-off.js";
-import { CAP_CUT, OUTPUT_LIMIT } from "./runner/loop-contract.js";
+import { fallbackFailure } from "./end-evidence.js";
 import { type EndData } from "./runner/journal-kinds.js";
 import { freeCeilingMessage, overCapMessage, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
 
@@ -48,7 +48,5 @@ export const errorOfRow = (summary: string | null, stop?: EndData["stop"]): { co
   const codeEnd = codeNodeEndOf(summary);
   if (codeEnd !== undefined) return { code: codeEnd.code, message: codeEnd.message, retryable: false };
   if (summary !== null && contentFiltered(summary)) return { code: MODERATED, message: CONTENT_FILTER_WORDS, retryable: false };
-  // An answer cut at the model's output limit, or at the output its cap left it, as the run's end kept it (EndData.stop):
-  // `details.reason` output_limit or cap_cut.
-  return { code: "run_failed", message: summary ?? "The run failed.", retryable: false, ...(stop === OUTPUT_LIMIT || stop === CAP_CUT ? { details: { reason: stop } } : {}) };
+  return fallbackFailure(summary, stop);
 };
