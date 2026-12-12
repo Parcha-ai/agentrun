@@ -108,7 +108,7 @@ const someoneWrote = (entries: readonly EntryRecord[]): boolean => {
 };
 import { failureOf } from "./failure-of.js";
 import { type AlsoRow, type Claim, ClaimRefused, type Command, type CommandOutcome, deniedText, type EndOfRunAnswer, type EndRepair, type EndOfRunKept, type EndOfRunTurn, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, CAP_CUT, CONTINUE_WORDS, NO_ANSWER_WORDS, noAnswerEnd, noteOf, OUTPUT_LIMIT, RELEASE_MARGIN_MS, releaseBoundMs, stopEnd, type StopReason } from "./loop-contract.js";
-import { LoopStop } from "./loop/loop-stop.js";
+import { createStopControl } from "./loop/stop.js";
 import { type AskOptions, jobEndEntry, jobEndKept, keepJobEnd, lookBackAtOpen, lookBackSteps, reflectionOpen, replayCliAsk } from "./loop/look-back.js";
 import { carriedRecordCut, type HeldRedact, mustHold, requestCut } from "./redact.js";
 import { deniedText as setToDenyText, ENDED_WHILE_WAITING, refusedText, STOPPED_WHILE_WAITING } from "../refusal-words.js";
@@ -1226,37 +1226,22 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   const isoNow = () => new Date(now()).toISOString();
   const inbox: Command[] = [];
   let wakeInbox: () => void = () => {};
-  const loopStop = new LoopStop("escalate");
+  /** Each end's cut not yet come (endCut), set again when the close's window becomes known. */
+  const endCuts = new Set<() => void>();
+  const stopControl = createStopControl({
+    get heldNow() { return heldNow; },
+    get gate() { return gate; },
+    get releaseRearm() { return releaseRearm; },
+    endCuts,
+    holdForRelease: () => holdForRelease(),
+    wakeInbox: () => wakeInbox(),
+  });
+  const { loopStop, stopping, heldCut, stopAbort, keeps, shutDown, leftForNextClaim } = stopControl;
   /** An error's text as the run's end, its row or the runner's log may say it: cut of every secret the runner holds
    *  (LoopDeps.redact), since a provider's or a computer's error may echo one. */
   const said = (error: unknown): string => {
     const text = (error as Error)?.message ?? String(error);
     return deps.redact(text);
-  };
-  let stopped: () => void = () => {};
-  const stopping = new Promise<void>((resolve) => (stopped = resolve));
-  /** Whether the run's first stop kept its computer (keeps), as the runner was told when it chose to go on handing the
-   *  run's rows on: a stop that came before the hold was up (the computer still coming up) did not, so its end lets the
-   *  computer go, never waiting for a release no row can bring. */
-  let keptAtStop = false;
-  const keeps = (reason: StopReason): boolean => reason.kind === "command" && !reason.cancel && heldNow !== undefined && heldNow.state() !== "released" && !gate?.sealed;
-  let cutHeld: () => void = () => {};
-  const heldCut = new Promise<void>((resolve) => (cutHeld = resolve));
-  /** Aborted by any stop of the run (AdapterRun.stopped, with the claim's signal): a host tool call in flight (a CLI's door
-   *  call among them, whose own request signal its CLI may never abort) is cut with it, as pi's own abort cuts pi's calls.
-   *  stop() aborts it first, with the stop's Interrupted, so the reason a cut call reads is the stop's. */
-  const stopAbort = new AbortController();
-  void stopping.then(() => stopAbort.abort(new Error("the run was stopped")));
-  /** The loop was stopped for its runner's shutdown (first, or after a person's stop): the runner still holds the claim
-   *  until the loop ends, though its close seals the journal and aborts the claim's signal at once. */
-  const shutDown = (): boolean => loopStop.snapshot.reason?.kind === "shutdown" || loopStop.snapshot.escalation?.kind === "shutdown";
-  /** The loop was stopped where the run resumes (a shutdown or a lost claim, not a person's stop): what is left of the
-   *  run's turn is the next claim's. pi's requests are not sent from then on (unsentWhile): a task pi runs after the stop
-   *  (the turn's recovery, which a tool host's release drain sets running) would find the session's model proxy closing
-   *  under it, and its failure would be written as the turn's answer. */
-  const leftForNextClaim = (): boolean => {
-    const { reason } = loopStop.snapshot;
-    return reason !== undefined && reason.kind !== "command";
   };
   /** The claim's signal as the run's ledger reads it (its sessions' context): aborted with the claim's, but for a
    *  shutdown's, so the ledger still books a tool host's release under the claim (releaseHost); the claim's fence refuses
@@ -1305,8 +1290,6 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   /** While the tool hosts' release runs: sets its cut again by its bound and LoopDeps.releaseBy as they read now (a
    *  shutdown that comes while it runs, its close's window then known). */
   let releaseRearm: (() => void) | undefined;
-  /** Each end's cut not yet come (endCut), set again when the close's window becomes known. */
-  const endCuts = new Set<() => void>();
   /** A cut for the run's end's computer calls (AdapterRun.endCut), from now: at the close's releaseBy (its window less
    *  its reserve, the point the tool hosts' release is cut by), or with no close the release's bound from now
    *  (releaseBoundMs). A shutdown or a close that comes while the end runs sets it again by the window (stop, closing), as it does
@@ -5416,7 +5399,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // computer's release after it, wait for the owner's release or the hold's lapse, the owner's calls still answered.
     // A cancel, a lost claim or a shutdown meanwhile ends the wait; a cancel's end is then the run's, taking both rows.
     const stop = loopStop.snapshot.reason;
-    if (stop?.kind === "command" && keptAtStop && take.includes(stop.commandId) && heldNow && heldNow.state() !== "released" && !theGate.sealed) {
+    if (stop?.kind === "command" && stopControl.keptAtStop && take.includes(stop.commandId) && heldNow && heldNow.state() !== "released" && !theGate.sealed) {
       const aborted = new Promise<void>((resolve) => (deps.signal.aborted ? resolve() : deps.signal.addEventListener("abort", () => resolve(), { once: true })));
       handingBack = true;
       await heldNow.heldAtEnd(Promise.race([heldCut, aborted, on.closed]), heldWords.stopped(heldNow.minutes));
@@ -5538,7 +5521,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   return {
     start(claim) {
       const finished = observation.traced(claim);
-      loopStop.move({ type: "attach", settled: finished });
+      stopControl.move({ type: "attach", settled: finished });
       return finished;
     },
     async command(command) {
@@ -5587,34 +5570,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     },
     keepsComputer: keeps,
     async stop(reason) {
-      // The runner asked keepsComputer right before this call: the first stop's answer is the one its end keeps to.
-      if (loopStop.snapshot.reason === undefined) keptAtStop = keeps(reason);
-      const before = loopStop.snapshot;
-      loopStop.move({ type: "stop", reason });
-      // Only the first escalation decides the end in writeEnd. Every later distinct cancel, loss or shutdown
-      // still cuts the held wait, even when the escalation is already set.
-      const cutsHold = before.escalation
-        ? reason !== before.reason && (reason.kind !== "command" || reason.cancel)
-        : loopStop.snapshot.escalation !== undefined;
-      if (cutsHold) cutHeld();
-      if (reason.kind === "shutdown") holdForRelease();
-      if (reason.kind !== "command") gate?.seal(new Interrupted(reason.kind));
-      // A release under way takes the close's window as its cut from now (releaseHost), and so does an end under way
-      // (endCut).
-      if (reason.kind === "shutdown") {
-        releaseRearm?.();
-        for (const arm of endCuts) arm();
-      }
-      stopped();
-      stopAbort.abort(new Interrupted(reason.kind));
-      wakeInbox();
+      stopControl.move({ type: "stop", reason });
       await loopStop.snapshot.settled?.catch(() => undefined);
     },
     closing() {
-      // A release under way takes the close's window as its cut from now, its stop left as it was (releaseHost), and so
-      // does an end under way (endCut).
-      releaseRearm?.();
-      for (const arm of endCuts) arm();
+      stopControl.move({ type: "closing" });
     },
   };
 }
