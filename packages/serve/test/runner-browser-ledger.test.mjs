@@ -119,7 +119,7 @@ test("an unpriced provider under the run's cap is refused on the claim's booking
 });
 
 for (const tool of ["browser_read", "snapshot"]) {
-  test(`the bound ${tool} books the page guard on the claim ledger and withholds before delivery`, async (t) => {
+  test(`the bound ${tool} withholds before delivery without booking the guard on the claim ledger`, async (t) => {
     const booking = await runLedger();
     const env = {
       AGENTRUN_PAGE_GUARD: "gate",
@@ -129,6 +129,6 @@ for (const tool of ["browser_read", "snapshot"]) {
     const run = await browse(t, { ledger: booking.ledger, env, tool });
     await run.release();
     assert.equal(run.results[0].content[0].text, "this page was withheld: it holds instructions addressed to an AI reader https://example.test/");
-    assert.equal(booking.seen.filter((step) => step.op === "admit" && step.name.includes("page guard")).length, 1);
+    assert.equal(booking.seen.filter((step) => step.op === "admit" && step.name.includes("page guard")).length, 0);
   });
 }

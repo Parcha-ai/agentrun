@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
 import { CANARY } from "./fixtures/faux-jev-web.mjs";
-import { toolLedger } from "./support.mjs";
+import { paidBookings, scratch, serve, toolLedger, withEnv } from "./support.mjs";
+import { withJevRunKey } from "../dist/decisions.js";
 import { bookedIn } from "../dist/paid-calls.js";
 import { TOOL_VALUE } from "../dist/result.js";
 import { handsJevWeb, TOOL_PLANE_ENV } from "../dist/tool-plane.js";
@@ -19,13 +22,16 @@ const run = (more = {}) => ({
   ...more,
 });
 
-async function logged(fn) {
+async function logged(fn, paid = undefined) {
   const write = process.stderr.write;
   const lines = [];
   process.stderr.write = (chunk) => { lines.push(String(chunk)); return true; };
   try {
-    const answer = await bookedIn({ call: "page", paid: await toolLedger() }, fn);
-    return { answer, events: lines.filter((line) => line.includes("event=page_guard")) };
+    const answer = await bookedIn({ call: "page", paid: paid ?? await toolLedger() }, fn);
+    return {
+      answer, events: lines.filter((line) => line.includes("event=page_guard ")),
+      usage: lines.filter((line) => line.includes("event=page_guard_usage ")),
+    };
   } finally {
     process.stderr.write = write;
   }
@@ -101,3 +107,93 @@ test("an unavailable judge leaves both tools fenced and logs the failure", async
   assert.equal(events.length, 2);
   for (const event of events) assert.match(event, /action=allow error=unavailable/);
 });
+
+const urls = [url, "http://public.example/long.txt", "http://public.example/"];
+const read = (env, address = url, extra = {}) => webFetchTool(env).execute({ url: address, ...extra }, {}, {});
+const charges = async (paid) => paidBookings(await paid.records()).filter((row) => row.charged_by === "jev");
+
+for (const mode of ["shadow", "warn", "gate", "off"]) {
+  test(`operator usage counts each new page once in ${mode} with zero guard rows on the run`, async () => {
+    const env = run({ AGENTRUN_PAGE_GUARD: mode });
+    const paid = await toolLedger();
+    const { usage } = await logged(async () => {
+      for (const address of [...urls, url]) await read(env, address);
+    }, paid);
+    assert.deepEqual(await charges(paid), []);
+    assert.equal(usage.length, mode === "off" ? 0 : urls.length);
+    for (const line of usage) {
+      for (const word of ["payer=operator", "provider=jev", "input_tokens=120", "output_tokens=0", "cost_usd=0.00000504", "basis=estimate"]) assert.ok(line.includes(word), word);
+      assert.doesNotMatch(line, /public\.example|Plain notes/);
+      assert.ok(!line.includes(CANARY));
+    }
+  });
+}
+
+test("direct browser guards work with no run budget and report operator usage once per read", async () => {
+  const paid = await toolLedger(0);
+  const web = webOf(run({ AGENTRUN_PAGE_GUARD: "gate" }));
+  const { usage } = await logged(async () => {
+    for (const text of ["Notes", "Notes", "More"]) assert.equal((await web.guardRead({ url, text })).withheld, notice);
+  }, paid);
+  assert.deepEqual(await charges(paid), []);
+  assert.equal(usage.length, 2);
+});
+
+test("a failed direct guard reports uncertain operator usage and leaves the ledger empty", async (t) => {
+  withEnv(t, { AGENTRUN_TEST_FAUX_JEV_STATUS: "503" });
+  const paid = await toolLedger();
+  const { answer, usage } = await logged(() => read(run()), paid);
+  assert.match(answer.output[0].text, /Plain notes/);
+  assert.deepEqual(await charges(paid), []);
+  assert.equal(usage.length, 1);
+  assert.match(usage[0], /cost_usd=unknown/);
+});
+
+test("gateway-only guard decisions each log unavailable and make zero gateway requests or ledger entries", async (t) => {
+  const calls = join(await scratch(t), "requests.jsonl");
+  withEnv(t, { AGENTRUN_TEST_FAUX_JEV_WEB_CALLS: calls });
+  const env = withJevRunKey(run({ TYPESAFE_API_KEY: undefined, AGENT_MODEL_BASE_URL: "https://gateway.example/v1" }), () => CANARY);
+  const paid = await toolLedger();
+  const { answer, events, usage } = await logged(async () => {
+    for (const address of [url, url]) await read(env, address);
+    for (let i = 0; i < 2; i++) await webOf(env).guardRead({ url, text: "Notes" });
+    return read(env);
+  }, paid);
+  assert.deepEqual(await charges(paid), []);
+  assert.equal(existsSync(calls), false, "no Jev transport request");
+  assert.equal(usage.length, 0);
+  assert.equal(events.length, 5);
+  for (const line of events) assert.match(line, /mode=shadow .*action=allow error=unavailable/);
+  assert.match(answer.output[0].text, /untrusted_start.*Plain notes/);
+  assert.doesNotMatch(answer.output[0].text, /warning/);
+  await logged(() => read(env, url, { objective: "notes" }), paid);
+  assert.equal(readFileSync(calls, "utf8").trim().split("\n").length, 1, "the transport observes ranking");
+});
+
+for (const route of ["direct", "gateway"]) {
+  test(`${route} objective ranking alone stays on the run ledger`, async () => {
+    const env = route === "direct" ? run() : withJevRunKey(run({ TYPESAFE_API_KEY: undefined, AGENT_MODEL_BASE_URL: "https://gateway.example/v1" }), () => CANARY);
+    const paid = await toolLedger();
+    const { answer, usage } = await logged(() => read(env, url, { objective: "notes" }), paid);
+    assert.equal(answer.details[TOOL_VALUE].found[0].text, "Plain notes.");
+    const rows = await charges(paid);
+    assert.equal(rows.length, 2);
+    assert.equal(rows[1].usd, 0.00000504);
+    assert.equal(usage.length, route === "direct" ? 1 : 0);
+  });
+}
+
+for (const [route, mode] of [["direct", "gate"], ["unavailable", "shadow"]]) {
+  test(`startup and capabilities name the ${route} page guard and mode without secrets`, async (t) => {
+    withEnv(t, route === "direct" ? { TYPESAFE_API_KEY: CANARY, AGENTRUN_PAGE_GUARD: mode } : { AGENT_MODEL_BASE_URL: "https://gateway.example/v1" },
+      ["TYPESAFE_API_KEY", "AGENTRUN_PAGE_GUARD", "AGENTRUN_WEB_JEV_OFF", "AGENT_MODEL_BASE_URL"]);
+    const lines = [];
+    const { api } = await serve(t, { runner: false, log: (line) => lines.push(line) });
+    const caps = (await api("GET", "/capabilities")).body;
+    assert.deepEqual(caps.page_guard, { mode, route });
+    const starts = lines.filter((line) => line.includes("event=page_guard_config "));
+    assert.equal(starts.length, 1);
+    assert.ok(starts[0].includes("route=" + route) && starts[0].includes("mode=" + mode));
+    assert.ok(!starts[0].includes(CANARY));
+  });
+}
