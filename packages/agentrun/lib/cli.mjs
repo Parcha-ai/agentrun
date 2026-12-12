@@ -828,17 +828,27 @@ async function attached(client, body, type, files, seed) {
   });
   const ids = [...(object.file_ids ?? [])];
   for (const [i, { file, name, bytes }] of read.entries()) {
-    const sha256 = createHash("sha256").update(bytes).digest("hex");
-    const query = new URLSearchParams({ path: name, sha256 });
-    const headers = seed === undefined ? {} : { [IDEMPOTENCY_KEY]: `attach-${createHash("sha256").update(`${seed}\n${i}\n${sha256}`).digest("hex")}` };
-    const up = await request(client, { method: "POST", path: `/files?${query}`, headers, body: bytes, type: "application/octet-stream" });
+    const up = await uploaded(client, name, bytes, seed, i);
     if (up.code !== undefined) return client.io.stderr.write(`--attach ${file} was not uploaded; no run was started.\n`), { code: up.code };
-    // The answer is the file as reserved and where its bytes go ({file, upload}); one-step, its bytes already arrived.
-    const id = jsonOf(up.bytes)?.value?.file?.file_id;
-    if (typeof id !== "string" || !id) return client.io.stderr.write(`--attach ${file}: the server's answer names no file_id; no run was started.\n`), { code: 1 };
-    ids.push(id);
+    if (up.id === undefined) return client.io.stderr.write(`--attach ${file}: the server's answer names no file_id; no run was started.\n`), { code: 1 };
+    ids.push(up.id);
   }
   return { body: JSON.stringify({ ...object, file_ids: ids }) };
+}
+
+/** `bytes` uploaded in one request as the file `name` (POST /files?path=NAME&sha256=HASH). With `seed`, its
+ *  Idempotency-Key is a hash of the seed, its place `i` among the command's files and its bytes' sha256 (attached's
+ *  rule), so the same command sent again uploads it once. `{ id }`, its file_id; `{}` when the answer names none;
+ *  `{ code }` once it was refused, its error on stderr. team run uploads its results with it too (team.mjs). */
+async function uploaded(client, name, bytes, seed, i = 0) {
+  const sha256 = createHash("sha256").update(bytes).digest("hex");
+  const query = new URLSearchParams({ path: name, sha256 });
+  const headers = seed === undefined ? {} : { [IDEMPOTENCY_KEY]: `attach-${createHash("sha256").update(`${seed}\n${i}\n${sha256}`).digest("hex")}` };
+  const up = await request(client, { method: "POST", path: `/files?${query}`, headers, body: bytes, type: "application/octet-stream" });
+  if (up.code !== undefined) return { code: up.code };
+  // The answer is the file as reserved and where its bytes go ({file, upload}); one-step, its bytes already arrived.
+  const id = jsonOf(up.bytes)?.value?.file?.file_id;
+  return typeof id === "string" && id ? { id } : {};
 }
 
 /** `fs ls`: the answer as `send` prints it; and when the server's list stopped short (`truncated`: past 2,000 files, or
@@ -1000,7 +1010,9 @@ async function local(entry, argv, env, io) {
   // An entry whose arguments a flag can stand in for (`harness install --recipe FILE`) takes none too; its run checks.
   // An entry that passes its trailing arguments to a program of its own (`codex -- ARGS`) takes any number.
   if (!entry.restArgs && args.length !== count && !(entry.argsOptional && args.length === 0)) throw usageError(`${helpOf(entry, entry.help)}\n\n${usageOf(entry)} takes ${count || "no"} argument${count === 1 ? "" : "s"}, given ${args.length}.`);
-  const cli = { fail: (code, message) => new Exit(code, message), baseOf, targetOf, localToken, clientOf, request, privateFile, alive, BAD_HEADER };
+  // startAndWait, keyedStart and uploaded are `runs start` (with --wait or not) and --attach's upload, for a command that
+  // starts runs of its own (team run): the same paths, never a copy of them.
+  const cli = { fail: (code, message) => new Exit(code, message), baseOf, targetOf, localToken, clientOf, request, privateFile, alive, BAD_HEADER, startAndWait, keyedStart, uploaded };
   return entry.run({ values, args, env, io, cli });
 }
 
