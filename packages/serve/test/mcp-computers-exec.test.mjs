@@ -14,7 +14,7 @@ import Ajv2020 from "ajv/dist/2020.js";
 import { claimSeam, heldServer, tableNow } from "./computers-held-fixture.mjs";
 import { scratch, serve } from "./support.mjs";
 
-const { computerTools, EXEC_TASKS } = await import("../dist/mcp-computers.js");
+const { computerTools, EXEC_TASKS, START_TASKS } = await import("../dist/mcp-computers.js");
 const { EXEC_TAIL, WAIT_MS } = await import("../dist/computer-exec.js");
 const { tasksExtension } = await import("../dist/mcp-tasks.js");
 const { MAX_TEXT } = await import("../dist/mcp-tool.js");
@@ -37,7 +37,7 @@ const acked = (result) => assert.deepEqual(Object.keys(result).filter((key) => k
 /** A 2026-07-28 caller of the endpoint with these client capabilities (the extension declared by default). */
 function caller(server, capabilities = DECLARES) {
   let id = 0;
-  const post = async (method, params = {}) => {
+  const post = async (method, params = {}, expectedStatus = 200) => {
     const named = method === "tools/call" ? params.name : method.startsWith("tasks/") ? params.taskId : undefined;
     const res = await fetch(`${server.baseUrl}/mcp`, {
       method: "POST",
@@ -48,7 +48,7 @@ function caller(server, capabilities = DECLARES) {
       body: JSON.stringify({ jsonrpc: "2.0", id: ++id, method, params: { ...params, _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": capabilities } } }),
     });
     const text = await res.text();
-    assert.equal(res.status, 200, `${method}: ${text}`);
+    assert.equal(res.status, expectedStatus, `${method}: ${text}`);
     return JSON.parse(text);
   };
   const result = async (method, params, shape) => {
@@ -82,23 +82,30 @@ for (const fails of [false, true]) {
     });
     const mcp = caller(server);
     const args = { kind: "desktop", idempotency_key: "slow", ...(fails ? { provider: "faux-dial" } : {}) };
+    const { tools } = await mcp.result("tools/list");
+    const schemaOf = (name) => ajv.compile(tools.find((one) => one.name === name).outputSchema);
+    const valid = schemaOf("computers_start");
     const start = await mcp.tool("computers_start", args);
     const { taskId } = start;
     try {
       holds("CreateTaskResult", start);
       assert.equal(start.status, "working");
       const listed = (await mcp.tool("computers_list", {})).structuredContent;
+      assert.ok(schemaOf("computers_list")(listed), JSON.stringify(listed));
       assert.equal(taskId, `start:${listed.computers[0].id}`);
+      const plain = await caller(server, {}).tool("computers_start", args);
+      assert.ok(valid(plain.structuredContent), JSON.stringify(valid.errors));
+      assert.deepEqual([plain.resultType, plain.structuredContent.state, plain.structuredContent.idempotency_key], ["complete", "starting", "slow"]);
+      acked(await mcp.result("tasks/update", { taskId, inputResponses: {} }, "UpdateTaskResult"));
       const working = await mcp.result("tasks/get", { taskId }, "GetTaskResult");
       assert.deepEqual([working.status, working.createdAt], ["working", start.createdAt]);
-      assert.equal((await caller(server, {}).post("tasks/get", { taskId })).error.code, -32021);
+      assert.equal((await caller(server, {}).post("tasks/get", { taskId }, 400)).error.code, -32021);
     } finally {
       gate.resolve();
     }
     const done = await mcp.until(taskId, ["completed"]);
     assert.equal(done.createdAt, start.createdAt);
     const value = done.result.structuredContent;
-    const valid = ajv.compile(computerTools().find((one) => one.name === "computers_start").outputSchema);
     assert.ok(valid(value), JSON.stringify(valid.errors));
     assert.deepEqual(JSON.parse(done.result.content[0].text), value);
     if (fails) {
@@ -109,6 +116,7 @@ for (const fails of [false, true]) {
     assert.equal(done.result.isError, undefined);
     assert.equal(value.provider, "faux-desktop");
     assert.notEqual(taskId, `start:${value.id}`, "use the provider that came up");
+    acked(await mcp.result("tasks/cancel", { taskId }, "CancelTaskResult"));
     const replay = await mcp.tool("computers_start", args);
     assert.equal(replay.resultType, "complete", "an immediate answer stays inline");
     assert.deepEqual({ ...value, age_s: replay.structuredContent.age_s }, replay.structuredContent);
@@ -116,6 +124,25 @@ for (const fails of [false, true]) {
     await mcp.tool("computers_release", { id: value.id });
   });
 }
+
+test("cancelling a pending start releases its first run, and an unknown start is never released", async () => {
+  const first = "01234567-89ab-7cde-8fab-0123456789ab";
+  const taskId = `start:${first}`;
+  const calls = [];
+  const context = {
+    call: async ({ method, path }) => {
+      calls.push([method, path]);
+      const status = path.endsWith(first) ? (method === "GET" ? 202 : 200) : 404;
+      return { status, bytes: Buffer.from(JSON.stringify({ id: first, state: "starting", provider: "fake" })) };
+    },
+  };
+  const extension = tasksExtension(new Map([["start", START_TASKS]]));
+  assert.deepEqual(await extension.answer("tasks/cancel", { taskId }, context, DECLARES), { result: {} });
+  assert.deepEqual(calls, [["GET", `/computers/held/${first}`], ["DELETE", `/computers/held/${first}`]]);
+  const missing = await extension.answer("tasks/cancel", { taskId: taskId.slice(0, -1) + "c" }, context, DECLARES);
+  assert.equal(missing.error.code, -32602);
+  assert.equal(calls.at(-1)[0], "GET");
+});
 
 /** A fake process on `box`, as process.start, process.list, process.read and process.signal answer it: `state` is
  *  changed by the test, and a KILL ends it, killed. */
