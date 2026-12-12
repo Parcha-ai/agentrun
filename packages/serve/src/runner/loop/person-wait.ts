@@ -2,10 +2,63 @@ import type { Context } from "@earendil-works/chord/context";
 import type { Conversation, Harness } from "@earendil-works/pi-durable";
 import type { AdapterSession } from "@parcha/agentrun-kernel";
 import { ASK_PERSON_WAITING, KINDS } from "../journal-kinds.js";
-import { entriesOf, type Gate, writesEntry } from "../loop.js";
+import type { LoopEnd } from "../loop-contract.js";
+import { entriesOf, type Gate, settleRace, writesEntry } from "../loop.js";
 import { answersQuestion, holdsQuestion, questionWait } from "../wait-cause.js";
 import { type Placement, waitForPlacement } from "./claim-turn.js";
 import type { TurnEnd } from "./turn-messages.js";
+
+/** What a CLI's request held at a cut turn (TurnCut) is refused with: the turn ended at the person's question. */
+const TURN_CUT_AT_QUESTION = "the turn ended at its question to the person";
+
+/** A CLI's turn cut at a turn-ending host tool's call (ask_person; timeline endsTurn). pi ends its turn on the tool's
+ *  control.terminate; a CLI hands the tool's answer to its model and goes on. So once the call's end is on the record
+ *  (arm), the CLI's next request of its main model is held, never admitted or booked, and asks for the cut: the CLI has
+ *  the answer by then, so the loop stops the turn there and reads it as ended on the question, as pi's is (the run parks
+ *  on the person, or waits for them in its claim). While armed, what the model says is not on the record: pi's turn says
+ *  nothing after the call either. Another call after it (one answer's several calls) disarms it, and the turn goes on, as
+ *  pi's does when not every call of a round ends it. */
+interface TurnCut {
+  /** The turn-ending call `callId` ended on the record: the next main request cuts the turn. */
+  arm(callId: string): void;
+  /** Another call came after it: the turn goes on. */
+  disarm(): void;
+  readonly armed: boolean;
+  /** A main request while armed: held until the cut is done, then refused (TURN_CUT_AT_QUESTION). Asks for the cut. */
+  hold(): Promise<never>;
+  /** Resolves once a held request asks for the cut. */
+  readonly asked: Promise<void>;
+  /** The cut is done, or the turn ended without one: held requests refused, and the cut unarmed for the next turn. */
+  done(): void;
+}
+
+function turnCut(): TurnCut {
+  let armedAt: string | undefined;
+  let ask!: () => void;
+  let asked = new Promise<void>((resolve) => (ask = resolve));
+  const held: ((error: Error) => void)[] = [];
+  return {
+    arm: (callId) => void (armedAt = callId),
+    disarm: () => void (armedAt = undefined),
+    get armed() {
+      return armedAt !== undefined;
+    },
+    hold() {
+      ask();
+      return new Promise<never>((_, reject) => held.push(reject));
+    },
+    get asked() {
+      return asked;
+    },
+    done() {
+      armedAt = undefined;
+      for (const reject of held.splice(0)) reject(new Error(TURN_CUT_AT_QUESTION));
+      asked = new Promise<void>((resolve) => (ask = resolve));
+    },
+  };
+}
+
+export { turnCut };
 
 /** A tool host's hold while the run waits in its claim on the person's answer (HostLifecycle.personWait): the person's
  *  time it holds goes with drop(), once the answer comes or the run ends or parks; `lapsed` settles, in words, when the
@@ -30,11 +83,14 @@ export function createPersonWait(live: {
   endWaitNow: (() => void) | undefined;
   now(): number;
   said(error: unknown): string;
+  readonly askCut: TurnCut;
+  readonly closeParkAdmission: (gate: Gate) => void;
+  parkClaim(on: Harness, gate: Gate, cause: "answer"): Promise<LoopEnd>;
   parkingOnAsk(): undefined;
   takeIdle(): { requestId: string; placed: Promise<boolean> } | undefined;
   turnOfRequest(on: Harness, conversation: Conversation, requestId: string): Promise<TurnEnd>;
 }) {
-  const { options, now, said, parkingOnAsk, takeIdle, turnOfRequest } = live;
+  const { options, now, said, parkingOnAsk, takeIdle, turnOfRequest, parkClaim } = live;
   /** The tool hosts' holds while the run waits in its claim on the person's answer (HostLifecycle.personWait): dropped
    *  once the wait is over, whichever way it ends. */
   const waitHolds: PersonWait[] = [];
@@ -54,6 +110,46 @@ export function createPersonWait(live: {
       }
     }
   };
+
+  /** The run parks on its question to the person (ask_person ended its turn), nothing open for them meanwhile: a
+   *  KINDS.personAsked entry naming that call carries the run patch to "parked" (as the cap park commits its pause on a
+   *  budget entry), so the runner leaves it for the person's message and never claims it again with nothing to answer; the
+   *  reader passes the entry over, and input_required with its question is the view's to read (the same
+   *  endedOnTurnEndingTool rule, over the ask_person call pi wrote). First write wins, so a second claim finding it does
+   *  not write it again. Then the cap park's move: the claim released, nothing more booked. The person's reply arrives as
+   *  the run's next user message and resumes it on the next claim, as on main: the ask_person tool result stays what pi
+   *  wrote, so nothing is re-asked or re-billed. The summary is plain words, never the question. */
+  async function parkOnAsk(on: Harness, conversation: Conversation, theGate: Gate, callId: string): Promise<LoopEnd> {
+    parkingOnAsk();
+    live.closeParkAdmission(theGate);
+    const parkedAt = theGate.expect(writesEntry(KINDS.personAsked, (entry) => entry.callId === callId), { run: { state: "parked", summary: ASK_PERSON_WAITING } });
+    parkedAt.catch(() => undefined);
+    await on.commit((tx) => tx.appendEntry(conversation.id, { kind: KINDS.personAsked, data: { callId } }), live.context);
+    await parkedAt;
+    return parkClaim(on, theGate, "answer");
+  }
+
+  /** A CLI's turn cut at its question to the person (TurnCut): its request after the question held, the turn is stopped
+   *  (interrupt), the held request refused once the stop is under way, and the turn the session still reads open settled,
+   *  as a host done with a stopped turn settles it. The turn reads completed, ended on the question, as pi's does. Bounded
+   *  as a stop is: a turn that does not settle in time fails the run in words. */
+  async function cutAtQuestion(theSession: AdapterSession, turn: Promise<unknown>, settleMs: number): Promise<TurnEnd> {
+    const settling = (async () => {
+      const stopped = theSession.interrupt().catch(() => {});
+      live.askCut.done();
+      await stopped;
+      await turn.catch(() => undefined);
+      if (theSession.state === "open_turn") await theSession.settleOpenTurn();
+      return true as const;
+    })().catch((error: unknown) => {
+      console.warn(`[runner] the turn cut at its question did not settle: ${said(error)}`);
+      return false as const;
+    });
+    const { race, timer } = settleRace(settling, settleMs);
+    const settled = await race;
+    clearTimeout(timer);
+    return settled ? { status: "completed" } : { status: "failed", error: `the turn did not stop at its question to the person within ${settleMs / 1000} s` };
+  }
 
   /** The row's waiting summary of a wait in the claim, gone: its answer came by a way whose commit did not clear it. */
   async function notWaiting(on: Harness, theGate: Gate, conversation: Conversation, callId: string): Promise<void> {
@@ -170,5 +266,5 @@ export function createPersonWait(live: {
     return { next };
   }
 
-  return { endWait, waitInClaim };
+  return { endWait, waitInClaim, parkOnAsk, cutAtQuestion };
 }

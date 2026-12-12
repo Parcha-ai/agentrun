@@ -21,10 +21,10 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import { type Conversation, type ConversationId, type ConversationRetryPolicy, type ConversationStreamOptions, createRegistry, type EntryId, type EntryRecord, Harness, LiveDoc, ROOT_CONVERSATION_ID, type Tx } from "@earendil-works/pi-durable";
 import { type AdapterFacts, type AdapterSession, type AgentAdapter, type BeforeRequest, billedToPlan, CUT_AT_HOLD, type HostTool, type ModelBooking, modelPortFor, type NestedCalls, type NoteRequest, type OwnCalls, ratedRecords, type Refusal, RUNNER_RECORDS, type SessionRecord, type SessionSpec, sessionSpendOf, turnCostOf } from "@parcha/agentrun-kernel";
 import type { KernelHooks, ToolCall } from "./conformance/subject.js";
-import { allowancesNowOf, type AnswerData, type ApprovalPrice, ASK_PERSON_WAITING, type AskData, type BudgetData, type CallEndData, type CallStartData, type CallStatus, capNowOf, ceilingNowOf, endedAnswer, type EndData, keyNowOf, KINDS, MESSAGE_SENT_AGAIN, type MessageData, type RaiseData, type ToolCalls, type TurnStop, toolCalls, withdrawnAnswers } from "./journal-kinds.js";
+import { allowancesNowOf, type AnswerData, type ApprovalPrice, type AskData, type BudgetData, type CallEndData, type CallStartData, type CallStatus, capNowOf, ceilingNowOf, endedAnswer, type EndData, keyNowOf, KINDS, MESSAGE_SENT_AGAIN, type MessageData, type RaiseData, type ToolCalls, type TurnStop, toolCalls, withdrawnAnswers } from "./journal-kinds.js";
 import { nextContinuation, pendingContinuation, joinedAnswers, OUTPUT_CONTINUE, OUTPUT_CONTINUE_WORDS } from "./output-continuation.js";
 import { piShaped, turnEndedOnAsk } from "../store-reads/journal.js";
-import { createPersonWait, type PersonWait } from "./loop/person-wait.js";
+import { createPersonWait, type PersonWait, turnCut } from "./loop/person-wait.js";
 import { CAP_REFUSED, CAP_WRAPUP, COMPUTER_NOTE, PAID_CALL_REFUSED, endsTurn, type EntryLike, HOST_PHASE, MESSAGE_ORIGIN, type MessageOrigin, originMatcher, originOf, REQUEST_ENDED, REQUEST_STARTED, RUN_RESUMED } from "../timeline/index.js";
 import { raiseFollowUpId, windDownOf } from "../run-view.js";
 import { computerStartRefused } from "../run-failure.js";
@@ -120,7 +120,7 @@ import { providerStatus } from "../key-refusal.js";
 import { answerText, reflectRequestId } from "./end-of-run.js";
 import { END_CUT_FIELD } from "./metrics.js";
 import { createSessionIO } from "./loop/session-io.js";
-import { agentEntriesOf, approvalOf, BOOKING_WRITE_MS, CLOSE_MS, END_PATCH_MS, END_SIBLINGS_MS, END_PATCH_UNKNOWN, endRepairMs, REAL_TIMER, type BoundTimer, readAgain, STOP_SETTLE_MS, commandRequest, cutOf, cutWords, DEFAULT_RESTART_LIMIT, entriesOf, findData, Gate, heldReporter, INPUT_REQUEST, Interrupted, KernelFault, lastAnswerText, Parked, quiet, restartLimited, saidNothing, cutBlank, writesEntry, writesSubmission } from "./loop.js";
+import { agentEntriesOf, approvalOf, BOOKING_WRITE_MS, CLOSE_MS, END_PATCH_MS, END_SIBLINGS_MS, END_PATCH_UNKNOWN, endRepairMs, REAL_TIMER, type BoundTimer, readAgain, settleRace, STOP_SETTLE_MS, commandRequest, cutOf, cutWords, DEFAULT_RESTART_LIMIT, entriesOf, findData, Gate, heldReporter, INPUT_REQUEST, Interrupted, KernelFault, lastAnswerText, Parked, quiet, restartLimited, saidNothing, cutBlank, writesEntry, writesSubmission } from "./loop.js";
 import { outputMiss, outputRetryWords } from "../answer-json.js";
 import type { PiRun, PiSessionIO, PreIntentAnswer, PreIntentCall } from "./adapters/pi.js";
 import { answerOnce, HAND_BACK, handBackOf } from "./hand-back.js";
@@ -427,9 +427,6 @@ export interface HostLifecycle {
   readonly personWait?: readonly ((harness: Harness, callId: string, since: number) => Promise<PersonWait | undefined>)[];
 }
 
-/** What a CLI's request held at a cut turn (TurnCut) is refused with: the turn ended at the person's question. */
-const TURN_CUT_AT_QUESTION = "the turn ended at its question to the person";
-
 /** What a learning child's request after its deadline (LoopDeps.pastDeadline) is refused with, once its cancel stopped it. */
 const PAST_LEARNING_DEADLINE = "this learning run reached its deadline: nothing more is sent";
 
@@ -441,53 +438,6 @@ const WAITS_ON: Readonly<Record<ParkCause, string>> = {
   refusal: "a raise of its cap",
   workflow: "a person's approval of a tool call",
 };
-
-/** A CLI's turn cut at a turn-ending host tool's call (ask_person; timeline endsTurn). pi ends its turn on the tool's
- *  control.terminate; a CLI hands the tool's answer to its model and goes on. So once the call's end is on the record
- *  (arm), the CLI's next request of its main model is held, never admitted or booked, and asks for the cut: the CLI has
- *  the answer by then, so the loop stops the turn there and reads it as ended on the question, as pi's is (the run parks
- *  on the person, or waits for them in its claim). While armed, what the model says is not on the record: pi's turn says
- *  nothing after the call either. Another call after it (one answer's several calls) disarms it, and the turn goes on, as
- *  pi's does when not every call of a round ends it. */
-interface TurnCut {
-  /** The turn-ending call `callId` ended on the record: the next main request cuts the turn. */
-  arm(callId: string): void;
-  /** Another call came after it: the turn goes on. */
-  disarm(): void;
-  readonly armed: boolean;
-  /** A main request while armed: held until the cut is done, then refused (TURN_CUT_AT_QUESTION). Asks for the cut. */
-  hold(): Promise<never>;
-  /** Resolves once a held request asks for the cut. */
-  readonly asked: Promise<void>;
-  /** The cut is done, or the turn ended without one: held requests refused, and the cut unarmed for the next turn. */
-  done(): void;
-}
-
-function turnCut(): TurnCut {
-  let armedAt: string | undefined;
-  let ask!: () => void;
-  let asked = new Promise<void>((resolve) => (ask = resolve));
-  const held: ((error: Error) => void)[] = [];
-  return {
-    arm: (callId) => void (armedAt = callId),
-    disarm: () => void (armedAt = undefined),
-    get armed() {
-      return armedAt !== undefined;
-    },
-    hold() {
-      ask();
-      return new Promise<never>((_, reject) => held.push(reject));
-    },
-    get asked() {
-      return asked;
-    },
-    done() {
-      armedAt = undefined;
-      for (const reject of held.splice(0)) reject(new Error(TURN_CUT_AT_QUESTION));
-      asked = new Promise<void>((resolve) => (ask = resolve));
-    },
-  };
-}
 
 /** A HostLifecycle and the ToolHost members that fill it: what a spec's ToolHost takes, and hands the loop. */
 export function hostLifecycle(): HostLifecycle & {
@@ -1360,8 +1310,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     askParking = true;
     return undefined;
   };
-  const { endWait, waitInClaim } = createPersonWait({
-    options, now, said, parkingOnAsk, takeIdle, turnOfRequest,
+  const { endWait, waitInClaim, parkOnAsk, cutAtQuestion } = createPersonWait({
+    options, now, said, parkingOnAsk, takeIdle, turnOfRequest, parkClaim,
+    get askCut() { return askCut; },
+    get closeParkAdmission() { return closeParkAdmission; },
     get specNow() { return specNow; },
     get session() { return session; },
     get gate() { return gate; },
@@ -3843,8 +3795,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               await harness!.waitForIdle(context).catch(() => {});
               return true as const;
             })();
-            let timer: NodeJS.Timeout | undefined;
-            const settled = await Promise.race([settling, new Promise<false>((resolve) => (timer = setTimeout(() => resolve(false), settleMs)))]);
+            const { race, timer } = settleRace(settling, settleMs);
+            const settled = await race;
             clearTimeout(timer);
             // A cancel ends the same way, in its own words (main's "cancelled") and its own outcome; the bound is the same.
             const stopped = stopEnd(stopReason.cancel);
@@ -4425,46 +4377,6 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     if (!observation) return;
     held = observation;
     report(observation.value);
-  }
-
-  /** The run parks on its question to the person (ask_person ended its turn), nothing open for them meanwhile: a
-   *  KINDS.personAsked entry naming that call carries the run patch to "parked" (as the cap park commits its pause on a
-   *  budget entry), so the runner leaves it for the person's message and never claims it again with nothing to answer; the
-   *  reader passes the entry over, and input_required with its question is the view's to read (the same
-   *  endedOnTurnEndingTool rule, over the ask_person call pi wrote). First write wins, so a second claim finding it does
-   *  not write it again. Then the cap park's move: the claim released, nothing more booked. The person's reply arrives as
-   *  the run's next user message and resumes it on the next claim, as on main: the ask_person tool result stays what pi
-   *  wrote, so nothing is re-asked or re-billed. The summary is plain words, never the question. */
-  async function parkOnAsk(on: Harness, conversation: Conversation, theGate: Gate, callId: string): Promise<LoopEnd> {
-    parkingOnAsk();
-    closeParkAdmission(theGate);
-    const parkedAt = theGate.expect(writesEntry(KINDS.personAsked, (entry) => entry.callId === callId), { run: { state: "parked", summary: ASK_PERSON_WAITING } });
-    parkedAt.catch(() => undefined);
-    await on.commit((tx) => tx.appendEntry(conversation.id, { kind: KINDS.personAsked, data: { callId } }), context);
-    await parkedAt;
-    return parkClaim(on, theGate, "answer");
-  }
-
-  /** A CLI's turn cut at its question to the person (TurnCut): its request after the question held, the turn is stopped
-   *  (interrupt), the held request refused once the stop is under way, and the turn the session still reads open settled,
-   *  as a host done with a stopped turn settles it. The turn reads completed, ended on the question, as pi's does. Bounded
-   *  as a stop is: a turn that does not settle in time fails the run in words. */
-  async function cutAtQuestion(theSession: AdapterSession, turn: Promise<unknown>, settleMs: number): Promise<TurnEnd> {
-    const settling = (async () => {
-      const stopped = theSession.interrupt().catch(() => {});
-      askCut.done();
-      await stopped;
-      await turn.catch(() => undefined);
-      if (theSession.state === "open_turn") await theSession.settleOpenTurn();
-      return true as const;
-    })().catch((error: unknown) => {
-      console.warn(`[runner] the turn cut at its question did not settle: ${said(error)}`);
-      return false as const;
-    });
-    let timer: NodeJS.Timeout | undefined;
-    const settled = await Promise.race([settling, new Promise<false>((resolve) => (timer = setTimeout(() => resolve(false), settleMs)))]);
-    clearTimeout(timer);
-    return settled ? { status: "completed" } : { status: "failed", error: `the turn did not stop at its question to the person within ${settleMs / 1000} s` };
   }
 
   const { endOfRunStep, cutRows, keptOnRoot } = lookBackSteps({
