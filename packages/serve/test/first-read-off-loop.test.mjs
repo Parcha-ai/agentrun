@@ -1,8 +1,8 @@
 // A run's first reads of a long text run in the first-read worker (first-read-pool.ts), off the server's event loop:
 // whether its input is whole under its cut (store-view.ts inputWhole) and what the person scrubber counts of a text
 // (person-text.ts counted). What is served is what an inline read serves. A read the worker refuses (its deadline, its
-// failure) fails closed for that read alone, the input withheld or the run's cut unreadable, and keeps nothing, so the
-// next read asks again. Every value is synthetic, made fresh.
+// failure) fails closed for that read alone, the input withheld or the run's cut not read (CutNotReadYet), and keeps
+// nothing, so the next read asks again. Every value is synthetic, made fresh.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { test } from "node:test";
@@ -12,7 +12,7 @@ const { FIRST_READ_CHARS, firstReadBudget, firstReadJobs } = await import("../di
 const { inputPasses, runViewOverStore } = await import("../dist/store-view.js");
 const { personKept, personSaid } = await import("../dist/person-text.js");
 const { servedSince } = await import("../dist/store-reads/journal.js");
-const { runCutValues } = await import("../dist/run-cut.js");
+const { CutNotReadYet, runCutValues } = await import("../dist/run-cut.js");
 
 const stripe = () => `sk_live_${randomBytes(12).toString("hex")}`;
 /** An input of about `chars` characters of prose, none of it a held value, and `extra` fields. */
@@ -57,7 +57,7 @@ test("a first read the worker refuses withholds the input for that read alone an
   assert.equal(inputPasses.count, at + 1, "kept once it was read");
 });
 
-test("a person's long text whose count the worker refused makes the run's cut unreadable for that read and keeps nothing; the next read counts it and keeps what it holds", async (t) => {
+test("a person's long text whose count the worker refused leaves the run's cut not read (503, read it again) and its view withheld, keeps nothing; the next read counts it and keeps what it holds", async (t) => {
   const budget = firstReadBudget.ms;
   t.after(() => { firstReadBudget.ms = budget; });
   const key = stripe();
@@ -69,12 +69,12 @@ test("a person's long text whose count the worker refused makes the run's cut un
   firstReadBudget.ms = 0;
   await assert.rejects(personSaid(bare, "run-1", [text], servedSince(bare)), { name: "FirstReadUnserved" });
   assert.equal(personKept(bare, "run-1"), undefined, "nothing kept");
-  // The run's cut: unreadable while the count is refused, so the run is withheld rather than served under a cut that
+  // The run's cut: not read while the count is refused, so the run is withheld rather than served under a cut that
   // misses the password the text holds.
   const { store } = await storeOn(t);
   await startedRun(store, "run-2", { message: text });
-  assert.equal(await runCutValues(deps([]), store, "run-2"), "unreadable", "refused: the cut is unreadable");
-  assert.equal((await runViewOverStore(store, "run-2", deps([]))).withheld, true, "and the run withheld");
+  await assert.rejects(runCutValues(deps([]), store, "run-2"), (error) => error instanceof CutNotReadYet && error.status === 503, "refused: the cut is not read, read it again");
+  assert.equal((await runViewOverStore(store, "run-2", deps([]))).withheld, true, "and the run's view withheld");
   firstReadBudget.ms = budget;
   const cut = await runCutValues(deps([]), store, "run-2");
   assert.notEqual(cut, "unreadable");
