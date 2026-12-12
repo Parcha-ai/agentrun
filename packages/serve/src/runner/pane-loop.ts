@@ -32,6 +32,7 @@ import type { ModelProxyHooks } from "@parcha/agentrun-kernel/host";
 import { bookRequest, CUT_AT_HOLD, type InFlight, type InputRead, RUNNER_RECORDS, type RunSessions, type SessionRecord, STOPPED_RULE } from "@parcha/agentrun-kernel";
 import { checkRaise, planCapModel, runCap, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { putAgentAttach } from "../agent-attach.js";
+import { warnNoUsage } from "../print.js";
 import { composePaneInstructions, generatedSections, LAYERS_LEAD } from "./pane-instructions.js";
 import { archilProviderSettings, loadArchilSettings, noExecRegionOf } from "../archil-settings.js";
 import { paneMessageRefusal } from "../attach-clis.js";
@@ -658,6 +659,9 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // What each request this claim sent counts at if its client stops it part way, or its answer says no usage, by
             // the tokens it can have streamed (the admission's stoppedUsd), never past its hold.
             const stoppedPrices = new Map<number, (streamedTokens: number, input?: InputRead, seenOnly?: boolean) => number>();
+            // What each request is booked at, at most, if it ends with no usage reported (Admission.noUsageUsd: a raised
+            // gateway model's input and its base ceiling's output), by its turn: below its hold, else absent.
+            const noUsages = new Map<number, number>();
             let admitting: Promise<unknown> = Promise.resolve();
             // The pane's paid web requests (a search or a page read through a paid provider) on the run's one ledger, as a
             // headless run's paid tool calls are (adapter-loop.ts): the run booking's paid calls (cap.tools) on the run's
@@ -725,15 +729,18 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                   if (answer && "refuse" in answer) throw Object.assign(new Error(answer.refuse), { ...(answer.code ? { code: answer.code } : {}), ...(answer.figures ? { figures: answer.figures } : {}) });
                   const holdUsd = answer?.holdUsd;
                   const outputTokensMax = answer?.outputTokensMax;
+                  const noUsageUsd = answer?.noUsageUsd !== undefined && holdUsd !== undefined && answer.noUsageUsd < holdUsd ? answer.noUsageUsd : undefined;
                   turn = next;
                   if (answer?.stoppedUsd) stoppedPrices.set(next, answer.stoppedUsd);
+                  if (noUsageUsd !== undefined) noUsages.set(next, noUsageUsd);
                   flying.set(next, { turn: next, model: request.model, ...(request.inputTokensMax !== undefined ? { inputTokensMax: request.inputTokensMax } : {}), ...(outputTokensMax !== undefined ? { outputTokensMax } : {}), ...(holdUsd !== undefined ? { holdUsd } : {}) });
                   clock.work.start();
                   try {
-                    await book(RUNNER_RECORDS.request, { turn: next, model: request.model ?? modelName, aggregate: true, ...(holdUsd !== undefined ? { heldUsd: holdUsd } : {}) });
+                    await book(RUNNER_RECORDS.request, { turn: next, model: request.model ?? modelName, aggregate: true, ...(holdUsd !== undefined ? { heldUsd: holdUsd } : {}), ...(noUsageUsd !== undefined ? { noUsageUsd } : {}) });
                   } catch (error) {
                     flying.delete(next);
                     stoppedPrices.delete(next);
+                    noUsages.delete(next);
                     clock.work.end(Date.now());
                     throw error;
                   }
@@ -758,7 +765,9 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                   // refuse every later request of a capped pane.
                   const held = flying.get(at)?.holdUsd;
                   const stoppedPrice = stoppedPrices.get(at);
-                  const booking = ended ? bookRequest(ended, { ...(held === undefined ? {} : { hold: held }), ...(stoppedPrice ? { stoppedPrice } : {}) }) : undefined;
+                  // One with no usage reported, at most its no-usage figure (noUsages), never past its hold.
+                  const noUsage = noUsages.get(at);
+                  const booking = ended ? bookRequest(ended, { ...(held === undefined ? {} : { hold: held }), ...(stoppedPrice ? { stoppedPrice } : {}), ...(noUsage === undefined ? {} : { noUsage }) }) : undefined;
                   // One request, as a headless run's runner books it (runner.ts): how its proxy priced it, a price table's
                   // (`estimated`) or the provider's own figure with the table's kept beside it (`tableUsd`), so the run's
                   // basis says `reported` when every request carried the provider's figure. Never `aggregate`: that is a
@@ -777,6 +786,11 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                     ? await openRouterGenerationCost({ id: generation, key, waitMs: host.paneTimes?.generationWaitMs ?? GENERATION_WAIT_MS, signal: stoppedEnding.signal })
                     : undefined;
                   const tokens = { input: usage.input, output: usage.output, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite ?? 0 };
+                  // Booked with no usage reported (no cost of its own, a model request that went out, not a plan's): its
+                  // cap_no_usage line, as a headless run's (print.ts warnNoUsage), so the count is by model and harness.
+                  if (booking && booking.usd !== null && usage.usd === null && reported === undefined && !model.plan && ended?.end !== "nothing") {
+                    warnNoUsage(claim.runId, driver.cli, { type: "request_end", key: "pane", turn: at, noUsage: { model: modelName, bookedUsd: booking.usd, ...(held === undefined ? {} : { heldUsd: held }), rule: booking.rule } });
+                  }
                   // OpenRouter's figure, the bound kept beside it as a reported figure keeps the table's (`tableUsd`).
                   if (reported !== undefined && booking) {
                     await book(RUNNER_RECORDS.turn, { turn: at, usd: reported, usage: tokens, tableUsd: booking.usd, bookedUsd: reported, rule: booking.rule });
@@ -786,6 +800,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                 } finally {
                   flying.delete(at);
                   stoppedPrices.delete(at);
+                  noUsages.delete(at);
                   clock.work.end(Date.now());
                 }
             }

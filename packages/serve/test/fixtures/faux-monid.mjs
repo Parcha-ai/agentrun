@@ -6,7 +6,8 @@
 // and inspects only what it lists (404 otherwise). Its endpoints, by path: /person/enrich answers at once; /tweets answers 202 and completes on its second read; /slow never
 // ends until stopped; /wallet is 402; /budget is BLOCKED; /broken FAILS; /late is a sync 408; /missing is the provider's
 // 404; /huge answers more than the model reads (AGENTRUN_TEST_FAUX_MONID_HUGE_CHARS characters of output, 100,000 unless set); /person/search is priced per result and charges $1.42; /person/lookup
-// is $1 a call; /gateway answers a gateway's 504 page; /stuck and /stuck-gone answer 202 and every read of them a 504
+// is $1 a call; /limited and /limited-header are the provider's 429 naming a wait (unlisted: sent as priced by usage, at
+// an estimate of $0); /gateway answers a gateway's 504 page; /stuck and /stuck-gone answer 202 and every read of them a 504
 // page (/stuck-hang: every read never answered), a stop of any of them 409, and a read of /stuck or /stuck-hang after its
 // stop the run as it ended. A run sent with a maxCost below its estimate (from its own `limit` when priced by usage) is refused as
 // monid refuses it (400 MAX_COST_EXCEEDED, naming the estimate). With AGENTRUN_TEST_FAUX_MONID_DOWN set, every call is filed and then
@@ -195,6 +196,14 @@ export default async function fakeMonid(url, init = {}) {
       const code = body.input?.body?.shape === "gateway" ? 504 : 400;
       return json(code, { runId, provider: "picky", endpoint: body.endpoint, status: "COMPLETED", output: null, providerResponse: { httpStatus: code, ...(error === undefined ? {} : { error }) }, billing: { reportedCost: { value: 0, unit: "MICRO_DOLLAR", currency: "USD" } } });
     } break;
+    // A provider's rate limit, as monid passes AnyAPI's through: the run COMPLETED, the provider's 429 naming its wait in
+    // words, `wait` seconds (the body's, else 80881: the 22 h prod met), uncharged. /limited-header names it as a
+    // Retry-After header, with words that name none.
+    case "/limited": case "/limited-header": {
+      const wait = body.input?.body?.wait ?? 80881;
+      const words = body.endpoint === "/limited" ? `the source is rate limiting this request; resend the same request in ${wait} seconds, with the same cursor if you sent one (no charge)` : "the source is rate limiting this request (no charge)";
+      return new Response(JSON.stringify({ runId, provider: "faux", endpoint: body.endpoint, status: "COMPLETED", output: null, providerResponse: { httpStatus: 429, error: { error: words, code: "provider_rate_limited" } }, billing: { reportedCost: { value: 0, unit: "MICRO_DOLLAR", currency: "USD" } } }), { status: 429, headers: { "content-type": "application/json", ...(body.endpoint === "/limited-header" ? { "retry-after": String(wait) } : {}) } });
+    }
     case "/organizations/enrich": return json(200, { ...done(runId, body.endpoint, { organization: body.input?.body?.name ?? null }), provider: "apollo", billing: { reportedCost: { value: 10000, unit: "MICRO_DOLLAR", currency: "USD" } } });
     case "/news_articles/search": return json(200, { ...done(runId, body.endpoint, [{ title: "news" }]), provider: "apollo", billing: { reportedCost: { value: 4000, unit: "MICRO_DOLLAR", currency: "USD" } } });
   }

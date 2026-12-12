@@ -50,6 +50,7 @@ import { BROWSER_SENDS_HEADER, BROWSER_SENDS_NAME, BROWSER_SENDS_NOTE_HEADER, BR
 import { inWorkspace, outOfScope, outsideWorkspace, scopedSettings, scopedSlot, slotPath, WORKSPACE, WORKSPACE_HEADER, WORKSPACE_NAME, WORKSPACE_NO_GITHUB, WORKSPACE_TOKENS_ENV, workspaceNow, workspaceTokensFrom } from "./workspace-scope.js";
 import { mcpRowKey, mcpRowWorkspace, mcpView, requestNames } from "./mcp-workspace.js";
 import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, RUN_KEYS_ENV } from "./env-switch.js";
+import { holdBrowserNoPerson } from "./browser-no-person.js";
 import { budgetProviders, pricesInForce, TOOL_PROVIDERS } from "./prices.js";
 import { composioOutsideNamespaceServers, holdApiOnlyMcpOrigins, offApiOnlyMcpOrigins, offApiOnlyMcpServers } from "./mcp-api-only-origins.js";
 import { declaredKeys, keysOwed, keysOwedRefusal, type RunKeys, runKeysOf, runKeysTriggerSkipped, undeclaredKeys, withCarried } from "./run-keys.js";
@@ -1278,8 +1279,8 @@ export async function capabilities(env: NodeJS.ProcessEnv = withSecrets(process.
 type Handed = { mcp?: RunMcpAuth; model?: string; keys?: RunKeys };
 
 /** The start-time switches a server takes as options (ServeOptions mcpLoopback, webhookPrivateTargets, and the API-only
- *  profile's MCP origins as the server holds them). */
-type SwitchedOn = { mcpLoopback: boolean; webhookPrivateTargets: boolean; apiOnlyMcpOrigins?: readonly string[]; workspaceMcpPublicHttps?: boolean };
+ *  profile's MCP origins as the server holds them), and whether it serves that profile (`apiOnly`). */
+type SwitchedOn = { mcpLoopback: boolean; webhookPrivateTargets: boolean; apiOnlyMcpOrigins?: readonly string[]; workspaceMcpPublicHttps?: boolean; apiOnly?: boolean };
 /** Those switches as `env` sets them, the CLI's way, for a server whose options name neither. */
 const switchedOnBy = (env: NodeJS.ProcessEnv, options: { mcpLoopback?: boolean; webhookPrivateTargets?: boolean } = {}): SwitchedOn => ({
   mcpLoopback: options.mcpLoopback ?? env[MCP_ALLOW_LOOPBACK_ENV] === "1",
@@ -1394,8 +1395,9 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       tool_permissions: true,
       /** The owner watches a run's browser live (GET /runs/{id}/browser, and GET /runs/{id}/computer, browser-live.ts), takes
        *  it over from the viewer and hands it back, and answers the agent's ask for them (POST /runs/{id}/browser/hand-back,
-       *  browser-person.ts). */
-      browser_live: { read_only: false, take_over: true, ask: true },
+       *  browser-person.ts). An API-only server serves neither the view nor the hand-back (api-only.ts), so neither the
+       *  take-over nor the ask is offered there, and the agent's ask is refused at once (browser-no-person.ts). */
+      browser_live: { read_only: false, take_over: switched.apiOnly !== true, ask: switched.apiOnly !== true },
       /** An agent's browser stays signed in between its runs (sign-ins-store.ts), each pointer sealed under the server's seal
        *  key: with a browser vendor here (Browserbase's or Kernel's; local Chrome keeps none). */
       sign_ins: tools.some((tool) => tool.name === "browser" && tool.available),
@@ -1941,6 +1943,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // the list, so each run's claim and every request to such a server reads it.
   const workspaceMcpPublicHttps = options.apiOnly === true && options.workspaceMcpPublicHttps === true;
   await holdApiOnlyMcpOrigins(store, options.apiOnly === true, apiOnlyMcpOrigins, workspaceMcpPublicHttps);
+  // Whether a person can answer the agent's browser hand-over here: never on an API-only server, which serves no hand-back.
+  // Held in the store for the run's browser on whatever runner claims it (browser-no-person.ts).
+  await holdBrowserNoPerson(store, options.apiOnly === true);
   // Said once at an API-only start: the per_run servers the token saved whose origin is off that list (with the setting
   // unset, every one, as on an upgrade whose operator has not listed them), whose runs are refused until it lists them.
   // Their names alone, never an address. Nothing is said when there are none.
@@ -2136,7 +2141,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const isolation = await runIsolationOf(base, 1, () => {}).then(runIsolationName, () => "process" as const);
   // The start-time switches as this server was started: its options, else the CLI's variables. mcpLoopback is the
   // option alone, as everywhere it is read here (localInstall): the CLI sets it from AGENTRUN_MCP_ALLOW_LOOPBACK.
-  const switched: SwitchedOn = { mcpLoopback: options.mcpLoopback === true, webhookPrivateTargets: switchedOnBy(process.env, options).webhookPrivateTargets, apiOnlyMcpOrigins, workspaceMcpPublicHttps };
+  const switched: SwitchedOn = { mcpLoopback: options.mcpLoopback === true, webhookPrivateTargets: switchedOnBy(process.env, options).webhookPrivateTargets, apiOnlyMcpOrigins, workspaceMcpPublicHttps, apiOnly: options.apiOnly === true };
   // The harnesses offered as the latest probe read them (harness-allow.ts), set with the offers it made.
   let offeredNow!: HarnessAllow;
   /** `made` with only the harnesses this server offers in the lists of harness ids it shows: its MCP clients' and the

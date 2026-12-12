@@ -39,7 +39,7 @@ import { secretsShown } from "../learning.js";
 import { systemPrompt } from "./system-prompt.js";
 import { laidOf, layLearningSeed } from "./learning-seed.js";
 import { learningEndOfRun, spentBesideOf } from "./learning-end.js";
-import { type ModelRef, type PinnedModel, runModels, type Tier, wireModels } from "../model.js";
+import { gatewayBaseCeiling, type ModelRef, type PinnedModel, runModels, type Tier, wireModels } from "../model.js";
 import { primaryModelProvider, routeChargedBy } from "../model-charger.js";
 import { OLLAMA_PROVIDER } from "../ollama-provider.js";
 import { firstMessage, inputMessage, messageText, opensFiles } from "../run-manifest.js";
@@ -186,7 +186,11 @@ async function chosenCapModel(entry: HarnessEntry, env: NodeJS.ProcessEnv, chose
   const listed = chosen.models.getModel(priced.provider, priced.modelId) as { cost?: Partial<CapPrice>; maxTokens?: number } | undefined;
   const capped = capModelOf(priced.modelId, wire, listed, chosen.unpriced.has(priced.modelId) || listed === undefined, priced.provider === PLAN_PROVIDER || priced.provider === CLAUDE_LOGIN_PROVIDER || !modelWire(wire));
   const chargedBy = capped.plan ? undefined : routeChargerOf(wire, env, chosen.model, entry.id);
-  const charged = chargedBy === undefined ? capped : { ...capped, chargedBy };
+  // A gateway model raised past the ceiling it had (model.ts gatewayBaseCeiling): booked with no usage, and cut by the
+  // cap, as it was at that ceiling.
+  const base = capped.plan ? undefined : gatewayBaseCeiling(chosen.model.provider, capped.outputCeiling);
+  const based = base === undefined ? capped : { ...capped, baseCeiling: base };
+  const charged = chargedBy === undefined ? based : { ...based, chargedBy };
   // A model of this machine's own Ollama (the route's translation, provider.ts routedProvider): its requests never count
   // toward the run's free-model limit, as pi's on the same route do (model-route.ts ModelRoute.local).
   return priced.provider === OLLAMA_PROVIDER ? { ...charged, local: true } : charged;
