@@ -17,6 +17,7 @@ import { type ComputerCallRecord, computerCallsOf, shownName } from "../computer
 import { labelled, type Reflect, reflects } from "../reflect-range.js";
 import { reflectRanges } from "../runner/end-of-run.js";
 import { journalEntries, journalRecords, recordOf } from "../runner/journal-reader.js";
+import { joinedAnswers } from "../runner/output-continuation.js";
 import { endedAnswer, KINDS } from "../runner/journal-kinds.js";
 import { bookedSpend, cliModelWorked, costIsBooked, costWordsOf } from "../runner/metrics.js";
 import type { JournalReadOptions, RunRow, Store } from "../store/store.js";
@@ -274,7 +275,7 @@ export async function runTimeline(store: Store, runId: string, context: Context,
     const kept = slot && rendersKept.get(store.origin)?.get(slot.key);
     if (kept && kept.at === at) return [...kept.rows];
     timelineRenders.seen?.(runId);
-    const rows = feedbackMarked(await timelineOfYielding(withPaidCosts(withFeedback(piShaped(shown))), asked), entries);
+    const rows = feedbackMarked(await timelineOfYielding(withPaidCosts(withFeedback(joinedAnswers(piShaped(shown)))), asked), entries);
     if (slot && at !== undefined) keepRender(store, slot, at, rows);
     return rows;
   };

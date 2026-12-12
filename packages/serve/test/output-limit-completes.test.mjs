@@ -40,6 +40,7 @@ async function runOnce(t, spec) {
 }
 
 const setup = (script) => ({ script, tools: {}, hooks: quiet });
+const paid = (spec, script) => spec(setup(script), { price: () => PER_REQUEST });
 const CUT_WORDS = /^The answer was cut at the model's output limit( \(\d+ tokens\))?\.$/;
 
 /** The read of a run that ended on an answer the model's output limit cut: completed, no error, `text` as its answer as the
@@ -53,27 +54,27 @@ function assertCompletedCut(row, view, text) {
   assert.ok(view.result.cut.output_tokens === null || (Number.isSafeInteger(view.result.cut.output_tokens) && view.result.cut.output_tokens > 0), JSON.stringify(view.result.cut));
 }
 
-test("claude-agent: a final answer cut at the model's output limit once the CLI's recovery is spent ends the run completed on it", async (t) => {
+test("claude-agent: the shared loop continues after the CLI exhausts its own recovery", async (t) => {
   // The CLI resumes a cut answer itself up to 3 times in its turn (its facts' recoversCutAnswers): the 4th cut is the turn's
   // last answer, and its turn_end says stopReason "length".
   const script = ["One.", "Two.", "Three.", "The answer is"].map((say) => ({ say, cut: true }));
+  script.push({ say: " four." });
   const { row, rows, view } = await runOnce(t, claudeAgentSpec(setup(script)));
-  assertCompletedCut(row, view, "The answer is");
+  assert.equal(row.state, "ended");
+  assert.equal(view.result.final_answer, "The answer is four.");
+  assert.equal(view.result.cut, undefined);
   // The fragments the CLI went on from are its turn's texts; the last, the one the run ended on, is its answer row.
-  assert.deepEqual(rows.filter((one) => one.kind === "final_answer" || one.kind === "text_block").map((one) => [one.kind, one.text]), [["text_block", "One."], ["text_block", "Two."], ["text_block", "Three."], ["final_answer", "The answer is"]]);
+  assert.deepEqual(rows.filter((one) => one.kind === "final_answer" || one.kind === "text_block").map((one) => [one.kind, one.text]), [["text_block", "One."], ["text_block", "Two."], ["text_block", "Three."], ["final_answer", "The answer is four."]]);
 });
 
-test("codex: a final answer cut at the model's output limit ends the run completed on it, its request booked once", async (t) => {
-  const { row, view } = await runOnce(t, codexSpec(setup([{ say: "The answer is", cut: true }]), { price: () => PER_REQUEST }));
-  assertCompletedCut(row, view, "The answer is");
-  assert.equal(view.cost?.usd, PER_REQUEST, `the cut request is booked once, never again for the cut: ${JSON.stringify(view.cost)}`);
-});
-
-test("pi: a final answer cut at the model's output limit ends the run completed on it, its request booked once", async (t) => {
-  const { row, view } = await runOnce(t, piAdapterSpec(setup([{ say: "The answer is", cut: true }]), { price: () => PER_REQUEST }));
-  assertCompletedCut(row, view, "The answer is");
-  assert.equal(view.cost?.usd, PER_REQUEST, `the cut request is booked once, never again for the cut: ${JSON.stringify(view.cost)}`);
-});
+for (const [harness, spec] of [["pi", piAdapterSpec], ["codex", codexSpec]]) {
+  test(`${harness}: after two continuations a further cut keeps all three fragments and their charges`, async (t) => {
+    const script = ["The answer", " is ", "fo"].map((say) => ({ say, cut: true }));
+    const { row, view } = await runOnce(t, paid(spec, script));
+    assertCompletedCut(row, view, "The answer is fo");
+    assert.ok(Math.abs(view.cost.usd - 3 * PER_REQUEST) < 1e-9);
+  });
+}
 
 test("pi: an answer that was not cut ends completed with no cut said", async (t) => {
   const { row, view } = await runOnce(t, piAdapterSpec(setup([{ say: "Done." }]), { price: () => PER_REQUEST }));
@@ -114,7 +115,7 @@ async function learnedOnce(t, script) {
 }
 
 test("pi: a run that ended on a cut answer is not a completed run to its learning: its step is told failed, its row keeps the cut", async (t) => {
-  const { row, told } = await learnedOnce(t, [{ say: "The answer is", cut: true }]);
+  const { row, told } = await learnedOnce(t, Array(3).fill({ say: "The answer is", cut: true }));
   assert.equal(row.state, "ended", "the run still ends completed on its cut answer");
   assert.deepEqual(told, ["failed"], "its learning reads the cut end as failed, so it compiles nothing");
   assert.deepEqual(row.metrics, { turns: 1, stop: "output_limit" }, "its end's metrics keep the cut, which compile reads off its row");
@@ -132,17 +133,41 @@ test("pi: a run that ended on an answer that was not cut is a completed run to i
 const CUT_AT_LIMIT = /^the model stopped at its output limit( \(\d+ tokens\))? before finishing its answer$/;
 for (const [harness, spec] of [["pi", piAdapterSpec], ["codex", codexSpec]]) {
   test(`${harness}: an answer cut at the model's output limit before it wrote any text fails the run at that limit, never completed with nothing`, async (t) => {
-    const { row, view } = await runOnce(t, spec(setup([{ say: "", cut: true }]), { price: () => PER_REQUEST }));
+    const { row, view } = await runOnce(t, paid(spec, Array(3).fill({ say: "", cut: true })));
     assert.deepEqual([row.state, view.status], ["failed", "failed"], JSON.stringify({ state: row.state, summary: row.summary, result: view.result }));
     assert.match(row.summary ?? "", CUT_AT_LIMIT);
     assert.equal(view.error?.code, "run_failed", JSON.stringify(view.error));
     assert.equal(view.error?.details?.reason, "output_limit", JSON.stringify(view.error));
     assert.ok(!view.result?.final_answer, `no empty answer is served: ${JSON.stringify(view.result)}`);
-    assert.equal(view.cost?.usd, PER_REQUEST, `the cut request is booked once: ${JSON.stringify(view.cost)}`);
+    assert.ok(Math.abs(view.cost.usd - 3 * PER_REQUEST) < 1e-9);
   });
 }
 
 test("pi: an answer cut at the model's output limit with only blank text is no answer either", async (t) => {
-  const { row, view } = await runOnce(t, piAdapterSpec(setup([{ say: " \n ", cut: true }]), { price: () => PER_REQUEST }));
+  const { row, view } = await runOnce(t, paid(piAdapterSpec, Array(3).fill({ say: " \n ", cut: true })));
   assert.deepEqual([row.state, view.status, view.error?.details?.reason], ["failed", "failed", "output_limit"], JSON.stringify({ state: row.state, error: view.error }));
 });
+
+for (const [harness, spec, first] of [["pi", piAdapterSpec, { thinking: "Consider the data." }], ["codex", codexSpec, { say: "", cut: true }]]) {
+  test(`${harness}: thinking cut, partial answer, then the rest form one answer in three paid requests`, async (t) => {
+    const script = [first, { say: "The answer is fo", cut: true }, { say: "ur." }];
+    const requests = [];
+    const plan = harness === "codex" ? spec(setup(script), { price: () => PER_REQUEST, requests }) : paid(spec, script);
+    const { view, rows } = await runOnce(t, plan);
+    if (harness === "codex") assert.match(JSON.stringify(requests[2].input), /The answer is fo/);
+    assert.equal(view.status, "completed", JSON.stringify(view.error));
+    assert.equal(view.result.final_answer, "The answer is four.");
+    assert.equal(view.result.cut, undefined);
+    assert.deepEqual(rows.filter((r) => r.kind === "final_answer").map((r) => r.text), ["The answer is four."]);
+    assert.ok(Math.abs(view.cost.usd - 3 * PER_REQUEST) < 1e-9);
+  });
+}
+
+
+for (const [harness, spec] of [["pi", piAdapterSpec], ["codex", codexSpec]]) {
+  test(`${harness}: later blank cuts preserve the first fragment at exhaustion`, async (t) => {
+    const script = ["The answer is", "", ""].map((say) => ({ say, cut: true }));
+    const { row, view } = await runOnce(t, paid(spec, script));
+    assertCompletedCut(row, view, "The answer is");
+  });
+}

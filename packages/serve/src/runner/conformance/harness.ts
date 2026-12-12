@@ -1214,7 +1214,7 @@ const CASES: readonly Case[] = [
     async body(subject, t) {
       const w = await world(subject, t);
       const { tools } = suiteTools();
-      await w.start("runner-a", { script: [{ say: "The answer is", cut: true }], tools, hooks: quiet });
+      await w.start("runner-a", { script: ["The", " answer", " is"].map((say) => ({ say, cut: true })), tools, hooks: quiet });
       const row = await settledRun(w);
       assert.equal(row.state, "ended", `the run ends on its cut answer: ${JSON.stringify({ state: row.state, summary: row.summary })}`);
       assert.equal(row.summary ?? null, null, "with no failure's words");
@@ -1222,7 +1222,7 @@ const CASES: readonly Case[] = [
       const { entries } = await journalRecords(w.server.journal({ runId: RUN, runner: "conformance-reader", epoch: row.epoch, until: 0, from: row.state }), BACKGROUND_CONTEXT);
       assert.equal((entries.findLast((entry) => entry.kind === KINDS.end)?.data as EndData | undefined)?.stop, OUTPUT_LIMIT, "its end keeps the output limit as its stop");
       const { messages } = await w.read();
-      assert.deepEqual(messages.filter((message) => message.role === "model").map((message) => message.text), ["The answer is"], "its cut answer is kept as it came");
+      assert.deepEqual(messages.filter((message) => message.role === "model").map((message) => message.text), ["The", " answer", " is"], "each cut fragment is kept in the journal");
     },
   },
   {

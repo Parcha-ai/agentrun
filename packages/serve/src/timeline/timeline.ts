@@ -1358,6 +1358,13 @@ function createProjector(options: TimelineOptions) {
         add(make("phase", conv, `${base}${BESIDE_SUFFIX}`, { summary: `AgentRun: ${firstLine(text)}`, text, origin: "server" }));
         add(make("user_message", conv, base, { summary: `You: ${firstLine(said)}`, text: shownMessage(said, caps.text) }));
       } else add(make("phase", conv, base, { summary: `AgentRun: ${firstLine(text)}`, text, origin: "server" }));
+      // A CLI may have recovered several times internally. Once its last
+      // fragment moves into a continuation, earlier texts are provisional.
+      const earlier = provisional.get(conv);
+      if (earlier && origin.kind === "server" && origin.reason === "output_continue") {
+        earlier.kind = "text_block";
+        touch(earlier);
+      }
       provisional.delete(conv);
     } else if (message?.role === "user" && (entry.kind === "pi.user" || !entry.kind.startsWith("pi."))) {
       const author = str(obj(entry.data)?.author);

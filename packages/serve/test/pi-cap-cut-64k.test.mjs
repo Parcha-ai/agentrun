@@ -71,13 +71,13 @@ test("pi at a 64,000 ceiling: an answer cut at the output its cap left it fails 
   assert.deepEqual(run.error.details, { reason: "cap_cut" }, `the cap's cut, read from the answer's stop: ${JSON.stringify(run.error)}`);
 });
 
-test("pi at a 64,000 ceiling: a cap that buys 48,000 tokens, which the old 32,000 ceiling sent whole, sends 48,000 and its cut there is the model's output limit: completed, with result.cut", async (t) => {
+test("a 48k spend clamp on a 64k model ends the run without a continuation", async (t) => {
   const { api, endpoint } = await cutGateway(t);
   const run = await ended(api, "limit-cut-48k", { max_cost_usd: 0.048 });
-  const sent = endpoint.bodies[0]?.max_output_tokens;
-  assert.ok(sent > GATEWAY_OUTPUT && sent < GATEWAY_OUTPUT_MOST, `sent with what the cap's room pays for, between the old ceiling and the new: max_output_tokens ${sent}`);
-  assert.equal(run.status, "completed", JSON.stringify(run.error));
-  assert.equal(run.result?.cut?.reason, "output_limit", JSON.stringify(run.result));
+  assert.equal(endpoint.bodies.length, 1);
+  const sent = endpoint.bodies[0].max_output_tokens;
+  assert.ok(sent > GATEWAY_OUTPUT && sent <= 48_000, String(sent));
+  assert.equal(run.error?.details?.reason, "cap_cut");
 });
 
 test("a gateway model raised past 32,000 is capped with a base ceiling of 32,000: a request with no usage is booked at its input and 32,000 output tokens, not its 64,000-token hold", async () => {
