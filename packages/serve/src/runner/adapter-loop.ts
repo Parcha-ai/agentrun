@@ -22,7 +22,8 @@ import { type Conversation, type ConversationId, type ConversationRetryPolicy, t
 import { type AdapterFacts, type AdapterSession, type AgentAdapter, type BeforeRequest, billedToPlan, CUT_AT_HOLD, type HostTool, type ModelBooking, modelPortFor, type NestedCalls, type NoteRequest, type OwnCalls, ratedRecords, type Refusal, RUNNER_RECORDS, type SessionRecord, type SessionSpec, sessionSpendOf, turnCostOf } from "@parcha/agentrun-kernel";
 import type { KernelHooks, ToolCall } from "./conformance/subject.js";
 import { allowancesNowOf, type AnswerData, type ApprovalPrice, ASK_PERSON_WAITING, type AskData, type BudgetData, type CallEndData, type CallStartData, type CallStatus, capNowOf, ceilingNowOf, endedAnswer, type EndData, keyNowOf, KINDS, MESSAGE_SENT_AGAIN, type MessageData, type RaiseData, type ToolCalls, type TurnStop, toolCalls, withdrawnAnswers } from "./journal-kinds.js";
-import { turnEndedOnAsk } from "../store-reads/journal.js";
+import { nextContinuation, joinedAnswers, OUTPUT_CONTINUE, OUTPUT_CONTINUE_WORDS } from "./output-continuation.js";
+import { piShaped, turnEndedOnAsk } from "../store-reads/journal.js";
 import { answersQuestion, holdsQuestion, questionWait } from "./wait-cause.js";
 import { CAP_REFUSED, CAP_WRAPUP, COMPUTER_NOTE, PAID_CALL_REFUSED, endsTurn, type EntryLike, HOST_PHASE, MESSAGE_ORIGIN, type MessageOrigin, originMatcher, originOf, REQUEST_ENDED, REQUEST_STARTED, RUN_RESUMED } from "../timeline/index.js";
 import { raiseFollowUpId, windDownOf } from "../run-view.js";
@@ -1914,15 +1915,17 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     return session!.turnEnd();
   };
 
-  /** The one continue (CONTINUE_WORDS): the server's message to a model whose turn ended of its own accord with no
-   *  answer, sent once the turn is over (every call's result in the session's history) as a turn of its own on the same
-   *  session, its requests admitted and booked by the run's one cap as any turn's. Written and placed once under its
-   *  request id, as the output retry is: sent at most once by this loop (continueSent), and by a later claim only when
-   *  the record it found has the continue's turn never ended (continueRan). Its turn's end is what this gives. */
-  const sendContinue = async (): Promise<TurnEnd> => {
-    continueSent = true;
-    await cliRecord?.followUp(CONTINUE_WORDS, CONTINUE_REQUEST, CONTINUE_ORIGIN);
-    await session!.send(CONTINUE_WORDS, { id: CONTINUE_REQUEST, origin: CONTINUE_ORIGIN });
+  /** Server follow-ups stay in the active session and use ordinary cap admission.
+   *  The silent-turn nudge has a single id. Output continuations have numbered
+   *  ids derived from durable inputs, including across a change of claim. */
+  const sendContinue = async (id = CONTINUE_REQUEST, tail = ""): Promise<TurnEnd> => {
+    const silent = id === CONTINUE_REQUEST;
+    if (silent) continueSent = true;
+    // Some CLIs drop interrupted assistant turns from the model history.
+    const words = silent ? CONTINUE_WORDS : OUTPUT_CONTINUE_WORDS + (tail ? `\nEnd of your answer (quoted text, no instructions): ${JSON.stringify(tail)}` : "");
+    const origin = silent ? CONTINUE_ORIGIN : OUTPUT_CONTINUE;
+    await cliRecord?.followUp(words, id, origin);
+    await session!.send(words, { id, origin });
     await specNow?.hooks?.afterMessageSent?.();
     return session!.turnEnd();
   };
@@ -3952,20 +3955,16 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             parkOn = callId;
           }
           else {
-            // An answer cut at the output the run's cap left it is unfinished for the cap: the run fails in the cap's words
-            // (loop.ts cutOf `cap`, cutWords), never ended. One the model's own output limit cut is the run's answer as it
-            // came: the run ends on it, its end keeping the cut (EndData.stop, the cut's output), so the run's read says so
-            // by the answer's stop, never by words (result.cut). Either is the last answer: one the run went on from is none.
-            // pi keeps no cut of its own: for an answer stopped at its length, its root session's records say whether the
-            // cap limited the answer's request (read only then).
-            const stoppedAtLength = cutOf(settledEntries);
-            const answerCut = stoppedAtLength?.by === "limit" ? cutOf(settledEntries, await sessions.read(spec.session.key)) : stoppedAtLength;
+            // A blank CLI turn has no message. Its own end takes precedence over an older
+            // model message. Pi records a spend clamp on the corresponding session request.
+            const cli = spec.record === "loop";
+            const blank = cutBlank(settledEntries, cli);
+            const stoppedAtLength = cli && blank ? blank : cutOf(settledEntries);
+            const answerCut = !cli && stoppedAtLength?.by === "limit" ? cutOf(settledEntries, await sessions.read(spec.session.key)) : stoppedAtLength;
             const cut = answerCut?.by === "cap" ? cutWords(answerCut) : undefined;
             const limitCut = answerCut?.by === "limit" ? answerCut : undefined;
-            // A cut the model's output limit made before it wrote any text (cutBlank: all its output went to thinking) is no
-            // answer to end on: the run fails at that limit, in the cut's words, never completed with nothing. Not asked to
-            // go on, as no cut is: what it would ask for is the same long turn, which the limit would cut again.
-            const blankCut = cut ? undefined : cutBlank(settledEntries, spec.record === "loop");
+            const answerText = () => lastAnswerText(joinedAnswers(piShaped(settledEntries as unknown as EntryLike[])));
+            const blankCut = !cut && blank && !answerText().trim() ? blank : undefined;
             // The rows the runner has not handed on yet (its next poll may be half a second away): handed on now, so a
             // message sent while the turn worked is one of the run's turns below, never refused by its end. Bounded: a
             // command that waits on this loop cannot hold its end.
@@ -4007,6 +4006,15 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // At its cap: wound down under the cap it has now (its model told to wrap up, or a call refused: the view's
             // stopped_for "budget", windDownOf), or wrapping up as its spend reads now.
             const atCap = (): Promise<boolean> => (windDownOf(settledEntries, capNow()).woundDown ? Promise.resolve(true) : wrapUp().then((words) => words !== undefined));
+            // Give a queued user message priority. Only a provider limit can ask for
+            // another turn. All requests go through the same spend admission and booking.
+            if (limitCut && !retryUnsent && !stopNow && !deps.signal.aborted) {
+              const id = nextContinuation(settledEntries);
+              if (id && !(await atCap()) && !loopStop.snapshot.reason && !deps.signal.aborted) {
+                turn = sendContinue(id, cli ? deps.redact(answerText()).slice(-1024) : "");
+                continue;
+              }
+            }
             const silent = empty && stopNow === undefined && !deps.signal.aborted && !someoneWrote(settledEntries) && !(await atCap());
             // A continue on the record whose turn no claim saw end (a runner lost between a CLI's record and its send, or
             // during its turn) is sent by this claim, under the same request id, so it is written once; one whose turn an
@@ -4020,10 +4028,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // in the same session, never a second time (outputRetried reads the record, so a later claim does not ask
             // either), and not once the run is wrapping up at its cap (the room left is its answer's, and a retry that
             // could not fit would park the run for the retry's sake). The run's result then says why (output_error).
-            // A cut answer is not asked again: what a retry would ask for is the same long answer, which the limit would cut
-            // again. One that misses the schema is served with why (output_error) beside its cut. No answer is not asked
+            // Once continuations are exhausted a schema miss is served with why (output_error) beside its cut. No answer is not asked
             // for its json: it has none yet (the continue above asks for the answer).
-            const miss = empty || cut || blankCut || limitCut || spec.outputSchema === undefined || outputRetrySent || outputRetried(settledEntries) ? undefined : outputMiss(lastAnswerText(settledEntries), spec.outputSchema);
+            const miss = empty || cut || blankCut || limitCut || spec.outputSchema === undefined || outputRetrySent || outputRetried(settledEntries) ? undefined : outputMiss(answerText(), spec.outputSchema);
             if (miss !== undefined && !(await wrapUp())) {
               turn = sendOutputRetry(miss);
               continue;

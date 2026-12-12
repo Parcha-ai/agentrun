@@ -633,7 +633,7 @@ test("a continue written on the record but never sent is sent by the next claim,
   ], "written once, answered once");
 });
 
-test("a CLI turn its output limit cut with no text (turn_end stopReason length) is no natural stop and no answer: it is never asked to go on, and the run fails at that limit", async (t) => {
+test("a CLI turn its output limit cut with no text (turn_end stopReason length) is no natural stop and no answer: the run fails at that limit after two continuations", async (t) => {
   const opened = await stores({ runners: 1 });
   await queue(opened.server, "run-1");
   const sent = [];
@@ -681,7 +681,7 @@ test("a CLI turn its output limit cut with no text (turn_end stopReason length) 
     const now = await opened.server.runs.get("run-1");
     return ["ended", "failed"].includes(now.state) && now.runner === null && now;
   }, "the run ended and released", 10_000);
-  assert.deepEqual(sent, ["Say hello."], "never asked to go on");
+  assert.equal(sent.length, 3, "two continuations and no empty-turn retry");
   assert.equal(row.state, "failed", JSON.stringify(row));
   assert.equal(row.summary, "the model stopped at its output limit (1024 tokens) before finishing its answer", JSON.stringify(row));
   const { entries } = await journalRecords(opened.server.journal({ runId: "run-1", runner: "reader", epoch: row.epoch, until: 0, from: row.state }), BACKGROUND_CONTEXT);
