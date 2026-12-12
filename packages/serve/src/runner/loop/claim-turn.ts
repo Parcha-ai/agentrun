@@ -30,6 +30,8 @@ export function workflowAnswer(first: WorkflowFirst, spec: { readonly input: str
   return { job, taken, recorded };
 }
 
+export type Placement = { sent?: Promise<void>; placed?: () => void };
+
 /** Each placement attempt installs its own wake on the same turn.
  *  A refused attempt's resolver cannot wake its replacement. */
 export function waitForPlacement(mine: { placed?: () => void }): Promise<void> {
