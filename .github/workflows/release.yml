@@ -293,6 +293,18 @@ jobs:
               status=$?
               if [ "$status" -ne 3 ]; then stop_check "$dir" "$status" "the registry check of $package stopped the release (exit $status)"; return 0; fi
             fi
+            # npm takes this job's OIDC token for a package to upload only when its trusted publisher names this workflow
+            # (scripts/npm-trusted-publisher.mjs). Without one, its upload fails with ENEEDAUTH after the others went out, as
+            # beta.589 to beta.600 did, so a refusal, or a check that could not ask, stops the release here.
+            if [ "$found" = publish ]; then
+              if line="$(node scripts/npm-trusted-publisher.mjs --package "$package")"; then
+                echo "$line" >> "$dir/log"
+              else
+                status=$?
+                stop_check "$dir" "$status" "the trusted-publisher check of $package stopped the release (exit $status)${line:+: ${line%.}}"
+                return 0
+              fi
+            fi
             # Exit 0: hosted serves the package's floor, or it names none. Exit 1: below the floor or unreadable, so it goes out
             # at next. Any other exit is a check that could not run, and stops the release as an unknown registry failure does.
             if hosted="$(node scripts/hosted-serve-floor.mjs --package "$package" --hosted "$HOSTED_CAPABILITIES_URL")"; then
