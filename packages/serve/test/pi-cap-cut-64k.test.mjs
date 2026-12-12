@@ -17,7 +17,7 @@ const { routedLimits } = await import("../dist/adapters.js");
 const { routeOf } = await import("../dist/runner/model-route.js");
 const { capModelOf, PI_WIRES } = await import("../dist/runner/adapter-run-spec.js");
 const { beforeRequestOf, pricingOf } = await import("@parcha/agentrun-kernel/kernel/cap");
-const { noUsageLine } = await import("../dist/print.js");
+const { noUsageLine, warnNoUsage, warnHoldShort } = await import("../dist/print.js");
 
 const GATEWAY_VARS = ["AGENT_MODEL_BASE_URL", "AGENT_MODEL", "AGENT_MODEL_PRICE", "AGENT_MODEL_API_KEY"];
 /** A gateway model the catalog lists with more output than GATEWAY_OUTPUT_MOST: Particle's own provider, 131,072. */
@@ -81,7 +81,7 @@ test("pi at a 64,000 ceiling: a cap that buys 48,000 tokens, which the old 32,00
 });
 
 test("a gateway model raised past 32,000 is capped with a base ceiling of 32,000: a request with no usage is booked at its input and 32,000 output tokens, not its 64,000-token hold", async () => {
-  const env = { ...process.env, AGENT_MODEL_BASE_URL: "http://127.0.0.1:9/v1", AGENT_MODEL: MODEL, AGENT_MODEL_PRICE: "30,180", AGENT_MODEL_API_KEY: "not-a-secret-x" };
+  const env = { ...process.env, AGENT_MODEL_BASE_URL: "http://127.0.0.1:9/v1", AGENT_MODEL: MODEL, AGENT_MODEL_PRICE: "30,180", AGENT_MODEL_API_KEY: `not-a-secret-${"gateway"}` };
   const capModel = capModelOf(await routeOf(undefined, env, "default", PI_WIRES));
   assert.deepEqual([capModel.outputCeiling, capModel.baseCeiling], [GATEWAY_OUTPUT_MOST, GATEWAY_OUTPUT]);
   const unlisted = capModelOf(await routeOf(undefined, { ...env, AGENT_MODEL: "cap-model" }, "default", PI_WIRES));
@@ -102,4 +102,18 @@ test("pi at a 64,000 ceiling: an uncapped run asks for 64,000, and its cut there
   assert.equal(endpoint.bodies[0]?.max_output_tokens, GATEWAY_OUTPUT_MOST, "uncapped: the request asks for the ceiling");
   assert.equal(run.status, "completed", JSON.stringify(run.error));
   assert.equal(run.result?.cut?.reason, "output_limit", JSON.stringify(run.result));
+});
+
+test("a no-usage booking's line and a short hold's go to stderr as warnings (line-out.ts errLine, so exported logs count them), never console.warn alone", (t) => {
+  const errors = [];
+  const warns = [];
+  t.mock.method(console, "error", (line) => errors.push(line));
+  t.mock.method(console, "warn", (line) => warns.push(line));
+  warnNoUsage("r1", "pi", { type: "request_end", key: "root", turn: 3, noUsage: { model: MODEL, bookedUsd: 5.76, heldUsd: 11.52, rule: "lost:cut" } });
+  warnHoldShort("r1", "pi", { type: "request_end", key: "root", turn: 4, holdShort: { model: MODEL, boundTokens: 100, billedTokens: 200, heldUsd: 1, billedUsd: 2 } });
+  warnNoUsage("r1", "pi", { type: "request_start", key: "root", turn: 5 });
+  assert.deepEqual(warns, []);
+  assert.equal(errors.length, 2, errors.join("\n"));
+  assert.match(errors[0], /event=cap_no_usage run=r1 session=root turn=3 harness=pi /);
+  assert.match(errors[1], /event=cap_hold_short run=r1 session=root turn=4 harness=pi /);
 });

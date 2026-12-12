@@ -3,6 +3,7 @@ import type { ModelPhase, OutcomeFields } from "./runner/outcome-fields.js";
 // refused credential (logfmt: `at=<time> event=<name> key=value ...`). No line holds a token or any part of one.
 import { join } from "node:path";
 import type { HoldShort, NoUsage } from "@parcha/agentrun-kernel";
+import { errLine } from "./line-out.js";
 
 /** Where the token came from: made at this start (printed this once), kept in DIR/.token, the environment's
  *  (AGENTRUN_TOKEN), or the token list's alone (AGENTRUN_TOKENS). */
@@ -71,10 +72,10 @@ export function holdShortLine(o: { run: string; session: string; turn: number; h
 }
 
 /** Writes `event`'s holdShortLine, when it is a booking's request_end that carries a `holdShort` (the kernel's booking,
- *  modelPortFor, tells one for a request billed past its hold's bound), to stderr with the runner's other warnings;
- *  any other event writes nothing. The one place every caller of the booking prints it (the adapter loop, a workflow
+ *  modelPortFor, tells one for a request billed past its hold's bound), to stderr with the runner's other warnings
+ *  and as a warning log record in the run's trace (line-out.ts errLine); any other event writes nothing. The one place every caller of the booking prints it (the adapter loop, a workflow
  *  run's model nodes), under `run` and `harness` (the harness, or what the booking's requests are). */
-export function warnHoldShort(run: string, harness: string, event: { type: string; key: string; turn?: number; holdShort?: HoldShort }, warn: (line: string) => void = (line) => console.warn(line)): void {
+export function warnHoldShort(run: string, harness: string, event: { type: string; key: string; turn?: number; holdShort?: HoldShort }, warn: (line: string) => void = (line) => errLine(line, "warn", run)): void {
   if (event.type !== "request_end" || !event.holdShort || event.turn === undefined) return;
   warn(holdShortLine({ run, session: event.key, turn: event.turn, harness, ...event.holdShort }));
 }
@@ -93,8 +94,9 @@ export function noUsageLine(o: { run: string; session: string; turn: number; har
 }
 
 /** Writes `event`'s noUsageLine, when it is a booking's request_end that carries a `noUsage` (modelPortFor tells one for
- *  each model request it books with no usage reported), to stderr beside warnHoldShort's; any other event writes nothing. */
-export function warnNoUsage(run: string, harness: string, event: { type: string; key: string; turn?: number; noUsage?: NoUsage }, warn: (line: string) => void = (line) => console.warn(line)): void {
+ *  each model request it books with no usage reported), to stderr and as a warning log record in the run's trace
+ *  (line-out.ts errLine), so a deployment that counts exported logs sees it; any other event writes nothing. */
+export function warnNoUsage(run: string, harness: string, event: { type: string; key: string; turn?: number; noUsage?: NoUsage }, warn: (line: string) => void = (line) => errLine(line, "warn", run)): void {
   if (event.type !== "request_end" || !event.noUsage || event.turn === undefined) return;
   warn(noUsageLine({ run, session: event.key, turn: event.turn, harness, ...event.noUsage }));
 }
