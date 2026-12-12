@@ -9,11 +9,9 @@
 // (runnerFloorOf), waits for a server on a schema behind its build (StoreAwaitsServer), and runs on one ahead of it while
 // the floor is at most the version its build knows; past the floor it is refused (RunnerBelowFloor).
 //
-// Migrations are additive by default: a runner of an earlier build keeps running on the schema one leaves. A migration
-// that an earlier build's runner cannot run beside (it drops or renames something, changes a column's type, makes a
-// column NOT NULL, adds one NOT NULL without a default) says so on a line of its leading comment, RUNNERS_BREAKING, and
-// the server records it (schema_migrations.runners_breaking): the floor rises to its version. migration-lint.ts finds such
-// statements, and both startup and CI refuse an unmarked breaking migration past LAST_UNMARKED.
+// From 0045 on the previous release keeps serving and writing. The migration policy refuses both a breaking statement
+// and the RUNNERS_BREAKING header. For 0023 through 0044 that header was required on a breaking migration. The server
+// records it in schema_migrations.runners_breaking, raising the runner floor to that version.
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import type pg from "pg";
@@ -57,7 +55,8 @@ export const LAST_UNMARKED = 22;
 
 /** The newest migration written before the rule that every migration works with the release before it (CONTRIBUTING.md):
  *  one up to it may break that release's server or runners, which stop before it is applied (the server did, its owner
- *  lock held by the new one). From the next on, the release before keeps serving while one is applied. */
+ *  lock held by the new one). From the next on, the release before keeps serving while one is applied, and neither
+ *  RUNNERS_BREAKING nor a breaking statement is allowed. */
 export const LAST_BEFORE_COMPATIBLE = 44;
 
 /** Whether `sql`'s leading comment (its first lines, each a `--` comment or blank) holds RUNNERS_BREAKING. */
@@ -78,10 +77,13 @@ export const fileOf = ({ version, name }: Pick<Migration, "version" | "name">): 
 export function migrationFindings(migrations: readonly Migration[]) {
   return migrations.flatMap((m) => {
     const file = fileOf(m);
-    const marked = marksBreaking(m.sql) && m.breaking !== false;
+    const policy = m.version > LAST_BEFORE_COMPATIBLE ? "compatible" : m.version > LAST_UNMARKED ? "require-marker" : "legacy";
+    // Where a marker is required, both the file and its ledger flag must say so. Where forbidden, refuse either.
+    const header = marksBreaking(m.sql);
+    const marked = policy === "compatible" ? header || m.breaking === true : header && m.breaking !== false;
     return [
-      ...m.check ? findings(file.replace(/\.sql$/, ".check.sql"), m.check, 0, false, true, VALIDATED_AT_OPEN) : [],
-      ...findings(file, m.sql, m.version, marked, m.version > LAST_UNMARKED, VALIDATED_AT_OPEN),
+      ...m.check ? findings(file.replace(/\.sql$/, ".check.sql"), m.check, 0, false, "compatible", VALIDATED_AT_OPEN) : [],
+      ...findings(file, m.sql, m.version, marked, policy, VALIDATED_AT_OPEN),
     ];
   });
 }

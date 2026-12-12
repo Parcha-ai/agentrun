@@ -218,9 +218,25 @@ test("a server and a runner refuse a schema whose file k is not this build's tex
   await assert.rejects(openPostgresStore({ url: PG_URL, schema, role: "runner" }), changed);
 });
 
+test("after 0044 neither a supplied breaking flag nor a header can raise the floor, even when they disagree", ONLY, async (t) => {
+  const { schema, sql } = await schemaFor(t);
+  await migrate(sql, schema, at, SHIPPED);
+  for (const breaking of [false, true]) {
+    const header = breaking ? "" : "-- runners: breaking\n";
+    const candidate = { ...migration(KNOWN + 1, "conflict", header + "SELECT 1"), breaking };
+    const files = [...SHIPPED, candidate];
+    const plan = await planMigrations(sql, schema, files);
+    assert.match(plan.refusals[0]?.refusal ?? "", /RUNNERS_MARKER/);
+    await assert.rejects(migrate(sql, schema, at, files), /RUNNERS_MARKER/);
+  }
+  assert.equal((await sql.query(`SELECT max(version) AS v FROM ${schema}.schema_migrations`)).rows[0].v, KNOWN);
+});
+
 test("a server refuses a schema a later release took past its runner floor (a breaking migration), as a runner does", ONLY, async (t) => {
   const { schema, sql } = await schemaFor(t);
-  await migrate(sql, schema, at, [...SHIPPED, migration(KNOWN + 1, "later_breaking", `-- runners: breaking\nCREATE TABLE later_breaking (id TEXT COLLATE "C" PRIMARY KEY);\n`)]);
+  await migrate(sql, schema, at, [...SHIPPED, later()]);
+  // This build refuses new breaking migrations. Give it a ledger where another build already raised the floor.
+  await sql.query(`UPDATE ${schema}.schema_migrations SET runners_breaking = true WHERE version = $1`, [KNOWN + 1]);
   for (const env of [{}, { AGENTRUN_MIGRATE: "off" }]) {
     const said = [];
     await assert.rejects(openPostgresStore({ url: PG_URL, schema, env, warn: (words) => said.push(words) }), (error) => error instanceof SchemaVersionUnknown && error.found === KNOWN + 1 && error.known === KNOWN);
