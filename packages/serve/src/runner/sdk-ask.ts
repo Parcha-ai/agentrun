@@ -36,7 +36,7 @@ const PROVIDER = "agentrun-sdk-ask";
 /** Where the ask goes: the route's wire (`api`, Anthropic's Messages or OpenAI's Responses) at `origin`, for `model`,
  *  priced by `price`. A model on neither wire comes as the route's Messages translation (model-route.ts messagesFetch). */
 export interface AskRoute {
-  readonly provider: { readonly api: Wire; readonly origin: string; readonly credential: () => string | Promise<string>; readonly headers?: Readonly<Record<string, string>>; readonly auth?: "bearer" | "x-api-key" };
+  readonly provider: { readonly api: Wire; readonly origin: string; readonly credential: () => string | Promise<string>; readonly headers?: Readonly<Record<string, string>>; readonly gateway?: "litellm"; readonly auth?: "bearer" | "x-api-key" };
   readonly model: string;
   /** The catalog's entry for the model (whether it reasons, its window), as pi's session takes it (model-route.ts). */
   readonly like?: { readonly reasoning?: boolean; readonly contextWindow?: number; readonly maxTokens?: number };
@@ -138,6 +138,7 @@ export function bookedAsk(route: AskRoute, cap: AskCap): (request: { prompt: str
         credential: async () => (await route.provider.credential()) ?? "",
         ...(route.price ? { price: route.price as never } : {}),
         ...(route.provider.headers ? { headers: route.provider.headers } : {}),
+        ...(route.provider.gateway ? { gateway: route.provider.gateway } : {}),
         ...(route.fetch ? { fetch: route.fetch } : {}),
         // A model on the host's own machine says nothing while it loads: its bound is the session's on one.
         ...(route.local ? { stallMs: LOCAL_MODEL_STALL_MS } : {}),

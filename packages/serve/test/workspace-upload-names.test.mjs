@@ -283,10 +283,10 @@ test("Postgres migration 0036 keys each imported package in the workspace it had
   await assert.rejects(sql.query("INSERT INTO imported_templates (id, source, sha, publisher, files, imported_at, workspace) VALUES ($1, $1, $2, '', '{}', 2, $3)", [ID, "h".repeat(64), A]), /duplicate key/);
 });
 
-test("SQLite keeps version 18: a server's open keys each imported package in the workspace it had, in place, and a runner of the build before opens the store before and after", sqliteOnly("the SQLite store's upgrade"), async (t) => {
+test("SQLite upgrades imported package keys in place within a schema version, without affecting runner access", sqliteOnly("the SQLite store's upgrade"), async (t) => {
   const file = join(await scratch(t), "store.sqlite");
   await (await openSqliteStore({ file })).close();
-  // A store an earlier build of version 18 made: imported_templates keyed by its id alone, two rows in it.
+  // Simulate the old imported_templates layout on a store of this schema version.
   const raw = new DatabaseSync(file);
   raw.exec(`DROP TABLE imported_templates;
     CREATE TABLE imported_templates (id TEXT PRIMARY KEY, source TEXT NOT NULL, sha TEXT NOT NULL, publisher TEXT NOT NULL, files TEXT NOT NULL CHECK (json_valid(files)), imported_at INTEGER NOT NULL, workspace TEXT) STRICT;`);
@@ -294,9 +294,9 @@ test("SQLite keeps version 18: a server's open keys each imported package in the
   put.run(ID, ID, "a".repeat(64), A);
   put.run("upload:plans", "upload:plans", "b".repeat(64), null);
   raw.close();
-  // A runner opens only its own version, and needs nothing of imported_templates (SQLITE_RUNNER_NEEDS): one of this build
-  // opens the store as the earlier build left it, and one of the build before of this version the store as this server leaves it.
-  assert.equal(SCHEMA_VERSION, 19, "the version a runner of the build before knows");
+  // A runner opens only its own version and needs no imported_templates columns.
+  // The server can change this key without requiring another schema version.
+  assert.equal(SCHEMA_VERSION, 20);
   await (await openSqliteStore({ file, role: "runner" })).close();
   const store = await openSqliteStore({ file });
   t.after(() => store.close());

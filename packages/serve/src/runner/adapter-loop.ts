@@ -21,7 +21,7 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import { type Conversation, type ConversationId, type ConversationRetryPolicy, type ConversationStreamOptions, createRegistry, defineDoc, type EntryId, type EntryRecord, Harness, LiveDoc, ROOT_CONVERSATION_ID, type SubmissionRecord, ToolTask, type Tx } from "@earendil-works/pi-durable";
 import { type AdapterFacts, type AdapterSession, type AgentAdapter, type BeforeRequest, billedToPlan, CUT_AT_HOLD, type HostTool, type ModelBooking, modelPortFor, type NestedCalls, type NoteRequest, type OwnCalls, ratedRecords, type Refusal, RUNNER_RECORDS, type SessionRecord, type SessionSpec, sessionSpendOf, turnCostOf } from "@parcha/agentrun-kernel";
 import type { KernelHooks, ToolCall } from "./conformance/subject.js";
-import { allowancesNowOf, type AnswerData, type ApprovalPrice, ASK_PERSON_WAITING, type AskData, type BudgetData, type CallEndData, type CallStartData, type CallStatus, capNowOf, ceilingNowOf, endedAnswer, type EndData, type JobEndData, keyNowOf, KINDS, MESSAGE_SENT_AGAIN, type MessageData, type RaiseData, type ToolCalls, type TurnStop, toolCalls, withdrawnAnswers } from "./journal-kinds.js";
+import { allowancesNowOf, type AnswerData, type ApprovalPrice, ASK_PERSON_WAITING, type AskData, type BudgetData, type CallEndData, type CallStartData, type CallStatus, capNowOf, ceilingNowOf, endedAnswer, type EndData, keyNowOf, KINDS, MESSAGE_SENT_AGAIN, type MessageData, type RaiseData, type ToolCalls, type TurnStop, toolCalls, withdrawnAnswers } from "./journal-kinds.js";
 import { turnEndedOnAsk } from "../store-reads/journal.js";
 import { answersQuestion, holdsQuestion, questionWait } from "./wait-cause.js";
 import { CAP_REFUSED, CAP_WRAPUP, COMPUTER_NOTE, PAID_CALL_REFUSED, endsTurn, type EntryLike, HOST_PHASE, MESSAGE_ORIGIN, type MessageOrigin, originMatcher, originOf, REQUEST_ENDED, REQUEST_STARTED, RUN_RESUMED } from "../timeline/index.js";
@@ -33,7 +33,7 @@ import { connectedLaterWords } from "../mcp-probe.js";
 import { durableWait } from "../workflow/pi-versions.js";
 import { genAiTracing, type GenAiTracing, type RunTrace, serveVersion } from "../otel/tracer.js";
 import { inputSaid } from "../otel/content.js";
-import { requestModel, type SpecTrace, tracedAgent, tracedEvent } from "../otel/genai.js";
+import { requestModel, type SpecTrace, tracedEvent, tracedOwner } from "../otel/genai.js";
 import { foldCapRaiseState } from "./cap-raise-state.js";
 
 /** The root entries a claim writes before its turn, whatever the run's turns are (its session's key, a phase row, a
@@ -108,6 +108,7 @@ const someoneWrote = (entries: readonly EntryRecord[]): boolean => {
 import { failureOf } from "./failure-of.js";
 import { type AlsoRow, type Claim, ClaimRefused, type Command, type CommandOutcome, deniedText, type EndOfRunAnswer, type EndRepair, type EndOfRunKept, type EndOfRunTurn, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, CAP_CUT, CONTINUE_WORDS, NO_ANSWER_WORDS, noAnswerEnd, noteOf, OUTPUT_LIMIT, RELEASE_MARGIN_MS, releaseBoundMs, stopEnd, type StopReason } from "./loop-contract.js";
 import { LoopStop } from "./loop/loop-stop.js";
+import { jobEndEntry, jobEndKept, keepJobEnd } from "./loop/look-back.js";
 import { carriedRecordCut, type HeldRedact, mustHold, requestCut } from "./redact.js";
 import { deniedText as setToDenyText, ENDED_WHILE_WAITING, refusedText, STOPPED_WHILE_WAITING } from "../refusal-words.js";
 import { ADAPTER_API } from "../turn-end.js";
@@ -400,7 +401,8 @@ export interface AdapterRunSpec {
   /** The model route its requests take, as the run's GenAI trace names it (otel/genai.ts TracedRun): the provider id its
    *  model is named by, the host its requests go to, its model. Each where the spec knows it; absent, its spans name none.
    *  `routes`: the session's other routes (a subagent's tier), by the name its requests carry (ModelRequest.route).
-   *  `agent`: the agent the run is of, its id and its name as its row has them (the loop cuts them: tracedAgent). */
+   *  `agent`: the agent the run is of, its id and its name as its row has them; `caller`: who the run was started for, its
+   *  launch's (RunLaunch.caller). The loop cuts both (tracedOwner). */
   readonly trace?: SpecTrace;
 }
 
@@ -1989,7 +1991,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       mine.feedback = round;
       mine.sent = on.commit(async (tx) => {
         await tx.appendEntry(theRoot.id, { kind: KINDS.feedback, data: { ...round, requestId, at: now() } as unknown as JsonValue });
-        await tx.appendEntry(theRoot.id, { kind: KINDS.jobEnd, data: jobEndOf(end, undefined, endedAt) as unknown as JsonValue });
+        await tx.appendEntry(theRoot.id, jobEndEntry(end, undefined, endedAt, deps));
       }, context).then(() => undefined);
       mine.placed?.();
       try {
@@ -2566,9 +2568,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // Its content (otel/content.ts, where the runner captures it) goes through the runner's redactor first.
         const traceOn = (tracing ?? (await tracingMade)).now;
         trace ??= traceOn?.open({ startedAt: claimedAt, redact: deps.redact });
-        // Its agent, as the spec read it from the store, cut by the runner's redactor and of every secret shape (tracedAgent).
-        const { agent, ...route } = spec.trace ?? {};
-        trace?.known({ runId: claim.runId, ...(agent ? { agent: tracedAgent(agent, deps.redact) } : {}), harness: spec.adapter.id, ...(spec.facts?.wire === "plan" ? { plan: true } : {}), ...route });
+        // Its agent and its caller, as the spec read them, cut by the runner's redactor and of every secret shape (tracedOwner).
+        const { agent, caller, ...route } = spec.trace ?? {};
+        trace?.known({ runId: claim.runId, ...tracedOwner({ agent, caller }, deps.redact), harness: spec.adapter.id, ...(spec.facts?.wire === "plan" ? { plan: true } : {}), ...route });
         if (traceOn?.content && spec.session.system.length) trace?.event({ type: "instructions", parts: spec.session.system });
         mcp = spec.mcp;
         specNow = spec;
@@ -4177,7 +4179,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         /** When the job's end was, once it is kept (keepJobEnd; a grade's round's, by its steer's taking): the look-back
          *  after it never moves it, and its end is written at that time. */
         let keptAt: number | undefined;
-        if (alone && (lookingBack || feedbackNow)) ({ end: data, failedWith, endedAt: keptAt } = await jobEndKept(root));
+        if (alone && (lookingBack || feedbackNow)) ({ end: data, failedWith, endedAt: keptAt } = await jobEndKept(gate.journal, root.id, context));
         else if (alone) data = { state: "ended" };
         else for (;;) {
           let end = await Promise.race([turn.then((ended) => (ended === "lapsed" ? ("lapsed" as const) : ("answered" as const))), parking.then(() => "parked" as const), stopping.then(() => "stop" as const), harness.closed.then(() => "closed" as const), askCut.asked.then(() => "cut" as const)]);
@@ -4437,7 +4439,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // takes the run past its cap is the learning's (askEndOfRun reads overCap after each of its turns), never the run's.
         // That end is kept before the step's first ask, so a claim that finds its turn open ends the run on it (jobEndKept).
         // Kept with its time: from then on every reader serves it, and the run's end is written at it (writeEnd `keptAt`).
-        if (!lookingBack && !feedbackNow) keptAt = await keepJobEnd(harness, root, spec, data, failedWith);
+        if (!lookingBack && !feedbackNow) keptAt = await keepJobEnd(harness, root.id, context, { step: spec.endOfRun, data, failedWith, now, deps });
         // A cut answer (OUTPUT_LIMIT) ends the run on an answer it did not finish: its learning reads it failed, as every
         // route does, so it compiles nothing and counts toward no compile (learn/compile.ts completedRun).
         const step = await endOfRunStep(claim, spec, data.state === "failed" || data.stop === OUTPUT_LIMIT ? "failed" : "completed", overCap, keptAt);
@@ -4874,31 +4876,6 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     }
     if (!last?.requestId?.startsWith(COMMAND_REQUEST_PREFIX)) return { status: "completed" };
     return turnOfRequest(on, conversation, last.requestId);
-  }
-
-  /** How the job's own turn ended (`data`, and a CLI's error answer `failedWith`), as this claim decided it, kept on the
-   *  root before the end-of-run step asks its first turn (KINDS.jobEnd), for a run with a step to ask (its spec's endOfRun).
-   *  Kept with its time, now, which it answers; with no step to ask, nothing is kept. */
-  async function keepJobEnd(on: Harness, conversation: Conversation, spec: AdapterRunSpec, data: EndData, failedWith: string | undefined): Promise<number | undefined> {
-    if (!spec.endOfRun) return undefined;
-    const kept = jobEndOf(data, failedWith, now());
-    await on.commit((tx) => tx.appendEntry(conversation.id, { kind: KINDS.jobEnd, data: kept as unknown as JsonValue }), context);
-    return kept.endedAt;
-  }
-
-  /** A job's end as KINDS.jobEnd keeps it: its summary cut of every secret the runner holds, as every summary is when
-   *  served. */
-  function jobEndOf(data: EndData, failedWith: string | undefined, endedAt: number): JobEndData {
-    const end = data.summary !== undefined ? { ...data, summary: deps.redact(data.summary) } : data;
-    return { end, ...(failedWith !== undefined ? { failedWith } : {}), endedAt };
-  }
-
-  /** The job's end for a claim that found the end-of-run turn open (lookingBackOpen), or a grade's round (its steer's
-   *  taking kept it): the newest one kept (a follow-up's round keeps its own), never worked out again. */
-  async function jobEndKept(conversation: Conversation): Promise<JobEndData> {
-    const kept = (await entriesOf(gate!.journal, conversation.id, context)).filter((entry) => entry.kind === KINDS.jobEnd).at(-1);
-    if (!kept) throw new Error("the end-of-run turn is open, but the job's end was never kept before it");
-    return kept.data as unknown as JobEndData;
   }
 
   /** How the turn of the root's submission `requestId` ended (a steer of the idle session, which no session tracks). */

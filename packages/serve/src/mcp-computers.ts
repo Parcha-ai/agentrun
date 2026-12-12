@@ -15,7 +15,7 @@
 // process's id with a poll line whose waits stay under the 60 s a stock Claude Code cuts a silent tool call at.
 //
 // No tool stays silent for that 60 s (mcp.ts answers any past MCP_TIMING.answerMs in words, lateResult): computers_start
-// answers `starting` with its idempotency_key (one it made when none was given) once its start outlives startMs, and a
+// answers a task or `starting` with its idempotency_key (one it made when none was given) once its start outlives startMs, and a
 // retry with that key moves the same start on; computers_list lists the starts still on their way as stored, moving none;
 // computers_call asks the computer to wait EXEC_MS at most; computers_release answers its release requested once it
 // outlives startMs.
@@ -24,10 +24,11 @@ import { EXEC_TAIL, ExecError, type ExecRead, killExec, type ProcessCall, proces
 import { HELD_KINDS, HOLD_MAX_MINUTES, HOLD_MINUTES } from "./computer-held.js";
 import { COMPUTER_LABEL, IMAGE_WALK_MS, JOB, MAX_AGE_DAYS, MAX_KEY, MAX_NAME, MAX_SECONDS, MAX_TRIES, PREFERS, RELEASE_MS, SIZE_FILE, START_MS, WALK, WALK_MS } from "./computers-held.js";
 import { MAX_IGNORE, MAX_PUSH_BYTES } from "./computers-push.js";
-import { uuidv7Ms } from "./ids.js";
+import { UUIDV7, uuidv7Ms } from "./ids.js";
+import { COMPUTER_OUTPUT } from "./mcp-computer-schemas.js";
 import { codeTools } from "./mcp-code.js";
 import { declaresTasks, gone, INTERNAL, notFound, TaskError, type TaskKind } from "./mcp-tasks.js";
-import { type Answered, ArgumentError, type Call, type Context, id, json, keyHeader, MAX_TEXT, MCP_TIMING, ownResult, pick, READ, resultOf, RUN_ID, text, type Tool, withKey, within } from "./mcp-tool.js";
+import { type Answered, ArgumentError, type Call, type Context, id, json, keyHeader, MAX_TEXT, MCP_TIMING, ownResult, pick, READ, resultOf, RUN_ID, text, type Tool, withKey, within, without } from "./mcp-tool.js";
 import { isTerminalStatus } from "./run-status.js";
 import { isObject, type Json } from "./validate.js";
 import { MAX_ASKED_NAME } from "./volume-owner.js";
@@ -64,7 +65,7 @@ const START_IMAGE = {
         build: { type: "array", items: { type: "string", minLength: 1 }, description: "Shell steps, one line each, run in order as root: [\"pip install requests\"]." },
         env: { type: "object", additionalProperties: { type: "string" }, description: "Variables set in the image and its steps, as a Dockerfile ENV sets them ($NAME expands from the base image: PATH=/opt/venv/bin:$PATH): never a secret, as the image holds it." },
       },
-      description: "A sandbox's image built from a spec, on a provider whose pick says own_images.builds. Built once per provider account and spec, then pinned: the same spec starts from the same image with no build. A first build takes minutes, so the start answers \"starting\" first: call computers_start again with its idempotency_key. The answer's image.id names the built image for later starts.",
+      description: "A sandbox's image built from a spec, on a provider whose pick says own_images.builds. Built once per provider account and spec, then pinned: the same spec starts from the same image with no build. A first build takes minutes, so follow the task or call computers_start again with its idempotency_key. The answer's image.id names the built image for later starts.",
     },
   ],
   description: "Optional: the image the computer starts from: a name, or {from, build, env} to build. Absent: the kind's default.",
@@ -184,10 +185,51 @@ async function startRun(args: Json, context: Context): Promise<Json> {
   const where = await context.call({ ...start, body: { ...(start.body as Json), wait: false } });
   if (where.status !== 202 || where.tooBig) return asStart(where);
   const body = json(where);
+  if (declaresTasks(context.client)) return { resultType: "task", ...startTask(String(body.id)) };
   // A spec's image not built yet on the provider trying now (its id null): the build is what it waits on.
   const building = isObject(body.image) && body.image.id === null ? `Its image is being built FROM ${String(body.image.ref)} on ${String(body.provider)}: a first build takes minutes, a spec built before none. ` : "";
   return ownResult({ ...body, idempotency_key: key, next: `${building}${startNext(key)}` });
 }
+
+/** A start is identified by its first run, even if a later provider supplies the computer. Its UUIDv7 keeps
+ *  createdAt stable across retries and requests served by different processes. */
+function startTask(first: string): Json {
+  if (!UUIDV7.test(first)) throw notFound(`start:${first}`);
+  return {
+    taskId: `start:${first}`, status: "working", createdAt: new Date(uuidv7Ms(first)).toISOString(),
+    lastUpdatedAt: new Date().toISOString(), ttlMs: null, pollIntervalMs: TASK_POLL_MS,
+  };
+}
+
+/** GET advances the same start one step. Once up, project the read back to the answer a keyed retry gives.
+ *  A failed start is a tool error, as a failed run is (mcp-tasks.ts), never a JSON-RPC failure. */
+async function readStart(first: string, context: Context): Promise<Json> {
+  const task = startTask(first);
+  const answer = await context.call({ method: "GET", path: `/computers/held/${id(first)}` });
+  if (answer.status === 404) throw notFound(`start:${first}`);
+  if (answer.tooBig || answer.status >= 500 || answer.status === 429) throw new TaskError(INTERNAL, routeWords(answer));
+  if (answer.status >= 400) return { ...task, status: "completed", result: answeredAs(answer, START_NAMES) };
+  const body = json(answer);
+  if (answer.status === 202) return { ...task, statusMessage: `Starting on ${String(body.provider)}.` };
+  if (body.state === "ended") throw gone(`start:${first}`, "the computer was let go");
+  if (!Array.isArray(body.tried)) throw notFound(`start:${first}`);
+  const up = without(body, ["state", "run_status", "ended_by"]);
+  return { ...task, status: "completed", result: ownResult({ ...up, why: "replayed" }) };
+}
+
+export const START_TASKS: TaskKind = {
+  get: readStart,
+  async update(first, _responses, context) {
+    // A start never requests input.
+    await readStart(first, context);
+  },
+  async cancel(first, context) {
+    if ((await readStart(first, context)).status !== "working") return;
+    const answer = await context.call({ method: "DELETE", path: `/computers/held/${id(first)}` });
+    if (answer.status === 404) throw notFound(`start:${first}`);
+    if (answer.status >= 400) throw new TaskError(INTERNAL, routeWords(answer));
+  },
+};
 
 /** The starts that may still be on their way (computers_start's walks): each one's first run's id and its last attempt's,
  *  for each within its deadline (WALK_MS from its first attempt's create) whose last attempt has not ended, or failed with
@@ -358,7 +400,8 @@ function callResult(method: string, body: Json): Json {
   const whole = JSON.stringify(answer);
   if (Buffer.byteLength(whole) <= MAX_TEXT) return ownResult(answer, refused);
   const cut = Buffer.from(whole).subarray(0, MAX_TEXT).toString("utf8");
-  return { content: [{ type: "text", text: `${cut}\n\n[cut at ${MAX_TEXT >> 10} KiB of ${Buffer.byteLength(whole)} bytes: write long output to a file and read it in parts (files.read with offset and length), or run it with process.start and read it with process.read]` }], ...(refused ? { isError: true } : {}) };
+  const text = `${cut}\n\n[cut at ${MAX_TEXT >> 10} KiB of ${Buffer.byteLength(whole)} bytes: write long output to a file and read it in parts (files.read with offset and length), or run it with process.start and read it with process.read]`;
+  return { content: [{ type: "text", text }], structuredContent: { truncated: true, text }, ...(refused ? { isError: true } : {}) };
 }
 
 /** The largest screen shot computers_call answers as an image, in PNG bytes (its base64 fits the endpoint's answer). */
@@ -400,7 +443,7 @@ async function wholeShot(context: Context, runId: string, body: Json): Promise<J
 // held. Once the computer is let go, the task reads the end its release kept (GET /computers/held/{id}/exec/{process},
 // computers-held.ts keepEnds) for a day, completed as it read before; with none kept, it is over (-32602).
 
-/** How often a client is asked to read an exec task again. */
+/** How often a client polls a computer task. */
 const TASK_POLL_MS = 5_000;
 
 /** The route's words in a refusal it answered. */
@@ -609,6 +652,7 @@ function routeTools(download: Download): Tool[] {
   return [
     {
       name: "computers_providers", title: "Rank computer providers", annotations: READ,
+      outputSchema: COMPUTER_OUTPUT.providers,
       description: "Which providers can give a computer of kind here, best first, each with its measured boot time, round trip and price and what it offers (isolation, GPUs, images, sizes, ports); why each other one can't; and unconfigured, the ones whose keys this server lacks. gpu, image, isolation, size or cpus/memory_gb keep only the providers that give them.",
       docs: `Which providers can give a computer of kind here, best first, and why each other one can't (GET /v2/computers/providers, ranked by measured boot time, round trip and price). A provider can when its keys (and its daemon or program) are here: the computer mounts nothing of this server, so a vendor's sandbox can on any server. With gpu, image, isolation or a size (a sandbox's or a desktop's: size by name, or cpus and memory_gb at least), only the providers that give them are picks; each other one is skipped saying why ("this provider offers no GPU", its GPU types, its isolation, its sizes). Each pick has its numbers (boot_ms, rtt_ms, usd_per_hour), where and when they were measured (measured_from, measured_at), how many days ago that was on this server's clock (age_days: shown only, it never reorders or removes a pick) and its last conformance pass (conformance_passed_at); unmeasured: true is a provider with no measurement, ranked after every measured one that passed. A provider measured with no conformance pass on record is offered last, demoted saying why (demoted); one whose last pass is more than ${MAX_AGE_DAYS} days before the table's newest measurement is skipped. And what it offers: isolation (container, gvisor, microvm, vm or machine; a GPU computer's where gpu is asked), gpu ({types, max}, the types by the vendor's own names, and images where a GPU computer starts from those alone; null for none) and images (the names image takes; empty: the kind's default alone); sizes, its catalog for a sandbox or a desktop ({range, types, gpus, unsized}: range, the CPUs and GB it sizes each computer in as asked; types, its named sizes {name, via, cpus, memory_gb, disk_gb?}; gpus, each GPU type {type, max, per_gpu} with what comes with one GPU where the provider fixes it, null where the range sizes it; unsized, why it takes no size asked; null for another kind) and size, the one this computer gets ({via, name?, cpus?, memory_gb?, disk_gb?}; null where none is known); ports, "provider_token" where computers_port opens a port of its computers through the provider's own tunnel, guarded by the provider's token, null for none. A provider whose keys this server has not saved is not among skipped but named in unconfigured. With kind, the answer is {kind, picks, skipped, unconfigured}; without it, {kinds: [...]}, one for each of ${HELD_KINDS.join(", ")}.`,
       inputSchema: { type: "object", properties: { kind: KIND, prefer: PREFER, region: REGION, ...NEEDS, volumes: { ...VOLUMES, description: `Optional: the volumes you'll pass computers_start ({"/data": "my-cache"}); with one, only providers that keep named volumes are listed. Each pick's volumes says how, null for none.` } } },
@@ -616,8 +660,9 @@ function routeTools(download: Download): Tool[] {
     },
     {
       name: "computers_start", title: "Start a computer", annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-      description: `Gets a computer of kind from the best provider here that gives what it needs (gpu, image, isolation, size), waits until it is up and answers its id. A start not up in ${MCP_TIMING.startMs / 1000} s answers {state: "starting", idempotency_key}: call again with that key. It is billed while held: computers_release it when done.`,
-      docs: `Gets a computer of kind and waits until it is up (up to ${START_MS / 1000} s a provider), then answers its id, for computers_call and computers_release, and what it got (image, the image it started from including a provider default, null if unknown; gpu, null for no GPU; size, its CPUs and memory where known; size_file, ${SIZE_FILE}, where its programs read that size as JSON, null for none) (POST /v2/computers/held). A start not up within ${MCP_TIMING.startMs / 1000} s (under the 60 s Claude Code cuts a silent tool call at) goes on, and the answer is {id, state: "starting", idempotency_key, next}: call computers_start again with the same arguments and that idempotency_key (one is made when you give none) until it answers the computer, and use the id that answer gives (another provider's when the start fell back); computers_list lists it meanwhile. Say what it needs, not which vendor: gpu, image, isolation and a sandbox's or a desktop's size pick only among the providers that give them. A size is one of a pick's sizes by name (size), or CPUs and memory at least (cpus, memory_gb): a provider that sizes each computer as asked gives exactly that (beside gpu too), one with named sizes the smallest that holds it, and a GPU computer whose provider fixes its size has that size, a bigger ask skipping the provider. provider "auto" (default) takes computers_providers' picks in order: when one can't start a computer (at capacity, or its start fails), its run is let go and the next is tried, up to ${MAX_TRIES}; tried says what came of each. A named provider is tried alone, and refused in words when it can't give what is needed. idempotency_key: a retry with the same key (and the same arguments) answers the computer the first call got, its why "replayed", and starts none; once that computer is let go, it starts none either: use a new key. The computer is held by a run of this server's with no agent, billed while it is held, and no spend cap ends it (a run's cap stops it at a model request, and this run makes none): bound its time with max_seconds, and release it when you are done. Every answer of it says its name, limits, age_s and gpu_seconds (seconds alive times its GPUs: live while it is held, final once it is let go). It mounts nothing of this server on any provider, so any provider whose keys are here can give one (a vendor's sandbox, GPUs too, on a laptop's server as well): move files in and out with computers_call (files.write, files.read). It is let go on its own once no call came for minutes (default ${HOLD_MINUTES}) and no process you started on it with process.start still runs (nor ended within those minutes), so a long job started that way keeps it, up to the computer's lifetime. A refusal of the run itself (the token) is answered at once, with no other provider tried.`,
+      outputSchema: COMPUTER_OUTPUT.start,
+      description: `Gets a computer of kind from the best provider here that gives what it needs (gpu, image, isolation, size), waits until it is up and answers its id. A start not up in ${MCP_TIMING.startMs / 1000} s returns a task to a Tasks client. Otherwise it returns {state: "starting", idempotency_key}. Call again with that key. It is billed while held: computers_release it when done.`,
+      docs: `Gets a computer of kind and waits until it is up (up to ${START_MS / 1000} s a provider), then answers its id, for computers_call and computers_release, and what it got (image, the image it started from including a provider default, null if unknown; gpu, null for no GPU; size, its CPUs and memory where known; size_file, ${SIZE_FILE}, where its programs read that size as JSON, null for none) (POST /v2/computers/held). A start not up within ${MCP_TIMING.startMs / 1000} s (under the 60 s Claude Code cuts a silent tool call at) continues. A Tasks client polls tasks/get until the start completes with the computer or an isError result. Other clients get {id, state: "starting", idempotency_key, next}: call computers_start again with the same arguments and that idempotency_key (one is made when you give none) until it answers the computer, and use the id that answer gives (another provider's when the start fell back); computers_list lists it meanwhile. Say what it needs, not which vendor: gpu, image, isolation and a sandbox's or a desktop's size pick only among the providers that give them. A size is one of a pick's sizes by name (size), or CPUs and memory at least (cpus, memory_gb): a provider that sizes each computer as asked gives exactly that (beside gpu too), one with named sizes the smallest that holds it, and a GPU computer whose provider fixes its size has that size, a bigger ask skipping the provider. provider "auto" (default) takes computers_providers' picks in order: when one can't start a computer (at capacity, or its start fails), its run is let go and the next is tried, up to ${MAX_TRIES}; tried says what came of each. A named provider is tried alone, and refused in words when it can't give what is needed. idempotency_key: a retry with the same key (and the same arguments) answers the computer the first call got, its why "replayed", and starts none; once that computer is let go, it starts none either: use a new key. The computer is held by a run of this server's with no agent, billed while it is held, and no spend cap ends it (a run's cap stops it at a model request, and this run makes none): bound its time with max_seconds, and release it when you are done. Every answer of it says its name, limits, age_s and gpu_seconds (seconds alive times its GPUs: live while it is held, final once it is let go). It mounts nothing of this server on any provider, so any provider whose keys are here can give one (a vendor's sandbox, GPUs too, on a laptop's server as well): move files in and out with computers_call (files.write, files.read). It is let go on its own once no call came for minutes (default ${HOLD_MINUTES}) and no process you started on it with process.start still runs (nor ended within those minutes), so a long job started that way keeps it, up to the computer's lifetime. A refusal of the run itself (the token) is answered at once, with no other provider tried.`,
       inputSchema: {
         type: "object", required: ["kind"],
         properties: {
@@ -640,6 +685,7 @@ function routeTools(download: Download): Tool[] {
     },
     {
       name: "computers_call", title: "Call a computer", annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+      outputSchema: COMPUTER_OUTPUT.call,
       description: `Sends a held computer one protocol call and answers {ok: true, value} or {ok: false, error}: exec.run {argv, timeoutMs} (${EXEC_MS} ms at most; stdout and stderr as text), files.read/write/list, process.start/read/wait/signal, screen.shot, input.actions, ui.act. Longer work: computers_exec.`,
       docs: `Sends the computer one protocol call (POST /v2/computers/held/{id}/call) and answers what it answered: {ok: true, value} or {ok: false, error}. Useful methods: exec.run {argv: ["sh", "-c", "..."], timeoutMs?} (its stdout and stderr as text when they are UTF-8; timeoutMs is ${EXEC_MS} when left out and at most ${EXEC_MS}, under the 60 s Claude Code cuts a silent tool call at; a command still running then is killed, SIGTERM then SIGKILL: run longer work with computers_exec); process.wait {id, timeoutMs} waits ${EXEC_MS} at most, capped there saying so (note); input.actions taking more than ${EXEC_MS} ms in all is refused (its waits and named ms, and where ms is left out the computer's own: a long_press ${DEFAULT_ACTION_MS.long_press} ms, a swipe ${DEFAULT_ACTION_MS.swipe}, a pinch ${DEFAULT_ACTION_MS.pinch}): split it; ui.act runs its steps, settles (up to ${MAX_SETTLE_MS} ms for each window it reads: an app that came in front, its own, an expect's window; a set holds ${SET_HOLD_MS} ms and reads them again) and waits for its expect (${DEFAULT_EXPECT_MS} ms when timeoutMs is left out) one after the other, and one whose steps (each up to ${UI_SIGN_MS} ms for a sign it landed; with foreground ${UI_TYPE_FOCUS_MS} ms for a field typed into to take the focus; a drag ${DEFAULT_DRAG_MS} ms when ms is left out; with foreground a right click ${UI_RIGHT_CLICK_MS}, ${UI_CLICK_GAP_MS} between a click's taps, a scroll its larger of dx and dy in ms, ${DEFAULT_DRAG_MS} at least, plus ${UI_SCROLL_GAP_MS}), settle and expect add up to more than ${EXEC_MS} ms is refused with nothing sent: wait the rest in another act with steps []; files.read {path, offset?, length?}, files.write {path, data (base64)}, files.list {path}; process.start {argv} then process.read {id, stream: "stdout", offset} for long work; screen.shot {} on a desktop or a phone (answered as an image, its PNG read whole, up to ${MAX_SHOT_BYTES >> 20} MiB; for a bigger screen ask for a region [x, y, w, h]); input.actions {actions: [{type: "click", at: [x, y]}, {type: "type", text}, ...]} on a desktop or a phone. An answer over ${MAX_TEXT >> 10} KiB is cut: write long output to a file and read it in parts, or use process.read. Each call keeps the computer held for its minutes again.`,
       inputSchema: {
@@ -667,6 +713,7 @@ function routeTools(download: Download): Tool[] {
     },
     {
       name: "computers_exec", title: "Run a command in the background", annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+      outputSchema: COMPUTER_OUTPUT.exec,
       description: "Starts a long command on a held computer in the background (a build, a training job, a server), with its size as env, and answers at once with its process; the computer stays held while it runs. A tasks client gets a task whose end says exitCode, signal, ended_by and encoding, ttlMs to when that end goes. Else follow it with computers_call process.wait and process.read.",
       docs: `Starts a command on the computer in the background (POST /v2/computers/held/{id}/exec: process.start) and answers at once, for work longer than a call should wait on (a build, a test run, a training job, a server). The computer stays held while it runs, with no call needed, and for its minutes after it ends (to read what it left), up to the computer's lifetime; it is billed meanwhile, so stop a server you no longer need. On a sized computer the command gets its size as env beside yours (AGENTRUN_CPUS, AGENTRUN_MEMORY_MB, AGENTRUN_DISK_GB, AGENTRUN_SIZE, each where the size says it; a name your env sets is yours). A client that takes MCP tasks (io.modelcontextprotocol/tasks) gets it as a task: tasks/get says working with the ends of its output, then completed with its exitCode, signal, ended_by ("itself", or "release", "cap" or "idle" when its computer's let-go killed it; unread: true, with a note, when that let-go could not read its end, so its output is unknown), stdout and stderr (the last ${EXEC_TAIL >> 10} KiB of each at most, as text when UTF-8, else base64 of every byte, encoding saying which; less when the answer would pass ${MAX_TEXT >> 10} KiB, its note naming the first byte shown), its end kept from then for a day (ttlMs: from the task's createdAt to when that end goes); tasks/cancel kills it; once computers_release let the computer go, tasks/get answers the end the release kept (a command still running then killed by it) for a day. Any other client gets the process's id (process_id) and pid, and follows it with computers_call: process.wait {id, timeoutMs} (${WAIT_MS} or less: Claude Code cuts a tool call that answers nothing for 60 s, unless its MCP_TOOL_TIMEOUT raises that) and process.read {id, stream: "stdout", offset}. A command that ends in seconds is simpler as computers_call exec.run, which gets the same size env.`,
       inputSchema: {
@@ -695,6 +742,7 @@ function routeTools(download: Download): Tool[] {
     },
     {
       name: "computers_push", title: "Push files onto a computer", annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
+      outputSchema: COMPUTER_OUTPUT.push,
       description: `Unpacks a tar archive (gzip or not) into the folder \`to\` on the computer, made where missing (POST /v2/computers/held/{id}/push, through the computer's tar.push), and answers {id, to, files_hash, files, bytes, unchanged, entries}. This server runs the tool, not your machine, so the archive comes as its bytes or from where this server can fetch it: tar_base64, a small archive's bytes in base64 (an MCP request is 1 MiB at most: about 700 KiB of archive); or url, an https address on a public host this server downloads it from (a presigned object-store link: up to ${MAX_PUSH_BYTES >> 20} MiB). A folder of yours bigger than you'd put in a tool call: archive it and send it to the route yourself (curl --data-binary @code.tar.gz '<server>/v2/computers/held/{id}/push?to=/home/user/app'). ignore leaves names out (node_modules, *.pyc, docs/**; a folder matched leaves out all in it). files_hash is a sha256 over the paths, permission bits and bytes pushed: a push whose hash is the last one's into the same \`to\` answers unchanged: true and sends nothing, unless force. A push adds and replaces files; it deletes none.`,
       inputSchema: {
         type: "object", required: ["id", "to"],
@@ -720,12 +768,14 @@ function routeTools(download: Download): Tool[] {
     },
     {
       name: "computers_volumes", title: "List named volumes", annotations: READ,
+      outputSchema: COMPUTER_OUTPUT.volumes,
       description: "The named volumes computers_start's volumes made or mounted here (GET /v2/computers/volumes): each one's name, provider, size_bytes (null where the provider reads none back), created_at, and mounted_by, the computers not ended that mount it. A volume outlives its computers: delete it with computers_volume_delete once its files are no longer needed.",
       inputSchema: { type: "object", properties: {} },
       run: async (_args, context) => resultOf(await context.call({ method: "GET", path: "/computers/volumes" })),
     },
     {
       name: "computers_volume_delete", title: "Delete a named volume", annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+      outputSchema: COMPUTER_OUTPUT.volume_delete,
       description: "Deletes a named volume and every file in it on its provider (DELETE /v2/computers/volumes/{name}); it can't be undone. Refused (409 volume_in_use, details.ids) while a computer not ended mounts it: release that computer first.",
       inputSchema: { type: "object", required: ["name"], properties: { name: { type: "string", maxLength: MAX_ASKED_NAME, description: "The volume's name, as computers_volumes lists it." } } },
       run: async (args, context) => resultOf(await context.call({ method: "DELETE", path: `/computers/volumes/${id(text(args, "name"))}` })),
@@ -733,6 +783,7 @@ function routeTools(download: Download): Tool[] {
     },
     {
       name: "computers_port", title: "Open a port of a computer", annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      outputSchema: COMPUTER_OUTPUT.port,
       description: "Opens a port a program on a held computer listens on (a model server on 8000) to the internet through its provider's own tunnel; nothing passes through this server. Answers {url, auth}: send auth.header: auth.value on every request (401 without). The value is a credential. Closes on release.",
       inputSchema: {
         type: "object", required: ["id", "port"],
@@ -746,12 +797,14 @@ function routeTools(download: Download): Tool[] {
     },
     {
       name: "computers_list", title: "List held computers", annotations: READ,
+      outputSchema: COMPUTER_OUTPUT.list,
       description: "The computers computers_start started that are still held, and those let go in the last day (GET /v2/computers/held): each one's id, provider, kind, state (waiting while it is up for your calls; ended once let go, with ended_by: release, cancel, cap, idle or lost), until, when it is let go if no call comes before (or at its max_seconds, if sooner), size, the CPUs and memory it got where known ({via, name?, cpus?, memory_gb?, disk_gb?}, else null), name, limits, age_s and gpu_seconds (seconds alive times its GPUs, final once ended). name: only the computers of that name. A start still on its way is listed too, under the id computers_start answered, state \"starting\" with the provider it is on, its name, limits, age_s from the start and gpu_seconds 0, as it is stored, until the start's deadline or its max_seconds; one past it with no computer up is over. It only reads, and moves no start on: call computers_start again with the start's idempotency_key for that, and for its computer once it is up.",
       inputSchema: { type: "object", properties: { name: { type: "string", minLength: 1, maxLength: MAX_NAME, description: "Optional: list only the computers computers_start gave this name." } } },
       run: (args, context) => listRun(args, context),
     },
     {
       name: "computers_release", title: "Release a computer", annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+      outputSchema: COMPUTER_OUTPUT.release,
       description: `Lets a held computer go and waits until it is (DELETE /v2/computers/held/{id}): answers {id, released: true, run_status, processes}, processes saying how each computers_exec command, and each computers_call process.start, on it ended (ended_by "itself", or "release" when the release killed it). It is billed until released.`,
       docs: `Lets the computer go (DELETE /v2/computers/held/{id}) and waits until its hold reads released and the run that held it has ended (up to ${RELEASE_MS / 1000} s); the computer is deleted with the run's end. Before it is let go, each command computers_exec started on it, and each process computers_call process.start started, is read and its end kept (one still running is killed first): processes says what became of each ({task_id, process_id, exit_code, signal, ended_by: "itself" or "release"}), and its task's tasks/get answers that end for a day after. Answers {id, released: true, run_status, processes}: the run's status then, "cancelled" for a computer computers_start held (its agent never started), still "queued" only when its end did not land in time. One already let go answers released too. A release that outlives ${MCP_TIMING.startMs / 1000} s answers {id, released: "requested"}: it goes on, and computers_list shows the computer gone once it is let go.`,
       inputSchema: { type: "object", required: ["id"], properties: { id: { ...RUN_ID, description: "The computer's id, from computers_start." } } },
