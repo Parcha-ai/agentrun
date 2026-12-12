@@ -13,7 +13,7 @@ from contextlib import contextmanager
 def heartbeat_epoch(data):
     return {key: copy.deepcopy(data.get(key)) for key in (
         "origin", "workspace_id", "connector_id", "credential", "selections_revision",
-        "approved_selections", "selections", "observing",
+        "approved_selections", "selections", "observing", "allow_remote_commands",
     )}
 
 

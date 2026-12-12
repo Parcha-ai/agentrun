@@ -1,0 +1,390 @@
+"""Execute interactive console replies and new turns on local CLI harnesses."""
+
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import threading
+import time
+
+from .harnesses import ALL_HARNESSES, normalize_harness
+from .session_details import clean, clipped
+
+DEFAULT_REPLY_TIMEOUT = 180
+MAX_CAPTURE_CHARS = 2 * 1024 * 1024
+
+HARNESS_BINARIES = {
+    "claude": ("claude",),
+    "codex": ("codex",),
+    "pi": ("pi",),
+    "opencode": ("opencode",),
+    "goose": ("goose",),
+    "cursor": ("cursor-agent", "cursor"),
+    "antigravity": ("agy",),
+    "copilot": ("copilot",),
+}
+
+
+def resolve_binary(harness):
+    canonical = normalize_harness(harness)
+    if canonical not in ALL_HARNESSES:
+        return None
+    env_override = os.environ.get(f"AGENTRUN_HARNESS_BIN_{canonical.upper()}")
+    if env_override:
+        p = Path(env_override)
+        if p.is_file() and os.access(p, os.X_OK):
+            return str(p)
+        found = shutil.which(env_override)
+        if found:
+            return found
+    for name in HARNESS_BINARIES.get(canonical, ()):
+        found = shutil.which(name)
+        if found:
+            return found
+    return None
+
+
+def _validate_native_id(native_id):
+    if native_id is None:
+        return None
+    if (
+        not isinstance(native_id, str)
+        or not native_id
+        or native_id.startswith("-")
+        or len(native_id) > 512
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in native_id)
+    ):
+        raise ValueError("invalid_native_id")
+    return native_id
+
+
+def _build_command(harness, binary, prompt, *, native_id=None, usage_path=None):
+    """Build (argv, stdin_text) for resuming or starting a session in the given harness."""
+    if not isinstance(prompt, str) or "\x00" in prompt:
+        raise ValueError("invalid_prompt")
+    native_id = _validate_native_id(native_id)
+    if harness == "claude":
+        cmd = [binary, "--print", "--output-format", "stream-json", "--verbose"]
+        if native_id:
+            cmd.extend(["--resume", native_id])
+        return cmd, prompt
+    if harness == "codex":
+        if native_id:
+            return [binary, "exec", "resume", "--json", "--skip-git-repo-check", native_id, "-"], prompt
+        return [binary, "exec", "--json", "--skip-git-repo-check", "--color", "never", "-"], prompt
+    if harness == "pi":
+        cmd = [binary, "-p", "--mode", "json"]
+        session_ref = None
+        if isinstance(usage_path, str) and usage_path and "\x00" not in usage_path:
+            candidate_path = Path(usage_path)
+            if candidate_path.is_file() and not str(candidate_path).startswith("-"):
+                session_ref = str(candidate_path)
+        if session_ref is None:
+            session_ref = native_id
+        if session_ref:
+            cmd.extend(["--session", session_ref])
+        cmd.extend(["--", prompt])
+        return cmd, None
+    if harness == "opencode":
+        cmd = [binary, "run", "--format", "json"]
+        if native_id:
+            cmd.extend(["--session", native_id])
+        cmd.extend(["--", prompt])
+        return cmd, None
+    if harness == "goose":
+        cmd = [binary, "run"]
+        if native_id:
+            cmd.extend(["--name", native_id, "--resume"])
+        cmd.append(f"--text={prompt}")
+        return cmd, None
+    if harness == "cursor":
+        cmd = [binary, "-p", "--output-format", "stream-json"]
+        if native_id:
+            cmd.extend(["--resume", native_id])
+        cmd.extend(["--", prompt])
+        return cmd, None
+    if harness == "antigravity":
+        cmd = [binary, "-p", "--output-format", "stream-json"]
+        if native_id:
+            cmd.extend(["--conversation", native_id])
+        cmd.extend(["--", prompt])
+        return cmd, None
+    if harness == "copilot":
+        cmd = [binary]
+        if native_id:
+            cmd.extend(["--resume", native_id])
+        cmd.append(f"--prompt={prompt}")
+        return cmd, None
+    raise ValueError("unsupported_harness")
+
+
+def _parse_stream_output(harness, stdout_text):
+    """Extract reply text, session id, model, and usage from NDJSON or plain CLI stdout."""
+    reply_parts = []
+    final_result = None
+    session_id = None
+    model = None
+    usage = None
+    parsed_any_json = False
+
+    for raw_line in stdout_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        parsed_any_json = True
+
+        # Session ID detection across harness JSON streams
+        for key in ("session_id", "sessionId", "thread_id", "conversation_id", "chatId"):
+            if isinstance(obj.get(key), str) and obj[key]:
+                session_id = obj[key]
+        if isinstance(obj.get("model"), str) and obj["model"]:
+            model = obj["model"]
+
+        etype = obj.get("type")
+        if etype == "session" and isinstance(obj.get("id"), str) and obj["id"]:
+            session_id = obj["id"]
+        if etype == "result":
+            if isinstance(obj.get("result"), str) and obj["result"].strip():
+                final_result = obj["result"]
+            elif isinstance(obj.get("text"), str) and obj["text"].strip():
+                final_result = obj["text"]
+            if isinstance(obj.get("usage"), dict):
+                usage = dict(obj["usage"])
+            if isinstance(obj.get("total_cost_usd"), (int, float)):
+                usage = dict(usage or {})
+                usage["cost_usd"] = round(float(obj["total_cost_usd"]), 8)
+        elif etype in ("assistant", "message_end") and isinstance(obj.get("message"), dict):
+            msg = obj["message"]
+            if etype == "message_end" and msg.get("role") != "assistant":
+                continue
+            prov, mid = msg.get("provider"), msg.get("model")
+            if isinstance(prov, str) and isinstance(mid, str) and prov and mid and "/" not in mid:
+                model = f"{prov}/{mid}"
+            elif isinstance(mid, str) and mid:
+                model = mid
+            content = msg.get("content")
+            if isinstance(content, str) and content.strip():
+                reply_parts.append(content)
+            elif isinstance(content, list):
+                for block in content:
+                    if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str) and block["text"].strip():
+                        reply_parts.append(block["text"])
+            if isinstance(msg.get("usage"), dict):
+                raw_usage = dict(msg["usage"])
+                cost_obj = raw_usage.get("cost")
+                if isinstance(cost_obj, dict) and isinstance(cost_obj.get("total"), (int, float)) and not isinstance(cost_obj.get("total"), bool):
+                    raw_usage["cost_usd"] = round(float(cost_obj["total"]), 8)
+                usage = raw_usage
+        elif etype == "item.completed" and isinstance(obj.get("item"), dict):
+            item = obj["item"]
+            if item.get("type") in ("agent_message", "message") and isinstance(item.get("text"), str):
+                reply_parts.append(item["text"])
+        elif etype == "turn.completed" and isinstance(obj.get("usage"), dict):
+            usage = dict(obj["usage"])
+        elif etype in ("text", "message", "assistant_message", "PLANNER_RESPONSE"):
+            part = obj.get("part") if isinstance(obj.get("part"), dict) else obj
+            for tkey in ("text", "content", "response"):
+                if isinstance(part.get(tkey), str) and part[tkey].strip():
+                    reply_parts.append(part[tkey])
+                    break
+            if isinstance(obj.get("usage"), dict):
+                usage = dict(obj["usage"])
+        elif etype == "step_finish" and isinstance(obj.get("part"), dict):
+            part = obj["part"]
+            if isinstance(part.get("tokens"), dict):
+                usage = dict(part["tokens"])
+            if isinstance(part.get("cost"), (int, float)):
+                usage = dict(usage or {})
+                usage["cost_usd"] = round(float(part["cost"]), 8)
+
+    if final_result is not None:
+        reply_text = final_result
+    elif reply_parts:
+        reply_text = "\n\n".join(p for p in reply_parts if p.strip())
+    elif not parsed_any_json:
+        reply_text = stdout_text.strip()
+    else:
+        reply_text = ""
+
+    return {
+        "reply_text": reply_text,
+        "native_session_id": session_id,
+        "model": model,
+        "usage": usage,
+    }
+
+
+def _drain_stream(stream, chunks):
+    remaining = MAX_CAPTURE_CHARS
+    try:
+        while True:
+            piece = stream.read(8192)
+            if not piece:
+                break
+            if remaining > 0:
+                chunks.append(piece[:remaining])
+                remaining -= len(piece[:remaining])
+    except (OSError, ValueError):
+        pass
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
+
+
+def _write_stdin(stream, text):
+    try:
+        stream.write(text)
+        stream.flush()
+    except (OSError, ValueError):
+        pass
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
+
+
+def _terminate_process(process):
+    if process is None:
+        return
+    if process.poll() is None:
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except OSError:
+            try:
+                process.terminate()
+            except OSError:
+                pass
+        grace_deadline = time.monotonic() + 2.0
+        while process.poll() is None and time.monotonic() < grace_deadline:
+            time.sleep(0.05)
+        if process.poll() is None:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except OSError:
+                try:
+                    process.kill()
+                except OSError:
+                    pass
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def execute_reply(
+    harness,
+    prompt,
+    *,
+    native_id=None,
+    project_path=None,
+    usage_path=None,
+    secrets=(),
+    timeout=None,
+    stopping=None,
+    on_tick=None,
+):
+    """Run one reply or new prompt on the local CLI harness and return a redacted result dict."""
+    canonical = normalize_harness(harness)
+    if canonical not in ALL_HARNESSES:
+        return {"status": "failed", "error": f"Unsupported harness: {harness}"}
+    binary = resolve_binary(canonical)
+    if not binary:
+        return {"status": "failed", "error": f"Harness CLI not installed on this machine: {canonical}"}
+    if not project_path or not isinstance(project_path, str) or not Path(project_path).is_dir():
+        return {"status": "failed", "error": "Working directory is not available on this machine."}
+    cwd = project_path
+    try:
+        argv, stdin_text = _build_command(canonical, binary, prompt, native_id=native_id, usage_path=usage_path)
+    except ValueError as exc:
+        return {"status": "failed", "error": str(exc)}
+
+    run_timeout = float(timeout or os.environ.get("AGENTRUN_REPLY_TIMEOUT_SECONDS", DEFAULT_REPLY_TIMEOUT))
+    started = time.monotonic()
+    deadline = started + run_timeout
+    process = None
+    out_chunks = []
+    err_chunks = []
+    threads = []
+    cancelled = False
+    timed_out = False
+    try:
+        process = subprocess.Popen(
+            argv,
+            cwd=cwd,
+            stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            start_new_session=True,
+        )
+        out_thread = threading.Thread(target=_drain_stream, args=(process.stdout, out_chunks), daemon=True)
+        err_thread = threading.Thread(target=_drain_stream, args=(process.stderr, err_chunks), daemon=True)
+        out_thread.start()
+        err_thread.start()
+        threads.extend([out_thread, err_thread])
+        if stdin_text is not None and process.stdin is not None:
+            in_thread = threading.Thread(target=_write_stdin, args=(process.stdin, stdin_text), daemon=True)
+            in_thread.start()
+            threads.append(in_thread)
+
+        while process.poll() is None:
+            if stopping is not None and stopping():
+                cancelled = True
+                break
+            now = time.monotonic()
+            if now >= deadline:
+                timed_out = True
+                break
+            if on_tick is not None and on_tick() is True:
+                cancelled = True
+                break
+            time.sleep(min(0.05, max(0.0, deadline - now)))
+    except OSError as exc:
+        return {"status": "failed", "error": clean(str(exc), secrets)[:500]}
+    finally:
+        _terminate_process(process)
+        for thread in threads:
+            thread.join(timeout=1.0)
+
+    if cancelled:
+        return {"status": "failed", "error": f"{canonical} reply cancelled by daemon stop.", "cancelled": True}
+    if timed_out:
+        return {"status": "failed", "error": f"{canonical} reply timed out after {int(run_timeout)}s"}
+
+    elapsed_ms = int((time.monotonic() - started) * 1000)
+    stdout = "".join(out_chunks)
+    stderr = "".join(err_chunks)
+    parsed = _parse_stream_output(canonical, stdout)
+    reply_text, _ = clipped(clean(parsed["reply_text"] or "", secrets))
+    if process.returncode != 0:
+        err_raw = (stderr or stdout or f"{canonical} exited with status {process.returncode}").strip()
+        err_clean, _ = clipped(clean(err_raw, secrets)[:2000])
+        return {
+            "status": "failed",
+            "error": err_clean,
+            "reply_text": reply_text,
+            "native_session_id": parsed["native_session_id"] or native_id,
+            "model": parsed["model"],
+            "elapsed_ms": elapsed_ms,
+        }
+    return {
+        "status": "completed",
+        "reply_text": reply_text,
+        "native_session_id": parsed["native_session_id"] or native_id,
+        "model": parsed["model"],
+        "usage": parsed["usage"],
+        "elapsed_ms": elapsed_ms,
+    }
