@@ -25,7 +25,7 @@
 import type { HostTool, JsonValue } from "@parcha/agentrun-kernel";
 import { wireName } from "../catalog.js";
 import { fauxFetch } from "../decisions.js";
-import { chargeOf, CLIP, estimateOf, FAUX_MONID_ENV, fixedUsd, MONID_KEY_ENV, type MonidAnswer, monidClient, monidText, uncharged } from "../monid.js";
+import { chargeOf, CLIP, estimateOf, FAUX_MONID_ENV, fixedUsd, MONID_KEY_ENV, type MonidAnswer, monidClient, monidText, rateWaitOf, uncharged } from "../monid.js";
 import { money } from "../cap.js";
 import { GIVEN_BACK, type PaidBooking, paidLedger, paidStep, stopRun, unbookedRefusal } from "../paid-calls.js";
 import { MONID_PROVIDER, monidNameOf, monidWebOf } from "../tool-names.js";
@@ -36,7 +36,7 @@ import type { ClaimMcp } from "./mcp-run.js";
 import { held } from "./held.js";
 
 /** The run's monid endpoints, as the loop's catalog seam reads them. */
-export type ClaimMonid = Pick<ClaimMcp, "tools" | "catalogOf" | "priceOf" | "schemaOf">;
+export type ClaimMonid = Pick<ClaimMcp, "tools" | "catalogOf" | "priceOf" | "schemaOf" | "refusalOf">;
 /** The longest answer, as JSON, a script reads whole as its value (monidTools): a nested call's value is recorded with
  *  its call, so a longer one reaches the script as its text, cut and filed as the model reads it. */
 export const SCRIPT_VALUE_MAX = 1_000_000;
@@ -111,6 +111,9 @@ function monidTools(pin: MonidPinBody | undefined, work: () => Workspace, call: 
   const names = Object.keys(pin ?? {});
   if (!pin || !names.length) return undefined;
   const catalog = new Map<string, string>();
+  // Each endpoint its answers said is off until a time (offPastLongWait's `unavailable_until`), by catalog name: until
+  // then the gate refuses its calls before it asks anyone (refusalOf).
+  const off = new Map<string, number>();
   const tools: HostTool[] = names.flatMap((name) => {
     const at = monidNameOf(name);
     if (!at) return [];
@@ -125,6 +128,8 @@ function monidTools(pin: MonidPinBody | undefined, work: () => Workspace, call: 
       replay: "never" as const,
       call: async (args, context) => {
         const answer = await call(name, args ?? {}, { signal: context.signal, callId: context.callId });
+        const until = typeof answer.unavailable_until === "string" ? Date.parse(answer.unavailable_until) : NaN;
+        if (until > Date.now()) off.set(name, until);
         // The run's files are read only for an answer too long for the model (monidText), never for a refusal.
         const whole = JSON.stringify(answer);
         const text = whole.length <= CLIP ? whole : await monidText(answer, work(), at.provider);
@@ -148,6 +153,10 @@ function monidTools(pin: MonidPinBody | undefined, work: () => Workspace, call: 
       return usd === null ? "priced by usage" : usd;
     },
     schemaOf: (name) => monidSchemaOf(pin, name),
+    refusalOf: (name) => {
+      const until = off.get(name);
+      return until !== undefined && Date.now() < until ? `${unavailableWords(name, until)}; nothing was sent.` : undefined;
+    },
   };
 }
 
@@ -247,7 +256,7 @@ export function monidCaller(pin: MonidPinBody | undefined, env: NodeJS.ProcessEn
     overHold(name, chargeOf(paid.result), held.usd);
     return paid;
   };
-  return async (name, args, context) => {
+  return offPastLongWait(runId, async (name, args, context) => {
     const at = Object.hasOwn(pin, name) ? monidNameOf(name) : undefined;
     if (!at) return uncharged({ error: `${name} is not a monid endpoint this run was granted; nothing was sent.` });
     const pinned = pin[name]!;
@@ -292,8 +301,46 @@ export function monidCaller(pin: MonidPinBody | undefined, env: NodeJS.ProcessEn
       return { error: paid.refused };
     }
     return paid.result;
+  });
+}
+
+/** The longest wait a 429 (monid's, or a provider's it passes through: monid.ts rateWaitOf) may name and leave its
+ *  endpoint on for the run: 15 minutes, as the built-in web search holds a rate limit (agentrun-web search.ts
+ *  MAX_WAIT_MS). A run has no clock of its own to measure a wait against, and a provider naming a longer one (AnyAPI's
+ *  "resend the same request in 80881 seconds") has spent a count the run will not see reset. */
+const MONID_LONGEST_WAIT_S = 15 * 60;
+
+/** `call`, with each endpoint whose 429 names a wait past MONID_LONGEST_WAIT_S off for the rest of the run (`runId` names
+ *  it in the log), until that wait ends: the call that met it says so plainly, and every later call of the endpoint,
+ *  whatever its input, is refused unsent, before it is held, so the model is not led to send it again under another
+ *  input (another of its routes) into the same limit or a hang. Each such answer names when the endpoint is on again
+ *  (`unavailable_until`), which the run's tools read (monidTools) so the gate refuses the endpoint's next call before
+ *  it asks a person about it. The run's other endpoints are untouched. It holds for the caller's life, one claim of the
+ *  run (monidCaller). */
+function offPastLongWait(runId: string | undefined, call: MonidCall): MonidCall {
+  const off = new Map<string, number>();
+  return async (name, args, context) => {
+    const until = off.get(name);
+    if (until !== undefined && Date.now() < until) return uncharged({ error: `${unavailableWords(name, until)}; nothing was sent.`, unavailable_until: isoSecond(until) });
+    const answer = await call(name, args, context);
+    const seconds = rateWaitOf(answer);
+    if (answer.error === undefined || seconds === undefined || seconds <= MONID_LONGEST_WAIT_S) return answer;
+    // Held to a year, so any wait named is a date.
+    const turned = Date.now() + Math.min(seconds, 365 * 86_400) * 1000;
+    off.set(name, turned);
+    console.error(`[runner] run ${runId ?? "(unnamed)"}: ${name}: a 429 named a wait of ${seconds} s; off for the rest of the run`);
+    return Object.assign(answer, { error: `${unavailableWords(name, turned)}; it is not sent again in this run. ${answer.error}`, unavailable_until: isoSecond(turned) });
   };
 }
+/** Why `name` is not sent until `until` (ms), in the model's words: the endpoint unavailable for the rest of the run, the
+ *  wait left (hours, else minutes, rounded) and its end. */
+const unavailableWords = (name: string, until: number) => {
+  const seconds = Math.max(0, Math.round((until - Date.now()) / 1000));
+  const left = seconds >= 3600 ? `${Math.round(seconds / 3600)} h` : `${Math.round(seconds / 60)} min`;
+  return `${name} is unavailable for the rest of this run: its provider is rate-limiting it for ${left} (until ${isoSecond(until)}), longer than a run waits; answer from what you have, or use another tool`;
+};
+/** `ms` as a UTC time to the second. */
+const isoSecond = (ms: number) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, "Z");
 
 type Endpoint = { provider: string; endpoint: string };
 /** monid's estimate for a call priced by usage, in USD; or its answer when monid gave none (refused unrun, or ran it,
@@ -332,6 +379,7 @@ export function withMonid(mcp: ClaimMcp | undefined, monid: ClaimMonid | undefin
     effectOf: (name) => mcp?.effectOf(name),
     annotationsOf: (name) => mcp?.annotationsOf?.(name),
     priceOf: (name) => mcp?.priceOf(name) ?? monid.priceOf(name),
+    refusalOf: (name) => mcp?.refusalOf?.(name) ?? monid.refusalOf?.(name),
     fresh: async () => (await mcp?.fresh()) ?? [],
     settleOpen: async () => mcp?.settleOpen(),
     release: () => mcp?.release(),
