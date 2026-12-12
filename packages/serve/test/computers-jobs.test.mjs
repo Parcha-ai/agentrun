@@ -9,11 +9,11 @@
 // over a fake of the routes it calls.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { claimSeam, heldServer, memoryWalks } from "./computers-held-fixture.mjs";
-import { scratch } from "./support.mjs";
+import { claimSeam, heldServer, mcpClient, memoryWalks } from "./computers-held-fixture.mjs";
+import { scratch, withEnv } from "./support.mjs";
 
 const { attemptId, HELD_CAP_WORDS, heldComputersRoute, JOB, MAX_NAME, MAX_SECONDS } = await import("../dist/computers-held.js");
-const { uuidv7 } = await import("../dist/ids.js");
+const { uuidv7, uuidv7Ms } = await import("../dist/ids.js");
 const { computerTools } = await import("../dist/mcp-computers.js");
 const { heldField } = await import("../dist/computer-held-routes.js");
 
@@ -53,6 +53,42 @@ async function until(check, words, ms = 30_000) {
   assert.fail(`never: ${words}`);
 }
 
+test("served: the server expires a held computer without a caller limit, even with a background process", { timeout: 120_000 }, async (t) => {
+  withEnv(t, { AGENTRUN_HELD_MAX_SECONDS: "5" });
+  const { server, seam } = await heldServer(t);
+  const { tool } = mcpClient(server);
+  const got = (await tool("computers_start", { kind: "desktop" })).structuredContent;
+  const expires = new Date(uuidv7Ms(got.id) + 5_000).toISOString();
+  assert.deepEqual([got.limits, got.expires_at, got.until], [{ max_seconds: 5 }, expires, expires]);
+  const { signals } = processes(seam.boxes[0]);
+  const exec = await server.api("POST", `/computers/held/${got.id}/exec`, { argv: ["sleep", "600"] });
+  assert.equal(exec.status, 200, JSON.stringify(exec.body));
+  const list = async () => (await tool("computers_list", {})).structuredContent.computers[0];
+  assert.equal((await list()).expires_at, expires);
+  await until(() => seam.released.includes(got.id), "the runner released the computer without another request");
+  assert.deepEqual(signals, [{ id: exec.body.process_id, signal: "KILL" }]);
+  const ended = await list();
+  assert.deepEqual([ended.state, ended.ended_by, ended.expires_at, ended.until], ["ended", "expired", expires, null]);
+});
+
+test("served: a caller can shorten the server lifetime but cannot exceed it", async (t) => {
+  withEnv(t, { AGENTRUN_HELD_MAX_SECONDS: "120" });
+  const { server, seam } = await heldServer(t);
+  const start = (max_seconds) => server.api("POST", "/computers/held", { kind: "desktop", limits: { max_seconds } });
+  const refused = await start(121);
+  assert.deepEqual([refused.status, refused.body.error?.fields?.[0]?.field], [422, "limits.max_seconds"]);
+  assert.deepEqual(seam.opened, {});
+  const shorter = await start(60);
+  assert.equal(shorter.status, 201);
+  assert.equal(shorter.body.expires_at, new Date(uuidv7Ms(shorter.body.id) + 60_000).toISOString());
+  await server.api("DELETE", `/computers/held/${shorter.body.id}`);
+});
+
+test("served: an invalid operator lifetime refuses startup", async (t) => {
+  withEnv(t, { AGENTRUN_HELD_MAX_SECONDS: "0" });
+  await assert.rejects(heldServer(t), /AGENTRUN_HELD_MAX_SECONDS/);
+});
+
 test("served: a computer started with a name and limits.max_seconds says them on every answer; at its cap the runner lets it go, killing the command still running and keeping its end as the cap's; it reads and lists ended for a day, found by its name", { timeout: 120_000 }, async (t) => {
   const seam = claimSeam(await scratch(t));
   const { server } = await heldServer(t, { seam });
@@ -76,7 +112,8 @@ test("served: a computer started with a name and limits.max_seconds says them on
   // The cap: let go with the command still running, which kept the hold past nothing.
   await until(async () => (await server.api("GET", `/computers/held/${got.id}`)).body.state === "ended", "the computer reads ended at its cap");
   const ended = (await server.api("GET", `/computers/held/${got.id}`)).body;
-  assert.deepEqual([ended.state, ended.ended_by, ended.until, ended.name, ended.limits], ["ended", "cap", null, "train-42", { max_seconds: 4 }], JSON.stringify(ended));
+  assert.deepEqual([ended.state, ended.ended_by, ended.until, ended.name, ended.limits], ["ended", "expired", null, "train-42", { max_seconds: 4 }], JSON.stringify(ended));
+  assert.equal(ended.expires_at, got.until);
   assert.deepEqual(ended.processes, [{ process_id: exec.body.process_id, exit_code: null, signal: "KILL", ended_by: "cap" }], JSON.stringify(ended.processes));
   assert.ok(Date.now() - startedAt < 4_000 + 15_000, "let go soon after its cap");
   assert.deepEqual(signals, [{ id: exec.body.process_id, signal: "KILL" }], "the runner killed the command before it let the computer go");
@@ -87,7 +124,7 @@ test("served: a computer started with a name and limits.max_seconds says them on
 
   // Listed ended for a day, by its name too; another name lists none.
   const listed = (await server.api("GET", "/computers/held?name=train-42")).body.computers;
-  assert.deepEqual(listed.map((one) => [one.id, one.state, one.ended_by, one.name, one.gpu_seconds]), [[got.id, "ended", "cap", "train-42", 0]], JSON.stringify(listed));
+  assert.deepEqual(listed.map((one) => [one.id, one.state, one.ended_by, one.name, one.gpu_seconds]), [[got.id, "ended", "expired", "train-42", 0]], JSON.stringify(listed));
   assert.deepEqual((await server.api("GET", "/computers/held?name=other")).body.computers, []);
   assert.equal((await server.api("GET", `/computers/held?name=${"x".repeat(MAX_NAME + 1)}`)).status, 422);
 
@@ -164,7 +201,7 @@ test("served: an exec racing its computer's cap is refused and its process kille
 
   await until(async () => (await server.api("GET", `/computers/held/${got.id}`)).body.state === "ended", "the computer reads ended at its cap");
   const ended = (await server.api("GET", `/computers/held/${got.id}`)).body;
-  assert.equal(ended.ended_by, "cap");
+  assert.equal(ended.ended_by, "expired");
   const first = ended.processes.find((one) => one.process_id === before.body.process_id);
   assert.deepEqual(first, { process_id: before.body.process_id, exit_code: null, signal: "KILL", ended_by: "cap" }, JSON.stringify(ended.processes));
   assert.equal((await server.api("GET", `/computers/held/${got.id}/exec/${before.body.process_id}`)).body.ended_by, "cap");
@@ -217,7 +254,7 @@ test("gpu_seconds is each computer's interval, its provider's create to its dele
   intervals = [{ startedAt: now - 90_000, endedAt: now - 1_000, gpuCount: 1 }];
   read = { status: "cancelled", held: { state: "released", minutes: 10, agent: false, why: "cap" } };
   const ended = await get();
-  assert.deepEqual([ended.state, ended.ended_by, ended.gpu_seconds, ended.processes], ["ended", "cap", 89, []], JSON.stringify(ended));
+  assert.deepEqual([ended.state, ended.ended_by, ended.gpu_seconds, ended.processes], ["ended", "expired", 89, []], JSON.stringify(ended));
   // No GPU, or no interval kept: 0.
   intervals = [{ startedAt: now - 90_000, endedAt: null, gpuCount: null }];
   assert.equal((await get()).gpu_seconds, 0);
@@ -289,15 +326,17 @@ test("computers_start sends name and max_seconds as the route's name and limits.
 
 test("computers_list says a start on its way as it says a computer up: its name, limits, age_s from its start and gpu_seconds 0", async () => {
   const created = new Date(Date.now() - 42_000).toISOString();
-  const labels = { "agentrun.mcp": "computer", "agentrun.computer.walk": "w-job", "agentrun.computer.plan": "modal", [JOB.name]: "job", [JOB.maxSeconds]: "90" };
+  const first = uuidv7({ at: Date.parse(created) });
+  const labels = { "agentrun.mcp": "computer", "agentrun.computer.walk": first, "agentrun.computer.plan": "modal", [JOB.name]: "job", [JOB.maxSeconds]: "90" };
   const reply = (body) => ({ status: 200, headers: {}, bytes: Buffer.from(JSON.stringify(body)), tooBig: false });
   const context = {
-    call: async ({ path }) => reply(path === "/computers/held" ? { computers: [] } : { runs: [{ run_id: "w-job", status: "queued", created_at: created, labels }], next_cursor: null }),
+    call: async ({ path }) => reply(path === "/computers/held" ? { computers: [] } : { runs: [{ run_id: first, status: "queued", created_at: created, labels }], next_cursor: null }),
     origin: "http://serve.test", version: "0", requestId: "req_test",
   };
   const listed = (await computerTools().find((one) => one.name === "computers_list").run({}, context)).structuredContent.computers;
   assert.equal(listed.length, 1, JSON.stringify(listed));
   const [one] = listed;
-  assert.deepEqual([one.id, one.state, one.name, one.limits, one.gpu_seconds], ["w-job", "starting", "job", { max_seconds: 90 }, 0], JSON.stringify(one));
+  assert.deepEqual([one.id, one.state, one.name, one.limits, one.gpu_seconds], [first, "starting", "job", { max_seconds: 90 }, 0], JSON.stringify(one));
+  assert.equal(Date.parse(one.expires_at), Date.parse(created) + 90_000);
   assert.ok(one.age_s >= 42 && one.age_s <= 44, `age_s: ${one.age_s}`);
 });
