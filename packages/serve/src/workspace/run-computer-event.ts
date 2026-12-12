@@ -6,7 +6,7 @@ type Park =
   | { action: "replace" | "leave" }
   | { action: "end" | "check-holder"; row: Kept };
 
-type End = "go" | "leave" | "mark";
+export type KeptEndDecision = "go" | "leave" | "mark";
 
 /** Decisions about a stored keeper. The caller compares the original setting
  *  when it writes and repeats the decision if another claim won the race. */
@@ -28,7 +28,7 @@ export const keptEvents = {
   },
 
   // A run's terminal claim can end its own or an older take.
-  endRun(kept: Kept | undefined, epoch: number, startedAt?: number): End {
+  endRun(kept: Kept | undefined, epoch: number, startedAt?: number): KeptEndDecision {
     if (!kept || kept.ending || kept.ended) return "go";
     if (startedAt !== undefined && kept.started !== startedAt) return "leave";
     return kept.epoch > epoch || (kept.taking ?? 0) > epoch ? "leave" : "mark";
@@ -36,7 +36,7 @@ export const keptEvents = {
 
   // A provider sweep cannot interrupt any take. A supplied observation is
   // of the raw setting, even when the replacement names the same machine.
-  endMachine(kept: Kept | undefined, machine: Pick<Kept, "provider" | "id">, was: unknown, expected?: unknown): End {
+  endMachine(kept: Kept | undefined, machine: Pick<Kept, "provider" | "id">, was: unknown, expected?: unknown): KeptEndDecision {
     if (expected !== undefined && JSON.stringify(was) !== JSON.stringify(expected)) return "leave";
     if (!kept) return "leave";
     if (kept.provider !== machine.provider || kept.id !== machine.id || kept.ending || kept.ended) return "go";
@@ -48,8 +48,7 @@ export const keptEvents = {
   },
 
   forget(kept: Kept | undefined, epoch: number, startedAt: number): boolean {
-    if (kept?.ended !== true || kept.epoch > epoch || kept.started !== startedAt) return false;
-    return true;
+    return kept?.ended === true && !(kept.epoch > epoch) && kept.started === startedAt;
   },
 };
 

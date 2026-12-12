@@ -52,7 +52,7 @@
 // by its id (an exec vendor's sandbox, a phone) is not pinned, and moves.
 import { type ComputerProvider, connectOf, type MountKind, type ProviderEntry } from "@parcha/agentrun-computer";
 import { type Claim, FINAL_STATES, KEPT_PREFIX, RUNNER_STALE_MS, type Runners, type Settings, type Store } from "../store/index.js";
-import { keptEvents } from "./run-computer-event.js";
+import { type KeptEndDecision, keptEvents } from "./run-computer-event.js";
 
 /** How long a park keeps the run's computer for its resume: 10 minutes. */
 export const KEEP_MS = 10 * 60_000;
@@ -300,7 +300,7 @@ export type KeptEnding =
  *  "leave": its machine is not this delete's; "mark": marked ending, only while it still reads so), read again after a
  *  write that lost, up to KEEP_TRIES times. A read or write the store fails is tried again, up to GIVE_BACK_TRIES times
  *  in all; past them it is `unmarked` in the store's words. Never throws. */
-async function markEnding(settings: Pick<KeptSettings, "get" | "replaceIf">, runId: string, judge: (kept: Kept | undefined, was: unknown) => "go" | "leave" | "mark"): Promise<KeptEnding> {
+async function markEnding(settings: Pick<KeptSettings, "get" | "replaceIf">, runId: string, judge: (kept: Kept | undefined, was: unknown) => KeptEndDecision): Promise<KeptEnding> {
   const key = keptKeyOf(runId);
   let id: string | undefined;
   try {
