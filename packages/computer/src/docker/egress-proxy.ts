@@ -6,6 +6,10 @@
 //  - a host is resolved once, every address in the answer is checked, and the connection goes to exactly the address
 //    that was checked, so a name cannot point elsewhere between the check and the dial; an IP literal is checked the
 //    same way, by its bytes, whatever form the client wrote it in;
+//  - CONNECT to a pinned IP may name its logical host in X-AgentRun-Target-Host: that host must pass the list, all its
+//    answers must pass the address rule, and the pinned IP must be one of them. The header belongs to CONNECT alone;
+//  - OPTIONS * with X-AgentRun-Resolve: 1 and X-AgentRun-Resolve-Target: host:port returns that listed host's checked
+//    addresses without opening a target connection. The bounded answer is complete, never truncated;
 //  - a refusal is an answer, sent before any socket opens: 403 (or SOCKS reply 2) with the class in its reason;
 //  - plain HTTP goes to the request URI's host, and a Host header that names another host is refused (400);
 //  - a redirect is never followed here: it reaches the client as the origin sent it, and the client's next request is
@@ -23,7 +27,7 @@ import { lookup as dnsLookup } from "node:dns";
 import { chmod, link, lstat, unlink } from "node:fs/promises";
 import type { Stats } from "node:fs";
 import { createServer as createHttpServer, request as httpRequest, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http";
-import { connect as netConnect, createServer, type Server, type Socket } from "node:net";
+import { connect as netConnect, createServer, isIP, type Server, type Socket } from "node:net";
 import { networkInterfaces } from "node:os";
 import { dirname, join } from "node:path";
 import type { Duplex } from "node:stream";
@@ -151,6 +155,12 @@ function addressText(bytes: Uint8Array): string {
 }
 
 const hostOf = (text: string) => JSON.stringify(text.slice(0, 255));
+const TARGET_HOST = "x-agentrun-target-host";
+const RESOLVE_VERSION = "x-agentrun-resolve";
+const RESOLVE_TARGET = "x-agentrun-resolve-target";
+const MAX_RESOLVED_ADDRESSES = 64;
+const DNS_HOST = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.?$/i;
+const headerCount = (req: IncomingMessage, name: string) => req.rawHeaders.filter((value, index) => index % 2 === 0 && value.toLowerCase() === name).length;
 
 export async function startEgressProxy(options: EgressProxyOptions): Promise<EgressProxy> {
 	const { socketPath, maxTunnels, maxConnections, log } = options;
@@ -197,8 +207,8 @@ export async function startEgressProxy(options: EgressProxyOptions): Promise<Egr
 	/** The host's addresses at this moment: every interface's, and the seam's. */
 	const local = (): string[] => [...Object.values(networkInterfaces()).flatMap((list) => (list ?? []).map((entry) => entry.address)), ...(options.alsoLocal?.() ?? [])];
 
-	/** Resolves `host` once and checks every answer: the address to dial, or the refusal. */
-	const resolve = async (host: string): Promise<{ address: string } | { refused: Refusal; address?: string }> => {
+	/** Resolves `host` once and checks every answer; a caller's pinned IP must be among them. */
+	const resolve = async (host: string, pinned?: Uint8Array): Promise<{ address: string; addresses: string[] } | { refused: Refusal; address?: string }> => {
 		const literal = addressBytes(host);
 		let answers: Uint8Array[];
 		if (literal) answers = [literal];
@@ -206,7 +216,12 @@ export async function startEgressProxy(options: EgressProxyOptions): Promise<Egr
 			if (!/^[A-Za-z0-9._-]+$/.test(host) || host.length > 253) return { refused: { status: 400, reason: "invalid host", socks: 4 } };
 			try {
 				const found = await new Promise<{ address: string }[]>((ok, fail) => lookup(host, { all: true, verbatim: true }, (error, list) => (error ? fail(error) : ok(list))));
-				answers = found.map((entry) => addressBytes(entry.address)).filter((bytes): bytes is Uint8Array => bytes !== undefined);
+				answers = [];
+				for (const entry of found) {
+					const bytes = addressBytes(entry.address);
+					if (!bytes) return { refused: { status: 502, reason: "invalid DNS answer", socks: 4 } };
+					answers.push(bytes);
+				}
 			} catch {
 				return { refused: { status: 502, reason: "name not resolved", socks: 4 } };
 			}
@@ -217,7 +232,10 @@ export async function startEgressProxy(options: EgressProxyOptions): Promise<Egr
 			const verdict = checkAddress(bytes, here);
 			if (!verdict.ok) return { refused: { status: 403, reason: verdict.class, socks: 2 }, address: addressText(bytes) };
 		}
-		return { address: addressText(answers[0]!) };
+		if (pinned && !answers.some((bytes) => bytes.length === pinned.length && bytes.every((byte, at) => byte === pinned[at]))) {
+			return { refused: { status: 403, reason: "pinned address mismatch", socks: 2 }, address: addressText(pinned) };
+		}
+		return { address: addressText(pinned ?? answers[0]!), addresses: answers.map(addressText) };
 	};
 
 	/** A connection may open now: the cap and the budget. Takes a slot; `release` gives it back. */
@@ -230,13 +248,13 @@ export async function startEgressProxy(options: EgressProxyOptions): Promise<Egr
 	};
 
 	/** Resolve, check, admit and dial: the upstream socket once it connects, or the refusal. */
-	const reach = async (kind: string, host: string, port: number): Promise<{ socket: Socket; address: string } | { refused: Refusal }> => {
+	const reach = async (kind: string, host: string, port: number, pinned?: Uint8Array): Promise<{ socket: Socket; address: string } | { refused: Refusal }> => {
 		const unlisted = offList(host, port);
 		if (unlisted) {
 			log(`egress ${kind} host=${hostOf(host)} port=${port} ip=- class=${unlisted.reason}`);
 			return { refused: unlisted };
 		}
-		const target = await resolve(host);
+		const target = await resolve(host, pinned);
 		if ("refused" in target) {
 			log(`egress ${kind} host=${hostOf(host)} port=${port} ip=${target.address ?? "-"} class=${target.refused.reason}`);
 			return target;
@@ -277,10 +295,22 @@ export async function startEgressProxy(options: EgressProxyOptions): Promise<Egr
 
 	http.on("connect", (req: IncomingMessage, client: Duplex, head: Buffer) => {
 		void (async () => {
+			if (req.headers[RESOLVE_VERSION] !== undefined || req.headers[RESOLVE_TARGET] !== undefined) return refuseRaw(client, { status: 400, reason: "resolution requires OPTIONS", socks: 1 });
 			const target = /^\[([0-9A-Fa-f:.%a-zA-Z]+)\]:(\d{1,5})$/.exec(req.url ?? "") ?? /^([^:[\]/@\s]+):(\d{1,5})$/.exec(req.url ?? "");
 			const port = Number(target?.[2]);
 			if (!target || !(port >= 1 && port <= 65535)) return refuseRaw(client, { status: 400, reason: "invalid target", socks: 1 });
-			const reached = await reach("connect", target[1]!, port);
+			let host = target[1]!;
+			let pinned: Uint8Array | undefined;
+			if (req.headers[TARGET_HOST] !== undefined) {
+				const logical = req.headers[TARGET_HOST];
+				const count = headerCount(req, TARGET_HOST);
+				if (count !== 1 || typeof logical !== "string" || logical.length > 253 || !DNS_HOST.test(logical) || addressBytes(logical) !== undefined || !isIP(host)) {
+					return refuseRaw(client, { status: 400, reason: "invalid pinned target", socks: 1 });
+				}
+				pinned = addressBytes(host)!;
+				host = logical.toLowerCase().replace(/\.$/, "");
+			}
+			const reached = await reach("connect", host, port, pinned);
 			if ("refused" in reached) return refuseRaw(client, reached.refused);
 			// A client that left during the lookup or the dial gets no tunnel: its socket goes, and so does its slot.
 			if (client.destroyed) return void reached.socket.destroy();
@@ -301,6 +331,57 @@ export async function startEgressProxy(options: EgressProxyOptions): Promise<Egr
 		let gone = false;
 		res.once("close", () => (gone = true));
 		void (async () => {
+			if (req.headers[RESOLVE_VERSION] !== undefined || req.headers[RESOLVE_TARGET] !== undefined) {
+				const requested = req.headers[RESOLVE_TARGET];
+				const target = typeof requested === "string" ? /^([^:]+):(\d{1,5})$/.exec(requested) : null;
+				const name = target?.[1] ?? "", port = Number(target?.[2]);
+				const validName = name.length <= 253 && DNS_HOST.test(name) && addressBytes(name) === undefined;
+				const validPort = port >= 1 && port <= 65535;
+				const host = validName ? name.toLowerCase().replace(/\.$/, "") : "-";
+				const decision = (reason: string, address = "-") => log(`egress resolve host=${hostOf(host)} port=${validPort ? port : 0} ip=${address} class=${reason}`);
+				const refused = (refusal: Refusal, address = "-") => {
+					decision(refusal.reason, address);
+					return refuse(res, refusal);
+				};
+				if (req.headers[TARGET_HOST] !== undefined) return refused({ status: 400, reason: "pinned target requires CONNECT", socks: 1 });
+				if (req.method !== "OPTIONS" || req.url !== "*" || req.headers[RESOLVE_VERSION] !== "1" || headerCount(req, RESOLVE_VERSION) !== 1 || headerCount(req, RESOLVE_TARGET) !== 1 ||
+					req.headers["transfer-encoding"] !== undefined || (req.headers["content-length"] !== undefined && req.headers["content-length"] !== "0") ||
+					!validName || !validPort) {
+					return refused({ status: 400, reason: "invalid resolution request", socks: 1 });
+				}
+				const unlisted = offList(host, port);
+				if (unlisted) return refused(unlisted);
+				// A resolution consumes the same bounded request budget and an in-flight slot, without opening a target socket.
+				const full = admit();
+				if (full) return refused(full);
+				try {
+					const answer = await new Promise<Awaited<ReturnType<typeof resolve>>>((done) => {
+						const finish = (value: Awaited<ReturnType<typeof resolve>>) => {
+							clearTimeout(timer);
+							res.off("close", stopped);
+							done(value);
+						};
+						const stopped = () => finish({ refused: { status: 504, reason: "resolution stopped", socks: 4 } });
+						const timer = setTimeout(stopped, 10_000);
+						timer.unref();
+						res.once("close", stopped);
+						if (gone) stopped();
+						else void resolve(host).then(finish, stopped);
+					});
+					if (gone) {
+						decision("resolution cancelled");
+						return;
+					}
+					if ("refused" in answer) return refused(answer.refused, answer.address);
+					if (answer.addresses.length > MAX_RESOLVED_ADDRESSES) return refused({ status: 502, reason: "too many DNS answers", socks: 4 });
+					const body = JSON.stringify({ version: 1, addresses: answer.addresses });
+					decision("ok", answer.addresses.join(","));
+					res.writeHead(200, { [RESOLVE_VERSION]: "1", "content-type": "application/json", "content-length": Buffer.byteLength(body), connection: "close" });
+					res.end(body);
+				} finally { open--; }
+				return;
+			}
+			if (req.headers[TARGET_HOST] !== undefined) return refuse(res, { status: 400, reason: "pinned target requires CONNECT", socks: 1 });
 			let url: URL;
 			try {
 				url = new URL(req.url ?? "");

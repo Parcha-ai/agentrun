@@ -1,0 +1,24 @@
+{
+  "package": "@parcha/agentrun-computer",
+  "install": [
+    "computer"
+  ],
+  "companions": [],
+  "files": [
+    {
+      "name": "check-computer.mjs",
+      "readme": "packages/computer/README.md",
+      "heading": "Check the installation without credentials",
+      "fence": "js"
+    }
+  ],
+  "command": [
+    "node",
+    "check-computer.mjs"
+  ],
+  "expect": {
+    "exitCode": 0,
+    "pattern": "^(?<![\\s\\S])AgentRun computer env-proxy export passed\\. No connection was opened\\.\\r?\\n?(?![\\s\\S])"
+  },
+  "timeoutMs": 10000
+}
