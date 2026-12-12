@@ -3558,6 +3558,8 @@ export interface operations {
       }[];
       processes?: {
         process_id: string;
+        argv: string[];
+        started_at: number;
         exit_code: number | null;
         signal: string | null;
         ended_by: "itself" | "release" | "cap" | "idle" | null;
@@ -7831,6 +7833,8 @@ export interface operations {
       run_status: components["RunStatus"];
       processes: {
         process_id: string;
+        argv: string[];
+        started_at: number;
         exit_code: number | null;
         signal: string | null;
         ended_by: "itself" | "release" | "cap" | "idle" | null;

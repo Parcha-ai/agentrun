@@ -1840,8 +1840,9 @@ agentrun computers release "$ID"
   volumes. At the provider each is named `ar-<owner tag>-<name>`, the tag a hash of the owner (never a workspace's name),
   the name whole: so a name is 47 characters at most (a longer one is 422 `input_invalid`), and no two share a volume.
 - **Let go.** `DELETE /v2/computers/held/{id}` lets it go and answers once its run ended (`run_status: "cancelled"`).
-  Before it does, it reads each command `/exec` started and keeps its end (killing one still running), listed under
-  `processes` (`ended_by`: `itself` or `release`); `GET /v2/computers/held/{id}/exec/{process_id}` reads that end for a
+  It keeps the end of each command started through `/exec` or `process.start`, killing any still running.
+  Each entry in `processes` includes `argv`, `started_at` in milliseconds since the epoch and the exit details
+  (`ended_by` is `itself` or `release`). `GET /v2/computers/held/{id}/exec/{process_id}` reads that end for a
   day after the computer is gone. An `/exec` that starts as the release begins is refused (409 `computer_not_live`) and
   its process killed, so every command an `/exec` answered is one the release read, across servers sharing a store.
   The id of a start still coming up (the one a 202 answered) lets the whole start go: the provider's run it is on now
