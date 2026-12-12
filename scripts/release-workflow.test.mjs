@@ -165,7 +165,7 @@ test('the publish job publishes everything, the launcher at next while hosted is
   const upload = launcher.indexOf('bash scripts/npm-publish-signed.sh ".release/packages/$archive"');
   const self = launcher.indexOf('node scripts/verify-published.mjs --package "$1" --pins --self || return');
   assert.ok(deps >= 0 && deps < upload && upload < self && self < launcher.indexOf('npm dist-tag add'), '(after a refused upload, npm serves the pins), then the launcher goes up, then npm serves it and its pins, then its tag moves');
-  assert.deepEqual(launcher.match(/^\s*npm dist-tag .*$/gm)?.map(line => line.trim().split(' --registry')[0]), ['npm dist-tag add "$spec" "$tag"', 'npm dist-tag rm "${spec%@*}" "$hold"']);
+  assert.deepEqual(launcher.match(/^\s*npm dist-tag .*$/gm)?.map(line => line.trim().split(' --registry')[0]), ['npm dist-tag add "$spec" "$tag"', 'npm dist-tag add "$move" latest', 'npm dist-tag rm "${spec%@*}" "$hold"'], 'the launcher\'s move, then latest for packages npm left behind (release-latest-lag.mjs)');
   // The holding tag is the run's own, and never a version or a range, which npm would not take as a tag.
   assert.match(launcher, /^ *hold="release-\$\{GITHUB_RUN_ID:-local\}"$/m);
   for (const { name, run: each = '' } of publish.steps) if (name !== 'Publish the launcher once npm lists its pins') assert.doesNotMatch(each, /^\s*(if !\s*)?npm dist-tag\b/m, `no other step moves a tag: ${name}`);

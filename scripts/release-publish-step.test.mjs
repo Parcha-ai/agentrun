@@ -120,6 +120,12 @@ if (process.env.LAG_FAIL) process.exit(1);
 console.log('| lag table |');
 `;
 const LAG_LINE = '| lag table |\n';
+// Stub of release-latest-lag.mjs: logs what it was asked, prints LATEST_LAGS as the lagging specs, exits 1 for LATEST_LAGS_UNREAD.
+const latestLag = `import { appendFileSync } from 'node:fs';
+appendFileSync('lag-asked.log', ['latest-lag', ...process.argv.slice(2)].join(' ') + '\\n');
+for (const spec of (process.env.LATEST_LAGS ?? '').split(' ').filter(Boolean)) console.log(spec);
+process.exitCode = process.env.LATEST_LAGS_UNREAD ? 1 : 0;
+`;
 // Stub of the timed dist-tag move (scripts/release-tag-move.mjs --package <directory>): logs it with its package and prints a line
 // for the step summary; MOVE_FAIL makes it fail, as a move it could not measure does.
 const move = `import { appendFileSync } from 'node:fs';
@@ -214,6 +220,7 @@ async function publishRuns(runs) {
     await writeFile(join(dir, 'scripts/release-cut.mjs'), cut);
     await writeFile(join(dir, 'scripts/release-listing-lag.mjs'), lag);
     await writeFile(join(dir, 'scripts/release-tag-move.mjs'), move);
+    await writeFile(join(dir, 'scripts/release-latest-lag.mjs'), latestLag);
     await writeFile(join(dir, 'scripts/release-prebuilt.mjs'), archiveCheck);
     // The real pin reading, which reads the plan and the manifests of the scratch directory, its root.
     for (const script of ['release-pins.mjs', 'is-main.mjs']) await writeFile(join(dir, 'scripts', script), readFileSync(new URL(`./${script}`, import.meta.url), 'utf8'));
@@ -238,6 +245,7 @@ async function publishRuns(runs) {
     await chmod(join(dir, 'bin/npm'), 0o755);
     await writeFile(join(dir, 'events.log'), '');
     await writeFile(join(dir, 'npm.log'), '');
+    await writeFile(join(dir, 'lag-asked.log'), '');
     const results = [];
     let seen = 0;
     let seenNpm = 0;
@@ -265,10 +273,12 @@ async function publishRuns(runs) {
       const receipt = async directory => { try { return JSON.parse(await readFile(join(dir, `.release/published-${directory}.json`), 'utf8')).status; } catch { return undefined; } };
       const events = (await readFile(join(dir, 'events.log'), 'utf8')).trim().split('\n').filter(Boolean);
       const npm = (await readFile(join(dir, 'npm.log'), 'utf8')).trim().split('\n').filter(Boolean);
+      const lagAsked = (await readFile(join(dir, 'lag-asked.log'), 'utf8')).trim().split('\n').filter(Boolean);
+      await writeFile(join(dir, 'lag-asked.log'), '');
       const outputs = Object.fromEntries((await readFile(output, 'utf8')).split('\n').filter(Boolean).map(line => line.split(/=(.*)/s).slice(0, 2)));
       // `summary` is what the steps warned in the step summary; the listing-lag table, always there once the verification ran, is apart.
       const said = await readFile(summary, 'utf8');
-      results.push({ ...result, events: events.slice(seen), asked: [...asked], registryAsked: [...registryAsked], npm: npm.slice(seenNpm), outputs, summary: said.replace(LAG_LINE, '').replace(MOVE_LINE, ''), lagTable: said.includes(LAG_LINE), moveTimed: said.includes(MOVE_LINE),
+      results.push({ ...result, events: events.slice(seen), asked: [...asked], registryAsked: [...registryAsked], npm: npm.slice(seenNpm), lagAsked, outputs, summary: said.replace(LAG_LINE, '').replace(MOVE_LINE, ''), lagTable: said.includes(LAG_LINE), moveTimed: said.includes(MOVE_LINE),
         receipts: { a: await receipt('a'), b: await receipt('b'), c: await receipt('c') } });
       seen = events.length;
       seenNpm = npm.length;
@@ -323,6 +333,21 @@ test('only the launcher waits for the registry: it goes up under the holding tag
   assert.ok(events.indexOf('tagged c latest') < events.indexOf(`untagged c ${HOLD}`) && events.indexOf(`untagged c ${HOLD}`) < events.indexOf('wait c'), 'then the holding tag goes, before the verification');
   assert.deepEqual(npm.filter(line => line.startsWith('dist-tag ')), [moved('latest'), UNHELD], 'one move and one removal');
   assert.deepEqual(npm.filter(line => line.includes('.release/packages/c.tgz')), [published('c', HOLD)], 'one upload of the launcher, under the holding tag');
+});
+
+// npm leaves latest on an older version when it lists one while a newer upload waits (serve stayed on beta.617 through beta.623).
+test('with the launcher on latest, each package published as latest whose latest lags moves there, after the launcher; a refused move only warns', async () => {
+  const lagging = await publish({ LATEST_LAGS: '@scope/a@0.1.0-beta.99' });
+  assert.equal(lagging.status, 0, lagging.stderr);
+  assert.deepEqual(lagging.lagAsked, ['latest-lag a b'], 'the packages published as latest, not the launcher');
+  assert.deepEqual(lagging.npm.filter(line => line.startsWith('dist-tag ')), [moved('latest'), `dist-tag add @scope/a@0.1.0-beta.99 latest ${REGISTRY}`, UNHELD]);
+  const refused = await publish({ LATEST_LAGS: '@scope/a@0.1.0-beta.99', MOVE_REFUSED: 'a', LATEST_LAGS_UNREAD: '1' });
+  assert.equal(refused.status, 0, refused.stderr);
+  assert.match(refused.stdout + refused.stderr, /::warning::npm refused moving latest to @scope\/a@0\.1\.0-beta\.99/);
+  assert.match(refused.stdout + refused.stderr, /::warning::npm's latest could not be read for every package/);
+  assert.deepEqual((await publish({ distTags: { '@scope/a': { latest: '0.1.0-beta.100' } } })).lagAsked, ['latest-lag b'], 'not a package that went out under superseded');
+  const kept = await publish({ NEWER_LAUNCHER: 'v0.1.0-beta.100 (run 100)', LATEST_LAGS: '@scope/a@0.1.0-beta.99' });
+  assert.deepEqual([kept.lagAsked, kept.npm.filter(line => line.includes('@scope/a@'))], [[], []], 'nothing moves while the launcher stays off latest');
 });
 
 // The listing lag is measured from the time each upload ended, so the step records it as npm accepts each one, the launcher's too;
