@@ -18,7 +18,7 @@ import type { JsonValue } from "@earendil-works/chord/json";
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
 import type { Models } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
-import { type Conversation, type ConversationId, type ConversationRetryPolicy, type ConversationStreamOptions, createRegistry, defineDoc, type EntryId, type EntryRecord, Harness, LiveDoc, ROOT_CONVERSATION_ID, type SubmissionRecord, ToolTask, type Tx } from "@earendil-works/pi-durable";
+import { type Conversation, type ConversationId, type ConversationRetryPolicy, type ConversationStreamOptions, createRegistry, defineDoc, type EntryId, type EntryRecord, Harness, LiveDoc, ROOT_CONVERSATION_ID, type SubmissionRecord, type Tx } from "@earendil-works/pi-durable";
 import { type AdapterFacts, type AdapterSession, type AgentAdapter, type BeforeRequest, billedToPlan, CUT_AT_HOLD, type HostTool, type ModelBooking, modelPortFor, type NestedCalls, type NoteRequest, type OwnCalls, ratedRecords, type Refusal, RUNNER_RECORDS, type SessionRecord, type SessionSpec, sessionSpendOf, turnCostOf } from "@parcha/agentrun-kernel";
 import type { KernelHooks, ToolCall } from "./conformance/subject.js";
 import { allowancesNowOf, type AnswerData, type ApprovalPrice, ASK_PERSON_WAITING, type AskData, type BudgetData, type CallEndData, type CallStartData, type CallStatus, capNowOf, ceilingNowOf, endedAnswer, type EndData, keyNowOf, KINDS, MESSAGE_SENT_AGAIN, type MessageData, type RaiseData, type ToolCalls, type TurnStop, toolCalls, withdrawnAnswers } from "./journal-kinds.js";
@@ -119,7 +119,7 @@ import { ADAPTER_API } from "../turn-end.js";
 import { providerStatus } from "../key-refusal.js";
 import { answerText, reflectRequestId } from "./end-of-run.js";
 import { END_CUT_FIELD } from "./metrics.js";
-import { agentEntriesOf, approvalOf, BOOKING_WRITE_MS, CLOSE_MS, closeRace, END_PATCH_MS, END_SIBLINGS_MS, END_PATCH_UNKNOWN, endRepairMs, PARK_SIBLINGS_MS, REAL_TIMER, type BoundTimer, readAgain, STOP_SETTLE_MS, commandRequest, cutOf, cutWords, DEFAULT_RESTART_LIMIT, entriesOf, findData, Gate, heldReporter, INPUT_REQUEST, Interrupted, KernelFault, lastAnswerText, Parked, quiet, restartLimited, saidNothing, cutBlank, writesEntry, writesSubmission } from "./loop.js";
+import { agentEntriesOf, approvalOf, BOOKING_WRITE_MS, CLOSE_MS, closeRace, END_PATCH_MS, END_SIBLINGS_MS, END_PATCH_UNKNOWN, endRepairMs, REAL_TIMER, type BoundTimer, readAgain, STOP_SETTLE_MS, commandRequest, cutOf, cutWords, DEFAULT_RESTART_LIMIT, entriesOf, findData, Gate, heldReporter, INPUT_REQUEST, Interrupted, KernelFault, lastAnswerText, Parked, quiet, restartLimited, saidNothing, cutBlank, writesEntry, writesSubmission } from "./loop.js";
 import { outputMiss, outputRetryWords } from "../answer-json.js";
 import type { PiRun, PiSessionIO, PreIntentAnswer, PreIntentCall } from "./adapters/pi.js";
 import { answerOnce, HAND_BACK, handBackOf } from "./hand-back.js";
@@ -767,8 +767,6 @@ export function bookingOfAnswer(records: readonly SessionRecord[], given: Readon
   return { turns, usd };
 }
 
-/** How often a park's wait for the calls beside it (siblingsSettled) reads whether they ended. */
-const SIBLINGS_POLL_MS = 50;
 /** A host's refusal of a model request as the turn's stop (CliRecord.refusedRequest): its code (`kind` when the caller
  *  knows it better), else `refused`, and the cap's figures as numbers. The step's name and basis are words: left out. */
 function turnStopOf(refusal: Refusal, kind?: string): TurnStop {
@@ -1257,13 +1255,6 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
    *  shutdown's, so the ledger still books a tool host's release under the claim (releaseHost); the claim's fence refuses
    *  those writes once the claim is lost. */
   const ledgerAbort = new AbortController();
-  let parked: () => void = () => {};
-  const parking = new Promise<void>((resolve) => (parked = resolve));
-  /** The claim is parking: it waits for the calls already running beside the parked one (siblingsSettled), and no call
-   *  starts meanwhile, nor is an answer taken (it waits for the next claim, as once the journal is sealed). */
-  let parkPending = false;
-  /** The calls this claim parked the run on (their ask landed with the run parked): what siblingsSettled waits beside. */
-  const parkedCalls = new Set<string>();
   let gate: Gate | undefined;
   let harness: Harness | undefined;
   let root: Conversation | undefined;
@@ -1279,8 +1270,12 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   let pausing = false;
   const claimPhase = createClaimPhase({
     get settled() { return loopStop.snapshot.settled; },
+    get gate() { return gate; },
+    get context() { return context; },
+    get signal() { return deps.signal; },
+    get stopping() { return stopping; },
   });
-  const { ready, opened, readyOrOver, over } = claimPhase;
+  const { parking, ready, opened, readyOrOver, over } = claimPhase;
   let held: { detach(): void } | undefined;
   /** The run's computer hold's journal side, for the current pass (AdapterRunSpec.computer). */
   let computerNow: JournalHold | undefined;
@@ -3979,8 +3974,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // they do ends the run in its words, as it would have before the park.
           if (end === "parked" && spec.record === "loop") return await parkClaim(harness, gate, "approval");
           if (end === "parked") {
-            parkPending = true;
-            await siblingsSettled(harness, spec);
+            claimPhase.move({ type: "wait-for-siblings" });
+            await claimPhase.siblingsSettled(harness, spec);
             if (loopStop.snapshot.reason?.kind !== "command") return await parkClaim(harness, gate, "approval");
             end = "stop";
           }
@@ -4341,7 +4336,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       // While pi's park waits for the calls already running beside it (siblingsSettled), no new one starts: it is held as the
       // parked call is, its intent never stored, and asked again on the resume. A call a running tool makes is that tool's,
       // let through.
-      if (decision === "allow" && !bySetting && parkPending && call.nested !== true) return { park: true };
+      if (decision === "allow" && !bySetting && claimPhase.parkPending && call.nested !== true) return { park: true };
       if (decision === "allow" && !bySetting) return "allow";
       // The card shows the call's input, and beside it what the gate says the call would do that the person approves too
       // (a learned workflow's MCP actions set to ask: the gate's `ask`).
@@ -4416,10 +4411,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     };
     if (first === undefined) {
       // Asked and parked; or held as the parked call is, when another call of the round parked the run first.
-      if (await parkLands()) {
-        parkedCalls.add(call.callId);
-        parked();
-      }
+      if (await parkLands()) claimPhase.move({ type: "park-landed", callId: call.callId });
       return "park";
     }
     for (;;) {
@@ -4436,10 +4428,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       // no waiting call and was refused): the call is asked again and the run parks on it, so it never waits here
       // holding the claim while it reads running.
       if (delivered || refusals > 0) {
-        if (await parkLands()) {
-          parkedCalls.add(call.callId);
-          parked();
-        }
+        if (await parkLands()) claimPhase.move({ type: "park-landed", callId: call.callId });
         return "park";
       }
       await new Promise<void>((resolve) => (wakeInbox = resolve));
@@ -4554,7 +4543,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     if (approval === undefined) return false;
     await readyOrOver();
     const [theGate, theHarness] = [gate, harness];
-    if (!theGate || !theHarness || theGate.sealed || parkPending) return "later";
+    if (!theGate || !theHarness || theGate.sealed || claimPhase.parkPending) return "later";
     try {
       const conversation = await theHarness.root(context);
       const entries = await entriesOf(theGate.journal, conversation.id, context);
@@ -4973,74 +4962,6 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     closeParkAdmission(theGate);
     const end = await parkClaim(on, theGate, "cap");
     return end.state === "parked" ? { ...end, again: true } : end;
-  }
-
-  /** Waits, at most the spec's parkSiblingsMs (PARK_SIBLINGS_MS), until no call pi started beside a parked one is still
-   *  running: a model call of the same answer (its assistant entry) past its stored intent. Each one's result is then on the
-   *  journal before the park seals it, and the resume hands it to the model with the parked call's answer, never as a call
-   *  cut short. Not waited on: a call held before its intent (the parked one, any held with it), the parked call itself
-   *  when it was asked after its intent (a replay-safe rerun), and every call it is nested in (a script or a workflow node
-   *  waiting on it), nor any call of another answer. A stop, a lost claim or a closed Harness ends the wait at once. Past
-   *  the bound the seal cuts what still runs, as before, and the model reads it interrupted. pi's alone: a CLI's park
-   *  (spec.record "loop") lets its claim go at once, and its resume settles a call that ended (resumeUnstartedCalls). */
-  async function siblingsSettled(on: Harness, spec: AdapterRunSpec): Promise<void> {
-    const until = Date.now() + (spec.parkSiblingsMs ?? PARK_SIBLINGS_MS);
-    let over = false;
-    let end: () => void = () => {};
-    const ended = new Promise<void>((resolve) => (end = resolve)).then(() => {
-      over = true;
-    });
-    // Its own listener on the claim's signal, taken off on every way out (settled, past the bound, sealed): a loop leaves
-    // nothing on the signal it was lent. The stop and the Harness's close are promises, which hold nothing on it.
-    const onAbort = () => end();
-    if (deps.signal.aborted) end();
-    else deps.signal.addEventListener("abort", onAbort, { once: true });
-    void stopping.then(() => end());
-    void on.closed.then(() => end(), () => end());
-    try {
-      while (!over && !gate?.sealed && Date.now() < until) {
-        let tasks: Awaited<ReturnType<Harness["inspect"]>>["tasks"];
-        try {
-          ({ tasks } = await on.inspect(context));
-        } catch {
-          return;
-        }
-        if (siblingsRunning(tasks).length === 0) return;
-        let timer: NodeJS.Timeout | undefined;
-        await Promise.race([ended, new Promise<void>((resolve) => (timer = setTimeout(resolve, Math.max(0, Math.min(SIBLINGS_POLL_MS, until - Date.now())))))]);
-        clearTimeout(timer);
-      }
-    } finally {
-      deps.signal.removeEventListener("abort", onAbort);
-    }
-  }
-
-  /** siblingsSettled's read of the Harness's live tasks: the model calls past their intent that share an answer with a
-   *  call this claim parked on, less that call and every call it is nested in. */
-  function siblingsRunning(tasks: Awaited<ReturnType<Harness["inspect"]>>["tasks"]): readonly string[] {
-    type Input = { kind?: string; callId?: string; assistant?: string; parent?: string; call?: { id?: string } };
-    const calls = tasks.map((task) => task.record).filter((record) => record.kind === ToolTask.definition.name);
-    const byId = new Map(calls.map((record) => [String(record.id), record]));
-    const inputOf = (record: (typeof calls)[number]) => (record.input ?? {}) as Input;
-    const answers = new Set<string>();
-    const holding = new Set<string>();
-    for (const record of calls) {
-      const input = inputOf(record);
-      if (!parkedCalls.has((input.kind === "nested" ? input.call?.id : input.callId) ?? "")) continue;
-      // The parked call and each call it is nested in, up to the model's call that holds it, whose answer it shares.
-      for (let at: typeof record | undefined = record; at; at = byId.get(String(inputOf(at).parent ?? at.owner ?? ""))) {
-        holding.add(String(at.id));
-        const own = inputOf(at);
-        if (own.kind !== "nested" && own.assistant !== undefined) answers.add(own.assistant);
-      }
-    }
-    return calls
-      .filter((record) => {
-        const input = inputOf(record);
-        const phase = (record.state as { checkpoint?: { phase?: unknown } }).checkpoint?.phase;
-        return input.kind !== "nested" && input.assistant !== undefined && answers.has(input.assistant) && !holding.has(String(record.id)) && phase === "execute";
-      })
-      .map((record) => String(record.id));
   }
 
   /** A park's release of the claim, as the end's: the tool host let go first (a browser's release, booked under the live
