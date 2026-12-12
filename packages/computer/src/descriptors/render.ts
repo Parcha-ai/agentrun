@@ -5,6 +5,8 @@
 import { defineProvider } from "../descriptor.js";
 import { SANDBOX } from "./shared.js";
 
+const DEFAULT_PLAN = { name: "2c-4g", cpus: 2, memoryGb: 4, diskGb: 40 };
+
 export const RENDER = defineProvider({
 	id: "render",
 	label: "Render",
@@ -18,9 +20,10 @@ export const RENDER = defineProvider({
 	// render.com/docs/sandboxes-limits (size catalog 12-07).
 	sizes: {
 		sandbox: {
+			default: DEFAULT_PLAN,
 			types: [
 				{ name: "1c-2g", cpus: 1, memoryGb: 2, diskGb: 40 },
-				{ name: "2c-4g", cpus: 2, memoryGb: 4, diskGb: 40 },
+				DEFAULT_PLAN,
 				{ name: "4c-8g", cpus: 4, memoryGb: 8, diskGb: 40 },
 				{ name: "8c-16g", cpus: 8, memoryGb: 16, diskGb: 40 },
 			],

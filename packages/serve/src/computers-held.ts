@@ -1015,15 +1015,10 @@ function needsOf(run: RunRead): Needs {
 /** The size attempt `run` got, as its label (WALK.sized) says it: null where none is known. */
 export const sizedOf = (run: RunRead): Json | null => labelObject(run.labels?.[WALK.sized]) ?? null;
 
-/** The image computer `run` started from, as the start's answer and its read say it: `ref`, what was asked (a name, or a
- *  spec's FROM ref), and `id`, what a later start names as needs.image to start from the same image (a name: itself; a
- *  spec: the image its build was pinned to on the run's provider, image-builds.ts, null until it is built). Null for the
- *  kind's default. One no image was asked of, whose size is an exact type's (WALK.sized via `configuration`), started
- *  from that type's pinned image to have its size: that is said under its size alone, and its image is null, as asked. */
+/** A named image (including a size's pinned snapshot), a spec with its build id, or the default image the claim
+ *  resolved for this run. A provider can prepare its own image, so its descriptor alone cannot tell us the name. */
 const imageOf = async (deps: ComputersDeps, run: RunRead): Promise<Json | null> => {
-  const sized = sizedOf(run);
-  if (run.labels?.[WALK.image] === undefined && isObject(sized) && sized.via === "configuration") return null;
-  const image = run.computer?.image;
+  const image = run.computer?.image ?? await startedImage(deps.walks, run.run_id);
   if (isImageSpec(image) && imageSpecIssues(image, "image").length > 0) return null;
   return askedImage(deps, image, run.run_id);
 };
@@ -1119,10 +1114,10 @@ async function sweepWalks(deps: ComputersDeps): Promise<void> {
   const rows = await deps.walks.all({ prefix: WALK_PREFIX });
   await Promise.all(rows.filter((row) => now - row.updatedAt > keep).map((row) => deps.walks.removeIf(row.key, row.value)));
   // A size file's write kept past the same age goes once its computer's run has ended (or reads as none): a computer
-  // up that long is kept up by calls, and its next read must not write the file again. The image a held computer's run
-  // started from (image-builds.ts keepStartedImage) goes the same way, and a push's files_hash (computers-push.ts, keyed
-  // by run then folder), so its next push of the same files is not answered unchanged from a row of a computer gone.
-  for (const prefix of [SIZE_FILE_PREFIX, STARTED_IMAGE_PREFIX, PUSH_PREFIX]) {
+  // up that long is kept up by calls, and its next read must not write the file again. A push's files_hash goes the same
+  // way (computers-push.ts, keyed by run then folder), so its next push of the same files is not answered unchanged from
+  // a row of a computer gone.
+  for (const prefix of [SIZE_FILE_PREFIX, PUSH_PREFIX]) {
     const files = await deps.walks.all({ prefix });
     await Promise.all(
       files.filter((row) => now - row.updatedAt > keep).map(async (row) => {
@@ -1130,6 +1125,20 @@ async function sweepWalks(deps: ComputersDeps): Promise<void> {
       }),
     );
   }
+  // The image a held computer's run started from (image-builds.ts keepStartedImage) is its answer's `image` while the
+  // computer reads ended, a day after its end (ENDED_LISTED_MS). The run's end time is not read here, so the first sweep
+  // that finds the run over marks the row `over`, and the row goes a day after that mark.
+  const started = await deps.walks.all({ prefix: STARTED_IMAGE_PREFIX });
+  await Promise.all(
+    started.filter((row) => now - row.updatedAt > keep).map(async (row) => {
+      const over = isObject(row.value as Json) ? (row.value as { over?: unknown }).over : undefined;
+      if (typeof over === "number") {
+        if (now - over > ENDED_LISTED_MS) await deps.walks.removeIf(row.key, row.value);
+      } else if (await gone(row.key.slice(STARTED_IMAGE_PREFIX.length))) {
+        await deps.walks.replaceIf(row.key, row.value, { ...(row.value as Json), over: now });
+      }
+    }),
+  );
   // A command's kept end goes EXEC_KEEP_MS after it was kept; one never kept, past the same age as a size file's, once
   // its computer's run has ended (nothing is left to read it from).
   const execs = await deps.walks.all({ prefix: EXEC_PREFIX });

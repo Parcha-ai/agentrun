@@ -50,6 +50,30 @@ test("a held Daytona type joins the setting identity and launches its pinned sna
 
 // ---- Over HTTP ----
 
+test("the image a held computer started from stays readable for the day it reads ended: a start's sweep marks its row once the run is over and drops it a day after the mark", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-12T00:00:00Z") });
+  const walks = memoryWalks();
+  await keepStartedImage({ put: (key, value) => walks.putIfAbsent(key, value) }, "run-a", "snapshot-a");
+  let over = false;
+  const deps = { providers: async () => [], ready: async () => ({ ok: true }), table: [], now: () => new Date(), timing: { pollMs: 5, startMs: 60 }, walks, runOver: async () => over, ...NO_RUNNER_FACTS };
+  // Each start sweeps first; with no provider here it is then refused, which this test does not read.
+  const sweep = () => heldComputersRoute("startHeldComputer", async () => assert.fail("no run is made"), deps, { query: new URLSearchParams(), body: { kind: "desktop" } }).catch(() => undefined);
+  const row = () => walks.get("computers.started-image.run-a");
+  const HOUR = 60 * 60_000;
+  t.mock.timers.tick(3 * HOUR);
+  await sweep();
+  assert.deepEqual(await row(), { id: "snapshot-a" }, "its computer is held: kept as it was");
+  over = true;
+  await sweep();
+  assert.deepEqual(await row(), { id: "snapshot-a", over: Date.now() }, "its run is over: marked, kept");
+  t.mock.timers.tick(23 * HOUR);
+  await sweep();
+  assert.equal((await row())?.id, "snapshot-a", "within the day the ended computer is read: kept");
+  t.mock.timers.tick(2 * HOUR);
+  await sweep();
+  assert.equal(await row(), undefined, "a day after the mark: gone");
+});
+
 test("GET /computers/providers ranks as computers_providers does: the same answer, by kind or for each kind; a parameter not right is 422 naming it", async (t) => {
   const { server } = await heldServer(t);
   const mcp = async (args) => {
@@ -577,9 +601,8 @@ test("POST /computers/held with a size: the router picks a provider that holds i
   const medium = (await daytona.route("startHeldComputer", { body: { kind: "sandbox", needs: { size: "daytona-medium" } } })).body;
   assert.deepEqual(daytona.bodies[0].definition.computer, { kind: "sandbox", provider: "daytona", image: "daytona-medium" }, "an exact type's size: its pinned snapshot, no CPUs sent");
   assert.deepEqual(medium.size, { via: "configuration", name: "daytona-medium", cpus: 2, memory_gb: 4, disk_gb: 8 });
-  // A size asked, not an image: the type's pinned snapshot is how the size is made, said under size alone.
-  assert.equal(medium.image, null, "no image asked: the kind's default, as the answer says it, never the sized type's snapshot");
-  assert.equal((await daytona.route("getHeldComputer", { id: medium.id })).body.image, null, "its read says the same");
+  assert.deepEqual(medium.image, { ref: "daytona-medium", id: "daytona-medium" }, "the size selected its pinned snapshot");
+  assert.deepEqual((await daytona.route("getHeldComputer", { id: medium.id })).body.image, medium.image);
   const byImage = fakeRoutes({ script: { daytona: [UP] }, kind: "sandbox", ready: ["daytona"], providers: async () => PROVIDERS, table: [] });
   const started = (await byImage.route("startHeldComputer", { body: { kind: "sandbox", needs: { image: "daytona-medium" } } })).body;
   assert.deepEqual(started.size, { via: "configuration", name: "daytona-medium", cpus: 2, memory_gb: 4, disk_gb: 8 }, "its image's exact type: that type's size, not the provider's default");
@@ -621,6 +644,29 @@ test("a sized computer's start writes the size it got to SIZE_FILE on it, once i
   const kept = await refusing.route("startHeldComputer", { body: { kind: "sandbox", needs: { cpus: 2 } } });
   assert.deepEqual([kept.status, kept.body.provider, kept.body.size, kept.body.size_file], [201, "modal", { via: "range", cpus: 2 }, null], "the computer is up and held all the same");
   assert.ok(!refusing.calls.some((one) => one.endsWith("/cancel") || one.endsWith("/computer/release")), "nothing let go");
+});
+
+test("without a size or declared default, a start leaves CPU and memory to the provider", async () => {
+  for (const provider of ["archil", "smolcloud", "fly", "maritime", "instabox"]) {
+    const routes = fakeRoutes({ script: { [provider]: [UP] }, kind: "sandbox", ready: [provider], providers: async () => PROVIDERS, table: [] });
+    const started = await routes.route("startHeldComputer", { body: { kind: "sandbox" } });
+    assert.deepEqual(routes.bodies[0].definition.computer, { kind: "sandbox", provider }, provider);
+    assert.equal(started.body.size, null, provider);
+  }
+});
+
+test("without a size, providers and start agree on the declared plan without overriding the adapter's create", async () => {
+  for (const [provider, size] of [
+    ["render", { via: "default", name: "2c-4g", cpus: 2, memory_gb: 4, disk_gb: 40 }],
+    ["agent37", { via: "default", name: "cpu-2x4", cpus: 2, memory_gb: 4, disk_gb: 4 }],
+  ]) {
+    const routes = fakeRoutes({ script: { [provider]: [UP] }, kind: "sandbox", ready: [provider], providers: async () => PROVIDERS, table: [] });
+    const listed = await routes.route("listComputerProviders", { query: new URLSearchParams({ kind: "sandbox" }) });
+    const started = await routes.route("startHeldComputer", { body: { kind: "sandbox" } });
+    assert.deepEqual(routes.bodies[0].definition.computer, { kind: "sandbox", provider }, provider);
+    assert.deepEqual(listed.body.picks[0].size, size);
+    assert.deepEqual(started.body.size, size);
+  }
 });
 
 test("a start that asks no size, on a provider whose catalog says the size it gives with none asked (its default), answers that size via default, writes it to SIZE_FILE and reads it back; one whose catalog says none answers size null and writes nothing", async () => {
@@ -1437,6 +1483,20 @@ test("a provider whose machines dial this server takes no caller image, a name, 
   // Its own image (none asked) still starts there.
   const own = await routes.route("startHeldComputer", { body: { kind: "sandbox", provider: "modal" } });
   assert.equal(own.status, 201, JSON.stringify(own.body));
+});
+
+test("a start without an image reports the image its claim prepared, including on replay and read", async () => {
+  const routes = fakeRoutes({ script: { modal: [STARTING, UP] }, kind: "sandbox", ready: ["modal"], providers: async () => PROVIDERS, table: [] });
+  const ask = { body: { kind: "sandbox", wait: false }, key: "prepared" };
+  const pending = await routes.route("startHeldComputer", ask);
+  assert.equal(pending.status, 202);
+  assert.equal(pending.body.image, null);
+  await keepStartedImage({ put: (key, value) => routes.walks.putIfAbsent(key, value) }, pending.body.id, "im-prepared");
+  const up = await routes.route("startHeldComputer", ask);
+  assert.equal(up.status, 201);
+  assert.deepEqual(up.body.image, { ref: "im-prepared", id: "im-prepared" });
+  assert.deepEqual((await routes.route("getHeldComputer", { id: up.body.id })).body.image, up.body.image);
+  assert.equal(routes.bodies.length, 1);
 });
 
 test("needs.image as a spec: routed to a provider that builds one, its run's setting naming the spec and its walk label the spec's built name; the 202 and every read say {ref, id}, id null until the claim pins its build, then the pinned id; a bad spec or a spec for a desktop is a 422 by field, no run made", async () => {
