@@ -66,7 +66,7 @@ import type { Revision, RunOrigin } from "./agent-rows.js";
 import { pinFirst as pinFirstOf } from "./mcp-pin-first.js";
 import { agentPackage } from "./agent-package.js";
 import { uuidv7 } from "./ids.js";
-import { type AgentEntry, type AgentLearningView, type InTurn, agentRevision, agentRevisions, agentView, commitAgent, createAgent, definitionOf, editOn, etagOf, externalKey, getAgent, listAgents, makeRevision, ownedElsewhere, pastVersion, refuseExternal, revisionView, type SaveCheck, type SavePrepare, type SaveStamp, setAgentArchived, setCurrentRevision } from "./agents-store.js";
+import { type AgentEntry, type AgentLearningView, type InTurn, agentRevision, agentRevisions, agentView, commitAgent, createAgent, definitionOf, editOn, etagOf, getAgent, listAgents, makeRevision, ownedElsewhere, pastVersion, refuseExternal, revisionView, type SaveCheck, type SavePrepare, type SaveStamp, setAgentArchived, setCurrentRevision } from "./agents-store.js";
 import { WORKFLOW_ADAPTERS } from "./runner/workflow-adapters.js";
 import type { ListedModels, PricedModels } from "@parcha/agentrun-decisions";
 import { DECISION_ADAPTER, type DecisionOffer, decisionsOf, FAUX_JEV_ENV, FAUX_OPENROUTER_ENV, FAUX_PARALLEL_ENV, fauxFetch } from "./decisions.js";
@@ -115,7 +115,7 @@ import { COMPUTER_LABEL, computerEnd, type ComputersDeps, execStarted, heldCompu
 import { MAX_PUSH_BYTES, pushAnswer } from "./computers-push.js";
 import { execRoute, sizedCall, valueOf } from "./computer-exec.js";
 import { portRoute } from "./computer-ports.js";
-import { agentlessCall, inProcess, routeCall } from "./in-process.js";
+import { inProcess, routeCall } from "./in-process.js";
 import { openapiDocument, servedOpenapi, UNSUPPORTED } from "./openapi.js";
 import { boxAvailability, boxesLine, defaultPlaceOf, NEW_AGENT_TOOLS, newAgentPlace, noBoxReason, noBoxRefusal, type NoExecAsker, type Place, placesOf, resolvePlace, type RunnerShell } from "./place.js";
 import { boxAllowOf, boxAllowSetIn } from "./box-settings.js";
@@ -144,7 +144,7 @@ import { MAX_WAIT_MS, PAGE_ROWS, runTimelineRoute } from "./routes/run-timeline.
 import { usageRoute } from "./routes/usage.js";
 import { harnessBehind, keepPresence, messageFieldsKnown, offersRunnersRun, type Presence, refusedEnd, refuseRunToolDeniesWhileEarlierRunner, runnersRefused, runToolDeniesKnown } from "./runner/presence.js";
 import { openRoundsOf } from "./learning-rounds.js";
-import { approve, archiveRun, cancel, idempotencyMismatch, message, MESSAGE_MODES, type MessageMode, modeNotExpected, modeOf, takesAs, prepareLaunch, raiseBudgets, raiseCap, RUN_ID_RESERVATION_STALE_MS, runExists, type StartDeps, type StartedRun, startInline, type StartOptions, startRun } from "./runs-over-store.js";
+import { approve, archiveRun, cancel, idempotencyMismatch, message, MESSAGE_MODES, type MessageMode, modeNotExpected, modeOf, takesAs, prepareLaunch, raiseBudgets, raiseCap, RUN_ID_RESERVATION_STALE_MS, runExists, type StartDeps, type StartedRun, type StartOptions, startRun } from "./runs-over-store.js";
 import { capOfBody, ceilingIssues, type KnownProviders, limitsBody, limitsIssues } from "./run-limits.js";
 import { warnSchemaUnread } from "./store-schema-warning.js";
 import { factsOverStore, lookingBackEnd, momentOverStore, summaryOverStore, timelineOverStore, type ViewDeps, viewOverStore, withheldOverStore } from "./store-view.js";
@@ -279,7 +279,8 @@ import { hereOf, Marketplace, marketplaceUrlOf } from "./marketplace.js";
 import { templateInstallLink, templateLink, templatesLink } from "./console-links.js";
 import { typeOf } from "./file-types.js";
 import { GITHUB_HOSTS, IMPORT_LIMITS } from "./template-source.js";
-import { externalIssues, inputIssuesOf, runRevisionSelector, workflowInputIssues } from "./routes/run-input.js";
+import { inputIssuesOf, runRevisionSelector, workflowInputIssues } from "./routes/run-input.js";
+import { inlineRunRoute } from "./routes/run-inline.js";
 import { checkDefinitionBody, DEFAULT_INPUT_SCHEMA, type DefinitionBody, definitionBodyIssues, ID, IDEMPOTENCY_TTL_S, inputIssues, inputSchemaOf, isObject, type Json, runIdIssues, stable, unknownFields } from "./validate.js";
 import { agentTools, BROWSER_VENDOR_IDS, browserKeyRow, webKeyRow, DEFAULT_BROWSER_VENDOR, isUnavailable, keptVendor, loadToolSettings, type Plane, recheckPlane, settingsIssues, type ToolSettingsMap, whyUnavailable, withDefaults } from "./tool-plane.js";
 import { wakeAnsweredBySetting } from "./settings-wake.js";
@@ -4274,6 +4275,13 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     throw new ApiError("not_found", "no run was started under this Idempotency-Key");
   }
 
+  /** POST /agents/{agent_id}/runs and POST /runs: with `AgentRun-Replay-Only` a read of what its Idempotency-Key holds
+   *  (replayOnly), else the run's start, marked at work under its key while it runs (keyAtWork). */
+  async function keyedCreate<T>(req: IncomingMessage, path: string, start: () => Promise<T>) {
+    if (req.headers[REPLAY_ONLY_HEADER] !== undefined) return replayOnly(req, path);
+    return keyAtWork(req, path, start);
+  }
+
   // ---- runs -----------------------------------------------------------------------------------------------------------
 
   /** Why a run of the agent's current revision started now with no overrides would be refused (409 agent_not_runnable),
@@ -5445,13 +5453,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     };
   }
 
-  /** POST /agents/{agent_id}/runs: with `AgentRun-Replay-Only` a read of what its Idempotency-Key holds (replayOnly), else
-   *  the run's start, marked at work under its key while it runs (keyAtWork). */
-  async function createRun(req: IncomingMessage, agentId: string) {
-    if (req.headers[REPLAY_ONLY_HEADER] !== undefined) return replayOnly(req, `/agents/${agentId}/runs`);
-    return keyAtWork(req, `/agents/${agentId}/runs`, () => startCreatedRun(req, agentId));
-  }
-
   async function startCreatedRun(req: IncomingMessage, agentId: string) {
     const entry = await needRunnableAgent(agentId);
     const raw = await bodyOf(req);
@@ -5519,80 +5520,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     return { ...(fetchGroup === undefined ? {} : { fetchGroup }), ...(browserSends ? { browserSends } : {}) };
   };
 
-  /** POST /runs: a run of an agent another system owns, given inline. The body is POST /agents/{agent_id}/runs' own, but
-   *  `revision` (the run's revision is its external version's), with the agent's reference in its source (`external`) and
-   *  the agent as POST /agents takes one (`definition`, `skills`, `note`), checked as that route checks it, in its words.
-   *  Its first run makes the agent, a version's first run its revision; a later run of the version reuses both
-   *  (runs-over-store startInline). The answer is POST /agents/{agent_id}/runs' own: 202 and the run. With
-   *  `AgentRun-Replay-Only` it is a read of what its Idempotency-Key holds (replayOnly), and the start is marked at work
-   *  under its key while it runs (keyAtWork), as createRun's is. */
-  async function createInlineRun(req: IncomingMessage) {
-    if (req.headers[REPLAY_ONLY_HEADER] !== undefined) return replayOnly(req, "/runs");
-    return keyAtWork(req, "/runs", () => startInlineRun(req));
-  }
-
-  async function startInlineRun(req: IncomingMessage) {
-    const { body, handed } = handedLaunchSecrets(await bodyOf(req), handedBy(req));
-    // Its create's step mark (step-marks.ts) holds the body's checks, the inline agent and revision work and the start, as
-    // startRunOf's holds a stored agent's.
-    const at = stepNow();
-    if (isObject(body.definition) && body.definition.cli_learning !== undefined) throw new ApiError("input_invalid", "CLI learning references are registered only through /cli-learning/connections on the source machine.");
-    if (isObject(body.definition) && body.definition.native !== undefined) throw new ApiError("input_invalid", "Native references are registered only through /native/connect on the source machine; an inline definition cannot create one.");
-    const { external, definition, skills, note, revision: pinned, ...run } = body;
-    const given = { definition, ...(skills !== undefined ? { skills } : {}), ...(note !== undefined ? { note } : {}) };
-    const issues: InputIssue[] = [
-      ...externalIssues(external),
-      ...(pinned !== undefined ? [{ field: "revision", reason: "not_allowed", message: "An inline run pins no revision: it runs the revision of its external version.", fix: "Remove revision." }] : []),
-      // An inline run's learning is "use" or absent: only a run of a stored agent asks to learn with its own settings.
-      ...(isObject(run.learning) ? [{ field: "learning", reason: "not_an_option", message: `An inline run's learning is "${RUN_LEARNING_USE}" or absent: only a run of a stored agent (POST /agents/{agent_id}/runs) asks to learn with its own settings.`, fix: `Send learning "${RUN_LEARNING_USE}", or none.` }, ...runBodyIssues({ ...run, learning: RUN_LEARNING_USE })] : runBodyIssues(run)),
-      ...definitionBodyIssues(given, { harnesses }),
-      // The agent's id is this server's, one per external reference, and its version is the reference's.
-      ...(["id", "version"] as const).flatMap((key) => (isObject(definition) && definition[key] !== undefined ? [{ field: `definition.${key}`, reason: "not_allowed", message: `An inline agent's ${key} is its external reference's: the definition names none.`, fix: `Remove definition.${key}.` }] : [])),
-    ];
-    if (issues.length) throw invalid(issues);
-    const checked = checkDefinitionBody(given, { harnesses });
-    const made = makeRevision(checked.definition, checked.skills ?? {}, checked.note);
-    // A version's first run is its save: refused where POST /agents refuses the definition (one this host can never run),
-    // its MCP tools pinned as a save pins them (a server down keeps the agent's current pin when this version grants nothing
-    // new from it). A version already stored is a run of its revision, as a run of a stored agent is: no save, nothing
-    // listed here, its pin as stored (one stored with no pin is pinned at this run, StartDeps.pinFirst). What this host
-    // still lacks for either is the run's own refusal (prepareLaunch's runnable).
-    const ref = external as { source: string; kind: string; id: string; version: string | number };
-    const mapped = await store.agents.byExternal(externalKey(ref));
-    const stored = mapped ? await store.agents.externalRevision(mapped.id, String(ref.version)) : undefined;
-    const current = !stored && mapped?.currentRevision ? await store.agents.revision(mapped.currentRevision) : undefined;
-    const revision = stored ? made : { ...made, ...(await saveable(made, current, { workspace: mapped ? (await store.agents.workspace(mapped.id)) ?? null : null })).stamp };
-    const inline = {
-      external: { source: ref.source, kind: ref.kind, id: ref.id, version: String(ref.version) },
-      name: checked.definition.name as string,
-      description: typeof checked.definition.description === "string" ? checked.definition.description : null,
-      revision,
-      ...(stored ? { stored } : {}),
-    };
-    return idempotent(req, "/runs", body, async (origin) => {
-      // A run the store started under this key, though no answer was kept (its server went down first): that run, as it is now.
-      const first = origin && (await agents.request(() => agents.store.runOfOrigin(origin.key)));
-      if (first) {
-        if (first.existing?.fingerprint !== origin.fingerprint) throw mismatch();
-        const headers: Record<string, string> = { location: `/v2/runs/${first.runId}`, "idempotent-replayed": "true" };
-        return { status: 202, body: await inputAsSent(await withFileWarning(await viewOverStore(store, first.runId, viewDepsFor(linkOrigin(req))), first.runId, run.file_ids), first.runId, run.input), headers };
-      }
-      await refuseTakenRunId(run);
-      // An inline agent already stored is in its own workspace: its runs call that workspace's servers.
-      const secrets = await handed(mapped ? ((await store.agents.workspace(mapped.id)) ?? null) : undefined);
-      const seal = startSeal(secrets);
-      // What the server writes of the start (its input, which the run's title is read from) is cut of what it hands.
-      // A computer held with no agent: only the held computers' own start says so, on its in-process call (AGENTLESS). Made
-      // in a workspace, the run is that workspace's own (StartOptions.workspace): its agent is in none.
-      const started = await startInline(store, startDepsFor(run), inline, cutHanded(run, handedSecretValues(secrets)), { ...(origin ? { origin } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...fetchGroupStart(req), ...(agentlessCall(req) ? { agentless: agentlessCall(req), ...scopeOf() } : {}) });
-      if (started.state === "queued") {
-        const mark = stepMarks(started.id, log);
-        mark("run.create", at);
-        mark("run.queued", stepNow());
-      }
-      return { status: 202, body: await inputAsSent(await withFileWarning(await viewOverStore(store, started.id, viewDepsFor(linkOrigin(req))), started.id, run.file_ids), started.id, run.input), headers: { location: `/v2/runs/${started.id}` } };
-    });
-  }
+  const startInlineRun = inlineRunRoute({
+    store, agents, harnesses, log, bodyOf, handedBy, handedLaunchSecrets, startSeal, carriedOf,
+    runBodyIssues, saveable, idempotent, refuseTakenRunId, startDepsFor, fetchGroupStart, scopeOf,
+    linkOrigin, viewDepsFor, withFileWarning, inputAsSent,
+  });
 
   /** A run create's answer goes back to the caller who sent its body, and an Idempotency-Key replay of it only to a caller
    *  holding that same body: its input is the one sent (`sent`), whole, when what the server wrote of it (the run's launch,
@@ -6674,11 +6606,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         return send(res, 200, await signIns.forget(id, key));
       }
       case "createRun": {
-        const answer = await createRun(req, id);
+        const answer = await keyedCreate(req, `/agents/${id}/runs`, () => startCreatedRun(req, id));
         return send(res, answer.status, answer.body, answer.headers);
       }
       case "createInlineRun": {
-        const answer = await createInlineRun(req);
+        const answer = await keyedCreate(req, "/runs", () => startInlineRun(req));
         return send(res, answer.status, answer.body, answer.headers);
       }
       case "listRuns":
