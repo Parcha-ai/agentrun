@@ -1,7 +1,7 @@
 // A run's Archil mount credential whose remove failed at its claim's end, left for the janitor. A claim that kept no
 // computer removes the credential it minted (or took on) as it ends (archil-claim.ts revoke); a remove Archil refuses or
 // that can't reach it would leave the credential standing until its ttl, a day. So the claim, once it ends with that
-// remove still owed, writes one server setting per run (`archil_revoke:<run id>`: the claim's epoch, the disk the
+// remove still owed, leaves a server setting for that run and disk (the claim's epoch, the disk the
 // credential is on, and the time it was left, on the store's clock), and the janitor's kept pass removes the run's
 // credentials up to that epoch on that disk, by name, as it does for a kept computer's row (computer-janitor.ts
 // revokeMount), then the row. A remove that fails leaves the row for the next pass; past its time plus MOUNT_TTL_MS
@@ -10,13 +10,18 @@
 //
 // Only at the claim's end: while the claim goes on it may mint again under its own epoch, and the janitor's remove would
 // take that credential from under its computer. A later claim's credential has a later epoch, and the remove leaves it.
-import type { Settings } from "../store/index.js";
+import type { SettingRow, Settings } from "../store/index.js";
 import { KEPT_DELETE_MS } from "./computer-kept.js";
 
 /** The settings prefix of the left removes. */
 export const MOUNT_REVOKE_PREFIX = "archil_revoke:";
 /** The settings key of run `runId`'s left remove. */
 export const mountRevokeKeyOf = (runId: string): string => `${MOUNT_REVOKE_PREFIX}${runId}`;
+
+// Keep the first disk in the original slot. An older janitor must not see the extra rows and mistake their keys
+// for run ids. Encode the pair together so separators in either name never collide.
+const DISK_PREFIX = "archil_revoke_disk:";
+const diskKeyOf = (run: string, disk: string): string => DISK_PREFIX + JSON.stringify([run, disk]);
 
 /** A remove left: the claim epoch it reaches up to, the disk its credentials are on, and when it was left (ms, the
  *  store's clock), which the janitor reads as a kept row's `until`. */
@@ -30,26 +35,37 @@ export function leftRevokeOf(value: unknown): LeftRevoke | undefined {
   return { epoch, disk, until };
 }
 
-/** How many times a write reads the row again after losing it to another between its read and its write. */
+/** Extra rows carry their run. Check the pair before asking for a remove on that run's behalf. */
+function revokeOf(key: string, value: unknown): { run: string; left: LeftRevoke } | undefined {
+  const left = leftRevokeOf(value);
+  if (!left) return undefined;
+  if (key.startsWith(MOUNT_REVOKE_PREFIX)) return { run: key.slice(MOUNT_REVOKE_PREFIX.length), left };
+  const { run } = value as Record<string, unknown>;
+  return typeof run === "string" && key === diskKeyOf(run, left.disk) ? { run, left } : undefined;
+}
+
 const LEAVE_TRIES = 3;
 
-/** Leaves run `runId`'s remove for the janitor. A row already there for a later or the same epoch is kept: its remove
- *  reaches this one's credentials too. One for an earlier epoch is replaced, by compare-and-set. */
+/** An epoch only covers earlier credentials on the same disk. If the run slot later becomes free, a disk can be
+ *  left there as well as in its own row. Each remove is idempotent through its epoch and clears only its own row. */
 export async function leaveMountRevoke(settings: Pick<Settings, "get" | "putIfAbsent" | "replaceIf">, runId: string, left: LeftRevoke): Promise<void> {
-  const key = mountRevokeKeyOf(runId);
   const row: LeftRevoke = { epoch: left.epoch, disk: left.disk, until: left.until };
-  for (let tries = 0; tries < LEAVE_TRIES; tries += 1) {
-    const was = await settings.get(key);
-    if (was === undefined) {
-      const kept = leftRevokeOf(await settings.putIfAbsent(key, row));
-      if (kept && kept.epoch >= row.epoch) return;
-      continue;
+
+  // Return false only if another disk holds the run slot, including when it just won the insert.
+  async function leaveAt(key: string, value: LeftRevoke & { run?: string }): Promise<boolean> {
+    for (let tries = 0; tries < LEAVE_TRIES; tries += 1) {
+      const was = await settings.get(key);
+      const saved = was === undefined ? await settings.putIfAbsent(key, value) : was;
+      const other = revokeOf(key, saved)?.left;
+      if (other && other.disk !== row.disk) return false;
+      if (other && other.epoch >= row.epoch) return true;
+      if (was !== undefined && await settings.replaceIf(key, was, value)) return true;
     }
-    const other = leftRevokeOf(was);
-    if (other && other.epoch >= row.epoch) return;
-    if (await settings.replaceIf(key, was, row)) return;
+    throw new Error(`run ${runId}'s Archil mount credential remove could not be left for the janitor: its row kept changing`);
   }
-  throw new Error(`run ${runId}'s Archil mount credential remove could not be left for the janitor: its row kept changing`);
+
+  if (await leaveAt(mountRevokeKeyOf(runId), row)) return;
+  await leaveAt(diskKeyOf(runId, row.disk), { run: runId, ...row });
 }
 
 /** Where the janitor's next pass over the left removes starts: at the first row, by key, after `after` (the last row a
@@ -76,13 +92,15 @@ export async function sweepMountRevokes(deps: {
   readonly deleteMs?: number;
 }): Promise<{ readonly failed: readonly string[] }> {
   const failed: string[] = [];
-  let read: Awaited<ReturnType<Settings["all"]>>;
+  let read: SettingRow[];
   try {
-    read = await deps.settings.all({ prefix: MOUNT_REVOKE_PREFIX });
+    const runs = await deps.settings.all({ prefix: MOUNT_REVOKE_PREFIX });
+    const disks = await deps.settings.all({ prefix: DISK_PREFIX });
+    read = [...runs, ...disks];
   } catch (error) {
     return { failed: [`the left Archil mount credential removes could not be read: ${(error as Error)?.message ?? String(error)}`] };
   }
-  const byKey = [...read].sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+  const byKey = read.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
   const { after } = deps.start;
   const from = after === undefined ? 0 : Math.max(0, byKey.findIndex((row) => row.key > after));
   const rows = [...byKey.slice(from), ...byKey.slice(0, from)];
@@ -97,14 +115,13 @@ export async function sweepMountRevokes(deps: {
         failed.push(`${rows.length - index} more left Archil mount credential removes were not asked: the pass's bound of ${ms / 1000} s passed; the next pass asks them`);
         break;
       }
-      const runId = row.key.slice(MOUNT_REVOKE_PREFIX.length);
+      const debt = revokeOf(row.key, row.value);
       deps.start.after = row.key;
       try {
-        const left = leftRevokeOf(row.value);
-        if (left) await Promise.race([deps.revoke(runId, left, cut.signal), late]);
+        if (debt) await Promise.race([deps.revoke(debt.run, debt.left, cut.signal), late]);
         await deps.settings.removeIf(row.key, row.value);
       } catch (error) {
-        failed.push(`the Archil mount credential of run ${runId}: ${(error as Error)?.message ?? String(error)}`);
+        failed.push(`the Archil mount credential of run ${debt?.run ?? "unknown"}: ${(error as Error)?.message ?? String(error)}`);
       }
     }
   } finally {
