@@ -8,7 +8,7 @@ import { test } from "node:test";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { createRegistry, Harness } from "@earendil-works/pi-durable";
-import { openPostgresStore, openSqliteStore, StoreAwaitsServer } from "../dist/store/index.js";
+import { migrationsIn, openPostgresStore, openSqliteStore, StoreAwaitsServer } from "../dist/store/index.js";
 import { EFFECT_KEY_KINDS, rekeyedText, holdsEffectKeySeparator, SCHEMA_VERSION } from "../dist/store/schema.js";
 import { documentStore, effectKey } from "../dist/workflow/store.js";
 import { storeOn } from "./store-helpers.mjs";
@@ -79,7 +79,7 @@ test("a workflow journal kept under NUL keys opens after this build's server rew
   const upgraded = await reopen(file, "server");
   t.after(() => upgraded.close().catch(() => {}));
   const after = await raw(file);
-  assert.equal((await after.get("SELECT schema_version FROM store_meta")).schema_version, onPostgres ? 44 : SCHEMA_VERSION);
+  assert.equal((await after.get("SELECT schema_version FROM store_meta")).schema_version, onPostgres ? migrationsIn().at(-1).version : SCHEMA_VERSION);
   const keys = (await after.all(`SELECT key_value FROM pi_documents WHERE run_id = ? AND kind IN (${kinds}) ORDER BY id`, "run-1", ...EFFECT_KEY_KINDS)).map((row) => JSON.parse(row.key_value));
   await after.close();
   assert.deepEqual(keys.sort(), [effectKey(KEY, "e1"), effectKey(KEY, ITEM), effectKey(KEY, STATE)].sort());

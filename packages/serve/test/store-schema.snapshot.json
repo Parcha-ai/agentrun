@@ -684,6 +684,83 @@
     },
     "triggers": []
   },
+  "computer_leases": {
+    "columns": {
+      "deadline_ms": {
+        "type": "int64",
+        "nullable": true,
+        "default": null,
+        "collation": null
+      },
+      "owner_id": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "record": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "resource_id": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "revision": {
+        "type": "int64",
+        "nullable": false,
+        "default": null,
+        "collation": null
+      },
+      "server_id": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "state": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "subject": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      }
+    },
+    "primaryKey": [
+      "server_id",
+      "subject",
+      "owner_id",
+      "resource_id"
+    ],
+    "unique": [],
+    "foreignKeys": [],
+    "checks": [
+      "( subject = 'agent' ) = ( resource_id = '' )",
+      "json_valid ( record )",
+      "revision > 0",
+      "subject in ( 'run' , 'agent' , 'mount' )"
+    ],
+    "indexes": {
+      "computer_leases_keeper": {
+        "keys": [
+          "server_id",
+          "owner_id"
+        ],
+        "unique": true,
+        "predicate": "( subject = 'run' and state in ( 'kept' , 'taking' ) )"
+      }
+    },
+    "triggers": []
+  },
   "computer_ledger": {
     "columns": {
       "detail": {

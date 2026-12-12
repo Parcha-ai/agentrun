@@ -305,6 +305,26 @@ export const COMPUTER_OWED = `CREATE TABLE IF NOT EXISTS computer_owed (
     PRIMARY KEY (provider, provider_id, from_ms)
   ) STRICT`;
 
+/** A run's machine (resource identifies the incarnation, provider and ref), an agent's one slot (empty resource)
+ *  or a run's mount removal (disk). The revision guards a change to the subject's record. A keeper being taken
+ *  still occupies the run's slot, while an older machine ending can coexist. Cleanup survives a run's purge. */
+export const COMPUTER_LEASES: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS computer_leases (
+    server_id TEXT NOT NULL,
+    subject TEXT NOT NULL CHECK (subject IN ('run', 'agent', 'mount')),
+    owner_id TEXT NOT NULL,
+    resource_id TEXT NOT NULL,
+    revision INTEGER NOT NULL CHECK (revision > 0),
+    state TEXT NOT NULL,
+    deadline_ms INTEGER,
+    record TEXT NOT NULL CHECK (json_valid(record)),
+    PRIMARY KEY (server_id, subject, owner_id, resource_id),
+    CHECK ((subject = 'agent') = (resource_id = ''))
+  ) STRICT`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS computer_leases_keeper ON computer_leases (server_id, owner_id)
+    WHERE subject = 'run' AND state IN ('kept', 'taking')`,
+];
+
 /** Each runner's word that it is there (runner/presence.ts), every runner's, beside a server or in a process of its own:
  *  its name, its incarnation (its process since its start, the one its relay's minted tokens and proofs name), why it
  *  refused to claim any run (`refused`, its words; null for one that claims), where its relay's attach listener takes the
@@ -1073,6 +1093,7 @@ export const STORE_DDL: readonly string[] = [
   COMPUTER_INTERVALS,
   COMPUTER_INTERVALS_RUN,
   COMPUTER_OWED,
+  ...COMPUTER_LEASES,
   RUN_ATTEMPTS,
   LEARNING_LEDGER,
   LEARNING_LEDGER_AGENT,
