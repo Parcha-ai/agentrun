@@ -107,7 +107,8 @@ const someoneWrote = (entries: readonly EntryRecord[]): boolean => {
   return false;
 };
 import { failureOf } from "./failure-of.js";
-import { type AlsoRow, type Claim, ClaimRefused, type Command, type CommandOutcome, deniedText, type EndOfRunAnswer, type EndRepair, type EndOfRunKept, type EndOfRunTurn, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, CAP_CUT, CONTINUE_WORDS, NO_ANSWER_WORDS, noAnswerEnd, noteOf, OUTPUT_LIMIT, RELEASE_MARGIN_MS, releaseBoundMs, stopEnd, type StopReason } from "./loop-contract.js";
+import { type AlsoRow, type Claim, ClaimRefused, type Command, type CommandOutcome, deniedText, type EndOfRunAnswer, type EndRepair, type EndOfRunKept, type EndOfRunTurn, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, CAP_CUT, CONTINUE_WORDS, NO_ANSWER_WORDS, noAnswerEnd, noteOf, OUTPUT_LIMIT, RELEASE_MARGIN_MS, stopEnd, type StopReason } from "./loop-contract.js";
+import { createReleaseWindow } from "./loop/release.js";
 import { createStopControl } from "./loop/stop.js";
 import { type AskOptions, jobEndEntry, jobEndKept, keepJobEnd, lookBackAtOpen, lookBackSteps, reflectionOpen, replayCliAsk } from "./loop/look-back.js";
 import { carriedRecordCut, type HeldRedact, mustHold, requestCut } from "./redact.js";
@@ -1226,14 +1227,18 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   const isoNow = () => new Date(now()).toISOString();
   const inbox: Command[] = [];
   let wakeInbox: () => void = () => {};
-  /** Each end's cut not yet come (endCut), set again when the close's window becomes known. */
-  const endCuts = new Set<() => void>();
+  const releaseWindow = createReleaseWindow(deps, {
+    get gate() { return gate; },
+    get settled(): Promise<LoopEnd> | undefined { return loopStop.snapshot.settled; },
+    get hostReleased() { return hostReleased; },
+  });
+  const { endCut } = releaseWindow;
   const stopControl = createStopControl({
     get heldNow() { return heldNow; },
     get gate() { return gate; },
-    get releaseRearm() { return releaseRearm; },
-    endCuts,
-    holdForRelease: () => holdForRelease(),
+    get releaseRearm() { return releaseWindow.releaseRearm; },
+    endCuts: releaseWindow.endCuts,
+    holdForRelease: releaseWindow.holdForRelease,
     wakeInbox: () => wakeInbox(),
   });
   const { loopStop, stopping, heldCut, stopAbort, keeps, shutDown, leftForNextClaim } = stopControl;
@@ -1287,35 +1292,6 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   let runnerNow: string | undefined;
   /** Whether this claim's tool host was let go (its beforeRelease run), once. */
   let hostReleased = false;
-  /** While the tool hosts' release runs: sets its cut again by its bound and LoopDeps.releaseBy as they read now (a
-   *  shutdown that comes while it runs, its close's window then known). */
-  let releaseRearm: (() => void) | undefined;
-  /** A cut for the run's end's computer calls (AdapterRun.endCut), from now: at the close's releaseBy (its window less
-   *  its reserve, the point the tool hosts' release is cut by), or with no close the release's bound from now
-   *  (releaseBoundMs). A shutdown or a close that comes while the end runs sets it again by the window (stop, closing), as it does
-   *  the release's (releaseRearm). So an end on a daemon that never answers (it died mid-run) stops there, and the
-   *  claim's release after it (its cut written, the run handed back, the computer let go) lands inside the window. */
-  const endCut = (): AbortSignal => {
-    const began = Date.now();
-    const cut = new AbortController();
-    const by = (): number => deps.releaseBy?.() ?? began + (deps.releaseBoundMs ?? releaseBoundMs());
-    let timer: NodeJS.Timeout | undefined;
-    const arm = (): void => {
-      clearTimeout(timer);
-      if (Date.now() < by()) {
-        timer = setTimeout(arm, by() - Date.now());
-        timer.unref();
-        return;
-      }
-      endCuts.delete(arm);
-      cut.abort(new Error(`the run's end did not finish within ${by() - began} ms`));
-    };
-    endCuts.add(arm);
-    arm();
-    return cut.signal;
-  };
-  /** Ends the hold a shutdown's stop puts on the claim's journal (holdForRelease), while it stands. */
-  let releaseHold: (() => void) | undefined;
   /** A tool host's beforeRelease, once per claim: before a park's seal and before the end's commit (the end is the
    *  claim's release), so what it writes (a browser release's charge, its paid booking on run.ledger.paid) lands in its
    *  own commits under the live claim, just before. A shutdown seals the journal first, while the runner still holds the
@@ -1334,7 +1310,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     try {
       await releaseHostNow(on);
     } finally {
-      releaseHold?.();
+      releaseWindow.releaseHold?.();
     }
   };
   const releaseHostNow = async (on: Harness | undefined): Promise<void> => {
@@ -1345,7 +1321,6 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       const hooks = specNow?.lifecycle?.beforeRelease ?? [];
       if (hooks.length === 0) return;
       const began = Date.now();
-      const boundMs = (): number => Math.max(0, Math.min(deps.releaseBoundMs ?? releaseBoundMs(), (deps.releaseBy?.() ?? Infinity) - began));
       let finished = 0;
       let cut = false;
       const running = (async () => {
@@ -1355,20 +1330,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           finished += 1;
         }
       })();
-      let timer: NodeJS.Timeout | undefined;
-      // The cut comes once Date.now() reads the bound passed, the clock its record reads: a timer runs on the monotonic
-      // clock, which Date.now() may read behind when the timer comes, and the rest is waited for then.
-      const late = new Promise<"late">((resolve) => {
-        const arm = (): void => {
-          clearTimeout(timer);
-          timer = setTimeout(() => (Date.now() - began >= boundMs() ? resolve("late") : arm()), Math.max(0, began + boundMs() - Date.now()));
-        };
-        releaseRearm = arm;
-        arm();
-      });
+      const { late, clear, boundMs } = releaseWindow.hookTimer(began);
       const ended = await Promise.race([running.then(() => "done" as const), late]);
-      clearTimeout(timer);
-      releaseRearm = undefined;
+      clear();
       if (ended === "done") return;
       cut = true;
       const bound = boundMs();
@@ -1385,30 +1349,6 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     };
     const journal = gate;
     await (journal ? journal.through(release, shutDown) : release());
-  };
-  /** A shutdown's stop seals the claim's journal while the run may still be making a commit it began before (its claim's
-   *  open booking what an earlier claim left, a turn's step): a commit refused there fails the run's Session, and its tool
-   *  hosts' release with it. So the stop holds the journal open (Gate.through) from the seal until the release has run
-   *  (releaseHost returns) or the close's window ends (LoopDeps.releaseBy; the release's bound from the stop when no close
-   *  set one), whichever comes first, and once the loop has ended in any case: the seal refuses every commit after that.
-   *  Only while the release is still owed: one already under way takes its own commits through the seal. */
-  const holdForRelease = (): void => {
-    const journal = gate;
-    const finished = loopStop.snapshot.settled;
-    if (!journal || journal.sealed || hostReleased || releaseHold || !finished) return;
-    const by = deps.releaseBy?.() ?? Date.now() + (deps.releaseBoundMs ?? releaseBoundMs());
-    let end = (): void => {};
-    const ended = new Promise<void>((resolve) => (end = resolve));
-    const timer = setTimeout(() => releaseHold?.(), Math.max(0, by - Date.now()));
-    timer.unref();
-    releaseHold = () => {
-      clearTimeout(timer);
-      releaseHold = undefined;
-      end();
-    };
-    void journal.through(() => ended);
-    const over = (): void => releaseHold?.();
-    void finished.then(over, over);
   };
   /** The current pass's spec's release, until it is called (closeSession). */
   let releaseNow: AdapterRunSpec["release"];
