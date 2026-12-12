@@ -32,7 +32,11 @@ async function fake(t, { limitOnce = false } = {}) {
     const send = (status, value, headers = {}) => res.writeHead(status, { "content-type": "application/json", ...headers }).end(JSON.stringify(value));
     if (req.headers.authorization !== `Bearer ${token}`) return send(401, { error: { code: "unauthorized", message: "no key" } });
     let m;
-    if (req.method === "GET" && path === "/capabilities") return send(200, { features: { replay_only: true } });
+    if (req.method === "GET" && path === "/runs") {
+      const [key, value] = (url.searchParams.get("label") ?? "").split(":");
+      const agent = url.searchParams.get("agent");
+      return send(200, { runs: [...runs.values()].filter((run) => run.agent_id === agent && run.labels?.[key] === value), next_cursor: null });
+    }
     if (req.method === "GET" && (m = path.match(/^\/agents\/([^/]+)$/))) {
       const agent = agents[decodeURIComponent(m[1])];
       return agent ? send(200, { agent_id: m[1], definition: { id: m[1], ...agent } }) : send(404, { error: { code: "not_found", message: "no such agent" } });
@@ -40,7 +44,6 @@ async function fake(t, { limitOnce = false } = {}) {
     if (req.method === "POST" && (m = path.match(/^\/agents\/([^/]+)\/runs$/))) {
       const agentId = decodeURIComponent(m[1]);
       const key = req.headers["idempotency-key"];
-      if (req.headers["agentrun-replay-only"] === "true") return keys.has(key) ? send(202, runs.get(keys.get(key)), { "idempotent-replayed": "true" }) : send(404, { error: { code: "not_found", message: "no run under this key" } });
       if (!limited) {
         limited = true;
         return send(429, { error: { code: "rate_limited", message: "at the limit", retryable: true, retry_after_ms: 50, details: { reason: "concurrency_limit_exceeded", in_flight: 4, limit: 4 } } });
@@ -49,11 +52,13 @@ async function fake(t, { limitOnce = false } = {}) {
       const start = JSON.parse(body.toString("utf8"));
       const id = `run-${runs.size + 1}`;
       const text = JSON.stringify(start.input);
-      const fails = text.includes("FAIL") && !key.includes("-after-");
-      const run = { run_id: id, agent_id: agentId, status: fails ? "failed" : "completed", input: start.input, file_ids: start.file_ids ?? [], result: fails ? null : { final_answer: `done ${text}` }, ...(fails ? { error: { code: "model_failed", message: "the model failed" } } : {}) };
+      // FAIL fails a line's first run; FAIL2 its first retry too (the line's runs so far, by its labels).
+      const before = [...runs.values()].filter((run) => run.labels?.team === start.labels?.team && run.labels?.["team-line"] === start.labels?.["team-line"]).length;
+      const fails = text.includes("FAIL") && before < (text.includes("FAIL2") ? 2 : 1);
+      const run = { run_id: id, agent_id: agentId, created_at: new Date(Date.now() + runs.size).toISOString(), labels: start.labels, status: fails ? "failed" : "completed", input: start.input, file_ids: start.file_ids ?? [], result: fails ? null : { final_answer: `done ${text}` }, ...(fails ? { error: { code: "model_failed", message: "the model failed" } } : {}) };
       runs.set(id, run);
       keys.set(key, id);
-      seen.starts.push({ agent: agentId, key, input: start.input, file_ids: start.file_ids });
+      seen.starts.push({ agent: agentId, key, input: start.input, file_ids: start.file_ids, labels: start.labels });
       return send(202, run);
     }
     if (req.method === "GET" && (m = path.match(/^\/runs\/([^/]+)\/timeline$/))) {
@@ -109,6 +114,7 @@ test("one of 3 inputs fails: no upload, no reducer, exit 1 naming the line; the 
   assert.equal(seen.starts.length, 3, "a re-run replays each line's run: no second run");
   assert.deepEqual(seen.starts.map((s) => s.key), [1, 2, 3].map((n) => seen.starts[n - 1].key));
   assert.match(seen.starts[0].key, /^map-b1-1-[0-9a-f]{32}$/);
+  assert.deepEqual(seen.starts[1].labels, { team: "b1", "team-line": "2" }, "each map run carries its batch and line");
 });
 
 test("every input completes: the results uploaded once in input order, the reducer started with them; --wait --json reports the batch", { timeout: 60_000 }, async (t) => {
@@ -129,6 +135,7 @@ test("every input completes: the results uploaded once in input order, the reduc
   assert.equal(reduce.agent, "reducer");
   assert.deepEqual(reduce.file_ids, ["file-1"]);
   assert.match(reduce.key, /^reduce-b2-[0-9a-f]{32}$/);
+  assert.deepEqual(reduce.labels, { team: "b2" });
   const again = await agentrun(["--map", "mapper", "--inputs", file, "--reduce", "reducer", "--batch", "b2", "--wait", "--json"]);
   assert.equal(again.code, 0, again.err);
   assert.equal(seen.starts.length, 3, "a re-run of a finished batch starts nothing");
@@ -161,6 +168,24 @@ test("--retry-failed counts its new runs first, starts one for the failed line, 
   assert.equal(again.code, 0, again.err);
   assert.match(again.err, /--retry-failed: 0 new runs/);
   assert.equal(seen.starts.length, 5, "the 3 lines, the retry and the reducer: nothing more");
+});
+
+test("--retry-failed after a retry that failed too: one new run keyed after that retry, then none", { timeout: 60_000 }, async (t) => {
+  const { seen, agentrun, inputs } = await fake(t);
+  const args = ["--map", "mapper", "--inputs", inputs([JSON.stringify({ company: "Acme" }), JSON.stringify({ company: "FAIL2 Globex" })]), "--reduce", "reducer", "--batch", "b5", "--retry-failed"];
+  const first = await agentrun(args);
+  assert.equal(first.code, 1, first.err);
+  assert.match(first.err, /--retry-failed: 1 new run \(line 2\)/);
+  const second = await agentrun(args);
+  assert.equal(second.code, 0, second.err);
+  assert.match(second.err, /--retry-failed: 1 new run \(line 2\)/);
+  const keys = seen.starts.filter((s) => s.agent === "mapper").map((s) => s.key);
+  assert.equal(keys.length, 4);
+  assert.match(keys[3], /^map-b5-2-[0-9a-f]{32}-after-run-3$/, "keyed after the failed retry");
+  const third = await agentrun(args);
+  assert.equal(third.code, 0, third.err);
+  assert.match(third.err, /--retry-failed: 0 new runs/);
+  assert.equal(seen.starts.filter((s) => s.agent === "mapper").length, 4, "the retry that held is replayed, not started again");
 });
 
 test("every bad line is named in one pass and nothing starts: JSON that does not parse, and input the map agent's form refuses", { timeout: 60_000 }, async (t) => {

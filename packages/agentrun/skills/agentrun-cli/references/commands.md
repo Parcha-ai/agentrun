@@ -1868,7 +1868,7 @@ Route: `POST /agents/{agent_id}/runs per line, POST /files, then POST /agents/{a
 - `--map AGENT_ID` (string, this CLI's own): the agent each line runs
 - `--inputs FILE` (string, this CLI's own): a JSONL file: each line one run's input, a JSON object as given or a JSON string as {content}; blank lines skipped
 - `--reduce AGENT_ID` (string, this CLI's own): the agent that combines them: one run, given results.jsonl (one {line, run_id, status, result} per line, in order) in file_ids
-- `--batch ID` (string, this CLI's own): the batch's id (default: new, printed first); the same command with the same --batch replays the runs it started, never a second
+- `--batch ID` (string, this CLI's own): the batch's id (default: new, printed first); the same command with the same --batch replays the runs it started, never a second. Its runs carry the label team:ID (agentrun runs list --label team:ID)
 - `--concurrency N` (string, this CLI's own): map runs at once, 1 to 16 (default 4); a start over the workspace's run limit waits for a slot
 - `--on-item-failure fail|collect` (string, this CLI's own): as a workflow map node's: fail (default) starts no reduce while a line has no completed run; collect gives the reducer the failed lines too, marked failed
 - `--retry-failed` (boolean, this CLI's own): a line whose run failed or was cancelled gets one new run (counted and printed before any starts); without it a re-run replays the failed run

@@ -6,8 +6,9 @@
 // 429 waited out on its Retry-After). Then the results go up as one file, results.jsonl (POST /files, --attach's upload),
 // and one run of the reducer gets it in file_ids. --on-item-failure is the workflow map node's onItemFailure: `fail`, the
 // default, starts no reduce while any line has no completed run; `collect` hands the failed lines to the reducer, marked
-// failed. Every line is read and checked against the map agent's input form before any run starts. No server API of its
-// own: a team the server runs waits for swarms.
+// failed. Every line is read and checked against the map agent's input form before any run starts. Every run carries
+// the label team:BATCH (a map run team-line:N too), which --retry-failed reads to find a failed line's earlier retries
+// without starting one. No server API of its own: a team the server runs waits for swarms.
 import { createHash, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 
@@ -24,8 +25,11 @@ const RESULTS = "results.jsonl";
 const ON_ITEM_FAILURE = ["fail", "collect"];
 const PERSON = new Set(["input_required", "paused"]);
 const ENDED_BADLY = new Set(["failed", "cancelled"]);
-/** At most this many earlier retries of one line followed (--retry-failed): each one a run that failed, paid for. */
-const MAX_HOPS = 20;
+/** The labels every run of a batch carries: the batch's id, and a map run's line (GET /runs?label=team:BATCH lists them). */
+const TEAM_LABEL = "team";
+const LINE_LABEL = "team-line";
+/** The most runs of a batch --retry-failed reads: every line's first run and up to 4 retries of each. */
+const MAX_LISTED = MAX_LINES * 5;
 const sha = (text) => createHash("sha256").update(text).digest("hex");
 
 /** The map run's Idempotency-Key for line `n` of batch `batch`: the docs script's shape. */
@@ -152,6 +156,21 @@ async function call(cli, target, io, method, path, headers = {}, body) {
   }
 }
 
+/** The map agent's runs that carry the batch's label, every page (GET /runs?agent=AGENT&label=team:BATCH): `{ runs }`,
+ *  or `{ refused }`. */
+async function batchRuns(cli, target, io, agent, batch) {
+  const runs = [];
+  let cursor;
+  do {
+    const query = new URLSearchParams({ agent, label: `${TEAM_LABEL}:${batch}`, limit: "100", ...(cursor ? { cursor } : {}) });
+    const read = await call(cli, target, io, "GET", `/runs?${query}`);
+    if (read.refused) return { refused: read.refused };
+    runs.push(...(Array.isArray(read.answer?.runs) ? read.answer.runs : []));
+    cursor = typeof read.answer?.next_cursor === "string" && read.answer.next_cursor ? read.answer.next_cursor : undefined;
+  } while (cursor && runs.length < MAX_LISTED);
+  return { runs };
+}
+
 /** A line's outcome in words, for the stop and the summary. */
 function outcomeWords(row) {
   if (row.run) {
@@ -166,7 +185,7 @@ const HELP = [
   ["--map AGENT_ID", "the agent each line runs"],
   ["--inputs FILE", "a JSONL file: each line one run's input, a JSON object as given or a JSON string as {content}; blank lines skipped"],
   ["--reduce AGENT_ID", "the agent that combines them: one run, given results.jsonl (one {line, run_id, status, result} per line, in order) in file_ids"],
-  ["--batch ID", "the batch's id (default: new, printed first); the same command with the same --batch replays the runs it started, never a second"],
+  ["--batch ID", "the batch's id (default: new, printed first); the same command with the same --batch replays the runs it started, never a second. Its runs carry the label team:ID (agentrun runs list --label team:ID)"],
   ["--concurrency N", `map runs at once, 1 to ${MAX_CONCURRENCY} (default ${DEFAULT_CONCURRENCY}); a start over the workspace's run limit waits for a slot`],
   ["--on-item-failure fail|collect", "as a workflow map node's: fail (default) starts no reduce while a line has no completed run; collect gives the reducer the failed lines too, marked failed"],
   ["--retry-failed", "a line whose run failed or was cancelled gets one new run (counted and printed before any starts); without it a re-run replays the failed run"],
@@ -227,43 +246,30 @@ export const TEAM_RUN = {
     const reduceForm = formOf(agents.reduce);
     const reduceMisses = inputMisses({ content: reduceContent ?? "x" }, reduceForm);
     if (reduceMisses.length) throw cli.fail(REFUSED, `--reduce ${values.reduce}: its input form does not take a run of content alone (${reduceMisses.join("; ")}). No run was started.`);
-    if (values["retry-failed"]) {
-      const caps = await call(cli, target, io, "GET", "/capabilities");
-      // Without replay-only a read of a retry's key would start it: the count of new runs could not come first.
-      if (caps.answer?.features?.replay_only !== true) throw cli.fail(REFUSED, "--retry-failed counts its new runs before it starts any, by reading each key with AgentRun-Replay-Only, and this server does not take it (capabilities.features.replay_only). No run was started.");
-    }
-
     const again = `agentrun team run --map ${values.map} --inputs ${values.inputs} --reduce ${values.reduce} --batch ${batch}`;
-    io.stderr.write(`Batch ${batch}: ${lines.length} line${lines.length === 1 ? "" : "s"} on ${values.map}, ${concurrency} at a time. To resume it: ${again}\n`);
+    io.stderr.write(`Batch ${batch}: ${lines.length} line${lines.length === 1 ? "" : "s"} on ${values.map}, ${concurrency} at a time. Its runs carry the label ${TEAM_LABEL}:${batch}. To resume it: ${again}\n`);
     const keyOf = (line) => mapKey(batch, line.n, line.text);
-    let rows = await pool(lines, concurrency, async (line) => ({ line, key: keyOf(line), ...(await startOne(cli, target, io, values.map, { input: line.input }, keyOf(line), timeout, `Line ${line.n}: `)) }));
+    const mapBody = (line) => ({ input: line.input, labels: { [TEAM_LABEL]: batch, [LINE_LABEL]: String(line.n) } });
+    let rows = await pool(lines, concurrency, async (line) => ({ line, key: keyOf(line), ...(await startOne(cli, target, io, values.map, mapBody(line), keyOf(line), timeout, `Line ${line.n}: `)) }));
 
     if (values["retry-failed"]) {
-      // Each failed line's earlier retries followed by replay-only reads (no run started), to the first key holding none.
+      // A failed line's runs, read by the batch's label (no run started): its first run, then each retry, in the order
+      // they started. The newest one failed: a new run, keyed after it. The newest one did not: the retry that holds,
+      // keyed after the run before it, replayed and waited for.
       const plan = [];
-      for (const row of rows) {
-        if (!ENDED_BADLY.has(row.run?.status)) continue;
-        let last = row.run;
-        let next;
-        for (let hop = 0; hop < MAX_HOPS; hop++) {
-          const key = `${keyOf(row.line)}-after-${last.run_id}`;
-          const read = await call(cli, target, io, "POST", `/agents/${encodeURIComponent(values.map)}/runs`, { "Idempotency-Key": key, "AgentRun-Replay-Only": "true" }, {});
-          if (read.refused?.status === 404) {
-            next = { key, fresh: true };
-            break;
-          }
-          if (read.refused) throw cli.fail(1, `Line ${row.line.n}: reading its retry's key: ${read.refused.code}: ${read.refused.message}. No new run was started.`);
-          if (!ENDED_BADLY.has(read.answer?.status)) {
-            next = { key, fresh: false };
-            break;
-          }
-          last = read.answer;
-        }
-        if (next) plan.push({ row, ...next });
+      const failed = rows.filter((row) => ENDED_BADLY.has(row.run?.status));
+      const listed = failed.length ? await batchRuns(cli, target, io, values.map, batch) : { runs: [] };
+      if (listed.refused) throw cli.fail(1, `--retry-failed: GET /runs (label ${TEAM_LABEL}:${batch}): ${listed.refused.code}: ${listed.refused.message}. No new run was started.`);
+      for (const row of failed) {
+        const chain = listed.runs.filter((run) => run.labels?.[LINE_LABEL] === String(row.line.n) && run.run_id !== row.run.run_id).sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)));
+        const runs = [row.run, ...chain];
+        const newest = runs.at(-1);
+        if (ENDED_BADLY.has(newest.status)) plan.push({ row, key: `${keyOf(row.line)}-after-${newest.run_id}`, fresh: true });
+        else plan.push({ row, key: `${keyOf(row.line)}-after-${runs.at(-2).run_id}`, fresh: false });
       }
       const fresh = plan.filter((one) => one.fresh);
       io.stderr.write(`--retry-failed: ${fresh.length} new run${fresh.length === 1 ? "" : "s"}${fresh.length ? ` (line${fresh.length === 1 ? "" : "s"} ${fresh.map((one) => one.row.line.n).join(", ")})` : ""}, each a paid run of ${values.map}.\n`);
-      const retried = await pool(plan, concurrency, async ({ row, key }) => ({ line: row.line, key, ...(await startOne(cli, target, io, values.map, { input: row.line.input }, key, timeout, `Line ${row.line.n}: `)) }));
+      const retried = await pool(plan, concurrency, async ({ row, key }) => ({ line: row.line, key, ...(await startOne(cli, target, io, values.map, mapBody(row.line), key, timeout, `Line ${row.line.n}: `)) }));
       const byLine = new Map(retried.map((row) => [row.line.n, row]));
       rows = rows.map((row) => byLine.get(row.line.n) ?? row);
     }
@@ -291,7 +297,7 @@ export const TEAM_RUN = {
     if (up.code !== undefined) return io.stderr.write(`The results were not uploaded, so the reducer was not started. Run it again to resume: ${again}\n`), up.code;
     if (up.id === undefined) return io.stderr.write("The server's answer to the results' upload names no file_id; the reducer was not started.\n"), 1;
     const content = reduceContent ?? `Combine the results in inputs/${RESULTS}: one JSON line per input, in input order, each {line, run_id, status, result}.${failedCount ? ` ${failedCount} of ${results.length} lines failed: those have status ${"failed"} (or cancelled, or not started) and an error in place of a result.` : ""}`;
-    const body = { input: { content }, file_ids: [up.id] };
+    const body = { input: { content }, file_ids: [up.id], labels: { [TEAM_LABEL]: batch } };
     const req = { method: "POST", path: `/agents/${encodeURIComponent(values.reduce)}/runs`, headers: { "Idempotency-Key": `reduce-${batch}-${sha(bytes).slice(0, 32)}` }, body: JSON.stringify(body), type: "application/json" };
     io.stderr.write(`Every line has its run${failedCount ? ` (${failedCount} failed, collected)` : ""}; results uploaded as ${RESULTS} (${up.id}); starting ${values.reduce}.\n`);
     if (!values.json) {
