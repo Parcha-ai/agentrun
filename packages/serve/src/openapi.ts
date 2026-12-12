@@ -6384,6 +6384,15 @@ function serverHooks(adapters: readonly TriggerAdapter[]): Record<string, Json> 
   return paths;
 }
 
+// A field added by an earlier extension can still belong to the shared schema.
+// Copy only the field and the properties we are about to extend.
+function editableField(properties: Record<string, Json>, key: string) {
+  const field = properties[key]!;
+  const copy = { ...field, properties: { ...(field.properties as Record<string, Json>) } };
+  properties[key] = copy;
+  return copy;
+}
+
 export function openapiDocument(capabilityOf: (operationId: string) => string | undefined, adapters: readonly TriggerAdapter[] = TRIGGER_ADAPTERS): Json {
   const doc = structuredClone(contract()) as Json & { info: Json; paths: Record<string, Record<string, Json>> };
   const notServed: string[] = [];
@@ -6427,7 +6436,7 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   for (const [where, added] of Object.entries(FIELD_EXTENSIONS)) {
     const [name, ...down] = where.split("/");
     let object = schemas[name!] as Json & { properties: Record<string, Json> };
-    for (const key of down) object = object.properties[key] as Json & { properties: Record<string, Json> };
+    for (const key of down) object = editableField(object.properties, key);
     for (const [field, schema] of Object.entries(added)) {
       object.properties[field] = schema;
       fields.push([name, ...down, field].join("."));
@@ -6487,7 +6496,7 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
     description: `${useOnly.description.replace(/ 422 not_an_option for anything else\.$/, "")} An object \`{settings?}\` (\`capabilities.features.run_learning\`): the run learns for its agent with those loop numbers, whatever its revision's \`learning\` says (one that says none included), its corrections and learned workflows its agent's as for any run that learns. All of its learning work spends the run's own \`model_key\`: its compile turn inside its claim, a check's replay runs each on its share of what learning's safety bound for the run leaves, an audit's shadow on what is left after. Its \`max_cost_usd\` bounds its job, never its learning: that bound is the cap and max($${LEARNING_OVER_CAP_USD}, ${LEARNING_OVER_CAP_TIMES}x the cap) past it, what learning spends past the cap is \`cost.learning_spend.absorbed_usd\`, never billed, and a piece the bound leaves too little for is dropped, nothing spent (\`learning_bound\`: \`learning_work.dropped\` says so). Without both \`model_key\` and \`max_cost_usd\` it is \`400 learning_needs_cap\` and nothing starts or is stored; settings a definition's \`learning\` would refuse are 422 at \`learning.settings.<field>\`. On a server whose learning is off it is \`400 learning_off\` ("Learning is off on this server.") and nothing starts or is stored. The agent's own learning reads (its view's \`learning.pending\`, its learning loop and promotions, an owner's replay, an audit's hold) take the newer of its newest run that asked (from its start) and its current revision (from its save): a revision saved after that run wins, one that says no learning reading as not learning, until another run asks. A start whose ask can't be recorded for its agent is refused (5xx) and nothing is made. Its follow-ups spend its own key alone: a message (POST /runs/{run_id}/messages) to it once its turn's end erased its key must bring \`model_key\` (its \`max_cost_usd\` still caps it), else \`400 learning_needs_cap\` and nothing is written, whatever key the server holds; a grade's words open no feedback round on it. The object on a start a trigger makes (\`trigger_firing\`) or on a workflow revision's is 422 not_an_option at \`learning\`, nothing stored: a run a trigger starts keeps its revision's learning, and a workflow's run learns nothing. 422 not_an_option for anything else.`,
     "x-agentrun-serve": "runlearning/1",
   };
-  const learningWork = (schemas.Run as Json & { properties: Record<string, Json & { properties: Record<string, Json> }> }).properties.learning_work!;
+  const learningWork = editableField(schemas.Run!.properties as Record<string, Json>, "learning_work");
   learningWork.properties.dropped = {
     type: "array",
     items: closed({
@@ -6589,7 +6598,7 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   listAgents.parameters = [...listAgents.parameters, { name: "archived", in: "query", required: false, description: "true lists only archived agents; false, the default, the others.", schema: { type: "boolean" } }];
   listAgents["x-agentrun-serve-changed"] = { archived: "archivedparam/1" };
   changed.push("GET /agents");
-  // GET /agents/{agent_id}/runs takes GET /runs' `scope` and `label` filters too (server.ts runsPage, shared by both routes).
+  // GET /agents/{agent_id}/runs takes GET /runs' `scope` and `label` filters too (routes/run-list.ts runsPage, shared by both routes).
   const listAgentRuns = (doc.paths["/agents/{agent_id}/runs"] as Json).get as Json & { parameters: Json[] };
   listAgentRuns.parameters = [...listAgentRuns.parameters, { name: "scope", in: "query", required: false, description: "Factory active executions (including archived) or unarchived terminal escalations and failures for this agent, excluding imports. Uses keyset cursors bound to filters; incompatible with status and archived. Default scoped page size 50, maximum 100.", schema: { enum: ["active", "review"] } }, LABEL_PARAMETER];
   listAgentRuns["x-agentrun-serve-changed"] = { ...(listAgentRuns["x-agentrun-serve-changed"] as Json | undefined), scope: "factory/1", label: "runlabels/1" };
@@ -6922,7 +6931,11 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
     for (const [method, op] of Object.entries(item)) {
       const examples = REQUEST_EXAMPLES[op.operationId as string];
       if (!examples) continue;
-      (((op.requestBody as Json).content as Json)["application/json"] as Json).examples = structuredClone(examples);
+      // Extension operations share their request bodies until we add examples.
+      const body = op.requestBody as Json;
+      const content = body.content as Record<string, Json>;
+      const media = { ...content["application/json"], examples: structuredClone(examples) };
+      op.requestBody = { ...body, content: { ...content, "application/json": media } };
       if (op["x-agentrun-serve"] !== undefined) continue;
       op["x-agentrun-serve-changed"] = { ...(op["x-agentrun-serve-changed"] as Json | undefined), requestBody: "examples/1" };
       if (!changed.includes(`${method.toUpperCase()} ${path}`)) changed.push(`${method.toUpperCase()} ${path}`);

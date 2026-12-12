@@ -8,7 +8,7 @@ The AgentRun connector, a Python CLI with an opt-in OSS remote execution mode. T
 | Command | `agentrun-connector` (also `python -m agentrun_connector`) |
 | Import package | `agentrun_connector` |
 
-It is a separate command from the Node CLI, `agentrun` (`npx @parcha/agentrun`). The PyPI package `agentrun-cli` is a different company's product, not this project.
+The main CLI (`npx @parcha/agentrun connect`) runs this same observer and prepares its dependencies automatically. The standalone Python distribution exposes it as `agentrun-connector`. The similarly named PyPI package `agentrun-cli` belongs to another project.
 
 Python 3.12+ is required. Observation needs nothing else:
 
@@ -64,15 +64,20 @@ For existing local sessions, use `agentrun-connector discover`, then ordinary `a
 projects or harness subscriptions you want. This polling mode runs the existing observer daemon. OTLP mode uses
 the externally supervised Collector instead; `daemon stop` does not stop that Collector.
 
-On a receiver advertising `token_usage.polling: true`, existing local Codex sessions also report token usage
-without changing or restarting Codex. The observer reads only native session identity, model and cumulative
-counter metadata from bounded local rollout tails; conversation content stays local. Existing totals establish
-a baseline, then new input, output, cache-read and cache-write increments retain their source UTC dates. Input
-already includes cache tokens. Polling does not backfill lifetime totals. Missing counters remain unknown;
-rotation, truncation or a tail gap establishes a fresh baseline, and dropped delivery events mean partial
-coverage. Native usage checkpoints and outgoing events commit together so retries do not double count.
-Selected failed sessions remain eligible for final counter reads, including counters flushed after the failure;
-repeated polls and daemon restarts retain the checkpoint and do not repeat reported usage.
+Receivers advertise token support per harness. `agentrun connect` automatically reads reported Codex and
+Claude Code usage for the approved sessions, projects or harnesses, including native sessions that finish between
+polls. This works with ordinary local session recording. It requires no Collector, hooks or harness restart.
+
+Accounting starts at pairing. Existing Codex cumulative counters establish a baseline. Claude Code can repeat
+an API request on several content blocks, and only increases to that request's counters contribute. Input totals
+include cache reads and writes for both harnesses. The connector checkpoints usage with its queued events,
+and destinations advertising measurement IDs can recognize the same native usage from two paired observers.
+For receivers that support cumulative requests, Claude updates a single workspace-scoped receipt per response,
+so a resumed session or a second observer can deliver its final counters in any order. Codex uses its native
+per-response records when available and otherwise reads changes in the session counters.
+The timestamp, model and numeric counts accompany the session's opaque identifier. Prompts, tool results and raw
+request identifiers stay on the machine. A session that records no counters supplies no token total. Missing
+records, dropped queue entries, a bounded read gap or a rotated Codex file can leave partial coverage.
 
 Receivers advertising `session_labels: true` also receive bounded native session titles and project basenames
 for the selected sessions. Delegated sessions can use their native task basename and nickname. Conversation
@@ -133,6 +138,12 @@ for revoked connections. Older event timestamps cannot recreate expired receipts
 connector accepts up to 2,000 new events per minute, 100,000 receipts in the rolling window and 1,000 retained
 sessions; the server allows 100 connectors. Capacity refusal is visible and supplies retry guidance instead of
 silently dropping deduplication records. The console reads observations through authenticated `/v2/observations`.
+
+Polling connectors can request `/api/v2/control/connectors/capabilities?usage_ids=true`. When the receiver
+advertises `measurement_ids`, the heartbeat supplies a workspace scope that lets separate installations
+identify the same native request. This keeps its tokens counted once across retries, restarts and overlapping
+selections. The `cumulative_request` capability lets later Claude Code readings complete the same request.
+Historical polling totals received without request IDs retain their original counts.
 
 Observation does not inject lessons into subsequent backend jobs. For checked self-improvement while your
 application keeps starting jobs, use the [Claude Agent SDK](../docs/tutorials/claude-sdk-learning.md) or
