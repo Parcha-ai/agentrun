@@ -74,12 +74,15 @@ async function fake(t, { limitOnce = false, workMs = 0, heldByOther = false, hol
       runs.set(id, run);
       keys.set(key, id);
       if (workMs) setTimeout(() => ((run.status = ended), (run.endedAt = Date.now())), workMs);
+      // LOSTREAD: a run that starts and goes on, whose wait's reads are refused (422): the start is not the line's refusal.
+      if (text.includes("LOSTREAD")) run.status = "working";
       seen.starts.push({ agent: agentId, key, input: start.input, file_ids: start.file_ids, labels: start.labels });
       return send(202, run);
     }
     if (req.method === "GET" && (m = path.match(/^\/runs\/([^/]+)\/timeline$/))) {
       const run = runs.get(decodeURIComponent(m[1]));
       if (!run) return send(404, { error: { code: "not_found", message: "no run" } });
+      if (JSON.stringify(run.input).includes("LOSTREAD")) return send(422, { error: { code: "invalid_request", message: "this read was refused" } });
       // Long-polled: held until the run ends or the wait asked for passes.
       const until = Date.now() + Number(url.searchParams.get("wait_ms") ?? 0);
       while (run.status === "working" && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 20));
@@ -222,6 +225,19 @@ test("every bad line is named in one pass and nothing starts: JSON that does not
   assert.match(out.err, /^6 of 7 lines of /m, "each line counted once");
 });
 
+test("a blank message is a bad line, before any run, and an empty --reduce-input is refused", { timeout: 60_000 }, async (t) => {
+  const { seen, agentrun, inputs } = await fake(t);
+  const out = await agentrun(["--map", "plain", "--inputs", inputs([JSON.stringify({ content: "" }), JSON.stringify("  \n "), JSON.stringify({ content: "ok" })]), "--reduce", "reducer"]);
+  assert.equal(out.code, 2, out.err);
+  assert.match(out.err, /^Line 1: content is empty: a run needs a message to work on/m);
+  assert.match(out.err, /^Line 2: an empty string/m);
+  assert.match(out.err, /2 of 3 lines of /);
+  const reduceBlank = await agentrun(["--map", "plain", "--inputs", inputs([JSON.stringify("ok")]), "--reduce", "reducer", "--reduce-input", "   "]);
+  assert.equal(reduceBlank.code, 2, reduceBlank.err);
+  assert.match(reduceBlank.err, /--reduce-input is empty/);
+  assert.equal(seen.starts.length, 0, "nothing started");
+});
+
 test("a string line is the run's content; an agent with no input form takes it; an unknown agent stops before any run", { timeout: 60_000 }, async (t) => {
   const { seen, agentrun, inputs } = await fake(t);
   const file = inputs([JSON.stringify("Summarize Acme."), JSON.stringify({ content: "Summarize Initech." })]);
@@ -273,6 +289,22 @@ test("the plan's run rate: a start refused with a wait is sent again under the s
   assert.match(out.err, /^Line 1: rate_limited: You've reached your free plan's limit of 5 runs per 10 minutes\. Sending the start again in 2 s with the same key, as the server asks\.$/m);
   assert.match(out.err, /^reducer: rate_limited: /m);
   assert.deepEqual(seen.starts.map((s) => s.agent), ["mapper", "reducer"], "one run each");
+});
+
+test("collect hands on only a line's own failure: a started run whose wait's reads were refused stops the batch", { timeout: 60_000 }, async (t) => {
+  const { seen, agentrun, inputs } = await fake(t);
+  const out = await agentrun(["--map", "mapper", "--inputs", inputs([JSON.stringify({ company: "LOSTREAD" })]), "--reduce", "reducer", "--batch", "b12", "--on-item-failure", "collect"]);
+  assert.equal(out.code, 1, out.err);
+  assert.match(out.err, /^Line 1: no completed run: /m);
+  assert.ok(seen.starts.every((s) => s.agent === "mapper"), "the reducer is never started");
+});
+
+test("the resume command keeps the server and every option, quoted for a shell", { timeout: 60_000 }, async (t) => {
+  const { agentrun, inputs } = await fake(t);
+  const out = await agentrun(["--map", "mapper", "--inputs", inputs(THREE), "--reduce", "reducer", "--batch", "b13", "--on-item-failure", "fail", "--reduce-input", "Sum it up, don't pad", "--concurrency", "2"]);
+  assert.equal(out.code, 1, out.err);
+  const resume = out.err.match(/To resume it: (.+)$/m)[1];
+  assert.match(resume, /^agentrun team run --map mapper --inputs \S+ --reduce reducer --batch b13 --concurrency 2 --on-item-failure fail --reduce-input 'Sum it up, don'\\''t pad' --base-url http:\/\/127\.0\.0\.1:\d+\/v2$/);
 });
 
 test("a balance held by a run outside the batch: the line fails in the server's words, no wait without end", { timeout: 60_000 }, async (t) => {

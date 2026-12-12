@@ -79,6 +79,8 @@ export function inputMisses(input, schema) {
   if (!own.length && input.content === undefined && !required.includes("content")) misses.push("content is required");
   if (own.length && !required.length && input.content === undefined && !own.some((name) => input[name] !== undefined)) misses.push(`it gives none of content, ${own.join(", ")}`);
   if (input.content !== undefined && typeof input.content !== "string") misses.push("content is text");
+  // The server's blank-input rule (serve validate.ts blankInputIssue): content blank and no other field given.
+  if (typeof input.content === "string" && input.content.trim() === "" && !Object.entries(input).some(([name, value]) => name !== "content" && value !== undefined)) misses.push("content is empty: a run needs a message to work on");
   for (const [name, value] of Object.entries(input)) {
     const field = properties[name];
     if (field === undefined) {
@@ -132,15 +134,27 @@ async function pool(items, n, work) {
 
 /** A client whose run is kept (`print`), whose refusal is kept beside its words, and whose words are held until
  *  `flush` writes them to stderr under `prefix`: a start put back (pool's `again`) says only that it waits. */
+/** Whether a refused answer is a start's (POST /agents/{id}/runs), not a later read of the run it started. */
+function startRefusal(response) {
+  try {
+    return /\/agents\/[^/]+\/runs$/.test(new URL(response.url).pathname);
+  } catch {
+    return false;
+  }
+}
+
 function lineClient(cli, target, io, prefix) {
   const kept = { said: "", run: undefined, refusal: undefined };
   const stderr = { isTTY: false, write: (text) => ((kept.said += String(text)), true) };
   const base = cli.clientOf(target, { stdin: io.stdin, stdout: io.stdout, stderr });
+  // Only the start's own refusal is kept: a refused read of a run that was started says nothing of the line's input.
   const refused = (response, bytes) => {
-    try {
-      kept.refusal = { status: response.status, error: JSON.parse(bytes.toString("utf8"))?.error };
-    } catch {
-      kept.refusal = { status: response.status };
+    if (startRefusal(response)) {
+      try {
+        kept.refusal = { status: response.status, error: JSON.parse(bytes.toString("utf8"))?.error };
+      } catch {
+        kept.refusal = { status: response.status };
+      }
     }
     return base.refused(response, bytes);
   };
@@ -187,7 +201,7 @@ function reduceClient(cli, target, io, ended, tries) {
     try {
       error = JSON.parse(bytes.toString("utf8"))?.error;
     } catch {}
-    kept.again = waitFor({ status: response.status, error }, ended, tries);
+    kept.again = startRefusal(response) ? waitFor({ status: response.status, error }, ended, tries) : undefined;
     return base.refused(response, bytes);
   };
   return { client: { ...base, refused }, kept };
@@ -250,7 +264,7 @@ async function call(cli, target, io, method, path, headers = {}, body) {
 }
 
 /** The map agent's runs that carry the batch's label, every page (GET /runs?agent=AGENT&label=team:BATCH): `{ runs }`,
- *  or `{ refused }`. */
+ *  or `{ refused }` (a page refused, or more runs than MAX_LISTED). */
 async function batchRuns(cli, target, io, agent, batch) {
   const runs = [];
   let cursor;
@@ -261,10 +275,27 @@ async function batchRuns(cli, target, io, agent, batch) {
     runs.push(...(Array.isArray(read.answer?.runs) ? read.answer.runs : []));
     cursor = typeof read.answer?.next_cursor === "string" && read.answer.next_cursor ? read.answer.next_cursor : undefined;
   } while (cursor && runs.length < MAX_LISTED);
+  // Past MAX_LISTED a line's newest run may be on a page not read: refused, never a plan made from part of the list.
+  if (cursor) return { refused: { code: "too_many_runs", message: `the batch has more than ${MAX_LISTED} runs; give the failed lines a new --batch` } };
   return { runs };
 }
 
 /** A line's outcome in words, for the stop and the summary. */
+/** One word for a POSIX shell: as it is when it needs no quote, else single-quoted. */
+const shellWord = (word) => (/^[A-Za-z0-9_@%+=:,./-]+$/.test(word) ? word : `'${word.replace(/'/g, "'\\''")}'`);
+/** The command that resumes the batch: this one, its --batch given, every option and the server it was sent to kept
+ *  (--retry-failed left out; the stop line adds it when it applies). */
+function resumeOf(values, batch) {
+  const words = ["agentrun", "team", "run"];
+  for (const name of ["map", "inputs", "reduce"]) words.push(`--${name}`, values[name]);
+  words.push("--batch", batch);
+  for (const name of ["concurrency", "on-item-failure", "max-cost-usd", "reduce-input", "wait", "timeout", "json", "base-url", "data"]) {
+    if (values[name] === undefined || values[name] === false) continue;
+    words.push(`--${name}`, ...(values[name] === true ? [] : [values[name]]));
+  }
+  return words.map(shellWord).join(" ");
+}
+
 function outcomeWords(row) {
   if (row.run) {
     const error = row.run.error ? `: ${row.run.error.code ?? ""}${row.run.error.message ? ` ${row.run.error.message}` : ""}`.trimEnd() : "";
@@ -272,8 +303,9 @@ function outcomeWords(row) {
   }
   const error = row.refusal?.error;
   if (error?.code || error?.message) return `no run: ${[error.code, error.message].filter(Boolean).join(": ")}`;
+  // No refusal of the start: it may have started a run whose wait was lost; the CLI's last words say which.
   const said = row.said.trim().split("\n").filter(Boolean).at(-1) ?? `exit ${row.code}`;
-  return `no run: ${said}`;
+  return `no completed run: ${said}`;
 }
 
 const HELP = [
@@ -343,10 +375,11 @@ export const TEAM_RUN = {
       throw cli.fail(REFUSED, `${bad.length} of ${total} lines of ${values.inputs} can't be a run's input; no run was started.`);
     }
     const reduceContent = values["reduce-input"];
+    if (reduceContent !== undefined && reduceContent.trim() === "") throw cli.fail(REFUSED, "--reduce-input is empty: the reducer's run needs a message to work on. No run was started.");
     const reduceForm = formOf(agents.reduce);
     const reduceMisses = inputMisses({ content: reduceContent ?? "x" }, reduceForm);
     if (reduceMisses.length) throw cli.fail(REFUSED, `--reduce ${values.reduce}: its input form does not take a run of content alone (${reduceMisses.join("; ")}). No run was started.`);
-    const again = `agentrun team run --map ${values.map} --inputs ${values.inputs} --reduce ${values.reduce} --batch ${batch}`;
+    const again = resumeOf(values, batch);
     io.stderr.write(`Batch ${batch}: ${lines.length} line${lines.length === 1 ? "" : "s"} on ${values.map}, ${concurrency} at a time. Its runs carry the label ${TEAM_LABEL}:${batch}. To resume it: ${again}\n`);
     const keyOf = (line) => mapKey(batch, line.n, line.text);
     const mapBody = (line) => ({ input: line.input, ...capped, labels: { [TEAM_LABEL]: batch, [LINE_LABEL]: String(line.n) } });
