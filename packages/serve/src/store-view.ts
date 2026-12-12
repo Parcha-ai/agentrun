@@ -195,7 +195,13 @@ const outputOnce = (store: Store, runId: string, output: unknown, values: readon
  *  again" never sends an altered task. Read once per run and held value set: a run's input never changes once its launch
  *  is written, so its slot keeps no text of it (`input` ""), and a read neither serializes nor compares the input. */
 const inputWhole = (store: Store, runId: string, input: Record<string, unknown>, values: readonly string[], since: number): boolean =>
-  keptOnce(store, `input ${runId}`, "", values, since, () => isDeepStrictEqual(redactedOutputWhole(input, values), input));
+  keptOnce(store, `input ${runId}`, "", values, since, () => {
+    inputPasses.count++;
+    return isDeepStrictEqual(redactedOutputWhole(input, values), input);
+  });
+/** How many times a run's input has been read whole under its cut (inputWhole) in this process: for a test that a read
+ *  again reads none. */
+export const inputPasses = { count: 0 };
 
 /** Whether a run's stored title was cut at its cap (runs-over-store.ts: clip, its last character an ellipsis). */
 const titleClipped = (title: string): boolean => title.length >= RUN_TITLE_CHARS - 1 && title.endsWith("…");
