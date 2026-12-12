@@ -272,13 +272,15 @@ async function call(cli, target, io, method, path, headers = {}, body) {
  *  more runs than MAX_LISTED). */
 async function batchRuns(cli, target, io, agent, batch) {
   const runs = [];
+  const seen = new Set();
   for (const archived of ["false", "true"]) {
     let cursor;
     do {
       const query = new URLSearchParams({ agent, label: `${TEAM_LABEL}:${batch}`, archived, limit: "100", ...(cursor ? { cursor } : {}) });
       const read = await call(cli, target, io, "GET", `/runs?${query}`);
       if (read.refused) return { refused: read.refused };
-      runs.push(...(Array.isArray(read.answer?.runs) ? read.answer.runs : []));
+      // A run archived between the two reads is listed by both: once only, or it would read as its own retry.
+      for (const run of Array.isArray(read.answer?.runs) ? read.answer.runs : []) if (!seen.has(run.run_id)) seen.add(run.run_id), runs.push(run);
       cursor = typeof read.answer?.next_cursor === "string" && read.answer.next_cursor ? read.answer.next_cursor : undefined;
     } while (cursor && runs.length < MAX_LISTED);
     // Past MAX_LISTED a line's newest run may be on a page not read: refused, never a plan made from part of the list.

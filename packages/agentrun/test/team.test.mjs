@@ -39,7 +39,10 @@ async function fake(t, { limitOnce = false, workMs = 0, heldByOther = false, hol
       const [key, value] = (url.searchParams.get("label") ?? "").split(":");
       const agent = url.searchParams.get("agent");
       const archived = url.searchParams.get("archived") === "true";
-      return send(200, { runs: [...runs.values()].filter((run) => run.agent_id === agent && run.labels?.[key] === value && Boolean(run.archived_at) === archived), next_cursor: null });
+      const listed = [...runs.values()].filter((run) => run.agent_id === agent && run.labels?.[key] === value && Boolean(run.archived_at) === archived);
+      // control.archiveOnList: that run is archived just after a list of the unarchived ones holds it (a race).
+      if (!archived && control.archiveOnList && runs.has(control.archiveOnList)) runs.get(control.archiveOnList).archived_at = new Date().toISOString();
+      return send(200, { runs: listed.map((run) => ({ ...run })), next_cursor: null });
     }
     if (req.method === "GET" && (m = path.match(/^\/agents\/([^/]+)$/))) {
       const agent = agents[decodeURIComponent(m[1])];
@@ -237,6 +240,19 @@ test("--retry-failed reads archived runs too: a chain with an archived link repl
   assert.equal(again.code, 0, again.err);
   assert.match(again.err, /--retry-failed: 0 new runs/);
   assert.equal(seen.starts.filter((s) => s.agent === "mapper").length, before, "nothing started");
+});
+
+test("--retry-failed: a run archived between the two reads is counted once, and its retry is replayed", { timeout: 60_000 }, async (t) => {
+  const { seen, control, agentrun, inputs } = await fake(t);
+  const args = ["--map", "mapper", "--inputs", inputs([JSON.stringify({ company: "Acme" }), JSON.stringify({ company: "FAIL2 Globex" })]), "--reduce", "reducer", "--batch", "b17", "--retry-failed"];
+  assert.equal((await agentrun(args)).code, 1);
+  assert.equal((await agentrun(args)).code, 0);
+  control.archiveOnList = "run-4";
+  const before = seen.starts.filter((s) => s.agent === "mapper").length;
+  const again = await agentrun(args);
+  assert.equal(again.code, 0, again.err);
+  assert.match(again.err, /--retry-failed: 0 new runs/);
+  assert.equal(seen.starts.filter((s) => s.agent === "mapper").length, before, "the completed retry is replayed: nothing started");
 });
 
 test("every bad line is named in one pass and nothing starts: JSON that does not parse, and input the map agent's form refuses", { timeout: 60_000 }, async (t) => {
