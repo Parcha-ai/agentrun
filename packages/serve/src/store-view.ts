@@ -1301,7 +1301,7 @@ export function keptFactory(listing: KeptListing, serverSecrets: readonly string
 }
 
 /** Whether `listing` is cut of the server's secrets as they are now, and built by a server that knew every field its
- *  item carries now. A list builds any other again before it shows it (server.ts runsPage): the run's view cuts a value
+ *  item carries now. A list builds any other again before it shows it (routes/run-list.ts runsPage): the run's view cuts a value
  *  whole where it holds a secret (a note's name reads [redacted]), which cutting the built item again could not do. */
 export function builtOfNow(listing: KeptListing, serverSecrets: readonly string[]): boolean {
   return listing.cut === secretsDigest(serverSecrets) && LISTING_SINCE.every((field) => field in listing.item) && !capEndUnnamed(listing.item);

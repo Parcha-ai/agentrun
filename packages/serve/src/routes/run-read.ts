@@ -27,10 +27,6 @@ interface RunReadDeps {
   runReadDepsFor(origin: string, from: ReadSources): ViewDeps;
   needRun(id: string): Promise<RunMoment>;
   graphOf(id: string): Promise<Record<string, unknown>>;
-  scopeOf(): { workspace?: string };
-  limitOf(value: string | null): number;
-  cursorOf(value: string | null): number;
-  nextCursor(offset: number, total: number): string | null;
   send(res: ServerResponse, status: number, body: unknown): void;
   sendJson(res: ServerResponse, status: number, json: Buffer): void;
 }
@@ -92,10 +88,8 @@ export function runListFilters(url: URL, filter: { agent?: string; revision?: st
 
 export function runReadRoutes({
   readSources, keptAnswers, ctx, learning, learningShown, runReadDepsFor, needRun, graphOf,
-  scopeOf, limitOf, cursorOf, nextCursor, send, sendJson,
+  send, sendJson,
 }: RunReadDeps) {
-  const { store } = readSources;
-
   /** The run read's costs (A8, store-reads/learning.ts runAllInOverStore): `cost.usd` its own spend, the
    *  job's (its compile turn is learning's), null while unknown; what learning spent for it
    *  (`learning_usd`) and the two (`all_in_usd`), with what makes up `learning_usd` (`compile_usd`, `followup_usd`,
@@ -176,21 +170,5 @@ export function runReadRoutes({
     return send(res, 200, await graphOf(id));
   }
 
-  /** GET /runs?status=working&view=light (runslight/1): the runs last listed working, from their rows alone
-   *  (Runs.lastWorking), for a host that polls which of its runs still work. Where the full list builds every working run
-   *  whose listing is behind, which is nearly all of them while they work, this builds none. */
-  async function lightRunsPage(url: URL) {
-    const taken = new Set(["view", "status", "limit", "cursor"]);
-    const keys = [...url.searchParams.keys()];
-    if (url.searchParams.get("view") !== "light" || url.searchParams.get("status") !== "working" || keys.some((key) => !taken.has(key)) || new Set(keys).size !== keys.length) {
-      throw new ApiError("bad_request", "view is light, with status=working, and takes no other filter but limit and cursor; each once");
-    }
-    const limit = limitOf(url.searchParams.get("limit"));
-    const offset = cursorOf(url.searchParams.get("cursor"));
-    const { rows, more } = await store.runs.lastWorking({ ...scopeOf(), limit, offset });
-    const working = rows.map((run) => ({ run_id: run.id, agent_id: run.agentId, status: "working", state: run.state, cost: { usd: run.costUsd, cap_usd: run.capUsd }, behind: run.behind, held: run.held }));
-    return { runs: [], working, next_cursor: nextCursor(offset + limit, offset + limit + (more ? 1 : 0)) };
-  }
-
-  return { runRead, getRun, getRunGraph, lightRunsPage };
+  return { runRead, getRun, getRunGraph };
 }
