@@ -38,8 +38,9 @@ function standInCli(text, end, result = { status: "completed" }) {
         async send() {
           await io.writer.append([{ kind: "stand-in.sent", data: null }]);
           turn = (async () => {
-            for (const [index, piece] of pieces.entries()) {
-              if (index > 0) io.onEvent({ type: "text_end" });
+            const current = typeof text === "function" ? text(index) : pieces;
+            for (const [pieceIndex, piece] of current.entries()) {
+              if (pieceIndex > 0) io.onEvent({ type: "text_end" });
               io.onEvent({ type: "text", delta: piece });
             }
             io.onEvent({ type: "turn_end", status: result.status, ...(typeof end === "function" ? end(index++) : end) });
@@ -180,4 +181,14 @@ test("a continuation clamped by spend ends at cap_cut with no third request", as
   }));
   assert.equal(said.length, 2);
   assert.equal(view.error?.details?.reason, "cap_cut");
+});
+
+test("a natural empty CLI turn after a cut never inherits the prior length stop", async (t) => {
+  let turns = 0;
+  const { view } = await runOnce(t, (index) => index ? [] : ["A partial answer"], (index) => {
+    turns++;
+    return index ? {} : { stopReason: "length", outputTokens: 7 };
+  });
+  assert.equal(view.error?.details?.reason, "no_answer", JSON.stringify(view));
+  assert.equal(turns, 3, "a cut, one continuation and the existing silent-turn nudge");
 });

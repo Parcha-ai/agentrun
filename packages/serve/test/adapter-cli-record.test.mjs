@@ -560,7 +560,16 @@ test("an output retry written on the record but never sent is sent by the next c
   ], "written once, answered once");
 });
 
-test("a continue written on the record but never sent is sent by the next claim, once, and the run ends on its answer", async (t) => {
+for (const attempt of [0, 1, 2]) {
+  const kind = attempt ? `output continuation ${attempt}` : "silent-turn nudge";
+  test(`a claim recovers an unsent ${kind} once with the original id`, (t) => lostContinuation(t, attempt));
+}
+
+async function lostContinuation(t, attempt) {
+  const { OUTPUT_CONTINUE_WORDS } = await import("../dist/runner/output-continuation.js");
+  const words = attempt ? OUTPUT_CONTINUE_WORDS : CONTINUE_WORDS;
+  const count = attempt || 1;
+  const ids = [];
   const opened = await stores({ runners: 2 });
   await queue(opened.server, "run-1");
   const sent = [];
@@ -574,14 +583,18 @@ test("a continue written on the record but never sent is sent by the next claim,
       let turn;
       return {
         get state() { return state; },
-        async send(text) {
-          if (text === CONTINUE_WORDS && lost++ === 0) return new Promise(() => {});
+        async send(text, options) {
+          if (sent.length === count && lost === 0) {
+            lost++;
+            return new Promise(() => {});
+          }
+          if (options?.id) ids.push(options.id);
           sent.push(text);
           await io.writer.append([{ kind: "stand-in.sent", data: null }]);
           state = "idle";
           turn = (async () => {
-            if (text === CONTINUE_WORDS) io.onEvent({ type: "text", delta: "Went on." });
-            io.onEvent({ type: "turn_end", status: "completed" });
+            if (sent.length > count) io.onEvent({ type: "text", delta: "Went on." });
+            io.onEvent({ type: "turn_end", status: "completed", ...(attempt && sent.length <= count ? { stopReason: "length" } : {}) });
             return { status: "completed" };
           })();
         },
@@ -609,7 +622,7 @@ test("a continue written on the record but never sent is sent by the next claim,
   const journalOf = async (row) => journalRecords(opened.server.journal({ runId: "run-1", runner: "reader", epoch: row.epoch, until: 0, from: row.state }), BACKGROUND_CONTEXT);
   await until(async () => {
     const now = await opened.server.runs.get("run-1");
-    return lost === 1 && messagesOf(await journalOf(now)).length === 2;
+    return lost === 1 && messagesOf(await journalOf(now)).length === count + 1;
   }, "the continue on the record, its send never done", 10_000);
   first.kill();
   // The killed claim's lease runs out for the next runner at once.
@@ -625,13 +638,14 @@ test("a continue written on the record but never sent is sent by the next claim,
     return ["ended", "failed"].includes(now.state) && now.runner === null && now;
   }, "the run ended and released", 10_000);
   assert.equal(row.state, "ended", JSON.stringify(row));
-  assert.deepEqual(sent, ["Say hello.", CONTINUE_WORDS], "the continue reached the session once, after the claim that lost it");
+  if (attempt) assert.deepEqual(ids, Array.from({ length: count }, (_, i) => `agentrun:output-continue:${i + 1}`));
+  assert.deepEqual(sent, ["Say hello.", ...Array(count).fill(words)], "the continue reached the session once, after the claim that lost it");
   assert.deepEqual(messagesOf(await journalOf(row)).map((message) => [message.role, message.text]), [
     ["person", "Say hello."],
-    ["person", CONTINUE_WORDS],
+    ...Array(count).fill(["person", words]),
     ["model", "Went on."],
   ], "written once, answered once");
-});
+}
 
 test("a CLI turn its output limit cut with no text (turn_end stopReason length) is no natural stop and no answer: the run fails at that limit after two continuations", async (t) => {
   const opened = await stores({ runners: 1 });

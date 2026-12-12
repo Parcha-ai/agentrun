@@ -164,22 +164,6 @@ for (const [harness, spec, first] of [["pi", piAdapterSpec, { thinking: "Conside
 }
 
 
-test("the continuation budget survives a claim change, including a CLI input written before send", async () => {
-  const { nextContinuation, OUTPUT_CONTINUE } = await import("../dist/runner/output-continuation.js");
-  const pending = { kind: "agentrun.input", data: { origin: OUTPUT_CONTINUE } };
-  const answered = { kind: "agentrun.turn.end" };
-  const entries = [answered];
-  const first = nextContinuation(entries);
-  assert.ok(first);
-  entries.push(pending);
-  assert.equal(nextContinuation(entries), first);
-  entries.push(answered);
-  const second = nextContinuation(entries);
-  assert.ok(second && second !== first);
-  entries.push(pending, answered);
-  assert.equal(nextContinuation(entries), undefined);
-});
-
 for (const [harness, spec] of [["pi", piAdapterSpec], ["codex", codexSpec]]) {
   test(`${harness}: later blank cuts preserve the first fragment at exhaustion`, async (t) => {
     const script = ["The answer is", "", ""].map((say) => ({ say, cut: true }));

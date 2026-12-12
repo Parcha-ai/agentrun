@@ -11,21 +11,20 @@ function isContinuation(entry: { kind: string; data?: unknown }): boolean {
   return origin?.kind === "server" && origin.reason === OUTPUT_CONTINUE.reason;
 }
 
-/** Count durable inputs across claims. A CLI writes its input before sending it.
- *  Recover that send with the same id if no response or turn end followed. */
+/** Only new attempts consume a slot. The stored CLI input is recovered before
+ *  an idle claim can write a synthetic end for a turn it never sent. */
 export function nextContinuation(entries: readonly { kind: string; data?: unknown }[]): string | undefined {
-  let count = 0;
-  let pending = false;
-  for (const entry of entries) {
-    if (isContinuation(entry)) {
-      count++;
-      pending = true;
-    } else if (entry.kind === "pi.assistant" || entry.kind === KINDS.turnEnd || entry.kind === KINDS.message || entry.kind === KINDS.input || entry.kind === "pi.user") {
-      pending = false;
-    }
-  }
-  const next = pending ? count : count + 1;
+  const next = entries.filter(isContinuation).length + 1;
   return next <= MAX_CONTINUATIONS ? `agentrun:output-continue:${next}` : undefined;
+}
+
+export function pendingContinuation(entries: readonly EntryLike[]): { id: string; words: string } | undefined {
+  const last = entries.findLast((entry) => entry.kind === KINDS.input || entry.kind === KINDS.message ||
+    entry.kind === KINDS.callStart || entry.kind === KINDS.turnEnd || entry.kind === KINDS.end);
+  if (!last || !isContinuation(last)) return undefined;
+  const id = (last.data as { requestId?: unknown }).requestId;
+  const words = last.model?.[0]?.content;
+  return typeof id === "string" && typeof words === "string" ? { id, words } : undefined;
 }
 
 /** Join only the text separated by our continuation messages, before clipping,
