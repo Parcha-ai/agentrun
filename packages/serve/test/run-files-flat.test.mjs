@@ -145,6 +145,20 @@ test("a big folder left out (a .venv) is passed by: the next listing starts past
   assert.ok(listings(disk).some((call) => call.startAfter?.startsWith(`${ROOT}/.venv/`)), "a listing started past .venv");
 });
 
+test("a folder passed by whose names start past the start-after character still ends the list, every file after it listed", { timeout: 10_000 }, async () => {
+  // A listing started past ".venv/" + U+10FFFF still answers ".venv/" + U+10FFFF + more: three pages of them here. The
+  // list reads them through rather than starting the same listing again.
+  const paths = ["a.txt"];
+  for (let i = 0; i < 250; i += 1) paths.push(`.venv/\u{10FFFF}${String(i).padStart(3, "0")}`);
+  for (let i = 0; i < 200; i += 1) paths.push(`.venv/p${i}.py`);
+  paths.push("z/main.py");
+  const disk = diskOf(paths, { pageSize: 100 });
+  const { files } = await listFiles(archilWorkspace(disk, ROOT), 2000);
+  assert.deepEqual(files.map((file) => file.path).toSorted(), ["a.txt", "z/main.py"]);
+  assert.ok(listings(disk).length <= 8, `${listings(disk).length} listings`);
+  assert.equal(listings(disk).filter((call) => call.startAfter !== undefined).length, 1, "one listing started past .venv");
+});
+
 test("on a disk that ignores start-after, the list is the same and no listing is read through more than twice", async () => {
   const paths = ["a.txt", "z.txt"];
   for (let i = 0; i < 500; i += 1) paths.push(`.venv/p${i}.py`);

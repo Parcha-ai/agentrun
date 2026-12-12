@@ -78,7 +78,9 @@ let sharedAhead = 0;
 
 /** Paths in UTF-8 byte order, a disk's key order. */
 const byBytes = (a: string, b: string): number => Buffer.compare(Buffer.from(a), Buffer.from(b));
-/** Past every path in a folder whose path, "/" included, is `folder`: the start-after of a listing that passes it by. */
+/** Appended to a folder's path ("/" included), the start-after of a listing that passes it by: past every path in it
+ *  but one whose name starts with this character and goes on, which the list still reads through. Every path after the
+ *  folder sorts after it too, so none is lost. */
 const PAST = "\u{10FFFF}";
 
 /** listFiles on a Workspace that lists a whole folder flat (listDeep): the walk's files, `deep` and `owned`, from a few
@@ -136,6 +138,9 @@ async function listFlat(workspace: Workspace, cap: number, isOwned: ((name: stri
   // folder passed by starts the next listing past it; after, each is read through (its paths up to `after` passed by),
   // so no listing is read again more than once.
   let honoured = true;
+  // The folder the last listing started past: one a page ends inside again (paths in it after PAST) is read through, so
+  // each folder starts a listing once at most and the list always ends.
+  let started: string | undefined;
   for (;;) {
     let first = true;
     let restart = false;
@@ -149,14 +154,14 @@ async function listFlat(workspace: Workspace, cap: number, isOwned: ((name: stri
         first = false;
         if (!take(entry)) return { files, deep, owned };
       }
-      if (honoured && passing !== undefined) {
+      if (honoured && passing !== undefined && passing !== started) {
         restart = true;
         break;
       }
     }
     if (!restart) return { files, deep, owned };
+    started = passing;
     after = `${passing}${PAST}`;
-    passing = undefined;
   }
 }
 
