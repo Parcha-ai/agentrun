@@ -76,6 +76,90 @@ const HELD_AHEAD = 2 * LIST_AHEAD;
 export const SHARED_AHEAD = 4 * LIST_AHEAD;
 let sharedAhead = 0;
 
+/** Paths in UTF-8 byte order, a disk's key order. */
+const byBytes = (a: string, b: string): number => Buffer.compare(Buffer.from(a), Buffer.from(b));
+/** Past every path in a folder whose path, "/" included, is `folder`: the start-after of a listing that passes it by. */
+const PAST = "\u{10FFFF}";
+
+/** listFiles on a Workspace that lists a whole folder flat (listDeep): the walk's files, `deep` and `owned`, from a few
+ *  pages, not a listing a folder. A path below a dot-name, below a name the host owns at the root, or in a folder more
+ *  than WALK_DEPTH deep is passed by as the walk passes that folder; when a page ends inside one, the next listing starts
+ *  past it, so a big folder left out (a .git, a .venv) is not read to its end. A whole folder answers the walk's files;
+ *  one past the cap, the first files in the disk's key order (the walk's are by name, folder by folder: the two differ
+ *  only where a name holds a character before "/", such as "-" or "."). */
+async function listFlat(workspace: Workspace, cap: number, isOwned: ((name: string) => boolean) | undefined): Promise<{ files: FileView[]; deep: boolean; owned: string[] }> {
+  const files: FileView[] = [];
+  const owned: string[] = [];
+  let deep = false;
+  // The folder being passed by, "<path>/": in key order a folder's paths come together, so once a path is not in it,
+  // none later is, and one at a time is all there is to remember.
+  let passing: string | undefined;
+  const hosts = new Map<string, boolean>();
+  const hostOwned = (name: string): boolean => {
+    let is = hosts.get(name);
+    if (is === undefined) hosts.set(name, (is = isOwned?.(name) ?? false));
+    return is;
+  };
+  /** Takes `entry`: false once the list is past the cap. */
+  const take = (entry: Entry): boolean => {
+    const path = entry.name;
+    if (passing !== undefined && path.startsWith(passing)) return true;
+    passing = undefined;
+    const parts = path.split("/");
+    if (parts.includes("")) return true;
+    // How many of its parts are folders: all of a folder's, all but the last of a file's.
+    const folders = entry.kind === "dir" ? parts.length : parts.length - 1;
+    // What the walk meets first on the way to it, part by part: a dot-name it leaves out, a name at the root the host
+    // owns, or a folder past WALK_DEPTH it does not enter (part WALK_DEPTH, counting from 0).
+    const dot = parts.findIndex((part) => part.startsWith("."));
+    const tooDeep = folders > WALK_DEPTH ? WALK_DEPTH : -1;
+    const pass = (at: number): true => {
+      if (at < folders) passing = `${parts.slice(0, at + 1).join("/")}/`;
+      return true;
+    };
+    if (dot === 0) return pass(0);
+    if (hostOwned(parts[0]!)) {
+      if (!owned.includes(parts[0]!)) owned.push(parts[0]!);
+      return pass(0);
+    }
+    if (dot !== -1 && (tooDeep === -1 || dot <= tooDeep)) return pass(dot);
+    if (tooDeep !== -1) {
+      deep = true;
+      return pass(tooDeep);
+    }
+    if (entry.kind === "dir") return true;
+    files.push(viewOf(path, entry));
+    return files.length <= cap;
+  };
+  let after: string | undefined;
+  // Whether the backend starts a listing after `after`: until one answers a path up to it, a page that ends inside a
+  // folder passed by starts the next listing past it; after, each is read through (its paths up to `after` passed by),
+  // so no listing is read again more than once.
+  let honoured = true;
+  for (;;) {
+    let first = true;
+    let restart = false;
+    for await (const page of workspace.listDeep!("", after === undefined ? {} : { after })) {
+      for (const entry of page) {
+        if (after !== undefined && byBytes(entry.name, after) <= 0) {
+          if (first) honoured = false;
+          first = false;
+          continue;
+        }
+        first = false;
+        if (!take(entry)) return { files, deep, owned };
+      }
+      if (honoured && passing !== undefined) {
+        restart = true;
+        break;
+      }
+    }
+    if (!restart) return { files, deep, owned };
+    after = `${passing}${PAST}`;
+    passing = undefined;
+  }
+}
+
 /** The files of `workspace`, walked from its root: each file's own size and time, a dot-name and all below it left
  *  out. It stops past `cap` files. `deep` when a folder more than WALK_DEPTH deep was there and not entered. A name at
  *  the root that `owned` says is the host's (an agent home's learning/) is named in `owned`, and nothing below it read.
@@ -83,6 +167,7 @@ let sharedAhead = 0;
  *  once, each folder once. A folder's listing that failed counts only when the walk reaches it: one past where the cap
  *  stopped it fails nothing, and one still unanswered then does not hold the answer. */
 export async function listFiles(workspace: Workspace, cap: number, { owned: isOwned }: { owned?: (name: string) => boolean } = {}): Promise<{ files: FileView[]; deep: boolean; owned: string[] }> {
+  if (workspace.listDeep !== undefined) return listFlat(workspace, cap, isOwned);
   const files: FileView[] = [];
   const owned: string[] = [];
   let deep = false;
