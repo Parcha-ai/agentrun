@@ -23,6 +23,7 @@ import { type AdapterFacts, type AdapterSession, type AgentAdapter, type BeforeR
 import type { KernelHooks, ToolCall } from "./conformance/subject.js";
 import { allowancesNowOf, type AnswerData, type ApprovalPrice, ASK_PERSON_WAITING, type AskData, type BudgetData, type CallEndData, type CallStartData, type CallStatus, capNowOf, ceilingNowOf, endedAnswer, type EndData, type JobEndData, keyNowOf, KINDS, MESSAGE_SENT_AGAIN, type MessageData, type RaiseData, type ToolCalls, type TurnStop, toolCalls, withdrawnAnswers } from "./journal-kinds.js";
 import { turnEndedOnAsk } from "../store-reads/journal.js";
+import { answersQuestion, holdsQuestion, questionWait } from "./wait-cause.js";
 import { CAP_REFUSED, CAP_WRAPUP, COMPUTER_NOTE, PAID_CALL_REFUSED, endsTurn, type EntryLike, HOST_PHASE, MESSAGE_ORIGIN, type MessageOrigin, originMatcher, originOf, REQUEST_ENDED, REQUEST_STARTED, RUN_RESUMED } from "../timeline/index.js";
 import { raiseFollowUpId, windDownOf } from "../run-view.js";
 import { raisedAllowancesOf, runLimitsOf, type RunLimits } from "../run-limits.js";
@@ -4833,7 +4834,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
 
   /** The row's waiting summary of a wait in the claim, gone: its answer came by a way whose commit did not clear it. */
   async function notWaiting(on: Harness, theGate: Gate, conversation: Conversation, callId: string): Promise<void> {
-    const cleared = theGate.expect(writesEntry(KINDS.personAsked, (data) => data.callId === callId && data.answered === true), { run: { summary: null } });
+    const cleared = theGate.expect(writesEntry(KINDS.personAsked, (data) => answersQuestion(data, callId)), { run: { summary: null } });
     cleared.catch(() => undefined);
     await on.commit((tx) => tx.appendEntry(conversation.id, { kind: KINDS.personAsked, data: { callId, inClaim: true, answered: true } }), context);
     await cleared;
@@ -4926,19 +4927,17 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     waitTurn = mine;
     // The wait as the journal has it: an earlier claim's (its start, so its bound never restarts), or none.
     const entries = await entriesOf(theGate.journal, conversation.id, context);
-    const marked = findData<{ callId?: unknown; inClaim?: unknown; at?: unknown }>(entries, KINDS.personAsked, (data) => data.callId === callId && data.inClaim === true && typeof data.at === "number");
-    const answeredMark = findData<{ callId?: unknown; answered?: unknown }>(entries, KINDS.personAsked, (data) => data.callId === callId && data.answered === true);
-    const showing = marked !== undefined && answeredMark === undefined;
+    const wait = questionWait(entries, callId);
     // The answer already came, between the question's turn end and here, placed as a steer of the idle session (steer):
     // its turn is the next, at once; the row's waiting summary goes.
     const early = idleSteer;
     idleSteer = undefined;
     if (early && (await early.placed)) {
       endWait(mine);
-      if (showing) await notWaiting(on, theGate, conversation, callId);
+      if (wait.state === "open") await notWaiting(on, theGate, conversation, callId);
       return { next: turnOfRequest(on, conversation, early.requestId) };
     }
-    const since = marked ? (marked.at as number) : now();
+    const since = wait.since ?? now();
     for (const holder of holders) {
       const hold = await Promise.resolve().then(() => holder(on, callId, since)).catch((error: unknown) => {
         console.warn(`[runner] a tool host's person-wait failed: ${said(error)}`);
@@ -4952,8 +4951,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       return parkingOnAsk();
     }
     // The wait's start, once, in the journal, with the row's waiting summary (the server tells run.needs_input by it).
-    if (!marked && !mine.sent) {
-      const shown = theGate.expect(writesEntry(KINDS.personAsked, (data) => data.callId === callId && data.inClaim === true), { run: { summary: ASK_PERSON_WAITING } });
+    if (wait.since === undefined && !mine.sent) {
+      const shown = theGate.expect(writesEntry(KINDS.personAsked, (data) => holdsQuestion(data, callId)), { run: { summary: ASK_PERSON_WAITING } });
       shown.catch(() => undefined);
       await on.commit((tx) => tx.appendEntry(conversation.id, { kind: KINDS.personAsked, data: { callId, inClaim: true, at: since } }), context);
       await shown;
