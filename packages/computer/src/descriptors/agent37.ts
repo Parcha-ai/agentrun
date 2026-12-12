@@ -7,13 +7,22 @@ import { LINUX_DESKTOP, SANDBOX } from "./shared.js";
 /** Agent37's plain Linux template, a spec's image for a caller of the provider that names its own. */
 export const AGENT37_BASE_TEMPLATE = "agent37-base";
 
+// Agent37's published monthly rates (its billing docs, read 2026-12-12): $0.80 a vCPU, $0.70 a GB of memory and
+// $0.08 a GB of disk, over a 730-hour month, metered by the minute while an instance runs.
+const AGENT37_USD_PER_MONTH = { cpu: 0.8, memoryGb: 0.7, diskGb: 0.08 } as const;
+/** A size's list price while it runs, in USD per hour, to the millionth of a dollar. */
+const agent37UsdPerHour = (cpus: number, memoryGb: number, diskGb: number): number =>
+	Math.round(((cpus * AGENT37_USD_PER_MONTH.cpu + memoryGb * AGENT37_USD_PER_MONTH.memoryGb + diskGb * AGENT37_USD_PER_MONTH.diskGb) / 730) * 1e6) / 1e6;
+const agent37Size = <const N extends string>(name: N, cpus: number, memoryGb: number, diskGb: number) =>
+	({ name, cpus, memoryGb, diskGb, usdPerHour: agent37UsdPerHour(cpus, memoryGb, diskGb) }) as const;
+
 // Preset disk capacities from Agent37's VM sizing docs. The create sends them explicitly because a template can
 // otherwise choose a different disk size.
 export const AGENT37_SIZE_TYPES = [
-	{ name: "cpu-2x4", cpus: 2, memoryGb: 4, diskGb: 4 },
-	{ name: "cpu-4x8", cpus: 4, memoryGb: 8, diskGb: 6 },
-	{ name: "cpu-4x16", cpus: 4, memoryGb: 16, diskGb: 12 },
-	{ name: "cpu-4x32", cpus: 4, memoryGb: 32, diskGb: 24 },
+	agent37Size("cpu-2x4", 2, 4, 4),
+	agent37Size("cpu-4x8", 4, 8, 6),
+	agent37Size("cpu-4x16", 4, 16, 12),
+	agent37Size("cpu-4x32", 4, 32, 24),
 ] as const;
 
 const AGENT37_SIZES = { types: AGENT37_SIZE_TYPES, default: AGENT37_SIZE_TYPES[0] };

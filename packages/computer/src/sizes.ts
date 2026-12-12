@@ -11,6 +11,8 @@ export interface SizeType {
 	readonly cpus: number;
 	readonly memoryGb: number;
 	readonly diskGb?: number;
+	/** Its list price while it runs, in USD per hour, where the vendor prices each size: the router's price for a computer of this size. */
+	readonly usdPerHour?: number;
 }
 
 /** A range a vendor sizes a computer in, each bound included; whole: only whole numbers. */
@@ -50,7 +52,7 @@ export interface SizeAsk {
  * picks by those same CPUs and memory; "configuration", an exact type among the provider's configurations (its pinned
  * image fixes the size: RouteRequest.type); "default", the size it gets with none asked (nothing to send).
  */
-export type SizeFit = { readonly via: "range" | "type" | "configuration" | "default"; readonly name?: string; readonly cpus?: number; readonly memoryGb?: number; readonly diskGb?: number };
+export type SizeFit = { readonly via: "range" | "type" | "configuration" | "default"; readonly name?: string; readonly cpus?: number; readonly memoryGb?: number; readonly diskGb?: number; readonly usdPerHour?: number };
 
 /**
  * One GPU type a provider gives a sandbox, as its catalog shows it: the most one computer has, and what comes with each
@@ -166,12 +168,12 @@ export function sizesProblems(sizes: unknown, at = "sizes"): string[] {
 	}
 	const typeProblem = (one: unknown): boolean => {
 		const t = one as Record<string, unknown> | null;
-		return typeof t !== "object" || t === null || typeof t.name !== "string" || t.name.trim() === "" || t.name !== t.name.trim() || !(typeof t.cpus === "number" && t.cpus > 0) || !(typeof t.memoryGb === "number" && t.memoryGb > 0) || (t.diskGb !== undefined && !(typeof t.diskGb === "number" && t.diskGb > 0));
+		return typeof t !== "object" || t === null || typeof t.name !== "string" || t.name.trim() === "" || t.name !== t.name.trim() || !(typeof t.cpus === "number" && t.cpus > 0) || !(typeof t.memoryGb === "number" && t.memoryGb > 0) || (t.diskGb !== undefined && !(typeof t.diskGb === "number" && t.diskGb > 0)) || (t.usdPerHour !== undefined && !(typeof t.usdPerHour === "number" && Number.isFinite(t.usdPerHour) && t.usdPerHour >= 0));
 	};
 	if (s.types !== undefined) {
-		if (!Array.isArray(s.types) || s.types.length === 0 || s.types.some(typeProblem)) problems.push(`${at}.types is a list of named sizes, each {name, cpus, memoryGb, diskGb?} above 0`);
+		if (!Array.isArray(s.types) || s.types.length === 0 || s.types.some(typeProblem)) problems.push(`${at}.types is a list of named sizes, each {name, cpus, memoryGb, diskGb?} above 0 and usdPerHour? a finite list price, 0 or more`);
 		else if (new Set(s.types.map((one: { name: string }) => one.name)).size !== s.types.length) problems.push(`two of ${at}.types have one name`);
 	}
-	if (s.default !== undefined && typeProblem(s.default)) problems.push(`${at}.default is a named size {name, cpus, memoryGb, diskGb?}`);
+	if (s.default !== undefined && typeProblem(s.default)) problems.push(`${at}.default is a named size {name, cpus, memoryGb, diskGb?, usdPerHour?}`);
 	return problems;
 }
