@@ -7,7 +7,7 @@
 // and one run of the reducer gets it in file_ids. --on-item-failure is the workflow map node's onItemFailure: `fail`, the
 // default, starts no reduce while any line has no completed run; `collect` hands the failed lines to the reducer, marked
 // failed. Every line is read and checked against the map agent's input form before any run starts. Every run carries
-// the label team:BATCH (a map run team-line:N too), which --retry-failed reads to find a failed line's earlier retries
+// the label team:BATCH (a map run team-line:N and team-input:HASH too), which --retry-failed reads to find a failed line's earlier retries
 // without starting one. No server API of its own: a team the server runs waits for swarms.
 import { createHash, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -31,12 +31,15 @@ const LINE_REFUSED = new Set([400, 422]);
 /** The labels every run of a batch carries: the batch's id, and a map run's line (GET /runs?label=team:BATCH lists them). */
 const TEAM_LABEL = "team";
 const LINE_LABEL = "team-line";
+/** A map run's input, by its hash (the key's): a line edited under the same batch is a new input, with its own runs. */
+const INPUT_LABEL = "team-input";
 /** The most runs of a batch --retry-failed reads: every line's first run and up to 4 retries of each. */
 const MAX_LISTED = MAX_LINES * 5;
 const sha = (text) => createHash("sha256").update(text).digest("hex");
 
 /** The map run's Idempotency-Key for line `n` of batch `batch`: the docs script's shape. */
-export const mapKey = (batch, n, text) => `map-${batch}-${n}-${sha(text).slice(0, 32)}`;
+const inputHash = (text) => sha(text).slice(0, 32);
+export const mapKey = (batch, n, text) => `map-${batch}-${n}-${inputHash(text)}`;
 
 /** The lines of a JSONL file: `{ lines, bad }`. Each line that is not blank is one run's `input`: a JSON object as
  *  given, or a JSON string as `{content}`. Line numbers are the file's own (a blank line keeps its number). */
@@ -229,7 +232,8 @@ async function startOne(cli, target, io, agent, body, key, timeout, prefix, othe
         await pause(again.wait);
         continue;
       }
-      if (kept.run && ended) ended.at = Date.now();
+      // The run's own end (ended_at), not now: a replayed run that ended long ago holds nothing now.
+      if (kept.run && ended) ended.at = Math.max(ended.at, Number.isFinite(Date.parse(kept.run.ended_at)) ? Date.parse(kept.run.ended_at) : Date.now());
       flush();
       return { code, run: kept.run, said: kept.said, refusal: kept.refusal };
     } catch (error) {
@@ -263,20 +267,23 @@ async function call(cli, target, io, method, path, headers = {}, body) {
   }
 }
 
-/** The map agent's runs that carry the batch's label, every page (GET /runs?agent=AGENT&label=team:BATCH): `{ runs }`,
- *  or `{ refused }` (a page refused, or more runs than MAX_LISTED). */
+/** The map agent's runs that carry the batch's label, every page, archived ones too (GET /runs lists those only with
+ *  archived=true): a retry chain needs every link to rebuild its keys. `{ runs }`, or `{ refused }` (a page refused, or
+ *  more runs than MAX_LISTED). */
 async function batchRuns(cli, target, io, agent, batch) {
   const runs = [];
-  let cursor;
-  do {
-    const query = new URLSearchParams({ agent, label: `${TEAM_LABEL}:${batch}`, limit: "100", ...(cursor ? { cursor } : {}) });
-    const read = await call(cli, target, io, "GET", `/runs?${query}`);
-    if (read.refused) return { refused: read.refused };
-    runs.push(...(Array.isArray(read.answer?.runs) ? read.answer.runs : []));
-    cursor = typeof read.answer?.next_cursor === "string" && read.answer.next_cursor ? read.answer.next_cursor : undefined;
-  } while (cursor && runs.length < MAX_LISTED);
-  // Past MAX_LISTED a line's newest run may be on a page not read: refused, never a plan made from part of the list.
-  if (cursor) return { refused: { code: "too_many_runs", message: `the batch has more than ${MAX_LISTED} runs; give the failed lines a new --batch` } };
+  for (const archived of ["false", "true"]) {
+    let cursor;
+    do {
+      const query = new URLSearchParams({ agent, label: `${TEAM_LABEL}:${batch}`, archived, limit: "100", ...(cursor ? { cursor } : {}) });
+      const read = await call(cli, target, io, "GET", `/runs?${query}`);
+      if (read.refused) return { refused: read.refused };
+      runs.push(...(Array.isArray(read.answer?.runs) ? read.answer.runs : []));
+      cursor = typeof read.answer?.next_cursor === "string" && read.answer.next_cursor ? read.answer.next_cursor : undefined;
+    } while (cursor && runs.length < MAX_LISTED);
+    // Past MAX_LISTED a line's newest run may be on a page not read: refused, never a plan made from part of the list.
+    if (cursor) return { refused: { code: "too_many_runs", message: `the batch has more than ${MAX_LISTED} runs; give the failed lines a new --batch` } };
+  }
   return { runs };
 }
 
@@ -382,7 +389,7 @@ export const TEAM_RUN = {
     const again = resumeOf(values, batch);
     io.stderr.write(`Batch ${batch}: ${lines.length} line${lines.length === 1 ? "" : "s"} on ${values.map}, ${concurrency} at a time. Its runs carry the label ${TEAM_LABEL}:${batch}. To resume it: ${again}\n`);
     const keyOf = (line) => mapKey(batch, line.n, line.text);
-    const mapBody = (line) => ({ input: line.input, ...capped, labels: { [TEAM_LABEL]: batch, [LINE_LABEL]: String(line.n) } });
+    const mapBody = (line) => ({ input: line.input, ...capped, labels: { [TEAM_LABEL]: batch, [LINE_LABEL]: String(line.n), [INPUT_LABEL]: inputHash(line.text) } });
     // When a run of the batch last ended (startOne): a hold read as held this soon after may be one of ours, not yet let go.
     const ended = { at: 0 };
     const mapLine = async (line, key, others) => {
@@ -400,7 +407,8 @@ export const TEAM_RUN = {
       const listed = failed.length ? await batchRuns(cli, target, io, values.map, batch) : { runs: [] };
       if (listed.refused) throw cli.fail(1, `--retry-failed: GET /runs (label ${TEAM_LABEL}:${batch}): ${listed.refused.code}: ${listed.refused.message}. No new run was started.`);
       for (const row of failed) {
-        const chain = listed.runs.filter((run) => run.labels?.[LINE_LABEL] === String(row.line.n) && run.run_id !== row.run.run_id).sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)));
+        // The line's runs of this input: an edited line's earlier text has runs of its own, under other keys.
+        const chain = listed.runs.filter((run) => run.labels?.[LINE_LABEL] === String(row.line.n) && run.labels?.[INPUT_LABEL] === inputHash(row.line.text) && run.run_id !== row.run.run_id).sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)));
         const runs = [row.run, ...chain];
         const newest = runs.at(-1);
         if (ENDED_BADLY.has(newest.status)) plan.push({ row, key: `${keyOf(row.line)}-after-${newest.run_id}`, fresh: true });

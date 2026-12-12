@@ -14,7 +14,9 @@ import { cli, scratch } from "./support.mjs";
 const SCHEMA = { type: "object", required: ["company"], properties: { company: { type: "string" }, depth: { type: "string", enum: ["quick", "deep"] } }, additionalProperties: false };
 
 /** The fake: agents `mapper` (SCHEMA), `plain` (no input_schema) and `reducer`; every request kept. */
-async function fake(t, { limitOnce = false, workMs = 0, heldByOther = false, holdLagMs = 0, rateOnce = 0 } = {}) {
+async function fake(t, { limitOnce = false, workMs = 0, heldByOther = false, holdLagMs = 0, rateOnce = 0, endedAgoMs = 0 } = {}) {
+  // control.heldByOther may be turned on mid-test: the balance held by a run outside any batch from then on.
+  const control = { heldByOther };
   const rated = new Set();
   const runs = new Map();
   const keys = new Map();
@@ -36,7 +38,8 @@ async function fake(t, { limitOnce = false, workMs = 0, heldByOther = false, hol
     if (req.method === "GET" && path === "/runs") {
       const [key, value] = (url.searchParams.get("label") ?? "").split(":");
       const agent = url.searchParams.get("agent");
-      return send(200, { runs: [...runs.values()].filter((run) => run.agent_id === agent && run.labels?.[key] === value), next_cursor: null });
+      const archived = url.searchParams.get("archived") === "true";
+      return send(200, { runs: [...runs.values()].filter((run) => run.agent_id === agent && run.labels?.[key] === value && Boolean(run.archived_at) === archived), next_cursor: null });
     }
     if (req.method === "GET" && (m = path.match(/^\/agents\/([^/]+)$/))) {
       const agent = agents[decodeURIComponent(m[1])];
@@ -58,7 +61,7 @@ async function fake(t, { limitOnce = false, workMs = 0, heldByOther = false, hol
       }
       // Hosted's free tier: each run holds the workspace's whole balance, so a start while one is going is refused;
       // its hold is let go holdLagMs after it ends (hosted settles the run's spend first).
-      if (heldByOther || [...runs.values()].some((run) => run.status === "working" || Date.now() - run.endedAt < holdLagMs)) {
+      if (control.heldByOther || [...runs.values()].some((run) => run.status === "working" || Date.now() - run.endedAt < holdLagMs)) {
         seen.held = (seen.held ?? 0) + 1;
         return send(402, { error: { code: "insufficient_credits", message: "Another run in this workspace is holding $19.93 of its $19.94. It frees when that run ends, or add credits.", retryable: false, details: { reason: "quota_exceeded", held_elsewhere: true } } });
       }
@@ -66,14 +69,15 @@ async function fake(t, { limitOnce = false, workMs = 0, heldByOther = false, hol
       const id = `run-${runs.size + 1}`;
       const text = JSON.stringify(start.input);
       // FAIL fails a line's first run; FAIL2 its first retry too (the line's runs so far, by its labels).
-      const before = [...runs.values()].filter((run) => run.labels?.team === start.labels?.team && run.labels?.["team-line"] === start.labels?.["team-line"]).length;
+      const before = [...runs.values()].filter((run) => run.labels?.team === start.labels?.team && run.labels?.["team-line"] === start.labels?.["team-line"] && run.labels?.["team-input"] === start.labels?.["team-input"]).length;
       const fails = text.includes("FAIL") && before < (text.includes("FAIL2") ? 2 : 1);
       const ended = fails ? "failed" : "completed";
       const run = { run_id: id, agent_id: agentId, created_at: new Date(Date.now() + runs.size).toISOString(), labels: start.labels, status: workMs ? "working" : ended, input: start.input, file_ids: start.file_ids ?? [], result: fails ? null : { final_answer: `done ${text}` }, ...(fails ? { error: { code: "model_failed", message: "the model failed" } } : {}) };
       if (!workMs) run.endedAt = Date.now();
+      if (!workMs) run.ended_at = new Date(run.endedAt - endedAgoMs).toISOString();
       runs.set(id, run);
       keys.set(key, id);
-      if (workMs) setTimeout(() => ((run.status = ended), (run.endedAt = Date.now())), workMs);
+      if (workMs) setTimeout(() => ((run.status = ended), (run.endedAt = Date.now()), (run.ended_at = new Date(run.endedAt).toISOString())), workMs);
       // LOSTREAD: a run that starts and goes on, whose wait's reads are refused (422): the start is not the line's refusal.
       if (text.includes("LOSTREAD")) run.status = "working";
       seen.starts.push({ agent: agentId, key, input: start.input, file_ids: start.file_ids, labels: start.labels });
@@ -116,7 +120,7 @@ async function fake(t, { limitOnce = false, workMs = 0, heldByOther = false, hol
     writeFileSync(file, `${lines.join("\n")}\n`);
     return file;
   };
-  return { seen, runs, agentrun, inputs };
+  return { seen, runs, agentrun, inputs, control };
 }
 
 const THREE = [JSON.stringify({ company: "Acme" }), JSON.stringify({ company: "FAIL Globex" }), JSON.stringify({ company: "Initech" })];
@@ -137,7 +141,7 @@ test("one of 3 inputs fails: no upload, no reducer, exit 1 naming the line; the 
   assert.equal(seen.starts.length, 3, "a re-run replays each line's run: no second run");
   assert.deepEqual(seen.starts.map((s) => s.key), [1, 2, 3].map((n) => seen.starts[n - 1].key));
   assert.match(seen.starts[0].key, /^map-b1-1-[0-9a-f]{32}$/);
-  assert.deepEqual(seen.starts[1].labels, { team: "b1", "team-line": "2" }, "each map run carries its batch and line");
+  assert.deepEqual(seen.starts[1].labels, { team: "b1", "team-line": "2", "team-input": seen.starts[1].key.split("-").at(-1) }, "each map run carries its batch, line and input's hash (its key's)");
 });
 
 test("every input completes: the results uploaded once in input order, the reducer started with them; --wait --json reports the batch", { timeout: 60_000 }, async (t) => {
@@ -209,6 +213,30 @@ test("--retry-failed after a retry that failed too: one new run keyed after that
   assert.equal(third.code, 0, third.err);
   assert.match(third.err, /--retry-failed: 0 new runs/);
   assert.equal(seen.starts.filter((s) => s.agent === "mapper").length, 4, "the retry that held is replayed, not started again");
+});
+
+test("--retry-failed after a line was edited: the edited input's runs alone are its chain", { timeout: 60_000 }, async (t) => {
+  const { seen, agentrun, inputs } = await fake(t);
+  const run = (company) => agentrun(["--map", "mapper", "--inputs", inputs([JSON.stringify({ company: "Acme" }), JSON.stringify({ company })]), "--reduce", "reducer", "--batch", "b14", "--retry-failed"]);
+  assert.equal((await run("FAIL Globex")).code, 0, "the old text's retry completed");
+  const edited = await run("FAIL Hooli");
+  assert.match(edited.err, /--retry-failed: 1 new run \(line 2\)/, "the edited input failed once: one new run, counted as one");
+  assert.equal(edited.code, 0, edited.err);
+  const keys = seen.starts.filter((s) => s.agent === "mapper").map((s) => s.key);
+  assert.match(keys.at(-1), new RegExp(`^${keys.at(-2)}-after-run-\\d+$`), "keyed after the edited input's own failed run");
+});
+
+test("--retry-failed reads archived runs too: a chain with an archived link replays the retry that completed", { timeout: 60_000 }, async (t) => {
+  const { seen, runs, agentrun, inputs } = await fake(t);
+  const args = ["--map", "mapper", "--inputs", inputs([JSON.stringify({ company: "Acme" }), JSON.stringify({ company: "FAIL2 Globex" })]), "--reduce", "reducer", "--batch", "b15", "--retry-failed"];
+  assert.equal((await agentrun(args)).code, 1);
+  assert.equal((await agentrun(args)).code, 0);
+  runs.get("run-3").archived_at = new Date().toISOString();
+  const before = seen.starts.filter((s) => s.agent === "mapper").length;
+  const again = await agentrun(args);
+  assert.equal(again.code, 0, again.err);
+  assert.match(again.err, /--retry-failed: 0 new runs/);
+  assert.equal(seen.starts.filter((s) => s.agent === "mapper").length, before, "nothing started");
 });
 
 test("every bad line is named in one pass and nothing starts: JSON that does not parse, and input the map agent's form refuses", { timeout: 60_000 }, async (t) => {
@@ -305,6 +333,19 @@ test("the resume command keeps the server and every option, quoted for a shell",
   assert.equal(out.code, 1, out.err);
   const resume = out.err.match(/To resume it: (.+)$/m)[1];
   assert.match(resume, /^agentrun team run --map mapper --inputs \S+ --reduce reducer --batch b13 --concurrency 2 --on-item-failure fail --reduce-input 'Sum it up, don'\\''t pad' --base-url http:\/\/127\.0\.0\.1:\d+\/v2$/);
+});
+
+test("a replayed run that ended long ago holds nothing now: a held start after it fails at once, no hold wait", { timeout: 20_000 }, async (t) => {
+  const { control, agentrun, inputs } = await fake(t, { endedAgoMs: 600_000 });
+  const acme = JSON.stringify({ company: "Acme" });
+  assert.equal((await agentrun(["--map", "mapper", "--inputs", inputs([acme]), "--reduce", "reducer", "--batch", "b16"])).code, 0);
+  control.heldByOther = true;
+  const began = Date.now();
+  const out = await agentrun(["--map", "mapper", "--inputs", inputs([acme, JSON.stringify({ company: "Initech" })]), "--reduce", "reducer", "--batch", "b16", "--concurrency", "1"]);
+  assert.equal(out.code, 1, out.err);
+  assert.match(out.err, /^Line 2: no run: insufficient_credits: /m);
+  assert.doesNotMatch(out.err, /still reads as held/, "line 1's run ended 10 minutes ago: no wait for its hold");
+  assert.ok(Date.now() - began < 10_000);
 });
 
 test("a balance held by a run outside the batch: the line fails in the server's words, no wait without end", { timeout: 60_000 }, async (t) => {

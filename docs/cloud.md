@@ -229,10 +229,10 @@ gets that file in `file_ids`. `--on-item-failure` is the map node's `onItemFailu
 Each line's start carries an Idempotency-Key made of the batch's id (`--batch`, new and printed when not given), the
 line's number and its text. The same command with the same `--batch` replays every run it started, at no cost, and
 starts only the lines that have none. Every run of the batch carries the label `team:<batch>` (`agentrun runs list
---label team:<batch>`), a map run `team-line:<n>` too. A failed line's run is replayed as failed; `--retry-failed` gives
-each such line one new, paid run, and prints how many before it starts any (it finds a line's earlier retries by
-those labels). `--json` prints the batch for a script: each line's run
-and status, the results file and the reducer's run.
+--label team:<batch>`), a map run `team-line:<n>` and `team-input:<its input's hash>` too. A failed line's run is
+replayed as failed; `--retry-failed` gives each such line one new, paid run, and prints how many before it starts any
+(it finds a line's earlier retries by those labels). `--json` prints the batch for a script: each line's run and
+status, the results file and the reducer's run.
 
 Without the CLI, the same steps as a script (it hands a failed run to the reducer, as `collect` does):
 
