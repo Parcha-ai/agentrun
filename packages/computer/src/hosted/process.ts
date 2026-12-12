@@ -125,7 +125,7 @@ export function codeOfError(host: Pick<MachineHost, "errorCode">, error: unknown
  *  answers Results (hosted/rest.ts). */
 export function orThrow<T>(result: Result<T>): T {
 	if (result.ok) return result.value;
-	throw new HostError(result.error.code, result.error.message, result.error.status);
+	throw new HostError(result.error.code, result.error.message, result.error.status, result.error.rateLimited);
 }
 
 /** The HTTP status a host's thrown error says its vendor answered with: a HostError's own, else an SDK error's integer
@@ -139,10 +139,13 @@ export function statusOfError(error: unknown): number | undefined {
 	return undefined;
 }
 
-/** `failed`, a failure built from what a host threw, with the status that error carries (statusOfError) where it has one. */
+/** `failed`, a failure built from what a host threw, with the status that error carries (statusOfError) where it has one,
+ *  and a HostError's rate limit (ComputerError.rateLimited). */
 export function withStatusOf<T>(failed: Result<T>, error: unknown): Result<T> {
 	const status = statusOfError(error);
-	return status === undefined || failed.ok ? failed : { ok: false, error: { ...failed.error, status } };
+	const rateLimited = error instanceof HostError && error.rateLimited === true;
+	if (failed.ok || (status === undefined && !rateLimited)) return failed;
+	return { ok: false, error: { ...failed.error, ...(status === undefined ? {} : { status }), ...(rateLimited ? { rateLimited: true as const } : {}) } };
 }
 
 /** A host call's thrown error as its failure: its code (codeOfError), its words, and the status it carries. */
@@ -386,10 +389,16 @@ export async function openBridge(
 			// Its words are what came before.
 		}
 	})();
+	// The first write the bridge's stdin refused: the client reads only its words, so a vendor's rate limit there (a
+	// HostError marked rateLimited) is kept here for hello's failure to say.
+	let refused: unknown;
 	const sent = (bytes: Uint8Array, done: (error?: Error | null) => void) =>
 		proc.write(bytes).then(
 			() => done(),
-			(error: unknown) => done(error instanceof Error ? error : new Error(String(error))),
+			(error: unknown) => {
+				refused ??= error;
+				done(error instanceof Error ? error : new Error(String(error)));
+			},
 		);
 	const writable = new Writable({
 		write(chunk: Buffer, _encoding, done) {
@@ -414,6 +423,9 @@ export async function openBridge(
 		await close();
 		if (signal?.aborted) return fail("aborted", `hello to the daemon in ${name} was aborted`);
 		if (hello.error.code === "aborted") return fail("timeout", `the daemon in ${name} did not answer hello within ${seconds(helloMs)}`);
+		// A write the vendor's rate limit refused past its waits: that limit, its status and flag kept, never a daemon not
+		// listening yet (which would open another bridge, more calls under the same limit).
+		if (refused instanceof HostError && refused.rateLimited === true) return withStatusOf(fail(refused.code, `hello to the daemon in ${name} could not be written: ${refused.message}`), refused);
 		if (hello.error.code !== "gone") return hello;
 		// Its stderr may come a moment after its stdout ended.
 		await pause(20);

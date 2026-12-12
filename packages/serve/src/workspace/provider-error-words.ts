@@ -217,8 +217,8 @@ export const isOwnWords = (error: unknown): error is Error =>
 const PROVIDER = Symbol.for("agentrun.serve.providerFailure");
 
 /** A provider's failure (a Result's error) as an error: its words and its code, marked as the provider's. */
-export function providerError(error: { readonly code: string; readonly message: string; readonly status?: number }): Error {
-  const thrown = Object.assign(new Error(error.message), { code: error.code }, typeof error.status === "number" ? { status: error.status } : {});
+export function providerError(error: { readonly code: string; readonly message: string; readonly status?: number; readonly rateLimited?: true }): Error {
+  const thrown = Object.assign(new Error(error.message), { code: error.code }, typeof error.status === "number" ? { status: error.status } : {}, error.rateLimited === true ? { rateLimited: true } : {});
   Object.defineProperty(thrown, PROVIDER, { value: true });
   return thrown;
 }
@@ -226,7 +226,7 @@ export function providerError(error: { readonly code: string; readonly message: 
 /** Whether `error` is a provider's failure (providerError). */
 export const isProviderError = (error: unknown): boolean => error instanceof Error && (error as unknown as Record<symbol, unknown>)[PROVIDER] === true;
 
-/** `error` in new words (`words`): its code and HTTP status kept, and whether its words are serve's own or a provider's, so the new
+/** `error` in new words (`words`): its code, HTTP status and rate limit (rateLimited) kept, and whether its words are serve's own or a provider's, so the new
  *  error is sorted and said as `error` would be. `ownUnlessProvider`: an error neither marks (serve's store, a hold) is
  *  taken as serve's own, where the step that failed holds only serve's calls and the provider's (marked). */
 export function reworded(error: unknown, words: string, ownUnlessProvider = false): Error {
@@ -237,5 +237,5 @@ export function reworded(error: unknown, words: string, ownUnlessProvider = fals
   if (provider) Object.defineProperty(again, PROVIDER, { value: true });
   const code = fieldOf(error, "code");
   const status = fieldOf(error, "status");
-  return Object.assign(again, code === undefined ? {} : { code }, typeof status === "number" ? { status } : {});
+  return Object.assign(again, code === undefined ? {} : { code }, typeof status === "number" ? { status } : {}, fieldOf(error, "rateLimited") === true ? { rateLimited: true } : {});
 }

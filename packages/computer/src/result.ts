@@ -47,6 +47,12 @@ export interface ComputerError {
 	 * whether the vendor's own server answered from it (a 500) or a gateway did for it (a 502), never from the words.
 	 */
 	readonly status?: number;
+	/**
+	 * With code limit: the vendor's API kept answering its rate limit (a 429 that is no capacity or quota of the
+	 * account's) past the waits the call had. Its window moves on in seconds, so the same call goes through shortly: a
+	 * caller tells it from capacity by this, never by the words.
+	 */
+	readonly rateLimited?: true;
 }
 
 export const ok = <T>(value: T): Result<T, never> => ({ ok: true, value });
@@ -69,5 +75,6 @@ export const failAs = (error: ComputerError, message: string, code: ComputerErro
 		message,
 		...(code === "gone" && error.code === "gone" && error.goneReason !== undefined ? { goneReason: error.goneReason } : {}),
 		...(error.status !== undefined ? { status: error.status } : {}),
+		...(code === "limit" && error.rateLimited === true ? { rateLimited: true as const } : {}),
 	},
 });
