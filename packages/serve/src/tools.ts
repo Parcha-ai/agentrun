@@ -64,6 +64,7 @@ import { browserHoldWriter } from "./browser-hold.js";
 import type { Claim, Store } from "./store/store.js";
 import { type RunSignIn, runSignIn, verifyRunSignIn } from "./sign-ins-store.js";
 import { held } from "./runner/held.js";
+import { browserNoPerson, NO_PERSON_WORDS } from "./browser-no-person.js";
 
 export const ASK_TOOL = "ask_person";
 /** Under `--faux` only: a module whose default export gives the browser's `{ computer, driver }` for the run's
@@ -648,7 +649,11 @@ const browserTool: ToolEntry = {
     const childHold = atRunner?.browserHold().catch(() => undefined);
     const waitWriter = atRunner ? await atRunner.browserWait().catch(() => undefined)
       : host.store && host.claim ? waitEndedWriter(host.store.settings, host.claim) : undefined;
+    // On a server where no person can answer a hand-over (an API-only one: browser-no-person.ts), the agent's ask is refused
+    // at once, telling it to go on without one, and the run never waits on it.
+    const noPerson = await browserNoPerson(host.store);
     const hands = person.personHands({
+      ...(noPerson ? { noPerson: NO_PERSON_WORDS } : {}),
       gates,
       personTime: (what, seconds, options) => spend.personTime(what, seconds, options),
       carry: (tag, seconds) => spend.carry(tag, seconds),
