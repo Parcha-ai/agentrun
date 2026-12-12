@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { test } from "node:test";
 import { clip } from "@parcha/agentrun-web/server";
-import { forgetPersonText, importedTexts, PERSON_CUT, personClean, personHeldBudget, personKept, personSaid, personScrubs, personTexts, saidOf, titleHeadHeld } from "../dist/person-text.js";
+import { forgetPersonText, importedTexts, PERSON_CUT, personClean, personHeldBudget, personKept, personSaid, personSaidBy, personScrubs, personTexts, saidOf, titleHeadHeld } from "../dist/person-text.js";
 import { forgetServedAnswers, servedSince } from "../dist/store-reads/journal.js";
 import { runCutValues } from "../dist/run-cut.js";
 import { builtOfNow, listingOverStore } from "../dist/store-view.js";
@@ -52,6 +52,35 @@ test("what is held of a person's texts: each value the scrubber cuts, never a pe
   assert.equal(forgetPersonText(store, "run-1"), false, "nothing kept once forgotten");
   await personSaid(store, "run-1", texts, servedSince(store));
   assert.equal(personScrubs.count, at + 9, "forgotten: read again");
+});
+
+test("a run's person words known by their signature (its messages' count and last id) are neither gathered nor digested again until it moves, a forget or a purge a read overlapped keeps none", async () => {
+  const key = stripe();
+  const store = storeLike();
+  let gathered = 0;
+  const texts = [`STRIPE_KEY=${key} and then`];
+  const of = (list) => () => {
+    gathered++;
+    return list;
+  };
+  const at = personScrubs.count;
+  assert.deepEqual(await personSaidBy(store, "run-1", "1 0 0", of(texts), servedSince(store)), [key]);
+  assert.equal(gathered, 1);
+  assert.deepEqual(await personSaidBy(store, "run-1", "1 0 0", of(texts), servedSince(store)), [key]);
+  assert.equal(gathered, 1, "same signature: the texts are not gathered");
+  const next = stripe();
+  const moved = [...texts, `and the next: ${next}`];
+  assert.deepEqual([...(await personSaidBy(store, "run-1", "1 1 7", of(moved), servedSince(store)))].sort(), [key, next].sort());
+  assert.equal(gathered, 2, "a message added: gathered again");
+  assert.equal(personScrubs.count, at + 2, "only the new message scrubbed");
+  assert.equal(forgetPersonText(store, "run-1"), true);
+  await personSaidBy(store, "run-1", "1 1 7", of(moved), servedSince(store));
+  assert.equal(gathered, 3, "forgotten: gathered again under the same signature");
+  const since = servedSince(store);
+  forgetServedAnswers(store, "another-run");
+  await personSaidBy(store, "run-2", "1 0 0", of(texts), since);
+  await personSaidBy(store, "run-2", "1 0 0", of(texts), servedSince(store));
+  assert.equal(gathered, 5, "a read a purge overtook keeps nothing under its signature");
 });
 
 test("an imported session's later messages are a person's words: each user entry's text, none of the model's, none too short", async () => {

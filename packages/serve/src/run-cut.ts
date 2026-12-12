@@ -12,7 +12,7 @@ import { handedValuesOf, launchRowOf, launchValuesOf } from "./handed-values.js"
 import { keyRefusal, runKeyOf } from "./key-refusal.js";
 import { MIN_SECRET } from "./redact/secrets.js";
 import { censusDigest } from "./run-census.js";
-import { importedTexts, personSaid, personTexts } from "./person-text.js";
+import { importedTexts, personSaidBy, personTexts } from "./person-text.js";
 import { journalEntries } from "./runner/journal-reader.js";
 import { servedSince } from "./store-reads/journal.js";
 import { type RunLaunch, readLaunchBody } from "./run-launch.js";
@@ -45,7 +45,11 @@ export async function runCutValues(deps: { serverSecrets: () => string[]; signIn
   // words and every echo of them are cut on every read.
   // An imported run's later messages are in its journal alone (person-text.ts importedTexts).
   const imported = runRow.importedFrom ? async () => importedTexts(await journalEntries(store.readJournal(runId), BACKGROUND_CONTEXT)) : undefined;
-  const said = await personSaid(store, runId, personTexts(row.body, await store.commands(runId, 0)), since, imported);
+  // Its launch's input and title never change once written and its messages are only added, so their count and last id
+  // say whether its texts moved (person-text.ts personSaidBy): an unmoved run's texts are neither gathered nor digested.
+  const commands = await store.commands(runId, 0);
+  const sig = `${row.body ? 1 : 0} ${commands.length} ${commands.at(-1)?.id ?? 0}`;
+  const said = await personSaidBy(store, runId, sig, () => personTexts(row.body, commands), since, imported);
   return { values: [...deps.serverSecrets(), ...handed.refs.filter((ref) => ref.length >= MIN_SECRET), ...launch, ...said], ...(census !== undefined ? { censusDigest: censusDigest(census) } : {}) };
 }
 
