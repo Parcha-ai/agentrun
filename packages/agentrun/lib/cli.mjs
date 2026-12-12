@@ -776,7 +776,7 @@ async function command(entry, argv, env, io) {
   if (entry.operationId === "stopRun") return stopAndSettle(client, req, args[0]);
   if (entry.operationId === "listWorkspaceDiskFiles") return diskListed(client, req);
   if (!waits && starting) return keyedStart(client, req);
-  if (!waits && entry.operationId === "applyTemplate") return appliedTemplate(client, req, values);
+  if (!waits && entry.operationId === "applyTemplate") return appliedTemplate(client, req, values, args[0]);
   if (!waits) {
     const code = await send(client, req);
     // Whoever reads the answer (a person, or a coding agent running this) is told whose text it holds, on a pipe too.
@@ -790,14 +790,16 @@ async function command(entry, argv, env, io) {
 
 const IDEMPOTENCY_KEY = "Idempotency-Key";
 
-/** `template apply`: the answer as `send` prints it, then, when the apply left the package's MCP tools ungranted (its
- *  not_granted warning), the line that grants them to the agent it made or updated, on stderr (grantLine). */
-async function appliedTemplate(client, req, values) {
+/** `template apply TEMPLATE`: the answer as `send` prints it, then on stderr: when it would make, or made, another agent
+ *  from a template that already made one here, what to do instead (twinLine); and when the apply left the package's MCP
+ *  tools ungranted (its not_granted warning), the line that grants them to the agent it made or updated (grantLine). */
+async function appliedTemplate(client, req, values, template) {
   const { response, bytes, code } = await request(client, req);
   if (code !== undefined) return code;
   const printedCode = printed(client, req, response, bytes);
-  const line = grantLine(jsonOf(bytes)?.value, req.body === undefined ? undefined : jsonOf(req.body)?.value, values);
-  if (line) client.io.stderr.write(`${line}\n`);
+  const answer = jsonOf(bytes)?.value;
+  const sent = req.body === undefined ? undefined : jsonOf(req.body)?.value;
+  for (const line of [twinLine(answer, sent, values, template), grantLine(answer, sent, values)]) if (line) client.io.stderr.write(`${line}\n`);
   return printedCode;
 }
 
@@ -812,6 +814,28 @@ const choicesOf = (sent) => (sent && typeof sent === "object" && !Array.isArray(
   return Object.keys(value).length ? [`parameters (${Object.keys(value).join(", ")})`] : [];
 });
 
+/** The --base-url and --data the command was given (`values`), as flags for a line to run against the same server. */
+const targetFlags = (values) => ["base-url", "data"].flatMap((name) => (typeof values[name] === "string" ? [` --${name} ${shellWord(values[name])}`] : [])).join("");
+
+/** The line for an apply of `template` that makes another agent from a package that already made one here with the
+ *  same parameters: a dry run's plan with `twins` names them and the apply onto the first, with what the request chose
+ *  (choicesOf) to send again; an apply that made one anyway (its `duplicate` warning) names the agent it made and how to
+ *  archive it. None otherwise. */
+function twinLine(answer, sent, values, template) {
+  if (!answer || typeof answer !== "object" || typeof template !== "string") return undefined;
+  const target = targetFlags(values);
+  const plan = answer.plan;
+  const twins = plan && plan.action === "create" && Array.isArray(plan.twins) ? plan.twins.filter((one) => typeof one === "string") : [];
+  if (twins.length) {
+    const choices = choicesOf(sent);
+    const again = choices.length ? ` Send this apply's ${choices.join(", ")} again with it, in --body.` : "";
+    return `This apply would make another agent from the ${template} template: ${twins.join(", ")} ${twins.length === 1 ? "was" : "were"} already made from it here with these parameters. To run one, run it; to update ${twins.length === 1 ? "it" : "the first"} to the template instead: agentrun template apply ${shellWord(template)} --agent-id ${shellWord(twins[0])} --grant-all${target}${again}`;
+  }
+  const duplicate = (Array.isArray(answer.warnings) ? answer.warnings : []).some((one) => one?.reason === "duplicate");
+  if (!duplicate || typeof answer.agent_id !== "string") return undefined;
+  return `Agent ${answer.agent_id} is another agent from the ${template} template: its duplicate warning names the one already here, which an apply with --agent-id updates instead. If you meant to use that one, archive this one: agentrun agents archive ${shellWord(answer.agent_id)}${target}`;
+}
+
 /** The line an apply's answer (`applied`) that warns not_granted ends with: the same template applied onto the agent it
  *  made (so no second agent is made) with every MCP tool the package lists granted, on the server this one went to (its
  *  --base-url and --data, from `values`). What the request chose (choicesOf) is named, to send again: an update without
@@ -819,7 +843,7 @@ const choicesOf = (sent) => (sent && typeof sent === "object" && !Array.isArray(
 function grantLine(applied, sent, values) {
   if (!applied || typeof applied.agent_id !== "string" || typeof applied.template !== "string") return undefined;
   if (!(Array.isArray(applied.warnings) ? applied.warnings : []).some((one) => one?.reason === "not_granted")) return undefined;
-  const target = ["base-url", "data"].flatMap((name) => (typeof values[name] === "string" ? [` --${name} ${shellWord(values[name])}`] : [])).join("");
+  const target = targetFlags(values);
   const choices = choicesOf(sent);
   const again = choices.length ? ` Send this apply's ${choices.join(", ")} again with it, in --body: an apply without them does not keep them.` : "";
   return `Agent ${applied.agent_id} can't call the template's MCP tools it was not granted. To grant them all to it: agentrun template apply ${shellWord(applied.template)} --agent-id ${shellWord(applied.agent_id)} --grant-all${target}${again}`;
