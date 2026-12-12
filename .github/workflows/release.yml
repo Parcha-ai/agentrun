@@ -283,7 +283,7 @@ jobs:
               # pick below keeps a tag from moving back, the next step still waits for the older releases' launchers, and moving a tag
               # to the version it names already changes nothing.
               if earlier="$(node scripts/release-cut.mjs --earlier-launcher-tag --package "$package" 2>> "$dir/log")"; then
-                [ -z "$earlier" ] || { echo skip > "$dir/action"; return 0; }
+                [ -z "$earlier" ] || { echo "$earlier" > "$dir/earlier"; echo skip > "$dir/action"; return 0; }
                 echo "No earlier attempt of this run records $package going out: this one moves its tag." >> "$dir/log"
               else
                 echo "The earlier attempts' logs could not be read for $package's tag: this attempt moves its tag again." >> "$dir/log"
@@ -478,22 +478,28 @@ jobs:
             npm dist-tag add "$spec" "$tag" --registry=https://registry.npmjs.org/ || return
             # When the tag moved, for the receipt: the launcher is installable once npm shows it (the verification reads latest back).
             echo "$1 $tag $(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)" >> .release/publish/moved
-            # npm leaves latest behind on a version it lists while a newer upload waits (serve: beta.617 through beta.623), so with the
-            # launcher on latest, this attempt's lagging latest packages move there in the wait's order (release-latest-lag.mjs); only warns.
-            if [ "$tag" = latest ]; then
-              mapfile -t lag < <(while read -r p; do [ "$(cat ".release/check/$p/tag")" = latest ] && echo "$p"; done < .release/publish/published)
-              for move in $(node scripts/release-latest-lag.mjs "${lag[@]}" || echo "::warning::npm's latest could not be read for every package; those keep theirs." >&2); do
-                npm dist-tag add "$move" latest --registry=https://registry.npmjs.org/ || echo "::warning::npm refused moving latest to $move; it moves when npm lists a release of it with nothing newer waiting."
-              done
-            fi
+            [ "$tag" != latest ] || latest_lag
             npm dist-tag rm "${spec%@*}" "$hold" --registry=https://registry.npmjs.org/ || echo "::warning::The holding tag $hold stays on ${spec%@*}: npm did not remove it. Nothing installs from it."
             # The record a re-run reads back from this attempt's log (release-cut.mjs --earlier-launcher-tag): the tag it went out under.
             echo "The launcher $1 went out under $tag."
+          }
+          # npm leaves latest behind on a version it lists while a newer upload waits (serve: beta.617 through beta.623). With the launcher
+          # on latest, each package this attempt published as latest moves there while npm's latest, read just before, is older; only warns.
+          latest_lag() {
+            local p move lag
+            mapfile -t lag < .release/publish/published
+            for p in "${lag[@]}"; do
+              [ "$(cat ".release/check/$p/tag")" = latest ] || continue
+              move="$(node scripts/release-latest-lag.mjs "$p")" || { echo "::warning::npm's latest could not be read for $p; it keeps its own."; continue; }
+              [ -n "$move" ] || continue
+              npm dist-tag add "$move" latest --registry=https://registry.npmjs.org/ || echo "::warning::npm refused moving latest to $move; it moves when npm lists a release of it with nothing newer waiting."
+            done
           }
           for package in $launchers; do
             action="$(cat ".release/check/$package/action" 2> /dev/null || true)"
             case "$action" in
               publish | move) ;;
+              skip) [ "$(cat ".release/check/$package/earlier" 2> /dev/null || true)" != latest ] || latest_lag; continue ;;
               *) continue ;;
             esac
             if launch "$package" "$action" > ".release/publish-$package.log" 2>&1; then
