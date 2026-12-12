@@ -13,6 +13,7 @@ import sys
 import time
 
 from .adapters import observe
+from .harnesses import ALL_HARNESSES, EXTRA_HARNESSES
 from .network import APIError, request
 from .queue import Queue, destination
 from .learning_association import discover_learning
@@ -63,15 +64,19 @@ def tick(state, queue, stopping=None):
             capabilities = request(api_origin, None, 'GET', '/connectors/capabilities?usage_ids=true')
             usage = capabilities.get('token_usage') or {}
             supported = usage.get('supported_harnesses', ['codex'])
-            queue.usage_harnesses = {h for h in ('codex', 'claude') if h in supported} if usage.get('polling') is True and isinstance(supported, list) else set()
+            queue.usage_harnesses = {h for h in ALL_HARNESSES if h in supported} if usage.get('polling') is True and isinstance(supported, list) else set()
             queue.measurement_ids = usage.get('measurement_ids') is True
             if queue.measurement_ids and usage.get('cumulative_request') is not True:
                 queue.usage_harnesses.discard('claude')
+                for extra_h in EXTRA_HARNESSES:
+                    queue.usage_harnesses.discard(extra_h)
+            queue.usage_cost_enabled = usage.get('cost_usd') is True or capabilities.get('usage_cost') is True or capabilities.get('session_details') is True
             queue.session_labels_enabled = capabilities.get('session_labels') is True
             queue.session_details_enabled = capabilities.get('session_details') is True
             queue.learning_associations_enabled = (capabilities.get('cli_learning') or {}).get('session_association') is True
         except (APIError, OSError):
             queue.usage_harnesses = set()
+            queue.usage_cost_enabled = False
             queue.session_labels_enabled = False
             queue.session_details_enabled = False
             queue.learning_associations_enabled = False
@@ -159,7 +164,8 @@ def tick(state, queue, stopping=None):
                         detail_sessions.append((detail_source['source_id'], record))
                 options = {}
                 if candidate.id in selected_usage:
-                    options.update(collect_usage=True, since=min(since[item['source_id']] for item in matching))
+                    options.update(collect_usage=True, collect_cost=getattr(queue, 'usage_cost_enabled', False),
+                                   since=min(since[item['source_id']] for item in matching))
                     if getattr(queue, 'measurement_ids', False):
                         options['usage_workspace'] = usage_scope
                 if getattr(queue, 'session_labels_enabled', False):
@@ -343,6 +349,7 @@ def run(state, once=False, interval=30, ready_fd=None):
                           max_bytes=state.data.get("queue_byte_limit", 1_000_000), refresh_seconds=state.data.get("refresh_seconds", 60),
                           binding=destination(state))
         queue.usage_harnesses = set()
+        queue.usage_cost_enabled = False
         queue.session_labels_enabled = False
         queue.learning_associations_enabled = False
         queue.usage_capability_checked_at = 0

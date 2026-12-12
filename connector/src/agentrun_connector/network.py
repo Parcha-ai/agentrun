@@ -19,9 +19,12 @@ class Envelope(BaseModel):
     model_config = ConfigDict(extra="ignore", strict=True)
 
 
+HarnessLiteral = Literal["claude", "codex", "pi", "opencode", "goose", "cursor", "antigravity", "copilot"]
+
+
 class Selection(Envelope):
     source_id: Identifier
-    harness: Literal["claude", "codex"]
+    harness: HarnessLiteral
     mode: Literal["session", "project", "harness"]
     external_session_id: Identifier | None
     include_future_sessions: bool

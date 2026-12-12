@@ -15,6 +15,7 @@ from . import __version__
 from .adapters import discover
 from .daemon import run, start, status, stop
 from .device_auth import authenticate as device_authenticate
+from .harnesses import ALL_HARNESSES, normalize_harness
 from .network import MAX_SELECTIONS, APIError, origin, read_credential, request
 from .picker import choose_sessions
 from .picker import supported as interactive_picker_supported
@@ -47,9 +48,9 @@ ERROR_MESSAGES = {
     "explicit_selection_and_workspace_required": "Noninteractive connect requires an explicit workspace and session or subscription selection.",
     "workspace_not_authorized": "Choose a workspace returned by the authenticated identity.",
     "invalid_selection": "Choose one or more discovered sessions or explicit subscriptions, up to 1,000 selections per connector.",
-    "no_supported_sessions": "No supported local sessions were found. Start a session or choose --subscribe-harness claude or codex to include future sessions.",
+    "no_supported_sessions": "No supported local sessions were found. Start a session or choose --subscribe-harness (claude, codex, pi, opencode, goose, cursor, antigravity, copilot) to include future sessions.",
     "invalid_project": "Choose a project ID from local discovery.",
-    "unsupported_harness": "Choose an available Claude Code or Codex source.",
+    "unsupported_harness": "Choose a supported harness: claude, codex, pi, opencode, goose, cursor, antigravity, or copilot.",
     "unsafe_state": "Use a private state directory owned by you without symlinks.",
     "candidate_limit": "This installation reached its local discovery limit. Use a separate state directory for additional sources.",
     "startup_unsupported": "Automatic login startup is supported only with Linux systemd user services.",
@@ -176,8 +177,13 @@ def _connect(args, state):
             raise ValueError("disconnect_before_destination_change")
     mode = "otlp" if args.telemetry else "polling"
     share_details = getattr(args, "share_session_details", False)
-    if share_details and (mode != "polling" or request(api_origin, None, "GET", "/connectors/capabilities?usage_ids=true").get("session_details") is not True):
-        raise ValueError("session_details_unavailable")
+    capabilities = None
+    if share_details:
+        if mode != "polling":
+            raise ValueError("session_details_unavailable")
+        capabilities = request(api_origin, None, "GET", "/connectors/capabilities?usage_ids=true")
+        if capabilities.get("session_details") is not True:
+            raise ValueError("session_details_unavailable")
     if state.data.get("connector_id") and not state.data.get("disconnected") and state.data.get("ingestion_mode", "polling") != mode:
         raise ValueError("ingestion_mode_change_requires_disconnect")
     if args.telemetry:
@@ -245,9 +251,14 @@ def _connect(args, state):
                 raise ValueError("invalid_project")
             selections.append({"source_id": project_id, "harness": project.harness, "mode": "project",
                                "external_session_id": None, "include_future_sessions": True})
-        for harness in set(args.subscribe_harness):
-            if harness not in {"claude", "codex"}:
+        seen_harnesses = set()
+        for raw_harness in args.subscribe_harness:
+            harness = normalize_harness(raw_harness)
+            if harness not in ALL_HARNESSES:
                 raise ValueError("unsupported_harness")
+            if harness in seen_harnesses:
+                continue
+            seen_harnesses.add(harness)
             source_id = state.data.setdefault("subscriptions", {}).setdefault(harness, str(uuid4()))
             selections.append({"source_id": source_id, "harness": harness, "mode": "harness",
                                "external_session_id": None, "include_future_sessions": True})
@@ -260,7 +271,7 @@ def _connect(args, state):
         if used_picker:
             print(f"Destination: {api_origin}\nWorkspace: {workspace}")
             print(f"Connect {len(selected)} existing sessions; future subscriptions: "
-                  f"{len(set(args.subscribe_project))} projects, {len(set(args.subscribe_harness))} harnesses.")
+                  f"{len(set(args.subscribe_project))} projects, {len(seen_harnesses)} harnesses.")
         else:
             print(json.dumps({"destination": api_origin, "workspace_id": workspace, "selections": selections}))
         print("Share selected session identity, harness, activity and timestamps. Compatible destinations also receive reported model names and token counts." +
@@ -272,11 +283,27 @@ def _connect(args, state):
             return {"status": "cancelled"}
     stop(state)
     pending = state.data.get("pending_registration", {})
+    if mode == "polling":
+        try:
+            capabilities = request(api_origin, token, "GET", "/connectors/capabilities?usage_ids=true")
+        except (APIError, OSError):
+            pass
+    advertised = capabilities.get("supported_harnesses") if isinstance(capabilities, dict) else None
+    if isinstance(advertised, list) and advertised:
+        supported = [h for h in ALL_HARNESSES if h in advertised]
+        if any(source["harness"] not in supported for source in selections):
+            raise ValueError("unsupported_harness")
+        registered_harnesses = supported
+    else:
+        registered_harnesses = ["claude", "codex"]
+        for source in selections:
+            if source["harness"] not in registered_harnesses and source["harness"] in ALL_HARNESSES:
+                registered_harnesses.append(source["harness"])
     body = {"workspace_id": workspace, "installation_id": state.data["installation_id"],
             "display_name": args.name, "cli_version": __version__,
             "ingestion_mode": mode,
             "adapters": [{"harness": harness, "adapter_version": "1", "activity": "lifecycle"}
-                         for harness in ["claude", "codex"]], "selections": selections}
+                         for harness in registered_harnesses], "selections": selections}
     fingerprint = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
     unchanged = pending.get("origin") == api_origin and pending.get("fingerprint") == fingerprint
     body["operation_id"] = pending["operation_id"] if unchanged else str(uuid4())

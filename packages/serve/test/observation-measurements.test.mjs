@@ -21,7 +21,7 @@ test("polling connectors negotiate a common usage scope that survives restart an
   assert.equal(usage.polling, true);
   assert.equal(usage.measurement_ids, true);
   assert.equal(usage.cumulative_request, true);
-  assert.deepEqual([...usage.supported_harnesses].sort(), ["claude", "codex"]);
+  assert.deepEqual([...usage.supported_harnesses].sort(), ["antigravity", "claude", "codex", "copilot", "cursor", "goose", "opencode", "pi"]);
   const other = (await s.request("POST", "/connectors", registration("polling"))).body;
   const heartbeat = `/connectors/${s.connector.id}/heartbeat`;
   const scope = (await s.scoped("heartbeat", {})).body.usage_scope;
@@ -210,4 +210,66 @@ test("a cross-connector correction obeys the original observer's exact token cap
   assert.equal(refused.body.detail.code, "connector_token_total_limit");
   assert.equal((await s.view()).usage.total_tokens, Number.MAX_SAFE_INTEGER);
   assert.equal((await report({ ...update, usage: usage(1) })).status, 200, "the refused delivery ID may retry");
+});
+
+test("polling capabilities advertise cost_usd and usage validation accepts finite non-negative cost_usd while refusing invalid values", async (t) => {
+  const s = await receiver(t);
+  const caps = (await s.request("GET", "/connectors/capabilities?usage_ids=true", undefined, "")).body;
+  assert.equal(caps.token_usage.cost_usd, true);
+  const valid = pollingEvent(1, { model: "claude-sonnet-5-5", input_tokens: 100, output_tokens: 25, cost_usd: 0.0042 }, {
+    usage_id: "c".repeat(64), usage_mode: "cumulative_request", source_id: source.source_id,
+    metadata: { harness: "claude", activity: "working" },
+  });
+  assert.equal((await s.scoped("events", { selections_revision: 1, events: [valid] })).status, 200);
+  for (const badCost of [-0.01, "0.01", 200_000, null]) {
+    const bad = pollingEvent(2, { model: "claude-sonnet-5-5", input_tokens: 10, output_tokens: 5, cost_usd: badCost }, {
+      usage_id: "d".repeat(64), usage_mode: "cumulative_request", source_id: source.source_id,
+      metadata: { harness: "claude", activity: "working" },
+    });
+    assert.equal((await s.scoped("events", { selections_revision: 1, events: [bad] })).status, 422);
+  }
+});
+
+test("polling connectors register all 8 harnesses and report cumulative usage for extended harnesses", async (t) => {
+  const s = await receiver(t);
+  const allHarnesses = ["claude", "codex", "pi", "opencode", "goose", "cursor", "antigravity", "copilot"];
+  const pairing = {
+    ...registration("polling"),
+    adapters: allHarnesses.map(h => ({ harness: h, adapter_version: "1", activity: "lifecycle" })),
+    selections: [{ source_id: "src-pi", harness: "pi", mode: "harness", external_session_id: null, include_future_sessions: true }],
+  };
+  const registered = await s.request("POST", "/connectors", pairing);
+  assert.equal(registered.status, 200);
+  const ev = pollingEvent(1, { model: "anthropic/claude-sonnet-5-5", input_tokens: 120, output_tokens: 30, cost_usd: 0.0031 }, {
+    usage_id: "e".repeat(64), usage_mode: "cumulative_request", source_id: "src-pi",
+    metadata: { harness: "pi", activity: "working" },
+  });
+  const ingest = await s.request("POST", `/connectors/${registered.body.connector.id}/events`, {
+    selections_revision: 1, events: [ev],
+  }, registered.body.credential);
+  assert.equal(ingest.status, 200);
+  assert.deepEqual(ingest.body.accepted_event_ids, [ev.event_id]);
+
+  // Cumulative correction replaces prior cost_usd in adjust(), and a second request sums in plus().
+  const corrected = pollingEvent(2, { model: "anthropic/claude-sonnet-5-5", input_tokens: 150, output_tokens: 40, cost_usd: 0.0045 }, {
+    usage_id: "e".repeat(64), usage_mode: "cumulative_request", source_id: "src-pi",
+    metadata: { harness: "pi", activity: "working" },
+  });
+  const second = pollingEvent(3, { model: "anthropic/claude-sonnet-5-5", input_tokens: 80, output_tokens: 20, cost_usd: 0.0015 }, {
+    usage_id: "f".repeat(64), usage_mode: "cumulative_request", source_id: "src-pi",
+    metadata: { harness: "pi", activity: "working" },
+  });
+  const legacy = pollingEvent(4, { model: "anthropic/claude-sonnet-5-5", input_tokens: 20, output_tokens: 5, cost_usd: 0.0005 }, {
+    source_id: "src-pi", metadata: { harness: "pi", activity: "working" },
+  });
+  assert.equal((await s.request("POST", `/connectors/${registered.body.connector.id}/events`, {
+    selections_revision: 1, events: [corrected, second, legacy],
+  }, registered.body.credential)).status, 200);
+
+  const view = await s.view();
+  const piSession = view.sessions.find(item => item.harness === "pi");
+  assert.ok(piSession);
+  assert.equal(piSession.usage.cost_usd, 0.0065);
+  assert.equal(view.usage.cost_usd, 0.0065);
+  assert.equal(view.usage.models.find(m => m.model === "anthropic/claude-sonnet-5-5")?.cost_usd, 0.0065);
 });
