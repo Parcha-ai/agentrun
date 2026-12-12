@@ -63,6 +63,7 @@ import { endedBy, stopEnd, type Claim, type Command, type CommandOutcome, type L
 import { runCostOf } from "./metrics.js";
 import { TOOL_PLANE_ENV } from "../tool-plane.js";
 import { bookedIn, type Ledger, type PaidBooking } from "../paid-calls.js";
+import type { ComputeLedger } from "../compute-cost.js";
 import { unclosed } from "./book-cut.js";
 import { journalSessions } from "./sessions.js";
 import { deniedText } from "../refusal-words.js";
@@ -286,6 +287,28 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
           // paid-tools session is written through, once a paid request opened it.
           let panePaid: PaidBooking | undefined;
           let paidHarness: Harness | undefined;
+          // The pane's sandboxes' time on the same ledger, as a headless run's computer time is (compute-cost.ts): metered by
+          // the claim that makes each one (claimBox), each stretch booked through panePaid on the cap's one rule. Until the
+          // cap's rule is set, the cap can't judge (`judges`): nothing is held ahead, and each step waits for it.
+          let paidSet!: () => void;
+          const paidReady = new Promise<void>((resolve) => (paidSet = resolve));
+          const boxLedger: ComputeLedger = {
+            paid: {
+              admit: async (request) => {
+                await paidReady;
+                return panePaid!.admit(request);
+              },
+              settle: async (id, usd, options) => {
+                await paidReady;
+                return panePaid!.settle(id, usd, options);
+              },
+            },
+            judges: () => panePaid !== undefined,
+            judged: () => paidReady,
+          };
+          // Each sandbox's claim, whose settle books its time since its last stretch and lets its hold go: run before the
+          // run's cost is read (settlePaid), so the end's cost holds the sandboxes' time, as a headless run's beforeRelease.
+          const boxClaims: { readonly settle?: () => Promise<void> }[] = [];
           // The pane's web calls under way, and the paid requests admitted on the ledger and not yet settled (by id, at what
           // each was sent for). The
           // run's end stops the calls and waits for them to settle, then settles any request still open at its hold (the
@@ -312,6 +335,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             await Promise.allSettled([...bookings]);
           };
           const settlePaid = async () => {
+            await Promise.allSettled(boxClaims.map((one) => one.settle?.()));
             webEnding.abort();
             if (webCalls.size > 0) {
               let timer: ReturnType<typeof setTimeout> | undefined;
@@ -410,8 +434,9 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               const computer = await host.computerForClaim(
                 { runId: claim.runId, epoch: claim.epoch, claim, agentId: run.agentId, revisionId: run.revisionId, ...(launch.toolSettings ? { toolSettings: launch.toolSettings } : {}), place: launch.place, ...(again ? { again } : {}), ...(deps.incarnation ? { holder: { runner: claim.runner, incarnation: deps.incarnation } } : {}) } as never,
                 host.store,
-                { ...host.computerDeps, mode, noExec, settings: { ...host.computerDeps?.settings, ...archilProviderSettings(archilSettings) }, workspace: ws.workspace, sealKey: host.sealKey, hadComputer: async () => false, startNow: true, signal: held.signal, ...(archil ? { mountDisk: () => archil.disk.id } : {}), ...(archilTakeOver ? { archilTakeOver } : {}), ...(lost ? { onLost: lost } : {}) } as never,
+                { ...host.computerDeps, mode, noExec, settings: { ...host.computerDeps?.settings, ...archilProviderSettings(archilSettings) }, workspace: ws.workspace, sealKey: host.sealKey, hadComputer: async () => false, startNow: true, signal: held.signal, compute: { ledger: boxLedger, env: host.env }, ...(archil ? { mountDisk: () => archil.disk.id } : {}), ...(archilTakeOver ? { archilTakeOver } : {}), ...(lost ? { onLost: lost } : {}) } as never,
               );
+              boxClaims.push(computer);
               const box = computer.computer;
               if (!box || box.kind !== "sandbox") {
                 await computer.release("ended").catch(() => undefined);
@@ -709,6 +734,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                 return settled;
               },
             };
+            paidSet();
             if (paidConversation !== undefined) {
               await openTools().catch((error: unknown) => host.log?.(`pane ${claim.runId}: its paid-tools session could not be opened: ${(error as Error)?.message ?? error}`));
             }
