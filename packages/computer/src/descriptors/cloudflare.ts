@@ -9,11 +9,14 @@ import { LINUX_DESKTOP, SANDBOX } from "./shared.js";
 /** The relay's routes and rows this package speaks: the relay template's RELAY_VERSION; testConnection refuses another. */
 export const CLOUDFLARE_RELAY_VERSION = 1;
 
+const DEFAULT_PLAN = { name: "standard-3", cpus: 2, memoryGb: 8, diskGb: 16 };
+
 const CLOUDFLARE_SIZES = {
+	default: DEFAULT_PLAN,
 	types: [
 		{ name: "standard-1", cpus: 0.5, memoryGb: 4, diskGb: 8 },
 		{ name: "standard-2", cpus: 1, memoryGb: 6, diskGb: 12 },
-		{ name: "standard-3", cpus: 2, memoryGb: 8, diskGb: 16 },
+		DEFAULT_PLAN,
 		{ name: "standard-4", cpus: 4, memoryGb: 12, diskGb: 20 },
 	],
 };

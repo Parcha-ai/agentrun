@@ -167,6 +167,15 @@ export function offerRefusal(request: OfferRequest, entry: ProviderEntry): strin
 
 type OfferRequest = Omit<RouteRequest, "prefer" | "region">;
 
+/** A size fixed by the default image does not apply to a different operator or caller image. */
+function sizesForImage(entry: Pick<ProviderEntry, "sizes" | "namedImage" | "defaultImage">, kind: ComputerSettingKind, image?: string) {
+	const own = entry.sizes?.[kind as SizedKind];
+	const defaultImage = entry.defaultImage?.[kind];
+	const other = (entry.namedImage !== undefined && entry.namedImage !== defaultImage) ||
+		(image !== undefined && image !== defaultImage);
+	return own?.default !== undefined && other ? { ...own, default: undefined } : own;
+}
+
 /**
  * `entry`'s size catalog for a computer of `kind` (sizes.ts sizeCatalog): its descriptor's sizes, the size of each
  * exact type among its configurations that serve the kind, and its GPU types (gpus), each with what comes with one GPU
@@ -176,11 +185,7 @@ type OfferRequest = Omit<RouteRequest, "prefer" | "region">;
  */
 export function providerSizes(entry: Pick<ProviderEntry, "sizes" | "capabilities" | "namedImage" | "defaultImage">, kind: ComputerSettingKind, image?: string): SizeCatalog {
 	if (!(SIZED_KINDS as readonly string[]).includes(kind)) return { types: [] };
-	const own = entry.sizes?.[kind as SizedKind];
-	const defaultImage = entry.defaultImage?.[kind];
-	const other = (entry.namedImage !== undefined && entry.namedImage !== defaultImage) ||
-		(image !== undefined && image !== defaultImage);
-	const sizes = own?.default !== undefined && other ? { ...own, default: undefined } : own;
+	const own = sizesForImage(entry, kind, image);
 	const serving = entry.capabilities.filter((one) => servingRefusals(one, kind).length === 0);
 	const typed = serving.filter((one) => one.type !== undefined && one.size !== undefined).map((one) => ({ name: one.type!, ...one.size! }));
 	const gpus = new Map<string, SizeGpu>();
@@ -188,26 +193,19 @@ export function providerSizes(entry: Pick<ProviderEntry, "sizes" | "capabilities
 		const per = gpu!.perGpu !== undefined && own?.range === undefined ? { cpus: gpu!.perGpu.cpus, memoryGb: gpu!.perGpu.memoryMb / 1024, diskGb: gpu!.perGpu.diskMb / 1024 } : undefined;
 		for (const type of gpu!.types) if (!gpus.has(type)) gpus.set(type, { type, max: gpu!.max, ...(per === undefined ? {} : { perGpu: per }) });
 	}
-	const catalog = sizeCatalog(sizes, typed);
+	const catalog = sizeCatalog(own, typed);
 	return gpus.size === 0 ? catalog : { ...catalog, gpus: [...gpus.values()] };
 }
 
 /** The size `request` gets on `entry`, by its catalog; a GPU computer's, where the provider fixes it by its GPUs
- *  (GpuCapability.perGpu) and sizes none per call, is that size alone. A metered offer with no size asked uses its default or smallest size. */
+ *  (GpuCapability.perGpu) and sizes none per call, is that size alone. With no size asked, only a metered provider's declared default is known. */
 function sizeOf(request: OfferRequest, entry: ProviderEntry, serving: readonly KindCapabilities[]): { fit?: SizeFit } | { reason: string } {
 	const ask = { ...(request.size === undefined ? {} : { size: request.size }), ...(request.cpus === undefined ? {} : { cpus: request.cpus }), ...(request.memoryGb === undefined ? {} : { memoryGb: request.memoryGb }) };
 	if (!asksSize(ask)) {
-		// A GPU or a pinned type has its own size. Never select a different snapshot over a caller's or operator's image.
 		if (!entry.metered || request.gpu !== undefined || request.type !== undefined) return {};
-		const { range, types } = providerSizes(entry, request.kind, request.image === undefined ? undefined : selectingImage(entry, callerImageKey(request.image)));
-		const own = types.find((one) => one.via === "default");
-		if (own) return { fit: own };
-		// A default withheld by providerSizes belongs to a different image. Leave this image's size alone.
-		if (entry.sizes?.[request.kind as SizedKind]?.default !== undefined) return {};
-		if (range) return sizeFit({ cpus: range.cpus.least, memoryGb: range.memoryGb.least }, { range, types }, entry.label);
-		const [smallest] = types.filter((one) => one.via === "type" || (request.image === undefined && entry.namedImage === undefined))
-			.sort((a, b) => a.cpus - b.cpus || a.memoryGb - b.memoryGb);
-		return smallest ? { fit: smallest } : {};
+		const image = request.image === undefined ? undefined : selectingImage(entry, callerImageKey(request.image));
+		const declared = sizesForImage(entry, request.kind, image)?.default;
+		return declared ? { fit: { via: "default", ...declared } } : {};
 	}
 	if (!(SIZED_KINDS as readonly string[]).includes(request.kind)) return { reason: `only a ${SIZED_KINDS.join(" or a ")} computer takes a size, not a ${request.kind} one` };
 	const gpu = request.gpu;
