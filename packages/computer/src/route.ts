@@ -202,6 +202,8 @@ function sizeOf(request: OfferRequest, entry: ProviderEntry, serving: readonly K
 		const { range, types } = providerSizes(entry, request.kind, request.image === undefined ? undefined : selectingImage(entry, callerImageKey(request.image)));
 		const own = types.find((one) => one.via === "default");
 		if (own) return { fit: own };
+		// A default withheld by providerSizes belongs to a different image. Leave this image's size alone.
+		if (entry.sizes?.[request.kind as SizedKind]?.default !== undefined) return {};
 		if (range) return sizeFit({ cpus: range.cpus.least, memoryGb: range.memoryGb.least }, { range, types }, entry.label);
 		const [smallest] = types.filter((one) => one.via === "type" || (request.image === undefined && entry.namedImage === undefined))
 			.sort((a, b) => a.cpus - b.cpus || a.memoryGb - b.memoryGb);
