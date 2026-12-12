@@ -4,7 +4,6 @@ import {cliPolicyOf} from "./sdk/runs.js";
 // (store-reads/learning.ts), fed through the run view's pure functions (run-view.ts) so the figures and words a person or a
 // model sees do not change. runs.ts still answers the API from files; this is the store-backed path the server cut switches
 // onto. viewOverStore answers the run read, summaryOverStore the run list, momentOverStore the one acceptance each act reads.
-import { isDeepStrictEqual } from "node:util";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { CAPS, type EntryLike, isMessageRow, type TimelineEvent } from "./timeline/index.js";
@@ -76,6 +75,8 @@ import { quotaCovers, quotaKeysOf, quotasView } from "./tool-quotas.js";
 import { laidOf, pathViewOf, type RunAllIn, runAllInOf, runLearningEnd, runOwnOverStore, usedOnly } from "./store-reads/learning.js";
 import { inReflect, reflectRanges } from "./runner/end-of-run.js";
 import { correctionCount } from "./learn/corrections.js";
+import { FIRST_READ_CHARS, FirstReadUnserved, inputWholeOffLoop } from "./first-read-pool.js";
+import { wholeUnder } from "./first-read.js";
 import { answerBudget, CUT_ENTRY, forgetServedAnswers, isCliRecord, LIGHT_JOURNAL, lightJournalOf, reflectOf, rowCutsOnce, servedSince, runTimeline, wholeAnswerFor, wholeAnswers, wholeOfRecords, withoutFeedbackRounds } from "./store-reads/journal.js";
 import { buildsOutside, outsideSnapshot, readAheadSaid } from "./read-ahead.js";
 import { costOfRun, type RunReadState, readRun, readRunReads, runReadState } from "./store-reads/runs.js";
@@ -160,15 +161,24 @@ type Served = { readonly input: string; readonly key: string; readonly out: unkn
 const servedByStore = new WeakMap<Store, ByteLru<Served>>();
 const servedCost = (slot: string, { input, key, out }: Served): number => CUT_ENTRY + 2 * (slot.length + input.length + key.length + (typeof out === "string" ? out.length : 0));
 function keptOnce<T>(store: Store, slot: string, input: string, values: readonly string[], since: number, make: () => T): T {
+  const kept = keptOf<T>(store, slot, input, values);
+  if (kept.found) return kept.out;
+  const out = make();
+  keep(store, slot, input, kept.key, since, out);
+  return out;
+}
+/** What `slot` keeps of `input` under `values` (keptOnce): `found` and what was made, else the key to keep it by. */
+function keptOf<T>(store: Store, slot: string, input: string, values: readonly string[]): { found: true; out: T } | { found: false; key: string } {
+  const key = wholeAnswerFor(values).key;
+  const last = servedByStore.get(store.origin)?.get(slot);
+  return last && last.key === key && last.input === input ? { found: true, out: last.out as T } : { found: false, key };
+}
+/** `out` kept in `slot` (keptOnce), unless a run's text was forgotten since `since`. */
+function keep(store: Store, slot: string, input: string, key: string, since: number, out: unknown): void {
+  if (servedSince(store) !== since) return;
   let served = servedByStore.get(store.origin);
   if (!served) servedByStore.set(store.origin, (served = new ByteLru<Served>(() => answerBudget.bytes, servedCost)));
-  const key = wholeAnswerFor(values).key;
-  const last = served.get(slot);
-  if (last && last.key === key && last.input === input) return last.out as T;
-  const out = make();
-  if (servedSince(store) !== since) return out;
   served.set(slot, { input, key, out });
-  return out;
 }
 /** Run `runId`'s text dropped from what the readers of `store` last served: its view's slots (its answer's, its input's, its output's),
  *  the decision receipts its graph keeps (graph-view.ts forgetGraphReceipts), its kept answers (kept-answers.ts) and its
@@ -194,11 +204,27 @@ const outputOnce = (store: Store, runId: string, output: unknown, values: readon
  *  (redactedOutputWhole: a held value split across two of its fields withholds it), leaves it exactly as given, so "Run
  *  again" never sends an altered task. Read once per run and held value set: a run's input never changes once its launch
  *  is written, so its slot keeps no text of it (`input` ""), and a read neither serializes nor compares the input. */
-const inputWhole = (store: Store, runId: string, input: Record<string, unknown>, values: readonly string[], since: number): boolean =>
-  keptOnce(store, `input ${runId}`, "", values, since, () => {
-    inputPasses.count++;
-    return isDeepStrictEqual(redactedOutputWhole(input, values), input);
-  });
+async function inputWhole(store: Store, runId: string, input: Record<string, unknown>, values: readonly string[], since: number): Promise<boolean> {
+  const slot = `input ${runId}`;
+  const kept = keptOf<boolean>(store, slot, "", values);
+  if (kept.found) return kept.out;
+  inputPasses.count++;
+  // A long input is read in the first-read worker (first-read-pool.ts), so its first read holds no other request. A read
+  // the worker refuses (its deadline, its failure) withholds the input for this read alone and keeps nothing: the next
+  // read asks again.
+  let whole: boolean;
+  if (JSON.stringify(input).length < FIRST_READ_CHARS) whole = wholeUnder(input, values);
+  else {
+    try {
+      whole = await inputWholeOffLoop(input, values);
+    } catch (error) {
+      if (error instanceof FirstReadUnserved) return false;
+      throw error;
+    }
+  }
+  keep(store, slot, "", kept.key, since, whole);
+  return whole;
+}
 /** How many times a run's input has been read whole under its cut (inputWhole) in this process: for a test that a read
  *  again reads none. */
 export const inputPasses = { count: 0 };
@@ -1158,7 +1184,7 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
     // "Run again" sends again. Null when the cut a run's words get would change it (inputWhole: a held value, a long run
     // with no whitespace), or when the scrubber would cut any of it (personClean: a run whose message held a secret-shaped
     // value offers no input back), for a withheld run, and for one whose launch holds no input object.
-    input: served && !unshown && isObject(launch?.input) && inputWhole(store, runId, launch?.input, values, run.since) && (await personClean(store, runId, launch?.input, run.since)) ? launch?.input : null,
+    input: served && !unshown && isObject(launch?.input) && (await inputWhole(store, runId, launch?.input, values, run.since)) && (await personClean(store, runId, launch?.input, run.since)) ? launch?.input : null,
     file_ids: [...(launch?.files ?? [])],
     place: launch?.place ?? { mode: "runner" },
     // The runner holding the run now, when one does (a running run with a live claim): its id, the claim's count (up one each

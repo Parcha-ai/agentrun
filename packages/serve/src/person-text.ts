@@ -9,7 +9,9 @@
 // store keeps it so, and a run made before reads cut.
 import { createHash } from "node:crypto";
 import { MIN_SECRET } from "./redact/secrets.js";
-import { SCRUB_RULES, scrub } from "./secret-cut.js";
+import { countOf } from "./first-read.js";
+import { countOffLoop, FIRST_READ_CHARS, FirstReadUnserved } from "./first-read-pool.js";
+import { SCRUB_RULES } from "./secret-cut.js";
 import { decodedTimes, VIEW_DEPTH } from "./secret-rules.js";
 import { servedSince } from "./store-reads/journal.js";
 import type { Command, Store } from "./store/store.js";
@@ -68,7 +70,9 @@ const counted: Count = (text) => {
   const digest = digestOf(text);
   const kept = counts.get(digest);
   if (kept) return kept;
-  const count = scrub(text, { mode: "count" }).then(({ cuts, blocked }) => ({ cuts: cuts.map(({ kind, start, end }) => ({ kind, start, end })), blocked }));
+  // A long text is counted in the first-read worker (first-read-pool.ts), so its count holds no other request; its
+  // refusal rejects (FirstReadUnserved), and is never kept, as a count that threw.
+  const count = text.length >= FIRST_READ_CHARS ? countOffLoop(text) : countOf(text);
   counts.set(digest, count);
   count.catch(() => {
     if (counts.get(digest) === count) counts.delete(digest);
@@ -109,7 +113,10 @@ export async function saidOf(text: string, count: Count = counted): Promise<stri
   let found: Awaited<ReturnType<Count>>;
   try {
     found = await count(text);
-  } catch {
+  } catch (error) {
+    // A count the first-read worker refused (its deadline, its failure) says nothing of this text: its caller holds it
+    // whole for one read and keeps nothing (personSaid), so the next read counts it again.
+    if (error instanceof FirstReadUnserved) throw error;
     return [text];
   }
   if (found.blocked) return [text];
@@ -181,11 +188,20 @@ export async function personSaid(store: Keyed, runId: string, texts: readonly st
   const kept = heldByStore.get(at)?.get(runId);
   if (kept?.key === key) return kept.values;
   const byText = new Map<string, readonly string[]>();
+  // Texts whose count the first-read worker refused: each held whole for this read (fails closed), none kept.
+  const unserved: string[] = [];
   for (const text of [...texts, ...((await imported?.()) ?? [])]) {
     const digest = digestOf(text);
-    if (!byText.has(digest)) byText.set(digest, kept?.byText.get(digest) ?? (await saidOf(text)));
+    if (byText.has(digest)) continue;
+    try {
+      byText.set(digest, kept?.byText.get(digest) ?? (await saidOf(text)));
+    } catch (error) {
+      if (!(error instanceof FirstReadUnserved)) throw error;
+      unserved.push(text);
+    }
   }
-  const held = [...new Set([...byText.values()].flat())];
+  const held = [...new Set([...[...byText.values()].flat(), ...unserved])];
+  if (unserved.length > 0) return held;
   const bytes = bytesOf([key, ...held, ...byText.keys(), ...[...byText.values()].flat()]);
   if (servedSince(store as Store) === since) keep(heldByStore, at, runId, { key, values: held, byText, bytes });
   return held;
@@ -234,7 +250,8 @@ async function cleanOnce(input: unknown): Promise<boolean> {
     try {
       const count = await counted(text);
       if (count.cuts.length > 0 || count.blocked) return false;
-    } catch {
+    } catch (error) {
+      if (error instanceof FirstReadUnserved) throw error;
       return false;
     }
   }
@@ -250,7 +267,14 @@ export async function personClean(store: Keyed, runId: string, input: unknown, s
   const at = keyOf(store);
   const kept = cleanByStore.get(at)?.get(runId);
   if (kept?.key === key) return kept.clean;
-  const clean = await cleanOnce(input);
+  let clean: boolean;
+  try {
+    clean = await cleanOnce(input);
+  } catch (error) {
+    // A count the first-read worker refused: the input is withheld for this read alone, and nothing is kept.
+    if (error instanceof FirstReadUnserved) return false;
+    throw error;
+  }
   if (servedSince(store as Store) === since) keep(cleanByStore, at, runId, { key, clean, bytes: bytesOf([key]) });
   return clean;
 }

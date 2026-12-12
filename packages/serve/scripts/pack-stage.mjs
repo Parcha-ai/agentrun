@@ -31,6 +31,7 @@ export const ENTRIES = {
   "cut-worker": "serveFile",
   "export-worker": "serveFile",
   "feed/parse-worker": "serveFile",
+  "first-read-worker": "serveFile",
   "import-worker": "serveFile",
   "learn/dry-run-worker": "serveFile",
   "pattern-worker": "serveFile",
