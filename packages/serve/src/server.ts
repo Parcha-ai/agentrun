@@ -72,7 +72,7 @@ import type { ListedModels, PricedModels } from "@parcha/agentrun-decisions";
 import { DECISION_ADAPTER, type DecisionOffer, decisionsOf, FAUX_JEV_ENV, FAUX_OPENROUTER_ENV, FAUX_PARALLEL_ENV, fauxFetch } from "./decisions.js";
 import { FAUX_EXA_ENV, FAUX_FIRECRAWL_ENV, FAUX_FIRECRAWL_KEYED_ENV, FAUX_WEB_ENV, fetchOptions, withHeld } from "./web-run.js";
 import { FAUX_MONID_ENV, MONID_KEY_ENV, monidReads, pinMonid, PRICED_BY_USAGE } from "./monid.js";
-import { FAUX_BROWSER_ENV, grantedTools, NODE_TOOLS, shellTools, toolingOf, toolOf, toolsView } from "./tools.js";
+import { FAUX_BROWSER_ENV, grantedTools, NODE_TOOLS, shellTools, toolOf, toolsView } from "./tools.js";
 import { ApiError, type InputIssue, invalid, sentence, unsupported } from "./errors.js";
 import { falModelOptions } from "./fal-catalog.js";
 import { falEstimating, publicMedia } from "./fal-price.js";
@@ -137,9 +137,10 @@ import { durationMs, logLine, requestLevel } from "./print.js";
 import { stepMarks, stepNow } from "./step-marks.js";
 import { type RunMoment, type State, type Status } from "./run-view.js";
 import { cursorOf, limitOf, nextCursor } from "./routes/pagination.js";
+import { agentReadRoutes } from "./routes/agents.js";
 import { runCommandRoutes } from "./routes/run-commands.js";
 import { runListRoutes } from "./routes/run-list.js";
-import { archivedParam, type ReadSources, runReadRoutes } from "./routes/run-read.js";
+import { type ReadSources, runReadRoutes } from "./routes/run-read.js";
 import { MAX_WAIT_MS, PAGE_ROWS, runTimelineRoute } from "./routes/run-timeline.js";
 import { usageRoute } from "./routes/usage.js";
 import { harnessBehind, keepPresence, messageFieldsKnown, offersRunnersRun, type Presence, refusedEnd, refuseRunToolDeniesWhileEarlierRunner, runnersRefused, runToolDeniesKnown } from "./runner/presence.js";
@@ -267,7 +268,7 @@ import { shownTrigger, TRIGGER_ADAPTERS } from "./trigger-adapters.js";
 import { SEALED_FIELD, SEALED_MASK } from "./trigger-composio.js";
 import { webhook } from "./trigger-webhook.js";
 import { SCHEME_NAMES } from "./trigger-signatures.js";
-import { permissionFrom, pinnedEffect, toolEffect } from "./tool-gate.js";
+import { permissionFrom } from "./tool-gate.js";
 import { mcpNameOf as mcpToolOf, mcpToolName } from "./tool-names.js";
 import { CATCHUP_WINDOW_S, FAILURES_TO_PAUSE, HISTORY_KEPT, MIN_EVERY_S, RELEASE_WORDS_MAX, SOURCE_KINDS, TARGET_KINDS, type TriggerClock, Triggers } from "./triggers.js";
 import { LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_URL_ENV, type LaunchHook } from "./trigger-launch-hook.js";
@@ -281,7 +282,7 @@ import { typeOf } from "./file-types.js";
 import { GITHUB_HOSTS, IMPORT_LIMITS } from "./template-source.js";
 import { externalIssues, inputIssuesOf, runRevisionSelector, workflowInputIssues } from "./routes/run-input.js";
 import { checkDefinitionBody, DEFAULT_INPUT_SCHEMA, type DefinitionBody, definitionBodyIssues, ID, IDEMPOTENCY_TTL_S, inputIssues, inputSchemaOf, isObject, type Json, runIdIssues, stable, unknownFields } from "./validate.js";
-import { agentTools, BROWSER_VENDOR_IDS, browserKeyRow, webKeyRow, DEFAULT_BROWSER_VENDOR, isUnavailable, keptVendor, loadToolSettings, type Plane, recheckPlane, settingsIssues, type ToolSettingsMap, whyUnavailable, withDefaults } from "./tool-plane.js";
+import { BROWSER_VENDOR_IDS, browserKeyRow, webKeyRow, DEFAULT_BROWSER_VENDOR, isUnavailable, keptVendor, loadToolSettings, type Plane, recheckPlane, settingsIssues, type ToolSettingsMap, whyUnavailable, withDefaults } from "./tool-plane.js";
 import { wakeAnsweredBySetting } from "./settings-wake.js";
 import { toolSettingsOverStore } from "./tool-settings-store.js";
 import { readApprovers, writeApprovers } from "./server-approvers.js";
@@ -2695,7 +2696,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     create: (body: DefinitionBody, check?: SaveCheck, fresh?: { place: RevisionPlace; tools: readonly string[] }, template?: TemplatePackage) =>
       createAgent(store, body, { ...(check ? { check } : {}), ...(fresh ? { fresh } : {}), ...(template ? { template } : {}), ...scopeOf() }),
     commit: (entry: AgentEntry, body: DefinitionBody, options: { ifCurrent?: string | null; check?: SaveCheck; prepare?: SavePrepare; contract?: boolean; template?: TemplatePackage; fromPackage?: boolean; inTurn?: InTurn } = {}) => commitAgent(store, entry, body, options),
-    revisions: (id: string) => agentRevisions(store, id),
     revision: (agentId: string, revisionId: string) => agentRevision(store, agentId, revisionId),
     setCurrent: (entry: AgentEntry, revisionId: string) => setCurrentRevision(store, entry, revisionId),
     setArchived: (kind: "agent" | "run", id: string, archived: boolean) => (kind === "agent" ? setAgentArchived(store, id, archived) : archiveRun(store, id, archived)),
@@ -5696,6 +5696,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     return issues;
   }
 
+  const agentReads = agentReadRoutes({
+    store, list: agents.list, agentRevisions, revisionView, settings,
+    getEnv: () => env, getCaps: () => caps, needAgent, linkOrigin,
+    agentExtra, metaSeen, shellOfRevision, runBlockersOf, send,
+  });
   const { runRead, getRun, getRunGraph } = runReadRoutes({
     readSources, keptAnswers, ctx, learning, learningShown, runReadDepsFor, needRun,
     graphOf: (id) => runGraphView(store, id, runReadsDeps),
@@ -6484,33 +6489,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         });
         return send(res, answer.status, answer.body, answer.headers);
       }
-      case "listAgents": {
-        const limit = limitOf(url.searchParams.get("limit"));
-        const offset = cursorOf(url.searchParams.get("cursor"));
-        const archived = archivedParam(url);
-        const all = await agents.list({ archived });
-        return send(res, 200, { agents: await Promise.all(all.slice(offset, offset + limit).map(async (entry) => agentView(entry, linkOrigin(req), await agentExtra(entry)))), next_cursor: nextCursor(offset + limit, all.length) });
-      }
-      case "getAgent": {
-        const entry = await needAgent(id);
-        // The tools its current revision grants, as capabilities list them, each with its provider for this agent.
-        // A tool of bash's family the agent's computer gives no shell for reads unavailable (runShellOf).
-        const revision = entry.revision as unknown as Revision | undefined;
-        const tooling = revision ? await toolingOf(revision) : undefined;
-        // An MCP tool's effect, what "allow reads" reads: as the revision's pin marks it (pinnedEffect), the marks its runs
-        // read. A revision saved before pins were made at save holds none until its first run, which pins its saved
-        // server's listing then (pinFirst): so until then, that listing now (mcp-servers-store.ts).
-        const pin = (revision as { mcpPin?: McpPin | null } | undefined)?.mcpPin ?? undefined;
-        const listed = !pin && tooling?.tools.some((name) => mcpToolOf(name)) ? new Map([...metaSeen()].map(([name, meta]) => [name, meta.tools])) : undefined;
-        const effectOf = (name: string) => {
-          if (pin) return pinnedEffect(pin, name);
-          const parsed = mcpToolOf(name);
-          const tool = parsed && listed?.get(parsed.server)?.find((one) => one.name === parsed.tool);
-          return tool ? toolEffect(tool.annotations) : undefined;
-        };
-        const tools = revision && tooling ? agentTools(env, settings.get(), tooling, caps.tools.map((tool) => tool.name), await shellOfRevision(revision), effectOf) : [];
-        return send(res, 200, { ...agentView(entry, linkOrigin(req), await agentExtra(entry)), tools, run_blockers: await runBlockersOf(entry) }, { etag: etagOf(entry) });
-      }
+      case "listAgents":
+        return await agentReads.listAgents(req, res, url);
+      case "getAgent":
+        return await agentReads.getAgent(req, res, id);
       case "updateDefinition": {
         const entry = await needAgent(id);
         const match = req.headers["if-match"];
@@ -6541,24 +6523,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const { entry: edited, warnings } = await reviseAgentOf(entry, contract ? { definition: body } : body, { contract, ...(match === undefined ? {} : { ifCurrent: entry.revision?.id ?? null }) });
         return send(res, 200, { ...agentView(edited, linkOrigin(req), await agentExtra(edited)), warnings }, { etag: etagOf(edited) });
       }
-      case "listRevisions": {
-        const entry = await needAgent(id);
-        const limit = limitOf(url.searchParams.get("limit"));
-        const offset = cursorOf(url.searchParams.get("cursor"));
-        const all = await agents.revisions(id);
-        // agentRevisions already carries each row's version and current flag; revisionView builds the v2 shape from it.
-        const page = all.slice(offset, offset + limit).map((row) => revisionView(entry.agent, row));
-        return send(res, 200, { revisions: page, next_cursor: nextCursor(offset + limit, all.length) });
-      }
-      case "getRevisionSkills": {
-        // Only the named revision is needed: the full agent view and numbered history load every skill bundle.
-        if (!ID.test(id) || !await store.agents.get(id)) throw new ApiError("not_found", `no agent ${id}`);
-        const selected = await store.agents.revision(decodeURIComponent(second!));
-        if (!selected || selected.agentId !== id) throw new ApiError("not_found", "no such revision for this agent");
-        // The complete immutable file map is needed before replacing skills in a definition edit. Native discovery
-        // metadata is separate: this read never follows a connection to its source machine or filesystem.
-        return send(res, 200, { revision: selected.id, skills: selected.skills ?? {} });
-      }
+      case "listRevisions":
+        return await agentReads.listRevisions(res, url, id);
+      case "getRevisionSkills":
+        return await agentReads.getRevisionSkills(res, id, second);
       case "getAgentPackage": {
         const entry = await needAgent(id);
         const { agent, revision } = entry;
