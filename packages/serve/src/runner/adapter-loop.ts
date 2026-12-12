@@ -23,7 +23,7 @@ import { type AdapterFacts, type AdapterSession, type AgentAdapter, type BeforeR
 import type { KernelHooks, ToolCall } from "./conformance/subject.js";
 import { allowancesNowOf, type AnswerData, type ApprovalPrice, ASK_PERSON_WAITING, type AskData, type BudgetData, type CallEndData, type CallStartData, type CallStatus, capNowOf, ceilingNowOf, endedAnswer, type EndData, keyNowOf, KINDS, MESSAGE_SENT_AGAIN, type MessageData, type RaiseData, type ToolCalls, type TurnStop, toolCalls, withdrawnAnswers } from "./journal-kinds.js";
 import { turnEndedOnAsk } from "../store-reads/journal.js";
-import { answersQuestion, holdsQuestion, questionWait } from "./wait-cause.js";
+import { createPersonWait, type PersonWait } from "./loop/person-wait.js";
 import { CAP_REFUSED, CAP_WRAPUP, COMPUTER_NOTE, PAID_CALL_REFUSED, endsTurn, type EntryLike, HOST_PHASE, MESSAGE_ORIGIN, type MessageOrigin, originMatcher, originOf, REQUEST_ENDED, REQUEST_STARTED, RUN_RESUMED } from "../timeline/index.js";
 import { raiseFollowUpId, windDownOf } from "../run-view.js";
 import { raisedAllowancesOf, runLimitsOf, type RunLimits } from "../run-limits.js";
@@ -34,7 +34,7 @@ import { type GenAiTracing, type RunTrace, serveVersion } from "../otel/tracer.j
 import { requestModel, type SpecTrace } from "../otel/genai.js";
 import { createClaimOpen } from "./loop/claim-open.js";
 import { createClaimPhase } from "./loop/claim-phase.js";
-import { createClaimTurn, firstWorkflowIn, type Served, waitForPlacement, workflowAnswer } from "./loop/claim-turn.js";
+import { createClaimTurn, firstWorkflowIn, type Placement, type Served, waitForPlacement, workflowAnswer } from "./loop/claim-turn.js";
 import { claimMcpLifetime } from "./loop/claim-mcp.js";
 import { observeTrace } from "./loop/observe.js";
 import { createTurnMessages, deferUntilRunEnd, deliveryRace, steerFailure, writesCliMessage, type TurnEnd } from "./loop/turn-messages.js";
@@ -484,16 +484,6 @@ function turnCut(): TurnCut {
       asked = new Promise<void>((resolve) => (ask = resolve));
     },
   };
-}
-
-/** A tool host's hold while the run waits in its claim on the person's answer (HostLifecycle.personWait): the person's
- *  time it holds goes with drop(), once the answer comes or the run ends or parks; `lapsed` settles, in words, when the
- *  hold can no longer stand (the cap refused more of the person's time, or what it kept is gone), and the run parks. */
-export interface PersonWait {
-  readonly lapsed: Promise<string>;
-  /** The run parked on this hold's lapse (not a lapse the answer's placement overrode): the host records why it let go. */
-  confirmed?(): void;
-  drop(): void;
 }
 
 /** A HostLifecycle and the ToolHost members that fill it: what a spec's ToolHost takes, and hands the loop. */
@@ -1337,17 +1327,14 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   let firstInputPlaced: Promise<void> | undefined;
   const turnInput = createClaimTurn(said);
   const { startSent, inputSent } = turnInput;
-  /** The tool hosts' holds while the run waits in its claim on the person's answer (HostLifecycle.personWait): dropped
-   *  once the wait is over, whichever way it ends. */
-  let waitHolds: PersonWait[] = [];
   /** The wait's own `reopen`, while it is set. */
-  let waitTurn: { sent?: Promise<void>; placed?: () => void } | undefined;
+  let waitTurn: Placement | undefined;
   /** Ends the wait in the claim at once, the run parking on its question as a lapse does, though no host's hold lapsed:
    *  set while the wait holds (waitInClaim). */
   let endWaitNow: (() => void) | undefined;
   /** The `reopen` of a CLI run parked on its question (its turn cut there: no steer reaches its idle session), while it is
    *  set: the person's answer is the claim's turn, and a trigger's message is no answer. */
-  let askReopen: { sent?: Promise<void>; placed?: () => void } | undefined;
+  let askReopen: Placement | undefined;
   const { steeredIn, tookNow, steerCli, cliSteerAnswered, rememberIdle, takeIdle, idleTurnOf, turnOfRequest, afterTurn, sendAfterTurn } = createTurnMessages({
     get gate() { return gate; },
     get context() { return context; },
@@ -1370,21 +1357,21 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     askParking = true;
     return undefined;
   };
-  /** The wait in the claim is over (an answer placed, a lapse, the run's end, park, restart or loss): its holds go. `of`:
-   *  only while it is that wait's (a wait that settles late never ends a later one). */
-  const endWait = (of?: object): void => {
-    if (of !== undefined && of !== waitTurn) return;
-    if (reopen === waitTurn) reopen = undefined;
-    waitTurn = undefined;
-    endWaitNow = undefined;
-    for (const hold of waitHolds.splice(0)) {
-      try {
-        hold.drop();
-      } catch (error) {
-        console.warn(`[runner] a tool host's person-wait hold failed to drop: ${(error as Error)?.message ?? String(error)}`);
-      }
-    }
-  };
+  const { endWait, waitInClaim } = createPersonWait({
+    options, now, said, parkingOnAsk, takeIdle, turnOfRequest,
+    get specNow() { return specNow; },
+    get session() { return session; },
+    get gate() { return gate; },
+    get root() { return root; },
+    get context() { return context; },
+    get leftForNextTurn() { return leftForNextTurn; },
+    get reopen() { return reopen; },
+    set reopen(value) { reopen = value; },
+    get waitTurn() { return waitTurn; },
+    set waitTurn(value) { waitTurn = value; },
+    get endWaitNow() { return endWaitNow; },
+    set endWaitNow(value) { endWaitNow = value; },
+  });
   /** The claim's CLI record (record: "loop"), for the end-of-run turn's answer; undefined for an adapter keeping its own. */
   let cliRecord: CliRecord | undefined;
   /** The writes of the harness's own calls (SessionIO.ownCalls) not yet settled: the run's end waits for them, so it never
@@ -3467,7 +3454,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           feedbackNow = endsRoot ? undefined : pendingFeedbackOf(foundEntries);
           if (endsRoot && !inFlight && session!.state === "idle") reopen = {};
           else if (endsRoot && !inFlight && session!.state === "new") {
-            const mine: { sent?: Promise<void>; placed?: () => void } = {};
+            const mine: Placement = {};
             firstInputPlaced = waitForPlacement(mine);
             reopen = mine;
           }
@@ -4472,120 +4459,6 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     const settled = await Promise.race([settling, new Promise<false>((resolve) => (timer = setTimeout(() => resolve(false), settleMs)))]);
     clearTimeout(timer);
     return settled ? { status: "completed" } : { status: "failed", error: `the turn did not stop at its question to the person within ${settleMs / 1000} s` };
-  }
-
-  /** The row's waiting summary of a wait in the claim, gone: its answer came by a way whose commit did not clear it. */
-  async function notWaiting(on: Harness, theGate: Gate, conversation: Conversation, callId: string): Promise<void> {
-    const cleared = theGate.expect(writesEntry(KINDS.personAsked, (data) => answersQuestion(data, callId)), { run: { summary: null } });
-    cleared.catch(() => undefined);
-    await on.commit((tx) => tx.appendEntry(conversation.id, { kind: KINDS.personAsked, data: { callId, inClaim: true, answered: true } }), context);
-    await cleared;
-  }
-
-  /** The run waits in its claim on the person's answer to its question (ask_person `callId` ended its turn) when a tool
-   *  host keeps something open for them meanwhile (HostLifecycle.personWait: the browser's session, whose live view the
-   *  person may watch or take over, and whose page the agent goes on from), as the browser's hand-over waits in the claim.
-   *  Each host's hold holds the person's time under the run's cap. The run reads input_required, waiting on the question,
-   *  from its journal as a parked one does; its claim, its session and its viewer stay. The person's message is sent as the
-   *  claim's next turn (steer, through `reopen`), the holds dropped as it is placed: the turn's end is what this gives. It
-   *  gives "lapsed" when a hold can no longer stand before the answer is placed (the cap refused more of the person's time,
-   *  or the session went), and the run parks on its question. Undefined when no host holds anything: the run parks. */
-  async function waitInClaim(on: Harness, callId: string): Promise<{ next: Promise<TurnEnd | "lapsed"> } | undefined> {
-    const holders = specNow?.lifecycle?.personWait ?? [];
-    await options.beforePersonWait?.();
-    if (!session || !gate || gate.sealed || !root) return parkingOnAsk();
-    if (!holders.length || leftForNextTurn) {
-      // Nothing to hold open, or a message of this claim is left for the run's next turn (steer), so none, the answer
-      // included, would reach the wait: the run parks, unless the answer already came, between the question's turn end
-      // and here, placed as a steer of the idle session (steer): then its turn is the next, at once, never cut by the
-      // park's seal.
-      const early = takeIdle();
-      if (early && (await early.placed)) return { next: turnOfRequest(on, root, early.requestId) };
-      return parkingOnAsk();
-    }
-    // Set before anything else: an answer sent from here is the claim's next turn, never a steer into no turn.
-    const [theSession, theGate, conversation] = [session, gate, root];
-    const mine: { sent?: Promise<void>; placed?: () => void } = {};
-    let placing: Promise<void> = waitForPlacement(mine);
-    reopen = mine;
-    waitTurn = mine;
-    // The wait as the journal has it: an earlier claim's (its start, so its bound never restarts), or none.
-    const entries = await entriesOf(theGate.journal, conversation.id, context);
-    const wait = questionWait(entries, callId);
-    // The answer already came, between the question's turn end and here, placed as a steer of the idle session (steer):
-    // its turn is the next, at once; the row's waiting summary goes.
-    const early = takeIdle();
-    if (early && (await early.placed)) {
-      endWait(mine);
-      if (wait.state === "open") await notWaiting(on, theGate, conversation, callId);
-      return { next: turnOfRequest(on, conversation, early.requestId) };
-    }
-    const since = wait.since ?? now();
-    for (const holder of holders) {
-      const hold = await Promise.resolve().then(() => holder(on, callId, since)).catch((error: unknown) => {
-        console.warn(`[runner] a tool host's person-wait failed: ${said(error)}`);
-        return undefined;
-      });
-      if (hold) waitHolds.push(hold);
-    }
-    // Nothing held, and no answer placed meanwhile: the run parks.
-    if (!waitHolds.length && !mine.sent) {
-      endWait(mine);
-      return parkingOnAsk();
-    }
-    // The wait's start, once, in the journal, with the row's waiting summary (the server tells run.needs_input by it).
-    if (wait.since === undefined && !mine.sent) {
-      const shown = theGate.expect(writesEntry(KINDS.personAsked, (data) => holdsQuestion(data, callId)), { run: { summary: ASK_PERSON_WAITING } });
-      shown.catch(() => undefined);
-      await on.commit((tx) => tx.appendEntry(conversation.id, { kind: KINDS.personAsked, data: { callId, inClaim: true, at: since } }), context);
-      await shown;
-    }
-    const next = new Promise<TurnEnd | "lapsed">((resolve, reject) => {
-      let done = false;
-      let lapsed = false;
-      /** Ended by a message left for the run's next turn (endWaitNow), no hold having lapsed. */
-      let cut = false;
-      const finish = (value: Promise<TurnEnd> | "lapsed") => {
-        if (done) return;
-        done = true;
-        if (value === "lapsed") {
-          if (lapsed) for (const hold of waitHolds) hold.confirmed?.();
-          // The run parks on its question (the turn loop's "lapsed"): the person's next message is the resume's.
-          parkingOnAsk();
-        }
-        endWait(mine);
-        resolve(value);
-      };
-      // A hold that lapses ends the wait, unless the person's answer is being placed: then the answer's turn stands.
-      for (const hold of waitHolds) void hold.lapsed.then(() => {
-        lapsed = true;
-        if (!mine.sent) finish("lapsed");
-      }, () => undefined);
-      // So does a message left for the run's next turn (steer), the same way; one left while the wait was starting ends it
-      // as soon as it holds. One left while an answer is placed (a message that waited for the run's first input is placed
-      // off the runner's delivery, so the next row can arrive meanwhile) ends it once that answer is refused: no message
-      // reaches the wait after it.
-      endWaitNow = () => {
-        cut = true;
-        if (!mine.sent) finish("lapsed");
-      };
-      if (leftForNextTurn) endWaitNow();
-      void (async () => {
-        for (;;) {
-          await placing;
-          try {
-            await mine.sent;
-            return finish(theSession.turnEnd());
-          } catch {
-            // Not placed (the steer was refused): the next message may be.
-            mine.sent = undefined;
-            placing = waitForPlacement(mine);
-            if (lapsed || cut) return finish("lapsed");
-          }
-        }
-      })().catch(reject);
-    });
-    return { next };
   }
 
   /** The session and its Harness closed behind the journal's seal: nothing they write after reaches the store. */
