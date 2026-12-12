@@ -58,7 +58,7 @@ export type CodexAttachModel = {
   /** The route's own upstream, for a model it translates onto the wire; absent, the network. */
   readonly fetch?: typeof fetch;
   /** The host's headers on every request (a gateway's spend tags). */
-  readonly headers?: Readonly<Record<string, string>>;
+  readonly headers?: Readonly<Record<string, string>>; readonly gateway?: "litellm";
 };
 
 /** A sandbox the session uses, made for it: its protocol client, and its release (it is deleted). */
@@ -589,6 +589,7 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
         ...(opts.model.price ? { price: opts.model.price as never } : {}),
         ...(opts.model.fetch ? { fetch: opts.model.fetch } : {}),
         ...(opts.model.headers ? { headers: opts.model.headers } : {}),
+        ...(opts.model.gateway ? { gateway: opts.model.gateway } : {}),
         ...(opts.redact ? { redact: opts.redact } : {}),
         ...(log ? { log: (message: string, detail?: Record<string, unknown>) => log(proxyLogLine("codex-attach model: ", message, detail)) } : {}),
       },

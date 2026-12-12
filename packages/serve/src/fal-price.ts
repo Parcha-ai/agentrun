@@ -3191,8 +3191,10 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
       return omitted ? { ...omitted, at: now(), omitted: true } : { why: `fal's price for ${endpoint} could not be read (its get_pricing ${why})` };
     };
     // get_pricing reads a price and runs no job: an error or no answer is asked once more, never kept as the price.
+    // An error its asker marks `final` (a 429 it already waited out or keeps for its Retry-After, fal-gateway.ts) is not
+    // asked again.
     let answer = await ask("get_pricing", { endpoint_id: endpoint });
-    if (!answer || answer.isError === true) answer = await ask("get_pricing", { endpoint_id: endpoint });
+    if (!answer || (answer.isError === true && answer.final !== true)) answer = await ask("get_pricing", { endpoint_id: endpoint });
     if (!answer) return unread("did not answer");
     // An error that says what it was (the gateway's status and words, fal-gateway.ts liveQuote) is named, so a refusal
     // says why the price could not be read; one that says nothing is "an error".

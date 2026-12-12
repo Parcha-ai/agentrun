@@ -337,6 +337,7 @@ own) and an `execute_tool {tool}` span per tool call. Every span says which agen
 | --- | --- |
 | `gen_ai.agent.name` | The agent's name as you gave it (`billing-helper`). An agent with no name has none, never the harness in its place, and its span is `invoke_agent` alone. |
 | `gen_ai.agent.id` | The agent's id, the one its API routes take. |
+| `agentrun.caller` | Who the run was started for, as its launch keeps it ([Workspaces](#workspaces)): `token:<id>` for a server token, `token:<id>/<name>` for the person a backend names in `AgentRun-Caller` on one (`token:default/user:1234`), `key:<id>` for a key made in the console, `trigger:<id>` for a trigger's run. Ids alone, never a credential; it goes through the runner's redactor all the same. A run with no caller (one started before callers were kept, or by the server itself) has none. The conventions have no attribute for it. |
 | `agentrun.harness` | The harness that ran it (`pi`, `claude-agent`, `codex`); `workflow` for a workflow's run; a backend SDK run's runtime (`claude-agent-sdk`, `codex-sdk`, `eve`, `external`, `claude-code-cli`, `codex-cli`) and a native job's (`claude-code`, `codex`), as the stats file them. The conventions have no attribute for it. |
 | `gen_ai.conversation.id`, `agentrun.run.id`, `session.id` | The run's id. |
 | `gen_ai.operation.name` | `invoke_agent`, `chat` or `execute_tool`. |
@@ -1386,10 +1387,14 @@ of its own, so the jail holds Claude Code only where the host gives tier A. Unde
 `pane_isolation: none` with why. Claude Code's environment is still only its setup's names there, its network is held
 by the network-only jail (above), but an `@path` in a prompt reads that file on the server.
 
-An agy pane (`pane: "agy"`) is for a single-user server, or one whose users trust each other, on every host: agy runs
-unconfined everywhere. It starts no terminal UI without its language server, which listens on a loopback port, and the
-jail takes no listening socket, so the server's log says `pane_isolation: none` with that reason wherever the jail would
-otherwise hold, and `network: open`: the network-only jail takes no listening socket either. agy runs as the server's user. Its environment is still only its setup's names, its home and settings
+An agy pane (`pane: "agy"`) is for a single-user server, or one whose users trust each other, on every host: agy's
+files are unconfined everywhere. It starts no terminal UI without its language server, which listens on two loopback
+ports, and the jail at a tier takes no listening socket, so the server's log says `pane_isolation: none` with that
+reason wherever the jail would otherwise hold. Its network is held by the network-only jail, as above, where the host
+gives it: the jail makes the language server's two listening sockets itself (`--listen 2`), on loopback, and each
+takes a connection from no peer (a TCP-MD5 key nobody holds), so nothing on the server can reach them. That also needs
+a kernel with TCP-MD5 (`CONFIG_TCP_MD5SIG`); where it's missing, the log says `network: open` with the jail's words.
+agy runs as the server's user. Its environment is still only its setup's names, its home and settings
 are written fresh for the pane, and its commands run in the sandbox, but its file reads are not confined: its `@` file
 picker lists the server's folders to the person at the keyboard. On a server that serves others (a public URL, an
 address that is not loopback, more than one caller), agy is off with OpenCode, Goose and Cursor unless
@@ -2167,7 +2172,11 @@ model with no price set that the catalog does not list in any form; null while `
   answer's uncached input as cache writes on OpenAI's Responses API, as a LiteLLM proxy whose deployments set
   `cache_creation_input_token_cost` does while the usage it streams back reports no writes: such an answer's uncached input
   is then priced at the model's cache-write price where that is above its input price (gpt-6-sol: $2.50 against $2). Unset,
-  an answer is priced as its usage reports it. With no price set, a model id pi-ai's catalog knows (`gpt-6-luna`, say)
+  an answer is priced as its usage reports it. `AGENT_MODEL_GATEWAY_KIND=litellm` says the gateway is LiteLLM, which writes no
+  record of a stream its client stopped: a stopped request on it then counts the tokens seen of it, not the stop's
+  allowance, a stop before the first token included (its input counted by the provider through the gateway where the wire
+  can, else its byte bound). Unset, only a response's own LiteLLM call id says so, and a stop before the first token keeps
+  its bound. With no price set, a model id pi-ai's catalog knows (`gpt-6-luna`, say)
   takes the catalog's list price; one it lists only with its version's separators written the other way (a gateway's
   `gpt-6-1-terra` for the catalog's `gpt-6.1-terra`, `claude-haiku-5.5` for `claude-haiku-5-5`) takes that entry's price,
   only when every entry of that form lists one price (else none), and the id sent to the gateway stays as named; any

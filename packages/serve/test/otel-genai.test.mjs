@@ -94,8 +94,10 @@ const TWO_REQUESTS = [
 ];
 
 /** The run's route as its spec's trace names it: its own model, and the route the second request's model is its own on;
- *  and its agent, as the spec reads it from the store (stores() makes agent-1, "Agent one"). */
-const TRACE = { provider: "openrouter", serverAddress: "openrouter.ai", model: "anthropic/claude-sonnet-4.5", routes: new Map([["second", { model: "openai/gpt-5" }]]), agent: { id: "agent-1", name: "Agent one" } };
+ *  its agent, as the spec reads it from the store (stores() makes agent-1, "Agent one"); and its caller, as its launch
+ *  holds it: server token `host`, sent for the person a backend names `person-1` (run-caller.ts tokenCaller). */
+const CALLER = "token:host/person-1";
+const TRACE = { provider: "openrouter", serverAddress: "openrouter.ai", model: "anthropic/claude-sonnet-4.5", routes: new Map([["second", { model: "openai/gpt-5" }]]), agent: { id: "agent-1", name: "Agent one" }, caller: CALLER };
 
 /** One run of the stand-in, traced into memory: its spans, the run's row, and the trace's log lines after the one its
  *  start says (`[otel] tracing is on`, asserted in otel-agent-name.test.mjs). `redact`: the runner's redactor; `extra`:
@@ -174,6 +176,31 @@ test("golden: a run's trace is invoke_agent over its two chat spans and its tool
   const version = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
   assert.equal(spans[0].resource.attributes["service.name"], "agentrun");
   assert.equal(spans[0].resource.attributes["service.version"], version);
+});
+
+test("a run's caller is on every span of its trace (agentrun.caller: the run's own invoke_agent, each chat, each execute_tool), as its launch holds it; a run with no caller has the attribute on none, and nothing else of its trace changes", async (t) => {
+  const { spans } = await tracedRun(t);
+  assert.deepEqual([...new Set(spans.map((span) => span.attributes["gen_ai.operation.name"]))].sort(), ["chat", "execute_tool", "invoke_agent"]);
+  for (const span of spans) assert.equal(span.attributes["agentrun.caller"], CALLER, `${span.name} names the run's caller`);
+  const { caller: _caller, ...uncalled } = TRACE;
+  const { spans: none, row } = await tracedRun(t, { trace: uncalled });
+  assert.equal(row.state, "ended", `the run ended: ${JSON.stringify(row)}`);
+  assert.equal(none.length, spans.length, "the same spans");
+  for (const span of none) assert.equal(Object.hasOwn(span.attributes, "agentrun.caller"), false, `${span.name} names no caller: ${JSON.stringify(span.attributes)}`);
+  const without = (tree) => tree.map(({ attributes, children, ...rest }) => ({ ...rest, attributes: Object.fromEntries(Object.entries(attributes).filter(([key]) => key !== "agentrun.caller")), children: without(children) }));
+  assert.deepEqual(treeOf(none), without(JSON.parse(readFileSync(GOLDEN, "utf8"))), "past the caller, the golden trace");
+});
+
+test("a run's caller goes through the runner's redactor and the secret shapes, as an agent's name does, and is never cut short: a backend's longest name (128 characters) is whole on the span", async (t) => {
+  const held = `held-${"secret"}-value-0452`;
+  const longest = `token:host/${"p".repeat(128)}`;
+  const { spans } = await tracedRun(t, { redact: secretRedactor([held]), trace: { ...TRACE, caller: longest } });
+  for (const span of spans) assert.equal(span.attributes["agentrun.caller"], longest, `${span.name}: the whole caller`);
+  const { spans: cut } = await tracedRun(t, { redact: secretRedactor([held]), trace: { ...TRACE, caller: `token:host/${held}` } });
+  for (const span of cut) assert.equal(span.attributes["agentrun.caller"], "token:host/[redacted]", `${span.name}: a held value is cut`);
+  const shaped = `ghp_${"a1B2".repeat(9)}`;
+  const { spans: shapes } = await tracedRun(t, { trace: { ...TRACE, caller: `token:host/${shaped}` } });
+  for (const span of shapes) assert.equal(span.attributes["agentrun.caller"], "token:host/[redacted]", `${span.name}: a key's shape is cut whatever the runner holds`);
 });
 
 test("golden: gen_ai.usage.input_tokens is the inclusive input (input + cache read + cache write) on each chat span, never the raw one", async (t) => {
