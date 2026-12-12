@@ -45,7 +45,8 @@
  * does, each a nested call under an id of Codex's own (`exec-<uuid>`) whose
  * `DynamicToolCall` completion line is written as it answers, then the exec's
  * output (under Codex's "Script completed" header, each call's outcome, as JSON), or an `{ "answer" }` entry's text in its place, as Codex
- * answers an exec itself when its code-mode host is off or could not be started. An answer that ends
+ * answers an exec itself when its code-mode host is off or could not be started; a `{ "hang": true }` entry leaves the
+ * exec unanswered, as a code-mode host gone quiet does, until `turn/interrupt`. An answer that ends
  * `response.incomplete` is a stream error retried after a backoff, as
  * Codex 0.164's is ("Incomplete response returned, reason: ...").
  *
@@ -319,7 +320,7 @@ async function modelTurn(turnId) {
       continue;
     }
     if (execs.length) {
-      for (const exec of execs) await runScript(turnId, exec);
+      for (const exec of execs) if ((await runScript(turnId, exec)) === INTERRUPTED) return INTERRUPTED;
       continue;
     }
     piece('');
@@ -346,6 +347,11 @@ async function runScript(turnId, exec) {
   // An `{ answer }` entry: once its calls are answered, the exec's output is that text alone, as Codex's own answer is when
   // it could not hand the script to its code-mode host ("code-mode host is disabled", "failed to spawn code-mode host …").
   const answered = script.find((entry) => typeof entry?.answer === 'string')?.answer;
+  // A `{ hang: true }` entry: the exec is never answered, as a code-mode host gone quiet leaves it, until the turn is interrupted.
+  if (script.some((entry) => entry?.hang === true)) {
+    while (!active?.interrupted) await sleep(20);
+    return INTERRUPTED;
+  }
   script = script.filter((entry) => typeof entry?.throw !== 'string' && typeof entry?.answer !== 'string');
   const outcomes = await Promise.allSettled(script.map(async ({ tool, args }) => {
     const callId = `exec-${randomUUID()}`;

@@ -291,7 +291,12 @@ async function turn({ model, script, run, waitOn, backlog, execId = 'call_exec_1
     running.now += 1;
     running.peak = Math.max(running.peak, running.now);
     try {
-      if (args.q === 'slow') await new Promise((r) => setTimeout(r, SLOW_MS));
+      // A call that runs past the host's allowed silence: on the run's clock, which the call moves once the drive has read
+      // its exec's line (its rollout tail polls every 100 ms), never in real time.
+      if (args.q === 'slow') {
+        await new Promise((r) => setTimeout(r, 1_000));
+        run.clock.advance(SLOW_MS);
+      }
       if (String(args.q).startsWith('tick')) await new Promise((r) => setTimeout(r, TICK_MS));
       if (String(args.q).startsWith('par')) await new Promise((r) => setTimeout(r, PAR_MS));
       if (backlog && ran.length >= backlog.after) {
@@ -441,10 +446,43 @@ function completed(r) {
   assert.equal(r.error, undefined);
 }
 
+/** A clock the test moves (the adapter's `clock`, which times the host's silence): it stands still between `advance`s, and a
+ *  timer fires only when one takes the clock to its time. `armed()` resolves once a timer waits on it. */
+function manualClock() {
+  let now = Date.now();
+  const timers = new Set();
+  let waiting = Promise.withResolvers();
+  const clock = {
+    now: () => now,
+    setTimeout(fire, ms) {
+      const timer = { fire, at: clock.now() + ms };
+      timers.add(timer);
+      waiting.resolve();
+      return timer;
+    },
+    clearTimeout(timer) {
+      timers.delete(timer);
+      if (!timers.size) waiting = Promise.withResolvers();
+    },
+    armed: () => waiting.promise,
+    pending: () => timers.size,
+    advance(ms) {
+      now += ms;
+      for (const timer of [...timers]) {
+        if (timer.at > clock.now() || !timers.delete(timer)) continue;
+        if (!timers.size) waiting = Promise.withResolvers();
+        timer.fire();
+      }
+    },
+  };
+  return clock;
+}
+
 const LOOKUP_JS = 'text(JSON.stringify(await tools.lookup({ q: "x" })));';
 /** A script's progress: `n` notify()s, `ms` apart. */
 const NOTIFY_JS = (n, ms) => `for (let i = 1; i <= ${n}; i++) { notify(\`Read \${i}/${n} threads\`); await new Promise((r) => setTimeout(r, ${ms})); }`;
-/** How long the tool takes when asked for "slow": past the silence the host is allowed (code-mode.ts HOST_SILENCE_MS). */
+/** How long the tool takes when asked for "slow", on the run's clock: past the silence the host is allowed (code-mode.ts
+ *  HOST_SILENCE_MS). */
 const SLOW_MS = HOST_SILENCE_MS + 3_000;
 /** A `tick` lookup's time: a short call, many of which a script queues at once. */
 const TICK_MS = 150;
@@ -455,7 +493,7 @@ const QUICK_YIELD_JS = `// @exec: {"yield_time_ms": 1000}\n${LOOKUP_JS}`;
 const real = () => binDir(`real-${++dirs}`, 'real');
 let dirs = 0;
 
-// The live groups run side by side: the quiet hosts and the slow call each take over a minute.
+// The live groups run side by side: the hosts Codex itself gives up on each take up to a minute.
 describe('live', { concurrency: true }, () => {
   describe('the real code-mode host runs the script: each turn completes', { concurrency: true }, () => {
     test('control: exec runs the tool', { skip, timeout: 120_000 }, async () => {
@@ -595,8 +633,14 @@ describe('live', { concurrency: true }, () => {
         assert.ok((r.told[0] ?? '').startsWith('Script completed\n') && r.told[0].endsWith(printed), r.told[0]);
       }
     });
-    test("control: a script that runs past the host's allowed silence, inside the yield it asked for, completes", { skip, timeout: 120_000 + SLOW_MS }, async () => {
-      const r = await turn({ model: 'gpt-6-sol', script: `// @exec: {"yield_time_ms": ${SLOW_MS + 30_000}}\nawait new Promise((r) => setTimeout(r, ${SLOW_MS}));\ntext("late");`, run: real() });
+    // The script runs a few seconds of real time; the adapter's clock is moved past the host's allowed silence while it does.
+    test("control: a script that runs past the host's allowed silence, inside the yield it asked for, completes", { skip, timeout: 120_000 }, async () => {
+      const clock = manualClock();
+      const ending = turn({ model: 'gpt-6-sol', script: `// @exec: {"yield_time_ms": ${SLOW_MS + 30_000}}\nawait new Promise((r) => setTimeout(r, 5_000));\ntext("late");`, run: { ...real(), clock } });
+      await clock.armed();
+      clock.advance(SLOW_MS);
+      assert.equal(clock.pending(), 1, "setup: the adapter timed the host's silence while the script ran, and the clock passed HOST_SILENCE_MS");
+      const r = await ending;
       completed(r);
       assert.match(r.told[0] ?? '', /^Script completed\n/);
     });
@@ -642,11 +686,14 @@ describe('live', { concurrency: true }, () => {
   const NO_STATUS = /Codex answered it with no script status: \S/;
   /** The host's words first, as it said them on its stderr, then Codex's answer. */
   const saidFirst = (words) => new RegExp(`^codex-code-mode-host did not run the model's script: the host said ${JSON.stringify(words).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}; Codex answered it with no script status: \\S`);
-  /** Codex's own answer to a host that went quiet with the script in it (0.174.0): no script status, and its timeout. Its
-   *  timeout (about 60 s) and the adapter's silence check (HOST_SILENCE_MS past the script's yield, 61 s here) end the
-   *  same turn a second apart, so on a loaded machine the adapter's may come first: either fails the turn, naming the
-   *  host (measured: one of the four quiet hosts, in a few runs of the whole suite four files at a time). */
-  const TIMED_OUT = /Codex answered it with no script status: gRPC code-mode host timed out waiting for execution (outcome )?response$|the host left it unanswered for 6\d s$/;
+  /** A stand-in that goes quiet in `mode`'s way with the script in it, and says so in its row's file ($QUIET). Its row's clock
+   *  is moved from there, past the adapter's silence check (HOST_SILENCE_MS past the script's 1 s yield), so the check ends
+   *  the turn seconds in, never Codex's own timeout (0.174.0: about a minute of real time; its words are in UNRUN). */
+  const quietStandIn = (mode) => ({ sh: `STAND_IN_QUIET="$QUIET" exec "${process.execPath}" "${STAND_IN_HOST}" ${mode}`, script: QUICK_YIELD_JS, quiet: true });
+  /** The adapter's words for the host's silence: 61 s on its clock, the yield and HOST_SILENCE_MS. */
+  const SILENT = new RegExp(`^codex-code-mode-host did not run the model's script: the host left it unanswered for ${Math.round((1_000 + HOST_SILENCE_MS) / 1000)} s$`);
+  /** A host Codex itself gives up on, on its own clock (real time, which no clock of the adapter's moves): its row waits it out. */
+  const codexTimesOut = (host) => ({ ...host, waits: 'codex' });
   const BROKEN = [
     // The host does not start.
     ['no host binary beside Codex', undefined, NO_STATUS],
@@ -662,9 +709,9 @@ describe('live', { concurrency: true }, () => {
     ['a host whose interpreter is missing', sh('exec /nonexistent/interp'), NO_STATUS],
     ['a host that floods its stderr, then exits 1', sh('head -c 2000000 /dev/zero | tr "\\0" x >&2\nexit 1'), NO_STATUS],
     ['a host that closes its stdout at start and stays up', sh('exec 1>&-\nexec sleep 600'), NO_STATUS],
-    ['a host that closes its stdin at start and stays up', sh('exec 0<&-\nexec sleep 600'), NO_STATUS],
+    ['a host that closes its stdin at start and stays up', codexTimesOut(sh('exec 0<&-\nexec sleep 600')), NO_STATUS],
     ['a host that answers bytes that are not the protocol', sh('printf "not-the-protocol"\ncat >/dev/null'), NO_STATUS],
-    ["a host that never answers, past Codex's handshake timeout", sh('exec sleep 600'), NO_STATUS],
+    ["a host that never answers, past Codex's handshake timeout", codexTimesOut(sh('exec sleep 600')), NO_STATUS],
     // The host goes wrong at a step of the protocol (gRPC on its stdin and stdout: an HTTP/2 connection, the session's
     // OpenSession stream, then each script's Execute stream).
     ['a host that serves no code-mode service', standIn('open-unimplemented'), NO_STATUS],
@@ -674,7 +721,7 @@ describe('live', { concurrency: true }, () => {
     ['a host that exits 0 as the session opens', standIn('open-exit0'), NO_STATUS],
     ['a host that exits 1 as the session opens', standIn('open-exit1'), NO_STATUS],
     // Codex waits a while for the session to open, then gives up on its own and answers the exec in its words.
-    ['a host that never opens the session', { ...standIn('open-hang'), script: QUICK_YIELD_JS }, NO_STATUS],
+    ['a host that never opens the session', codexTimesOut({ ...standIn('open-hang'), script: QUICK_YIELD_JS }), NO_STATUS],
     ['a host that exits 0 after it opened the session', standIn('opened-exit0'), NO_STATUS],
     ['a host that exits 1 after it opened the session', standIn('opened-exit1'), NO_STATUS],
     ['a host that refuses the script', standIn('execute-error'), NO_STATUS],
@@ -695,22 +742,35 @@ describe('live', { concurrency: true }, () => {
     ['the real host, out of memory while the wait is on a yielded script that notified its progress', realHost('ulimit -v 3000000\nexec "$REAL_HOST"', { script: `// @exec: {"yield_time_ms": 300}\n${NOTIFY_JS(5, 200)}\nnotify("Script completed\\nWall time 0.0 seconds\\nOutput:\\n");\n${OOM}`, waitOn: { yield_time_ms: 10_000 } }), NO_STATUS],
     ['the real host, out of memory while the wait is on a yielded script that printed a status header of its own', realHost('ulimit -v 3000000\nexec "$REAL_HOST"', { script: `// @exec: {"yield_time_ms": 300}\n${SPOOF}\nawait new Promise((r) => setTimeout(r, 1500));\n${OOM}`, waitOn: { yield_time_ms: 10_000 } }), NO_STATUS],
     // The host goes quiet once the session is open. Codex 0.164.0 waited on it without end (the adapter's own silence check,
-    // HOST_SILENCE_MS past the script's yield, ended the turn); Codex 0.174.0 gives up on its own first, about a minute in,
-    // and answers the exec in its words.
-    ['a host that opens the session, then never answers the script', { ...standIn('opened-hang'), script: QUICK_YIELD_JS }, TIMED_OUT],
-    ['a host that opens the session, then closes its stdout and stays up', { ...standIn('opened-closeout'), script: QUICK_YIELD_JS }, TIMED_OUT],
-    ['a host that opens the session with no limits, then never answers the script', { ...standIn('nolimits-hang'), script: QUICK_YIELD_JS }, TIMED_OUT],
-    ['a host that starts the script, then goes quiet', { ...standIn('started-hang'), script: QUICK_YIELD_JS }, TIMED_OUT],
+    // HOST_SILENCE_MS past the script's yield, ended the turn); Codex 0.174.0 gives up on its own about a minute in, and
+    // answers the exec in its words. The check still bounds it, and is what these rows prove, on their own clock.
+    ['a host that opens the session, then never answers the script', quietStandIn('opened-hang'), SILENT],
+    ['a host that opens the session, then closes its stdout and stays up', quietStandIn('opened-closeout'), SILENT],
+    ['a host that opens the session with no limits, then never answers the script', quietStandIn('nolimits-hang'), SILENT],
+    ['a host that starts the script, then goes quiet', quietStandIn('started-hang'), SILENT],
   ];
 
   describe('a code-mode host that does not run the script fails the turn', { concurrency: 8 }, () => {
-    // The quiet hosts first: each takes a minute or so (Codex's own timeout), the rest a few seconds each beside them.
-    const quiet = (row) => row[2] === TIMED_OUT || row[1]?.sh?.includes('open-hang');
-    for (const [what, host, why] of [...BROKEN.filter(quiet), ...BROKEN.filter((row) => !quiet(row))]) {
-      test(`${what}: the turn fails, naming codex-code-mode-host and why`, { skip, timeout: quiet([what, host, why]) ? 300_000 : 150_000 }, async () => {
+    // The hosts Codex itself gives up on first: each takes up to a minute (Codex's own timeout), the rest a few seconds each
+    // beside them.
+    const slow = (row) => row[1]?.waits === 'codex';
+    for (const [what, host, why] of [...BROKEN.filter(slow), ...BROKEN.filter((row) => !slow(row))]) {
+      test(`${what}: the turn fails, naming codex-code-mode-host and why`, { skip, timeout: slow([what, host, why]) ? 300_000 : 150_000 }, async () => {
         const name = `broken-${++dirs}`;
-        const body = host?.sh?.replaceAll('$REAL_HOST', join(dirname(binary.path), 'codex-code-mode-host'));
-        failedForTheHost(await turn({ model: 'gpt-6-sol', script: host?.script ?? LOOKUP_JS, run: binDir(name, body), ...(host?.waitOn ? { waitOn: host.waitOn } : {}) }), why, host?.ran);
+        const marker = join(ROOT, name, 'quiet');
+        const body = host?.sh?.replaceAll('$REAL_HOST', join(dirname(binary.path), 'codex-code-mode-host')).replaceAll('$QUIET', marker);
+        const clock = host?.quiet ? manualClock() : undefined;
+        const ending = turn({ model: 'gpt-6-sol', script: host?.script ?? LOOKUP_JS, run: { ...binDir(name, body), ...(clock ? { clock } : {}) }, ...(host?.waitOn ? { waitOn: host.waitOn } : {}) });
+        if (clock) {
+          // Once the stand-in has gone quiet and the adapter times its silence, the clock moves past the check's bound.
+          const settled = ending.then(() => true, () => true);
+          while (!existsSync(marker) && !(await Promise.race([settled, new Promise((r) => setTimeout(r, 50, false))])));
+          await Promise.race([clock.armed(), settled]);
+          clock.advance(1_000 + HOST_SILENCE_MS);
+        }
+        const r = await ending;
+        if (clock) assert.ok(existsSync(marker), 'setup: the stand-in went quiet before the turn ended');
+        failedForTheHost(r, why, host?.ran);
       });
     }
   });
@@ -718,6 +778,20 @@ describe('live', { concurrency: true }, () => {
   const STAND_IN = { standIn: { command: process.execPath, args: [FAKE], env: { FAKE_CODEX_MODEL: 'responses' } } };
 
   describe('the stand-in app-server', { concurrency: true }, () => {
+    // The adapter's own bound on a quiet host, on a clock the test moves: an exec Codex never answers fails the turn when
+    // the clock reaches HOST_SILENCE_MS past the script's yield, and not a millisecond before.
+    test("an exec Codex leaves unanswered fails the turn once the adapter's clock is HOST_SILENCE_MS past its yield, never before", { timeout: 30_000 }, async () => {
+      const clock = manualClock();
+      const yieldMs = 1_000;
+      const ending = turn({ model: 'luna-test', script: `// @exec: {"yield_time_ms": ${yieldMs}}\n${JSON.stringify([{ hang: true }])}`, run: { ...STAND_IN, clock } });
+      await clock.armed();
+      clock.advance(yieldMs + HOST_SILENCE_MS - 1);
+      const early = await Promise.race([ending.then(() => 'ended'), new Promise((r) => setTimeout(r, 1_000, 'open'))]);
+      assert.equal(early, 'open', "the turn ended before the clock reached the host's allowed silence");
+      clock.advance(1);
+      failedForTheHost(await ending, new RegExp(`^codex-code-mode-host did not run the model's script: the host left it unanswered for ${Math.round((yieldMs + HOST_SILENCE_MS) / 1000)} s$`));
+    });
+
     test('the code-mode host turned off: the exec Codex answers "code-mode host is disabled" fails the turn, naming the host', { timeout: 60_000 }, async () => {
       failedForTheHost(await turn({ model: 'luna-test', script: JSON.stringify([{ answer: 'code-mode host is disabled' }]), run: STAND_IN }), /code-mode host is disabled/);
     });
@@ -753,8 +827,8 @@ describe('live', { concurrency: true }, () => {
       completed(r);
     });
 
-    test("a nested call that runs past the host's allowed silence is the script at work, not the host gone quiet: the turn completes", { timeout: 60_000 + SLOW_MS }, async () => {
-      const r = await turn({ model: 'luna-test', script: `// @exec: {"yield_time_ms": 0}\n${JSON.stringify([{ tool: 'lookup', args: { q: 'slow' } }])}`, run: STAND_IN });
+    test("a nested call that runs past the host's allowed silence is the script at work, not the host gone quiet: the turn completes", { timeout: 60_000 }, async () => {
+      const r = await turn({ model: 'luna-test', script: `// @exec: {"yield_time_ms": 0}\n${JSON.stringify([{ tool: 'lookup', args: { q: 'slow' } }])}`, run: { ...STAND_IN, clock: manualClock() } });
       assert.deepEqual(r.ran, ['slow'], 'the nested call ran');
       completed(r);
     });
