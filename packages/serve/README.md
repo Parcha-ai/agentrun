@@ -4168,6 +4168,16 @@ its browser, desktop or phone, or a stopped turn) and `run.ended` when it ends
 (completed, failed or cancelled, once the run's end is written). A [schedule](#schedules) whose firing fails sends a third,
 `trigger.failed`; a server with no triggers never sends one.
 
+For a computer started with `POST /v2/computers/held` or `computers_start`, both messages use the computer's `id`.
+
+- `computer.process_exited` reports `id`, `process_id`, `exit_code`, `signal` and `ended_by` for a background command
+  started with `computers_exec`. An exit on its own says `itself`. A command killed when the computer is let go says
+  `release`, `cap` or `idle`. The exit code and signal can be null. Read the output with
+  `GET /v2/computers/held/{id}/exec/{process_id}`.
+- `computer.released` reports `id`, `provider` and `ended_by` when the computer is let go. When the provider's
+  intervals are complete, `compute_seconds` counts the time from creation to deletion and `gpu_seconds` counts
+  that time multiplied by the number of GPUs, both rounded to whole seconds.
+
 The server follows the store's run-change feed: each run that reaches its end, or that its runner lets go waiting on a
 person, is told once, in order, whichever runner wrote it, so a receiver that reads the run back on its message
 (`GET /v2/runs/{id}`) reads it as the message says. The end's time is the store's, so the row's `ended_at` and the
@@ -4189,7 +4199,7 @@ the webhook was set is never sent.
             "url": "https://agents.example.com/#/runs/…", "pending": { "kind": "question" } } }
 ```
 
-A message is thin: ids, the agent's name, the status, the title and a link to the run on the page; never a tool's
+A run message is thin: ids, the agent's name, the status, the title and a link to the run on the page; never a tool's
 arguments, an output or an input, which the API reads (`GET /v2/runs/{id}`). `agent_name` is the agent's name as the
 message is built (a rename after it is not sent again), or its id when it has none. The title is the run's own, as the store holds it: a trigger's
 run is titled from its trigger, `<Source> <name>` and the event when its source names one ("Webhook reviews:

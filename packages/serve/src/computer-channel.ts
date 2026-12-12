@@ -26,6 +26,8 @@ import { BODY_FIELDS } from "./body-fields.js";
 export const COMPUTER_CALL = "computer_call";
 /** The journal entry kind the runner commits for each call. */
 export const CALL_KIND = "computer.call";
+/** A server's wait for a process exit. Only an owner's call counts as activity on a held computer. */
+export const PROCESS_WATCH = "computer.process_watch";
 
 /** The longest a call that names no time of its own runs on the computer, a wait for a person's hand-back included,
  *  before the runner ends it (callBudgetMs). */
@@ -157,13 +159,13 @@ export async function sendRow(store: ChannelStore, runId: string, command: { kin
  * takes calls, its computer let go), in the runner's words; 503 when no runner took the row in time. A call that fails
  * on the computer is still an answer: `{ ok: false, error }`.
  */
-export async function callComputer(store: ChannelStore, runId: string, call: ComputerCall, options: ChannelOptions = {}): Promise<ComputerAnswer> {
+export async function callComputer(store: ChannelStore, runId: string, call: ComputerCall, options: ChannelOptions & { watchExit?: boolean } = {}): Promise<ComputerAnswer> {
   const run = await store.runs.get(runId);
   if (!run) throw new ApiError("not_found", `no run ${runId}`);
   if (run.state !== "running") throw new ApiError("computer_not_live", `run ${runId}'s computer is not up now: the run is ${run.state}`);
   // The params as one JSON text: the store never reads into them, and a string Postgres's jsonb refuses (an escaped NUL, a
   // lone surrogate) is only escaped text inside it, so the row settles (store/dialect.ts settledBody) whatever was typed.
-  const id = await sendRow(store, runId, { kind: COMPUTER_CALL, body: { method: call.method, params: JSON.stringify(call.params ?? {}), answers: false } }, (options.takeMs ?? TAKE_MS) + callBudgetMs(call), options.pollMs);
+  const id = await sendRow(store, runId, { kind: COMPUTER_CALL, body: { method: call.method, ...(options.watchExit ? { watchExit: true } : {}), params: JSON.stringify(call.params ?? {}), answers: false } }, (options.takeMs ?? TAKE_MS) + callBudgetMs(call), options.pollMs);
   const answer = await store.answerOf(runId, id);
   return (answer?.value as ComputerAnswer | undefined) ?? { ok: false, error: { code: "gone", message: "the call's answer was already read" } };
 }

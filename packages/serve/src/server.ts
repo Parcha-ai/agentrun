@@ -109,7 +109,8 @@ import { purgedRun } from "./purged-workflow.js";
 import { removeWorkflowTemp } from "./runner/workflow-temp.js";
 import { answerLlms, mcpEndpoint } from "./mcp.js";
 import type { McpTiming } from "./mcp-tool.js";
-import { type ComputersDeps, execStarted, heldComputersRoute, heldRunOf, refusePastCap, runOverIn, sizedOf, sizeEnv } from "./computers-held.js";
+import { callComputer } from "./computer-channel.js";
+import { COMPUTER_LABEL, computerEnd, type ComputersDeps, execStarted, heldComputersRoute, heldRunOf, refusePastCap, runOverIn, sizedOf, sizeEnv, startedProcesses, waitForExit } from "./computers-held.js";
 import { MAX_PUSH_BYTES, pushAnswer } from "./computers-push.js";
 import { execRoute, sizedCall, valueOf } from "./computer-exec.js";
 import { portRoute } from "./computer-ports.js";
@@ -291,7 +292,7 @@ import { diskFilePath, LISTED_BY_DEFAULT } from "./workspace-disk-files.js";
 import { recordingsOf, recordingsWorkspace } from "./run-recordings.js";
 import { keptRecordingsReader, recordingsOnBoth } from "./recordings-disk.js";
 import { recordingsFolder } from "./workspace/paths.js";
-import { heldRoute, holdIssues } from "./computer-held-routes.js";
+import { heldRoute, holdIssues, runComputerRead } from "./computer-held-routes.js";
 import { COMPUTER_ROUTES, computerHoldOf, computerRoute, runComputerKind } from "./computer-routes.js";
 import { entriesOf, runOver } from "./computer-commands.js";
 import { heldIn } from "./computer-held.js";
@@ -7025,7 +7026,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
           const started = await execRoute(onComputer, run.run_id, await bodyOf(req), sizeEnv(sizedOf(run)));
           // Kept as started, so the computer's release keeps its end for its task and GET; killed and refused when that
           // release began first (computers-held.ts execStarted).
-          if (typeof started.process_id === "string") await execStarted(heldComputers, run, started.process_id, onComputer);
+          if (typeof started.process_id === "string") {
+            await execStarted(heldComputers, run, started.process_id, onComputer);
+            watchProcess(run.run_id, run.labels ?? {}, started.process_id);
+          }
           return send(res, 200, started, { "cache-control": "no-store" });
         }
         if (found.name === "pushHeldComputer") {
@@ -8042,7 +8046,14 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "saveWebhook": {
         // Never through `idempotent`: its record would keep the answer, and the first one holds the secret.
         // Its minted secret to the owner's session alone (trigger-secrets-shown.ts); the token gets its metadata and the words.
-        const saved = await webhooks.save(await bodyOf(req));
+        const body = await bodyOf(req);
+        const listening = webhooks.hears("computer.process_exited");
+        const saved = await webhooks.save(body);
+        if (!listening) {
+          // The setting is saved. A failed read must not cost the owner the one response carrying the secret.
+          void store.runs.list({ state: "running" }).then(watchStartedProcesses)
+            .catch((error: Error) => log?.(logLine("webhook", { condition: "process_list_unread", error: error.message })));
+        }
         return send(res, saved.created ? 201 : 200, webhookSaved(saved.view, saved.secret, mayHoldSecrets(req)));
       }
       case "rotateWebhookSecret": {
@@ -8276,6 +8287,33 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     runOwner: (runId) => store.runs.workspace(runId),
     // Read with no caller's scope: the sweep judges every workspace's rows (computers-held.ts sweepWalks).
     runOver: runOverIn(store.runs) };
+  // A process can end while the computer stays up and its owner never polls. Wait through the
+  // computer's own channel. The run's end supplies any exits still outstanding, including release kills.
+  async function watchStartedProcesses(rows: readonly RunRow[]): Promise<void> {
+    if (closing || !webhooks.hears("computer.process_exited")) return;
+    for (const row of rows) {
+      if (row.state !== "running" || row.labels[COMPUTER_LABEL.key] !== COMPUTER_LABEL.value) continue;
+      for (const processId of await startedProcesses(heldComputers, row.id)) watchProcess(row.id, row.labels, processId);
+    }
+  }
+  const watching = new Set<string>();
+  function watchProcess(run_id: string, labels: Record<string, string>, processId: string): void {
+    const key = `${run_id}:${processId}`;
+    const listening = () => !closing && webhooks.hears("computer.process_exited");
+    if (!listening() || watching.has(key)) return;
+    watching.add(key);
+    void waitForExit(heldComputers, { run_id, labels }, processId, async (method, params) =>
+      valueOf(method, await callComputer(store, run_id, { method, params }, { watchExit: true })), listening)
+      .then(async (exit) => {
+        if (!exit) return;
+        const at = new Date().toISOString();
+        while (listening() && await webhooks.emitComputer("computer.process_exited", exit, at) === "unsaved") {
+          await new Promise((resolve) => setTimeout(resolve, 1_000).unref());
+        }
+      })
+      .catch((error: Error) => { if (!closing) log?.(logLine("webhook", { condition: "process_exit_unread", run: run_id, error: error.message })); })
+      .finally(() => watching.delete(key));
+  }
   /** Deletes `provider`'s named volume `name` with this server's keys for it: unbuildable here 503, its refusal 424. */
   async function deleteComputerVolume(provider: string, name: string): Promise<{ deleted: boolean }> {
     const made = await computersOf().providerFor(provider, undefined).catch((error: unknown) => {
@@ -8720,6 +8758,18 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const row = await store.runs.get(id);
     const summary = row && (await summaryOverStore(store, id, viewDepsFor(ownOriginOf())));
     if (!row || !summary) return null;
+    // This read also runs during webhook catch-up. Save the computer's notices before run.ended
+    // so an interrupted write is retried on the next read, including after a restart.
+    if (row.endedAt !== null && row.labels[COMPUTER_LABEL.key] === COMPUTER_LABEL.value && webhooks.hears("computer.released")) {
+      const at = new Date(row.endedAt).toISOString();
+      const end = await computerEnd(heldComputers, { run_id: id, labels: row.labels, status: String(summary.status), ...await runComputerRead(store, id, summary) });
+      if (end) {
+        for (const process of end.processes) {
+          if (await webhooks.emitComputer("computer.process_exited", { id, ...process }, at) === "unsaved") throw new Error("its computer.process_exited is not saved yet");
+        }
+        if (await webhooks.emitComputer("computer.released", end.released, at) === "unsaved") throw new Error("its computer.released is not saved yet");
+      }
+    }
     return { ...endOf(row), notice: { run_id: id, agent_id: row.agentId, agent_name: await agentNameOf(row.agentId), status: String(summary.status), title: typeof summary.title === "string" ? summary.title : "" } };
   });
   /** The run-end read's look at a run: its end from its row alone when it has none, or one told already; else its
@@ -8901,6 +8951,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const unsaved = await webhooks.catchUp(ends, (id) => endNotice(id).catch((error: Error) => (endsLeft.add(id), Promise.reject(error))));
     for (const id of unsaved) endsLeft.add(id);
     for (const id of await slack.catchUp(ends, (id) => endNotice(id).catch((error: Error) => (endsLeft.add(id), Promise.reject(error))))) endsLeft.add(id);
+    await watchStartedProcesses(rows);
     // A run that stands at a person's stop waits too (tellWait reads its view: one its stop ended reads no wait).
     for (const row of rows) if (!closing && (letGo(row) || stopRow(row)) && !(await tellWait(row).catch((error: Error) => (sayUnread(row.id, error.message), false)))) waitsLeft.add(row.id);
   };
