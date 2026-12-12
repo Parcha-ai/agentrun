@@ -358,6 +358,22 @@ export function saidNothing(entries: readonly EntryRecord[], cli: boolean): bool
   return Array.isArray(content) && !content.some((block) => block?.type === "toolCall" || (block?.type === "text" && typeof block.text === "string" && block.text.trim() !== ""));
 }
 
+/** Whether the turn the run would end on was cut at the model's output limit before the model wrote any text: all of its
+ *  output went to thinking, or to a call the cut left unfinished. Such a cut is no answer to end on. On pi, its newest
+ *  assistant message stopped at its length (stop reason "length") with no text; on a CLI's record (`cli`), its newest turn
+ *  ended on the record with the cut (TurnRecordData.cut), which its end keeps even when the turn said nothing, and holds no
+ *  model message with text. */
+export function cutBlank(entries: readonly EntryRecord[], cli: boolean): boolean {
+  if (cli) {
+    const turn = entries.slice(entries.findLastIndex((entry) => entry.kind === KINDS.turnStart) + 1);
+    const ended = turn.find((entry) => entry.kind === KINDS.turnEnd);
+    if ((ended?.data as TurnRecordData | undefined)?.cut !== "length") return false;
+    return !turn.some((entry) => entry.kind === KINDS.message && (entry.data as { role?: unknown } | undefined)?.role === "model" && String((entry.data as { text?: unknown }).text ?? "").trim() !== "");
+  }
+  const message = (entries.findLast((entry) => entry.kind === "pi.assistant") as { model?: { stopReason?: string }[] } | undefined)?.model?.[0];
+  return message?.stopReason === PI_STOP.length && lastAnswerText(entries).trim() === "";
+}
+
 /** A tool result pi wrote for a call it cut off at its restart limit, as its message, if any. */
 export function restartLimited(entries: readonly EntryRecord[]): string | undefined {
   for (const entry of entries) {
