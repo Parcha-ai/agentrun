@@ -259,6 +259,7 @@ export function descriptorProblems(value: unknown): string[] {
 	if (typeof d.label !== "string" || d.label.trim() === "") problems.push("label is not a name in words");
 	if (typeof d.metered !== "boolean") problems.push("metered is not true or false");
 	if (d.sized !== undefined && typeof d.sized !== "boolean") problems.push("sized is not true or false");
+	if (d.usdPerHour !== undefined && (typeof d.usdPerHour !== "number" || !Number.isFinite(d.usdPerHour) || d.usdPerHour < 0)) problems.push("usdPerHour is a list price in USD per hour: a finite number, 0 or more");
 	if (d.ports !== undefined && d.ports !== "provider_token") problems.push("ports is provider_token, how the vendor guards a port's URL, or absent for none");
 	problems.push(...providerSizesProblems(d.sizes));
 	if (d.unsized !== undefined && (typeof d.unsized !== "string" || d.unsized.trim() === "")) problems.push("unsized is why a computer of it can't be sized as asked, in words");

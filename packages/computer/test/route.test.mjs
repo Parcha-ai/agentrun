@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { mock } from "node:test";
 import { DaytonaProvider } from "../dist/daytona.js";
-import { defineProvider, descriptorProblems, dialVolumes, entryOf, gpuStartingImage, ISOLATIONS, PROVIDERS, ROUTE_TABLE } from "../dist/index.js";
+import { defineProvider, descriptorProblems, dialVolumes, entryOf, gpuStartingImage, ISOLATIONS, PHONE_HARNESS, PROVIDERS, ROUTE_TABLE } from "../dist/index.js";
 import { ISOLATION_NEEDS, ISOLATION_RANK, offerRefusal, routeComputer } from "../dist/route.js";
 
 const SANDBOX = { kind: "linux", groups: ["exec", "files", "processes"], isolation: "microvm" };
@@ -238,6 +238,16 @@ test("a flat list price fills a missing price for a measured provider and never 
 	const { picks } = routeComputer({ kind: "sandbox", prefer: "cheap" }, everyone(providers), table, OPTIONS);
 	assert.deepEqual(picks.map((one) => [one.provider, one.why.usdPerHour]), [["other", 2], ["flat", 3]]);
 	assert.equal(table[0].usdPerHour, undefined);
+});
+
+test("a descriptor's list price is a finite number of USD per hour, 0 or more: anything else is a descriptor problem, never a pick's price", () => {
+	const phone = PHONE_HARNESS;
+	assert.equal(phone.usdPerHour, 3);
+	assert.deepEqual(descriptorProblems(phone), []);
+	assert.deepEqual(descriptorProblems({ ...phone, usdPerHour: 0 }), []);
+	const words = "usdPerHour is a list price in USD per hour: a finite number, 0 or more";
+	for (const bad of [-1, Number.NaN, Number.POSITIVE_INFINITY, "3"]) assert.deepEqual(descriptorProblems({ ...phone, usdPerHour: bad }), [words], String(bad));
+	assert.throws(() => defineProvider({ ...phone, usdPerHour: -1 }), new RegExp(words));
 });
 
 test("a provider with no row is picked last, unmeasured, after even a slow measured one", () => {
