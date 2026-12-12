@@ -932,12 +932,16 @@ test("template apply that leaves the package's MCP tools ungranted ends with the
   assert.ok(made.err.includes(`agentrun template apply ${template} --agent-id ag_made_1 --grant-all`), made.err);
   assert.doesNotMatch(made.out, /--grant-all/, "the line is on stderr, never in the answer");
 
-  // Given parameters: the line says to send them again, by name; the value is never printed.
-  const given = await run(env, ["template", "apply", template, "--body", '{"parameters":{"api_token":"tok-not-shown-123"}}', ...at], { extra });
+  // The line goes to the server this apply went to: the --base-url it was given is in it.
+  assert.ok(made.err.includes(`--base-url ${server.base}`), made.err);
+
+  // Given parameters and a server pick: the line says to send them again, by name; a value is never printed.
+  const given = await run(env, ["template", "apply", template, "--body", '{"parameters":{"api_token":"tok-not-shown-123"},"servers":{"fal":"fal-work"}}', ...at], { extra });
   assert.equal(given.code, 0, given.err);
   assert.ok(given.err.includes("--agent-id ag_made_1 --grant-all"), given.err);
-  assert.match(given.err, /api_token/);
-  assert.doesNotMatch(given.err, /tok-not-shown-123/);
+  assert.match(given.err, /parameters \(api_token\)/);
+  assert.match(given.err, /\bservers\b/);
+  assert.doesNotMatch(given.err, /tok-not-shown-123|fal-work/);
 
   // Every tool granted (no not_granted warning), or a dry run's plan: no line.
   answer = { template, version: "1.0.0", agent_id: "ag_made_2", warnings: [] };

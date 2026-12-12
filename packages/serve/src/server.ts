@@ -274,7 +274,7 @@ import { CATCHUP_WINDOW_S, FAILURES_TO_PAUSE, HISTORY_KEPT, MIN_EVERY_S, RELEASE
 import { LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_URL_ENV, type LaunchHook } from "./trigger-launch-hook.js";
 import { emailHookTools } from "./email-hook.js";
 import { PAYLOAD_KEPT_BYTES } from "./trigger-adapter.js";
-import { applyBodyOf, NOT_GRANTED, grantFix, checkWorkflowPackage, choiceUnrunnable, COMPOSIO_TRIGGER_FIX, composioTriggerSkipped, COMPUTER_FIX, compiled, feedLeftEmpty, feedTriggerEmpty, githubTriggerUnconnected, githubTriggerWords, madeTriggerIssues, mcpNeedName, mcpSetUp, type McpServed, onServerName, onServers, type Package, packageDetail, packageModel, packageTiers, packageView, pickComputer, readPackages, notSetUpYet, serversFor, type ShellHere, TEMPLATES_DIR, TemplateRegistry, type TemplatesDeps, workflowTriggerInputIssues } from "./templates.js";
+import { appliedChoices, applyBodyOf, NOT_GRANTED, grantFix, checkWorkflowPackage, choiceUnrunnable, COMPOSIO_TRIGGER_FIX, composioTriggerSkipped, COMPUTER_FIX, compiled, feedLeftEmpty, feedTriggerEmpty, githubTriggerUnconnected, githubTriggerWords, madeTriggerIssues, mcpNeedName, mcpSetUp, type McpServed, onServerName, onServers, type Package, packageDetail, packageModel, packageTiers, packageView, pickComputer, readPackages, notSetUpYet, serversFor, type ShellHere, TEMPLATES_DIR, TemplateRegistry, type TemplatesDeps, workflowTriggerInputIssues } from "./templates.js";
 import { applyImported, deleteTemplate, dropRemovedUploads, importTemplate, loadImported, type TemplateImportDeps, UPLOAD_PREFIX } from "./template-import.js";
 import { hereOf, Marketplace, marketplaceUrlOf } from "./marketplace.js";
 import { templateInstallLink, templateLink, templatesLink } from "./console-links.js";
@@ -5056,7 +5056,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const none = served.length > 0 && ungranted.length === served.length;
     // Its fix is the line to run (grantFix): onto the agent an update names, or, for a fresh apply, the one it makes
     // (applyWith names it once made); a fresh apply's plan has none yet.
-    const grantFixFor = (agent: string | undefined) => grantFix(template.id, agent, served.map((one) => one.tool), isObject(body.parameters) ? Object.keys(body.parameters) : []);
+    const grantFixFor = (agent: string | undefined) => grantFix(template.id, agent, served.map((one) => one.tool), appliedChoices(body));
     const grantWarnings: InputIssue[] = none || ungranted.some((one) => one.required)
       ? [{
           field: "grants",

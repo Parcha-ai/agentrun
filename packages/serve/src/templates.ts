@@ -1546,16 +1546,26 @@ export const NOT_GRANTED = "not_granted";
 /** A word as a shell reads it: as it is when it holds nothing a shell treats specially, else in single quotes. */
 const shellWord = (word: string): string => (/^[\w@%+=:,./-]+$/.test(word) ? word : `'${word.replace(/'/g, "'\\''")}'`);
 
+/** What an apply's body chose beyond the apply itself (its grants, agent_id, dry_run, revision and sha), by name: the
+ *  parameters it gave (each named, never its value: one may be a token), its server picks, its overrides. An update is
+ *  its body whole, so one sent again without them does not keep them. */
+export function appliedChoices(body: Json): string[] {
+  return Object.entries(body).flatMap(([key, value]): string[] => {
+    if (["grants", "agent_id", "dry_run", "revision", "sha"].includes(key) || value === undefined || value === null) return [];
+    if (key !== "parameters" || !isObject(value)) return [key];
+    return Object.keys(value).length ? [`parameters (${Object.keys(value).join(", ")})`] : [];
+  });
+}
+
 /** The fix of an apply's NOT_GRANTED warning: the CLI line that applies the template `templateId` again with its MCP
  *  tools granted, every one (--grant-all) or each by name (`tools`, the ones of a saved server here: an apply's grants
  *  are the agent's whole list, so a tool granted before is named again). Onto the agent `agentId` names, the one the
  *  apply made or updated, since an apply again without it makes a second agent; none in a fresh apply's plan, which
- *  makes it. The parameters it was given (`parameters`) are named, never their values (one may be a token): an apply
- *  without them sets each to its default. */
-export function grantFix(templateId: string, agentId: string | undefined, tools: readonly string[], parameters: readonly string[]): string {
+ *  makes it. What the apply chose (`choices`, appliedChoices) is named, to send again. */
+export function grantFix(templateId: string, agentId: string | undefined, tools: readonly string[], choices: readonly string[]): string {
   const apply = `agentrun template apply ${shellWord(templateId)}${agentId === undefined ? "" : ` --agent-id ${shellWord(agentId)}`}`;
   const what = agentId === undefined ? "Apply with the tools the agent should have granted" : `Apply again onto the agent ${agentId} with the tools it should have granted (without --agent-id, an apply makes a second agent)`;
-  const sent = parameters.length ? ` Send this apply's parameters with it again (${parameters.join(", ")}, in the body's parameters): an apply without one sets it to its default.` : "";
+  const sent = choices.length ? ` Send this apply's ${choices.join(", ")} with it again, in the body: an apply without them does not keep them (a parameter goes back to its default, a server or model pick to the template's).` : "";
   return `${what}: \`${apply} --grant-all\` grants every MCP tool the template lists, or \`${apply} ${tools.map((tool) => `--grant ${shellWord(tool)}`).join(" ")}\` names each (leave out any it should not have).${sent}`;
 }
 export const COMPUTER_FIX = "Turn on Archil in Settings → Workspace, or run AgentRun where Docker answers, then apply again to give it a shell.";

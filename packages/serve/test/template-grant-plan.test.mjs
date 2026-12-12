@@ -105,7 +105,7 @@ test("an apply's plan lists each MCP tool granted or not, and warns of a require
   assert.deepEqual(grantWarnings(full.body.warnings), []);
 });
 
-test("a grant warning's line, for an apply given parameters, says to send them again by name and never echoes a value", { timeout: 120_000 }, async (t) => {
+test("a grant warning's line, for an apply given parameters or a server pick, says to send them again by name and never echoes a value", { timeout: 120_000 }, async (t) => {
   const dir = join(await scratch(t), "templates");
   packageWithParameter(dir, "fake-with-token");
   const { api } = await serve(t, { templates: dir, runner: false });
@@ -113,14 +113,16 @@ test("a grant warning's line, for an apply given parameters, says to send them a
   t.after(() => fake.close());
   assert.equal((await api("PUT", "/settings/mcp-servers/fake", { url: fake.url, auth: { type: "none" }, toolkit: "fake" })).status, 200);
 
-  const applied = await whenFree(() => api("POST", "/templates/fake-with-token/apply", { parameters: { api_token: "tok-not-shown-123" } }));
+  const applied = await whenFree(() => api("POST", "/templates/fake-with-token/apply", { parameters: { api_token: "tok-not-shown-123" }, servers: { fake: "fake" } }));
   assert.equal(applied.status, 201, JSON.stringify(applied.body));
   const [warned] = grantWarnings(applied.body.warnings);
   assert.ok(warned?.fix.includes(`agentrun template apply fake-with-token --agent-id ${applied.body.agent_id} --grant-all`), JSON.stringify(applied.body.warnings));
-  assert.match(warned.fix, /api_token/);
+  assert.match(warned.fix, /parameters \(api_token\)/);
+  // The server it picked is the apply's choice too: an update sent without it does not keep it.
+  assert.match(warned.fix, /\bservers\b/);
   assert.doesNotMatch(JSON.stringify(applied.body.warnings), /tok-not-shown-123/);
 
   // Given none, nothing is said of parameters.
   const bare = await whenFree(() => api("POST", "/templates/fake-with-token/apply", {}));
-  assert.doesNotMatch(grantWarnings(bare.body.warnings)[0]?.fix ?? "", /parameters|api_token/);
+  assert.doesNotMatch(grantWarnings(bare.body.warnings)[0]?.fix ?? "", /parameters|api_token|servers/);
 });
