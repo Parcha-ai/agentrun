@@ -4488,6 +4488,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       const wrapUpDeny = call.nested !== true ? await wrapUp(call.callId) : undefined;
       part("loop.gate.wrap_up", wrapUpFrom);
       if (wrapUpDeny !== undefined) return { deny: wrapUpDeny };
+      // A catalog tool the run will not send now (a monid endpoint off for its provider's long rate limit:
+      // ClaimMcp.refusalOf) is refused in its words before the gate is asked, so no one is asked to approve a call that
+      // would not be sent.
+      const off = mcp?.refusalOf?.(tool);
+      if (off !== undefined) return { deny: off };
       // A CLI bridge's call run again after an attempt that may have been sent: its refusals say so (RAN_UNKNOWN).
       const replayed = call.replayed === true;
       // A nested call the approved card over it named runs on that approval (below): the gate counts it among those that
