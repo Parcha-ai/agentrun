@@ -251,6 +251,7 @@ test("after 0044 an unmarked NOT VALID CHECK and foreign key apply, bind every w
   const files = [...release, columns, ...spacers];
   const constraints = `${guarded(check + " NOT VALID")};\n${guarded(fk + " NOT VALID DEFERRABLE INITIALLY IMMEDIATE")}`;
   const before = await snapshot(conn, schema);
+  assert.deepEqual(before.floor, { version: 40, runnerFloor: 39 });
   // Refused before any pending file runs: the marker, and validation in the same transaction.
   for (const [sql, rule] of [[mark + constraints, /0045_constraints\.sql leading comment \[RUNNERS_MARKER\]/],
     [`${constraints};\nALTER TABLE run_attempts VALIDATE CONSTRAINT run_attempts_fault_check`, /0045_constraints\.sql statement 3 \[CONSTRAINT_VALIDATION\]/]]) {
@@ -259,7 +260,7 @@ test("after 0044 an unmarked NOT VALID CHECK and foreign key apply, bind every w
   }
   assert.equal(await migrate(conn, schema, at, [...files, migration(45, "constraints", constraints)]), 45);
   const after = await snapshot(conn, schema);
-  assert.equal(after.floor.floor, before.floor.floor, "no runner floor raised");
+  assert.equal(after.floor.runnerFloor, before.floor.runnerFloor, "no runner floor raised");
   assert.equal(after.ledger.at(-1).runners_breaking, false);
   const flags = async () => (await observer.query("SELECT conname, convalidated FROM pg_constraint WHERE conrelid = 'run_attempts'::regclass AND conname IN ('run_attempts_died_check','run_attempts_fault_check') ORDER BY conname")).rows.map((r) => r.convalidated);
   assert.deepEqual(await flags(), [false, false]);
