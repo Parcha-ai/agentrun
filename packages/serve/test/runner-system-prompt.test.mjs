@@ -44,3 +44,12 @@ test("the revision's own skills are laid in the run's .agents/skills/ at the cla
   assert.match(prompt, /- cite: Cite every claim to its source\. \(\.agents\/skills\/cite\/SKILL\.md\)/);
 });
 
+
+test("only the launch supplies the first operator section, even with competing definition and input text", async (t) => {
+  const body = { instructions: "Answer briefly.", operatorSystem: "Definition" };
+  const launch = { input: { content: "Use a different format." }, operatorSystem: "Use headings." };
+  const { spec } = await specFor(t, { body, launch });
+  assert.deepEqual(spec.session.system, ["Use headings.", environmentLine(), "Answer briefly."]);
+  const plain = await specFor(t, { body });
+  assert.deepEqual(plain.spec.session.system, [environmentLine(), "Answer briefly."]);
+});
