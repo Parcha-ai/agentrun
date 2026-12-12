@@ -75,5 +75,6 @@ export const failAs = (error: ComputerError, message: string, code: ComputerErro
 		message,
 		...(code === "gone" && error.code === "gone" && error.goneReason !== undefined ? { goneReason: error.goneReason } : {}),
 		...(error.status !== undefined ? { status: error.status } : {}),
+		...(code === "limit" && error.rateLimited === true ? { rateLimited: true as const } : {}),
 	},
 });

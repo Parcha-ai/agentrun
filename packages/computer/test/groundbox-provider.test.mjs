@@ -1248,3 +1248,31 @@ test("a stream whose upgrade is refused on a sandbox that reads running is opene
 	await assert.rejects(never.host.exec(ID, ["true"], { timeoutMs: 20_000 }), /the command stream failed.*Groundbox reads the sandbox as "running"/);
 	assert.ok(stuck.opened.length >= 2 && stuck.opened.length <= 6, String(stuck.opened.length));
 });
+
+test("through the provider's create: a daemon upload Groundbox's rate limit keeps refusing past its waits fails the create code limit, rateLimited, its sandbox deleted", async (t) => {
+	const dir = mkdtempSync(join(process.env.TMPDIR ?? "/tmp", "gbx-rate-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const daemonPath = join(dir, "computerd");
+	writeFileSync(daemonPath, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+	// One sandbox: made with the create's labels, read back as they were given, gone once deleted.
+	let metadata;
+	let deleted = false;
+	const { calls, fetch } = recorder((method, path, body) => {
+		if (method === "POST" && path === "/v1/sandboxes") return [200, sandbox({ metadata: (metadata = body.metadata) })];
+		if (method === "PUT" && path.startsWith(`/v1/sandboxes/${ID}/files`)) return RATE();
+		if (method === "DELETE") return (deleted = true), [200, sandbox({ metadata, status: "stopping" })];
+		if (method === "GET" && path.startsWith("/v1/sandboxes?")) return [200, { data: deleted || !metadata ? [] : [sandbox({ metadata })], next_cursor: null }];
+		if (method === "GET") return [200, sandbox({ metadata, status: deleted ? "stopped" : "running" })];
+		return undefined;
+	});
+	const pauses = [];
+	const streams = fakeCommands();
+	t.after(streams.stopAll);
+	allStreams.add(streams);
+	const provider = new GroundboxProvider({ apiKey: KEY, apiUrl: API, fetch, webSocket: streams.webSocket, daemonPath, pause: async (ms) => void pauses.push(ms), jitter: () => 0, timeouts: { uploadMs: 60_000 } });
+	const made = await provider.create({ image: GROUNDBOX_OWN_IMAGE, lifetimeMs: 600_000, network: "open" }, { requestId: "rate-limited-upload" });
+	assert.equal(made.ok, false, JSON.stringify(made));
+	assert.deepEqual([made.error.code, made.error.rateLimited, made.error.status], ["limit", true, 429], JSON.stringify(made.error));
+	assert.ok(pauses.length >= 2 && pauses.every((ms) => ms === 24_000), String(pauses));
+	assert.ok(calls.some((call) => call.method === "DELETE"), "the sandbox the create made is deleted");
+});

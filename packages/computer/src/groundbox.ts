@@ -78,6 +78,12 @@ const EXEC_STREAM_MAX_S = 30 * 24 * 3_600;
  * 429. Each next pause doubles, the tries within the start's bound.
  */
 const REOPEN_MIN_MS = 1_000;
+/**
+ * The daemon's handshake bound (HostedTimeouts.helloMs) unless the caller names one: past STEP_MS, the most a write to the
+ * daemon's stdin spends waiting out Groundbox's rate limit, so a write held by a rate window answers before the
+ * handshake it carries gives up on the computer.
+ */
+const HELLO_MS = 90_000;
 const REOPEN_MAX_MS = 16_000;
 /** The most timeout_minutes takes: 30 days (SANDBOX_MAX_TIMEOUT_MINUTES). */
 const MAX_TIMEOUT_MINUTES = 30 * 24 * 60;
@@ -880,7 +886,7 @@ export class GroundboxProvider extends HostedProvider {
 				...(wait === undefined ? {} : { pause: wait }),
 				...(jitter === undefined ? {} : { jitter }),
 			}),
-			{ ...rest, maxLifetimeMs },
+			{ ...rest, timeouts: { helloMs: HELLO_MS, ...rest.timeouts }, maxLifetimeMs },
 		);
 	}
 }

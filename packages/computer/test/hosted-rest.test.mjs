@@ -361,3 +361,32 @@ test("rateResetMs reads seconds until the reset, or a Unix time in seconds, and 
 	assert.ok(at > 8_000 && at <= 10_000, String(at));
 	assert.equal(of(String(Math.floor(Date.now() / 1000) - 10)), 0);
 });
+
+test("a rate window's tries share the call's one bound: the time an answer takes counts, and a try after a pause gets only what is left", async () => {
+	// Each 429 takes 150 ms to come; the window resets in 100 ms; the call's bound is 400 ms. By pauses alone the call
+	// would try four times; with the answers' time counted, it stops after the second.
+	const calls = [];
+	const slow = async (url, init) => {
+		calls.push(init.signal);
+		await new Promise((done) => setTimeout(done, 150));
+		return new Response("", { status: 429, headers: { "x-ratelimit-reset": "0.1" } });
+	};
+	const pauses = [];
+	const api = rest({ base: "https://api.example.test", headers: () => ({}), vendor: "acme", fetch: slow, timeoutMs: 400, retry: { attempts: 3, baseMs: 2, pause: async (ms) => void pauses.push(ms), limited: { resetMs: rateResetMs, jitter: () => 0 } } });
+	const failed = await api.call("GET", "https://api.example.test/r", { retry: true });
+	assert.deepEqual([failed.ok, failed.error.status], [false, 429]);
+	assert.equal(calls.length, 2, String(pauses));
+	assert.deepEqual(pauses, [100]);
+	// A try that hangs after a pause is cut at what is left of the bound, not given the whole bound again.
+	let tries = 0;
+	const hangs = async (url, init) => {
+		if (++tries === 1) return new Response("", { status: 429, headers: { "x-ratelimit-reset": "0.2" } });
+		await new Promise((done, fail) => init.signal.addEventListener("abort", () => fail(init.signal.reason), { once: true }));
+	};
+	const real = rest({ base: "https://api.example.test", headers: () => ({}), vendor: "acme", fetch: hangs, timeoutMs: 600, retry: { attempts: 3, baseMs: 2, limited: { resetMs: rateResetMs, jitter: () => 0 } } });
+	const began = Date.now();
+	const cut = await real.call("GET", "https://api.example.test/r", { retry: true });
+	const took = Date.now() - began;
+	assert.equal(cut.ok, false);
+	assert.ok(took < 900, `the call ended within its bound and some slack, not after a second full bound: ${took} ms`);
+});

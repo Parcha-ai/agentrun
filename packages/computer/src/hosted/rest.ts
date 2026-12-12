@@ -255,15 +255,19 @@ export function rest(options: RestOptions): Rest {
 		const attempts = init.retry === undefined || init.retry === false || options.retry === undefined ? 1 : options.retry.attempts;
 		const timeoutMs = init.timeoutMs ?? options.timeoutMs;
 		const accepted = init.accept ?? ((status: number) => status >= 200 && status < 300);
-		// The ms this call has paused for a rate window so far (RateWait).
+		// The ms this call has paused for a rate window so far (RateWait), and when it began: a rate window's tries share the
+		// call's one bound, answers and pauses alike, so none outlives its caller.
 		let waited = 0;
+		const began = Date.now();
+		/** The bound of this try: the call's, or what a rate window's earlier tries left of it. */
+		let attemptMs = timeoutMs;
 		for (let attempt = 1; ; attempt++) {
 			if (signal?.aborted) return fail("aborted", `${what} was aborted`);
 			// A bound that lets go once the answer is taken, so a body read after it (a stream's) is never cut by it.
 			const timeout = new AbortController();
 			const cut = () => timeout.abort();
-			const bound = options.timeout?.(timeoutMs);
-			const timer = bound === undefined ? setTimeout(cut, timeoutMs) : undefined;
+			const bound = options.timeout?.(attemptMs);
+			const timer = bound === undefined ? setTimeout(cut, attemptMs) : undefined;
 			if (bound?.aborted) cut();
 			bound?.addEventListener("abort", cut, { once: true });
 			let failure: RestError;
@@ -302,7 +306,7 @@ export function rest(options: RestOptions): Rest {
 				if (cause instanceof PastLimit) return { ok: false, error: { code: "limit", message: `${what}: ${cause.message}` } };
 				// No answer: the request may have reached the vendor, so only a call that may run twice is sent again.
 				retryable = init.retry === true;
-				if (timeout.signal.aborted) failure = { code: "timeout", message: `${what} did not answer within ${Math.round(timeoutMs / 100) / 10} s` };
+				if (timeout.signal.aborted) failure = { code: "timeout", message: `${what} did not answer within ${Math.round(attemptMs / 100) / 10} s` };
 				else if (redirected(cause)) {
 					const message = `${what}: the API answered with a redirect, which is never followed: it would carry the key`;
 					return { ok: false, error: { code: "vendor", vendor: options.vendor, message, redirect: true } };
@@ -313,18 +317,24 @@ export function rest(options: RestOptions): Rest {
 				bound?.removeEventListener("abort", cut);
 			}
 			if (limited) {
-				// A rate window: waited out past the attempts, the pauses together within the call's bound.
+				// A rate window: waited out past the attempts, every try and pause within the call's one bound. What is spent
+				// is the clock's since the call began, or the pauses taken where they are not the clock's (a test's).
 				const due = Math.max((options.retry?.baseMs ?? 0) * 2 ** (attempt - 1), asked ?? 0);
-				if (waited + due > timeoutMs) {
+				const spent = Math.max(Date.now() - began, waited);
+				// The try after the pause needs some of the bound too: a pause that leaves it none is not taken.
+				if (spent + due >= timeoutMs) {
 					const message = `${failure.message}; still refused after ${attempt} ${attempt === 1 ? "try" : "tries"} and ${Math.round(waited / 100) / 10} s of waits for its rate limit, the next wait (${Math.round(due / 100) / 10} s) past the call's bound of ${Math.round(timeoutMs / 100) / 10} s`;
 					return { ok: false, error: { ...failure, message } };
 				}
-				const ms = Math.min(timeoutMs - waited, due + Math.max(0, (rateWait?.jitter ?? JITTER)(due)));
+				const ms = Math.min(timeoutMs - spent - 1, due + Math.max(0, (rateWait?.jitter ?? JITTER)(due)));
 				waited += ms;
 				await wait(ms, signal);
+				attemptMs = Math.max(1, timeoutMs - Math.max(Date.now() - began, waited));
 				continue;
 			}
 			if (!retryable || attempt >= attempts) return { ok: false, error: failure };
+			// A call that waited out a rate window keeps to its one bound for every try after it, whatever the next refusal.
+			if (waited > 0 && Math.max(Date.now() - began, waited) >= timeoutMs) return { ok: false, error: failure };
 			// A send before the vendor's Retry-After is refused again, so the pause is the longer of it and the backoff. A
 			// Retry-After past the call's bound is not waited out: the call fails now, its words giving the wait.
 			if (asked !== undefined && asked > timeoutMs) {
@@ -332,6 +342,7 @@ export function rest(options: RestOptions): Rest {
 				return { ok: false, error: { ...failure, message } };
 			}
 			await wait(Math.max((options.retry?.baseMs ?? 0) * 2 ** (attempt - 1), asked ?? 0), signal);
+			if (waited > 0) attemptMs = Math.max(1, timeoutMs - Math.max(Date.now() - began, waited));
 		}
 	}
 
