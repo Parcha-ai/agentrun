@@ -2,7 +2,7 @@ import { PHONE_IN_USE } from "./computer-capacity.js";
 import { attachRoute, paneAttach, proxyAgentAttach } from "./agent-attach.js";
 import { type AttachCli, CODEX_TUI_FLAG, paneHarnessOf, paneIssues, paneModelRevision } from "./attach-clis.js";
 import { prepareProjectSkillEdit } from "./source-sync/skill-edits.js";
-import { sourceSyncOf } from "./source-sync/types.js";
+import { sourceSyncRoutes } from "./routes/source-sync.js";
 import { sourceService, SOURCE_BODY_BYTES } from "./source-sync/service.js";
 import { destinationPreparation, bindSourceTool } from "./source-sync/destination.js";
 import { forgetSourceAuthority } from "./source-sync/store.js";
@@ -5639,6 +5639,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   });
   const usage = usageRoute({ store, ctx, agents });
   const uploadFiles = uploadRoutes({ uploadsHere, bodyOf, idempotent, send, log, limitOf, cursorOf, nextCursor });
+  const sourceRoutes = sourceSyncRoutes({
+    sources, bodyOf, needAgent, agentWrite, agentExtra, linkOrigin, send,
+    reconcileProjectCheckpoints: (id) => reconcileProjectCheckpoints(store, id),
+    acknowledgeProjects: (id, receipts) => acknowledgeProjects(store, id, receipts),
+    bindSourceTool: (id, requirement, server) => bindSourceTool(store, id, requirement, server),
+  });
 
   // ---- the owner ------------------------------------------------------------------------------------------------------
 
@@ -6288,52 +6294,18 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         if (!Number.isInteger(days) || days < 1 || days > 31) throw new ApiError("input_invalid", "Choose an observation window from 1 to 31 days.");
         return send(res, 200, await new Observations(store, Date.now, new ObservationLearning(store, new CliLearningConnections(store, sdkSecret), learning !== "off")).snapshot(days, url.searchParams.get("session_id") ?? undefined));
       }
-      case "getSourceSync": return send(res, 200, await sources.status(id));
-      case "reviewSourceProject": {
-        const body = await bodyOf(req), entry = await needAgent(id);
-        if (!sourceSyncOf(entry.revision?.body)) throw new ApiError("input_invalid", "This agent has no moved project to review.");
-        if (Object.keys(body).length !== 1 || !Object.hasOwn(body, "receipts")) throw new ApiError("input_invalid", "Choose the unresolved run receipts you reviewed.");
-        await reconcileProjectCheckpoints(store, id);
-        await acknowledgeProjects(store, id, body.receipts);
-        return send(res, 200, await sources.status(id));
-      }
-      case "setSourceSync": {
-        const body = await bodyOf(req);
-        if (Object.keys(body).length !== 1 || typeof body.enabled !== "boolean") throw new ApiError("input_invalid", "Set enabled to true or false.");
-        await sources.sync.setEnabled(id, body.enabled);
-        return send(res, 200, await sources.status(id));
-      }
-      case "moveSourceAgent": {
-        const body = await bodyOf(req);
-        if (Object.keys(body).length) throw new ApiError("input_invalid", "Move takes an empty object and uses the latest complete synchronized setup.");
-        try {
-          const entry = await agentWrite(id, () => sources.sync.move(id));
-          return send(res, 200, { agent: agentView(entry, linkOrigin(req), await agentExtra(entry)), source: await sources.status(id) });
-        } catch (error) {
-          if (error instanceof SourcePreparationError || error instanceof SnapshotError) throw new ApiError("agent_not_runnable", error.message);
-          throw error;
-        }
-      }
-      case "resolveSourceSync": {
-        const body = await bodyOf(req);
-        if (Object.keys(body).some(key => !(BODY_FIELDS.resolveSourceSync as readonly string[]).includes(key)) || typeof body.revision !== "string" || typeof body.snapshot !== "string") throw new ApiError("input_invalid", "Choose the source snapshot and current agent revision you reviewed.");
-        try {
-          const entry = await agentWrite(id, () => sources.sync.useSource(id, { revision: body.revision as string, snapshot: body.snapshot as string }));
-          return send(res, 200, { agent: agentView(entry, linkOrigin(req), await agentExtra(entry)), source: await sources.status(id) });
-        } catch (error) {
-          if (error instanceof SourcePreparationError || error instanceof SnapshotError) throw new ApiError("agent_not_runnable", error.message);
-          throw error;
-        }
-      }
-      case "bindSourceTool": {
-        const body = await bodyOf(req), record = await sources.sync.get(id);
-        if (Object.keys(body).some(key => !["tool", "server"].includes(key)) || typeof body.tool !== "string" || typeof body.server !== "string") throw new ApiError("input_invalid", "Choose a source tool and its destination connection.");
-        if (!record?.snapshot) throw new ApiError("agent_not_runnable", "Sync the complete setup before choosing its tool connections.");
-        const snapshot = await sources.sync.options.read(id, record.snapshot), requirement = snapshot.configuration.tools.find(tool => tool.name === body.tool);
-        if (!requirement) throw new ApiError("input_invalid", "Choose a tool required by this source setup.");
-        await bindSourceTool(store, id, requirement, body.server);
-        return send(res, 200, await sources.status(id));
-      }
+      case "getSourceSync":
+        return await sourceRoutes.getSourceSync(res, id);
+      case "reviewSourceProject":
+        return await sourceRoutes.reviewSourceProject(req, res, id);
+      case "setSourceSync":
+        return await sourceRoutes.setSourceSync(req, res, id);
+      case "moveSourceAgent":
+        return await sourceRoutes.moveSourceAgent(req, res, id);
+      case "resolveSourceSync":
+        return await sourceRoutes.resolveSourceSync(req, res, id);
+      case "bindSourceTool":
+        return await sourceRoutes.bindTool(req, res, id);
       case "listRemoteConnectors": return send(res, 200, await new RemoteConnectors(store).list());
       case "enrollRemoteConnector": return send(res, 200, await new RemoteConnectors(store).enroll(await bodyOf(req)));
       case "revokeRemoteConnector": return send(res, 200, await new RemoteConnectors(store).revoke(id));
