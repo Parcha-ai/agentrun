@@ -51,6 +51,7 @@ import { keepPresence, type Presence } from "./presence.js";
 import { endRepairs } from "./end-repair.js";
 import { flushTraces, genAiTracing } from "../otel/tracer.js";
 import { type StepFields, stepNow, stepSpan } from "../step-marks.js";
+import type { RenewKeeper } from "./renew-keeper.js";
 
 /** Tries of the re-read after a claim or release commit was answered Unanswered (the commit may have landed). */
 const UNKNOWN_READS = 5;
@@ -347,6 +348,9 @@ export interface RunnerOptions {
    *  loop is turning. The runner process writes its heartbeat from it (runner/main.ts), so a check sees a runner that is
    *  idle and well, and not one whose loop has stopped. A throw is the caller's. */
   onBeat?: () => void;
+  /** Renews this runner's claims while its event loop is held (renew-keeper.ts): told the claims it holds at each renew
+   *  tick and at each claim taken or lost, and asked at a loss deadline whether it renewed them meanwhile. */
+  keeper?: RenewKeeper;
   /** Whether this runner may claim now: undefined while it may, else why not, in words a person can act on (runner/main.ts
    *  diskFreeGate: a runner whose data directory is not the server's, while the server keeps runs' folders on its own
    *  disk; a runner given an Archil region whose S3 URL may not be the server's). Asked before each poll's claims (`fresh` false: an answer a few seconds old will do) and again, fresh, once a
@@ -585,6 +589,7 @@ export function startRunner(options: RunnerOptions): Runner {
     learningClock = Date.now,
     onBeat = () => {},
     clock = { now: () => Date.now(), ...REAL_TIMER },
+    keeper,
   } = options;
   // The one instance every run's loop gets (LoopDeps.redact), able to hold what each claim opens from the store
   // (redact.ts holdClaimed): a stored key is cut wherever a key of the runner's environment is.
@@ -955,6 +960,15 @@ export function startRunner(options: RunnerOptions): Runner {
     return leaseNow === undefined ? sentAt + leaseMs - stopMarginMs : clock.now() + (claim.until - leaseNow) - stopMarginMs;
   };
 
+  /** The claims the keeper renews while this loop is held (renew-keeper.ts): those a renew tick would send, the ones with
+   *  a renew or a revive on its way included. Told from this loop, so each telling is also its heartbeat. */
+  const keepClaims = () => {
+    if (!keeper) return;
+    const held = [...runs.values()].filter((one) => !one.fence.state.lost && !one.fence.state.renewalFenced && !one.fence.state.landed).map((one) => one.claim);
+    const ends = [...endOnly].filter((only) => !only.landed && !only.fenced).map((only) => only.claim);
+    keeper.hold(shutdown.killed ? [] : [...held, ...ends]);
+  };
+
   const armDeadline = (held: Held, at: number) => {
     clock.clearTimeout(held.deadline);
     held.deadline = clock.setTimeout(() => deadlineFired(held, at), Math.max(0, at - clock.now()));
@@ -966,7 +980,10 @@ export function startRunner(options: RunnerOptions): Runner {
   const deadlineFired = (held: Held, at: number) => {
     const lateMs = Math.max(0, clock.now() - at);
     if (held.fence.state.renewalFenced) return loseClaim(held, "fenced");
-    if (lateMs <= lateMarginMs || held.fence.state.lost || held.fence.state.ending || shutdown.killed) return loseClaim(held, "not-renewed", lateMs);
+    // On time, no renew landed in the lease, unless the keeper renewed it while this loop was held (renew-keeper.ts):
+    // then its renew goes out at once, as for a late deadline, and the store's answer decides.
+    const kept = keeper?.renewedWithin(leaseMs - stopMarginMs) ?? false;
+    if ((lateMs <= lateMarginMs && !kept) || held.fence.state.lost || held.fence.state.ending || shutdown.killed) return loseClaim(held, "not-renewed", lateMs);
     void revive(held, lateMs);
   };
 
@@ -1034,6 +1051,7 @@ export function startRunner(options: RunnerOptions): Runner {
     if (shutdown.killed || (why === "fenced" && held.fence.state.reviving)) return;
     if (!advance(held.fence, { type: "lose" })) return;
     clock.clearTimeout(held.deadline);
+    keepClaims();
     emit({ type: "claim-lost", runId: held.claim.runId, epoch: held.claim.epoch, why, ...(lateMs === undefined ? {} : { lateMs }) });
     // Its attempt was cut by the lapse, said while this runner is still there (run_attempts); a store it cannot reach
     // leaves it unsaid, and the claim that takes the run over reads a crash.
@@ -1060,6 +1078,7 @@ export function startRunner(options: RunnerOptions): Runner {
   const renewAll = async () => {
     if (shutdown.killed) return;
     beat();
+    keepClaims();
     // A claim a late deadline is renewing (revive) waits for that renew's answer.
     const due = [...runs.values()].filter((held) => renewalDue(held.fence.state));
     const ends = [...endOnly].filter((only) => !only.renewing && !only.landed);
@@ -1646,6 +1665,7 @@ export function startRunner(options: RunnerOptions): Runner {
       if (runs.get(claim.runId) === held) {
         runs.delete(claim.runId);
         redact.dropCarried(claim.runId);
+        keepClaims();
       }
       // Its 1Password lease, by its own epoch, whether or not the run was claimed again meanwhile: every value it read
       // is forgotten, and a later claim's lease is its own.
@@ -1806,6 +1826,7 @@ export function startRunner(options: RunnerOptions): Runner {
       clearTimeout(held.learningTimer);
     };
     runs.set(claim.runId, held);
+    keepClaims();
     armDeadline(held, deadlineOf(claim, sentAt));
     armLearningDeadline(held);
     emit({ type: "claimed", claim });
