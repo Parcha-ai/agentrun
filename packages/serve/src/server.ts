@@ -142,6 +142,7 @@ import { runCommandRoutes } from "./routes/run-commands.js";
 import { runListRoutes } from "./routes/run-list.js";
 import { type ReadSources, runReadRoutes } from "./routes/run-read.js";
 import { MAX_WAIT_MS, PAGE_ROWS, runTimelineRoute } from "./routes/run-timeline.js";
+import { uploadRoutes } from "./routes/uploads.js";
 import { usageRoute } from "./routes/usage.js";
 import { harnessBehind, keepPresence, messageFieldsKnown, offersRunnersRun, type Presence, refusedEnd, refuseRunToolDeniesWhileEarlierRunner, runnersRefused, runToolDeniesKnown } from "./runner/presence.js";
 import { openRoundsOf } from "./learning-rounds.js";
@@ -287,7 +288,7 @@ import { wakeAnsweredBySetting } from "./settings-wake.js";
 import { toolSettingsOverStore } from "./tool-settings-store.js";
 import { readApprovers, writeApprovers } from "./server-approvers.js";
 import { besideLearningJudge, learningKeptOf, startLearningRelay, writeLearningJudge } from "./learning-judge.js";
-import { MAX_FILES_PER_RUN, MAX_UPLOAD_BYTES, Uploads, UPLOADS_DIR, type UploadedFile, type UploadStore } from "./uploads.js";
+import { MAX_FILES_PER_RUN, MAX_UPLOAD_BYTES, Uploads, UPLOADS_DIR, type UploadStore } from "./uploads.js";
 import { archilUploads, runKeepsUploads, UPLOAD_RETENTION_ENV, UPLOAD_SWEEP_EVERY_MS, uploadRetentionMs } from "./uploads-archil.js";
 import { entryAt, listFiles, sendFile as sendWorkspaceFile, viewOf } from "./run-files.js";
 import { diskFilePath, LISTED_BY_DEFAULT } from "./workspace-disk-files.js";
@@ -349,8 +350,6 @@ const TEMPLATE_UPLOAD_BODY = Math.ceil((IMPORT_LIMITS.packageBytes * 4) / 3) + M
  *  owner's yes is dropped: an import that fails the same way each time is not taken up at every start for good. */
 const IMPORT_STARTS = 3;
 const MAX_MESSAGE = 20_000;
-/** The file records a scoped file list reads at once while it fills a page from every workspace's newest-first ids. */
-const FILE_LIST_BATCH = 64;
 /** A run body's fields that a launch hook's host can't set on a firing's run (RunCreate `trigger_firing`): its trigger's
  *  target fixes them, and the server makes the run's id (a trigger keeps its last run by the newest id). */
 const HANDED_FIXED = ["revision", "hold", "hold_minutes", "run_id", "pane"] as const;
@@ -2785,8 +2784,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   /** Where the files routes find uploads now: the uploads disk in Mode 2, else this data directory. `make`: an upload,
    *  which makes the uploads disk when there is none. */
   const uploadsHere = async (make = false): Promise<UploadStore> => (await archilFiles.here(make)) ?? uploads;
-  /** The uploads index's first pass while it runs (UploadStore.index): one at a time. */
-  let uploadsIndexing: Promise<void> | undefined;
   const uploadRetention = uploadRetentionMs(options.uploadRetention ?? process.env[UPLOAD_RETENTION_ENV]);
   let stopUploadRetention: (() => Promise<void>) | undefined;
   if (uploadRetention !== undefined) {
@@ -5750,6 +5747,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   }
 
   const usage = usageRoute({ store, ctx, agents });
+  const uploadFiles = uploadRoutes({ uploadsHere, bodyOf, idempotent, send, log, limitOf, cursorOf, nextCursor });
 
   // ---- the owner ------------------------------------------------------------------------------------------------------
 
@@ -7272,75 +7270,18 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         return readRunFileOverStore(store, id, second!, req, res, url, runReadsDeps);
       }
       case "createFile": {
-        // A `path` in the query, or a body that is not JSON: the file sent in one call, its bytes the body. Else the
-        // contract's JSON reservation, its bytes sent after with PUT /files/{file_id}.
-        const kept = await uploadsHere(true);
-        if (url.searchParams.has("path") || !isJson(req)) {
-          const received = await kept.take(url.searchParams, req.headers["content-type"], req);
-          try {
-            const answer = await idempotent(req, "/files", received.fingerprint, async () => ({ status: 201, body: await received.commit() }));
-            return send(res, answer.status, answer.body, answer.headers);
-          } finally {
-            await received.discard();
-          }
-        }
-        const body = await bodyOf(req);
-        const answer = await idempotent(req, "/files", body, async () => ({ status: 201, body: await kept.reserve(body) }));
-        return send(res, answer.status, answer.body, answer.headers);
+        return await uploadFiles.createFile(req, res, url);
       }
       case "uploadFile":
-        return send(res, 200, await (await uploadsHere()).receive(id, req));
+        return await uploadFiles.uploadFile(req, res, id);
       case "listFiles": {
-        const kept = await uploadsHere();
-        // This server's own: its uploads, newest first, a page at a time, so an id is never lost with the answer that gave it.
-        const limit = limitOf(url.searchParams.get("limit"));
-        const offset = cursorOf(url.searchParams.get("cursor"));
-        const workspace = workspaceNow();
-        if (workspace === undefined) {
-          const ids = await kept.ids();
-          const files = (await Promise.all(ids.slice(offset, offset + limit).map((fileId) => kept.get(fileId)))).filter((file) => file !== null);
-          return send(res, 200, { files, next_cursor: nextCursor(offset + limit, ids.length) });
-        }
-        // A scoped request's: its workspace's files alone (get reads another's as none), counted from the newest before the
-        // page is cut, so a page is never short of them and the cursor counts them alone. One read more says if one follows.
-        // Its ids are its workspace's index where the store keeps a whole one (UploadStore.idsIn), else every file's, and the
-        // index is then made once, in the background: once that pass has listed the index, the ids are the workspace's names
-        // and the files the pass found unnamed. Records are read FILE_LIST_BATCH at a time in parallel (each may be a remote
-        // read), taken in order.
-        let indexed = await kept.idsIn?.(workspace);
-        if (indexed === undefined && kept.index && !uploadsIndexing) {
-          const index = kept.index.bind(kept);
-          uploadsIndexing = outsideWorkspace(index)
-            .then(() => void log?.(logLine("uploads_indexed", {})))
-            .catch((error: Error) => void log?.(logLine("uploads_index_failed", { why: String(error?.message ?? error).slice(0, 300), level: "error" })))
-            .finally(() => (uploadsIndexing = undefined));
-          indexed = await kept.idsIn?.(workspace);
-        }
-        const ids = indexed ?? (await kept.ids());
-        const files: UploadedFile[] = [];
-        let skipped = 0;
-        let more = false;
-        for (let at = 0; at < ids.length && !more; at += FILE_LIST_BATCH) {
-          for (const file of await Promise.all(ids.slice(at, at + FILE_LIST_BATCH).map((fileId) => kept.get(fileId)))) {
-            if (!file) continue;
-            if (skipped < offset) skipped += 1;
-            else if (files.length < limit) files.push(file);
-            else {
-              more = true;
-              break;
-            }
-          }
-        }
-        return send(res, 200, { files, next_cursor: more ? nextCursor(offset + limit, Infinity) : null });
+        return await uploadFiles.listFiles(res, url);
       }
       case "getFile": {
-        const file = await (await uploadsHere()).get(id);
-        if (!file) throw new ApiError("not_found", `no file ${id}: GET /v2/files lists the files this server keeps`);
-        return send(res, 200, file);
+        return await uploadFiles.getFile(res, id);
       }
       case "deleteFile":
-        await (await uploadsHere()).remove(id);
-        return void res.writeHead(204, { "cache-control": "no-store" }).end();
+        return await uploadFiles.deleteFile(res, id);
       case "getUsage":
         return send(res, 200, await usage(url));
       case "getCapacity":
