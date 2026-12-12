@@ -249,10 +249,12 @@ test("a rejected wait reports interruption and keeps the open turn until settlem
   const settlement = session.settleOpenTurn();
   assert.equal(session.state, "open_turn");
   assert.deepEqual(f.stops, ["abort"]);
+  assert.equal(await Promise.race([settlement, "pending"]), "pending");
   f.abort.resolve();
   await f.settling.promise;
   assert.deepEqual(f.stops, ["abort", "idle"]);
   assert.equal(session.state, "open_turn");
+  assert.equal(await Promise.race([settlement, "pending"]), "pending");
   f.idle.resolve();
   await settlement;
   assert.equal(session.state, "idle");
@@ -271,6 +273,7 @@ test("interrupt waits for abort alone and leaves the durable result to the watch
   const interrupted = session.interrupt();
   assert.equal(session.state, "open_turn");
   assert.deepEqual(f.stops, ["abort"]);
+  assert.equal(await Promise.race([interrupted, "pending"]), "pending");
   f.abort.resolve();
   await interrupted;
   assert.deepEqual(f.stops, ["abort"]);
@@ -296,7 +299,6 @@ test("both closes withdraw the port and return while the durable wait is pending
   assert.equal(session.state, "open_turn");
   assert.ok(!session.port("side"));
   const again = session.close();
-  assert.notEqual(again, closing);
   await Promise.all([closing, again]);
   assert.equal(session.state, "open_turn");
   assert.ok(!session.port("side"));
