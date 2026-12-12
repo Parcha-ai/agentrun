@@ -118,6 +118,8 @@ export type SqliteStoreOptions = (
   now?: () => number;
   /** How long a write waits for another process's lock before StoreBusy. */
   busyTimeoutMs?: number;
+  /** Time for the learning table rebuild from schema 19 to 20, in ms. */
+  upgradeDeadlineMs?: number;
   /** Startup progress sent to the server's existing notices. */
   warn?: (message: string) => void;
 };
@@ -628,7 +630,7 @@ export async function openSqliteStore(options: SqliteStoreOptions): Promise<Stor
     if (found !== SCHEMA_VERSION && !upgrading) throw new SchemaVersionUnknown(file, found, SCHEMA_VERSION);
     // Refuse an invalid 19 before even the first same-version column repair.
     // Older stores reach this step after their own upgrades below.
-    if (role === "server" && found === 19) await upgradeLearningChecks(connection);
+    if (role === "server" && found === 19) await upgradeLearningChecks(connection, options);
     const columns = new Set((await connection.all<{ name: string }>("SELECT name FROM pragma_table_info('revisions')")).map((column) => column.name));
     // Every column a runner of this build needs that an earlier build of this version may lack (SQLITE_RUNNER_NEEDS), read
     // at once: the same list store-schema reports from. Each check below says the same, where the server adds it.
@@ -863,7 +865,7 @@ export async function openSqliteStore(options: SqliteStoreOptions): Promise<Stor
           ...EFFECT_KEY_KINDS,
         );
         await connection.write(effectKeyUpgrade(nulKeyed), { full: true });
-        await upgradeLearningChecks(connection);
+        await upgradeLearningChecks(connection, options);
       }
       // Every run an earlier build ended gets its ledger row once, here, on the schema this build reads, and every run a
       // follow-up opened again has its row recorded again under this build's split: marked done only when no runner of 17

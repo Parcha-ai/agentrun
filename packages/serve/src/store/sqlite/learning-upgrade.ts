@@ -1,5 +1,6 @@
 import { LEARNING_INDEXES, LEARNING_TABLES } from "../schema.js";
 import type { Connection, Tx } from "./connection.js";
+import type { SqliteStoreOptions } from "./store.js";
 
 const checks = [
   { table: "learning_items", rule: "version >= 1", invalid: "version < 1" },
@@ -44,14 +45,25 @@ async function rebuild(tx: Tx, table: keyof typeof LEARNING_TABLES): Promise<voi
   await tx.exec(`ALTER TABLE new_${table} RENAME TO ${table}`);
 }
 
-/** Upgrade the server's private connection from 19 to 20 before admitting any calls. */
-export async function upgradeLearningChecks(db: Connection): Promise<void> {
+/** Upgrade before admitting any calls. Scanning and copying the whole history
+ *  needs a separate budget from an ordinary transaction holding up callers. */
+export async function upgradeLearningChecks(
+  db: Connection,
+  { upgradeDeadlineMs = 30 * 60_000, warn }: Pick<SqliteStoreOptions, "upgradeDeadlineMs" | "warn">,
+): Promise<void> {
   // SQLite only changes foreign_keys outside a transaction. The worker
   // enables it at open, and uses BEGIN IMMEDIATE for this write transaction.
   await db.exec("PRAGMA foreign_keys = OFF");
   try {
     await db.transaction(async (tx) => {
       await preflight(tx);
+      if (warn) {
+        const counts = await tx.get<{ items: number; saves: number }>(`SELECT
+          (SELECT count(*) FROM learning_items) AS items,
+          (SELECT count(*) FROM learning_saves) AS saves`);
+        if (!counts) throw new Error("Cannot count SQLite learning rows");
+        warn(`Upgrading SQLite to schema 20. Copying ${counts.items} learning_items rows and ${counts.saves} learning_saves rows.`);
+      }
       // Implicit primary key indexes come from the new definitions. Restore
       // explicit indexes and any attached triggers only after both copies.
       // The shipped learning_list_changed trigger belongs to learning_proposals.
@@ -68,7 +80,7 @@ export async function upgradeLearningChecks(db: Connection): Promise<void> {
         throw new Error("SQLite foreign key check failed while upgrading learning rows. Restore from backup or inspect PRAGMA foreign_key_check.");
       }
       await tx.exec("UPDATE store_meta SET schema_version = 20 WHERE singleton = 1");
-    }, { full: true });
+    }, { full: true, deadlineMs: upgradeDeadlineMs });
   } finally {
     await db.exec("PRAGMA foreign_keys = ON");
   }

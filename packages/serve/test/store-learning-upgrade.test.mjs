@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test as nodeTest } from "node:test";
-import { Connection, openSqliteStore, StoreAwaitsServer } from "../dist/store/index.js";
+import { Connection, openSqliteStore, StoreAwaitsServer, StoreDeadline } from "../dist/store/index.js";
 import { storeSchemaReport } from "../dist/store/store-schema.js";
 import { sqliteOnly } from "./store-target.mjs";
 
@@ -234,7 +234,7 @@ test("recovery preserves history, merge identity, the next version and purge rep
 
 // Interpose only on this open's SQLite transaction. The real worker takes
 // the write lock, performs each statement, and commits or rolls back.
-function watchUpgrade(t, file, { interrupt = false } = {}) {
+function watchUpgrade(t, file, { interrupt = false, deadlineMs = 1_800_000, onCopy } = {}) {
   const trace = [];
   const transaction = Connection.prototype.transaction;
   t.mock.method(Connection.prototype, "transaction", function (work, options) {
@@ -248,6 +248,7 @@ function watchUpgrade(t, file, { interrupt = false } = {}) {
             const { foreign_keys } = await get("PRAGMA foreign_keys");
             assert.equal(foreign_keys, 0);
             assert.equal(options.full, true);
+            assert.equal(options.deadlineMs, deadlineMs, "use the startup budget for the whole rebuild");
             // A competing writer with no busy wait cannot enter between
             // this preflight and either copy.
             edit(file, (db) => {
@@ -274,6 +275,7 @@ function watchUpgrade(t, file, { interrupt = false } = {}) {
           await exec(sql);
           if (sql.startsWith("INSERT INTO new_learning_")) {
             trace.push("copy");
+            await onCopy?.();
             if (interrupt && trace.filter((event) => event === "copy").length === 2) throw new Error("interrupted second copy");
           }
           if (sql.startsWith("UPDATE store_meta SET schema_version = 20")) trace.push("version");
@@ -299,6 +301,46 @@ test("one write lock covers preflight, both copies, the foreign key check and th
   const trace = watchUpgrade(t, file);
   await openAndClose(file);
   assert.deepEqual(trace, ["preflight", "preflight", "preflight", "copy", "copy", "foreign keys", "version", "restored"]);
+});
+
+test("the startup deadline during the second copy rolls back to 19 and the next open retries", async (t) => {
+  const file = previous(t);
+  const bytes = hash(file);
+  const before = history(file);
+  const deadlineMs = 25;
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  const resume = Promise.withResolvers();
+  let copied = 0;
+  const trace = watchUpgrade(t, file, {
+    deadlineMs,
+    onCopy() {
+      if (++copied === 2) {
+        now += deadlineMs;
+        t.mock.timers.tick(deadlineMs);
+        return resume.promise;
+      }
+    },
+  });
+  const warn = (line) => { if (line.startsWith("Upgrading SQLite")) trace.push(line); };
+  try {
+    await assert.rejects(openSqliteStore({ file, version, now: clock, warn, upgradeDeadlineMs: deadlineMs }), StoreDeadline);
+  } finally {
+    resume.resolve();
+    t.mock.timers.reset();
+    t.mock.restoreAll();
+  }
+  assert.deepEqual(trace, ["preflight", "preflight", "preflight",
+    "Upgrading SQLite to schema 20. Copying 2 learning_items rows and 3 learning_saves rows.",
+    "copy", "copy", "restored"]);
+  assert.equal(inspect(file, schemaVersion), 19);
+  assert.equal(hash(file), bytes);
+  assert.deepEqual(history(file), before);
+  await openAndClose(file);
+  assert.equal(inspect(file, schemaVersion), 20);
+  assert.deepEqual(history(file), before);
+  assertChecks(file);
 });
 
 test("the rebuild installs the merge constraint even if the previous index was missing", async (t) => {
