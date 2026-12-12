@@ -11044,7 +11044,7 @@ class FeaturesMcpClient(_FeaturesMcpClientRequired, total=False):
 
 class _FeaturesWebhooksRequired(TypedDict):
     routes: bool
-    events: list[Literal["run.needs_input", "run.ended", "trigger.failed"]]
+    events: list[Literal["run.needs_input", "run.ended", "trigger.failed", "computer.released", "computer.process_exited"]]
     signing: Literal["standard-webhooks/v1"]
     at_rest: Literal["sealed"]
 
@@ -14441,7 +14441,7 @@ class ListWebhookDeliveriesResponse(TypedDict):
 
 class ListWebhookDeliveriesResponseAttemptsItem(TypedDict):
     webhook_id: str
-    type: Literal["run.needs_input", "run.ended", "trigger.failed", "webhook.test"]
+    type: Literal["run.needs_input", "run.ended", "trigger.failed", "computer.released", "computer.process_exited", "webhook.test"]
     at: str
     status_code: int | None
     latency_ms: int
@@ -14474,7 +14474,7 @@ class GetWebhookResponseObject2Disabled(TypedDict):
 
 class RedeliverWebhookResponse(TypedDict):
     webhook_id: str
-    type: Literal["run.needs_input", "run.ended", "trigger.failed", "webhook.test"]
+    type: Literal["run.needs_input", "run.ended", "trigger.failed", "computer.released", "computer.process_exited", "webhook.test"]
     at: str
     status_code: int | None
     latency_ms: int
@@ -14551,7 +14551,7 @@ class SaveWebhookResponseObject22Disabled(TypedDict):
 
 class TestWebhookResponse(TypedDict):
     webhook_id: str
-    type: Literal["run.needs_input", "run.ended", "trigger.failed", "webhook.test"]
+    type: Literal["run.needs_input", "run.ended", "trigger.failed", "computer.released", "computer.process_exited", "webhook.test"]
     at: str
     status_code: int | None
     latency_ms: int

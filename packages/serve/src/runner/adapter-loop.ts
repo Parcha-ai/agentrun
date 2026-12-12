@@ -39,7 +39,7 @@ import { foldCapRaiseState } from "./cap-raise-state.js";
 /** The root entries a claim writes before its turn, whatever the run's turns are (its session's key, a phase row, a
  *  takeover's note, its computer's hold, the learning seed it laid, the computer it made): read past when a claim asks
  *  whether the run's root ends on its end (a fresh reopen). */
-const CLAIM_BOOKKEEPING: ReadonlySet<string> = new Set([KINDS.sessionKey, HOST_PHASE, RUN_RESUMED, KINDS.learningLaid, KINDS.computerMade, "computer.hold", HELD_KIND, CALL_KIND, COMPUTER_CALLS, REQUEST_STARTED, REQUEST_ENDED]);
+const CLAIM_BOOKKEEPING: ReadonlySet<string> = new Set([KINDS.sessionKey, HOST_PHASE, RUN_RESUMED, KINDS.learningLaid, KINDS.computerMade, "computer.hold", HELD_KIND, CALL_KIND, PROCESS_WATCH, COMPUTER_CALLS, REQUEST_STARTED, REQUEST_ENDED]);
 
 /** What the run's learned workflow did when it ran first: answered (`text` its answer) or handed the job back (`text`
  *  the agent's first input, runner/workflow-first.ts handbackText). */
@@ -121,7 +121,7 @@ import { answerOnce, HAND_BACK, handBackOf } from "./hand-back.js";
 import { isComputerCommand, type JournalHold, journalHold } from "./computer-journal.js";
 import { endsOn, type HeldSpec, isHeldCommand, type JournalHeld, journalHeld, runningOn } from "./held-run.js";
 import { HELD_KIND, heldWords } from "../computer-held.js";
-import { CALL_KIND, COMPUTER_CALL, callBudgetMs } from "../computer-channel.js";
+import { CALL_KIND, COMPUTER_CALL, PROCESS_WATCH, callBudgetMs } from "../computer-channel.js";
 import { COMPUTER_CALLS, type ComputerCallRecord, recordingCalls } from "../computer-calls.js";
 import { channelCallOf, type LoopComputer, runChannelCall } from "./computer-channel.js";
 import type { ParkCause } from "../workspace/computer-kept.js";
@@ -1804,6 +1804,18 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     if (refusal) return { refused: refusal };
     const call = channelCallOf(command);
     if ("refused" in call) return call;
+    // The server follows an exit without making an owner's call, so a webhook never resets the idle
+    // clock or holds a release open. The wait completes off the delivery turn, as a call does below.
+    if (call.method === "process.wait" && (command.body as { watchExit?: boolean }).watchExit) {
+      void runChannelCall(pass.computer, call, AbortSignal.any([deps.signal, AbortSignal.timeout(callBudgetMs(call))]), now, callsEnd.signal).then(async ({ answer }) => {
+        if (theGate.sealed) return;
+        const landed = theGate.expect(writesEntry(PROCESS_WATCH, (data) => data.by === command.id), { take: [command.id], answer: { command: command.id, value: answer } });
+        landed.catch(() => undefined);
+        await pass.commit([{ kind: PROCESS_WATCH, data: { by: command.id } }]);
+        await landed;
+      }).catch(() => undefined);
+      return { taken: true };
+    }
     void (async () => {
       // The hold's idle count stands still while the call runs, and starts again when the last one ends.
       theHeld?.callStarted();
