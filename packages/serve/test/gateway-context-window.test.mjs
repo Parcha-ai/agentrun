@@ -47,7 +47,7 @@ test("c0f2's shape: about 124k tokens of input on a gpt-6.1 gateway model is sen
   const { row, requests } = await piRun(t, "gpt-6.1-sol", tokens(124_000));
   assert.equal(row.state, "ended", JSON.stringify(row));
   assert.equal(requests.length, 1);
-  assert.equal(requests[0].body.max_output_tokens, 32_000, `max_output_tokens: ${requests[0].body.max_output_tokens}`);
+  assert.equal(requests[0].body.max_output_tokens, 64_000, `its catalog ceiling (128k), at most 64,000: max_output_tokens ${requests[0].body.max_output_tokens}`);
 });
 
 test("a request left 1, 15, 16 or 1,023 tokens is not sent; one left 1,024 is; one asking for fewer is sent while it has all it asks", () => {

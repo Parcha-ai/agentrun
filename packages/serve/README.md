@@ -3404,6 +3404,15 @@ instruction, the done-when condition and the ask's times, never the viewer's lin
 while the ask waits is started again, as a working run's is, and the new process takes the wait up: it reads the owner's
 answer, or writes the expiry. The record goes when the run ends, or when its process lets its browser sessions go.
 
+An API-only server (`AGENTRUN_API_ONLY=1`) serves neither the live view nor the hand-back, so no one could answer an
+ask there. Instead, the ask is refused at once: nothing is held, the run never waits, and the agent's tool result tells
+it no person can answer a hand-over on this server and to find what it needed another way. Its capabilities say
+`features.browser_live.take_over: false` and `ask: false`. The server writes this to its store at start (settings key
+`browser.no_person`), and each run's browser reads it there, in the runner or in the run's own process, so a runner
+needs no switch of its own. An ask the run made earlier that has no answer yet is answered `expired` with the same words
+once the run's browser takes the wait up, so it never stands in front of a later question. A runner from an earlier
+release reads nothing there and still parks on the ask.
+
 ### Saved sign-ins
 
 Sign in once in one of an agent's runs (for now, through the run's browser while it runs), and every later run of that
