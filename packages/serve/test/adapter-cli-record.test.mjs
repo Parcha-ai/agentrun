@@ -8,7 +8,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { observed, queue, recorder, release, STEADY_LEASE, stores, until } from "./runner-support.mjs";
+import { observed, queue, recorder, release, STEADY_LEASE, stores, until, within } from "./runner-support.mjs";
 
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
@@ -817,15 +817,25 @@ test("a continue whose turn ended with no answer, its runner lost before the run
   const lost = await opened.server.runs.get("run-1");
   assert.equal(lost.state, "running", `the first runner died before the run's end: ${JSON.stringify(lost)}`);
   opened.clock.skewMs += STEADY.leaseMs * 2;
-  const next = startRunner({ store: observed(opened.runners[1], recorder()), createLoop, name: "runner-b", ...STEADY });
+  // A poll can return the old holder's row after the next runner has already finished.
+  // Wait for the release of the claim runner-b took, then read the durable result once.
+  const takeover = recorder();
+  const released = Promise.withResolvers();
+  const onEvent = (event) => {
+    const [claim] = takeover.claims;
+    if (event.type === "released" && claim?.runId === "run-1" && event.runId === claim.runId && event.epoch === claim.epoch) {
+      released.resolve();
+    }
+  };
+  const next = startRunner({ store: observed(opened.runners[1], takeover), createLoop, name: "runner-b", onEvent, ...STEADY });
   t.after(async () => {
     await next.close();
     await release(opened);
   });
-  const row = await until(async () => {
-    const now = await opened.server.runs.get("run-1");
-    return ["ended", "failed"].includes(now.state) && now.runner === null && now;
-  }, "the run ended and released", 10_000);
+  await within(released.promise, "runner-b released its claim on run-1", 10_000);
+  const row = await opened.server.runs.get("run-1");
+  assert.deepEqual([...died.claims, ...takeover.claims].map((claim) => claim.runner), ["runner-a", "runner-b"]);
+  assert.equal(row.runner, null);
   assert.equal(row.state, "failed", JSON.stringify(row));
   assert.deepEqual(sent, ["Say hello.", CONTINUE_WORDS], "the continue reached the session once: the next claim never sent it again");
   const end = (await journalOf(row)).entries.findLast((entry) => entry.kind === KINDS.end);
