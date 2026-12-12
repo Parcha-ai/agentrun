@@ -1870,7 +1870,7 @@ Route: `POST /agents/{agent_id}/runs per line, POST /files, then POST /agents/{a
 - `--reduce AGENT_ID` (string, this CLI's own): the agent that combines them: one run, given results.jsonl (one {line, run_id, status, result} per line, in order) in file_ids
 - `--batch ID` (string, this CLI's own): the batch's id (default: new, printed first); the same command with the same --batch replays the runs it started, never a second. Its runs carry the label team:ID (agentrun runs list --label team:ID)
 - `--concurrency N` (string, this CLI's own): map runs at once, 1 to 16 (default 4); a start over the workspace's run limit waits for a slot
-- `--on-item-failure fail|collect` (string, this CLI's own): as a workflow map node's: fail (default) starts no reduce while a line has no completed run; collect gives the reducer the failed lines too, marked failed
+- `--on-item-failure fail|collect` (string, this CLI's own): as a workflow map node's: fail (default) starts no reduce while a line has no completed run; collect gives the reducer the failed lines too (a run that failed or was cancelled, an input the server refused), marked failed; a start refused for the workspace stops both
 - `--retry-failed` (boolean, this CLI's own): a line whose run failed or was cancelled gets one new run (counted and printed before any starts); without it a re-run replays the failed run
 - `--max-cost-usd USD` (string, this CLI's own): each run's spend cap, the map's and the reducer's (default: the agent's or the server's). On a workspace whose runs each hold its balance, a cap lets more run at once
 - `--reduce-input TEXT` (string, this CLI's own): the reducer run's content (default: says where the results are)

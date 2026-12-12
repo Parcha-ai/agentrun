@@ -26,6 +26,8 @@ const RESULTS = "results.jsonl";
 const ON_ITEM_FAILURE = ["fail", "collect"];
 const PERSON = new Set(["input_required", "paused"]);
 const ENDED_BADLY = new Set(["failed", "cancelled"]);
+/** The refusals of a start that are its line's: the server refused the input itself. */
+const LINE_REFUSED = new Set([400, 422]);
 /** The labels every run of a batch carries: the batch's id, and a map run's line (GET /runs?label=team:BATCH lists them). */
 const TEAM_LABEL = "team";
 const LINE_LABEL = "team-line";
@@ -154,31 +156,47 @@ const heldElsewhere = (refusal) => refusal?.status === 402 && refusal.error?.det
  *  refused as held within this of a run of ours ending is sent again (same key) until the hold is let go; past it,
  *  the balance is held by runs outside the batch. */
 const HOLD_RELEASE_MS = 180_000;
-/** The line said while a start waits for a hold of the batch to be let go. */
-const holdWait = (ended, wait) => `the workspace's balance still reads as held, and a run of this batch ended ${Math.round((Date.now() - ended.at) / 1000)} s ago (its hold is let go a moment after its end); sending the start again in ${wait / 1000} s with the same key.\n`;
+/** A start refused for the workspace, not for its line, that the batch sends again under the same key once the wait is
+ *  out: `{ wait, why }`, or undefined when the refusal is the line's to keep. Two such:
+ *  - a hold of the batch not yet let go: heldElsewhere within HOLD_RELEASE_MS of a run of the batch ending (`ended.at`);
+ *  - the plan's run rate (a 429 that is not the concurrency limit, whose run's end would free it): the server's
+ *    retry_after_ms, which can be minutes and is past the bound `runs start` waits a start for.
+ *  A concurrency 429 within that bound startAndWait waits out itself. */
+function waitFor(refusal, ended, tries) {
+  if (heldElsewhere(refusal) && ended && Date.now() - ended.at < HOLD_RELEASE_MS) {
+    const wait = backoff(tries);
+    return { wait, why: `the workspace's balance still reads as held, and a run of this batch ended ${Math.round((Date.now() - ended.at) / 1000)} s ago (its hold is let go a moment after its end); sending the start again in ${wait / 1000} s with the same key.` };
+  }
+  const hint = refusal?.error?.retry_after_ms;
+  if (refusal?.status === 429 && Number.isFinite(hint) && hint > 0) {
+    const wait = backoff(tries, hint);
+    const said = String(refusal.error.message ?? "").split(/(?<=\.) /)[0];
+    return { wait, why: `${refusal.error.code ?? "429"}${said ? `: ${said}` : ""} Sending the start again in ${Math.round(wait / 1000)} s with the same key, as the server asks.` };
+  }
+  return undefined;
+}
 
-/** The reducer's client: its words go to `io` as they come, but a start refused as held while a run of the batch's hold
- *  may still be let go (heldElsewhere within HOLD_RELEASE_MS of `ended.at`) says nothing and sets `kept.again`: the
- *  start is sent again, same key, once its pause is out (reduceStart). */
-function reduceClient(cli, target, io, ended) {
-  const kept = { again: false };
-  const stderr = { isTTY: io.stderr.isTTY, write: (text) => kept.again || io.stderr.write(text) };
+/** The reducer's client: its words go to `io` as they come, but a start refused for the workspace (waitFor) says
+ *  nothing and sets `kept.again`: the start is sent again, same key, once its pause is out. */
+function reduceClient(cli, target, io, ended, tries) {
+  const kept = { again: undefined };
+  const stderr = { isTTY: io.stderr.isTTY, write: (text) => kept.again !== undefined || io.stderr.write(text) };
   const base = cli.clientOf(target, { stdin: io.stdin, stdout: io.stdout, stderr });
   const refused = (response, bytes) => {
     let error;
     try {
       error = JSON.parse(bytes.toString("utf8"))?.error;
     } catch {}
-    kept.again = heldElsewhere({ status: response.status, error }) && Date.now() - ended.at < HOLD_RELEASE_MS;
+    kept.again = waitFor({ status: response.status, error }, ended, tries);
     return base.refused(response, bytes);
   };
   return { client: { ...base, refused }, kept };
 }
 
 /** One start of `agent` with `body` under `key`, waited for as `runs start --wait` waits: `{ code, run, said, refusal }`.
- *  When the workspace holds no more runs at once (heldElsewhere): `{ again: true }` while `others()` says another of the
- *  batch's runs is going (pool sends it again once one ends); sent again here, after a backoff, while a run of the batch
- *  ended within HOLD_RELEASE_MS (`ended.at`, which every run's end here sets); else the refusal is the line's. */
+ *  When the workspace holds no more runs at once (heldElsewhere), `{ again: true }` while `others()` says another of the
+ *  batch's runs is going: pool sends it again once one ends. A start refused for the workspace (waitFor; `ended.at`
+ *  is set by every run's end here) is sent again here once its wait is out. Any other refusal is the line's. */
 async function startOne(cli, target, io, agent, body, key, timeout, prefix, others, ended) {
   const req = { method: "POST", path: `/agents/${encodeURIComponent(agent)}/runs`, headers: { "Idempotency-Key": key }, body: JSON.stringify(body), type: "application/json" };
   for (let tries = 1; ; tries++) {
@@ -190,12 +208,12 @@ async function startOne(cli, target, io, agent, body, key, timeout, prefix, othe
           io.stderr.write(`${prefix}waits for a run of this batch to end: the workspace's balance is held by the runs going on, so it holds no more at once (--max-cost-usd sets each run's cap, which lets more fit).\n`);
           return { again: true };
         }
-        if (ended && Date.now() - ended.at < HOLD_RELEASE_MS) {
-          const wait = backoff(tries);
-          io.stderr.write(`${prefix}${holdWait(ended, wait)}`);
-          await pause(wait);
-          continue;
-        }
+      }
+      const again = waitFor(kept.refusal, ended, tries);
+      if (again) {
+        io.stderr.write(`${prefix}${again.why}\n`);
+        await pause(again.wait);
+        continue;
       }
       if (kept.run && ended) ended.at = Date.now();
       flush();
@@ -264,7 +282,7 @@ const HELP = [
   ["--reduce AGENT_ID", "the agent that combines them: one run, given results.jsonl (one {line, run_id, status, result} per line, in order) in file_ids"],
   ["--batch ID", "the batch's id (default: new, printed first); the same command with the same --batch replays the runs it started, never a second. Its runs carry the label team:ID (agentrun runs list --label team:ID)"],
   ["--concurrency N", `map runs at once, 1 to ${MAX_CONCURRENCY} (default ${DEFAULT_CONCURRENCY}); a start over the workspace's run limit waits for a slot`],
-  ["--on-item-failure fail|collect", "as a workflow map node's: fail (default) starts no reduce while a line has no completed run; collect gives the reducer the failed lines too, marked failed"],
+  ["--on-item-failure fail|collect", "as a workflow map node's: fail (default) starts no reduce while a line has no completed run; collect gives the reducer the failed lines too (a run that failed or was cancelled, an input the server refused), marked failed; a start refused for the workspace stops both"],
   ["--retry-failed", "a line whose run failed or was cancelled gets one new run (counted and printed before any starts); without it a re-run replays the failed run"],
   ["--max-cost-usd USD", "each run's spend cap, the map's and the reducer's (default: the agent's or the server's). On a workspace whose runs each hold its balance, a cap lets more run at once"],
   ["--reduce-input TEXT", "the reducer run's content (default: says where the results are)"],
@@ -363,7 +381,9 @@ export const TEAM_RUN = {
     }
 
     const completed = (row) => row.run?.status === "completed" && row.code === 0;
-    const failedItem = (row) => !row.lost && (ENDED_BADLY.has(row.run?.status) || (row.run === undefined && row.code !== PERSON_EXIT));
+    // A failed item: its run failed or was cancelled, or the server refused its start for the line's own input (400, 422).
+    // A start refused for the workspace (401, 402, 403, 429, ...) is no item's failure: collect stops on it as fail does.
+    const failedItem = (row) => !row.lost && (ENDED_BADLY.has(row.run?.status) || (row.run === undefined && LINE_REFUSED.has(row.refusal?.status)));
     const stops = rows.filter((row) => !completed(row) && !(onItemFailure === "collect" && failedItem(row)));
     const summary = rows.map((row) => ({ line: row.line.n, key: row.key, run_id: row.run?.run_id ?? null, status: row.run?.status ?? "not started", ...(completed(row) ? {} : { error: outcomeWords(row) }) }));
     if (stops.length) {
@@ -393,14 +413,13 @@ export const TEAM_RUN = {
     const reduceIo = values.json ? { stdin: io.stdin, stdout: { isTTY: false, write: (text) => ((out += String(text)), true) }, stderr: io.stderr } : io;
     let code;
     for (let tries = 1; ; tries++) {
-      const { client, kept } = reduceClient(cli, target, reduceIo, ended);
+      const { client, kept } = reduceClient(cli, target, reduceIo, ended, tries);
       const print = values.json && values.wait ? { print: (value) => (run = value) } : {};
       code = values.wait ? await cli.startAndWait({ ...client, ...print }, req, values.reduce, timeout) : await cli.keyedStart(client, req);
       if (!kept.again) break;
       out = "";
-      const wait = backoff(tries);
-      io.stderr.write(`${values.reduce}: ${holdWait(ended, wait)}`);
-      await pause(wait);
+      io.stderr.write(`${values.reduce}: ${kept.again.why}\n`);
+      await pause(kept.again.wait);
     }
     if (!values.json) return code;
     let reduce = run ?? null;

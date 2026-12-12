@@ -14,7 +14,8 @@ import { cli, scratch } from "./support.mjs";
 const SCHEMA = { type: "object", required: ["company"], properties: { company: { type: "string" }, depth: { type: "string", enum: ["quick", "deep"] } }, additionalProperties: false };
 
 /** The fake: agents `mapper` (SCHEMA), `plain` (no input_schema) and `reducer`; every request kept. */
-async function fake(t, { limitOnce = false, workMs = 0, heldByOther = false, holdLagMs = 0 } = {}) {
+async function fake(t, { limitOnce = false, workMs = 0, heldByOther = false, holdLagMs = 0, rateOnce = 0 } = {}) {
+  const rated = new Set();
   const runs = new Map();
   const keys = new Map();
   const files = new Map();
@@ -49,6 +50,12 @@ async function fake(t, { limitOnce = false, workMs = 0, heldByOther = false, hol
         return send(429, { error: { code: "rate_limited", message: "at the limit", retryable: true, retry_after_ms: 50, details: { reason: "concurrency_limit_exceeded", in_flight: 4, limit: 4 } } });
       }
       if (keys.has(key)) return send(202, runs.get(keys.get(key)), { "idempotent-replayed": "true" });
+      // The plan's run rate: each agent's first start is refused once, with a wait past the bound runs start waits.
+      if (rateOnce && !rated.has(agentId)) {
+        rated.add(agentId);
+        seen.rated = (seen.rated ?? 0) + 1;
+        return send(429, { error: { code: "rate_limited", message: "You've reached your free plan's limit of 5 runs per 10 minutes. Add funds to raise it.", retryable: true, retry_after_ms: rateOnce } });
+      }
       // Hosted's free tier: each run holds the workspace's whole balance, so a start while one is going is refused;
       // its hold is let go holdLagMs after it ends (hosted settles the run's spend first).
       if (heldByOther || [...runs.values()].some((run) => run.status === "working" || Date.now() - run.endedAt < holdLagMs)) {
@@ -257,11 +264,25 @@ test("a hold let go a moment after the batch's run ends: the next line is sent a
   assert.deepEqual(seen.starts.filter((s) => s.agent === "mapper").map((s) => s.labels["team-line"]), ["1", "2"]);
 });
 
+test("the plan's run rate: a start refused with a wait is sent again under the same key once it is out, map and reduce", { timeout: 60_000 }, async (t) => {
+  // A wait past the start's bound (--timeout 1 here, 120 s without one), which runs start gives up on: the batch waits.
+  const { seen, agentrun, inputs } = await fake(t, { rateOnce: 1500 });
+  const out = await agentrun(["--map", "mapper", "--inputs", inputs([JSON.stringify({ company: "Acme" })]), "--reduce", "reducer", "--batch", "b11", "--wait", "--timeout", "1"]);
+  assert.equal(out.code, 0, out.err);
+  assert.equal(seen.rated, 2, "the map's first start and the reducer's were each refused once");
+  assert.match(out.err, /^Line 1: rate_limited: You've reached your free plan's limit of 5 runs per 10 minutes\. Sending the start again in 2 s with the same key, as the server asks\.$/m);
+  assert.match(out.err, /^reducer: rate_limited: /m);
+  assert.deepEqual(seen.starts.map((s) => s.agent), ["mapper", "reducer"], "one run each");
+});
+
 test("a balance held by a run outside the batch: the line fails in the server's words, no wait without end", { timeout: 60_000 }, async (t) => {
   const { agentrun, inputs } = await fake(t, { heldByOther: true });
   const out = await agentrun(["--map", "mapper", "--inputs", inputs([JSON.stringify({ company: "Acme" })]), "--reduce", "reducer", "--batch", "b9"]);
   assert.equal(out.code, 1, out.err);
   assert.match(out.err, /^Line 1: no run: insufficient_credits: Another run in this workspace is holding/m);
+  const collected = await agentrun(["--map", "mapper", "--inputs", inputs([JSON.stringify({ company: "Acme" })]), "--reduce", "reducer", "--batch", "b9", "--on-item-failure", "collect"]);
+  assert.equal(collected.code, 1, "a start refused for the workspace is no item's failure: collect stops too");
+  assert.match(collected.err, /the reducer was not started/);
 });
 
 test("team run refuses, sending nothing, a missing flag, a concurrency out of range and a bad batch id", async () => {
