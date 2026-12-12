@@ -36,7 +36,7 @@ import type { CensusTally, CensusWatch } from "../run-census.js";
 import { Unanswered } from "../store/postgres/connection.js";
 import { isFinalRunState } from "../store/run-states.js";
 import { markStoreFault, storeFault, type StoreFaultKind } from "../store/fault.js";
-import { closedForGood, RUN_SELF_CLOSE_RESUMES, RUN_STORE_FAULT_RESUMES, RunDeaths, storeFailedForGood, storeRefused, turnCount } from "./run-death.js";
+import { closedForGood, COMPUTER_REFUSED_BACKOFF_MS, RUN_COMPUTER_REFUSED_RESUMES, RUN_SELF_CLOSE_RESUMES, RUN_STORE_FAULT_RESUMES, RunDeaths, storeFailedForGood, storeRefused, turnCount } from "./run-death.js";
 import { clearWaitEnded, waitForBrowserWait } from "../browser-wait-ended.js";
 import { clearBrowserHeld } from "../browser-hold.js";
 import { keptBy, readKept } from "../workspace/computer-kept.js";
@@ -158,7 +158,10 @@ const STORE_FAULT = "store-fault";
 /** A failed end's code when the run's harness Session closed itself once more than its runner resumes it (selfClosed,
  *  run-death.ts RUN_SELF_CLOSE_RESUMES): resumed after each close before, it ends here rather than start again. */
 const SESSION_CLOSED = "session-closed";
-const FOR_GOOD: ReadonlySet<string> = new Set([CLAIM_REFUSED, TOO_LARGE, TURN_TOO_LARGE, READS_BUSY, PLATFORM_ENDED, PROCESS_DIED, STORE_FAULT, SESSION_CLOSED]);
+/** A failed end's code when a resumed claim's computer could not be started once more than its runner hands it back
+ *  (computerRefusedBack, run-death.ts RUN_COMPUTER_REFUSED_RESUMES): it ends in the computer's words. */
+const COMPUTER_REFUSED = "computer-refused";
+const FOR_GOOD: ReadonlySet<string> = new Set([CLAIM_REFUSED, TOO_LARGE, TURN_TOO_LARGE, READS_BUSY, PLATFORM_ENDED, PROCESS_DIED, STORE_FAULT, SESSION_CLOSED, COMPUTER_REFUSED]);
 
 /** The untaken row a run ends on when no loop can: a cancel before a stop (it ends the run for good, in its words). */
 const endingRow = (untaken: readonly Command[]): Command | undefined => untaken.find((row) => row.kind === "cancel") ?? untaken.find((row) => row.kind === "stop");
@@ -274,6 +277,9 @@ export interface RunnerOptions {
   /** The wait before a run whose loop ended interrupted on its own (no stop asked of it: its Session closed itself) is
    *  claimable again; each such end of the run in a row waits twice the one before, up to 64 times this. */
   interruptBackoffMs?: number;
+  /** The wait before a run handed back because a resumed claim's computer could not be started is claimable again; each
+   *  such hand-back of its turn waits twice the one before (COMPUTER_REFUSED_BACKOFF_MS). */
+  computerBackoffMs?: number;
   /** How many claims of a run in a row may end on a read with no room for its answer before the run ends failed
    *  (READS_BUSY_TRIES). */
   readsBusyTries?: number;
@@ -502,6 +508,9 @@ interface Held {
   faults: FaultSeen;
   /** Its loop's end was a store fault's, handed back to resume (storeFaulted): its release says so (run_attempts.fault). */
   faultedBack?: boolean;
+  /** Its loop's end was a resumed claim's computer refused its start, handed back to try again (computerRefusedBack): its
+   *  release waits this long before the run is claimable again. */
+  computerBackoffMs?: number;
   /** Its claim is handed back for this runner's own cause, with no stop asked of its loop: a read with no room for its
    *  answer (ReadsBusy, under READS_BUSY_TRIES), or a run its loop handed back before its harness started (LoopEnd
    *  `unstarted`: no free slot). Cut drain, so it never counts as a Session that closed itself (Claim.selfCloses). */
@@ -568,6 +577,7 @@ export function startRunner(options: RunnerOptions): Runner {
     resumeTries = 3,
     resumeBackoffMs = RESUME_BACKOFF_MS,
     interruptBackoffMs = INTERRUPT_BACKOFF_MS,
+    computerBackoffMs = COMPUTER_REFUSED_BACKOFF_MS,
     readsBusyTries = READS_BUSY_TRIES,
     unknownBackoffMs = 200,
     endWaitMs = 5_000,
@@ -695,6 +705,7 @@ export function startRunner(options: RunnerOptions): Runner {
   const storeFaults = new RunDeaths(RUN_STORE_FAULT_RESUMES);
   /** Each run's self-closed Sessions on this runner (selfClosed), the same way: only on a store that keeps no attempts. */
   const selfCloses = new RunDeaths(RUN_SELF_CLOSE_RESUMES);
+  const computerRefusals = new RunDeaths(RUN_COMPUTER_REFUSED_RESUMES);
   /** Each run's claims in a row, on this runner, that ended on a read with no room for its answer (ReadsBusy). */
   const busyInARow = new Map<string, number>();
   const shutdown = new ProcessClose();
@@ -1529,6 +1540,32 @@ export function startRunner(options: RunnerOptions): Runner {
     return { end: { state: "failed", error: { code: STORE_FAULT, message: storeFailedForGood(words, count, RUN_STORE_FAULT_RESUMES), cause: "platform" } }, threw: true };
   };
 
+  /** A loop's end, after storeFaulted, as a resumed claim whose computer could not be started makes it (LoopEnd
+   *  `computerRefused`: the adapter loop wrote nothing of the turn): handed back cut retry, for a later claim to start it
+   *  again, RUN_COMPUTER_REFUSED_RESUMES times a turn across every runner, each after COMPUTER_REFUSED_BACKOFF_MS doubling
+   *  (30 s, 60 s, 120 s), so a provider's short outage or rate limit passes before the run ends. The turn's count is its
+   *  hand-backs cut retry with neither a death nor a store fault (Claim.selfCloses), which a self-closed Session counts in
+   *  too. The next ends the run failed in the computer's own words, computer_unavailable as a first claim's refused start
+   *  ends it (run-failure.ts errorOfRow). A stop asked of the loop, a lost claim or a killed runner keeps its own end. */
+  const computerRefusedBack = (held: Held, end: LoopEnd, threw: boolean): { end: LoopEnd; threw: boolean } => {
+    const { claim } = held;
+    if (threw || end.state !== "interrupted" || end.computerRefused === undefined) {
+      if (end.state !== "interrupted") computerRefusals.lived(claim.runId);
+      return { end, threw };
+    }
+    const words = end.computerRefused;
+    if (shutdown.killed || held.fence.state.lost || held.fence.state.stopping) return { end: { state: "interrupted" }, threw };
+    const count = turnCount(claim.selfCloses, computerRefusals.died(claim.runId));
+    if (count <= RUN_COMPUTER_REFUSED_RESUMES) {
+      const waitMs = computerBackoffMs * 2 ** (count - 1);
+      emit({ type: "error", runId: claim.runId, step: "computer refused", message: `handed back to start its computer again in ${Math.round(waitMs / 1000)} s (try ${count} of ${RUN_COMPUTER_REFUSED_RESUMES} this turn): ${words}` });
+      held.computerBackoffMs = waitMs;
+      return { end, threw };
+    }
+    emit({ type: "error", runId: claim.runId, step: "computer refused", message: `the turn's refused computer start ${count}, past its ${RUN_COMPUTER_REFUSED_RESUMES} tries again, so the run ends: ${words}` });
+    return { end: { state: "failed", error: { code: COMPUTER_REFUSED, message: words, cause: "setup" } }, threw: true };
+  };
+
   /** A loop's end, after storeFaulted, as a Session that closed itself makes it: interrupted on its own, with no stop asked
    *  of it, no death of its process (LoopEnd `died`, run-child-host.ts's budget), no store fault seen (storeFaulted's
    *  budget) and no give-back of this runner's own (Held.givenBack). Handed back cut retry with the interrupted backoff, as before,
@@ -1537,7 +1574,7 @@ export function startRunner(options: RunnerOptions): Runner {
    *  words that say its harness session closed itself that many times. Before, such a run was handed back for ever. */
   const selfClosed = (held: Held, end: LoopEnd, threw: boolean): { end: LoopEnd; threw: boolean } => {
     const { claim } = held;
-    if (threw || end.state !== "interrupted" || end.died !== undefined || held.faultedBack || held.givenBack || shutdown.killed || held.fence.state.lost || held.fence.state.stopping) {
+    if (threw || end.state !== "interrupted" || end.died !== undefined || end.computerRefused !== undefined || held.faultedBack || held.givenBack || shutdown.killed || held.fence.state.lost || held.fence.state.stopping) {
       if (end.state !== "interrupted") selfCloses.lived(claim.runId);
       return { end, threw };
     }
@@ -1641,6 +1678,7 @@ export function startRunner(options: RunnerOptions): Runner {
         // Parked again with nothing written (LoopEnd `again`): the release parks the row, its words left as they stood.
         ...(end.state === "parked" && end.again ? { state: "parked" as const } : {}),
         ...(wakeAt !== undefined ? { wakeAt }
+        : held.computerBackoffMs !== undefined && end.state === "interrupted" ? { backoffUntil: now() + held.computerBackoffMs }
         : inARow > 0 ? { backoffUntil: now() + interruptBackoffMs * 2 ** Math.min(inARow - 1, 6) }
         : {}),
         ...(cut ? { cut } : {}),
@@ -1889,6 +1927,7 @@ export function startRunner(options: RunnerOptions): Runner {
       // comes, a runner's close after it included.
       if (!threw && end.state === "interrupted" && end.byStop === true && (await closesUnder(held))) end = { state: "interrupted" };
       ({ end, threw } = storeFaulted(held, end, threw));
+      ({ end, threw } = computerRefusedBack(held, end, threw));
       ({ end, threw } = selfClosed(held, end, threw));
       // Held for the repairs' sweep from here until its end's repair is handed over: finish() lets the run go first.
       handing.add(claim.runId);

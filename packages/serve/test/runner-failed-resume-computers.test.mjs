@@ -1,6 +1,6 @@
 // A run whose runner was lost mid-run, taken over by a later claim that ends before its computer starts (a sandbox's claim
-// lets the earlier claims' computers go at the claim, computer-for-claim.ts releaseOlderClaims, and starts its own at the
-// run's first tool call that uses it; where that release fails, it is the run's end's): by the time the runner
+// lets the earlier claims' computers go at the claim, computer-for-claim.ts releaseOlderClaims, and, since the run had
+// one, starts its own at the claim too; where that release fails, it is the run's end's): by the time the runner
 // says the run ended, no computer of any of its claims is left running (workspace/run-end-computers.ts, through the
 // runner's runEnded). Each way such a claim ends: its image fails, its computer is refused here, a person cancels it
 // while it waits on its computer, it is refused before any loop (a harness this runner does not run), and it is lost
@@ -33,7 +33,7 @@ const { deleteKept, endKept, KEEP_MS, keepKept, keptKeyOf, keptTaken, readKept, 
 const RUN = "run-1";
 const SEAL_KEY = Buffer.alloc(32, 7);
 /** A lease short enough that a killed runner's claim runs out within the test. */
-const TIMING = { leaseMs: 2_000, renewEveryMs: 400, stopMarginMs: 800, pollMs: 20, commandPollMs: 30, interruptBackoffMs: 20 };
+const TIMING = { leaseMs: 2_000, renewEveryMs: 400, stopMarginMs: 800, pollMs: 20, commandPollMs: 30, interruptBackoffMs: 20, computerBackoffMs: 20 };
 after(closeOpenSessions);
 /** A model turn that runs a bash through codemode: the run's first tool call that uses its sandbox, which makes it. */
 const BASH = { call: "codemode", args: { script: "return await tools.bash({ command: 'true' });" } };
@@ -198,8 +198,8 @@ test("a resumed claim whose image fails (its computer never started): the lost r
   assert.equal(end.status, "failed");
   assert.deepEqual(run.docker.made.map((one) => one.epoch), ["1"], "the later claim made none");
   assert.deepEqual(end.left, [], "no sandbox of the run is left when its end is said");
-  // The resumed claim's sandbox starts at its first tool call, so the claim let the earlier one go before that call's
-  // image failed: the run's end finds none left to say.
+  // The resumed claim let the earlier one go at the claim, before its image failed (and the run was handed back to try
+  // again, past the turn's budget): the run's end finds none left to say.
   assert.deepEqual(run.logged, [], "let go at the resumed claim, not left for the run's end");
   // Its interval, in the store: opened by runner a's claim, ended by the resumed claim's delete (computer-intervals.ts).
   const [interval, ...more] = await run.server.computerIntervals.forRun(RUN);
@@ -258,7 +258,9 @@ test("the Docker that failed the resumed claim still does not answer at the run'
   const run = await opened(t);
   await run.lose();
   run.docker.down.lists = 2;
-  await run.start("runner-b", { prepare: "fail" });
+  // A refusal no later claim mends (a provider this runner can't run), so the run ends at this claim, before it lists the
+  // run's earlier computers: an image that fails on a resumed claim is handed back to try again instead.
+  await run.start("runner-b", { hostWhy: "docker is not on this runner's PATH" });
   const end = await run.theEnd();
   assert.equal(end.status, "failed");
   assert.equal(run.docker.down.lists, 0, "both failed lists were asked");
@@ -270,10 +272,10 @@ test("the Docker that failed the resumed claim still does not answer at the run'
 test("a release that never answers at the run's end (a hung Docker delete takes no signal): the run's end is answered at its bound, said in the log, and the runner says the run ended", { timeout: 120_000 }, async (t) => {
   const run = await opened(t);
   await run.lose();
-  // The resumed claim's list of the run's earlier computers fails, so it lets none go and the run's end has c1 to delete.
-  run.docker.down.lists = 1;
+  // The resumed claim is refused before it lists the run's earlier computers (a provider this runner can't run, which no
+  // later claim mends), so it lets none go and the run's end has c1 to delete.
   run.docker.hung.releases = true;
-  await run.start("runner-b", { prepare: "fail", endMs: 300 });
+  await run.start("runner-b", { hostWhy: "docker is not on this runner's PATH", endMs: 300 });
   const end = await run.theEnd();
   assert.equal(end.status, "failed");
   assert.deepEqual(end.left, ["c1@1"], "the hung delete never finished");
