@@ -23,7 +23,10 @@
 // /proc under tier B alone), runs in the network-only jail where that holds (holdNetwork, `agentrun-jail pane
 // --network-only`): its TCP to its own ports on loopback alone, so never the cloud's metadata service, another host or
 // another service on the runner's loopback. Its files and signals stay open then. The log says which, after the why:
-// `network: TCP to its own ports on loopback alone`, or `network: open: <why>`.
+// `network: TCP to its own ports on loopback alone`, or `network: open: <why>`. A CLI that won't start without
+// listening on loopback (agy's language server) names how many sockets it listens on (`listens`): the network-only jail
+// makes that many itself, which nothing can connect to, and answers the CLI's binds with them (`--listen`,
+// pane_listen.go).
 import { spawn, type ChildProcess } from "node:child_process";
 import { realpathSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
@@ -63,6 +66,9 @@ export type PaneJailed = {
   readonly read: readonly string[];
   readonly write: readonly string[];
   readonly connect: readonly number[];
+  /** Under the network-only jail, how many listening sockets the jail makes for it (`--listen`): its binds of 127.0.0.1
+   *  are answered with them, and nothing can connect to them. The jail at a tier takes none. */
+  readonly listens?: number;
 };
 
 /** The install a CLI's binary is part of: an npm package's vendored binary (`vendor/<target triple>/`) runs files beside
@@ -89,9 +95,10 @@ export function portOf(url: string): number {
 
 /** The jail's arguments for `cli`, under `parent` (the process that starts it: the jail ends with it). Every environment
  *  name is kept by name alone: its value is in the jail's environment, never on its command line. `networkOnly`: the
- *  network-only jail, which confines no file, so no read or write. */
+ *  network-only jail, which confines no file, so no read or write, and makes the CLI's listening sockets (`listens`). */
 export function paneJailArgs(cli: PaneJailed, parent = process.pid, networkOnly = false): string[] {
   const args = networkOnly ? ["pane", "--network-only", "--parent", String(parent)] : ["pane", "--parent", String(parent)];
+  if (networkOnly && cli.listens) args.push("--listen", String(cli.listens));
   for (const path of networkOnly ? [] : new Set(cli.read)) args.push("--read", path);
   for (const path of networkOnly ? [] : new Set(cli.write)) args.push("--write", path);
   for (const port of new Set(cli.connect)) {
@@ -162,7 +169,7 @@ function probeJail(jail: string, probe: PaneProbe, networkOnly: boolean): Promis
 
 /** What a probe asks the jail to run: the CLI's own binary, asked its version, with its install to read and the PATH it
  *  starts with. */
-type PaneProbe = Pick<PaneJailed, "program" | "args" | "cwd" | "read"> & { readonly env?: PaneJailed["env"] };
+type PaneProbe = Pick<PaneJailed, "program" | "args" | "cwd" | "read" | "listens"> & { readonly env?: PaneJailed["env"] };
 
 const lastWords = (said: string) => said.trim().split("\n").at(-1)?.slice(0, 300) ?? "";
 
@@ -216,11 +223,11 @@ export async function paneNetwork(jail: string, probe: PaneProbe): Promise<PaneN
 }
 
 /** `isolation` with its network, for a CLI that runs without the jail: held by the network-only jail where it holds
- *  (paneNetwork), else open with why; `open`, its words where even that jail can't hold this CLI (one that listens).
- *  A CLI in the jail at a tier is returned as it is. */
-export async function holdNetwork(isolation: PaneIsolation, jail: string, probe: PaneProbe, open?: string): Promise<PaneIsolation> {
+ *  (paneNetwork, its listening sockets too where `probe` names them), else open with why. A CLI in the jail at a tier is
+ *  returned as it is. */
+export async function holdNetwork(isolation: PaneIsolation, jail: string, probe: PaneProbe): Promise<PaneIsolation> {
   if (isolation.tier !== "none" || isolation.network) return isolation;
-  return { ...isolation, network: open ? { held: false, why: open } : await paneNetwork(jail, probe) };
+  return { ...isolation, network: await paneNetwork(jail, probe) };
 }
 
 /** Starts `cli` as `isolation` says: in its jail; with none, in the network-only jail where that holds its network, or

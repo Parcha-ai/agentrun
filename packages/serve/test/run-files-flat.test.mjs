@@ -1,0 +1,183 @@
+// A run's file list (run-files.ts listFiles) over a disk that lists a whole folder flat (Workspace.listDeep: Archil's
+// recursive listing): a few pages, not a listing a folder, and the walk's answer. A whole folder answers the walk's
+// files, `deep` and `owned`; one past the cap, the first files in the disk's key order. A dot-name, a host-owned name at
+// the root and a folder past WALK_DEPTH are passed by as the walk passes them, and a big one is not read to its end.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { listFiles, WALK_DEPTH } from "../dist/run-files.js";
+import { archilWorkspace } from "../dist/workspace/archil.js";
+import { readOnlyWorkspace } from "../dist/workspace/server-run-workspace.js";
+import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
+
+const ROOT = "agents/a/runs/r/work";
+
+/** A fake disk holding `paths` (a path ending in "/" an empty folder) under ROOT, each file `size` bytes, listing
+ *  `pageSize` keys a page. */
+function diskOf(paths, { pageSize = 1000 } = {}) {
+  const disk = new FakeArchilDisk();
+  disk.pageSize = pageSize;
+  for (const path of paths) {
+    const parts = `${ROOT}/${path}`.replace(/\/$/, "").split("/");
+    const folders = path.endsWith("/") ? parts.length : parts.length - 1;
+    for (let i = 1; i <= folders; i += 1) disk.dirs.add(parts.slice(0, i).join("/"));
+    if (!path.endsWith("/")) disk.files.set(`${ROOT}/${path}`, new Uint8Array(path.length % 7));
+  }
+  return disk;
+}
+
+const listings = (disk) => disk.calls.filter((call) => call.op === "listPage");
+/** The workspace as the walk reads it: its listings one folder at a time, no flat listing. */
+const walked = (workspace) => ({ list: (dir) => workspace.list(dir) });
+const bytes = (a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b));
+const pathsOf = ({ files, deep, owned }) => ({ files: files.map((file) => file.path), deep, owned });
+
+/** A checked-out repository: a .git, sources, and a node_modules of `packages` packages, each 7 files in 3 folders. */
+function repository(packages) {
+  const paths = ["notes.md"];
+  for (let i = 0; i < 60; i += 1) paths.push(`app/.git/objects/o${i}`);
+  for (let d = 0; d < 40; d += 1) for (let f = 0; f < 6; f += 1) paths.push(`app/src/m${d}/f${f}.tsx`);
+  for (let p = 0; p < packages; p += 1) {
+    for (const file of ["package.json", "README.md", "index.js", "lib/a.js", "lib/b.js", "dist/c.js", "dist/d.js"]) paths.push(`app/node_modules/pkg${p}/${file}`);
+  }
+  return paths;
+}
+
+test("a repository's 2,000 files are listed in a few pages of the disk's listing, not one listing a folder", async () => {
+  const disk = diskOf(repository(700));
+  const { files, deep } = await listFiles(archilWorkspace(disk, ROOT), 2000);
+  assert.equal(files.length, 2001, "past the cap, as the walk stops");
+  assert.equal(deep, false);
+  assert.ok(files.every((file) => !file.path.includes("/.")), "nothing under .git");
+  // 2,000 files and their folders' keys at 1,000 keys a page: three pages. The walk asked one a folder: 872.
+  assert.ok(listings(disk).length <= 4, `${listings(disk).length} listings`);
+  assert.ok(listings(disk).every((call) => call.recursive), "every listing is the flat one");
+});
+
+test("the server's read-only view of a run's folder lists it flat too", async () => {
+  const disk = diskOf(repository(700));
+  const view = readOnlyWorkspace(archilWorkspace(disk, ROOT));
+  assert.equal(typeof view.listDeep, "function");
+  const { files } = await listFiles(view, 2000);
+  assert.equal(files.length, 2001);
+  assert.ok(listings(disk).length <= 4, `${listings(disk).length} listings`);
+});
+
+test("a whole folder lists the files, sizes and times the walk does, with the same deep and owned", async () => {
+  const deepChain = Array.from({ length: WALK_DEPTH + 2 }, (_, i) => `d${i}`);
+  const paths = [
+    ...repository(30),
+    ".env", ".cache/x/y.bin", "a/.hidden/z.txt", "a/.dotfile", "a/b.txt", "a-b/c.txt", "a.txt", "learning/kept.md", "learning.md",
+    `${deepChain.slice(0, WALK_DEPTH).join("/")}/at-depth.txt`, `${deepChain.join("/")}/too-deep.txt`, `${deepChain.slice(0, WALK_DEPTH).join("/")}/.x/y.txt`,
+    "empty/", "spaces in name/file one.txt", "ünïcode/ﬁle.txt", "emoji/😀.txt",
+  ];
+  const owned = (name) => name === "learning";
+  for (const pageSize of [1, 3, 1000]) {
+    const disk = diskOf(paths, { pageSize });
+    const flat = pathsOf(await listFiles(archilWorkspace(disk, ROOT), 2000, { owned }));
+    const walk = pathsOf(await listFiles(walked(archilWorkspace(disk, ROOT)), 2000, { owned }));
+    assert.deepEqual(flat.files.toSorted(), walk.files.toSorted(), `page ${pageSize}`);
+    assert.equal(flat.deep, true);
+    assert.equal(walk.deep, true);
+    assert.deepEqual(flat.owned, walk.owned);
+    const full = await listFiles(archilWorkspace(disk, ROOT), 2000, { owned });
+    const each = await listFiles(walked(archilWorkspace(disk, ROOT)), 2000, { owned });
+    assert.deepEqual(full.files.toSorted((a, b) => bytes(a.path, b.path)), each.files.toSorted((a, b) => bytes(a.path, b.path)), "sizes, times and types too");
+  }
+});
+
+/** A small seeded random number source, so a failing tree can be made again from its seed. */
+function seeded(seed) {
+  let state = seed >>> 0;
+  return () => {
+    state = (state * 1664525 + 1013904223) >>> 0;
+    return state / 2 ** 32;
+  };
+}
+
+/** Random paths with dot-names, names with "-" and "." beside folders of the same stem, a host-owned name and a chain
+ *  past WALK_DEPTH. */
+function randomPaths(random) {
+  const names = ["a", "a-b", "a.b", ".a", "b", "B", "c0", "c", "learning", "z"];
+  const paths = new Set();
+  const count = 1 + Math.floor(random() * 60);
+  for (let i = 0; i < count; i += 1) {
+    const depth = Math.floor(random() * 5);
+    const parts = Array.from({ length: depth }, () => names[Math.floor(random() * names.length)]);
+    paths.add([...parts, `f${Math.floor(random() * 4)}${random() < 0.1 ? ".x" : ""}`].join("/"));
+  }
+  if (random() < 0.3) paths.add(`${Array.from({ length: WALK_DEPTH + 1 }, (_, i) => `n${i}`).join("/")}/deep.txt`);
+  // A file where a folder of the same name is kept is not a disk's; keep only paths no other path runs through.
+  const all = [...paths];
+  return all.filter((path) => !all.some((other) => other.startsWith(`${path}/`)));
+}
+
+test("over random folders, a whole one lists the walk's files, and one past the cap the first in the disk's key order", async () => {
+  const owned = (name) => name === "learning";
+  for (let seed = 1; seed <= 300; seed += 1) {
+    const random = seeded(seed);
+    const paths = randomPaths(random);
+    const pageSize = 1 + Math.floor(random() * 5);
+    const disk = diskOf(paths, { pageSize });
+    disk.ignoresStartAfter = random() < 0.3;
+    const walk = pathsOf(await listFiles(walked(archilWorkspace(disk, ROOT)), 10_000, { owned }));
+    const whole = walk.files.toSorted(bytes);
+    for (const cap of [0, 1, 3, 10, 10_000]) {
+      const flat = pathsOf(await listFiles(archilWorkspace(disk, ROOT), cap, { owned }));
+      assert.deepEqual(flat.files, whole.slice(0, cap + 1), `seed ${seed}, cap ${cap}`);
+      if (cap === 10_000) {
+        assert.equal(flat.deep, walk.deep, `seed ${seed}: deep`);
+        assert.deepEqual(flat.owned, walk.owned, `seed ${seed}: owned`);
+      }
+    }
+  }
+});
+
+test("a big folder left out (a .venv) is passed by: the next listing starts past it, not read to its end", async () => {
+  const paths = ["a.txt", "z.txt"];
+  for (let i = 0; i < 5000; i += 1) paths.push(`.venv/lib/site-packages/p${i}/m.py`);
+  for (let i = 0; i < 3000; i += 1) paths.push(`src/.cache/c${i}`);
+  paths.push("src/main.py");
+  const disk = diskOf(paths, { pageSize: 100 });
+  const { files } = await listFiles(archilWorkspace(disk, ROOT), 2000);
+  assert.deepEqual(files.map((file) => file.path).toSorted(), ["a.txt", "src/main.py", "z.txt"]);
+  // One page into .venv, one past it into src/.cache, one past that: never the 80 pages the two hold.
+  assert.ok(listings(disk).length <= 4, `${listings(disk).length} listings`);
+  assert.ok(listings(disk).some((call) => call.startAfter?.startsWith(`${ROOT}/.venv/`)), "a listing started past .venv");
+});
+
+test("a folder passed by whose names start past the start-after character still ends the list, every file after it listed", { timeout: 10_000 }, async () => {
+  // A listing started past ".venv/" + U+10FFFF still answers ".venv/" + U+10FFFF + more: three pages of them here. The
+  // list reads them through rather than starting the same listing again.
+  const paths = ["a.txt"];
+  for (let i = 0; i < 250; i += 1) paths.push(`.venv/\u{10FFFF}${String(i).padStart(3, "0")}`);
+  for (let i = 0; i < 200; i += 1) paths.push(`.venv/p${i}.py`);
+  paths.push("z/main.py");
+  const disk = diskOf(paths, { pageSize: 100 });
+  const { files } = await listFiles(archilWorkspace(disk, ROOT), 2000);
+  assert.deepEqual(files.map((file) => file.path).toSorted(), ["a.txt", "z/main.py"]);
+  assert.ok(listings(disk).length <= 8, `${listings(disk).length} listings`);
+  assert.equal(listings(disk).filter((call) => call.startAfter !== undefined).length, 1, "one listing started past .venv");
+});
+
+test("on a disk that ignores start-after, the list is the same and no listing is read through more than twice", async () => {
+  const paths = ["a.txt", "z.txt"];
+  for (let i = 0; i < 500; i += 1) paths.push(`.venv/p${i}.py`);
+  for (let i = 0; i < 300; i += 1) paths.push(`src/.cache/c${i}`);
+  paths.push("src/main.py");
+  const disk = diskOf(paths, { pageSize: 100 });
+  disk.ignoresStartAfter = true;
+  const { files } = await listFiles(archilWorkspace(disk, ROOT), 2000);
+  assert.deepEqual(files.map((file) => file.path).toSorted(), ["a.txt", "src/main.py", "z.txt"]);
+  // 805 keys and folders at 100 a page: 9 pages read through, once more from the start after the one try past .venv.
+  assert.ok(listings(disk).length <= 2 * 10, `${listings(disk).length} listings`);
+});
+
+test("a folder not there lists nothing, and a disk that fails fails the list as the walk's does", async () => {
+  const disk = diskOf(["x.txt"]);
+  assert.deepEqual((await listFiles(archilWorkspace(disk, `${ROOT}-none`), 2000)).files, []);
+  disk.gone = { region: "aws-us-east-1", words: "disk not found" };
+  const failure = (workspace) => listFiles(workspace, 2000).then(() => undefined, (error) => ({ code: error.code, message: error.message }));
+  const flat = await failure(archilWorkspace(disk, ROOT));
+  assert.equal(flat?.code, "UNAVAILABLE");
+  assert.deepEqual(flat, await failure(walked(archilWorkspace(disk, ROOT))));
+});

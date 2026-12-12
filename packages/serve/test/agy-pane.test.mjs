@@ -19,7 +19,7 @@ import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { realProcesses } from "./workspace-fake-processes.mjs";
 
 const { claudeBinOf } = await import("../dist/runner/claude-attach.js");
-const { startAgyAttach, agyCapWords, agyCapCutWords, agyJailed, agyAgentFile, agyMcpConfig, agyResumeArgs, agyLastConversation, agyPolicyServers, agyServersOf, AGY_MCP_CONFIG, AGY_PANE_AGENT, AGY_PANE_BASE_INPUT_TOKENS, AGY_SETTINGS_DIR, AGY_TITLE } = await import("../dist/runner/agy-attach.js");
+const { startAgyAttach, agyCapWords, agyCapCutWords, agyJailed, agyAgentFile, agyMcpConfig, agyResumeArgs, agyLastConversation, agyPolicyServers, agyServersOf, AGY_LISTENS, AGY_MCP_CONFIG, AGY_PANE_AGENT, AGY_PANE_BASE_INPUT_TOKENS, AGY_SETTINGS_DIR, AGY_TITLE } = await import("../dist/runner/agy-attach.js");
 const { agyDriver, agyCwd, AGY_STATE_PATHS, paneDriverOf } = await import("../dist/runner/pane-drivers.js");
 const { runTops } = await import("../dist/runner/run-child-host.js");
 const { AGY_CLI, paneIssues, paneMessageRefusal, paneCliRefusal } = await import("../dist/attach-clis.js");
@@ -36,6 +36,7 @@ const SANDBOX_TOOL = `mcp_${SANDBOX_MCP}_`;
 const MODEL = "gemini-4-neon";
 const required = process.env.AGENTRUN_AGY_REQUIRE_BINARY === "1";
 const binary = process.env.AGENTRUN_AGY_BINARY;
+const JAIL = process.env.AGENTRUN_PANE_JAIL;
 const pinned = pinnedRelease(AGY_PIN)?.binarySha256;
 const problem = (() => {
   if (!binary) return "AGENTRUN_AGY_BINARY names no pinned agy on this machine";
@@ -298,9 +299,9 @@ test("a fresh claim's agy pane passes the jail's probe where a jail holds: every
   // The probe held (a failed one would have thrown): the stand-in said tier B, and agy runs without the jail, saying so.
   assert.equal(session.isolation.tier, "none");
   assert.match(session.isolation.why ?? "", /the jail here would give tier B/, JSON.stringify(session.isolation));
-  // Its network stays open, in its own words: the network-only jail takes no listening socket either, so it is never
-  // probed for one.
-  assert.deepEqual(session.isolation.network, { held: false, why: "it listens, and the network-only jail takes no listening socket either" });
+  // Its network is held by the network-only jail, which makes its language server's listening sockets: probed with them.
+  assert.deepEqual(session.isolation.network, { held: true });
+  assert.equal(JSON.parse(readFileSync(join(dir, "jail-args.json"), "utf8")).listens, AGY_LISTENS, "the probe asked for agy's listeners");
   assert.ok(existsSync(join(claudeBinOf(dir), "pane-sh")), "the sandbox shell is in place before any terminal starts");
 });
 
@@ -330,9 +331,17 @@ test("the pinned agy runs whole under the terminal host: a person's prompt reach
     hand: { put: async (handover) => (handed.push(handover), true), drop: async () => undefined },
     binary,
     path: process.env.PATH,
+    // The real jail where AGENTRUN_PANE_JAIL names one (set by hand: CI's pane-jail job runs the Codex rows alone); else
+    // the image's, missing here: none, its network open.
+    ...(JAIL ? { jail: JAIL } : {}),
     log: (line) => lines.push(line),
   });
   let stopped = false;
+  // Under the real jail, where the host holds a network-only pane (Landlock ABI 4, a listener, TCP-MD5): agy runs in it,
+  // its language server's listening sockets the jail's, which nothing can connect to.
+  if (JAIL && session.isolation.network?.held) {
+    assert.ok(lines.some((line) => /^agy-attach: pane_isolation: none \(.*; network: TCP to its own ports on loopback alone\)$/.test(line)), lines.join("\n"));
+  } else if (JAIL) t.diagnostic(`agy's network is open here: ${JSON.stringify(session.isolation)}`);
   t.after(() => (stopped ? undefined : session.stop()));
   assert.equal(handed.length, 1);
   assert.equal(handed[0].cli, "agy");
@@ -395,7 +404,11 @@ test("the pinned agy runs whole under the terminal host: a person's prompt reach
   assert.ok(bounds.filter((b) => b.by === "earlier").length >= 2, `the turn's later steps by the last bill: ${JSON.stringify(bounds)}`);
   for (const b of bounds) assert.ok(b.bound >= b.billed, `request ${b.request}: bound ${b.bound} under billed ${b.billed}`);
   assert.equal(session.host.terminals().length, 1);
-  const argsOf = (pid) => readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").slice(0, -1);
+  // agy's own command line: the terminal's process, or under the network-only jail, what the jail runs after its `--`.
+  const argsOf = (pid) => {
+    const args = readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").slice(0, -1);
+    return args[1] === "pane" ? args.slice(args.indexOf("--") + 1) : args;
+  };
   const first = session.host.terminals()[0];
   assert.deepEqual(argsOf(first.pid).slice(1, 5), ["--agent", "pane", "--model", `${MODEL}-high`]);
   assert.ok(!argsOf(first.pid).includes("--conversation"), "a new conversation: none yet to go on with");
@@ -436,9 +449,12 @@ test("the pinned agy runs whole under the terminal host: a person's prompt reach
     hand: { put: async (handover) => (reHanded.push(handover), true), drop: async () => undefined },
     binary,
     path: process.env.PATH,
+    // The same jail as the claim before it: on the fresh runner, agy is held as it was.
+    ...(JAIL ? { jail: JAIL } : {}),
     log: (line) => lines.push(line),
   });
   t.after(() => woken.stop());
+  assert.deepEqual(woken.isolation.network, session.isolation.network, "held, or open, as at the claim before");
   const back = person();
   const wake = runTestPtyPane(t, runPtyPane, { url: `ws://127.0.0.1:${reHanded[0].port}`, token: reHanded[0].token, terminal: back, WebSocketImpl: WebSocket, pingMs: 200 });
   await shownClean(back, "the conversation shown after the redeploy");

@@ -191,6 +191,7 @@ import { auditsOffWords, auditWriterOf, isShadowRun, readAudits, servingLinesOf,
 import { auditLoopOf, COMPILE_AFTER_MAX, holdsReservedKey, RESERVED_SEGMENT, RUN_LEARNING_FOLLOW_UP_NEEDS_KEY, RUN_LEARNING_NEEDS_CAP, RUN_LEARNING_OFF, runLearningIssues, triggerLearningIssue } from "./learning-setting.js";
 import { askedLearningOf, forgetRunLearning, learningOfAgentNow } from "./agent-run-learning.js";
 import { FINAL_STATES, type ListedFilter, RUN_CHANGES_PAGE, type RunChange, type RunChangeCursor } from "./store/store.js";
+import { isStopCandidate } from "./store/run-life.js";
 import { championOf, forgetRunCopies, type Grade, GRADE_SOURCES, GRADES_KEPT, type GradeSource, gradeView, LABEL_MAX, promotionsOf, promotionsShown, servingOf, servingStateOf, shownDeep } from "./learn/promote.js";
 import { workflowNodesOf } from "./learn/workflow-nodes.js";
 import { deleteLearning } from "./learn/delete.js";
@@ -275,7 +276,7 @@ import { CATCHUP_WINDOW_S, FAILURES_TO_PAUSE, HISTORY_KEPT, MIN_EVERY_S, RELEASE
 import { LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_URL_ENV, type LaunchHook } from "./trigger-launch-hook.js";
 import { emailHookTools } from "./email-hook.js";
 import { PAYLOAD_KEPT_BYTES } from "./trigger-adapter.js";
-import { applyBodyOf, NOT_GRANTED, checkWorkflowPackage, choiceUnrunnable, COMPOSIO_TRIGGER_FIX, composioTriggerSkipped, COMPUTER_FIX, compiled, feedLeftEmpty, feedTriggerEmpty, githubTriggerUnconnected, githubTriggerWords, madeTriggerIssues, mcpNeedName, mcpSetUp, type McpServed, onServerName, onServers, type Package, packageDetail, packageModel, packageTiers, packageView, pickComputer, readPackages, notSetUpYet, serversFor, type ShellHere, TEMPLATES_DIR, TemplateRegistry, type TemplatesDeps, workflowTriggerInputIssues } from "./templates.js";
+import { appliedChoices, applyBodyOf, NOT_GRANTED, grantFix, checkWorkflowPackage, choiceUnrunnable, COMPOSIO_TRIGGER_FIX, composioTriggerSkipped, COMPUTER_FIX, compiled, feedLeftEmpty, feedTriggerEmpty, githubTriggerUnconnected, githubTriggerWords, madeTriggerIssues, mcpNeedName, mcpSetUp, type McpServed, onServerName, onServers, type Package, packageDetail, packageModel, packageTiers, packageView, pickComputer, readPackages, notSetUpYet, serversFor, type ShellHere, TEMPLATES_DIR, TemplateRegistry, type TemplatesDeps, workflowTriggerInputIssues } from "./templates.js";
 import { applyImported, deleteTemplate, dropRemovedUploads, importTemplate, loadImported, type TemplateImportDeps, UPLOAD_PREFIX } from "./template-import.js";
 import { hereOf, Marketplace, marketplaceUrlOf } from "./marketplace.js";
 import { templateInstallLink, templateLink, templatesLink } from "./console-links.js";
@@ -5055,12 +5056,15 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const served = mcpTools.filter((one) => Object.hasOwn(servers, one.toolkit));
     const ungranted = served.filter((one) => !one.granted);
     const none = served.length > 0 && ungranted.length === served.length;
+    // Its fix is the line to run (grantFix): onto the agent an update names, or, for a fresh apply, the one it makes
+    // (applyWith names it once made); a fresh apply's plan has none yet.
+    const grantFixFor = (agent: string | undefined) => grantFix(template.id, agent, served.map((one) => one.tool), appliedChoices(body));
     const grantWarnings: InputIssue[] = none || ungranted.some((one) => one.required)
       ? [{
           field: "grants",
           reason: NOT_GRANTED,
           message: `${none ? `This apply grants none of the ${template.name} template's MCP tools` : `This apply leaves ${ungranted.length} of the ${template.name} template's MCP tools ungranted, a required one among them`}: ${ungranted.map((one) => one.tool).join(", ")}. A tool not granted is not the agent's: its runs can't call it.`,
-          fix: "Apply again with grants naming each tool the agent should have (the CLI's template apply --grant mcp:<toolkit>/<tool>, or --grant-all).",
+          fix: grantFixFor(onto?.agent.id),
         }]
       : [];
     const needed = unsaved.filter((need) => need.required);
@@ -5211,13 +5215,13 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // A package that names no tools and no computer list makes the agent a create that names no tools makes (createAgentOf),
     // whatever its grants compiled to: it would get Docker's box, and is refused where there is none (noPlaceOf).
     const toolsUnnamed = pkg.tools === undefined && !pick;
-    return { pkg, onto, workspace, missing, unsaved, saved, mapped, grants, pick, toolsUnnamed, made, emptyFeeds, hostless, unmade, hadByName, remade, resent, removing, digest, origin, mcpTools, grantWarnings, warned: [...keyWarnings, ...skipped, ...grantWarnings, ...kept, ...modelWarnings, ...computerWarnings] };
+    return { pkg, onto, workspace, missing, unsaved, saved, mapped, grants, pick, toolsUnnamed, made, emptyFeeds, hostless, unmade, hadByName, remade, resent, removing, digest, origin, mcpTools, grantWarnings, grantFixFor, warned: [...keyWarnings, ...skipped, ...grantWarnings, ...kept, ...modelWarnings, ...computerWarnings] };
   }
 
   /** applyTemplate's work, in its turn on the agent where it has agent_id: prepareApply's reads and checks, then its
    *  writes. */
   async function applyWith(template: Package, body: Json) {
-    const { pkg, onto, workspace, saved, mapped, grants, toolsUnnamed, made, emptyFeeds, hostless, unmade, hadByName, remade, resent, removing, digest, origin, warned } = await prepareApply(template, body, { plan: false });
+    const { pkg, onto, workspace, saved, mapped, grants, toolsUnnamed, made, emptyFeeds, hostless, unmade, hadByName, remade, resent, removing, digest, origin, grantFixFor, warned: prepared } = await prepareApply(template, body, { plan: false });
     // A fresh apply of what already made a live agent here (the same package and parameters) still makes one, and says
     // which is there: an apply with its agent_id updates that one instead. Read before this apply's agent is made.
     const twins: InputIssue[] = (await twinsOf(onto, pkg.id, digest))
@@ -5231,6 +5235,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         throw error;
       })
       : await createAgentOf(made.agent, origin, { toolsUnnamed });
+    // A fresh apply's grant warning names the agent it made, which prepareApply could not: its line updates this one.
+    const warned = onto ? prepared : prepared.map((one) => (one.field === "grants" && one.reason === NOT_GRANTED ? { ...one, fix: grantFixFor(entry.agent.id) } : one));
     // An update's triggers are reconciled by name with the ones the agent has: the package's trigger of a name the agent
     // has (of the same kind) is changed in place, keeping its id, a feed's seen items, a webhook's secret and whether the
     // owner turned it off (an unmarked one is adopted so, and only so: notOurs above), its settings the package's whole
@@ -9214,7 +9220,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const final = (row: { state: string }) => (FINAL_STATES as readonly string[]).includes(row.state);
   /** A row its stop ended (stopEnd), which may stand at the person's stop (store.ts stoppedByPerson: an agentic run, its
    *  status input_required and idle, a message continues it) and not have ended: its view says which. */
-  const stopRow = (row: RunRow) => row.state === "stopped" && row.outcome === "stopped" && row.importedFrom === null;
+  const stopRow = isStopCandidate;
   const endOf = (row: RunRow) => ({ id: row.id, state: final(row) ? row.state : "running", ...(final(row) && row.endedAt !== null ? { endedAt: new Date(row.endedAt).toISOString() } : {}), ...(stopRow(row) ? { stop: true } : {}) });
   /** Agent `agentId`'s name as the store holds it now, for a webhook notice: its id when it has none, or is gone. */
   const agentNameOf = async (agentId: string): Promise<string> => (await store.agents.get(agentId))?.name || agentId;

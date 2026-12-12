@@ -57,7 +57,7 @@ export interface ModelRoute {
    *  its provider says of that key a run's proxy tells the runner (key-refusals.ts), through `watch` once the run's spec
    *  gives it one (watchedRoute). `maxOutputTokens`: the most output its proxy's policy lets a request ask, on a gateway
    *  model's Responses route alone (its ceiling, model.ts gatewayOutputCeiling); absent, the policy's own (codex's 32,000). */
-  readonly provider: { readonly api: Wire; readonly origin: string; readonly credential: () => string | Promise<string>; readonly headers?: Readonly<Record<string, string>>; readonly auth?: "bearer" | "x-api-key"; readonly plan?: boolean; readonly refused?: (credential: string) => Promise<void>; readonly key?: string; readonly watch?: KeyWatch; readonly maxOutputTokens?: number };
+  readonly provider: { readonly api: Wire; readonly origin: string; readonly credential: () => string | Promise<string>; readonly headers?: Readonly<Record<string, string>>; readonly gateway?: "litellm"; readonly auth?: "bearer" | "x-api-key"; readonly plan?: boolean; readonly refused?: (credential: string) => Promise<void>; readonly key?: string; readonly watch?: KeyWatch; readonly maxOutputTokens?: number };
   readonly model: string;
   /** The model as the run names it (`provider/model-id`, chooseModel's): what the `llm` tool's answer says it ran on,
    *  never the session provider the runner reaches it through. */
@@ -120,6 +120,26 @@ type PiMessage = { usage?: RouteUsage & { reasoning?: number }; stopReason?: str
  *  which the translation's error text passes through (absent, one over every secret `env` holds). Refuses, in main's
  *  words, a model this host cannot run. */
 export async function routeOf(model: string | PinnedModel | undefined, env: NodeJS.ProcessEnv = process.env, tier: Tier = "default", wires: readonly Wire[] = MESSAGES_ONLY, upstream?: typeof fetch, redact?: Redact): Promise<ModelRoute> {
+  return underPriceTier(await routeFor(model, env, tier, wires, upstream, redact));
+}
+
+/** `route` with its window held under its model's first price tier (the input size past which the catalog prices every
+ *  token higher, `cost.tiers`): the window pi's session reads (`like`, else STAND_IN_WINDOW) and the one each tool result
+ *  is held to its share of (`contextWindow`). pi compacts at the tier, so no request of a long conversation pays the higher
+ *  rate (Haiku 5.5's 100k, qwen3-coder-flash's 32k), on every route alike, as the gateway already holds gpt-6.1 to gpt-6.3
+ *  (model.ts catalogWindow). A window under the tier stays as it is: nothing goes up. A route with no price of its own
+ *  (`unpriced`: a ChatGPT plan's, a model serve has no price for) takes no tier. */
+function underPriceTier(route: ModelRoute): ModelRoute {
+  if (route.unpriced) return route;
+  const tiers = (route.cost?.tiers ?? []).map((tier) => tier.inputTokensAbove).filter((above) => Number.isSafeInteger(above) && above > 0);
+  if (!tiers.length) return route;
+  const first = Math.min(...tiers);
+  const said = route.like?.contextWindow ?? STAND_IN_WINDOW;
+  if (said <= first && (route.contextWindow === undefined || route.contextWindow <= first)) return route;
+  return { ...route, like: { ...route.like, contextWindow: Math.min(said, first) }, ...(route.contextWindow === undefined ? {} : { contextWindow: Math.min(route.contextWindow, first) }) };
+}
+
+async function routeFor(model: string | PinnedModel | undefined, env: NodeJS.ProcessEnv, tier: Tier, wires: readonly Wire[], upstream: typeof fetch | undefined, redact: Redact | undefined): Promise<ModelRoute> {
   const chosen = await chooseModel(env, model, tier);
   if ("why" in chosen) throw new Error(chosen.why);
   // A tier's own model, when one is named (a subagent's model_tiers), is the one registered, at the tier's price: a gateway
@@ -158,7 +178,7 @@ export async function routeOf(model: string | PinnedModel | undefined, env: Node
   // Messages, so the prompt cache marks pi-ai puts on the request reach it (provider.ts).
   if (target.api === "anthropic-messages" && chosen.model.provider === MODEL_PROVIDER && wires.includes("anthropic-messages")) {
     const to = providerFor("anthropic-messages", env, chosen.model, "pi");
-    return { ...route, ...heldOn(to), model: to.modelId, provider: { api: "anthropic-messages", origin: to.origin, credential: to.credential, auth: to.auth, ...(to.headers ? { headers: to.headers } : {}) }, like: settings };
+    return { ...route, ...heldOn(to), model: to.modelId, provider: { api: "anthropic-messages", origin: to.origin, credential: to.credential, auth: to.auth, ...(to.headers ? { headers: to.headers } : {}), ...(to.gateway ? { gateway: to.gateway } : {}) }, like: settings };
   }
   // A model pi-ai speaks Responses to at OpenAI's API (OpenAI's own, through OpenRouter, a ChatGPT plan's, the gateway's),
   // for a caller that speaks it: that wire itself, where main sends it (provider.ts). Another vendor's Responses API
@@ -174,7 +194,7 @@ export async function routeOf(model: string | PinnedModel | undefined, env: Node
     const most = chosen.model.provider === MODEL_PROVIDER && target.maxTokens ? { maxOutputTokens: target.maxTokens } : {};
     return {
       ...route, ...heldOn(to), model: to.modelId, ...plan,
-      provider: { api: "openai-responses", origin: to.origin, credential: to.credential, auth: to.auth, ...(to.headers ? { headers: to.headers } : {}), ...(onPlan ? { plan: true } : {}), ...(to.refused ? { refused: to.refused } : {}), ...most },
+      provider: { api: "openai-responses", origin: to.origin, credential: to.credential, auth: to.auth, ...(to.headers ? { headers: to.headers } : {}), ...(to.gateway ? { gateway: to.gateway } : {}), ...(onPlan ? { plan: true } : {}), ...(to.refused ? { refused: to.refused } : {}), ...most },
       like: onPlan ? { ...settings, developerRole: true } : settings,
     };
   }
@@ -198,7 +218,8 @@ export async function routeOf(model: string | PinnedModel | undefined, env: Node
 /** The context window pi's session takes for `target`, a model the route translates (pi-ai's entry, its id `vendor/model`
  *  on OpenRouter): its own, never past the stand-in pi takes for one that names none (STAND_IN_WINDOW), so no conversation
  *  grows longer than before; a model the gateway raises (model.ts windowRaised: gpt-6.1 to gpt-6.3) takes its own under its
- *  first price tier, as there (272k). None when the entry names none. */
+ *  first price tier, as there (272k). None when the entry names none. routeOf then holds either under the model's first
+ *  price tier (underPriceTier). */
 function translatedWindow(target: PiModel): number | undefined {
   const whole = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value > 0;
   if (!whole(target.contextWindow)) return undefined;

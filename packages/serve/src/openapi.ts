@@ -43,7 +43,7 @@ import { HELD_KINDS, HOLD_MAX_MINUTES, HOLD_MINUTES } from "./computer-held.js";
 import { CALL_GRACE_MS, CALL_MAX_MS, CALL_MS, PROTOCOL_METHODS } from "./computer-channel.js";
 import { WORKFLOW_FAILED_REASON } from "./workflow-run.js";
 import { CAPACITY_REASON, RATE_LIMITED_REASON, START_REFUSED_REASON, UNREACHED_REASON } from "./computer-capacity.js";
-import { CAP_CUT, OUTPUT_LIMIT } from "./runner/loop-contract.js";
+import { ANSWER_CUT_REASONS, CAP_CUT, OUTPUT_LIMIT } from "./runner/loop-contract.js";
 import { HARNESS_ID_PATTERN, HARNESSES } from "./harness.js";
 import { HARNESS_KEY_REENTER } from "./server-keys.js";
 import { COMPILE_NOT_DUE, COMPILE_REFUSED, LEARNING_LABEL, LEARNING_MODES, LEARNING_REASONS, LEARNING_STATES, RUN_LEARNING_USE, SAID_MAX } from "./learning.js";
@@ -3022,7 +3022,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
     post: {
       operationId: "callMcp", tags: ["local"], summary: "The MCP endpoint: this API's tools, for a coding agent",
       description:
-        "The Model Context Protocol over Streamable HTTP: one JSON-RPC 2.0 message per POST, answered as JSON, stateless: no stream (any other method is 405) and no session. Protocol 2026-07-28 needs no handshake: a request names its version and its client's capabilities in params._meta, and its MCP-Protocol-Version, Mcp-Method and (for tools/call) Mcp-Name headers say what its body says; its methods are server/discover, tools/list and tools/call, and tasks/get, tasks/update and tasks/cancel of the Tasks extension (io.modelcontextprotocol/tasks, whose Mcp-Name is the task id), and each result is resultType complete with this server's serverInfo in its _meta. A caller that declares the extension in its clientCapabilities gets runs_start's run as a task (resultType task, taskId run:<run_id>), which tasks/get follows to runs_get's answer, and computers_exec's command as one (taskId exec:<computer id>:<process id>), which tasks/get follows to its exit and tasks/cancel kills; tasks/* from a caller that does not is 400 (-32021), and an unknown task is -32602. The 2025 and 2024 revisions (2025-11-25, 2025-06-18, 2025-03-26, 2024-11-05) open with initialize, then ping, tools/list and tools/call. Twenty-two tools: whoami, agents_list, agents_create, agents_revise, runs_start, runs_get, runs_events, runs_files, runs_respond, runs_cancel, computers_providers, computers_start, computers_call, computers_exec, computers_push, computers_volumes, computers_volume_delete, computers_port, computers_list, computers_release, computers_search and computers_code. computers_code runs a script whose computers.<name>(args) calls are the computer tools of those names, its output alone answered; computers_search answers that API as TypeScript. The computer tools are always listed: they start computers on the providers whose keys this server has, and with none ready computers_providers says why for each and computers_start is refused computer_unavailable. Each calls this API's routes in process, with the caller's token, and answers as they do: the route's JSON as structured content, a refusal as a result with isError and the route's error. A run is started, then polled; no call is held open for one. The token only: the page's session cookie is never taken here, and a browser Origin other than this server's own is 403. A refusal of the request itself carries a JSON-RPC error.",
+        "The Model Context Protocol over Streamable HTTP: one JSON-RPC 2.0 message per POST, answered as JSON, stateless: no stream (any other method is 405) and no session. Protocol 2026-07-28 needs no handshake: a request names its version and its client's capabilities in params._meta, and its MCP-Protocol-Version, Mcp-Method and (for tools/call) Mcp-Name headers say what its body says; its methods are server/discover, tools/list and tools/call, and tasks/get, tasks/update and tasks/cancel of the Tasks extension (io.modelcontextprotocol/tasks, whose Mcp-Name is the task id), and each result has resultType complete or task with this server's serverInfo in its _meta. A caller that declares the extension in its clientCapabilities gets runs_start's run as a task (resultType task, taskId run:<run_id>), which tasks/get follows to runs_get's answer, and computers_exec's command as one (taskId exec:<computer id>:<process id>), which tasks/get follows to its exit and tasks/cancel kills. The same client gets a task for a computers_start still pending after the wait (taskId start:<first run id>). Poll tasks/get for the computer or an isError result. All twelve computer tools declare an outputSchema. A tasks/* call without the extension is 400 (-32021), and an unknown task is -32602. The 2025 and 2024 revisions (2025-11-25, 2025-06-18, 2025-03-26, 2024-11-05) open with initialize, then ping, tools/list and tools/call. Twenty-two tools: whoami, agents_list, agents_create, agents_revise, runs_start, runs_get, runs_events, runs_files, runs_respond, runs_cancel, computers_providers, computers_start, computers_call, computers_exec, computers_push, computers_volumes, computers_volume_delete, computers_port, computers_list, computers_release, computers_search and computers_code. computers_code runs a script whose computers.<name>(args) calls are the computer tools of those names, its output alone answered; computers_search answers that API as TypeScript. The computer tools are always listed: they start computers on the providers whose keys this server has, and with none ready computers_providers says why for each and computers_start is refused computer_unavailable. Each calls this API's routes in process, with the caller's token, and answers as they do: the route's JSON as structured content, a refusal as a result with isError and the route's error. A run is started, then polled; no call is held open for one. The token only: the page's session cookie is never taken here, and a browser Origin other than this server's own is 403. A refusal of the request itself carries a JSON-RPC error.",
       requestBody: { required: true, content: { "application/json": { schema: RPC_MESSAGE } } },
       responses: {
         "200": json(RPC_ANSWER, "The request's answer: its result, or its JSON-RPC error."),
@@ -5652,7 +5652,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     details: {
       type: "object", additionalProperties: false, required: ["reason"],
       properties: {
-        reason: { enum: [...new Set([LAUNCH_LOST, SETUP_LOST, CAPACITY_REASON, UNREACHED_REASON, RATE_LIMITED_REASON, START_REFUSED_REASON, OUTPUT_LIMIT, CAP_CUT, WORKFLOW_FAILED_REASON, ...FAILURE_CAUSES])] },
+        reason: { enum: [...new Set([LAUNCH_LOST, SETUP_LOST, CAPACITY_REASON, UNREACHED_REASON, RATE_LIMITED_REASON, START_REFUSED_REASON, ...ANSWER_CUT_REASONS, WORKFLOW_FAILED_REASON, ...FAILURE_CAUSES])] },
         model: { type: "string", description: "With `model_error` or `harness_error`: the run's model as its start pinned it, `provider/model`. Absent on a run that pinned none." },
         provider: { type: "string", description: `With \`${RATE_LIMITED_REASON}\`: the computer provider whose rate limit refused the run's computer, by its id (\`groundbox\`). Absent for a provider that is not built in.` },
         status: { type: "integer", minimum: 400, maximum: 599, description: "With `rate_limited`: 429, what the computer provider kept answering. With `model_error` or `harness_error`: the HTTP status the run's model request failed with (its provider's, or a gateway's in front of it), read from where the run's harness puts it at the start of its error (`401: …`, `… API error (404): …`, `API Error: 529 …`, `unexpected status 404 …`), or from AgentRun's own words for a provider's refusal of the run's model, which a CLI harness's run ends on (`the model provider does not serve <model> (HTTP 404): …`), never from the provider's words. Absent when the error starts with none." },
@@ -6287,6 +6287,23 @@ const FORBIDDEN_DETAILS = {
 function contract(): Json {
   vendored ??= JSON.parse(readFileSync(serveFile("dist/openapi/agentrun-v2.openapi.json"), "utf8")) as Json;
   return vendored;
+}
+
+/** A held computer route's success schema for tools/list. Inline its leaf references (Id and RunStatus)
+ *  so the tool stands alone, and leave the route documentation out of the listing. */
+export function heldResponseSchema(method: "get" | "post" | "delete", path: string, status = 200): Json {
+  const responses = EXTENSIONS[`/computers/${path}`]![method]!.responses as Record<number, ReturnType<typeof json>>;
+  const schema = responses[status]!.content["application/json"].schema;
+  const components = (contract().components as Json).schemas as Record<string, Json>;
+  return JSON.parse(JSON.stringify(schema, (key, value) => {
+    if (key === "description") return undefined;
+    if (value?.$ref) {
+      const name = String(value.$ref).slice("#/components/schemas/".length);
+      if (!Object.hasOwn(components, name)) throw new Error(`Unknown computer response reference ${value.$ref}`);
+      return components[name];
+    }
+    return value;
+  })) as Json;
 }
 
 /** The document: the contract, its operations this server turns off marked with why (`capabilityOf` gives an

@@ -5,7 +5,8 @@
 // does (exit 126, "nothing ran"), a --parent that isn't its parent, a --read or --write path that is missing, a
 // program outside its read set, a --connect below 1024, and an environment value on its command line; it starts the
 // program with the --keep-env names alone; and it writes what it was given to `jail-args.json` in its working folder.
-// With --network-only, the network-only jail: no read or write set, and its gate line says so. (refusing-pane-jail.sh
+// With --network-only, the network-only jail: no read or write set, and its gate line says so; --listen N, the listening
+// sockets it makes for the CLI, only there. (refusing-pane-jail.sh
 // refuses every pane, the network-only one too, as the real one does on a host with neither tier and no listener.)
 import { spawn } from "node:child_process";
 import { existsSync, realpathSync, writeFileSync } from "node:fs";
@@ -17,7 +18,7 @@ const refuse = (why) => {
 };
 const [mode, ...rest] = process.argv.slice(2);
 if (mode !== "pane") refuse(`no mode ${mode}`);
-const given = { parent: 0, read: [], write: [], connect: [], keepEnv: [], networkOnly: false };
+const given = { parent: 0, read: [], write: [], connect: [], keepEnv: [], networkOnly: false, listens: 0 };
 let at = 0;
 for (; at < rest.length && rest[at] !== "--"; at += 2) {
   if (rest[at] === "--network-only") {
@@ -32,6 +33,7 @@ for (; at < rest.length && rest[at] !== "--"; at += 2) {
   else if (flag === "--write") given.write.push(value);
   else if (flag === "--connect") given.connect.push(Number(value));
   else if (flag === "--keep-env") given.keepEnv.push(value);
+  else if (flag === "--listen") given.listens = Number(value);
   else refuse(`no flag ${flag}`);
 }
 const [program, ...args] = rest.slice(at + 1);
@@ -42,6 +44,9 @@ for (const path of [...given.read, ...given.write]) if (!existsSync(path)) refus
 const inside = (path, roots) => roots.some((root) => path === root || path.startsWith(root.endsWith(sep) ? root : root + sep));
 // The network-only jail confines no file: it refuses a read or write set, and has none to hold the program to.
 if (given.networkOnly && given.read.length + given.write.length > 0) refuse("--network-only confines no file: --read and --write would name a confinement it doesn't give");
+// Its listening sockets are the network-only jail's alone (pane_listen.go).
+if (given.listens && !given.networkOnly) refuse("--listen needs --network-only: a pane at a tier takes no listening socket");
+if (given.listens && !(given.listens >= 1 && given.listens <= 8)) refuse(`--listen ${given.listens}: a pane listens on 1 to 8 sockets`);
 if (!given.networkOnly && !inside(realpathSync(program), given.read.map((p) => realpathSync(p)))) refuse(`${program} is outside its read set`);
 for (const port of given.connect) if (!(port >= 1024 && port <= 65535)) refuse(`--connect ${port}: below 1024`);
 for (const arg of rest) if (/^[A-Z_][A-Z0-9_]*=/.test(arg)) refuse(`an environment value on its command line: ${arg.split("=")[0]}`);

@@ -83,12 +83,7 @@ export const INTENDED_DIFFERENCES = [
   },
 ];
 
-// Each drift entry is removed when its fix lands.
-export const KNOWN_DIFFERENCES = [
-  { label: "D6", path: "learning_items.checks", add: ["version >= 1"], reason: "Migration 0032 checks item versions. SQLite's learning-items DDL omits that check." },
-  { label: "D7", path: "learning_items.checks", add: ["( writers is null or json_valid ( writers ) )"], reason: "Migration 0032 checks writers JSON. SQLite's learning-items DDL omits that check." },
-  { label: "D8", path: "learning_saves.checks", add: ["version >= 1"], reason: "Migration 0032 checks save versions. SQLite's learning-saves DDL omits that check." },
-];
+export const KNOWN_DIFFERENCES = [];
 
 export function expectedPostgres(sqlite) {
   const expected = structuredClone(sqlite);
