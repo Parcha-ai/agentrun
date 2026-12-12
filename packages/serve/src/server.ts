@@ -40,7 +40,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { Duplex } from "node:stream";
 import type { AddressInfo } from "node:net";
 import proxyaddr from "proxy-addr";
-import { API_ONLY_ROUTES, WORKSPACE_ROUTES, apiOnlyMcpPreview, apiOnlyMcpSave, apiOnlyRefusal, apiOnlyTriggerEdit, apiOnlyTriggerMade, apiOnlyTriggerSkipped, apiOnlyTurnsOn, servedApiOnly, servedScoped, servesConnectedLearning } from "./api-only.js";
+import { API_ONLY_ROUTES, WORKSPACE_ROUTES, apiOnlyMcpPreview, apiOnlyMcpSave, apiOnlyRefusal, apiOnlyTriggerEdit, apiOnlyTriggerMade, apiOnlyTurnsOn, servedApiOnly, servedScoped, servesConnectedLearning } from "./api-only.js";
 import { launchHookOffLine } from "./launch-hook-off.js";
 import { triggersInWorkspace } from "./trigger-scope.js";
 import { FETCH_GROUP_HEADER, FETCH_GROUP_NAME, fetchGroupOf, fetchGroupRefusal } from "./fetch-group.js";
@@ -279,7 +279,8 @@ import { CATCHUP_WINDOW_S, FAILURES_TO_PAUSE, HISTORY_KEPT, MIN_EVERY_S, RELEASE
 import { LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_URL_ENV, type LaunchHook } from "./trigger-launch-hook.js";
 import { emailHookTools } from "./email-hook.js";
 import { PAYLOAD_KEPT_BYTES } from "./trigger-adapter.js";
-import { appliedChoices, applyBodyOf, NOT_GRANTED, grantFix, checkWorkflowPackage, choiceUnrunnable, COMPOSIO_TRIGGER_FIX, composioTriggerSkipped, COMPUTER_FIX, compiled, feedLeftEmpty, feedTriggerEmpty, githubTriggerUnconnected, githubTriggerWords, madeTriggerIssues, mcpNeedName, mcpSetUp, type McpServed, onServerName, onServers, type Package, packageDetail, packageModel, packageTiers, pickComputer, readPackages, notSetUpYet, serversFor, type ShellHere, TEMPLATES_DIR, TemplateRegistry, type TemplatesDeps, workflowTriggerInputIssues } from "./templates.js";
+import { NOT_GRANTED, checkWorkflowPackage, choiceUnrunnable, COMPOSIO_TRIGGER_FIX, composioTriggerSkipped, feedTriggerEmpty, githubTriggerUnconnected, githubTriggerWords, type Package, packageDetail, packageModel, packageTiers, pickComputer, readPackages, notSetUpYet, type ShellHere, TEMPLATES_DIR, TemplateRegistry, type TemplatesDeps } from "./templates.js";
+import { type ReconcileTriggers, templatePreparation } from "./template-prepare.js";
 import { applyImported, deleteTemplate, dropRemovedUploads, importTemplate, loadImported, type TemplateImportDeps, UPLOAD_PREFIX } from "./template-import.js";
 import { Marketplace, marketplaceUrlOf } from "./marketplace.js";
 import { templateInstallLink, templateLink, templatesLink } from "./console-links.js";
@@ -4713,22 +4714,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     return { entry: edited, warnings };
   }
 
-  /** The agent an apply with agent_id writes onto: one the template `pkg` made (the package id its revisions keep), live.
-   *  None by that id is 404; one made otherwise, or from another template, is 422 under agent_id, in words that say which;
-   *  an archived one is 409 agent_archived. */
-  async function templateAgentOf(id: string, pkg: Package): Promise<AgentEntry> {
-    const entry = await needAgent(id);
-    const from = entry.template?.id;
-    if (from !== pkg.id) {
-      const message = from
-        ? `The agent ${id} was made from the ${from} template, not ${pkg.id}: apply ${from} with agent_id to update it, or apply ${pkg.id} without agent_id to make a new agent.`
-        : `The agent ${id} was not made from a template, so the ${pkg.name} template can't update it: apply without agent_id to make a new agent.`;
-      throw invalid([{ field: "agent_id", reason: "not_an_option", message }]);
-    }
-    if (entry.agent.archivedAt) throw new ApiError("agent_archived", `The agent ${id} is archived: unarchive it, then apply the ${pkg.name} template onto it again.`);
-    return entry;
-  }
-
   /** A replay's ports for agent `entry` (runner/promotion.ts askReplay, replayView): its learning as this server
    *  reads it, cut of the host's secrets as the learning reads cut them, and a replay run's launch made as a run's start
    *  makes one now (prepareLaunch: the agent's current revision, model, plane and learning start), with the settings of
@@ -4794,161 +4779,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     unpinned.map(({ tool, parameters: named }) => ({ field: `pins.${tool}`, reason: NOT_SET_UP, message: `${tool}'s arguments are fixed by ${named.map((one) => `the ${one} parameter`).join(" and ")}, which was not given, so the agent was made with ${tool} set to deny: it can't call it at all. Apply again with ${named.join(" and ")} set to let it.` }));
   const twinsOf = async (onto: unknown, pkgId: string, digest: string): Promise<string[]> =>
     onto ? [] : (await agents.list()).filter((one) => one.template?.id === pkgId && one.template.parameters_digest === digest).map((one) => one.agent.id);
-  /** What an apply reads and checks before its first write, the same for its plan (`plan`) and itself: the body
-   *  (applyBodyOf), the agent agent_id names, the keys and MCP servers, the computer, the model, the agent and triggers it
-   *  makes and how they meet the agent's, every refusal but the keys' and MCP servers' (which the plan lists). */
-  async function prepareApply(template: Package, body: Json, { plan }: { plan: boolean }) {
-    const { parameters, grants: asked, servers: picks, model: override, choice, approvals, agentId, revision: expected, sha } = applyBodyOf(template, body);
-    // The package the caller read (its sha): another stored under this id since (an upload of the same name) is not what
-    // they planned or confirmed.
-    if (sha !== undefined && (template.origin?.sha ?? null) !== sha) throw new ApiError("precondition_failed", `The ${template.name} template stored here is not the package of sha ${sha} (another was stored under ${template.id} since): nothing was changed. Read it again (GET /templates), then apply.`);
-    // With agent_id, the apply writes a new revision of that agent (one this template made) in place of making another:
-    // everything below checks the package as a fresh apply does, through the same code. With `revision`, only onto the
-    // revision the caller read: the write below is held to the revision read here (ifCurrent), so one written in between
-    // is 412 as well.
-    const onto = agentId === undefined ? undefined : await templateAgentOf(agentId, template);
-    if (onto && expected !== undefined && (onto.revision?.id ?? null) !== expected) throw new ApiError("precondition_failed", `The agent ${onto.agent.id}'s current revision is ${onto.revision?.id ?? "none"}, not ${expected} (an edit, or another apply, wrote one since it was read): nothing was changed. Read it again, then apply.`);
-    // An update's triggers are reconciled by name with the ones the agent has (below), read with the agent: each write to
-    // one is made only while it is still this agent's (TriggerOwn.onAgent), so one a PATCH moves away meanwhile is left.
-    const had = onto ? await store.triggers.list(onto.agent.id) : [];
-    if (onto && !plan && options.templateApplyRead) await options.templateApplyRead(onto.agent.id);
-    // Claude Code's login as its folders are now, before the choice, the harness and the model are read from env and the
-    // offers made with it.
-    await loginNow();
-    // A harness this server does not offer (harness-allow.ts), the choice's or the package's (the first of its harnesses
-    // offered here, else its first): refused as a save of the agent would be, before anything else is read. A plan saves
-    // nothing, so this is its only check; an apply's save refuses it too (harness-allow.test.mjs, the hosted list's test).
-    await refuseHarness((choice ? choice.harness : packageHarness(template)) ?? DEFAULT_HARNESS);
-    // A model choice's own keys are needed as the package's are: missing, the apply is refused and nothing is made. Under
-    // the run-keys setting, a tool key is each run's to carry (run-keys.ts): its agent is made, the warning says so, and a
-    // run that does not carry it is refused. A model key is still the server's, and so is monid's: the agent's monid tools
-    // are checked with it when the agent is saved (monidPinOf), before any run.
-    const declared = [...new Set([...template.secrets, ...(choice?.secrets ?? [])])].sort();
-    const absent = declared.filter((name) => !secret(name, storedKeys));
-    const brought = options.runKeys ? absent.filter((name) => TOOL_FIELDS.includes(name) && name !== MONID_KEY_ENV) : [];
-    const missing = absent.filter((name) => !brought.includes(name));
-    const keyWarnings: InputIssue[] = brought.map((name) => ({ field: `secrets.${name}`, reason: NOT_SET_UP, message: `${name} is not set on this server: it takes it from each run (${RUN_KEYS_ENV}=1), so a run that does not carry it in keys is refused.`, fix: `Send keys.${name} with each run, or add it in Settings → API Keys.` }));
-    // Each MCP need on the saved server whose source and toolkit match (the owner's pick when several do, never a silent
-    // one: several and no pick is a 422); the package's
-    // tool names, mcp:<toolkit>/<tool>, read as that server's from here on (templates.ts onServers). An update's servers
-    // are its agent's workspace's, whoever applies it: the ones its runs call; a new agent's, the request's.
-    const workspace = onto ? ((await store.agents.workspace(onto.agent.id)) ?? null) : workspaceNow();
-    const mapped = serversFor(template, [...metaSeen(workspace)].map(([name, meta]) => ({ name, ...meta.source })), picks);
-    const servers = Object.fromEntries(mapped.flatMap(({ need, server }) => (server ? [[need.toolkit, server]] : [])));
-    const pkg = onServers(template, servers);
-    const saved: McpServed[] = mapped.flatMap(({ need, server }) => (server ? [{ ...need, server }] : []));
-    const unsaved = mapped.filter(({ server }) => !server).map(({ need }) => need);
-    // A grant of a need with no server here grants nothing: dropped before the names move, so it never reads as a tool
-    // of a saved server that happens to be named as its toolkit.
-    const grants = asked.filter((tool) => Object.hasOwn(servers, mcpToolOf(tool)?.server ?? "")).map((tool) => onServerName(tool, servers));
-    // Each MCP tool the package lists, by its name in the package, and whether this apply grants it: named in grants, of a
-    // need a saved server here serves. Of the served ones, a required need's tool left ungranted, or none granted at all,
-    // is warned (the plan's and the apply's alike): the agent is made without the tools its package was written around.
-    // A need with no server here is unmatched_mcp's, and the skip's warning, to say.
-    const mcpTools = template.mcp.flatMap((need) => need.tools.map((tool) => {
-      const name = mcpToolName(need.toolkit, tool);
-      return { tool: name, toolkit: need.toolkit, required: need.required, granted: Object.hasOwn(servers, need.toolkit) && asked.includes(name) };
-    }));
-    const served = mcpTools.filter((one) => Object.hasOwn(servers, one.toolkit));
-    const ungranted = served.filter((one) => !one.granted);
-    const none = served.length > 0 && ungranted.length === served.length;
-    // Its fix is the line to run (grantFix): onto the agent an update names, or, for a fresh apply, the one it makes
-    // (applyWith names it once made); a fresh apply's plan has none yet.
-    const grantFixFor = (agent: string | undefined) => grantFix(template.id, agent, served.map((one) => one.tool), appliedChoices(body));
-    const grantWarnings: InputIssue[] = none || ungranted.some((one) => one.required)
-      ? [{
-          field: "grants",
-          reason: NOT_GRANTED,
-          message: `${none ? `This apply grants none of the ${template.name} template's MCP tools` : `This apply leaves ${ungranted.length} of the ${template.name} template's MCP tools ungranted, a required one among them`}: ${ungranted.map((one) => one.tool).join(", ")}. A tool not granted is not the agent's: its runs can't call it.`,
-          fix: grantFixFor(onto?.agent.id),
-        }]
-      : [];
-    const needed = unsaved.filter((need) => need.required);
-    if (!plan && (missing.length || needed.length)) {
-      const fix = "Add it in Settings → API Keys, or set it where AgentRun starts, then apply the template again.";
-      throw new ApiError("agent_not_runnable", `The ${pkg.name} template needs ${[...missing, ...needed.map((need) => `a ${need.source} MCP server${need.source === need.toolkit ? "" : ` of the toolkit ${need.toolkit}`}`)].join(" and ")}, which this server does not have. Nothing was created.`, { fields: [...missing.map((name) => ({ field: `secrets.${name}`, reason: NOT_SET_UP, message: options.runKeys && name === MONID_KEY_ENV ? `${name} is not set on this server, and a run can't bring it (${RUN_KEYS_ENV}=1): the agent's monid tools are checked with this server's key when it is saved.` : `${name} is not set on this server.`, fix })), ...needed.map((need) => ({ field: `mcp.${need.toolkit}`, reason: NOT_SET_UP, message: `No saved MCP server is ${mcpNeedName(need)}.`, fix: mcpSetUp(need) }))] });
-    }
-    // The package's computer list: the first entry this server meets now (templates.ts pickComputer), written as the
-    // agent's computer; a fallback, or a shell tool that computer does not run, said under `computer`. A list none of
-    // whose entries is met (a shell alone, where there is none) refuses the apply: nothing is made.
-    const pick = pickComputer(pkg, await shellHere({ sandbox: Boolean(pkg.needs) }));
-    if (pick && "refused" in pick) throw new ApiError("agent_not_runnable", pick.refused, { fields: [{ field: "computer", reason: NOT_SET_UP, message: pick.refused, fix: pick.fix ?? COMPUTER_FIX }] });
-    const computerWarnings: InputIssue[] = pick?.note ? [{ field: "computer", reason: pick.entry === "none" ? NOT_SET_UP : "not_an_option", message: pick.note }] : [];
-    // An MCP server the package can do without is skipped, and said: its tools are not granted.
-    const skipped: InputIssue[] = unsaved.map((need) => ({ field: `mcp.${need.toolkit}`, reason: NOT_SET_UP, message: `No saved MCP server is ${mcpNeedName(need)}, so the agent was made without its tools (${need.tools.join(", ")}).`, fix: mcpSetUp(need) }));
-    // A model choice the owner picked is its model on its harness, or a refusal naming the model: never the tier's model
-    // in its place. So is a package's `prefer` (packageModel's `refused`), outside a gateway. A plan whose keys are
-    // missing lists them and goes on: a model refused for want of one of them is the same lack, and once they are added
-    // the next plan reads the model again.
-    const lacking = plan && missing.length > 0;
-    const unrunnable = choice && !lacking && (await choiceUnrunnable(env, choice, offers.find((offer) => offer.id === choice.harness)));
-    if (choice && unrunnable) {
-      const message = `The ${pkg.name} template's choice ${choice.label} runs ${choice.model} on ${choice.harness}, which this server can't run: ${unrunnable.replace(/\.$/, "")}. Nothing was created.`;
-      throw new ApiError("agent_not_runnable", message, { fields: [{ field: "overrides.choice", reason: NOT_SET_UP, message, fix: "Apply with the default or another choice, or, where the model only wants a key, add it in Settings → Model keys." }] });
-    }
-    const harness = choice ? choice.harness : packageHarness(pkg);
-    const picked = choice ? { model: choice.model } : override ? { model: override } : await packageModel(env, pkg.model, harness ?? DEFAULT_HARNESS);
-    if ("refused" in picked && picked.refused && !lacking) {
-      const message = `The ${pkg.name} template prefers ${pkg.model?.prefer}, which this server can't run on ${harness ?? DEFAULT_HARNESS}: ${picked.refused.why}. Nothing was created.`;
-      throw new ApiError("agent_not_runnable", message, { fields: [{ field: "model", reason: NOT_SET_UP, message, fix: picked.refused.fix }] });
-    }
-    const model = picked.model;
-    // Which model the agent got, where it is not the package's: a note, never a lack. The agent runs; only the package's
-    // choice was not an option here (not_set_up_here would read as a run refused until the host has something).
-    // The model of each tier its subagents run on (packageTiers): the package's where this server runs it.
-    const tiers = await packageTiers(env, pkg.model, harness ?? DEFAULT_HARNESS, model);
-    const modelWarnings: InputIssue[] = [...("warning" in picked && picked.warning ? [picked.warning] : []), ...(tiers.warning ? [tiers.warning] : [])].map((message) => ({ field: "model", reason: "not_an_option", message }));
-    // A package that names no tools gets a new agent's where a new agent goes (fallbackPlace): the box's shell tools in
-    // Docker's box; none on the runner, Mode 2's included.
-    const defaultTools = defaultToolsAt(await fallbackPlace("agentic", NEW_AGENT_TOOLS)) ?? [];
-    // A grant never lifts a deny the owner set on this server: that tool keeps it, and the answer says so.
-    const server = settings.get() as Parameters<typeof permissionFrom>[1];
-    const denied = grants.filter((tool) => { const set = permissionFrom(tool, server); return set.from === "server" && set.permission === "deny"; });
-    const kept: InputIssue[] = denied.map((tool) => ({ field: `grants.${tool}`, reason: "not_allowed", message: `${tool} is denied on this server (Settings → Tools), so the agent's runs are refused it until the owner changes that setting.` }));
-    // The agent's approvals: the apply's override, else the package's own (a template whose job runs on triggers says
-    // never), else ask. Deny and pins hold either way.
-    const chosenApprovals = approvals ?? pkg.approvals;
-    // Where no one can answer an ask (accounts off: the store's approvers row), an ask is refused at once, so under approvals
-    // ask a ticked tool would never run: the tick is the owner's one answer, written as the agent's allow. Not one this server
-    // denies (a later lift of that deny is the owner's own call), and not under never, which already runs a tick unasked.
-    const allowTicks = chosenApprovals !== "never" && !(await readApprovers(store.settings)) ? grants.filter((tool) => !denied.includes(tool)) : [];
-    const made = compiled(pkg, parameters, { ...(harness ? { harness } : {}), ...(model ? { model } : {}), ...(tiers.modelTiers ? { modelTiers: tiers.modelTiers } : {}), mcp: saved, defaultTools, grants, allowTicks, ...(chosenApprovals ? { approvals: chosenApprovals } : {}), ...(pick ? { computer: pick } : {}) }, templateDeps);
-    // Every trigger is checked as POST /triggers checks it, its parameters filled, before anything is made: a schedule
-    // from a parameter that does not read, or a date that has passed, refuses the apply (422 under triggers.<i>). "Passed"
-    // by the triggers' own clock, the one POST /triggers checks by and they fire by (a template eval case's `now`).
-    // A feed trigger whose urls are one array parameter given empty reads no feed: skipped, never the apply (feedLeftEmpty).
-    const emptyFeeds = new Set(made.triggers.flatMap((trigger, i) => (feedLeftEmpty(trigger) ? [i] : [])));
-    // A trigger is made only when its firings have somewhere to go: on an API-only server, a schedule or a feed with the
-    // launch hook set (api-only.ts); under the run-keys setting, for an agent whose runs owe keys, only with the launch
-    // hook, the one way a firing's run carries them (run-keys.ts). Each other is said, and stays listed, so a trigger the
-    // agent has by its name is left as it is, never removed. One left on still fires (on an API-only server with no hook, a
-    // firing that would start a run fails instead), so its skip says so and how to stop it.
-    const hooked = options.launchHook !== undefined;
-    const hostless = new Map(made.triggers.flatMap((trigger, i) => {
-      const apiOnlySkip = options.apiOnly ? apiOnlyTriggerSkipped(pkg.name, trigger, hooked) : undefined;
-      const skip = apiOnlySkip ?? runKeysTriggerSkipped(pkg.name, trigger, brought, hooked);
-      if (!skip) return [];
-      const keptOn = had.find((row) => row.enabled && row.name === String(trigger.name).trim());
-      // Under the run-keys setting the kept one's firings bring no keys. One that starts a run of this revision is refused
-      // for the keys it owes, but the kept trigger's target is not checked here: a message_run trigger whose run is pinned
-      // to an earlier revision that owes no keys still messages it, and that run may spend. So the warning promises no refusal.
-      // API-only with no hook, a kept one that starts runs stays on, but its firings fail here (triggers.ts HOOKLESS).
-      const startsRuns = isObject(keptOn?.target) && keptOn.target.kind === "start_run";
-      const kept = apiOnlySkip
-        ? !hooked && startsRuns
-          ? `is kept as it was and stays on, but each of its firings fails here, starting no run, until the launch hook is set: PATCH /v2/triggers/${keptOn?.id} with {"enabled": false} turns it off`
-          : `is kept as it was, and still fires: PATCH /v2/triggers/${keptOn?.id} with {"enabled": false} turns it off`
-        : `is kept as it was and still fires until you turn it off (PATCH /v2/triggers/${keptOn?.id} with {"enabled": false}): a firing that would start a run of this revision is refused 409 for the keys it owes, but one aimed at a run of an earlier revision that owes none still reaches that run, which may spend`;
-      return [[i, keptOn ? { ...skip, message: `${skip.message} The agent's trigger ${keptOn.id} of that name ${kept}.` } : skip] as const];
-    }));
-    const unmade = (i: number) => emptyFeeds.has(i) || hostless.has(i);
-    // A workflow package's triggers start its workflow's runs, so each input is checked against the workflow's own input,
-    // filled as the apply fills it.
-    const flowInputs = pkg.workflow ? await workflowTriggerInputIssues((made.agent.definition as Json).workflow as Json, made.triggers) : [];
-    const refusedTriggers = [...madeTriggerIssues(made.triggers, options.triggerClock?.now() ?? Date.now(), pkg.inputSchema, Boolean(pkg.workflow)), ...flowInputs].filter((issue) => !unmade(Number(/^triggers\.(\d+)\./.exec(issue.field)?.[1])));
-    if (refusedTriggers.length) throw invalid(refusedTriggers);
-    // POST /agents' and POST /triggers' own body limit: parameters filled in more than once can grow a package past it.
-    for (const one of [made.agent, ...made.triggers]) if (Buffer.byteLength(JSON.stringify(one)) > MAX_BODY) throw new ApiError("payload_too_large", `the ${pkg.name} template, its parameters filled in, makes a body over ${MAX_BODY} bytes`, { details: { limit: "max_body_bytes" } });
+  const reconcileTriggers: ReconcileTriggers = ({ pkg, made, had, emptyFeeds, hostless, unmade }) => {
     // The package's triggers by name, as this apply makes them (a feed it left empty is not made, so not listed either,
     // except one an API-only server does not make, which leaves each the agent has: hostless above).
     const listed = new Set(made.triggers.flatMap((trigger, i) => (emptyFeeds.has(i) && !hostless.has(i) ? [] : [String(trigger.name).trim()])));
@@ -4958,6 +4789,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // mark, so the next update removes it.
     const removing = had.filter((row) => row.templateId === pkg.id && !listed.has(row.name));
     const hadByName = new Map(had.map((row) => [row.name, row]));
+    const priorTrigger = (i: number, trigger: Json) => unmade(i) ? undefined : hadByName.get(String(trigger.name).trim());
     // A Composio trigger the update keeps by name whose fixed part is unchanged (its server, event and config, each sealed
     // value the package sends again, filled in from a parameter in the clear, the same as the one sealed:
     // ComposioTriggers.resent) is changed in place, its sealed values left out of the PATCH so it keeps them sealed. One
@@ -4968,7 +4800,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // Whether a webhook source's secret is its sender's to give (Stream's), never made here.
     const givesSecret = (source: unknown) => Boolean(adapters.find((one) => one.id === "webhook")?.givenSecret?.(source as Source));
     for (const [i, trigger] of made.triggers.entries()) {
-      const was = unmade(i) ? undefined : hadByName.get(String(trigger.name).trim());
+      const was = priorTrigger(i, trigger);
       // A webhook whose secret moves between one made here and one its sender gives (standard or github to stream, or
       // back): no PATCH moves it (triggers.ts), so it is made again, as a trigger of another kind is.
       if (was && isObject(trigger.source) && trigger.source.kind === "webhook" && isObject(was.source) && was.source.kind === "webhook") {
@@ -4990,7 +4822,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // have to make again without being its own, or another package's, refuses the apply with nothing written (409 under
     // triggers.<i>): the owner renames or deletes it, then applies again.
     const notOurs: InputIssue[] = made.triggers.flatMap((trigger, i) => {
-      const was = unmade(i) ? undefined : hadByName.get(String(trigger.name).trim());
+      const was = priorTrigger(i, trigger);
       if (!was || was.templateId === pkg.id) return [];
       const kind = isObject(trigger.source) ? String(trigger.source.kind) : "";
       const wasKind = isObject(was.source) ? String(was.source.kind) : "";
@@ -5001,18 +4833,27 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       return [{ field: `triggers.${i}.name`, reason: "not_allowed", message: `The agent's trigger ${was.name} ${why}. Nothing was changed: rename or delete that trigger, then apply the template again.` }];
     });
     if (notOurs.length) throw new ApiError("name_taken", notOurs.length === 1 ? notOurs[0]!.message : `${notOurs.length} of the agent's triggers have the names of the ${pkg.name} template's and are not its own. Nothing was changed: rename or delete each, then apply the template again.`, { fields: notOurs });
-    // The agent keeps where it came from (the package on the revision the apply writes): the package's id, version and,
-    // imported, its SHA; a keyed digest of the parameters it was given (never the parameters: one may be a credential); and
-    // the names of the keys it declared (never a value), which an export names after the server's copy of the package
-    // changes, and whose tool keys a run may carry (under the run-keys setting, a run that does not is refused). Which
-    // triggers are the package's is on each trigger (its mark), not here.
-    const digest = parametersDigest(sealKey, stable(parameters));
-    const origin: TemplatePackage = { id: pkg.id, version: pkg.version, sha: pkg.origin?.sha ?? null, parameters_digest: digest, secrets: declared };
-    // A package that names no tools and no computer list makes the agent a create that names no tools makes (createAgentOf),
-    // whatever its grants compiled to: it would get Docker's box, and is refused where there is none (noPlaceOf).
-    const toolsUnnamed = pkg.tools === undefined && !pick;
-    return { pkg, onto, workspace, missing, unsaved, saved, mapped, grants, pick, toolsUnnamed, made, emptyFeeds, hostless, unmade, hadByName, remade, resent, removing, digest, origin, mcpTools, grantWarnings, grantFixFor, warned: [...keyWarnings, ...skipped, ...grantWarnings, ...kept, ...modelWarnings, ...computerWarnings] };
-  }
+    return { removing, hadByName, resent, remade };
+  };
+  const prepareApply = templatePreparation({
+    needAgent, triggersOf: (id) => store.triggers.list(id), agentWorkspace: (id) => store.agents.workspace(id),
+    loginNow, refuseHarness, packageHarness, hasKey: (name) => Boolean(secret(name, storedKeys)),
+    savedSources: (workspace) => [...metaSeen(workspace)].map(([name, meta]) => ({ name, ...meta.source })),
+    shellHere,
+    checkChoice: (choice) => choiceUnrunnable(env, choice, offers.find((offer) => offer.id === choice.harness)),
+    pickModel: (model, harness) => packageModel(env, model, harness),
+    pickTiers: (model, harness, own) => packageTiers(env, model, harness, own),
+    fallbackPlace, defaultToolsAt, settings, hasApprovers: () => readApprovers(store.settings), templateDeps,
+    options: {
+      get templateApplyRead() { return options.templateApplyRead; },
+      get runKeys() { return options.runKeys; },
+      get apiOnly() { return options.apiOnly; },
+      get triggerClock() { return options.triggerClock; },
+    },
+    hasLaunchHook: () => options.launchHook !== undefined,
+    runKeysTriggerSkipped, MAX_BODY, reconcileTriggers,
+    digestOf: (parameters) => parametersDigest(sealKey, stable(parameters)),
+  });
 
   /** applyTemplate's work, in its turn on the agent where it has agent_id: prepareApply's reads and checks, then its
    *  writes. */
