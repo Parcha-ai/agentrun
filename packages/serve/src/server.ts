@@ -25,13 +25,12 @@ import { answerFileContent, type ContentOpener } from "./file-content.js";
 import { forgetSdkCopies, SDK_MAX_OPEN_MS, SdkRuns, sdkOf, sdkRunSecret } from "./sdk/runs.js";
 import { learningModelOf, servedLearningModel, serverLearningModelOf, type ServerLearningModel } from "./learning-model.js";
 import { answerSkill } from './skill-route.js';
-import { RemoteConnectors, verifyRemote, REMOTE_COMPLETION_BODY_BYTES } from './native/remote.js';
+import { RemoteConnectors, REMOTE_COMPLETION_BODY_BYTES } from './native/remote.js';
 import { REMOTE_HISTORY_BODY_BYTES } from './native/history.js';
 import { nativeOf, nativeModelOverrides, nativeExecutionOverrides, NATIVE_MODEL_SETTINGS_UNSUPPORTED, NATIVE_EXECUTION_SETTINGS_UNSUPPORTED, NATIVE_TOOL_BUDGET_UNSUPPORTED, NATIVE_CAP_UNSUPPORTED } from "./native/binding.js";
-import { discoverNative } from "./native/discovery.js";
-import { nativeEnvironment } from "./native/environment.js";
-import { isNativeRuntime, NATIVE_RUNTIME_FACTS } from "./native/runtimes.js";
-import { connectNative, launchNative, updateNative, verifyConnection } from "./native/connection.js";
+import { NATIVE_RUNTIME_FACTS } from "./native/runtimes.js";
+import { launchNative } from "./native/connection.js";
+import { nativeRoutes } from "./routes/native.js";
 // The /v2 API over the agent store in a data directory: the contract agentrun.v2/0, served on loopback with a bearer
 // token.
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
@@ -280,7 +279,7 @@ import { LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_URL_ENV, type LaunchHook } from "./
 import { emailHookTools } from "./email-hook.js";
 import { PAYLOAD_KEPT_BYTES } from "./trigger-adapter.js";
 import { NOT_GRANTED, checkWorkflowPackage, choiceUnrunnable, COMPOSIO_TRIGGER_FIX, composioTriggerSkipped, feedTriggerEmpty, githubTriggerUnconnected, githubTriggerWords, type Package, packageDetail, packageModel, packageTiers, pickComputer, readPackages, notSetUpYet, type ShellHere, TEMPLATES_DIR, TemplateRegistry, type TemplatesDeps } from "./templates.js";
-import { type ReconcileTriggers, templatePreparation } from "./template-prepare.js";
+import { templatePreparation } from "./template-prepare.js";
 import { applyImported, deleteTemplate, dropRemovedUploads, importTemplate, loadImported, type TemplateImportDeps, UPLOAD_PREFIX } from "./template-import.js";
 import { Marketplace, marketplaceUrlOf } from "./marketplace.js";
 import { templateInstallLink, templateLink, templatesLink } from "./console-links.js";
@@ -4752,62 +4751,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     unpinned.map(({ tool, parameters: named }) => ({ field: `pins.${tool}`, reason: NOT_SET_UP, message: `${tool}'s arguments are fixed by ${named.map((one) => `the ${one} parameter`).join(" and ")}, which was not given, so the agent was made with ${tool} set to deny: it can't call it at all. Apply again with ${named.join(" and ")} set to let it.` }));
   const twinsOf = async (onto: unknown, pkgId: string, digest: string): Promise<string[]> =>
     onto ? [] : (await agents.list()).filter((one) => one.template?.id === pkgId && one.template.parameters_digest === digest).map((one) => one.agent.id);
-  const reconcileTriggers: ReconcileTriggers = ({ pkg, made, had, emptyFeeds, hostless, unmade }) => {
-    // The package's triggers by name, as this apply makes them (a feed it left empty is not made, so not listed either,
-    // except one an API-only server does not make, which leaves each the agent has: hostless above).
-    const listed = new Set(made.triggers.flatMap((trigger, i) => (emptyFeeds.has(i) && !hostless.has(i) ? [] : [String(trigger.name).trim()])));
-    // The triggers to remove: each of the agent's that an apply of this package marked as its own (TriggerRow.templateId)
-    // and whose name the package no longer lists. A trigger the owner made, one a PATCH moved here from another agent (or
-    // away and back), and one made before the mark was kept carry none, and are left. One whose removal fails keeps its
-    // mark, so the next update removes it.
-    const removing = had.filter((row) => row.templateId === pkg.id && !listed.has(row.name));
-    const hadByName = new Map(had.map((row) => [row.name, row]));
-    const priorTrigger = (i: number, trigger: Json) => unmade(i) ? undefined : hadByName.get(String(trigger.name).trim());
-    // A Composio trigger the update keeps by name whose fixed part is unchanged (its server, event and config, each sealed
-    // value the package sends again, filled in from a parameter in the clear, the same as the one sealed:
-    // ComposioTriggers.resent) is changed in place, its sealed values left out of the PATCH so it keeps them sealed. One
-    // whose fixed part changed (another key too) is made again, as one of another kind is (below): its instance on
-    // Composio was made from that part. Read before the revision is written; neither holds a sealed value.
-    const resent = new Map<number, Source>();
-    const remade = new Set<number>();
-    // Whether a webhook source's secret is its sender's to give (Stream's), never made here.
-    const givesSecret = (source: unknown) => Boolean(givenSecret(source));
-    for (const [i, trigger] of made.triggers.entries()) {
-      const was = priorTrigger(i, trigger);
-      // A webhook whose secret moves between one made here and one its sender gives (standard or github to stream, or
-      // back): no PATCH moves it (triggers.ts), so it is made again, as a trigger of another kind is.
-      if (was && isObject(trigger.source) && trigger.source.kind === "webhook" && isObject(was.source) && was.source.kind === "webhook") {
-        if (givesSecret(trigger.source) !== givesSecret(was.source)) remade.add(i);
-        continue;
-      }
-      if (!was || !isObject(trigger.source) || trigger.source.kind !== "composio" || !isObject(was.source) || was.source.kind !== "composio") continue;
-      try {
-        resent.set(i, composioTriggers.resent(was.source as Source, was.id, trigger.source as Source));
-      } catch (error) {
-        if (!(error instanceof ApiError && error.code === "input_invalid")) throw error;
-        remade.add(i);
-      }
-    }
-    // A trigger the agent has by a package trigger's name is the package's to keep by its mark (TriggerRow.templateId).
-    // Marked with this package, it is changed in place, or made again when its kind or its Composio fixed part changed.
-    // Unmarked (the owner's, or made by an apply before the mark was kept: the two can't be told apart), it is adopted only
-    // by a change in place, and marked then. Marked with another package, it is not this one's. One this package would
-    // have to make again without being its own, or another package's, refuses the apply with nothing written (409 under
-    // triggers.<i>): the owner renames or deletes it, then applies again.
-    const notOurs: InputIssue[] = made.triggers.flatMap((trigger, i) => {
-      const was = priorTrigger(i, trigger);
-      if (!was || was.templateId === pkg.id) return [];
-      const kind = isObject(trigger.source) ? String(trigger.source.kind) : "";
-      const wasKind = isObject(was.source) ? String(was.source.kind) : "";
-      if (was.templateId === null && kind === wasKind && !remade.has(i)) return [];
-      const why = was.templateId !== null
-        ? `is another template package's (${was.templateId}), not the ${pkg.name} template's`
-        : `is not the ${pkg.name} template's, and keeping it would mean removing it and making it again: ${kind === wasKind ? (kind === "webhook" ? "its secret would move between one this server makes and one its sender gives" : "its Composio server, event or config differs from the package's") : `it is a ${wasKind} trigger, and the package's is a ${kind} one`}`;
-      return [{ field: `triggers.${i}.name`, reason: "not_allowed", message: `The agent's trigger ${was.name} ${why}. Nothing was changed: rename or delete that trigger, then apply the template again.` }];
-    });
-    if (notOurs.length) throw new ApiError("name_taken", notOurs.length === 1 ? notOurs[0]!.message : `${notOurs.length} of the agent's triggers have the names of the ${pkg.name} template's and are not its own. Nothing was changed: rename or delete each, then apply the template again.`, { fields: notOurs });
-    return { removing, hadByName, resent, remade };
-  };
   const prepareApply = templatePreparation({
     needAgent, triggersOf: (id) => store.triggers.list(id), agentWorkspace: (id) => store.agents.workspace(id),
     loginNow, refuseHarness, packageHarness, hasKey: (name) => Boolean(secret(name, storedKeys)),
@@ -4824,7 +4767,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       get triggerClock() { return options.triggerClock; },
     },
     hasLaunchHook: () => options.launchHook !== undefined,
-    runKeysTriggerSkipped, MAX_BODY, reconcileTriggers,
+    runKeysTriggerSkipped, MAX_BODY,
+    // A webhook's secret may be its sender's to give (Stream's), never made here.
+    givesSecret: (source) => Boolean(givenSecret(source)),
+    resentSource: (was, id, given) => composioTriggers.resent(was, id, given),
     digestOf: (parameters) => parametersDigest(sealKey, stable(parameters)),
   });
 
@@ -5106,6 +5052,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     readView: (req, id) => viewOverStore(store, id, runReadDepsFor(linkOrigin(req))),
   });
 
+  const nativeOwner = nativeRoutes({
+    store, bodyOf, send, needAgent, linkOrigin, agentExtra, servesOthers: () => servesOthers,
+    mayCapture: () => localSources.mayCapture(), grantLocal: (id, consent) => localSources.grant(id, consent),
+    grantSync: (id) => sources.sync.grant(id), revokeLocal: (id) => localSources.revoke(id), sweepLocalSources,
+  });
   const files = fileRoutes({
     data, store, runReadsDeps, homeWrites, ownedReadAt, needRun, needAgent, agentWrite, bytesOf, send,
   });
@@ -5817,35 +5768,19 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "enrollRemoteConnector": return send(res, 200, await new RemoteConnectors(store).enroll(await bodyOf(req)));
       case "revokeRemoteConnector": return send(res, 200, await new RemoteConnectors(store).revoke(id));
       case "discoverNative": {
-        const body=await bodyOf(req);
-        if(typeof body.project!=="string" || (body.runtime!==undefined && !isNativeRuntime(body.runtime))) throw new ApiError("input_invalid","Choose the project directory on this source machine and a supported CLI runtime.");
-        return send(res,200,await discoverNative({project:body.project,...(body.runtime?{runtime:body.runtime}:{}),env:nativeEnvironment()}));
+        return await nativeOwner.discover(req, res);
       }
       case "connectNative": {
-        const { source_sync, ...body } = await bodyOf(req);
-        if (source_sync !== undefined) await localSources.mayCapture();
-        const entry=await connectNative(store,body);
-        if (source_sync !== undefined) { await localSources.grant(entry.agent.id, source_sync); await sources.sync.grant(entry.agent.id); void sweepLocalSources(); }
-        return send(res,200,{agent:agentView(entry,linkOrigin(req),await agentExtra(entry)),native:nativeOf(entry.revision?.body)});
+        return await nativeOwner.connect(req, res);
       }
       case "getNative": {
-        const entry=await needAgent(id);
-        const native=nativeOf(entry.revision?.body);
-        return send(res,200,{native:native?.remote?await new RemoteConnectors(store).status(native):native??null});
+        return await nativeOwner.get(res, id);
       }
       case "verifyNative": {
-        const before=await needAgent(id);
-        if(!nativeOf(before.revision?.body)?.remote && servesOthers)throw new ApiError("forbidden","Local native verification must run on the source machine.");
-        const entry=nativeOf(before.revision?.body)?.remote?await verifyRemote(store,before):await verifyConnection(store,before);
-        return send(res,200,{native:nativeOf(entry.revision?.body)});
+        return await nativeOwner.verify(res, id);
       }
       case "disconnectNative": {
-        const entry=await needAgent(id); const native=nativeOf(entry.revision?.body);
-        if(!native)throw new ApiError("not_found","This agent has no native connection.");
-        await localSources.revoke(id);
-        const changed=await updateNative(store,entry,{...native,connected:false});
-        if(native.remote)await new RemoteConnectors(store).disconnectTarget(native);
-        return send(res,200,{native:nativeOf(changed.revision?.body)});
+        return await nativeOwner.disconnect(res, id);
       }
       case "createAgent": {
         return await agentWrites.createAgent(req, res);
