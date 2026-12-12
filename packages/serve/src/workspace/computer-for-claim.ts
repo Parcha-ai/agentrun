@@ -104,6 +104,7 @@ export interface ClaimIdentity {
   readonly server: string;
   readonly startedAt: number;
 }
+
 /** What the claim knows of the run: its identity (ClaimIdentity), and where its computer setting is (the launch's own,
  *  else the revision's, else the launch's place, its v2 view). */
 export interface ClaimLaunch extends ClaimIdentity {
