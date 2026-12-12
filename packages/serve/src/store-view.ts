@@ -75,12 +75,12 @@ import { laidOf, pathViewOf, type RunAllIn, runAllInOf, runLearningEnd, runOwnOv
 import { inReflect, reflectRanges } from "./runner/end-of-run.js";
 import { correctionCount } from "./learn/corrections.js";
 import { FIRST_READ_CHARS, FirstReadUnserved, inputWholeOffLoop } from "./first-read-pool.js";
-import { wholeUnder } from "./first-read.js";
+import { ScrubFailed, wholeUnder } from "./first-read.js";
 import { answerBudget, CUT_ENTRY, forgetServedAnswers, isCliRecord, LIGHT_JOURNAL, lightJournalOf, reflectOf, rowCutsOnce, servedSince, runTimeline, wholeAnswerFor, wholeAnswers, wholeOfRecords, withoutFeedbackRounds } from "./store-reads/journal.js";
 import { buildsOutside, outsideSnapshot, readAheadSaid } from "./read-ahead.js";
 import { costOfRun, type RunReadState, readRun, readRunReads, runReadState } from "./store-reads/runs.js";
 import { feedbackOf, type KeptEnd, keptEndOf } from "./runner/feedback-round.js";
-import { runCutValues, runErrorWordsOf, underCut } from "./run-cut.js";
+import { CutNotReadYet, runCutValues, runErrorWordsOf, underCut } from "./run-cut.js";
 import { Turns } from "./turns.js";
 import { harnessOfBody } from "./harness.js";
 import { LOGIN_HARNESS } from "./claude-login.js";
@@ -227,7 +227,7 @@ async function inputWhole(store: Store, runId: string, input: Record<string, unk
       return whole;
     },
     (error: unknown) => {
-      if (error instanceof FirstReadUnserved) return false;
+      if (error instanceof FirstReadUnserved || error instanceof ScrubFailed) return false;
       throw error;
     },
   );
@@ -246,6 +246,12 @@ const wholeReading = new WeakMap<object, Map<string, { readonly key: string; rea
 /** How many times a run's input has been read whole under its cut (inputWhole) in this process: for a test that a read
  *  again reads none. */
 export const inputPasses = { count: 0 };
+/** A run's cut not read in time (run-cut.ts CutNotReadYet) read as withheld: a run's view is served withheld, never
+ *  refused, since a run's start answers with its view and a refusal there would read as a start that failed. */
+const withheldWhenNotRead = (error: unknown): "unreadable" => {
+  if (error instanceof CutNotReadYet) return "unreadable";
+  throw error;
+};
 
 /** Whether a run's stored title was cut at its cap (runs-over-store.ts: clip, its last character an ellipsis). */
 const titleClipped = (title: string): boolean => title.length >= RUN_TITLE_CHARS - 1 && title.endsWith("…");
@@ -438,7 +444,7 @@ async function storeRunOf(store: Store, runId: string, deps: ViewDeps, withPause
   // builds again under a cut that grew meanwhile).
   const cutOf = async () => {
     const known = await store.runs.get(runId);
-    return known ? runCutValues(deps, store, runId, { runRow: known, launch: await launchOf(store, runId) }) : undefined;
+    return known ? runCutValues(deps, store, runId, { runRow: known, launch: await launchOf(store, runId) }).catch(withheldWhenNotRead) : undefined;
   };
   if (!(await store.runs.get(runId))) return undefined;
   const run = await underCut(async () => (await cutOf()) ?? "unreadable", (cut) =>
@@ -1130,7 +1136,7 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
   // quoted never shows, as main serves the run's error.
   const errorRow = row.kind === "workflow" ? run.rows.findLast((r) => r.kind === "error") : endErrorOf(run, row.summary ?? null);
   const failedReason = errorRow?.text ?? row.summary ?? null;
-  const errorWords = status === "failed" && !unshown ? await runErrorWordsOf({ ...deps, keyEnv: deps.keyEnv ?? (() => process.env) }, store, runId, { workflow: row.kind === "workflow" }) : undefined;
+  const errorWords = status === "failed" && !unshown ? await runErrorWordsOf({ ...deps, keyEnv: deps.keyEnv ?? (() => process.env) }, store, runId, { workflow: row.kind === "workflow" }).catch(withheldWhenNotRead) : undefined;
   const withheld = unshown || errorWords === "unreadable";
   if (read) read.withheld = withheld;
   const rowError = errorOfRow(failedReason, run.stop);

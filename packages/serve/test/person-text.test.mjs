@@ -1,6 +1,7 @@
 // What the scrubber cuts of what a person said is held for the run's reads (person-text.ts): the person's texts are the
 // run's input (every string and name in it), its title and every message sent to it after; each value the scrubber cuts
-// of them is held, but a personal one (a home path's user name) and one too short to hold; a scrub that fails holds the
+// of them is held, but a personal one (a home path's user name) and one too short to hold; a scrub that fails holds
+// nothing in its place (the run's cut is not read), and one whose cut would still hold a find holds its finds and the
 // whole text. An imported session's later messages are read from its journal. They are scrubbed once per run and text
 // set, and a purge, or a purge a read overlapped, keeps none of them. A title its cap cut holds back the head of
 // a held value the cap split; a run list built before this cut is built again. Every value is synthetic, made fresh.
@@ -12,6 +13,7 @@ import { clip } from "@parcha/agentrun-web/server";
 import { forgetPersonText, importedTexts, PERSON_CUT, personClean, personHeldBudget, personKept, personSaid, personSaidBy, personScrubs, personTexts, saidOf, titleHeadHeld } from "../dist/person-text.js";
 import { forgetServedAnswers, servedSince } from "../dist/store-reads/journal.js";
 import { runCutValues } from "../dist/run-cut.js";
+import { ScrubOverBudget } from "../dist/secret-cut.js";
 import { builtOfNow, listingOverStore } from "../dist/store-view.js";
 import { storeOn } from "./store-helpers.mjs";
 
@@ -103,10 +105,14 @@ test("an imported session's later messages are a person's words: each user entry
   assert.equal(reads, 1);
 });
 
-test("a scrub that throws, or whose cut would still hold a find, holds the whole text: it fails closed as the export does", async () => {
-  const text = `pay with ${stripe()} now`;
-  assert.deepEqual(await saidOf(text, async () => { throw new Error("over its time budget"); }), [text]);
-  assert.deepEqual(await saidOf(text, async () => ({ cuts: [], blocked: true })), [text]);
+test("a scrub that throws holds nothing in place of its finds: one past its time budget is thrown on, any other as ScrubFailed in words that never quote the text; a blocked count holds its finds and the whole text", async () => {
+  const key = stripe();
+  const text = `pay with ${key} now`;
+  await assert.rejects(saidOf(text, async () => { throw new ScrubOverBudget(); }), { name: "ScrubOverBudget" });
+  await assert.rejects(saidOf(text, async () => { throw new Error(`a rule threw on ${text}`); }), (error) => error.name === "ScrubFailed" && !error.message.includes(key));
+  assert.deepEqual(await saidOf(text, async () => ({ cuts: [], blocked: true })), [text], "blocked with nothing found: the whole text");
+  const at = text.indexOf(key);
+  assert.deepEqual(await saidOf(text, async () => ({ cuts: [{ kind: "stripe", start: at, end: at + key.length }], blocked: true })), [key, text], "blocked: what it found, and the whole text");
   assert.deepEqual(await saidOf(text, async () => ({ cuts: [], blocked: false })), [], "nothing cut, nothing held");
 });
 

@@ -9,9 +9,10 @@
 // store keeps it so, and a run made before reads cut.
 import { createHash } from "node:crypto";
 import { MIN_SECRET } from "./redact/secrets.js";
-import { countOf } from "./first-read.js";
+import { countOf, ScrubFailed } from "./first-read.js";
 import { countOffLoop, FIRST_READ_CHARS, FirstReadUnserved } from "./first-read-pool.js";
-import { SCRUB_RULES } from "./secret-cut.js";
+import { SCRUB_RULES, scrubFailure, ScrubOverBudget } from "./secret-cut.js";
+import { logLine } from "./print.js";
 import { decodedTimes, VIEW_DEPTH } from "./secret-rules.js";
 import { servedSince } from "./store-reads/journal.js";
 import type { Command, Store } from "./store/store.js";
@@ -65,6 +66,8 @@ type Count = (text: string) => Promise<{ readonly cuts: readonly { readonly kind
  *  second a scrub). Each cut's kind and offsets are kept, never the text; a count that threw is not kept, and a forget
  *  drops them all (forgetPersonText). */
 const COUNTS_KEPT = 16;
+/** The count of a text shorter than FIRST_READ_CHARS, made inline (first-read.ts countOf; a test sets one that fails). */
+export const personCountOf: { inline: Count } = { inline: countOf };
 const counts = new Map<string, ReturnType<Count>>();
 const counted: Count = (text) => {
   const digest = digestOf(text);
@@ -72,7 +75,7 @@ const counted: Count = (text) => {
   if (kept) return kept;
   // A long text is counted in the first-read worker (first-read-pool.ts), so its count holds no other request; its
   // refusal rejects (FirstReadUnserved), and is never kept, as a count that threw.
-  const count = text.length >= FIRST_READ_CHARS ? countOffLoop(text) : countOf(text);
+  const count = text.length >= FIRST_READ_CHARS ? countOffLoop(text) : personCountOf.inline(text);
   counts.set(digest, count);
   count.catch(() => {
     if (counts.get(digest) === count) counts.delete(digest);
@@ -106,25 +109,44 @@ function spellingsOf(value: string): string[] {
 }
 
 /** The values the scrubber cuts of `text` (count mode: each cut's span of the text, in each spelling, spellingsOf), but
- *  those NOT_HELD and those too short to hold (MIN_SECRET). A scrub that throws, or whose cut text would still hold a
- *  find (`blocked`: cut mode fails closed on it), holds the whole text: it fails closed as the export does. */
+ *  those NOT_HELD and those too short to hold (MIN_SECRET). A count whose cut text would still hold a find (`blocked`:
+ *  cut mode fails closed on it) holds the values it found and the whole text: each found value is still cut where it
+ *  is quoted alone, and the whole text covers what it couldn't cut.
+ *  A count that throws holds nothing in place of its finds, since the text whole would let a value quoted alone through:
+ *  a refusal that passes (FirstReadUnserved: the first-read worker's deadline or failure; ScrubOverBudget: the scrub's
+ *  time budget) is thrown on as it is, and anything else as ScrubFailed (scrubFailure's words, never the text's). The
+ *  run's cut is then not read (run-cut.ts runCutValues), and nothing is kept, so the next read counts it again. */
 export async function saidOf(text: string, count: Count = counted): Promise<string[]> {
   personScrubs.count++;
   let found: Awaited<ReturnType<Count>>;
   try {
     found = await count(text);
   } catch (error) {
-    // A count the first-read worker refused (its deadline, its failure) says nothing of this text, and the text whole is
-    // no stand-in for its finds: a password inside it, quoted alone, would match nothing held. It is thrown on, and the
-    // run's cut is unreadable for this read (run-cut.ts runCutValues): the run is withheld and nothing is kept, so the next
-    // read counts it again.
-    if (error instanceof FirstReadUnserved) throw error;
-    return [text];
+    if (error instanceof FirstReadUnserved || error instanceof ScrubOverBudget || error instanceof ScrubFailed) throw error;
+    throw new ScrubFailed(scrubFailure(error));
   }
-  if (found.blocked) return [text];
   const values = found.cuts.filter((cut) => !NOT_HELD.has(cut.kind)).flatMap((cut) => spellingsOf(text.slice(cut.start, cut.end).trim()));
-  return [...new Set(values)].filter((value) => value.replace(/\s/g, "").length >= MIN_SECRET);
+  const held = [...new Set(values)].filter((value) => value.replace(/\s/g, "").length >= MIN_SECRET);
+  return found.blocked ? [...new Set([...held, text])] : held;
 }
+
+/** Whether `error` is a count refused for a reason that passes (FirstReadUnserved, ScrubOverBudget): its read is
+ *  answered "read it again" (run-cut.ts CutNotReadYet). */
+export const passes = (error: unknown): boolean => error instanceof FirstReadUnserved || error instanceof ScrubOverBudget;
+
+/** The scrubber failures this process has said (personScrubFailed), by their words: each said once. */
+const saidFailures = new Set<string>();
+/** Where a scrubber failure's line goes (stderr; a test sets its own). */
+export const personScrubLog = { write: (line: string): void => void process.stderr.write(`agentrun-serve: ${line}\n`) };
+/** One error-level line, once a process for each failure's words, that the person scrubber failed: every run whose
+ *  person words it can't count is withheld until it can. Never the text. */
+export function personScrubFailed(failure: ScrubFailed): void {
+  if (saidFailures.has(failure.message)) return;
+  saidFailures.add(failure.message);
+  personScrubLog.write(logLine(PERSON_SCRUB_FAILED, { level: "error", why: failure.message, line: "the person scrubber failed to count a person's words, so each run whose words it can't count is withheld until it can" }));
+}
+/** The line's event (personScrubFailed). */
+export const PERSON_SCRUB_FAILED = "person_scrub_failed";
 
 // ---------- once per run and message set: a console polls a run's view and its Timeline, and each reads the run's cut.
 
@@ -238,17 +260,19 @@ export function forgetPersonText(store: Keyed, runId: string): boolean {
 }
 
 /** Whether the scrubber cuts nothing of any string of `input` (a run's input): the view serves the input whole only then,
- *  never an altered copy ("Run again" sends it). A scrub that throws reads as one that cuts. */
+ *  never an altered copy ("Run again" sends it). A count that throws is thrown on (passes, or ScrubFailed), never read as
+ *  clean. */
 async function cleanOnce(input: unknown): Promise<boolean> {
   personScrubs.count++;
   for (const text of [...stringsOf(input), ...wholeOf(input)]) {
+    let count: Awaited<ReturnType<Count>>;
     try {
-      const count = await counted(text);
-      if (count.cuts.length > 0 || count.blocked) return false;
+      count = await counted(text);
     } catch (error) {
-      if (error instanceof FirstReadUnserved) throw error;
-      return false;
+      if (passes(error) || error instanceof ScrubFailed) throw error;
+      throw new ScrubFailed(scrubFailure(error));
     }
+    if (count.cuts.length > 0 || count.blocked) return false;
   }
   return true;
 }
@@ -266,8 +290,9 @@ export async function personClean(store: Keyed, runId: string, input: unknown, s
   try {
     clean = await cleanOnce(input);
   } catch (error) {
-    // A count the first-read worker refused: the input is withheld for this read alone, and nothing is kept.
-    if (error instanceof FirstReadUnserved) return false;
+    // A count refused (passes) or failed (ScrubFailed): the input is withheld for this read alone, and nothing is kept,
+    // so a scrubber that recovers serves it on the next read.
+    if (passes(error) || error instanceof ScrubFailed) return false;
     throw error;
   }
   if (servedSince(store as Store) === since) keep(cleanByStore, at, runId, { key, clean, bytes: bytesOf([key]) });

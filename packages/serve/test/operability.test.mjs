@@ -82,7 +82,7 @@ test("the stored token is printed on the boot that made it, and on no later one"
   assert.equal(second.seen.out.includes(token) || second.seen.out.includes(token.slice(0, 12)), false, "the second boot prints no token value");
 });
 
-const LINE = /^at=\S+ event=(boxes|harness_offers|cost_heal|run_listing_relist|request|auth_failed|run_started|run_ended|step)( [a-z_][a-z0-9_]*=("[^"]*"|\S+))*$/;
+const LINE = /^at=\S+ event=(boxes|harness_offers|cost_heal|run_listing_relist|scrubber_check|request|auth_failed|run_started|run_ended|step)( [a-z_][a-z0-9_]*=("[^"]*"|\S+))*$/;
 const fields = (line) => Object.fromEntries([...line.matchAll(/([a-z_][a-z0-9_]*)=("[^"]*"|\S+)/g)].map(([, k, v]) => [k, v.replace(/^"|"$/g, "")]));
 
 /** Waits for a line of `event`: the runner says a run's end after the run is final, so a test that saw it complete reads the log after. */
@@ -213,11 +213,14 @@ test("AGENTRUN_LOG=quiet turns the request lines off; the boxes, harness offers,
   await follow(api, run.run_id, ["completed"]);
   await lineOf(lines, "run_ended");
   await client(server.baseUrl)("GET", "/runs");
+  await lineOf(lines, "scrubber_check");
   const events = lines.map((line) => fields(line).event);
   // The start's relist line comes from the lister's first pass, which runs beside the requests: it is there once, wherever it falls.
   assert.equal(events.filter((event) => event === "run_listing_relist").length, 1, "one start relist line");
   // A run's step marks stay too: they are its timeline (step-marks.ts), not per-request noise.
-  assert.deepEqual(events.filter((event) => event !== "run_listing_relist"), ["boxes", "harness_offers", "step", "step", "run_started", "run_ended", "auth_failed"]);
+  // The start's scrubber check (scrubber-check.ts) runs after the start, so its line lands wherever it finishes: once, ok.
+  assert.deepEqual(lines.filter((line) => fields(line).event === "scrubber_check").map((line) => fields(line).ok), ["true"], "one scrubber check, ok");
+  assert.deepEqual(events.filter((event) => event !== "run_listing_relist" && event !== "scrubber_check"), ["boxes", "harness_offers", "step", "step", "run_started", "run_ended", "auth_failed"]);
 });
 
 test("the bin writes the log lines to stdout", { timeout: 60_000 }, async (t) => {

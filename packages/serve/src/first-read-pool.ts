@@ -6,9 +6,11 @@
 // under the cut and the person scrubber: a few hundred ms for an input of a few hundred thousand characters, which held
 // every other request on the loop. A text shorter than FIRST_READ_CHARS is read inline (a round trip costs more than it
 // saves). A read waits for its answer at most FIRST_READ_MS, counted from its call, its wait behind other reads
-// included. Past it, or when its worker fails, it is refused (FirstReadUnserved), never answered some other way, and its
-// caller fails closed for that read alone and keeps nothing, so the next read asks again.
-import type { Counted } from "./first-read.js";
+// included. Past it, when its worker fails, or when its scrub passes its time budget, it is refused (FirstReadUnserved),
+// never answered some other way, and its caller fails closed for that read alone and keeps nothing, so the next read asks
+// again. A scrub that failed for any other reason (it can't load, a rule threw) is ScrubFailed: that doesn't pass on its
+// own, so its caller fails closed without asking its client to read again.
+import { type Counted, ScrubFailed } from "./first-read.js";
 import type { FirstReadReply } from "./first-read-worker.js";
 import { serveFile } from "./serve-file.js";
 import { WorkerPool } from "./worker-pool.js";
@@ -35,17 +37,20 @@ type Ask = { readonly kind: "inputWhole"; readonly input: Record<string, unknown
  *  two it takes about what an inline read took, and the loop is held no longer. */
 export const FIRST_READ_WORKERS = 2;
 
-type Lane = { pool: WorkerPool<Ask, boolean | Counted>; inFlight: number };
+/** What a worker answered: its value, or a scrub that failed for a reason that doesn't pass (ScrubFailed's words). */
+type Answer = boolean | Counted | { readonly threw: string };
+type Lane = { pool: WorkerPool<Ask, Answer>; inFlight: number };
 const lanes: Lane[] = [];
 const laneOf = (): Lane => {
   if (lanes.length < FIRST_READ_WORKERS && lanes.every((lane) => lane.inFlight > 0)) {
     lanes.push({
-      pool: new WorkerPool<Ask, boolean | Counted>(serveFile("dist/first-read-worker.js"), {
+      pool: new WorkerPool<Ask, Answer>(serveFile("dist/first-read-worker.js"), {
         noun: "first read",
         unserved: (why) => new FirstReadUnserved(why),
+        // A failure that passes (the scrub's time budget) is refused, as a deadline is; any other is the scrub's own.
         answer: (reply) => {
           const read = reply as FirstReadReply;
-          return "value" in read ? { value: read.value } : { failed: read.failed };
+          return "value" in read ? { value: read.value } : read.transient ? { failed: read.failed } : { value: { threw: read.failed } };
         },
       }),
       inFlight: 0,
@@ -60,15 +65,23 @@ function runOffLoop(ask: Ask, timeMs: number): Promise<boolean | Counted> {
   firstReadJobs.count++;
   const lane = laneOf();
   lane.inFlight++;
-  return lane.pool.run(ask, timeMs).finally(() => lane.inFlight--);
+  return lane.pool
+    .run(ask, timeMs)
+    .finally(() => lane.inFlight--)
+    .then((answer) => {
+      if (typeof answer === "object" && "threw" in answer) throw new ScrubFailed(answer.threw);
+      return answer;
+    });
 }
 
-/** Whether `input` is whole under the cut of `values`, read in the worker, or FirstReadUnserved past `timeMs`. */
+/** Whether `input` is whole under the cut of `values`, read in the worker; FirstReadUnserved past `timeMs`, ScrubFailed
+ *  when it threw. */
 export function inputWholeOffLoop(input: Record<string, unknown>, values: readonly string[], timeMs = firstReadBudget.ms): Promise<boolean> {
   return runOffLoop({ kind: "inputWhole", input, values }, timeMs) as Promise<boolean>;
 }
 
-/** What the person scrubber counts of `text`, in the worker, or FirstReadUnserved past `timeMs`. */
+/** What the person scrubber counts of `text`, in the worker; FirstReadUnserved past `timeMs` or its scrub's time budget,
+ *  ScrubFailed when the scrub failed for any other reason. */
 export function countOffLoop(text: string, timeMs = firstReadBudget.ms): Promise<Counted> {
   return runOffLoop({ kind: "scrubCount", text }, timeMs) as Promise<Counted>;
 }

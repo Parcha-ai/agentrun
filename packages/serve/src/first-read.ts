@@ -17,3 +17,10 @@ export async function countOf(text: string): Promise<Counted> {
 /** Whether `input` is exactly as given under the cut of `values`, read whole (redactedOutputWhole: a held value split
  *  across two of its fields withholds it). */
 export const wholeUnder = (input: Record<string, unknown>, values: readonly string[]): boolean => isDeepStrictEqual(redactedOutputWhole(input, values), input);
+
+/** A count the scrubber failed for a reason that doesn't pass on its own (secretlint can't load, a rule threw): never
+ *  read as "nothing found". Its message is scrubFailure's words (what threw, and the scrubber's own words), never the
+ *  text's. A scrub past its time budget is not one: it passes (ScrubOverBudget). */
+export class ScrubFailed extends Error {
+  override readonly name = "ScrubFailed";
+}

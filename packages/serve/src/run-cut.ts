@@ -12,8 +12,9 @@ import { handedValuesOf, launchRowOf, launchValuesOf } from "./handed-values.js"
 import { keyRefusal, runKeyOf } from "./key-refusal.js";
 import { MIN_SECRET } from "./redact/secrets.js";
 import { censusDigest } from "./run-census.js";
-import { FirstReadUnserved } from "./first-read-pool.js";
-import { importedTexts, personSaid, personSaidBy, personTexts } from "./person-text.js";
+import { ApiError } from "./errors.js";
+import { ScrubFailed } from "./first-read.js";
+import { importedTexts, passes, personSaid, personSaidBy, personScrubFailed, personTexts } from "./person-text.js";
 import { journalEntries } from "./runner/journal-reader.js";
 import { servedSince } from "./store-reads/journal.js";
 import { type RunLaunch, readLaunchBody } from "./run-launch.js";
@@ -49,8 +50,11 @@ export async function runCutValues(deps: { serverSecrets: () => string[]; signIn
   // An imported run's later person words are in its journal too, which its messages don't count: its journal is read
   // on every read and its texts are part of what the kept set is keyed by (personSaid), so a word that lands in its
   // journal alone is held on the next read, never only when its messages move.
-  // A long text's count the first-read worker refused (first-read-pool.ts FirstReadUnserved) leaves the person's words
-  // unknown: the cut is unreadable, so the run is withheld for this read, never served under a cut that misses them.
+  // A count of the person's words not made leaves them unknown, so the run is never served under a cut that misses them.
+  // One refused for a reason that passes (person-text.ts passes: the first-read worker's deadline or failure, the scrub's
+  // time budget) answers "read it again" (CutNotReadYet). One the scrubber failed (ScrubFailed: it can't load, a rule
+  // threw) is said once (personScrubFailed) and the cut is unreadable: the run is withheld, and no client is told to retry
+  // what won't pass on its own. Nothing is kept either way, so the next read counts again.
   const commands = await store.commands(runId, 0);
   let said: readonly string[];
   try {
@@ -58,10 +62,25 @@ export async function runCutValues(deps: { serverSecrets: () => string[]; signIn
       ? await personSaid(store, runId, [...personTexts(row.body, commands), ...importedTexts(await journalEntries(store.readJournal(runId), BACKGROUND_CONTEXT))], since)
       : await personSaidBy(store, runId, `${row.body ? 1 : 0} ${commands.length} ${commands.at(-1)?.id ?? 0}`, () => personTexts(row.body, commands), since);
   } catch (error) {
-    if (error instanceof FirstReadUnserved) return "unreadable";
+    if (passes(error)) throw new CutNotReadYet();
+    if (error instanceof ScrubFailed) {
+      personScrubFailed(error);
+      return "unreadable";
+    }
     throw error;
   }
   return { values: [...deps.serverSecrets(), ...handed.refs.filter((ref) => ref.length >= MIN_SECRET), ...launch, ...said], ...(census !== undefined ? { censusDigest: censusDigest(census) } : {}) };
+}
+
+/** How long a client waits before it reads a run whose cut was not read in time again (CutNotReadYet). */
+export const CUT_RETRY_MS = 5_000;
+/** A run's cut not read in time (runCutValues: a count of its person's words refused for a reason that passes): 503,
+ *  retryable, with Retry-After. Nothing of the run is served uncut. Its view (store-view.ts) is served withheld instead,
+ *  since a run's start answers with its view. */
+export class CutNotReadYet extends ApiError {
+  constructor() {
+    super("unavailable", "This run's cut of the secrets its person typed was not read in time, so nothing of it is served: read it again.", { retry_after_ms: CUT_RETRY_MS }, { "retry-after": String(CUT_RETRY_MS / 1000) });
+  }
 }
 
 /** A run's cut (runCutValues): `censusDigest` names the census its files are cut by (run-census.ts censusDigest). */
