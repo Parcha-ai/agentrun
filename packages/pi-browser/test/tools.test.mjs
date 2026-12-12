@@ -1910,3 +1910,18 @@ test("screenshot save_as with a backslash is refused before any browser call, so
   assert.deepEqual(tree(workspace), [], "nothing reached stripe/pages/ or anywhere in the workspace");
   assert.deepEqual(tree(around), ["work"]);
 });
+
+test("the host can withhold a browser read before filing its body, and fence an allowed read after clipping", async (t) => {
+  const calls = [["browser_read"], ["browser_read", { what: "html" }], ["browser_read", { what: "text" }], ["browser_read", { what: "title" }], ["snapshot"]];
+  const inputs = [];
+  const withheld = "page withheld " + START;
+  const decisions = { guardRead: async (page) => { inputs.push(page); return { withheld }; } };
+  const blocked = await session(t, calls, { decisions });
+  assert.deepEqual(blocked.texts, calls.map(() => withheld));
+  assert.equal(inputs.length, calls.length);
+  assert.ok(inputs.every(({ url, text }) => url === START && text.includes("Acme Corp")));
+  assert.doesNotMatch(JSON.stringify([blocked.seen, blocked.filed]), /7741234|Acme Corp|Filing/);
+  const allowed = await session(t, calls, { decisions: { guardRead: async () => ({ show: (body) => "<page>" + body + "</page>" }) } });
+  for (const shown of allowed.texts) assert.match(shown, /^<page>.*(Acme Corp|Filing).*<\/page>$/s);
+  assert.equal(allowed.filed[2].record.body, ARTICLE.text);
+});

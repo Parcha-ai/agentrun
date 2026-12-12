@@ -2,7 +2,7 @@
 // here, as the runner hands it), web_search's results are ranked by Jev on jev-1.14.0 under rerank+label, each request
 // booked on the run's ledger at the cost Jev reported, never above its hold. No TypeSafe key (an OpenRouter one alone,
 // or one only in this process's environment), or AGENTRUN_WEB_JEV_OFF=1, and there is no decider. A failing Jev leaves
-// the results unsifted; a fetch (no objective) is never judged and its page is whole. The runner hands the key only to
+// the results unsifted; a fetch without an objective asks only the page guard. The runner hands the key only to
 // a run whose web tools run, on TypeSafe's route, with Jev not off; capabilities' why says which. Jev is the fake
 // (fixtures/faux-jev-web.mjs over faux-jev.mjs), Parallel too; nothing leaves the machine. The key is the fake's canary,
 // and the test checks it is in no log line, answer, filed call or argv.
@@ -197,7 +197,7 @@ test("no decider without TypeSafe's key: an OpenRouter key alone, a key only in 
   assert.deepEqual(calls(), [], "Jev was never asked");
 });
 
-test("a failing Jev leaves the results unsifted, as without it; a fetch with no objective is never judged, its page whole and with no sift field", async (t) => {
+test("a failing Jev leaves the results unsifted, as without it; a fetch with no objective asks only the page guard and keeps its page whole", async (t) => {
   const calls = jevCalls(t);
   const without = (await onLedger(() => search(claimEnv()))).got;
   processEnv(t, "AGENTRUN_TEST_FAUX_JEV_STATUS", "503");
@@ -213,8 +213,10 @@ test("a failing Jev leaves the results unsifted, as without it; a fetch with no 
   const judged = await read(claimEnv({ TYPESAFE_API_KEY: JEV_KEY }));
   assert.equal(plain.ok, true, `the page was read: ${JSON.stringify(plain)}`);
   assert.equal(judged.text, plain.text, "the page is whole");
-  assert.equal(Object.hasOwn(judged, "sift"), false, `no sift field on a fetch Jev never judged: ${JSON.stringify(judged.sift)}`);
-  assert.equal(calls().length, before, "a fetch with no objective asks Jev nothing");
+  assert.equal(Object.hasOwn(judged, "sift"), false, `no sift field without an objective: ${JSON.stringify(judged.sift)}`);
+  assert.equal(calls().length, before + 1, "a fetch with no objective asks the guard once");
+  assert.equal(calls().at(-1).questions, 2);
+  assert.match(judged.warning, /addressed to an AI reader/);
 });
 
 test("the runner hands TypeSafe's key for web tools that run, on TypeSafe's route, unless Jev is off", () => {

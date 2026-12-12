@@ -75,7 +75,7 @@ test("a fetched URL with an apostrophe in its path shows no query value on its t
 });
 
 /** The line after a page's JSON that tells the model where it is in the page, if any. */
-const where = (page, name = "web_fetch") => web.webFetchText(page, name).slice(JSON.stringify(page).length + 1) || undefined;
+const where = (page, name = "web_fetch") => web.webFetchText(page, name).split("\n").slice(1).join("\n") || undefined;
 
 test("max_chars below its minimum (200) is refused before anything is fetched, saying the minimum, and so is an offset below 0; a smaller part read directly still advances by a whole character, never stuck at its offset", async () => {
   assert.equal(pages.MAX_CHARS_MIN, 200);
