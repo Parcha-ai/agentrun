@@ -1,16 +1,22 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { type Harness, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
-import type { AdapterRunSpec, HostLifecycle } from "../adapter-loop.js";
 import { KINDS } from "../journal-kinds.js";
 import { type LoopDeps, type LoopEnd, RELEASE_MARGIN_MS, releaseBoundMs } from "../loop-contract.js";
 import type { Gate } from "../loop.js";
+
+type ReleaseHook = (harness: Harness) => void | Promise<void>;
 
 /** An end, a host hook and a shutdown hold share a default bound. Each
  *  applies the close window differently and reads it at its own time. */
 export function createReleaseWindow(deps: Pick<LoopDeps, "releaseBy" | "releaseBoundMs" | "releaseMarginMs">, live: {
   readonly gate: Gate | undefined;
   readonly settled: Promise<LoopEnd> | undefined;
-  readonly specNow: AdapterRunSpec | undefined;
+  readonly specNow: {
+    readonly lifecycle?: {
+      readonly beforeRelease: readonly ReleaseHook[];
+      readonly releaseCut?: readonly ReleaseHook[];
+    };
+  } | undefined;
   readonly hostReleased: boolean;
 }) {
   const bound = (): number => deps.releaseBoundMs ?? releaseBoundMs();
@@ -70,7 +76,7 @@ export function createReleaseWindow(deps: Pick<LoopDeps, "releaseBy" | "releaseB
   /** The release runs inside the journal gate. Stop hooks run in order.
    *  After a cut the current hosts book in parallel, within one margin. */
   function hooksFor(on: Harness) {
-    function invoke(fn: HostLifecycle["beforeRelease"][number], name: "beforeRelease" | "releaseCut") {
+    function invoke(fn: ReleaseHook, name: "beforeRelease" | "releaseCut") {
       const warn = (error: unknown) => console.warn(`[runner] a tool host's ${name} failed: ${(error as Error)?.message ?? String(error)}`);
       return Promise.resolve().then(() => fn(on)).catch(warn);
     }
