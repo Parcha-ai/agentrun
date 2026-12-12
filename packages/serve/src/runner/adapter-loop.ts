@@ -18,7 +18,7 @@ import type { JsonValue } from "@earendil-works/chord/json";
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
 import type { Models } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
-import { type Conversation, type ConversationId, type ConversationRetryPolicy, type ConversationStreamOptions, createRegistry, defineDoc, type EntryId, type EntryRecord, Harness, LiveDoc, ROOT_CONVERSATION_ID, type SubmissionRecord, type Tx } from "@earendil-works/pi-durable";
+import { type Conversation, type ConversationId, type ConversationRetryPolicy, type ConversationStreamOptions, createRegistry, type EntryId, type EntryRecord, Harness, LiveDoc, ROOT_CONVERSATION_ID, type SubmissionRecord, type Tx } from "@earendil-works/pi-durable";
 import { type AdapterFacts, type AdapterSession, type AgentAdapter, type BeforeRequest, billedToPlan, CUT_AT_HOLD, type HostTool, type ModelBooking, modelPortFor, type NestedCalls, type NoteRequest, type OwnCalls, ratedRecords, type Refusal, RUNNER_RECORDS, type SessionRecord, type SessionSpec, sessionSpendOf, turnCostOf } from "@parcha/agentrun-kernel";
 import type { KernelHooks, ToolCall } from "./conformance/subject.js";
 import { allowancesNowOf, type AnswerData, type ApprovalPrice, ASK_PERSON_WAITING, type AskData, type BudgetData, type CallEndData, type CallStartData, type CallStatus, capNowOf, ceilingNowOf, endedAnswer, type EndData, keyNowOf, KINDS, MESSAGE_SENT_AGAIN, type MessageData, type RaiseData, type ToolCalls, type TurnStop, toolCalls, withdrawnAnswers } from "./journal-kinds.js";
@@ -524,18 +524,6 @@ export function hostLifecycle(): HostLifecycle & {
     },
   };
 }
-
-/** The conversations a tool host sees (onConversation), as main's harness gives them: the agent's, the root and any
- *  subagent's pi opens (its record names its owner: the task, and the conversation it ran in), never the loop's own
- *  session records (no owner, and not the root). */
-export function agentConversation(record: { readonly id: number | ConversationId; readonly owner?: { readonly taskId: unknown } }): boolean {
-  return Number(record.id) === Number(ROOT_CONVERSATION_ID) || record.owner !== undefined;
-}
-
-/** On the run's root: the spec's onConversation writes for it are owed (a phase made the root while the spec was built,
- *  before the spec's lifecycle was known). Set in the root's creating commit, cleared in the commit that makes them, so a
- *  claim lost in between leaves them to the next claim. */
-const RootWritesOwed = defineDoc<{ owed: boolean }>({ kind: "agentrun.root-writes-owed", version: 1, scope: "conversation", history: "latest", fork: "initial", initial: () => ({ owed: false }), checkpointWhen: () => false });
 
 /** What the loop lends the spec for one Session: the run's Harness (pi adds its turns to it). */
 export type AdapterRun = PiRun & {
@@ -2078,7 +2066,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
      *  harness's own log (its process's stderr) may never reach the runner's, and its error says why the run failed. */
     const turnFailedLine = (harnessId: string, said: string, then: string): void =>
       options.log?.(`run ${claim.runId}: its ${harnessId} turn failed (${then}): ${said ? cutWhole(deps.redact(said), TURN_ERROR_MAX) : "no error given"}`);
-    const beginPass = createClaimOpen({ get context() { return context; }, said });
+    const beginPass = createClaimOpen({
+      get context() { return context; },
+      get specNow() { return specNow; },
+      said,
+    });
     try {
       passes: for (let restarts = 0; ; restarts += 1) {
         fault = undefined;
@@ -2099,24 +2091,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         const registry = createRegistry();
         let models: Models = createModels();
         const opening = beginPass();
-        // A root made by a phase while the spec was built (below), before the spec's own lifecycle was known: its
-        // onConversation writes for the root are owed (RootWritesOwed, on the root), made once the spec is (after specOf).
-        let specKnown = false;
         harness = await Harness.open(gate.journal, {
           models: () => unsentWhile(models, leftForNextClaim), registry, settings: () => ({ restartLimit, retry: { ...retry, ...specNow?.retry }, stream }), onReport: () => {},
           // A tool host's onConversation, in each agent conversation's creating commit (the spec's, once it is known: the
           // root is created when the session opens, after the spec).
-          conversationCreated: async (tx, record) => {
-            if (!agentConversation(record)) return;
-            if (Number(record.id) === Number(ROOT_CONVERSATION_ID)) {
-              for (const entry of opening.takeForCreation()) await tx.appendEntry(record.id, entry);
-              if (!specKnown) {
-                (await tx.doc(RootWritesOwed, record.id)).owed = true;
-                return;
-              }
-            }
-            for (const write of specNow?.lifecycle?.onConversation ?? []) await write(tx, Number(record.id));
-          },
+          conversationCreated: opening.conversationCreated,
         }, context);
         // The run's one cap, on its own sessions, built once its spec gives the cap's config (spec.runCap); its handles are
         // made here, before the spec, so the spec's tool host binds them at its bind (a browser release's charge comes
@@ -2359,7 +2338,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // is known, so the timeline keeps the phase row and reads the failure after it. Every phase said before the
           // failure is written first, the root it makes with it (each one's own catch keeps a failed write from throwing).
           await Promise.all([...opening.phaseWrites]);
-          await opening.rootMaking?.catch(() => undefined);
+          await opening.waitForRoot();
           // A setup that failed before any root (a model its build refuses, a computer that won't start): the root is made
           // now, its creating commit taking the row naming the claim's runner, and the end goes on it with why.
           if (claimedByWaits && !opening.rootMade && claim.from !== "parked" && !gate.sealed && !deps.signal.aborted) await harness.root(context).catch(() => undefined);
@@ -2375,7 +2354,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         mcp.bind(spec.mcp);
         specNow = spec;
         modelPass.spec = spec;
-        specKnown = true;
+        opening.publishSpec();
         // The run's cap can judge from here: a paid step that waited on the spec goes on.
         capJudges = true;
         specBuilt();
@@ -2384,14 +2363,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // A root a phase made while the spec was built (on this claim or an earlier one lost before this point) took none
         // of the spec's onConversation writes: they are made now, in a commit of their own, before anything of the
         // session's. A root still being made is waited for first (made from here on, its creating commit takes them itself).
-        await opening.rootMaking?.catch(() => undefined);
+        await opening.waitForRoot();
         if (await harness.conversation(ROOT_CONVERSATION_ID, context)) {
-          await harness.commit(async (tx) => {
-            const owed = await tx.doc(RootWritesOwed, ROOT_CONVERSATION_ID);
-            if (!owed.owed) return;
-            owed.owed = false;
-            for (const write of spec.lifecycle?.onConversation ?? []) await write(tx, Number(ROOT_CONVERSATION_ID));
-          }, context);
+          await harness.commit(opening.writeOwed(spec), context);
         }
         // A mark of the run's commits through its own Harness, under its fence.
         const opened_ = harness;
