@@ -141,6 +141,7 @@ import { cursorOf, limitOf, nextCursor } from "./routes/pagination.js";
 import { fileRoutes } from "./routes/files.js";
 import { agentReadRoutes } from "./routes/agents.js";
 import { learningReadRoutes } from "./routes/learning-reads.js";
+import { workflowValidation } from "./routes/workflow-validation.js";
 import { runCommandRoutes } from "./routes/run-commands.js";
 import { runListRoutes } from "./routes/run-list.js";
 import { type ReadSources, runReadRoutes } from "./routes/run-read.js";
@@ -5698,6 +5699,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const { listRuns, listAllRuns } = runListRoutes({
     store, ctx, lister, viewDepsFor, serverSecrets, scopeOf, needAgent, linkOrigin, send,
   });
+  const validateWorkflow = workflowValidation({
+    bodyOf, send, getEnv: () => env, getSettings: () => settings.get(),
+    blockersOf: (env, shape, settings) => blockersOf(env, shape, settings, { offers, mcp: mcpTools }),
+  });
   const agentWrites = agentWriteRoutes({
     store, triggers, pastVersion, refuseExternal, setCurrentRevision, revisionOf: agents.revision,
     restoreTriggers: () => Boolean(options.apiOnly && options.launchHook),
@@ -7032,21 +7037,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "deleteHomeFile":
         return await files.deleteHomeFile(res, id, second);
       case "validateWorkflow": {
-        const body = await bodyOf(req);
-        const extra = unknownFields(body, BODY_FIELDS.validateWorkflow);
-        if (extra.length) throw invalid(extra);
-        if (!isObject(body.workflow)) throw invalid([{ field: "workflow", reason: body.workflow === undefined ? "missing" : "wrong_type", message: "workflow is the workflow definition, an object" }]);
-        if (body.tools !== undefined && !(Array.isArray(body.tools) && body.tools.every((t) => typeof t === "string"))) throw invalid([{ field: "tools", reason: "wrong_type", message: "tools is a list of tool names" }]);
-        const { workflowIssues } = await import("./workflow-run.js");
-        const { issues, warnings } = await workflowIssues(body.workflow, body.tools as string[] | undefined);
-        // What a save refuses on this host (a model node's tool, a code node where none runs), and what it lacks yet.
-        if (!issues.length) {
-          for (const blocker of await blockersOf(env, { kind: "workflow", workflow: body.workflow as never, ...(body.tools ? { tools: body.tools as string[] } : {}) }, settings.get(), { offers, mcp: mcpTools }).catch(() => [])) {
-            if (blocker.host) warnings.push(blocker.message);
-            else issues.push({ path: "", code: "NOT_RUNNABLE_HERE", message: blocker.message });
-          }
-        }
-        return send(res, 200, { ok: issues.length === 0, issues, warnings });
+        return await validateWorkflow(req, res);
       }
       case "getRunGraph":
         return getRunGraph(res, id);
