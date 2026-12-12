@@ -179,11 +179,19 @@ test("the root wait returns undefined before a phase and attaches a fresh catch 
   const { phase } = pass.bind({ conversation: async () => undefined, root: () => making.promise });
   phase("starting");
   await drain();
+  const receivers = [];
+  const caught = making.promise.catch;
+  making.promise.catch = function (onRejected) {
+    receivers.push(this);
+    return caught.call(this, onRejected);
+  };
   const a = pass.waitForRoot();
   const b = pass.waitForRoot();
   assert.notEqual(a, b);
   assert.notEqual(a, making.promise);
-  assert.equal(pass.rootMaking, making.promise);
+  assert.equal(receivers.length, 2);
+  assert.equal(receivers[0], making.promise);
+  assert.equal(receivers[1], making.promise);
   pass.takeForCreation();
   making.resolve(root);
   assert.deepEqual(await Promise.all([a, b]), [root, root]);

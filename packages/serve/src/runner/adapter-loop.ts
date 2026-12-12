@@ -35,6 +35,7 @@ import { type GenAiTracing, type RunTrace, serveVersion } from "../otel/tracer.j
 import { requestModel, type SpecTrace } from "../otel/genai.js";
 import { createClaimOpen } from "./loop/claim-open.js";
 import { createClaimPhase } from "./loop/claim-phase.js";
+import { createClaimTurn, waitForPlacement } from "./loop/claim-turn.js";
 import { claimMcpLifetime } from "./loop/claim-mcp.js";
 import { observeTrace } from "./loop/observe.js";
 import { foldCapRaiseState } from "./cap-raise-state.js";
@@ -1345,11 +1346,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
    *  then no message places it, and the claim ends the run on the end it had before, sending nothing. The claim waits on
    *  it, never sending the input they stopped, however late the runner hands the message over. */
   let firstInputPlaced: Promise<void> | undefined;
-  /** Resolved once a pass of this claim has sent what its session starts on (the run's input, a follow-up, a recovery),
-   *  or found nothing to send: a message handed over while the session is still new waits for it, so it lands after the
-   *  run's input, never as the session's first prompt (a message sent as soon as the run's 202 came back). */
-  let inputSent: () => void = () => {};
-  const startSent = new Promise<void>((resolve) => (inputSent = resolve));
+  const turnInput = createClaimTurn(said);
+  const { startSent, inputSent } = turnInput;
   /** The tool hosts' holds while the run waits in its claim on the person's answer (HostLifecycle.personWait): dropped
    *  once the wait is over, whichever way it ends. */
   let waitHolds: PersonWait[] = [];
@@ -1407,11 +1405,6 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   /** While the run's learned workflow runs first (AdapterRunSpec.workflowFirst): a message waits for it, then goes the way
    *  any message goes once the workflow answered (the run is ending) or handed the job back (the agent's turn runs). */
   let servingFirst: Promise<void> | undefined;
-  /** The messages waiting for the run's first input (steer: the session still new, or its learned workflow running first),
-   *  placed one after another, in the order they came, once it is sent; `waitingFirst` counts those not placed yet, so a
-   *  message after them waits its turn behind them. */
-  let afterFirst: Promise<void> = Promise.resolve();
-  let waitingFirst = 0;
   /** The wait in the claim is over (an answer placed, a lapse, the run's end, park, restart or loss): its holds go. `of`:
    *  only while it is that wait's (a wait that settles late never ends a later one). */
   const endWait = (of?: object): void => {
@@ -1781,16 +1774,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // claim that ends first (a stop, a park, the workflow's answer) leaves the row untaken, for the run's end or its next
     // claim to settle, as any message the run's end finds untaken. Once the claim sends nothing more (turnsOver), nothing
     // waits: the message is the run's next claim's.
-    if (!turnsOver && (waitingFirst > 0 || (!reopen && session.state === "new") || servingFirst)) {
-      waitingFirst += 1;
-      const placing = afterFirst.then(() => placeSteer(command));
-      afterFirst = placing.then(
-        () => void (waitingFirst -= 1),
-        (error: unknown) => {
-          waitingFirst -= 1;
-          console.warn(`[runner] a message that waited for the run's first input was not placed: ${said(error)}`);
-        },
-      );
+    if (!turnsOver && (turnInput.waitingFirst > 0 || (!reopen && session.state === "new") || servingFirst)) {
+      turnInput.enqueue(command, placeSteer);
       return { taken: true };
     }
     return placeSteer(command);
@@ -3585,7 +3570,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           if (endsRoot && !inFlight && session!.state === "idle") reopen = {};
           else if (endsRoot && !inFlight && session!.state === "new") {
             const mine: { sent?: Promise<void>; placed?: () => void } = {};
-            firstInputPlaced = new Promise<void>((resolve) => (mine.placed = resolve));
+            firstInputPlaced = waitForPlacement(mine);
             reopen = mine;
           }
           // A CLI run parked on its question (its turn cut there, TurnCut): no turn is in flight for a steer to reach (a CLI
@@ -4668,7 +4653,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // Set before anything else: an answer sent from here is the claim's next turn, never a steer into no turn.
     const [theSession, theGate, conversation] = [session, gate, root];
     const mine: { sent?: Promise<void>; placed?: () => void } = {};
-    let placing: Promise<void> = new Promise<void>((resolve) => (mine.placed = resolve));
+    let placing: Promise<void> = waitForPlacement(mine);
     reopen = mine;
     waitTurn = mine;
     // The wait as the journal has it: an earlier claim's (its start, so its bound never restarts), or none.
@@ -4742,7 +4727,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           } catch {
             // Not placed (the steer was refused): the next message may be.
             mine.sent = undefined;
-            placing = new Promise<void>((resolve) => (mine.placed = resolve));
+            placing = waitForPlacement(mine);
             if (lapsed || cut) return finish("lapsed");
           }
         }

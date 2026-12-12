@@ -133,7 +133,6 @@ export function createClaimOpen(live: {
       bind, queueIfMissing, takeForCreation, phaseWrites,
       conversationCreated, publishSpec, waitForRoot, writeOwed,
       get rootMade() { return rootMade; },
-      get rootMaking() { return rootMaking; },
     };
   };
 }
