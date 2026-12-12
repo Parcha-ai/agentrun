@@ -1,18 +1,40 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { learningOfAgentNow } from "../agent-run-learning.js";
 import type { AgentEntry } from "../agents-store.js";
 import { BODY_FIELDS } from "../body-fields.js";
+import { envAtPlace } from "../claude-login.js";
 import { ApiError, invalid } from "../errors.js";
+import type { auditsOffWords, auditWriterOf, readAudits, servingLinesOf } from "../learn/audit.js";
+import { championOf, promotionsOf, promotionsShown, servingOf, servingStateOf, shownDeep } from "../learn/promote.js";
+import { workflowNodesOf } from "../learn/workflow-nodes.js";
 import { costCsv, learningCostQuery } from "../learning-cost.js";
-import { learningLog, readLearnedFile, sendText, type Shown, workflowRevisions } from "../learning-routes.js";
-import { askReplay, type ReplayAsk, ReplayRefused, replayView } from "../runner/promotion.js";
-import type { agentCostOverStore } from "../store-reads/learning.js";
-import type { Store } from "../store/store.js";
+import { learningModelOf } from "../learning-model.js";
+import { agentLearning, learningLog, readLearnedFile, sendText, type Shown, workflowAtDigest, workflowRevisions } from "../learning-routes.js";
+import type { auditLoopOf } from "../learning-setting.js";
+import { nativeOf } from "../native/binding.js";
+import { type Place, resolvePlace } from "../place.js";
+import type { servedRunDiff, servedRunLearning } from "../run-learning-served.js";
+import { notAuditableOf } from "../runner/audit.js";
+import { askReplay, checkWaitsOf, type ReplayAsk, ReplayRefused, replayView } from "../runner/promotion.js";
+import { sdkOf } from "../sdk/runs.js";
+import { type agentCostOverStore, agentLearningOverStore, costStopOverStore } from "../store-reads/learning.js";
+import type { AgenticBody, Store } from "../store/index.js";
 import { type Json, unknownFields } from "../validate.js";
 
 interface LearningReadDeps {
   readonly store: Store;
   readonly agentCostOverStore: typeof agentCostOverStore;
   readonly COMPILE_AFTER_MAX: number;
+  readonly auditLoopOf: typeof auditLoopOf;
+  readonly auditsOffWords: typeof auditsOffWords;
+  readonly auditWriterOf: typeof auditWriterOf;
+  readonly servingLinesOf: typeof servingLinesOf;
+  auditsOfAgent(id: string): ReturnType<typeof readAudits>;
+  getEnv(): NodeJS.ProcessEnv;
+  fallbackPlace(kind: "agentic" | "workflow", tools: readonly unknown[]): Promise<Place>;
+  needRun(id: string): Promise<{ readonly id: string }>;
+  readRunLearning(runId: string): ReturnType<typeof servedRunLearning>;
+  readRunDiff(runId: string): ReturnType<typeof servedRunDiff>;
   needAgent(id: string): Promise<AgentEntry>;
   needRunnableAgent(id: string): Promise<AgentEntry>;
   bodyOf(req: IncomingMessage): Promise<Json>;
@@ -28,6 +50,8 @@ const replayParts = (pattern: RegExp, path: string) => pattern.exec(path)!.map((
 export function learningReadRoutes({
   store, agentCostOverStore, COMPILE_AFTER_MAX, needAgent, needRunnableAgent, bodyOf,
   agentWrite, learningShown, replayAskOf, replayKeyRefusal, send,
+  getEnv, fallbackPlace, auditsOfAgent, auditLoopOf, auditsOffWords, auditWriterOf, servingLinesOf,
+  needRun, readRunLearning, readRunDiff,
 }: LearningReadDeps) {
   /** `act`, its ReplayRefused answered as the API's: 404 not_found, or 409 replay_conflict, in its words. */
   const replayAsked = async <T>(act: () => Promise<T>): Promise<T> => {
@@ -38,6 +62,90 @@ export function learningReadRoutes({
       throw error;
     }
   };
+
+  async function getAgentLearning(res: ServerResponse, id: string) {
+    const entry = await needAgent(id);
+    // The agent's learning view: its corrections, workflows and log from its learning rows; its run-fared counts and
+    // its impact over the one store (agentLearningOverStore), from each run's launch, journal and learning end.
+    const { counts, impact } = await agentLearningOverStore(store, id);
+    // Each workflow's status past its README.md's: where it stands as GET .../learning/promotions says it (servingStateOf
+    // over the same records and the money rule's decision, costStopOverStore), so the view never says a workflow serves
+    // that does not run first.
+    const records = await promotionsOf(store.learning, id);
+    const costStop = await costStopOverStore(store, id);
+    const body = entry.revision?.body as AgenticBody | undefined;
+    const modelEnv = !body || sdkOf(body) || nativeOf(body) ? getEnv() : envAtPlace(getEnv(), resolvePlace(body.place as Place | undefined, await fallbackPlace(entry.revision!.kind === "workflow" ? "workflow" : "agentic", body.tools ?? [])));
+    // A workflow whose check waits for more of the agent's runs says how many more (promotion.ts checkWaitsOf).
+    const waits = await checkWaitsOf({ store, agentId: id, shown: () => learningShown(id) }, records);
+    return send(res, 200, { ...await agentLearning(store, id, await learningShown(id), counts, impact, (workflow) => servingStateOf(records, workflow, costStop), (workflow) => waits.get(workflow)), learning_model: await learningModelOf(modelEnv, entry.revision) });
+  }
+
+  async function listLearningPromotions(res: ServerResponse, id: string) {
+    const entry = await needAgent(id);
+    // Each learned workflow's promotion records, oldest first (learn/promote.ts): its check's numbers and decisions,
+    // its holds (a check's, an audit's). Every text in them cut as the other learning reads cut theirs
+    // (promotionsShown: a reason as well as each workflow's name). Beside what serves, each one's state, its check's
+    // numbers and its audit line (learn/audit.ts servingLinesOf), at the agent's numbers.
+    const records = await promotionsOf(store.learning, id);
+    const shown = await learningShown(id);
+    const shownRead = promotionsShown(records, shown);
+    // A ledger that can't be read now leaves each audit line at no rows, never the read refused.
+    // The audit numbers its agent-level readers take (agent-run-learning.ts): the newer of its newest asking run's and its revision's.
+    const loop = auditLoopOf(await learningOfAgentNow(store, id, entry.revision));
+    // Each one's state with the money rule's decision a run's launch reads (costStopOverStore): a champion it stopped
+    // running first reads `stopped`.
+    const lines = servingLinesOf(records, await auditsOfAgent(id).catch(() => []), loop, await costStopOverStore(store, id));
+    // Why its runs are never audited, when the agent can call a tool that writes (learn/audit.ts auditWriterOf, the
+    // rule startAudit reads); and how many of the serving revision's runs a trigger started (never audited).
+    const writer = auditWriterOf(entry.revision ?? undefined);
+    const auditsOff = writer === undefined ? null : shown.text(auditsOffWords(writer));
+    // The champion's own revision, read by its recorded digest from the workflow's versions. Its nodes with their tiers
+    // and code checks, and the check it was promoted on; nodes null when no version holds its text (or the rows can't
+    // be read now).
+    const championRead = async (workflow: string, digest: string) => {
+      const champion = championOf(records, workflow);
+      const record = champion?.digest === digest ? champion : undefined;
+      const read = await workflowAtDigest(store, id, workflow, digest).catch(() => undefined);
+      let doc: unknown;
+      try {
+        doc = read ? JSON.parse(read.text) : undefined;
+      } catch {
+        doc = undefined;
+      }
+      return shownDeep({ digest, commit: read?.commit ?? null, nodes: doc === undefined ? null : workflowNodesOf(doc), check: record?.check ?? null }, shown);
+    };
+    const serving = await Promise.all(servingOf(records).map(async (one, i) => ({
+      ...shownRead.serving[i]!, ...lines[i]!, audits_off: auditsOff,
+      not_auditable: one.digest === null ? 0 : await notAuditableOf(store, id, one.workflow, one.digest, loop).catch(() => 0),
+      champion: one.digest === null ? null : await championRead(one.workflow, one.digest),
+    })));
+    return send(res, 200, { agent: id, promotions: shownRead.promotions, serving });
+  }
+
+  async function listLearningAudits(res: ServerResponse, id: string) {
+    await needAgent(id);
+    // The audit ledger (the agent's audit records, learn/audit.ts), oldest first: each workflow's name and every other text cut as the
+    // promotions read cuts its own.
+    const shown = await learningShown(id);
+    const rows = await auditsOfAgent(id);
+    return send(res, 200, { agent: id, audits: rows.map((row) => ({ ...row, workflow: shown.name(row.workflow), run: shown.text(row.run), shadow_run: row.shadow_run === null ? null : shown.text(row.shadow_run), digest: shown.text(row.digest) })) });
+  }
+
+  async function getRunLearning(res: ServerResponse, id: string) {
+    const run = await needRun(id);
+    // The run's learning view over the store (learning-1's runLearningOverStore): its end, the notes it was given and its seed
+    // from its launch, what it holds for the owner's OK as the store's run view reads it (at its agent's newest save), as main.
+    // Cut by the run's one cut, and refused for a withheld run (run-learning-served.ts).
+    return send(res, 200, await readRunLearning(run.id));
+  }
+
+  async function getRunLearningDiff(res: ServerResponse, id: string) {
+    const run = await needRun(id);
+    // The run's learning diff over the store (learning-routes.ts runDiffOverStore): its merge from its agent's learning
+    // folder, else its kept proposal's notes against its seed, else no file against the seed its launch names. Cut by the
+    // run's one cut, and refused for a withheld run, as its learning is (run-learning-served.ts).
+    return send(res, 200, await readRunDiff(run.id));
+  }
 
   async function getLearningCost(res: ServerResponse, url: URL, id: string) {
     await needAgent(id);
@@ -98,6 +206,7 @@ export function learningReadRoutes({
   }
 
   return {
+    getAgentLearning, listLearningPromotions, listLearningAudits, getRunLearning, getRunLearningDiff,
     getLearningCost, listLearningLog, listLearnedWorkflowRevisions, readLearningFile,
     startLearnedWorkflowReplay, getLearnedWorkflowReplay,
   };

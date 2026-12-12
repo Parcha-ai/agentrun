@@ -75,12 +75,12 @@ import { laidOf, pathViewOf, type RunAllIn, runAllInOf, runLearningEnd, runOwnOv
 import { inReflect, reflectRanges } from "./runner/end-of-run.js";
 import { correctionCount } from "./learn/corrections.js";
 import { FIRST_READ_CHARS, FirstReadUnserved, inputWholeOffLoop } from "./first-read-pool.js";
-import { wholeUnder } from "./first-read.js";
+import { ScrubFailed, wholeUnder } from "./first-read.js";
 import { answerBudget, CUT_ENTRY, forgetServedAnswers, isCliRecord, LIGHT_JOURNAL, lightJournalOf, reflectOf, rowCutsOnce, servedSince, runTimeline, wholeAnswerFor, wholeAnswers, wholeOfRecords, withoutFeedbackRounds } from "./store-reads/journal.js";
 import { buildsOutside, outsideSnapshot, readAheadSaid } from "./read-ahead.js";
 import { costOfRun, type RunReadState, readRun, readRunReads, runReadState } from "./store-reads/runs.js";
 import { feedbackOf, type KeptEnd, keptEndOf } from "./runner/feedback-round.js";
-import { runCutValues, runErrorWordsOf, underCut } from "./run-cut.js";
+import { CutNotReadYet, runCutValues, runErrorWordsOf, underCut } from "./run-cut.js";
 import { Turns } from "./turns.js";
 import { harnessOfBody } from "./harness.js";
 import { LOGIN_HARNESS } from "./claude-login.js";
@@ -227,7 +227,7 @@ async function inputWhole(store: Store, runId: string, input: Record<string, unk
       return whole;
     },
     (error: unknown) => {
-      if (error instanceof FirstReadUnserved) return false;
+      if (error instanceof FirstReadUnserved || error instanceof ScrubFailed) return false;
       throw error;
     },
   );
@@ -246,6 +246,12 @@ const wholeReading = new WeakMap<object, Map<string, { readonly key: string; rea
 /** How many times a run's input has been read whole under its cut (inputWhole) in this process: for a test that a read
  *  again reads none. */
 export const inputPasses = { count: 0 };
+/** A run's cut not read in time (run-cut.ts CutNotReadYet) read as withheld: a run's view is served withheld, never
+ *  refused, since a run's start answers with its view and a refusal there would read as a start that failed. */
+const withheldWhenNotRead = (error: unknown): "unreadable" => {
+  if (error instanceof CutNotReadYet) return "unreadable";
+  throw error;
+};
 
 /** Whether a run's stored title was cut at its cap (runs-over-store.ts: clip, its last character an ellipsis). */
 const titleClipped = (title: string): boolean => title.length >= RUN_TITLE_CHARS - 1 && title.endsWith("…");
@@ -428,7 +434,7 @@ export function standsOnPerson(approvals: ReadonlyMap<string, { readonly resolve
  *  before and after it: neither is part of the run's moment, and neither may wait on the snapshot's connection. `since`
  *  is what the run's text was forgotten as before anything was read (servedSince): what the read made of that text is
  *  kept only while it is the same (keptOnce, wholeAnswers), so a read a purge overtook keeps none of it. */
-async function storeRunOf(store: Store, runId: string, deps: ViewDeps, withPauseRequest = false, withRefused = false): Promise<(StoreRun & { readonly shownEnd: Learning | null; readonly since: number }) | undefined> {
+async function storeRunOf(store: Store, runId: string, deps: ViewDeps, withPauseRequest = false, withRefused = false, notReadThrows = false): Promise<(StoreRun & { readonly shownEnd: Learning | null; readonly since: number }) | undefined> {
   const since = servedSince(store);
   // The run's one cut (run-cut.ts): the pointers it was handed read back and every secret this server never shows, so a
   // run whose words could repeat one is cut of it, rows and all, or withheld when this server cannot read back what it
@@ -437,7 +443,9 @@ async function storeRunOf(store: Store, runId: string, deps: ViewDeps, withPause
   // builds again under a cut that grew meanwhile).
   const cutOf = async () => {
     const known = await store.runs.get(runId);
-    return known ? runCutValues(deps, store, runId, { runRow: known, launch: await launchOf(store, runId) }) : undefined;
+    const cut = known ? runCutValues(deps, store, runId, { runRow: known, launch: await launchOf(store, runId) }) : undefined;
+    // A read guard (withheldOverStore) keeps CutNotReadYet: its route answers 503 with Retry-After, never a sign-in's 403.
+    return notReadThrows ? cut : cut?.catch(withheldWhenNotRead);
   };
   if (!(await store.runs.get(runId))) return undefined;
   const run = await underCut(async () => (await cutOf()) ?? "unreadable", (cut) =>
@@ -1133,7 +1141,7 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
   // quoted never shows, as main serves the run's error.
   const errorRow = row.kind === "workflow" ? run.rows.findLast((r) => r.kind === "error") : endErrorOf(run, row.summary ?? null);
   const failedReason = errorRow?.text ?? row.summary ?? null;
-  const errorWords = status === "failed" && !unshown ? await runErrorWordsOf({ ...deps, keyEnv: deps.keyEnv ?? (() => process.env) }, store, runId, { workflow: row.kind === "workflow" }) : undefined;
+  const errorWords = status === "failed" && !unshown ? await runErrorWordsOf({ ...deps, keyEnv: deps.keyEnv ?? (() => process.env) }, store, runId, { workflow: row.kind === "workflow" }).catch(withheldWhenNotRead) : undefined;
   const withheld = unshown || errorWords === "unreadable";
   if (read) read.withheld = withheld;
   const rowError = errorOfRow(failedReason, run.stop?.reason);
@@ -1440,9 +1448,10 @@ export async function timelineOverStore(store: Store, runId: string, deps: ViewD
 /** Whether a run's served output is withheld: this server can't read the browser sign-in it was handed, so nothing it said
  *  is shown (storeRunOf's `unshown`). The run read routes refuse a withheld run's graph, as the file-backed route did; a
  *  run with no such mark, or no such run, is not withheld. Reads anew on each call: a run withheld while its key was missing
- *  is shown once it opens, as the view is. */
+ *  is shown once it opens, as the view is. A cut not read in time throws CutNotReadYet (503, retryable), as the run's
+ *  other reads answer it, never read as withheld here: a guard that said withheld would refuse it as a sign-in's 403. */
 export async function withheldOverStore(store: Store, runId: string, deps: ViewDeps): Promise<boolean> {
-  const run = await storeRunOf(store, runId, deps);
+  const run = await storeRunOf(store, runId, deps, false, false, true);
   return run?.unshown ?? false;
 }
 

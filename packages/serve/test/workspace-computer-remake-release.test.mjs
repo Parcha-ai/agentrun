@@ -242,10 +242,26 @@ const traces = {
   "end pending": [...during(1000, ...old, "cancel", "end c1"), ...during(2000, ...old, "end c1", "revoke"), ...during(3000, "revoke", ...fresh)],
 };
 
+// Holds let go unused settle concurrently, so their give-backs land in either order. Every other ledger row
+// keeps its exact place, the give-backs compare as a set, and each must come after its own turn's hold.
+function settled(json) {
+  const value = JSON.parse(json);
+  const held = new Set(), givenBack = [], rest = [];
+  for (const row of value.ledger) {
+    if (row.kind === "runner.request") held.add(row.data.turn);
+    if (row.kind !== "runner.turn" || !row.data.givenBack) rest.push(row);
+    else {
+      assert.ok(held.has(row.data.turn), `turn ${row.data.turn} given back before its hold`);
+      givenBack.push(JSON.stringify(row));
+    }
+  }
+  return { ...value, ledger: rest, givenBack: givenBack.sort() };
+}
+
 for (const [row, expected] of Object.entries(snapshots)) {
   test(`claim release preserves the interval and ledger (${row})`, async (t) => {
     const { events, data } = await scenario(t, row);
-    assert.equal(JSON.stringify(data), expected);
+    assert.deepEqual(settled(JSON.stringify(data)), settled(expected));
     assert.deepEqual(events, traces[row]);
   });
 }
