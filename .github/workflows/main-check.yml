@@ -49,7 +49,10 @@ jobs:
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: packages/computer/daemon/go.mod
-          cache: false
+          # Go's build cache, keyed by the module's go.mod (it has no go.sum): saved on main, so a pull request's first run
+          # on GitHub's runners restores it too.
+          cache: true
+          cache-dependency-path: packages/computer/daemon/go.mod
       - run: pnpm --filter @parcha/agentrun-computer run build:daemon
       - name: Every package packed and installed into a clean consumer, the server with its console
         env:
