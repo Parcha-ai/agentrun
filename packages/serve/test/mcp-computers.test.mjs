@@ -269,6 +269,37 @@ test("computers_start with an idempotency_key, retried, answers the computer the
   await mcp.tool("computers_release", { id: fresh.id });
 });
 
+test("computers_providers prices a phone without inventing a benchmark, and both tools explain when the plan's only phone is in use", async (t) => {
+  const bin = await scratch(t);
+  await writeFile(join(bin, "adb"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  withEnv(t, { PATH: [bin, process.env.PATH].join(delimiter), PHONE_HARNESS_API_KEY: "fake", PHONE_HARNESS_SESSION_LIMIT: "1" });
+  const server = await serve(t, { faux: undefined, computerForClaim: async () => { throw new Error("no phone should be rented"); } });
+  const mcp = mcpClient(server);
+  const provider = "phone-harness";
+  const phones = async () => (await mcp.tool("computers_providers", { kind: "phone" })).structuredContent;
+  const ledger = server.store.computerLedger;
+  const deadline = new Date(Date.now() + 60_000).toISOString();
+  await ledger.put(provider, "released", {}, { deadline, released: new Date().toISOString() });
+  await ledger.put(provider, "expired", {}, { deadline: new Date(0).toISOString() });
+  const { picks: [pick] } = await phones();
+  await t.test("the list price without a measurement", () => {
+    assert.deepEqual([pick.provider, pick.usd_per_hour, pick.unmeasured, pick.boot_ms], [provider, 3, true, null]);
+  });
+
+  await ledger.put(provider, "occupied", {}, { deadline });
+  const full = await phones();
+  assert.deepEqual(full.picks, []);
+  const words = /one phone.*in use/i;
+  assert.match(full.skipped.find((one) => one.provider === provider).reason, words);
+  for (const asked of ["auto", provider]) {
+    const { error } = (await mcp.tool("computers_start", { kind: "phone", provider: asked }, { ok: false })).structuredContent;
+    assert.equal(error.code, "computer_unavailable");
+    assert.match(error.message, words);
+  }
+  await ledger.remove(provider, "occupied");
+  assert.equal((await phones()).picks[0].provider, provider);
+});
+
 test("on a server whose operator names E2B's template and Daytona's snapshot: computers_providers takes and lists them, the providers being as a run's start reads them", async (t) => {
   const NAMED_IMAGES = { AGENTRUN_E2B_TEMPLATE: "my-template", AGENTRUN_DAYTONA_SNAPSHOT: "my-snapshot" };
   // Their keys left out: neither can run here, so the route skips each for that, never for the image, and the tool names
