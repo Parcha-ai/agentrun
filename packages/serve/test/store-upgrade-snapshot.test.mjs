@@ -150,10 +150,14 @@ test("startup reports the source size only while taking a new copy", sqlite, asy
   const { dir, file, backup } = oldStore(t);
   const size = (statSync(file).size / 2 ** 20).toFixed(1);
   await open(dir);
-  assert.deepEqual(lines, [`Backing up the store before upgrading… ${size} MiB`]);
+  assert.deepEqual(lines, [
+    `Backing up the store before upgrading… ${size} MiB`,
+    "Upgrading SQLite to schema 20. Copying 0 learning_items rows and 0 learning_saves rows.",
+  ]);
   const saved = identity(backup);
+  lines.length = 0;
   await open(dir);
-  assert.equal(lines.length, 1);
+  assert.deepEqual(lines, []);
   assert.deepEqual(identity(backup), saved);
 });
 

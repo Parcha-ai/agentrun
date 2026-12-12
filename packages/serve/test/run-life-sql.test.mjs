@@ -19,8 +19,8 @@ const listing = `CASE
     ELSE NULL END`;
 
 test("SQLite emits the same listing indexes, triggers and upgrade backfill", () => {
-  assert.equal(SCHEMA_VERSION, 19);
-  assert.deepEqual([...SQLITE_UPGRADES], [11, 12, 13, 14, 15, 16, 17, 18]);
+  assert.equal(SCHEMA_VERSION, 20);
+  assert.deepEqual([...SQLITE_UPGRADES], [11, 12, 13, 14, 15, 16, 17, 18, 19]);
   assert.equal(SETTLED_LIST_STATUS, listing);
   assert.deepEqual(RUN_LISTING_DDL, [
     `CREATE INDEX IF NOT EXISTS runs_listing_behind ON runs (started_at) WHERE listing_mark < list_mark`,
