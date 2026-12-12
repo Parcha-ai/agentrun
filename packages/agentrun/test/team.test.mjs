@@ -4,7 +4,7 @@
 // starts nothing it started before, --retry-failed counts its new runs before it starts them, collect hands the failed
 // lines on, every line is checked before any run starts, and a concurrency 429 is waited out under the same key.
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { join } from "node:path";
@@ -382,6 +382,19 @@ test("the resume command keeps the server and every option, quoted for a shell",
   assert.equal(out.code, 1, out.err);
   const resume = out.err.match(/To resume it: (.+)$/m)[1];
   assert.match(resume, /^agentrun team run --map mapper --inputs \S+ --reduce reducer --batch b13 --concurrency 2 --on-item-failure fail --reduce-input 'Sum it up, don'\\''t pad' --base-url http:\/\/127\.0\.0\.1:\d+\/v2$/);
+});
+
+test("a resume at concurrency 1, a later line's run still going from before: the earlier line waits for it, then starts", { timeout: 60_000 }, async (t) => {
+  const { seen, runs, agentrun, inputs } = await fake(t);
+  const two = JSON.stringify({ company: "Co 2" });
+  // An earlier command started line 2, and its run goes on; line 1 has none.
+  const before = { run_id: "run-before", agent_id: "mapper", created_at: new Date().toISOString(), status: "working", input: { company: "Co 2" }, file_ids: [], result: { final_answer: "done Co 2" }, labels: { team: "b19", "team-line": "2", "team-input": createHash("sha256").update(two).digest("hex").slice(0, 32) } };
+  runs.set(before.run_id, before);
+  setTimeout(() => Object.assign(before, { status: "completed", endedAt: Date.now(), ended_at: new Date().toISOString() }), 700);
+  const out = await agentrun(["--map", "mapper", "--inputs", inputs([JSON.stringify({ company: "Co 1" }), two]), "--reduce", "reducer", "--batch", "b19", "--concurrency", "1"]);
+  assert.equal(out.code, 0, out.err);
+  assert.match(out.err, /^Line 1: waits for run run-before of this batch to end/m);
+  assert.deepEqual(seen.starts.map((s) => s.labels["team-line"] ?? "reduce"), ["1", "reduce"], "line 1 started once, line 2 followed its run");
 });
 
 test("after a replayed line, a start held by a run outside the batch fails at once: no new key, no wait", { timeout: 20_000 }, async (t) => {

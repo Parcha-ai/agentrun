@@ -182,18 +182,28 @@ export const heldKey = (key, n) => (n ? `${key}-h${n}` : key);
  *  refusal is the start's: the backoff between them comes to about 3.5 minutes. */
 const MAX_HELD_TRIES = 12;
 
-/** Whether any run is going in the workspace (GET /runs?scope=active&limit=1): true or false, undefined unread. */
-async function anyGoing(cli, target, io) {
-  const read = await call(cli, target, io, "GET", "/runs?scope=active&limit=1");
-  return read.refused ? undefined : Array.isArray(read.answer?.runs) && read.answer.runs.length > 0;
+/** The runs going in the workspace (GET /runs?scope=active, one page of 100): a list, or undefined when unread. */
+async function going(cli, target, io) {
+  const read = await call(cli, target, io, "GET", "/runs?scope=active&limit=100");
+  return read.refused || !Array.isArray(read.answer?.runs) ? undefined : read.answer.runs;
 }
 
-/** A start refused as held (heldElsewhere) with none of the batch's other runs going: `{ wait, why }` to send it again,
- *  under the next key, or undefined when the refusal is the start's. It is the start's when a run is going (one
- *  outside the batch holds the balance), when none can be read, or past MAX_HELD_TRIES. With no run going the refusal
- *  is one the server kept under the key (the run that held then has ended) or a hold not yet let go. */
+/** A start refused as held (heldElsewhere) with none of the batch's workers' runs going: `{ wait, why }` to send it
+ *  again, under the next key, or undefined when the refusal is the start's. By the runs going in the workspace:
+ *  - one outside the batch (no team:<held.batch> label), or none read: the refusal is the start's;
+ *  - the batch's own only (a run an earlier command started, followed by a line not yet taken up): wait for it to end,
+ *    as long as it takes, then the next key;
+ *  - none: the refusal is one the server kept under the key, or a hold not yet let go: the next key, at most
+ *    MAX_HELD_TRIES times. */
 async function heldAgain(cli, target, io, held) {
-  if (held.idle >= MAX_HELD_TRIES || (await anyGoing(cli, target, io)) !== false) return undefined;
+  const runs = await going(cli, target, io);
+  if (runs === undefined || runs.some((run) => run.labels?.[TEAM_LABEL] !== held.batch)) return undefined;
+  if (runs.length) {
+    held.ours = (held.ours ?? 0) + 1;
+    const wait = backoff(held.ours);
+    return { wait, why: `waits for run ${runs[0].run_id} of this batch to end: it holds the workspace's balance; sending the start again in ${wait / 1000} s under a new key, ${heldKey(held.key, held.n)}.` };
+  }
+  if (held.idle >= MAX_HELD_TRIES) return undefined;
   held.idle++;
   const wait = backoff(held.idle);
   return { wait, why: `the workspace's balance read as held with no run going (an answer the server kept for that key, or a hold not yet let go); sending the start again in ${wait / 1000} s under a new key, ${heldKey(held.key, held.n)}.` };
@@ -432,7 +442,7 @@ export const TEAM_RUN = {
     const mapBody = (line) => ({ input: line.input, ...capped, labels: { [TEAM_LABEL]: batch, [LINE_LABEL]: String(line.n), [INPUT_LABEL]: inputHash(line.text) } });
     // Each start's refusals as held so far (startOne), by its first key: a start put back keeps its count.
     const helds = new Map();
-    const heldOf = (key) => helds.get(key) ?? helds.set(key, { n: 0, idle: 0 }).get(key);
+    const heldOf = (key) => helds.get(key) ?? helds.set(key, { n: 0, idle: 0, batch }).get(key);
     // The batch's runs so far, by its label, archived ones too, read before any start. A line with a run of its input
     // follows the newest one and starts none, whatever key started it: the server need not give a key's refusal again,
     // so a key once refused may start a run later, and only the runs themselves say which line has one.
@@ -494,7 +504,7 @@ export const TEAM_RUN = {
     let run;
     const reduceIo = values.json ? { stdin: io.stdin, stdout: { isTTY: false, write: (text) => ((out += String(text)), true) }, stderr: io.stderr } : io;
     let code;
-    const held = { n: 0, idle: 0, key: reduceKey };
+    const held = { n: 0, idle: 0, key: reduceKey, batch };
     const print = values.json && values.wait ? { print: (value) => (run = value) } : {};
     if (reduced) {
       io.stderr.write(`${values.reduce}: run ${reduced.run_id} of these results is there already: ${values.wait ? "followed" : "shown"}, not started again.\n`);
