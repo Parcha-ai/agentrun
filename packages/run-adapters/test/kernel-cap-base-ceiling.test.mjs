@@ -1,10 +1,5 @@
-// A model whose ceiling its host raised (CapModel.baseCeiling: serve's gateway models, 32,000 before, up to 64,000 now)
-// keeps two readings of the old ceiling. A request that ends with no usage reported (an answer that stated none, a cut,
-// a loss, a stop with no count, or one a crash cut off and a later process books) is booked at its input worst case and
-// at most the base ceiling's output, never its hold's whole output. And a request the cap still sent with at least that
-// output (or all it asked) carries no cut figures: an answer cut there is the model's output limit, as at the old
-// ceiling; one the cap sent with less is still the cap's cut. The hold stays the worst case at the output it is sent
-// with, so the cap is never passed by an answer that reports its usage.
+// The no-usage ceiling affects booking only. Admission holds the full request
+// and every spend clamp stays visible to a runner deciding whether to continue.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { CUT_AT_HOLD, modelPortFor, RUNNER_RECORDS } from "@parcha/agentrun-kernel";
@@ -80,12 +75,12 @@ test("a request that reports its usage is booked at it, whatever its no-usage fi
   assert.equal(events.find((event) => event.type === "request_end").noUsage, undefined);
 });
 
-test("the cap's cut: a raised model's request the cap sent with 32,000 or more output is not the cap's cut; one sent with less is; a model with no base ceiling keeps every clamp a cut", async () => {
+test("a spend clamp above or below the no-usage ceiling is the cap's cut", async () => {
   const input = 1_000;
   // $9 of room buys about 49,800 output tokens at $180 a million: under the 64,000 asked, over the old 32,000.
   const roomy = await judge(9, { inputTokensMax: input, outputTokensAsked: 64_000 });
   assert.ok(roomy.outputTokensMax > 32_000 && roomy.outputTokensMax < 64_000, `sent with ${roomy.outputTokensMax}`);
-  assert.equal(roomy.capCut, undefined, "sent with more than the old ceiling: a cut there is the model's output limit");
+  assert.equal(roomy.capCut?.capUsd, 9);
   close(roomy.holdUsd, worst(input, roomy.outputTokensMax));
   // $3 buys about 16,500: under the old ceiling, the cap's cut, as before the raise.
   const tight = await judge(3, { inputTokensMax: input, outputTokensAsked: 64_000 });
