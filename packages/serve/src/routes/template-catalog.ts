@@ -1,0 +1,199 @@
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { type AgentEntry, type editOn, makeRevision } from "../agents-store.js";
+import { composioNoPublicUrl } from "../composio-triggers.js";
+import { templateLink } from "../console-links.js";
+import { ApiError, type InputIssue } from "../errors.js";
+import { typeOf } from "../file-types.js";
+import { hereOf, type Marketplace } from "../marketplace.js";
+import { MONID_KEY_ENV, pinMonid } from "../monid.js";
+import { NOT_SET_UP } from "../runnable.js";
+import type { AgenticBody, NewRevision, RevisionRow, TriggerRow } from "../store/index.js";
+import { type compiled, feedTriggerEmpty, type McpNeed, notSetUpYet, type Package, packageDetail, packageView, type pickComputer, type TemplateRegistry } from "../templates.js";
+import { checkDefinitionBody, isObject, type Json } from "../validate.js";
+import { workspaceNow } from "../workspace-scope.js";
+
+/** The part of prepareApply's result read by a dry run. */
+interface PreparedPlan {
+  pkg: Package;
+  onto: AgentEntry | undefined;
+  made: ReturnType<typeof compiled>;
+  pick: ReturnType<typeof pickComputer>;
+  digest: string;
+  toolsUnnamed: boolean;
+  missing: string[];
+  unsaved: McpNeed[];
+  mcpTools: { tool: string; toolkit: string; required: boolean; granted: boolean }[];
+  emptyFeeds: ReadonlySet<number>;
+  hostless: ReadonlyMap<number, { reason: string; message: string }>;
+  hadByName: ReadonlyMap<string, TriggerRow>;
+  remade: ReadonlySet<number>;
+  removing: TriggerRow[];
+  warned: InputIssue[];
+}
+
+interface TemplateCatalogDeps {
+  readonly registry: Pick<TemplateRegistry, "get" | "list">;
+  readonly marketplace: Pick<Marketplace, "list">;
+  readonly harnesses: readonly string[];
+  readonly editOn: typeof editOn;
+  computerHere(packages: readonly Package[]): Promise<(pkg: Package) => unknown>;
+  tiersHere(packages: readonly Package[]): Promise<(pkg: Package) => unknown>;
+  prepareApply(template: Package, body: Json, options: { plan: true }): Promise<PreparedPlan>;
+  hasMonidKey(): boolean;
+  hasPublicUrl(): boolean;
+  updateDefinition(entry: AgentEntry, definition: Json): Promise<Json>;
+  editToolsUnnamed(body: Json, revision: NewRevision, agenticUnnamed: boolean): boolean;
+  becameAgentic(entry: AgentEntry, definition: Json): boolean;
+  agentWorkspace(id: string): Promise<string | null | undefined>;
+  saveWarnings(revision: NewRevision, previous: RevisionRow | null, options: { toolsUnnamed: boolean; workspace: string | null; asker: "package" }): Promise<{ warnings: InputIssue[] }>;
+  triggerUnavailable(kind: string): Promise<ApiError | undefined>;
+  twinsOf(onto: AgentEntry | undefined, pkgId: string, digest: string): Promise<string[]>;
+  unpinnedWarnings(unpinned: PreparedPlan["made"]["unpinned"]): InputIssue[];
+  linkOrigin(req: IncomingMessage): string;
+  send(res: ServerResponse, status: number, body: unknown): void;
+}
+
+export function templateCatalogRoutes({
+  registry, marketplace, harnesses, editOn, computerHere, tiersHere, prepareApply, hasMonidKey, hasPublicUrl,
+  updateDefinition, editToolsUnnamed, becameAgentic, agentWorkspace, saveWarnings, triggerUnavailable,
+  twinsOf, unpinnedWarnings, linkOrigin, send,
+}: TemplateCatalogDeps) {
+  function needTemplate(id: string) {
+    const pkg = registry.get(id);
+    if (!pkg) throw new ApiError("not_found", `no template ${id}: GET /v2/templates lists them`);
+    return pkg;
+  }
+
+  /** POST /templates/{id}/apply {dry_run: true}: the apply's plan, from the same reads and checks as the apply
+   *  (prepareApply), with nothing written: whether it makes an agent or revises the one agent_id names (and its current
+   *  revision), the agents a fresh one would make a twin of, the keys and MCP servers this server lacks (where the apply
+   *  would refuse with 409, the plan lists them), what becomes of each trigger (made, changed in place, removed, or
+   *  skipped for a connection this server lacks), and the computer it picks. Any other refusal is the apply's own. */
+  async function planTemplate(template: Package, body: Json) {
+    const p = await prepareApply(template, body, { plan: true });
+    // A monid grant is pinned to monid's listing when the agent is saved (saveable: monidPinOf), read with the monid key:
+    // with none here the apply is refused, so the plan lists the key. A grant the agent's current pin carries reads
+    // nothing (pinMonid with no key answers before any request).
+    const definition = isObject(p.made.agent) && isObject(p.made.agent.definition) ? p.made.agent.definition : {};
+    const tools = Array.isArray(definition.tools) ? definition.tools.filter((tool): tool is string => typeof tool === "string") : [];
+    const was = p.onto?.revision?.kind === "agentic" ? p.onto.revision : undefined;
+    const unread = !hasMonidKey() && (await pinMonid(tools, { key: undefined, ...(was ? { previous: { grants: (was.body as AgenticBody).tools ?? [], pin: was.monidPin ?? null } } : {}) }));
+    const missing = unread && "refused" in unread && !p.missing.includes(MONID_KEY_ENV) ? [...p.missing, MONID_KEY_ENV] : p.missing;
+    // An apply its save refuses (createAgentOf's, or an update's reviseAgentOf: saveRefusals, for want of a place, a
+    // catalog grant its harness can't offer, a Monid grant that can't be pinned, a tool a cap rules out) is refused here,
+    // in the same words: no plan of a create or a revise the apply would refuse. An update's revision is built as its
+    // commit builds it (updateDefinition, then editOn over the agent's current revision, whose place and computer it
+    // carries), and checked with its tools as named and the current revision's pins, as its save checks it. Only once the
+    // plan lists nothing the apply refuses first: the keys and required MCP servers this server lacks (409, before
+    // anything is built) and monid's key (its save's pin, before the place), which the plan lists, as the apply names
+    // them first.
+    // What the apply's save would warn of (saveWarnings: a model with no price under the package's cap, a tool this host
+    // lacks a key for, ...), once the plan lists nothing the apply refuses first.
+    let saveWarned: InputIssue[] = [];
+    if (!missing.length && !p.unsaved.some((need) => need.required)) {
+      let revision: NewRevision;
+      let toolsUnnamed = p.toolsUnnamed;
+      if (p.onto) {
+        const body = { ...p.made.agent, definition: await updateDefinition(p.onto, p.made.agent.definition as Json) };
+        const edit = checkDefinitionBody(body, { creating: false, harnesses });
+        revision = editOn(p.onto, edit.definition, edit.skills, edit.note, true);
+        toolsUnnamed = editToolsUnnamed(body, revision, p.toolsUnnamed && becameAgentic(p.onto, p.made.agent.definition as Json));
+      } else {
+        const { definition: made, skills } = checkDefinitionBody(p.made.agent, { harnesses });
+        revision = makeRevision(made, skills ?? {}, undefined);
+      }
+      // A workflow package's workflow, its parameters filled, is checked there as its save checks it (saveRefusals'
+      // workflowIssues): a parameter can make a workflow its save refuses (two nodes of one label), and the plan says so first.
+      const workspace = p.onto ? (await agentWorkspace(p.onto.agent.id)) ?? null : workspaceNow() ?? null;
+      ({ warnings: saveWarned } = await saveWarnings(revision, p.onto?.revision ?? null, { toolsUnnamed, workspace, asker: "package" }));
+    }
+    // A skip's `code` is the apply's warning's for it: not_set_up_here for one this server makes once it is set up (a
+    // connection, a feed's URLs, a launch hook), not_an_option for one it never makes.
+    const planned: { name: string; kind: string; action: "create" | "update" | "remove" | "skip"; code?: string; reason?: string }[] = [];
+    for (const [i, trigger] of p.made.triggers.entries()) {
+      const name = String(trigger.name).trim();
+      const kind = isObject(trigger.source) ? String(trigger.source.kind) : "";
+      // On an API-only server, skipped in the apply's own words (prepareApply).
+      const hostSkip = p.hostless.get(i);
+      if (hostSkip) {
+        planned.push({ name, kind, action: "skip", code: hostSkip.reason, reason: hostSkip.message });
+        continue;
+      }
+      if (p.emptyFeeds.has(i)) {
+        planned.push({ name, kind, action: "skip", code: NOT_SET_UP, reason: feedTriggerEmpty(p.pkg.name, trigger, isObject(p.pkg.triggers[i]?.source) ? p.pkg.triggers[i]!.source.urls : undefined) });
+        continue;
+      }
+      const was = p.hadByName.get(name);
+      if (was && isObject(was.source) && was.source.kind === kind && !p.remade.has(i)) {
+        planned.push({ name, kind, action: "update" });
+        continue;
+      }
+      // Made (again), on unless the owner had turned the old one off: a connection this server lacks skips it, as the
+      // apply's create does (notSetUpYet), or refuses the apply. A Composio trigger is skipped for want of a public URL
+      // (any trigger, on or off), read here; its account and subscription are Composio's to answer, which a plan never asks.
+      const refusal = kind === "composio" && !hasPublicUrl() ? composioNoPublicUrl() : trigger.enabled !== false && !(was && !was.enabled) ? await triggerUnavailable(kind) : undefined;
+      if (refusal && notSetUpYet(kind, refusal.code)) planned.push({ name, kind, action: "skip", code: NOT_SET_UP, reason: refusal.message });
+      else if (refusal) throw refusal;
+      else planned.push({ name, kind, action: "create", ...(was ? { reason: `The agent's ${name} trigger is removed and made again: its kind or its Composio server, event or config changed.` } : {}) });
+    }
+    for (const row of p.removing) planned.push({ name: row.name, kind: isObject(row.source) ? String(row.source.kind) : "", action: "remove" });
+    const computer = p.pick && !("refused" in p.pick) ? p.pick.computer as { kind: string; provider?: string } : undefined;
+    return {
+      plan: {
+        action: p.onto ? "revise" : "create",
+        agent_id: p.onto?.agent.id ?? null,
+        current_revision_id: p.onto?.revision?.id ?? null,
+        twins: await twinsOf(p.onto, p.pkg.id, p.digest),
+        missing_secrets: missing,
+        unmatched_mcp: p.unsaved.map((need) => ({ source: need.source, toolkit: need.toolkit, required: need.required })),
+        mcp_tools: p.mcpTools,
+        triggers: planned,
+        computer: computer ? { kind: computer.kind, provider: computer.provider ?? null } : null,
+        // The apply's own warnings about the agent, in its order and words, all but those only its writes or GitHub's App
+        // answer: each trigger's is in `triggers`, a twin's in `twins`, and a GitHub tool's permissions are read by the
+        // apply alone.
+        warnings: [...p.warned, ...unpinnedWarnings(p.made.unpinned), ...saveWarned],
+      },
+    };
+  }
+
+  async function listTemplates(res: ServerResponse) {
+    // Each package's computer list read against this server now: what an apply here would pick (pickComputer).
+    // Its subagents' tiers likewise: what an apply here would keep of the package's (packageTiers). The bundled ones
+    // and those imported in the request's workspace (none's, unscoped): TemplateRegistry.
+    const listed = registry.list();
+    const [pickView, tiersView] = await Promise.all([computerHere(listed), tiersHere(listed)]);
+    return send(res, 200, { templates: listed.map((pkg) => ({ ...packageView(pkg), computer_here: pickView(pkg), model_tiers_here: tiersView(pkg) })) });
+  }
+
+  async function listMarketplaceTemplates(res: ServerResponse) {
+    // The marketplace's list as read (or kept), each entry with the package here that it is, when one is (and the
+    // request's workspace sees it: TemplateRegistry.list is scoped to it).
+    const read = await marketplace.list();
+    const here = registry.list();
+    return send(res, 200, { ...read, templates: read.templates.map((entry) => { const id = hereOf(entry, here); return id ? { ...entry, here: id } : entry; }) });
+  }
+
+  async function getTemplate(req: IncomingMessage, res: ServerResponse, id: string) {
+    // One package whole, a bundled one's too: as the list shows it, with the files an import's answer shows, for a
+    // person (or a coding agent) to read before they apply it.
+    const pkg = needTemplate(id);
+    return send(res, 200, { ...packageDetail(pkg, await computerHere([pkg]), await tiersHere([pkg])), console_url: templateLink(linkOrigin(req), pkg.id) });
+  }
+
+  function getTemplateSample(res: ServerResponse, id: string, second: string | undefined) {
+    // A file one of the package's samples names, as the package holds it, under the read's own scope (a package
+    // another workspace imported reads as missing). A download, never a page: its type by its name, and nosniff.
+    const pkg = registry.get(id);
+    // A name that is not percent-encoding (`%`, `%ZZ`) names no file: the route's 404, never a server fault.
+    const path = `samples/${(() => { try { return decodeURIComponent(second!); } catch { return second!; } })()}`;
+    if (!pkg?.readSample || !pkg.samples?.some((sample) => sample.files.some((file) => file.path === path))) throw new ApiError("not_found", `no sample file ${path} in template ${id}: GET /v2/templates/{template} lists its samples`);
+    const bytes = pkg.readSample(path);
+    // An ASCII stand-in for old clients, and the real name as filename* (RFC 6266), so a header never carries a raw non-Latin-1 byte.
+    const name = path.slice("samples/".length);
+    res.writeHead(200, { "content-type": typeOf(path) ?? "application/octet-stream", "content-length": String(bytes.length), "cache-control": "no-store", "x-content-type-options": "nosniff", "content-disposition": `attachment; filename="${name.replace(/[^\x20-\x7e]|["\\]/g, "_")}"; filename*=UTF-8''${encodeURIComponent(name).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)}` });
+    return void res.end(bytes);
+  }
+
+  return { needTemplate, planTemplate, listTemplates, listMarketplaceTemplates, getTemplate, getTemplateSample };
+}
