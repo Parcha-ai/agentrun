@@ -1,9 +1,11 @@
 // One trace belongs to a claim, even when a fault starts another pass.
 // The request tickets that feed its chat spans still belong to each pass.
-import type { AdapterEvent, AdapterFacts, AdapterSession, AgentAdapter, SessionSpec } from "@parcha/agentrun-kernel";
+import type { AdapterEvent, AdapterFacts, AdapterSession, AgentAdapter, ModelPortEvent, ModelTicket, SessionSpec } from "@parcha/agentrun-kernel";
 import { inputSaid } from "../../otel/content.js";
 import { type SpecTrace, tracedEvent, tracedOwner } from "../../otel/genai.js";
 import { genAiTracing, type GenAiTracing, type RunTrace } from "../../otel/tracer.js";
+import { type StepMarks, stepMarks, stepNow } from "../../step-marks.js";
+import type { PreIntentCall } from "../adapters/pi.js";
 import type { Claim, LoopEnd } from "../loop-contract.js";
 
 interface TraceSpec {
@@ -14,6 +16,7 @@ interface TraceSpec {
 }
 
 export function observeTrace(tracing: Promise<GenAiTracing | undefined> | undefined, live: {
+  readonly log: ((line: string) => void) | undefined;
   readonly redact: (text: string) => string;
   mcp(name: string): boolean;
   run(claim: Claim): Promise<LoopEnd>;
@@ -45,6 +48,67 @@ export function observeTrace(tracing: Promise<GenAiTracing | undefined> | undefi
     return ready?.now?.content ? inputSaid(session, (text) => trace?.event({ type: "input", text })) : session;
   }
 
+  // Each pass binds its own log. The steps already said, the first request
+  // time and the first gated call belong to the whole claim.
+  let write: StepMarks = () => {};
+  const marked = new Set<string>();
+  function bindSteps(runId: string) {
+    write = stepMarks(runId, live.log);
+  }
+  function markOnce(step: string, startedAt: number) {
+    if (marked.has(step)) return;
+    marked.add(step);
+    write(step, startedAt);
+  }
+
+  // Only the caller knows which tickets are the session's own. Its first
+  // request starts both clocks, even if the provider answers with an error.
+  const ownTurns = new Set<number>();
+  let firstRequestAt: number | undefined;
+  function ownRequest(turn: number): boolean {
+    ownTurns.add(turn);
+    if (firstRequestAt !== undefined) return false;
+    firstRequestAt = stepNow();
+    markOnce("loop.model.request", firstRequestAt);
+    return true;
+  }
+  function began(ticket?: ModelTicket) {
+    if (firstRequestAt === undefined || !ticket || !ownTurns.has(ticket.turn)) return;
+    markOnce("loop.model.first_token", firstRequestAt);
+  }
+  function modelEvent(event: ModelPortEvent) {
+    if (event.type !== "request_end" || !ownTurns.delete(event.turn) || firstRequestAt === undefined) return;
+    if (event.ended?.end === "answered" && event.ended.label !== "error") markOnce("loop.model.response", firstRequestAt);
+  }
+
+  // Measure the first non-nested call from its gate through the next
+  // request of the session's own. Side requests leave its result pending.
+  let gateCall: string | undefined;
+  let gateAllowedAt: number | undefined;
+  let resultAt: number | undefined;
+  const isGateCall = (id: string) => id === gateCall;
+
+  function beginGate(call: PreIntentCall) {
+    if (call.nested !== true) gateCall ??= call.callId;
+    return isGateCall(call.callId) && !marked.has("loop.gate");
+  }
+  function gateAllowed() {
+    gateAllowedAt = stepNow();
+  }
+  function beginTool(id: string) {
+    const marking = isGateCall(id);
+    if (marking && gateAllowedAt !== undefined) markOnce("loop.tool.checkpoint", gateAllowedAt);
+    return marking;
+  }
+  function toolReturned() {
+    if (!marked.has("loop.tool.result")) resultAt = stepNow();
+  }
+  function markResult() {
+    if (resultAt === undefined) return;
+    markOnce("loop.tool.result", resultAt);
+    resultAt = undefined;
+  }
+
   // Unlike endingTrace, the adapter also catches a rejected trace end.
   // The promise attached to the stop handler includes the cleanup.
   async function traced(claim: Claim): Promise<LoopEnd> {
@@ -65,5 +129,7 @@ export function observeTrace(tracing: Promise<GenAiTracing | undefined> | undefi
     get trace() { return trace; },
     get content() { return ready?.now?.content; },
     pending, open, event, inputs, traced,
+    bindSteps, markOnce, ownRequest, began, modelEvent,
+    isGateCall, beginGate, gateAllowed, beginTool, toolReturned, markResult,
   };
 }
