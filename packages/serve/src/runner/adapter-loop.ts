@@ -158,7 +158,7 @@ import { inFlightAt, type RequestFigures, reserveFor, stepAndAnswerFor, type Wra
 import { LEARNED_CARD_FIELDS, LEARNED_CLIP, LEARNED_WORKFLOW_TOOL, learnedApprovedTools } from "../learned-workflow.js";
 import { failedRecord, LEARNED_ALLOWED, LEARNED_NODES, learnedCallRan, refusedRecord } from "../learned-nodes.js";
 import { warnHoldShort, warnNoUsage } from "../print.js";
-import { type StepMarks, stepMarks, stepNow } from "../step-marks.js";
+import { stepNow } from "../step-marks.js";
 import { type FeedbackData, feedbackOf, pendingFeedbackOf } from "./feedback-round.js";
 import { handbackText, servedAnswerOf, servedAnswerText, WORKFLOW_FIRST, WORKFLOW_FIRST_CALL, type WorkflowFirst, type WorkflowFirstData, type WorkflowRevise } from "./workflow-first.js";
 import type { Withheld } from "./learning-served.js";
@@ -1216,9 +1216,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   const now = options.now ?? Date.now;
   const observation = observeTrace(options.tracing, {
     get redact() { return deps.redact; },
+    get log() { return options.log; },
     mcp: (name) => mcp?.catalogOf(specNow?.facts?.hostName?.(name) ?? name) !== undefined,
     run,
   });
+  const { markOnce } = observation;
   /** The gate's clock as main's card says a time: ISO. */
   const isoNow = () => new Date(now()).toISOString();
   const inbox: Command[] = [];
@@ -1297,28 +1299,6 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   let specNow: AdapterRunSpec | undefined;
   /** This claim's runner: an end written with its cost or metrics unknown names it on its repair's mark (RunPatch.endRepair). */
   let runnerNow: string | undefined;
-  /** This claim's step marks (step-marks.ts) on the run's log, once its claim is known: its spec, its first input, and
-   *  its session's first model request, first token and first answer, each said once (`marked`). */
-  let loopMarks: StepMarks = () => {};
-  const marked = new Set<string>();
-  const markOnce = (step: string, startedAt: number): void => {
-    if (marked.has(step)) return;
-    marked.add(step);
-    loopMarks(step, startedAt);
-  };
-  /** When the session's first model request left (stepNow()), its token's and answer's marks measured from it. */
-  let firstRequestAt: number | undefined;
-  /** The claim's first call the gate before the intent asks about (its id, a nested one never), whose way from the gate to
-   *  its result is marked once: the gate whole (loop.gate) and its parts, from its allow (`gateAllowedAt`) to the host's
-   *  call (loop.tool.checkpoint), the flush, its computer calls' commit, the beforeResult point, and from the host's answer
-   *  (`resultAt`) to the next model request of the session's own (loop.tool.result). */
-  let gateCall: string | undefined;
-  let gateAllowedAt: number | undefined;
-  let resultAt: number | undefined;
-  /** The turns of the session's own model requests in flight, as the counted port admits them: never a side call, the
-   *  host's, a paid step or one no answer of the turn's (a title on the session's model): whose first token and answer
-   *  the marks read. */
-  const ownTurns = new Set<number>();
   /** Whether this claim's tool host was let go (its beforeRelease run), once. */
   let hostReleased = false;
   /** While the tool hosts' release runs: sets its cut again by its bound and LoopDeps.releaseBy as they read now (a
@@ -2506,7 +2486,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             claimedByWaits = true;
           } else if (!(await saidClaimedBy(claim.runner))) await harness.commit((tx) => tx.appendEntry(ROOT_CONVERSATION_ID, entry), context);
         }
-        loopMarks = stepMarks(claim.runId, options.log);
+        observation.bindSteps(claim.runId);
         const specAt = stepNow();
         try {
           spec = await specOf(claim, runOf);
@@ -3026,10 +3006,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // A model request booked with no usage reported: one warn line (print.ts warnNoUsage), to count how often
             // providers drop usage, by model and harness.
             warnNoUsage(claim.runId, spec.adapter.id, event);
-            // The session's first answer the model gave to one of its own requests (ownTurns, as the counted port admits them,
-            // below), never the provider's error inside one (the client drops it and asks again; the answer note's rule):
-            // measured from its first request.
-            if (event.type === "request_end" && ownTurns.delete(event.turn) && firstRequestAt !== undefined && event.ended?.end === "answered" && event.ended.label !== "error") markOnce("loop.model.response", firstRequestAt);
+            observation.modelEvent(event);
             if (event.type === "request_start") {
               // A new request means the model's last message is over: what it said so far is on the record before the request,
               // so an answer shows while the turn goes on (a CLI that answers, then makes another request).
@@ -3165,7 +3142,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           if (!journalOf || !rootOf || gate?.sealed) return;
           const at = stepNow();
           await journalOf.commit((tx) => tx.appendEntry(rootOf.id, { kind: COMPUTER_CALLS, data: { call, calls, ...(dropped > 0 ? { dropped } : {}) } as unknown as JsonValue }), context);
-          if (call === gateCall) markOnce("loop.tool.calls", at);
+          if (observation.isGateCall(call)) markOnce("loop.tool.calls", at);
         };
         const hosted = (tool: HostTool): HostTool => ({
           ...tool,
@@ -3177,8 +3154,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // here, before the flush and the call, and its end after.
           call: async (args, toolContext) => {
             // The claim's first gated call: from its gate's allow to here (pi's execute checkpoint commit among it).
-            const marking = toolContext.callId === gateCall;
-            if (marking && gateAllowedAt !== undefined) markOnce("loop.tool.checkpoint", gateAllowedAt);
+            const marking = observation.beginTool(toolContext.callId);
             // A tool that only nests calls (tools_call, codemode) has its row on a CLI's record as pi's does, its start marked
             // `nests`; each call it makes is on the record after it as its own tool's (its id `<callId>/<key>`). It runs again
             // whole after a crash, its recorded calls answered from their records, so its own end never answers it.
@@ -3264,7 +3240,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               // as pi's ends here (TurnCut). Any other call's end after it lets the turn go on.
               if (record && endsTurn(tool.name) && !answer.isError && !stopAbort.signal.aborted) askCut.arm(toolContext.callId);
               else if (record) askCut.disarm();
-              if (marking && !marked.has("loop.tool.result")) resultAt = stepNow();
+              if (marking) observation.toolReturned();
               return answer;
             } catch (error) {
               // A call its stop or its signal cut off ends interrupted; a fault leaves its end to the next open (the
@@ -3389,10 +3365,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               // (never off the booking's start event, which comes before notOwn has a side one); its first is a point, as its
               // booking lets it leave.
               if (ticket && !request.side && request.host === undefined && request.paid === undefined && !request.unanswered) {
-                ownTurns.add(ticket.turn);
-                if (firstRequestAt === undefined) {
-                  firstRequestAt = stepNow();
-                  markOnce("loop.model.request", firstRequestAt);
+                if (observation.ownRequest(ticket.turn)) {
                   // Its runner's claim reserve lets go of the run now (memory-pressure.ts claimReserve).
                   try {
                     deps.modelAsked?.();
@@ -3400,10 +3373,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
                     // A runner that could not be told reserves until its minute is out.
                   }
                 }
-                if (resultAt !== undefined) {
-                  markOnce("loop.tool.result", resultAt);
-                  resultAt = undefined;
-                }
+                observation.markResult();
               }
               if (ticket) {
                 booking.requestReady(ticket.turn);
@@ -3461,10 +3431,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           },
           ...(port.responded ? { responded: port.responded.bind(port) } : {}),
           // The session's first streamed output (a step mark, measured from its first request), never a side call's.
-          began: (ticket) => {
-            if (firstRequestAt === undefined || !ticket || !ownTurns.has(ticket.turn)) return;
-            markOnce("loop.model.first_token", firstRequestAt);
-          },
+          began: observation.began,
           ...(port.note ? { note: port.note.bind(port) } : {}),
           ...(port.noteReturned ? { noteReturned: port.noteReturned.bind(port) } : {}),
           ...(port.cutRequest ? { cutRequest: port.cutRequest.bind(port) } : {}),
@@ -4536,13 +4503,12 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       return { deny: replayed ? refusedText(asked, answer.note?.trim() ? answer.note : undefined, "unknown") : deniedText(asked, answer.note) };
     };
     return async (call: PreIntentCall, _hookContext: Context): Promise<PreIntentAnswer> => {
-      if (call.nested !== true) gateCall ??= call.callId;
-      const marking = call.callId === gateCall && !marked.has("loop.gate");
+      const marking = observation.beginGate(call);
       const at = stepNow();
       const answer = await gated(call, marking ? markOnce : () => {});
       if (marking) {
         markOnce("loop.gate", at);
-        if (answer === "allow") gateAllowedAt = stepNow();
+        if (answer === "allow") observation.gateAllowed();
       }
       return answer;
     };
