@@ -6,8 +6,9 @@ import type { ComputerError } from "@parcha/agentrun-computer";
 export interface RenewalState<T> {
   readonly current: T | undefined;
   /** Cleanup belongs to this loss. A failed remake retries the same request
-   *  without repeating the cleanup in renew. */
-  readonly loss?: { readonly error: ComputerError; readonly letGo: boolean };
+   *  without repeating the cleanup in renew. Only a confirmed end excuses
+   *  final release, and only for this exact computer, even if its id is reused. */
+  readonly loss?: { readonly error: ComputerError; readonly letGo: boolean; readonly ended?: T };
   readonly pending: Promise<ComputerError | undefined> | undefined;
   /** Successful replacements only. The first launch never consumes one. */
   readonly made: number;
@@ -23,7 +24,8 @@ export type RenewalEvent<T> =
   | { type: "started" | "replaced"; computer: T }
   | { type: "lost" | "spent"; error: ComputerError }
   | { type: "start-failed"; cause: unknown; error: ComputerError }
-  | { type: "settled" | "let-go" | "released" };
+  | { type: "let-go"; ended?: T }
+  | { type: "settled" | "released" };
 
 export function initialRenewal<T>(current: T | undefined): RenewalState<T> {
   return { current, made: 0, released: false, pending: undefined };
@@ -50,7 +52,7 @@ export function move<T>(state: RenewalState<T>, event: RenewalEvent<T>): Renewal
     case "lost":
       return { ...state, loss: { error: event.error, letGo: false } };
     case "let-go":
-      return state.loss ? { ...state, loss: { ...state.loss, letGo: true } } : state;
+      return state.loss ? { ...state, loss: { ...state.loss, letGo: true, ended: event.ended } } : state;
     case "replaced":
       return state.released ? state : { ...state, current: event.computer, loss: undefined, made: state.made + 1 };
     case "spent":

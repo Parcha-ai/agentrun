@@ -84,28 +84,19 @@ test("a failed start leaves the one replacement and its request available", asyn
   assert.deepEqual(events, [...cut, ...retired, ...retry, ...retry, ...ready, served, ...ended]);
 });
 
-// While creation waits, release still sees c1. The second close and delete are pinned, not endorsed.
-// A rejection on that second delete reaches the caller even though cleanup continues.
-for (const outcome of ["succeeds", "rejects"]) {
-  test(`a replacement that finishes after release is discarded when the second delete ${outcome}`, async (t) => {
-    const { call, release, events, hooks, intervals } = await running(t);
-    const creating = gate();
-    hooks.create = creating.wait;
-    assert.equal((await call()).error.code, "gone");
-    const waiting = call();
-    await creating.entered;
-    if (outcome === "rejects") {
-      const failure = new Error("second delete refused");
-      hooks.release = async (id) => { if (id === "c1") throw failure; };
-      await assert.rejects(release(), (error) => error === failure);
-    } else {
-      await release();
-    }
-    t.mock.timers.tick(10);
-    creating.resume();
-    assert.equal((await waiting).error?.code, "gone");
-    assert.deepEqual(events, [...cut, ...retired, ...retry, ...retired, ["revoke"],
-      ["connect", "c2"], ["attach", "c2"], ["close", "c2"], ["delete", "c2"]]);
-    assert.deepEqual(await intervals(), [["modal", "c1", 0, false, 0, 0], ["modal", "c2", 10, false, 10, 0]]);
-  });
-}
+test("release during a remake does not delete the lost computer again and discards the late replacement", async (t) => {
+  const { call, release, events, hooks, intervals } = await running(t);
+  const creating = gate();
+  hooks.create = creating.wait;
+  assert.equal((await call()).error.code, "gone");
+  const waiting = call();
+  await creating.entered;
+  hooks.release = async (id) => { if (id === "c1") throw new Error("second delete refused"); };
+  await release();
+  t.mock.timers.tick(10);
+  creating.resume();
+  assert.equal((await waiting).error?.code, "gone");
+  assert.deepEqual(events, [...cut, ...retired, ...retry, ["revoke"],
+    ["connect", "c2"], ["attach", "c2"], ["close", "c2"], ["delete", "c2"]]);
+  assert.deepEqual(await intervals(), [["modal", "c1", 0, false, 0, 0], ["modal", "c2", 10, false, 10, 0]]);
+});
