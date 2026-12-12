@@ -1038,14 +1038,20 @@ export function windowRaised(vendor: string | undefined, own: string): boolean {
   return vendor !== undefined && RAISED_WINDOWS.get(vendor)?.test(own) === true;
 }
 
-/** The catalog entry of a gateway route whose provider owns its window. */
-function raisedEntry(catalog: ReadonlyMap<string, readonly Listed[]>, id: string, named: string | undefined): Listed | undefined {
+/** The provider and model whose own window the route uses, including gateway aliases. */
+export function raisedWindowModel(id: string, named?: string): { vendor: string; own: string } | undefined {
   const segments = id.split("/");
   const own = segments.at(-1)!;
   const prefix = segments.at(-2) ?? named;
   const said = prefix === MODEL_PROVIDER && (segments.length === 1 || own === "particle-1") ? undefined : prefix;
   const vendor = said ?? [...RAISED_WINDOWS.keys()].find((key) => RAISED_WINDOWS.get(key)!.test(own));
-  if (!windowRaised(vendor, own)) return undefined;
+  return vendor && windowRaised(vendor, own) ? { vendor, own } : undefined;
+}
+
+function raisedEntry(catalog: ReadonlyMap<string, readonly Listed[]>, id: string, named: string | undefined): Listed | undefined {
+  const raised = raisedWindowModel(id, named);
+  if (!raised) return undefined;
+  const { vendor, own } = raised;
   return [own, ...flippedForms(own)].flatMap((form) => catalog.get(form) ?? []).find((listed) => listed.provider === vendor && listed.contextWindow);
 }
 

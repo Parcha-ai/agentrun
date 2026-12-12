@@ -7,7 +7,7 @@ export const LLM_TOOL = "llm";
 const MAX_PROMPT = 400_000;
 /** The most tokens a call may ask the answer to take, and the tiers it may name: what `completer` checks and what
  *  llm's `input_schema` serves. */
-const MAX_TOKENS = 64_000;
+export const MAX_TOKENS = 64_000;
 const TIERS = ["fast", "default", "strong"] as const;
 
 /** `warning`: present only when the model wrote no text (whitespace alone is none). The answer stands, "" included: an
