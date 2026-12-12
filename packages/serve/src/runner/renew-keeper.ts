@@ -93,11 +93,11 @@ export function startRenewKeeper(options: KeeperOptions): RenewKeeper {
   };
   const tell = options.onLine ?? (() => {});
   let worker: Worker | undefined = new Worker(options.workerFile ?? serveFile("dist/runner/renew-keeper-worker.js"), { workerData: data });
-  // Never what keeps the process up.
-  worker.unref();
   worker.on("message", (line: KeeperLine) => tell(line));
   worker.on("error", (error) => tell({ kind: "error", message: `the renew keeper stopped: ${error instanceof Error ? error.message : String(error)}` }));
   worker.on("exit", () => (worker = undefined));
+  // Never what keeps the process up: after its listeners, since a message listener holds the worker again.
+  worker.unref();
   return {
     hold(claims) {
       stamp();

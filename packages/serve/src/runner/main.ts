@@ -459,19 +459,23 @@ export async function startRunnerProcess(options: RunnerProcessOptions): Promise
       let renewalsStopped: Promise<void> | undefined;
       const stopRenewing = (by?: number) => (renewalsStopped ??= stopRenewals(store, renewalDrainFor(by)));
       // The renewals' drain and the store's close run whatever the steps before them throw (closeStoreAfter).
-      await closeStoreAfter(async () => {
-        // The janitor's sweep is cut and waited for on its own bound, beside the runner's close, never before it.
-        // A seed's make under way is killed and waited for beside them: nothing of it outlives the runner.
-        await Promise.all([janitor?.close(), runner.close(stopRenewing), seeded?.stop()]);
-        // Its relay after its runs: a run's release revokes its machine's token through it. Then its word that it is
-        // there: it claims no more.
-        await relayed?.close();
-        await kept.close();
-        // A first-use install its claims started, stopped as they let go: its npm ends before this process can.
-        await claimInstallsStopped();
-      }, () => stopRenewing(), store);
-      // After the runner's close: a drain's held loop is covered too, and every claim it let go moved its epoch.
-      await keeper?.close();
+      try {
+        await closeStoreAfter(async () => {
+          // The janitor's sweep is cut and waited for on its own bound, beside the runner's close, never before it.
+          // A seed's make under way is killed and waited for beside them: nothing of it outlives the runner.
+          await Promise.all([janitor?.close(), runner.close(stopRenewing), seeded?.stop()]);
+          // Its relay after its runs: a run's release revokes its machine's token through it. Then its word that it is
+          // there: it claims no more.
+          await relayed?.close();
+          await kept.close();
+          // A first-use install its claims started, stopped as they let go: its npm ends before this process can.
+          await claimInstallsStopped();
+        }, () => stopRenewing(), store);
+      } finally {
+        // After the runner's close, whatever it threw: a drain's held loop is covered too, and every claim it let go
+        // moved its epoch.
+        await keeper?.close();
+      }
       held.release();
     })());
   // A floor above this runner closes it at once: it claims nothing from the read that saw the floor on, drains and hands
