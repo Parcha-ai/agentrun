@@ -55,9 +55,10 @@ import { inMemory } from "./memory.js";
 import { prepareUpgradeSnapshot } from "./upgrade-snapshot.js";
 import { dropAgentLearning, dropRunLearning, learningRows } from "./learning-rows.js";
 import { Connection, DEFAULT_BUSY_TIMEOUT_MS, type SqliteExecutor, type SqliteValue, type Statement, type StoreConnection, type Tx } from "./connection.js";
+import { createRunIn } from "../run-create.js";
 import { activeRun, costAgentic, costPersonStop, liveRun, NOT_A_LEARNING_RUN, NOT_A_SHADOW_RUN } from "../run-life-sql.js";
 import { applyRunPatch, BY_HAND_BEFORE, EXACT_COST_USD, ledgerPasses, recordLedger, refuseLeftovers, REOPEN_SET, reopenableWhere, RUN_COLUMNS, runOf, SIGN_IN_HANDED_LOCK, type RunRecord } from "./run-patch.js";
-import { launchDiskOf, readableJson,readLaunch, readLearningStarts, readSeededBefore, readUsageMetadata, writeLaunch, writeLaunchLearning, writeRecensus, writeLaunchSealed } from "./run-launch.js";
+import { readableJson,readLaunch, readLearningStarts, readSeededBefore, readUsageMetadata, writeLaunch, writeLaunchLearning, writeRecensus, writeLaunchSealed } from "./run-launch.js";
 import { canonical } from "../agent-body.js";
 import { mcpRecordKeys } from "../mcp-record-keys.js";
 import type { LedgerRow, SpendRow } from "../../learn/ledger.js";
@@ -1753,17 +1754,18 @@ class SqliteStore implements Store {
           if (trigger.agent_id !== run.agentId) throw new StoreConstraint(`trigger ${firing.triggerId} no longer belongs to agent ${run.agentId}`);
           // Never a run of an archived agent: the archive's commit is read here, in the transaction that would start it.
           await refuseArchived(tx, run.agentId);
-          const row = await tx.get<RunRecord>(`INSERT INTO runs (id, agent_id, revision_id, state, epoch, disk, started_at) VALUES (?, ?, ?, 'queued', 0, ?, ?) RETURNING ${RUN_COLUMNS}`, run.id, run.agentId, run.revisionId, launchDiskOf(launch), at);
-          // The run's launch row lands with it, through the store's one writer, or neither does.
-          if (launch) await writeLaunch(tx, run.id, launch, at);
-          // The due firing the engine recorded becomes started; one not recorded yet is recorded started. A firing already
-          // past due (started, or settled otherwise) is refused, and its run with it. A conversation's firing keeps its run as
-          // the conversation's first, in this write, from the attrs the start clears.
-          if (!(await startRecordedFiring(tx, firing, run.id, at, { kind: "local" }))) {
-            await recordStartedFiring(tx, firing, run.id, at);
-          }
-          if ((await tx.runCounted("UPDATE triggers SET last_run_id = ?, failures_in_a_row = 0, updated_at = ? WHERE id = ?", run.id, at, firing.triggerId)) === 0) throw new StoreConstraint(`no trigger ${firing.triggerId}`);
-          return runOf(row!);
+          return createRunIn(tx, at, {
+            kind: "fire", run, launch,
+            afterLaunch: async () => {
+              // The due firing the engine recorded becomes started; one not recorded yet is recorded started. A firing already
+              // past due (started, or settled otherwise) is refused, and its run with it. A conversation's firing keeps its run as
+              // the conversation's first, in this write, from the attrs the start clears.
+              if (!(await startRecordedFiring(tx, firing, run.id, at, { kind: "local" }))) {
+                await recordStartedFiring(tx, firing, run.id, at);
+              }
+              if ((await tx.runCounted("UPDATE triggers SET last_run_id = ?, failures_in_a_row = 0, updated_at = ? WHERE id = ?", run.id, at, firing.triggerId)) === 0) throw new StoreConstraint(`no trigger ${firing.triggerId}`);
+            },
+          });
         })),
     };
 
@@ -1805,7 +1807,6 @@ class SqliteStore implements Store {
     this.runs = {
       create: async ({ id, agentId, revisionId, origin, labels, expectedCurrent, settingsGuards, startedAt, firing, workspace, pane, fetchGroup }, launch, initialSetting) => {
         // sign_in_handed is not written here: the runner writes it at its claim (runs.update under the epoch fence).
-        const insert = `INSERT INTO runs (id, agent_id, revision_id, state, epoch, labels, disk, started_at) VALUES (?, ?, ?, 'queued', 0, ?, ?, ?) RETURNING ${RUN_COLUMNS}`;
         const labelled = labelsColumn(labels);
         // The run, its origin and its launch row in one transaction: the key -> run link holds even if the kept response
         // never lands, and a run never exists without the launch it was started with. Never a run of an agent being
@@ -1835,7 +1836,7 @@ class SqliteStore implements Store {
             if (live && !live.stopping) throw new PaneLive(agentId, live.run_id);
             if (live && live.state === "running") throw new PaneStopping(agentId, live.run_id);
           }
-          const row = await tx.get<RunRecord>(insert, id, agentId, revisionId, labelled, launchDiskOf(launch), startedAt ?? at);
+          const row = await createRunIn(tx, at, { kind: "create", id, agentId, revisionId, labelled, launch, startedAt });
           if (pane) {
             await tx.run("DELETE FROM agent_panes WHERE agent_id = ?", agentId);
             await tx.run("INSERT INTO agent_panes (agent_id, run_id) VALUES (?, ?)", agentId, id);
@@ -1850,11 +1851,10 @@ class SqliteStore implements Store {
             await tx.run("INSERT INTO settings (key, value, connector_id, updated_at) VALUES (?, ?, ?, ?)", key, encoded, nativeCommandOwner(key, encoded), at);
           }
           if (firing) await startFiring(tx, firing, id, at);
-          return runOf(row!);
+          return runOf(row);
         }));
       },
       createInline: async ({ agent, revision, run, launch }) => {
-        const insert = `INSERT INTO runs (id, agent_id, revision_id, state, epoch, labels, disk, started_at) VALUES (?, ?, ?, 'queued', 0, ?, ?, ?) RETURNING ${RUN_COLUMNS}`;
         const made = await db.transaction(async (tx) => {
           const at = now();
           // Hold the external reference, so two first uses of the same expert serialize (SQLite's one writer already does).
@@ -1880,12 +1880,14 @@ class SqliteStore implements Store {
             await tx.run("UPDATE agents SET current_revision = ?, name = ?, description = ? WHERE id = ?", revisionId, agent.name, agent.description ?? null, mapped.id);
           }
           // The run, its origin and its launch, in the same transaction as the agent and the revision.
-          const row = await tx.get<RunRecord>(insert, run.id, mapped.id, revisionId, labelsColumn(run.labels), launchDiskOf(launch), at);
+          const row = await createRunIn(tx, at, {
+            kind: "inline", id: run.id, agentId: mapped.id, revisionId, labelled: labelsColumn(run.labels), launch,
+          });
           if (run.fetchGroup !== undefined) await tx.run("UPDATE runs SET fetch_group = ? WHERE id = ?", run.fetchGroup, run.id);
           if (run.workspace !== undefined) await tx.run("UPDATE runs SET workspace = ? WHERE id = ?", run.workspace, run.id);
           if (run.origin) await tx.run("INSERT INTO run_origins (key, run_id, fingerprint, created_at) VALUES (?, ?, ?, ?)", run.origin.key, run.id, run.origin.fingerprint ?? null, at);
           await writeLaunch(tx, run.id, launch, at);
-          return runOf(row!);
+          return runOf(row);
         });
         return this.#queued(made);
       },
@@ -3955,22 +3957,13 @@ class SqliteStore implements Store {
         const agent = await tx.get<{ id: string }>("UPDATE agents SET archived_at = archived_at WHERE id = ? AND archived_at IS NULL RETURNING id", run.agentId);
         if (!agent) throw new StoreConstraint("The agent was archived before the history write committed.");
       }
-      // The ended run row, its launch row and its transcript's journal, all in this one transaction (the server's own
-      // writer): a crash between them leaves nothing. The run is created at epoch 0 with no runner, and the journal's fence
-      // passes for that one row, by the rowid its insert returned (the claim fence's inserted-here form).
-      const row = await tx.get<RunRecord & { inserted_rowid: number | null }>(
-        `INSERT INTO runs (id, agent_id, revision_id, state, epoch, cost_usd, metrics, summary, outcome, imported_from, disk, started_at, ended_at)
-          VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING ${this.#db.dialect.insertedRow} AS inserted_rowid, ${RUN_COLUMNS}`,
-        run.id, run.agentId, run.revisionId, state, run.costUsd ?? null,
-        run.metrics === undefined || run.metrics === null ? null : json(run.metrics), run.summary ?? null,
-        run.outcome ?? null, JSON.stringify(run.importedFrom), launchDiskOf(run.launch), run.startedAt, run.endedAt ?? at,
-      );
-      await writeLaunch(tx, run.id, run.launch, at);
-      await new RunStorage(this.#db, { runId: run.id, epoch: 0 }, this.#now).applyIn(tx, run.transcript, row!.inserted_rowid ?? "this-transaction");
-      // Its ledger row, as an end writes one (applyRunPatch), in this same commit.
-      const imported = runOf(row!);
-      if (isFinalRunState(imported.state)) await recordLedger(tx, imported, at);
-      return imported;
+      return createRunIn(tx, at, {
+        kind: "import", run, state,
+        // Apply the transcript under the epoch-zero fence for the row inserted by this transaction.
+        applyTranscript: async (insertedHere) => {
+          await new RunStorage(this.#db, { runId: run.id, epoch: 0 }, this.#now).applyIn(tx, run.transcript, insertedHere);
+        },
+      });
     });
   }
 
