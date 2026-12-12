@@ -13,7 +13,7 @@ import { client, dropSchema, freshSchema, PG_URL, postgresOnly, sqliteOnly } fro
 const { migrationsIn, openPostgresStore, openSqliteStore, SCHEMA_VERSION } = await import("../dist/store/index.js");
 
 test("SQLite: a version 13 store comes to this version at its server's open, never at a runner's: its runs and agents read as not purged", sqliteOnly("the SQLite upgrade"), async (t) => {
-  assert.equal(SCHEMA_VERSION, 19);
+  assert.equal(SCHEMA_VERSION, 20);
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-purge-upgrade-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const file = join(dir, "store.sqlite");

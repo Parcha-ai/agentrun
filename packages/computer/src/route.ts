@@ -11,7 +11,7 @@
 // the table says nothing of it, fast or slow, passing or not. Rows measured from the caller's region rank before the
 // others, since a round trip measured from elsewhere is not the caller's. Pure: no I/O, no clock, no environment.
 import { type CallerImage, callerImageKey } from "./image-spec.js";
-import { configurationOf, imageChoice, imageChoicesOf, type KindCapabilities, type ProviderEntry, selectingImage, servingRefusals, startingImage } from "./kinds.js";
+import { configurationOf, gpuStartingImage, imageChoice, imageChoicesOf, type KindCapabilities, type ProviderEntry, selectingImage, servingRefusals, startingImage } from "./kinds.js";
 import { checkGpu, type GpuSpec, type Isolation } from "./provider.js";
 import type { ComputerSettingKind } from "./setting-kinds.js";
 import { asksSize, SIZED_KINDS, type SizeCatalog, type SizedKind, type SizeFit, type SizeGpu, sizeCatalog, sizeFit } from "./sizes.js";
@@ -261,8 +261,10 @@ export function offerOf(request: OfferRequest, entry: ProviderEntry): { setting?
 		if (refused !== undefined) return { reason: `${entry.label}: ${refused.message}` };
 		// The image and the GPUs together: where the provider makes GPU computers from some images alone (gpu.images, as
 		// its check() reads them: Daytona's GPU snapshot or its default), the one this computer starts from is among them.
+		// One that names no image starts from the provider's GPU image (gpuStartingImage), as serve's spec makes it.
 		const images = configuration.gpu?.images;
-		const image = caller !== undefined ? callerImageKey(caller) : startingImage(entry, configuration, kind);
+		const starting = startingImage(entry, configuration, kind);
+		const image = caller !== undefined ? callerImageKey(caller) : request.image === undefined ? gpuStartingImage(configuration, starting) : starting;
 		if (images !== undefined && image !== undefined && !images.includes(image)) return { reason: `${entry.label}: a GPU computer here starts from ${images.join(" or ")} alone, not ${JSON.stringify(image)}` };
 	}
 	if (request.isolation !== undefined) {

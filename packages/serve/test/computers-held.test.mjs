@@ -827,7 +827,8 @@ test("an image the operator names here (E2B's template, Daytona's snapshot) is o
   assert.deepEqual([auto.provider, auto.image, auto.gpu], ["daytona", { ref: "my-snapshot", id: "my-snapshot" }, null], "the snapshot selects the default configuration");
 
   // Daytona's GPU computers start from its GPU snapshot or its default alone (its check()), and every Daytona computer
-  // here starts from the operator's snapshot: an H100 from it, or from no image named, is no Daytona's.
+  // here without GPUs starts from the operator's snapshot: an H100 asked from that snapshot is no Daytona's, and one
+  // that names no image starts from Daytona's own GPU image, not the operator's snapshot, so Daytona offers it.
   const made = routes.bodies.length;
   const h100 = { type: "H100", count: 1 };
   const alone = 'Daytona: a GPU computer here starts from daytona-gpu or default alone, not "my-snapshot"';
@@ -836,13 +837,9 @@ test("an image the operator names here (E2B's template, Daytona's snapshot) is o
     assert.equal(error.extra.details.skipped.find((one) => one.provider === "daytona").reason, alone);
     return true;
   });
-  await assert.rejects(routes.route("startHeldComputer", { body: { kind: "sandbox", provider: "daytona", needs: { gpu: h100 } } }), (error) => {
-    assert.equal(error.code, "computer_unavailable");
-    assert.equal(error.message, `daytona can't give a sandbox computer with 1 H100: ${alone}`);
-    return true;
-  });
-  assert.equal(routes.bodies.length, made, "no run made for either");
-  assert.deepEqual((await ask({ kind: "sandbox", gpu_type: "H100", gpu_count: "1" })).picks.map((one) => one.provider), ["modal"]);
+  assert.equal(routes.bodies.length, made, "no run made for it");
+  const gpuPick = await ask({ kind: "sandbox", gpu_type: "H100", gpu_count: "1" });
+  assert.deepEqual(gpuPick.picks.map((one) => one.provider).sort(), ["daytona", "modal"], JSON.stringify(gpuPick));
 
   // On the descriptors alone no provider names it: each that takes its caller's images by name takes it as the caller's
   // own (E2B's template, Daytona's snapshot, Modal's registry pull), and a run names it in its setting as asked.

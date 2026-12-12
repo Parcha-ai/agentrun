@@ -57,3 +57,23 @@ export function decodeRunLife(row: Evidence | (Evidence & Claim), kind: string, 
     storedFinal: isFinalRunState(row.state),
   };
 }
+
+/** Notifications see the run before its revision. A local workflow stop also passes
+ *  this check. Only the view can say whether to tell a wait. */
+export function isStopCandidate(row: Evidence): boolean {
+  return row.state === PERSON_STOP.state && row.outcome === PERSON_STOP.outcome && row.importedFrom === null;
+}
+
+/** The columns already read under the browser wait's run lock. */
+export type BrowserWaitRow = Pick<RunRow, "state" | "outcome"> & {
+  imported_from: string | null;
+  kind: string;
+};
+
+/** A local agentic turn can stand at a person's stop. The caller also checks for
+ *  an unrefused cancel when the row alone leaves the wait open. */
+export function endsBrowserWait(row: BrowserWaitRow): boolean {
+  if (row.state !== PERSON_STOP.state) return isFinalRunState(row.state);
+  const importedFrom = row.imported_from === null ? null : JSON.parse(row.imported_from);
+  return decodeRunLife({ state: row.state, outcome: row.outcome, importedFrom }, row.kind).tag !== "idle";
+}

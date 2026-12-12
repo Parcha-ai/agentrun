@@ -320,6 +320,8 @@ export interface GooseProvider {
   auth?: "x-api-key" | "bearer";
   /** Headers sent with every model request (a gateway's spend tags): Goose can neither set nor override them. */
   headers?: Readonly<Record<string, string>>;
+  /** The upstream is a LiteLLM gateway, as the host's configuration says (ModelProxyOptions.gateway). */
+  gateway?: "litellm";
 }
 
 export interface GooseProxyOptions {
@@ -349,6 +351,7 @@ export function gooseProxy(options: GooseProxyOptions): AcpProxy {
       credential: async () => (await options.provider.credential()) ?? "",
       ...(options.price ? { price: options.price } : {}),
       ...(options.provider.headers ? { headers: options.provider.headers } : {}),
+      ...(options.provider.gateway ? { gateway: options.provider.gateway } : {}),
       ...(options.log ? { log: options.log } : {}),
       ...(options.fetch ? { fetch: options.fetch } : {}),
       onFiltered: (message) => session.halt(new Error(message)),

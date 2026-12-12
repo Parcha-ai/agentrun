@@ -1,0 +1,306 @@
+// Public responses that must survive a change to server startup or dispatch.
+// Review any intentional change against the actual HTTP bytes. A parsed
+// object alone would miss a change in field order or whitespace.
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { request } from "node:http";
+import { buffer } from "node:stream/consumers";
+import { test } from "node:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { commitWrites } from "@earendil-works/pi-durable/testing";
+import { PRE_ROUTES } from "../dist/pre-routes.js";
+import { ROUTES } from "../dist/server.js";
+import { answerFlow, serve } from "./support.mjs";
+
+const host = "127.0.0.1:7340";
+const now = Date.UTC(2026, 6, 1);
+const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
+
+// No runner races these reads. One run awaits an approval, the other
+// has a live claim held throughout the workflow graph read.
+async function seed(store) {
+  await store.agents.create(
+    { id: "agent-1", name: "First agent" },
+    { id: "rev-1", kind: "agentic", body: { instructions: "Answer." } },
+  );
+  await store.runs.create(
+    { id: "run-1", agentId: "agent-1", revisionId: "rev-1" },
+    { body: { input: { message: "Fetch it." }, title: "One moment", place: { mode: "runner" } } },
+  );
+  const claim = await store.claim("run-1", "runner-a", { leaseMs: 60_000 });
+  const journal = store.journal(claim);
+  const user = {
+    id: await journal.mintId(),
+    conversationId: 1,
+    kind: "pi.user",
+    model: [{ role: "user", content: "Fetch it.", timestamp: now }],
+  };
+  const call = {
+    id: await journal.mintId(),
+    conversationId: 1,
+    kind: "pi.assistant",
+    model: [{
+      role: "assistant",
+      stopReason: "tool_use",
+      content: [{ type: "toolCall", id: "c1", name: "web_fetch", arguments: { url: "https://example.test" } }],
+      usage: { cost: { total: 0 } },
+      timestamp: now,
+    }],
+  };
+  const ask = {
+    id: await journal.mintId(),
+    conversationId: 1,
+    kind: "agentrun.ask",
+    data: {
+      callId: "c1",
+      tool: "web_fetch",
+      args: { url: "https://example.test" },
+      requestedAt: new Date(now).toISOString(),
+      price: 0.02,
+    },
+  };
+  await commitWrites(journal, [
+    { type: "conversation", value: { id: 1 } },
+    { type: "entry", value: user },
+    { type: "entry", value: call },
+    { type: "entry", value: ask },
+  ], BACKGROUND_CONTEXT);
+  await store.release(claim);
+
+  await store.agents.create(
+    { id: "agent-2", name: "Workflow" },
+    { id: "rev-2", kind: "workflow", body: { workflow: answerFlow() } },
+  );
+  await store.runs.create(
+    { id: "run-2", agentId: "agent-2", revisionId: "rev-2" },
+    { body: { input: { question: "Six times seven?" } } },
+  );
+  const held = await store.claim("run-2", "runner-b", { leaseMs: 60_000 });
+  assert.equal(held.runId, "run-2");
+}
+
+// Use the server's ephemeral loopback socket. The public Host determines
+// both the links in a run and the owner cookie name in the served document.
+function read(server, path, authenticated, method) {
+  const headers = { host, "x-request-id": "extraction-1" };
+  if (authenticated) headers.authorization = `Bearer ${server.token}`;
+  return new Promise((resolve, reject) => {
+    request(server.baseUrl + path, { method, headers, agent: false }, (res) => {
+      buffer(res).then((body) => resolve({ status: res.statusCode, headers: res.headers, body }), reject);
+    }).on("error", reject).end();
+  });
+}
+
+test("dispatch keeps the order and match conditions of every route", () => {
+  const routes = ROUTES.map(({ method, pattern, name, capability, raw }) => [
+    method, pattern.source, pattern.flags, name, capability, raw,
+  ]);
+  assert.equal(routes.length, 266);
+  assert.equal(digest(JSON.stringify(routes)), "b774517911712aef089548692d5f82ea030cd801ce4d46550e6c9e78371dc944");
+});
+
+test("the handlers ahead of dispatch keep their precedence and paths", () => {
+  assert.deepEqual(PRE_ROUTES, [
+    { name: "share", paths: ["/r/{...path}"] },
+    { name: "owner", paths: ["/v2/setup", "/v2/setup/import", "/v2/setup/code", "/v2/auth/{...path}"] },
+    { name: "mcp", paths: ["/v2/mcp"] },
+    { name: "llms", paths: ["/llms.txt"] },
+    { name: "skill", paths: ["/skills/agentrun-serve/SKILL.md", "/skills/agentrun-create/{...path}"] },
+    { name: "page", paths: ["/", "/assets/{...path}", "/artifact-frame.html", "/console", "/console/", "/setup", "/sign-in", "/share/{...path}"] },
+    { name: "observations", paths: ["/api/v2/control", "/api/v2/control/{...path}"] },
+    { name: "fileContent", paths: ["/v2/files/{file_id}/content"] },
+    { name: "live", paths: ["/v2/runs/{run_id}/computer/live/{...path}", "/v2/runs/{run_id}/browser/live/{...path}"] },
+  ]);
+});
+
+// Compare bytes before parsing. Each check also names the part of the
+// response a client depends on, so a digest failure can be investigated
+// by replaying one named request with the fixed inputs above.
+async function response(server, path, status, { authenticated = true, method = "GET" } = {}) {
+  const { status: actual, headers, body } = await read(server, path, authenticated, method);
+  assert.equal(actual, status, path);
+  // Exclude the transport headers added by Node and its wall-clock Date.
+  const { date, connection, "transfer-encoding": encoding, ...application } = headers;
+  assert.deepEqual(application, {
+    "x-request-id": "extraction-1",
+    "content-type": "application/json",
+    "cache-control": "no-store",
+    "x-content-type-options": "nosniff",
+    ...(status === 401 ? { "www-authenticate": "Bearer" } : {}),
+  }, path);
+  return body;
+}
+
+async function page(server, path, sha256) {
+  const bytes = await response(server, path, 200);
+  assert.equal(digest(bytes), sha256, path);
+  return JSON.parse(bytes);
+}
+
+async function refusal(server, path, status, code, message, authenticated = true) {
+  const bytes = await response(server, path, status, { authenticated });
+  const error = { code, message, retryable: false, request_id: "extraction-1" };
+  assert.equal(bytes.toString(), JSON.stringify({ error }), path);
+}
+
+async function checkRuns(server) {
+  const waiting = await page(server, "/runs/run-1", "8fbec372da4396d8cb37395d9954a6db2ea347822e23065e145b5d7a2ffcdd86");
+  assert.equal(waiting.state, "waiting");
+  assert.equal(waiting.pending.kind, "approval");
+  assert.equal(waiting.pending.call_id, "c1");
+  assert.equal(waiting.console_url, "http://127.0.0.1:7340/#/runs/run-1");
+
+  const working = await page(server, "/runs/run-2", "0b5fad149ca9cb2fe7bde53a13c88150b295cae800ad2296679d85639e638342");
+  assert.equal(working.status, "working");
+  assert.equal(working.ended_at, null);
+  assert.equal(working.kind, "workflow");
+
+  const first = await page(server, "/runs?limit=1", "16850ffca5d98a8a8ded6ee06abd1fe00cf623c76963a59638d09f9064f8962b");
+  assert.deepEqual(first.runs.map((row) => row.run_id), ["run-2"]);
+  assert.equal(first.next_cursor, "MQ");
+
+  // All three routes below should return the same last page, byte for byte.
+  const lastPage = "dcc78a1d26a3f461217851f82fd607f22be208dff9a4c88349319b60f3cb8ec3";
+  for (const path of [
+    "/runs?limit=1&cursor=MQ",
+    "/runs?agent=agent-1&revision=rev-1",
+    "/agents/agent-1/runs",
+  ]) {
+    const last = await page(server, path, lastPage);
+    assert.deepEqual(last.runs.map((row) => row.run_id), ["run-1"], path);
+    assert.equal(last.next_cursor, null, path);
+  }
+
+  const emptyWindow = "/runs?source=live&from=2026-07-01T00:00:00Z&to=2026-07-01T00:00:00Z";
+  const empty = await response(server, emptyWindow, 200);
+  assert.equal(empty.toString(), '{"runs":[],"next_cursor":null}');
+
+  const usage = await page(server, "/runs/run-1/usage", "9a45e8433bc587099ea2e496067011427ca0e335b514edd420a85f41e18898d9");
+  assert.equal(usage.reason, "running");
+  assert.equal(usage.total, null);
+  assert.equal(usage.lines, null);
+}
+
+async function checkTimeline(server) {
+  // The server numbers changes from its start time. Follow the actual
+  // cursor while checking the literal value on each page, including the
+  // gap between the last row's change and the page's state watermark.
+  const pages = [
+    ["user_message", 1782864000000002, "27c19535d83ed0c0ce741b61435ff8a72c84eb31564d073a5f9c281f05610a7a"],
+    ["tool_use", 1782864000000003, "949f4100c77478f09443ef96c90330a76ae9f6c5dd8d7273e8d5096a583459bd"],
+    ["tool_approval_requested", 1782864000000004, "4623193acd790e4fd4809fa1137053907c92379b5563424af54e37577e0042f2"],
+    ["usage", 1782864000000006, "729dadc9bece9b13ed14e45732436202c00ca2b7c0a582d89b6171a4183d44d7"],
+  ];
+  let after = "";
+  for (const [index, [kind, next, hash]] of pages.entries()) {
+    const path = `/runs/run-1/timeline?limit=1${after}`;
+    const current = await page(server, path, hash);
+    assert.deepEqual(current.rows.map((row) => row.kind), [kind], path);
+    assert.equal(current.next_after, next, path);
+    assert.equal(current.reset, index === 0, path);
+    assert.equal(current.has_more, index < pages.length - 1, path);
+    after = `&after=${current.next_after}`;
+  }
+
+  const caughtUp = await page(
+    server, `/runs/run-1/timeline?limit=1${after}`,
+    "88ee379799aae5415feb28837fb920aa8f93eb96cc16aebab49a88111234ef52",
+  );
+  assert.deepEqual(caughtUp.rows, []);
+  assert.equal(caughtUp.unchanged, true);
+  assert.equal(caughtUp.has_more, false);
+  assert.equal(caughtUp.poll_after_ms, 1000);
+
+  const reset = await page(server, "/runs/run-1/timeline?after=99", "2c4a06d29b93a628e257f7409ee2a6d7f34ddf273adca7aa47a112457ac4a969");
+  assert.equal(reset.reset, true);
+  assert.deepEqual(reset.rows.map((row) => row.kind), pages.map(([kind]) => kind));
+
+  const whole = await page(server, "/runs/run-1/timeline?calls=whole", "ac2702bcb2c7857c2587b89da5437b8c25b2732a30d60e70f394b1da02549a57");
+  assert.equal(whole.reset, true);
+  assert.equal(Object.hasOwn(reset.rows[1], "tool_input"), false);
+  assert.deepEqual(whole.rows[1].tool_input, { url: "https://example.test" });
+  assert.equal(whole.next_after, 1782864000000012);
+}
+
+async function checkHead(server, restricted) {
+  // HEAD follows GET's route matching, including authentication, profile
+  // exclusions and errors. None of these replies should carry a body.
+  for (const [path, status, authenticated] of [
+    ["/runs/run-1", 200, true],
+    ["/runs?limit=1", 200, true],
+    ["/runs/missing", 404, true],
+    ["/runs/run-1", 401, false],
+    ["/openapi.json", restricted ? 404 : 200, false],
+    ["/runs/run-2/graph", restricted ? 404 : 200, true],
+  ]) {
+    const body = await response(server, path, status, { method: "HEAD", authenticated });
+    assert.equal(body.length, 0, path);
+  }
+}
+
+async function checkRefusals(server) {
+  for (const path of ["/runs", "/runs/run-1"]) {
+    await refusal(server, path, 401, "unauthenticated",
+      "this route needs Authorization: Bearer <the token in the data directory>", false);
+  }
+  await refusal(server, "/runs/missing", 404, "not_found", "no run missing");
+
+  for (const [path, message] of [
+    ["/runs?limit=0", "limit is an integer from 1 to 100"],
+    ["/runs?archived=x", "archived is true or false"],
+    ["/runs/run-1/timeline?limit=0", "limit is an integer from 1 to 500"],
+    ["/runs?model=x&model=y", "model is one model as a run's metrics name it (provider/model); once"],
+    ["/runs?source=live&source=live", "source is one source's name (claude-code, codex, ...), or live; once"],
+    ["/runs?from=invalid", "from is one RFC 3339 date-time with its zone (2026-11-01T00:00:00Z, or an offset such as +01:00), to the millisecond; once"],
+  ]) {
+    await refusal(server, path, 400, "bad_request", message);
+  }
+}
+
+test("the served contract and run reads stay stable with accounts and in API-only mode", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now });
+  const accounts = await serve(t, { runner: false, accounts: true, openSetup: true });
+
+  // Capture the first start. Another call to openapiDocument in this process
+  // currently appends default_place again to the shared places.required.
+  const document = await response(accounts, "/openapi.json", 200, { authenticated: false });
+  assert.equal(document.length, 2_009_213);
+  assert.equal(digest(document), "4b718e7c95edff20df7f2d75aa5ee46bb69de4a0e0a9ad0c3886a7913857ee71");
+  const { schemas, securitySchemes } = JSON.parse(document).components;
+  assert.equal(securitySchemes.ownerSession.name, "agentrun-7340-session");
+  assert.deepEqual(schemas.Capabilities.properties.places.required, ["modes", "boxes", "allow", "default_place"]);
+
+  // Start both servers before reading either timeline. A ChangeClock
+  // starts above the last change that any server in this process issued.
+  const apiOnly = await serve(t, { runner: false, apiOnly: true });
+  for (const [profile, server] of [["accounts", accounts], ["API-only", apiOnly]]) {
+    await seed(server.store);
+    await t.test(`${profile} checks the same routes and credentials for HEAD`, () => checkHead(server, server === apiOnly));
+    await t.test(`${profile} reads the held and waiting runs and both list pages`, () => checkRuns(server));
+    await t.test(`${profile} follows the timeline and resets an old cursor`, () => checkTimeline(server));
+    await t.test(`${profile} refuses anonymous reads and invalid filters`, () => checkRefusals(server));
+  }
+
+  await t.test("accounts serves the owner session and the held workflow graph", async () => {
+    const session = await response(accounts, "/auth/session", 200, { authenticated: false });
+    assert.equal(session.toString(),
+      '{"accounts":true,"password_set":false,"signed_in":false,"secrets_writable":false,"secrets_reason":"sign_in","setup_code":false}');
+
+    const graph = await page(accounts, "/runs/run-2/graph", "8fd287bf653750a7898fb68093e1875c15b143c608c2e1be55fa89f3e01502e8");
+    assert.equal(graph.run.id, "run-2");
+    assert.equal(graph.run.status, "working");
+    assert.equal(graph.run.endedAt, null);
+    assert.equal(graph.nodes["/root/steps/0"].status, "pending");
+    assert.deepEqual(graph.effects, []);
+    assert.deepEqual(graph.decisions, []);
+    await refusal(accounts, "/runs/run-1/graph", 404, "not_found",
+      "the run run-1 is an agentic run; only a workflow run has a graph");
+  });
+
+  await t.test("API-only refuses the document, owner session and graph before their handlers", async () => {
+    for (const path of ["/openapi.json", "/auth/session", "/runs/run-1/graph", "/runs/run-2/graph"]) {
+      await refusal(apiOnly, path, 404, "not_found",
+        `this server serves the run API only (AGENTRUN_API_ONLY=1): /v2${path} is not served here`, path.startsWith("/runs/"));
+    }
+  });
+});

@@ -534,6 +534,19 @@ test("registryHere: Daytona mounts Archil only where DAYTONA_ARCHIL_EGRESS has a
   }
 });
 
+test("a Daytona GPU setting that names the operator's box snapshot is refused in the router's words; one that names no image, or Daytona's GPU snapshot, is taken", async () => {
+  const { PROVIDERS: REAL, SETTING_KINDS, servingRefusals } = await import("@parcha/agentrun-computer");
+  const { registryHere, resolveComputer: resolveHere } = await import("../dist/workspace/index.js");
+  const registry = await registryHere({ SETTING_KINDS, PROVIDERS: REAL, servingRefusals }, async (name) => ({ AGENTRUN_DAYTONA_SNAPSHOT: "my-snapshot" })[name]);
+  const side = { keysOf: async () => ({ DAYTONA_API_KEY: "fake-test-key" }), launch: async () => assert.fail("nothing starts") };
+  const h100 = { type: "H100", count: 1 };
+  const named = await resolveHere({ kind: "sandbox", provider: "daytona", image: "my-snapshot", gpu: h100 }, 2, registry, side);
+  assert.equal(named.refused, `A Daytona sandbox can't have this agent's GPUs: a GPU computer here starts from daytona-gpu or default alone, not "my-snapshot". Change the image or the provider for this agent's computer in Settings → Computers.`);
+  for (const setting of [{ kind: "sandbox", provider: "daytona", gpu: h100 }, { kind: "sandbox", provider: "daytona", image: "daytona-gpu", gpu: h100 }]) {
+    assert.equal((await resolveHere(setting, 2, registry, side)).refused, undefined, JSON.stringify(setting));
+  }
+});
+
 test("registryHere: with AGENTRUN_E2B_TEMPLATE set, an E2B computer.image that names that template is taken, as one that names none; another name is the caller's own template, whose sandbox syncs the run's folder (no Archil client in it); unset, the name is the caller's own too", async () => {
   const { PROVIDERS: REAL, SETTING_KINDS, servingRefusals } = await import("@parcha/agentrun-computer");
   const { registryHere, resolveComputer: resolveHere, runShellOf: shellOf } = await import("../dist/workspace/index.js");

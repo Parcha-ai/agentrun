@@ -63,6 +63,7 @@ class Registration(Envelope):
 
 
 class Heartbeat(Envelope):
+    usage_scope: Annotated[str, Field(min_length=1, max_length=256)] | None = None
     connector_id: Identifier
     selections_revision: int = Field(ge=1)
     selections: list[Selection] = Field(max_length=MAX_SELECTIONS)

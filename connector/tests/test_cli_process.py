@@ -211,7 +211,7 @@ class Peer:
     def respond(self, method, path, body, headers=None):
         if self.truncated_response and path.endswith(self.truncated_response[0]) and self.truncated_response[1] != 200:
             return self.truncated_response[1], {"detail": {"code": "test_refusal"}}
-        if path.endswith("/connectors/capabilities"):
+        if path.partition("?")[0].endswith("/connectors/capabilities"):
             return (200, self.telemetry_capabilities) if self.telemetry_available else (404, {})
         if self.malformed_response and path.endswith(self.malformed_response[0]):
             return 200, self.malformed_response[1]
@@ -958,6 +958,41 @@ class CliProcessTests(unittest.TestCase):
             if file.is_file():
                 self.assertNotIn(b"broad-secret-never-retain", file.read_bytes())
         self.assertNotIn("narrow-connector-test", result.stdout + status.stdout)
+
+    def test_fresh_interactive_enrollment_uses_device_sign_in_or_the_legacy_key_prompt(self):
+        # A fresh CLI already knows its destination. No owner key or device-auth flag should be needed.
+        for flow in ("device", "legacy", "legacy_v2_503", "denied"):
+            with self.subTest(flow=flow):
+                peer = self.device_peer()
+                if flow == "legacy":
+                    peer.auth_responses["/api/v2/control/auth/device"] = (404, {})
+                elif flow == "legacy_v2_503":
+                    peer.auth_responses["/api/v2/control/auth/device"] = (
+                        503, {"error": {"code": "device_authorization_unavailable", "message": "disabled"}},
+                    )
+                elif flow == "denied":
+                    peer.token_responses = [(400, {"error": "access_denied"})]
+                terminal = TerminalProcess([sys.executable, "-I", "-m", "agentrun_connector", "connect",
+                                            "--origin", peer.origin, "--workspace-id", "personal:test",
+                                            "--no-start", "--state-dir", str(self.state_dir)], self.env)
+                self.addCleanup(terminal.close)
+                if flow in ("legacy", "legacy_v2_503"):
+                    terminal.expect("API key for")
+                    terminal.send("fixture-legacy-credential\n")
+                else:
+                    terminal.expect("ABCD-EFGH")
+                if flow == "denied":
+                    terminal.expect("device_authorization_denied")
+                    self.assertEqual(terminal.process.wait(timeout=5), 1)
+                    self.assertFalse(any(path.endswith("/identity") for _, path, *_ in peer.requests))
+                    self.assertNotIn("API key for", terminal.output)
+                else:
+                    terminal.expect("Use this destination workspace?")
+                    terminal.send("n\n")
+                    terminal.expect("cancelled")
+                    self.assertEqual(terminal.process.wait(timeout=5), 0)
+                self.assertFalse(any(path.endswith("/connectors") and method == "POST" for method, path, *_ in peer.requests))
+                self.assertEqual(sum(path.endswith("/auth/device") for _, path, *_ in peer.requests), 1)
 
     def test_device_auth_enrolls_headlessly_and_retains_only_the_connector_credential(self):
         # New auth boundary: a device grant must enroll without a pasted API key or persisted provider token.
