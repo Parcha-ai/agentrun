@@ -135,13 +135,14 @@ import { durationMs, logLine, requestLevel } from "./print.js";
 import { stepMarks, stepNow } from "./step-marks.js";
 import { type RunMoment, type State, type Status } from "./run-view.js";
 import { cursorOf, limitOf, nextCursor } from "./routes/pagination.js";
+import { runCommandRoutes } from "./routes/run-commands.js";
 import { runListRoutes } from "./routes/run-list.js";
 import { archivedParam, type ReadSources, runReadRoutes } from "./routes/run-read.js";
 import { MAX_WAIT_MS, PAGE_ROWS, runTimelineRoute } from "./routes/run-timeline.js";
 import { usageRoute } from "./routes/usage.js";
 import { harnessBehind, keepPresence, messageFieldsKnown, offersRunnersRun, type Presence, refusedEnd, refuseRunToolDeniesWhileEarlierRunner, runnersRefused, runToolDeniesKnown } from "./runner/presence.js";
 import { openRoundsOf } from "./learning-rounds.js";
-import { approve, archiveRun, cancel, idempotencyMismatch, message, MESSAGE_MODES, type MessageMode, modeNotExpected, modeOf, takesAs, pause as pauseRunOverStore, prepareLaunch, raiseBudgets, raiseCap, resume as resumeRunOverStore, RUN_ID_RESERVATION_STALE_MS, runExists, type StartDeps, type StartedRun, startInline, type StartOptions, startRun, stop as stopRunOverStore } from "./runs-over-store.js";
+import { approve, archiveRun, cancel, idempotencyMismatch, message, MESSAGE_MODES, type MessageMode, modeNotExpected, modeOf, takesAs, prepareLaunch, raiseBudgets, raiseCap, RUN_ID_RESERVATION_STALE_MS, runExists, type StartDeps, type StartedRun, startInline, type StartOptions, startRun } from "./runs-over-store.js";
 import { capOfBody, ceilingIssues, type KnownProviders, limitsBody, limitsIssues } from "./run-limits.js";
 import { warnSchemaUnread } from "./store-schema-warning.js";
 import { factsOverStore, lookingBackEnd, momentOverStore, summaryOverStore, timelineOverStore, type ViewDeps, viewOverStore, withheldOverStore } from "./store-view.js";
@@ -5750,6 +5751,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const { listRuns, listAllRuns } = runListRoutes({
     store, ctx, lister, viewDepsFor, serverSecrets, scopeOf, needAgent, linkOrigin, send,
   });
+  const runCommands = runCommandRoutes({
+    store, needRun, runStatusState, idempotent, send,
+    readView: (req, id) => viewOverStore(store, id, runReadDepsFor(linkOrigin(req))),
+  });
 
   // ---- files ----------------------------------------------------------------------------------------------------------
 
@@ -6854,12 +6859,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         res.writeHead(204, { "cache-control": "no-store", "x-content-type-options": "nosniff" });
         return void res.end();
       }
-      case "stopRun": {
-        const run = await needRun(id);
-        const stopped = await stopRunOverStore(store, run);
-        const { status, state } = await runStatusState(run.id);
-        return send(res, 200, { run_id: run.id, stopped, status, state });
-      }
+      case "stopRun":
+        return await runCommands.stop(res, id);
       case "cancelRun": {
         const run = await needRun(id);
         const requested = await cancel(store, run);
@@ -6928,11 +6929,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         return send(res, 200, { ...kept, workflow: kept.workflow === null ? null : shown ? shown.name(kept.workflow) : REDACTED });
       }
       case "archiveRun":
-      case "unarchiveRun": {
-        const run = await needRun(id);
-        await archiveRun(store, run.id, found.name === "archiveRun");
-        return send(res, 200, await viewOverStore(store, run.id, runReadDepsFor(linkOrigin(req))));
-      }
+      case "unarchiveRun":
+        return await runCommands.archive(req, res, id, found.name);
       case "getRunBrowser":
       case "getRunComputer": {
         // One read for both families, over the one store: the computer family's answer, and the browser's own in its base
@@ -7341,24 +7339,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // Timeline is; a run withheld is refused (403), as its graph is.
         return send(res, 200, await servedRunTrace(servedTimelineDeps, store, id, ctx));
       case "pauseRun":
-      case "resumeRun": {
-        // A workflow run's pause or resume is a command its runner reads and applies (runs-over-store.pauseOrResume): an
-        // agentic run has none (501, its turn is stopped instead), an ended or cancelling one takes none (409). The route
-        // adds the run's status from its view.
-        // Under an Idempotency-Key a retry answers as the first did and writes no second command: a resume retried after a
-        // newer pause would otherwise undo that pause, and a pause retried after a newer resume would undo that resume. The
-        // routes take no body, so the key's fingerprint is its path alone.
-        const run = await needRun(id);
-        const verb = found.name === "pauseRun" ? "pause" : "resume";
-        // The key's origin is kept on the command itself (runs-over-store.pauseOrResume): a retry after a restart lost the
-        // kept answer, or one sent to another server on the store, finds it there and writes nothing.
-        const answer = await idempotent(req, `/runs/${run.id}/${verb}`, {}, async (origin) => {
-          const { paused, replayed } = await (verb === "pause" ? pauseRunOverStore : resumeRunOverStore)(store, run, origin?.key);
-          const { status } = await runStatusState(run.id);
-          return { status: 200, body: { run_id: run.id, paused, status }, ...(replayed ? { headers: { "idempotent-replayed": "true" } } : {}) };
-        });
-        return send(res, answer.status, answer.body, answer.headers);
-      }
+      case "resumeRun":
+        return await runCommands.pauseOrResume(req, res, id, found.name);
       case "readRunFile": {
         await needRun(id);
         // One of a run's files through the server's read-only Workspace, streamed as the file route streams it; a withheld
