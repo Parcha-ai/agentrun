@@ -253,6 +253,7 @@ test("a hold let go a moment after the batch's run ends: the next line is sent a
   assert.equal(out.code, 0, out.err);
   assert.ok(seen.held >= 1, "line 2's first start came while line 1's hold was still held");
   assert.doesNotMatch(out.err, /insufficient_credits/, "the refusal while the hold clears is not the line's");
+  assert.match(out.err, /^Line 2: the workspace's balance still reads as held, and a run of this batch ended \d+ s ago/m);
   assert.deepEqual(seen.starts.filter((s) => s.agent === "mapper").map((s) => s.labels["team-line"]), ["1", "2"]);
 });
 

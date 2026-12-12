@@ -150,9 +150,12 @@ function lineClient(cli, target, io, prefix) {
  *  `details.held_elsewhere`: "it frees when that run ends"): the workspace holds no more runs at once. */
 const heldElsewhere = (refusal) => refusal?.status === 402 && refusal.error?.details?.held_elsewhere === true;
 /** How long after a run of the batch ended its hold may still be read as held: the server lets it go once the run's
- *  spend is settled, a moment after its end. A start refused as held within this of a run of ours ending is sent
- *  again (same key) until the hold is let go; past it, the balance is held by runs outside the batch. */
-const HOLD_RELEASE_MS = 30_000;
+ *  spend is settled, after its end (on staging, up to 2 minutes after a run that failed before it ran). A start
+ *  refused as held within this of a run of ours ending is sent again (same key) until the hold is let go; past it,
+ *  the balance is held by runs outside the batch. */
+const HOLD_RELEASE_MS = 180_000;
+/** The line said while a start waits for a hold of the batch to be let go. */
+const holdWait = (ended, wait) => `the workspace's balance still reads as held, and a run of this batch ended ${Math.round((Date.now() - ended.at) / 1000)} s ago (its hold is let go a moment after its end); sending the start again in ${wait / 1000} s with the same key.\n`;
 
 /** The reducer's client: its words go to `io` as they come, but a start refused as held while a run of the batch's hold
  *  may still be let go (heldElsewhere within HOLD_RELEASE_MS of `ended.at`) says nothing and sets `kept.again`: the
@@ -188,7 +191,9 @@ async function startOne(cli, target, io, agent, body, key, timeout, prefix, othe
           return { again: true };
         }
         if (ended && Date.now() - ended.at < HOLD_RELEASE_MS) {
-          await pause(backoff(tries));
+          const wait = backoff(tries);
+          io.stderr.write(`${prefix}${holdWait(ended, wait)}`);
+          await pause(wait);
           continue;
         }
       }
@@ -393,7 +398,9 @@ export const TEAM_RUN = {
       code = values.wait ? await cli.startAndWait({ ...client, ...print }, req, values.reduce, timeout) : await cli.keyedStart(client, req);
       if (!kept.again) break;
       out = "";
-      await pause(backoff(tries));
+      const wait = backoff(tries);
+      io.stderr.write(`${values.reduce}: ${holdWait(ended, wait)}`);
+      await pause(wait);
     }
     if (!values.json) return code;
     let reduce = run ?? null;
