@@ -36,6 +36,7 @@ export const ENTRIES = {
   "pattern-worker": "serveFile",
   "runner/code-wasm-worker": "serveFile",
   "runner/conformance/child": "serveFile",
+  "runner/renew-keeper-worker": "serveFile",
   "runner/run-child": "serveFile",
   "runner/run-child-oom": "serveFile: a run's process takes it by --import before run-child's chunks (run-child-host.ts childArgv)",
   "runner/run-cut-worker": "serveFile",
