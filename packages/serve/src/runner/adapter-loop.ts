@@ -37,7 +37,7 @@ import { createClaimPhase } from "./loop/claim-phase.js";
 import { createClaimTurn, firstWorkflowIn, type Served, waitForPlacement, workflowAnswer } from "./loop/claim-turn.js";
 import { claimMcpLifetime } from "./loop/claim-mcp.js";
 import { observeTrace } from "./loop/observe.js";
-import { createTurnMessages, deferUntilRunEnd, deliveryRace, steerFailure, type TurnEnd } from "./loop/turn-messages.js";
+import { createTurnMessages, deferUntilRunEnd, deliveryRace, steerFailure, writesCliMessage, type TurnEnd } from "./loop/turn-messages.js";
 import { foldCapRaiseState } from "./cap-raise-state.js";
 
 /** The root entries a claim writes before its turn, whatever the run's turns are (its session's key, a phase row, a
@@ -1348,35 +1348,15 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   /** The `reopen` of a CLI run parked on its question (its turn cut there: no steer reaches its idle session), while it is
    *  set: the person's answer is the claim's turn, and a trigger's message is no answer. */
   let askReopen: { sent?: Promise<void>; placed?: () => void } | undefined;
-  const { rememberIdle, takeIdle, idleTurnOf, turnOfRequest, afterTurn, sendAfterTurn } = createTurnMessages({
+  const { steeredIn, tookNow, steerCli, cliSteerAnswered, rememberIdle, takeIdle, idleTurnOf, turnOfRequest, afterTurn, sendAfterTurn } = createTurnMessages({
     get gate() { return gate; },
     get context() { return context; },
     get cliRecord() { return cliRecord; },
     get session() { return session; },
     get specNow() { return specNow; },
+    get turnsOver() { return turnsOver; },
     flush: () => deps.flush(),
   });
-  /** The request ids of the messages placed as steers into a turn in flight (a harness that steers: pi), in order. pi
-   *  answers one in the turn it steered, or, placed as that turn answered, in a run of its own right after it: the turn's
-   *  end waits on each one's submission (turnOfRequest) before the run may end, so the run never reads completed with a
-   *  message it took still unanswered, and its session is never closed under that answer. */
-  const steeredIn: string[] = [];
-  /** A CLI's steers (a harness whose record the loop keeps, and whose session steers: claude-agent), by request id: the
-   *  model took it (its adapter's message_taken, `takenIds`), then its record entry, the commit its row is taken in
-   *  (`recorded`). The record says where the model read it, after the tool calls in flight, never where it was queued. */
-  const cliSteers = new Map<string, { text: string; origin?: MessageOrigin; recorded: Promise<void> }>();
-  /** The submissions a CLI's adapter said its model took (message_taken), and who waits on one of them. */
-  const takenIds = new Set<string>();
-  const takenWaiters = new Map<string, (() => void)[]>();
-  const modelTook = (id: string): Promise<void> =>
-    takenIds.has(id) ? Promise.resolve() : new Promise<void>((resolve) => takenWaiters.set(id, [...(takenWaiters.get(id) ?? []), resolve]));
-  const tookNow = (ids: readonly string[]): void => {
-    for (const id of ids) {
-      takenIds.add(id);
-      for (const resolve of takenWaiters.get(id) ?? []) resolve();
-      takenWaiters.delete(id);
-    }
-  };
   /** Set once the claim's last turn has ended and nothing more is sent: a message after it waits for the run's end, as one
    *  during the end-of-run turn does. */
   let turnsOver = false;
@@ -1855,7 +1835,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       // that commit too, for a wait in the claim and for a question a reopened run parked on (its journal holds its earlier
       // end, so its claim reads as reopened). Left until the end commit, the answer's turn reads running, held and "Waiting
       // for your reply", and the server tells that ask again.
-      const placedBy = theRecord ? writesEntry(by ? KINDS.input : KINDS.message, (data) => data.requestId === requestId) : writesSubmission(sendId);
+      const placedBy = theRecord ? writesCliMessage(by, requestId) : writesSubmission(sendId);
       const taken = gate.expect(placedBy, { take: [command.id], ...(reopen === waitTurn || endedOnAsk ? { run: { summary: null } } : {}) });
       taken.catch(() => undefined);
       reopen.sent = (async () => {
@@ -1918,45 +1898,6 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     if (!askedLast) steeredIn.push(requestId);
     await taken.catch(() => {});
     return { taken: true };
-  };
-
-  /** A person's message steered into a CLI's turn in flight (claude-agent): its session places it (its harness sends it to the
-   *  CLI at once, which hands it to the model at its next step); once the model took it, the record's steer entry is written
-   *  and the row is taken in that commit (cliSteers). A runner lost before that leaves the row untaken, and the session holds
-   *  the steer under the row's request id: the next claim's steer() of the same row places nothing again, its resumed turn
-   *  carries the steer if the CLI never had it, and the record is written once. Neither lost nor sent twice. */
-  const steerCli = async (theSession: AdapterSession, theRecord: CliRecord, theGate: Gate, commandId: number, text: string, requestId: string, origin?: MessageOrigin): Promise<CommandOutcome> => {
-    if (turnsOver) return deferUntilRunEnd();
-    const taken = theGate.expect(writesEntry(origin ? KINDS.input : KINDS.message, (data) => data.requestId === requestId), { take: [commandId] });
-    taken.catch(() => undefined);
-    // Waited on before it is placed: the model may take it before steer() resolves.
-    const took = modelTook(requestId);
-    try {
-      await theSession.steer!(text, requestId, "steer", origin ? { origin } : undefined);
-    } catch (error) {
-      return steerFailure(theGate, error);
-    }
-    await specNow?.hooks?.afterSteerPlaced?.();
-    const recorded = took.then(() => theRecord.steered(text, requestId, origin));
-    recorded.catch(() => undefined);
-    cliSteers.set(requestId, { text, ...(origin ? { origin } : {}), recorded });
-    // Placed in the turn in flight: the turn's end waits for it to be answered (steeredIn), never ending the run first.
-    steeredIn.push(requestId);
-    return { taken: true };
-  };
-
-  /** The end of the turn that answers a CLI's steer (steerCli): the turn in flight, or the next one its session started for
-   *  it. One the turn that ended never took (it ended as the steer was placed) is placed again, which writes nothing twice
-   *  and starts the session's next turn. A turn that ends without the model taking it is that end: its row stays untaken. */
-  const cliSteerAnswered = async (theSession: AdapterSession, requestId: string): Promise<TurnEnd> => {
-    const steer = cliSteers.get(requestId);
-    if (!steer) return theSession.turnEnd();
-    if (!takenIds.has(requestId)) await theSession.steer!(steer.text, requestId, "steer", steer.origin ? { origin: steer.origin } : undefined);
-    const end = await Promise.race([steer.recorded.then(() => undefined), theSession.turnEnd()]);
-    if (end !== undefined && !takenIds.has(requestId)) return end;
-    await steer.recorded;
-    cliSteers.delete(requestId);
-    return theSession.turnEnd();
   };
 
   /** The output contract's one retry (AdapterRunSpec.outputSchema): the server's message saying why the answer missed the

@@ -30,15 +30,22 @@ export function steerFailure(theGate: Gate, error: unknown): CommandOutcome {
   return { refused: `the steer was not placed: ${(error as Error).message}` };
 }
 
+export function writesCliMessage(origin: MessageOrigin | undefined, requestId: string) {
+  return writesEntry(origin ? KINDS.input : KINDS.message, (data) => data.requestId === requestId);
+}
+
+type SteerRecord = { steered(text: string, requestId: string, origin?: MessageOrigin): Promise<void> };
+
 export function createTurnMessages(live: {
   readonly gate: Gate | undefined;
   readonly context: Context;
+  readonly turnsOver: boolean;
   readonly cliRecord: {
     sending(commandId: number): Promise<boolean>;
     message(text: string, origin?: MessageOrigin): Promise<void>;
   } | undefined;
   readonly session: AdapterSession | undefined;
-  readonly specNow: { readonly hooks?: { afterMessageSent?(): Promise<void> } } | undefined;
+  readonly specNow: { readonly hooks?: { afterMessageSent?(): Promise<void>; afterSteerPlaced?(): Promise<void> } } | undefined;
   flush(): Promise<void>;
 }) {
   /** A person's message placed as a steer while the session was idle and no wait took it (its turn tracked by no one): the
@@ -51,6 +58,67 @@ export function createTurnMessages(live: {
    *  it (sendAfterTurn) (#2174: refused here, a message the API had accepted was lost). Kept across a pass's restart; a row still here
    *  when the claim ends is untaken, so the run's next claim takes it again, or the run's end refuses it in the end's words. */
   const afterTurn: { commandId: number; text: string; requestId: string; origin?: MessageOrigin }[] = [];
+
+  /** The request ids of the messages placed as steers into a turn in flight (a harness that steers: pi), in order. pi
+   *  answers one in the turn it steered, or, placed as that turn answered, in a run of its own right after it: the turn's
+   *  end waits on each one's submission (turnOfRequest) before the run may end, so the run never reads completed with a
+   *  message it took still unanswered, and its session is never closed under that answer. */
+  const steeredIn: string[] = [];
+  /** A CLI's steers (a harness whose record the loop keeps, and whose session steers: claude-agent), by request id: the
+   *  model took it (its adapter's message_taken, `takenIds`), then its record entry, the commit its row is taken in
+   *  (`recorded`). The record says where the model read it, after the tool calls in flight, never where it was queued. */
+  const cliSteers = new Map<string, { text: string; origin?: MessageOrigin; recorded: Promise<void> }>();
+  /** The submissions a CLI's adapter said its model took (message_taken), and who waits on one of them. */
+  const takenIds = new Set<string>();
+  const takenWaiters = new Map<string, (() => void)[]>();
+  const modelTook = (id: string): Promise<void> =>
+    takenIds.has(id) ? Promise.resolve() : new Promise<void>((resolve) => takenWaiters.set(id, [...(takenWaiters.get(id) ?? []), resolve]));
+  const tookNow = (ids: readonly string[]): void => {
+    for (const id of ids) {
+      takenIds.add(id);
+      for (const resolve of takenWaiters.get(id) ?? []) resolve();
+      takenWaiters.delete(id);
+    }
+  };
+
+  /** A person's message steered into a CLI's turn in flight (claude-agent): its session places it (its harness sends it to the
+   *  CLI at once, which hands it to the model at its next step); once the model took it, the record's steer entry is written
+   *  and the row is taken in that commit (cliSteers). A runner lost before that leaves the row untaken, and the session holds
+   *  the steer under the row's request id: the next claim's steer() of the same row places nothing again, its resumed turn
+   *  carries the steer if the CLI never had it, and the record is written once. Neither lost nor sent twice. */
+  const steerCli = async (theSession: AdapterSession, theRecord: SteerRecord, theGate: Gate, commandId: number, text: string, requestId: string, origin?: MessageOrigin): Promise<CommandOutcome> => {
+    if (live.turnsOver) return deferUntilRunEnd();
+    const taken = theGate.expect(writesCliMessage(origin, requestId), { take: [commandId] });
+    taken.catch(() => undefined);
+    // Waited on before it is placed: the model may take it before steer() resolves.
+    const took = modelTook(requestId);
+    try {
+      await theSession.steer!(text, requestId, "steer", origin ? { origin } : undefined);
+    } catch (error) {
+      return steerFailure(theGate, error);
+    }
+    await live.specNow?.hooks?.afterSteerPlaced?.();
+    const recorded = took.then(() => theRecord.steered(text, requestId, origin));
+    recorded.catch(() => undefined);
+    cliSteers.set(requestId, { text, ...(origin ? { origin } : {}), recorded });
+    // Placed in the turn in flight: the turn's end waits for it to be answered (steeredIn), never ending the run first.
+    steeredIn.push(requestId);
+    return { taken: true };
+  };
+
+  /** The end of the turn that answers a CLI's steer (steerCli): the turn in flight, or the next one its session started for
+   *  it. One the turn that ended never took (it ended as the steer was placed) is placed again, which writes nothing twice
+   *  and starts the session's next turn. A turn that ends without the model taking it is that end: its row stays untaken. */
+  const cliSteerAnswered = async (theSession: AdapterSession, requestId: string): Promise<TurnEnd> => {
+    const steer = cliSteers.get(requestId);
+    if (!steer) return theSession.turnEnd();
+    if (!takenIds.has(requestId)) await theSession.steer!(steer.text, requestId, "steer", steer.origin ? { origin: steer.origin } : undefined);
+    const end = await Promise.race([steer.recorded.then(() => undefined), theSession.turnEnd()]);
+    if (end !== undefined && !takenIds.has(requestId)) return end;
+    await steer.recorded;
+    cliSteers.delete(requestId);
+    return theSession.turnEnd();
+  };
 
   function rememberIdle(requestId: string, steering: Promise<void>) {
     idleSteer = { requestId, placed: steering.then(() => true, () => false) };
@@ -120,5 +188,5 @@ export function createTurnMessages(live: {
     return live.session!.turnEnd();
   };
 
-  return { rememberIdle, takeIdle, idleTurnOf, turnOfRequest, afterTurn, sendAfterTurn };
+  return { steeredIn, tookNow, steerCli, cliSteerAnswered, rememberIdle, takeIdle, idleTurnOf, turnOfRequest, afterTurn, sendAfterTurn };
 }
