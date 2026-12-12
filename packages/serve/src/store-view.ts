@@ -434,7 +434,7 @@ export function standsOnPerson(approvals: ReadonlyMap<string, { readonly resolve
  *  before and after it: neither is part of the run's moment, and neither may wait on the snapshot's connection. `since`
  *  is what the run's text was forgotten as before anything was read (servedSince): what the read made of that text is
  *  kept only while it is the same (keptOnce, wholeAnswers), so a read a purge overtook keeps none of it. */
-async function storeRunOf(store: Store, runId: string, deps: ViewDeps, withPauseRequest = false, withRefused = false): Promise<(StoreRun & { readonly shownEnd: Learning | null; readonly since: number }) | undefined> {
+async function storeRunOf(store: Store, runId: string, deps: ViewDeps, withPauseRequest = false, withRefused = false, notReadThrows = false): Promise<(StoreRun & { readonly shownEnd: Learning | null; readonly since: number }) | undefined> {
   const since = servedSince(store);
   // The run's one cut (run-cut.ts): the pointers it was handed read back and every secret this server never shows, so a
   // run whose words could repeat one is cut of it, rows and all, or withheld when this server cannot read back what it
@@ -443,7 +443,9 @@ async function storeRunOf(store: Store, runId: string, deps: ViewDeps, withPause
   // builds again under a cut that grew meanwhile).
   const cutOf = async () => {
     const known = await store.runs.get(runId);
-    return known ? runCutValues(deps, store, runId, { runRow: known, launch: await launchOf(store, runId) }).catch(withheldWhenNotRead) : undefined;
+    const cut = known ? runCutValues(deps, store, runId, { runRow: known, launch: await launchOf(store, runId) }) : undefined;
+    // A read guard (withheldOverStore) keeps CutNotReadYet: its route answers 503 with Retry-After, never a sign-in's 403.
+    return notReadThrows ? cut : cut?.catch(withheldWhenNotRead);
   };
   if (!(await store.runs.get(runId))) return undefined;
   const run = await underCut(async () => (await cutOf()) ?? "unreadable", (cut) =>
@@ -1446,9 +1448,10 @@ export async function timelineOverStore(store: Store, runId: string, deps: ViewD
 /** Whether a run's served output is withheld: this server can't read the browser sign-in it was handed, so nothing it said
  *  is shown (storeRunOf's `unshown`). The run read routes refuse a withheld run's graph, as the file-backed route did; a
  *  run with no such mark, or no such run, is not withheld. Reads anew on each call: a run withheld while its key was missing
- *  is shown once it opens, as the view is. */
+ *  is shown once it opens, as the view is. A cut not read in time throws CutNotReadYet (503, retryable), as the run's
+ *  other reads answer it, never read as withheld here: a guard that said withheld would refuse it as a sign-in's 403. */
 export async function withheldOverStore(store: Store, runId: string, deps: ViewDeps): Promise<boolean> {
-  const run = await storeRunOf(store, runId, deps);
+  const run = await storeRunOf(store, runId, deps, false, false, true);
   return run?.unshown ?? false;
 }
 

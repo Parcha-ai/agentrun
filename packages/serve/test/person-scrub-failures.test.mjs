@@ -11,7 +11,7 @@ import { storeOn } from "./store-helpers.mjs";
 
 const { personClean, personCountOf, personScrubLog, saidOf } = await import("../dist/person-text.js");
 const { CutNotReadYet, runCutValues } = await import("../dist/run-cut.js");
-const { runViewOverStore } = await import("../dist/store-view.js");
+const { runViewOverStore, withheldOverStore } = await import("../dist/store-view.js");
 const { ScrubOverBudget } = await import("../dist/secret-cut.js");
 const { ScrubFailed } = await import("../dist/first-read.js");
 const { servedSince } = await import("../dist/store-reads/journal.js");
@@ -51,6 +51,8 @@ test("a count past the scrub's time budget makes the run's cut not read in time:
   await assert.rejects(runCutValues(deps([]), store, "run-busy"), (error) => error instanceof CutNotReadYet && error.status === 503 && error.headers["retry-after"] === "5" && error.body("r").error.retryable === true);
   const read = await runViewOverStore(store, "run-busy", deps([]));
   assert.equal(read.withheld, true, "the view is served, withheld");
+  // A read guard (file reads, export) keeps it: 503 to read again, never withheld, which its route refuses as a sign-in's 403.
+  await assert.rejects(withheldOverStore(store, "run-busy", deps([])), (error) => error instanceof CutNotReadYet && error.status === 503);
   restore();
   const cut = await runCutValues(deps([]), store, "run-busy");
   assert.ok(cut.values.includes(key), "the next read counts it: nothing failed was kept");

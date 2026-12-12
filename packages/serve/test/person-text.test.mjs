@@ -13,7 +13,7 @@ import { clip } from "@parcha/agentrun-web/server";
 import { forgetPersonText, importedTexts, PERSON_CUT, personClean, personHeldBudget, personKept, personSaid, personSaidBy, personScrubs, personTexts, saidOf, titleHeadHeld } from "../dist/person-text.js";
 import { forgetServedAnswers, servedSince } from "../dist/store-reads/journal.js";
 import { runCutValues } from "../dist/run-cut.js";
-import { ScrubOverBudget } from "../dist/secret-cut.js";
+import { SCRUB_RULES, ScrubOverBudget } from "../dist/secret-cut.js";
 import { builtOfNow, listingOverStore } from "../dist/store-view.js";
 import { storeOn } from "./store-helpers.mjs";
 
@@ -232,6 +232,11 @@ test("a run list built before a person's words were held is built again; under t
   const before = createHash("sha256").update(JSON.stringify([])).digest("hex");
   assert.equal(builtOfNow({ ...listing, cut: before }, []), false, "built before this cut: built again");
   assert.match(PERSON_CUT, /^[0-9a-f]{64}$/);
+  // A listing kept under the person cut before scrub failures failed closed (version 2): its title may hold what that
+  // cut's fallback missed, so it is built again.
+  const personCut2 = createHash("sha256").update(`2\n${SCRUB_RULES.map((rule) => rule.id).join("\n")}`).digest("hex");
+  const underCut2 = createHash("sha256").update(JSON.stringify([])).update(`\0${personCut2}`).digest("hex");
+  assert.equal(builtOfNow({ ...listing, cut: underCut2 }, []), false, "built under the person cut before: built again");
   const words = "word ".repeat(12);
   const message = `${words}${key} and more after it`;
   await store.runs.create({ id: "run-2", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { message }, title: clip(message, 80), place: { mode: "runner" } } });
