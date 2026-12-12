@@ -36,6 +36,7 @@ import { requestModel, type SpecTrace } from "../otel/genai.js";
 import { createClaimOpen } from "./loop/claim-open.js";
 import { createClaimPhase } from "./loop/claim-phase.js";
 import { createClaimTurn, firstWorkflowIn, type Placement, type Served, waitForPlacement, workflowAnswer } from "./loop/claim-turn.js";
+import { CONTINUE_ORIGIN, CONTINUE_REQUEST, OUTPUT_RETRY_ORIGIN, OUTPUT_RETRY_REQUEST, continueRan, continueWritten, continued, outputRetried, outputRetryWritten } from "./loop/turn-replay.js";
 import { claimMcpLifetime } from "./loop/claim-mcp.js";
 import { observeTrace } from "./loop/observe.js";
 import { createTurnMessages, deferUntilRunEnd, deliveryRace, steerFailure, writesCliMessage, type TurnEnd } from "./loop/turn-messages.js";
@@ -50,44 +51,7 @@ const CLAIM_BOOKKEEPING: ReadonlySet<string> = new Set([KINDS.sessionKey, HOST_P
 const HANDED_BACK_ORIGIN: MessageOrigin = { kind: "server", reason: "handed_back" };
 /** A raised run's follow-up is the server's message (the kernel cap's followUpOf), never the person's. */
 const CAP_RAISED_ORIGIN: MessageOrigin = { kind: "server", reason: "cap_raised" };
-/** The output contract's one retry turn is the server's message too, under one request id per run: pi places it once from
- *  its submission, a CLI's record writes it once, and a claim that finds it on the record never asks again. */
-const OUTPUT_RETRY_ORIGIN: MessageOrigin = { kind: "server", reason: "output_retry" };
-const OUTPUT_RETRY_REQUEST = "agentrun:output-retry";
 type EndCost = Required<Pick<EndData, "costUsd" | "costUpperBound">>;
-/** Whether the output retry is on the record at all, answered or not. */
-const outputRetryWritten = (entries: readonly { readonly kind?: string; readonly data?: unknown }[]): boolean =>
-  entries.some((entry) => entry.kind === KINDS.input && (originOf((entry.data as { origin?: unknown } | undefined)?.origin) as { reason?: string } | undefined)?.reason === OUTPUT_RETRY_ORIGIN.reason);
-/** Whether the run had its one retry: the input entry the retry wrote (pi's submission, a CLI's record) with the model's
- *  answer after it. One written and never answered (a runner lost between a CLI's record and its send) is not had: the
- *  claim that opens the session again sends it, under the same request id, so it is written once. */
-const outputRetried = (entries: readonly { readonly kind?: string; readonly data?: unknown }[]): boolean => {
-  const at = entries.findLastIndex((entry) => entry.kind === KINDS.input && (originOf((entry.data as { origin?: unknown } | undefined)?.origin) as { reason?: string } | undefined)?.reason === OUTPUT_RETRY_ORIGIN.reason);
-  return at >= 0 && entries.slice(at + 1).some((entry) => entry.kind === "pi.assistant" || (entry.kind === KINDS.message && (entry.data as { role?: unknown } | undefined)?.role === "model"));
-};
-/** The one turn a run is asked to go on when its model ended a turn with no answer (CONTINUE_WORDS) is the server's
- *  message, under one request id per run, as the output contract's retry is. */
-const CONTINUE_ORIGIN: MessageOrigin = { kind: "server", reason: "continue" };
-const CONTINUE_REQUEST = "agentrun:continue";
-/** Whether the run had its one continue: the input entry it wrote (pi's submission, a CLI's record) with the model's
- *  answer after it (pi's, empty or not; a CLI's text). One written and never answered (a runner lost between a CLI's
- *  record and its send) is not had: the claim that opens the session again sends it, under the same request id, so it
- *  is written once, as the output retry is (outputRetried). */
-const continueAt = (entries: readonly { readonly kind?: string; readonly data?: unknown }[]): number =>
-  entries.findLastIndex((entry) => entry.kind === KINDS.input && (originOf((entry.data as { origin?: unknown } | undefined)?.origin) as { reason?: string } | undefined)?.reason === CONTINUE_ORIGIN.reason);
-/** Whether the continue is on the record at all, answered or not. */
-const continueWritten = (entries: readonly { readonly kind?: string; readonly data?: unknown }[]): boolean => continueAt(entries) >= 0;
-const continued = (entries: readonly { readonly kind?: string; readonly data?: unknown }[]): boolean => {
-  const at = continueAt(entries);
-  return at >= 0 && entries.slice(at + 1).some((entry) => entry.kind === "pi.assistant" || (entry.kind === KINDS.message && (entry.data as { role?: unknown } | undefined)?.role === "model"));
-};
-/** Whether the continue's turn ran to its end on the record a claim finds (read before it writes anything): the model's
- *  answer after it, or its turn's end on a CLI's record. A claim that finds it so never sends it again, even when that
- *  turn gave no answer: the model was asked once. */
-const continueRan = (entries: readonly { readonly kind?: string; readonly data?: unknown }[]): boolean => {
-  const at = continueAt(entries);
-  return continued(entries) || (at >= 0 && entries.slice(at + 1).some((entry) => entry.kind === KINDS.turnEnd));
-};
 /** Whether anyone wrote in the run after its first input (a person's follow-up, steer, answer to its question or declined
  *  approval's words, or a trigger's message): pi's user entries with no origin or a trigger's (MESSAGE_ORIGIN read as the
  *  Timeline reads it) and a CLI record's person, steer and trigger messages. The server's own messages (a raised cap, an
