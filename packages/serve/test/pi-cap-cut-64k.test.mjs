@@ -1,18 +1,10 @@
-// A gateway model's output ceiling is its catalog's most output, at most 64,000 (model.ts gatewayOutputCeiling): Particle-1,
-// which the catalog lists at 131,072, asks 64,000 where every gateway model asked 32,000. Each request is sent with the
-// least of that ceiling and what the cap's room pays for at the model's price (kernel cap rule.ts judgeModel). The cap's
-// cut still stops a capped run on it as on a 32,000-token model (pi-cap-cut.test.mjs): an answer cut at an output the cap
-// left it under 32,000 fails the run with `details.reason` `cap_cut`. One the cap still sent with 32,000 or more ends as it
-// did before the raise, when 32,000 was all it was sent with: completed on its partial answer, with result.cut
-// `output_limit` (CapModel.baseCeiling, model.ts gatewayBaseCeiling). A request that reports no usage is booked at its
-// input and 32,000 output tokens, as before the raise, never its 64,000-token hold. pi through a gateway (a Responses
-// endpoint on loopback whose every answer stops at its length), priced on output only, so the cap buys a known output.
+// Exercise the Responses gateway, including the cap admission that sizes each request before dispatch.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { agent, follow, responsesEndpoint, serve, withEnv } from "./support.mjs";
 
 const { CUT_BY_CAP } = await import("../dist/runner/loop-contract.js");
-const { catalogOutput, catalogPrices, GATEWAY_OUTPUT, GATEWAY_OUTPUT_MOST, gatewayOutputCeiling } = await import("../dist/model.js");
+const { catalogOutput, catalogPrices, catalogWindow, GATEWAY_OUTPUT, GATEWAY_OUTPUT_MOST, gatewayOutputCeiling } = await import("../dist/model.js");
 const { routedLimits } = await import("../dist/adapters.js");
 const { routeOf } = await import("../dist/runner/model-route.js");
 const { capModelOf, PI_WIRES } = await import("../dist/runner/adapter-run-spec.js");
@@ -20,8 +12,10 @@ const { beforeRequestOf, pricingOf } = await import("@parcha/agentrun-kernel/ker
 const { noUsageLine, warnNoUsage, warnHoldShort } = await import("../dist/print.js");
 
 const GATEWAY_VARS = ["AGENT_MODEL_BASE_URL", "AGENT_MODEL", "AGENT_MODEL_PRICE", "AGENT_MODEL_API_KEY"];
-/** A gateway model the catalog lists with more output than GATEWAY_OUTPUT_MOST: Particle's own provider, 131,072. */
+/** Particle limits output to the remaining context. See https://docs.particle.ai/models-endpoint. */
 const MODEL = "particle-1";
+const WINDOW = 1_048_576;
+const BACKUP = 943_718;
 
 /** A server whose runs go to a Responses endpoint whose every answer stops at its length, on MODEL at $1 a million output
  *  tokens and nothing for input: a cap of $X buys X million output tokens. */
@@ -40,11 +34,15 @@ async function ended(api, id, extra = {}) {
   return (await api("GET", `/runs/${started.body.run_id}`)).body;
 }
 
-test("a gateway model's ceiling is its catalog's most output, at most 64,000; one the catalog lists none for keeps 32,000", async () => {
+test("the Particle gateway request fits both provider catalogs", async () => {
   const catalog = await catalogPrices();
-  assert.equal(catalogOutput(catalog, MODEL, undefined), 131_072, "Particle's own entry");
-  assert.equal(gatewayOutputCeiling(catalog, MODEL, undefined), GATEWAY_OUTPUT_MOST);
-  assert.equal(gatewayOutputCeiling(catalog, `agent-model/${MODEL}`, undefined), GATEWAY_OUTPUT_MOST, "the gateway's route prefix names no vendor");
+  assert.equal(catalogOutput(catalog, MODEL, undefined), WINDOW, "Particle's own entry");
+  assert.equal(gatewayOutputCeiling(catalog, MODEL, undefined), BACKUP);
+  assert.equal(gatewayOutputCeiling(catalog, `agent-model/${MODEL}`, undefined), BACKUP, "the gateway's route prefix names no vendor");
+  assert.equal(catalogWindow(catalog, "agent-model/gpt-6.1-sol", undefined), undefined);
+  const smaller = new Map(catalog).set("particle-ai/particle-1", [{ provider: "openrouter", maxTokens: 150_000 }]);
+  assert.equal(gatewayOutputCeiling(smaller, MODEL, undefined), 150_000);
+  assert.equal(gatewayOutputCeiling(catalog, "gpt-6.1-sol", undefined), GATEWAY_OUTPUT_MOST);
   assert.equal(catalogOutput(catalog, "cap-model", undefined), undefined);
   assert.equal(gatewayOutputCeiling(catalog, "cap-model", undefined), GATEWAY_OUTPUT, "unlisted: never a guess");
   // A catalog that lists less than GATEWAY_OUTPUT never lowers what a gateway model had; the vendor's entry wins over others.
@@ -60,7 +58,7 @@ test("codex and opencode on the gateway ask the gateway model's ceiling, as pi d
   assert.deepEqual(routedLimits({}, { model: { provider: "agent-model", modelId: "cap-model" }, models }), {}, "no entry: the adapter's own default");
 });
 
-test("pi at a 64,000 ceiling: an answer cut at the output its cap left it fails the run in the cap's words, never completed with result.cut", async (t) => {
+test("pi on Particle: an answer cut at the output its cap left it fails the run in the cap's words, never completed with result.cut", async (t) => {
   const { api, endpoint } = await cutGateway(t);
   const run = await ended(api, "cap-cut-64k", { max_cost_usd: 0.016 });
   const sent = endpoint.bodies[0]?.max_output_tokens;
@@ -71,7 +69,7 @@ test("pi at a 64,000 ceiling: an answer cut at the output its cap left it fails 
   assert.deepEqual(run.error.details, { reason: "cap_cut" }, `the cap's cut, read from the answer's stop: ${JSON.stringify(run.error)}`);
 });
 
-test("a 48k spend clamp on a 64k model ends the run without a continuation", async (t) => {
+test("a 48k spend clamp on the raised model ends the run without a continuation", async (t) => {
   const { api, endpoint } = await cutGateway(t);
   const run = await ended(api, "limit-cut-48k", { max_cost_usd: 0.048 });
   assert.equal(endpoint.bodies.length, 1);
@@ -80,26 +78,56 @@ test("a 48k spend clamp on a 64k model ends the run without a continuation", asy
   assert.equal(run.error?.details?.reason, "cap_cut");
 });
 
-test("a gateway model raised past 32,000 is capped with a base ceiling of 32,000: a request with no usage is booked at its input and 32,000 output tokens, not its 64,000-token hold", async () => {
+test("a $0.20 cap admits Particle, books actual usage and stops on a spend cut above 32k", async (t) => {
+  const { api, endpoint } = await cutGateway(t);
+  const run = await ended(api, "small-balance", { max_cost_usd: 0.20 });
+  assert.equal(endpoint.bodies.length, 1);
+  const sent = endpoint.bodies[0].max_output_tokens;
+  assert.ok(sent > 190_000 && sent <= 200_000, String(sent));
+  assert.equal(run.cost.usd, 10 / 1e6);
+  assert.equal(run.error?.details?.reason, "cap_cut", JSON.stringify(run.error));
+});
+
+test("the request hold fits the available $0.20 before and after raising the ceiling", async () => {
+  const price = { input: 0, output: 1, cacheRead: 0, cacheWrite: 0 };
+  for (const outputCeiling of [64_000, BACKUP]) {
+    const model = { id: MODEL, chargedBy: "particle", api: "openai-responses", price, outputCeiling, baseCeiling: 32_000 };
+    const judge = beforeRequestOf({ capUsd: () => 0.20, modelOf: () => model });
+    const request = { model: MODEL, key: "s", label: "s", turn: 1, maxTurns: null, inFlight: [], spentUsd: 0, inputTokensMax: 100, outputTokensAsked: outputCeiling };
+    const admitted = await judge(request);
+    assert.equal(admitted.holdUsd, Math.min(outputCeiling / 1e6, 0.20));
+    assert.equal(admitted.outputTokensMax, Math.min(outputCeiling, 200_000));
+    const claim = beforeRequestOf({ capUsd: () => 0.20, allowances: () => [{ provider: "particle", usd: 0.20 }], modelOf: () => model });
+    const sponsored = await claim(request);
+    assert.equal(sponsored.holdUsd, admitted.holdUsd);
+    assert.equal(sponsored.outputTokensMax, admitted.outputTokensMax);
+    const later = await judge({ ...request, spentUsd: 0.16 });
+    assert.ok(later.outputTokensMax <= 40_000 && later.outputTokensMax > 39_990);
+    assert.equal(later.capCut?.capUsd, 0.20);
+  }
+});
+
+test("a gateway model raised past 32,000 is capped with a base ceiling of 32,000: a request with no usage is booked at its input and 32,000 output tokens, below its full hold", async () => {
   const env = { ...process.env, AGENT_MODEL_BASE_URL: "http://127.0.0.1:9/v1", AGENT_MODEL: MODEL, AGENT_MODEL_PRICE: "30,180", AGENT_MODEL_API_KEY: `not-a-secret-${"gateway"}` };
   const capModel = capModelOf(await routeOf(undefined, env, "default", PI_WIRES));
-  assert.deepEqual([capModel.outputCeiling, capModel.baseCeiling], [GATEWAY_OUTPUT_MOST, GATEWAY_OUTPUT]);
+  assert.deepEqual([capModel.outputCeiling, capModel.baseCeiling], [BACKUP, GATEWAY_OUTPUT]);
   const unlisted = capModelOf(await routeOf(undefined, { ...env, AGENT_MODEL: "cap-model" }, "default", PI_WIRES));
   assert.deepEqual([unlisted.outputCeiling, unlisted.baseCeiling], [GATEWAY_OUTPUT, undefined], "a gateway model at 32,000 has none");
   const worst = (input, output) => pricingOf(capModel.price)(input, output);
   for (const input of [1_000, 100_000]) {
-    const verdict = await beforeRequestOf({ capUsd: () => 1_000, modelOf: () => capModel })({ model: capModel.id, key: "s", label: "s", turn: 1, maxTurns: null, inFlight: [], spentUsd: 0, inputTokensMax: input, outputTokensAsked: GATEWAY_OUTPUT_MOST });
-    assert.ok(Math.abs(verdict.holdUsd - worst(input, GATEWAY_OUTPUT_MOST)) < 1e-9, `held at its whole output: ${verdict.holdUsd}`);
+    const verdict = await beforeRequestOf({ capUsd: () => 1_000, modelOf: () => capModel })({ model: capModel.id, key: "s", label: "s", turn: 1, maxTurns: null, inFlight: [], spentUsd: 0, inputTokensMax: input, outputTokensAsked: BACKUP });
+    assert.ok(Math.abs(verdict.holdUsd - worst(input, BACKUP)) < 1e-9, `held at its whole output: ${verdict.holdUsd}`);
     assert.ok(Math.abs(verdict.noUsageUsd - worst(input, GATEWAY_OUTPUT)) < 1e-9, `booked with no usage at 32,000 out: ${verdict.noUsageUsd}`);
   }
   // Its warn line, one per no-usage booking: ids and figures only.
   assert.match(noUsageLine({ run: "r1", session: "root", turn: 3, harness: "pi", model: MODEL, bookedUsd: 5.76, heldUsd: 11.52, rule: "lost:cut" }), /event=cap_no_usage run=r1 session=root turn=3 harness=pi model=particle-1 rule=lost:cut booked_usd=5\.76 held_usd=11\.52$/);
 });
 
-test("pi at a 64,000 ceiling: an uncapped run asks for 64,000, and its cut there is the model's output limit: completed, with result.cut", async (t) => {
+test("pi on Particle: a short prompt allows the backup's full ceiling, and its cut there is the model's output limit: completed, with result.cut", async (t) => {
   const { api, endpoint } = await cutGateway(t);
   const run = await ended(api, "limit-cut-64k");
-  assert.equal(endpoint.bodies[0]?.max_output_tokens, GATEWAY_OUTPUT_MOST, "uncapped: the request asks for the ceiling");
+  const sent = endpoint.bodies[0]?.max_output_tokens;
+  assert.equal(sent, BACKUP);
   assert.equal(run.status, "completed", JSON.stringify(run.error));
   assert.equal(run.result?.cut?.reason, "output_limit", JSON.stringify(run.result));
 });

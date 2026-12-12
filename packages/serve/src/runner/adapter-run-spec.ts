@@ -354,8 +354,7 @@ export function capModelOf(route: ModelRoute): CapModel {
     : null;
   // The cap reads a request's provider overhead by the route's own wire (providerInputOverhead), and whose allowance it
   // draws by the route's charger (ModelRoute.chargedBy).
-  // A gateway model raised past the ceiling it had (model.ts gatewayBaseCeiling): booked with no usage, and cut by the cap,
-  // as it was at that ceiling.
+  // Keep the previous no-usage booking for gateway models with a raised output ceiling.
   const base = gatewayBaseCeiling(route.named?.split("/")[0] ?? "", route.outputCeiling);
   return { id: route.model, api: route.provider.api, price, outputCeiling: route.outputCeiling ?? null, ...(route.local ? { local: true } : {}), ...(route.chargedBy === undefined ? {} : { chargedBy: route.chargedBy }), ...(base === undefined ? {} : { baseCeiling: base }) };
 }

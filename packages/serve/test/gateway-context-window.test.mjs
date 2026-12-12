@@ -2,7 +2,7 @@
 // the input and a 4,096-token margin, down to 1 token, which the Responses client sends as 16. A gateway model had a
 // stand-in 128k window, so a long input on gpt-6.1-sol was sent asking for 16 tokens, was charged for its whole input, and
 // the run failed at "its output limit (16 tokens)". Now an OpenAI gateway model has the catalog's window (272k for
-// gpt-6.1-*, under its price tier), every other one keeps 128k, and a request left under the 1,024 tokens an answer needs
+// gpt-6.1-*, under its price tier), Particle has its full shared window, and a request left under the 1,024 tokens an answer needs
 // is never sent: it ends as a context overflow, which pi compacts on, or the run fails in its words at no cost.
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
@@ -120,4 +120,14 @@ test("a Claude gateway model keeps the 128k window", async (t) => {
   t.after(() => gateway.close());
   const route = await routeOf(undefined, env(gateway.url, "claude-opus-5"), "default", PI_WIRES);
   assert.equal(route.like?.contextWindow, 128_000);
+});
+
+test("Particle shares its window between the prompt and the explicit output limit", async (t) => {
+  const { row, requests } = await piRun(t, "particle-1", tokens(124_000));
+  assert.equal(row.state, "ended", JSON.stringify(row));
+  assert.equal(requests.length, 1);
+  const sent = requests[0].body.max_output_tokens;
+  // Pi reserves the larger of 4,096 tokens and 15% of estimated input.
+  const room = 1_048_576 - 124_000 - 18_600;
+  assert.ok(sent <= room && sent > room - 1_024, `prompt, system and safety margin leave ${sent} tokens`);
 });
