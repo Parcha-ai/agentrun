@@ -1,6 +1,6 @@
 // Learning reads and owner replays over fixed learning saves, with no runner to claim a reservation.
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { test } from "node:test";
 import { promotionsOf } from "../dist/learn/promote.js";
 import { putLearning } from "./learn-support.mjs";
@@ -8,7 +8,6 @@ import { putPromotions } from "./learned-workflow-seed-support.mjs";
 import { answerFlow, call, cookieOf, serve, withEnv } from "./support.mjs";
 
 const secret = "synthetic-learning-fixture-value";
-const password = "an owner of the learning fixture";
 const file = "workflows/answer/workflow.json";
 const flow = answerFlow();
 flow.schemas.In = { type: "object", required: ["content"], properties: { content: { type: "string" } } };
@@ -22,6 +21,7 @@ async function fixture(t) {
   t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-01-01T00:00:00Z") });
   withEnv(t, { LEARNING_TEST_SECRET: secret }, ["AGENTRUN_TEST_FAUX_CALLS", "TYPESAFE_API_KEY", "OPENROUTER_API_KEY",
     "AGENT_MODEL_BASE_URL", "AGENT_MODEL_API_KEY", "AGENT_MODEL", "AGENT_MODEL_FAST", "AGENT_MODEL_STRONG"]);
+  const password = randomUUID();
   const logs = [];
   const write = process.stderr.write.bind(process.stderr);
   t.mock.method(process.stderr, "write", (chunk, ...args) => {
