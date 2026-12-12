@@ -53,7 +53,8 @@ describe("places", () => {
     const none = placesOf({ places: { ...PLACES, default_place: null, default_reason: "name a box" } });
     expect(defaultPlaceOf(false, ["read", "bash"], none)).toBeNull();
     expect(defaultPlaceOf(false, ["read"], none)).toEqual({ mode: "runner" });
-    expect(defaultPlaceOf(false, ["bash", "browser"], none)).toEqual({ mode: "runner" });
+    // The browser runs beside a box: with a shell tool it has none to run in either, as the server refuses it.
+    expect(defaultPlaceOf(false, ["bash", "browser"], none)).toBeNull();
     expect(defaultPlaceOf(true, ["bash"], none)).toEqual({ mode: "runner" });
     const agentic = (definition: Record<string, unknown>) => ({ kind: "agentic" as const, definition: { version: 1, name: "a", instructions: "", skills: [], tools: ["write", "bash"], ...definition } }) as never;
     expect(runsWhere(agentic({}), none)).toEqual({ place: null, byDefault: true });

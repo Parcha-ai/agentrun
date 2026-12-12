@@ -6,7 +6,7 @@
 import { isUtf8 } from "node:buffer";
 import { widestForm } from "../held-form.js";
 import { heldNumber, redactedAnswer } from "../key-refusal.js";
-import { heldNeedles, MIN_SECRET, valueMatcher } from "../learn/secrets.js";
+import { heldNeedles, MIN_SECRET, valueMatcher } from "../redact/secrets.js";
 import { cutAt, merged } from "../redact/match.js";
 import { heldSpans } from "../secret-rules.js";
 import { handedSecret, hostSecrets, keptSecrets, offeredHostSecrets, SECRET_NAMES } from "../secrets.js";

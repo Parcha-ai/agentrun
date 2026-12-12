@@ -78,7 +78,7 @@ import { uuidv7, uuidv7Ms } from "./ids.js";
 import type { Dispatch } from "./in-process.js";
 import type { Answered } from "./mcp-tool.js";
 import { registerNotSecretWrite } from "./secret-writes.js";
-import type { Settings } from "./store/index.js";
+import { FINAL_STATES, type Runs, type Settings } from "./store/index.js";
 import { isObject, type Json } from "./validate.js";
 import { MAX_ASKED_NAME, ownerTag, providerVolumeName, type VolumeOwner } from "./volume-owner.js";
 import { workspaceNow } from "./workspace-scope.js";
@@ -112,6 +112,9 @@ export interface ComputersDeps {
   /** The owner of run `runId`'s named volumes (volume-owner.ts): its workspace, null for none (the store's runs.workspace),
    *  undefined for no such run. */
   readonly runOwner: (runId: string) => Promise<VolumeOwner | undefined>;
+  /** Whether run `runId` is over, read from the store with no caller's scope (sweepWalks): undefined for no such run. A
+   *  caller's own read answers another workspace's run 404, which is not a run gone. */
+  readonly runOver: (runId: string) => Promise<boolean | undefined>;
   /** The ends of the processes its owner started on computer `runId` that its runner kept as it let it go (at its cap or
    *  its hold's idle minutes: the hold's released entry, computer-held.ts heldIn), by process id; none for any other. */
   readonly runnerEnds: (runId: string) => Promise<Readonly<Record<string, Json>>>;
@@ -458,7 +461,7 @@ async function sizeFileOnce(call: Dispatch, deps: ComputersDeps, run: RunRead, w
   return kept(await deps.walks.putIfAbsent(key, { file })) ?? file;
 }
 
-// The commands POST /computers/held/{id}/exec started, each kept (deps.walks) under its computer's run and its process's
+// The commands POST /computers/held/{id}/exec started, and each process.start through its /call (server.ts), each kept (deps.walks) under its computer's run and its process's
 // id: `{started_at}` once started, then with `end` once its end was kept. Its computer's release keeps the end of each
 // before it lets the computer go (one still running is killed first, its end said as the release's), and a GET of one
 // that finds it ended keeps it too. After the computer is gone, a task or a GET of the command reads that end, which the
@@ -484,7 +487,7 @@ const runProcessCall = (call: Dispatch, runId: string): ProcessCall => async (me
   return isObject(body.value) ? body.value : {};
 };
 
-// Each computer's exec gate (deps.walks, one row): the commands exec started on it, and whether its release has begun.
+// Each computer's exec gate (deps.walks, one row): the commands exec or a /call process.start started on it, and whether its release has begun.
 // Every exec start and the release change this one row by compare-and-set (putIfAbsent, replaceIf), so the store orders
 // them across servers: an exec recorded before the release closed the gate is one the release reads, and one after is
 // refused. A row of its own per computer, so no exec of one computer waits on another's.
@@ -512,7 +515,7 @@ async function gateChange(deps: ComputersDeps, runId: string, change: (gate: Gat
   }
 }
 
-/** Process `processId`, just started by POST /computers/held/{runId}/exec: kept as started (its row first, then its id
+/** Process `processId`, just started by POST /computers/held/{runId}/exec or a process.start through its /call: kept as started (its row first, then its id
  *  in the gate), so its computer's release keeps its end. When the release had closed the gate first, the process is
  *  killed (`on`, the computer's calls), its row goes, and the exec is refused (computer_not_live): no exec is answered
  *  with a process its release did not read. A computer at or past its cap (capAtOf) is let go by its runner, which closes
@@ -1033,14 +1036,24 @@ async function recordDrop(deps: ComputersDeps, first: string, had: WalkRecord | 
   if (had !== undefined) await deps.walks.removeIf(walkKey(first), had);
 }
 
+/** ComputersDeps.runOver over the store's runs, read with no caller's scope: over in a final state (ended, stopped, as a
+ *  cancel leaves it, or failed), undefined for no such run. */
+export const runOverIn = (runs: Pick<Runs, "get">) => async (runId: string): Promise<boolean | undefined> => {
+  const row = await runs.get(runId);
+  return row === undefined ? undefined : FINAL_STATES.includes(row.state);
+};
+
 /** Every walk record written more than twice its start's deadline ago removed: its start is past its deadline, so any
  *  read finds it over from its runs and the clock, a stop or not. Run before each start, so the records left are those
  *  of the starts of the last two deadlines. A size file's write kept (sizeFileOnce) as old goes once its run has ended,
- *  as does a push's files_hash (computers-push.ts). */
-async function sweepWalks(call: Dispatch, deps: ComputersDeps): Promise<void> {
+ *  as does a push's files_hash (computers-push.ts). Whether a run has ended is the store's (deps.runOver), never the
+ *  caller's scoped read: these rows are every workspace's, and another workspace's run reads to a caller as none. */
+async function sweepWalks(deps: ComputersDeps): Promise<void> {
   // Twice the longest a walk has: one that asked an image (IMAGE_START_MS each try).
   const keep = 2 * walkMsOf(deps, { image: "" });
   const now = Date.now();
+  // A run gone or over; a read refused another way says nothing of the run: kept for the next sweep.
+  const gone = async (runId: string): Promise<boolean> => (await deps.runOver(runId).catch(() => false)) !== false;
   const rows = await deps.walks.all({ prefix: WALK_PREFIX });
   await Promise.all(rows.filter((row) => now - row.updatedAt > keep).map((row) => deps.walks.removeIf(row.key, row.value)));
   // A size file's write kept past the same age goes once its computer's run has ended (or reads as none): a computer
@@ -1051,9 +1064,7 @@ async function sweepWalks(call: Dispatch, deps: ComputersDeps): Promise<void> {
     const files = await deps.walks.all({ prefix });
     await Promise.all(
       files.filter((row) => now - row.updatedAt > keep).map(async (row) => {
-        // A read refused another way says nothing of the run: kept for the next sweep.
-        const run = await readRun(call, row.key.slice(prefix.length).split(".")[0]!).catch(() => null);
-        if (run === undefined || (run !== null && isTerminalStatus(run.status))) await deps.walks.removeIf(row.key, row.value);
+        if (await gone(row.key.slice(prefix.length).split(".")[0]!)) await deps.walks.removeIf(row.key, row.value);
       }),
     );
   }
@@ -1067,17 +1078,14 @@ async function sweepWalks(call: Dispatch, deps: ComputersDeps): Promise<void> {
         return;
       }
       if (now - row.updatedAt <= keep) return;
-      const runId = row.key.slice(EXEC_PREFIX.length).split(".")[0]!;
-      const run = await readRun(call, runId).catch(() => null);
-      if (run === undefined || (run !== null && isTerminalStatus(run.status))) await deps.walks.removeIf(row.key, row.value);
+      if (await gone(row.key.slice(EXEC_PREFIX.length).split(".")[0]!)) await deps.walks.removeIf(row.key, row.value);
     }),
   );
   // A computer's exec gate, past the same age, once its run has ended: no exec can start on it, nor release read it.
   const gates = await deps.walks.all({ prefix: GATE_PREFIX });
   await Promise.all(
     gates.filter((row) => now - row.updatedAt > keep).map(async (row) => {
-      const run = await readRun(call, row.key.slice(GATE_PREFIX.length)).catch(() => null);
-      if (run === undefined || (run !== null && isTerminalStatus(run.status))) await deps.walks.removeIf(row.key, row.value);
+      if (await gone(row.key.slice(GATE_PREFIX.length))) await deps.walks.removeIf(row.key, row.value);
     }),
   );
 }
@@ -1320,7 +1328,7 @@ async function replayAnswer(call: Dispatch, deps: ComputersDeps, made: string, a
 async function startAnswer(call: Dispatch, deps: ComputersDeps, body: Json, key: string | undefined): Promise<HeldAnswer> {
   const ask = startAsk(body);
   if (key !== undefined && (key.length < 1 || key.length > MAX_KEY)) throw new ApiError("bad_request", `Idempotency-Key is 1 to ${MAX_KEY} characters`);
-  await sweepWalks(call, deps);
+  await sweepWalks(deps);
 
   // A retry: the walk the first call made under the key, read and stepped until it ends. Nothing new is made.
   const made = key === undefined ? undefined : await madeUnder(call, key);
@@ -1338,8 +1346,11 @@ async function startAnswer(call: Dispatch, deps: ComputersDeps, body: Json, key:
     // Volumes are made on the provider that first mounts them: one pick alone, so no fallback makes them on another.
     candidates = picks.slice(0, ask.needs.volumes === undefined ? MAX_TRIES : 1).map((one) => ({ provider: String(one.provider), why: one }));
   } else {
-    // Named: its offer alone is checked here; whether it can run here is the run's to refuse, in its words.
+    // Named: its offer alone is checked here; whether it can run here is the run's to refuse, in its words. In a workspace
+    // (a backend's tenant), only a provider of the server's held list: never an operator's paired computer (cmp-...) or
+    // any other name its run would resolve on the server's own, refused before anything is made.
     const entry = (await deps.providers()).find((one) => one.id === named);
+    if (!entry && workspaceNow() !== undefined) throw invalid([issue("provider", "not_an_option", `${named} is not one of this server's providers for a held computer: in a workspace one starts on a provider GET /v2/computers/providers lists alone, or on auto`)]);
     const offered = entry && attemptOf(entry, ask.kind as ComputerSettingKind, ask.needs);
     if (offered && "reason" in offered) throw new ApiError("computer_unavailable", `${named} can't give a ${ask.kind} computer${needsWords(ask.needs)}: ${offered.reason}`, { details: { provider: named, reason: offered.reason } });
     candidates = [{ provider: named, why: home === undefined ? "named" : "volumes" }];

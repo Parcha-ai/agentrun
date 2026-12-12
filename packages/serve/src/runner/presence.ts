@@ -149,8 +149,7 @@ export async function refuseWhileNoRunner(runners: Pick<Runners, "live">): Promi
   if (refused !== undefined) throw new ApiError(RUNNER_REFUSED_CODE, refused);
 }
 
-/** A version as this repository's builds say it (the serve package's): x.y.z, x.y.z-beta.N, a canary's
- *  x.y.z-canary.<run>.g<sha7> (scripts/canary.mjs); build metadata (+...) is read past. */
+/** Core versions and optional prereleases, including beta and legacy canary values. Build metadata is ignored for precedence. */
 const VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z.-]+)?$/;
 
 /** `a` against `b`, both matched by VERSION, in semver's precedence (2.0.0, 11): the core numerically, then a version
@@ -188,7 +187,7 @@ export function buildAtLeast(version: string | null, floor: string): boolean {
  *  the release that is. A floor set too low lets a runner that does not know the mark keep what it marks. */
 export const LEARN_FLOOR = "0.1.0-beta.70";
 
-/** A canary's pre-release (scripts/canary.mjs): canary.<workflow run>.g<the commit's sha7>. */
+/** Legacy canary prereleases encode a workflow run number and the first seven hexadecimal digits of the commit. */
 const CANARY = /^canary\.\d+\.g[0-9a-f]{7}$/;
 /** A release's pre-release (a release is x.y.z, or x.y.z-beta.N). */
 const BETA = /^beta\.\d+$/;
@@ -237,6 +236,40 @@ export function knowsExpectMode(version: string | null, server: string = RUNNER_
  *  no turn for. 503 `unavailable`, retryable: nothing is written. */
 export async function refuseExpectModeWhileEarlierRunner(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<void> {
   await refuseWhileEarlierRunner(runners, build, knowsExpectMode, "expect_mode", EXPECT_MODE_FLOOR, "its end could open the run again for this message");
+}
+
+/** The first release that knows a run's own `tool_settings` (runtooldenies/1): its runner reads the launch's denies over
+ *  the run's definition at its claim (default-tools.ts runRevision), so the run's gate refuses each tool its start denied.
+ *  A runner before it reads the launch without them and runs every tool its definition grants. By EXPECT_MODE_FLOOR's
+ *  rule: a floor at or below a release without the change lets that release's runner run a tool a start denied, and one
+ *  above the first release with it only waits for a later runner (each release between refuses a start that denies).
+ *  A cut's version is the newest release its main commit carries, plus one, and never one not newer than what is out
+ *  (scripts/release-cut.mjs, release-version.mjs), so once the change is on main at most one release without it can still
+ *  be tagged: the cut already running then. The floor is therefore at least two past the newest release tag when the
+ *  change lands. Now that it has shipped, the floor is the first release tag that carries it: v0.1.0-beta.573 (the change's
+ *  commit is not in v0.1.0-beta.572). A floor above that only made runners of 573 and later wait as if earlier. */
+export const RUN_TOOL_DENIES_FLOOR = "0.1.0-beta.573";
+
+/** Whether a runner whose row says `version` knows a run's `tool_settings` (RUN_TOOL_DENIES_FLOOR), by knowsLearn's rule. */
+export function knowsRunToolDenies(version: string | null, server: string = RUNNER_VERSION): boolean {
+  return knowsSince(RUN_TOOL_DENIES_FLOOR, version, server);
+}
+
+/** Refuses a start that carries `tool_settings` (a run's own denies) while a runner that does not know them
+ *  (knowsRunToolDenies) is there, by refuseLearnWhileEarlierRunner's rule: such a runner could claim the run and run the
+ *  tools its start denied. 503 `unavailable`, retryable: nothing is written. Read at the start alone, as for
+ *  expect_mode, learn: false and said: a runner claims with its own build's query (store runs.claimMany, claimableIn),
+ *  so one of an earlier build that comes up while the run is still queued claims it, and nothing this server writes
+ *  keeps that query from it but a raised runner floor (a migration that marks the runners it breaks). */
+export async function refuseRunToolDeniesWhileEarlierRunner(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<void> {
+  await refuseWhileEarlierRunner(runners, build, knowsRunToolDenies, "tool_settings", RUN_TOOL_DENIES_FLOOR, "it could claim this run and run the tools its start denies");
+}
+
+/** features.run_tool_denies (GET /capabilities) on a server of build `build`: true while every runner seen within
+ *  RUNNER_STALE_MS knows a run's `tool_settings` (knowsRunToolDenies), or while none is there, by messageFieldsKnown's
+ *  rule: the runner that claims the run reads them, never the server. */
+export async function runToolDeniesKnown(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<boolean> {
+  return (await runners.live(RUNNER_STALE_MS)).every((row) => knowsRunToolDenies(row.version, build));
 }
 
 /** knowsLearn's rule for any field's `floor`: a release of `floor` or later, or a canary that is the server's own build. */

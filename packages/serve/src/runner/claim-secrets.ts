@@ -21,7 +21,7 @@ import type { Revision } from "../agent-rows.js";
 import { held, held as runnerSeam } from "./held.js";
 import { savedGatewayIn } from "../model-gateway.js";
 import type { HeldRedact } from "./redact.js";
-import { type HeldModelKey, noServerKeyWords, runKeyEndedFor, runModelOrigin, withRunModelKey, withRunModelKeyLater } from "../run-model-key.js";
+import { type HeldModelKey, noServerKeyWords, runGatewayBase, runKeyEndedFor, runModelOrigin, withRunModelKey, withRunModelKeyLater } from "../run-model-key.js";
 import { withGatewayRunKey } from "../gateway-run-key.js";
 import { openRunLaunch, type RunModelKey, type RunToolKeys } from "../store/seal.js";
 import { declaredFrom } from "../run-keys.js";
@@ -412,6 +412,17 @@ export async function claimModelKey(deps: { readonly store: { readonly runs: Run
       if (held) listener(held.key);
     },
   };
+}
+
+/** A claim's model gateway for its MCP (mcp-claim.ts McpClaimOptions.modelGateway), for a gateway server: the gateway's
+ *  base as this runner names it (runGatewayBase) and a reader of the run's own model key for it (claimModelKey: never the
+ *  server's key, and none for a run that holds none), read again at the claim's fresh(). None where the claim grants no MCP
+ *  tool, the runner names no gateway, or holds no seal key (a run's own process: its runner makes the claim's MCP). */
+export async function claimMcpGateway(deps: { readonly store: { readonly runs: RunModelKeyReader }; readonly sealKey: Buffer | undefined; readonly env?: NodeJS.ProcessEnv }, runId: string, grants: readonly string[]): Promise<{ modelGateway?: { readonly base: string; key(): string | undefined; fresh?(): Promise<void> } }> {
+  const base = runGatewayBase(deps.env ?? {});
+  if (base === undefined || !deps.sealKey || !grants.some((grant) => grant.startsWith("mcp:"))) return {};
+  const runKey = await claimModelKey(deps, runId);
+  return { modelGateway: runKey ? { base, key: () => runKey.key(), fresh: () => runKey.fresh() } : { base, key: () => undefined } };
 }
 
 /** The run's own model key held by `redact` (one of the run's redactors), the key now and each one a message hands it. */

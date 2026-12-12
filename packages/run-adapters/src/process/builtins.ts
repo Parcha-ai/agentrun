@@ -187,7 +187,7 @@ export class BuiltinCalls {
         (running ??= (async () => {
           ran = true;
           started();
-          if (this.live) this.ctx.live({ type: 'tool_start', name: call.name, args: call.input, callId: call.callId });
+          if (this.live) this.ctx.live({ type: 'tool_start', name: call.name, args: call.input, callId: call.callId, builtin: true });
           const result = await new Promise<Awaited<typeof outcome>>((resolve, reject) => {
             const stop = () => reject(io.signal.reason ?? new Error('the drive stopped'));
             if (io.signal.aborted) return stop();
@@ -203,14 +203,14 @@ export class BuiltinCalls {
       return around ? around(call, body, hostToolIO(io, this.ctx)) : body();
     });
     const done = effect.then(
-      () => {
+      (text) => {
         // A call its wrapper settled without letting it run never started, on the live stream either.
-        if (this.live && (ran || !around)) this.ctx.live({ type: 'tool_end', name: call.name, callId: call.callId });
+        if (this.live && (ran || !around)) this.ctx.live({ type: 'tool_end', name: call.name, callId: call.callId, result: String(text ?? '') });
       },
       (err) => {
         if (err instanceof EffectFailure) {
           // Nor one its wrapper failed before it ran.
-          if (this.live && (ran || !around)) this.ctx.live({ type: 'tool_end', name: call.name, callId: call.callId, isError: true });
+          if (this.live && (ran || !around)) this.ctx.live({ type: 'tool_end', name: call.name, callId: call.callId, isError: true, result: err.message });
           return;
         }
         // Not this call's outcome: the drive stopped, or a write failed. Stop the drive.

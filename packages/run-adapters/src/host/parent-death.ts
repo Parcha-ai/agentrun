@@ -18,6 +18,7 @@
 // The child's environment is the machine's: the watch adds nothing to it.
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
+import { readdir, readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 
 /** A command and its arguments. */
@@ -72,4 +73,59 @@ export function parentWatched(child: Readonly<LaunchCommand>, how: ParentWatch =
   if (how === "pdeathsig") return { command: SETPRIV, args: ["--pdeathsig", "KILL", "--", child.command, ...child.args] };
   const grace = options.termGraceMs === undefined ? [] : ["--term-grace", String(options.termGraceMs)];
   return { command: process.execPath, args: [PARENT_WATCH_SHIM, String(process.pid), ...grace, "--", child.command, ...child.args] };
+}
+
+/** How long watchedProcessOf looks for the child the shim starts. */
+const WATCHED_CHILD_WAIT_MS = 15_000;
+
+/** The process that runs the command parentWatched started as `pid` under `how` (default what this machine supports):
+ *  the one the model proxy pins (admitProcess). setpriv execs the command in place, so it is `pid` itself, given back
+ *  as it came, at once. The shim forks the command, so it is the shim's one child, looked for until it shows, the
+ *  shim ends, or `waitMs` pass (undefined then: nothing is pinned, and the command is refused as before). Pinning the
+ *  shim instead would admit a process that never sends a request and refuse the one that does. The child is pinned
+ *  by its start time, which an exec keeps, so a child found before its exec is the same pin after it. */
+export function watchedProcessOf(pid: number, how: ParentWatch = parentWatchHere(), waitMs = WATCHED_CHILD_WAIT_MS): number | Promise<number | undefined> {
+  return how === "pdeathsig" ? pid : shimChildOf(pid, waitMs);
+}
+
+/** The start time of `pid` (field 22 of /proc/<pid>/stat) and its parent, or undefined once it is gone. The command
+ *  name (field 2) may hold spaces and parentheses, so the fields are read after its last `)`. */
+async function startOf(pid: number): Promise<{ ppid: number; start: string } | undefined> {
+  const text = await readFile(`/proc/${pid}/stat`, "utf8").catch(() => undefined);
+  if (text === undefined) return undefined;
+  const after = text.slice(text.lastIndexOf(")") + 2).split(" ");
+  return after[19] === undefined ? undefined : { ppid: Number(after[1]), start: after[19] };
+}
+
+/** The children of `pid` now: from each of its threads' children lists, else, where the kernel keeps none, from every
+ *  process's parent. */
+async function childrenOf(pid: number): Promise<number[]> {
+  try {
+    const threads = await readdir(`/proc/${pid}/task`);
+    const lists = await Promise.all(threads.map((tid) => readFile(`/proc/${pid}/task/${tid}/children`, "utf8")));
+    return lists.flatMap((list) => list.split(" ").filter(Boolean).map(Number));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT" || !existsSync(`/proc/${pid}`)) return [];
+    const all = (await readdir("/proc").catch(() => [] as string[])).filter((name) => /^\d+$/.test(name)).map(Number);
+    const parents = await Promise.all(all.map(async (each) => [each, (await startOf(each))?.ppid] as const));
+    return parents.filter(([, ppid]) => ppid === pid).map(([each]) => each);
+  }
+}
+
+/** The shim `pid`'s child (watchedProcessOf). Only while `pid` is still the shim it was when first read: a pid reused by
+ *  another process after the shim ended names nothing. */
+async function shimChildOf(shim: number, waitMs: number): Promise<number | undefined> {
+  const end = Date.now() + waitMs;
+  const first = await startOf(shim);
+  if (!first) return undefined;
+  for (let pause = 2; ; pause = Math.min(pause * 2, 50)) {
+    const children = await childrenOf(shim);
+    if ((await startOf(shim))?.start !== first.start) return undefined;
+    // The shim spawns one child and nothing else; the earliest started is it, should anything else ever show.
+    const started = (await Promise.all(children.map(async (pid) => [pid, (await startOf(pid))?.start] as const)))
+      .filter((each): each is readonly [number, string] => each[1] !== undefined);
+    if (started.length > 0) return started.reduce((a, b) => (BigInt(b[1]) < BigInt(a[1]) ? b : a))[0];
+    if (Date.now() >= end) return undefined;
+    await new Promise((resolve) => setTimeout(resolve, pause));
+  }
 }

@@ -8,23 +8,32 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { LAST_UNMARKED, marksBreaking, migrationsIn, RUNNERS_BREAKING } from "../dist/store/index.js";
 import { breakingStatements } from "../dist/store/postgres/migration-lint.js";
+import { migrationFindings } from "../dist/store/postgres/migrate.js";
 import { buildSchema } from "../dist/store/store-schema.js";
 import { SCHEMA_VERSION } from "../dist/store/schema.js";
 
 const name = (m) => `${String(m.version).padStart(4, "0")}_${m.name}.sql`;
 
-test("every shipped migration past LAST_UNMARKED that an earlier runner cannot run beside says so in its header", () => {
-  const unmarked = migrationsIn()
-    .filter((m) => m.version > LAST_UNMARKED && !m.breaking)
-    .map((m) => ({ file: name(m), breaking: breakingStatements(m.sql) }))
-    .filter((m) => m.breaking.length > 0);
-  assert.deepEqual(
-    unmarked,
-    [],
-    unmarked
-      .map((m) => `${m.file}: ${m.breaking.map((b) => `${b.why} (${b.statement})`).join("; ")}. Make it additive (the cleanup lands one release later), or put "${RUNNERS_BREAKING}" in its leading comment, which raises the runner floor to its version: every runner of an earlier build stops, hands its runs back and exits when it is applied.`)
-      .join("\n"),
-  );
+test("every shipped migration passes startup policy including the breaking header past LAST_UNMARKED", () => {
+  assert.deepEqual(migrationFindings(migrationsIn()), []);
+});
+
+// From 0045 on, a migration works with the release before it, server and runner alike: a server of that release opens the
+// schema it leaves (its rollback) and runs the same statements as its runners. So no file after the newest one that may
+// carry the header (LAST_BREAKING) raises the runner floor: a change an earlier release cannot run beside is split across
+// releases, the additive half first. A shipped file is never edited, so 0001-0044 keep theirs.
+const LAST_BREAKING = 44;
+
+/** The files of `migrations` after LAST_BREAKING that carry the header. */
+const markedAfter = (migrations) => migrations.filter((m) => m.version > LAST_BREAKING && (m.breaking || marksBreaking(m.sql))).map(name);
+
+test("no migration after 0044 carries the runners: breaking header: each one works with the release before it", () => {
+  const shipped = migrationsIn();
+  assert.ok(shipped.some((m) => m.version === LAST_BREAKING), "0044 ships");
+  // The check finds such a file: one more, marked, after the shipped ones.
+  assert.deepEqual(markedAfter([...shipped, { version: shipped.length + 1, name: "cleanup", sql: `-- A cleanup.\n${RUNNERS_BREAKING}\nDROP TABLE old_rows;\n` }]), [`${String(shipped.length + 1).padStart(4, "0")}_cleanup.sql`]);
+  const marked = markedAfter(shipped);
+  assert.deepEqual(marked, [], `${marked.join(", ")} carries "${RUNNERS_BREAKING}": from 0045 on every migration works with the release before it (no drop, rename, type change, NOT NULL without a default, or data rewrite), so an earlier server can open the schema it leaves. Make it additive, and leave the cleanup for a later design that says when the earlier release is gone.`);
 });
 
 test("0023, the first migration past LAST_UNMARKED, is additive: a nullable column, and a NOT NULL one with a default and a CHECK", () => {
@@ -71,6 +80,16 @@ test("the lint finds a drop, a rename, a type change, a column made NOT NULL and
     "DO $fn1$ BEGIN PERFORM 1; END $fn1$; ALTER TABLE runs DROP COLUMN labels;",
   ]) {
     assert.ok(found(sql).length > 0, `found in: ${sql}`);
+  }
+});
+
+test("qualified tables still require the breaking marker when ADD omits COLUMN", () => {
+  for (const table of ["agentrun.runs", 'IF EXISTS ONLY "my schema" . "runs"', "runs *"]) {
+    const sql = `ALTER TABLE ${table} ADD attempt BIGINT NOT NULL`;
+    const lint = (sql) => migrationFindings([{ version: 50, name: "attempt", sql }]);
+    assert.match(lint(sql)[0] ?? "", /0050_attempt.sql statement 1 .*RUNNER_BREAKING/, table);
+    assert.deepEqual(lint(sql + " DEFAULT 0"), []);
+    assert.deepEqual(lint(`${RUNNERS_BREAKING}\n${sql}`), []);
   }
 });
 

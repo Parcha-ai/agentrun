@@ -38,7 +38,7 @@ import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { type BrowserSessionLine, browserSessionsOf } from "./browser-sessions.js";
 import { sendCountsOf } from "./browser-sends.js";
-import { BROWSER_CHARGED, browserChargeRef, unheldBrowserTag } from "./cap.js";
+import { BROWSER_CHARGED, browserChargeRef, COMPUTE_TOOL, unheldBrowserTag } from "./cap.js";
 import { launchOf } from "./handed-values.js";
 import { inReflect, reflectRanges } from "./runner/end-of-run.js";
 import { journalRecords } from "./runner/journal-reader.js";
@@ -56,7 +56,7 @@ import { redacted } from "./key-refusal.js";
 import { runCutValues } from "./run-cut.js";
 import { type SignInReader, WITHHELD_SIGN_IN } from "./run-view.js";
 import { type ComputerIntervalRow, FINAL_STATES, type RunAttemptRow, type Store } from "./store/index.js";
-import { COMPUTE_TOOL, COMPUTE_UNITS, type ComputeResource, type ComputeUnit, computeTag, resourcesOf, unmetered } from "./compute-cost.js";
+import { COMPUTE_UNITS, type ComputeResource, type ComputeUnit, computeStretchOf, computeTag, resourcesOf, unmetered } from "./compute-cost.js";
 import { type EntryLike, TOOL_UNMETERED } from "./timeline/index.js";
 
 /** The meters a run's lines are on: the contract's `tokens` and `browser_time`, and this server's `tools` and
@@ -342,18 +342,33 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
   // Each booked request's attempt: the claim that wrote its first record (its hold, or its booking), never a later
   // claim's settling of it.
   const tags = attemptTags(attempts);
+  const measuredComputeAttempt = measuredComputeAttempts(computers.rows, tags.spans);
   // A browser charge is the attempt's whose claim wrote it on the root (BROWSER_CHARGED), even when its booking landed
   // under a later claim (browser-cost.ts bookRootCharges books one its process lost): the booking names it by its ref
   // (browserChargeRef, the one rule the booking takes). Read over the whole journal (`all`): a charge whose record sits in
   // a range the read leaves out (a round's end-of-run turn) and whose booking is in `entries` is still that booking's.
   const chargeAt = new Map<string, AttemptTag>();
   const chargeOf = new Map<string, EntryLike>();
+  const stretchAt = new Map<string, AttemptTag>();
   for (const e of all) {
-    const d = (e.data ?? {}) as { tag?: unknown; at?: unknown; final?: unknown };
-    if (e.kind !== BROWSER_CHARGED || typeof d.tag !== "string") continue;
-    const ref = browserChargeRef({ tag: d.tag, at: d.at, final: d.final });
-    chargeAt.set(ref, tags.atEntry(e.id));
-    chargeOf.set(ref, e);
+    const d = (e.data ?? {}) as { tag?: unknown; at?: unknown; final?: unknown; ref?: unknown; tool?: unknown };
+    if (typeof d.tag !== "string") continue;
+    if (e.kind === BROWSER_CHARGED) {
+      const ref = browserChargeRef({ tag: d.tag, at: d.at, final: d.final });
+      chargeAt.set(ref, tags.atEntry(e.id));
+      chargeOf.set(ref, e);
+    } else if (
+      e.kind === RUNNER_RECORDS.request && conv(e) === paidConv && d.tool === COMPUTE_TOOL && typeof d.ref === "string"
+    ) {
+      // bookOwed can finish a stretch after its claim lost the run. Reuse an earlier resource's booking, or
+      // match the exact computer's measured time when it closed before the recording attempt could hold it.
+      const stretch = computeStretchOf(d.ref, d.tag);
+      if (stretch === undefined) continue;
+      const recorded = tags.atEntry(e.id);
+      const first = stretchAt.get(stretch.key) ?? measuredComputeAttempt(stretch, d.tag, recorded) ?? recorded;
+      stretchAt.set(stretch.key, first);
+      chargeAt.set(d.ref, first);
+    }
   }
   // A model request its attempt sent and never finished: no answer booked (a crash cut it off), or booked as cut (a stop
   // cut it, at its hold). The claim that takes the turn over sends it again, so when a later claim redid that turn it is
@@ -550,6 +565,33 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
 
 /** A compute line's key: its provider, its resource's tag (computeTag) and its attempt. */
 const computeKey = (provider: string, tag: string, at: AttemptTag) => `${provider}\u0000${tag}\u0000${attemptKey(at)}`;
+
+/** Find a measured attempt for an otherwise unmatched booking. A fresh booking stays with its journal attempt
+ *  when that attempt has measured time on the computer, even if the runner's stretch clock lags behind. For a
+ *  closed computer, join the booking to an earlier measured attempt only when its stretch overlaps exactly one. */
+function measuredComputeAttempts(rows: readonly ComputerIntervalRow[], spans: ReturnType<typeof attemptTags>["spans"]) {
+  const closed = new Map<string, ComputerIntervalRow>();
+  for (const row of rows) {
+    if (row.endedAt !== null) closed.set(`compute:${row.provider}:${row.providerId}`, row);
+  }
+  const measured = new Map<ComputerIntervalRow, Set<string>>();
+  return (stretch: NonNullable<ReturnType<typeof computeStretchOf>>, resource: string, recorded: AttemptTag): AttemptTag | undefined => {
+    const row = closed.get(stretch.computer);
+    if (row === undefined || row.endedAt === null) return undefined;
+    const from = Math.max(row.startedAt, stretch.from);
+    const to = Math.min(row.endedAt, stretch.to);
+    if (to <= from || !resourcesOf(row).some((one) => one.perSecond !== null && computeTag(one) === resource)) return undefined;
+    let owners = measured.get(row);
+    if (owners === undefined) {
+      owners = new Set(spans(row.startedAt, row.endedAt).map((span) => attemptKey(span.at)));
+      measured.set(row, owners);
+    }
+    if (owners.has(attemptKey(recorded))) return undefined;
+    const [first, ...rest] = spans(from, to);
+    return first && rest.every((span) => attemptKey(span.at) === attemptKey(first.at)) ? first.at : undefined;
+  };
+}
+
 const RESOURCE_ORDER: Record<ComputeResource, number> = { vcpu: 0, memory: 1, gpu: 2, disk: 3 };
 /** Up to the millionth, as the browser's seconds are. */
 const micro = (value: number) => Math.round(value * 1e6) / 1e6;

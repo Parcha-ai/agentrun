@@ -1,4 +1,4 @@
-// The Store on Postgres: the same domain code as SQLite's (sqlite/store.ts storeOver) over a Postgres connection
+// The Store on Postgres: the same domain code as SQLite's (`storeOver` in packages/serve/src/store/sqlite/store.ts) over a Postgres connection
 // (connection.ts) in the store's own schema (default "agentrun"). The server sets the schema up (migrate.ts) and holds the
 // owner lock, one server per schema; runners are many, set nothing up, wait for the server on a schema behind them, and
 // run on one ahead of them while its runner floor is at most what they know (migrate.ts runnerFloorOf).
@@ -6,8 +6,9 @@ import { SchemaVersionUnknown, StoreAwaitsServer, type Store, type StoreOwned, t
 import { backfillNativeCommandOwners } from '../native-command-owner.js';
 import { ledgerPasses } from "../sqlite/run-patch.js";
 import { storeOver } from "../sqlite/store.js";
+import { migrationLimits } from "./migration-limits.js";
 import { PgConnection, SCHEMA_NAME } from "./connection.js";
-import { migrate, migrationsIn, placeOf, refuseBelowFloor, runnerFloorOf, validateChecks, versionOf } from "./migrate.js";
+import { AppliedMigrationChanged, ledgerOf, migrate, migrateMode, migrationsIn, newerSchemaWords, placeOf, refuseBelowFloor, runnerFloorOf, StoreAwaitsMigration, validateChecks, versionOf } from "./migrate.js";
 
 /** How long Store.schemaState waits for the database before it is Unanswered and its connection is dropped (ms): under
  *  the runner's 10 s floor read, so a read that hangs never outlasts the next one. */
@@ -23,6 +24,8 @@ export const CLOCK_WARN_MS = 2_000;
 export { postgresWhere } from "./connection.js";
 
 export interface PostgresStoreOptions {
+  /** Server migration settings. Defaults to the process environment. */
+  readonly env?: NodeJS.ProcessEnv;
   /** postgres:// or postgresql:// URL. Never printed: it may carry a password. */
   readonly url: string;
   /** The store's own schema (a lower-case name), "agentrun" by default. */
@@ -60,8 +63,10 @@ export interface PostgresStoreOptions {
 }
 
 /** Opens the store in `schema` on the Postgres at `url`. As the server (the default): takes the owner lock (StoreOwned when
- *  another server holds the schema) and applies the pending migrations; it refuses a schema a later build migrated
- *  (SchemaVersionUnknown). As a runner: sets nothing up, and warns when its clock is far from the database's. It refuses a
+ *  another server holds the schema) and applies the pending migrations, or with AGENTRUN_MIGRATE=off refuses a schema
+ *  that has any (StoreAwaitsMigration); it opens a schema a later build migrated while its runner floor is at most this
+ *  build's version (SchemaVersionUnknown past it), saying which versions it does not know. Either refuses an applied file
+ *  that is not this build's text (AppliedMigrationChanged). As a runner: sets nothing up, and warns when its clock is far from the database's. It refuses a
  *  schema not set up yet (SchemaVersionUnknown) and one this build's server has yet to migrate (StoreAwaitsServer), and
  *  opens one a later build migrated while that schema's runner floor is at most this build's version (RunnerBelowFloor
  *  past it). The store it answers reads the version and the floor again (Store.schemaState). */
@@ -69,6 +74,7 @@ export async function openPostgresStore(options: PostgresStoreOptions): Promise<
   const schema = options.schema ?? DEFAULT_SCHEMA;
   if (!SCHEMA_NAME.test(schema)) throw new TypeError(`the store's schema is a lower-case name of letters, digits and underscores, not ${JSON.stringify(schema)}`);
   const role = options.role ?? "server";
+  const limits = role === "server" ? migrationLimits(options.env) : undefined;
   const now = options.testClock ?? options.now ?? Date.now;
   const migrations = migrationsIn();
   const known = migrations.at(-1)!.version;
@@ -81,11 +87,22 @@ export async function openPostgresStore(options: PostgresStoreOptions): Promise<
     ...(options.ownerWaitMs === undefined ? {} : { ownerWaitMs: options.ownerWaitMs }),
     ...(options.warn ? { onOwnerWait: options.warn } : {}),
     ...(options.onOwnerLost ? { onOwnerLost: options.onOwnerLost } : {}),
-    // Taken back after a loss: the schema must still be the version this build migrated it to (a newer server may have
-    // taken the schema and migrated it meanwhile).
+    // Taken back after a loss: the schema must still be one this build's open would take. At least the version this
+    // build opened (a later release's migrate may have moved it ahead meanwhile, which this build runs on, as at its
+    // open), every applied file this build has still its text (AppliedMigrationChanged), and the runner floor at most
+    // this build's version.
     ownerCheck: async (client) => {
-      const found = await versionOf(client, schema);
-      return found === known ? undefined : `the schema is at version ${found ?? "none"} now, and this build knows ${known}`;
+      let found: number | null;
+      try {
+        found = (await ledgerOf(client, schema, migrations)).top;
+      } catch (error) {
+        if (error instanceof AppliedMigrationChanged) return error.message;
+        throw error;
+      }
+      if (found === null || found < known) return `the schema is at version ${found ?? "none"} now, and this build knows ${known}`;
+      if (found === known) return undefined;
+      const floor = (await runnerFloorOf(client, schema)).runnerFloor ?? found;
+      return floor <= known ? undefined : `the schema is at version ${found} now, its runner floor ${floor} past this build's ${known}`;
     },
   });
   // The schema's runner floor now (its version where none is marked), against which a runner's row is of an earlier build.
@@ -96,24 +113,55 @@ export async function openPostgresStore(options: PostgresStoreOptions): Promise<
   // The server's pass over the ledger, from its open (run-patch.ts ledgerPasses): set by the open's, a server's alone.
   let rerecord: (() => Promise<boolean>) | undefined;
   try {
-    if (role === "server") {
+    if (limits) {
+      // AGENTRUN_MIGRATE=off: the server reads the ledger and writes nothing (no schema, no ledger, no validation); a
+      // schema behind this build, or none, is refused naming the pending files. auto: it applies them itself (migrate).
       // A check a migration added NOT VALID (so its transaction read no rows) is validated once that transaction has
       // committed, where its scan holds no lock a claim or release waits on: on the same connection that migrated, the
       // server's own (its role the schema's owner, which VALIDATE needs), never a runner's. One it could not validate is a
       // warning, never a refused open.
+      const off = migrateMode(options.env) === "off";
       const { found, left } = await connection.withClient(async (client) => {
-        const found = await migrate(client, schema, now(), migrations, options.warn);
-        return { found, left: found === known ? await validateChecks(client, schema) : [] };
+        if (off) {
+          const { top, pending } = await ledgerOf(client, schema, migrations);
+          if (top === null || pending.length > 0) throw new StoreAwaitsMigration(schema, top, known, pending);
+          return { found: top, left: [] };
+        }
+        const found = await migrate(client, schema, now(), migrations, options.warn, limits);
+        return { found, left: await validateChecks(client, schema, undefined, limits) };
       });
-      if (found !== known) throw new SchemaVersionUnknown(placeOf(schema), found, known);
+      // Ahead of this build (its rollback): it runs on the later release's migrations while the runner floor is at most
+      // its own version, as a runner does (the server runs the same statements as its runners), saying which it does not
+      // know; past the floor it is refused.
+      if (found > known) {
+        const { state, unknown } = await connection.withClient(async (client) => ({ state: await runnerFloorOf(client, schema), unknown: (await ledgerOf(client, schema, migrations)).unknown }));
+        if ((state.runnerFloor ?? found) > known) throw new SchemaVersionUnknown(placeOf(schema), state.version ?? found, known);
+        try {
+          options.warn?.(`${newerSchemaWords(schema, state.version ?? found, known, unknown)}. This server runs on them: every migration from 0045 on works with the release before it.`);
+        } catch {
+          // The notice is advisory.
+        }
+      }
       for (const words of left) options.warn?.(words);
     } else {
-      const state = await connection.withClient((client) => runnerFloorOf(client, schema));
+      const { state, unknown } = await connection.withClient(async (client) => {
+        // Every applied file this build has must be this build's text (AppliedMigrationChanged), as the server checks.
+        const { unknown } = await ledgerOf(client, schema, migrations);
+        return { state: await runnerFloorOf(client, schema), unknown };
+      });
       const found = state.version;
       if (found !== null && found < known) throw new StoreAwaitsServer(`bring this store from version ${found} to ${known}`);
       if (found === null) throw new SchemaVersionUnknown(placeOf(schema), found, known);
-      // Ahead of this build: additive migrations leave the floor where it was, and this runner runs on them.
+      // Ahead of this build: additive migrations leave the floor where it was, and this runner runs on them, saying which
+      // it does not know.
       refuseBelowFloor(schema, state, known);
+      if (found > known) {
+        try {
+          options.warn?.(`${newerSchemaWords(schema, found, known, unknown)}. Its runner floor is ${state.runnerFloor ?? found}, so this runner runs on them until a later migration raises the floor`);
+        } catch {
+          // The notice is advisory.
+        }
+      }
     }
     if(role==="server")await backfillNativeCommandOwners(connection);
     // Every run an earlier build ended gets its ledger row once, here, and every run a follow-up opened again its row

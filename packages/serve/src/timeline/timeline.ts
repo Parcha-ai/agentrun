@@ -1,9 +1,10 @@
+import { legacyCapRefusal, proxyAnswerOf, requestOutcomeOf } from "./legacy-cap-refusal.js";
 import { BROWSER_OPENERS, BROWSER_STEPS, callFailed, endsTurn, failedWith, inputPreview, labelOf, outcomeOf, refusedLabel, savedPaths, saysFailure, type LabelFn, type ToolResultView } from "./labels.js";
 import { cut, firstLine, firstSentence, json, obj, saidSummary, scrubbedCut, scrubUrls, str, utf8Bytes, type Obj } from "./util.js";
 import { BESIDE_SUFFIX, NOTE_SUFFIX, originMatcher, TRIGGER_LABELS, type TriggerSource } from "./origin.js";
 import type { ComputerCallRow } from "./computer.js";
 import { webHeld, webShownOf, webWithin } from "./web-calls.js";
-import { moveRequestUsage, usageRead, type RequestPrice, type RequestUsageState, type UsageRead } from "./request-usage.js";
+import { moveRequestUsage, usageRead, type Clamp, type RequestCostEvent, type RequestPrice, type RequestUsageState, type Tokens, type UsageRead } from "./request-usage.js";
 
 export type TimelineKind =
   | "thinking" | "text_block" | "tool_use" | "tool_result" | "phase"
@@ -148,16 +149,6 @@ export const CALL_REFUSED = "agentrun.refused";
  *  outcome, so its row reads interrupted with no status (`tool_status` null), never failed. */
 export const CALL_ENDED_WITH_RUN = "agentrun.ended-with-run";
 
-/** Whether pi's error for a request is the model proxy's own refusal of it for the run's spend cap, before it was sent:
- *  the proxy's JSON body after the HTTP status pi-ai puts first, read by its fields (`type` "agentrun_proxy", `code`
- *  "spend_cap_reached", as the proxy writes them), never by its words. Any other error, a provider's 400 included, is not.
- *  pi-ai puts the status first in either of its clients' forms: the Responses client's "400 {...}" with the fields under
- *  `error`, or the Messages client's "<api> API error (400): {...}" with them at the top (the runner's pi route speaks
- *  Messages to the session's proxy). */
-function proxyCapRefusal(errorMessage: unknown): boolean {
-  return proxyAnswerOf(errorMessage)?.code === "spend_cap_reached";
-}
-
 /** The code of the model proxy's answer once a ChatGPT plan's limit is reached (the kernel's PLAN_LIMIT_CODE): its words
  *  are the run's error as they are. */
 const PLAN_LIMIT_CODE = "plan_limit_reached";
@@ -171,26 +162,6 @@ const MODEL_REFUSED_CODE = "model_refused";
  *  providerRefusalOf): its words are the kernel's CONTENT_FILTERED, which the run's end reads as moderated. */
 const CONTENT_FILTER_CODE = "content_filter";
 
-/** The model proxy's own answer in pi's error for a request (`type` "agentrun_proxy"), its code and words, read by its
- *  fields after the HTTP status pi-ai puts first (proxyCapRefusal says the two forms), or as the whole error when it came
- *  as a stream's error event (pi-ai's error is then the event's data, as the stall's is); undefined for any other error. */
-function proxyAnswerOf(errorMessage: unknown): { code?: string; message?: string } | undefined {
-  if (typeof errorMessage !== "string") return undefined;
-  const at = errorMessage.indexOf("{");
-  if (at < 0) return undefined;
-  const head = errorMessage.slice(0, at);
-  // The provider's name is any word with no space (agentrun-session today; a route's own, such as openrouter/anthropic):
-  // the body's fields, never the name, say whose refusal it is.
-  if (head !== "" && !/^\d{3}\s*$/.test(head) && !/^\S+ API error \(\d{3}\):\s*$/.test(head)) return undefined;
-  try {
-    const body = JSON.parse(errorMessage.slice(at)) as { type?: unknown; code?: unknown; message?: unknown; error?: { type?: unknown; code?: unknown; message?: unknown } } | null;
-    const error = body?.error ?? body;
-    if (error?.type !== "agentrun_proxy") return undefined;
-    return { ...(typeof error.code === "string" ? { code: error.code } : {}), ...(typeof error.message === "string" ? { message: error.message } : {}) };
-  } catch {
-    return undefined;
-  }
-}
 /** Written right after an answer whose cost was not in when it was written (a harness's proxy books a response after
  *  answering it): that answer's cost is still to come, as a REQUEST_COST_LATE. Until it comes the cost is unknown. */
 export const REQUEST_COST_PENDING = "agentrun.request_cost_pending";
@@ -272,11 +243,13 @@ const isCompaction = (entry: EntryLike) => obj(entry.data)?.request === COMPACTI
  *  the side summary requests since pi's last compaction entry, which are its own. */
 export function compactionAnswers(entry: EntryLike, sideSummaries: { count: number }): boolean {
   if (entry.kind === REQUEST_STARTED && isCompaction(entry)) sideSummaries.count += 1;
-  if (entry.kind !== "pi.compaction") return false;
+  return entry.kind === "pi.compaction" && finishCompaction(sideSummaries);
+}
+const finishCompaction = (sideSummaries: { count: number }): boolean => {
   if (sideSummaries.count === 0) return true;
   sideSummaries.count = 0;
   return false;
-}
+};
 /** A side request's mark: its `request` is a label (a generation's, a harness's request number, is not). */
 const isSide = (entry: EntryLike) => typeof obj(entry.data)?.request === "string";
 const unsent = (entry: EntryLike) => obj(entry.data)?.unsent === true;
@@ -406,7 +379,6 @@ function keepBusiest<T>(counts: Map<string, T>, size: (value: T) => number, sum:
   const ranked = [...counts].sort(([, a], [, b]) => size(b) - size(a));
   return Object.fromEntries([...ranked.slice(0, METRIC_NAMES.kept), [other, ranked.slice(METRIC_NAMES.kept).map(([, value]) => value).reduce(sum)]]);
 }
-type Tokens = Pick<RunMetrics, "input" | "cacheRead" | "cacheWrite" | "output">;
 const tokenCount = (value: unknown) => (typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined);
 /** A usage's tokens: undefined unless it has an input and an output count (a cache count it omits is 0), and unless it
  *  has some input. A request that reached a model always sent some, so a usage with none is a writer's zeros for a
@@ -419,6 +391,9 @@ function tokensOf(usage: unknown, failed = false): Tokens | undefined {
   if (input === undefined || output === undefined || cacheRead === undefined || cacheWrite === undefined) return undefined;
   return failed || u?.folded === true || input + cacheRead + cacheWrite > 0 ? { input, cacheRead, cacheWrite, output } : undefined;
 }
+
+const costFigure = (usd: unknown): number | undefined => typeof usd === "number" && Number.isFinite(usd) ? usd : undefined;
+const endFigure = (usd: unknown): number | undefined => typeof usd === "number" && Number.isFinite(usd) && usd >= 0 ? usd : undefined;
 
 /** A run's model requests as its entries mark them: how many, what they cost and the tokens they used. The usage row
  *  and runMetricsOf count through it. `push` says what an entry was: an answer (a `pi.assistant` that is a request), a
@@ -441,17 +416,16 @@ function createMeter() {
   let notMetered = 0;
   /** The paid call a TOOL_COST is for: its `call`; a browser charge with none (a release a reopened process made), the
    *  call its session was last charged under; else a call of its own, as an older entry with no `call` is. */
-  const paidCallOf = (data: Obj | undefined): string => {
-    const [call, tag] = [str(data?.call), data?.tool === BROWSER_CHARGE ? str(data?.tag) : undefined];
+  const paidCallOf = (call: string | undefined, tag: string | undefined): string => {
     if (call && tag) sessionCall.set(tag, call);
     return call ?? (tag ? sessionCall.get(tag) : undefined) ?? `#${(unplaced += 1)}`;
   };
   // Charges that name no call the run can place: each a call of its own.
   let unplaced = 0;
   // Paid tool calls marked and not yet settled, by call.
-  const held = new Map<string, unknown>();
+  const held = new Set<string>();
   const pending: boolean[] = [];
-  const addCost = (cost: unknown) => (typeof cost === "number" && Number.isFinite(cost) ? (known += cost) : (unknown += 1));
+  const addCost = (cost: number | undefined) => (cost === undefined ? (unknown += 1) : (known += cost));
   let marked = 0;
   let current: RequestUsageState = { kind: "idle" };
   let refused = 0;
@@ -507,138 +481,187 @@ function createMeter() {
   };
   const models = new Map<string, number>();
 
-  function push(entry: EntryLike): "answer" | "call" | "continued" | "refusal" | "mark" | "charge" | "unmetered" | undefined {
+  function decode(entry: EntryLike): RequestCostEvent | undefined {
     const message = entry.model?.[0];
     const data = obj(entry.data);
-    const summaryAnswered = compactionAnswers(entry, sideSummaries);
-    if (entry.kind === "pi.assistant" && (entry.recordedCall || data?.mirrors !== undefined) && message) {
-      // A call the loop's record kept (a CLI's, or one a tool of pi's nested): shown as an answer's call, never a request.
-      // So is an imported answer whose request another run counts (`mirrors`: an OpenCode request Claude Code also wrote).
-      return "call";
-    } else if (entry.kind === REQUEST_REFUSED) {
-      refused += 1;
-    } else if (entry.kind === "pi.assistant" && refused > 0 && message?.stopReason === "error") {
-      // pi's answer to a request that never left: nothing to count or show.
-      refused -= 1;
-    } else if (entry.kind === REQUEST_CONTINUED) {
-      continued += 1;
-    } else if (entry.kind === "pi.assistant" && continued > 0 && message) {
-      // The answer before it, continued: shown, never counted again.
-      continued -= 1;
-      return "continued";
-    } else if (entry.kind === "pi.compaction") {
-      // pi's summary of the older context. A summary request that left through the run's own model port was marked as a
-      // generation is (no `request` label) and booked at its price, and pi stores no answer for it: its cost rides on the
-      // answer pi stores beside it (what the session booked since the last one), so this entry is that request's answer,
-      // at no cost of its own here, its tokens unknown to pi's entries. One a host marked as a side request is closed by
-      // its own cost entry, never here. Shown as its phase row all the same.
-      const price = currentPrice();
-      if (summaryAnswered && unanswered() - (price && price.kind !== "unknown" ? 1 : 0) > 0) {
-        (requests += 1), (answered += 1);
-        addTokens(undefined);
+    if (entry.kind === "pi.assistant" && message) {
+      if (entry.recordedCall || data?.mirrors !== undefined) return { kind: "recorded_call" };
+      const error = message.stopReason === "error";
+      if (error && refused > 0) return { kind: "refusal_answer", category: "unsent" };
+      if (continued > 0) return { kind: "continued" };
+      if (error && capRefusals > 0) return { kind: "refusal_answer", category: "cap" };
+      if (error) {
+        const outcome = requestOutcomeOf(message);
+        if (outcome === "cap" || (outcome === "legacy" && legacyCapRefusal(message.errorMessage) === "proxy_cap")) {
+          return { kind: "refusal_answer", category: "proxy_cap" };
+        }
       }
-      return undefined;
-    } else if (entry.kind === REQUEST_STARTED && isSide(entry)) {
-      compacting += 1;
-      sidesOpen += 1;
-    } else if (entry.kind === REQUEST_ENDED && isSide(entry)) {
-      if (unsent(entry)) compacting -= 1;
-      sidesOpen = Math.max(0, sidesOpen - 1);
-    } else if (entry.kind === REQUEST_COST) {
-      compactions += 1;
-      sidesOpen = Math.max(0, sidesOpen - 1);
-      addCost(data?.usd);
-      addTokens(tokensOf(data?.usage, data?.failed === true));
-    } else if (entry.kind === TOOL_STARTED) {
-      held.set(str(data?.call) ?? `#${held.size}`, data?.heldUsd);
-    } else if (entry.kind === TOOL_COST) {
-      held.delete(str(data?.call) ?? "");
-      const call = paidCallOf(data);
-      paidCalls.add(call);
-      // Its cost joins the run's; an unknown one makes it unknown, counted once for its call.
-      const usd = data?.usd;
-      if (typeof usd === "number" && Number.isFinite(usd)) known += usd;
-      else if (!unpricedCalls.has(call)) (unpricedCalls.add(call), (unknown += 1));
-      return "charge";
-    } else if (entry.kind === TOOL_UNMETERED) {
-      notMetered += 1;
-      return "unmetered";
-    } else if (entry.kind === REQUEST_COST_PENDING) {
-      // The answer just before it was counted as a cost unknown: it is one still to come.
-      if (unknown > 0) (unknown -= 1), pending.push(lastUnmetered);
-      lastUnknown = false;
-    } else if (entry.kind === REQUEST_COST_LATE) {
-      // The answer it prices was written before its usage came in: its usage, when it has one, is that answer's tokens.
-      const late = tokensOf(data?.usage);
-      if (pending.shift() && late) (unmetered -= 1), addTokens(late);
-      addCost(data?.usd);
-    } else if (entry.kind === REQUEST_STARTED && data?.capRefused === true) {
-      // Its own mark, written before pi's entry for it: a request that never left marks nothing and holds nothing.
-      capRefusals += 1;
-    } else if (entry.kind === "pi.assistant" && capRefusals > 0 && message?.stopReason === "error") {
-      // pi's entry for a request the cap refused: shown as the refusal, never counted.
-      capRefusals -= 1;
-      refusedAny = true;
-      return "refusal";
-    } else if (entry.kind === "pi.assistant" && message?.stopReason === "error" && proxyCapRefusal(message.errorMessage)) {
-      // pi's entry for a request the model proxy refused for the run's spend cap before sending it: no request, no cost,
-      // and no row (the run's park at its cap says what happened).
-      refusedAny = true;
-    } else if (entry.kind === REQUEST_STARTED) {
-      capRefusals = 0;
-      const price = currentPrice();
-      if (price?.kind === "free") freeUnanswered += 1;
-      if (price?.kind === "bounded") (atMostUnanswered += 1), (atMostKnown += price.usd);
-      if (price?.kind === "exact") (stoppedUnanswered += 1), (stoppedKnown += price.usd);
-      lastUnknown = false;
-      marked += 1;
-      current = moveRequestUsage(current, { kind: "start" });
-      lastClamp = clampOf(data?.clamp);
-    } else if (entry.kind === REQUEST_ENDED) {
-      if (unsent(entry)) marked -= 1;
-      const figureOf = (usd: unknown) => (typeof usd === "number" && Number.isFinite(usd) && usd >= 0 ? usd : undefined);
-      const atMost = figureOf(data?.atMostUsd);
-      const stopped = atMost === undefined ? figureOf(data?.usd) : undefined;
-      // For a request still unanswered; one written after pi's entry for it (a cut answer's) corrects that answer's cost.
-      if (unanswered() > 0) {
-        const price: RequestPrice = data?.free === true ? { kind: "free" } : atMost !== undefined ? { kind: "bounded", usd: atMost } : stopped !== undefined ? { kind: "exact", usd: stopped } : { kind: "unknown" };
-        current = moveRequestUsage(current, { kind: "end", price });
-      } else {
-        current = moveRequestUsage(current, { kind: "answer" });
-      }
-      if (data?.free === true && unanswered() <= 0 && lastUnknown) (unknown -= 1), (lastUnknown = false);
-      // Written after pi's entry for its request (a stopped answer, counted unknown): that answer costs the end's figure.
-      if (unanswered() <= 0 && lastUnknown && atMost !== undefined) (unknown -= 1), (lastUnknown = false), (abortedHolds += 1), (abortedHeld += atMost);
-      if (unanswered() <= 0 && lastUnknown && stopped !== undefined) (unknown -= 1), (lastUnknown = false), (known += stopped);
-    } else if (entry.kind === "pi.assistant" && message) {
-      requests += 1;
-      if (marked > 0) answered += 1;
-      // Its request's free end mark came first: whatever it answered costs nothing.
-      const price = currentPrice();
-      const free = price?.kind === "free";
-      // An answer is no cut: its own cost counts, never the hold a cut mark before it named. One our side stopped (pi's
-      // `aborted`) has no cost of its own: it costs what its end mark booked it at.
       const aborted = message.stopReason === "aborted";
-      const endHeld = aborted && price?.kind === "bounded" ? price.usd : undefined;
-      const endFigure = aborted && price?.kind === "exact" ? price.usd : undefined;
-      current = moveRequestUsage(current, { kind: "answer" });
       const name = str(message.model);
-      if (name) {
-        const key = metricName(str(message.provider) ? `${str(message.provider)}/${name}` : name);
-        models.set(key, (models.get(key) ?? 0) + 1);
+      const provider = str(message.provider);
+      return {
+        kind: "assistant_answer", aborted,
+        usd: costFigure(obj(obj(message.usage)?.cost)?.total),
+        tokens: aborted ? undefined : tokensOf(message.usage, error),
+        model: name ? metricName(provider ? `${provider}/${name}` : name) : undefined,
+      };
+    }
+    switch (entry.kind) {
+      case REQUEST_REFUSED: return { kind: "refusal_mark", category: "unsent" };
+      case REQUEST_CONTINUED: return { kind: "continuation_mark" };
+      case "pi.compaction": return { kind: "compaction" };
+      case REQUEST_STARTED:
+        if (isSide(entry)) return { kind: "side_start", summary: isCompaction(entry) };
+        return data?.capRefused === true ? { kind: "refusal_mark", category: "cap" } : { kind: "model_start", clamp: clampOf(data?.clamp) };
+      case REQUEST_ENDED: {
+        const withdrew = unsent(entry);
+        if (isSide(entry)) return { kind: "side_end", unsent: withdrew };
+        const atMost = endFigure(data?.atMostUsd);
+        const stopped = endFigure(data?.usd);
+        const price: RequestPrice = data?.free === true ? { kind: "free" } : atMost !== undefined ? { kind: "bounded", usd: atMost } : stopped !== undefined ? { kind: "exact", usd: stopped } : { kind: "unknown" };
+        return { kind: "model_end", unsent: withdrew, price };
       }
-      // A request cut before its end has no final usage: its stream had reported none (the Responses API reports it at
-      // the end) or only the start (Anthropic's input and first token), never what the provider charged. Unknown.
-      const before = unknown;
-      if (endHeld !== undefined) (abortedHolds += 1), (abortedHeld += endHeld);
-      else addCost(free ? 0 : aborted ? endFigure : obj(obj(message.usage)?.cost)?.total);
-      lastUnknown = marked > 0 && unknown > before;
-      const counted = aborted ? undefined : tokensOf(message.usage, message.stopReason === "error");
-      lastUnmetered = !counted;
-      addTokens(counted);
-      return "answer";
-    } else return undefined;
+      case REQUEST_COST: return { kind: "side_cost", usd: costFigure(data?.usd), tokens: tokensOf(data?.usage, data?.failed === true) };
+      case TOOL_STARTED: return { kind: "paid_hold", call: str(data?.call) };
+      case TOOL_COST: return { kind: "paid_cost", call: str(data?.call), tag: data?.tool === BROWSER_CHARGE ? str(data.tag) : undefined, usd: costFigure(data?.usd) };
+      case TOOL_UNMETERED: return { kind: "unmetered_tool" };
+      case REQUEST_COST_PENDING: return { kind: "pending_price" };
+      case REQUEST_COST_LATE: return { kind: "late_price", usd: costFigure(data?.usd), tokens: tokensOf(data?.usage) };
+      default: return undefined;
+    }
+  }
+
+  function apply(event: RequestCostEvent) {
+    switch (event.kind) {
+      case "recorded_call": return "call";
+      case "refusal_mark":
+        if (event.category === "cap") capRefusals += 1;
+        else refused += 1;
+        break;
+      case "refusal_answer":
+        if (event.category === "unsent") refused -= 1;
+        else {
+          refusedAny = true;
+          if (event.category === "cap") {
+            capRefusals -= 1;
+            return "refusal";
+          }
+        }
+        break;
+      case "continuation_mark":
+        continued += 1;
+        break;
+      case "continued":
+        continued -= 1;
+        return "continued";
+      case "compaction": {
+        // A generation summary counts at no cost of its own. A side summary closes through its cost entry.
+        const price = currentPrice();
+        if (finishCompaction(sideSummaries) && unanswered() - (price && price.kind !== "unknown" ? 1 : 0) > 0) {
+          requests += 1;
+          answered += 1;
+          addTokens(undefined);
+        }
+        return undefined;
+      }
+      case "side_start":
+        if (event.summary) sideSummaries.count += 1;
+        compacting += 1;
+        sidesOpen += 1;
+        break;
+      case "side_end":
+        if (event.unsent) compacting -= 1;
+        sidesOpen = Math.max(0, sidesOpen - 1);
+        break;
+      case "side_cost":
+        compactions += 1;
+        sidesOpen = Math.max(0, sidesOpen - 1);
+        addCost(event.usd);
+        addTokens(event.tokens);
+        break;
+      case "paid_hold":
+        held.add(event.call ?? `#${held.size}`);
+        break;
+      case "paid_cost": {
+        held.delete(event.call ?? "");
+        const call = paidCallOf(event.call, event.tag);
+        paidCalls.add(call);
+        if (event.usd !== undefined) known += event.usd;
+        else if (!unpricedCalls.has(call)) {
+          unpricedCalls.add(call);
+          unknown += 1;
+        }
+        return "charge";
+      }
+      case "unmetered_tool":
+        notMetered += 1;
+        return "unmetered";
+      case "pending_price":
+        if (unknown > 0) {
+          unknown -= 1;
+          pending.push(lastUnmetered);
+        }
+        lastUnknown = false;
+        break;
+      case "late_price":
+        if (pending.shift() && event.tokens) {
+          unmetered -= 1;
+          addTokens(event.tokens);
+        }
+        addCost(event.usd);
+        break;
+      case "model_start": {
+        capRefusals = 0;
+        const price = currentPrice();
+        if (price?.kind === "free") freeUnanswered += 1;
+        if (price?.kind === "bounded") (atMostUnanswered += 1), (atMostKnown += price.usd);
+        if (price?.kind === "exact") (stoppedUnanswered += 1), (stoppedKnown += price.usd);
+        lastUnknown = false;
+        marked += 1;
+        current = moveRequestUsage(current, { kind: "start" });
+        lastClamp = event.clamp;
+        break;
+      }
+      case "model_end": {
+        const { price } = event;
+        if (event.unsent) marked -= 1;
+        if (unanswered() > 0) current = moveRequestUsage(current, { kind: "end", price });
+        else current = moveRequestUsage(current, { kind: "answer" });
+        // An end stored after its cut answer supplies the price that answer lacked.
+        if (unanswered() <= 0 && lastUnknown && price.kind !== "unknown") {
+          unknown -= 1;
+          lastUnknown = false;
+          if (price.kind === "bounded") (abortedHolds += 1), (abortedHeld += price.usd);
+          if (price.kind === "exact") known += price.usd;
+        }
+        break;
+      }
+      case "assistant_answer": {
+        requests += 1;
+        if (marked > 0) answered += 1;
+        const price = currentPrice();
+        current = moveRequestUsage(current, { kind: "answer" });
+        if (event.model) models.set(event.model, (models.get(event.model) ?? 0) + 1);
+        // A stopped answer takes the price of its end mark. An ordinary answer carries its own cost.
+        const before = unknown;
+        if (event.aborted && price?.kind === "bounded") (abortedHolds += 1), (abortedHeld += price.usd);
+        else addCost(price?.kind === "free" ? 0 : event.aborted ? (price?.kind === "exact" ? price.usd : undefined) : event.usd);
+        lastUnknown = marked > 0 && unknown > before;
+        lastUnmetered = !event.tokens;
+        addTokens(event.tokens);
+        return "answer";
+      }
+      default: {
+        const unknownEvent: never = event;
+        throw new Error(`unknown request cost event: ${String((unknownEvent as { kind?: unknown }).kind)}`);
+      }
+    }
     return "mark";
+  }
+
+  function push(entry: EntryLike) {
+    const event = decode(entry);
+    return event && apply(event);
   }
 
   /** The usage row's count and cost; undefined while there is nothing to count. `settled`: nothing is running. While the
@@ -790,7 +813,6 @@ const dollars = (usd: number) => (usd === 0 ? "$0" : `$${usd.toFixed(4)}`);
 
 /** What a host's spend cap limited a request's output to (its start mark's `clamp`): the tokens, what was left of the
  *  cap for it, and the cap. */
-type Clamp = { tokens: number; leftUsd: number; capUsd: number };
 function clampOf(value: unknown): Clamp | undefined {
   const clamp = obj(value);
   const [tokens, leftUsd, capUsd] = [clamp?.tokens, clamp?.leftUsd, clamp?.capUsd];

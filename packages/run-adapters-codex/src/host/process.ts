@@ -112,6 +112,13 @@ export interface SessionMachine {
   announcedExec?(): string | undefined;
   /** The script of the `exec` the proxy announced last, by its call id: none for any other id. */
   announcedInput?(callId: string): string | undefined;
+  /** Told as the model proxy reads an answer of the model's: `undefined` when an answer starts, the call id of a code-mode
+   *  `exec` the answer carries as it passes, both before Codex has them. The harness tells the model's words of one answer
+   *  from the next by it. */
+  onAnswer?(listener: (exec?: string) => void): void;
+  /** Told as the model proxy reads one of Codex's requests, before it goes on: the call ids of the custom tool outputs it
+   *  carries, each a call Codex answered before it asked the model again. */
+  onAnswered?(listener: (callIds: readonly string[]) => void): void;
   /** Told each line the rollout's tail reads, as it reads it: the harness's view of code mode follows the log from here. */
   onRolloutLine?(listener: (line: string) => void): void;
   /** Told when the model proxy reads that the provider cut the turn's answer at its output limit, before Codex has the

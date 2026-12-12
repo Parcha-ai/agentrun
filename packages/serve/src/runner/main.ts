@@ -37,8 +37,9 @@ import { captureCrash } from "../sentry.js";
 import { durationMs, logLine, runLine } from "../print.js";
 import { bootSealKey } from "../seal-key.js";
 import { handedSecret, secret, withSecrets } from "../secrets.js";
-import { migrationsIn, openStore, RunnerBelowFloor, SchemaVersionUnknown, type Store, StoreAwaitsServer, storePlace, storeTarget } from "../store/index.js";
+import { AppliedMigrationChanged, migrationsIn, openStore, RunnerBelowFloor, SchemaVersionUnknown, type Store, StoreAwaitsServer, storePlace, storeTarget } from "../store/index.js";
 import { SCHEMA_VERSION } from "../store/schema.js";
+import { warnSchemaUnread } from "../store-schema-warning.js";
 import { SEAL_KEY_ENV, sealKeyIn } from "../tool-keys.js";
 import { FAUX_BROWSER_ENV } from "../tools.js";
 import { claimViewOpener } from "../computer-live.js";
@@ -73,6 +74,7 @@ import { keepPresence, type Presence } from "./presence.js";
 import { diskFreeGate } from "./disk-free.js";
 import { checkLines, checkRunnerEnv, type CheckRow, STORE_URL_ENV } from "./runner-check.js";
 import { metricLine, startRunnerGauge } from "./runner-metrics.js";
+import { heldSnapshot } from "../open-steps.js";
 import { STALL_PROFILE_ENV, startStallProfile } from "../stall-profile.js";
 import { cgroupFields, cgroupReport } from "./cgroup-report.js";
 import { takeHostPeers } from "./host-peers.js";
@@ -159,7 +161,7 @@ export class RunnerRefused extends Error {
 /** The store, opened as a runner, its kind and its schema version: refused when its schema is one this build does not
  *  know, not set up yet, or not yet upgraded by its server. The one place the runner opens its store (store/open.ts:
  *  Postgres when AGENTRUN_STORE_URL names one, else SQLite in the data directory). */
-export async function openRunnerStore(dataDir: string, env: NodeJS.ProcessEnv, warn: (message: string) => void, url: string | undefined): Promise<{ store: Store; kind: string; schema: number }> {
+export async function openRunnerStore(dataDir: string, env: NodeJS.ProcessEnv, warn: (message: string) => void, url: string | undefined): Promise<{ store: Store; kind: string; schema: number; schemaName: string }> {
   // The store module owns where the store is (design: only the store adapter knows a file or a schema). The URL is this
   // process's secret (as the launcher handed it over), unless a test hands one.
   const target = url === undefined ? storeTarget(dataDir, env) : storeTarget(dataDir, env, url);
@@ -168,9 +170,14 @@ export async function openRunnerStore(dataDir: string, env: NodeJS.ProcessEnv, w
   const on = target.kind === "sqlite" ? "this data directory" : storePlace(target);
   try {
     const store = await openStore({ dataDir, role: "runner", env, warn, ...(url === undefined ? {} : { url }) });
-    return { store, kind: target.kind, schema: target.kind === "sqlite" ? SCHEMA_VERSION : migrationsIn().at(-1)!.version };
+    return {
+      store, kind: target.kind,
+      schema: target.kind === "sqlite" ? SCHEMA_VERSION : migrationsIn().at(-1)!.version,
+      schemaName: target.kind === "sqlite" ? "main" : target.schema,
+    };
   } catch (error) {
     if (error instanceof StoreAwaitsServer) throw new RunnerRefused(`The store in ${where} is behind this runner: start the server first, which upgrades the store in place, then the runner.`, { cause: error });
+    if (error instanceof AppliedMigrationChanged) throw new RunnerRefused(error.message, { cause: error });
     if (error instanceof RunnerBelowFloor) throw new RunnerRefused(`The store in ${where} is at schema version ${error.found}, and a runner on it must know version ${error.floor} or later; this runner (agentrun ${serveVersion()}) knows ${error.known}: run a runner of the server's release.`, { cause: error });
     if (!(error instanceof SchemaVersionUnknown)) throw error;
     const { found, known } = error;
@@ -328,14 +335,17 @@ export const runnerGates = (store: Parameters<typeof diskFreeGate>[0], dataDir: 
   claimGate: diskFreeGate(store, dataDir, env, kind),
 });
 
+const runnerWarn = (message: string) => void process.stderr.write(`agentrun-serve runner: ${message}\n`);
+
 /** Opens the store as a runner and starts claiming runs. */
 export async function startRunnerProcess(options: RunnerProcessOptions): Promise<RunnerProcess> {
-  const warn = options.warn ?? ((message: string) => void process.stderr.write(`agentrun-serve runner: ${message}\n`));
+  const warn = options.warn ?? runnerWarn;
   const env = options.env ?? process.env;
-  const { store, kind, schema } = await openRunnerStore(options.dataDir, env, warn, options.storeUrl);
-  // A store a later server migrated, additively: said once, so a runner behind its server is seen where it runs.
-  const opened = await store.schemaState?.().catch(() => undefined);
-  if (opened?.version != null && opened.version > schema) warn(`the store is at schema version ${opened.version}, ahead of this runner's ${schema}; its runner floor is ${opened.runnerFloor}, so this runner runs on it until a later migration raises the floor`);
+  const { store, kind, schema, schemaName } = await openRunnerStore(options.dataDir, env, warn, options.storeUrl);
+  // A store a later server migrated, additively: said once, so a runner behind its server is seen where it runs. The
+  // Postgres store's open says it, naming the migrations this runner does not know (store/postgres/store.ts).
+  const opened = await store.schemaState?.().catch((error) => warnSchemaUnread("startup", schemaName, error, warn));
+  if (kind !== "postgres" && opened?.version != null && opened.version > schema) warn(`the store is at schema version ${opened.version}, ahead of this runner's ${schema}; its runner floor is ${opened.runnerFloor}, so this runner runs on it until a later migration raises the floor`);
   // The default budget, with the claim reserve against what the container holds (memory-pressure.ts claimReserve): each
   // run claimed reserves what it has still to grow of its weight while it starts.
   const memory = options.memory ?? { ...runnerMemory(store, undefined, env, options.processMib ?? 0), ...claimReserve() };
@@ -423,7 +433,7 @@ export async function startRunnerProcess(options: RunnerProcessOptions): Promise
   const relayed = relay;
   const kept = presence;
   const seeded = seeding;
-  const floor = watchFloor(store, schema, options.floorEveryMs ?? RUNNER_RENEW_EVERY_MS);
+  const floor = watchFloor(store, schema, options.floorEveryMs ?? RUNNER_RENEW_EVERY_MS, { warn, schemaName });
   const close = () =>
     (closing ??= (async () => {
       floor.stop();
@@ -469,7 +479,10 @@ export const FLOOR_HINT_GAP_MS = 1_000;
  *  settles, once, with the words of why, when it is above `known`, the version this runner's build knows, and the reads
  *  stop. A read that fails (a busy store, a connection down) is tried at the next one: a renew's own failure says so, and
  *  only a floor read says to stop. */
-export function watchFloor(store: Store, known: number, everyMs: number): { readonly outdated: Promise<string>; stop(): void } {
+export function watchFloor(
+  store: Store, known: number, everyMs: number,
+  { warn = runnerWarn, schemaName = "main" }: { warn?: (line: string) => void; schemaName?: string } = {},
+): { readonly outdated: Promise<string>; stop(): void } {
   let settle!: (why: string) => void;
   const outdated = new Promise<string>((resolve) => (settle = resolve));
   if (!store.schemaState) return { outdated, stop: () => {} };
@@ -489,7 +502,8 @@ export function watchFloor(store: Store, known: number, everyMs: number): { read
       if (done || state.runnerFloor === null || state.runnerFloor <= known) return;
       stop();
       settle(`the store is at schema version ${state.version}, and its runner floor rose to ${state.runnerFloor}, above the version this runner (agentrun ${serveVersion()}) knows (${known}): a later server changed the schema in a way this runner cannot run beside`);
-    } catch {
+    } catch (error) {
+      warnSchemaUnread("floor_watch", schemaName, error, warn);
       // Tried again at the next read.
     } finally {
       reading = false;
@@ -828,7 +842,7 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
   } catch (error) {
     unlisten();
     console.error(`agentrun-serve runner: ${(error as Error)?.message ?? String(error)}`);
-    return error instanceof RunnerRefused && (error.cause instanceof SchemaVersionUnknown || error.cause instanceof StoreAwaitsServer) ? 3 : 1;
+    return error instanceof RunnerRefused && (error.cause instanceof SchemaVersionUnknown || error.cause instanceof StoreAwaitsServer || error.cause instanceof AppliedMigrationChanged) ? 3 : 1;
   }
   await hooks.started?.(started);
   // From here the handlers below take the stop, with nothing awaited between: no signal falls in a gap.
@@ -863,8 +877,9 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
   });
   const gauge = startRunnerGauge({ runner: started.runner.name, held: () => started.runner.held().length, slots: holds.loops, write: (line) => outLine(line, null), memory: () => containerMemory(), memoryEnds: ender.ends });
   // Its stall profile (stall-profile.ts), as the server's: a `runner_stall_profile` line naming the code that held its loop
-  // (a held loop delays every run's step and the claim renewals of all of them). AGENTRUN_STALL_PROFILE=0 turns it off.
-  const stallProfile = process.env[STALL_PROFILE_ENV]?.trim() !== "0" ? startStallProfile({ write: (line) => outLine(line, "warn"), event: "runner_stall_profile", fields: { runner: started.runner.name } }) : undefined;
+  // (a held loop delays every run's step and the claim renewals of all of them), with the steps its runs had open and its
+  // memory before and after the hold. AGENTRUN_STALL_PROFILE=0 turns it off.
+  const stallProfile = process.env[STALL_PROFILE_ENV]?.trim() !== "0" ? startStallProfile({ write: (line) => outLine(line, "warn"), event: "runner_stall_profile", fields: { runner: started.runner.name }, snapshot: heldSnapshot }) : undefined;
   // Whether each run could have a cgroup of its own where it runs (cgroup-report.ts), said once, read only: on the
   // stream the ready line is written to, so it is before it wherever stdout is (a file's lines from outLine are queued).
   console.log(logLine("runner_cgroup", { runner: started.runner.name, ...cgroupFields(cgroupReport()) }));

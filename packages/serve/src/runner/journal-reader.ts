@@ -63,8 +63,14 @@ async function scanAll<T>(scan: (cursor: unknown) => Promise<{ items: readonly T
 export async function journalRecords(journal: JournalReads, context: Context): Promise<JournalRecords> {
   const entries = await journalEntries(journal, context);
   const tasks = await scanAll<TaskRecord<unknown, unknown, unknown>>((cursor) => journal.scanTasks({ order: "ascending" } as never, PAGE, cursor as never, context) as never);
-  const submissions = await scanAll<SubmissionRecord>((cursor) => journal.scanSubmissions({ order: "ascending" } as never, PAGE, cursor as never, context) as never);
+  const submissions = await journalSubmissions(journal, context);
   return { entries, tasks, submissions, ...(journal.keep !== undefined ? { keep: journal.keep } : {}) };
+}
+
+/** Every submission of the run, oldest first, no entry or task read: where its end-of-run turns began (end-of-run.ts
+ *  reflectRanges), for a reader that has its entries already. */
+export async function journalSubmissions(journal: JournalReads, context: Context): Promise<SubmissionRecord[]> {
+  return scanAll<SubmissionRecord>((cursor) => journal.scanSubmissions({ order: "ascending" } as never, PAGE, cursor as never, context) as never);
 }
 
 /** Every entry of the run (the CLI record and pi's entries alike): its conversations and their entries, no task and no

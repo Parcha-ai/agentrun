@@ -10,7 +10,7 @@
 import { closeSync, existsSync, readFileSync, readSync } from "node:fs";
 import { homedir } from "node:os";
 import { keyShaped } from "./secret-cut.js";
-import { MIN_SECRET } from "./learn/secrets.js";
+import { MIN_SECRET } from "./redact/secrets.js";
 import { secretValues } from "./api-token.js";
 import { serveFile } from "./serve-file.js";
 
@@ -324,6 +324,31 @@ const QUERY_BUDGET = 4096;
 /** The URL queries one header value's read has taken (`spans`, each its `from to`) and the QUERY_BUDGET characters left. */
 type QueriesRead = { spans: Set<string>; left: number };
 
+/** Code units read or copied by the OTLP header reader, counted separately for its work bounds. */
+export const otlpHeaderWork = { forms: 0, input: 0, markers: 0, userinfo: 0, query: 0 };
+
+const findUrlMarker = (text: string, marker: "?" | "#", from: number): number => {
+  const at = text.indexOf(marker, from);
+  otlpHeaderWork.markers += (at < 0 ? text.length : at + 1) - from;
+  return at;
+};
+
+type UrlMarkers = { query(from: number): number; fragment(from: number): number };
+
+/** Nested URLs can ask about the same suffix. Keep the next marker, including a miss, while the offsets advance. */
+const markerCursor = (text: string, marker: "?" | "#"): ((from: number) => number) => {
+  let asked = -1;
+  let found = -1;
+  return (from) => {
+    if (from < asked || from > found) {
+      const at = findUrlMarker(text, marker, from);
+      found = at < 0 ? text.length : at;
+    }
+    asked = from;
+    return found === text.length ? -1 : found;
+  };
+};
+
 /** A URL as RFC 3986 reads it, `text` from `start` (its scheme, or the `//` of a scheme-relative one) to `end`: its
  *  authority, up to the first `/`, `?` or `#`; the readings of its userinfo, the RFC's first (everything before the
  *  authority's last `@`, so a password's `;`, `&`, `=`, `,`, `'` or raw `@` stays in it), then, when the authority holds
@@ -333,7 +358,7 @@ type QueriesRead = { spans: Set<string>; left: number };
  *  safe where missing one leaks); and where its query is, from the first `?` to a `#`. Read in place, never copied to
  *  `end`: a value of thousands of URLs one inside the next costs each only its authority. Undefined when no URL starts
  *  at `start`. */
-const urlParts = (text: string, start: number, end: number): { readings: string[]; query: readonly [number, number] } | undefined => {
+const urlParts = (text: string, start: number, end: number, markers?: UrlMarkers): { readings: string[]; query: readonly [number, number] } | undefined => {
   URL_HEAD.lastIndex = start;
   if (!URL_HEAD.test(text)) return undefined;
   const from = URL_HEAD.lastIndex;
@@ -347,10 +372,14 @@ const urlParts = (text: string, start: number, end: number): { readings: string[
     budget -= ats[next];
     kept.push(ats[next]);
   }
-  const mark = text.indexOf("?", stop);
-  const hash = text.indexOf("#", stop);
+  const mark = markers ? markers.query(stop) : findUrlMarker(text, "?", stop);
+  const hash = markers ? markers.fragment(stop) : findUrlMarker(text, "#", stop);
   const query = mark >= 0 && mark < end && (hash < 0 || hash > mark) ? [mark + 1, hash >= 0 && hash < end ? hash : end] as const : [0, 0] as const;
-  return { readings: kept.map((at) => authority.slice(0, at)), query };
+  const readings = kept.map((at) => {
+    otlpHeaderWork.userinfo += at;
+    return authority.slice(0, at);
+  });
+  return { readings, query };
 };
 
 /** A user or password as a URL parser writes it back (a client's error may quote the URL it parsed): `;`, `=`, `@`, `:`
@@ -368,8 +397,8 @@ const asParsed = (part: string): string => {
  *  (credentialNamed), the query split at `&` alone and again at `&` and `;`, as written and decoded; none when no URL
  *  starts at `start`. A query already in `queriesRead` (several URLs nested in one share it) is not read again, and
  *  after the first one read, one is read only while QUERY_BUDGET has room for all of it. */
-const urlCredentials = (text: string, start = 0, end = text.length, queriesRead: QueriesRead = { spans: new Set(), left: QUERY_BUDGET }): string[] => {
-  const url = urlParts(text, start, end);
+const urlCredentials = (text: string, start = 0, end = text.length, queriesRead: QueriesRead = { spans: new Set(), left: QUERY_BUDGET }, markers?: UrlMarkers): string[] => {
+  const url = urlParts(text, start, end, markers);
   if (!url) return [];
   const userinfo = url.readings.flatMap((reading, at) => {
     const colon = reading.indexOf(":");
@@ -387,6 +416,7 @@ const urlCredentials = (text: string, start = 0, end = text.length, queriesRead:
   // Read split at `&` alone (a WHATWG parser's reading, a value's raw `;` kept), and each `&` piece holding a `;` split
   // at it too (a path parameter's or a cookie's reading): both, so a key with a `;` in it is held whole and a pair after
   // a `;` alone. A query writes a space as `+`; a user and password do not.
+  otlpHeaderWork.query += to - from;
   const pieces = text.slice(from, to).split("&");
   const query = [...pieces, ...pieces.filter((piece) => piece.includes(";")).flatMap((piece) => piece.split(";"))].flatMap((pair) => {
     const at = pair.indexOf("=");
@@ -609,11 +639,15 @@ const pieceValues = (text: string): string[] =>
  *  no credential (`theme=dark`) is not taken. */
 const innerCredentials = (value: string): string[] => {
   const read = (text: string): string[] => {
+    otlpHeaderWork.forms++;
+    otlpHeaderWork.input += text.length;
     const queriesRead: QueriesRead = { spans: new Set(), left: QUERY_BUDGET };
+    // In URL order, the next scheme's slash bounds the previous authority. A second span at the same start only extends it.
+    const markers = { query: markerCursor(text, "?"), fragment: markerCursor(text, "#") };
     return [
       ...credentialPrefixes(text),
       ...pieceValues(text),
-      ...urlSpans(text).flatMap(({ start, end }) => urlCredentials(text, start, end, queriesRead)),
+      ...urlSpans(text).flatMap(({ start, end }) => urlCredentials(text, start, end, queriesRead, markers)),
     ];
   };
   if (!value.includes("\\/")) return read(value);

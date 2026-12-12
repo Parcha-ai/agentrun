@@ -151,7 +151,7 @@ test('the command: the plan writes its outputs, and --verify classifies again an
   write('CHANGELOG.md', '# Changelog\n\n## 1.0.0-beta.2\n\n- A fix.\n');
   git(root, 'commit', '-q', '-am', 'release');
   const output = join(root, '.output');
-  const env = { ...process.env, GITHUB_OUTPUT: output, PLAN: 'success', EXCLUDE: JSON.stringify(anyShards(repo)), RESULT: 'success', LEAN_SHARDS: 'success', POSTGRES: 'skipped', CONSOLE: 'skipped', IMPORT_WASM: 'skipped' };
+  const env = { ...process.env, GITHUB_OUTPUT: output, PLAN: 'success', CHANGES: 'success', EXCLUDE: JSON.stringify(anyShards(repo)), RESULT: 'success', LEAN_SHARDS: 'success', POSTGRES: 'skipped', CONSOLE: 'skipped', IMPORT_WASM: 'skipped' };
   const run = (...args) => spawnSync(process.execPath, [script, '--base', 'HEAD^1', ...args], { cwd: root, env, encoding: 'utf8' });
   write('.output', '');
   assert.equal(run('--paths').status, 0);
@@ -191,15 +191,16 @@ test("ci.yml: the plan leaves out the any pool's shards and the jobs that test c
   assert.equal(jobs.test.strategy.matrix.exclude, '${{ fromJSON(needs.plan.outputs.test_exclude) }}');
   assert.ok(jobs.test.needs.includes('plan'));
   for (const { shard } of anyShards(repo)) assert.ok(jobs.test.strategy.matrix.shard.includes(shard), shard);
+  // serve-postgres and console are also left out of a pull request the changes job finds reaches neither (ci-changes.test.mjs).
   for (const job of SKIPPED) {
-    assert.equal(jobs[job].if, "needs.plan.outputs.release_only != 'true'", job);
+    assert.equal(jobs[job].if.split(' && ')[0], "needs.plan.outputs.release_only != 'true'", job);
     assert.ok([jobs[job].needs].flat().includes('plan'), job);
   }
   for (const job of ['build', 'test', 'test-lean', 'lean']) assert.ok(!/release_only/.test(jobs[job].if ?? ''), `${job} runs on a release-only change`);
 
   const verify = jobs.verify;
   assert.equal(verify.if, 'always()');
-  assert.deepEqual(verify.needs, ['plan', 'test', 'test-lean', ...SKIPPED]);
+  assert.deepEqual(verify.needs, [...REQUIRED, ...SKIPPED]);
   const general = "needs.plan.outputs.release_only != 'true'", releasePath = "needs.plan.outputs.release_only == 'true'";
   assert.ok(verify.steps.every((step) => step.if === general || step.if === releasePath), 'every step is on one path or the other');
   const result = Object.fromEntries(verify.needs.map((job) => [job, `\${{ needs.${job}.result }}`]));
@@ -223,6 +224,6 @@ test("ci.yml: the plan leaves out the any pool's shards and the jobs that test c
   assert.equal(check.run, 'node scripts/release-only.mjs --base "$BASE" --verify');
   assert.equal(check.env.BASE, '${{ steps.base.outputs.sha }}');
   assert.equal(check.env.EXCLUDE, '${{ needs.plan.outputs.test_exclude }}');
-  const read = { PLAN: 'plan', RESULT: 'test', LEAN_SHARDS: 'test-lean', POSTGRES: 'serve-postgres', CONSOLE: 'console', IMPORT_WASM: 'import-wasm' };
+  const read = { PLAN: 'plan', CHANGES: 'changes', RESULT: 'test', LEAN_SHARDS: 'test-lean', POSTGRES: 'serve-postgres', CONSOLE: 'console', IMPORT_WASM: 'import-wasm' };
   for (const [name, job] of Object.entries(read)) assert.equal(check.env[name], result[job], `${name} is ${job}'s result`);
 });

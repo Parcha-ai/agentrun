@@ -16,6 +16,7 @@ import { type MessageOrigin, originOf } from "./timeline/index.js";
 import type { Plane } from "./tool-plane.js";
 import type { LeftOut } from "./default-tools.js";
 import type { ToolQuota } from "./tool-quotas.js";
+import { readRunToolSettings, type RunToolSettings } from "./run-tool-settings.js";
 import type { RunTrigger } from "./triggers.js";
 import { limitsBody, runLimitsOf, type RunLimits } from "./run-limits.js";
 import { ID, isObject, type Json } from "./validate.js";
@@ -145,6 +146,11 @@ export interface RunLaunch {
    *  every call. Absent: none. Kept as `tool_quotas`; one kept that can't be read makes the whole launch unreadable, so
    *  its claim fails rather than run its tools unheld. */
   readonly toolQuotas?: readonly ToolQuota[];
+  /** The run's own tool settings as its start gave them (RunCreate `tool_settings`, run-tool-settings.ts): a deny per
+   *  settings key, which every reader of the run takes as its definition's (default-tools.ts runRevision). Absent: none.
+   *  Kept as `tool_settings`; ones kept that can't be read make the whole launch unreadable, so its claim fails rather
+   *  than run a tool its start denied. */
+  readonly toolSettings?: RunToolSettings;
   /** The operator's limits on the run's browser sends, as its start's AgentRun-Browser-Sends header named them
    *  (browser-sends.ts). Absent: its sends are counted, never refused. Kept as `browser_sends`; one kept that can't be read
    *  makes the whole launch unreadable, so its claim fails rather than send unheld. */
@@ -301,6 +307,7 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.archilDisk ? { archil_disk: { disk_id: launch.archilDisk.diskId, kind: launch.archilDisk.kind } } : {}),
     ...(launch.hold ? { hold: { minutes: launch.hold.minutes, ...(launch.hold.refused ? { refused: launch.hold.refused } : {}), ...(launch.hold.agent === false ? { agent: false } : {}), ...(launch.hold.cap ? { cap: { at: launch.hold.cap.at, seconds: launch.hold.cap.seconds } } : {}) } } : {}),
     ...(launch.toolQuotas?.length ? { tool_quotas: launch.toolQuotas.map((quota) => ({ ...quota, tools: [...quota.tools] })) as unknown as Json } : {}),
+    ...(launch.toolSettings && Object.keys(launch.toolSettings).length ? { tool_settings: Object.fromEntries(Object.keys(launch.toolSettings).map((key) => [key, { permission: "deny" }])) } : {}),
     ...(browserSendsBody(launch.browserSends) ? { browser_sends: browserSendsBody(launch.browserSends)! } : {}),
     ...(launch.pane ? { pane: launch.pane } : {}),
   };
@@ -354,6 +361,8 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
   const limits = runLimitsOf(stored.limits);
   const toolQuotas = readToolQuotas(stored.tool_quotas);
   if (toolQuotas === null) return undefined;
+  const toolSettings = readRunToolSettings(stored.tool_settings);
+  if (toolSettings === null) return undefined;
   const browserSends = readBrowserSends(stored.browser_sends);
   if (browserSends === null) return undefined;
   const pane = ATTACH_CLIS.find((cli) => cli === stored.pane);
@@ -394,6 +403,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(archilDisk ? { archilDisk } : {}),
     ...(hold ? { hold } : {}),
     ...(toolQuotas?.length ? { toolQuotas } : {}),
+    ...(toolSettings ? { toolSettings } : {}),
     ...(browserSends ? { browserSends } : {}),
     ...(pane ? { pane } : {}),
   };

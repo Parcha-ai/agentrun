@@ -240,14 +240,6 @@ export async function readKept(settings: Pick<KeptSettings, "get">, runId: strin
   return keptOf(await settings.get(keptKeyOf(runId)));
 }
 
-/** Writes `kept` as `runId`'s kept computer, whatever the row held. Its fields in one order, so a later compare-and-set
- *  reads the same text. A park writes through keepKept. */
-export async function writeKept(settings: Pick<KeptSettings, "put">, runId: string, kept: Kept): Promise<Kept> {
-  const row = rowOf(kept);
-  await settings.put(keptKeyOf(runId), row);
-  return row;
-}
-
 /** How many times a park reads the row again after a write that lost to another between its read and its write. */
 const KEEP_TRIES = 3;
 

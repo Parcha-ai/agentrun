@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
 import * as refusal from "../../dist/key-refusal.js";
-import { redactLearned, redactSecrets } from "../../dist/learn/secrets.js";
+import { redactLearned, redactSecrets } from "../../dist/redact/secrets.js";
 import { CALL_RESULT_CHARS, scrubUrls } from "../../dist/timeline/index.js";
 import { cut } from "../../dist/timeline/util.js";
 

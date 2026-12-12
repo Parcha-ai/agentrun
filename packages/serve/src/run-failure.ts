@@ -1,0 +1,59 @@
+import { CONTENT_FILTER_WORDS, contentFiltered, MODERATED } from "./content-filter.js";
+import { CAPACITY_REASON, capacityEndMessage, rateLimitedDetails, rateLimitedEndMessage, START_REFUSED_REASON, startRefusedEndMessage, UNREACHED_REASON, unreachedEndMessage } from "./computer-capacity.js";
+import { unofferedEndMessage } from "./computer-unoffered.js";
+import { COMPUTER_UNAVAILABLE_CODE, lostEndMessage } from "./computer-lost.js";
+import type { CapLimit } from "./cap.js";
+import { refusedEndMessage, RUNNER_REFUSED_CODE } from "./runner/presence.js";
+import { HARNESS_NOT_ALLOWED, notAllowedEndMessage } from "./harness-allow.js";
+import { codeNodeEndOf } from "./runner/code-nodes-off.js";
+import { CAP_CUT, OUTPUT_LIMIT } from "./runner/loop-contract.js";
+import { type EndData } from "./runner/journal-kinds.js";
+import { freeCeilingMessage, overCapMessage, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
+
+/** A failed run's error from its row (its own words are the summary; the store keeps no code or detail apart). A run
+ *  its cap ended once its cost passed it (the kernel's overCapEnd) is code spend_cap_reached, its message the words after
+ *  the code, as main served it, `limit` `usd`; one that reached its limit of requests on free models (freeCeilingEnd) is
+ *  the same code, `limit` `requests`; a provider's content-filter stop is `moderated`, in words a person can act on
+ *  (content-filter.ts); a run whose sandbox was lost more times than its claim starts new ones (computer-lost.ts lostEnd)
+ *  is computer_unavailable, its message the words after the code, as is one whose computer's create its provider refused
+ *  for capacity (computer-capacity.ts capacityEnd), retryable, `details.reason` `capacity`, or whose provider was not
+ *  reached past its launch's tries (unreachedEnd), retryable, `details.reason` `unreached`, or whose provider's rate
+ *  limit refused its start past the waits (rateLimitedEnd), retryable, `details.reason` `rate_limited` with its `provider`
+ *  and `status` 429, or that its provider would not
+ *  start for any other reason (startRefusedEnd), `details.reason` `start_refused`; every other failure is run_failed. */
+export const errorOfRow = (summary: string | null, stop?: EndData["stop"]): { code: string; message: string; retryable: boolean; details?: unknown; limit?: CapLimit } => {
+  const over = overCapMessage(summary);
+  if (over !== undefined) return { code: SPEND_CAP_REACHED, message: over, retryable: false, limit: "usd" };
+  const free = freeCeilingMessage(summary);
+  if (free !== undefined) return { code: SPEND_CAP_REACHED, message: free, retryable: false, limit: "requests" };
+  const capacity = capacityEndMessage(summary);
+  if (capacity !== undefined) return { code: COMPUTER_UNAVAILABLE_CODE, message: capacity, retryable: true, details: { reason: CAPACITY_REASON } };
+  // A computer whose provider was not reached past its launch's tries (computer-capacity.ts unreachedEnd): retryable too.
+  const unreached = unreachedEndMessage(summary);
+  if (unreached !== undefined) return { code: COMPUTER_UNAVAILABLE_CODE, message: unreached, retryable: true, details: { reason: UNREACHED_REASON } };
+  // A computer whose provider's rate limit refused its start past the waits (computer-capacity.ts rateLimitedEnd): retryable.
+  const rateLimited = rateLimitedEndMessage(summary);
+  if (rateLimited !== undefined) return { code: COMPUTER_UNAVAILABLE_CODE, message: rateLimited, retryable: true, details: rateLimitedDetails(rateLimited) };
+  // A computer this server can't offer (its machines' dial it can't take, computer-unoffered.ts): computer_unavailable.
+  const unoffered = unofferedEndMessage(summary);
+  if (unoffered !== undefined) return { code: COMPUTER_UNAVAILABLE_CODE, message: unoffered, retryable: false };
+  const lost = lostEndMessage(summary);
+  if (lost !== undefined) return { code: COMPUTER_UNAVAILABLE_CODE, message: lost, retryable: false };
+  // A computer its provider would not start for any other reason (computer-capacity.ts startRefusedEnd): not retryable.
+  const startRefused = startRefusedEndMessage(summary);
+  if (startRefused !== undefined) return { code: COMPUTER_UNAVAILABLE_CODE, message: startRefused, retryable: false, details: { reason: START_REFUSED_REASON } };
+  // A run still queued when every runner here refused to claim (runner/presence.ts refusedEnd): runner_refused.
+  const refused = refusedEndMessage(summary);
+  if (refused !== undefined) return { code: RUNNER_REFUSED_CODE, message: refused, retryable: false };
+  // A claim its runner refused for a harness it does not offer (harness-allow.ts notAllowedEnd): harness_not_allowed.
+  const notAllowed = notAllowedEndMessage(summary);
+  if (notAllowed !== undefined) return { code: HARNESS_NOT_ALLOWED, message: notAllowed, retryable: false };
+  // A workflow run failed at a code node (runner/code-nodes-off.ts): code_node_failed where it stopped short of an
+  // outcome in its engine, code_nodes_off on a run that ended before every server ran them, each in its words.
+  const codeEnd = codeNodeEndOf(summary);
+  if (codeEnd !== undefined) return { code: codeEnd.code, message: codeEnd.message, retryable: false };
+  if (summary !== null && contentFiltered(summary)) return { code: MODERATED, message: CONTENT_FILTER_WORDS, retryable: false };
+  // An answer cut at the model's output limit, or at the output its cap left it, as the run's end kept it (EndData.stop):
+  // `details.reason` output_limit or cap_cut.
+  return { code: "run_failed", message: summary ?? "The run failed.", retryable: false, ...(stop === OUTPUT_LIMIT || stop === CAP_CUT ? { details: { reason: stop } } : {}) };
+};

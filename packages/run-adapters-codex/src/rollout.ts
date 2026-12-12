@@ -199,11 +199,10 @@ export function isRolloutPath(rel: string, threadId: string): boolean {
 }
 
 /**
- * The rollout path relative to `CODEX_HOME`, from the absolute path a VM's
- * app-server reports (docs/workspaces.md §5.6): the driver derives the path
- * it tails itself and refuses anything else. `homes` are what `CODEX_HOME`
- * may be written as (the path the harness set, and the one app-server's
- * `initialize` says, which may be its canonical form). Throws for a path
+ * The rollout path relative to `CODEX_HOME` comes from the absolute path the app-server reports.
+ * The driver tails that path only if it is a rollout beneath one of the supplied `homes`:
+ * the path the harness set and the one the app-server's
+ * `initialize` reports, which may be its canonical form. Throws for a path
  * outside them or not of the form `isRolloutPath` accepts.
  */
 export function rolloutPathIn(homes: readonly string[], absolute: string, threadId: string): string {

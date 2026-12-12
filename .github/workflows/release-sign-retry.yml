@@ -1,0 +1,59 @@
+name: Re-sign the merge queue's release archives
+
+# A merge queue run of release-archives.yml whose only failures are its sign jobs, each failed at the attestation step, has those
+# jobs re-run once. The attestation step asks Sigstore's transparency log for an entry, and the log answers 5xx for minutes at a
+# time (a 502 or a 500 on 13 of the queue's 29 runs on 2026-12-11). A sign job that failed leaves the queue's archives unsigned, so
+# the release cut from that commit rebuilds and verifies them in its verify job (~7 min, against ~1 min to take the queue's).
+# The re-run signs the same artifact (the sign job downloads it by the id its pack job kept), at the same commit and ref, on a
+# GitHub-hosted runner, so the attestation is one release.yml takes (scripts/release-prebuilt.mjs reads every attempt of the
+# queue run). It runs nothing of the repository's: no checkout, the gh CLI on the runner, and no input spliced into the script.
+#
+# release-retry.yml never re-runs the merge queue: a queue run decides whether a pull request merges, and a re-run there would
+# be a second try at a required check. This re-runs no check and decides nothing about a merge: release-archives.yml is not a
+# required check, and only its sign jobs are re-run, which run two pinned actions and none of the queue commit's code.
+#
+# Once only: the job runs for a first attempt alone (the event's run_attempt, and again the run as read), and reads that
+# attempt's jobs. A re-run is a second attempt, so its end is never re-run (a re-run GITHUB_TOKEN asks for starts no
+# workflow_run workflow anyway). Anything else failed or cancelled, a sign job that failed elsewhere (the download, a timeout),
+# or jobs that cannot be read: nothing is re-run, and the release builds its archives as before.
+on:
+  workflow_run:
+    workflows: [Release archives]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  resign:
+    if: >-
+      github.repository == 'Parcha-ai/agentrun' && github.event.workflow_run.event == 'merge_group' &&
+      github.event.workflow_run.path == '.github/workflows/release-archives.yml' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.run_attempt == 1 && github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          SIGN_JOBS: ^release-sign(-alone|-after)?$
+          ATTEST_STEP: Run actions/attest-build-provenance@
+        run: |
+          case "$RUN_ID" in ''|*[!0-9]*) echo "::notice::not re-run: '$RUN_ID' is not a run id"; exit 0 ;; esac
+          run=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID") || run=
+          first=$(jq -r --arg repo "$GH_REPO" '.path == ".github/workflows/release-archives.yml" and .event == "merge_group" and .head_repository.full_name? == $repo and .run_attempt == 1 and .conclusion == "failure"' <<<"$run" 2>/dev/null) || first=
+          if [ "$first" != true ]; then
+            echo "::notice::not re-run: run $RUN_ID is not a failed first attempt of release-archives.yml in this repository's merge queue, or could not be read"
+            exit 0
+          fi
+          jobs=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/attempts/1/jobs?per_page=100") || jobs=
+          sign_only=$(jq -r --arg sign "$SIGN_JOBS" --arg attest "$ATTEST_STEP" '[.jobs[] | select(.conclusion != "success" and .conclusion != "skipped")] as $failed | ($failed | length) > 0 and ($failed | all((.name | test($sign)) and .conclusion == "failure" and ([.steps[]? | select(.conclusion == "failure") | .name] | length > 0 and all(startswith($attest)))))' <<<"$jobs" 2>/dev/null) || sign_only=
+          if [ "$sign_only" != true ]; then
+            echo "::notice::not re-run: run $RUN_ID failed in a job other than a sign job's attestation step, or its jobs could not be read"
+            exit 0
+          fi
+          echo "run $RUN_ID failed only at its sign jobs' attestation; re-running them once"
+          gh run rerun "$RUN_ID" --failed

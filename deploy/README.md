@@ -5,7 +5,8 @@ This guide covers the open-source deployment you operate: its server, runners, p
 
 AgentRun runs as two kinds of process on one store:
 
-- **The server** serves the API and the console, sets the store up (it is the only one that migrates it), and records
+- **The server** serves the API and the console, sets the store up (it and `agentrun-serve migrate` are the only ones
+  that migrate it; with `AGENTRUN_MIGRATE=off` only the command does), and records
   each run it starts. Started with `--no-runner`, it runs no run itself; without it, it runs one runner in its own
   process. The image's default command runs the server with `--no-runner` and one runner as two processes in a single
   container (as on Render).
@@ -369,6 +370,12 @@ What each takes, from its environment alone:
 | `AGENTRUN_STORE_URL` | optional | optional | A `postgres://` URL for a Postgres store. Unset, the store is SQLite in `/data`, and every process must share that one volume. It holds the database's password, so it is a secret: give it from an env file or a secret store, never written into a compose file or a command line. The launcher hands it to the process over a pipe and keeps it out of the process environment, so no run sees it. |
 | `AGENTRUN_STORE_SCHEMA` | optional | optional | The Postgres schema the store is in (default `agentrun`). One server holds a schema at a time (its owner lock). A server started while another holds it waits up to 2 minutes for it to let go, then serves; past that it exits 1. Deploy the server with recreate (stop the old one, start the new one): the new one takes the schema as soon as the old one lets it go. API calls fail for the few seconds the new server takes to start, so a launcher should retry them. A deploy that waits for the new server to be healthy before stopping the old one can't hand a schema over, since the new one isn't healthy until it holds the schema. A server whose owner-lock connection is lost (a failover, a restarted database) refuses calls while it takes the lock back, and exits 1 if another server has taken it, so its platform restarts it. |
 | `AGENTRUN_STORE_POOL_SIZE` | optional | optional | The most connections this process's Postgres store holds at once (default `10`): a whole number from 1 to 1000; any other value stops the process at start, in words. Each process holds its own pool, plus one connection for renewing claims, and the server two more, for its owner lock and for its readiness check (`GET /v2/health`), so a server with a runner beside it holds up to twice the size plus four. Keep the sum over every server and runner below the database's `max_connections`. With the SQLite store the size has no effect, but a value that is no size still stops the start. |
+| `AGENTRUN_MIGRATE` | `auto` | — | Whether the server applies the Postgres store's pending migrations at its start. `auto` (unset or empty too): it does, as before. `off`: it applies none and writes nothing to `schema_migrations`; on a store behind its build, or an empty database, it refuses to start, naming the pending files and `agentrun-serve migrate`, which applies them as a deploy step of its own (see "Upgrading on Postgres"). Any other value stops the start, in words. The SQLite store refuses `off` at the server's start: it has no migrate step, and its server upgrades the file at its start after a snapshot of it. |
+| `AGENTRUN_STORE_MIGRATION_LOCK_MS` | 5000 | — | Milliseconds to wait for each Postgres migration or validation lock. |
+| `AGENTRUN_STORE_MIGRATION_STATEMENT_MS` | 30000 | — | Milliseconds per SQL statement in the Postgres migration transaction. |
+| `AGENTRUN_STORE_MIGRATION_VALIDATION_MS` | 30000 | — | Milliseconds per statement when finding or validating Postgres checks after the migration commits. |
+| `AGENTRUN_STORE_MIGRATION_ATTEMPTS` | 2 | — | Total migration attempts. A transient lock, deadlock or serialization failure can retry after rollback is confirmed. |
+| `AGENTRUN_STORE_MIGRATION_BACKOFF_MS` | 250 | — | Milliseconds to wait between migration attempts, after releasing the transaction's locks. |
 | `AGENTRUN_LIVE_STALL_MS` | optional | | How long the server's event loop may be held, in ms, before `GET /v2/live` answers `503` (default `2000`); a value that is not a number of 1 or more reads as the default. |
 | `AGENTRUN_MAX_RUNS` | optional | optional | The most runs at once: the server's `--max-runs` and a runner's `--loops` when not given. Unset, as many pi runs as the host's memory holds. |
 | `AGENTRUN_RUN_USER` | optional | optional | Unset, each run runs as a user of its own (slot `s`: uid `1001 + s`) where the image's helper can switch, and the runner refuses to claim, in words, where the platform stripped its file capabilities or set `no-new-privileges`. `same`: every run as the runner's own user, each still a process of its own, said on the runner's log. The Render and Railway templates set `same`, since neither platform has been shown to keep the helper's file capabilities. |
@@ -387,6 +394,11 @@ What each takes, from its environment alone:
 | `AGENTRUN_API_ONLY` | optional | | `1` serves the run routes, a deploy's routes (a template's apply, an agent's read, revisions, rollback, archive and delete), a trigger's reads and its turn on or off (`PATCH /triggers/{id}` with `enabled` alone), the MCP servers' names, a Composio server's save (its key named by `api_key_env`, never in the request; a new name, or over a server the token saved) and the delete of a server the token saved alone, for a server behind its caller's backend: the console, sign-in, setup, other settings, the MCP endpoint, the other trigger routes and hooks are `404`, and there are no accounts ([API only](../packages/serve/README.md#api-only)). Unset or `0`, the whole server. |
 | `AGENTRUN_API_ONLY_MCP_ORIGINS` | optional | | With `AGENTRUN_API_ONLY=1`: the MCP origins the token may save a per_run MCP server at. Unset, a per_run server the token saved with API-only off is refused until its origin is listed: list it before upgrading, or re-save it from the owner's session with API-only off. Plain `http://` is taken only for a loopback host (127.0.0.0/8, ::1, localhost); any other entry over http stops the start ([API only](../packages/serve/README.md#api-only)). |
 | `AGENTRUN_RUN_KEYS` | optional | | `1`: a template's apply makes its agent though a tool key it declares is not set here, with a warning, and each run of that agent must bring the key in `keys` (409 without it). Keys the server holds are still used by runs that bring none. No trigger is made whose firings would run that agent without its keys, unless the launch hook starts them ([Per-run tool keys](../packages/serve/README.md#per-run-tool-keys)). Unset or `0`, off. |
+
+Set the migration options on the Postgres server process, and on `agentrun-serve migrate` when it applies the migrations. Each accepts a positive whole number up to 2147483647. A
+migration that exceeds a limit can refuse startup. The refusal names the setting and value so you can raise the limit for
+the upgrade and restart. Postgres's own lower session `statement_timeout`, when set, still applies. A timed-out constraint
+validation after commit warns and is tried on the next server start.
 
 The server listens where `--listen` says: above, its container's own address (its hostname), where Docker publishes the
 port. A runner listens on nothing.
@@ -476,7 +488,23 @@ A runner exits with:
 | 1 | Anything else. |
 
 **Upgrading on Postgres.** Deploy the server first: it migrates the store under the running runners, then roll the
-runners. A runner opens a store a later server migrated as long as the store's runner floor is at most this runner's
+runners. To review and apply migrations as a step of their own, before the new server starts, run the server with
+`AGENTRUN_MIGRATE=off` and, with the new release's image and the server's `AGENTRUN_STORE_URL` and
+`AGENTRUN_STORE_SCHEMA`:
+
+```sh
+agentrun-serve migrate --plan   # reads only: the pending files, each one's check, every refusal (exit 1 on any, or on a check not run)
+agentrun-serve migrate          # applies them: one transaction under the migration lock, then validates new checks
+```
+
+`migrate` takes no owner lock, so the server of the release before keeps serving while it runs, which is safe for the
+migrations from 0045 on: each works with the release before it. A file numbered 0044 or before may not (the server that
+applied it held the owner lock, so the release before had stopped), and `migrate --plan` names each such pending file:
+stop the release before's servers and runners before `migrate` applies it. A server opens a store
+a later release migrated, as long as the store's runner floor is at most its own version: it logs the versions it does
+not know and runs, so rolling the server back needs no database restore. Every migration after 0044 works with the
+release before it, and none raises the floor. Every process still refuses a store whose applied file differs from its
+own copy of that version (its sha256). A runner opens a store a later server migrated as long as the store's runner floor is at most this runner's
 schema version. Additive migrations leave the floor where it was, so the earlier runners keep running. A migration marked
 breaking raises the floor, and each earlier runner then stops as above and exits 3. It notices at its next floor read,
 up to 10 s after the migration commits, and keeps claiming until then; its drain and its hand-back then run its own
@@ -485,8 +513,14 @@ removes only what the runners of the release before it no longer use (CONTRIBUTI
 its runs to the claim's lease, which another runner takes when it lapses. To check a store before a deploy,
 `agentrun-serve store-schema` prints its schema version and runner floor beside the version this build knows, as one
 line of JSON, and changes nothing. A running server reports the same values in `GET /v2/capabilities` (`store_schema`).
-`agentrun-serve store-schema --build` prints only the build's own versions, with no store. Never deploy a server whose
-build is older than the store: it refuses the store.
+`agentrun-serve store-schema --build` prints only the build's own versions, with no store. A server whose build is
+older than the store opens it while the store's runner floor is at most its version, and refuses it past that.
+
+Before applying any pending SQL, startup checks the whole pending set against the
+[migration rules](../CONTRIBUTING.md#changing-the-stores-postgres-schema). A refusal names the file,
+statement number, rule and remedy. Use a corrected build and leave applied files unchanged.
+The marked batch limit bounds how many rows one statement can update. The time a full backfill holds
+locks depends on how it runs. All pending files share a transaction, and its locks last until it ends.
 
 On SIGTERM a runner claims nothing more and lets each busy run finish its turn for up to `--drain-timeout` (default 6 s),
 so a model request in flight is not cut and sent again; then it stops the loops left where they can resume and hands

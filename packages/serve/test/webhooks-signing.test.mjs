@@ -7,11 +7,13 @@ import { randomBytes } from "node:crypto";
 import { readdirSync } from "node:fs";
 import { join } from "node:path";
 import { describe, test } from "node:test";
+import { LoopWatch } from "../dist/liveness.js";
+import { DEFAULT_SHED } from "../dist/load-shed.js";
 import { openSqliteStore } from "../dist/store/index.js";
 import { signatureOf, waitMarkerOf, Webhooks } from "../dist/webhooks.js";
 import { verify } from "../dist/standard-webhooks.js";
 import { raw } from "./store-target.mjs";
-import { client, follow, scratch, secretWritePath, serve, startRun } from "./support.mjs";
+import { client, follow, scratch, secretWritePath, serve, startRun, webhookDeliveryLog } from "./support.mjs";
 import {
   askerStore, endedInStore, endNotice, filesIn, nothingPending, hadWebhook, meetsDocument, noticed, noticeId, ofType, onDisk, outboxOf, parkedOnQuestion, receiver, reclaimed,
   settled, startWithRunner, verifies, waitNotice, Webhook, webhookOn,
@@ -70,7 +72,9 @@ describe("the outbound webhook: signature, idempotency and custody", { concurren
   test("demo: a run that ends POSTs a Standard Webhooks message the spec's library verifies; a wrong secret does not; the secret is in no GET, and in the store only sealed", async (t) => {
     const hook = await receiver(t);
     const lines = [];
-    const { api, data, url } = await serve(t, { ...PRIVATE_OK, log: (line) => lines.push(line) });
+    let now = 0;
+    const loopWatch = new LoopWatch({ now: () => now, tickMs: 250, windowMs: 5_000 });
+    const { api, data, url } = await serve(t, { ...PRIVATE_OK, log: (line) => lines.push(line), loopWatch, shed: DEFAULT_SHED });
     assert.deepEqual((await api("GET", "/settings/webhook")).body, { configured: false, secret: { name: "webhook:outbound", set: false, source: null, changed_at: null } });
     const set = await api("PUT", "/settings/webhook", { url: hook.url });
     assert.equal(set.status, 201, JSON.stringify(set.body));
@@ -103,7 +107,21 @@ describe("the outbound webhook: signature, idempotency and custody", { concurren
     assert.ok(!verifies(secret, { ...ended, headers: stale }));
 
     await settled(data);
-    const { body: log } = await api("GET", "/settings/webhook/deliveries");
+    // The loop behind: holds one after another (six of 600 ms), so the next read is shed once.
+    for (let i = 0; i < 6; i++) {
+      now += 250 + 600;
+      loopWatch.tick();
+    }
+    const waits = [];
+    const log = await webhookDeliveryLog(api, async (ms) => {
+      waits.push(ms);
+      for (let step = 0; step < ms; step += 250) {
+        now += 250;
+        loopWatch.tick();
+      }
+    });
+    assert.deepEqual(waits, [5_000], "waited for the server's Retry-After");
+    assert.equal(hook.got.length, 1, "retrying the read sent no additional notice");
     assert.deepEqual(log.attempts.map((a) => [a.type, a.status_code, a.error, a.retry_at, a.redelivery]), [["run.ended", 200, null, null, false]]);
     assert.deepEqual(log.attempts.map((a) => a.webhook_id), [ended.headers["webhook-id"]]);
     assert.ok(log.attempts.every((a) => Number.isInteger(a.latency_ms) && a.latency_ms >= 0));
@@ -138,7 +156,7 @@ describe("the outbound webhook: signature, idempotency and custody", { concurren
     assert.deepEqual(hook.got.map((r) => [JSON.parse(r.body).type, JSON.parse(r.body).data.run_id]), [["run.needs_input", asks.run_id], ["run.ended", asks.run_id]], "one each, no more");
     for (const r of hook.got) library.verify(r.body, r.headers);
 
-    const { body: log } = await api("GET", "/settings/webhook/deliveries");
+    const log = await webhookDeliveryLog(api);
     assert.deepEqual(log.attempts.map((a) => [a.type, a.status_code, a.error, a.retry_at, a.redelivery]), [["run.ended", 200, null, null, false], ["run.needs_input", 200, null, null, false]]);
     assert.deepEqual(log.attempts.map((a) => a.webhook_id), hook.got.map((r) => r.headers["webhook-id"]).reverse());
     assert.ok(log.attempts.every((a) => Number.isInteger(a.latency_ms) && a.latency_ms >= 0));
@@ -270,7 +288,7 @@ describe("the outbound webhook: signature, idempotency and custody", { concurren
     assert.equal((await api("POST", "/settings/webhook/test", {})).body.status_code, 200);
     assert.equal((await api("DELETE", "/settings/webhook")).status, 204);
     assert.deepEqual((await api("GET", "/settings/webhook")).body, { configured: false, secret: { name: "webhook:outbound", set: false, source: null, changed_at: null } });
-    assert.equal((await api("GET", "/settings/webhook/deliveries")).body.attempts.length, 1, "the log stays");
+    assert.equal((await webhookDeliveryLog(api)).attempts.length, 1, "the log stays");
     const quiet = await startRun(api, "quiet", "hi");
     // Its end's notice is decided as its end is shown (runs.ts notice): by the time it reads completed, nothing was queued.
     await follow(api, quiet.run_id, ["completed"]);

@@ -8,7 +8,7 @@ import type { ComputerKind } from "./protocol.js";
 import type { Isolation, NetworkForm, PortAuth } from "./provider.js";
 import type { ProviderModule } from "./providers.js";
 import { type ComputerSettingKind, SETTING_KIND_NAMES, SETTING_KINDS } from "./setting-kinds.js";
-import { type ProviderSizes, providerSizesProblems, sizesProblems } from "./sizes.js";
+import { type ProviderSizes, type SizedKind, type SizeType, SIZED_KINDS, providerSizesProblems, sizesProblems } from "./sizes.js";
 
 /** One key a provider takes in Settings: its serve-side name, the create() option it fills, and whether it is needed. */
 export interface DescriptorKey {
@@ -168,6 +168,8 @@ export interface ProviderDescriptor<Module extends ProviderModule = ProviderModu
 	 * provider's own check() still judges the image. Absent: its images are its defaultImage alone.
 	 */
 	readonly imageEnv?: string;
+	/** The fixed size for imageEnv's shipped box image, named by this prefix and the release's box recipe hash. */
+	readonly boxImageSize?: { readonly imagePrefix: string; readonly kind: SizedKind; readonly size: SizeType };
 	/**
 	 * The images a caller may start its sandboxes from beyond its configurations' (a held computer's needs.image, an
 	 * agent's setting image; kinds.ts imageChoice): `names`, what a name is here, in words (a registry ref, the vendor's
@@ -317,6 +319,14 @@ export function descriptorProblems(value: unknown): string[] {
 	if (d.ledger !== undefined && (typeof d.ledger?.option !== "string" || d.ledger.option === "")) problems.push("ledger names the option it fills");
 	if (d.secrets !== undefined && (typeof d.secrets?.option !== "string" || d.secrets.option === "")) problems.push("secrets names the option it fills");
 	if (d.imageEnv !== undefined && (typeof d.imageEnv !== "string" || !/^[A-Z][A-Z0-9_]*$/.test(d.imageEnv))) problems.push("imageEnv is an environment variable name (capital letters, digits and underscores)");
+	if (d.boxImageSize !== undefined) {
+		const { imagePrefix, kind, size } = d.boxImageSize ?? {};
+		if (d.imageEnv === undefined || typeof imagePrefix !== "string" || imagePrefix.trim() === "" || imagePrefix !== imagePrefix.trim() || !SIZED_KINDS.includes(kind) || size === undefined) {
+			problems.push("boxImageSize gives the imageEnv image's prefix, a sized kind, and its fixed size");
+		} else {
+			problems.push(...sizesProblems({ default: size }, "boxImageSize"));
+		}
+	}
 	if (d.images !== undefined && (typeof d.images?.names !== "string" || d.images.names.trim() === "" || typeof d.images.builds !== "boolean")) problems.push("images is { names, builds }: what an image's name is here, in words, and whether it builds a spec");
 	else if (d.images !== undefined && !(Array.isArray(d.capabilities) && d.capabilities.some((one) => one?.kind === "linux"))) problems.push("images is a sandbox's: no configuration is of kind linux");
 	else if (d.images?.refused !== undefined) problems.push("images.refused is a server's (dialImages), never a descriptor's");

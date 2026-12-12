@@ -19,8 +19,9 @@
 import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, normalize } from "node:path";
+import { setTimeout as wait } from "node:timers/promises";
 import type { GateAnswer, GateCall } from "@parcha/agentrun-kernel";
-import type { DriveContext, HostTool, SessionState } from "@parcha/agentrun-kernel/kernel";
+import { SessionHalt, type DriveContext, type HostTool, type SessionState } from "@parcha/agentrun-kernel/kernel";
 import { journalRecords, journalTurn, NativeJournal, placeSubmissions, recoveryNote, resumeUnstartedCalls, toolBridge, transcriptOf, type ResultBudget, type TranscriptEntry } from "@parcha/agentrun-kernel/process";
 import { peerModeOf, startModelProxy, type ModelProxyHooks, type ModelProxyOptions, type ParentWatch } from "@parcha/agentrun-kernel/host";
 import { openCodeConfig } from "./config.js";
@@ -29,6 +30,7 @@ import { startMcpServer } from "./host/mcp.js";
 import { openCodePolicy, TOOL_PREFIX, type WatchedCall } from "./host/policy.js";
 import { childEnv, startOpenCodeServer, type ConfineChild, type OpenCodeServer } from "./host/server.js";
 import { checkProjectRoot, layProjectRoot, onlyRepository, refuseConfigAbove, removeProjectRoot } from "./project-root.js";
+import { evidenceOf, turnRouting, type Outcome, type ReadBack, type ReadScope, type RoutingTurn } from "./turn-routing.js";
 
 /** The journal stream that holds OpenCode's own events for the session, as `/sync/history` gives them. */
 export const SYNC_STREAM = "opencode.sync";
@@ -48,6 +50,9 @@ export const AGENT = "hands";
 /** How long one try of a drive's event stream may take to say `server.connected`, and how many tries a drive has. */
 export const EVENT_CONNECT_MS = 10_000;
 export const EVENT_TRIES = 3;
+/** How long a stop waits for OpenCode to end the turn itself before the drive is halted. */
+export const INTERRUPT_MS = 3_000;
+const READ_STALL_MS = 30_000;
 /** How long a drive that was not stopped waits, at its end, for the host tool calls still running to settle, when the
  *  kernel gives it no deadline (DriveContext.deadline). Codex waits for its in-flight calls the same way
  *  (run-adapters-codex/src/harness.ts:815-819 and :1125-1128), bounded by its own invocation deadline, which is
@@ -55,6 +60,8 @@ export const EVENT_TRIES = 3;
 export const CALLS_SETTLE_MS = 30_000;
 
 export interface OpenCodeHarnessOptions {
+  /** The host signal can fence a managed close while its last history snapshot is in flight. */
+  ownerSignal?: AbortSignal;
   /** The kernel's tools: exactly the host's (and `read_skill_file` with skills). */
   tools: HostTool[];
   /** The provider's model id. */
@@ -100,10 +107,6 @@ export interface DriveControl {
    *  halted instead. */
   interrupt(ms: number): Promise<boolean>;
 }
-
-/** How a turn ended. `stopReason` "length": its answer was cut at the model's output limit (OpenCode's finish "length"),
- *  with that answer's output tokens; the turn itself completed, and the run decides what a cut answer means. */
-type Outcome = { status: "completed" | "interrupted" | "failed"; error?: string; stopReason?: "length"; outputTokens?: number };
 
 /** A turn's cut, from its newest answer's info as OpenCode records it: finish "length", and its output tokens. */
 function cutOf(info: Record<string, unknown>): Pick<Outcome, "stopReason" | "outputTokens"> | undefined {
@@ -250,13 +253,13 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
   const idle = (ctx: DriveContext) => !recoveryNote(ctx.state()) && ctx.pending().length === 0;
   return {
     name: "opencode",
-    async drive(ctx: DriveContext): Promise<void> {
+    async drive(ctx: DriveContext): Promise<"interrupted" | void> {
       if (idle(ctx)) return;
-      await driveOnce(ctx);
+      return driveOnce(ctx);
     },
   };
 
-  async function driveOnce(ctx: DriveContext): Promise<void> {
+  async function driveOnce(ctx: DriveContext): Promise<"interrupted" | void> {
     const base = normalize(options.dir);
     if (!isAbsolute(base)) throw new Error("opencode: the session directory must be an absolute path");
     if (options.cwd !== undefined && !isAbsolute(options.cwd)) throw new Error("opencode: the working directory must be an absolute path");
@@ -285,14 +288,39 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
     let driveDir: string | undefined;
     const stopped = new AbortController();
     const signal = AbortSignal.any([ctx.signal, stopped.signal]);
+    const ownerSignal = options.ownerSignal ?? ctx.signal;
+    const childStop = new AbortController();
+    const childSignal = AbortSignal.any([ownerSignal, childStop.signal]);
     let server: OpenCodeServer | undefined;
+    let sessionReady = false;
+    type CloseCheckpoint = { signal: AbortSignal; deadline: number };
+    let closeCheckpoint: CloseCheckpoint | undefined;
+    const stopChildAtDeadline = () => childStop.abort(closeCheckpoint?.signal.reason);
+    const stopChild = () => {
+      const reason = signal.reason;
+      if (sessionReady && !ownerSignal.aborted && server?.alive() && reason instanceof SessionHalt && reason.kind === "closed") {
+        const now = Date.now();
+        const deadline = Math.min(now + INTERRUPT_MS, ctx.deadline ?? Infinity);
+        if (deadline > now) {
+          closeCheckpoint = { signal: AbortSignal.any([ownerSignal, AbortSignal.timeout(deadline - now)]), deadline };
+          closeCheckpoint.signal.addEventListener("abort", stopChildAtDeadline, { once: true });
+          journal.checkpointOnClose(closeCheckpoint);
+          return;
+        }
+      }
+      childStop.abort(reason);
+    };
+    if (signal.aborted) stopChild();
+    else signal.addEventListener("abort", stopChild, { once: true });
 
     // The mirror: OpenCode's events for the session since the last mirror, into the log. One at a time.
     let mirroring: Promise<void> = Promise.resolve();
-    const mirror = (): Promise<void> => {
+    const mirror = (readSignal = signal): Promise<void> => {
       const run = mirroring.then(async () => {
         if (!server || !sessionID || !server.alive()) return;
-        const answer = await server.request("POST", "/sync/history", lastSeq < 0 ? {} : { [sessionID]: lastSeq }, signal);
+        readSignal.throwIfAborted();
+        const answer = await server.request("POST", "/sync/history", lastSeq < 0 ? {} : { [sessionID]: lastSeq }, readSignal);
+        readSignal.throwIfAborted();
         if (answer.status !== 200 || !Array.isArray(answer.body)) throw new Error(`opencode: OpenCode's event history answered ${answer.status}`);
         for (const event of answer.body) {
           if (!isSyncEvent(event) || event.aggregate_id !== sessionID || event.seq <= lastSeq) continue;
@@ -305,9 +333,21 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
       mirroring = run.catch(() => undefined);
       return run;
     };
-    const barrier = async () => {
-      await mirror();
+    const barrier = async (readSignal = signal) => {
+      await mirror(readSignal);
       await journal.flush();
+    };
+    const checkpoint = async (window: AbortSignal, driveSignal = signal): Promise<boolean> => {
+      const cleanup = AbortSignal.any([driveSignal, window]);
+      if (cleanup.aborted || !server?.alive() || !sessionID) return false;
+      let stop!: () => void;
+      const expired = new Promise<false>((resolve) => { stop = () => resolve(false); });
+      cleanup.addEventListener("abort", stop, { once: true });
+      try {
+        return await Promise.race([barrier(cleanup).then(() => !cleanup.aborted, () => false), expired]);
+      } finally {
+        cleanup.removeEventListener("abort", stop);
+      }
     };
 
     // The gate is asked once OpenCode's record of the call is in the log (its transcript, mirrored; nothing of the call's
@@ -356,8 +396,8 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
       onFiltered: (message) => ctx.halt?.(new Error(message)),
       // The proxy stopped a request the provider sent nothing on for its stall bound: the turn ends in its words.
       onFinal: (message) => ctx.halt?.(new Error(message)),
-      // Its key is checked to come from OpenCode's own process (onSpawn, below), never from its children. Logged only,
-      // unless the host's environment asks to enforce it (PEER_CHECK_ENV).
+      // Its key is checked to come from OpenCode's own process (onSpawn, below), never from its children. Enforced,
+      // unless the host's environment asks for log only or off (PEER_CHECK_ENV).
       peers: { mode: peerModeOf(process.env), session: ctx.runId },
     }, proxyKey);
     const mcpKey = randomBytes(32).toString("base64url");
@@ -378,63 +418,91 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
       throw error;
     }
 
-    // The turn in flight: what the event stream tells it.
-    // `cut`: the newest finished answer's, when OpenCode records it as cut at the output limit (finish "length").
-    let turn: { messageID: string; busy: boolean; accepted: boolean; error?: string; cut?: ReturnType<typeof cutOf>; text: Map<string, string>; finalText: string; end: (outcome: Outcome) => void } | undefined;
+    const turns = turnRouting((delta) => ctx.live({ type: "text", delta }));
     const partKinds = new Map<string, string>();
     const roles = new Map<string, string>();
-    let interrupting: (() => void) | undefined;
+    let retiring = false;
+    let closingChild: Promise<unknown> | undefined;
+    const closeChild = (child: OpenCodeServer) => closingChild ??= (async () => {
+      if (!childSignal.aborted) child.kill();
+      await Promise.race([child.exited, sleep(5_000)]);
+    })();
+    const abort = (current: RoutingTurn, outcome: Outcome, ms = INTERRUPT_MS): Promise<void> => {
+      if (current.phase.kind === "aborting") return current.phase.done;
+      if (current.phase.kind === "ended") return Promise.resolve();
+      const child = server;
+      const id = sessionID;
+      if (!child || !id || signal.aborted || !child.alive()) {
+        turns.dispatch(current.token, { kind: "finish", outcome });
+        return Promise.resolve();
+      }
+      turns.dispatch(current.token, { kind: "abort", run: async (phase, idle) => {
+        const left = ctx.deadline === undefined ? ms : Math.min(ms, Math.max(0, ctx.deadline - Date.now()));
+        const window = AbortSignal.any([signal, AbortSignal.timeout(left)]);
+        const saved = checkpoint(window);
+        const response = await child.request("POST", `/session/${id}/abort`, undefined, window).catch(() => undefined);
+        if (response && response.status < 300) await Promise.race([idle, child.exited, wait(left, undefined, { signal: window }).catch(() => {})]);
+        const beforeAbort = await saved;
+        // Read updates written during the abort wait, including when idle was never confirmed.
+        const reachable = child.alive() && !signal.aborted;
+        if (reachable) {
+          const saved = await checkpoint(window.aborted ? AbortSignal.timeout(INTERRUPT_MS) : window);
+          turns.dispatch(current.token, { kind: "abort-mirrored", saved });
+        }
+        const mirrored = beforeAbort && (!reachable || current.abortMirrored);
+        if (child.alive() && !signal.aborted && !phase.idle) {
+          retiring = true;
+          await closeChild(child);
+        }
+        if (!mirrored) retiring = true;
+        turns.dispatch(current.token, { kind: "finish", outcome: mirrored ? outcome : { status: "interrupted" } });
+      } });
+      const phase = turns.current()?.phase;
+      return phase?.kind === "aborting" ? phase.done : Promise.resolve();
+    };
 
     control?.({
       async interrupt(ms) {
-        if (!turn || !server || !sessionID) return false;
-        const ended = new Promise<void>((resolve) => (interrupting = resolve));
-        const asked = await server.request("POST", `/session/${sessionID}/abort`, undefined, AbortSignal.timeout(ms)).catch(() => undefined);
-        if (!asked || asked.status >= 300) return false;
-        return Promise.race([ended.then(() => true), sleep(ms).then(() => false)]);
+        const turn = turns.current();
+        if (!turn || turn.phase.kind === "ended") return false;
+        await abort(turn, { status: "interrupted" }, ms);
+        return true;
       },
     });
 
     const onEvent = (event: { type?: string; properties?: Record<string, unknown> }) => {
+      const turn = turns.current();
+      if (turn?.phase.kind === "ended") return;
       const p = event.properties ?? {};
       if (event.type === "message.updated" && isPlain(p.info) && typeof p.info.id === "string" && typeof p.info.role === "string") {
         roles.set(p.info.id, p.info.role);
         // An answer that finished: the newest decides whether the turn's answer was cut.
-        if (turn && p.info.role === "assistant" && typeof p.info.finish === "string" && (p.sessionID === undefined || p.sessionID === sessionID)) turn.cut = cutOf(p.info);
+        if (turn && p.info.role === "assistant" && typeof p.info.finish === "string" && (p.sessionID === undefined || p.sessionID === sessionID)) {
+          turns.dispatch(turn.token, { kind: "finished-answer", cut: evidenceOf(cutOf(p.info)) });
+        }
         return;
       }
       if (p.sessionID !== undefined && p.sessionID !== sessionID) return;
       if (event.type === "message.part.updated" && isPlain(p.part) && typeof p.part.id === "string" && typeof p.part.type === "string") {
         partKinds.set(p.part.id, p.part.type);
         if (turn && p.part.type === "text" && typeof p.part.text === "string" && roles.get(String(p.part.messageID)) !== "user") {
-          turn.text.set(p.part.id, p.part.text);
-          turn.finalText = p.part.text;
+          turns.dispatch(turn.token, { kind: "text", part: { id: p.part.id, text: p.part.text } });
         }
-        if (turn && p.part.type === "tool") turn.finalText = "";
+        if (turn && p.part.type === "tool") turns.dispatch(turn.token, { kind: "tool" });
         return;
       }
       if (event.type === "message.part.delta" && turn && p.field === "text" && typeof p.delta === "string" && typeof p.partID === "string") {
         if (partKinds.get(p.partID) !== "text" || roles.get(String(p.messageID)) === "user") return;
-        const now = (turn.text.get(p.partID) ?? "") + p.delta;
-        turn.text.set(p.partID, now);
-        turn.finalText = now;
-        ctx.live({ type: "text", delta: p.delta });
+        turns.dispatch(turn.token, { kind: "delta", part: { id: p.partID, text: p.delta } });
         return;
       }
-      if (event.type === "session.status" && turn && isPlain(p.status)) {
-        if (p.status.type === "busy" || p.status.type === "retry") turn.busy = true;
-        else if (p.status.type === "idle" && turn.busy) turn.end(turn.error ? { status: "failed", error: turn.error } : { status: "completed", ...turn.cut });
-        return;
-      }
-      if (event.type === "session.idle" && turn && turn.busy) {
-        turn.end(turn.error ? { status: "failed", error: turn.error } : { status: "completed", ...turn.cut });
-        return;
-      }
-      if (event.type === "session.error" && turn) {
+      if (!turn) return;
+      const status = event.type === "session.status" && isPlain(p.status) ? p.status.type : undefined;
+      if (status === "busy" || status === "retry") turns.dispatch(turn.token, { kind: "busy" });
+      else if (status === "idle" || event.type === "session.idle") turns.dispatch(turn.token, { kind: "idle" });
+      else if (event.type === "session.error") {
         const error = isPlain(p.error) ? p.error : {};
-        if (error.name === "MessageAbortedError") turn.error = undefined;
-        else turn.error = errorText(error);
-        turn.busy = true;
+        turns.dispatch(turn.token, { kind: "error", error: evidenceOf(error.name === "MessageAbortedError" ? undefined : errorText(error)) });
       }
     };
 
@@ -487,12 +555,12 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
       // folder holds only that repository.
       await checkProjectRoot(driveDir, childEnv(options.env ?? process.env, env), options.confine, signal);
       onlyRepository(driveDir);
-      server = await startOpenCodeServer({
+      const started = await startOpenCodeServer({
         command: options.command.command,
         args: options.command.args,
         cwd: driveDir,
         password,
-        signal,
+        signal: childSignal,
         log,
         ...(options.env ? { from: options.env } : {}),
         ...(options.confine ? { confine: options.confine } : {}),
@@ -502,12 +570,13 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
         onSpawn: (pid) => proxy.admitProcess(pid),
         env,
       });
-      const live = server;
+      if (started.kind === "failed") throw started.error;
+      const live = server = started.server;
       log("opencode: OpenCode listens", { url: live.url, mcp: mcp.url });
       // Before any prompt, OpenCode's own word on the project it opened, from its v1 routes (`/path`) and its v2 routes
       // (`/api/location`, which resolve their project at their first request and keep it): the drive's folder, which still
       // holds only its repository; else the drive stops here.
-      await openedAt(live, driveDir, signal);
+      const project = await openedAt(live, driveDir, signal);
       onlyRepository(driveDir);
 
       // The event stream, open before anything is asked of the session (no event of a turn is missed): each try gets
@@ -515,59 +584,95 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
       // opened again, at most EVENT_TRIES times in the drive. After a reopen, OpenCode's own status says whether the turn
       // in flight ended in the gap.
       const connectMs = options.eventConnectMs ?? EVENT_CONNECT_MS;
-      // A turn whose end may have passed while the stream was being opened again: OpenCode's status says.
-      const caughtUp = async () => {
-        const current = turn;
-        if (!current?.accepted || !sessionID) return;
-        const status = await live.request("GET", "/session/status", undefined, signal).catch(() => undefined);
-        const mine = isPlain(status?.body) ? status.body[sessionID] : undefined;
-        if (status?.status !== 200) return;
-        // Still running: its busy status may have come while no one listened, so the turn is marked busy here, and its
-        // idle, on the stream now open, ends it.
-        if (isPlain(mine) && (mine.type === "busy" || mine.type === "retry")) {
-          current.busy = true;
-          return;
+      const readBack = (messageID: string, listed: unknown[]): ReadBack | undefined => {
+        const messages = listed.filter(isPlain);
+        const asked = messages.findIndex((m) => isPlain(m.info) && m.info.id === messageID);
+        if (asked < 0) return;
+        const replies = [];
+        for (const m of messages.slice(asked + 1)) {
+          if (isPlain(m.info) && m.info.role === "user") break;
+          if (isPlain(m.info) && m.info.role === "assistant") replies.push({ info: m.info, parts: m.parts });
         }
-        // The turn ended while no one listened: its answer and its error are what OpenCode recorded of it, read back, and
-        // the text the session has not had yet is said before the turn ends.
-        const listed = await live.request("GET", `/session/${sessionID}/message`, undefined, signal).catch(() => undefined);
-        const messages = listed?.status === 200 && Array.isArray(listed.body) ? listed.body.filter(isPlain) : [];
-        const asked = messages.findIndex((m) => isPlain(m.info) && m.info.id === current.messageID);
-        // Idle with no finished answer to this turn's message: OpenCode took the prompt and has not started its turn yet
-        // (or not recorded it), so nothing ended. The stream open now carries the turn's busy and idle, which end it.
-        const replies = (asked < 0 ? [] : messages.slice(asked + 1)).filter((m) => isPlain(m.info) && m.info.role === "assistant");
-        const finished = replies.some((m) => {
-          const info = m.info as Record<string, unknown>;
-          return (isPlain(info.time) && typeof info.time.completed === "number") || typeof info.finish === "string" || isPlain(info.error);
-        });
-        if (!finished) return;
-        for (const m of asked < 0 ? [] : messages.slice(asked + 1)) {
-          const info = isPlain(m.info) ? m.info : {};
-          if (info.role !== "assistant") continue;
-          for (const part of Array.isArray(m.parts) ? m.parts.filter(isPlain) : []) {
-            if (part.type === "tool") current.finalText = "";
-            if (part.type !== "text" || typeof part.id !== "string" || typeof part.text !== "string") continue;
-            const had = current.text.get(part.id) ?? "";
-            if (part.text.length > had.length && part.text.startsWith(had)) ctx.live({ type: "text", delta: part.text.slice(had.length) });
-            current.text.set(part.id, part.text);
-            current.finalText = part.text;
+        const last = replies.at(-1)?.info;
+        if (!last || last.finish === "tool-calls" || !(typeof last.finish === "string" || isPlain(last.error) || (isPlain(last.time) && typeof last.time.completed === "number"))) return;
+        const recovered: ReadBack["parts"][number][] = [];
+        for (const { parts } of replies) {
+          for (const part of Array.isArray(parts) ? parts.filter(isPlain) : []) {
+            if (part.type === "tool") recovered.push({ kind: "tool" });
+            else if (part.type === "text" && typeof part.id === "string" && typeof part.text === "string") {
+              recovered.push({ kind: "text", id: part.id, text: part.text });
+            }
           }
-          const error = isPlain(info.error) ? info.error : undefined;
-          if (error && error.name !== "MessageAbortedError") current.error = errorText(error);
-          if (typeof info.finish === "string") current.cut = cutOf(info);
         }
-        current.end(current.error ? { status: "failed", error: current.error } : { status: "completed", ...current.cut });
+        const error = isPlain(last.error) && last.error.name !== "MessageAbortedError" ? errorText(last.error) : undefined;
+        return { parts: recovered, error: evidenceOf(error), cut: typeof last.finish === "string" ? evidenceOf(cutOf(last)) : { kind: "unknown" } };
+      };
+      const reconcile = async (current: RoutingTurn, id: string, scope: ReadScope) => {
+        const reading = AbortSignal.any([signal, scope.signal]);
+        const owns = () => turns.ownsRead(current.token, scope.id) && !reading.aborted;
+        const read = async <T>(path: string, valid: (body: unknown) => body is T): Promise<T | undefined> => {
+          let backoff = 100;
+          while (owns()) {
+            const stalled = new AbortController();
+            let timer: ReturnType<typeof setTimeout>;
+            const progress = () => {
+              clearTimeout(timer);
+              timer = setTimeout(() => stalled.abort(), READ_STALL_MS);
+              timer.unref?.();
+            };
+            progress();
+            const answer = await live.request("GET", path, undefined, AbortSignal.any([reading, stalled.signal]), progress)
+              .catch(() => undefined).finally(() => clearTimeout(timer));
+            if (!owns()) return;
+            if (answer?.status === 200 && valid(answer.body)) return answer.body;
+            if (answer?.status === 401 || answer?.status === 403) {
+              await abort(current, { status: "failed", error: `OpenCode refused to read its session after reconnecting (${answer.status})` });
+              return;
+            }
+            await wait(backoff, undefined, { signal: reading }).catch(() => {});
+            backoff = Math.min(backoff * 2, 1_000);
+          }
+        };
+        while (owns()) {
+          const { idles, busies } = current;
+          const states = await read("/session/status", isPlain);
+          if (!states || !owns()) return;
+          const mine = states[id];
+          if (isPlain(mine) && (mine.type === "busy" || mine.type === "retry")) {
+            if (current.idles !== idles) continue;
+            turns.dispatch(current.token, { kind: "read-busy", read: scope.id });
+            break;
+          }
+          if (current.busies !== busies && !current.pendingEnd) continue;
+          const messages = await read(`/session/${id}/message`, Array.isArray);
+          if (!messages || !owns()) return;
+          if (current.busies !== busies && !current.pendingEnd) continue;
+          const recovered = readBack(current.messageID, messages);
+          turns.dispatch(current.token, { kind: "read-back", read: scope.id, recovered });
+          break;
+        }
+        if (owns()) turns.dispatch(current.token, { kind: "read-release", read: scope.id });
+      };
+      const catchUp = (current: RoutingTurn) => {
+        const id = sessionID;
+        if (!id) return;
+        turns.dispatch(current.token, {
+          kind: "read-start",
+          run: (read) => reconcile(current, id, read),
+          failed: (owned) => {
+            log("opencode: event stream catch-up failed");
+            if (owned) void abort(current, { status: "interrupted" });
+          },
+        });
       };
       // The stream's end once it has no tries left, or once OpenCode stopped: a turn asked after it fails at once with it,
       // since no event of that turn could reach the drive (one in flight is ended by it here).
       let streamDown: string | undefined;
-      let opened!: () => void;
-      let refused!: (error: Error) => void;
-      const open = new Promise<void>((resolve, reject) => {
-        opened = resolve;
-        refused = reject;
-      });
-      open.catch(() => {});
+      type Readiness = { kind: "ready"; server: OpenCodeServer; project: string } | { kind: "failed"; error: Error };
+      let publishReadiness!: (result: Readiness) => void;
+      const readiness = new Promise<Readiness>((resolve) => { publishReadiness = resolve; });
+      const ready = { kind: "ready", server: live, project } as const;
+      const refuseStartup = (error: Error) => publishReadiness({ kind: "failed", error });
       void (async () => {
         for (let tries = 1; ; tries++) {
           const attempt = new AbortController();
@@ -579,8 +684,9 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
               if (event.type === "server.connected") {
                 connected = true;
                 clearTimeout(timer);
-                opened();
-                if (tries > 1) void caughtUp();
+                publishReadiness(ready);
+                const turn = turns.current();
+                if (tries > 1 && turn) turns.dispatch(turn.token, { kind: "reconnected", catchUp: () => catchUp(turn) });
                 continue;
               }
               onEvent(event);
@@ -592,46 +698,53 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
           }
           // The drive is stopping: whatever waits for the stream to open stops waiting too.
           if (signal.aborted) {
-            refused(signal.reason instanceof Error ? signal.reason : new Error("the drive was stopped before OpenCode's event stream opened"));
+            refuseStartup(signal.reason instanceof Error ? signal.reason : new Error("the drive was stopped before OpenCode's event stream opened"));
             return;
           }
+          const disconnected = turns.current();
+          if (disconnected) turns.dispatch(disconnected.token, { kind: "disconnected" });
           await Promise.race([live.exited, sleep(250)]);
           if (!live.alive()) {
             const error = `OpenCode stopped: ${live.stderrTail().trim().slice(-300) || "its process ended"}`;
             streamDown = error;
-            refused(new Error(`opencode: ${error}`));
-            turn?.end({ status: "failed", error });
+            refuseStartup(new Error(`opencode: ${error}`));
+            retiring = true;
+            const turn = turns.current();
+            if (turn && turn.phase.kind !== "aborting") turns.dispatch(turn.token, { kind: "finish", outcome: { status: "failed", error } });
             return;
           }
           if (tries >= EVENT_TRIES) {
             const error = `OpenCode's event stream ${connected ? "ended" : "did not open"} ${EVENT_TRIES} times (${why})`;
             streamDown = error;
-            refused(new Error(`opencode: ${error}`));
-            turn?.end({ status: "failed", error });
+            refuseStartup(new Error(`opencode: ${error}`));
+            const turn = turns.current();
+            if (turn) void abort(turn, { status: "failed", error });
             return;
           }
           log("opencode: the event stream is opened again", { tries, why: why.slice(0, 200) });
         }
       })();
-      await open;
+      const startup = await readiness;
+      if (startup.kind === "failed") throw startup.error;
 
       // The session: given back from the log, or new.
       if (mirrored.length) {
-        const answer = await live.request("POST", "/sync/replay", { directory: driveDir, events: replayEvents(mirrored, driveDir) }, signal);
+        const answer = await startup.server.request("POST", "/sync/replay", { directory: startup.project, events: replayEvents(mirrored, startup.project) }, signal);
         const id = isPlain(answer.body) ? answer.body.sessionID : undefined;
         if (answer.status !== 200 || id !== sessionID) throw new Error(`opencode: OpenCode did not take its session back from the log (${answer.status}): ${answer.text.slice(0, 300)}`);
         // The session runs in the drive's folder, as OpenCode itself says, or the drive stops before any prompt.
-        const session = await live.request("GET", `/session/${encodeURIComponent(sessionID)}`, undefined, signal);
+        const session = await startup.server.request("GET", `/session/${encodeURIComponent(sessionID)}`, undefined, signal);
         const at = isPlain(session.body) ? session.body.directory : undefined;
-        if (session.status !== 200 || at !== driveDir) throw new Error(`opencode: OpenCode took its session back in ${JSON.stringify(at)} (${session.status}), not in the drive's folder ${driveDir}, so the drive stops before any prompt`);
+        if (session.status !== 200 || at !== startup.project) throw new Error(`opencode: OpenCode took its session back in ${JSON.stringify(at)} (${session.status}), not in the drive's folder ${startup.project}, so the drive stops before any prompt`);
       } else {
         // A title of its own: OpenCode asks the model for none.
-        const answer = await live.request("POST", "/session", { title: "AgentRun session" }, signal);
+        const answer = await startup.server.request("POST", "/session", { title: "AgentRun session" }, signal);
         const id = isPlain(answer.body) ? answer.body.id : undefined;
         if (answer.status !== 200 || typeof id !== "string") throw new Error(`opencode: OpenCode did not open a session (${answer.status}): ${answer.text.slice(0, 300)}`);
         sessionID = id;
         await mirror();
       }
+      sessionReady = true;
 
       const runTurn = async (text: string, submission: string, covers: readonly string[] = []): Promise<Outcome> => {
         const id = messageId(submission);
@@ -643,44 +756,49 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
         // once OpenCode holds it, sends them again.
         journal.append(PROMPT_STREAM, { submission, messageID: id, ...(covers.length ? { covers: [...covers] } : {}) });
         await journal.flush();
-        const ended = new Promise<Outcome>((resolve) => {
-          turn = { messageID: id, busy: false, accepted: false, text: new Map(), finalText: "", end: (outcome) => resolve(outcome) };
-        });
+        const current = turns.open(id);
         // The stream is gone (read with the turn set and nothing awaited between, so a later end reaches the turn itself):
         // nothing is sent, and the turn ends here, in the records, with why.
         if (streamDown !== undefined) {
-          turn = undefined;
+          turns.dispatch(current.token, { kind: "release" });
           const gone: Outcome = { status: "failed", error: streamDown };
           journal.message({ type: "turn", ...gone } satisfies TranscriptEntry);
           await journal.flush();
           return gone;
         }
-        const answer = await live.request("POST", `/session/${sessionID}/prompt_async`, {
+        let promptFailure: { error: unknown } | undefined;
+        const stop = () => { void abort(current, { status: "interrupted" }); };
+        signal.addEventListener("abort", stop, { once: true });
+        void live.request("POST", `/session/${sessionID}/prompt_async`, {
           messageID: id,
           agent: AGENT,
           model: { providerID: "openai", modelID: options.model },
           parts: [{ type: "text", text }],
-        }, signal);
-        if (answer.status >= 300) {
-          turn = undefined;
-          // The turn ends here, in the records, saying why: OpenCode's status and its reason.
-          const refusedTurn: Outcome = { status: "failed", error: `OpenCode refused the message (${answer.status}): ${answer.text.slice(0, 300)}` };
-          journal.message({ type: "turn", ...refusedTurn } satisfies TranscriptEntry);
-          await journal.flush();
-          return refusedTurn;
-        }
-        if (turn) turn.accepted = true;
-        const stop = new Promise<Outcome>((resolve) => signal.addEventListener("abort", () => resolve({ status: "interrupted" }), { once: true }));
-        let outcome = await Promise.race([ended, stop]);
-        const said = turn?.finalText ?? "";
-        turn = undefined;
+        }, signal).then((answer) => {
+          if (answer.status >= 300) {
+            const refused: Outcome = { status: "failed", error: `OpenCode refused the message (${answer.status}): ${answer.text.slice(0, 300)}` };
+            turns.dispatch(current.token, {
+              kind: "refused", outcome: refused,
+              ...(answer.status === 409 ? { conflict: () => { void abort(current, refused); } } : {}),
+            });
+          } else turns.dispatch(current.token, { kind: "accepted", catchUp: () => catchUp(current) });
+        }, (error: unknown) => {
+          if (turns.current()?.token !== current.token || current.phase.kind === "ended" || current.phase.kind === "aborting") return;
+          promptFailure = { error };
+          void abort(current, { status: "interrupted" });
+        });
+        if (signal.aborted) stop();
+        const outcome = await current.ended;
+        signal.removeEventListener("abort", stop);
+        turns.dispatch(current.token, { kind: "release" });
         if (signal.aborted) throw signal.reason;
-        await barrier();
+        if (promptFailure) throw promptFailure.error;
         // Interrupted, by a person's stop or the server's own: no end is written, as codex's interrupt writes none. The
         // turn stays open in the session: its host settles a person's stop (settleOpenTurn), and the next open resumes a
         // turn the server's stop cut, which is no one's stop (#1578).
-        if (interrupting) return { status: "interrupted" };
-        if (said) journal.message({ type: "message", role: "assistant", text: said });
+        if (outcome.status === "interrupted") return outcome;
+        if (!current.refused && !current.abortMirrored) await barrier();
+        if (!current.refused && current.finalText) journal.message({ type: "message", role: "assistant", text: current.finalText });
         journal.message({ type: "turn", ...outcome } satisfies TranscriptEntry);
         await journal.flush();
         return outcome;
@@ -703,8 +821,8 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
         journal.message({ type: "message", role: "user", text, synthetic: "recovery" });
         await placeSubmissions(ctx, note.pending);
         const outcome = await runTurn(text, `recovery:${transcriptCount(ctx.state())}`, [...lost.map((x) => x.id), ...note.pending.map((x) => x.id)]);
-        if (interrupting) return void interrupting();
-        void outcome;
+        if (outcome.status === "interrupted") return "interrupted";
+        if (retiring) return;
       }
       // The inbox: one submission per turn.
       for (;;) {
@@ -712,14 +830,19 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
         const [s] = ctx.pending();
         if (!s) break;
         await placeSubmissions(ctx, [s]);
-        await runTurn(s.text ?? "", s.id);
-        if (interrupting) return void interrupting();
+        const outcome = await runTurn(s.text ?? "", s.id);
+        if (outcome.status === "interrupted") return "interrupted";
+        if (retiring) return;
       }
     } finally {
       control?.(undefined);
+      if (closeCheckpoint) {
+        await checkpoint(closeCheckpoint.signal, ownerSignal);
+        closeCheckpoint.signal.removeEventListener("abort", stopChildAtDeadline);
+      }
       stopped.abort(new Error("the drive ended"));
-      server?.kill();
-      await Promise.race([server?.exited, sleep(5_000)]);
+      signal.removeEventListener("abort", stopChild);
+      if (server) await closeChild(server);
       // The host's tool calls still running settle before the drive ends, as codex's do: the next drive reads their real
       // outcome, and no retry runs beside them. Not on a stop, which aborts them (close() waits for those briefly).
       if (!ctx.signal.aborted) await mcp.settle(ctx.deadline !== undefined ? Math.max(0, ctx.deadline - Date.now()) : CALLS_SETTLE_MS);
@@ -735,7 +858,7 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
 
 /** Refuse the drive unless OpenCode says its working directory and its project's root are both `dir`: `/path` for its v1
  *  routes, `/api/location` for its v2 routes. */
-async function openedAt(server: OpenCodeServer, dir: string, signal: AbortSignal): Promise<void> {
+async function openedAt(server: OpenCodeServer, dir: string, signal: AbortSignal): Promise<string> {
   const path = await server.request("GET", "/path", undefined, signal);
   const location = await server.request("GET", "/api/location", undefined, signal);
   const said = {
@@ -747,6 +870,7 @@ async function openedAt(server: OpenCodeServer, dir: string, signal: AbortSignal
   if (path.status !== 200 || location.status !== 200 || Object.values(said).some((value) => value !== dir)) {
     throw new Error(`opencode: OpenCode did not open its working directory ${dir} as its project (${path.status}, ${location.status}: ${JSON.stringify(said).slice(0, 600)}), so the drive stops before any prompt`);
   }
+  return dir;
 }
 
 /** `text` as a quote, line by line, as codex's recovery quotes a message. */

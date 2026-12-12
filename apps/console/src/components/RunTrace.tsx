@@ -10,7 +10,7 @@ import { Segmented } from "@/components/ui/segmented";
 import { Spinner } from "@/components/ui/spinner";
 import { tabPanelProps, Tabs } from "@/components/ui/tabs";
 import { bytes, capDollars, compact, isEstimate, runEnded, soFar } from "@/lib/format";
-import { attemptWords, BASIS_WORDS, type Bar, between, bookedWords, budgetStop, byModel, byTool, cacheShare, costSplit, duration, findings, inputTokens, keeps, lane, lineName, lineNotes, offset, ordered, panned, percent, place, quantityWords, redoOf, redoWords, since, type SpanKind, type SpanSort, type Spend, spanMs, type StretchBar, stretches, stretchLane, ticks, timing, traceTotals, traceWindow, usd as dollars, type View, vitals, WHOLE, zoomed } from "@/lib/trace";
+import { attemptWords, BASIS_WORDS, type Bar, between, bookedWords, budgetStop, byModel, byTool, cacheShare, costSplit, duration, findings, inputTokens, keeps, lane, lineName, lineNotes, meterWords, offset, ordered, panned, percent, place, quantityWords, redoOf, redoWords, since, type SpanKind, type SpanSort, type Spend, spanMs, type StretchBar, stretches, stretchLane, ticks, timing, traceTotals, traceWindow, usd as dollars, type View, vitals, WHOLE, zoomed } from "@/lib/trace";
 import { compareHref, runIdOf } from "@/lib/traceCompare";
 import { cn } from "@/lib/utils";
 import type { Run, RunTrace as Trace, RunUsage, TraceSpan, UsageLine } from "@/lib/v2";
@@ -462,6 +462,7 @@ function lineParts(lines: readonly UsageLine[]) {
 /** Why a run has no usage lines, in one sentence. */
 const NO_LINES: Record<NonNullable<RunUsage["reason"]>, string> = {
   running: "Cost by line appears when the run ends.",
+  settling: "The run has ended. Cost by line appears once its charges settle, within a few minutes.",
   not_booked: "This run's cost is its harness's own figure, so it can't be split by line.",
   credits: "This run is billed in credits, so it has no dollar figure to split by line.",
 };
@@ -481,7 +482,7 @@ function CostLines({ lines }: { lines: readonly UsageLine[] }) {
             {lines.map((line, i) => {
               // The attempt a line was made in goes first: it says which of two lines of one name this is.
               const notes = [attemptWords(line, lines), ...lineNotes(line)].filter((note): note is string => note !== null);
-              const kind = line.meter === "tokens" ? `Tokens${line.provider ? ` · sent to ${line.provider}` : ""}` : line.meter === "tools" ? "Tool charges" : line.meter === "compute_time" ? "Computer time" : "Browser time";
+              const kind = meterWords(line);
               return (
                 <tr key={i} className="border-b last:border-b-0">
                   <th scope="row" className="py-1.5 text-left font-normal">

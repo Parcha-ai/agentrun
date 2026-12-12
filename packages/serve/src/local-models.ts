@@ -32,6 +32,13 @@ const GEMINI_4_HYDROGEN_VERTEX_PRICE = { input: 1.65, output: 8.25, cacheRead: 0
  *  least to 2026-11-21 and is over (its OpenRouter entry has the current price, with a cache write at 1.25x input). */
 export const GPT_5_6_SOL_PRICE = { input: 5, output: 30, cacheRead: 0.5, cacheWrite: 5, tiers: [{ inputTokensAbove: 272_000, input: 10, output: 45, cacheRead: 1, cacheWrite: 10 }] };
 
+/** Fireworks' price of Qwen4 Max, USD per million tokens: $1.50 input, $0.075 cached input, $4.50 output (pi-ai
+ *  1.8.0's Fireworks entry). Fireworks charges no cache-write premium: a token written to the cache is billed as input,
+ *  and a LiteLLM gateway prices it so. pi-ai lists the cache write at $0, but a gateway's Messages answer for this model
+ *  counts the uncached prompt as cache-creation tokens, which at $0 a run's figure would leave out; at the input price
+ *  the figure equals the gateway's own bill. */
+const FIREWORKS_QWEN4_MAX_PRICE = { input: 1.5, output: 4.5, cacheRead: 0.075, cacheWrite: 1.5 };
+
 /** What serve sets over pi-ai's own catalog entries, by provider and id: a price (`cost`), and how the model takes its
  *  tools (`toolsAs`, absent: native). pi-ai 1.8.0 lists particle-ai/particle-1 at
  *  OpenRouter's current promotional price ($0.07 input, $0.03 cache read, $0.50 output). A run's cap holds each request
@@ -64,6 +71,19 @@ export const PRICE_OVERRIDES: readonly { readonly provider: string; readonly id:
   { provider: "openai", id: "gpt-5.6-sol", cost: GPT_5_6_SOL_PRICE },
   { provider: "azure", id: "gpt-5.6-sol", cost: GPT_5_6_SOL_PRICE },
   { provider: "openrouter", id: "openai/gpt-5.6-sol", cost: GPT_5_6_SOL_PRICE },
+  // Qwen4 Max on Fireworks: see FIREWORKS_QWEN4_MAX_PRICE.
+  { provider: "fireworks", id: "accounts/fireworks/models/qwen4-max", cost: FIREWORKS_QWEN4_MAX_PRICE },
+];
+
+/** Gateway ids priced as a provider's catalog entry that pi-ai lists under another id, by price only (model.ts
+ *  catalogPrices): `id` is the bare id a gateway id names (`agent-model/fireworks/qwen4-max` is priced as `qwen4-max`
+ *  under `fireworks`, catalogPrice), `of` the provider's own entry. Nothing else reads them: no request, picker or
+ *  capability check finds a model under `id`. pi-ai lists Fireworks' models only as `accounts/fireworks/models/<id>`,
+ *  so a gateway's Fireworks id without one of these is priced at the highest entry another provider lists under the
+ *  bare id (model.ts listedPrice); for qwen4-max that is opencode-go's, with a $1.875 cache write. A Fireworks id the
+ *  catalog lists under no other provider stays unpriced without one, as it is now. */
+export const GATEWAY_PRICE_IDS: readonly { readonly provider: string; readonly id: string; readonly of: string }[] = [
+  { provider: "fireworks", id: "qwen4-max", of: "accounts/fireworks/models/qwen4-max" },
 ];
 
 /** `list` with each overridden model's price in place of the catalog's, whole: a field of the catalog's cost the override
@@ -97,6 +117,13 @@ const mustReasoned = <M extends { id: string }>(list: readonly M[], ids: readonl
 
 const ZERO = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } as const;
 
+/** GPT-6.3 Sol and Astra, USD per million tokens, with the higher price of a request whose input passes 272k tokens.
+ *  Astra's is OpenAI's published list (Standard, 30-minute cache write), the same as GPT-6.2 Astra's. OpenAI has published
+ *  no price for Sol: it is GPT-6.2 Sol's list price (pi-ai 1.8.0's openai entry). */
+// TODO(model-watch): placeholder = gpt-6.2-sol rates; replace with the vendor's published list at launch
+const GPT_6_3_SOL_PRICE = { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5, tiers: [{ inputTokensAbove: 272_000, input: 4, output: 15, cacheRead: 0.2, cacheWrite: 5 }] };
+const GPT_6_3_ASTRA_PRICE = { input: 8, output: 40, cacheRead: 0.4, cacheWrite: 10, tiers: [{ inputTokensAbove: 272_000, input: 16, output: 60, cacheRead: 0.8, cacheWrite: 20 }] };
+
 /** Models serve lists that pi-ai's catalog does not, each a copy of `like` (a catalog entry on the same provider and wire:
  *  its api, base URL, compat, reasoning settings and thinking levels) under its own id, name, input, context window,
  *  output ceiling and price, taking its tools natively (the `like` entry's `toolsAs` is not copied).
@@ -116,12 +143,30 @@ const ZERO = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } as const;
  *  200K is not carried over. Meta states no output ceiling for 1.1, so it takes 1.0's (524,288). A bare `muse-ember-1.1`
  *  on the model gateway is priced at this row, the one entry the catalog lists under that id (model.ts catalogPrice).
  *
+ *  GPT-6.3 Sol and Astra, on OpenAI's provider and OpenRouter's, so the model gateway serves either with a price in place,
+ *  and a capped run on one is not refused for having none. Sol's rows are `unreleased` (priced, never offered): OpenAI has
+ *  not launched it. Astra's price is OpenAI's published list, which OpenRouter lists too; its window and output ceiling
+ *  are GPT-6.2 Astra's, as OpenAI states the same ones for both (1.05M, priced higher above 272k input tokens; 128k out).
+ *  Sol's are GPT-6.2 Sol's until OpenAI publishes its own.
+ *
  *  pi-ai 1.8.0 lists every other model this list held (GPT-6.2 Sol and Astra, Gemini 4 Neon, Carbon and Hydrogen, ERNIE
  *  5.5 Flash Preview free): its own entry stands for each, and Vertex's Gemini 4 price is set in PRICE_OVERRIDES. */
-export const ADDED_MODELS: readonly { readonly provider: string; readonly id: string; readonly like: string; readonly name: string; readonly input: readonly ("text" | "image")[]; readonly contextWindow: number; readonly maxTokens: number; readonly cost: Model<Api>["cost"]; readonly mustReason: boolean }[] = [
+export const ADDED_MODELS: readonly { readonly provider: string; readonly id: string; readonly like: string; readonly name: string; readonly input: readonly ("text" | "image")[]; readonly contextWindow: number; readonly maxTokens: number; readonly cost: Model<Api>["cost"]; readonly mustReason: boolean; readonly unreleased?: true }[] = [
   { provider: "openrouter", id: "inclusionai/ling-3.2-flash:free", like: "inclusionai/ling-3.1-flash", name: "inclusionAI: Ling 3.2 Flash (free)", input: ["text"], contextWindow: 1_048_576, maxTokens: 262_144, cost: ZERO, mustReason: false },
   { provider: "meta", id: "muse-ember-1.1", like: "muse-ember-1.0", name: "Muse Ember 1.1", input: ["text", "image"], contextWindow: 1_048_576, maxTokens: 524_288, cost: { input: 0.07, output: 0.35, cacheRead: 0.002, cacheWrite: 0 }, mustReason: false },
+  // GPT-6.3 Sol and Astra: each a copy of its GPT-6.2 sibling on the same provider (wire, thinking levels, input kinds,
+  // window, output ceiling). `unreleased` rows are priced and never offered.
+  // TODO(model-watch): Sol's window, output ceiling and price are GPT-6.2 Sol's; replace with the vendor's published figures at its launch.
+  { provider: "openai", id: "gpt-6.3-sol", like: "gpt-6.2-sol", name: "GPT-6.3 Sol", input: ["text", "image"], contextWindow: 272_000, maxTokens: 128_000, cost: GPT_6_3_SOL_PRICE, mustReason: false, unreleased: true },
+  { provider: "openai", id: "gpt-6.3-astra", like: "gpt-6.2-astra", name: "GPT-6.3 Astra", input: ["text", "image"], contextWindow: 272_000, maxTokens: 128_000, cost: GPT_6_3_ASTRA_PRICE, mustReason: false },
+  { provider: "openrouter", id: "openai/gpt-6.3-sol", like: "openai/gpt-6.2-sol", name: "OpenAI: GPT-6.3 Sol", input: ["text", "image"], contextWindow: 1_050_000, maxTokens: 128_000, cost: GPT_6_3_SOL_PRICE, mustReason: false, unreleased: true },
+  { provider: "openrouter", id: "openai/gpt-6.3-astra", like: "openai/gpt-6.2-astra", name: "OpenAI: GPT-6.3 Astra", input: ["text", "image"], contextWindow: 1_050_000, maxTokens: 128_000, cost: GPT_6_3_ASTRA_PRICE, mustReason: false },
 ];
+
+/** Whether `provider`'s model `id` is an ADDED_MODELS row marked `unreleased`: in the catalog, so a run that names it (bare
+ *  on the model gateway, or on its provider's key) is held and booked at a price from its first request, but never
+ *  offered in the Model picker (model-form.ts pickableOf). Its provider does not serve it yet: the mark comes off when it does. */
+export const isUnreleased = (provider: string, id: string): boolean => ADDED_MODELS.some((row) => row.unreleased && row.provider === provider && row.id === id);
 
 /** `list` with ADDED_MODELS appended, each built on its `like` entry in `list` (one whose `like` the list lacks is left
  *  out) and never twice: once pi-ai lists an id itself, its own entry stands. */
@@ -144,8 +189,7 @@ const added = <M extends { id: string }>(list: readonly M[], adds: typeof ADDED_
  *  catalog's $0 (model.ts runModels' `unpriced`). */
 export const isRouter = (provider: string, id: string): boolean => provider === "openrouter" && ROUTERS.has(id);
 
-/** Whether a catalog entry runs at $0: the kernel's freeModel (kernel/cap/free.ts, the one rule, what a run on it books
- *  at $0) on the entry's price, its tiers included. An entry with no cost has no price, so is not free. */
+/** True when freeModel prices the catalog entry at $0, tiers included. An entry with no price is not free. */
 export function isFree(model: { id: string; api?: string; cost?: ModelPrice | null }): boolean {
   return freeModel({ id: model.id, api: model.api ?? "", price: model.cost ?? null, outputCeiling: null });
 }

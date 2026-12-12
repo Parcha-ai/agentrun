@@ -9,9 +9,11 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, test } from "node:test";
+import { LoopWatch } from "../dist/liveness.js";
+import { DEFAULT_SHED } from "../dist/load-shed.js";
 import { ATTEMPTS_KEPT, Webhooks } from "../dist/webhooks.js";
 import { raw } from "./store-target.mjs";
-import { client, FAUX, follow, scratch, secretWritePath, serve, startRun } from "./support.mjs";
+import { client, FAUX, follow, scratch, secretWritePath, serve, startRun, webhookDeliveryLog } from "./support.mjs";
 import {
   askerStore, endedInStore, meetsDocument, endNotice, endParked, hadWebhook, killed, logged, noticed, noticeId, nothingPending, ofType, onDisk, outboxOf, parkedOnQuestion,
   leftAs, processOn, receiver, refusing, rejections, saidBy, settled, startWithRunner, turn, waitNotice, Webhook, webhookOn,
@@ -38,6 +40,32 @@ const settledYet = async (promise) => {
   for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));
   return done;
 };
+
+test("the delivery log can be read after a temporary read refusal", async (t) => {
+  const hook = await receiver(t);
+  let now = 0;
+  const loopWatch = new LoopWatch({ now: () => now, tickMs: 250, windowMs: 5_000 });
+  const { api } = await serve(t, { ...PRIVATE_OK, runner: false, loopWatch, shed: DEFAULT_SHED });
+  assert.equal((await api("PUT", "/settings/webhook", { url: hook.url })).status, 201);
+  assert.equal((await api("POST", "/settings/webhook/test")).body.status_code, 200);
+  const id = hook.got[0].headers["webhook-id"];
+  // The loop behind: holds one after another (six of 600 ms), so the next read is shed once.
+  for (let i = 0; i < 6; i++) {
+    now += 250 + 600;
+    loopWatch.tick();
+  }
+  const waits = [];
+  const { attempts } = await webhookDeliveryLog(api, async (ms) => {
+    waits.push(ms);
+    for (let step = 0; step < ms; step += 250) {
+      now += 250;
+      loopWatch.tick();
+    }
+  });
+  assert.ok(attempts.some((attempt) => attempt.webhook_id === id));
+  assert.deepEqual(waits, [5_000], "waited for the server's Retry-After");
+  assert.equal(hook.got.length, 1, "retrying the read sent no deliveries");
+});
 
 // Removing the outbound webhook takes its secret with it: the client sends it from the owner's session, as the console does.
 secretWritePath(["DELETE"], /^\/settings\/webhook$/);
@@ -245,7 +273,7 @@ describe("the outbound webhook: the outbox, its tries and its durability", { con
     // Every try of the run's run.ended to a receiver that is down, then the failure said: none comes without the notice.
     const failed = await log.when("event=webhook", "condition=delivery_failed");
     assert.ok(failed.includes("attempts=3"), failed);
-    const tries = (await api("GET", "/settings/webhook/deliveries")).body.attempts;
+    const { attempts: tries } = await webhookDeliveryLog(api);
     assert.equal(tries.length, 3);
     assert.ok(tries.every((a) => a.status_code === null && /^not reached: /.test(a.error)), JSON.stringify(tries));
     assert.deepEqual(tries.map((a) => Boolean(a.retry_at)), [false, true, true], "newest first: the last try schedules none");
@@ -314,7 +342,7 @@ describe("the outbound webhook: the outbox, its tries and its durability", { con
     assert.equal((await api("POST", "/settings/webhook/test")).body.status_code, 200);
     const id = hook.got[0].headers["webhook-id"];
     for (let i = 1; i < ATTEMPTS_KEPT; i++) assert.equal((await api("POST", "/settings/webhook/test")).body.status_code, 200);
-    const logged = async () => (await api("GET", "/settings/webhook/deliveries")).body.attempts.some((a) => a.webhook_id === id);
+    const logged = async () => (await webhookDeliveryLog(api)).attempts.some((a) => a.webhook_id === id);
     assert.ok(await logged(), "the log is full, its first attempt still in it");
     const again = api("POST", `/settings/webhook/deliveries/${id}/redeliver`);
     await hook.when(redelivery);

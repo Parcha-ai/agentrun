@@ -1,3 +1,5 @@
+import { settledListStatus } from "./run-life-sql.js";
+
 // The store's one schema, version 11 (design 2.1). Nothing migrates into it: the rewrite replaces the old stores, and a store
 // an older build made is refused as a version this build does not know. The server sets it up once at its start (a
 // store_meta row holds the version); a runner refuses a version it does not know. Version 2 adds the computer ledger;
@@ -624,12 +626,7 @@ export const LISTING_KEYED = 2;
 
 /** A run's status from its row alone, where its row says it (an end that is no person's stop of an agentic run): the status
  *  its view reads (store-view.ts STATUS_OF), in SQL. Null for any other run, whose listing says it once it is built. */
-export const SETTLED_LIST_STATUS = `CASE
-    WHEN state = 'ended' THEN 'completed'
-    WHEN state = 'failed' THEN 'failed'
-    WHEN state = 'stopped' AND (outcome IS NULL OR outcome <> 'stopped' OR imported_from IS NOT NULL
-      OR (SELECT kind FROM revisions WHERE revisions.id = runs.revision_id) <> 'agentic') THEN 'cancelled'
-    ELSE NULL END`;
+export const SETTLED_LIST_STATUS = settledListStatus;
 
 /** The listing's indexes and triggers (RUN_LISTING_COLUMNS), after every table they name. A write to a run's row moves its
  *  mark and sets its list_status from the row (SETTLED_LIST_STATUS: a settled run's status, else none until its listing

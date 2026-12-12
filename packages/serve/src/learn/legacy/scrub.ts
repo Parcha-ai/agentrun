@@ -1,5 +1,5 @@
 // Deleting a run also scrubs its text from the legacy learning data. Purge handles two places:
-//   - the agent's learning folder under the data directory (legacy/folder.ts, the git folder and its script): the run's
+//   - the agent's learning folder under the data directory (packages/serve/src/learn/legacy/folder.ts, the git folder and its script): the run's
 //     learned workflows put back as they stood before it, its corrections.md lines dropped, its diff files deleted
 //     (forgetRunText). Its merges stay in the folder's git history until the agent's purge deletes the
 //     folder whole.
@@ -22,6 +22,14 @@ import { DIFFS_DIR, folderAt, folderFailure, FolderBusy, FolderMerged, FolderUnr
 /** The legacy settings keys a purge scrubs: the agent's kept grades and its promotion records. */
 export const legacyGradesKey = (agentId: string): string => `learning.grades.${agentId}`;
 export const legacyPromotionsKey = (agentId: string): string => `learning.promotions.${agentId}`;
+
+/** The agent's two removals in purge order. Leave each write to the caller so a failed
+ *  grades removal stops the purge before it starts removing promotions. */
+export function legacyLearningRemovals(settings: Pick<Settings, "remove">, agentId: string) {
+  const grades = legacyGradesKey(agentId);
+  const promotions = legacyPromotionsKey(agentId);
+  return [() => settings.remove(grades), () => settings.remove(promotions)];
+}
 
 const queues = new Map<string, Promise<unknown>>();
 

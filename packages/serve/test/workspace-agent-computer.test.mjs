@@ -50,7 +50,8 @@ function memoryStore(setting = PERSISTENT) {
   const runs = new Map();
   return {
     rows,
-    runs: { get: async (id) => runs.get(id), set: (id, state) => runs.set(id, { id, state }) },
+    // Runs.workspace: the run's own, else its agent's; neither is in one here, and an unknown run reads undefined.
+    runs: { get: async (id) => runs.get(id), workspace: async (id) => (runs.has(id) ? null : undefined), set: (id, state) => runs.set(id, { id, state }) },
     agents: {
       get: async (id) => agents.get(id),
       revision: async (id) => revisions.get(id),
@@ -323,6 +324,70 @@ test("two runs that find the same ended holder at once: one takes it over and at
   assert.deepEqual(calls.filter(([verb]) => verb === "attach").map(([, id, claimed]) => [id, claimed.run]), [["c-1", won]]);
   assert.equal(calls.filter(([verb]) => verb === "create").length, 1);
   assert.equal(store.rows.get("agent_computer_hold:agent-1").run, won);
+});
+
+// The provider list's last start (provider-last-start.ts): the agent's own computer is a start of its provider's too,
+// made or attached; one its provider refuses is kept failed in serve's words, and a run refused by the hold keeps nothing.
+test("the agent's own computer's start is kept as its provider's last start: made, attached, refused by its provider; the hold's refusal keeps nothing", async () => {
+  const { store, provider, claim } = await setup();
+  const KEY = "computer.last_start.orgo";
+  const kept = () => {
+    const row = store.rows.get(KEY);
+    return row && { ...row, at: typeof row.at };
+  };
+  const first = await claim("run-1");
+  assert.deepEqual(kept(), { at: "number", ok: true }, "made");
+  store.runs.set("run-1", "running");
+  store.rows.set(KEY, { at: 1, ok: true });
+  await assert.rejects(claim("run-2"), /held by run run-1/);
+  assert.deepEqual(store.rows.get(KEY), { at: 1, ok: true }, "the hold's refusal is serve's own: nothing kept");
+  await first.release();
+  store.runs.set("run-1", "ended");
+  const attach = provider.attach;
+  provider.attach = async () => ({ ok: false, error: { code: "vendor", message: "Orgo answered 402" } });
+  await assert.rejects(claim("run-3"), /out of quota or credit/);
+  assert.deepEqual(kept(), { at: "number", ok: false, words: "Orgo says the account is out of quota or credit. Check the Orgo account's plan and billing, then try again.", class: "quota" });
+  provider.attach = attach;
+  await (await claim("run-4")).release();
+  assert.deepEqual(kept(), { at: "number", ok: true }, "attached");
+});
+
+test("an agent's own computer whose create throws as it is (an SDK's raw throw) is kept as its provider's failed start", async () => {
+  const { store, provider, claim } = await setup();
+  store.rows.set("computer.last_start.orgo", { at: 1, ok: true });
+  const raw = new TypeError("fetch failed");
+  provider.create = async () => { throw raw; };
+  await assert.rejects(claim("run-1"), /Orgo could not start a desktop computer/);
+  const row = store.rows.get("computer.last_start.orgo");
+  assert.equal(row?.ok, false, JSON.stringify(row));
+  assert.ok(row.at > 1, "the stale ok replaced");
+  assert.doesNotMatch(row.words, /fetch failed/, "serve's sentence, never the provider's words");
+});
+
+test("an agent's own computer whose connect throws as it is is kept as its provider's failed start, through the claim's cleanup", async () => {
+  const { store, provider, claim } = await setup();
+  store.rows.set("computer.last_start.orgo", { at: 1, ok: true });
+  provider.connect = async () => { throw new TypeError("socket hang up"); };
+  await assert.rejects(claim("run-1"));
+  const row = store.rows.get("computer.last_start.orgo");
+  assert.equal(row?.ok, false, JSON.stringify(row));
+  assert.doesNotMatch(row.words, /socket hang up/, "serve's sentence, never the provider's words");
+});
+
+test("keys saved after the claim read its keys, before its start: the old keys' refusal does not undo the clear", async () => {
+  const { store, provider, claim } = await setup();
+  const KEY = "computer.last_start.orgo";
+  let clock = 10;
+  provider.create = async () => ({ ok: false, error: { code: "denied", message: "Orgo answered 401" } });
+  // The provider is made with the keys read at 10; the keys are saved (the row cleared at 15) before its start begins.
+  const providers = { orgo: () => {
+    clock = 15;
+    store.rows.set(KEY, { at: 15, cleared: true });
+    clock = 30;
+    return provider;
+  } };
+  await assert.rejects(claim("run-1", 1, { providers, now: () => clock }));
+  assert.deepEqual(store.rows.get(KEY), { at: 15, cleared: true }, "a start under the keys read before the save is not kept");
 });
 
 test("a launch that fails lets go of the hold, so the agent's next run is not refused", async () => {

@@ -6,6 +6,7 @@
 // holding the job to its own limit. A file exits once its tests are done (--test-force-exit): a store a test left open
 // (its connections, which its end names: store-target.mjs) fails that test, and never holds the file open on its owner
 // lock's connection until the job's limit.
+// Name multi-process Postgres tests *-pg.test.mjs so the splitter spreads them across CI shards.
 import { spawnSync } from "node:child_process";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";

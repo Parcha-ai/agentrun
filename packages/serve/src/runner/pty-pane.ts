@@ -266,7 +266,7 @@ export async function startPtyPane(opts: PtyPaneOptions): Promise<PtyPane> {
         ...(log ? { log: (message: string, detail?: Record<string, unknown>) => log(proxyLogLine(`${tag} run ${opts.runId} model: `, message, detail)) } : {}),
         // The key from the session's CLIs alone, never from another process that read it (the proxy's peer check): each
         // terminal's CLI is admitted as it starts. Under tier A the CLI is the jail's uid, whose sockets the key admits.
-        // Logged only, unless the host's environment asks to enforce it (PEER_CHECK_ENV), as every adapter's proxy.
+        // Enforced, unless the host's environment asks for log only or off (PEER_CHECK_ENV), as every adapter's proxy.
         peers: { mode: peerModeOf(process.env), session: opts.runId, ...(isolation.tier !== "none" && isolation.uid !== undefined ? { runUid: isolation.uid } : {}) },
       },
       key,

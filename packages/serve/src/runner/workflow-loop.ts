@@ -27,6 +27,8 @@ import { readWorkflowRun, reservedNamesNote, startWorkflowRevision, workflowCarr
 import { HOST_PHASE } from "../timeline/index.js";
 import { raisedAllowancesOf } from "../run-limits.js";
 import { type BudgetData, type EndData, type EndReview, KINDS, type RaiseData } from "./journal-kinds.js";
+import { foldCapRaiseState } from "./cap-raise-state.js";
+import { LoopStop } from "./loop/loop-stop.js";
 import { type Claim, type Command, type CommandOutcome, type EndRepair, type Journal, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, stopEnd, type StopReason } from "./loop-contract.js";
 import { type HeldRedact, mustHold } from "./redact.js";
 import type { RunOutcome, RunPatch } from "../store/store.js";
@@ -186,6 +188,7 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
   let harness: Harness | undefined;
   let workflows: ReturnType<typeof createWorkflowExtension> | undefined;
   let runId: string | undefined;
+  const stop = new LoopStop("first");
   let taskState = workflowTaskState();
   const moveTask = (event: Parameters<typeof moveWorkflowTask>[1]): void => { taskState = moveWorkflowTask(taskState, event); };
   const taskFailed = (stage: TaskFailureStage, error: unknown): void => {
@@ -203,7 +206,6 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
   /** The claimed run's spec, once read: writeEnd reads the end's patch and the cap's rule from it. */
   let spec: WorkflowRunSpec | undefined;
   let harnessClosed = false;
-  let finished: Promise<LoopEnd> | undefined;
   /** The raises this claim has: the rows to take in the raise entry's commit, whether any resumes the paused run, and the
    *  state the ones before it left (the kernel cap's reading, checked in arrival order). Recorded by command() as the
    *  runner delivers each row (returning at once, never blocking the delivery), then committed before the workflow runs. */
@@ -354,21 +356,11 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
     await append(journal, context, HOST_PHASE, { summary: note, at: Date.now() });
   };
 
-  /** The run's raise state, read from its root (the kernel cap's reading): the newest budget entry with no raise after it
-   *  is the pause a raise is checked against; the newest raise entry is its last raise. */
+  /** The run's raise history supplies the cap and pause for the kernel's check. */
   const raiseStateOf = async (journal: Journal, context: Context): Promise<RaiseState> => {
-    let budget: { id: string; data: BudgetData } | undefined;
-    let last: { data: RaiseData; pause?: string } | undefined;
-    for (const entry of await rootEntries(journal, context)) {
-      if (entry.kind === KINDS.budget) budget = { id: String(entry.id), data: entry.data as unknown as BudgetData };
-      if (entry.kind === KINDS.raise) {
-        const data = entry.data as unknown as RaiseData & { pause?: string };
-        last = { data, ...(data.pause ? { pause: data.pause } : {}) };
-        if (budget && data.pause === budget.id) budget = undefined;
-      }
-    }
-    const capUsd = budget ? budget.data.pending.cap_usd : last?.data.capUsd;
-    return { ...(capUsd !== undefined ? { capUsd } : {}), ...(budget ? { pause: budget.id } : {}), ...(last ? { lastRaise: { to: last.data.capUsd, ...(last.pause ? { pause: last.pause } : {}) } } : {}) };
+    const { budget, lastRaise } = foldCapRaiseState(await rootEntries(journal, context));
+    const capUsd = budget ? budget.data.pending.cap_usd : lastRaise?.to;
+    return { ...(capUsd !== undefined ? { capUsd } : {}), ...(budget ? { pause: budget.id } : {}), ...(lastRaise ? { lastRaise } : {}) };
   };
 
   /** Commits the raises this claim recorded (command() checked each against the cap's rule): one `agentrun.raise` entry
@@ -407,7 +399,7 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
     journalPaused = await pausedByJournal(journal, context);
     const take = rows.map((row) => row.id);
     const inForce = rows.length > 0 ? rows[rows.length - 1]!.kind === "pause" : journalPaused;
-    if (inForce && taskState.stop?.kind === "command") {
+    if (inForce && stop.snapshot.reason?.kind === "command") {
       // A person's stop (the claim's first delivery hands it over before this) ends the run, never parks it again: parked,
       // its row would stay untaken and wake the run at the runner's next poll, and every claim would write one more pause
       // entry. The pause stays in force, so no step sends anything while the stop's cancel ends the workflow's task, and
@@ -503,7 +495,7 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
     // never wrote a budget entry: neither is read.
     const paused = async (journal: Journal): Promise<boolean> =>
       Boolean(await journal.conversation(ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT)) && (await raiseStateOf(journal, BACKGROUND_CONTEXT)).pause !== undefined;
-    if (spec?.cap !== undefined && !raising.resumes && taskState.stop === undefined && (await paused(deps.journal(claim)))) {
+    if (spec?.cap !== undefined && !raising.resumes && stop.snapshot.reason === undefined && (await paused(deps.journal(claim)))) {
       return { state: "parked", again: true };
     }
     // The workflow runs now: one with reserved names runs as stored, and the run says so once.
@@ -528,7 +520,7 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
     await spec.harnessReady?.(harness, context);
 
     // A cancel the runner handed over before the Harness opened: take it now the workflow is about to run.
-    if (taskState.stop?.kind === "command") requestCancel();
+    if (stop.snapshot.reason?.kind === "command") requestCancel();
 
     // The engine took this claim's pause: the task stays pending, so its wait never answers; the claim closes its Harness
     // and parks paused, unless a stop is on record by then (below).
@@ -550,7 +542,7 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
         // A stop on record by now, whether it came before the engine took the pause or while the bookings settled, ends
         // the run instead: a person's stop through the task's outcome (its cancel ends the paused task), a lost claim or a
         // shutdown through the Harness's close. Parked, a person's stop would be left untaken for another claim.
-        if (taskState.stop === undefined) {
+        if (stop.snapshot.reason === undefined) {
           await closeHarness();
           return await parkPaused(claim);
         }
@@ -563,7 +555,7 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
       // claim lost meanwhile, the Session failed): it parks paused all the same, and the resume's claim goes on from the
       // journal (a refusal the same step met waits for the resume's claim to meet again). Not with a person's stop on
       // record (its cancel not taken within its bound): the claim lets the run go, and the next claim takes the stop.
-      if (taskState.pause !== "clear" && taskState.stop?.kind !== "command") return await parkPaused(claim);
+      if (taskState.pause !== "clear" && stop.snapshot.reason?.kind !== "command") return await parkPaused(claim);
       if (heldRefusal) return await parkAtCap(claim, heldRefusal);
       // The Session failed at a storage error, or the claim's context aborted (a lost claim, a shutdown): nothing more is
       // written, and the next claim resumes the workflow from its journal.
@@ -580,7 +572,7 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
     // A person stopped or cancelled: the run ends stopped whatever the workflow's own outcome (its last node may have
     // completed as the stop landed, since the engine cancels by aborting the task), in the words and the outcome that say
     // which (stopEnd), with the stop row taken in the end commit. A workflow run is never reopened, either way.
-    if (taskState.stop?.kind === "command") return await writeEnd(endJournal, context, stopEnd(taskState.stop.cancel));
+    if (stop.snapshot.reason?.kind === "command") return await writeEnd(endJournal, context, stopEnd(stop.snapshot.reason.cancel));
     const carry = await workflowCarry({ runId: claim.runId, storage: endJournal, revision }, outcome, { context });
     // A run failed where a code node stopped short of an outcome ends in that node's words: which step, and which limit
     // stopped it. A run that went on past one (a map that collects its items' failures) ends as its workflow did.
@@ -635,7 +627,7 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
     const patch = await endPatchOf(spec!, endOf(ended).base);
     // A person's stop that came while the end waited on its patch (up to END_PATCH_MS on a busy store) is this end's, as a
     // stop before it is: the run ends stopped whatever the workflow's own outcome, never completed with the stop taken.
-    const carry: Carry = taskState.stop?.kind === "command" && ended.state !== "stopped" ? stopEnd(taskState.stop.cancel) : ended;
+    const carry: Carry = stop.snapshot.reason?.kind === "command" && ended.state !== "stopped" ? stopEnd(stop.snapshot.reason.cancel) : ended;
     const { state, outcome, base } = endOf(carry);
     const data: EndData = { ...base, ...(patch.costUsd !== undefined ? { costUsd: patch.costUsd, ...(patch.costUpperBound ? { costUpperBound: true } : {}) } : {}), ...(patch.metrics !== undefined ? { metrics: patch.metrics } : {}) };
     // An end written with its cost unknown for want of an answer: its runner reads it again (end-repair.ts), its repair's
@@ -649,7 +641,7 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
       ...(data.metrics !== undefined ? { metrics: data.metrics } : {}),
     };
     // The stop row, and any pause or resume rows the run ended before applying (a pause after its last step): taken here.
-    const take = [...(taskState.stop?.kind === "command" ? [taskState.stop.commandId] : []), ...pausing.splice(0).map((row) => row.id)];
+    const take = [...(stop.snapshot.reason?.kind === "command" ? [stop.snapshot.reason.commandId] : []), ...pausing.splice(0).map((row) => row.id)];
     await append(journal, context, KINDS.end, data, { run: runPatch, ...(take.length > 0 ? { take } : {}) });
     await spec?.ended?.().catch(() => undefined);
     const endRepair = repair ? { endRepair: repair } : {};
@@ -659,7 +651,8 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
   return {
     start(claim) {
       // The claim's trace ends with it: every span still open ends, and the claim's failure is its run's span's.
-      finished = endingTrace(() => trace, run(claim)).finally(() => (trace = undefined));
+      const finished = endingTrace(() => trace, run(claim)).finally(() => (trace = undefined));
+      stop.move({ type: "attach", settled: finished });
       return finished;
     },
     async command(command: Command): Promise<CommandOutcome> {
@@ -693,7 +686,8 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
       return { taken: true };
     },
     async stop(reason: StopReason): Promise<void> {
-      moveTask({ type: "stop", reason });
+      // The first reason owns the end. Each arriving reason still asks for cancellation or close.
+      stop.move({ type: "stop", reason });
       if (reason.kind === "command") {
         // The run ends stopped when the cancel lands; requestCancel asks until the task is made, so a stop that beat the
         // task's creation still takes. One that beat the Harness's open is handed over once it has (run).
@@ -703,6 +697,7 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
         // closing the Harness ends the task invocation, which stays pending for the next claim.
         await closeHarness();
       }
+      const { settled: finished } = stop.snapshot;
       await finished?.catch(() => undefined);
     },
   };

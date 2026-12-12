@@ -67,14 +67,17 @@ the console, under Settings, MCP servers, Add from Composio.
 
 Agree on the instructions with the person: what to search, how far back, what is worth reporting, and where it goes.
 Give the agent an `output_schema` (step 7 needs it). The runner shows the model the schema and asks once more when an
-answer misses it, so the instructions need not spell out the JSON.
+answer misses it, but no one is there to answer a scheduled run, so the instructions say how every run ends: with the
+JSON block, also when a tool failed or nothing new turned up (an empty `items`, the carried fields passed on), and with
+only what the run's tool results show, never an item, a send or an id they do not. Tell the agent not to stop to
+announce a plan or ask a question: a turn that ends without a tool call is read as its answer.
 
 ```sh
 cat > report-agent.json <<'EOF'
 {"definition": {
   "id": "morning-report",
   "name": "Morning report",
-  "instructions": "Search Reddit, YouTube and the web for posts about X from the last day. Leave out every URL the previous result lists in seen_urls. Email what is new to person@example.com in one message. Answer with the items you sent, and with seen_urls: the previous seen_urls, then the URL of each item you sent.",
+  "instructions": "Search Reddit, YouTube and the web for posts about X from the last day. Leave out every URL the previous result lists in seen_urls. Email what is new to person@example.com in one message; if nothing is new, or the searches failed, send nothing. Answer with the items you sent (none if you sent nothing), and with seen_urls: the previous seen_urls (none if you were handed none), then the URL of each item you sent. Never report an item or a send that no tool result shows. Do not stop to announce a plan or ask a question: a turn that ends without a tool call is read as your answer.",
   "tools": ["web_search", "web_fetch", "email_send"],
   "tool_settings": {"email_send": {"permission": "allow"}},
   "output_schema": {

@@ -609,6 +609,13 @@ export const UPLOAD_JOBS = ['publish', 'pypi', 'box'];
 const STARTED = ['in_progress', 'completed'];
 /** A job held at its environment's approval (npm-release): it waits for a person, not for a concurrency group. */
 const AT_APPROVAL = 'waiting';
+/** The upload jobs with a concurrency group of their own (release.yml): one of them at the approval holds its group, and every other
+ *  run's job of that name queues behind it until a person answers. */
+const GROUPED_UPLOADS = ['pypi', 'box'];
+/** The statuses of a job GitHub has not started: queued, for a runner or for its concurrency group. */
+const NOT_STARTED = ['queued', 'pending'];
+/** The environment the upload jobs ask approval for (release.yml). */
+export const UPLOAD_ENVIRONMENT = 'npm-release';
 // The publish job's two upload steps, by name (release.yml): the release packages first, then the launcher once npm lists its pins.
 // Releases overlap: a newer one uploads once the older ones have uploaded their release packages, and its launcher only after every
 // older launcher's step has ended, so no older launcher lands after a newer one.
@@ -619,8 +626,10 @@ export const PUBLISH_STEPS = { packages: 'Publish the release packages', launche
  * returns the milliseconds it waited. `uploads` maps each of UPLOAD_JOBS to its status in the run's newest attempt ('not listed'
  * before the run reaches it), and `steps` each of PUBLISH_STEPS to its step's status in the publish job ('not listed' likewise). It reads the 20 newest runs, and the runs in each of `statuses` (GitHub's filter finds an old release
  * re-run however many runs are newer; it is not the run's status: beta.90's run, in progress between its jobs, was in no unfinished
- * status's list), then the jobs of each unfinished run. A read that fails, or a body that is not a list, holds the wait. Once
- * `budgetMs` passes it calls `onBudget(why)` and returns what that returns.
+ * status's list), then the jobs of each unfinished run. A read that fails, or a body that is not a list, holds the wait. `holds` also
+ * gets `parked(name, status)`: true when the job is at the npm-release approval, or is a pypi or box job not started while another
+ * unfinished run's job of that name is at the approval, so queued behind a person in its concurrency group. Once `budgetMs` passes it
+ * calls `onBudget(why)` and returns what that returns.
  */
 async function holdWhile({ repository, token, fetchImpl, wait, now, budgetMs, log, statuses, among, holds, onBudget }) {
   const start = now();
@@ -635,18 +644,50 @@ async function holdWhile({ repository, token, fetchImpl, wait, now, budgetMs, lo
       return { failed: `${label}: ${error.name}` };
     }
   };
+  // A job's npm-release deployment says whether it waits for a person when the job's status can't: beta.618's publish job read
+  // "queued" for 90 minutes with no runner, while its deployment went from waiting to queued and back to waiting in one second
+  // (22:18:43-44Z on 12-11) and was never approved again, so every wait took it for a job about to start and ran out its 40 minutes
+  // (beta.619's verify, beta.620's cut). For each job not started, the newest status of the deployment naming it (its log_url ends
+  // in the job's id) decides: `waiting` is at the approval. A read that fails, or no deployment naming the job, leaves the job's status.
+  const deploymentWaits = async (run, ids) => {
+    const waiting = new Set();
+    if (!/^[0-9a-f]{40}$/.test(String(run?.head_sha))) return waiting;
+    try {
+      const response = await fetchImpl(`https://api.github.com/repos/${repository}/deployments?environment=${UPLOAD_ENVIRONMENT}&sha=${run.head_sha}&per_page=100`, { headers, signal: AbortSignal.timeout(30_000) });
+      const deployments = response.ok ? await response.json() : [];
+      for (const deployment of Array.isArray(deployments) ? deployments : []) {
+        if (!Number.isInteger(deployment?.id)) continue;
+        const answer = await fetchImpl(`https://api.github.com/repos/${repository}/deployments/${deployment.id}/statuses?per_page=1`, { headers, signal: AbortSignal.timeout(30_000) });
+        const newest = answer.ok ? (await answer.json())?.[0] : undefined;
+        const job = Number(/\/job\/(\d+)$/.exec(String(newest?.log_url ?? newest?.target_url ?? ''))?.[1]);
+        if (newest?.state === AT_APPROVAL && ids.has(job)) waiting.add(job);
+      }
+    } catch { /* the jobs' own statuses stand */ }
+    return waiting;
+  };
   for (;;) {
     const reads = await Promise.all([undefined, ...statuses].map(status => read(status ?? 'newest', `workflows/release.yml/runs?${status ? `status=${status}&per_page=100` : 'per_page=20'}`, 'workflow_runs')));
     const failed = reads.filter(each => each.failed).map(each => each.failed);
     const unfinished = [...new Map(reads.flatMap(each => each.list ?? []).filter(run => run?.status !== 'completed' && among(run)).map(run => [run.id, run])).values()];
-    const held = [];
+    const seen = [];
     for (const run of unfinished) {
       const jobs = await read(`jobs of run ${run.id}`, `runs/${run.id}/jobs?per_page=100`, 'jobs');
       if (jobs.failed) { failed.push(jobs.failed); continue; }
       const uploads = Object.fromEntries(UPLOAD_JOBS.map(name => [name, jobs.list.find(job => job?.name === name)?.status ?? 'not listed']));
+      const unstarted = jobs.list.filter(job => UPLOAD_JOBS.includes(job?.name) && NOT_STARTED.includes(job.status) && Number.isInteger(job.id));
+      if (unstarted.length) {
+        const waiting = await deploymentWaits(run, new Set(unstarted.map(job => job.id)));
+        for (const job of unstarted) if (waiting.has(job.id)) uploads[job.name] = AT_APPROVAL;
+      }
       const publish = jobs.list.find(job => job?.name === 'publish');
       const steps = Object.fromEntries(Object.entries(PUBLISH_STEPS).map(([key, name]) => [key, (Array.isArray(publish?.steps) ? publish.steps : []).find(step => step?.name === name)?.status ?? 'not listed']));
-      if (holds(run, uploads, steps)) held.push(`${run.head_branch} (run ${run.id}, ${UPLOAD_JOBS.map(name => `${name} ${uploads[name]}`).join(', ')}${uploads.publish === 'in_progress' ? `; publish's ${Object.keys(PUBLISH_STEPS).map(key => `${key} ${steps[key]}`).join(', ')}` : ''})`);
+      seen.push({ run, uploads, steps });
+    }
+    const atApproval = new Set(seen.flatMap(({ uploads }) => GROUPED_UPLOADS.filter(name => uploads[name] === AT_APPROVAL)));
+    const parked = (name, status) => status === AT_APPROVAL || (GROUPED_UPLOADS.includes(name) && NOT_STARTED.includes(status) && atApproval.has(name));
+    const held = [];
+    for (const { run, uploads, steps } of seen) {
+      if (holds(run, uploads, steps, parked)) held.push(`${run.head_branch} (run ${run.id}, ${UPLOAD_JOBS.map(name => `${name} ${uploads[name]}`).join(', ')}${uploads.publish === 'in_progress' ? `; publish's ${Object.keys(PUBLISH_STEPS).map(key => `${key} ${steps[key]}`).join(', ')}` : ''})`);
     }
     if (!failed.length && !held.length) return now() - start;
     const why = [...held, ...(failed.length ? [`the runs could not be read (${failed.join(', ')})`] : [])].join('; ');
@@ -662,7 +703,8 @@ async function holdWhile({ repository, token, fetchImpl, wait, now, budgetMs, lo
  * the group, that cost beta.86 and beta.88, tags that name versions npm never got. The publish job holds no group now, and pypi's and
  * box's queue every pending job (release.yml, `queue: max`), so a newer release cancels none; this wait only keeps a new release from
  * queueing behind one GitHub has not started. A job at the approval waits for a person, as long as they take (beta.104's box waited
- * 50 minutes after a re-run): the cut goes on, and the new release's job queues behind it. Its gate and verify job run beside the
+ * 50 minutes after a re-run): the cut goes on, and the new release's job queues behind it, as does a pypi or box job already queued
+ * behind one at the approval (beta.556's, never approved, held every cut from beta.557 to its 40 minutes). Its gate and verify job run beside the
  * uploads before it, and its verify job waits for them to finish (waitForUploads). Cut runs go one at a time (release-cut's
  * concurrency), and a newer push replaces a cut run still waiting to start, whose fragments its cut carries. Once `budgetMs` passes it
  * goes on with a warning naming what it waited for. Returns the milliseconds it waited.
@@ -670,7 +712,7 @@ async function holdWhile({ repository, token, fetchImpl, wait, now, budgetMs, lo
 export async function waitForRelease({ repository, token, fetchImpl = fetch, wait = sleep, now = Date.now, budgetMs = RELEASE_WAIT_MS, log = console.log }) {
   return holdWhile({
     repository, token, fetchImpl, wait, now, budgetMs, log, statuses: UNFINISHED_RUN_STATUSES, among: () => true,
-    holds: (run, uploads) => UPLOAD_JOBS.some(name => !STARTED.includes(uploads[name]) && uploads[name] !== AT_APPROVAL),
+    holds: (run, uploads, steps, parked) => UPLOAD_JOBS.some(name => !STARTED.includes(uploads[name]) && !parked(name, uploads[name])),
     onBudget: (why, waited) => {
       log(`::warning::A release has not started its uploads after ${Math.round(budgetMs / 60_000)} minutes: ${why}. Cutting anyway: pypi's and box's concurrency groups queue every pending job, so the new release's jobs queue behind it.`);
       return waited;
@@ -687,14 +729,17 @@ const packagesUploaded = (uploads, steps) => uploads.publish === 'completed' || 
  * run's, and its three upload jobs ask for the npm-release approval together. The older publish job may still be waiting for npm to
  * list its launcher's pins (most of npm's processing time): the publish job has no group, and this run's launcher waits for the older
  * launchers itself (waitForOlderLaunchers). It reads the runs as the cut does, so an older release re-run is found however many runs
- * are newer. Once `budgetMs` passes it goes on, with a warning: pypi and box still wait for their groups, and the approval may be asked
- * for more than once.
+ * are newer. An older upload job at the npm-release approval, or a pypi or box job queued behind one there, is not waited for: it waits
+ * for a person, who may never answer (the approval goes to the newest release; beta.556's, never approved, cost every release from
+ * beta.557 on this wait's 40 minutes), and this release's jobs then wait for their groups as they would after the budget. Once
+ * `budgetMs` passes it goes on, with a warning: pypi and box still wait for their groups, and the approval may be asked for more than
+ * once.
  */
 export async function waitForUploads({ repository, token, runId, fetchImpl = fetch, wait = sleep, now = Date.now, budgetMs = RELEASE_WAIT_MS, log = console.log }) {
   if (!/^[1-9]\d*$/.test(String(runId ?? ''))) throw new Error(`the release run's id is ${JSON.stringify(runId)}, not a run id`);
   return holdWhile({
     repository, token, fetchImpl, wait, now, budgetMs, log, statuses: UNFINISHED_RUN_STATUSES, among: run => Number(run?.id) < Number(runId),
-    holds: (run, uploads, steps) => UPLOAD_JOBS.some(name => name === 'publish' ? !packagesUploaded(uploads, steps) : uploads[name] !== 'completed'),
+    holds: (run, uploads, steps, parked) => UPLOAD_JOBS.some(name => !parked(name, uploads[name]) && (name === 'publish' ? !packagesUploaded(uploads, steps) : uploads[name] !== 'completed')),
     onBudget: (why, waited) => { log(`::warning::the uploads before this release have not finished after ${Math.round(budgetMs / 60_000)} minutes: ${why}. Going on: each upload job waits for its concurrency group, and the npm-release approval may be asked for again.`); return waited; },
   });
 }
@@ -703,13 +748,15 @@ export async function waitForUploads({ repository, token, runId, fetchImpl = fet
  * The publish job's launcher step, right before the launcher's upload: until every unfinished release run older than `runId` has ended
  * its own launcher step (or its publish job has ended), so an older launcher never lands after this one and moves npm's latest back.
  * npm can't say: it lists an upload minutes after accepting it, so the order comes from the runs' steps, which GitHub reports at
- * once. Once `budgetMs` passes it goes on with a warning; the read-back after the upload then says whether latest went back.
+ * once. An older publish job still at the npm-release approval is not waited for: it has uploaded nothing, and if a person approves it
+ * later, its launcher finds this one out already and goes out as superseded, not latest (newerLaunchers), as a re-run's does. Once
+ * `budgetMs` passes it goes on with a warning; the read-back after the upload then says whether latest went back.
  */
 export async function waitForOlderLaunchers({ repository, token, runId, fetchImpl = fetch, wait = sleep, now = Date.now, budgetMs = RELEASE_WAIT_MS, log = console.log }) {
   if (!/^[1-9]\d*$/.test(String(runId ?? ''))) throw new Error(`the release run's id is ${JSON.stringify(runId)}, not a run id`);
   return holdWhile({
     repository, token, fetchImpl, wait, now, budgetMs, log, statuses: UNFINISHED_RUN_STATUSES, among: run => Number(run?.id) < Number(runId),
-    holds: (run, uploads, steps) => uploads.publish !== 'completed' && steps.launcher !== 'completed',
+    holds: (run, uploads, steps) => uploads.publish !== 'completed' && uploads.publish !== AT_APPROVAL && steps.launcher !== 'completed',
     onBudget: (why, waited) => { log(`::warning::an older release's launcher has not been uploaded after ${Math.round(budgetMs / 60_000)} minutes: ${why}. Uploading this launcher now; the read-back after it says where latest stands.`); return waited; },
   });
 }

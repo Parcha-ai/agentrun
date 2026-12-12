@@ -8,7 +8,7 @@ import { test } from "node:test";
 import { readFileSync } from "node:fs";
 import v8 from "node:v8";
 import vm from "node:vm";
-import { secretShapes } from "../dist/learn/secrets.js";
+import { secretShapes } from "../dist/redact/secrets.js";
 import * as secretCut from "../dist/secret-cut.js";
 import { SECRET_SHAPES, shapeSpans } from "../dist/redact/match.js";
 

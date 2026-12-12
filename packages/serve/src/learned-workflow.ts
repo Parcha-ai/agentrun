@@ -52,7 +52,8 @@ import type { DecisionProvider } from "@parcha/agentrun-dsl";
 import type { JsonValue, NestedCalls, Refusal } from "@parcha/agentrun-kernel";
 import type { RunDecisions } from "@parcha/agentrun-kernel/kernel/cap";
 import { workflowNodes } from "./model.js";
-import { type ReplayCalls, SKIPPED_WRITE, toolWord, unmarkedWords } from "./learn/replay-calls.js";
+import { type ReplayCalls, SKIPPED_WRITE, toolClassOf, toolWord, unmarkedWords } from "./learn/replay-calls.js";
+import { builtInEffect } from "./read-tools.js";
 import { WORKFLOW_FIRST_CALL, workflowDigest } from "./runner/workflow-first.js";
 
 /** What a learned_workflow call's approval card says of its MCP actions' arguments: a `{name}` in one is filled in as
@@ -244,6 +245,9 @@ export type LearnedWorkflowRun = {
    *  the name the session's tools hold it by. A call node may name one of these; it runs as a call nested in the
    *  workflow's (`nestedOf`). */
   mcpTools?: ReadonlyMap<string, string>;
+  /** A pinned MCP tool's annotations as the run's own pin holds them (ClaimMcp.annotationsOf), by catalog name: what its
+   *  call node is classed read or write by (toolClassOf). None: every MCP node is a write. */
+  mcpAnnotations?: (tool: string) => Readonly<Record<string, unknown>> | undefined;
   /** The session's tools as calls nested in the learned_workflow call of this id (NestedCalls, the harness's for a tool
    *  that `nests`): an MCP node runs as one, asked at the gate as its own tool with the arguments the workflow resolved
    *  (its deny, its argument pins, its ask: one the approved card named passes, any other parks for a person), recorded
@@ -458,12 +462,26 @@ export async function runLearned(run: LearnedWorkflowRun, flow: LearnedWorkflow,
   // (`answered`), so an attempt that recorded nothing (a throw of `fixed`'s work) leaves its key to the next attempt, and
   // a rerun, reading the same answers in the same order, reaches the same keys. Only one node runs at one place, so no
   // other node's runs move the count.
+  // A read call node's attempt cut before it answered (`signal`, given for a READ_TOOLS call only: its deadline, a
+  // sibling's failure, the call's stop) records nothing and moves no count, whatever it answers after: a read cut at its
+  // deadline is retried at the same key while the cut attempt may still be running, and the retry's answer is the one
+  // recorded, and the one a rerun reads. Every other node (a model node, a decision, any write) records what it answered
+  // whenever it answers: its work was done and paid for, so a rerun never does it again, and a write that landed is
+  // never reported as one that did not.
   const seen = new Map<string, number>();
   const at = (key: string): string => (seen.get(key) ? `${key}-${seen.get(key)}` : key);
   const answered = (key: string): void => void seen.set(key, (seen.get(key) ?? 0) + 1);
-  const fixed = async <T>(key: string, work: () => Promise<T>): Promise<T> => {
+  const cut = (signal: AbortSignal | undefined): void => {
+    if (signal?.aborted) throw signal.reason ?? new Error("The operation was aborted");
+  };
+  const fixed = async <T>(key: string, work: () => Promise<T>, signal?: AbortSignal): Promise<T> => {
     if (!nested) return work();
-    const box = (await nested.memo(at(key), async () => JSON.parse(JSON.stringify({ value: await work() })) as JsonValue)) as { value?: T };
+    const box = (await nested.memo(at(key), async () => {
+      const value = await work();
+      cut(signal);
+      return JSON.parse(JSON.stringify({ value })) as JsonValue;
+    })) as { value?: T };
+    cut(signal);
     answered(key);
     return box.value as T;
   };
@@ -506,8 +524,18 @@ export async function runLearned(run: LearnedWorkflowRun, flow: LearnedWorkflow,
     // Its own signal, which the DSL ties to the call's (a sibling's failure, a deadline, the call's stop).
     return fixed(`node:${nestedKey(request.label, request.executionPath, request.item)}`, async () => (await runnerFor(request.tier as string | undefined))(sent));
   };
-  type EffectRequest = { node: { label: string; via: string; tool?: string }; input: Record<string, unknown>; signal: AbortSignal; executionPath?: string; item?: { index: number } };
-  const liveEffect = async ({ node, input: given, signal: own, executionPath, item }: EffectRequest) => {
+  type EffectRequest = { node: { label: string; via: string; tool?: string }; input: Record<string, unknown>; signal: AbortSignal; attempt?: number; executionPath?: string; item?: { index: number } };
+  // Each MCP node's last attempt's record key, by its node key, in this run: a retry marks the attempt it follows.
+  const lastAttempt = new Map<string, string>();
+  // A cut mark's writes, one at a time per mark: an attempt and its retry may both write one, and a harness's memo
+  // refuses a second write of a key while the first is still being written (the kernel's drive, an effect per key).
+  const marking = new Map<string, Promise<unknown>>();
+  const mark = (key: string, value: boolean | (() => boolean)): Promise<boolean> => {
+    const next = (marking.get(key) ?? Promise.resolve()).catch(() => undefined).then(() => nested!.memo<boolean>(key, value));
+    marking.set(key, next);
+    return next;
+  };
+  const liveEffect = async ({ node, input: given, signal: own, attempt, executionPath, item }: EffectRequest) => {
     const tool = node.via === "tool" ? node.tool : undefined;
     // Its call id under the workflow's call: the node, its execution path, its item in a map. Its paid requests are booked
     // under it, as a call of its own.
@@ -519,10 +547,30 @@ export async function runLearned(run: LearnedWorkflowRun, flow: LearnedWorkflow,
       // the node's own signal too, so a sibling's failure or the node's deadline cuts it at the server.
       const name = run.mcpTools?.get(tool);
       if (!name || !nested) throw new Error(`call node "${node.label}": this agent runs no tool ${tool}`);
-      // Every answer of a nested call is recorded, an error's too, so each moves the count.
+      // Every answer of a nested call is recorded, an error's too, so each attempt takes its key as it starts: a read cut
+      // at its deadline is retried while the cut attempt may still be out, and the retry asks under a key of its own. A
+      // rerun makes the same attempts in the same order, so it reaches the same keys.
       const key = nestedKey(node.label, executionPath, item);
-      const answer = await nested.call(name, given, at(key), own);
+      const here = at(key);
       answered(key);
+      // A read's attempt cut before it answered (its deadline, a sibling's failure) is recorded too, whatever it answers
+      // late, so whether it was cut is recorded beside it (`cut:<key>`): a rerun, reading this attempt's record, is cut
+      // here again (it waits for its own deadline or sibling) and goes on as the run did, never from its answer. The mark
+      // is written by the attempt once it answers, or first by its retry before the retry asks anything, and the session
+      // commits its writes in the order they are made: so a retry's records always follow the mark, and a recorded answer
+      // with no mark (the process stopped between the two) was never gone on from: it is kept. A retry that finds the
+      // attempt before it marked kept (it answered just as its deadline cut it) answers from that attempt's record, as a
+      // rerun does. A write keeps what it answered, cut or not: it may have landed, and the engine never retries it.
+      const read = toolClassOf(tool, run.mcpAnnotations) === "read";
+      const before = (attempt ?? 1) > 1 ? lastAttempt.get(key) : undefined;
+      lastAttempt.set(key, here);
+      const kept = read && before !== undefined && (await mark(`cut:${before}`, true)) === false;
+      const answer = await nested.call(name, given, kept ? before : here, own);
+      const wasCut = read && !kept && await mark(`cut:${here}`, () => (answer.fresh ? own.aborted : false));
+      if (wasCut) {
+        if (!own.aborted) await new Promise((resolve) => own.addEventListener("abort", resolve, { once: true }));
+        throw own.reason ?? new Error("The operation was aborted");
+      }
       if (answer.refused || answer.isError || answer.interrupted) throw new Error(answer.text);
       return mcpValue(answer.text);
     }
@@ -550,8 +598,9 @@ export async function runLearned(run: LearnedWorkflowRun, flow: LearnedWorkflow,
   // An MCP node's answer is its nested call's record; any other call node's is fixed as a model node's is.
   const runEffect = async (request: EffectRequest) => {
     const tool = request.node.via === "tool" ? request.node.tool : undefined;
-    const work = () => (replay && tool ? replay.call({ label: request.node.label, tool }, request.input, () => liveEffect(request)) : liveEffect(request));
-    return tool && isMcpName(tool) ? work() : fixed(`effect:${nestedKey(request.node.label, request.executionPath, request.item)}`, work);
+    const work = () => (replay && tool ? replay.call({ label: request.node.label, tool }, request.input, () => liveEffect(request), request.signal) : liveEffect(request));
+    // Only a read is given its signal (a cut read records nothing; see `fixed`).
+    return tool && isMcpName(tool) ? work() : fixed(`effect:${nestedKey(request.node.label, request.executionPath, request.item)}`, work, builtInEffect(tool) === "read" ? request.signal : undefined);
   };
   // A replay's write with no recording stops the whole workflow there: nothing after it runs.
   const stopped = replay ? (signal ? AbortSignal.any([signal, replay.stop]) : replay.stop) : signal;
@@ -574,7 +623,12 @@ export async function runLearned(run: LearnedWorkflowRun, flow: LearnedWorkflow,
   };
   try {
     const judging = runJudge && run.decisions ? { runJudge, decisionProviders: run.decisions.providers } : {};
-    const result = await dsl.runWorkflow(doc, input as Record<string, unknown>, { runNode: runNode as never, runEffect: runEffect as never, runCode: learnedRunsNoCode, onEvent, ...judging, ...(stopped ? { signal: stopped } : {}) } as never);
+    // A call node that only reads is abandoned when cut, never an effect of unknown outcome (toolClassOf): a built-in by
+    // READ_TOOLS, an MCP tool only when its listing says readOnlyHint and not destructiveHint; unmarked is a write. The
+    // trust is the operator's: the listing of the server they connected, as the run's own pin holds it, never a later
+    // listing and never anything the workflow document says.
+    const effectOf = (node: { tool?: unknown }) => (typeof node.tool === "string" && toolClassOf(node.tool, run.mcpAnnotations) === "read" ? "read" : "write");
+    const result = await dsl.runWorkflow(doc, input as Record<string, unknown>, { runNode: runNode as never, runEffect: runEffect as never, effectOf, runCode: learnedRunsNoCode, onEvent, ...judging, ...(stopped ? { signal: stopped } : {}) } as never);
     const skipped = skippedWords();
     if (skipped) return skipped;
     if (result.status === "escalated") return { text: learnedText(handedBackText(flow.name, result.escalation, result.state, nodes)), isError: true, nodes, ended: "escalated" };

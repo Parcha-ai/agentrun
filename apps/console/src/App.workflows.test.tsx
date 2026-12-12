@@ -87,8 +87,9 @@ async function toolsFieldAt(hash: string) {
   const node = () => host.querySelector<HTMLElement>('[data-node-label="check"]');
   await wait(() => node() !== null);
   expect(node(), "the node check on the canvas").toBeTruthy();
-  await act(async () => { node()!.click(); });
-  const tools = () => host.querySelector("[data-node-form='/root/steps/0'] [data-field='tools']");
+  // A click selects the node and a double-click opens its form, in a dialog drawn at the end of the body.
+  await act(async () => { node()!.click(); node()!.dispatchEvent(new MouseEvent("dblclick", { bubbles: true })); });
+  const tools = () => document.body.querySelector("[data-node-form='/root/steps/0'] [data-field='tools']");
   await wait(() => tools()?.getAttribute("data-choice") === "many");
   return tools();
 }

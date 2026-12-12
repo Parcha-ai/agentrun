@@ -203,6 +203,16 @@ test("check() takes a spec it can make, with no SDK call", () => {
 	assert.deepEqual(rec.calls, []);
 });
 
+test("an oversized Modal create is refused before the SDK rents a sandbox", async () => {
+	const { provider, rec } = setup();
+	assert.deepEqual(provider.check({ ...SPEC, memoryMb: 336 * 1024 }), []);
+	const spec = { ...SPEC, memoryMb: 512 * 1024 };
+	assert.match(provider.check(spec).find(({ field }) => field === "memoryMb")?.message ?? "", /336 GiB/);
+	const made = await create(provider, spec);
+	assert.equal(made.ok, false);
+	assert.equal(rec.params(), undefined);
+});
+
 test("check() refuses in words, field by field, with no SDK call", () => {
 	const { provider, rec } = setup();
 	const refused = (spec) => provider.check(spec).map((r) => r.field);

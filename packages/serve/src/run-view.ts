@@ -9,7 +9,7 @@
 import { approvalCardDigest } from "./approval-card.js";
 import { type TimelineEvent, CAP_REFUSED, CAP_WRAPUP, PAID_CALL_REFUSED, chargedTool, isMessageRow, NOTE_SUFFIX, registerLabel, registerTurnEnding, scrubUrls } from "./timeline/index.js";
 import type { RevisionKind } from "./agent-rows.js";
-import { CAP_TOLERANCE, FIT_TOLERANCE, money, roomRefusal } from "./cap.js";
+import { CAP_TOLERANCE, FIT_TOLERANCE, money, roomRefusal, SPEND_CAP_REACHED } from "./cap.js";
 import type { Turns } from "./turns.js";
 import type { RunLimits } from "./run-limits.js";
 import { isTerminalStatus, type RunStatus, type TerminalStatus } from "./run-status.js";
@@ -20,7 +20,7 @@ import { LEARNING_LABEL } from "./learning.js";
 import { builtinHarness } from "./harness-table.js";
 import { cutStrings, redacted, withoutLoopback } from "./key-refusal.js";
 import { pointerHash, type signInReads } from "./sign-ins-store.js";
-import { MIN_SECRET } from "./learn/secrets.js";
+import { MIN_SECRET } from "./redact/secrets.js";
 import { costWordsOf, type CostWords, usageParts } from "./runner/metrics.js";
 import type { CostParts } from "@parcha/agentrun-kernel";
 
@@ -542,7 +542,16 @@ export const pausedAt = (run: RunView, { inFlight = true }: { inFlight?: boolean
   // answer its person reads the pause through it).
   if (run.kind !== "agentic" || run.cancel || (inFlight && run.submitted > 0) || run.turns.open > 0 || stopped(run)) return undefined;
   const end = run.turns.end();
-  return end?.status === "failed" ? roomRefusal(end.error) : undefined;
+  if (end?.status !== "failed") return undefined;
+  // Current rows decide by their structured field. The words are only presentation after that decision; a real park's
+  // budget row supplies its exact sentence, while a stop whose park row was lost gets a safe actionable fallback.
+  if ("stop" in end) {
+    const stop = end.stop;
+    if (stop?.kind !== SPEND_CAP_REACHED || stop.limit !== "usd" || stop.forGood !== false || typeof stop.needsUsd !== "number") return undefined;
+    return run.pausedWords ?? "The run's spend cap refused a request; raise the cap to continue.";
+  }
+  // A row written before `stop` existed has no field to decide from, so its historical exact opening remains its decoder.
+  return roomRefusal(end.error);
 };
 
 /** What a run waits on, as `pending` says it (one field for every kind; a tool call waiting on approval is another):

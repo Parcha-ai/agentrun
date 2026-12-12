@@ -268,6 +268,71 @@ test("or-11: claude-agent on the host's OpenRouter model sends Anthropic's nativ
   for (const request of seen) assert.deepEqual(request, { url: "https://openrouter.ai/api/v1/messages?beta=true", model: "claude-haiku-5-5" });
 });
 
+test("or-12: on OpenRouter's key alone, codex's default (OpenAI's bare id) is pinned as OpenRouter's own, which is paid for it: the same request on the wire, the same per-token price, and its usage, pane and cap name OpenRouter; an OpenAI key keeps the bare id", { timeout: 60_000 }, async (t) => {
+  const { runModelRef } = await import("../dist/model.js");
+  const { paneModel } = await import("../dist/runner/pane-drivers.js");
+  const { capModelOf, PI_WIRES } = await import("../dist/runner/adapter-run-spec.js");
+  const { routeOf } = await import("../dist/runner/model-route.js");
+  const { usageLinesOf } = await import("../dist/run-usage.js");
+  const { builtinModels } = await import("@earendil-works/pi-ai/providers/all");
+  const pinOf = (env, model) => runModelRef(env, { kind: "agentic", body: { instructions: "", skills: {}, tools: [], harness: "codex", ...(model ? { model } : {}) } });
+  const VIA = { provider: "openrouter", modelId: "openai/gpt-6.1-terra" };
+  const BARE = { provider: "openai", modelId: "gpt-6.1-terra" };
+  // The run's pin (its launch model), as a codex agent's start resolves it.
+  assert.deepEqual(await pinOf(ONLY, undefined), VIA, "codex's default on OpenRouter's key alone");
+  assert.deepEqual(await pinOf(ONLY, "openai/gpt-6.1-terra"), VIA, "OpenAI's bare id named");
+  assert.deepEqual(await pinOf(ONLY, "openrouter/openai/gpt-6.1-terra"), VIA, "OpenRouter's own, as before");
+  assert.deepEqual(await pinOf({ ...ONLY, OPENAI_API_KEY: OWN }, undefined), BARE, "an OpenAI key sends it to OpenAI: the bare id stays OpenAI's");
+  assert.deepEqual(await pinOf({ OPENAI_API_KEY: OWN }, undefined), BARE);
+  // An OpenAI model OpenRouter's catalog entry is missing for stays as named: nothing would price it as OpenRouter's.
+  const catalog = builtinModels();
+  assert.equal(catalog.getModel("openrouter", "openai/gpt-6-cyber"), undefined, "the installed catalog lists no OpenRouter entry for it");
+  assert.deepEqual(await pinOf(ONLY, "openai/gpt-6-cyber"), { provider: "openai", modelId: "gpt-6-cyber" });
+  // The same per-token price: the catalog lists OpenRouter's entry for it at OpenAI's.
+  assert.deepEqual(catalog.getModel("openrouter", "openai/gpt-6.1-terra")?.cost, catalog.getModel("openai", "gpt-6.1-terra")?.cost);
+
+  // The wire: a headless codex run on the bare id and on the pin sends byte-identical requests (URL, key, body).
+  process.env.AGENTRUN_CODEX_STANDIN = "1";
+  const wireOf = async (model) => {
+    const seen = [];
+    const upstream = async (url, init) => {
+      seen.push({ url: String(url), authorization: new Headers(init.headers).get("authorization"), body: String(init.body) });
+      const events = [{ type: "response.output_text.delta", delta: "ok" }, { type: "response.completed", response: { usage: { input_tokens: 12, output_tokens: 3 } } }];
+      return new Response(`${events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join("")}data: [DONE]\n\n`, { status: 200, headers: { "content-type": "text/event-stream" } });
+    };
+    const dir = await scratch(t);
+    const script = join(dir, "script.json");
+    await writeFile(script, JSON.stringify([SUBMIT]));
+    const env = { ...ONLY, AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ command: process.execPath, args: [STAND_IN], env: { FAKE_CODEX_MODEL: "remote", FAKE_CODEX_SCRIPT: script } }) };
+    const real = await import("@parcha/agentrun-harness-codex");
+    const load = async () => ({ ...real, codexAdapter: (options) => real.codexAdapter({ ...options, sessionsDir: join(dir, "sessions"), fetch: upstream }) });
+    const adapter = await adapters.codexOf(env, { model, models: catalog }, load);
+    const result = await runWorkflow(doc, {}, { runNode: createHarnessRunner(adapter, { store: memorySessionStore(), tools: [] }) });
+    assert.equal(result.status, "complete", JSON.stringify(result.error ?? null));
+    return seen;
+  };
+  const [before, after] = [await wireOf(BARE), await wireOf(VIA)];
+  assert.ok(before.length >= 1 && JSON.parse(before[0].body).model === "openai/gpt-6.1-terra", JSON.stringify(before[0]));
+  assert.deepEqual(after, before, "the same requests, byte for byte");
+
+  // A Codex pane pinned to it: the same model on the wire, its cap model OpenRouter's (rates, allowances, and the
+  // stopped-request re-book at OpenRouter's generation record, pane-loop.ts), at the same price as before.
+  let route;
+  const pane = await paneModel(VIA, undefined, ONLY, async (named) => (route = await routeOf(named, ONLY, "default", PI_WIRES)));
+  assert.equal(pane.model, "openai/gpt-6.1-terra");
+  assert.equal(capModelOf(route).chargedBy, "openrouter");
+  // A live Codex pane's three requests on the bare id (9 in, 112 out, 8,653 cache read, 16,169 cache write) were booked $0.0212129.
+  assert.equal(Number(pane.price("openai/gpt-6.1-terra", { input: 9, output: 112, cacheRead: 8653, cacheWrite: 16169 }).toFixed(10)), 0.0212129);
+
+  // The run's usage: its requests on the pin are OpenRouter's charge; on the bare id they read as OpenAI's.
+  let id = 0;
+  const e = (conversationId, kind, data) => ({ id: String(++id), conversationId, kind, data });
+  const entries = [e(1, "agentrun.session.key", { key: "harness", conversation: 7 }), e(7, "runner.request", { turn: 1, model: "openai/gpt-6.1-terra" }), e(7, "runner.turn", { turn: 1, usd: 0.0212129, bookedUsd: 0.0212129, tableUsd: 0.0212129, usage: { input: 9, output: 112, cacheRead: 8653, cacheWrite: 16169 }, rule: "answered" })];
+  const line = (launch) => usageLinesOf(entries, launch).lines.filter((one) => one.meter === "tokens").map((one) => ({ model: one.model, provider: one.provider, charged_by: one.charged_by, usd: one.usd }));
+  assert.deepEqual(line({ model: BARE }).map((one) => one.charged_by), ["openai"], "the bare pin, as tui-int read it");
+  assert.deepEqual(line({ model: VIA }).map(({ provider, charged_by, usd }) => ({ provider, charged_by, usd })), [{ provider: "openrouter", charged_by: "openrouter", usd: 0.0212129 }]);
+});
+
 test("opencode on OpenRouter's key alone has codex's default there, and modelOn and providerFor give it OpenAI's model on OpenRouter's Responses API with the model's whole id", async () => {
   const { hostModel, MODEL_KEYS } = await import("../dist/model.js");
   assert.equal(hostModel(ONLY, "default", "opencode"), "openai/gpt-6.1-terra", "codex's default on OpenRouter");

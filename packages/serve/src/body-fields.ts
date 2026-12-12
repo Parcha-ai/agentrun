@@ -8,7 +8,7 @@
 export const HANDED_SECRET_FIELDS = ["model_key", "keys", "mcp_auth"] as const;
 
 /** A run's start (server.ts runBodyIssues): POST /agents/{agent_id}/runs, and an inline run's run fields but `revision`. */
-export const RUN_FIELDS = ["input", "revision", "file_ids", "effort", "max_cost_usd", "limits", "quote_id", "learning", "archil_disk", "repo", "workflow_first", "hold", "hold_minutes", "pane", "labels", "run_id", "tool_quotas", "raises", "cap_pricing", "ceiling_usd"] as const;
+export const RUN_FIELDS = ["input", "revision", "file_ids", "effort", "max_cost_usd", "limits", "quote_id", "learning", "archil_disk", "repo", "workflow_first", "hold", "hold_minutes", "pane", "labels", "run_id", "tool_quotas", "tool_settings", "raises", "cap_pricing", "ceiling_usd"] as const;
 
 /** An agent's definition body (validate.ts definitionBodyIssues): POST /agents, and an inline run's agent. */
 export const DEFINITION_BODY_FIELDS = ["definition", "skills", "note"] as const;
@@ -95,6 +95,9 @@ export const BODY_FIELDS = {
   applyTemplate: ["parameters", "grants", "servers", "overrides", "agent_id", "revision", "sha", "dry_run"],
   // A fal job's price (fal-quote.ts falQuoteBody).
   quoteFalJob: ["endpoint", "input", "price"],
+  // A backend's script and a call's answer (remote-script.ts).
+  startScript: ["code", "language", "ms", "binding", "calls"],
+  answerScript: ["n", "ok", "value", "message", "images"],
 } as const satisfies Record<string, readonly string[]>;
 
 /** The routes with a closed JSON body whose handler takes its fields by no one list here, each with the reader its

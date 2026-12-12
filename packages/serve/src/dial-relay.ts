@@ -2,7 +2,7 @@
 // hosted machine that dials (Fly Machines, Cloudflare, or E2B, Daytona or Modal set to dial) reaches the server's one
 // public address, and the server relays its socket to the runner that made it.
 //
-// The runner builds its own HostedDial (the computer package's hosted/provider.ts): `url` is the server's public address
+// The runner builds its own HostedDial (the computer package's packages/computer/src/hosted/provider.ts): `url` is the server's public address
 // (AGENTRUN_PUBLIC_URL, as the server reads it), `tokens` are minted into the shared store with the runner's name and
 // this incarnation on each row (computer-attach.ts `owner`), and `hub` is the runner's own AttachHub. It serves that hub
 // on a private attach listener: on loopback beside its server, or on its live host (AGENTRUN_RUNNER_LIVE_HOST,
@@ -18,7 +18,7 @@
 // RELAY_TOKEN_HEADER), never as itself; a minted machine's, of one run, as its bearer. The daemon fetch stays the
 // server's; nothing changes on the machine.
 //
-// A runner with no public address keeps no relay: its dial providers still refuse (hosted/provider.ts), and the server's
+// A runner with no public address keeps no relay: its dial providers still refuse (packages/computer/src/hosted/provider.ts), and the server's
 // Settings → Computers still says so (computers.ts runs_refused).
 //
 // A paired computer reaches a run on this runner the same way (`paired`): the run's claim routes the box here

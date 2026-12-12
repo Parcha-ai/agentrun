@@ -21,7 +21,7 @@
 // serverless exec there is no default at all: the runner has no shell and Docker's box can't mount Archil, so a new
 // agent with a shell tool names a sandbox computer (noExecIssue), Docker answering or not.
 import { SHELL_TOOLS } from "@parcha/agentrun-kernel/kernel";
-import { noExecWords } from "./archil-settings.js";
+import { NO_SHELL_WORDS, noExecWords } from "./archil-settings.js";
 import { BOX_IDS, BOXES_ENV, type BoxOffer, DEFAULT_BOX } from "./place-offers.js";
 import { type InputIssue, sentence } from "./errors.js";
 
@@ -36,22 +36,25 @@ export type RunnerShell = boolean | { readonly noExec: string };
  *  list of `shell` and `none` (templates.ts), adds `computer: [shell]`, which its apply makes a sandbox computer
  *  (pickComputer). */
 const NO_EXEC_FIX = {
-  definition: "Give the agent a sandbox computer (a box): set computer to {kind: sandbox, provider: <a sandbox provider in Settings → Computers>}; or leave bash out of its tools.",
-  package: "Add computer: [shell] to agent.md, and its apply gives the agent a sandbox computer (a box) that mounts Archil, from a sandbox provider in Settings → Computers; or leave bash out of its tools.",
+  definition: "Give the agent a sandbox computer to use bash: set computer to {kind: sandbox, provider: <a sandbox provider in Settings → Computers>}; or leave bash out of its tools.",
+  package: "Add computer: [shell] to agent.md, and its apply gives the agent a sandbox computer to use bash, from a sandbox provider in Settings → Computers; or leave bash out of its tools.",
 } as const;
 
 /** Who is refused: a definition (POST /agents, a definition edit, a deploy), or a template package's apply or plan. */
 export type NoExecAsker = keyof typeof NO_EXEC_FIX;
 
 /** The refusal of a new agent with a shell tool and no computer, at its save or deploy, on a Mode 2 server whose Archil
- *  region `region` has no serverless exec (RunnerShell `noExec`): it names a sandbox computer, never Docker's box, in the
+ *  region has no serverless exec (RunnerShell `noExec`): it names a sandbox computer, never Docker's box, in the
  *  shape `asker` writes one, at the field it writes it in (a package's is agent.md's `computer`). */
-export const noExecIssue = (region: string, asker: NoExecAsker = "definition"): InputIssue => ({
+export const noExecIssue = (asker: NoExecAsker = "definition"): InputIssue => ({
   field: asker === "package" ? "computer" : "definition.computer",
   reason: "missing",
-  message: `bash needs a box (a sandbox computer): ${noExecWords(region)}, so a run with no computer has no shell, and the docker box can't mount Archil. ${NO_EXEC_FIX[asker]}`,
+  message: `${upper(NO_SHELL_WORDS)}. ${NO_EXEC_FIX[asker]}`,
   fix: NO_EXEC_FIX[asker],
 });
+
+/** `words` with its first letter a capital, to open a sentence. */
+const upper = (words: string): string => `${words.charAt(0).toUpperCase()}${words.slice(1)}`;
 
 export const PLACE_MODES = ["runner", "sandbox"] as const;
 export type PlaceMode = (typeof PLACE_MODES)[number];
@@ -97,9 +100,9 @@ export function newAgentPlace(registry: readonly BoxOffer[]): { place: Place } |
 
 /** The place a revision that names none resolves to, at its create and at each run alike: this server's default place
  *  (newAgentPlace) for an agentic revision with a tool that runs only in a box (`flags`, tools.ts: bash and the
- *  background tools); the runner for a workflow, which is never given a box, for one whose tools need no shell (none, or
- *  only read and write: a container would only hold up its start), and for one that names a tool the box refuses (the
- *  browser, runner-only for now). In Mode 2 (`runnerShell` not false), the runner for every revision: Docker's box can't
+ *  background tools), whatever else it names (the browser runs on the runner beside a box); the runner for a workflow,
+ *  which is never given a box, and for one whose tools need no shell (none, or only read, write or the browser: a
+ *  container would only hold up its start). In Mode 2 (`runnerShell` not false), the runner for every revision: Docker's box can't
  *  mount the folder Mode 2 keeps on Archil. Where the runner has no shell there either (`noExec`), a shell tool's agent
  *  is refused at its save (noBoxRefusal) and its run (runnable.ts), never given Docker's box. */
 export function defaultPlaceOf(kind: "agentic" | "workflow", tools: readonly unknown[], registry: readonly BoxOffer[], flags: ToolFlags, runnerShell: RunnerShell): Place {
@@ -108,13 +111,13 @@ export function defaultPlaceOf(kind: "agentic" | "workflow", tools: readonly unk
   return "place" in fresh ? fresh.place : { mode: "runner" };
 }
 
-type ToolFlags = (tool: string) => { readonly sandboxOnly?: true; readonly runnerOnly?: true } | undefined;
+type ToolFlags = (tool: string) => { readonly sandboxOnly?: true } | undefined;
 
 /** Whether an agentic revision naming `tools` and no place would be given the default box: one of them runs only in a
- *  box, and none is a tool the box refuses. */
+ *  box. */
 const wantsBox = (tools: readonly unknown[], flags: ToolFlags): boolean => {
   const named = tools.flatMap((tool) => (typeof tool === "string" ? [flags(tool)] : []));
-  return !named.some((tool) => tool?.runnerOnly) && named.some((tool) => tool?.sandboxOnly);
+  return named.some((tool) => tool?.sandboxOnly);
 };
 
 /** The refusal of an agentic definition that names no place (noPlaceIssue), at its create or at an edit that would
@@ -127,7 +130,7 @@ const wantsBox = (tools: readonly unknown[], flags: ToolFlags): boolean => {
  *  refuse. Undefined for one that saves. */
 export function noBoxRefusal(tools: readonly unknown[] | undefined, registry: readonly BoxOffer[], flags: ToolFlags, runnerShell: RunnerShell, asker: NoExecAsker = "definition"): InputIssue | undefined {
   if (runnerShell === true || !wantsBox(tools ?? (runnerShell === false ? NEW_AGENT_TOOLS : []), flags)) return undefined;
-  if (runnerShell !== false) return noExecIssue(runnerShell.noExec, asker);
+  if (runnerShell !== false) return noExecIssue(asker);
   const fresh = newAgentPlace(registry);
   return "reason" in fresh ? noPlaceIssue(registry) : undefined;
 }
@@ -197,7 +200,7 @@ export function boxesLine(registry: readonly BoxOffer[], listed: ReadonlySet<str
 export const placesOf = (registry: readonly BoxOffer[], allow: readonly string[] | "none" = "none", runnerShell: RunnerShell = false) => {
   const fresh = newAgentPlace(registry);
   const byDefault = runnerShell === true ? { default_place: { mode: "runner" } as Place }
-    : runnerShell !== false ? { default_place: null, default_reason: noExecIssue(runnerShell.noExec).message }
+    : runnerShell !== false ? { default_place: null, default_reason: noExecIssue().message }
     : "place" in fresh ? { default_place: fresh.place } : { default_place: null, default_reason: fresh.reason };
   return { modes: [...PLACE_MODES], ...byDefault, boxes: boxAvailability(registry).map(stated), allow: allow === "none" ? [] : [...allow] };
 };

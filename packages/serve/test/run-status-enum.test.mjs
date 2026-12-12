@@ -171,7 +171,7 @@ test("the console guard detects exact status equality chains", () => {
   ]);
 });
 
-test("only the console run status module imports from the client", async () => {
+test("the console imports the two client leaves only through their own shims", async () => {
   const clientRoot = fileURLToPath(new URL("../../client", import.meta.url));
   const { config } = ts.readConfigFile(join(consoleRoot, "tsconfig.json"), ts.sys.readFile);
   const { options } = ts.parseJsonConfigFileContent(config, ts.sys, consoleRoot);
@@ -191,5 +191,14 @@ test("only the console run status module imports from the client", async () => {
       }
     }
   }
-  assert.deepEqual(imports, [`${consoleStatusModule}: ../../../../packages/client/src/run-status`]);
+  assert.deepEqual(imports.sort(), [
+    `${join("src", "lib", "restart-policy.ts")}: ../../../../packages/client/src/restart-policy`,
+    `${consoleStatusModule}: ../../../../packages/client/src/run-status`,
+  ]);
+});
+
+test("the shared restart policy imports nothing", async () => {
+  const source = await readFile(new URL("../../client/src/restart-policy.ts", import.meta.url), "utf8");
+  const { importedFiles, referencedFiles, typeReferenceDirectives } = ts.preProcessFile(source, true, true);
+  assert.deepEqual([...importedFiles, ...referencedFiles, ...typeReferenceDirectives].map((file) => file.fileName), []);
 });

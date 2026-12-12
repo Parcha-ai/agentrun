@@ -9,20 +9,14 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { CAPS, type EntryLike, isMessageRow, type TimelineEvent } from "./timeline/index.js";
 import { runLink } from "./console-links.js";
-import { redacted, redactedAnswer, redactedOutput, redactedOutputWhole, withoutLoopback } from "./key-refusal.js";
+import { providerStatus, redacted, redactedAnswer, redactedOutput, redactedOutputWhole, withoutLoopback } from "./key-refusal.js";
 import { structuredAnswer } from "./answer-json.js";
 import { isObject } from "./validate.js";
 import { currentLearning, holdsForOk, type ItemStatus, type Learning, learningView, LEARNING_LABEL, secretsShown, shortOf, type Shown } from "./learning.js";
 import { said } from "./learning-words.js";
-import { CONTENT_FILTER_WORDS, contentFiltered, MODERATED } from "./content-filter.js";
-import { CAPACITY_REASON, capacityEndMessage, START_REFUSED_REASON, startRefusedEndMessage, UNREACHED_REASON, unreachedEndMessage } from "./computer-capacity.js";
-import { unofferedEndMessage } from "./computer-unoffered.js";
-import { COMPUTER_UNAVAILABLE_CODE, lostEndMessage } from "./computer-lost.js";
-import type { CapLimit } from "./cap.js";
-import { refusedEndMessage, RUNNER_REFUSED_CODE } from "./runner/presence.js";
-import { HARNESS_NOT_ALLOWED, notAllowedEndMessage } from "./harness-allow.js";
-import { codeNodeEndOf } from "./runner/code-nodes-off.js";
-import { CAP_CUT, cutAnswerEnd, cutNote, isNoAnswerEnd, OUTPUT_LIMIT } from "./runner/loop-contract.js";
+import { COMPUTER_UNAVAILABLE_CODE } from "./computer-lost.js";
+import { errorOfRow } from "./run-failure.js";
+import { cutAnswerEnd, cutNote, isNoAnswerEnd, OUTPUT_LIMIT } from "./runner/loop-contract.js";
 import { launchOf } from "./handed-values.js";
 import { limitsBody, limitsNowOf } from "./run-limits.js";
 import { learningStartOf, RUN_TITLE_CHARS, type RunLaunch, seedFailed } from "./run-launch.js";
@@ -66,7 +60,7 @@ import {
 import { isTerminalStatus } from "./run-status.js";
 import { reflects, type Reflect } from "./reflect-range.js";
 import { absorbedUsdOf, holdsAbsorbed, withoutAbsorbed, withoutModelKeyed } from "./run-usage.js";
-import { freeCeilingMessage, overCapMessage, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
+import { overCapMessage, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
 import { WORKFLOW_FAILED_REASON } from "./workflow-run.js";
 import { booksDecisions, decisionsOverStore, parallelChargedDecisions } from "./store-reads/decisions.js";
 import { type BookedSpend, bookedDecisionsOf, bookedSpend, cliModelWorked, type CostBasis, costBasisOf, costWordsOf, endCostOf, endCutsOf, type RunCost, runCostOf, storedBasisOf } from "./runner/metrics.js";
@@ -156,8 +150,8 @@ const iso = (ms: number): string => new Date(ms).toISOString();
 
 /** What a view last made of a run's text, by store and slot (a run's answer, or its input): the text it read (`input`),
  *  the digest of the values it was redacted of (`key`) and what that gave (`out`), so a second view of the same text and
- *  values reads nothing again (main's runs.ts servedOnce: a console polls a run's view, and an answer or an input can be
- *  large). Kept by store, bounded in bytes (answerBudget), the least recently used first: each run takes two slots and
+ *  values reads nothing again (main's runs.ts servedOnce: a console polls a run's view, and an answer, an output or an
+ *  input can be large). Kept by store, bounded in bytes (answerBudget), the least recently used first: each run takes three slots and
  *  every reader of a store reads its runs in turn, so a bound by count would drop each run's slots before it came round
  *  again. A slot costs 2 bytes per UTF-16 unit of its name, its text, its key and a string it made, and CUT_ENTRY. What a
  *  read made is kept only while no run's text was forgotten since `since` (servedSince, taken before the read began), so
@@ -176,13 +170,13 @@ function keptOnce<T>(store: Store, slot: string, input: string, values: readonly
   served.set(slot, { input, key, out });
   return out;
 }
-/** Run `runId`'s text dropped from what the readers of `store` last served: its view's slots (its answer's, its input's),
+/** Run `runId`'s text dropped from what the readers of `store` last served: its view's slots (its answer's, its input's, its output's),
  *  the decision receipts its graph keeps (graph-view.ts forgetGraphReceipts), its kept answers (kept-answers.ts) and its
  *  whole answer rows (store-reads/journal.ts forgetServedAnswers), so a purged or deleted run's text stays in no memory of
  *  this process (agent-delete.ts). What it dropped, by slot and key. */
 export function forgetServed(store: Store, runId: string): string[] {
   const served = servedByStore.get(store.origin);
-  const dropped = [`answer ${runId}`, `input ${runId}`].filter((slot) => served?.has(slot));
+  const dropped = [`answer ${runId}`, `input ${runId}`, `output ${runId}`].filter((slot) => served?.has(slot));
   for (const slot of dropped) served!.delete(slot);
   const person = forgetPersonText(store, runId) ? [`person ${runId}`] : [];
   const receipts = forgetGraphReceipts(store, runId) ? [`receipts ${runId}`] : [];
@@ -192,11 +186,22 @@ export function forgetServed(store: Store, runId: string): string[] {
 /** A run's answer as served: redactedAnswer's, once per answer and held value set. */
 const servedOnce = (store: Store, runId: string, input: string, values: readonly string[], since: number): string =>
   keptOnce(store, `answer ${runId}`, input, values, since, () => redactedAnswer(input, values));
+/** A run's output as served: redactedOutputWhole's, once per output and held value set. Kept as its JSON, and read back
+ *  anew each time, so no reader of one view changes what the next is served. */
+const outputOnce = (store: Store, runId: string, output: unknown, values: readonly string[], since: number): unknown =>
+  JSON.parse(keptOnce(store, `output ${runId}`, JSON.stringify(output), values, since, () => JSON.stringify(redactedOutputWhole(output, values))));
 /** Whether a run's input is served (store-view's `input`): only when the cut a run's words get, read whole first
  *  (redactedOutputWhole: a held value split across two of its fields withholds it), leaves it exactly as given, so "Run
- *  again" never sends an altered task. Read once per input and held value set. */
+ *  again" never sends an altered task. Read once per run and held value set: a run's input never changes once its launch
+ *  is written, so its slot keeps no text of it (`input` ""), and a read neither serializes nor compares the input. */
 const inputWhole = (store: Store, runId: string, input: Record<string, unknown>, values: readonly string[], since: number): boolean =>
-  keptOnce(store, `input ${runId}`, JSON.stringify(input), values, since, () => isDeepStrictEqual(redactedOutputWhole(input, values), input));
+  keptOnce(store, `input ${runId}`, "", values, since, () => {
+    inputPasses.count++;
+    return isDeepStrictEqual(redactedOutputWhole(input, values), input);
+  });
+/** How many times a run's input has been read whole under its cut (inputWhole) in this process: for a test that a read
+ *  again reads none. */
+export const inputPasses = { count: 0 };
 
 /** Whether a run's stored title was cut at its cap (runs-over-store.ts: clip, its last character an ellipsis). */
 const titleClipped = (title: string): boolean => title.length >= RUN_TITLE_CHARS - 1 && title.endsWith("…");
@@ -222,6 +227,16 @@ const cutTurnRowOf = (timeline: readonly TimelineEvent[]): TimelineEvent | undef
   return turn.findLast((r) => r.kind === "final_answer" && r.agent_label !== LEARNING_LABEL) ?? turn.findLast((r) => r.kind === "text_block" && r.agent_label !== LEARNING_LABEL);
 };
 
+/** Beside a run's model_error or harness_error class, as data: the run's model as its start pinned it (`provider/model`),
+ *  and the failure status its model request failed with, read from its harness's envelope at the start of the error it ended on
+ *  (key-refusal.ts providerStatus), never from the provider's words. Either is left out when the run has none. */
+function modelFailureOf(run: Pick<StoreRun, "failureCause" | "launch">, said: string | null): { model?: string; status?: number } {
+  if (run.failureCause !== "model_error" && run.failureCause !== "harness_error") return {};
+  const pinned = run.launch?.model;
+  const status = providerStatus(said ?? undefined);
+  return { ...(pinned ? { model: `${pinned.provider}/${pinned.modelId}` } : {}), ...(status !== undefined ? { status } : {}) };
+}
+
 /** What a model said or did, as rows; a person's message (isMessageRow) bounds its turn. */
 const MODEL_ROWS: ReadonlySet<string> = new Set(["thinking", "text_block", "final_answer", "tool_use", "error"]);
 /** The model error a failed agentic run ended on: its root's newest row of these, when that is an error. One the run went
@@ -238,49 +253,6 @@ const endErrorOf = (run: Pick<StoreRun, "rows" | "harness">, summary: string | n
   const rows = cli ? run.rows : withoutFeedbackRounds(run.rows).filter((r) => r.agent_label !== LEARNING_LABEL);
   const last = rows.findLast((r) => r.conversation_id === ROOT_CONVERSATION_ID && !r.parent_tool_use_id && (isMessageRow(r) || MODEL_ROWS.has(r.kind)));
   return last?.kind === "error" ? last : undefined;
-};
-
-/** A failed run's error from its row (its own words are the summary; the store keeps no code or detail apart). A run
- *  its cap ended once its cost passed it (the kernel's overCapEnd) is code spend_cap_reached, its message the words after
- *  the code, as main served it, `limit` `usd`; one that reached its limit of requests on free models (freeCeilingEnd) is
- *  the same code, `limit` `requests`; a provider's content-filter stop is `moderated`, in words a person can act on
- *  (content-filter.ts); a run whose sandbox was lost more times than its claim starts new ones (computer-lost.ts lostEnd)
- *  is computer_unavailable, its message the words after the code, as is one whose computer's create its provider refused
- *  for capacity (computer-capacity.ts capacityEnd), retryable, `details.reason` `capacity`, or whose provider was not
- *  reached past its launch's tries (unreachedEnd), retryable, `details.reason` `unreached`, or that its provider would not
- *  start for any other reason (startRefusedEnd), `details.reason` `start_refused`; every other failure is run_failed. */
-const errorOfRow = (summary: string | null, stop?: EndData["stop"]): { code: string; message: string; retryable: boolean; details?: unknown; limit?: CapLimit } => {
-  const over = overCapMessage(summary);
-  if (over !== undefined) return { code: SPEND_CAP_REACHED, message: over, retryable: false, limit: "usd" };
-  const free = freeCeilingMessage(summary);
-  if (free !== undefined) return { code: SPEND_CAP_REACHED, message: free, retryable: false, limit: "requests" };
-  const capacity = capacityEndMessage(summary);
-  if (capacity !== undefined) return { code: COMPUTER_UNAVAILABLE_CODE, message: capacity, retryable: true, details: { reason: CAPACITY_REASON } };
-  // A computer whose provider was not reached past its launch's tries (computer-capacity.ts unreachedEnd): retryable too.
-  const unreached = unreachedEndMessage(summary);
-  if (unreached !== undefined) return { code: COMPUTER_UNAVAILABLE_CODE, message: unreached, retryable: true, details: { reason: UNREACHED_REASON } };
-  // A computer this server can't offer (its machines' dial it can't take, computer-unoffered.ts): computer_unavailable.
-  const unoffered = unofferedEndMessage(summary);
-  if (unoffered !== undefined) return { code: COMPUTER_UNAVAILABLE_CODE, message: unoffered, retryable: false };
-  const lost = lostEndMessage(summary);
-  if (lost !== undefined) return { code: COMPUTER_UNAVAILABLE_CODE, message: lost, retryable: false };
-  // A computer its provider would not start for any other reason (computer-capacity.ts startRefusedEnd): not retryable.
-  const startRefused = startRefusedEndMessage(summary);
-  if (startRefused !== undefined) return { code: COMPUTER_UNAVAILABLE_CODE, message: startRefused, retryable: false, details: { reason: START_REFUSED_REASON } };
-  // A run still queued when every runner here refused to claim (runner/presence.ts refusedEnd): runner_refused.
-  const refused = refusedEndMessage(summary);
-  if (refused !== undefined) return { code: RUNNER_REFUSED_CODE, message: refused, retryable: false };
-  // A claim its runner refused for a harness it does not offer (harness-allow.ts notAllowedEnd): harness_not_allowed.
-  const notAllowed = notAllowedEndMessage(summary);
-  if (notAllowed !== undefined) return { code: HARNESS_NOT_ALLOWED, message: notAllowed, retryable: false };
-  // A workflow run failed at a code node (runner/code-nodes-off.ts): code_node_failed where it stopped short of an
-  // outcome in its engine, code_nodes_off on a run that ended before every server ran them, each in its words.
-  const codeEnd = codeNodeEndOf(summary);
-  if (codeEnd !== undefined) return { code: codeEnd.code, message: codeEnd.message, retryable: false };
-  if (summary !== null && contentFiltered(summary)) return { code: MODERATED, message: CONTENT_FILTER_WORDS, retryable: false };
-  // An answer cut at the model's output limit, or at the output its cap left it, as the run's end kept it (EndData.stop):
-  // `details.reason` output_limit or cap_cut.
-  return { code: "run_failed", message: summary ?? "The run failed.", retryable: false, ...(stop === OUTPUT_LIMIT || stop === CAP_CUT ? { details: { reason: stop } } : {}) };
 };
 
 /** An escalated run's review: as its end kept it (`kept`, the escalate node's kind, label and summary), else its row's
@@ -1074,8 +1046,11 @@ export async function runViewOverStore(store: Store, runId: string, deps: ViewDe
 }
 
 /** GET /runs/{id}'s answer for a run already read (storeRunOf). `read.withheld` is set to whether the answer withholds the
- *  run because this server could not read back the sign-in it was handed (its cut, or its error's words). */
-async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: StoreRun & { readonly since: number }, read?: { withheld: boolean }): Promise<Record<string, unknown>> {
+ *  run because this server could not read back the sign-in it was handed (its cut, or its error's words). `part`
+ *  "summary": the view only a summary is taken of (summaryOfView: a listing, an end's notice), its `result` and `input`
+ *  null: they are never cut or read, as the summary keeps neither. A listing and a notice are built on the server's
+ *  event loop on each change of a run, and a large output read whole for each held value held it for seconds. */
+async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: StoreRun & { readonly since: number }, read?: { withheld: boolean }, part: "view" | "summary" = "view"): Promise<Record<string, unknown>> {
   const { row, runRow, launch, view, unshown, values, output, review: kept, structured, outputSchema, outputSelects } = run;
   const { status, state } = statusOf(view, factsOf(run));
   const terminal = isTerminalStatus(status);
@@ -1096,7 +1071,8 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
   // "[redacted]" (redactedOutputWhole), else each string in it cut of the values the run holds, its shape kept; none
   // while the run's sign-in can't be read back.
   const ownOutput = row.kind === "workflow" ? output : status === "completed" && structured && "value" in structured ? structured.value : null;
-  const servedOutput = !unshown && ownOutput !== null && ownOutput !== undefined ? redactedOutputWhole(ownOutput, values) : null;
+  const served = part === "view";
+  const servedOutput = served && !unshown && ownOutput !== null && ownOutput !== undefined ? outputOnce(store, runId, ownOutput, values, run.since) : null;
   // A run its cap ended once its cost passed it (spend_cap_reached) keeps the answer it paid for, as main kept it: the
   // response that crossed the cap was answered and billed, so its text is the run's answer, cut as it came. So does a run
   // whose answer was cut at the model's output limit, or at the output its cap left (loop-contract's cutAnswerEnd): the
@@ -1106,7 +1082,7 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
   const limitCut = status === "completed" && run.stop === OUTPUT_LIMIT;
   const keepsCut = (status === "failed" && (overCapMessage(row.summary ?? null) !== undefined || cutAnswerEnd(row.summary))) || limitCut;
   // A text the timeline cut at its cap is read whole from the journal and served as an answer row is (wholeAnswerFor).
-  const capRow = keepsCut && !unshown ? cutTurnRowOf(run.rows) : undefined;
+  const capRow = served && keepsCut && !unshown ? cutTurnRowOf(run.rows) : undefined;
   let capAnswer = capRow?.text ?? null;
   if (capRow?.kind === "text_block" && capAnswer !== null && (capAnswer.length >= CAPS.text || capAnswer.endsWith("...") || capAnswer === "[redacted]")) {
     const whole = (await runTimeline(store, runId, BACKGROUND_CONTEXT, { settled: true, caps: { text: Number.POSITIVE_INFINITY } })).find((r) => r.id === capRow.id)?.text;
@@ -1118,13 +1094,13 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
   // A completed run whose answer the model's output limit cut says so beside it (its end's stop, never words): the answer
   // is the model's own text as it came, and `cut` names the limit and what the answer used (openapi cutanswer/1).
   const cut = limitCut ? { cut: { reason: OUTPUT_LIMIT, output_tokens: typeof run.cutTokens === "number" && Number.isSafeInteger(run.cutTokens) && run.cutTokens > 0 ? run.cutTokens : null, message: cutNote(run.cutTokens) } } : {};
-  const servedFinal = status === "completed" ? servedAnswer(limitCut ? capAnswer ?? finalAnswer : finalAnswer) : null;
+  const servedFinal = served && status === "completed" ? servedAnswer(limitCut ? capAnswer ?? finalAnswer : finalAnswer) : null;
   // What a console shows first (run-artifact.ts, openapi artifact/1): named by the run's output schema, its workflow's
   // output, or its answer, read off what is served here, so nothing a cut withheld is named. Its file is looked at only on
   // a run's own read (deps.artifactFile).
-  const named = status === "completed" && !unshown ? runArtifactOf({ kind: row.kind === "workflow" ? "workflow" : "agentic", schema: outputSchema, output: servedOutput, finalAnswer: servedFinal, selects: outputSelects }) : undefined;
+  const named = served && status === "completed" && !unshown ? runArtifactOf({ kind: row.kind === "workflow" ? "workflow" : "agentic", schema: outputSchema, output: servedOutput, finalAnswer: servedFinal, selects: outputSelects }) : undefined;
   const artifact = named && deps.artifactFile ? await withArtifactFile(named, (path) => deps.artifactFile!(runId, path)) : named;
-  const result = status === "completed" ? { output: servedOutput, final_answer: servedFinal, ...outputError, ...cut, ...(artifact ? { artifact } : {}) } : keepsCut ? { output: null, final_answer: servedAnswer(capAnswer) } : null;
+  const result = !served ? null : status === "completed" ? { output: servedOutput, final_answer: servedFinal, ...outputError, ...cut, ...(artifact ? { artifact } : {}) } : keepsCut ? { output: null, final_answer: servedAnswer(capAnswer) } : null;
   // A failed run's reason: the model error it ended on, in the model's own words (endErrorOf: a provider's refusal, rendered
   // from its pi.assistant error entry), else the run row's summary. A workflow's is its newest model error, when it has one.
   // It reads as the run's Timeline error row does (run-cut.ts runErrorWordsOf, main's errorWords): a refused key in plain
@@ -1140,8 +1116,9 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
   const rowError = errorOfRow(failedReason, run.stop);
   const workflowWords = row.kind === "workflow" && errorRow === undefined && rowError.code === "run_failed" && rowError.details === undefined;
   // Any other run_failed with no reason of its own says its end's class (EndData.cause), so its error tells which part of
-  // the run failed whatever words it is served in.
-  const ownError = workflowWords ? { ...rowError, details: { reason: WORKFLOW_FAILED_REASON } } : rowError.code === "run_failed" && rowError.details === undefined && run.failureCause ? { ...rowError, details: { reason: run.failureCause } } : rowError;
+  // the run failed whatever words it is served in; a model's or a harness's failure, its model and its model request's status
+  // too, as data (modelFailureOf).
+  const ownError = workflowWords ? { ...rowError, details: { reason: WORKFLOW_FAILED_REASON } } : rowError.code === "run_failed" && rowError.details === undefined && run.failureCause ? { ...rowError, details: { reason: run.failureCause, ...modelFailureOf(run, failedReason) } } : rowError;
   const error = status === "failed" ? (withheld ? { code: "run_failed", message: WITHHELD_SIGN_IN, retryable: false } : servedRunErrorWith(errorWords ?? shownWords, ownError)) : null;
   const review = endedAtMs === null ? null : servedReviewWith(shownWords, unshown, reviewAt(reviewOfRow(row.state, row.summary ?? null, kept), iso(endedAtMs)));
   // The card the run shows while it waits, in the order the file-backed view (runs.ts) picks them: a tool call parked for a
@@ -1181,7 +1158,7 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
     // "Run again" sends again. Null when the cut a run's words get would change it (inputWhole: a held value, a long run
     // with no whitespace), or when the scrubber would cut any of it (personClean: a run whose message held a secret-shaped
     // value offers no input back), for a withheld run, and for one whose launch holds no input object.
-    input: !unshown && isObject(launch?.input) && inputWhole(store, runId, launch?.input, values, run.since) && (await personClean(store, runId, launch?.input, run.since)) ? launch?.input : null,
+    input: served && !unshown && isObject(launch?.input) && inputWhole(store, runId, launch?.input, values, run.since) && (await personClean(store, runId, launch?.input, run.since)) ? launch?.input : null,
     file_ids: [...(launch?.files ?? [])],
     place: launch?.place ?? { mode: "runner" },
     // The runner holding the run now, when one does (a running run with a live claim): its id, the claim's count (up one each
@@ -1230,6 +1207,8 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
     labels: runRow.labels,
     // Its tool quotas, as its start gave them, each with how many covered calls have run (toolQuotasRead); absent for none.
     ...(launch?.toolQuotas?.length ? { tool_quotas: await toolQuotasRead(store, runId, launch, runRow.revisionId) } : {}),
+    // Its own denies, as its start gave them (RunCreate tool_settings); absent for none.
+    ...(launch?.toolSettings && Object.keys(launch.toolSettings).length ? { tool_settings: Object.fromEntries(Object.keys(launch.toolSettings).map((key) => [key, { permission: "deny" }])) } : {}),
     // Whether its start said no raise will come (RunCreate `raises`), so a paid tool call refused for room answers the agent;
     // absent when it did not.
     ...(launch?.raises ? { raises: launch.raises } : {}),
@@ -1276,8 +1255,8 @@ async function toolQuotasRead(store: Store, runId: string, launch: RunLaunch, re
 
 /** The run list's answer from the store, byte-identical to runs.ts's summary: the view's subset a list shows. */
 export async function summaryOverStore(store: Store, runId: string, deps: ViewDeps): Promise<Record<string, unknown> | undefined> {
-  const view = await viewOverStore(store, runId, deps);
-  return view && summaryOfView(view);
+  const run = await storeRunOf(store, runId, deps);
+  return run && summaryOfView(await viewOfRun(store, runId, deps, run, undefined, "summary"));
 }
 
 /** What a list shows of a run's view (summaryOverStore). */
@@ -1315,7 +1294,7 @@ export async function listingOverStore(store: Store, runId: string, deps: ViewDe
   // that moves no row (its pending, its giving up), so the list leaves it out, never showing one it no longer is. The
   // repaired cost and path themselves move the row, and the list shows them.
   const { repair: _repair, ...listed } = run;
-  const { factory: activity, computer: _computer, ...summary } = summaryOfView(await viewOfRun(store, runId, deps, listed, read));
+  const { factory: activity, computer: _computer, ...summary } = summaryOfView(await viewOfRun(store, runId, deps, listed, read, "summary"));
   const status = String(summary.status);
   const terminal = isTerminalStatus(status);
   const asks = terminal ? [] : [run.browserAsk?.expires_at, run.computerAsk?.expires_at].map((at) => (typeof at === "string" ? Date.parse(at) : Number.NaN)).filter((at) => Number.isFinite(at));

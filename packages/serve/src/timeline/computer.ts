@@ -1,7 +1,7 @@
 // A computer step in words, the one voice a person reads it in wherever it shows: a computer tool call's Timeline row
 // (labels.ts, from the call's input and answer), the step's expanded call list (the console's ComputerCalls, from the
 // record serve keeps on a tool call's result row: computer_calls, serve's computer-calls.ts) and a movie's caption
-// (daemon-macos/scripts/call-words.mjs, the same record). The plain past tense, what happened: "Opened TextEdit",
+// (packages/computer/daemon-macos/scripts/call-words.mjs, the same record). The plain past tense, what happened: "Opened TextEdit",
 // "Selected all (⌘A), typed into the text box “Pears”", "Pressed “Save”", "Could not press “Save”". The same on a phone,
 // a Linux desktop and a Mac. The record holds no typed or set value, so neither do the words: a type step says where it
 // typed.

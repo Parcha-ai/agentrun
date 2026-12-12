@@ -1,11 +1,11 @@
 // A model provider that refuses the run's key (401) says so in a person's words, naming the key and where to set it,
 // in place of the provider's raw answer as each harness passes it on. Formed where a run's error is (runs.ts), so it
-// holds on every harness. Only the shapes the harnesses give count (REFUSED); a 401 anywhere else in an error (a
+// holds on every harness. Only the shapes the harnesses give count (STATUS, a 401); a 401 anywhere else in an error (a
 // count, a file name, a duration, another service's status) is no refused key, and the error is left as it is.
 import { DEFAULT_HARNESS } from "./harness.js";
 import { widestForm } from "./held-form.js";
 import { harnessOf } from "./harness-table.js";
-import { cutSecrets, endsInScheme, foldsHeld, heldNeedles, redactSecrets, secretShapes, valueLeft, valueMatcher } from "./learn/secrets.js";
+import { cutSecrets, endsInScheme, foldsHeld, heldNeedles, redactSecrets, secretShapes, valueLeft, valueMatcher } from "./redact/secrets.js";
 import { hostModel, MODEL_KEYS, MODEL_PROVIDER } from "./model.js";
 import { modelWire, openRouterOnly, WIRES } from "./provider.js";
 import { holds, type Marks, marksOf, privateKeyEnd, scanned, shortRun, shownIn, type Span } from "./redact/match.js";
@@ -65,7 +65,7 @@ export const cutPasses = { count: 0 };
 const SHOWN = 2000;
 
 /** `text`, a run's error as serve shows it, with no held secret in it: the one rule learning's checker uses
- *  (learn/secrets.ts redactSecrets: each value as written, JSON-escaped, base64 at each offset, hex and percent-encoded,
+ *  (redact/secrets.ts redactSecrets: each value as written, JSON-escaped, base64 at each offset, hex and percent-encoded,
  *  and secret-shaped text), over `secrets`, the values the server holds and handed its run.
  *
  *  Only the head serve can show is read: SHOWN characters, plus room for the longest held value in its widest encoded
@@ -586,24 +586,38 @@ export function redactedLive(text: string, secrets: readonly string[]): string {
   return keep <= 0 ? "" : out.slice(0, keep);
 }
 
-/** A provider's 401 as each harness puts it, at the start of the run's error:
+/** A provider's HTTP status as each harness puts it, at the start of the run's error (a 401 shown here):
  *  - pi-ai: `401: <body>` (its OpenAI-shaped APIs, OpenRouter's chat completions among them), `401 <body>` (Anthropic's
  *    SDK), or `<provider> API error (401): <body>` (its Responses API, serve's gateway's `agent-model API error (401): …`);
  *  - the Claude CLI, named by its adapter: `claude-agent: Failed to authenticate. API Error: 401 <message>`;
- *  - the Codex binary, named by its adapter: `codex: unexpected status 401 Unauthorized: <message>, url: …`.
+ *  - the Codex binary, named by its adapter: `codex: unexpected status 401 Unauthorized: <message>, url: …`;
+ *  - the model proxy's own words for a provider's refusal of the request's model (the kernel's modelRefusedWords), which
+ *    a CLI harness's turn ends on, named by its adapter: `claude-agent: the model provider does not serve <model> (HTTP
+ *    404): name a model it serves`. These are AgentRun's words, never the provider's, so its status is read from them.
  *  The match ends at the status, and the provider's words follow it. */
-const REFUSED = /^(?:401\b|[^:\n]*\berror \(401\)|(?:claude-agent: )?(?:Failed to authenticate\. )?API Error: 401\b|(?:codex: )?unexpected status 401\b)/;
+const STATUS = /^(?:(\d{3})\b|[^:\n]*\berror \((\d{3})\)|(?:claude-agent: )?(?:Failed to authenticate\. )?API Error: (\d{3})\b|(?:codex: )?unexpected status (\d{3})\b|(?:[a-z][\w-]*: )?the model provider does not serve [^\n]+? \(HTTP (\d{3})\))/;
 
-/** `text`, a run's error, in a person's words when it is a provider's 401 for `key` (REFUSED), with no value of
+/** The failure status (4xx, 5xx) a model request failed with (its provider's, or a gateway's in front of it), read from its harness's envelope at the start of `text`, a run's
+ *  error (STATUS), never from the provider's words; undefined when there is none. With its match's length. */
+function statusAt(text: string): { status: number; end: number } | undefined {
+  const at = STATUS.exec(text);
+  const status = Number(at?.slice(1).find(Boolean));
+  return at && status >= 400 && status <= 599 ? { status, end: at[0].length } : undefined;
+}
+
+/** The failure status a model request failed with, as `text`, a run's error, starts with it (statusAt); undefined when none. */
+export const providerStatus = (text: string | undefined): number | undefined => (text ? statusAt(text)?.status : undefined);
+
+/** `text`, a run's error, in a person's words when it is a provider's 401 for `key` (STATUS), with no value of
  *  `secrets` in it; undefined when it is not one. */
 export function keyRefusal(text: string | undefined, key: RunKey | undefined, secrets: readonly string[] = []): string | undefined {
   if (!text || !key) return undefined;
   // Every held key's value out of the whole text first: cut afterwards, a key the provider echoed across the cut would
   // keep its start in the words.
   const said = redacted(text, secrets);
-  const at = REFUSED.exec(said);
-  if (!at) return undefined;
-  const detail = detailOf(said.slice(at[0].length));
+  const at = statusAt(said);
+  if (at?.status !== 401) return undefined;
+  const detail = detailOf(said.slice(at.end));
   const where = key.where ?? (key.saved ? "set it where AgentRun starts, or save it in Settings → Model keys." : "set it where AgentRun starts.");
   return `${key.who} refused ${key.field} (401${detail ? `: ${detail}` : ""}): ${where}`;
 }

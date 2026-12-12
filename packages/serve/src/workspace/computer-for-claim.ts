@@ -75,19 +75,21 @@ import type { AttachableComputer, AttachCaller, MountCheck, ReadBackOptions } fr
 import { type AttachedComputers, namesPaired, pairedProvider, scopedPairedWords, withPaired } from "./attached-computers.js";
 import { computerHold, type HeldComputer, heldHands } from "./computer-hold.js";
 import { endingDeletes, figuresOf, type IntervalWrites, intervalWrites, stderrLog } from "./computer-intervals.js";
+import { byProvider, noteStart, type StartNote } from "./provider-last-start.js";
 import { bookOwed, type ComputeLedger, type ComputeMeter, computeMeter, type ComputeMeterOptions, teeMeter } from "../compute-cost.js";
 import { bounded, deleteKept, dropKept, endKept, finishedKept, heldElsewhere, keepKept, KEEP_MS, KEPT_DELETE_MS, type Kept, keptBy, type KeptHolder, keptTaken, type ParkCause, type ParkedEnd, pinnedOf, readKept, restoreKept, takeKept } from "./computer-kept.js";
 import { type ProviderLedger, storeLedger } from "./computer-ledger.js";
 import { type Left, leaveComputer, takeLeft } from "./computer-left.js";
 import { type BrowserHolds, type ClaimBrowser, type ClaimSide, type ComputerSetting, type ComputerSettingKind, type ComputerSize, type KindCapabilities, type KindRegistry, type LaunchedComputer, type LazyStart, type ProviderEntry, providerKeys, pushUnanswered, registryHere, resolveComputer, runShellOf, type ShellPlace, type UnheldOptions, type UnheldSession } from "./resolve-computer.js";
 import { computerDenied } from "../tool-gate.js";
+import { type RunToolSettings, withRunToolSettings } from "../run-tool-settings.js";
 import { loadToolSettings } from "../tool-plane.js";
 import { computerDeniedWords, computerStillOffWords } from "../refusal-words.js";
 import type { LazySandbox, RunComputer, RunHold } from "./run-tools.js";
 import { claimHolds, fencedStore, type FolderStore, type HeldFolder, holdSynced, type StoredFolder, storedFolder } from "./synced-folder.js";
-import { asOwnWords, isOwnWords, isProviderError, ownWords, providerError, type ProviderAt, providerErrorClass, providerErrorWords, providerFailed, type ProviderTell, reworded } from "./provider-error-words.js";
+import { asOwnWords, downAnswered, isOwnWords, isProviderError, ownWords, providerError, type ProviderAt, providerErrorClass, providerErrorWords, providerFailed, type ProviderTell, reworded } from "./provider-error-words.js";
 import { stepFrom, stepLine, stepMarks, stepNow } from "../step-marks.js";
-import { redactSecrets } from "../learn/secrets.js";
+import { redactSecrets } from "../redact/secrets.js";
 import type { Workspace } from "./workspace.js";
 import { BOX_ALLOW_ENV } from "../box-settings.js";
 import { ownedVolumes, type VolumeOwner } from "../volume-owner.js";
@@ -110,6 +112,9 @@ export interface ClaimLaunch extends ClaimIdentity {
   /** The claim itself, as the live view's registration fences on it (absent: its run and epoch). */
   readonly claim?: unknown;
   readonly revisionId?: string;
+  /** The run's own denies (RunCreate tool_settings, run-launch.ts toolSettings), read over its revision's tool settings as
+   *  its gate reads them (deniedKind). */
+  readonly toolSettings?: RunToolSettings;
   readonly computer?: ComputerSetting;
   readonly place?: PlaceView;
   /** What the run's computer may reach, as its launch resolved it (run-launch.ts boxAllow): "none" or absent is no
@@ -396,14 +401,26 @@ export type Replaced = { readonly kind: MadeKind; readonly folderKept: boolean; 
 /** A computer that cannot be had, with the code the run fails with and the server's words. */
 const unavailable = (words: string): Error => Object.assign(new Error(words), { code: "computer_unavailable" });
 
-/** The owner of the run's named volumes: its agent's workspace (a run is its agent's workspace's, store Runs.workspace),
- *  null for an agent in none or a run of no agent (a computer POST /computers/held started). An agent the store no longer
- *  has is refused: whose volumes they are can't be told, and none is mounted as anyone's. */
-async function volumeOwnerOf(launch: ClaimLaunch, store: Pick<Store, "agents">): Promise<VolumeOwner> {
-  if (launch.agentId === undefined) return null;
-  const workspace = await store.agents.workspace(launch.agentId);
-  if (workspace === undefined) throw unavailable(`This agent's computer names volumes, and its agent ${launch.agentId} is gone, so whose they are can't be told: none is mounted.`);
-  return workspace;
+/** The workspace of the claim's run (null: none), as Runs.workspace reads it: the run's own, else its agent's. A held
+ *  computer (POST /computers/held) is a run of one agent every held computer of its kind and provider shares, in no
+ *  workspace, and its claim carries that agent as every claim does (adapter-run-spec.ts runRow.agentId): its run's own
+ *  workspace, the one its start was made in, is what says whose it is. A store with no runs reads the agent's alone.
+ *  Undefined when the store has no such run, or no such agent. */
+async function claimWorkspaceOf(launch: ClaimLaunch, store: Pick<Store, "agents"> & { readonly runs?: Pick<Store["runs"], "workspace"> }): Promise<string | null | undefined> {
+  if (store.runs) return store.runs.workspace(launch.runId);
+  return launch.agentId === undefined ? undefined : store.agents.workspace(launch.agentId);
+}
+
+/** The owner of the run's named volumes: its run's workspace (claimWorkspaceOf: its own, else its agent's), null for
+ *  none. A held computer's is the workspace its start was made in, whose volume row the held routes keyed
+ *  (computers-held.ts ownerNow), never its shared agent's. A run or an agent the store no longer has is refused: whose
+ *  volumes they are can't be told, and none is mounted as anyone's. */
+export async function volumeOwnerOf(launch: ClaimLaunch, store: Pick<Store, "agents"> & { readonly runs?: Pick<Store["runs"], "workspace"> }): Promise<VolumeOwner> {
+  const workspace = await claimWorkspaceOf(launch, store);
+  if (workspace !== undefined) return workspace;
+  throw unavailable(launch.agentId === undefined
+    ? `This computer names volumes, and its run ${launch.runId} can't be read here, so whose they are can't be told: none is mounted.`
+    : `This agent's computer names volumes, and its agent ${launch.agentId} is gone, so whose they are can't be told: none is mounted.`);
 }
 /** The claim was lost (its live view's registration was fenced): the run's process holds it no more. */
 const claimLost = (words: string): Error => Object.assign(new Error(words), { code: "claim_lost" });
@@ -482,7 +499,8 @@ export async function settingOf(launch: Pick<ClaimLaunch, "computer" | "revision
 }
 
 /** The kind of the claim's computer `setting` when every tool it serves the run is set to deny (tool-gate.ts
- *  computerDenied): the revision's grants and tool settings over the server's, as the run's gate reads them. `shell`: where
+ *  computerDenied): the revision's grants and tool settings (with the run's own denies over them) over the server's, as
+ *  the run's gate reads them. `shell`: where
  *  the run's shell would be with it. A store with no settings, or settings that do not read, deny nothing. */
 async function deniedKind(launch: ClaimLaunch, setting: ComputerSetting, store: Pick<Store, "agents"> & { readonly settings?: Store["settings"] }, shell: ShellPlace): Promise<string | undefined> {
   if (setting.kind === "none" || !store.settings || !launch.revisionId) return undefined;
@@ -490,7 +508,8 @@ async function deniedKind(launch: ClaimLaunch, setting: ComputerSetting, store: 
   if (!revision || revision.kind !== "agentic") return undefined;
   const server = await loadToolSettings({ settings: store.settings }).catch(() => undefined);
   if (!server || server.unreadable) return undefined;
-  return computerDenied({ kind: revision.kind, body: { ...(revision.body as object), computer: setting } }, shell, server);
+  const toolSettings = withRunToolSettings((revision.body as { toolSettings?: unknown }).toolSettings, launch.toolSettings);
+  return computerDenied({ kind: revision.kind, body: { ...(revision.body as object), ...(toolSettings !== undefined ? { toolSettings } : {}), computer: setting } }, shell, server);
 }
 
 /** A phone's platform: what the phone says it is, else its provider's phone configuration's machine kind; android when
@@ -564,7 +583,7 @@ const failed = providerError;
  *  lets go of every one the tool left open. A session of a provider whose sessions end on idle time alone is deleted at
  *  its hard end (open's `endS`, the browser's session timeout), never at the idle time the vendor is asked. The claim's
  *  browser (the agent's computer) and the tool plane's vendor's (browser-computer.ts planeBrowser) are each one of these. */
-export function claimBrowser(provider: ComputerProvider, spec: ComputerSpec, serverId?: string): { readonly browser: ClaimBrowser; release(): Promise<void> } {
+export function claimBrowser(provider: ComputerProvider, spec: ComputerSpec, serverId?: string, note?: StartNote): { readonly browser: ClaimBrowser; release(): Promise<void> } {
   // A run's browser: the claim's spec always carries its lifetime (computerSpecOf); an agent's computer (owner) has none.
   const lifetime = spec.lifetimeMs;
   if (lifetime === undefined) throw new TypeError("a run's browser needs lifetimeMs: the claim's spec carries none");
@@ -667,16 +686,23 @@ export function claimBrowser(provider: ComputerProvider, spec: ComputerSpec, ser
         const endMs = endS === undefined || !Number.isFinite(endS) ? lifetimeMs : Math.min(lifetime, Math.max(1, Math.round(endS)) * 1000);
         const label = labelValue(tag);
         creating.set(label, (creating.get(label) ?? 0) + 1);
-        // Each open is its own request: a session closed and opened again under one tag is a new one.
-        const created = await provider
-          .create({ ...spec, lifetimeMs, labels: { ...createLabels, [SESSION_TAG]: label }, ...(browser ? { browser } : {}) }, { requestId: randomUUID(), ...(signal ? { signal } : {}) })
-          .finally(() => {
-            const left = (creating.get(label) ?? 1) - 1;
-            if (left > 0) creating.set(label, left);
-            else creating.delete(label);
-          });
-        if (!created.ok) throw failed(created.error);
-        const id = created.value.id;
+        // Each open is its own request: a session closed and opened again under one tag is a new one. Each is a start of the
+        // provider's, kept as its last start where the claim gave a note (provider-last-start.ts); one this open's or the
+        // claim's signal cut is no start of the provider's.
+        const cut = signal && note?.signal ? AbortSignal.any([signal, note.signal]) : (signal ?? note?.signal);
+        const opened = await noteStart(
+          (async () => {
+            const created = await byProvider(() => provider.create({ ...spec, lifetimeMs, labels: { ...createLabels, [SESSION_TAG]: label }, ...(browser ? { browser } : {}) }, { requestId: randomUUID(), ...(signal ? { signal } : {}) }));
+            if (!created.ok) throw failed(created.error);
+            return created.value;
+          })(),
+          note && { ...note, ...(cut ? { signal: cut } : {}) },
+        ).finally(() => {
+          const left = (creating.get(label) ?? 1) - 1;
+          if (left > 0) creating.set(label, left);
+          else creating.delete(label);
+        });
+        const id = opened.id;
         open.add(id);
         if (features.timeout === "inactivity" && !ends.has(id)) {
           const end = setTimeout(() => void release(id).catch(() => undefined), endMs);
@@ -950,7 +976,7 @@ async function providerLaunch(
       if ((await left((wait) => roomMs(wait + pauseMs))) !== "nothing" || !inBounds(pauseMs)) return false;
       // The last try's failure is said where the launch's caller says it (one line, provider-error-words.ts); each one
       // tried again is said here, on a line of its own.
-      log(`run ${claim.runId}: ${entry}'s computer start, try ${times + 1} of ${retry.pausesMs.length + 1}, was not reached (${error.code}); trying again in ${Math.round(pauseMs / 100) / 10} s: ${redactSecrets(error.message, secrets, Number.POSITIVE_INFINITY)}`);
+      log(`run ${claim.runId}: ${entry}'s computer start, try ${times + 1} of ${retry.pausesMs.length + 1}, ${downAnswered(error) ? "was answered with its server's error" : "was not reached"} (${error.code}); trying again in ${Math.round(pauseMs / 100) / 10} s: ${redactSecrets(error.message, secrets, Number.POSITIVE_INFINITY)}`);
       await launchPause(pauseMs, signal);
       return !aborted() && inBounds(0);
     };
@@ -964,7 +990,7 @@ async function providerLaunch(
     const budget = times === 0 ? undefined : AbortSignal.timeout(Math.max(1, budgetLeft()));
     const cut = budget ? (signal ? AbortSignal.any([signal, budget]) : budget) : signal;
     at = stepNow();
-    const created = await provider.create(creating, { requestId: times === 0 ? request : retryRequestId(claim, times, request), mark: told, ...(cut ? { signal: cut } : {}), ...(takeOver ? { archilTakeOver: takeOver } : {}) });
+    const created = await byProvider(() => provider.create(creating, { requestId: times === 0 ? request : retryRequestId(claim, times, request), mark: told, ...(cut ? { signal: cut } : {}), ...(takeOver ? { archilTakeOver: takeOver } : {}) }));
     mark("computer.create", at, vendor);
     if (!created.ok) {
       void ahead?.drop();
@@ -997,7 +1023,7 @@ async function providerLaunch(
     interval.meter?.start(entry, ref.id, figures, ahead);
     const ended = () => writes.ended(entry, ref.id);
     at = stepNow();
-    const connected = await provider.connect(ref);
+    const connected = await byProvider(() => provider.connect(ref));
     mark("computer.connect", at, vendor);
     if (!connected.ok) {
       const { released, refused } = await unconnectedLetGo(provider, ref, ended, tripwire);
@@ -1397,7 +1423,7 @@ async function ownedStart(
   const call = signal ? { signal } : {};
   const { store, agentId, note } = context;
   await releaseOlderClaims(provider, claim, signal);
-  const listed = await provider.list(ownerFilter(context.owner), call);
+  const listed = await byProvider(() => provider.list(ownerFilter(context.owner), call));
   if (!listed.ok) throw failed(listed.error);
   // The vendor's filter is not trusted: a list that ignores it answers other agents' computers, and other servers'.
   const mine = listed.value.filter((info) => ownedBy(info, context.owner));
@@ -1415,13 +1441,13 @@ async function ownedStart(
         throw ownWords(`this agent's computer ${found.ref.name} is held by run ${holder}, which is still ${row?.state ?? "going"}: an agent's own computer serves one run at a time. Start this run again once that one ends`);
       }
     }
-    const attached = await provider.attach({ id: found.ref.id }, { claim: { run: claim.runId, epoch: claim.epoch, start: claim.startedAt }, ...call });
+    const attached = await byProvider(() => provider.attach({ id: found.ref.id }, { claim: { run: claim.runId, epoch: claim.epoch, start: claim.startedAt }, ...call }));
     if (!attached.ok) throw failed(attached.error);
     ref = { id: found.ref.id, name: found.ref.name };
     made = false;
     note(`Attached this agent's computer ${ref.name}, kept from its last run.`);
   } else {
-    const created = await provider.create(spec, { ...call, requestId: claimRequestId(claim) });
+    const created = await byProvider(() => provider.create(spec, { ...call, requestId: claimRequestId(claim) }));
     if (!created.ok) throw createRefusal(created.error, claim.runId, context.provider, context.tell.log, context.tell.secrets);
     ref = { id: created.value.id, name: created.value.name };
     made = true;
@@ -1451,6 +1477,9 @@ async function ownedStart(
   // words go to one runner log line (`claim-delete`, `claim-detach`), its keys cut.
   const abandon = async (error: unknown): Promise<never> => {
     const words = error instanceof Error ? error.message : String(error);
+    // Its cause the error itself, so the provider list's last start reads a provider's raw throw under the new words
+    // (provider-last-start.ts).
+    const over = (again: Error): Error => Object.defineProperty(again, "cause", { value: error, configurable: true, writable: true });
     const whyOf = (site: string) => (failed: unknown): string => {
       if (!isProviderError(failed)) return failed instanceof Error ? failed.message : String(failed);
       providerFailed(failed, { ...context.said, site }, context.tell);
@@ -1458,19 +1487,19 @@ async function ownedStart(
     };
     if (!made) {
       const undone = await detach().then(() => undefined, whyOf("claim-detach"));
-      throw reworded(error, undone === undefined ? words : `${words}; and ${ref.name} could not be detached: ${undone}`, true);
+      throw over(reworded(error, undone === undefined ? words : `${words}; and ${ref.name} could not be detached: ${undone}`, true));
     }
     const forget = await prepareAgentComputerForget(store, agentId, ref.id, hold.recordWriter()).catch(() => undefined);
     const deleted = await provider.release(ref, "delete", { claim: { run: claim.runId, epoch: claim.epoch, start: claim.startedAt } });
     if (deleted.ok) await forget?.().catch(() => undefined);
-    throw reworded(error, `${words}; ${ref.name}, which this claim made, ${deleted.ok ? "was deleted" : `was not deleted: ${whyOf("claim-delete")(failed(deleted.error))}`}`, true);
+    throw over(reworded(error, `${words}; ${ref.name}, which this claim made, ${deleted.ok ? "was deleted" : `was not deleted: ${whyOf("claim-delete")(failed(deleted.error))}`}`, true));
   };
   let connected: ComputerConnection;
   try {
     // A later claim of this run (or another run, this one's row ended) that took the hold over while this one attached
     // or made the computer has it now: its record is that claim's to write.
     if (!(await hold.recordHeld(computer))) throw ownWords(`fenced: this agent's computer ${ref.name} was taken over by a later claim while run ${claim.runId}'s claim at epoch ${claim.epoch} ${made ? "made" : "attached"} it; it is left to that claim`);
-    const opened = await provider.connect(ref);
+    const opened = await byProvider(() => provider.connect(ref));
     if (!opened.ok) throw failed(opened.error);
     connected = opened.value;
   } catch (error) {
@@ -1505,7 +1534,7 @@ export async function computerForClaim(
   // `computerIntervals`: where each computer the claim makes is written, from its create to its proven delete
   // (computer-intervals.ts); absent, none is. `runners`: who is there now, read when this claim took a kept row pinned to
   // another runner and could not reach its machine (reattach): the row goes back to a runner still there.
-  store: Pick<Store, "agents" | "sealedKeys" | "computerLedger"> & { readonly settings?: Store["settings"]; readonly runs?: Pick<Store["runs"], "get">; readonly computerIntervals?: Store["computerIntervals"]; readonly runners?: Pick<Store["runners"], "live"> },
+  store: Pick<Store, "agents" | "sealedKeys" | "computerLedger"> & { readonly settings?: Store["settings"]; readonly runs?: Pick<Store["runs"], "get" | "workspace">; readonly computerIntervals?: Store["computerIntervals"]; readonly runners?: Pick<Store["runners"], "live"> },
   deps: ComputerForClaimDeps,
 ): Promise<ClaimComputer> {
   // The run's disk as this claim writes the folder on it: each write refused once a later claim has taken the run (Q1).
@@ -1540,6 +1569,15 @@ export async function computerForClaim(
   /** Where the computer made, or taken back, reaches (ClaimComputer.reach). */
   let reach: Reach | undefined;
   const now = deps.now ?? Date.now;
+  // Each create's end, kept for the provider list beside its `ready` (provider-last-start.ts); a paired computer's none:
+  // it is no provider's computer (no interval either).
+  // When this claim first read each provider's keys (side.keysOf): a start began with them, whenever it is made (a lazy
+  // sandbox at its first call, a lost one made again later), so a key saved since is not undone by it (provider-last-start.ts).
+  const keysReadAt = new Map<string, number>();
+  const startNote = (entry: ProviderEntry, kind: string, signal: AbortSignal | undefined): StartNote => {
+    const keysAt = keysReadAt.get(entry.id);
+    return { ...(store.settings ? { settings: store.settings } : {}), provider: entry.id, label: entry.label, kind, ...(signal ? { signal } : {}), now, ...(keysAt === undefined ? {} : { keysAt }), ...(deps.log ? { log: deps.log } : {}) };
+  };
   /** Where a provider's failure this claim says in serve's words leaves the provider's own: one runner log line each. */
   const tell: ProviderTell = { runId: launch.runId, log: deps.log ?? stderrLog };
   /** Each read of the claim's machine by its provider, numbered in the claim (AttachMarks), whichever computer it reads. */
@@ -1671,7 +1709,7 @@ export async function computerForClaim(
   const buildPinned = async (entry: ProviderEntry, provider: ComputerProvider, spec: ImageSpec, account: string, had: PinnedImage | undefined, signal: AbortSignal | undefined): Promise<string> => {
     if (provider.buildImage === undefined) throw ownWords(`${entry.label} builds no image from a spec`);
     deps.onImageWait?.("build", spec.from);
-    const built = await provider.buildImage(spec, { ...(signal ? { signal } : {}), ...(deps.onComputerNote ? { onProgress: deps.onComputerNote } : {}) });
+    const built = await byProvider(() => provider.buildImage!(spec, { ...(signal ? { signal } : {}), ...(deps.onComputerNote ? { onProgress: deps.onComputerNote } : {}) }));
     if (!built.ok) throw failed(built.error);
     const settings = store.settings;
     return settings ? (await pinImage(settings, entry.id, spec, { id: built.value, account }, had)).id : built.value;
@@ -1683,7 +1721,7 @@ export async function computerForClaim(
   const healOf = (entry: ProviderEntry, provider: ComputerProvider, keys: Readonly<Record<string, string>>): ImageHeal => async (image, signal) => {
     const pinned = fromPins.get(image);
     if (pinned === undefined || provider.hasImage === undefined) return undefined;
-    const held = await provider.hasImage(image, signal ? { signal } : {});
+    const held = await byProvider(() => provider.hasImage!(image, signal ? { signal } : {}));
     if (!held.ok || held.value) return undefined;
     fromPins.delete(image);
     tell.log(`run ${launch.runId}: ${entry.label}'s image ${image} built for this spec is gone; built again from the spec`);
@@ -1693,7 +1731,8 @@ export async function computerForClaim(
     try {
       rebuilt = await buildPinned(entry, provider, pinned.spec, accountOf(entry.id, keys), undefined, signal);
     } catch (error) {
-      throw ownWords(`${entry.label} no longer has the image ${image} built for this spec, and building it again failed: ${error instanceof Error ? error.message : String(error)}`);
+      // Its cause the rebuild's failure, so the provider list's last start keeps the provider's failure (provider-last-start.ts).
+      throw Object.assign(ownWords(`${entry.label} no longer has the image ${image} built for this spec, and building it again failed: ${error instanceof Error ? error.message : String(error)}`), { cause: error });
     }
     return keptStarted(rebuilt);
   };
@@ -1738,22 +1777,26 @@ export async function computerForClaim(
       }
       const call = deps.signal ? { signal: deps.signal } : {};
       const labels = claimLabels(launch);
-      const ahead = await meter?.before(entry.id, figuresOf(spec));
-      const created = await provider.create({ ...spec, labels, ...(mount ? { mount } : {}) }, { requestId: lostRequestId(launch, times), ...call, ...(deps.archilTakeOver ? { archilTakeOver: deps.archilTakeOver } : {}) });
-      if (!created.ok) {
-        void ahead?.drop();
-        throw createRefusal(created.error, launch.runId, entry.id, deps.log ?? stderrLog, Object.values(keys));
-      }
-      const ref = { id: created.value.id, name: created.value.name };
-      // Its tripwire watched from here, before the connect, as a launch's is (providerLaunch).
-      const tripwire = created.value.tripwire ? tripwireWatch(created.value.tripwire, (words) => (deps.stopRun ?? stopRun)(words)) : undefined;
-      const figures = figuresOf(spec, created.value.resources);
-      await writes.opened(entry.id, ref.id, launch.runId, "sandbox", figures);
-      meter?.start(entry.id, ref.id, figures, ahead);
-      const ended = () => writes.ended(entry.id, ref.id);
-      const connected = await provider.connect(ref);
-      if (!connected.ok) throw await connectFailed(provider, ref, ended, connected.error, tripwire);
-      const again = providerComputer(provider, ref, connected.value, ended, tripwire, attaches);
+      // Its create through its connect is the provider's start, kept as its last start (provider-last-start.ts).
+      const { ref, connected, ended, tripwire } = await noteStart((async () => {
+        const ahead = await meter?.before(entry.id, figuresOf(spec));
+        const created = await byProvider(() => provider.create({ ...spec, labels, ...(mount ? { mount } : {}) }, { requestId: lostRequestId(launch, times), ...call, ...(deps.archilTakeOver ? { archilTakeOver: deps.archilTakeOver } : {}) }));
+        if (!created.ok) {
+          void ahead?.drop();
+          throw createRefusal(created.error, launch.runId, entry.id, deps.log ?? stderrLog, Object.values(keys));
+        }
+        const ref = { id: created.value.id, name: created.value.name };
+        // Its tripwire watched from here, before the connect, as a launch's is (providerLaunch).
+        const tripwire = created.value.tripwire ? tripwireWatch(created.value.tripwire, (words) => (deps.stopRun ?? stopRun)(words)) : undefined;
+        const figures = figuresOf(spec, created.value.resources);
+        await writes.opened(entry.id, ref.id, launch.runId, "sandbox", figures);
+        meter?.start(entry.id, ref.id, figures, ahead);
+        const ended = () => writes.ended(entry.id, ref.id);
+        const connected = await byProvider(() => provider.connect(ref));
+        if (!connected.ok) throw await connectFailed(provider, ref, ended, connected.error, tripwire);
+        return { ref, connected: connected.value, ended, tripwire };
+      })(), startNote(entry, "sandbox", deps.signal));
+      const again = providerComputer(provider, ref, connected, ended, tripwire, attaches);
       if (mount) {
         try {
           if (store && stored) folderHeld.folder = await holdSynced(store, own(again), stored, deps.signal);
@@ -1835,7 +1878,7 @@ export async function computerForClaim(
           try {
             spec = { ...(await specOf(entry, provider, "sandbox", configuration, signal, { gpu, size, image, keys, volumes })), ...(mount ? { mount } : {}) };
             deps.onStarting?.({ provider: entry.label, kind: "sandbox" });
-            const launched = await providerLaunch(provider, launch, { ...spec, labels: claimLabels(launch) }, signal, { writes, entry: entry.id, kind: "sandbox", olderGone: true, ...(meter ? { meter } : {}) }, deps.log ?? stderrLog, (words) => (deps.stopRun ?? stopRun)(words), { ...(request ? { request } : {}), ...(deps.launchRetry ? { retry: deps.launchRetry } : {}), secrets: [...(tell.secrets ?? []), ...Object.values(keys)], attaches, heal: healOf(entry, provider, keys), ...(deps.archilTakeOver ? { takeOver: deps.archilTakeOver } : {}) });
+            const launched = await noteStart(providerLaunch(provider, launch, { ...spec, labels: claimLabels(launch) }, signal, { writes, entry: entry.id, kind: "sandbox", olderGone: true, ...(meter ? { meter } : {}) }, deps.log ?? stderrLog, (words) => (deps.stopRun ?? stopRun)(words), { ...(request ? { request } : {}), ...(deps.launchRetry ? { retry: deps.launchRetry } : {}), secrets: [...(tell.secrets ?? []), ...Object.values(keys)], attaches, heal: healOf(entry, provider, keys), ...(deps.archilTakeOver ? { takeOver: deps.archilTakeOver } : {}) }), startNote(entry, "sandbox", signal));
             fresh = launched;
             // The image it started from, a stale pin's rebuild where the start healed one: a new one in its place too.
             spec = withImage(spec, launched.startedFrom);
@@ -1920,8 +1963,14 @@ export async function computerForClaim(
       return undefined;
     }
   };
+  const readKeys = providerKeys(kinds, keyOf);
   const side: ClaimSide = {
-    keysOf: providerKeys(kinds, keyOf),
+    keysOf: async (provider) => {
+      const at = now();
+      const keys = await readKeys(provider);
+      if (!keysReadAt.has(provider)) keysReadAt.set(provider, at);
+      return keys;
+    },
     ...(deps.settings ? { settings: deps.settings } : {}),
     answers: deps.answers ?? (async () => false),
     ...(deps.daemon ? { daemon: deps.daemon } : {}),
@@ -2081,7 +2130,7 @@ export async function computerForClaim(
         const serverId = launch.server;
         const swept = await saying(releaseOlderClaims(provider, launch, signal, { entry: entry.id, writes }));
         const sweptAt = new Date().toISOString();
-        const opened = claimBrowser(provider, spec, serverId);
+        const opened = claimBrowser(provider, spec, serverId, startNote(entry, "browser", signal));
         madeBy = entry;
         const browser = swept.length > 0 ? { ...opened.browser, sweptOlder: new Map(swept.map((ref) => [ref.id, sweptAt])) } : opened.browser;
         return { id: entry.id, groups: ["cdp"], browser, release: opened.release };
@@ -2094,7 +2143,8 @@ export async function computerForClaim(
         const owner: ComputerOwner = { agent: launch.agentId!, server: await serverIdOf({ settings: store.settings! }) };
         listedUnder = ownerFilter(owner);
         const { lifetimeMs: _, ...owned } = spec;
-        launched = await ownedLaunch(provider, launch, { ...owned, owner }, {
+        // Found and attached, or made, and connected: the provider's start, kept as its last start (provider-last-start.ts).
+        launched = await noteStart(ownedLaunch(provider, launch, { ...owned, owner }, {
           store: { settings: store.settings!, agents: store.agents, ...(store.runs ? { runs: store.runs } : {}) },
           agentId: launch.agentId!,
           owner,
@@ -2104,7 +2154,7 @@ export async function computerForClaim(
           note: deps.onComputerNote ?? (() => {}),
           tell: { ...tell, secrets: [...(tell.secrets ?? []), ...Object.values(keys)] },
           said: { provider: entry.label, kind },
-        }, signal);
+        }, signal), startNote(entry, kind, signal));
       } else {
         deps.onStarting?.({ provider: entry.label, kind: kind as Exclude<ComputerSettingKind, "none"> });
         // A fresh computer in place of an earlier claim's: one this claim let go of (its runner lost, a crash, a park's
@@ -2121,7 +2171,7 @@ export async function computerForClaim(
         const ended = givenBack;
         const keptGone = !pairedRow && ended && store.settings ? { id: ended.id, gone: async () => void (await finishedKept(store.settings!, launch.runId, ended)) } : undefined;
         const creating = pairedRow ? spec : { ...spec, labels: claimLabels(launch) };
-        const fresh = await saying(providerLaunch(provider, launch, creating, signal, pairedRow ? { writes: intervalWrites(undefined), entry: entry.id, kind } : { writes, entry: entry.id, kind, ...(meter ? { meter } : {}), ...(keptGone ? { keptGone } : {}) }, deps.log ?? stderrLog, (words) => (deps.stopRun ?? stopRun)(words), { ...(pairedRow ? { retry: NO_LAUNCH_RETRY } : deps.launchRetry ? { retry: deps.launchRetry } : {}), secrets: [...(tell.secrets ?? []), ...Object.values(keys)], attaches, heal: healOf(entry, provider, keys), ...(deps.archilTakeOver ? { takeOver: deps.archilTakeOver } : {}) }));
+        const fresh = await saying(noteStart(providerLaunch(provider, launch, creating, signal, pairedRow ? { writes: intervalWrites(undefined), entry: entry.id, kind } : { writes, entry: entry.id, kind, ...(meter ? { meter } : {}), ...(keptGone ? { keptGone } : {}) }, deps.log ?? stderrLog, (words) => (deps.stopRun ?? stopRun)(words), { ...(pairedRow ? { retry: NO_LAUNCH_RETRY } : deps.launchRetry ? { retry: deps.launchRetry } : {}), secrets: [...(tell.secrets ?? []), ...Object.values(keys)], attaches, heal: healOf(entry, provider, keys), ...(deps.archilTakeOver ? { takeOver: deps.archilTakeOver } : {}) }), pairedRow ? undefined : startNote(entry, kind, signal)));
         // A sandbox the claim made is started again when its provider loses it mid-run (lostAware): never a paired
         // computer, nor a desktop or a phone (a person may hold or watch it), nor the agent's own (persistent, above).
         const { releasedOlder } = fresh;
@@ -2178,8 +2228,9 @@ export async function computerForClaim(
     return { computer: undefined, off: true, release: noop };
   }
   const setting = await settingOf(launch, store);
-  // A run of an agent in a workspace never takes a paired computer, whatever its revision names (its save refuses one).
-  if (namesPaired(setting) && launch.agentId !== undefined && typeof (await store.agents.workspace(launch.agentId)) === "string") throw unavailable(scopedPairedWords(setting.provider));
+  // A run in a workspace never takes a paired computer, whatever its revision names (its save refuses one): an agent's
+  // run in its agent's workspace, and a held computer started in one (claimWorkspaceOf: the run's own workspace).
+  if (namesPaired(setting) && typeof (await claimWorkspaceOf(launch, store)) === "string") throw unavailable(scopedPairedWords(setting.provider));
   // Programs it needs (computer.needs) are checked in a sandbox's box alone: a setting that needs them and is any other
   // kind is refused before anything is rented, never run without them.
   const needs = (setting as { needs?: readonly string[] } | undefined)?.needs;

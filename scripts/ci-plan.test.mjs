@@ -177,7 +177,7 @@ test("this repository's shards cover every test file of every suite once, and ci
   // share of the store's suite on Postgres, and on an import scanner that its source does not rebuild byte for byte.
   assert.deepEqual(workflow.jobs.lean.needs, ['test-lean']);
   const verify = workflow.jobs.verify;
-  assert.deepEqual(verify.needs, ['plan', 'test', 'test-lean', 'serve-postgres', 'console', 'import-wasm']);
+  assert.deepEqual(verify.needs, ['plan', 'changes', 'test', 'test-lean', 'serve-postgres', 'console', 'import-wasm']);
   const gate = verify.steps.find((step) => step.env);
   for (const job of verify.needs) {
     const name = Object.entries(gate.env).find(([, value]) => value === `\${{ needs.${job}.result }}`)?.[0];
@@ -193,7 +193,7 @@ test("this repository's shards cover every test file of every suite once, and ci
   assert.ok(Object.values(shards).some((s) => s.pool === 'any' && s.suites.some((x) => x.name === '@parcha/agentrun-serve')), 'serve is in the any pool');
 });
 
-test("on a pull request this repository's any pool runs the tests its changes reach, and lean every test; the merge queue and main every test", () => {
+test("on a pull request this repository's any pool runs the tests its changes reach, and lean every test; the merge queue every test", () => {
   const { config } = readConfig(root);
   assert.equal(config.pools.any.affected, true);
   assert.ok(!config.pools.lean.affected, "lean's shards run every test: the lean job's sweep needs a capture from each of its suites");
@@ -205,16 +205,16 @@ test("on a pull request this repository's any pool runs the tests its changes re
   assert.equal(shard.env.CI_SHARD_UNTIMED_RUNNER, "${{ runner.environment == 'github-hosted' && '1' || '' }}");
   // HEAD^1 is in the checkout only with a depth of 2 or more (0 is the whole history).
   const depth = steps.find((step) => /^actions\/checkout@/.test(step.uses ?? '')).with['fetch-depth'];
-  assert.match(depth, /\(github\.event_name == 'pull_request' && startsWith\(matrix\.shard, 'any-'\)\) \|\| \(github\.event_name != 'push' && matrix\.shard == 'packages'\)\) && '2'/, depth);
-  // The packages shard's audit blocks only a change to the dependencies against that base; main and the rest report.
+  assert.match(depth, /\(github\.event_name == 'pull_request' && startsWith\(matrix\.shard, 'any-'\)\) \|\| matrix\.shard == 'packages'\) && '2'/, depth);
+  // The packages shard's audit blocks only a change to the dependencies against that base; the rest report.
   const mode = steps.find((step) => step.id === 'audit-mode');
   assert.equal(mode.if, "matrix.shard == 'packages'");
-  assert.match(mode.run, /mode=report\n.*"\$GITHUB_EVENT_NAME" != push \] && git diff --name-only HEAD\^1 HEAD \| grep -qE '\(\^\|\/\)package\\\.json\$\|\^pnpm-lock\\\.yaml\$\|\^pnpm-workspace\\\.yaml\$'; then mode=block; fi/);
+  assert.match(mode.run, /mode=report\n\s*if git diff --name-only HEAD\^1 HEAD \| grep -qE '\(\^\|\/\)package\\\.json\$\|\^pnpm-lock\\\.yaml\$\|\^pnpm-workspace\\\.yaml\$'; then mode=block; fi/);
   const verify = steps.find((step) => /^node scripts\/verify-packages\.mjs/.test(step.run ?? ''));
   assert.equal(verify.env.AGENTRUN_AUDIT, '${{ steps.audit-mode.outputs.mode }}');
 });
 
-test("the build, the test shards and the required Postgres, console and import-wasm jobs run on Blacksmith in the merge queue and on a pull request from this repository's own branch; a fork's pull request and main stay on GitHub's runners", () => {
+test("the build, the test shards and the required Postgres, console and import-wasm jobs run on Blacksmith in the merge queue and on a pull request from this repository's own branch; a fork's pull request stays on GitHub's runners", () => {
   const workflow = parse(readFileSync(join(root, '.github/workflows/ci.yml'), 'utf8'));
   const runner = workflow.jobs.build['runs-on'];
   // The expression names the pull request's head repository: a fork's is not this one, so it takes the last arm.
@@ -227,13 +227,31 @@ test("the build, the test shards and the required Postgres, console and import-w
   }
 });
 
+const heavy = (file) => file.endsWith('-pg.test.mjs');
+
+test('adding an ordinary file cannot put two heavy Postgres tests on one CI shard', async () => {
+  const { shareOf } = await import('../packages/serve/scripts/test-pg-files.mjs');
+  const files = ['a-pg.test.mjs', 'b.test.mjs', 'c-pg.test.mjs', 'd-pg.test.mjs'];
+  const split = (input) => Array.from({ length: 4 }, (_, i) => shareOf(input, { k: i + 1, n: 4 }));
+  const withDummy = split(files.toSpliced(1, 0, 'ab.test.mjs'));
+  assert.deepEqual(withDummy, [
+    ['a-pg.test.mjs', 'b.test.mjs'], ['c-pg.test.mjs'], ['d-pg.test.mjs'], ['ab.test.mjs'],
+  ]);
+  for (let at = 0; at <= files.length; at++) {
+    const input = files.toSpliced(at, 0, 'dummy.test.mjs');
+    const shares = split(input);
+    assert.deepEqual(shares.flat().sort(), input.toSorted(), 'every file runs once');
+    assert.ok(shares.every((share) => share.filter(heavy).length <= 1), `dummy inserted at ${at}`);
+  }
+});
+
 test("the Postgres job's shares hold every test file that opens the store once, none empty, and ci.yml runs each of them", async () => {
   const { parseShard, pgTestFiles, shareOf } = await import('../packages/serve/scripts/test-pg-files.mjs');
   assert.deepEqual(shareOf(['a', 'b', 'c', 'd', 'e'], { k: 2, n: 3 }), ['b', 'e'], 'every third file from the second');
   assert.deepEqual(parseShard('--shard=2/4'), { k: 2, n: 4 });
   for (const text of ['--shard=0/4', '--shard=5/4', '--shard=2', '--shard=a/b', '--shard', '--shard=1/4x']) assert.throws(() => parseShard(text), /is not --shard=<k>\/<n>/, text);
   const files = pgTestFiles(join(root, 'packages/serve'));
-  for (const n of [1, 4, 7]) {
+  for (const n of [1, 7]) {
     const shares = Array.from({ length: n }, (_, index) => shareOf(files, { k: index + 1, n }));
     assert.deepEqual(shares.flat().sort(), [...files].sort(), `${n} shares hold every file once`);
   }
@@ -243,7 +261,16 @@ test("the Postgres job's shares hold every test file that opens the store once, 
   assert.deepEqual(listed, Array.from({ length: n }, (_, index) => index + 1), 'the job runs the shares 1 to n');
   assert.ok(job.steps.some((step) => (step.run ?? '').endsWith(` pnpm --filter ./packages/serve run test:pg --shard=\${{ matrix.shard }}/${n}`)), `the suite's step runs the matrix's share of ${n}`);
   assert.equal(job.name, `serve store on Postgres (\${{ matrix.shard }}/${n})`);
-  for (const k of listed) assert.ok(shareOf(files, { k, n }).length, `share ${k} of ${n} has a file`);
+  const shares = listed.map((k) => shareOf(files, { k, n }));
+  const split = shares.map((share, i) =>
+    `Shard ${i + 1} (${share.length} files) — ${share.filter(heavy).join(', ') || 'none'}`).join('\n');
+  assert.deepEqual(shares.flat().sort(), files, `Each Postgres file must run once\n${split}`);
+  const count = files.filter(heavy).length;
+  assert.ok(count <= n, `${count} heavy Postgres tests exceed the ${n} CI shards\n${split}`);
+  assert.ok(shares.every((share) => share.filter(heavy).length <= 1), `Heavy Postgres tests share a shard\n${split}`);
+  const sizes = shares.map((share) => share.length);
+  assert.ok(Math.max(...sizes) - Math.min(...sizes) <= 1, `Unbalanced Postgres shares\n${split}`);
+  assert.ok(shares.every((share) => share.length), `Empty Postgres share\n${split}`);
 });
 
 test('a pool\'s "affected" is true or false', () => {

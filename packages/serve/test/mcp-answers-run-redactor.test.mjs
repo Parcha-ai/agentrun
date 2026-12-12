@@ -223,7 +223,7 @@ async function filedWhole(t, tools, redact) {
 }
 
 test("the gateway itself: a binary payload filed whole whose bytes carry a secret's shape no one holds (a private key, a JWT) is \"[redacted]\" alone, as the run's redactor cuts a shape in text; one whose base64 only reads by chance as a shape is kept whole", { timeout: 60_000 }, async (t) => {
-  const { secretShapes } = await import("../dist/learn/secrets.js");
+  const { secretShapes } = await import("../dist/redact/secrets.js");
   // Base64 characters in the run of a Google API key's shape, the bytes they decode to holding no shape.
   const chance = `${PICTURE}AIza${"A".repeat(36)}${PICTURE}`;
   assert.deepEqual(secretShapes(chance), ["Google API key"], "the base64 text reads as a shape");
@@ -261,7 +261,7 @@ test("a claim's MCP does not start without the run's held redactor: it throws, n
 });
 
 test("the gateway itself: a held value in a binary payload at each byte offset (0, 1 and 2 mod 3), in an audio block, and as hex that only the decoded bytes show is \"[redacted]\"; two payloads in one answer each go back to their own block", { timeout: 60_000 }, async (t) => {
-  const { valueLeft } = await import("../dist/learn/secrets.js");
+  const { valueLeft } = await import("../dist/redact/secrets.js");
   const at = (shift) => bytesAround(`${"\u0000".repeat(shift)}${HELD}`);
   const hex = bytesAround(` ${Buffer.from(HELD).toString("hex")} `);
   assert.equal(valueLeft(hex, [HELD], []), false, "the base64 text of the hex form does not show the value: only the bytes it decodes to do");

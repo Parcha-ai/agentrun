@@ -9,7 +9,7 @@
 // modal-client@64880502 (js/src) and Modal's docs.
 import type { App, Image, ModalClient, Sandbox, SandboxCreateParams } from "modal";
 import { boxImageRef } from "./box-image.js";
-import { MODAL } from "./descriptors/modal.js";
+import { MODAL, MODAL_MAX_MEMORY_GIB } from "./descriptors/modal.js";
 import { DEFAULT_CPUS, DEFAULT_MEMORY_MB, WORK } from "./drift.js";
 import { createHash } from "node:crypto";
 import { type HostCall, HostError, type HostFacts, type Machine, type MachineBake, type MachineHost, type MachineProcess, type MachineRequest } from "./host.js";
@@ -54,8 +54,7 @@ export interface ModalProviderOptions extends Omit<HostedOptions, "desktop" | "m
 /** A GPU as the SDK takes it: the type, then :count past one ("T4", "H100:8"). */
 const modalGpu = ({ type, count }: GpuSpec) => (count === 1 ? type : `${type}:${count}`);
 
-/** The SDK's default server (modal-client@64880502:js/src/config.ts:143, which writes https's own port, :443), as
- *  httpsBase hands it to the client. */
+/** The Modal SDK's default API endpoint at revision 64880502. HTTPS uses port 443 when the endpoint omits the port. */
 export const MODAL_DEFAULT_SERVER_URL = "https://api.modal.com";
 
 /** What modalClient gives the SDK's ModalClient: the token, explicitly, so the SDK fills none of it in. */
@@ -175,7 +174,7 @@ const MODAL_TIMEOUTS: Partial<HostedTimeouts> = { requestMs: 60_000, createMs: 6
 
 const isNumber = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
 
-/** The SDK names its errors (js/src/errors.ts); a call that failed on the wire carries a gRPC status code. */
+/** Classify Modal SDK errors by name or, for transport errors, by gRPC status code. */
 function codeOf(error: unknown): ComputerErrorCode {
 	const { name, code } = (error ?? {}) as { name?: unknown; code?: unknown };
 	if (name === "NotFoundError" || code === 5) return "not_found";
@@ -325,7 +324,9 @@ class ModalHost implements MachineHost {
 		if (cpus !== undefined && !(isNumber(cpus) && cpus >= CPU_REQUEST * CPUS_PER_CORE)) {
 			refuse("cpus", `cpus must be a number of CPUs of at least ${CPU_REQUEST * CPUS_PER_CORE}: Modal counts physical cores, 2 CPUs each, and requests ${CPU_REQUEST} of one by default`);
 		}
-		if (memoryMb !== undefined && !(isWhole(memoryMb) && memoryMb > 0)) refuse("memoryMb", "memoryMb must be a whole number of MiB above 0");
+		if (memoryMb !== undefined && !(isWhole(memoryMb) && memoryMb > 0 && memoryMb <= MODAL_MAX_MEMORY_GIB * 1024)) {
+			refuse("memoryMb", `Modal memoryMb must be a whole number of MiB above 0 and at most ${MODAL_MAX_MEMORY_GIB} GiB`);
+		}
 		return refusals;
 	}
 

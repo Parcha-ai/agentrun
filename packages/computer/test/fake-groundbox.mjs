@@ -13,7 +13,8 @@ import { randomBytes } from "node:crypto";
 export const MAX_FRAME_BYTES = 1024 * 1024;
 
 /**
- * A fetch that records each call and answers what route(method, path, body, headers) gives: [status, json]. A route
+ * A fetch that records each call and answers what route(method, path, body, headers) gives: [status, json], or
+ * [status, json, headers] for an answer with headers of its own (a 429's x-ratelimit-reset). A route
  * that answers nothing is a 404 in the API's error shape.
  */
 export function recorder(route) {
@@ -23,8 +24,8 @@ export function recorder(route) {
 		const body = init.body === undefined ? undefined : typeof init.body === "string" ? JSON.parse(init.body) : Buffer.from(init.body);
 		const call = { method: init.method, path: `${pathname}${search}`, body, headers: init.headers };
 		calls.push(call);
-		const [status, json] = (await route(init.method, call.path, body, init.headers)) ?? [404, { error: { code: "not_found", message: "No such route" } }];
-		return new Response(json === undefined ? null : JSON.stringify(json), { status });
+		const [status, json, headers] = (await route(init.method, call.path, body, init.headers)) ?? [404, { error: { code: "not_found", message: "No such route" } }];
+		return new Response(json === undefined ? null : JSON.stringify(json), { status, ...(headers ? { headers } : {}) });
 	};
 	return { calls, fetch };
 }

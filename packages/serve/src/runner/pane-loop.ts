@@ -32,10 +32,12 @@ import type { ModelProxyHooks } from "@parcha/agentrun-kernel/host";
 import { bookRequest, CUT_AT_HOLD, type InFlight, type InputRead, RUNNER_RECORDS, type RunSessions, type SessionRecord, STOPPED_RULE } from "@parcha/agentrun-kernel";
 import { checkRaise, planCapModel, runCap, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { putAgentAttach } from "../agent-attach.js";
+import { warnNoUsage } from "../print.js";
 import { composePaneInstructions, generatedSections, LAYERS_LEAD } from "./pane-instructions.js";
 import { archilProviderSettings, loadArchilSettings, noExecRegionOf } from "../archil-settings.js";
 import { paneMessageRefusal } from "../attach-clis.js";
 import { planBeforeRun, PLAN_PROVIDER } from "../chatgpt-plan.js";
+import { runRevision } from "../default-tools.js";
 import type { RunLaunch } from "../run-launch.js";
 import type { RunPatch } from "../store/store.js";
 import { archilWhereHeld, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
@@ -49,7 +51,7 @@ import { adapterRunGate, capModelOf, claimLiveAt, mcpOriginsOf, mcpReachOf } fro
 import { claimMetering, mcpWhereHeld } from "./mcp-run.js";
 import { mcpNameOf } from "../tool-names.js";
 import { cloneAgentRepo, type PushOptions } from "./agent-repo.js";
-import { claimModelEnv, claimModelKey, claimSecrets, holdRunKey, keyedAtClaim, withoutModelKeys } from "./claim-secrets.js";
+import { claimMcpGateway, claimModelEnv, claimModelKey, claimSecrets, holdRunKey, keyedAtClaim, withoutModelKeys } from "./claim-secrets.js";
 import { activityClock, type ActivityClock } from "./activity-clock.js";
 import { paneActivity } from "./pane-activity.js";
 import type { CodexBox } from "./codex-attach.js";
@@ -57,7 +59,9 @@ import { githubAppAccess } from "./github-app.js";
 import { journalEntries } from "./journal-reader.js";
 import { KINDS, PANE_TURN, toolCalls } from "./journal-kinds.js";
 import { failureOf } from "./failure-of.js";
-import { endedBy, stopEnd, type Claim, type Command, type CommandOutcome, type LoopFactory, type StopReason } from "./loop-contract.js";
+import { GENERATION_WAIT_MS, openRouterGenerationCost } from "./openrouter-generation.js";
+import { endedBy, stopEnd, type Claim, type Command, type CommandOutcome, type LoopFactory } from "./loop-contract.js";
+import { LoopStop } from "./loop/loop-stop.js";
 import { runCostOf } from "./metrics.js";
 import { TOOL_PLANE_ENV } from "../tool-plane.js";
 import { bookedIn, type Ledger, type PaidBooking } from "../paid-calls.js";
@@ -144,9 +148,8 @@ async function paneWorkspace(store: PaneHost["store"], runId: string): Promise<{
 export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
   return (deps) => {
     const redact = mustHold(deps.redact, "A pane");
-    let stopped: StopReason | undefined;
+    const stop = new LoopStop("latest");
     let wake: (() => void) | undefined;
-    let settled: Promise<unknown> | undefined;
     const idleMs = host.paneTimes?.idleMs ?? PANE_IDLE_MS;
     const mirrorMs = host.paneTimes?.mirrorMs ?? MIRROR_MS;
     // A raise of the run's cap, taken by the claim once it has read the run's records (raiseOn); before that, left for it.
@@ -157,8 +160,9 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
         return { refused: paneMessageRefusal(launch.pane) };
       },
       stop: async (reason) => {
-        stopped = reason;
+        stop.move({ type: "stop", reason });
         wake?.();
+        const { settled } = stop.snapshot;
         await settled?.catch(() => undefined);
       },
       start(claim) {
@@ -171,17 +175,19 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
           let sequence = Promise.resolve();
           // `entries` in one commit: all of them or none (a state take's pieces and its files' records, and the words its
           // mirror said of it). The patch and the command taken are the last entry's.
-          const commitEntries = (entries: readonly { readonly kind: string; readonly data: unknown }[], patch?: RunPatch, take?: number) => {
+          const commitEntries = (entries: readonly { readonly kind: string; readonly data: unknown }[], patch?: RunPatch, take?: number, checkActivity?: () => void) => {
             const write = async () => {
+              checkActivity?.();
               const writes: StorageWrite[] = [];
-              if (!rooted && !(await journal.conversation(ROOT, writeCtx))) writes.push({ type: "conversation", value: { id: ROOT } } as StorageWrite);
+              if (!rooted && !(await journal.conversation(ROOT, checkActivity ? ctx : writeCtx))) writes.push({ type: "conversation", value: { id: ROOT } } as StorageWrite);
               let id: Awaited<ReturnType<typeof journal.mintId>> | undefined;
               for (const { kind, data } of entries) {
                 id = await journal.mintId();
                 writes.push({ type: "entry", value: { id, conversationId: ROOT, kind, data } } as StorageWrite);
               }
+              checkActivity?.();
               if (id !== undefined && (patch || take !== undefined)) journal.stage({ effect: id, ...(patch ? { run: patch } : {}), ...(take !== undefined ? { take: [{ command: take, effect: id }] } : {}) });
-              const result = await journal.commit([writes], () => {}, writeCtx);
+              const result = await journal.commit([writes], () => {}, checkActivity ? ctx : writeCtx);
               if (result.kind === "refused" && !result.stored) throw result.refused;
               rooted = true;
             };
@@ -192,7 +198,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
           // Entries of `kind`, each of `datas`, in one commit (commitEntries).
           const appendAll = (kind: string, datas: readonly unknown[], patch?: RunPatch, take?: number) => commitEntries(datas.map((data) => ({ kind, data })), patch, take);
           const append = (kind: string, data: unknown, patch?: RunPatch, take?: number) => appendAll(kind, [data], patch, take);
-          const interrupted = () => deps.signal.aborted || stopped?.kind === "claim-lost" || stopped?.kind === "shutdown";
+          const interrupted = () => deps.signal.aborted || stop.snapshot.reason?.kind === "claim-lost" || stop.snapshot.reason?.kind === "shutdown";
           const previous = await journalEntries(journal, ctx);
           if (previous.some((e) => e.kind === KINDS.end)) return { state: "ended" as const };
           // A stop or a cancel that woke a parked pane ends it here, before a session (and the sandbox its eager connection
@@ -205,8 +211,11 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
           }
           const run = await host.store.runs.get(claim.runId);
           if (!run) throw new Error("The pane's run no longer exists.");
-          const revision = await host.store.agents.revision(run.revisionId);
-          if (!revision) throw new Error("The pane's revision no longer exists.");
+          const stored = await host.store.agents.revision(run.revisionId);
+          if (!stored) throw new Error("The pane's revision no longer exists.");
+          // As the run runs it (default-tools.ts runRevision): its start's own denies (RunCreate tool_settings) over its
+          // agent's tool settings, which the pane's gate reads.
+          const revision = runRevision(stored, launch);
           // What the run booked, this claim's requests added as they are: its spend for the cap and its end. Each added one
           // carries the conversation it is written in (the run's), as bookedSpend pairs a request with its answer by
           // conversation and turn: one without it never answers an earlier claim's request, leaving the spend unknown.
@@ -247,7 +256,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
           // claim drops them at once, since another runner may hold the run now.
           const held = new AbortController();
           const drop = () => held.abort(deps.signal.reason);
-          const cut = () => void (stopped?.kind !== "shutdown" && drop());
+          const cut = () => void (stop.snapshot.reason?.kind !== "shutdown" && drop());
           deps.signal.addEventListener("abort", cut, { once: true });
           if (deps.signal.aborted) cut();
           const holds = new SpecHolds();
@@ -270,7 +279,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
           // growth (what Codex wrote as it stopped) is mirrored under it then, bounded, before the home is deleted, so the
           // next claim restores the thread whole. A lost claim writes nothing more.
           const lastMirror = async (drained: boolean) => {
-            if (stopped?.kind !== "shutdown" || !mirror) return;
+            if (stop.snapshot.reason?.kind !== "shutdown" || !mirror) return;
             writeCtx = withAbortSignal(AbortSignal.timeout(LAST_MIRROR_MS), BACKGROUND_CONTEXT);
             await mirror(drained).catch((error: unknown) => host.log?.(`pane ${claim.runId}: its threads' last growth could not be mirrored at the runner's stop: ${(error as Error)?.message ?? error}`));
           };
@@ -287,6 +296,23 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
           const webEnding = new AbortController();
           const webCalls = new Set<Promise<unknown>>();
           const openPaid = new Map<string, number>();
+          // The session's last sandbox's release while it runs (makeBox): a push waits it out, and so does the claim's end.
+          let boxGoing: Promise<unknown> | undefined;
+          // The bookings of requests a person stopped part way that wait on OpenRouter's record of what each cost (below,
+          // afterRequest). The run's end waits for them as it does for its paid web requests (PAID_SETTLE_MS), then ends
+          // their asking, so each still waiting is booked at the stop's bound before the run's cost is.
+          // Every booking under way is waited for, so none is left out of the run's cost.
+          const stoppedEnding = new AbortController();
+          const bookings = new Set<Promise<unknown>>();
+          const settleStopped = async () => {
+            if (bookings.size > 0) {
+              let timer: ReturnType<typeof setTimeout> | undefined;
+              await Promise.race([Promise.allSettled([...bookings]), new Promise((resolve) => (timer = setTimeout(resolve, PAID_SETTLE_MS)))]);
+              clearTimeout(timer);
+            }
+            stoppedEnding.abort();
+            await Promise.allSettled([...bookings]);
+          };
           const settlePaid = async () => {
             webEnding.abort();
             if (webCalls.size > 0) {
@@ -384,7 +410,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             const claimBox = async (lost?: (words: string) => void) => {
               const again = made++;
               const computer = await host.computerForClaim(
-                { runId: claim.runId, epoch: claim.epoch, claim, agentId: run.agentId, revisionId: run.revisionId, place: launch.place, ...(again ? { again } : {}), ...(deps.incarnation ? { holder: { runner: claim.runner, incarnation: deps.incarnation } } : {}) } as never,
+                { runId: claim.runId, epoch: claim.epoch, claim, agentId: run.agentId, revisionId: run.revisionId, ...(launch.toolSettings ? { toolSettings: launch.toolSettings } : {}), place: launch.place, ...(again ? { again } : {}), ...(deps.incarnation ? { holder: { runner: claim.runner, incarnation: deps.incarnation } } : {}) } as never,
                 host.store,
                 { ...host.computerDeps, mode, noExec, settings: { ...host.computerDeps?.settings, ...archilProviderSettings(archilSettings) }, workspace: ws.workspace, sealKey: host.sealKey, hadComputer: async () => false, startNow: true, signal: held.signal, ...(archil ? { mountDisk: () => archil.disk.id } : {}), ...(archilTakeOver ? { archilTakeOver } : {}), ...(lost ? { onLost: lost } : {}) } as never,
               );
@@ -398,9 +424,13 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // The session's sandbox while it holds one: a push reads the workspace through it (pushFrom). The last one's
             // release while it runs: its mount holds the disk till it ends.
             let liveBox: Awaited<ReturnType<typeof claimBox>>["box"] | undefined;
-            let boxGoing: Promise<unknown> | undefined;
             // A sandbox its provider lost is let go (the session's sharedBox), and the next need makes a new one: its commands
             // come from outside the run's tool calls, where the claim starts none in place of a lost one (lostAware).
+            // A person's stop: the session's stop never waits on its sandbox's release (Archil's takes about 30 s). The
+            // run's end is written first, and the claim waits for the release (boxGoing, in the finally below) before its
+            // holds go and it lets the run go: the release ends once, under the claim's holds, as before. Its time is the
+            // computer's interval, ended at the delete's answer whenever that comes; a crash before then leaves the
+            // interval open for the run's end sweep and the janitor, as any lost runner's computer.
             const makeBox = async (lost: (words: string) => void): Promise<CodexBox> => {
               const { box, release } = await claimBox(lost);
               liveBox = box;
@@ -410,7 +440,9 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                   if (liveBox === box) liveBox = undefined;
                   const going = release();
                   boxGoing = going.catch(() => undefined);
-                  return going;
+                  if (stop.snapshot.reason?.kind !== "command") return going;
+                  going.catch((error: unknown) => host.log?.(`pane ${claim.runId}: the sandbox's release failed: ${(error as Error)?.message ?? String(error)}`));
+                  return Promise.resolve();
                 },
               };
             };
@@ -483,6 +515,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                   githubAppAccess: (store, key, input) => githubAppAccess(store, key, input, { run: claim.runId, ...(host.githubApi ? { api: host.githubApi } : {}), hold: (values) => deps.redact.hold(values), ...(launch.repo !== undefined ? { repo: launch.repo } : {}) }),
                   ...mcpOriginsOf(host),
                   ...(await mcpReachOf(host)),
+                  ...(await claimMcpGateway({ store: host.store, sealKey: host.sealKey, env: host.env }, claim.runId, grants)),
                   say: (words) => host.log?.(`pane ${claim.runId}: ${words}`),
                   ...claimMetering(host, undefined, launch),
                 })
@@ -570,18 +603,29 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // The turn, told to the run's view (PANE_TURN): busy as its work starts, idle once nothing has worked for the
             // settle time. A pane let go mid-turn (parked, its runner lost) said busy last: it starts between turns.
             const settleMs = host.paneTimes?.turnSettleMs ?? PANE_TURN_SETTLE_MS;
+            const superseded = Symbol("pane activity write superseded");
             const turnActivity = paneActivity(
               (previous.findLast((e) => e.kind === PANE_TURN && atRoot(e))?.data as { busy?: unknown } | undefined)?.busy === true,
-              (busy) => append(PANE_TURN, { busy }),
+              (busy, allowed) => commitEntries([{ kind: PANE_TURN, data: { busy } }], undefined, undefined, () => {
+                if (!allowed()) throw superseded;
+              }).catch((error: unknown) => {
+                if (error === superseded) return false as const;
+                throw error;
+              }),
               (busy, error) => host.log?.(`pane ${claim.runId}: its turn's ${busy ? "start" : "end"} could not be written: ${(error as Error)?.message ?? error}`),
+              deps.signal,
             );
             turnActivity.want(false);
-            stopTelling = clock.onWork((working) => {
+            const unwatch = clock.onWork((working) => {
               clearTimeout(settling);
               if (working) return turnActivity.want(true);
               settling = setTimeout(() => turnActivity.want(false), settleMs);
               settling.unref?.();
             });
+            stopTelling = () => {
+              unwatch();
+              turnActivity.close();
+            };
 
             // Each model request judged by the cap's one rule, through the run's booking (runCap, below): its input bound and
             // the output it asks priced at the session's model, beside what the run spent and what its requests in flight
@@ -615,7 +659,10 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             const flying = new Map<number, InFlight>();
             // What each request this claim sent counts at if its client stops it part way, or its answer says no usage, by
             // the tokens it can have streamed (the admission's stoppedUsd), never past its hold.
-            const stoppedPrices = new Map<number, (streamedTokens: number, input?: InputRead) => number>();
+            const stoppedPrices = new Map<number, (streamedTokens: number, input?: InputRead, seenOnly?: boolean) => number>();
+            // What each request is booked at, at most, if it ends with no usage reported (Admission.noUsageUsd: a raised
+            // gateway model's input and its base ceiling's output), by its turn: below its hold, else absent.
+            const noUsages = new Map<number, number>();
             let admitting: Promise<unknown> = Promise.resolve();
             // The pane's paid web requests (a search or a page read through a paid provider) on the run's one ledger, as a
             // headless run's paid tool calls are (adapter-loop.ts): the run booking's paid calls (cap.tools) on the run's
@@ -683,15 +730,18 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                   if (answer && "refuse" in answer) throw Object.assign(new Error(answer.refuse), { ...(answer.code ? { code: answer.code } : {}), ...(answer.figures ? { figures: answer.figures } : {}) });
                   const holdUsd = answer?.holdUsd;
                   const outputTokensMax = answer?.outputTokensMax;
+                  const noUsageUsd = answer?.noUsageUsd !== undefined && holdUsd !== undefined && answer.noUsageUsd < holdUsd ? answer.noUsageUsd : undefined;
                   turn = next;
                   if (answer?.stoppedUsd) stoppedPrices.set(next, answer.stoppedUsd);
+                  if (noUsageUsd !== undefined) noUsages.set(next, noUsageUsd);
                   flying.set(next, { turn: next, model: request.model, ...(request.inputTokensMax !== undefined ? { inputTokensMax: request.inputTokensMax } : {}), ...(outputTokensMax !== undefined ? { outputTokensMax } : {}), ...(holdUsd !== undefined ? { holdUsd } : {}) });
                   clock.work.start();
                   try {
-                    await book(RUNNER_RECORDS.request, { turn: next, model: request.model ?? modelName, aggregate: true, ...(holdUsd !== undefined ? { heldUsd: holdUsd } : {}) });
+                    await book(RUNNER_RECORDS.request, { turn: next, model: request.model ?? modelName, aggregate: true, ...(holdUsd !== undefined ? { heldUsd: holdUsd } : {}), ...(noUsageUsd !== undefined ? { noUsageUsd } : {}) });
                   } catch (error) {
                     flying.delete(next);
                     stoppedPrices.delete(next);
+                    noUsages.delete(next);
                     clock.work.end(Date.now());
                     throw error;
                   }
@@ -701,7 +751,13 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                 admitting = admit.catch(() => undefined);
                 return admit;
               },
-              afterRequest: async (usage, ticket, ended) => {
+              afterRequest: (usage, ticket, ended) => {
+                const booked = bookAfter(usage, ticket, ended);
+                bookings.add(booked);
+                return booked.finally(() => bookings.delete(booked));
+              },
+            };
+            async function bookAfter(...[usage, ticket, ended]: Parameters<ModelProxyHooks["afterRequest"]>): Promise<void> {
                 const at = (ticket as { turn?: number } | undefined)?.turn ?? turn;
                 try {
                   // Booked by the one rule every run's requests take (the kernel's bookRequest), at what the cap held for it:
@@ -710,19 +766,45 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                   // refuse every later request of a capped pane.
                   const held = flying.get(at)?.holdUsd;
                   const stoppedPrice = stoppedPrices.get(at);
-                  const booking = ended ? bookRequest(ended, { ...(held === undefined ? {} : { hold: held }), ...(stoppedPrice ? { stoppedPrice } : {}) }) : undefined;
+                  // One with no usage reported, at most its no-usage figure (noUsages), never past its hold.
+                  const noUsage = noUsages.get(at);
+                  const booking = ended ? bookRequest(ended, { ...(held === undefined ? {} : { hold: held }), ...(stoppedPrice ? { stoppedPrice } : {}), ...(noUsage === undefined ? {} : { noUsage }) }) : undefined;
                   // One request, as a headless run's runner books it (runner.ts): how its proxy priced it, a price table's
                   // (`estimated`) or the provider's own figure with the table's kept beside it (`tableUsd`), so the run's
                   // basis says `reported` when every request carried the provider's figure. Never `aggregate`: that is a
                   // native or SDK task's one booking for the whole task, which every reader takes as an estimate.
-                  await book(RUNNER_RECORDS.turn, { turn: at, usd: usage.usd, usage: { input: usage.input, output: usage.output, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite ?? 0 }, ...(usage.estimated ? { estimated: true } : {}), ...(usage.tableUsd === undefined ? {} : { tableUsd: usage.tableUsd }), ...(booking ? { bookedUsd: booking.usd, rule: booking.rule, ...(booking.atMost ? { atMost: true } : booking.rule === STOPPED_RULE && booking.usd !== null ? { streamed: true } : {}) } : {}) });
+                  // A request a person stopped part way on a model OpenRouter charges for, whose answer's id came (the proxy's
+                  // `stoppedGeneration`): booked at what OpenRouter's record of it says it cost, which is what was charged.
+                  // OpenRouter stops a provider that supports it at the stop and bills what ran (an Esc during Gemini's
+                  // thinking cost a quarter of the bound; one during GPT's reasoning cost nothing). The record comes later,
+                  // so the booking waits for it (GENERATION_WAIT_MS), the request holding its hold on the cap meanwhile;
+                  // one that never comes, or the run's end first, books the stop's bound as before, never $0. A record
+                  // above the bound is booked as it is: it is what OpenRouter charged, and a cap it passes refuses the
+                  // next request for room. Any other route's stop books the bound.
+                  const generation = booking?.rule === STOPPED_RULE ? usage.stoppedGeneration : undefined;
+                  const key = modelEnv.OPENROUTER_API_KEY;
+                  const reported = generation && key && capModel.chargedBy === "openrouter" && !stoppedEnding.signal.aborted
+                    ? await openRouterGenerationCost({ id: generation, key, waitMs: host.paneTimes?.generationWaitMs ?? GENERATION_WAIT_MS, signal: stoppedEnding.signal })
+                    : undefined;
+                  const tokens = { input: usage.input, output: usage.output, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite ?? 0 };
+                  // Booked with no usage reported (no cost of its own, a model request that went out, not a plan's): its
+                  // cap_no_usage line, as a headless run's (print.ts warnNoUsage), so the count is by model and harness.
+                  if (booking && booking.usd !== null && usage.usd === null && reported === undefined && !model.plan && ended?.end !== "nothing") {
+                    warnNoUsage(claim.runId, driver.cli, { type: "request_end", key: "pane", turn: at, noUsage: { model: modelName, bookedUsd: booking.usd, ...(held === undefined ? {} : { heldUsd: held }), rule: booking.rule } });
+                  }
+                  // OpenRouter's figure, the bound kept beside it as a reported figure keeps the table's (`tableUsd`).
+                  if (reported !== undefined && booking) {
+                    await book(RUNNER_RECORDS.turn, { turn: at, usd: reported, usage: tokens, tableUsd: booking.usd, bookedUsd: reported, rule: booking.rule });
+                    return;
+                  }
+                  await book(RUNNER_RECORDS.turn, { turn: at, usd: usage.usd, usage: tokens, ...(usage.estimated ? { estimated: true } : {}), ...(usage.tableUsd === undefined ? {} : { tableUsd: usage.tableUsd }), ...(booking ? { bookedUsd: booking.usd, rule: booking.rule, ...(booking.atMost ? { atMost: true } : booking.rule === STOPPED_RULE && booking.usd !== null ? { streamed: true } : {}) } : {}) });
                 } finally {
                   flying.delete(at);
                   stoppedPrices.delete(at);
+                  noUsages.delete(at);
                   clock.work.end(Date.now());
                 }
-              },
-            };
+            }
 
             const live = await claimLiveAt(host, claim.runId);
             const hand = {
@@ -862,7 +944,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               sessionEnd = why;
               wake?.();
             });
-            while (!stopped && !deps.signal.aborted && sessionEnd === undefined) {
+            while (!stop.snapshot.reason && !deps.signal.aborted && sessionEnd === undefined) {
               // One wait per tick: its abort listener goes with it, whether the timer, a wake or the abort ends it, so a
               // long-lived pane holds one at a time.
               await new Promise<void>((resolve) => {
@@ -883,13 +965,25 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // told why: a person's stop ends the run, anything else leaves it to attach to again.
             // Its turn is told no more: the session's end, parked or stopped, is the run's state now.
             quietTurn();
+            const { reason: stopped } = stop.snapshot;
             await session.stop(stopped?.kind === "command" ? RUN_ENDED : SESSION_GONE);
             session = undefined;
             if (interrupted()) return (await lastMirror(true), { state: "interrupted" as const });
+            // Its CLI ended with nobody stopping it while its runner closes, or as it begins to (RUN_GONE_CLOSE_WAIT_MS): a
+            // machine's stop that signalled every process at once (Ctrl+C on the terminal a server runs in, a systemd stop),
+            // the CLI's end heard first. Handed back as a run whose process is gone then is (runner.ts closesUnder), its
+            // files mirrored first, for the next claim to resume; never failed for the machine's stop. A person's stop wins,
+            // one that lands in that wait too (closesUnder answers no): the pane ends stopped below.
+            if (sessionEnd !== undefined && !stop.snapshot.reason && (await deps.closesUnder?.())) {
+              await mirror(true).catch((error: unknown) => host.log?.(`pane ${claim.runId}: its session files could not be mirrored at the runner's stop: ${(error as Error)?.message ?? error}`));
+              return { state: "interrupted" as const };
+            }
             await mirror(true);
+            await settleStopped();
             await settlePaid();
             const patch = { costUsd: spend() };
-            if (stopped?.kind === "command") {
+            if (stop.snapshot.reason?.kind === "command") {
+              const { reason: stopped } = stop.snapshot;
               const end = paneEnd(stopped.cancel);
               await append(KINDS.end, end, { ...end, ...patch }, stopped.commandId);
               return { state: "stopped" as const };
@@ -910,9 +1004,11 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             const drained = await (session ? session.stop().then(() => true, () => false) : Promise.resolve(true));
             if (interrupted()) return (await lastMirror(drained), { state: "interrupted" as const });
             await mirror?.(drained).catch(() => undefined);
+            await settleStopped().catch(() => undefined);
             await settlePaid().catch(() => undefined);
             const message = redact(error instanceof Error ? error.message : String(error));
-            if (stopped?.kind === "command") {
+            if (stop.snapshot.reason?.kind === "command") {
+              const { reason: stopped } = stop.snapshot;
               const end = paneEnd(stopped.cancel);
               await append(KINDS.end, end, { ...end, costUsd: spend() }, stopped.commandId);
               return { state: "stopped" as const };
@@ -924,12 +1020,16 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             await append(KINDS.end, { state: "failed", error: message, cause }, { state: "failed", outcome: null, summary: message, costUsd: spend() });
             return { state: "failed" as const, error: { code: "pane_failed", message, cause } };
           } finally {
-            // The session has stopped (its sandbox let go) on every way here. The holds let go in their order (the Archil
-            // revoke, the Workspace's end sweeping its spill folder, the keys last), and only then is the rest dropped.
+            // The session has stopped on every way here, and its sandbox is let go: a person's stop's release, which the
+            // run's end did not wait on (makeBox), is waited out now. The holds let go in their order (the Archil revoke,
+            // the Workspace's end sweeping its spill folder, the keys last), and only then is the rest dropped.
+            await boxGoing;
             deps.signal.removeEventListener("abort", cut);
             // A claim lost or a runner's stop: the web calls under way stop too. What they leave open, the next claim books
             // cut at its hold as it opens the paid-tools session.
             webEnding.abort();
+            // A stopped request's booking still asking OpenRouter (a claim lost, a runner's stop) is booked at its bound now.
+            stoppedEnding.abort();
             await paneMcp?.close().catch(() => undefined);
             await paidHarness?.close(ctx).catch(() => undefined);
             // The claim's MCP is the loop's to let go (SpecHolds.release leaves it): its credentials dropped, a GitHub App
@@ -941,7 +1041,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
           }
         };
         const running = work();
-        settled = running;
+        stop.move({ type: "attach", settled: running });
         return running;
       },
     };
@@ -1009,17 +1109,24 @@ export async function mirrorThreads(home: string, sizes: Map<string, number>, pu
   for (const at of found) {
     const path = relative(root, at).split(sep).join("/");
     if (!safePath(path) || (keep && !keep(path))) continue;
-    // One read a file, at most MIRROR_READ_MAX, at a tick: the CLI is live and may write a file in place for as long as
-    // it likes, so a tick that read on until a file was whole could last as long, its loop's checks (a stop, the idle
-    // limit) waiting on it. With `drain`, the mirrors after the CLI's session stopped (nothing writes any more) read on,
+    // One read a file, at most MIRROR_READ_MAX (two, up to MIRROR_LINE_MAX, for one line longer than that), at a tick:
+    // the CLI is live and may write a file in place for as long as it likes, so a tick that read on until a file was
+    // whole could last as long, its loop's checks (a stop, the idle limit) waiting on it. With `drain`, the mirrors after the CLI's session stopped (nothing writes any more) read on,
     // read by read, to the last whole line, so the last mirror before the home goes leaves nothing behind.
     for (;;) {
       const from = sizes.get(path) ?? 0;
-      const grown = await ownGrowth(at, from);
+      let grown = await ownGrowth(at, from);
       if (!grown) break;
-      // Up to its last whole line; a read that reached MIRROR_READ_MAX with no line's end in it (one line longer than a
-      // read) up to its last character's start instead, so the line goes in pieces, joined again by restoreThreads.
-      const end = grown.lastIndexOf(0x0a) + 1 || (grown.length === MIRROR_READ_MAX ? charStart(grown) : 0);
+      // Up to its last whole line. A read that reached MIRROR_READ_MAX with no line's end in it (one line longer than a
+      // read) is read again up to MIRROR_LINE_MAX, so the line goes whole, in one piece: the journal's carried cut reads a
+      // rollout piece line by line (redact.ts rolloutCut), and half a line is no JSON it can cut as a record, so a half it
+      // answered whole came back as "[redacted]" with the rest of the line glued on, a line no CLI could read. A line
+      // longer still goes up to its last character's start, in pieces, joined again by restoreThreads.
+      let end = grown.lastIndexOf(0x0a) + 1;
+      if (!end && grown.length === MIRROR_READ_MAX) {
+        grown = (await ownGrowth(at, from, PROC_FD, MIRROR_LINE_MAX)) ?? grown;
+        end = grown.lastIndexOf(0x0a) + 1 || (grown.length === MIRROR_LINE_MAX ? charStart(grown) : 0);
+      }
       if (end === 0) break;
       await put(path, grown.subarray(0, end).toString("utf8"));
       sizes.set(path, from + end);
@@ -1032,6 +1139,10 @@ export async function mirrorThreads(home: string, sizes: Map<string, number>, pu
  *  that drains (after the CLI's session stopped). */
 const MIRROR_READ_MAX = 16 * 1024 * 1024;
 
+/** The longest line a mirror reads whole, in one piece (one read again past MIRROR_READ_MAX); a longer one goes in
+ *  pieces. As long as the carried cut's whole-text bound (secret-cut.ts SCRUB_MAX_CHARS), in bytes. */
+const MIRROR_LINE_MAX = 32 * 1024 * 1024;
+
 /** Where the last UTF-8 character in `bytes` starts (the index of its last byte that continues none). */
 const charStart = (bytes: Buffer): number => {
   let at = bytes.length - 1;
@@ -1043,14 +1154,14 @@ const charStart = (bytes: Buffer): number => {
  *  /proc keeps this check, which then reads nothing. */
 const PROC_FD = process.platform !== "darwin";
 
-/** A thread file's bytes past `from` (up to MIRROR_READ_MAX), read from a handle that is the file at `at` itself: opened
+/** A thread file's bytes past `from` (up to `max`, MIRROR_READ_MAX unless a mirror reads one long line whole), read from a handle that is the file at `at` itself: opened
  *  without following a link (or waiting on a pipe), a regular file with no other name, its path `at` exactly. Where the
  *  host names a handle's path (`procFd`), that path must be `at`; elsewhere (macOS), `at` must be its own real path (no
  *  link above it) and the file there the handle's own, by device and inode: with no other name, a file a link led the
  *  open to elsewhere is never the one at `at`. The macOS check doesn't hold against a folder above `at` swapped for a
  *  link while it reads (the open can go through the link while the checks after it see the real folder); it runs only on macOS,
  *  where a pane has no jail. */
-export async function ownGrowth(at: string, from: number, procFd = PROC_FD): Promise<Buffer | undefined> {
+export async function ownGrowth(at: string, from: number, procFd = PROC_FD, max = MIRROR_READ_MAX): Promise<Buffer | undefined> {
   const file = await open(at, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(() => undefined);
   if (!file) return undefined;
   try {
@@ -1063,7 +1174,7 @@ export async function ownGrowth(at: string, from: number, procFd = PROC_FD): Pro
       const there = await lstat(at).catch(() => undefined);
       if (!there || there.dev !== held.dev || there.ino !== held.ino) return undefined;
     }
-    const grown = Buffer.alloc(Math.min(held.size - from, MIRROR_READ_MAX));
+    const grown = Buffer.alloc(Math.min(held.size - from, max));
     const { bytesRead } = await file.read(grown, 0, grown.length, from);
     return grown.subarray(0, bytesRead);
   } finally {

@@ -8,8 +8,10 @@ import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, rmS
 import { basename, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as wait } from "node:timers/promises";
+import { stoppedByPerson } from "../store.js";
 import { browserHoldKey } from "../../browser-hold.js";
 import { waitEndedKey } from "../../browser-wait-ended.js";
+import { commandMove, remoteCommandOf } from "../../native/remote-command-state.js";
 import { backfillNativeCommandOwners, nativeCommandOwner, NATIVE_COMMAND_PREFIX, validConnectorId } from '../native-command-owner.js';
 import { channelsOver } from "../channel-outbox.js";
 import { watchCommandsAt, wakeCommands } from "../command-wake.js";
@@ -53,7 +55,8 @@ import { inMemory } from "./memory.js";
 import { prepareUpgradeSnapshot } from "./upgrade-snapshot.js";
 import { dropAgentLearning, dropRunLearning, learningRows } from "./learning-rows.js";
 import { Connection, DEFAULT_BUSY_TIMEOUT_MS, type SqliteExecutor, type SqliteValue, type Statement, type StoreConnection, type Tx } from "./connection.js";
-import { applyRunPatch, BY_HAND_BEFORE, EXACT_COST_USD, ledgerPasses, NOT_A_LEARNING_RUN, recordLedger, refuseLeftovers, REOPEN_SET, reopenableWhere, RUN_COLUMNS, runOf, SIGN_IN_HANDED_LOCK, type RunRecord } from "./run-patch.js";
+import { activeRun, costAgentic, costPersonStop, liveRun, NOT_A_LEARNING_RUN, NOT_A_SHADOW_RUN } from "../run-life-sql.js";
+import { applyRunPatch, BY_HAND_BEFORE, EXACT_COST_USD, ledgerPasses, recordLedger, refuseLeftovers, REOPEN_SET, reopenableWhere, RUN_COLUMNS, runOf, SIGN_IN_HANDED_LOCK, type RunRecord } from "./run-patch.js";
 import { launchDiskOf, readableJson,readLaunch, readLearningStarts, readSeededBefore, readUsageMetadata, writeLaunch, writeLaunchLearning, writeRecensus, writeLaunchSealed } from "./run-launch.js";
 import { canonical } from "../agent-body.js";
 import { mcpRecordKeys } from "../mcp-record-keys.js";
@@ -127,9 +130,6 @@ type TriggerRecord = {
   catchup_window_s: number | null; failures_in_a_row: number; disabled: string | null; max_active_runs: number | null; created_at: number; updated_at: number;
   template_id: string | null;
 };
-/** No audit's shadow run (learn/audit.ts SHADOW_PREFIX "audit."): the prefix compared as it is, which LIKE does not on
- *  SQLite (it folds case). */
-const NOT_A_SHADOW_RUN = "substr(runs.id, 1, 6) <> 'audit.'";
 /** A runs list's `model` (ListedFilter.model, `provider/model`) as SQL taking the model as its one `?`: the runs that sent at
  *  least one request to it, a key of the requests their metrics count per model (metrics.models), exactly (no prefix, no case
  *  folding). A run with no metrics yet sent none. */
@@ -1882,6 +1882,7 @@ class SqliteStore implements Store {
           // The run, its origin and its launch, in the same transaction as the agent and the revision.
           const row = await tx.get<RunRecord>(insert, run.id, mapped.id, revisionId, labelsColumn(run.labels), launchDiskOf(launch), at);
           if (run.fetchGroup !== undefined) await tx.run("UPDATE runs SET fetch_group = ? WHERE id = ?", run.fetchGroup, run.id);
+          if (run.workspace !== undefined) await tx.run("UPDATE runs SET workspace = ? WHERE id = ?", run.workspace, run.id);
           if (run.origin) await tx.run("INSERT INTO run_origins (key, run_id, fingerprint, created_at) VALUES (?, ?, ?, ?)", run.origin.key, run.id, run.origin.fingerprint ?? null, at);
           await writeLaunch(tx, run.id, launch, at);
           return runOf(row!);
@@ -1968,7 +1969,7 @@ class SqliteStore implements Store {
         if (scope !== undefined) {
           where.push("imported_from IS NULL");
           where.push(scope === "active"
-            ? `(state IN ('queued', 'running', 'parked') OR (state = 'stopped' AND outcome = 'stopped' AND ${NOT_A_LEARNING_RUN} AND ${NOT_A_SHADOW_RUN} AND EXISTS (SELECT 1 FROM revisions WHERE revisions.id = runs.revision_id AND revisions.kind = 'agentic')))`
+            ? activeRun
             : "((state = 'ended' AND outcome = 'escalated') OR state = 'failed') AND archived_at IS NULL AND NOT EXISTS (SELECT 1 FROM agents WHERE agents.id = runs.agent_id AND agents.archived_at IS NOT NULL)");
         }
         if (before !== undefined) {
@@ -2070,8 +2071,7 @@ class SqliteStore implements Store {
       },
       counts: async (agentId) => {
         const [row] = await db.all<{ count: number; live: number | null }>(
-          `SELECT COUNT(*) AS count, SUM(CASE WHEN runs.state IN ('queued', 'running', 'parked')
-               OR (runs.state = 'stopped' AND runs.outcome = 'stopped' AND runs.imported_from IS NULL AND revisions.kind = 'agentic') THEN 1 ELSE 0 END) AS live
+          `SELECT COUNT(*) AS count, SUM(CASE WHEN ${liveRun} THEN 1 ELSE 0 END) AS live
              FROM runs JOIN revisions ON revisions.id = runs.revision_id
              WHERE runs.agent_id = ? AND ${NOT_A_SHADOW_RUN} AND runs.${NOT_A_LEARNING_RUN} AND runs.purged_at IS NULL`,
           agentId,
@@ -2164,7 +2164,6 @@ class SqliteStore implements Store {
       // The journal is asked of one run at a time, never in the list's own statement: a statement over every such run's
       // journal grows with the store until no bound lets it answer. A record is parsed only when its text names the kind.
       costUnknown: async ({ limit, after, stopped = () => false }) => {
-        const agentic = "COALESCE((SELECT kind FROM revisions WHERE revisions.id = runs.revision_id), 'agentic') = 'agentic'";
         const booked = async (runId: string): Promise<boolean> => (await db.get(
           `SELECT 1 AS booked FROM ${PI_TABLE.entries} AS entry WHERE entry.run_id = ?
             AND CASE WHEN entry.record LIKE ? THEN ${d.jsonText(readableJson(d, "entry.record"), ["kind"])} = ? ELSE FALSE END LIMIT 1`,
@@ -2174,8 +2173,8 @@ class SqliteStore implements Store {
         for (let from = after; ; ) {
           const rows = await db.all<{ id: string }>(
             `SELECT id FROM runs WHERE ${COST_UNKNOWN}
-              AND NOT (state = 'stopped' AND COALESCE(outcome, '') = 'stopped' AND ${agentic})
-              AND NOT (${agentic} AND EXISTS (SELECT 1 FROM run_launch WHERE run_launch.run_id = runs.id AND ${d.jsonText(readableJson(d, "run_launch.body"), ["native"])} IS NOT NULL))
+              AND NOT (${costPersonStop})
+              AND NOT (${costAgentic} AND EXISTS (SELECT 1 FROM run_launch WHERE run_launch.run_id = runs.id AND ${d.jsonText(readableJson(d, "run_launch.body"), ["native"])} IS NOT NULL))
               ${from === undefined ? "" : "AND id > ? "}ORDER BY id LIMIT ?`,
             ...(from === undefined ? [] : [from]), limit,
           );
@@ -2814,6 +2813,64 @@ class SqliteStore implements Store {
         await tx.run(PUT_SETTING, key, encoded, owner, now());
         return true;
       }),
+      browserHoldText: async (runId) =>
+        (await db.get<{ value: string }>("SELECT value FROM settings WHERE key = ?", browserHoldKey(runId)))?.value,
+      moveBrowserHold: async (runId, change) => {
+        const key = browserHoldKey(runId);
+        if (change.kind === "clear") {
+          const [result] = await db.write([{ sql: "DELETE FROM settings WHERE key = ? AND value = ?", params: [key, change.expected] }]);
+          return result!.changes === 1;
+        }
+        if (change.claim.runId !== runId) return false;
+        // Take the run lock before writing its setting, in the same order as purge.
+        return db.transaction(async (tx) => {
+          const at = await underClaim(tx, change.claim, now).catch((error: unknown) => {
+            if (error instanceof Fenced) return undefined;
+            throw error;
+          });
+          if (at === undefined) return false;
+          if (change.expected === undefined) return await tx.runCounted(
+            "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT (key) DO NOTHING", key, change.value, at,
+          ) === 1;
+          return await tx.runCounted(
+            "UPDATE settings SET value = ?, updated_at = ? WHERE key = ? AND value = ?", change.value, at, key, change.expected,
+          ) === 1;
+        });
+      },
+      browserWaitText: async (runId) =>
+        (await db.get<{ value: string }>("SELECT value FROM settings WHERE key = ?", waitEndedKey(runId)))?.value,
+      moveBrowserWait: async (runId, change) => {
+        const key = waitEndedKey(runId);
+        if (change.kind === "clear") {
+          const [result] = await db.write([{ sql: "DELETE FROM settings WHERE key = ? AND value = ?", params: [key, change.expected] }]);
+          return result!.changes === 1;
+        }
+        return db.transaction(async (tx) => {
+          if (change.kind === "screen") {
+            // A reopen's non-key update must wait for this read and delete.
+            const row = await tx.get<Pick<RunRow, "state" | "outcome"> & { imported_from: string | null; kind: string }>(
+              `SELECT state, outcome, imported_from, COALESCE((SELECT kind FROM revisions WHERE id = runs.revision_id), 'agentic') AS kind
+               FROM runs WHERE id = ? AND purged_at IS NULL${d.claimOneLock}`, runId,
+            );
+            if (!row) return false;
+            const final = row.state === "ended" || row.state === "failed" || (row.state === "stopped" &&
+              !stoppedByPerson({ state: row.state, outcome: row.outcome, importedFrom: row.imported_from === null ? null : JSON.parse(row.imported_from) }, row.kind));
+            // The API also reads cancelled from the request while the runner is still cutting the turn.
+            if (!final && !await tx.get("SELECT 1 FROM commands WHERE run_id = ? AND kind = 'cancel' AND refused IS NULL LIMIT 1", runId)) return false;
+            return await tx.runCounted("DELETE FROM settings WHERE key = ? AND value = ?", key, change.expected) === 1;
+          }
+          if (change.claim.runId !== runId) return false;
+          const at = await underClaim(tx, change.claim, now).catch((error: unknown) => {
+            if (error instanceof Fenced) return undefined;
+            throw error;
+          });
+          if (at === undefined) return false;
+          if (change.expected === undefined) return await tx.runCounted(
+            "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT (key) DO NOTHING", key, change.value, at,
+          ) === 1;
+          return await tx.runCounted("UPDATE settings SET value = ?, updated_at = ? WHERE key = ? AND value = ?", change.value, at, key, change.expected) === 1;
+        });
+      },
       putIfAbsent: async (key, value, capacity, claim) => {
         const encoded=json(value);
         if (capacity !== undefined) {
@@ -2898,6 +2955,28 @@ class SqliteStore implements Store {
           return added === 1 ? "admitted" : "collision";
         });
       },
+      move: async (connectorId, commandId, event) => {
+        if (!validConnectorId(connectorId) || !validConnectorId(commandId)) return { kind: "missing" };
+        const key = NATIVE_COMMAND_PREFIX + commandId;
+        return db.transaction(async (tx) => {
+          const row = await tx.get<{ value: string }>(`SELECT value FROM settings WHERE key = ?${d.claimOneLock}`, key);
+          if (!row) return { kind: "missing" };
+          const command = remoteCommandOf(JSON.parse(row.value), connectorId, commandId);
+          if (!command) return { kind: "missing" };
+          const at = now();
+          const move = commandMove(command, event, at);
+          if (move.kind === "delete") {
+            await tx.runCounted("DELETE FROM settings WHERE key = ? AND value = ?", key, row.value);
+            return { kind: "none" };
+          }
+          if (move.kind !== "save") return move;
+          const count = await tx.runCounted(
+            "UPDATE settings SET value = ?, connector_id = ?, updated_at = ? WHERE key = ? AND value = ?",
+            json(move.next), connectorId, at, key, row.value,
+          );
+          return count === 1 ? move.reply : { kind: "busy" };
+        });
+      },
     };
 
     this.sealedKeys = {
@@ -2951,6 +3030,18 @@ class SqliteStore implements Store {
       remove: async (provider, sessionId) => {
         await db.write([{ sql: "DELETE FROM computer_ledger WHERE provider = ? AND session_id = ?", params: [provider, sessionId] }]);
       },
+      consume: (provider, was, into) => db.transaction(async (tx) => {
+        const taken = await tx.all<{ session_id: string }>(
+          "DELETE FROM computer_ledger WHERE provider = ? AND session_id = ? AND labels = ? AND detail = ? RETURNING session_id",
+          provider, was.sessionId, JSON.stringify(was.labels), JSON.stringify(was.detail),
+        );
+        if (taken.length === 0) return false;
+        if (into && into.sessionId !== was.sessionId) await tx.run(
+          "INSERT INTO computer_ledger (provider, session_id, labels, detail, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (provider, session_id) DO NOTHING",
+          provider, into.sessionId, JSON.stringify(into.labels), JSON.stringify(into.detail), now(),
+        );
+        return true;
+      }),
       // The row is compared as the JSON text put wrote: a row read and parsed gives the same text back, its keys in order.
       swap: async (provider, sessionId, was, labels, detail) => {
         const [result] = await db.write([{

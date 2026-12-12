@@ -8,11 +8,13 @@
 // The claim is the one fence for a run: claim() moves the run's epoch up by one, and every write a runner makes for the
 // run (its row, its journal commits, a command taken) carries the epoch it holds. A write under a lower epoch than the
 // run's is refused (Fenced) and writes nothing.
+import type { CommandEvent, CommandReply } from "../native/remote-command-state.js";
 import type { Context } from "@earendil-works/chord/context";
 import type { Storage, StorageWrite } from "@earendil-works/pi-durable";
 import type { Source } from "@parcha/agentrun-import";
 import type { JournalPage } from "./journal/storage.js";
 import type { MonidPinBody } from "./agent-body.js";
+import { decodeRunLife } from "./run-life.js";
 import { FINAL_RUN_STATES, type FinalRunState } from "./run-states.js";
 import type { LedgerRow, SpendRow } from "../learn/ledger.js";
 import type { PauseRequest } from "../run-pause-state.js";
@@ -313,7 +315,7 @@ export interface RunListing {
 }
 
 export function stoppedByPerson(run: Pick<RunRow, "state" | "outcome" | "importedFrom">, kind: string): boolean {
-  return run.state === "stopped" && run.outcome === "stopped" && kind === "agentic" && run.importedFrom === null;
+  return decodeRunLife(run, kind).tag === "idle";
 }
 
 /** The harness an imported run came from. */
@@ -1356,11 +1358,13 @@ export interface Runs {
    *  whose first use this is) and the revision (one per `version`, made current on its first use) are written or read, then
    *  the run, its origin and its launch. Idempotent — a later run under the same (`ref`, `version`) reuses that revision and
    *  changes nothing; a different body under an existing version is refused (ExternalBodyConflict), nothing written. The
-   *  revision's `note` is kept by its first use, as an edit's note is; it is not part of its body. */
+   *  revision's `note` is kept by its first use, as an edit's note is; it is not part of its body. `run.workspace`: the
+   *  run's own workspace (a computer held with no agent, started in one: runs-over-store.ts StartOptions.workspace),
+   *  written with it; absent, none, and the run is its agent's. */
   createInline(input: {
     agent: { id: string; name: string; description?: string | null; ref: string };
     revision: { id: string; version: string; kind: string; body: unknown; skills?: unknown; note?: string; mcpPin?: unknown; monidPin?: MonidPinBody };
-    run: { id: string; origin?: RunOrigin; labels?: RunLabels; fetchGroup?: string };
+    run: { id: string; origin?: RunOrigin; labels?: RunLabels; fetchGroup?: string; workspace?: string };
     launch: RunLaunchInput;
   }): Promise<RunRow>;
   get(id: string): Promise<RunRow | undefined>;
@@ -1805,6 +1809,14 @@ export interface Settings {
   /** Sole writer of the agent's computer record. Compare the hold's exact bytes before publishing, replacing or
    *  removing it. A replace or removal also compares the exact record bytes supplied by the reader. */
   moveAgentComputerRecord(agentId: string, expectedHold: string, change: AgentComputerRecordChange): Promise<boolean>;
+  /** Exact stored JSON of a run's browser take. The text can predate the current writer. */
+  browserHoldText(runId: string): Promise<string | undefined>;
+  /** Compares the exact text (or absence) of a run's browser take before writing. Publishing needs a live claim. */
+  moveBrowserHold(runId: string, change: BrowserHoldChange): Promise<boolean>;
+  /** Exact stored JSON of a run's ended browser wait, including legacy spellings. */
+  browserWaitText(runId: string): Promise<string | undefined>;
+  /** Mark under the live claim, or clear the exact text. Screen cleanup also checks the current run state. */
+  moveBrowserWait(runId: string, change: BrowserWaitChange): Promise<boolean>;
   /** Saves `value` under `key` only when the key has no row yet; the value saved after (this one, or the one there before).
    *  With `capacity`, count and insert share a namespace lock and transaction across store handles. Every raw key under
    *  the exact prefix counts, without decoding values. An existing key wins even at capacity; undefined means a new key
@@ -1826,6 +1838,15 @@ export interface Settings {
   /** Settings by key, optionally selecting a namespace and native connector owner before values are read. */
   all(filter?: { readonly prefix: string; readonly connectorId?: string }): Promise<SettingRow[]>;
 }
+
+export type BrowserHoldChange =
+  | { readonly kind: "publish"; readonly claim: Claim; readonly expected: string | undefined; readonly value: string }
+  | { readonly kind: "clear"; readonly expected: string };
+
+export type BrowserWaitChange =
+  | { readonly kind: "mark"; readonly claim: Claim; readonly expected: string | undefined; readonly value: string }
+  | { readonly kind: "clear"; readonly expected: string }
+  | { readonly kind: "screen"; readonly expected: string };
 
 /** A sealed key as a row (store schema `sealed_keys`): its name and the bytes the server sealed (store/seal.ts, AAD
  *  sealed_keys|<name>|sealed), which the store never opens. */
@@ -1967,6 +1988,8 @@ export interface ComputerOwedRow {
 
 /** The labels of the sessions a provider runs with none of its own (a phone provider's), so its list, an attach by
  *  labels and the janitor outlive a restart. */
+type ComputerLedgerEntry = Pick<ComputerLedgerRow, "sessionId" | "labels" | "detail">;
+
 export interface ComputerLedger {
   /** Saves `labels` and `detail` for `provider`'s session `sessionId`, inserted or replaced in place. */
   put(provider: string, sessionId: string, labels: Readonly<Record<string, string>>, detail: Readonly<Record<string, unknown>>): Promise<void>;
@@ -1979,6 +2002,8 @@ export interface ComputerLedger {
   list(provider: string): Promise<ComputerLedgerRow[]>;
   /** The session's row goes. */
   remove(provider: string, sessionId: string): Promise<void>;
+  /** Consumes an exact row and optionally claims its replacement ID, in one transaction. Keeps an existing target. */
+  consume(provider: string, was: ComputerLedgerEntry, into?: ComputerLedgerEntry): Promise<boolean>;
   /** Replaces the session's `labels` and `detail` only while its row still holds `was`'s, in one statement (a
    *  compare-and-set, so two writers that read one row never both write it): true when it was replaced; false, with
    *  nothing written, when the row changed since or is gone. */
@@ -2399,6 +2424,8 @@ export type SecureRewriteOptions = { readonly vacuum?: boolean };
 export interface NativeCommands {
   /** Count this connector's pending commands and insert the queued command in one transaction. */
   admit(command: { readonly command_id: string; readonly connector_id: string; readonly state: "queued" }): Promise<"admitted" | "full" | "collision">;
+  /** Decide a command transition while the command's row is locked. */
+  move(connectorId: string, commandId: string, event: CommandEvent): Promise<CommandReply>;
 }
 
 export interface Store {

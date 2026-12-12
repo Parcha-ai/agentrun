@@ -108,7 +108,7 @@ export function personHands(options: {
   waitEnded?(at: number, why: string): void;
   /** A take of session `tag` went live (`on`, at `at` ms) or ended, however it ended: for the run read's
    *  `computer.state` (browser-hold.ts). Never throws out. */
-  held?(tag: string, on: boolean, at: number): void;
+  held?(tag: string, on: boolean, at: number, take: number): void;
   holdMs?: number;
   pollMs?: number;
   /** For tests: the timer functions the person's time is held again by. */
@@ -132,6 +132,10 @@ export function personHands(options: {
    *  entry whoever writes it (a person's hand-back row the runner applies, this process's give or expiry). Without it,
    *  the answer is written through `note` after a read. */
   answer?(id: string, data: Record<string, string>): Promise<Answer>;
+  /** Set where no person can answer a hand-over (an API-only server: browser-no-person.ts), in the words the agent is told
+   *  why: every ask is refused at once, nothing held. An ask an earlier process of the run made that has no answer yet is
+   *  answered expired in the journal with these words, so it neither waits nor stands as the run's pending ask. */
+  noPerson?: string;
 }) {
   const holdMs = options.holdMs ?? PERSON_HOLD_MS;
   const timers = options.timers ?? { set: (run: () => void, ms: number) => setTimeout(run, ms).unref(), clear: (handle: unknown) => clearTimeout(handle as NodeJS.Timeout) };
@@ -142,6 +146,7 @@ export function personHands(options: {
   let poll: NodeJS.Timeout | undefined;
   /** The run's process let go (close): every hold that comes back after it is dropped, and nothing new is held. */
   let closed = false;
+  let takes = 0;
   const CLOSED = { refused: "the run's process is letting go of the browser" };
   const note = (kind: string, data: Record<string, string | number>): Promise<void> => options.note(kind, data).catch(() => undefined);
   /** Each ask as the journal has it (its waiting entry), once read or made here: an ask never changes. */
@@ -419,6 +424,14 @@ export function personHands(options: {
     const ask = adopt(id);
     if (ask && Date.now() >= ask.expiresAt) await answerInJournal(id, ask.tag, "expired", new Date(ask.expiresAt).toISOString());
   };
+  /** Where no person can answer (`noPerson`): ask `id`, if the journal holds it with no answer, answered expired now with
+   *  `words`, never taken up (no hold, no wait). The answer that stands, if the journal holds the ask. */
+  const unanswerable = async (id: string, words: string): Promise<Answer | undefined> => {
+    const ask = await recall(id);
+    if (!ask) return undefined;
+    if (!(await readJournal(id))) await answerInJournal(id, ask.tag, "expired", new Date(now()).toISOString(), words);
+    return readJournal(id);
+  };
   const watch = () => {
     poll ??= setInterval(() => { for (const id of [...open.keys()]) void refresh(id).then(() => settle(id), () => undefined); }, options.pollMs ?? 500);
     poll.unref();
@@ -431,14 +444,14 @@ export function personHands(options: {
       const refused = await acquire(tag, TAKE_USER, "taking over the browser", false);
       if (refused) return refused;
       let ended = false;
-      let live = false;
+      let take: number | undefined;
       return {
         // The row is the hold's going live (a take while the agent's call runs goes live once it returns).
         started: () => {
-          if (ended || live) return;
-          live = true;
+          if (ended || take !== undefined) return;
+          take = ++takes;
           const at = now();
-          options.held?.(tag, true, at);
+          options.held?.(tag, true, at, take);
           void note(HOST_PHASE, { summary: TAKEN, at });
         },
         // No hold started after all: what was held for it goes, and no row was written for it.
@@ -454,8 +467,8 @@ export function personHands(options: {
           release(tag, TAKE_USER);
           // Ended before it went live (the agent's call still running): the person never had the browser, and no row says
           // they took it, so none says how it came back. An answered ask writes its own row.
-          if (!live) return Promise.resolve();
-          options.held?.(tag, false, now());
+          if (take === undefined) return Promise.resolve();
+          options.held?.(tag, false, now(), take);
           // Handed back by the person (the viewer's Hand back): their word that they are done, so the agent's open ask on
           // this session is answered done, as the hand-back route would answer it (first answer wins). Never on any other
           // end (cap, idle, away, released, answered): the person did not say they were done. The answer's own row
@@ -478,6 +491,10 @@ export function personHands(options: {
       async request(ask: { requestId: string; sessionTag: string; instruction: string; completionCondition: string }): Promise<{ interactionId: string } | { refused: string }> {
         if (!TAG.test(ask.sessionTag)) return { refused: "the session's tag is not one this server takes" };
         const id = askIdOf(ask.sessionTag, ask.requestId);
+        if (options.noPerson !== undefined) {
+          await unanswerable(id, options.noPerson);
+          return { refused: options.noPerson };
+        }
         if (settled.has(id) || open.has(id)) return { interactionId: id };
         // An ask an earlier process of this run made (its waiting entry is in the journal): waited on again, its time no
         // longer held (that process is gone).
@@ -511,6 +528,10 @@ export function personHands(options: {
         // An id of no shape this build makes (an earlier build's, named by the request id alone) names no ask here: gone, so
         // the agent's wait ends (it may ask again), never polled forever or matched to another session's record.
         if (!ID.test(interactionId)) return "expired";
+        if (options.noPerson !== undefined) {
+          const written = await unanswerable(interactionId, options.noPerson);
+          return { outcome: written?.outcome ?? "expired", reason: written?.reason ?? options.noPerson };
+        }
         await recall(interactionId);
         await refresh(interactionId);
         const answered = settle(interactionId) || "pending";

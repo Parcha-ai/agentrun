@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { FAUX_ENV } from "../dist/model.js";
-import { chargeOf, CLIP, FAUX_MONID_ENV, fixedUsd, MONID_KEY_ENV, monidClient, monidPace, monidReads, monidText, pinMonid, PROVIDER_ERROR_MAX, providerWords } from "../dist/monid.js";
+import { chargeOf, CLIP, FAUX_MONID_ENV, fixedUsd, MONID_KEY_ENV, monidClient, monidPace, monidReads, monidText, pinMonid, PROVIDER_ERROR_MAX, providerWords, rateWaitOf } from "../dist/monid.js";
 import { bookedIn } from "../dist/paid-calls.js";
 import { monidForClaim, SCRIPT_VALUE_MAX } from "../dist/runner/monid-run.js";
 import { scriptValue } from "../dist/runner/meta-tools.js";
@@ -633,6 +633,54 @@ test("an async run whose reads hang unanswered is stopped once the first hanging
   assert.deepEqual(reads, ["GET /v1/runs/<run>", "POST /v1/runs/<run>/stop", "GET /v1/runs/<run>"], "one hanging read, then the stop and the read after it");
 });
 
+for (const { name, wallAtAbort, elapsedAtAbort, waits } of [
+  { name: "the wall clock is one millisecond behind the read timer", wallAtAbort: 199, elapsedAtAbort: 200, waits: [1] },
+  { name: "less than a minimum read remains", wallAtAbort: 198, elapsedAtAbort: 198.5, waits: [1, 1.5] },
+]) {
+  test(`a hanging poll uses the unread window when ${name}`, async (t) => {
+    let wall = 1_000_000;
+    let elapsed = 0;
+    let firstRead;
+    let timers = 0;
+    const delay = AbortSignal.timeout.bind(AbortSignal);
+    const slept = [];
+    const reads = [];
+    t.mock.method(Date, "now", () => Math.floor(wall));
+    t.mock.method(performance, "now", () => elapsed);
+    t.mock.method(AbortSignal, "timeout", (ms) => {
+      if (ms > 200) return delay(ms);
+      const timer = new AbortController();
+      const first = timers++ === 0;
+      queueMicrotask(() => {
+        wall += first ? wallAtAbort : ms;
+        elapsed += first ? elapsedAtAbort : ms;
+        timer.abort(new DOMException("the read timed out", "TimeoutError"));
+      });
+      return timer.signal;
+    });
+    const ended = await monid({
+      pollMs: 1, unreadMs: 200, requestMs: 20_000, waitMs: 60_000,
+      sleep: async (ms) => {
+        slept.push(ms);
+        assert.ok(slept.length <= 3, "the poll should have reached its unread deadline");
+        wall += ms;
+        elapsed += ms;
+      },
+      fetch: (url, init) => {
+        const path = new URL(url).pathname.replace(/run\d+/, "<run>");
+        if (path.startsWith("/v1/runs/")) {
+          firstRead ??= elapsed;
+          reads.push([`${init.method} ${path}`, elapsed - firstRead]);
+        }
+        return fakeMonid(url, init);
+      },
+    }).run({ provider: "faux", endpoint: "/stuck-hang" });
+    assert.deepEqual(reads, [["GET /v1/runs/<run>", 0], ["POST /v1/runs/<run>/stop", 200], ["GET /v1/runs/<run>", 200]]);
+    assert.deepEqual(slept, waits);
+    assert.deepEqual([ended.status, ended.cost], ["COMPLETED", { value: 0.002, currency: "USD" }], JSON.stringify(ended));
+  });
+}
+
 test("what a run charged: its cost; nothing when monid charged nothing; unknown, never $0, when it may have charged", async () => {
   const charged = async (endpoint, extra = {}, signal) => chargeOf(await monid(extra).run({ provider: "faux", endpoint, input: { body: { name: "Ada" } } }, signal));
   assert.deepEqual(await Promise.all(["/person/enrich", "/tweets", "/missing"].map((endpoint) => charged(endpoint))), [0.003, 0.012, 0], "reported: a micro-dollar charge in dollars, a provider's error at $0");
@@ -705,6 +753,29 @@ test("a provider's error reaches the model in its own words, whatever its shape:
   for (const error of [`bad key ${KEY}`, { error: `bad key ${KEY}` }, { message: `bad key ${KEY}`, request: { auth: KEY } }]) {
     assert.doesNotMatch(providerWords(error, KEY), new RegExp(KEY), JSON.stringify(error));
   }
+});
+
+test("a 429, monid's or a provider's, is marked with the wait it names: a Retry-After header, else a number its error gives, else its words; any other answer, or a 429 naming none, is not", async () => {
+  const run = (endpoint, body, fetch = fakeMonid) => monidClient({ key: KEY, fetch }).run({ provider: endpoint === "/search" ? "picky" : "faux", endpoint, input: { body } });
+  // AnyAPI's, as prod met it: the wait in its words, and no charge.
+  const words = await run("/limited", {});
+  assert.equal(rateWaitOf(words), 80881);
+  assert.equal(chargeOf(words), 0);
+  assert.equal(rateWaitOf(await run("/limited-header", { wait: 3600 })), 3600, "its Retry-After header");
+  const answering = (status, record, headers = {}) => async () => new Response(JSON.stringify(record), { status, headers: { "content-type": "application/json", ...headers } });
+  const provider = (error, httpStatus = 429) => ({ runId: "r1", status: "COMPLETED", output: null, providerResponse: { httpStatus, error }, billing: { reportedCost: { value: 0, unit: "MICRO_DOLLAR", currency: "USD" } } });
+  assert.equal(rateWaitOf(await run("/x", {}, answering(429, provider({ message: "slow down", retry_after: 7200 })))), 7200, "a number its error gives");
+  assert.equal(rateWaitOf(await run("/x", {}, answering(429, provider("slow down")))), undefined, "a 429 naming no wait");
+  // monid's own limit on the key, refused as sent: its Retry-After.
+  const own = await run("/x", {}, answering(429, { message: "Rate limited." }, { "retry-after": "3" }));
+  assert.equal(rateWaitOf(own), 3);
+  assert.equal(chargeOf(own), undefined, "refused as sent: no charge");
+  // A Retry-After written as an HTTP date: the seconds until it.
+  const dated = rateWaitOf(await run("/x", {}, answering(429, provider("slow down"), { "retry-after": new Date(Date.now() + 7_200_000).toUTCString() })));
+  assert.ok(dated >= 7_195 && dated <= 7_200, String(dated));
+  // A provider's other refusal, even one whose words name a time, is no rate limit.
+  assert.equal(rateWaitOf(await run("/x", {}, answering(400, provider("retry in 60 seconds", 400)))), undefined);
+  assert.equal(rateWaitOf(await run("/search", { shape: "string" })), undefined);
 });
 
 test("a call is sent with maxCost in whole micro-dollars, rounded down; monid's refusal for it is no charge", async () => {

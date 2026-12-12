@@ -13,7 +13,9 @@ import { after, test } from "node:test";
 import { readBackOf } from "@parcha/agentrun-computer";
 import { closeOpenSessions, scriptedOrigin } from "./conformance-pi-adapter.mjs";
 import { archilControlFetch } from "./archil-control-fake.mjs";
-import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
+import { FakeArchilDisk, FakeDiskError } from "./fixtures/archil-fake.mjs";
+import { isRetryableAssistantError } from "@earendil-works/pi-ai";
+import { CAP_FINAL } from "@parcha/agentrun-kernel/kernel/cap";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
@@ -179,6 +181,9 @@ test("the first bash call starts the sandbox, once, after the model's first requ
   assert.deepEqual(results.map((block) => block.is_error === true), [false, false], `both calls ran, the second on the same sandbox: ${JSON.stringify(results)}`);
   assert.deepEqual(run.docker.released, ["c1"], "let go at the run's end");
   assert.equal((await run.served()).error, null);
+  // The provider list's last start (provider-last-start.ts): the lazy start's create, kept as one that started.
+  const kept = await run.server.settings.get("computer.last_start.docker");
+  assert.deepEqual({ ...kept, at: typeof kept?.at }, { at: "number", ok: true }, JSON.stringify(kept));
 });
 
 // The start's error carries code computer_unavailable (workspace-computer-lost.test.mjs); the run's read serves a failed
@@ -218,8 +223,8 @@ const UNANSWERED = { ok: false, error: { code: "gone", message: "the daemon's st
 
 /** A Mode 2 pi run on a synced sandbox (the run's folder pushed into each new one from a fake Archil disk), to its rest.
  *  The folder push of the first `failing` sandboxes gets no answer. `fetchOf`: wraps the scripted model's fetch. `events`:
- *  each create, release and command, in order, by sandbox. */
-async function syncedRun(t, { failing, fetchOf = (origin) => origin }) {
+ *  each create, release and command, in order, by sandbox. `onCreate`: called with the fake disk at each create. */
+async function syncedRun(t, { failing, fetchOf = (origin) => origin, onCreate = () => {} }) {
   const run = await opened(t, { tools: ["bash"], computer: { kind: "sandbox", provider: "daytona" } }, PI);
   await putSealedKey(run.server, SEAL_KEY, "DAYTONA_API_KEY", "fake-test-key");
   await saveArchilSettings(run.server, ARCHIL);
@@ -235,6 +240,7 @@ async function syncedRun(t, { failing, fetchOf = (origin) => origin }) {
     async create(spec, context) {
       const id = `c${requestIds.push(context.requestId)}`;
       events.push(`create ${id}`);
+      onCreate(disk);
       const root = mkdtempSync(join(run.dir, "box-"));
       held.set(id, fakeComputer(root, { readBack: { kind: "sync", epoch: Number(spec.labels["agentrun.epoch"]) } }));
       return { ok: true, value: { id, name: id } };
@@ -290,6 +296,22 @@ test("a run its provider's refusal ended serves the provider's words", { timeout
   assert.equal(run.row.state, "failed", said(run.rows));
   assert.deepEqual(run.events, []);
   assert.match(run.view.error?.message ?? "", /this model takes no tools/, JSON.stringify([run.row.summary, run.view.error]));
+});
+
+// A run its computer's start ended is stopped for good in the start's words (paid-calls.ts stopRun), and its model's next
+// request is refused in them. pi asks a request again when its error reads as a provider's passing failure (pi-ai
+// isRetryableAssistantError: a bare 503, "timed out", "connection" words), and Archil's words for a 503 hold one: the
+// proxy's refusal ends in CAP_FINAL, which pi reads as final, so the run ends at once instead of waiting on pi's tries.
+test("a first bash whose run's folder its disk answers 503 for ends the run, failed, at once: pi does not ask its refused request again", { timeout: 120_000 }, async (t) => {
+  const started = Date.now();
+  const run = await syncedRun(t, { failing: 0, onCreate: (disk) => { disk.getRangeStream = async function* () { throw new FakeDiskError(503, "ServiceUnavailable", "Service Unavailable"); }; } });
+  const ms = Date.now() - started;
+  assert.equal(run.row.state, "failed", said(run.rows));
+  assert.match(run.row.summary, /^Daytona could not start a sandbox computer: the run's folder could not be kept on its disk: .*\(HTTP 503\)/, run.row.summary);
+  assert.equal(isRetryableAssistantError({ stopReason: "error", errorMessage: run.row.summary }), true, "the stop's own words read as retryable: the case this guards");
+  assert.equal(isRetryableAssistantError({ stopReason: "error", errorMessage: `refused before it was sent: ${run.row.summary}${CAP_FINAL}` }), false, "the proxy's refusal in them is final");
+  assert.deepEqual(run.events, ["create c1", "release c1"], "one create, let go, no command");
+  assert.ok(ms < 30_000, `no retry backoff: ${ms} ms`);
 });
 
 /** Codex's launch on the faux harness's gateway (as runner-browser-computer.test.mjs runs it). */

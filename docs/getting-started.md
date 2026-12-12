@@ -12,6 +12,8 @@ Choose where your agents run:
 
 Use Cloud to run agents without setting up and maintaining your own server.
 [Open AgentRun Cloud](https://console.agentrun.ai/) to create an account or sign in.
+[What Cloud offers](cloud.md) lists its harnesses, built-in tools, tool catalog, limits and commands, and the commands
+that run only on a server of your own.
 
 For help with team onboarding or deployment requirements, [talk to the team](https://calendly.com/d/dtwn-dsp-nx5/agentrun).
 Bring a workflow you want to run and the tools it needs. The team can discuss infrastructure, access and support

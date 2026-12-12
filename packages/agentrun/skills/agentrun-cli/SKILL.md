@@ -69,7 +69,7 @@ agentrun runs start notes --body '{"input": {"content": "Write notes.md with thr
 
 Don't set `--max-cost-usd` (`max_cost_usd`) unless the person explicitly asks for a spending cap: a cap too small for the task pauses the run partway (recipe 5).
 
-`--wait` follows the run until it ends or needs a person, and `--timeout SECONDS` stops waiting (exit 1, the run goes on). `agentrun runs wait RUN_ID` waits again; `agentrun runs timeline RUN_ID --follow` prints each step as it comes.
+`--wait` follows the run until it ends or needs a person, and `--timeout SECONDS` stops waiting (exit 1, the run goes on). `agentrun runs wait RUN_ID` waits again; `agentrun runs timeline RUN_ID --follow` prints each step as it comes. A wait waits out a read limit (a retryable 429) instead of ending at it. Every `runs start` carries an Idempotency-Key, made for it when you give none. When a start fails or times out, stderr names the key: run the same command again with `--idempotency-key KEY` to get the run it may have started rather than a second one. Never start it again without it. `--attach FILE` (repeat it) uploads a local file and gives it to the run at `inputs/FILE`.
 
 ### 3. Answer a run that asks
 

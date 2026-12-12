@@ -306,6 +306,27 @@ test("the type is sniffed: an octet-stream of PNG bytes saves as image/png; a pa
   assert.deepEqual([...readFileSync(join(work, "docs", "d.pdf"))], [...BODY.pdf]);
 });
 
+test("a PDF by its bytes (it starts %PDF-) saves to a .pdf path as application/pdf whatever text type its host gives it; bytes that are not a PDF, or a declared media type, are still refused", async (t) => {
+  const { work, ws } = await folders(t);
+  // web_fetch refuses such a body as a PDF and names this save: it is kept whole.
+  for (const [type, path] of [["text/plain; charset=utf-8", "docs/plain.pdf"], ["text/html", "docs/page.pdf"], [null, "docs/untyped.pdf"], ["application/x-pdf", "docs/x.pdf"]]) {
+    const saved = await webSave({ url: "https://cdn.example/f", path }, ws, serving("https://cdn.example/f", BODY.pdf, type));
+    assert.deepEqual([saved.ok, saved.content_type], [true, "application/pdf"], `${type} -> ${path}: ${JSON.stringify(saved)}`);
+    assert.deepEqual([...readFileSync(join(work, path))], [...BODY.pdf], path);
+  }
+  const refusedFor = async (body, type, path) => {
+    const saved = await webSave({ url: "https://cdn.example/f", path }, ws, serving("https://cdn.example/f", body, type));
+    assert.equal(saved.ok, false, `${type} -> ${path}: ${JSON.stringify(saved)}`);
+    assert.ok(saved.refused, JSON.stringify(saved));
+    assert.equal(existsSync(join(work, path)), false, path);
+  };
+  // Text under a .pdf path is not a PDF; nor is a page.
+  await refusedFor(BODY.html, "text/plain", "docs/fake.pdf");
+  await refusedFor(BODY.html, "text/html", "docs/fake-page.pdf");
+  // A host that says it is an image is not a PDF's host: its bytes disagree with it.
+  await refusedFor(BODY.pdf, "image/png", "docs/said-png.pdf");
+});
+
 test("an error status, a bad URL or a missing path is a failed answer, never a throw, and nothing is written", async (t) => {
   const { work, ws } = await folders(t);
   const gone = await webSave({ url: "https://cdn.example/gone.png", path: "media/gone.png" }, ws, network());
@@ -1030,4 +1051,15 @@ test("web_save sends AgentRun's User-Agent on every hop, a redirect's too", asyn
 
   assert.equal(saved.ok, true, JSON.stringify(saved));
   assert.deepEqual(sent, [["https://fal.example/r/1", AGENTRUN_UA], ["https://v3.cdn.example/files/a.png", AGENTRUN_UA]]);
+});
+
+test("binary glTF saves by its signature as model/gltf-binary at a .glb path, and is refused on a type it doesn't carry", async () => {
+  const { typeFor } = await import("../dist/web-save.js");
+  const glb = Uint8Array.from([0x67, 0x6c, 0x54, 0x46, 0x02, 0, 0, 0, 0x10, 0, 0, 0, 1, 2, 3, 4]);
+  assert.deepEqual(typeFor(glb, "model/gltf-binary", "media/mesh.glb"), { type: "model/gltf-binary" });
+  assert.deepEqual(typeFor(glb, "application/octet-stream", "media/mesh.glb"), { type: "model/gltf-binary" });
+  assert.match(typeFor(glb, "", "media/mesh.bin").refused, /save it as media\/mesh\.glb/);
+  assert.match(typeFor(glb, "model/gltf-binary", "media/mesh.png").refused, /extension \.png is image\/png/);
+  assert.match(typeFor(new TextEncoder().encode("<html></html>"), "model/gltf-binary", "media/mesh.glb").refused, /bytes are not model\/gltf-binary/);
+  assert.match(typeFor(glb, "image/png", "media/mesh.glb").refused, /host says image\/png/);
 });

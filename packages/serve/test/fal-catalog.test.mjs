@@ -122,7 +122,8 @@ const PRICES = { ...GATEWAY, AGENT_FAL_PRICES: '{"fal-ai/recraft/v3/text-to-imag
 test("a rate is decided for any endpoint outside the families fal bills by their settings, and inside one only where serve prices it", () => {
   assert.equal(falRateDecided("fal-ai/flux/schnell"), true);
   assert.equal(falRateDecided("fal-ai/nano-banana-pro"), true, "priced by its settings here");
-  assert.equal(falRateDecided("fal-ai/kling-video/v3/turbo/pro/text-to-video"), true, "one rate");
+  assert.equal(falRateDecided("fal-ai/kling-video/v3/pro/motion-control"), true, "one rate");
+  assert.equal(falRateDecided("fal-ai/kling-video/v3/turbo/pro/text-to-video"), true, "priced from its rate table");
   assert.equal(falRateDecided("fal-ai/nano-banana-2/new-variant"), false);
   assert.equal(falRateDecided("fal-ai/veo3.1/ultra"), false);
   assert.equal(falRateDecided("ideogram/v4/new-variant"), false, "a variant fal adds to a family");

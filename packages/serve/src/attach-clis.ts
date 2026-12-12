@@ -2,6 +2,7 @@
 // the runner and its tools in a sandbox, attached from the person's machine; and the server's switch for the experiment.
 import { facts as claudeFacts } from "@parcha/agentrun-harness-claude/facts";
 import { facts as codexFacts } from "@parcha/agentrun-harness-codex/facts";
+import type { Revision } from "./agent-rows.js";
 import type { ComputerKind } from "./computer-setting.js";
 import type { InputIssue } from "./errors.js";
 import type { AttachCli } from "./store/store.js";
@@ -36,6 +37,15 @@ export const AGY_CLI: AttachCli = "agy";
 export const PANE_HARNESS: Readonly<Record<AttachCli, string>> = { [CODEX_CLI]: codexFacts.id, [PI_CLI]: PI_CLI, [CLAUDE_CLI]: CLAUDE_HARNESS, [AGY_CLI]: AGY_CLI } as Record<AttachCli, string>;
 /** The harness a pane of `cli` runs (PANE_HARNESS). */
 export const paneHarnessOf = (cli: AttachCli): string => PANE_HARNESS[cli];
+
+/** The revision a pane's launch model is resolved on (model.ts runModelRef, once, at its start). A Codex pane on an agent
+ *  of another harness whose revision names no model takes Codex's own default, as a codex agent's would (AGENT_MODEL_CODEX,
+ *  else AGENT_MODEL): its session is Codex, and a host's codex-only default is set for Codex. A model the revision names
+ *  is kept, and every other pane keeps its agent's harness's default (a pi agent's in an agy pane). */
+export function paneModelRevision<R extends Revision>(revision: R, pane: string | undefined): R {
+  if (pane !== CODEX_CLI || revision.kind !== "agentic" || revision.body.model !== undefined || revision.body.harness === codexFacts.id) return revision;
+  return { ...revision, body: { ...revision.body, harness: codexFacts.id } };
+}
 
 /** The CLIs a pane runs. */
 export const ATTACH_CLIS: readonly AttachCli[] = [CODEX_CLI, PI_CLI, CLAUDE_CLI, AGY_CLI];

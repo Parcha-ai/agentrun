@@ -87,8 +87,11 @@ export function outputContract(schema: unknown): string | undefined {
 }
 
 /** The one retry turn's message (the server's, never the person's): sent once, in the same session, when a run would end
- *  with an answer whose last json block misses its output schema. `why` is outputMiss's. */
-export const outputRetryWords = (why: string): string => `Your final JSON did not match the output schema: ${why}. Reply again, ending with the corrected json block.`;
+ *  with an answer whose last json block misses its output schema. `why` is outputMiss's. It is sent only once the turn
+ *  is over, every call's result in the session's history, so "finish it with your tools first" asks for the work the
+ *  model has not done, never again for a call it made: the results say what it did. */
+export const outputRetryWords = (why: string): string =>
+  `Your final JSON did not match the output schema: ${why}. If the task is not finished, finish it with your tools first. Then end with the corrected json block, reporting only what this run's tool results show.`;
 
 /** How structuredAnswer starts the why of a json block the schema refuses; the retry's own sentence already says it. */
 const MISSES = "the answer's json does not meet the output schema: ";
