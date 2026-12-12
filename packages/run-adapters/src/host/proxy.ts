@@ -1220,11 +1220,15 @@ export function providerIdsOf(headers: Headers): Record<string, string> | undefi
 /** LiteLLM's own call id, the id its spend log records a request by (providerIdsOf keeps it). */
 const LITELLM_CALL_ID = "x-litellm-call-id";
 
-/** Whether a response came through a gateway that keeps no record of a stream its client stopped: LiteLLM's (its call id
- *  among the response's ids), which writes no spend row for a stream cut part way, so the host's figure for the stop is
- *  the one billed. Such a stop counts what was seen of it (booking.ts `seenOnly`), never the stop's bound. */
-export function gatewayKeepsNoStop(ids: Record<string, string> | undefined): boolean {
-  return ids !== undefined && Object.hasOwn(ids, LITELLM_CALL_ID);
+/** Whether a request went through a gateway that keeps no record of a stream its client stopped: LiteLLM, which writes
+ *  no spend row for a stream cut part way, so the host's figure for the stop is the one billed. Such a stop counts what was
+ *  seen of it (booking.ts `seenOnly`), never the stop's bound. Known by its call id among the response's ids, or, for a
+ *  stop that came before any answer, by the host's own headers: a host sends LiteLLM's (`x-litellm-*`: its spend tags,
+ *  its spend-log metadata) only to a LiteLLM gateway. LiteLLM holds a stream's headers back until its first chunk, so a
+ *  stop before the first token has no ids to read. */
+export function gatewayKeepsNoStop(ids: Record<string, string> | undefined, hostHeaders: Readonly<Record<string, string>> = {}): boolean {
+  if (ids !== undefined && Object.hasOwn(ids, LITELLM_CALL_ID)) return true;
+  return Object.keys(hostHeaders).some((name) => name.toLowerCase().startsWith("x-litellm-"));
 }
 
 /** The header in which LiteLLM names the api_base of the deployment that served a response. */
@@ -3097,7 +3101,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         }
         // None reported, behind a gateway that keeps no record of the stop (its figure is the one billed): its input as
         // its provider counts it, asked at the gateway, in place of its bound. A count that fails keeps the bound.
-        if (stopInput === undefined && gatewayKeepsNoStop(ids) && policy.countStoppedInput) {
+        if (stopInput === undefined && gatewayKeepsNoStop(ids, hostHeaders) && policy.countStoppedInput) {
           const tokens = await stoppedInputOf(policy, origin, route.upstreamPath ?? route.path, sent, headers, inputTokensMax, forward, say);
           if (tokens !== undefined) stopInput = { input: tokens, cacheRead: 0 };
         }
@@ -3106,7 +3110,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         seen, answered: answered !== undefined, failedCode, routeAnsweredError: answeredErrorRead !== undefined,
         refusedIn, erredIn, filtered: finish.filter.kind !== "none", usd, tableUsd, noUsage,
         stoppedByClient, streamed, hiddenTokens, reasonedBytes, contentSeen, openMs, wholeBody, rate, stopInput,
-        seenOnly: gatewayKeepsNoStop(ids),
+        seenOnly: gatewayKeepsNoStop(ids, hostHeaders),
       });
       // On an origin whose answers state their cost (OpenRouter's, a translation's), the answer's id there, from the start
       // of its body (kept to read its usage, nothing more): the host may ask OpenRouter what it cost by it.
