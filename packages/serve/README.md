@@ -2739,8 +2739,9 @@ seconds), and a run on any other model, a key's default included, never asks Oll
   pulled last first, so pulling one can change that default, and a saved agent that names no model follows it. Name the
   model (`ollama/<tag>`) to pin it.
 
-`inkling-2-mini` (Ollama 0.40.17 or later) is the model to try first. Under `--faux` or `AGENT_MODEL_BASE_URL`, Ollama
-is never asked.
+`inkling-2-mini` (Ollama 0.40.18 or later) is the model to try first. Under `--faux` or `AGENT_MODEL_BASE_URL`, Ollama
+is never asked. A pull Ollama refuses because it is too old for the model ends `failed` with words that name the Ollama
+running and where to update it, and the version the model needs where Ollama's refusal names one.
 
 ## Tools
 
