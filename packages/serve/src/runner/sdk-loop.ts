@@ -28,7 +28,7 @@ import { LoopStop } from "./loop/loop-stop.js";
 import { END_PATCH_MS, END_PATCH_UNKNOWN, REAL_TIMER } from "./loop.js";
 import { mustHold } from "./redact.js";
 import { storeSecrets } from "./store-secrets.js";
-import { agentOfRun, tracedAgent, written } from "../otel/genai.js";
+import { agentOfRun, tracedOwner, written } from "../otel/genai.js";
 import type { RunTrace } from "../otel/tracer.js";
 import { claimTrace, endingTrace } from "./loop-trace.js";
 
@@ -162,11 +162,12 @@ export function createSdkLoop(
             signal.throwIfAborted();
             const source = await host.store.runs.get(claim.runId);
             if (!source) throw new Error("SDK run no longer exists.");
-            // Its harness as analytics files it (its runtime), and the model its backend runs on as its start named it.
+            // Its agent and its launch's caller, its harness as analytics files it (its runtime), and the model its backend
+            // runs on as its start named it.
             trace = await claimTrace(host, claimedAt);
             trace?.known({
               runId: claim.runId,
-              agent: tracedAgent(await agentOfRun(host.store.agents, source.agentId), deps.redact),
+              ...tracedOwner({ agent: await agentOfRun(host.store.agents, source.agentId), caller: launch.caller }, deps.redact),
               harness: written(execution.runtime, deps.redact),
               ...(execution.model ? { model: written(execution.model, deps.redact) } : {}),
             });

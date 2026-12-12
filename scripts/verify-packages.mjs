@@ -20,6 +20,7 @@ import { runtimeSmokeChecks } from './release-preflight.mjs';
 import { verifyEvePackage } from './verify-eve-package.mjs';
 import { npmExecutableMode } from './npm-executable-mode.mjs';
 import { ALLOWED_MARKS, attributionProblems, boundaryProblems, carriesUpstream } from './upstream-attribution.mjs';
+import { connectorFiles } from '../packages/agentrun/scripts/pack-stage.mjs';
 import { PACKED_DIRECTORIES, packPackage } from './pack-packages.mjs';
 
 const exec = promisify(execFile);
@@ -96,6 +97,10 @@ function templateFiles() {
 // Files beyond the common allowlist, by package. The browser package ships the provenance files of what it vendors (the Stagehand facade, and
 // Browser Use Pi's snapshot and actions behind the raw-CDP driver) beside the compiled copies, so a reader of the tarball can check what was
 // copied; no other package may carry them.
+// An npm copy of the shared worker is reviewed under its canonical source path.
+const observerSources = new Map((await connectorFiles(join(root, 'packages/agentrun')))
+  .map(([name, source]) => [`package/connector/${name}`, relative(root, source)]));
+const observerFiles = ['package/lib/connect.mjs', 'package/lib/connect-bootstrap.py', ...observerSources.keys()];
 const allowedExtraFiles = {
   'pi-browser': ['package/src/vendor/stagehand-facade/UPSTREAM.json', 'package/src/vendor/browser-use-pi/UPSTREAM.json'],
   // The harness seam ships the provenance of the code it copies from vercel-labs/durable-harness (upstream-attribution.mjs),
@@ -128,7 +133,7 @@ const allowedExtraFiles = {
   // which an operator builds for a Docker box that renders video, and the documents image's (documents/Dockerfile and its
   // layer documents.sh, which build-daytona.py --documents runs on the box image too), for one that writes Office files.
   computer: ['package/media/Dockerfile', 'package/documents/Dockerfile', 'package/documents/documents.sh', 'package/box/agentrun-archil', 'package/box/Dockerfile', 'package/box/install.sh', 'package/box/build-daytona.py', 'package/box/build-modal.py', 'package/box/build-e2b.mjs', 'package/box/recipe.mjs', 'package/box/recipe.d.mts', 'package/box/README.md'],
-  agentrun: ['package/bin/agentrun.mjs', 'package/lib/start.mjs', 'package/lib/serve-package.mjs', 'package/lib/cli.mjs', 'package/lib/local.mjs', 'package/lib/follow.mjs', 'package/lib/commands.generated.mjs', 'package/lib/login.mjs', 'package/lib/device.mjs', 'package/lib/skill.mjs', 'package/lib/template.mjs', 'package/lib/export.mjs', 'package/lib/share.mjs', 'package/lib/service.mjs', 'package/lib/tailscale.mjs', 'package/lib/harness.mjs', 'package/lib/public-url.mjs', 'package/lib/doctor.mjs', 'package/lib/deploy.mjs', 'package/lib/target.mjs', 'package/lib/tools.mjs', 'package/lib/own.mjs', 'package/lib/race.mjs', 'package/lib/team.mjs', 'package/lib/codex.mjs', 'package/lib/codex-pin.mjs', 'package/lib/pane.mjs', 'package/lib/pi.mjs', 'package/lib/pi-tui.mjs', 'package/lib/slack.mjs', 'package/lib/claude.mjs', 'package/lib/pty-pane.mjs', 'package/lib/agy.mjs', 'package/lib/pty-cli.mjs', 'package/install.sh'],
+  agentrun: [...observerFiles, 'package/bin/agentrun.mjs', 'package/lib/start.mjs', 'package/lib/serve-package.mjs', 'package/lib/cli.mjs', 'package/lib/local.mjs', 'package/lib/follow.mjs', 'package/lib/commands.generated.mjs', 'package/lib/login.mjs', 'package/lib/device.mjs', 'package/lib/skill.mjs', 'package/lib/template.mjs', 'package/lib/export.mjs', 'package/lib/share.mjs', 'package/lib/service.mjs', 'package/lib/tailscale.mjs', 'package/lib/harness.mjs', 'package/lib/public-url.mjs', 'package/lib/doctor.mjs', 'package/lib/deploy.mjs', 'package/lib/target.mjs', 'package/lib/tools.mjs', 'package/lib/own.mjs', 'package/lib/race.mjs', 'package/lib/team.mjs', 'package/lib/codex.mjs', 'package/lib/codex-pin.mjs', 'package/lib/pane.mjs', 'package/lib/pi.mjs', 'package/lib/pi-tui.mjs', 'package/lib/slack.mjs', 'package/lib/claude.mjs', 'package/lib/pty-pane.mjs', 'package/lib/agy.mjs', 'package/lib/pty-cli.mjs', 'package/install.sh'],
 };
 /** `allowances` (each `[file, ...]`, the file a path in the package) for an archive whose JavaScript is bundled
  *  (scripts/pack-packages.mjs, `bundledFrom`): an allowance reviewed for a dist module applies to the bundled file that holds
@@ -187,6 +192,9 @@ const allowedEndpoints = {
       'http://127.0.0.1:9'], // key-gate: loopback-rule a closed port so a request that skips the model proxy goes nowhere
   ],
   agentrun: [
+    // The native harnesses send explicitly configured telemetry only to their local Collector.
+    ['connector/agentrun_connector/cli.py', 'http://127.0.0.1:4318/v1/logs'],
+    ['connector/agentrun_connector/telemetry.py', 'http://127.0.0.1:{port}/v1/logs'],
     // The CLI's last resort for the server started on this machine: the address agentrun-serve binds by default.
     ['lib/cli.mjs',
       'http://127.0.0.1:7340/v2'], // key-gate: loopback-rule the default address of the server started on this machine
@@ -242,6 +250,7 @@ const creationManifest = await json(join(root, 'packages/serve/skills/agentrun-c
 const creationFiles = ['manifest.json', ...Object.keys(creationManifest.files)];
 const requiredFiles = {
   serve: creationFiles.flatMap(file => [`package/skills/agentrun-create/${file}`, `package/dist/skills/agentrun-create/${file}`]),
+  agentrun: observerFiles,
   // The workflow views a host app installs: the bundled entry, its declarations, its stylesheet, and the files every
   // package carries.
   'workflow-ui': ['package/LICENSE', 'package/NOTICE', 'package/README.md', 'package/dist/index.js', 'package/dist/index.d.ts', 'package/dist/styles.css'],
@@ -319,7 +328,8 @@ async function packAndInspect() {
       assertArchiveContent(scanned, `${manifest.name}/${name}`);
       // What published text never says (published-text.denylist): a packed file is checked under its repository path, where
       // its reviewed exceptions (published-text.allowlist) are named; a built file has none.
-      const blocked = publishedText.check(`packages/${directory}/${name.slice('package/'.length)}`, content).blocked;
+      const sourcePath = (directory === 'agentrun' && observerSources.get(name)) || `packages/${directory}/${name.slice('package/'.length)}`;
+      const blocked = publishedText.check(sourcePath, content).blocked;
       assert.deepEqual(blocked.map(finding => `${finding.rule} at line ${finding.line}`), [], `published-text rule found in ${manifest.name}/${name} (scripts/published-text.denylist); content omitted`);
       if (name.endsWith('.js') || name.endsWith('.mjs') || name.endsWith('.d.ts')) {
         // The workflow views import the DSL as @dsl/<subpath> in source; the build writes each specifier (an import, an export

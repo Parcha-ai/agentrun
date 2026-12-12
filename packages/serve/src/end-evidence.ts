@@ -1,5 +1,5 @@
 // The evidence a finished run shows in its view and list item. All reads here are synchronous.
-import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
+import { type EntryRecord, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { CAP_TOLERANCE } from "./cap.js";
 import { providerStatus } from "./key-refusal.js";
 import { LEARNING_LABEL } from "./learning.js";
@@ -7,8 +7,8 @@ import type { errorOfRow } from "./run-failure.js";
 import type { RunLaunch } from "./run-launch.js";
 import type { RunStatus } from "./run-status.js";
 import type { FailureCause } from "./runner/failure-cause.js";
-import type { EndData } from "./runner/journal-kinds.js";
-import { CAP_CUT, OUTPUT_LIMIT } from "./runner/loop-contract.js";
+import { type EndData, KINDS } from "./runner/journal-kinds.js";
+import { ANSWER_CUT_REASONS, CAP_CUT } from "./runner/loop-contract.js";
 import { withoutFeedbackRounds } from "./store-reads/journal.js";
 import { CAP_REFUSED, CAP_WRAPUP, isMessageRow, type TimelineEvent } from "./timeline/index.js";
 import { WORKFLOW_FAILED_REASON } from "./workflow-run.js";
@@ -53,6 +53,49 @@ export const cutTurnRowOf = (timeline: readonly TimelineEvent[]): TimelineEvent 
   return turn.findLast((r) => r.kind === "final_answer" && r.agent_label !== LEARNING_LABEL) ?? turn.findLast((r) => r.kind === "text_block" && r.agent_label !== LEARNING_LABEL);
 };
 
+/** What the served job end recorded. Only the root's failed cap cut can
+ *  supply additional text. Its id bounds the answer when a run reopens. */
+export interface StopEvidence {
+  readonly reason: NonNullable<EndData["stop"]>;
+  readonly capCutAt?: number;
+}
+
+/** A look-back serves the kept job end. A feedback steer can also keep the
+ *  previous end before its job entry is written. In either case the reason
+ *  comes from the served end, never from the text of the failure. */
+export function stopEvidenceOf(
+  entries: readonly EntryRecord[],
+  end: Pick<EndData, "state" | "stop"> | undefined,
+  lookingBack: boolean,
+): StopEvidence | undefined {
+  const reason = end?.stop;
+  if (!reason) return undefined;
+  if (end.state !== "failed" || reason !== CAP_CUT) return { reason };
+  const mark = entries.findLast((entry) => entry.kind === KINDS.end || (lookingBack && entry.kind === KINDS.jobEnd));
+  if (mark?.conversationId !== ROOT_CONVERSATION_ID) return { reason };
+  return { reason, capCutAt: Number(mark.id) };
+}
+
+/** A reply after the cut belongs to another turn. A timeline row's id starts
+ *  with its conversation and journal entry (as in run-view's withBudgetRows).
+ *  Keep the usual turn, feedback and learning exclusions for a cut answer. */
+export function recordedCapRow(rows: readonly TimelineEvent[], endId: number): TimelineEvent | undefined {
+  const root = rows.filter((r) => r.conversation_id === ROOT_CONVERSATION_ID && !r.parent_tool_use_id);
+  const answer = cutTurnRowOf(root);
+  return answer && Number(answer.id.split(":")[1]) < endId ? answer : undefined;
+}
+
+/** Only a served cap-cut failure can recover additional text. A specific failure
+ *  (including a free-request ceiling) still wins, and withheld text stays hidden. */
+export function showsCapAnswer(
+  error: { code: string; details?: unknown } | null,
+  text: string | null,
+): boolean {
+  if (!text || error?.code !== "run_failed") return false;
+  const details = error.details;
+  return typeof details === "object" && details !== null && "reason" in details && details.reason === CAP_CUT;
+}
+
 /** What a model said or did, as rows; a person's message (isMessageRow) bounds its turn. */
 const MODEL_ROWS: ReadonlySet<string> = new Set(["thinking", "text_block", "final_answer", "tool_use", "error"]);
 
@@ -68,7 +111,7 @@ type RowError = ReturnType<typeof errorOfRow>;
 export function fallbackFailure(summary: string | null, stop?: EndData["stop"]): RowError {
   // An answer cut at the model's output limit, or at the output its cap left it, as the run's end kept it (EndData.stop):
   // `details.reason` output_limit or cap_cut.
-  return { code: "run_failed", message: summary ?? "The run failed.", retryable: false, ...(stop === OUTPUT_LIMIT || stop === CAP_CUT ? { details: { reason: stop } } : {}) };
+  return { code: "run_failed", message: summary ?? "The run failed.", retryable: false, ...(stop && ANSWER_CUT_REASONS.includes(stop) ? { details: { reason: stop } } : {}) };
 }
 
 interface FailedRun {
