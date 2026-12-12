@@ -14,7 +14,7 @@ import { cli, scratch } from "./support.mjs";
 const SCHEMA = { type: "object", required: ["company"], properties: { company: { type: "string" }, depth: { type: "string", enum: ["quick", "deep"] } }, additionalProperties: false };
 
 /** The fake: agents `mapper` (SCHEMA), `plain` (no input_schema) and `reducer`; every request kept. */
-async function fake(t, { limitOnce = false, workMs = 0, heldByOther = false, holdLagMs = 0, rateOnce = 0 } = {}) {
+async function fake(t, { limitOnce = false, workMs = 0, heldByOther = false, holdLagMs = 0, rateOnce = 0, keepHeld = true } = {}) {
   // control.heldByOther may be turned on mid-test: the balance held by a run outside any batch from then on.
   const control = { heldByOther };
   const rated = new Set();
@@ -79,7 +79,7 @@ async function fake(t, { limitOnce = false, workMs = 0, heldByOther = false, hol
       if (control.heldByOther || [...runs.values()].some((run) => run.status === "working" || Date.now() - run.endedAt < holdLagMs)) {
         seen.held = (seen.held ?? 0) + 1;
         const refusal = { error: { code: "insufficient_credits", message: "Another run in this workspace is holding $19.93 of its $19.94. It frees when that run ends, or add credits.", retryable: false, details: { reason: "quota_exceeded", held_elsewhere: true } } };
-        heldKeys.set(key, refusal);
+        if (keepHeld) heldKeys.set(key, refusal);
         return send(402, refusal);
       }
       const start = JSON.parse(body.toString("utf8"));
@@ -179,7 +179,7 @@ test("every input completes: the results uploaded once in input order, the reduc
   assert.equal(reduce.agent, "reducer");
   assert.deepEqual(reduce.file_ids, ["file-1"]);
   assert.match(reduce.key, /^reduce-b2-[0-9a-f]{32}$/);
-  assert.deepEqual(reduce.labels, { team: "b2" });
+  assert.deepEqual(reduce.labels, { team: "b2", "team-results": reduce.key.split("-").at(-1) }, "the reducer run carries its results' hash (its key's)");
   const again = await agentrun(["--map", "mapper", "--inputs", file, "--reduce", "reducer", "--batch", "b2", "--wait", "--json"]);
   assert.equal(again.code, 0, again.err);
   assert.equal(seen.starts.length, 3, "a re-run of a finished batch starts nothing");
@@ -338,8 +338,22 @@ test("a start refused as held with no run going goes again under a new key (the 
   const mapped = seen.starts.filter((s) => s.agent === "mapper").length;
   const resumed = await agentrun(["--map", "mapper", "--inputs", inputs([1, 2].map((n) => JSON.stringify({ company: `Co ${n}` }))), "--reduce", "reducer", "--batch", "b10", "--concurrency", "1"]);
   assert.equal(resumed.code, 0, resumed.err);
-  assert.ok(seen.heldReplays >= 1, "the resume walked past a refusal the server kept");
-  assert.equal(seen.starts.filter((s) => s.agent === "mapper").length, mapped, "the resume replays line 2's run: nothing started");
+  assert.equal(seen.starts.filter((s) => s.agent === "mapper").length, mapped, "the resume follows line 2's run: nothing started");
+  assert.match(resumed.err, /reducer: run run-\d+ of these results is there already: shown, not started again/);
+});
+
+test("a resume after a held start, where the server kept no refusal under the first key: the line's run is followed, no second run", { timeout: 60_000 }, async (t) => {
+  // Staging, 01:34Z: the first key's refusal was not given again, so a walk from it started a second paid run.
+  const { seen, agentrun, inputs } = await fake(t, { holdLagMs: 400, keepHeld: false });
+  const args = ["--map", "mapper", "--inputs", inputs([1, 2].map((n) => JSON.stringify({ company: `Co ${n}` }))), "--reduce", "reducer", "--batch", "b18", "--concurrency", "1"];
+  assert.equal((await agentrun(args)).code, 0);
+  assert.ok(seen.held >= 1);
+  const starts = seen.starts.length;
+  // Past the hold: the first key, never kept, would start a run now.
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  const resumed = await agentrun(args);
+  assert.equal(resumed.code, 0, resumed.err);
+  assert.equal(seen.starts.length, starts, "no map run and no reducer run started again");
   assert.deepEqual(seen.starts.filter((s) => s.agent === "mapper").map((s) => s.labels["team-line"]), ["1", "2"]);
 });
 

@@ -1,17 +1,18 @@
 // `agentrun team run --map AGENT --inputs FILE.jsonl --reduce AGENT`: docs/cloud.md's "Fan out, then combine" with
 // separate runs, as one command. One run of the map agent per line of FILE (POST /agents/{agent_id}/runs, up to
-// --concurrency at once), each under an Idempotency-Key of the batch, the line's number and its text, so the same command
-// with the same --batch replays the runs it started rather than starting them again. Every run is started and waited for
+// --concurrency at once), each under an Idempotency-Key of the batch, the line's number and its text. Every run carries
+// the label team:BATCH (a map run team-line:N and team-input:HASH too, the reducer's team-results:HASH), and the same
+// command with the same --batch reads them first: a line with a run follows its newest one rather than starting another,
+// and --retry-failed keys a failed line's new run after it. Every run is started and waited for
 // as `runs start --wait` does it (cli.mjs startAndWait: a retryable refusal sent again under the same key, a concurrency
 // 429 waited out on its Retry-After). Then the results go up as one file, results.jsonl (POST /files, --attach's upload),
 // and one run of the reducer gets it in file_ids. --on-item-failure is the workflow map node's onItemFailure: `fail`, the
 // default, starts no reduce while any line has no completed run; `collect` hands the failed lines to the reducer, marked
-// failed. Every line is read and checked against the map agent's input form before any run starts. Every run carries
-// the label team:BATCH (a map run team-line:N and team-input:HASH too), which --retry-failed reads to find a failed line's earlier retries
-// without starting one. No server API of its own: a team the server runs waits for swarms.
+// failed. Every line is read and checked against the map agent's input form before any run starts. No server API of its
+// own: a team the server runs waits for swarms.
 import { createHash, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { backoff, pause } from "./follow.mjs";
+import { backoff, pause, waitRun } from "./follow.mjs";
 
 /** Exits: 0 the reducer's run started (completed, with --wait); 1 a line has no completed run (fail), a line could not
  *  be followed, or the reducer's run failed; 2 refused before any run (a flag, a line, an agent); 8 a line's run, or the
@@ -33,6 +34,10 @@ const TEAM_LABEL = "team";
 const LINE_LABEL = "team-line";
 /** A map run's input, by its hash (the key's): a line edited under the same batch is a new input, with its own runs. */
 const INPUT_LABEL = "team-input";
+/** A reducer run's results file, by its hash: the same results find the same reducer run. */
+const RESULTS_LABEL = "team-results";
+/** Runs in the order they started. */
+const byStart = (a, b) => String(a.created_at).localeCompare(String(b.created_at));
 /** The most runs of a batch --retry-failed reads: every line's first run and up to 4 retries of each. */
 const MAX_LISTED = MAX_LINES * 5;
 const sha = (text) => createHash("sha256").update(text).digest("hex");
@@ -169,9 +174,9 @@ function lineClient(cli, target, io, prefix) {
  *  `details.held_elsewhere`: "it frees when that run ends"): the workspace holds no more runs at once. */
 const heldElsewhere = (refusal) => refusal?.status === 402 && refusal.error?.details?.held_elsewhere === true;
 /** The key of a start's try after `n` refusals as held. The server keeps a refused start's answer under its key and
- *  gives it again to that key for good (hosted marks no replay), so a start refused as held goes again under a new
- *  key: `<key>-h<n>`. Every run of the command walks from the first key, so it stays one run per line: the refusals
- *  kept come back at once, and a key that started a run gives that run again. */
+ *  may give it again to that key for good (hosted does, at times, and marks no replay), so a start refused as held
+ *  goes again under a new key: `<key>-h<n>`. A later run of the command finds the run by the batch's labels, not by
+ *  walking the keys again: a key once refused may start a run when sent later. */
 export const heldKey = (key, n) => (n ? `${key}-h${n}` : key);
 /** How many times a start refused as held while no run is going is sent again, under a new key each time, before that
  *  refusal is the start's: the backoff between them comes to about 3.5 minutes. */
@@ -260,6 +265,20 @@ async function startOne(cli, target, io, agent, body, key, timeout, prefix, othe
       io.stderr.write(`${prefix}${error.message}\n`);
       return { code: error.code ?? 1, said: `${kept.said}${error.message}`, lost: true, key: req.headers["Idempotency-Key"] };
     }
+  }
+}
+
+/** A run of the batch that is there already, followed as `runs wait` follows it (waitRun): `{ code, run, said }`. */
+async function followOne(cli, target, io, runId, timeout, prefix) {
+  const { client, kept, flush } = lineClient(cli, target, io, prefix);
+  try {
+    const code = await waitRun(client, runId, timeout);
+    flush();
+    return { code, run: kept.run, said: kept.said };
+  } catch (error) {
+    flush();
+    io.stderr.write(`${prefix}${error.message}\n`);
+    return { code: error.code ?? 1, said: `${kept.said}${error.message}`, lost: true };
   }
 }
 
@@ -414,31 +433,26 @@ export const TEAM_RUN = {
     // Each start's refusals as held so far (startOne), by its first key: a start put back keeps its count.
     const helds = new Map();
     const heldOf = (key) => helds.get(key) ?? helds.set(key, { n: 0, idle: 0 }).get(key);
+    // The batch's runs so far, by its label, archived ones too, read before any start. A line with a run of its input
+    // follows the newest one and starts none, whatever key started it: the server need not give a key's refusal again,
+    // so a key once refused may start a run later, and only the runs themselves say which line has one.
+    const listed = await batchRuns(cli, target, io, values.map, batch);
+    if (listed.refused) throw cli.fail(1, `GET /runs (label ${TEAM_LABEL}:${batch}): ${listed.refused.code}: ${listed.refused.message}. No run was started.`);
+    const newestOf = (line) => listed.runs.filter((run) => run.labels?.[LINE_LABEL] === String(line.n) && run.labels?.[INPUT_LABEL] === inputHash(line.text)).sort(byStart).at(-1);
     const mapLine = async (line, key, others) => {
       const got = await startOne(cli, target, io, values.map, mapBody(line), key, timeout, `Line ${line.n}: `, others, heldOf(key));
       return got.again ? got : { line, ...got };
     };
-    let rows = await pool(lines, concurrency, (line, others) => mapLine(line, keyOf(line), others));
+    let rows = await pool(lines, concurrency, async (line, others) => {
+      const newest = newestOf(line);
+      return newest ? { line, key: null, ...(await followOne(cli, target, io, newest.run_id, timeout, `Line ${line.n}: `)) } : mapLine(line, keyOf(line), others);
+    });
 
     if (values["retry-failed"]) {
-      // A failed line's runs, read by the batch's label (no run started): its first run, then each retry, in the order
-      // they started. The newest one failed: a new run, keyed after it. The newest one did not: the retry that holds,
-      // keyed after the run before it, replayed and waited for.
-      const plan = [];
+      // A line whose newest run failed or was cancelled: one new run, keyed after that run.
       const failed = rows.filter((row) => ENDED_BADLY.has(row.run?.status));
-      const listed = failed.length ? await batchRuns(cli, target, io, values.map, batch) : { runs: [] };
-      if (listed.refused) throw cli.fail(1, `--retry-failed: GET /runs (label ${TEAM_LABEL}:${batch}): ${listed.refused.code}: ${listed.refused.message}. No new run was started.`);
-      for (const row of failed) {
-        // The line's runs of this input: an edited line's earlier text has runs of its own, under other keys.
-        const chain = listed.runs.filter((run) => run.labels?.[LINE_LABEL] === String(row.line.n) && run.labels?.[INPUT_LABEL] === inputHash(row.line.text) && run.run_id !== row.run.run_id).sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)));
-        const runs = [row.run, ...chain];
-        const newest = runs.at(-1);
-        if (ENDED_BADLY.has(newest.status)) plan.push({ row, key: `${keyOf(row.line)}-after-${newest.run_id}`, fresh: true });
-        else plan.push({ row, key: `${keyOf(row.line)}-after-${runs.at(-2).run_id}`, fresh: false });
-      }
-      const fresh = plan.filter((one) => one.fresh);
-      io.stderr.write(`--retry-failed: ${fresh.length} new run${fresh.length === 1 ? "" : "s"}${fresh.length ? ` (line${fresh.length === 1 ? "" : "s"} ${fresh.map((one) => one.row.line.n).join(", ")})` : ""}, each a paid run of ${values.map}.\n`);
-      const retried = await pool(plan, concurrency, ({ row, key }, others) => mapLine(row.line, key, others));
+      io.stderr.write(`--retry-failed: ${failed.length} new run${failed.length === 1 ? "" : "s"}${failed.length ? ` (line${failed.length === 1 ? "" : "s"} ${failed.map((row) => row.line.n).join(", ")})` : ""}, each a paid run of ${values.map}.\n`);
+      const retried = await pool(failed, concurrency, (row, others) => mapLine(row.line, `${keyOf(row.line)}-after-${row.run.run_id}`, others));
       const byLine = new Map(retried.map((row) => [row.line.n, row]));
       rows = rows.map((row) => byLine.get(row.line.n) ?? row);
     }
@@ -467,8 +481,13 @@ export const TEAM_RUN = {
     if (up.code !== undefined) return io.stderr.write(`The results were not uploaded, so the reducer was not started. Run it again to resume: ${again}\n`), up.code;
     if (up.id === undefined) return io.stderr.write("The server's answer to the results' upload names no file_id; the reducer was not started.\n"), 1;
     const content = reduceContent ?? `Combine the results in inputs/${RESULTS}: one JSON line per input, in input order, each {line, run_id, status, result}.${failedCount ? ` ${failedCount} of ${results.length} lines failed: those have status ${"failed"} (or cancelled, or not started) and an error in place of a result.` : ""}`;
-    const body = { input: { content }, file_ids: [up.id], ...capped, labels: { [TEAM_LABEL]: batch } };
-    const reduceKey = `reduce-${batch}-${sha(bytes).slice(0, 32)}`;
+    const resultsHash = sha(bytes).slice(0, 32);
+    const body = { input: { content }, file_ids: [up.id], ...capped, labels: { [TEAM_LABEL]: batch, [RESULTS_LABEL]: resultsHash } };
+    const reduceKey = `reduce-${batch}-${resultsHash}`;
+    // A reducer run of these results there already is followed (with --wait) or shown, never started again.
+    const reduceListed = await batchRuns(cli, target, io, values.reduce, batch);
+    if (reduceListed.refused) return io.stderr.write(`GET /runs (label ${TEAM_LABEL}:${batch}): ${reduceListed.refused.code}: ${reduceListed.refused.message}. The reducer was not started; run it again to resume: ${again}\n`), 1;
+    const reduced = reduceListed.runs.filter((one) => one.labels?.[RESULTS_LABEL] === resultsHash).sort(byStart).at(-1);
     io.stderr.write(`Every line has its run${failedCount ? ` (${failedCount} failed, collected)` : ""}; results uploaded as ${RESULTS} (${up.id}); starting ${values.reduce}.\n`);
     // The reducer's start, or its run with --wait, printed as runs start prints it; with --json, kept for the summary.
     let out = "";
@@ -476,10 +495,21 @@ export const TEAM_RUN = {
     const reduceIo = values.json ? { stdin: io.stdin, stdout: { isTTY: false, write: (text) => ((out += String(text)), true) }, stderr: io.stderr } : io;
     let code;
     const held = { n: 0, idle: 0, key: reduceKey };
-    for (let tries = 1; ; tries++) {
+    const print = values.json && values.wait ? { print: (value) => (run = value) } : {};
+    if (reduced) {
+      io.stderr.write(`${values.reduce}: run ${reduced.run_id} of these results is there already: ${values.wait ? "followed" : "shown"}, not started again.\n`);
+      const client = { ...cli.clientOf(target, reduceIo), ...print };
+      if (values.wait) code = await waitRun(client, reduced.run_id, timeout);
+      else {
+        const read = await call(cli, target, io, "GET", `/runs/${encodeURIComponent(reduced.run_id)}`);
+        if (read.refused) io.stderr.write(`GET /runs/${reduced.run_id}: ${read.refused.code}: ${read.refused.message}\n`);
+        else client.print(read.answer);
+        code = read.refused ? 1 : 0;
+      }
+    }
+    for (let tries = 1; !reduced; tries++) {
       const req = { method: "POST", path: `/agents/${encodeURIComponent(values.reduce)}/runs`, headers: { "Idempotency-Key": heldKey(reduceKey, held.n) }, body: JSON.stringify(body), type: "application/json" };
       const { client, kept } = reduceClient(cli, target, reduceIo);
-      const print = values.json && values.wait ? { print: (value) => (run = value) } : {};
       code = values.wait ? await cli.startAndWait({ ...client, ...print }, req, values.reduce, timeout) : await cli.keyedStart(client, req);
       let again = rateWait(kept.refusal, tries);
       if (heldElsewhere(kept.refusal)) {
