@@ -35,7 +35,7 @@ import { connectNative, launchNative, updateNative, verifyConnection } from "./n
 // The /v2 API over the agent store in a data directory: the contract agentrun.v2/0, served on loopback with a bearer
 // token.
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
-import { chmod, lstat, mkdir, readFile, realpath, rename, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, realpath, rename, stat, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
 import type { AddressInfo } from "node:net";
@@ -54,7 +54,7 @@ import { composioOutsideNamespaceServers, holdApiOnlyMcpOrigins, offApiOnlyMcpOr
 import { declaredKeys, keysOwed, keysOwedRefusal, type RunKeys, runKeysOf, runKeysTriggerSkipped, undeclaredKeys, withCarried } from "./run-keys.js";
 import { capacityOverStore, capacityWindowOf } from "./capacity.js";
 import { carriedFields } from "./answer-json.js";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { Worker } from "node:worker_threads";
@@ -81,8 +81,8 @@ import { ANSWER_BODY_MAX, answerScript, SCRIPT_BACKEND_ONLY, startScript, stopSc
 import { opensFiles, unreadFilesWarning } from "./run-manifest.js";
 import { deref, explain } from "./explain.js";
 import { HOME_HOST_OWNED } from "./files.js";
-import { DATA_ENV, syncDir, TOKEN_FILE, writeDurable } from "./server-fs.js";
-import { homePath, hostOwnedOf, type OwnedReadAt } from "./home-path.js";
+import { DATA_ENV, TOKEN_FILE, writeDurable } from "./server-fs.js";
+import type { OwnedReadAt } from "./home-path.js";
 import { asksOllama, catalogMissWarning, chooseModel, EFFORTS, FAUX_ENV, hostModel, MODEL_NODES, type ModelNeeds, modelSource, THINKING_LEVELS, unpricedModels, withoutFaux } from "./model.js";
 import { DEFAULT_HARNESS, HARNESSES, type HarnessCapability, harnessOfBody, harnessOffers } from "./harness.js";
 import { allowedOnly, type HarnessAllow, harnessAllow, HARNESS_NOT_ALLOWED, harnessRefusal, listedHarnesses, SERVE_HARNESSES_ENV } from "./harness-allow.js";
@@ -137,6 +137,7 @@ import { durationMs, logLine, requestLevel } from "./print.js";
 import { stepMarks, stepNow } from "./step-marks.js";
 import { type RunMoment, type State, type Status } from "./run-view.js";
 import { cursorOf, limitOf, nextCursor } from "./routes/pagination.js";
+import { fileRoutes } from "./routes/files.js";
 import { agentReadRoutes } from "./routes/agents.js";
 import { runCommandRoutes } from "./routes/run-commands.js";
 import { runListRoutes } from "./routes/run-list.js";
@@ -168,7 +169,7 @@ import { type HeldRefusal, readLaunchBody } from "./run-launch.js";
 import { runRevision, runTools } from "./default-tools.js";
 import { modelKeyMisfit, modelKeyOf, modelKeyRequired, noServerKeyFor, runModelOrigin, serverKeyMissing } from "./run-model-key.js";
 import { exportReadsOverStore } from "./run-export-store.js";
-import { listRunFiles as listRunFilesOverStore, readRunFile as readRunFileOverStore, runGraphView, type RunReadsDeps } from "./run-reads-over-store.js";
+import { FILE_LIST_CAP, runGraphView, type RunReadsDeps } from "./run-reads-over-store.js";
 import { type CutScrub, ExportFailed, restoreIdsOf, runExport } from "./run-export.js";
 import { exportOffLoop } from "./export-pool.js";
 import { SHARE_HOST_ROUTES, shareHost } from "./share-host.js";
@@ -323,7 +324,7 @@ import { type AgentDeleteHost, type AgentDeleteStep, type DeleteLearning, delete
 import { type LearningResetHost, resetLearning } from "./learning-reset.js";
 import { agentComputerHoldKey } from "./workspace/agent-computer.js";
 import { forgetSdkInbox } from "./sdk/runs.js";
-import { agentComputerOf, agentComputerView, agentDirName, agentFolder, agentHomeFolder, claimKinds, runFolder, scratchFolder, computerProviderFactories, computerProviderMakers, boxMaxTunnelsOf, computerReadiness, dockerHostAddressesOf, isWorkspaceError, localWorkspace, reconcileAgentComputer, removeFolderHeld, registryHere, runShellOf, serverRecordingsWorkspace, serverRunWorkspace, settingOf, type ShellPlace, storeLedger, type Workspace } from "./workspace/index.js";
+import { agentComputerOf, agentComputerView, agentDirName, agentFolder, claimKinds, runFolder, scratchFolder, computerProviderFactories, computerProviderMakers, boxMaxTunnelsOf, computerReadiness, dockerHostAddressesOf, isWorkspaceError, reconcileAgentComputer, removeFolderHeld, registryHere, runShellOf, serverRecordingsWorkspace, serverRunWorkspace, settingOf, type ShellPlace, storeLedger } from "./workspace/index.js";
 import { keyReader } from "./key-meta.js";
 import { redacted } from "./key-refusal.js";
 import { serveFile } from "./serve-file.js";
@@ -371,7 +372,6 @@ const planClosed = (plan: ChatGPTPlan, ms: number): Promise<void> => {
  *  Every shipped deploy's stop grace is at least this (test/runner-beside-flags.test.mjs, which finds each one by a scan):
  *  a platform that kills sooner loses it. */
 export const PLAN_STOP_BOUND_MS = PLAN_CLOSE_MS + RENEWAL_DRAIN_MS;
-const FILE_LIST_CAP = 2_000;
 /** Where the stop's lines go (ServeOptions.notice). Best-effort: a notice that throws never stops a close or a start. */
 const noticeOf = (options: Pick<ServeOptions, "notice">) => (line: string): void => {
   try {
@@ -380,11 +380,6 @@ const noticeOf = (options: Pick<ServeOptions, "notice">) => (line: string): void
     // The line is told, not needed: the stop and the wait go on without it.
   }
 };
-/** Why a home's PUT or DELETE is 501 where `capabilities.home.writes` is false (workspace.ts writesHeld). */
-const HOME_WRITES_OFF = "This server can't write a home's files safely here: a write needs /proc/self/fd, as on Linux, which this platform lacks. Reads and the list still work.";
-/** Why a home's write or removal is refused when a link is on the way: the Workspace follows none. */
-const LINK_REFUSED = "A link is on the way to this path, or is the file: this server follows none.";
-
 export type ServeOptions = {
   /** The data directory: the agent store (`store.sqlite`) and its runs (`runs/<id>/`). */
   data: string;
@@ -5714,40 +5709,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     readView: (req, id) => viewOverStore(store, id, runReadDepsFor(linkOrigin(req))),
   });
 
-  // ---- files ----------------------------------------------------------------------------------------------------------
-
-  // A run's Workspace (its files' list and reads) is the store-backed run reads' now (run-reads-over-store, E2c, over the
-  // run's launch place with run-workspace.ts), not a local folder off the data directory. Removed with the file routes.
-
-  // ---- an agent's home --------------------------------------------------------------------------------------------------
-
-  /** Agent `agentId`'s home as its Workspace (paths.ts agentHomeFolder): null while nothing was ever written to it. With
-   *  `make`, its folder and each above it under the data directory are made (0700) where absent, each one made synced
-   *  into its parent, so a write in it that is answered survives a crash of the machine. Never a link: a read finds no
-   *  home there, and a write is refused. */
-  async function homeWorkspace(agentId: string, make: boolean): Promise<Workspace | null> {
-    const root = agentHomeFolder(data, agentId);
-    if (make) {
-      let dir = data;
-      for (const part of relative(data, root).split(sep)) {
-        dir = join(dir, part);
-        if (await mkdir(dir, { mode: 0o700 }).then(() => true, (error: NodeJS.ErrnoException) => (error.code === "EEXIST" ? false : Promise.reject(error)))) await syncDir(dirname(dir));
-      }
-    }
-    if ((await lstat(root).catch(() => null))?.isDirectory()) return localWorkspace(root);
-    if (make) throw new ApiError("system_file_forbidden", LINK_REFUSED, { details: { reason: "link" } });
-    return null;
-  }
-
-  /** A write to the home or a removal from it the Workspace refused, as its answer. */
-  function homeRefusal(error: unknown): never {
-    if (!isWorkspaceError(error)) throw error;
-    if (error.code === "ESCAPE") throw new ApiError("system_file_forbidden", LINK_REFUSED, { details: { reason: "link" } });
-    const denied = ["EACCES", "EPERM"].includes((error.cause as NodeJS.ErrnoException | undefined)?.code ?? "");
-    if (denied) throw new ApiError("system_file_forbidden", "This server may not enter a directory on the way to this path.", { details: { reason: "unreadable" } });
-    if (error.code === "REFUSED" || error.code === "EXISTS" || error.code === "NOT_FOUND") throw new ApiError("invalid_file_path", "the path names a directory, or runs through a file");
-    throw error;
-  }
+  const files = fileRoutes({
+    data, store, runReadsDeps, homeWrites, ownedReadAt, needRun, needAgent, agentWrite, bytesOf, send,
+  });
 
   const usage = usageRoute({ store, ctx, agents });
 
@@ -7141,61 +7105,16 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         res.writeHead(204, { "cache-control": "no-store", "x-content-type-options": "nosniff" });
         return void res.end();
       }
-      case "listRunFiles": {
-        await needRun(id);
-        // A run's files through the server's read-only Workspace of its folder (serverRunWorkspace); a run with no folder
-        // lists none, a withheld run refuses (403), as the base did (filesShown). Same shape and cap the file route answered.
-        // With ?cut=run, each file's name under the run's cut too.
-        return send(res, 200, await listRunFilesOverStore(store, id, runReadsDeps, url.searchParams.get("cut")));
-      }
-      // An archived agent's home is read and written as any other's: as its definition is.
-      case "listHomeFiles": {
-        await needAgent(id);
-        const home = await homeWorkspace(id, false);
-        const { files, deep, owned } = home ? await listFiles(home, FILE_LIST_CAP, { owned: (name) => hostOwnedOf(name) !== undefined }) : { files: [], deep: false, owned: [] };
-        // A host-owned path there is one entry by its name, and none of what is in it.
-        const listed = [...files, ...owned.map((path) => ({ path, host_owned: true as const }))].sort((a, b) => a.path.localeCompare(b.path));
-        return send(res, 200, { agent_id: id, files: listed.slice(0, FILE_LIST_CAP), complete: true, truncated: deep || listed.length > FILE_LIST_CAP });
-      }
-      case "readHomeFile": {
-        await needAgent(id);
-        const rel = homePath(second!, id, false, ownedReadAt(id));
-        const home = await homeWorkspace(id, false);
-        if (!home) throw new ApiError("not_found", "no such file");
-        return sendWorkspaceFile(req, res, url, home, rel, "another user");
-      }
-      case "writeHomeFile": {
-        await needAgent(id);
-        if (!homeWrites) throw new ApiError("unsupported_here", HOME_WRITES_OFF);
-        const rel = homePath(second!, id, true);
-        const bytes = await bytesOf(req);
-        // Each write lands whole (the Workspace's write is atomic); of two at once, the last one wins.
-        const written = await agentWrite(id, async () => {
-          const home = await homeWorkspace(id, true);
-          await home!.write(rel, bytes).catch(homeRefusal);
-          return entryAt(home!, rel);
-        });
-        if (written?.kind !== "file") throw new ApiError("not_found", "no such file");
-        return send(res, 200, viewOf(rel, written));
-      }
-      case "deleteHomeFile": {
-        await needAgent(id);
-        if (!homeWrites) throw new ApiError("unsupported_here", HOME_WRITES_OFF);
-        const rel = homePath(second!, id, true);
-        // A remove is a write to the agent's home: in its delete turn (agentWrite), as a file's write is.
-        await agentWrite(id, async () => {
-          const home = await homeWorkspace(id, false);
-          if (!home) throw new ApiError("not_found", "no such file");
-          // A file alone: a folder is refused by the listing; a link (never listed) by the Workspace's remove (ESCAPE).
-          if ((await entryAt(home, rel))?.kind === "dir") throw new ApiError("invalid_file_path", "the path names a directory, or runs through a file");
-          await home.remove(rel).catch((error: unknown) => {
-            if (isWorkspaceError(error, "NOT_FOUND")) throw new ApiError("not_found", "no such file");
-            homeRefusal(error);
-          });
-        });
-        res.writeHead(204, { "cache-control": "no-store", "x-content-type-options": "nosniff" });
-        return void res.end();
-      }
+      case "listRunFiles":
+        return await files.listRunFiles(res, url, id);
+      case "listHomeFiles":
+        return await files.listHomeFiles(res, id);
+      case "readHomeFile":
+        return await files.readHomeFile(req, res, url, id, second);
+      case "writeHomeFile":
+        return await files.writeHomeFile(req, res, id, second);
+      case "deleteHomeFile":
+        return await files.deleteHomeFile(res, id, second);
       case "validateWorkflow": {
         const body = await bodyOf(req);
         const extra = unknownFields(body, BODY_FIELDS.validateWorkflow);
@@ -7265,12 +7184,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "pauseRun":
       case "resumeRun":
         return await runCommands.pauseOrResume(req, res, id, found.name);
-      case "readRunFile": {
-        await needRun(id);
-        // One of a run's files through the server's read-only Workspace, streamed as the file route streams it; a withheld
-        // run refuses (403, as filesShown did), the path check and 404 words are the reader's own.
-        return readRunFileOverStore(store, id, second!, req, res, url, runReadsDeps);
-      }
+      case "readRunFile":
+        return await files.readRunFile(req, res, url, id, second);
       case "createFile": {
         // A `path` in the query, or a body that is not JSON: the file sent in one call, its bytes the body. Else the
         // contract's JSON reservation, its bytes sent after with PUT /files/{file_id}.
