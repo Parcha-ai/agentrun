@@ -125,3 +125,24 @@ test("pi: a run that ended on an answer that was not cut is a completed run to i
   assert.deepEqual([row.state, told], ["ended", ["completed"]]);
   assert.deepEqual(row.metrics, { turns: 1 });
 });
+
+// An answer the model's output limit cut before it wrote any text (all of its output went to thinking) is no answer: the run
+// fails at that limit, in the cut's words, never completed with nothing to serve. A host reads `run_failed` with
+// `details.reason` `output_limit`, the model's own limit, never a platform failure.
+const CUT_AT_LIMIT = /^the model stopped at its output limit( \(\d+ tokens\))? before finishing its answer$/;
+for (const [harness, spec] of [["pi", piAdapterSpec], ["codex", codexSpec]]) {
+  test(`${harness}: an answer cut at the model's output limit before it wrote any text fails the run at that limit, never completed with nothing`, async (t) => {
+    const { row, view } = await runOnce(t, spec(setup([{ say: "", cut: true }]), { price: () => PER_REQUEST }));
+    assert.deepEqual([row.state, view.status], ["failed", "failed"], JSON.stringify({ state: row.state, summary: row.summary, result: view.result }));
+    assert.match(row.summary ?? "", CUT_AT_LIMIT);
+    assert.equal(view.error?.code, "run_failed", JSON.stringify(view.error));
+    assert.equal(view.error?.details?.reason, "output_limit", JSON.stringify(view.error));
+    assert.ok(!view.result?.final_answer, `no empty answer is served: ${JSON.stringify(view.result)}`);
+    assert.equal(view.cost?.usd, PER_REQUEST, `the cut request is booked once: ${JSON.stringify(view.cost)}`);
+  });
+}
+
+test("pi: an answer cut at the model's output limit with only blank text is no answer either", async (t) => {
+  const { row, view } = await runOnce(t, piAdapterSpec(setup([{ say: " \n ", cut: true }]), { price: () => PER_REQUEST }));
+  assert.deepEqual([row.state, view.status, view.error?.details?.reason], ["failed", "failed", "output_limit"], JSON.stringify({ state: row.state, error: view.error }));
+});

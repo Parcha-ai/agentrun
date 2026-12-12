@@ -205,7 +205,38 @@ items. With `onItemFailure: "collect"`, a failed item lands in `failed` (`null` 
 others still finish. The workflow language reference (`agentrun skill read`) has the details.
 
 **Separate runs.** To fan out over agents of their own, start one run per input and give the combining agent the
-results as a file:
+results as a file. `agentrun team run` does it in one command, each line of a JSONL file one run's `input` (a JSON
+object as given, or a JSON string as its `content`):
+
+```sh
+agentrun team run --map "$MAPPER" --inputs inputs.jsonl --reduce "$REDUCER" --wait
+```
+
+It reads both agents and checks every line against the map agent's input form before any run starts, so a bad line
+costs no run: each one is named, and nothing starts. Then it starts one run of the map agent per line, 4 at a time
+(`--concurrency`, up to 16). A start refused for the workspace rather than its line waits and is sent again: at the
+concurrency limit, until a run ends; at the plan's run rate, as long as the server's `retry_after_ms` says, both with
+the same key. A start refused because runs going hold the balance waits for one of the batch's to end; the server can
+keep that refusal under its key, so the start goes again under a new one, `<key>-h<n>`. A balance held by a run
+outside the batch fails the line. Then it uploads their results as `results.jsonl`, one `{line, run_id, status,
+result}` per line in input order. One run of the reducer gets that file in `file_ids`. `--on-item-failure` is the map
+node's `onItemFailure`:
+
+- `fail` (the default) starts no reduce while any line has no completed run. It names those lines, exits 1 (8 when
+  they only wait on a person), and prints the command to resume.
+- `collect` gives the reducer the failed lines too, each with its `status` and `error` in place of a result. A failed
+  line is one whose run failed or was cancelled, or whose input the server refused (400, 422); a start refused for the
+  workspace (401, 402, 403, 429 past its waits) stops the batch as `fail` does.
+
+Each line's start carries an Idempotency-Key made of the batch's id (`--batch`, new and printed when not given), the
+line's number and its text. The same command with the same `--batch` reads the batch's runs first, by their labels: a
+line with a run follows its newest one, at no cost, and only the lines with none start. Every run of the batch carries
+the label `team:<batch>` (`agentrun runs list --label team:<batch>`), a map run `team-line:<n>` and `team-input:<its
+input's hash>` too, the reducer's run `team-results:<the results' hash>`. A line whose newest run failed stays failed;
+`--retry-failed` gives each such line one new, paid run, and prints how many before it starts any. `--json` prints the
+batch for a script: each line's run and status, the results file and the reducer's run.
+
+Without the CLI, the same steps as a script (it hands a failed run to the reducer, as `collect` does):
 
 ```sh
 #!/bin/sh

@@ -19,7 +19,7 @@ test('every push to main runs it, as a dispatch can, at most one at a time, with
   assert.deepEqual(Object.keys(workflow.jobs), ['cut']);
   const { cut } = workflow.jobs;
   assert.equal(cut.if, release.jobs.gate.if, 'where the release runs, and nowhere else');
-  assert.deepEqual(cut.permissions, { contents: 'write', actions: 'write' });
+  assert.deepEqual(cut.permissions, { contents: 'write', actions: 'write', deployments: 'read' }, 'deployments: read, so the wait sees an upload job waiting at the npm-release approval that GitHub reports as queued');
   assert.equal(cut.environment, undefined, 'it publishes nothing: the release run asks for the approval');
 });
 
@@ -82,6 +82,7 @@ test('release.yml locks pypi and box, one group each, and nothing else; publish 
   assert.ok(order[0] > 0 && order[0] < order[1] && order[1] < order[2], 'the launcher waits for its pins and itself, then for the older launchers, then its tag moves');
   assert.equal(launcher.env.GH_TOKEN, '${{ github.token }}', 'it reads the release runs');
   assert.equal(publish.permissions.actions, 'read', 'and their jobs');
+  assert.equal(publish.permissions.deployments, 'read', 'and the npm-release deployments of publish jobs not started');
   assert.match(publish.steps[launcherAt + 1].run, /publish-dist-tag\.mjs --package "\$package" --tag latest --read-back/, 'then reads latest back');
   assert.ok(publish['timeout-minutes'] >= 20 + 40 + 20 + 5, 'the pins, the older launchers, the verification and the read-back fit in the job');
   const { steps, permissions } = release.jobs.verify;
@@ -89,5 +90,6 @@ test('release.yml locks pypi and box, one group each, and nothing else; publish 
   assert.equal(last.run, 'node scripts/release-cut.mjs --wait-for-uploads', 'the last step, after the archives are kept');
   assert.equal(last.env.GH_TOKEN, '${{ github.token }}');
   assert.equal(permissions.actions, 'read', 'it reads the release runs and their jobs');
+  assert.equal(permissions.deployments, 'read', 'and the npm-release deployments of upload jobs not started');
   assert.ok(release.jobs.verify['timeout-minutes'] >= 30 + 40, 'the build and the 40-minute wait fit in the job');
 });

@@ -26,7 +26,7 @@ import type { installForClaim, installSettled } from "../harness-install.js";
 import type { ViewerSeam, LiveViewerStore } from "../browser-live.js";
 import { dropLiveViewer, putLiveViewer } from "../browser-live.js";
 import { liveForRun, type RunnerLive, runnerLiveOf } from "../live-reach.js";
-import { llmTiers, type ModelRef, nodeTiers, type PinnedModel, type Tier, thinkingLevel, TIERS, tierModelOf, workflowNodes } from "../model.js";
+import { gatewayBaseCeiling, llmTiers, type ModelRef, nodeTiers, type PinnedModel, type Tier, thinkingLevel, TIERS, tierModelOf, workflowNodes } from "../model.js";
 import { heldRefusedProvider } from "../provider.js";
 import { firstMessage, inputMessage, messageText, opensFiles } from "../run-manifest.js";
 import { learningStartOf, seedFailed, type RunLaunch } from "../run-launch.js";
@@ -354,7 +354,10 @@ export function capModelOf(route: ModelRoute): CapModel {
     : null;
   // The cap reads a request's provider overhead by the route's own wire (providerInputOverhead), and whose allowance it
   // draws by the route's charger (ModelRoute.chargedBy).
-  return { id: route.model, api: route.provider.api, price, outputCeiling: route.outputCeiling ?? null, ...(route.local ? { local: true } : {}), ...(route.chargedBy === undefined ? {} : { chargedBy: route.chargedBy }) };
+  // A gateway model raised past the ceiling it had (model.ts gatewayBaseCeiling): booked with no usage, and cut by the cap,
+  // as it was at that ceiling.
+  const base = gatewayBaseCeiling(route.named?.split("/")[0] ?? "", route.outputCeiling);
+  return { id: route.model, api: route.provider.api, price, outputCeiling: route.outputCeiling ?? null, ...(route.local ? { local: true } : {}), ...(route.chargedBy === undefined ? {} : { chargedBy: route.chargedBy }), ...(base === undefined ? {} : { baseCeiling: base }) };
 }
 
 /** The model of a held run its model kept from running at its create (run-launch.ts hold.refused): as its revision names

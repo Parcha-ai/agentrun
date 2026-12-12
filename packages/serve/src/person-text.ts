@@ -191,9 +191,35 @@ export async function personSaid(store: Keyed, runId: string, texts: readonly st
   return held;
 }
 
+/** Which texts each run's kept person-said values (heldByStore) were made of, by store and run: `sig`, what the caller
+ *  says moves when they do, and `key`, the kept entry's. A run's launch input and title never change once written, and
+ *  its messages are only added (a message's words are never rewritten), so their count and last id say whether its
+ *  texts moved without reading them (run-cut.ts runCutValues). At most RUNS_KEPT runs, the oldest dropped first. */
+const sigByStore = new WeakMap<object, Map<string, { readonly sig: string; readonly key: string }>>();
+
+/** Run `runId`'s person-said values (personSaid) when its texts are known by `sig`: `texts` is made, and the texts
+ *  digested, only when `sig` moved or what was kept under it is gone. */
+export async function personSaidBy(store: Keyed, runId: string, sig: string, texts: () => readonly string[], since: number, imported?: () => Promise<readonly string[]>): Promise<readonly string[]> {
+  const at = keyOf(store);
+  const known = sigByStore.get(at)?.get(runId);
+  const kept = heldByStore.get(at)?.get(runId);
+  if (known && kept && known.sig === sig && known.key === kept.key) return kept.values;
+  const values = await personSaid(store, runId, texts(), since, imported);
+  const made = heldByStore.get(at)?.get(runId);
+  if (made && made.values === values && servedSince(store as Store) === since) {
+    let runs = sigByStore.get(at);
+    if (!runs) sigByStore.set(at, (runs = new Map()));
+    runs.delete(runId);
+    runs.set(runId, { sig, key: made.key });
+    if (runs.size > RUNS_KEPT) runs.delete(runs.keys().next().value!);
+  }
+  return values;
+}
+
 /** Run `runId`'s person-said values dropped from what this process keeps of `store`'s (store-view.ts forgetServed),
  *  and every text's count (counted): whether it kept any of the run's. */
 export function forgetPersonText(store: Keyed, runId: string): boolean {
+  sigByStore.get(keyOf(store))?.delete(runId);
   const said = heldByStore.get(keyOf(store))?.delete(runId) ?? false;
   const clean = cleanByStore.get(keyOf(store))?.delete(runId) ?? false;
   counts.clear();
@@ -215,10 +241,12 @@ async function cleanOnce(input: unknown): Promise<boolean> {
   return true;
 }
 
-/** Whether run `runId`'s input is clean (cleanOnce), made once per run and input; kept only while no run's text was
- *  forgotten since `since` (servedSince, taken before the read began). */
+/** Whether run `runId`'s input is clean (cleanOnce), made once per run: a run's input never changes once its launch is
+ *  written, so the verdict is kept by run and scrubber (PERSON_CUT), never by the input's text, and a read neither
+ *  serializes nor digests the input to find it. Kept only while no run's text was forgotten since `since` (servedSince,
+ *  taken before the read began). */
 export async function personClean(store: Keyed, runId: string, input: unknown, since: number): Promise<boolean> {
-  const key = createHash("sha256").update(PERSON_CUT).update(JSON.stringify(input) ?? "").digest("hex");
+  const key = PERSON_CUT;
   const at = keyOf(store);
   const kept = cleanByStore.get(at)?.get(runId);
   if (kept?.key === key) return kept.clean;

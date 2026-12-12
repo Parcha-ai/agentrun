@@ -63,12 +63,14 @@ test("a run's view counts each of its person's texts once: what is held of them 
   assert.equal(await personClean(store, "run-1", input, servedSince(store)), false);
   assert.equal(secretlintCalls.count, counted + 1, "the question and the input whole are counted once: no second scrub");
   counted = secretlintCalls.count;
+  assert.equal(await personClean(store, "run-1", input, servedSince(store)), false);
+  assert.equal(secretlintCalls.count, counted, "read again: the run's verdict is kept, nothing counted");
   const changed = { content: `${input.content}!` };
-  assert.equal(await personClean(store, "run-1", changed, servedSince(store)), false);
+  assert.equal(await personClean(store, "run-2", changed, servedSince(store)), false);
   assert.equal(secretlintCalls.count, counted + 1, "a question changed by one character is counted again, never read as the one before");
   assert.equal(forgetPersonText(store, "run-1"), true);
   counted = secretlintCalls.count;
-  assert.equal(await personClean(store, "run-2", input, servedSince(store)), false);
+  assert.equal(await personClean(store, "run-3", input, servedSince(store)), false);
   assert.equal(secretlintCalls.count, counted + 2, "a forget keeps no count: the name and the question are counted again");
 });
 

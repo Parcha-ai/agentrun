@@ -61,7 +61,7 @@ test('every job but the verify job starts after the gate; publish and box wait f
   // The verify job builds beside the gate: it publishes nothing and holds no secret, no OIDC token and no write permission.
   assert.deepEqual(needs('verify'), [], 'the verify job waits for nothing, and starts with the gate');
   assert.equal(jobs.verify.environment, undefined);
-  assert.deepEqual(jobs.verify.permissions, { contents: 'read', actions: 'read', attestations: 'read' }, 'it reads; nothing it runs before the gate passes can write');
+  assert.deepEqual(jobs.verify.permissions, { contents: 'read', actions: 'read', attestations: 'read', deployments: 'read' }, 'it reads; nothing it runs before the gate passes can write');
   assert.ok(!JSON.stringify(jobs.verify).includes('secrets.'), 'and it reads no secret');
   for (const name of ['box', 'publish']) assert.deepEqual(needs(name).sort(), ['gate', 'verify'], `${name} waits for the gate and the verify job, and nothing else, so it asks for approval with the other`);
   for (const name of Object.keys(jobs)) if (upstream(name).has('verify')) assert.ok(upstream(name).has('gate'), `${name}, after the verify job, is after the gate too`);
@@ -505,7 +505,7 @@ test('the verify job takes the queue\'s verified archives with the same action, 
   assert.equal(preflight.run, 'node scripts/release-preflight.mjs --tag "$RELEASE_TAG" ${QUEUE_VERIFIED:+--queue-verified}');
   assert.equal(preflight.env.QUEUE_VERIFIED, "${{ steps.archives.outputs.queue-verified == 'true' && 'true' || '' }}", 'it repacks a build, and checks the queue\'s tree instead when nothing was built');
   assert.equal(steps.filter(step => /^pnpm run (?:build|verify:packages)/.test(step.run ?? '')).length, 0, 'the job builds nothing outside the action');
-  assert.deepEqual(jobs.verify.permissions, { contents: 'read', actions: 'read', attestations: 'read' }, 'actions: read, to read the queue\'s run and download its artifact; attestations: read, to check its pack job signed them; no OIDC token');
+  assert.deepEqual(jobs.verify.permissions, { contents: 'read', actions: 'read', attestations: 'read', deployments: 'read' }, 'actions: read, to read the queue\'s run and download its artifact; attestations: read, to check its pack job signed them; no OIDC token');
 });
 
 test('the gate waits for nothing of the queue\'s: its checks only, in 10 minutes', () => {

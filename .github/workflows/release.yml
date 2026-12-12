@@ -92,6 +92,8 @@ jobs:
       contents: read
       actions: read
       attestations: read
+      # release-cut.mjs --wait-for-uploads reads the npm-release deployments of older runs' upload jobs not started.
+      deployments: read
     env:
       RELEASE_TAG: ${{ inputs.tag }}
     steps:
@@ -194,6 +196,8 @@ jobs:
       actions: read
       contents: read
       id-token: write
+      # release-cut.mjs --wait-for-older-launchers reads the npm-release deployments of older runs' publish jobs not started.
+      deployments: read
     env:
       RELEASE_TAG: ${{ inputs.tag }}
     steps:
