@@ -44,7 +44,7 @@ const { childLoops } = await import("../dist/runner/run-child-host.js");
 const { SANDBOX_MCP } = await import("../dist/runner/pty-pane.js");
 const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
-const { createPaneLoop, mirrorThreads, ownGrowth, paneModel, pushThroughBox, restoreThreads, ROLLOUT } = await import("../dist/runner/pane-loop.js");
+const { createPaneLoop, mirrorThreads, ownGrowth, paneBoxLedger, paneModel, pushThroughBox, restoreThreads, ROLLOUT } = await import("../dist/runner/pane-loop.js");
 clockHook.deregister();
 const { bridgeConnection, sharedBox } = await import("../dist/runner/codex-attach.js");
 const { activityClock } = await import("../dist/runner/activity-clock.js");
@@ -61,6 +61,8 @@ const { paidRequest } = await import("../dist/paid-calls.js");
 const { parallelSearchFee } = await import("@parcha/agentrun-web/server");
 const { putSealedKey } = await import("../dist/server-keys.js");
 const { intervalWrites } = await import("../dist/workspace/computer-intervals.js");
+const { computeMeter } = await import("../dist/compute-cost.js");
+const { runUsageOverStore } = await import("../dist/run-usage.js");
 const { saveToolSettings } = await import("../dist/tool-plane.js");
 const { descendantEnvs, filesUnder } = await import("./fixtures/descendants.mjs");
 const { saveArchilSettings } = await import("../dist/archil-settings.js");
@@ -512,7 +514,7 @@ test("the bridge sends the frames that came while a write was on its way in one 
  *  `releaseWaits`: each release, once begun (counted in `releasing`), ends when that promise does, as a vendor's delete
  *  that takes its time (Archil's, about 30 s). `intervals`: each sandbox's interval written as the claim's provider
  *  writes it (computer-intervals.ts): opened at its create, ended when its delete answers ok, at the release's end. */
-function localSandbox({ releaseWaits, intervals } = {}) {
+function localSandbox({ releaseWaits, intervals, metered = false, every } = {}) {
   const procs = new Map();
   let next = 0;
   const made = { count: 0, releasing: 0, released: 0, started: [], startNow: [], workspaces: [], settings: [], lost: [] };
@@ -543,6 +545,8 @@ function localSandbox({ releaseWaits, intervals } = {}) {
   };
   const computerForClaim = async (_claim, _store, deps) => {
     made.count += 1;
+    // The ledger the pane hands for its sandbox's time (computer-for-claim.ts deps.compute), kept for the test to read.
+    made.compute = deps.compute;
     // How the pane asked for it: a sandbox not started now is made at the run's first tool call of it
     // (computer-for-claim.ts lazyLaunch), and a pane's commands come from its Codex session, never from a tool call.
     made.startNow.push(deps.startNow === true);
@@ -554,14 +558,18 @@ function localSandbox({ releaseWaits, intervals } = {}) {
     made.lost.push(deps.onLost);
     // Whether what the claim holds (its Archil keys, its signal) was still held when the sandbox was let go.
     const id = `box-${made.count}`;
-    await intervals?.opened("archil", id, RUN, "sandbox", { cpus: 2, memoryMb: 4096, gpuType: null, gpuCount: null, diskGb: null });
-    return { computer: { kind: "sandbox", computer: { client } }, release: async () => { made.releasing += 1; await releaseWaits; await intervals?.ended("archil", id); made.released += 1; made.heldAtRelease = !deps.signal.aborted; for (const p of procs.values()) p.child.kill("SIGKILL"); } };
+    const figures = { cpus: 2, memoryMb: 4096, gpuType: null, gpuCount: null, diskGb: null };
+    await intervals?.opened("archil", id, RUN, "sandbox", figures);
+    // `metered`: its time metered as computer-for-claim.ts meters a computer it makes, on the ledger the pane handed.
+    const meter = metered && deps.compute ? computeMeter({ env: deps.compute.env, ledger: deps.compute.ledger, runId: RUN, ...(intervals ? { booked: intervals.booked, owed: intervals.owed } : {}), ...(every ? { every } : {}) }) : undefined;
+    meter?.start("archil", id, figures);
+    return { computer: { kind: "sandbox", computer: { client } }, ...(meter ? { settle: () => meter.stopAll() } : {}), release: async () => { made.releasing += 1; await meter?.stop("archil", id); await releaseWaits; await intervals?.ended("archil", id); made.released += 1; made.heldAtRelease = !deps.signal.aborted; for (const p of procs.values()) p.child.kill("SIGKILL"); } };
   };
   return { computerForClaim, made };
 }
 
 /** A pane run on the real store, its runner started over createPaneLoop. The model is a loopback Responses gateway. */
-async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, launched = {}, hosted = {}, setup, journalOf = (journal) => journal, storeOpen = openSqliteStore, instructions = "Code.", revised, ownProcesses = false, hostEnv = {}, answer, outputCeiling = 4096, releaseWaits, intervals = false } = {}) {
+async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, launched = {}, hosted = {}, setup, journalOf = (journal) => journal, storeOpen = openSqliteStore, instructions = "Code.", revised, ownProcesses = false, hostEnv = {}, answer, outputCeiling = 4096, releaseWaits, intervals = false, metered = false, every } = {}) {
   const dir = scratch(t, "pane-run");
   const server = await storeOpen({ dataDir: dir, role: "server" });
   const store = await storeOpen({ dataDir: dir, role: "runner" });
@@ -598,7 +606,7 @@ async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, launch
   const origin = `http://127.0.0.1:${gw.address().port}`;
   const route = { provider: { api: "openai-responses", origin, credential: async () => "not-a-secret" }, model: "gpt-5.4-mini", outputCeiling, cost: { input: 1, output: 4, cacheRead: 0.1, cacheWrite: 0 }, price: (_model, usage) => (usage.input * 1 + usage.output * 4) / 1e6 };
 
-  const sandbox = localSandbox({ releaseWaits, ...(intervals ? { intervals: intervalWrites(store) } : {}) });
+  const sandbox = localSandbox({ releaseWaits, metered, every, ...(intervals ? { intervals: intervalWrites(store) } : {}) });
   const logged = [];
   const host = {
     // The model's gateway: Codex's wire sends the run's model there (paneModel), priced by the route (routeOf).
@@ -786,6 +794,75 @@ test("a person's stop ends a pane's run without waiting on its sandbox's release
   await new Promise((resolve) => setTimeout(resolve, 300));
   assert.deepEqual([sandbox.made.releasing, sandbox.made.released, sandbox.made.count], [1, 1, 1], "one sandbox, let go once");
   assert.doesNotMatch(said(), /release failed/);
+});
+
+for (const [where, ownProcesses] of [["in its runner", false], ["in a process of its own", true]]) test(`a pane's sandbox time is booked on the run's ledger at its provider's price, as a headless run's computer time is (${where}): Archil's list price, its usage lines priced, its interval's booked time counted, and the run's end cost holding it`, { timeout: 120_000 }, async (t) => {
+  const { server, sandbox, logged } = await paneRun(t, { intervals: true, metered: true, ownProcesses });
+  const said = () => logged.join("\n");
+  assert.ok(await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${said()}`));
+  await until(() => sandbox.made.count === 1, `the session's sandbox made: ${said()}`);
+  assert.ok(sandbox.made.compute?.ledger?.paid, "the pane hands its sandbox's claim the run's ledger for its time");
+  // A second or so of 2 vCPUs and 4 GiB at Archil's list price: a figure, never unpriced.
+  await new Promise((resolve) => setTimeout(resolve, 1_000));
+  await sendCommand(server, RUN, { kind: "stop" });
+  const row = await until(async () => {
+    const now = await server.runs.get(RUN);
+    return now.state === "stopped" && now.runner === null && now;
+  }, `the stop ends the pane: ${said()}`);
+  const usage = await runUsageOverStore(server, RUN);
+  const compute = usage.lines.filter((line) => line.meter === "compute_time");
+  assert.deepEqual(compute.map((line) => [line.provider, line.resource, line.basis]).sort(), [["archil", "memory", "estimate"], ["archil", "vcpu", "estimate"]], `its sandbox's time is priced: ${JSON.stringify(compute)}`);
+  for (const line of compute) assert.ok(typeof line.usd === "number" && line.usd > 0, `a priced line has its dollars: ${JSON.stringify(line)}`);
+  const computeUsd = compute.reduce((sum, line) => sum + line.usd, 0);
+  const tokensUsd = usage.lines.filter((line) => line.meter === "tokens").reduce((sum, line) => sum + (line.usd ?? 0), 0);
+  assert.ok(row.costUsd >= tokensUsd + computeUsd - 1e-9, `the run's end cost holds its sandbox's time: ${row.costUsd} vs ${tokensUsd} + ${computeUsd}`);
+  const [interval] = await server.computerIntervals.forRun(RUN);
+  assert.ok(interval.bookedMs > 0, `its interval counts the booked time: ${JSON.stringify(interval)}`);
+});
+
+test("a capped pane whose cap has no room for its sandbox's next stretch lets that sandbox go, in the cap's words, as a headless run parks at its cap; the time it ran is booked", { timeout: 120_000 }, async (t) => {
+  // The meter's stretches are the test's: one tick, by hand.
+  const ticks = [];
+  const every = (tick) => (ticks.push(tick), () => {});
+  // $1 a vCPU-second: one 300 s stretch of 2 vCPUs is $600, past a $1 cap, while the stretch it ran is a few dollars.
+  const { server, sandbox, logged } = await paneRun(t, { intervals: true, metered: true, every, launched: { max_cost_usd: 1 }, hostEnv: { AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_ARCHIL: "1" } });
+  const said = () => logged.join("\n");
+  assert.ok(await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${said()}`));
+  await until(() => sandbox.made.count === 1 && ticks.length === 1, `the session's sandbox made and metered: ${said()}`);
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  ticks[0]();
+  await until(() => sandbox.made.released === 1, `the refused stretch lets the sandbox go: ${said()}`);
+  assert.match(said(), /its sandbox goes, its cap has no room for its next stretch/);
+  assert.equal((await server.runs.get(RUN)).state, "running", "the pane itself goes on: its next sandbox is the cap's to refuse");
+  const [interval] = await server.computerIntervals.forRun(RUN);
+  assert.ok(interval.bookedMs > 0, `the stretch it ran is booked, owed, past the cap: ${JSON.stringify(interval)}`);
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+});
+
+test("paneBoxLedger: nothing is judged or booked until the pane's ledger is opened, then each step goes to it; a claim that ends first fails every wait rather than holding it for good", async () => {
+  const admitted = [];
+  let paid;
+  const opened = paneBoxLedger(() => paid, async () => {});
+  assert.equal(opened.ledger.judges(), false);
+  const waiting = opened.ledger.paid.admit({ id: "a", name: "x", holdUsd: 1, basis: "b" });
+  paid = { admit: async (request) => (admitted.push(request.id), { booked: false }), settle: async () => ({}) };
+  opened.opened();
+  await waiting;
+  await opened.ledger.judged();
+  assert.equal(opened.ledger.judges(), true);
+  assert.deepEqual(admitted, ["a"], "a step asked before the ledger opened goes to it once it is");
+  opened.never();
+  await opened.ledger.judged();
+
+  const ended = paneBoxLedger(() => undefined, async () => {});
+  const stuck = ended.ledger.paid.admit({ id: "b", name: "x", holdUsd: 1, basis: "b" });
+  ended.never();
+  await assert.rejects(stuck, /ended before its ledger was opened/);
+  await assert.rejects(ended.ledger.judged(), /ended before its ledger was opened/);
+  ended.opened();
+  await assert.rejects(ended.ledger.judged(), /ended before its ledger was opened/, "an open after the end changes nothing");
+  assert.equal(ended.ledger.judges(), false);
 });
 
 test("a runner gone between a stopped pane's end and its sandbox's release: the run is final with the sandbox's interval open, and the end sweep's or the janitor's delete ends it, once; the release's own answer after it changes nothing", { timeout: 120_000 }, async (t) => {

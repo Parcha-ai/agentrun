@@ -32,7 +32,7 @@ import { asksSize, type BrowserFeatures, type BrowserFile, type BrowserSessionUs
 
 /** A sandbox's or a desktop's size as its create takes it (ComputerSpec.cpus, ComputerSpec.memoryMb). */
 export type ComputerSize = { readonly cpus?: number; readonly memoryMb?: number };
-import { CapacityRefused, capacityEnd, startRefusedEnd, unreachedEnd } from "../computer-capacity.js";
+import { CapacityRefused, capacityEnd, isRateLimited, RateLimited, rateLimitedEnd, startRefusedEnd, unreachedEnd } from "../computer-capacity.js";
 import { ServerCantDial, unofferedEnd } from "../computer-unoffered.js";
 import { type DockerDaemon, noDockerWords } from "../docker-daemon.js";
 import { gpuRefused } from "../gpu-words.js";
@@ -731,6 +731,13 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         // A create its provider refused for capacity: the server's words, the same for every provider (its vendor's went
         // to the server's log where it was thrown).
         if (error instanceof CapacityRefused) return unavailable(capacityEnd(entry.label, kind));
+        // Its provider's rate limit past the waits, at the create or a launch's call (ComputerError.rateLimited): the
+        // server's words too, so no reader takes it for capacity or a refused start; a provider's own went to the log.
+        if (error instanceof RateLimited) return unavailable(rateLimitedEnd(entry.label, kind));
+        if (!isOwnWords(error) && isRateLimited(error)) {
+          providerFailed(error, { provider: entry.label, kind, site: "claim" }, told);
+          return unavailable(rateLimitedEnd(entry.label, kind));
+        }
         // A computer this server can't offer (its machines' dial it can't take): the fact, and its fix only where every
         // reader is the server's owner (computer-unoffered.ts); the fix went to the runner's log either way.
         if (error instanceof ServerCantDial) {

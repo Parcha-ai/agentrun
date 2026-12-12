@@ -1,0 +1,102 @@
+// The evidence a finished run shows in its view and list item. All reads here are synchronous.
+import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
+import { CAP_TOLERANCE } from "./cap.js";
+import { providerStatus } from "./key-refusal.js";
+import { LEARNING_LABEL } from "./learning.js";
+import type { errorOfRow } from "./run-failure.js";
+import type { RunLaunch } from "./run-launch.js";
+import type { RunStatus } from "./run-status.js";
+import type { FailureCause } from "./runner/failure-cause.js";
+import type { EndData } from "./runner/journal-kinds.js";
+import { CAP_CUT, OUTPUT_LIMIT } from "./runner/loop-contract.js";
+import { withoutFeedbackRounds } from "./store-reads/journal.js";
+import { CAP_REFUSED, CAP_WRAPUP, isMessageRow, type TimelineEvent } from "./timeline/index.js";
+import { WORKFLOW_FAILED_REASON } from "./workflow-run.js";
+
+/** How a run wound down for its spend cap (`max_cost_usd`), from its journal's root entries: the tool calls the cap's
+ *  wrap-up refused (CAP_REFUSED, each call once however often it was refused: a replay is the same call), and whether it
+ *  wound down under the cap it has now (`capUsd`, its newest raise's, else its start's): its model was told to wrap up
+ *  under that cap (a CAP_WRAPUP naming it; the free-request limit's note names none, and is no dollar cap's; the note a
+ *  low cap is told before anything is priced, `nonePriced`, tells its budget, and is no wind-down), or a call was
+ *  refused under it. A cap raised past a wrap-up is a new cap the run has not wound down under. `skip`: entries not
+ *  the job's (its end-of-run turn's), which count for neither. The view's `stopped_for` and `budget_refused_calls`. */
+export function windDownOf(entries: readonly { readonly kind?: string; readonly id?: unknown; readonly data?: unknown }[], capUsd: number | undefined, skip?: (id: number) => boolean): { readonly refusedCalls: number; readonly woundDown: boolean } {
+  const underCap = (cap: unknown): boolean => capUsd !== undefined && typeof cap === "number" && Math.abs(cap - capUsd) <= CAP_TOLERANCE;
+  const calls = new Set<string>();
+  let woundDown = false;
+  for (const entry of entries) {
+    if (entry.kind !== CAP_REFUSED && entry.kind !== CAP_WRAPUP) continue;
+    if (skip?.(Number(entry.id))) continue;
+    const data = (entry.data ?? {}) as { callId?: unknown; capUsd?: unknown; nonePriced?: unknown };
+    if (entry.kind === CAP_REFUSED && typeof data.callId === "string") calls.add(data.callId);
+    if (entry.kind === CAP_WRAPUP && data.nonePriced === true) continue;
+    if (underCap(data.capUsd)) woundDown = true;
+  }
+  return { refusedCalls: calls.size, woundDown };
+}
+
+/** Only a completed run can say it stopped for budget. A failed or paused run
+ *  still reports its refused calls. */
+export function budgetStopOf(status: RunStatus, windDown: ReturnType<typeof windDownOf>) {
+  return {
+    stopped_for: status === "completed" && windDown.woundDown ? "budget" : null,
+    budget_refused_calls: windDown.refusedCalls,
+  };
+}
+
+/** The row holding the answer a cut run's last turn wrote: the newest answer row after the last message the run took (as
+ *  answerOf bounds a completed run's), else (a response cut at its length) the newest text that turn said. A run opened
+ *  again whose follow-up was cut serves that follow-up's text, never the answer an earlier turn finished. */
+export const cutTurnRowOf = (timeline: readonly TimelineEvent[]): TimelineEvent | undefined => {
+  const rows = withoutFeedbackRounds(timeline);
+  const turn = rows.slice(rows.findLastIndex((r) => isMessageRow(r) && r.agent_label === null && r.text !== null) + 1);
+  return turn.findLast((r) => r.kind === "final_answer" && r.agent_label !== LEARNING_LABEL) ?? turn.findLast((r) => r.kind === "text_block" && r.agent_label !== LEARNING_LABEL);
+};
+
+/** What a model said or did, as rows; a person's message (isMessageRow) bounds its turn. */
+const MODEL_ROWS: ReadonlySet<string> = new Set(["thinking", "text_block", "final_answer", "tool_use", "error"]);
+
+/** Ignore child errors and errors from a turn the run has since continued. */
+export function rootModelError(rows: readonly TimelineEvent[]): TimelineEvent | undefined {
+  const last = rows.findLast((r) => r.conversation_id === ROOT_CONVERSATION_ID && !r.parent_tool_use_id && (isMessageRow(r) || MODEL_ROWS.has(r.kind)));
+  return last?.kind === "error" ? last : undefined;
+}
+
+type RowError = ReturnType<typeof errorOfRow>;
+
+/** Called only after the specific failure decoders have had their say. */
+export function fallbackFailure(summary: string | null, stop?: EndData["stop"]): RowError {
+  // An answer cut at the model's output limit, or at the output its cap left it, as the run's end kept it (EndData.stop):
+  // `details.reason` output_limit or cap_cut.
+  return { code: "run_failed", message: summary ?? "The run failed.", retryable: false, ...(stop === OUTPUT_LIMIT || stop === CAP_CUT ? { details: { reason: stop } } : {}) };
+}
+
+interface FailedRun {
+  readonly failureCause?: FailureCause;
+  readonly launch: RunLaunch | undefined;
+}
+
+/** Beside a run's model_error or harness_error class, as data: the run's model as its start pinned it (`provider/model`),
+ *  and the failure status its model request failed with, read from its harness's envelope at the start of the error it ended on
+ *  (key-refusal.ts providerStatus), never from the provider's words. Either is left out when the run has none. */
+function modelFailureOf(run: FailedRun, said: string | null): { model?: string; status?: number } {
+  if (run.failureCause !== "model_error" && run.failureCause !== "harness_error") return {};
+  const pinned = run.launch?.model;
+  const status = providerStatus(said ?? undefined);
+  return { ...(pinned ? { model: `${pinned.provider}/${pinned.modelId}` } : {}), ...(status !== undefined ? { status } : {}) };
+}
+
+/** A workflow has its own reason only when its own summary supplied the words.
+ *  Other generic failures can carry the cause recorded at the end of the run. */
+export function withFailureReason(
+  rowError: RowError,
+  workflow: boolean,
+  errorRow: TimelineEvent | undefined,
+  run: FailedRun,
+  failedReason: string | null,
+): RowError {
+  if (rowError.code !== "run_failed" || rowError.details !== undefined) return rowError;
+  if (workflow && errorRow === undefined) return { ...rowError, details: { reason: WORKFLOW_FAILED_REASON } };
+  if (!run.failureCause) return rowError;
+  return { ...rowError, details: { reason: run.failureCause, ...modelFailureOf(run, failedReason) } };
+}
