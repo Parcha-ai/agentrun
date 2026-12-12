@@ -16,6 +16,7 @@
 import type { MountKind } from "@parcha/agentrun-computer";
 import type { ClaimIdentity } from "./computer-for-claim.js";
 import type { KeptHolder } from "./computer-kept.js";
+import { leftToRemove } from "./run-computer-event.js";
 
 /** How long a computer a lost claim left waits for the same runner's next claim: one minute. */
 export const LEFT_MS = 60_000;
@@ -49,14 +50,14 @@ const keyOf = (run: Pick<ClaimIdentity, "runId" | "server" | "startedAt">) => `$
  *  dropped at once. */
 export function leaveComputer(entry: Left, ms: number = LEFT_MS, log: (line: string) => void = () => {}): void {
   const key = keyOf(entry);
-  const before = left.get(key);
+  const before = leftToRemove(left.get(key), { type: "leave" });
   if (before) {
     left.delete(key);
     clearTimeout(before.timer);
     void drop(before.entry, log);
   }
   const timer = setTimeout(() => {
-    if (left.get(key)?.entry !== entry) return;
+    if (!leftToRemove(left.get(key), { type: "expire", entry })) return;
     left.delete(key);
     void drop(entry, log);
   }, ms);
@@ -64,19 +65,18 @@ export function leaveComputer(entry: Left, ms: number = LEFT_MS, log: (line: str
   left.set(key, { entry, timer });
 }
 
+export type LeftMatch = { readonly provider: string; readonly kind: string; readonly folder?: MountKind };
+
 /** The computer left for the claim's run (its id, server and start), taken: only by a claim of the same runner and
  *  incarnation at a later epoch, of the same provider and kind, holding the run's folder the same way. Any other finds
  *  none, and the left one waits for its time (or the claim's release of the run's older computers deletes it first). */
-export function takeLeft(claim: ClaimIdentity, holder: KeptHolder | undefined, match: { readonly provider: string; readonly kind: string; readonly folder?: MountKind }): Left | undefined {
+export function takeLeft(claim: ClaimIdentity, holder: KeptHolder | undefined, match: LeftMatch): Left | undefined {
   const key = keyOf(claim);
-  const held = left.get(key);
-  if (!held || !holder) return undefined;
-  const { entry } = held;
-  if (entry.holder.runner !== holder.runner || entry.holder.incarnation !== holder.incarnation || entry.epoch >= claim.epoch) return undefined;
-  if (entry.provider !== match.provider || entry.kind !== match.kind || entry.folder !== match.folder) return undefined;
+  const held = leftToRemove(left.get(key), { type: "take", claim, holder, match });
+  if (!held) return undefined;
   left.delete(key);
   clearTimeout(held.timer);
-  return entry;
+  return held.entry;
 }
 
 async function drop(entry: Left, log: (line: string) => void): Promise<void> {
