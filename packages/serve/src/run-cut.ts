@@ -12,6 +12,7 @@ import { handedValuesOf, launchRowOf, launchValuesOf } from "./handed-values.js"
 import { keyRefusal, runKeyOf } from "./key-refusal.js";
 import { MIN_SECRET } from "./redact/secrets.js";
 import { censusDigest } from "./run-census.js";
+import { FirstReadUnserved } from "./first-read-pool.js";
 import { importedTexts, personSaid, personSaidBy, personTexts } from "./person-text.js";
 import { journalEntries } from "./runner/journal-reader.js";
 import { servedSince } from "./store-reads/journal.js";
@@ -48,10 +49,18 @@ export async function runCutValues(deps: { serverSecrets: () => string[]; signIn
   // An imported run's later person words are in its journal too, which its messages don't count: its journal is read
   // on every read and its texts are part of what the kept set is keyed by (personSaid), so a word that lands in its
   // journal alone is held on the next read, never only when its messages move.
+  // A long text's count the first-read worker refused (first-read-pool.ts FirstReadUnserved) leaves the person's words
+  // unknown: the cut is unreadable, so the run is withheld for this read, never served under a cut that misses them.
   const commands = await store.commands(runId, 0);
-  const said = runRow.importedFrom
-    ? await personSaid(store, runId, [...personTexts(row.body, commands), ...importedTexts(await journalEntries(store.readJournal(runId), BACKGROUND_CONTEXT))], since)
-    : await personSaidBy(store, runId, `${row.body ? 1 : 0} ${commands.length} ${commands.at(-1)?.id ?? 0}`, () => personTexts(row.body, commands), since);
+  let said: readonly string[];
+  try {
+    said = runRow.importedFrom
+      ? await personSaid(store, runId, [...personTexts(row.body, commands), ...importedTexts(await journalEntries(store.readJournal(runId), BACKGROUND_CONTEXT))], since)
+      : await personSaidBy(store, runId, `${row.body ? 1 : 0} ${commands.length} ${commands.at(-1)?.id ?? 0}`, () => personTexts(row.body, commands), since);
+  } catch (error) {
+    if (error instanceof FirstReadUnserved) return "unreadable";
+    throw error;
+  }
   return { values: [...deps.serverSecrets(), ...handed.refs.filter((ref) => ref.length >= MIN_SECRET), ...launch, ...said], ...(census !== undefined ? { censusDigest: censusDigest(census) } : {}) };
 }
 

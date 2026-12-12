@@ -187,6 +187,7 @@ export function forgetServed(store: Store, runId: string): string[] {
   const served = servedByStore.get(store.origin);
   const dropped = [`answer ${runId}`, `input ${runId}`, `output ${runId}`].filter((slot) => served?.has(slot));
   for (const slot of dropped) served!.delete(slot);
+  wholeReading.get(store.origin)?.delete(`input ${runId}`);
   const person = forgetPersonText(store, runId) ? [`person ${runId}`] : [];
   const receipts = forgetGraphReceipts(store, runId) ? [`receipts ${runId}`] : [];
   const answers = forgetKeptAnswers(store, runId) ? [`answers ${runId}`] : [];
@@ -207,23 +208,41 @@ async function inputWhole(store: Store, runId: string, input: Record<string, unk
   const slot = `input ${runId}`;
   const kept = keptOf<boolean>(store, slot, "", values);
   if (kept.found) return kept.out;
+  // A read of the same run and held value set already in the worker is waited on, never asked again.
+  let reading = wholeReading.get(store.origin);
+  const already = reading?.get(slot);
+  if (already?.key === kept.key) return already.read;
   inputPasses.count++;
+  if (JSON.stringify(input).length < FIRST_READ_CHARS) {
+    const whole = wholeUnder(input, values);
+    keep(store, slot, "", kept.key, since, whole);
+    return whole;
+  }
   // A long input is read in the first-read worker (first-read-pool.ts), so its first read holds no other request. A read
-  // the worker refuses (its deadline, its failure) withholds the input for this read alone and keeps nothing: the next
-  // read asks again.
-  let whole: boolean;
-  if (JSON.stringify(input).length < FIRST_READ_CHARS) whole = wholeUnder(input, values);
-  else {
-    try {
-      whole = await inputWholeOffLoop(input, values);
-    } catch (error) {
+  // the worker refuses (its deadline, its failure) withholds the input for this read alone, and for those that waited on
+  // it, and keeps nothing: the next read asks again.
+  const read = inputWholeOffLoop(input, values).then(
+    (whole) => {
+      keep(store, slot, "", kept.key, since, whole);
+      return whole;
+    },
+    (error: unknown) => {
       if (error instanceof FirstReadUnserved) return false;
       throw error;
-    }
+    },
+  );
+  if (!reading) wholeReading.set(store.origin, (reading = new Map()));
+  const entry = { key: kept.key, read };
+  reading.set(slot, entry);
+  try {
+    return await read;
+  } finally {
+    if (reading.get(slot) === entry) reading.delete(slot);
   }
-  keep(store, slot, "", kept.key, since, whole);
-  return whole;
 }
+/** Each run's input read under way in the first-read worker (inputWhole), by store and slot: the held value set's key and
+ *  its answer to come. Dropped when it settles, or when the run is forgotten (forgetServed). */
+const wholeReading = new WeakMap<object, Map<string, { readonly key: string; readonly read: Promise<boolean> }>>();
 /** How many times a run's input has been read whole under its cut (inputWhole) in this process: for a test that a read
  *  again reads none. */
 export const inputPasses = { count: 0 };

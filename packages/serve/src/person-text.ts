@@ -114,8 +114,10 @@ export async function saidOf(text: string, count: Count = counted): Promise<stri
   try {
     found = await count(text);
   } catch (error) {
-    // A count the first-read worker refused (its deadline, its failure) says nothing of this text: its caller holds it
-    // whole for one read and keeps nothing (personSaid), so the next read counts it again.
+    // A count the first-read worker refused (its deadline, its failure) says nothing of this text, and the text whole is
+    // no stand-in for its finds: a password inside it, quoted alone, would match nothing held. It is thrown on, and the
+    // run's cut is unreadable for this read (run-cut.ts runCutValues): the run is withheld and nothing is kept, so the next
+    // read counts it again.
     if (error instanceof FirstReadUnserved) throw error;
     return [text];
   }
@@ -188,20 +190,13 @@ export async function personSaid(store: Keyed, runId: string, texts: readonly st
   const kept = heldByStore.get(at)?.get(runId);
   if (kept?.key === key) return kept.values;
   const byText = new Map<string, readonly string[]>();
-  // Texts whose count the first-read worker refused: each held whole for this read (fails closed), none kept.
-  const unserved: string[] = [];
+  // A count the first-read worker refused throws out of here (FirstReadUnserved, saidOf): nothing is kept.
   for (const text of [...texts, ...((await imported?.()) ?? [])]) {
     const digest = digestOf(text);
     if (byText.has(digest)) continue;
-    try {
-      byText.set(digest, kept?.byText.get(digest) ?? (await saidOf(text)));
-    } catch (error) {
-      if (!(error instanceof FirstReadUnserved)) throw error;
-      unserved.push(text);
-    }
+    byText.set(digest, kept?.byText.get(digest) ?? (await saidOf(text)));
   }
-  const held = [...new Set([...[...byText.values()].flat(), ...unserved])];
-  if (unserved.length > 0) return held;
+  const held = [...new Set([...byText.values()].flat())];
   const bytes = bytesOf([key, ...held, ...byText.keys(), ...[...byText.values()].flat()]);
   if (servedSince(store as Store) === since) keep(heldByStore, at, runId, { key, values: held, byText, bytes });
   return held;
