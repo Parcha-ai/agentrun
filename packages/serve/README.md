@@ -3090,11 +3090,23 @@ A workflow's model nodes may each run on another tier's model, so a workflow's `
 it is Parallel on the server's key, else keyless Firecrawl, or the provider picked, and a pick of `native` alone is
 unavailable for a workflow.
 
+**Page guard.** Set `AGENTRUN_PAGE_GUARD` on the server and on any separate runners. The default `shadow`
+and `warn` both warn the model and log what `gate` would withhold. With Jev available, each new `web_fetch`
+page, `browser_read` page or text snapshot sends its URL and up to 16,000 characters to TypeSafe, directly
+or through the configured model gateway. Browser tools use redacted visible text or snapshot text.
+The run pays for the check once per cached read. A changed browser read gets a new check.
+
+In `gate`, a score at or above `AGENTRUN_PAGE_GUARD_THRESHOLD` (default 0.75, range 0 through 1) returns
+only a withholding notice and the URL. A withheld browser read files no body. The `page_guard` log records
+`would_withhold` or `withhold` with the host, path, score and character count. An unavailable judge, failure or
+timeout logs `allow` with a reason and leaves the page readable in every active mode. Choose `off` to skip page
+checks. All modes delimit the model's page text as untrusted content, including when Jev is disabled.
+
 Where the server holds a TypeSafe key (`TYPESAFE_API_KEY`, set or saved), Jev runs on the web tools by default, and
 run content goes to TypeSafe. Each `web_search` sends TypeSafe its objective and each result's URL, title, snippet and
 published date (when the provider gives one).
 Each `web_fetch` given an objective sends TypeSafe the page's text (up to 1,000,000 characters, in chunks) and the
-objective; a fetch with no objective sends nothing. TypeSafe bills every request to the server's TypeSafe key. To
+objective. The page guard also runs on reads without an objective. TypeSafe bills every request to the server's TypeSafe key. To
 keep the old behaviour on a server that holds the key, set `AGENTRUN_WEB_JEV_OFF=1`. Jev (`jev-1.14.0`) scores each
 search's results against its objective and reorders them by that score, keeping every one,
 each with its `relevance` (0 to 1), and a `sift` line saying how they were ranked, or why not (a Jev failure leaves them
@@ -3102,7 +3114,7 @@ as the provider gave them). It applies wherever the run's own `web_search` runs 
 pi's hosted search), never to a harness's own search inside its CLI. Each Jev request is held on the run's spend cap at
 Jev's published price and booked at the cost Jev reported, never above that hold. A `web_fetch` given an objective has
 Jev pick the chunks of the page most likely to hold it, in page order (`found`, each with its `relevance`), its requests
-held and booked the same way; a fetch with no objective asks Jev nothing and its page is whole. A server with only an
+held and booked the same way. A fetch with no objective keeps the requested part unless the page guard withholds it. A server with only an
 OpenRouter key runs no ranking; `AGENTRUN_WEB_JEV_OFF=1` on the server turns Jev off for every run created while it is
 set, on whatever runner host claims it (the run's plane carries the switch, and keeps it at every later launch); a
 runner's own switch can add off for the runs that host claims, never turn it back on. `GET /capabilities`' `why` for

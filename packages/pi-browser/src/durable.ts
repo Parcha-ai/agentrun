@@ -874,7 +874,7 @@ function toolsFor<D extends PageDriver>(c: Custody<D>, impls: Partial<Record<str
         c.idle.activity(api.conversationId, +1, (config?.policy.idleReleaseS ?? 0) * 1000);
         try {
           const workspace = c.options.workspace?.(api.conversationId);
-          const call = { callId: api.callId, conversationId: api.conversationId, signal: context.abortSignal, label: config?.label ?? "", redact: c.redact, evidence: c.options.evidence, classifyPage: c.options.decisions?.classifyPage, workspace, files: c.options.files, ...(c.options.driver.actionsOnly ? { actionsOnly: true as const } : {}) };
+          const call = { callId: api.callId, conversationId: api.conversationId, signal: context.abortSignal, label: config?.label ?? "", redact: c.redact, evidence: c.options.evidence, classifyPage: c.options.decisions?.classifyPage, guardRead: c.options.decisions?.guardRead, workspace, files: c.options.files, ...(c.options.driver.actionsOnly ? { actionsOnly: true as const } : {}) };
           // Inside an async function, so a host tool that throws before it returns a promise is caught too.
           const out = await (async () => impls[contract.name]!(args, portFor(c, api, context), call))().catch((error): ToolOutput => {
             // A throw would reach pi's diagnostic unscrubbed: every failure comes back as the typed envelope, redacted.

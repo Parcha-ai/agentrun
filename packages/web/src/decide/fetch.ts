@@ -4,7 +4,7 @@ import type { WebPage, WebRead, WebUnread } from "../fetch.js";
 import { clip, type Page } from "../page.js";
 import { QUERY_MAX } from "../search.js";
 import type { Verdict, WebDecider } from "./decider.js";
-import type { PageGuard, Warned } from "./page-guard.js";
+import { type PageGuard, type Warned, withheldLine } from "./page-guard.js";
 import { passagesOf } from "./passages.js";
 import { bounded, byScore, decisionPay, type DecisionRecord, failed, type FailedRecord, ran, relevanceOf, type Scored, type Sift, type Sifted, since, skipped, type StepOptions } from "./record.js";
 
@@ -72,8 +72,8 @@ export type FetchStep = Pick<StepOptions, "signal" | "ms"> & { find?: string | u
 
 /** A fetch decided: with `find` and a decider, what findInPage finds in the whole page, its sift line naming the part's
  *  bounds it left aside (or the part, saying the objective was not applied, where the step fails); else the part, as
- *  read; and the page guard asked beside either, its warning added and its fee lines put after the step's once both
- *  have settled. With no decider the part is the answer, its sift line saying an objective given was not applied. */
+ *  read. The page guard runs alongside either and can add a warning or replace the answer with a refusal.
+ *  Its fees follow the step's. With no decider the part's sift line explains any skipped objective. */
 export async function decideFetch(decider: WebDecider | undefined, url: string, whole: WebRead | WebUnread, part: WebPage, options: FetchStep): Promise<{ answer: FetchAnswer; classifier: DecisionRecord | "off"; guard?: PageGuard }> {
   const step: StepOptions = { signal: options.signal, ms: options.ms, pay: decisionPay(options.pay, options.fees) };
   const guardFees = new FeeLedger();
@@ -93,6 +93,7 @@ export async function decideFetch(decider: WebDecider | undefined, url: string, 
   else if (need && whole.ok && whole.text) answer = notApplied("no classifier in this run");
   const guard = await guarding;
   options.fees.add(guardFees.lines());
-  if (guard?.warning) answer = { ...answer, warning: guard.warning };
+  if (guard?.withheld) answer = { ok: false, withheld: true, url: part.url, status: part.status, title: "", text: "", links: [], refused: withheldLine(part.url) };
+  else if (guard?.warning) answer = { ...answer, warning: guard.warning };
   return { answer, classifier, ...(guard ? { guard } : {}) };
 }

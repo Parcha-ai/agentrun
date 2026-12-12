@@ -9,6 +9,16 @@ export const RUN_KEYS_ENV = "AGENTRUN_RUN_KEYS";
 export const SHARE_HOST_ENV = "AGENTRUN_SHARE_HOST";
 /** Jev off for the web tools (web-run.ts jevWebOf): web_search's results go unranked, whatever key the server holds. */
 export const WEB_JEV_OFF_ENV = "AGENTRUN_WEB_JEV_OFF";
+/** Operator policy for fetched pages and browser reads, shared across all runs on this runner. */
+export function pageGuardFrom(env: NodeJS.ProcessEnv) {
+  const mode = env.AGENTRUN_PAGE_GUARD?.trim() || "shadow";
+  if (mode !== "off" && mode !== "warn" && mode !== "shadow" && mode !== "gate") throw new TypeError("AGENTRUN_PAGE_GUARD must be off, warn, shadow or gate");
+  const raw = env.AGENTRUN_PAGE_GUARD_THRESHOLD?.trim();
+  const threshold = raw ? Number(raw) : undefined;
+  if (threshold !== undefined && !(threshold >= 0 && threshold <= 1)) throw new TypeError("AGENTRUN_PAGE_GUARD_THRESHOLD must be a probability from 0 to 1");
+  return { mode, ...(threshold === undefined ? {} : { threshold }) } as const;
+}
+
 /** No cost in a billing row's words (TimelineOptions.costWords): for a host in front that prices the runs itself. */
 export const NO_COST_WORDS_ENV = "AGENTRUN_NO_COST_WORDS";
 /** On an API-only server, a workspace's per_run MCP server saved at any public https origin, not only the operator's MCP

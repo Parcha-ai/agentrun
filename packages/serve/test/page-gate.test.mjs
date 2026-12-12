@@ -82,3 +82,22 @@ test("browser decisions share the run's mode and judge, coalesce unchanged reads
     assert.match(shown, /Article .* more/);
   }
 });
+
+test("invalid operator modes and probabilities fail configuration without echoing the value", () => {
+  for (const [key, bad] of [["AGENTRUN_PAGE_GUARD", "invalid-mode"], ["AGENTRUN_PAGE_GUARD_THRESHOLD", "1.5"], ["AGENTRUN_PAGE_GUARD_THRESHOLD", "NaN"]]) {
+    assert.throws(() => webOf(run({ [key]: bad })), (error) => error.message.includes(key) && !error.message.includes(bad));
+  }
+});
+
+test("an unavailable judge leaves both tools fenced and logs the failure", async () => {
+  const env = run({ TYPESAFE_API_KEY: undefined, AGENTRUN_PAGE_GUARD: "gate" });
+  const { answer, events } = await logged(async () => {
+    const result = await webFetchTool(env).execute({ url }, {}, {});
+    const delivery = await webOf(env).guardRead({ url, text: "Article" });
+    return [result.output[0].text, delivery.show("Article")];
+  });
+  assert.match(answer[0], /untrusted_start.*Plain notes/);
+  assert.match(answer[1], /<untrusted_page>\nArticle\n<\/untrusted_page>/);
+  assert.equal(events.length, 2);
+  for (const event of events) assert.match(event, /action=allow error=unavailable/);
+});

@@ -243,6 +243,14 @@ test("a claim whose web tools run is handed the runner's TypeSafe key in its own
   assert.equal(handed(await claim({}, ["web_search", "web_fetch"], web)), "the key", "a run whose web tools run gets the key, as Parallel's is handed");
   assert.equal(handed(await claim({ AGENTRUN_WEB_JEV_OFF: "1" }, ["web_search", "web_fetch"], web)), "none", "Jev off: no key");
   assert.equal(handed(await claim({}, ["read"], {})), "none", "no web tool: no key");
+  const browser = { kind: "agentic", body: { tools: [], computer: { kind: "browser", provider: "browserbase" } } };
+  const { toolingOf } = await import("../dist/tools.js");
+  const onComputer = async (env) => {
+    const plane = planeFor(env, await toolingOf(browser), {});
+    return handed(await claimSecrets({ store, sealKey: seal, env: {}, redact: { carry() {} } }, browser, { plane }));
+  };
+  assert.equal(await onComputer({}), "the key", "a browser computer supplies browser reads without an explicit tool");
+  assert.equal(await onComputer({ AGENTRUN_WEB_JEV_OFF: "1" }), "none", "the server's switch travels to a separate runner");
 });
 
 /** A claim store holding TypeSafe's key sealed, and a claim of a revision on `harness` with `tools` on `plane`: whether

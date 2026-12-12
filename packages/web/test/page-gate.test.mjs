@@ -99,3 +99,19 @@ test("a timed out guard allows and logs in every active mode", async () => {
     clearTimeout(keepAlive);
   }
 });
+
+test("browser delivery never repeats inline document bytes in a URL or logs them as a path", async () => {
+  const { web, calls, events } = run("gate");
+  const delivery = await web.guardRead({ url: "data:text/plain,inline-document", text: DOC });
+  assert.equal(delivery.withheld, NOTICE + " data:");
+  assert.doesNotMatch(JSON.stringify(events), /inline-document/);
+  assert.equal(calls()[0].request.state.page.url, "data:");
+});
+
+test("a judge failure keeps the page, without copying exception text or arbitrary codes to logs", async () => {
+  const failure = Object.assign(new Error("private message"), { code: "private code" });
+  const { web, events } = run("gate", 0, DOC, { decider: { id: "failed", async guard() { throw failure; } } });
+  assert.equal((await web.fetch(PUBLIC)).answer.text, DOC);
+  assert.equal(events[0].error, "error");
+  assert.doesNotMatch(JSON.stringify(events), /private/);
+});

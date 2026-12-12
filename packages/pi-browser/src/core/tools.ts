@@ -83,7 +83,7 @@ export type PageDriver = BrowserDriver & {
   setInputFiles?(selector: string, file: { name: string; mimeType: string; buffer: Uint8Array }): Promise<void>;
 };
 
-export type ToolCall = { callId: string; conversationId: number; signal: AbortSignal | undefined; label: string; redact: Redact; evidence: EvidenceSink; classifyPage?: Decisions["classifyPage"]; workspace?: DownloadsWorkspace; files?: WorkspaceFiles;
+export type ToolCall = { callId: string; conversationId: number; signal: AbortSignal | undefined; label: string; redact: Redact; evidence: EvidenceSink; classifyPage?: Decisions["classifyPage"]; guardRead?: Decisions["guardRead"]; workspace?: DownloadsWorkspace; files?: WorkspaceFiles;
   /** The browser's driver takes actions only (its factory's own mark): no text the call answers names code, and the driver is given the signal. */
   actionsOnly?: true };
 export type ToolImpl<D extends BrowserDriver = BrowserDriver, A = unknown> = (args: A, port: CustodyPort<D>, call: ToolCall) => Promise<ToolOutput>;
@@ -501,7 +501,13 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
   }
 
   return {
-    snapshot: (args, port, call) => perform("snapshot", args ?? {}, port, call, "look", async (s, news) => text(withNews(news, await s.driver.snapshot(args ?? {})))),
+    snapshot: (args, port, call) => perform("snapshot", args ?? {}, port, call, "look", async (s, news) => {
+      const snapshot = await s.driver.snapshot(args ?? {});
+      if (!call.guardRead) return text(withNews(news, snapshot));
+      const body = call.redact(snapshot);
+      const delivery = await call.guardRead({ callId: call.callId, url: pageUrl(call, await s.driver.url()), text: body }, call.signal);
+      return text("withheld" in delivery ? delivery.withheld : delivery.show(withNews(news, body)));
+    }),
 
     run: async (args, port, call) => {
       if ((args?.code === undefined) === (args?.actions === undefined)) {
@@ -644,6 +650,8 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
           : { body: what === "url" ? pageUrl(call, page.url) : page.title, ext: "txt" };
         const body = call.redact(read.body);
         const [url, title] = [pageUrl(call, page.url), call.redact(page.title)];
+        const delivery = await call.guardRead?.({ callId: call.callId, url, text: call.redact(page.text) }, call.signal);
+        if (delivery && "withheld" in delivery) return text(delivery.withheld);
         const { frames, frameText } = await framesOf(page.html, page.url, call.redact);
         const verdict = call.classifyPage ? await call.classifyPage({ url, status: null, contentType: "text/html", text: call.redact(page.text), ...(frames.length ? { frames } : {}), ...(frameText.length ? { frameText } : {}) }).catch((): PageVerdict => ({ wall: "unjudged", injection: null, confidence: null })) : null;
         const wall = wallOf(verdict);
@@ -652,7 +660,7 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
         if (wall) throw new BrowserFailureError({ ...wallFailure(`The browser is on ${url}`, wall, call.redact(page.text)), evidence: receipt.path });
         const prefix = `${news ? `${news}\n\n` : ""}url: ${url}\ntitle: ${title}\n${pageNotice(verdict)}evidence: ${receipt.path ?? "(not filed)"}\n---\n`;
         const shown = call.evidence.inline ? call.evidence.inline(body, { path: receipt.path, bodyLine: receipt.bodyLine, prefix, filed: body }) : defaultInline(body, { path: receipt.path, prefix });
-        return { content: [{ type: "text", text: shown }], details: { evidence: receipt.path, sha256: receipt.sha256, url } };
+        return { content: [{ type: "text", text: delivery ? delivery.show(shown) : shown }], details: { evidence: receipt.path, sha256: receipt.sha256, url } };
       });
     },
 

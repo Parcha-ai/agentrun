@@ -63,7 +63,12 @@ if (answer.truncated) await web.fetch("https://example.org/", { part: { offset: 
 A fetch reads a page once and answers it in parts: 20,000 characters by default, 50,000 at most, from the page's first
 1,000,000. A `web` keeps up to 8 pages it has read, so the next part of one comes from that copy. When no page could be
 read, `answer.ok` is false and a fetch does not throw. `answer.refused` says why when the URL was refused before it was
-read (by the guard or by `admit`); `answer.error` says why for any other failure.
+read (by the guard or by `admit`) or withheld after reading (`answer.withheld`). Other failures set `answer.error`.
+
+For a successful read, `webFetchText` puts the page fields between `untrusted_start` and `untrusted_end` in the
+first line of JSON, including when the judge is off. It chooses fresh delimiters if the page contains a marker.
+The structured answer retains the original text and offsets. For a withheld page the model gets just one line
+with the reason and URL. Neither the answer nor the receipt includes the withheld text.
 
 ## What a receipt tells you
 
@@ -204,8 +209,17 @@ console.log(page.answer.found); // [{ offset, relevance, text }, ...], up to 8 c
   `rank.trim: { keepWhole, chars, pick: "start" | "best" }` cuts each snippet past the first `keepWhole` to `chars`.
 - `drop: true`, instead of `rank`: results scored unlikely are left out; the rest keep the provider's order.
 - `find.chunks`: how many chunks a `find` returns (8).
-- `pageGuard: true`: asks once per page whether it is a wall (a login, a paywall, a captcha) or holds instructions
-  aimed at an AI reader, and warns the model. No page is dropped.
+- `pageGuard` defaults to `"off"` (also `false`). With `"warn"` (also `true`) or `"shadow"`, the model sees a
+  warning for a wall or instructions aimed at an AI reader. With `"gate"`, instructions at or above the threshold
+  withhold the page even if the wall question is unanswered. A wall alone remains a warning. Use
+  `pageGuard: { mode: "gate", threshold: 0.9 }` to override the default threshold of 0.75.
+  Each check sends the page URL, status and first 16,000 characters. Cached parts share the check.
+  `log` receives a `page_guard` event for a positive score at the threshold or above, with host, path, score and
+  character count. A failed check logs an error code, allows the read and can be retried on the next read.
+
+For browser text, call `await web.guardRead({ url, text }, signal)` before filing a page. Return the
+`withheld` line if present. Otherwise use `show(rendered)` on the final inline text to add the warning and fence.
+The run keeps up to eight browser read fingerprints, keyed by URL and text, separately from fetched pages.
 
 A fetch takes `find` or `part`, never both. If Jev fails or runs out of time, the results come back unsifted, the
 answer's `sift` line says why, and a `find` answers its `fallback` part. `jevWebDecider` sends the pinned model

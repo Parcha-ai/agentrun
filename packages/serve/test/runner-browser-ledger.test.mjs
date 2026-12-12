@@ -13,6 +13,7 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import * as faux from "@earendil-works/pi-ai/providers/faux";
 import { createRegistry, Harness, MemoryStorage } from "@earendil-works/pi-durable";
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
+import { CANARY } from "./fixtures/faux-jev-web.mjs";
 import { scratch, withEnv } from "./support.mjs";
 
 const { TOOLS, FAUX_BROWSER_ENV } = await import("../dist/tools.js");
@@ -53,7 +54,7 @@ async function runLedger(capUsd = 1) {
 
 /** The browser bound as the runner binds it, with the run's `ledger` on its ToolHost, on a Harness; one turn that opens a
  *  session. */
-async function browse(t, { ledger, env = {} }) {
+async function browse(t, { ledger, env = {}, tool = "snapshot" }) {
   const dir = await scratch(t);
   const log = join(dir, "browser.jsonl");
   writeFileSync(log, "");
@@ -71,7 +72,7 @@ async function browse(t, { ledger, env = {} }) {
   model.setResponses(Array.from({ length: 4 }, () => (context) => {
     const answered = context.messages.filter((m) => m.role === "toolResult");
     if (answered.length) return (results.push(answered.at(-1)), faux.fauxAssistantMessage([faux.fauxText("done")], { stopReason: "stop" }));
-    return faux.fauxAssistantMessage([faux.fauxToolCall("snapshot", {})], { stopReason: "toolUse" });
+    return faux.fauxAssistantMessage([faux.fauxToolCall(tool, {})], { stopReason: "toolUse" });
   }));
   const models = createModels();
   models.setProvider(model.provider);
@@ -116,3 +117,18 @@ test("an unpriced provider under the run's cap is refused on the claim's booking
   assert.equal(booking.spent(), 0, "nothing spent");
   await run.release();
 });
+
+for (const tool of ["browser_read", "snapshot"]) {
+  test(`the bound ${tool} books the page guard on the claim ledger and withholds before delivery`, async (t) => {
+    const booking = await runLedger();
+    const env = {
+      AGENTRUN_PAGE_GUARD: "gate",
+      AGENTRUN_SERVE_FAUX_JEV: new URL("./fixtures/faux-jev-web.mjs", import.meta.url).pathname,
+      TYPESAFE_API_KEY: CANARY,
+    };
+    const run = await browse(t, { ledger: booking.ledger, env, tool });
+    await run.release();
+    assert.equal(run.results[0].content[0].text, "this page was withheld: it holds instructions addressed to an AI reader https://example.test/");
+    assert.equal(booking.seen.filter((step) => step.op === "admit" && step.name.includes("page guard")).length, 1);
+  });
+}
