@@ -1,13 +1,14 @@
 // LiteLLM holds a stream's headers back until its first chunk: a request stopped before its first token has no
-// x-litellm-call-id to read. A host sends LiteLLM's own headers (x-litellm-*) only to a LiteLLM gateway, so those say the
-// stop is behind a gateway that keeps no record of it: it is booked at what was seen (no unshown reasoning, no allowance)
-// and its input counted at the gateway, never at its bound, however long it was open before the stop.
+// x-litellm-call-id to read. The host's configuration says its gateway is LiteLLM (ModelProxyOptions.gateway), which keeps
+// no record of a stopped stream: such a stop is booked at what was seen (no unshown reasoning, no allowance) and its input
+// counted at the gateway, never at its bound, however long it was open before the stop. A header the host sends says
+// nothing of the gateway: a host sends its spend metadata to any gateway it has.
 import assert from "node:assert/strict";
 import { request } from "node:http";
 import { test } from "node:test";
 import { bookRequest } from "../dist/booking.js";
 import { capRule } from "../dist/kernel/cap/index.js";
-import { gatewayKeepsNoStop, startModelProxy } from "../dist/host/index.js";
+import { gatewayKeepsNoStop, startModelProxy, STOP_COUNT_TIMEOUT_MS } from "../dist/host/index.js";
 
 const KEY = "session-key-for-tests";
 const METADATA = { "x-litellm-spend-logs-metadata": '{"agentrun_run_id":"r1"}' };
@@ -22,58 +23,75 @@ const policy = {
   reasoningHidden: () => 1_000_000,
   outputTokensPerSecondMost: () => 10_000,
 };
+const counter = { path: () => "/v1/test:count", body: (body) => body, tokensOf: (answer) => answer.tokens };
 
-/** A gateway that answers nothing (no headers, as LiteLLM before its first chunk) until the proxy aborts the request. */
-const silent = (counted) => async (url, init) => {
-  if (String(url).endsWith(":count")) { counted.push(String(url)); return new Response(JSON.stringify({ tokens: 12_500 }), { status: 200 }); }
-  return new Promise((_resolve, reject) => init.signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true }));
+/** Waits for `signal` to abort, then rejects as fetch does. */
+const untilAborted = (signal) => new Promise((_resolve, reject) => signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true }));
+
+/** A gateway that answers nothing (no headers, as LiteLLM before its first chunk) until the proxy aborts the request. Its
+ *  count answers after `countMs`, or when the proxy gives up on it. */
+const silent = (counted, countMs) => async (url, init) => {
+  if (!String(url).endsWith(":count")) return untilAborted(init.signal);
+  counted.push(String(url));
+  if (countMs === undefined) return new Response(JSON.stringify({ tokens: 12_500 }), { status: 200 });
+  return Promise.race([untilAborted(init.signal), new Promise((resolve) => setTimeout(() => resolve(new Response(JSON.stringify({ tokens: 12_500 }), { status: 200 })), countMs))]);
 };
 
-async function stoppedAfter(t, ms, { headers, counter } = {}) {
+async function stoppedAfter(t, ms, { gateway, headers, counting, countMs } = {}) {
   const after = [];
   const counted = [];
-  const used = counter ? { ...policy, countStoppedInput: counter } : policy;
-  const p = await startModelProxy({ policy: used, model: "session-model", origin: "https://gateway.invalid", credential: () => "gateway-key", price: () => 0.001, ...(headers ? { headers } : {}), hooks: { beforeRequest: async () => {}, afterRequest: async (usage, _ticket, ended) => { after.push({ usage, ended }); } }, fetch: silent(counted) }, KEY);
+  const used = counting ? { ...policy, countStoppedInput: counter } : policy;
+  const p = await startModelProxy({ policy: used, model: "session-model", origin: "https://gateway.invalid", credential: () => "gateway-key", price: () => 0.001, ...(gateway ? { gateway } : {}), ...(headers ? { headers } : {}), hooks: { beforeRequest: async () => {}, afterRequest: async (usage, _ticket, ended) => { after.push({ usage, ended }); } }, fetch: silent(counted, countMs) }, KEY);
   t.after(() => p.close());
+  let stoppedAt = 0;
   await new Promise((resolve) => {
     const { hostname, port } = new URL(p.url);
     const req = request({ host: hostname, port, method: "POST", path: "/v1/test", headers: { "content-type": "application/json", authorization: `Bearer ${KEY}` } });
     req.on("error", () => resolve());
     req.end(JSON.stringify({ model: "session-model", input: "hi" }));
-    setTimeout(() => { req.destroy(); resolve(); }, ms);
+    setTimeout(() => { stoppedAt = Date.now(); req.destroy(); resolve(); }, ms);
   });
-  for (let i = 0; i < 300 && after.length === 0; i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+  for (let i = 0; i < 500 && after.length === 0; i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
   assert.equal(after.length, 1);
-  return { ...after[0], counted };
+  return { ...after[0], counted, settledMs: Date.now() - stoppedAt };
 }
 
-test("a stop before the first token, behind a host that sends LiteLLM's headers, counts no unshown reasoning however long it was open", async (t) => {
+test("a stop before the first token, on a gateway the host's configuration says is LiteLLM, counts no unshown reasoning however long it was open", async (t) => {
   for (const ms of [100, 400]) {
-    const { ended, usage } = await stoppedAfter(t, ms, { headers: METADATA });
+    const { ended, usage } = await stoppedAfter(t, ms, { gateway: "litellm" });
     assert.deepEqual(ended, { end: "stopped", streamedTokens: 0, seenOnly: true }, `stopped after ${ms} ms`);
     assert.equal(usage.stoppedHiddenTokens, undefined);
   }
 });
 
-test("a stop before the first token behind LiteLLM has its input counted at the gateway", async (t) => {
-  const counter = { path: () => "/v1/test:count", body: (body) => body, tokensOf: (answer) => answer.tokens };
-  const { ended, counted } = await stoppedAfter(t, 150, { headers: METADATA, counter });
+test("a stop before the first token on LiteLLM has its input counted at the gateway", async (t) => {
+  const { ended, counted } = await stoppedAfter(t, 150, { gateway: "litellm", counting: true });
   assert.equal(counted.length, 1);
   assert.deepEqual(ended, { end: "stopped", streamedTokens: 0, input: { input: 12_500, cacheRead: 0 }, seenOnly: true });
 });
 
-test("a host that sends no LiteLLM header keeps the stop's bound: its unshown reasoning grows with the time it was open", async (t) => {
-  const short = await stoppedAfter(t, 100);
-  const long = await stoppedAfter(t, 400);
-  assert.equal(short.ended.seenOnly, undefined);
-  assert.ok(long.ended.streamedTokens > short.ended.streamedTokens + 1_000, `${short.ended.streamedTokens} then ${long.ended.streamedTokens}`);
+test("a count slower than the stop's deadline keeps the bound, and the stop is booked inside the host's wait for it", async (t) => {
+  // serve waits CLOSE_MS (2 s) for a stopped turn's bookings before it books what is left at its hold.
+  assert.ok(STOP_COUNT_TIMEOUT_MS <= 1_000, String(STOP_COUNT_TIMEOUT_MS));
+  const { ended, counted, settledMs } = await stoppedAfter(t, 100, { gateway: "litellm", counting: true, countMs: 5_000 });
+  assert.equal(counted.length, 1);
+  assert.deepEqual(ended, { end: "stopped", streamedTokens: 0, seenOnly: true });
+  assert.ok(settledMs < 2_000, `booked ${settledMs} ms after the stop`);
 });
 
-test("the gateway is LiteLLM by its call id or by a host's own LiteLLM header, and by nothing else", () => {
-  assert.equal(gatewayKeepsNoStop(undefined, METADATA), true);
-  assert.equal(gatewayKeepsNoStop(undefined, { "X-LiteLLM-Tags": "a" }), true);
+test("with no such configuration the stop keeps its bound, whatever LiteLLM header the host sends: its unshown reasoning grows with the time it was open", async (t) => {
+  for (const headers of [undefined, METADATA]) {
+    const short = await stoppedAfter(t, 100, { headers });
+    const long = await stoppedAfter(t, 400, { headers });
+    assert.equal(short.ended.seenOnly, undefined);
+    assert.ok(long.ended.streamedTokens > short.ended.streamedTokens + 1_000, `${short.ended.streamedTokens} then ${long.ended.streamedTokens}`);
+  }
+});
+
+test("the gateway is LiteLLM by the host's configuration or by its call id, and by nothing else", () => {
+  assert.equal(gatewayKeepsNoStop(undefined, true), true);
   assert.equal(gatewayKeepsNoStop({ "x-litellm-call-id": "c" }), true);
-  assert.equal(gatewayKeepsNoStop(undefined, { "x-other": "a" }), false);
+  assert.equal(gatewayKeepsNoStop({ "x-request-id": "r" }, false), false);
   assert.equal(gatewayKeepsNoStop(undefined), false);
 });
 

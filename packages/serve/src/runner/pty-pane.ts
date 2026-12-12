@@ -257,6 +257,7 @@ export async function startPtyPane(opts: PtyPaneOptions): Promise<PtyPane> {
         ...(opts.route.price ? { price: opts.route.price as never } : {}),
         ...(opts.route.fetch ? { fetch: opts.route.fetch } : {}),
         ...(opts.route.provider.headers ? { headers: opts.route.provider.headers } : {}),
+        ...(opts.route.provider.gateway ? { gateway: opts.route.provider.gateway } : {}),
         redact,
         // Its run named on each line: a session's input bound lines (model proxy: input bound) are read by run.
         ...(log ? { log: (message: string, detail?: Record<string, unknown>) => log(proxyLogLine(`${tag} run ${opts.runId} model: `, message, detail)) } : {}),

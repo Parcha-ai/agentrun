@@ -36,6 +36,8 @@ export interface OpenCodeProvider {
   /** Headers sent with every model request, a side call's included (a gateway's spend-logs metadata). OpenCode can
    *  neither set nor override them, and they never reach its process. Send a gateway's only to it. */
   headers?: Readonly<Record<string, string>>;
+  /** The upstream is a LiteLLM gateway, as the host's configuration says (ModelProxyOptions.gateway). */
+  gateway?: "litellm";
 }
 
 export interface OpenCodeAdapterOptions {
@@ -264,6 +266,7 @@ export function openCodeAdapter(options: OpenCodeAdapterOptions): AgentAdapter {
         origin: options.provider.origin,
         credential: async () => (await options.provider.credential()) ?? "",
         ...(options.provider.headers ? { headers: options.provider.headers } : {}),
+        ...(options.provider.gateway ? { gateway: options.provider.gateway } : {}),
         ...(options.price ? { price: options.price } : {}),
         ...(options.log ? { log: options.log } : {}),
         ...(options.fetch ? { fetch: options.fetch } : {}),

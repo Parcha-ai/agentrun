@@ -119,6 +119,8 @@ export interface ClaudeAgentProvider {
   /** Headers sent with every model request, the CLI's small-model calls included (a gateway's spend tags:
    *  `{ "x-litellm-tags": "job:...,run:..." }`). The CLI can neither set nor override them. Send a gateway's only to it. */
   headers?: Readonly<Record<string, string>>;
+  /** The upstream is a LiteLLM gateway, as the host's configuration says (ModelProxyOptions.gateway). */
+  gateway?: "litellm";
 }
 
 export interface ClaudeAgentAdapterOptions {
@@ -502,6 +504,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
           ...(options.maxOutputTokens ? { maxOutputTokens: options.maxOutputTokens } : {}),
           ...(provider.auth ? { auth: provider.auth } : {}),
           ...(provider.headers ? { headers: provider.headers } : {}),
+          ...(provider.gateway ? { gateway: provider.gateway } : {}),
           // The CLI's own date lines follow the clock (policy.ts `day`).
           ...(options.now ? { day: () => isoDay(options.now!(), options.zone) } : {}),
           ...(options.log ? { log: options.log } : {}),
@@ -696,6 +699,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
         credential: async () => (await provider.credential()) ?? "",
         ...(options.price ? { price: withWebSearches(options.price) } : {}),
         ...(provider.headers ? { headers: provider.headers } : {}),
+        ...(provider.gateway ? { gateway: provider.gateway } : {}),
         ...(options.log ? { log: options.log } : {}),
         ...(options.fetch ? { fetch: options.fetch } : {}),
       }, randomBytes(32).toString("base64url"));

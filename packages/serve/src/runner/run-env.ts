@@ -84,7 +84,7 @@ export const AGENTRUN_ENV: readonly string[] = [
   "AGENTRUN_WEBHOOK_PRIVATE_TARGETS", "AGENTRUN_WEB_JEV_OFF", "AGENTRUN_WORKSPACE_TOKENS",
   // The run's model: its name, route, gateway and price, never its key.
   "AGENT_MODEL", "AGENT_MODEL_BASE_URL", "AGENT_MODEL_CODEX", "AGENT_MODEL_CODEX_PRICE", "AGENT_MODEL_FAST", "AGENT_MODEL_FAST_PRICE",
-  "AGENT_MODEL_GATEWAY_CACHE_WRITES", "AGENT_MODEL_GATEWAY_IDS", "AGENT_MODEL_PI", "AGENT_MODEL_PI_PRICE", "AGENT_MODEL_PRICE", "AGENT_MODEL_STRONG", "AGENT_MODEL_STRONG_PRICE",
+  "AGENT_MODEL_GATEWAY_CACHE_WRITES", "AGENT_MODEL_GATEWAY_IDS", "AGENT_MODEL_GATEWAY_KIND", "AGENT_MODEL_PI", "AGENT_MODEL_PI_PRICE", "AGENT_MODEL_PRICE", "AGENT_MODEL_STRONG", "AGENT_MODEL_STRONG_PRICE",
   "AGENT_THINKING",
   // The operator's fal prices on the model gateway (fal-gateway-models.ts falOperatorPrices), which the run's fal tool
   // holds and books each job at: without them every fal job of the run is refused.
