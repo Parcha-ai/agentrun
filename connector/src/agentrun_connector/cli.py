@@ -24,6 +24,7 @@ from .state import State
 from . import telemetry
 
 ERROR_MESSAGES = {
+    "session_details_unavailable": "Sharing conversation and tool details requires polling and a destination that supports session details.",
     "invalid_observation_checkpoint": "The local observation checkpoint is invalid. Preserve this state directory for inspection and reconnect with a separate state directory.",
     "observation_sequence_exhausted": "This state directory exhausted its observation sequence. Reconnect with a separate state directory; the sequence is never reset.",
     "ingestion_mode_mismatch": "The destination did not confirm the requested ingestion mode. Update its connector receiver, disconnect, and enroll again; local observation remains stopped.",
@@ -174,6 +175,9 @@ def _connect(args, state):
                 (args.workspace_id and state.data["workspace_id"] != args.workspace_id)):
             raise ValueError("disconnect_before_destination_change")
     mode = "otlp" if args.telemetry else "polling"
+    share_details = getattr(args, "share_session_details", False)
+    if share_details and (mode != "polling" or request(api_origin, None, "GET", "/connectors/capabilities?usage_ids=true").get("session_details") is not True):
+        raise ValueError("session_details_unavailable")
     if state.data.get("connector_id") and not state.data.get("disconnected") and state.data.get("ingestion_mode", "polling") != mode:
         raise ValueError("ingestion_mode_change_requires_disconnect")
     if args.telemetry:
@@ -249,6 +253,9 @@ def _connect(args, state):
                                "external_session_id": None, "include_future_sessions": True})
     if not selections or len(selections) > MAX_SELECTIONS:
         raise ValueError("invalid_selection")
+    if share_details:
+        for source in selections:
+            source["share_session_details"] = True
     if not args.yes:
         if used_picker:
             print(f"Destination: {api_origin}\nWorkspace: {workspace}")
@@ -258,7 +265,10 @@ def _connect(args, state):
             print(json.dumps({"destination": api_origin, "workspace_id": workspace, "selections": selections}))
         print("Share selected session identity, harness, activity and timestamps. Compatible destinations also receive reported model names and token counts." +
               " Project/harness subscriptions include future sessions.")
-        if input("Confirm workspace and metadata selection? [y/N] ").strip().lower() not in {"y", "yes"}:
+        if share_details:
+            print("Also share existing and future conversation text, tool arguments and tool results for these sessions with this workspace.")
+        prompt = "Confirm workspace and session content sharing?" if share_details else "Confirm workspace and metadata selection?"
+        if input(prompt + " [y/N] ").strip().lower() not in {"y", "yes"}:
             return {"status": "cancelled"}
     stop(state)
     pending = state.data.get("pending_registration", {})
@@ -276,10 +286,12 @@ def _connect(args, state):
     try:
         registered = request(api_origin, token, "POST", "/connectors", body)
     except APIError as error:
-        detail = error.payload.get("detail", {})
-        if error.status != 409 or not isinstance(detail, dict) or detail.get("code") != "connector_reauthentication_required":
+        refusal = error.payload.get("error", error.payload.get("detail"))
+        if error.status != 409 or not isinstance(refusal, dict) or refusal.get("code") != "connector_reauthentication_required":
             raise
-        connector_id = detail.get("connector_id", "")
+        # Hosted v2 puts the authorized identifier in error.details; OSS carries it directly in detail.
+        context = refusal.get("details") if "error" in error.payload else refusal
+        connector_id = context.get("connector_id") if isinstance(context, dict) else None
         if not isinstance(connector_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", connector_id):
             raise ValueError("invalid_response") from None
         suffix = "?" + urlencode({"workspace_id": workspace})
@@ -298,7 +310,8 @@ def _connect(args, state):
     def by_source(approved):
         grouped = {}
         for source in approved:
-            grouped.setdefault(source["source_id"], set()).add(json.dumps(source, sort_keys=True))
+            metadata = {k: v for k, v in source.items() if k != "share_session_details"}
+            grouped.setdefault(source["source_id"], set()).add(json.dumps(metadata, sort_keys=True))
         return grouped
     def prune_before_publish(latest):
         previous = by_source(latest.get("approved_selections", []))
@@ -311,11 +324,19 @@ def _connect(args, state):
         queue = Queue(state.directory, binding=binding)
         try:
             queue.retain_sources(retained)
+            if not share_details:
+                queue.clear_detail_checkpoints()
             if mode == "polling":
                 queue.begin_usage(current, time.time())
         finally:
             queue.close()
+    # Only exact sessions are allowed to reopen a historical file that was idle
+    # at enrollment. Future project and harness subscriptions use normal discovery.
+    approved_files = {candidate.id: {"native_id": candidate.native_id, "project_path": candidate.project_path,
+                                     "usage_path": candidate.usage_path} for candidate in selected
+                      if candidate.native_id and candidate.project_path and candidate.usage_path} if share_details else {}
     state.complete_connection({"origin": api_origin, "workspace_id": workspace, "connector_id": connector["id"],
+                       "detail_files": approved_files,
                        "credential": registered["credential"], "credential_expires_at": registered["credential_expires_at"],
                        "selections": selections, "approved_selections": selections,
                        "selections_revision": connector["selections_revision"],
@@ -355,6 +376,7 @@ def main(argv=None):
     credentials.add_argument("--credential-file", help="Private origin-bound API key file for connect/disconnect")
     credentials.add_argument("--device-auth", action="store_true", help="Sign in on another device for connect/disconnect")
     parser.add_argument("--telemetry", action="store_true", help="Configure native OTLP collection for explicit future harness subscriptions")
+    parser.add_argument("--share-session-details", action="store_true", help="Share selected sessions' conversation text, tool arguments and results with this workspace")
     parser.add_argument("--target", choices=["auto", "existing-sessions", "deployment"], default="auto", help="Setup recommendation target")
     parser.add_argument("--hook-endpoint", default="http://127.0.0.1:4318/v1/logs", help="Loopback Collector endpoint for the Claude lifecycle hook")
     parser.add_argument("--select", action="append", default=[])
