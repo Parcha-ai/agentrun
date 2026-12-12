@@ -8,7 +8,7 @@ import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, rmS
 import { basename, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as wait } from "node:timers/promises";
-import { stoppedByPerson } from "../store.js";
+import { type BrowserWaitRow, endsBrowserWait } from "../run-life.js";
 import { browserHoldKey } from "../../browser-hold.js";
 import { waitEndedKey } from "../../browser-wait-ended.js";
 import { commandMove, remoteCommandOf } from "../../native/remote-command-state.js";
@@ -2848,13 +2848,12 @@ class SqliteStore implements Store {
         return db.transaction(async (tx) => {
           if (change.kind === "screen") {
             // A reopen's non-key update must wait for this read and delete.
-            const row = await tx.get<Pick<RunRow, "state" | "outcome"> & { imported_from: string | null; kind: string }>(
+            const row = await tx.get<BrowserWaitRow>(
               `SELECT state, outcome, imported_from, COALESCE((SELECT kind FROM revisions WHERE id = runs.revision_id), 'agentic') AS kind
                FROM runs WHERE id = ? AND purged_at IS NULL${d.claimOneLock}`, runId,
             );
             if (!row) return false;
-            const final = row.state === "ended" || row.state === "failed" || (row.state === "stopped" &&
-              !stoppedByPerson({ state: row.state, outcome: row.outcome, importedFrom: row.imported_from === null ? null : JSON.parse(row.imported_from) }, row.kind));
+            const final = endsBrowserWait(row);
             // The API also reads cancelled from the request while the runner is still cutting the turn.
             if (!final && !await tx.get("SELECT 1 FROM commands WHERE run_id = ? AND kind = 'cancel' AND refused IS NULL LIMIT 1", runId)) return false;
             return await tx.runCounted("DELETE FROM settings WHERE key = ? AND value = ?", key, change.expected) === 1;
