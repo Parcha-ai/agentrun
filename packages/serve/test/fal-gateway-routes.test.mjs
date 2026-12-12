@@ -116,6 +116,8 @@ test("a 202 fal_answer_lost: charged at the gateway's stated cost, never resubmi
   assert.equal(answer.ok, false);
   assert.match(answer.error, /may have run/);
   assert.match(answer.error, /charged \$0\.0031/);
+  // Catches: a lost answer that names a charge as the run's bill, where a hosted bill can add a margin to it.
+  assert.match(answer.error, /the price this server booked for it; the run's bill for it can be higher where a margin is added/);
   assert.match(answer.error, /result was lost/);
   assert.match(answer.error, /not sent again/);
   assert.equal(answer.request_id, undefined);
