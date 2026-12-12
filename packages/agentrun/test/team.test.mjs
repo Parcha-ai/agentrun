@@ -4,6 +4,7 @@
 // starts nothing it started before, --retry-failed counts its new runs before it starts them, collect hands the failed
 // lines on, every line is checked before any run starts, and a concurrency 429 is waited out under the same key.
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { join } from "node:path";
@@ -20,6 +21,7 @@ async function fake(t, { limitOnce = false } = {}) {
   const seen = { starts: [], uploads: [], requests: [] };
   let limited = !limitOnce;
   const agents = { mapper: { input_schema: SCHEMA }, plain: {}, reducer: {} };
+  const token = randomBytes(16).toString("hex");
   const server = createServer(async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
@@ -28,6 +30,7 @@ async function fake(t, { limitOnce = false } = {}) {
     const path = url.pathname.replace(/^\/v2/, "");
     seen.requests.push(`${req.method} ${path}`);
     const send = (status, value, headers = {}) => res.writeHead(status, { "content-type": "application/json", ...headers }).end(JSON.stringify(value));
+    if (req.headers.authorization !== `Bearer ${token}`) return send(401, { error: { code: "unauthorized", message: "no key" } });
     let m;
     if (req.method === "GET" && path === "/capabilities") return send(200, { features: { replay_only: true } });
     if (req.method === "GET" && (m = path.match(/^\/agents\/([^/]+)$/))) {
@@ -75,7 +78,11 @@ async function fake(t, { limitOnce = false } = {}) {
   t.after(() => (server.closeAllConnections(), server.close()));
   const { dir, env } = scratch("team");
   const base = `http://127.0.0.1:${server.address().port}/v2`;
-  const agentrun = (args) => cli({ ...env, AGENTRUN_API_KEY: "test-token" }, ["team", "run", ...args, "--base-url", base]);
+  const agentrun = async (args) => {
+    const out = await cli({ ...env, AGENTRUN_API_KEY: token }, ["team", "run", ...args, "--base-url", base]);
+    assert.ok(!`${out.out}${out.err}`.includes(token), "the key is never printed");
+    return out;
+  };
   const inputs = (lines) => {
     const file = join(dir, `inputs-${Math.random().toString(16).slice(2)}.jsonl`);
     writeFileSync(file, `${lines.join("\n")}\n`);
