@@ -153,7 +153,7 @@ test("served: computers_exec answers a client without tasks the process's id and
   // Let go: the release kept the end of each command computers_exec started, and says what became of each.
   const released = (await mcp.tool("computers_release", { id: got.id })).structuredContent;
   assert.equal(released.released, true);
-  assert.deepEqual(released.processes, [{ task_id: exec.taskId, process_id: "p7", exit_code: 0, signal: null, ended_by: "itself" }, { task_id: cancelled.taskId, process_id: "p9", exit_code: null, signal: "KILL", ended_by: "itself" }], JSON.stringify(released));
+  assert.deepEqual(released.processes, [{ task_id: exec.taskId, process_id: "p7", argv: ["make", "test"], started_at: state.startedAt, exit_code: 0, signal: null, ended_by: "itself" }, { task_id: cancelled.taskId, process_id: "p9", argv: ["make", "test"], started_at: state.startedAt, exit_code: null, signal: "KILL", ended_by: "itself" }], JSON.stringify(released));
   // The task reads its end after the release, as it read before; one the computer never ran here is over.
   const after = await mcp.result("tasks/get", { taskId: exec.taskId }, "GetTaskResult");
   assert.equal(after.status, "completed", JSON.stringify(after));
@@ -190,7 +190,7 @@ test("served: computers_exec answers a client without tasks the process's id and
   const letGo = (await mcp.tool("computers_release", { id: second.id })).structuredContent;
   assert.deepEqual([raced?.running, raced?.ended_by], [false, "release"], `a read while the release kills it keeps the release's end: ${JSON.stringify(raced)}`);
   assert.deepEqual(busySignals, [{ id: "p8", signal: "KILL" }], "the release killed the command before it let the computer go");
-  assert.deepEqual(letGo.processes, [{ task_id: job.taskId, process_id: "p8", exit_code: null, signal: "KILL", ended_by: "release" }], JSON.stringify(letGo));
+  assert.deepEqual(letGo.processes, [{ task_id: job.taskId, process_id: "p8", argv: raced.argv, started_at: raced.started_at, exit_code: null, signal: "KILL", ended_by: "release" }], JSON.stringify(letGo));
   const killedAtRelease = await mcp.result("tasks/get", { taskId: job.taskId }, "GetTaskResult");
   assert.deepEqual([killedAtRelease.status, killedAtRelease.result.structuredContent.value.signal, killedAtRelease.result.structuredContent.value.ended_by, killedAtRelease.result.structuredContent.value.stdout], ["completed", "KILL", "release", "training\n"], JSON.stringify(killedAtRelease));
   const releaseKept = await (await fetch(`${server.baseUrl}/computers/held/${second.id}/exec/p8`, { headers: { authorization: `Bearer ${server.token}` } })).json();
@@ -241,7 +241,7 @@ test("served: a command started while its computer's release reads the ones befo
   const lateAnswer = await late;
   assert.deepEqual([lateAnswer.status, lateAnswer.body.error?.code], [409, "computer_not_live"], `the exec that started once the release had begun is refused, never answered a process its release then loses: ${JSON.stringify(lateAnswer)}`);
   assert.ok(signals.some((one) => one.id === "p9" && one.signal === "KILL"), `its process was killed: ${JSON.stringify(signals)}`);
-  assert.deepEqual(released.processes, [{ task_id: first.taskId, process_id: "p8", exit_code: null, signal: "KILL", ended_by: "release" }], JSON.stringify(released));
+  assert.deepEqual(released.processes, [{ task_id: first.taskId, process_id: "p8", argv: ["sleep", "300"], started_at: procs.get("p8").startedAt, exit_code: null, signal: "KILL", ended_by: "release" }], JSON.stringify(released));
   const read = await fetch(`${server.baseUrl}/computers/held/${got.id}/exec/p9`, { headers: { authorization: `Bearer ${server.token}` } });
   assert.equal(read.status, 404, "nothing kept of a command refused");
 });
@@ -293,8 +293,8 @@ test("served: a server started with process.start through POST /computers/held/{
   const released = await server.api("DELETE", `/computers/held/${got.id}`);
   assert.equal(released.status, 200, JSON.stringify(released.body));
   assert.deepEqual(released.body.processes, [
-    { process_id: "p8", exit_code: null, signal: "KILL", ended_by: "release" },
-    { process_id: "p9", exit_code: 0, signal: null, ended_by: "itself" },
+    { process_id: "p8", argv: ["python3", "-m", "http.server", "8000"], started_at: procs.get("p8").startedAt, exit_code: null, signal: "KILL", ended_by: "release" },
+    { process_id: "p9", argv: ["sleep", "75"], started_at: procs.get("p9").startedAt, exit_code: 0, signal: null, ended_by: "itself" },
   ], JSON.stringify(released.body));
   assert.deepEqual(signals, [{ id: "p8", signal: "KILL" }], "the release killed the server before it let the computer go");
   const kept = await server.api("GET", `/computers/held/${got.id}/exec/p8`);
@@ -305,13 +305,13 @@ test("served: a process.start in a terminal (pty) through POST /computers/held/{
   const seam = claimSeam(await scratch(t));
   const { server } = await heldServer(t, { seam });
   const got = (await server.api("POST", "/computers/held", { kind: "desktop" })).body;
-  const { signals } = boxProcesses(seam.boxes[0]);
+  const { procs, signals } = boxProcesses(seam.boxes[0]);
   const shell = await server.api("POST", `/computers/held/${got.id}/call`, { method: "process.start", params: { argv: ["sh", "-i"], pty: { cols: 80, rows: 24 } } });
   assert.deepEqual([shell.status, shell.body.value?.id], [200, "p8"], JSON.stringify(shell.body));
 
   const released = await server.api("DELETE", `/computers/held/${got.id}`);
   assert.equal(released.status, 200, JSON.stringify(released.body));
-  assert.deepEqual(released.body.processes, [{ process_id: "p8", exit_code: null, signal: "KILL", ended_by: "release" }], JSON.stringify(released.body));
+  assert.deepEqual(released.body.processes, [{ process_id: "p8", argv: ["sh", "-i"], started_at: procs.get("p8").startedAt, exit_code: null, signal: "KILL", ended_by: "release" }], JSON.stringify(released.body));
   assert.deepEqual(signals, [{ id: "p8", signal: "KILL" }], "the release killed the shell before it let the computer go");
   const kept = await server.api("GET", `/computers/held/${got.id}/exec/p8`);
   assert.deepEqual([kept.status, kept.body.ended_by, kept.body.signal], [200, "release", "KILL"], JSON.stringify(kept.body));
@@ -323,7 +323,7 @@ test("served: a process.start through POST /computers/held/{id}/call that lands 
   const { server } = await heldServer(t, { seam });
   const got = (await server.api("POST", "/computers/held", { kind: "desktop" })).body;
   const box = seam.boxes[0];
-  const { signals, list } = boxProcesses(box);
+  const { procs, signals, list } = boxProcesses(box);
   const first = await server.api("POST", `/computers/held/${got.id}/call`, { method: "process.start", params: { argv: ["sleep", "300"] } });
   assert.equal(first.body.value?.id, "p8", JSON.stringify(first.body));
   // The release's first read of the processes started before it: another process.start lands on the computer then.
@@ -338,7 +338,7 @@ test("served: a process.start through POST /computers/held/{id}/call that lands 
   const lateAnswer = await late;
   assert.deepEqual([lateAnswer.status, lateAnswer.body.error?.code], [409, "computer_not_live"], JSON.stringify(lateAnswer.body));
   assert.ok(signals.some((one) => one.id === "p9" && one.signal === "KILL"), `its process was killed: ${JSON.stringify(signals)}`);
-  assert.deepEqual(released.body.processes, [{ process_id: "p8", exit_code: null, signal: "KILL", ended_by: "release" }], JSON.stringify(released.body));
+  assert.deepEqual(released.body.processes, [{ process_id: "p8", argv: ["sleep", "300"], started_at: procs.get("p8").startedAt, exit_code: null, signal: "KILL", ended_by: "release" }], JSON.stringify(released.body));
   assert.equal((await server.api("GET", `/computers/held/${got.id}/exec/p9`)).status, 404, "nothing kept of a process refused");
 });
 
