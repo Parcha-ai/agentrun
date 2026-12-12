@@ -1,0 +1,320 @@
+// `agentrun team run --map AGENT --inputs FILE.jsonl --reduce AGENT`: docs/cloud.md's "Fan out, then combine" with
+// separate runs, as one command. One run of the map agent per line of FILE (POST /agents/{agent_id}/runs, up to
+// --concurrency at once), each under an Idempotency-Key of the batch, the line's number and its text, so the same command
+// with the same --batch replays the runs it started rather than starting them again. Every run is started and waited for
+// as `runs start --wait` does it (cli.mjs startAndWait: a retryable refusal sent again under the same key, a concurrency
+// 429 waited out on its Retry-After). Then the results go up as one file, results.jsonl (POST /files, --attach's upload),
+// and one run of the reducer gets it in file_ids. --on-item-failure is the workflow map node's onItemFailure: `fail`, the
+// default, starts no reduce while any line has no completed run; `collect` hands the failed lines to the reducer, marked
+// failed. Every line is read and checked against the map agent's input form before any run starts. No server API of its
+// own: a team the server runs waits for swarms.
+import { createHash, randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
+
+/** Exits: 0 the reducer's run started (completed, with --wait); 1 a line has no completed run (fail), a line could not
+ *  be followed, or the reducer's run failed; 2 refused before any run (a flag, a line, an agent); 8 a line's run, or the
+ *  reducer's with --wait, waits on a person. A refusal of the server's is its own exit code (runs start's). */
+const REFUSED = 2;
+const PERSON_EXIT = 8;
+const MAX_LINES = 10_000;
+const MAX_CONCURRENCY = 16;
+const DEFAULT_CONCURRENCY = 4;
+const BATCH = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const RESULTS = "results.jsonl";
+const ON_ITEM_FAILURE = ["fail", "collect"];
+const PERSON = new Set(["input_required", "paused"]);
+const ENDED_BADLY = new Set(["failed", "cancelled"]);
+/** At most this many earlier retries of one line followed (--retry-failed): each one a run that failed, paid for. */
+const MAX_HOPS = 20;
+const sha = (text) => createHash("sha256").update(text).digest("hex");
+
+/** The map run's Idempotency-Key for line `n` of batch `batch`: the docs script's shape. */
+export const mapKey = (batch, n, text) => `map-${batch}-${n}-${sha(text).slice(0, 32)}`;
+
+/** The lines of a JSONL file: `{ lines, bad }`. Each line that is not blank is one run's `input`: a JSON object as
+ *  given, or a JSON string as `{content}`. Line numbers are the file's own (a blank line keeps its number). */
+export function linesOf(text) {
+  const lines = [];
+  const bad = [];
+  text.split("\n").forEach((raw, i) => {
+    const line = raw.replace(/\r$/, "");
+    if (!line.trim()) return;
+    const n = i + 1;
+    let value;
+    try {
+      value = JSON.parse(line);
+    } catch {
+      return void bad.push({ n, why: "not JSON" });
+    }
+    if (typeof value === "string") return value.trim() ? void lines.push({ n, text: line, input: { content: value } }) : void bad.push({ n, why: "an empty string" });
+    if (value === null || typeof value !== "object" || Array.isArray(value)) return void bad.push({ n, why: "neither a JSON object (the run's input) nor a string (its content)" });
+    lines.push({ n, text: line, input: value });
+  });
+  return { lines, bad };
+}
+
+/** The JSON type of a value, as a schema's `type` names it. */
+const typeOf = (value) => (value === null ? "null" : Array.isArray(value) ? "array" : Number.isInteger(value) ? "integer" : typeof value);
+const takes = (type, value) => (Array.isArray(type) ? type : [type]).some((one) => one === typeOf(value) || (one === "number" && typeof value === "number"));
+
+/** What an agent's input form (its `input_schema`, else `{content: string}`) plainly refuses in `input`, in words: a
+ *  required field missing, a field of the wrong type or out of its enum, one it does not name when it takes no others,
+ *  and the server's rule for `content` (required when the form has no field of its own, else content or one of them).
+ *  Only what is plain at the top level: the server checks the whole schema at the start, and a line it refuses then
+ *  counts as a failed line. */
+export function inputMisses(input, schema) {
+  const form = schema !== null && typeof schema === "object" && !Array.isArray(schema) ? schema : { type: "object", required: ["content"], properties: { content: { type: "string" } } };
+  const properties = form.properties !== null && typeof form.properties === "object" ? form.properties : {};
+  const own = Object.keys(properties).filter((name) => name !== "content");
+  const misses = [];
+  const required = Array.isArray(form.required) ? form.required : [];
+  for (const name of required) if (input[name] === undefined) misses.push(`${name} is required`);
+  if (!own.length && input.content === undefined && !required.includes("content")) misses.push("content is required");
+  if (own.length && !required.length && input.content === undefined && !own.some((name) => input[name] !== undefined)) misses.push(`it gives none of content, ${own.join(", ")}`);
+  if (input.content !== undefined && typeof input.content !== "string") misses.push("content is text");
+  for (const [name, value] of Object.entries(input)) {
+    const field = properties[name];
+    if (field === undefined) {
+      if (form.additionalProperties === false && name !== "content") misses.push(`${name} is not a field of this agent's input`);
+      continue;
+    }
+    if (field === null || typeof field !== "object") continue;
+    if (field.type !== undefined && !takes(field.type, value)) misses.push(`${name} is ${Array.isArray(field.type) ? field.type.join(" or ") : field.type}, not ${typeOf(value)}`);
+    else if (Array.isArray(field.enum) && !field.enum.some((one) => JSON.stringify(one) === JSON.stringify(value))) misses.push(`${name} is one of ${field.enum.map((one) => JSON.stringify(one)).join(", ")}`);
+  }
+  return misses;
+}
+
+/** An agent's input form, from its read: an agentic definition's input_schema, or a workflow's input schema. */
+function formOf(agent) {
+  const definition = agent?.definition ?? agent;
+  if (definition?.input_schema) return definition.input_schema;
+  const workflow = definition?.workflow;
+  const id = workflow?.input?.schemaId;
+  if (workflow && typeof workflow === "object") return typeof id === "string" ? workflow.schemas?.[id] : undefined;
+  return undefined;
+}
+
+/** `items` through `work`, at most `n` at once, in order. */
+async function pool(items, n, work) {
+  const out = new Array(items.length);
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(n, items.length) }, async () => {
+    while (next < items.length) {
+      const i = next++;
+      out[i] = await work(items[i], i);
+    }
+  }));
+  return out;
+}
+
+/** A client whose run is kept (`print`) and whose words go to stderr under `prefix`, kept too. */
+function lineClient(cli, target, io, prefix) {
+  const kept = { said: "", run: undefined };
+  const stderr = { isTTY: false, write: (text) => ((kept.said += String(text)), io.stderr.write(String(text).replace(/^(?=.)/gm, prefix)), true) };
+  const client = { ...cli.clientOf(target, { stdin: io.stdin, stdout: io.stdout, stderr }), print: (value) => (kept.run = value) };
+  return { client, kept };
+}
+
+/** One start of `agent` with `body` under `key`, waited for as `runs start --wait` waits: `{ code, run, said }`. */
+async function startOne(cli, target, io, agent, body, key, timeout, prefix) {
+  const { client, kept } = lineClient(cli, target, io, prefix);
+  const req = { method: "POST", path: `/agents/${encodeURIComponent(agent)}/runs`, headers: { "Idempotency-Key": key }, body: JSON.stringify(body), type: "application/json" };
+  try {
+    const code = await cli.startAndWait(client, req, agent, timeout);
+    return { code, run: kept.run, said: kept.said };
+  } catch (error) {
+    io.stderr.write(`${prefix}${error.message}\n`);
+    return { code: error.code ?? 1, said: `${kept.said}${error.message}`, lost: true };
+  }
+}
+
+/** One request whose refusal is kept, not printed: `{ answer }` or `{ refused: { status, code, message } }`. */
+async function call(cli, target, io, method, path, headers = {}, body) {
+  let refused;
+  const client = {
+    ...cli.clientOf(target, io),
+    refused: (response, bytes) => {
+      let error;
+      try {
+        error = JSON.parse(bytes.toString("utf8"))?.error;
+      } catch {}
+      refused = { status: response.status, code: error?.code ?? `http_${response.status}`, message: error?.message ?? `HTTP ${response.status}` };
+      return 1;
+    },
+  };
+  const got = await cli.request(client, { method, path, headers, ...(body === undefined ? {} : { body: JSON.stringify(body), type: "application/json" }) });
+  if (got.code !== undefined) return { refused };
+  try {
+    return { answer: JSON.parse(got.bytes.toString("utf8")) };
+  } catch {
+    return { answer: undefined };
+  }
+}
+
+/** A line's outcome in words, for the stop and the summary. */
+function outcomeWords(row) {
+  if (row.run) {
+    const error = row.run.error ? `: ${row.run.error.code ?? ""}${row.run.error.message ? ` ${row.run.error.message}` : ""}`.trimEnd() : "";
+    return PERSON.has(row.run.status) ? `run ${row.run.run_id} waits on a person` : `run ${row.run.run_id} ${row.run.status}${error}`;
+  }
+  const said = row.said.trim().split("\n").filter(Boolean).at(-1) ?? `exit ${row.code}`;
+  return `no run: ${said}`;
+}
+
+const HELP = [
+  ["--map AGENT_ID", "the agent each line runs"],
+  ["--inputs FILE", "a JSONL file: each line one run's input, a JSON object as given or a JSON string as {content}; blank lines skipped"],
+  ["--reduce AGENT_ID", "the agent that combines them: one run, given results.jsonl (one {line, run_id, status, result} per line, in order) in file_ids"],
+  ["--batch ID", "the batch's id (default: new, printed first); the same command with the same --batch replays the runs it started, never a second"],
+  ["--concurrency N", `map runs at once, 1 to ${MAX_CONCURRENCY} (default ${DEFAULT_CONCURRENCY}); a start over the workspace's run limit waits for a slot`],
+  ["--on-item-failure fail|collect", "as a workflow map node's: fail (default) starts no reduce while a line has no completed run; collect gives the reducer the failed lines too, marked failed"],
+  ["--retry-failed", "a line whose run failed or was cancelled gets one new run (counted and printed before any starts); without it a re-run replays the failed run"],
+  ["--reduce-input TEXT", "the reducer run's content (default: says where the results are)"],
+  ["--wait", "wait for the reducer's run as runs start --wait does: exit 0 completed, 1 failed, 8 waits on a person"],
+  ["--timeout SECONDS", "with --wait: each run's wait, the map's and the reducer's (runs go on past it)"],
+  ["--json", "print the batch as JSON: its id, each line's run and status, the results file and the reducer's run"],
+  ["Cost", "every line is a paid run of the map agent, and the reduce one of the reducer; --retry-failed pays for each new run. A re-run under the same --batch replays, at no cost, the runs it started"],
+];
+
+export const TEAM_RUN = {
+  command: ["team", "run"],
+  pathParams: [],
+  summary: "Run one agent once per line of a JSONL file, then one reducer agent over all their results (map, then reduce)",
+  route: "POST /agents/{agent_id}/runs per line, POST /files, then POST /agents/{agent_id}/runs for the reducer",
+  help: HELP,
+  options: { map: { type: "string" }, inputs: { type: "string" }, reduce: { type: "string" }, batch: { type: "string" }, concurrency: { type: "string" }, "on-item-failure": { type: "string" }, "retry-failed": { type: "boolean" }, "reduce-input": { type: "string" }, wait: { type: "boolean" }, timeout: { type: "string" }, json: { type: "boolean" } },
+  async run({ values, env, io, cli }) {
+    for (const name of ["map", "inputs", "reduce"]) if (!values[name]) throw cli.fail(REFUSED, `team run needs --${name}: ${HELP.find(([flag]) => flag.startsWith(`--${name} `))[1]}.`);
+    const concurrency = values.concurrency === undefined ? DEFAULT_CONCURRENCY : Number(values.concurrency);
+    if (!(Number.isInteger(concurrency) && concurrency >= 1 && concurrency <= MAX_CONCURRENCY)) throw cli.fail(REFUSED, `--concurrency ${values.concurrency}: a whole number from 1 to ${MAX_CONCURRENCY}.`);
+    const batch = values.batch ?? randomBytes(8).toString("hex");
+    if (!BATCH.test(batch)) throw cli.fail(REFUSED, `--batch ${batch}: 1 to 64 letters, digits, dots, dashes or underscores, starting with a letter or digit.`);
+    const onItemFailure = values["on-item-failure"] ?? "fail";
+    if (!ON_ITEM_FAILURE.includes(onItemFailure)) throw cli.fail(REFUSED, `--on-item-failure ${onItemFailure}: fail or collect, as a workflow map node's onItemFailure.`);
+    if (values.timeout !== undefined && !values.wait) throw cli.fail(REFUSED, "--timeout goes with --wait.");
+    const seconds = values.timeout === undefined ? undefined : Number(values.timeout);
+    if (seconds !== undefined && !(Number.isFinite(seconds) && seconds > 0)) throw cli.fail(REFUSED, `--timeout ${values.timeout}: seconds above 0.`);
+    const timeout = seconds === undefined ? undefined : seconds * 1000;
+    let text;
+    try {
+      text = readFileSync(values.inputs, "utf8");
+    } catch (error) {
+      throw cli.fail(REFUSED, `--inputs ${values.inputs} cannot be read (${error.code ?? error.message}).`);
+    }
+    const { lines, bad } = linesOf(text);
+    if (!lines.length && !bad.length) throw cli.fail(REFUSED, `--inputs ${values.inputs} has no lines.`);
+    if (lines.length + bad.length > MAX_LINES) throw cli.fail(REFUSED, `--inputs ${values.inputs} has ${lines.length + bad.length} lines; a batch takes at most ${MAX_LINES}.`);
+
+    const target = cli.targetOf(values, env);
+    // Both agents read before any run: one that is not there, or a line the map agent's form refuses, costs no run.
+    const agents = {};
+    for (const role of ["map", "reduce"]) {
+      const read = await call(cli, target, io, "GET", `/agents/${encodeURIComponent(values[role])}`);
+      if (read.refused) throw cli.fail(read.refused.status === 404 ? REFUSED : 1, `--${role} ${values[role]}: ${read.refused.code}: ${read.refused.message.replace(/\.$/, "")}. No run was started.`);
+      agents[role] = read.answer;
+    }
+    const form = formOf(agents.map);
+    for (const line of lines) {
+      const misses = inputMisses(line.input, form);
+      if (misses.length) bad.push({ n: line.n, why: `${misses.join("; ")} (agent ${values.map}'s input form)` });
+    }
+    if (bad.length) {
+      for (const one of bad.sort((a, b) => a.n - b.n)) io.stderr.write(`Line ${one.n}: ${one.why}.\n`);
+      throw cli.fail(REFUSED, `${bad.length} of ${lines.length + bad.length} lines of ${values.inputs} can't be a run's input; no run was started.`);
+    }
+    const reduceContent = values["reduce-input"];
+    const reduceForm = formOf(agents.reduce);
+    const reduceMisses = inputMisses({ content: reduceContent ?? "x" }, reduceForm);
+    if (reduceMisses.length) throw cli.fail(REFUSED, `--reduce ${values.reduce}: its input form does not take a run of content alone (${reduceMisses.join("; ")}). No run was started.`);
+    if (values["retry-failed"]) {
+      const caps = await call(cli, target, io, "GET", "/capabilities");
+      // Without replay-only a read of a retry's key would start it: the count of new runs could not come first.
+      if (caps.answer?.features?.replay_only !== true) throw cli.fail(REFUSED, "--retry-failed counts its new runs before it starts any, by reading each key with AgentRun-Replay-Only, and this server does not take it (capabilities.features.replay_only). No run was started.");
+    }
+
+    const again = `agentrun team run --map ${values.map} --inputs ${values.inputs} --reduce ${values.reduce} --batch ${batch}`;
+    io.stderr.write(`Batch ${batch}: ${lines.length} line${lines.length === 1 ? "" : "s"} on ${values.map}, ${concurrency} at a time. To resume it: ${again}\n`);
+    const keyOf = (line) => mapKey(batch, line.n, line.text);
+    let rows = await pool(lines, concurrency, async (line) => ({ line, key: keyOf(line), ...(await startOne(cli, target, io, values.map, { input: line.input }, keyOf(line), timeout, `Line ${line.n}: `)) }));
+
+    if (values["retry-failed"]) {
+      // Each failed line's earlier retries followed by replay-only reads (no run started), to the first key holding none.
+      const plan = [];
+      for (const row of rows) {
+        if (!ENDED_BADLY.has(row.run?.status)) continue;
+        let last = row.run;
+        let next;
+        for (let hop = 0; hop < MAX_HOPS; hop++) {
+          const key = `${keyOf(row.line)}-after-${last.run_id}`;
+          const read = await call(cli, target, io, "POST", `/agents/${encodeURIComponent(values.map)}/runs`, { "Idempotency-Key": key, "AgentRun-Replay-Only": "true" }, {});
+          if (read.refused?.status === 404) {
+            next = { key, fresh: true };
+            break;
+          }
+          if (read.refused) throw cli.fail(1, `Line ${row.line.n}: reading its retry's key: ${read.refused.code}: ${read.refused.message}. No new run was started.`);
+          if (!ENDED_BADLY.has(read.answer?.status)) {
+            next = { key, fresh: false };
+            break;
+          }
+          last = read.answer;
+        }
+        if (next) plan.push({ row, ...next });
+      }
+      const fresh = plan.filter((one) => one.fresh);
+      io.stderr.write(`--retry-failed: ${fresh.length} new run${fresh.length === 1 ? "" : "s"}${fresh.length ? ` (line${fresh.length === 1 ? "" : "s"} ${fresh.map((one) => one.row.line.n).join(", ")})` : ""}, each a paid run of ${values.map}.\n`);
+      const retried = await pool(plan, concurrency, async ({ row, key }) => ({ line: row.line, key, ...(await startOne(cli, target, io, values.map, { input: row.line.input }, key, timeout, `Line ${row.line.n}: `)) }));
+      const byLine = new Map(retried.map((row) => [row.line.n, row]));
+      rows = rows.map((row) => byLine.get(row.line.n) ?? row);
+    }
+
+    const completed = (row) => row.run?.status === "completed" && row.code === 0;
+    const failedItem = (row) => !row.lost && (ENDED_BADLY.has(row.run?.status) || (row.run === undefined && row.code !== PERSON_EXIT));
+    const stops = rows.filter((row) => !completed(row) && !(onItemFailure === "collect" && failedItem(row)));
+    const summary = rows.map((row) => ({ line: row.line.n, key: row.key, run_id: row.run?.run_id ?? null, status: row.run?.status ?? "not started", ...(completed(row) ? {} : { error: outcomeWords(row) }) }));
+    if (stops.length) {
+      for (const row of stops) io.stderr.write(`Line ${row.line.n}: ${outcomeWords(row)}.\n`);
+      const person = stops.every((row) => PERSON.has(row.run?.status));
+      io.stderr.write(`${stops.length} of ${rows.length} lines have no completed run, so the reducer was not started${onItemFailure === "fail" ? " (--on-item-failure fail)" : ""}. ${person ? "Answer them, then run" : "Run"} it again to resume: ${again}${!person && stops.some((row) => ENDED_BADLY.has(row.run?.status)) ? " --retry-failed (a new paid run for each failed line)" : ""}\n`);
+      if (values.json) io.stdout.write(`${JSON.stringify({ batch, map: values.map, reduce_agent: values.reduce, on_item_failure: onItemFailure, lines: summary, reduce: null }, null, 2)}\n`);
+      return person ? PERSON_EXIT : 1;
+    }
+
+    // The results, in input order: a completed line's result, a collected failed line's error.
+    const results = rows.map((row) => (completed(row)
+      ? { line: row.line.n, run_id: row.run.run_id, status: "completed", result: row.run.result ?? null }
+      : { line: row.line.n, run_id: row.run?.run_id ?? null, status: row.run?.status ?? "not started", error: row.run?.error ?? { message: outcomeWords(row) } }));
+    const bytes = Buffer.from(`${results.map((one) => JSON.stringify(one)).join("\n")}\n`);
+    const failedCount = results.filter((one) => one.status !== "completed").length;
+    const { client, kept } = lineClient(cli, target, io, "Reduce: ");
+    const up = await cli.uploaded(client, RESULTS, bytes, `team-${batch}`);
+    if (up.code !== undefined) return io.stderr.write(`The results were not uploaded, so the reducer was not started. Run it again to resume: ${again}\n`), up.code;
+    if (up.id === undefined) return io.stderr.write("The server's answer to the results' upload names no file_id; the reducer was not started.\n"), 1;
+    const content = reduceContent ?? `Combine the results in inputs/${RESULTS}: one JSON line per input, in input order, each {line, run_id, status, result}.${failedCount ? ` ${failedCount} of ${results.length} lines failed: those have status ${"failed"} (or cancelled, or not started) and an error in place of a result.` : ""}`;
+    const body = { input: { content }, file_ids: [up.id] };
+    const req = { method: "POST", path: `/agents/${encodeURIComponent(values.reduce)}/runs`, headers: { "Idempotency-Key": `reduce-${batch}-${sha(bytes).slice(0, 32)}` }, body: JSON.stringify(body), type: "application/json" };
+    io.stderr.write(`Every line has its run${failedCount ? ` (${failedCount} failed, collected)` : ""}; results uploaded as ${RESULTS} (${up.id}); starting ${values.reduce}.\n`);
+    if (!values.json) {
+      // The reducer's start, or its run with --wait, printed as runs start prints it.
+      if (!values.wait) return cli.keyedStart(cli.clientOf(target, io), req);
+      return cli.startAndWait({ ...cli.clientOf(target, io) }, req, values.reduce, timeout);
+    }
+    let code;
+    let reduce;
+    if (values.wait) {
+      code = await cli.startAndWait(client, req, values.reduce, timeout);
+      reduce = kept.run ?? null;
+    } else {
+      let out = "";
+      const captured = { ...cli.clientOf(target, { stdin: io.stdin, stdout: { isTTY: false, write: (text) => ((out += String(text)), true) }, stderr: io.stderr }) };
+      code = await cli.keyedStart(captured, req);
+      try {
+        reduce = JSON.parse(out);
+      } catch {
+        reduce = null;
+      }
+    }
+    io.stdout.write(`${JSON.stringify({ batch, map: values.map, reduce_agent: values.reduce, on_item_failure: onItemFailure, lines: summary, results_file_id: up.id, reduce }, null, 2)}\n`);
+    return code;
+  },
+};

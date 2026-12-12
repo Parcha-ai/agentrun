@@ -205,7 +205,30 @@ items. With `onItemFailure: "collect"`, a failed item lands in `failed` (`null` 
 others still finish. The workflow language reference (`agentrun skill read`) has the details.
 
 **Separate runs.** To fan out over agents of their own, start one run per input and give the combining agent the
-results as a file:
+results as a file. `agentrun team run` does it in one command, each line of a JSONL file one run's `input` (a JSON
+object as given, or a JSON string as its `content`):
+
+```sh
+agentrun team run --map "$MAPPER" --inputs inputs.jsonl --reduce "$REDUCER" --wait
+```
+
+It reads both agents and checks every line against the map agent's input form before any run starts, so a bad line
+costs no run: each one is named, and nothing starts. Then it starts one run of the map agent per line, 4 at a time
+(`--concurrency`, up to 16; a start past the workspace's bound waits for a run to end and a slot to free), and uploads
+their results as `results.jsonl`, one `{line, run_id, status, result}` per line in input order. One run of the reducer
+gets that file in `file_ids`. `--on-item-failure` is the map node's `onItemFailure`:
+
+- `fail` (the default) starts no reduce while any line has no completed run. It names those lines, exits 1 (8 when
+  they only wait on a person), and prints the command to resume.
+- `collect` gives the reducer the failed lines too, each with its `status` and `error` in place of a result.
+
+Each line's start carries an Idempotency-Key made of the batch's id (`--batch`, new and printed when not given), the
+line's number and its text. The same command with the same `--batch` replays every run it started, at no cost, and
+starts only the lines that have none. A failed line's run is replayed as failed; `--retry-failed` gives each such line
+one new, paid run, and prints how many before it starts any. `--json` prints the batch for a script: each line's run
+and status, the results file and the reducer's run.
+
+Without the CLI, the same steps as a script (it hands a failed run to the reducer, as `collect` does):
 
 ```sh
 #!/bin/sh

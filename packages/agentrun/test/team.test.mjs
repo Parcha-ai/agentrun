@@ -1,0 +1,212 @@
+// `agentrun team run`: one map agent's run per line of a JSONL file, then one reducer run given every result as a file.
+// Against a fake server in this process: a start answers its run already ended (completed, or failed for an input that
+// says FAIL), so each rule is seen whole: a line with no completed run stops the reduce, a re-run under the same batch
+// starts nothing it started before, --retry-failed counts its new runs before it starts them, collect hands the failed
+// lines on, every line is checked before any run starts, and a concurrency 429 is waited out under the same key.
+import assert from "node:assert/strict";
+import { writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { join } from "node:path";
+import { test } from "node:test";
+import { cli, scratch } from "./support.mjs";
+
+const SCHEMA = { type: "object", required: ["company"], properties: { company: { type: "string" }, depth: { type: "string", enum: ["quick", "deep"] } }, additionalProperties: false };
+
+/** The fake: agents `mapper` (SCHEMA), `plain` (no input_schema) and `reducer`; every request kept. */
+async function fake(t, { limitOnce = false } = {}) {
+  const runs = new Map();
+  const keys = new Map();
+  const files = new Map();
+  const seen = { starts: [], uploads: [], requests: [] };
+  let limited = !limitOnce;
+  const agents = { mapper: { input_schema: SCHEMA }, plain: {}, reducer: {} };
+  const server = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = Buffer.concat(chunks);
+    const url = new URL(req.url, "http://fake");
+    const path = url.pathname.replace(/^\/v2/, "");
+    seen.requests.push(`${req.method} ${path}`);
+    const send = (status, value, headers = {}) => res.writeHead(status, { "content-type": "application/json", ...headers }).end(JSON.stringify(value));
+    let m;
+    if (req.method === "GET" && path === "/capabilities") return send(200, { features: { replay_only: true } });
+    if (req.method === "GET" && (m = path.match(/^\/agents\/([^/]+)$/))) {
+      const agent = agents[decodeURIComponent(m[1])];
+      return agent ? send(200, { agent_id: m[1], definition: { id: m[1], ...agent } }) : send(404, { error: { code: "not_found", message: "no such agent" } });
+    }
+    if (req.method === "POST" && (m = path.match(/^\/agents\/([^/]+)\/runs$/))) {
+      const agentId = decodeURIComponent(m[1]);
+      const key = req.headers["idempotency-key"];
+      if (req.headers["agentrun-replay-only"] === "true") return keys.has(key) ? send(202, runs.get(keys.get(key)), { "idempotent-replayed": "true" }) : send(404, { error: { code: "not_found", message: "no run under this key" } });
+      if (!limited) {
+        limited = true;
+        return send(429, { error: { code: "rate_limited", message: "at the limit", retryable: true, retry_after_ms: 50, details: { reason: "concurrency_limit_exceeded", in_flight: 4, limit: 4 } } });
+      }
+      if (keys.has(key)) return send(202, runs.get(keys.get(key)), { "idempotent-replayed": "true" });
+      const start = JSON.parse(body.toString("utf8"));
+      const id = `run-${runs.size + 1}`;
+      const text = JSON.stringify(start.input);
+      const fails = text.includes("FAIL") && !key.includes("-after-");
+      const run = { run_id: id, agent_id: agentId, status: fails ? "failed" : "completed", input: start.input, file_ids: start.file_ids ?? [], result: fails ? null : { final_answer: `done ${text}` }, ...(fails ? { error: { code: "model_failed", message: "the model failed" } } : {}) };
+      runs.set(id, run);
+      keys.set(key, id);
+      seen.starts.push({ agent: agentId, key, input: start.input, file_ids: start.file_ids });
+      return send(202, run);
+    }
+    if (req.method === "GET" && (m = path.match(/^\/runs\/([^/]+)\/timeline$/))) {
+      const run = runs.get(decodeURIComponent(m[1]));
+      return run ? send(200, { rows: [], drop: [], next_after: 1, has_more: false, final: true, status: run.status }) : send(404, { error: { code: "not_found", message: "no run" } });
+    }
+    if (req.method === "GET" && (m = path.match(/^\/runs\/([^/]+)$/))) {
+      const run = runs.get(decodeURIComponent(m[1]));
+      return run ? send(200, run) : send(404, { error: { code: "not_found", message: "no run" } });
+    }
+    if (req.method === "POST" && path === "/files") {
+      const key = req.headers["idempotency-key"];
+      if (!files.has(key)) {
+        files.set(key, `file-${files.size + 1}`);
+        seen.uploads.push({ path: url.searchParams.get("path"), text: body.toString("utf8") });
+      }
+      return send(201, { file: { file_id: files.get(key), path: url.searchParams.get("path") } });
+    }
+    return send(404, { error: { code: "not_found", message: `${req.method} ${path}` } });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => (server.closeAllConnections(), server.close()));
+  const { dir, env } = scratch("team");
+  const base = `http://127.0.0.1:${server.address().port}/v2`;
+  const agentrun = (args) => cli({ ...env, AGENTRUN_API_KEY: "test-token" }, ["team", "run", ...args, "--base-url", base]);
+  const inputs = (lines) => {
+    const file = join(dir, `inputs-${Math.random().toString(16).slice(2)}.jsonl`);
+    writeFileSync(file, `${lines.join("\n")}\n`);
+    return file;
+  };
+  return { seen, runs, agentrun, inputs };
+}
+
+const THREE = [JSON.stringify({ company: "Acme" }), JSON.stringify({ company: "FAIL Globex" }), JSON.stringify({ company: "Initech" })];
+
+test("one of 3 inputs fails: no upload, no reducer, exit 1 naming the line; the same --batch again starts no run", { timeout: 60_000 }, async (t) => {
+  const { seen, agentrun, inputs } = await fake(t);
+  const file = inputs(THREE);
+  const args = ["--map", "mapper", "--inputs", file, "--reduce", "reducer", "--batch", "b1"];
+  const out = await agentrun(args);
+  assert.equal(out.code, 1, out.err);
+  assert.equal(seen.starts.length, 3);
+  assert.ok(seen.starts.every((s) => s.agent === "mapper"), "the reducer is never started");
+  assert.equal(seen.uploads.length, 0, "nothing is uploaded");
+  assert.match(out.err, /^Line 2: run run-2 failed/m);
+  assert.match(out.err, /--batch b1/);
+  const again = await agentrun(args);
+  assert.equal(again.code, 1, again.err);
+  assert.equal(seen.starts.length, 3, "a re-run replays each line's run: no second run");
+  assert.deepEqual(seen.starts.map((s) => s.key), [1, 2, 3].map((n) => seen.starts[n - 1].key));
+  assert.match(seen.starts[0].key, /^map-b1-1-[0-9a-f]{32}$/);
+});
+
+test("every input completes: the results uploaded once in input order, the reducer started with them; --wait --json reports the batch", { timeout: 60_000 }, async (t) => {
+  const { seen, agentrun, inputs } = await fake(t);
+  const file = inputs([JSON.stringify({ company: "Acme" }), "", JSON.stringify({ company: "Initech", depth: "deep" })]);
+  const out = await agentrun(["--map", "mapper", "--inputs", file, "--reduce", "reducer", "--batch", "b2", "--wait", "--json"]);
+  assert.equal(out.code, 0, out.err);
+  const printed = JSON.parse(out.out);
+  assert.equal(printed.batch, "b2");
+  assert.deepEqual(printed.lines.map((l) => [l.line, l.status]), [[1, "completed"], [3, "completed"]], "a blank line is no input; lines keep the file's numbers");
+  assert.equal(printed.reduce.status, "completed");
+  assert.equal(seen.uploads.length, 1);
+  assert.equal(seen.uploads[0].path, "results.jsonl");
+  const results = seen.uploads[0].text.trim().split("\n").map((line) => JSON.parse(line));
+  assert.deepEqual(results.map((r) => [r.line, r.run_id, r.status]), [[1, "run-1", "completed"], [3, "run-2", "completed"]]);
+  assert.match(results[0].result.final_answer, /Acme/);
+  const reduce = seen.starts.at(-1);
+  assert.equal(reduce.agent, "reducer");
+  assert.deepEqual(reduce.file_ids, ["file-1"]);
+  assert.match(reduce.key, /^reduce-b2-[0-9a-f]{32}$/);
+  const again = await agentrun(["--map", "mapper", "--inputs", file, "--reduce", "reducer", "--batch", "b2", "--wait", "--json"]);
+  assert.equal(again.code, 0, again.err);
+  assert.equal(seen.starts.length, 3, "a re-run of a finished batch starts nothing");
+  assert.equal(seen.uploads.length, 1, "and uploads nothing new");
+});
+
+test("--on-item-failure collect: the failed line goes to the reducer, marked failed with its error", { timeout: 60_000 }, async (t) => {
+  const { seen, agentrun, inputs } = await fake(t);
+  const out = await agentrun(["--map", "mapper", "--inputs", inputs(THREE), "--reduce", "reducer", "--batch", "b3", "--on-item-failure", "collect"]);
+  assert.equal(out.code, 0, out.err);
+  const results = seen.uploads[0].text.trim().split("\n").map((line) => JSON.parse(line));
+  assert.deepEqual(results.map((r) => [r.line, r.status]), [[1, "completed"], [2, "failed"], [3, "completed"]]);
+  assert.equal(results[1].error.code, "model_failed");
+  assert.equal(seen.starts.at(-1).agent, "reducer");
+  assert.match(seen.starts.at(-1).input.content, /1 of 3 lines failed/);
+});
+
+test("--retry-failed counts its new runs first, starts one for the failed line, and a re-run after it starts none", { timeout: 60_000 }, async (t) => {
+  const { seen, agentrun, inputs } = await fake(t);
+  const file = inputs(THREE);
+  const args = ["--map", "mapper", "--inputs", file, "--reduce", "reducer", "--batch", "b4"];
+  assert.equal((await agentrun(args)).code, 1);
+  const retried = await agentrun([...args, "--retry-failed"]);
+  assert.equal(retried.code, 0, retried.err);
+  assert.match(retried.err, /--retry-failed: 1 new run \(line 2\)/);
+  const retry = seen.starts.find((s) => s.key.includes("-after-"));
+  assert.match(retry.key, /^map-b4-2-[0-9a-f]{32}-after-run-2$/);
+  assert.equal(seen.starts.filter((s) => s.agent === "mapper").length, 4);
+  const again = await agentrun([...args, "--retry-failed"]);
+  assert.equal(again.code, 0, again.err);
+  assert.match(again.err, /--retry-failed: 0 new runs/);
+  assert.equal(seen.starts.length, 5, "the 3 lines, the retry and the reducer: nothing more");
+});
+
+test("every bad line is named in one pass and nothing starts: JSON that does not parse, and input the map agent's form refuses", { timeout: 60_000 }, async (t) => {
+  const { seen, agentrun, inputs } = await fake(t);
+  const file = inputs([JSON.stringify({ company: "Acme" }), "{not json", JSON.stringify({ depth: "quick" }), JSON.stringify({ company: "X", depth: "medium" }), JSON.stringify({ company: "Y", extra: 1 }), "42", JSON.stringify({ company: 7 })]);
+  const out = await agentrun(["--map", "mapper", "--inputs", file, "--reduce", "reducer"]);
+  assert.equal(out.code, 2, out.err);
+  assert.equal(seen.starts.length, 0, "no run started");
+  for (const line of [2, 3, 4, 5, 6, 7]) assert.match(out.err, new RegExp(`^Line ${line}: `, "m"));
+  assert.doesNotMatch(out.err, /^Line 1: /m);
+  assert.match(out.err, /^Line 3: .*company/m);
+  assert.match(out.err, /^Line 4: .*depth/m);
+  assert.match(out.err, /^Line 5: .*extra/m);
+});
+
+test("a string line is the run's content; an agent with no input form takes it; an unknown agent stops before any run", { timeout: 60_000 }, async (t) => {
+  const { seen, agentrun, inputs } = await fake(t);
+  const file = inputs([JSON.stringify("Summarize Acme."), JSON.stringify({ content: "Summarize Initech." })]);
+  const missing = await agentrun(["--map", "plain", "--inputs", file, "--reduce", "no-such-reducer"]);
+  assert.notEqual(missing.code, 0);
+  assert.equal(seen.starts.length, 0, "the reducer is read first: a typo costs no map run");
+  const out = await agentrun(["--map", "plain", "--inputs", file, "--reduce", "reducer", "--batch", "b6"]);
+  assert.equal(out.code, 0, out.err);
+  assert.deepEqual(seen.starts.slice(0, 2).map((s) => s.input), [{ content: "Summarize Acme." }, { content: "Summarize Initech." }]);
+  const structured = await agentrun(["--map", "mapper", "--inputs", inputs([JSON.stringify("Acme")]), "--reduce", "reducer"]);
+  assert.equal(structured.code, 2, "a string is content, which mapper's form does not take");
+});
+
+test("a start at the concurrency limit is waited out and sent again under the same key: one run", { timeout: 60_000 }, async (t) => {
+  const { seen, agentrun, inputs } = await fake(t, { limitOnce: true });
+  const out = await agentrun(["--map", "mapper", "--inputs", inputs([JSON.stringify({ company: "Acme" })]), "--reduce", "reducer", "--batch", "b7"]);
+  assert.equal(out.code, 0, out.err);
+  assert.match(out.err, /At the concurrency limit \(4 of 4 runs in flight\)/);
+  assert.equal(seen.starts.filter((s) => s.agent === "mapper").length, 1);
+});
+
+test("team run refuses, sending nothing, a missing flag, a concurrency out of range and a bad batch id", async () => {
+  const { dir, env } = scratch("team-refused");
+  const file = join(dir, "in.jsonl");
+  writeFileSync(file, '"x"\n');
+  const agentrun = (args) => cli(env, ["team", "run", ...args, "--base-url", "http://127.0.0.1:9/v2"]);
+  for (const [args, said] of [
+    [["--inputs", file, "--reduce", "r"], /--map/],
+    [["--map", "m", "--reduce", "r"], /--inputs/],
+    [["--map", "m", "--inputs", file], /--reduce/],
+    [["--map", "m", "--inputs", file, "--reduce", "r", "--concurrency", "0"], /--concurrency/],
+    [["--map", "m", "--inputs", file, "--reduce", "r", "--concurrency", "17"], /--concurrency/],
+    [["--map", "m", "--inputs", file, "--reduce", "r", "--batch", "../x"], /--batch/],
+    [["--map", "m", "--inputs", file, "--reduce", "r", "--on-item-failure", "skip"], /--on-item-failure/],
+    [["--map", "m", "--inputs", file, "--reduce", "r", "--timeout", "5"], /--timeout goes with --wait/],
+  ]) {
+    const out = await agentrun(args);
+    assert.equal(out.code, 2, `${args.join(" ")}: ${out.err}`);
+    assert.match(out.err, said);
+  }
+});
