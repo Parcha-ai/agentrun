@@ -74,6 +74,9 @@ const HELP = ({ keep = () => true, note } = {}) => {
     `  ${"api".padEnd(width)}  METHOD PATH [${BODY}] [--header 'NAME: VALUE'], any route, PATH under the base URL (/agents)`,
     ...(note ? ["", note] : []),
     "",
+    "agentrun connect [--origin URL] pairs selected Codex and Claude Code sessions with a workspace.",
+    "agentrun connect status shows delivery, and agentrun connect disconnect ends observation.",
+    "",
     "Any other NAME, when it comes first: agentrun NAME [args] runs the program agentrun-NAME from an absolute folder of",
     "PATH with the rest of the arguments and passes on its exit code, as git runs git-NAME; a tool adds a command by",
     "installing agentrun-NAME.",
@@ -177,7 +180,7 @@ function commandHelp(entry) {
 const nounHelp = (noun, entries, { keep = () => true, note } = {}) => [`Usage: agentrun ${noun} <verb> [args]`, "", ...entries.filter(keep).map((entry) => `  ${usageOf(entry).padEnd(40)}  ${entry.summary}`), ...(note ? ["", note] : [])].join("\n");
 
 /** `file`'s JSON, or undefined when there is none. Never its text in a message: it may hold a key. */
-function readJson(file, text) {
+export function readJson(file, text) {
   if (text === undefined) return undefined;
   try {
     return JSON.parse(text);
@@ -188,7 +191,7 @@ function readJson(file, text) {
 
 /** `file`'s text when it is a regular file of this user's that no one else may read or write, through no link; undefined
  *  when there is none. A file that fails that is refused: another user could have written it. */
-function privateFile(file) {
+export function privateFile(file) {
   let fd;
   try {
     // O_NONBLOCK: a FIFO planted there opens at once, and fstat refuses it, rather than the open waiting for a writer.

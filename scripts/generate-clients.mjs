@@ -38,7 +38,7 @@ const PYTHON = 'python/agentrun/_generated.py';
 const TYPES = 'apps/console/src/lib/api.generated.ts';
 // Words the launcher keeps for itself or for the server it starts, and the CLI's own commands of one word, which take
 // any word after them as their argument: no command may begin with one.
-const RESERVED = ['api', 'help', 'import', 'reset-password', ...LOCAL.filter(({ command }) => command.length === 1).map(({ command }) => command[0])];
+const RESERVED = ['api', 'connect', 'help', 'import', 'reset-password', ...LOCAL.filter(({ command }) => command.length === 1).map(({ command }) => command[0])];
 // The CLI's hand-written commands: none may be a generated one too.
 const HAND = { flags: FLAGS, all: ALL, wait: WAIT, local: LOCAL };
 // The audiences an operation may be for (packages/serve/src/audience.ts AUDIENCES).

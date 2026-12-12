@@ -28,7 +28,7 @@ import {
   type McpOauth, type McpOauthPendingRow, type SealedKeyRow, type SealedKeys, type SealedSecretRow, type SealedSecrets, type NativeCommands, type Settings, type SettingRow, type TriggerSettingRow, type TriggerSettings, type Channels,
   RevisionMoved, SignInHandedTo, SignInMissing, type SignIns, type SignInRow, type SignInTombstoneRow, type ViewerKind,
   type AttemptCause, type ComputerIntervalRow, type ComputerIntervals, type ComputerOwedRow, type OwedPrice, type RunAttemptRow, type RunAttempts, type ComputerLedger, type ComputerLedgerRow, type PairedComputerRow, type PairedComputers, RUN_CHANGES_PAGE, type RunChangeCursor,
-  type ImportedTemplates, type MintedTokenRow, type MintedTokens, type SecureRewrite, type SettingsGuard, type McpGuard,
+  OBSERVATION_MEASUREMENT_PREFIX, type ImportedTemplates, type MintedTokenRow, type MintedTokens, type SecureRewrite, type SettingsGuard, type McpGuard,
   KEPT_PREFIX, RUNNER_ROWS_KEPT_MS, RUNNER_STALE_MS, type RunnerRow, type Runners, tombstoneMetrics,
   type RenewResult, agentComputerHoldKey, agentComputerRecordKey,
 } from "../store.js";
@@ -352,25 +352,28 @@ const mcpPinOf = (r: McpPinRecord): McpPinRow => ({ runId: r.run_id, body: JSON.
 type SettingRecord = { key: string; value: string; updated_at: number };
 const settingOf = (r: SettingRecord): SettingRow => ({ key: r.key, value: JSON.parse(r.value), updatedAt: r.updated_at });
 
-async function settingsRows(db: Pick<SqliteExecutor, "all">, filter?: { readonly prefix: string; readonly connectorId?: string }): Promise<SettingRow[]> {
-  if (filter?.connectorId !== undefined && !validConnectorId(filter.connectorId)) return [];
-  const clauses: string[] = [], params: string[] = [];
-  if (filter) {
-    // Both stores order keys by bytes (Postgres settings.key is COLLATE C). The range enables namespace indexes.
-    const points = Array.from(filter.prefix);
-    clauses.push("key >= ?");
-    params.push(filter.prefix);
-    for (let i = points.length - 1; i >= 0; i--) {
-      const cp = points[i]!.codePointAt(0)!;
-      if (cp === 0x10ffff) continue;
-      clauses.push("key < ?");
-      params.push(points.slice(0, i).join("") + String.fromCodePoint(cp + 1));
+/** Both stores order settings keys by bytes (Postgres uses COLLATE C). The range uses the key index,
+ * and the final comparison keeps the prefix literal even when it contains SQL pattern characters. */
+function settingsPrefix(prefix: string) {
+  const points = Array.from(prefix);
+  let upper: string | undefined;
+  for (let i = points.length - 1; i >= 0; i--) {
+    const cp = points[i]!.codePointAt(0)!;
+    if (cp < 0x10ffff) {
+      upper = points.slice(0, i).join("") + String.fromCodePoint(cp + 1);
       break;
     }
-    clauses.push("substr(key, 1, length(?)) = ?");
-    params.push(filter.prefix, filter.prefix);
   }
-  const selection = `SELECT key, value, updated_at FROM settings${clauses.length ? ` WHERE ${clauses.join(" AND ")}` : ""}`;
+  return {
+    clause: `key >= ?${upper === undefined ? "" : " AND key < ?"} AND substr(key, 1, length(?)) = ?`,
+    params: [prefix, ...(upper === undefined ? [] : [upper]), prefix, prefix],
+  };
+}
+async function settingsRows(db: Pick<SqliteExecutor, "all">, filter?: { readonly prefix: string; readonly connectorId?: string }): Promise<SettingRow[]> {
+  if (filter?.connectorId !== undefined && !validConnectorId(filter.connectorId)) return [];
+  const range = filter ? settingsPrefix(filter.prefix) : undefined;
+  const selection = `SELECT key, value, updated_at FROM settings${range ? ` WHERE ${range.clause}` : ""}`;
+  const params = range?.params ?? [];
   // UNION ALL keeps both branches in one snapshot. An OR can make SQLite scan every connector's payload in the namespace.
   // Null metadata can come from a legacy write. Checking the JSON owner in both branches keeps those rows scoped.
   const query = filter?.connectorId === undefined ? `${selection} ORDER BY key`
@@ -2892,17 +2895,8 @@ class SqliteStore implements Store {
             if (claim) await underClaim(tx, claim, now);
             const existing = await tx.get<{ value: string }>("SELECT value FROM settings WHERE key = ?", key);
             if (existing !== undefined) return JSON.parse(existing.value);
-            // Match Settings.all's literal prefix range: use the key index and never parse values or treat _/% as LIKE.
-            const points = Array.from(capacity.prefix);
-            let upper: string | undefined;
-            for (let i = points.length - 1; i >= 0; i--) {
-              const cp = points[i]!.codePointAt(0)!;
-              if (cp < 0x10ffff) { upper = points.slice(0, i).join("") + String.fromCodePoint(cp + 1); break; }
-            }
-            const count = await tx.get<{ n: number }>(
-              `SELECT count(*) AS n FROM settings WHERE key >= ?${upper === undefined ? "" : " AND key < ?"} AND substr(key, 1, length(?)) = ?`,
-              capacity.prefix, ...(upper === undefined ? [] : [upper]), capacity.prefix, capacity.prefix,
-            );
+            const range = settingsPrefix(capacity.prefix);
+            const count = await tx.get<{ n: number }>(`SELECT count(*) AS n FROM settings WHERE ${range.clause}`, ...range.params);
             if (Number(count?.n ?? 0) >= capacity.limit) return undefined;
             await tx.run("INSERT INTO settings (key, value, connector_id, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT (key) DO NOTHING", key, encoded, nativeCommandOwner(key, encoded), now());
             const saved = await tx.get<{ value: string }>("SELECT value FROM settings WHERE key = ?", key);
@@ -2936,6 +2930,29 @@ class SqliteStore implements Store {
       removeIf: async (key, was) => {
         const [result] = await db.write([{ sql: "DELETE FROM settings WHERE key = ? AND value = ?", params: [key, json(was)] }]);
         return result!.changes === 1;
+      },
+      replaceManyIf: async (changes) => {
+        const conflict = new Error("A setting changed during the batch.");
+        const ordered = [...changes].sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+        try {
+          await db.transaction(async (tx) => {
+            for (const { key, was, value } of ordered) {
+              const encoded = json(value), owner = nativeCommandOwner(key, encoded);
+              const count = was === undefined
+                ? await tx.runCounted("INSERT INTO settings (key, value, connector_id, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT (key) DO NOTHING", key, encoded, owner, now())
+                : await tx.runCounted("UPDATE settings SET value = ?, connector_id = ?, updated_at = ? WHERE key = ? AND value = ?", encoded, owner, now(), key, json(was));
+              if (count !== 1) throw conflict;
+            }
+          });
+          return true;
+        } catch (error) {
+          if (error === conflict) return false;
+          throw error;
+        }
+      },
+      pruneObservationMeasurements: async (beforeDay) => {
+        const range = settingsPrefix(OBSERVATION_MEASUREMENT_PREFIX);
+        await db.write([{ sql: `DELETE FROM settings WHERE ${range.clause} AND ${d.jsonText("value", ["day"])} < ?`, params: [...range.params, beforeDay] }]);
       },
       remove: async (key) => {
         await db.write([{ sql: "DELETE FROM settings WHERE key = ?", params: [key] }]);
