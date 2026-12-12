@@ -370,9 +370,11 @@ OPENCODE_LEGACY_MESSAGE_LIMIT = 2000
 OPENCODE_LEGACY_PART_LIMIT = 256
 
 
-def _is_opencode_message_complete(msg, parts, has_newer_message):
+def _is_opencode_message_complete(msg, parts, has_newer_message, *, total_part_files=0):
     if has_newer_message:
         return True
+    if total_part_files == 0:
+        return False
     if msg.get("role") != "assistant":
         return True
     mtime = msg.get("time") if isinstance(msg.get("time"), dict) else {}
@@ -385,7 +387,9 @@ def _is_opencode_message_complete(msg, parts, has_newer_message):
     return True
 
 
-def _read_opencode_legacy_page(session_path, root, checkpoint=None, *, message_limit=None, part_limit=None):
+def _read_opencode_legacy_page(
+    session_path, root, checkpoint=None, *, message_limit=None, part_limit=None, include_meta=False
+):
     """Read a bounded page of legacy OpenCode JSON messages/parts safely under root with persistent resume cursor."""
     prev = checkpoint if isinstance(checkpoint, dict) else {}
     msg_lim = OPENCODE_LEGACY_MESSAGE_LIMIT if message_limit is None else message_limit
@@ -429,14 +433,18 @@ def _read_opencode_legacy_page(session_path, root, checkpoint=None, *, message_l
     can_advance_msg = True
 
     for idx, msg_file in enumerate(page_files):
+        has_newer = has_more_msgs or idx + 1 < len(page_files)
         msg = _read_json_safe(msg_file, root)
         if not isinstance(msg, dict) or not isinstance(msg.get("id"), str):
-            if can_advance_msg:
+            if can_advance_msg and has_newer:
                 next_after_msg = msg_file.name
+            else:
+                can_advance_msg = False
             continue
         parts = []
         more_parts = False
         last_part_name = None
+        all_part_files = []
         part_dir = _safe_storage_child(part_root, msg_file.stem)
         if part_dir is not None:
             try:
@@ -461,20 +469,28 @@ def _read_opencode_legacy_page(session_path, root, checkpoint=None, *, message_l
             (p.get("time", {}).get("start") if isinstance(p.get("time"), dict) else None) or 0,
             str(p.get("id") or ""),
         ))
-        messages.append((msg, parts))
+        if include_meta:
+            messages.append((msg_file.name, msg, parts, bool(more_parts and last_part_name)))
+        else:
+            messages.append((msg, parts))
         if more_parts and last_part_name:
             next_after_part = {"msg": msg_file.name, "part": last_part_name}
             break
-        has_newer = has_more_msgs or idx + 1 < len(page_files)
-        if can_advance_msg and _is_opencode_message_complete(msg, parts, has_newer):
+        if can_advance_msg and _is_opencode_message_complete(msg, parts, has_newer, total_part_files=len(all_part_files)):
             next_after_msg = msg_file.name
         else:
             can_advance_msg = False
 
-    messages.sort(key=lambda item: (
-        (item[0].get("time", {}).get("created") if isinstance(item[0].get("time"), dict) else None) or 0,
-        str(item[0].get("id") or ""),
-    ))
+    if include_meta:
+        messages.sort(key=lambda item: (
+            (item[1].get("time", {}).get("created") if isinstance(item[1].get("time"), dict) else None) or 0,
+            str(item[1].get("id") or ""),
+        ))
+    else:
+        messages.sort(key=lambda item: (
+            (item[0].get("time", {}).get("created") if isinstance(item[0].get("time"), dict) else None) or 0,
+            str(item[0].get("id") or ""),
+        ))
     next_state = {}
     if next_after_msg:
         next_state["after_msg"] = next_after_msg
@@ -1140,8 +1156,9 @@ def _opencode_usage(db, candidate, since, checkpoint=None):
         finally:
             conn.close()
     elif path.suffix == ".json":
-        session_version, messages, next_state = _read_opencode_legacy_page(path, root, prev)
-        for msg, parts in messages:
+        prev_saw_step_msg = prev.get("saw_step_msg") if isinstance(prev.get("saw_step_msg"), str) else None
+        session_version, messages, next_state = _read_opencode_legacy_page(path, root, prev, include_meta=True)
+        for msg_name, msg, parts, has_more_parts in messages:
             if msg.get("role") != "assistant":
                 continue
             prov = msg.get("providerID") or msg.get("provider")
@@ -1150,7 +1167,7 @@ def _opencode_usage(db, candidate, since, checkpoint=None):
             mtime = msg.get("time") if isinstance(msg.get("time"), dict) else {}
             msg_ts = mtime.get("completed") or mtime.get("created")
             ver = msg.get("version") or session_version
-            saw_step = False
+            saw_step = prev_saw_step_msg == msg_name
             for pidx, part in enumerate(parts):
                 if part.get("type") != "step-finish":
                     continue
@@ -1167,7 +1184,10 @@ def _opencode_usage(db, candidate, since, checkpoint=None):
                 )
                 if ev:
                     events.append(ev)
-            if not saw_step:
+            if has_more_parts:
+                if saw_step:
+                    next_state["saw_step_msg"] = msg_name
+            elif not saw_step:
                 counts = _opencode_token_counts(msg.get("tokens"), version=ver)
                 if counts:
                     ev = _commit_harness_request(

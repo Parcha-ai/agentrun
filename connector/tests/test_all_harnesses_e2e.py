@@ -985,3 +985,50 @@ class AllHarnessesE2ETest(TestCase):
             self.assertIn("Turn 8 tail", texts)
             self.assertEqual(len(texts), len(set(texts)))
 
+            # 2. A trailing user message whose part file has not landed yet must not be skipped on the next poll.
+            (msg_dir / "msg_009.json").write_text(json.dumps({
+                "id": "msg_009", "role": "user", "time": {"created": NOW_MS + 200},
+            }))
+            empty_page, cursor_wait = read_page(cand, cursor, ())
+            self.assertEqual(empty_page, [])
+            p9 = legacy_root / "storage" / "part" / "msg_009"
+            p9.mkdir(parents=True)
+            (p9 / "prt_01.json").write_text(json.dumps({
+                "id": "msg_009_p1", "type": "text", "text": "Delayed user prompt", "time": {"start": NOW_MS + 201},
+            }))
+            prompt_page, cursor_after_prompt = read_page(cand, cursor_wait, ())
+            self.assertEqual([d["text"] for _, d in prompt_page], ["Delayed user prompt"])
+            self.assertEqual(read_page(cand, cursor_after_prompt, ())[0], [])
+
+            # 3. A multi-page message with BOTH message-level tokens AND a step-finish on page 2 counts usage ONCE.
+            (msg_dir / "msg_010.json").write_text(json.dumps({
+                "id": "msg_010", "role": "assistant", "providerID": "anthropic", "modelID": "claude-sonnet-5-5",
+                "tokens": {"input": 55, "output": 15, "cache": {"read": 0, "write": 0}}, "cost": 0.004,
+                "time": {"created": NOW_MS + 300, "completed": NOW_MS + 310},
+            }))
+            p10 = legacy_root / "storage" / "part" / "msg_010"
+            p10.mkdir(parents=True)
+            for p in range(1, 4):
+                (p10 / f"prt_{p:02d}.json").write_text(json.dumps({
+                    "id": f"msg_010_p{p}", "type": "text", "text": f"Chunk {p}", "time": {"start": NOW_MS + 300 + p},
+                }))
+            (p10 / "prt_04.json").write_text(json.dumps({
+                "id": "msg_010_sf", "type": "step-finish", "cost": 0.004,
+                "tokens": {"input": 55, "output": 15, "cache": {"read": 0, "write": 0}},
+                "time": {"start": NOW_MS + 305},
+            }))
+            # Clear earlier tail event from queue first.
+            queue.acknowledge({e["event_id"] for e in queue.batch()})
+            msg10_usage = []
+            for _ in range(5):
+                queue.observe("src-oc", cand, collect_usage=True, collect_cost=True, since=time.time() - 3600, usage_workspace="9" * 64)
+                while True:
+                    batch = queue.batch()
+                    if not batch:
+                        break
+                    msg10_usage.extend(e for e in batch if e.get("usage"))
+                    queue.acknowledge({e["event_id"] for e in batch})
+            self.assertEqual(len(msg10_usage), 1)
+            self.assertEqual(msg10_usage[0]["usage"]["input_tokens"], 55)
+            self.assertAlmostEqual(msg10_usage[0]["usage"]["cost_usd"], 0.004, places=6)
+
