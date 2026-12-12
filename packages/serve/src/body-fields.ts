@@ -3,7 +3,7 @@
 // request body's properties in the served document. A route with a closed JSON body whose handler checks it some other
 // way is in UNTIED, with how.
 
-/** The launch secrets a run's start and a message take beside their own fields (server.ts handedLaunchSecrets), taken
+/** The launch secrets a run's start and a message take beside their own fields (routes/run-launch-secrets.ts handedLaunchSecrets), taken
  *  off the body before its fields are checked. */
 export const HANDED_SECRET_FIELDS = ["model_key", "keys", "mcp_auth"] as const;
 
