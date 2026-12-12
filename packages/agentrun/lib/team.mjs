@@ -11,6 +11,7 @@
 // without starting one. No server API of its own: a team the server runs waits for swarms.
 import { createHash, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { backoff, pause } from "./follow.mjs";
 
 /** Exits: 0 the reducer's run started (completed, with --wait); 1 a line has no completed run (fail), a line could not
  *  be followed, or the reducer's run failed; 2 refused before any run (a flag, a line, an agent); 8 a line's run, or the
@@ -99,37 +100,106 @@ function formOf(agent) {
   return undefined;
 }
 
-/** `items` through `work`, at most `n` at once, in order. */
+/** `items` through `work`, at most `n` at once, each answer in its item's place. `work(item, others)` answering
+ *  `{ again: true }` puts its item back first in line and its worker stops: one fewer at once, for good. It does so
+ *  only while `others()` (another item at work), so one worker always remains; an item put back after every other
+ *  worker stopped is taken up by a new round of the workers left. */
 async function pool(items, n, work) {
   const out = new Array(items.length);
-  let next = 0;
-  await Promise.all(Array.from({ length: Math.min(n, items.length) }, async () => {
-    while (next < items.length) {
-      const i = next++;
-      out[i] = await work(items[i], i);
-    }
-  }));
+  const queue = items.map((_, i) => i);
+  let width = Math.min(n, items.length);
+  let busy = 0;
+  while (queue.length) {
+    await Promise.all(Array.from({ length: Math.max(1, Math.min(width, queue.length)) }, async () => {
+      while (queue.length) {
+        const i = queue.shift();
+        busy++;
+        const got = await work(items[i], () => busy > 1);
+        busy--;
+        if (got?.again) {
+          queue.unshift(i);
+          width = Math.max(1, width - 1);
+          return;
+        }
+        out[i] = got;
+      }
+    }));
+  }
   return out;
 }
 
-/** A client whose run is kept (`print`) and whose words go to stderr under `prefix`, kept too. */
+/** A client whose run is kept (`print`), whose refusal is kept beside its words, and whose words are held until
+ *  `flush` writes them to stderr under `prefix`: a start put back (pool's `again`) says only that it waits. */
 function lineClient(cli, target, io, prefix) {
-  const kept = { said: "", run: undefined };
-  const stderr = { isTTY: false, write: (text) => ((kept.said += String(text)), io.stderr.write(String(text).replace(/^(?=.)/gm, prefix)), true) };
-  const client = { ...cli.clientOf(target, { stdin: io.stdin, stdout: io.stdout, stderr }), print: (value) => (kept.run = value) };
-  return { client, kept };
+  const kept = { said: "", run: undefined, refusal: undefined };
+  const stderr = { isTTY: false, write: (text) => ((kept.said += String(text)), true) };
+  const base = cli.clientOf(target, { stdin: io.stdin, stdout: io.stdout, stderr });
+  const refused = (response, bytes) => {
+    try {
+      kept.refusal = { status: response.status, error: JSON.parse(bytes.toString("utf8"))?.error };
+    } catch {
+      kept.refusal = { status: response.status };
+    }
+    return base.refused(response, bytes);
+  };
+  const flush = () => kept.said && io.stderr.write(kept.said.replace(/^(?=.)/gm, prefix));
+  return { client: { ...base, refused, print: (value) => (kept.run = value) }, kept, flush };
 }
 
-/** One start of `agent` with `body` under `key`, waited for as `runs start --wait` waits: `{ code, run, said }`. */
-async function startOne(cli, target, io, agent, body, key, timeout, prefix) {
-  const { client, kept } = lineClient(cli, target, io, prefix);
+/** A start refused because the workspace's balance is held by runs going on (hosted's 402 insufficient_credits with
+ *  `details.held_elsewhere`: "it frees when that run ends"): the workspace holds no more runs at once. */
+const heldElsewhere = (refusal) => refusal?.status === 402 && refusal.error?.details?.held_elsewhere === true;
+/** How long after a run of the batch ended its hold may still be read as held: the server lets it go once the run's
+ *  spend is settled, a moment after its end. A start refused as held within this of a run of ours ending is sent
+ *  again (same key) until the hold is let go; past it, the balance is held by runs outside the batch. */
+const HOLD_RELEASE_MS = 30_000;
+
+/** The reducer's client: its words go to `io` as they come, but a start refused as held while a run of the batch's hold
+ *  may still be let go (heldElsewhere within HOLD_RELEASE_MS of `ended.at`) says nothing and sets `kept.again`: the
+ *  start is sent again, same key, once its pause is out (reduceStart). */
+function reduceClient(cli, target, io, ended) {
+  const kept = { again: false };
+  const stderr = { isTTY: io.stderr.isTTY, write: (text) => kept.again || io.stderr.write(text) };
+  const base = cli.clientOf(target, { stdin: io.stdin, stdout: io.stdout, stderr });
+  const refused = (response, bytes) => {
+    let error;
+    try {
+      error = JSON.parse(bytes.toString("utf8"))?.error;
+    } catch {}
+    kept.again = heldElsewhere({ status: response.status, error }) && Date.now() - ended.at < HOLD_RELEASE_MS;
+    return base.refused(response, bytes);
+  };
+  return { client: { ...base, refused }, kept };
+}
+
+/** One start of `agent` with `body` under `key`, waited for as `runs start --wait` waits: `{ code, run, said, refusal }`.
+ *  When the workspace holds no more runs at once (heldElsewhere): `{ again: true }` while `others()` says another of the
+ *  batch's runs is going (pool sends it again once one ends); sent again here, after a backoff, while a run of the batch
+ *  ended within HOLD_RELEASE_MS (`ended.at`, which every run's end here sets); else the refusal is the line's. */
+async function startOne(cli, target, io, agent, body, key, timeout, prefix, others, ended) {
   const req = { method: "POST", path: `/agents/${encodeURIComponent(agent)}/runs`, headers: { "Idempotency-Key": key }, body: JSON.stringify(body), type: "application/json" };
-  try {
-    const code = await cli.startAndWait(client, req, agent, timeout);
-    return { code, run: kept.run, said: kept.said };
-  } catch (error) {
-    io.stderr.write(`${prefix}${error.message}\n`);
-    return { code: error.code ?? 1, said: `${kept.said}${error.message}`, lost: true };
+  for (let tries = 1; ; tries++) {
+    const { client, kept, flush } = lineClient(cli, target, io, prefix);
+    try {
+      const code = await cli.startAndWait(client, req, agent, timeout);
+      if (heldElsewhere(kept.refusal)) {
+        if (others?.()) {
+          io.stderr.write(`${prefix}waits for a run of this batch to end: the workspace's balance is held by the runs going on, so it holds no more at once (--max-cost-usd sets each run's cap, which lets more fit).\n`);
+          return { again: true };
+        }
+        if (ended && Date.now() - ended.at < HOLD_RELEASE_MS) {
+          await pause(backoff(tries));
+          continue;
+        }
+      }
+      if (kept.run && ended) ended.at = Date.now();
+      flush();
+      return { code, run: kept.run, said: kept.said, refusal: kept.refusal };
+    } catch (error) {
+      flush();
+      io.stderr.write(`${prefix}${error.message}\n`);
+      return { code: error.code ?? 1, said: `${kept.said}${error.message}`, lost: true };
+    }
   }
 }
 
@@ -177,6 +247,8 @@ function outcomeWords(row) {
     const error = row.run.error ? `: ${row.run.error.code ?? ""}${row.run.error.message ? ` ${row.run.error.message}` : ""}`.trimEnd() : "";
     return PERSON.has(row.run.status) ? `run ${row.run.run_id} waits on a person` : `run ${row.run.run_id} ${row.run.status}${error}`;
   }
+  const error = row.refusal?.error;
+  if (error?.code || error?.message) return `no run: ${[error.code, error.message].filter(Boolean).join(": ")}`;
   const said = row.said.trim().split("\n").filter(Boolean).at(-1) ?? `exit ${row.code}`;
   return `no run: ${said}`;
 }
@@ -189,6 +261,7 @@ const HELP = [
   ["--concurrency N", `map runs at once, 1 to ${MAX_CONCURRENCY} (default ${DEFAULT_CONCURRENCY}); a start over the workspace's run limit waits for a slot`],
   ["--on-item-failure fail|collect", "as a workflow map node's: fail (default) starts no reduce while a line has no completed run; collect gives the reducer the failed lines too, marked failed"],
   ["--retry-failed", "a line whose run failed or was cancelled gets one new run (counted and printed before any starts); without it a re-run replays the failed run"],
+  ["--max-cost-usd USD", "each run's spend cap, the map's and the reducer's (default: the agent's or the server's). On a workspace whose runs each hold its balance, a cap lets more run at once"],
   ["--reduce-input TEXT", "the reducer run's content (default: says where the results are)"],
   ["--wait", "wait for the reducer's run as runs start --wait does: exit 0 completed, 1 failed, 8 waits on a person"],
   ["--timeout SECONDS", "with --wait: each run's wait, the map's and the reducer's (runs go on past it)"],
@@ -202,7 +275,7 @@ export const TEAM_RUN = {
   summary: "Run one agent once per line of a JSONL file, then one reducer agent over all their results (map, then reduce)",
   route: "POST /agents/{agent_id}/runs per line, POST /files, then POST /agents/{agent_id}/runs for the reducer",
   help: HELP,
-  options: { map: { type: "string" }, inputs: { type: "string" }, reduce: { type: "string" }, batch: { type: "string" }, concurrency: { type: "string" }, "on-item-failure": { type: "string" }, "retry-failed": { type: "boolean" }, "reduce-input": { type: "string" }, wait: { type: "boolean" }, timeout: { type: "string" }, json: { type: "boolean" } },
+  options: { map: { type: "string" }, inputs: { type: "string" }, reduce: { type: "string" }, batch: { type: "string" }, concurrency: { type: "string" }, "on-item-failure": { type: "string" }, "retry-failed": { type: "boolean" }, "max-cost-usd": { type: "string" }, "reduce-input": { type: "string" }, wait: { type: "boolean" }, timeout: { type: "string" }, json: { type: "boolean" } },
   async run({ values, env, io, cli }) {
     for (const name of ["map", "inputs", "reduce"]) if (!values[name]) throw cli.fail(REFUSED, `team run needs --${name}: ${HELP.find(([flag]) => flag.startsWith(`--${name} `))[1]}.`);
     const concurrency = values.concurrency === undefined ? DEFAULT_CONCURRENCY : Number(values.concurrency);
@@ -212,6 +285,9 @@ export const TEAM_RUN = {
     const onItemFailure = values["on-item-failure"] ?? "fail";
     if (!ON_ITEM_FAILURE.includes(onItemFailure)) throw cli.fail(REFUSED, `--on-item-failure ${onItemFailure}: fail or collect, as a workflow map node's onItemFailure.`);
     if (values.timeout !== undefined && !values.wait) throw cli.fail(REFUSED, "--timeout goes with --wait.");
+    const cap = values["max-cost-usd"] === undefined ? undefined : Number(values["max-cost-usd"]);
+    if (cap !== undefined && !(Number.isFinite(cap) && cap > 0)) throw cli.fail(REFUSED, `--max-cost-usd ${values["max-cost-usd"]}: each run's cap is dollars above 0.`);
+    const capped = cap === undefined ? {} : { max_cost_usd: cap };
     const seconds = values.timeout === undefined ? undefined : Number(values.timeout);
     if (seconds !== undefined && !(Number.isFinite(seconds) && seconds > 0)) throw cli.fail(REFUSED, `--timeout ${values.timeout}: seconds above 0.`);
     const timeout = seconds === undefined ? undefined : seconds * 1000;
@@ -233,6 +309,7 @@ export const TEAM_RUN = {
       if (read.refused) throw cli.fail(read.refused.status === 404 ? REFUSED : 1, `--${role} ${values[role]}: ${read.refused.code}: ${read.refused.message.replace(/\.$/, "")}. No run was started.`);
       agents[role] = read.answer;
     }
+    const total = lines.length + bad.length;
     const form = formOf(agents.map);
     for (const line of lines) {
       const misses = inputMisses(line.input, form);
@@ -240,7 +317,7 @@ export const TEAM_RUN = {
     }
     if (bad.length) {
       for (const one of bad.sort((a, b) => a.n - b.n)) io.stderr.write(`Line ${one.n}: ${one.why}.\n`);
-      throw cli.fail(REFUSED, `${bad.length} of ${lines.length + bad.length} lines of ${values.inputs} can't be a run's input; no run was started.`);
+      throw cli.fail(REFUSED, `${bad.length} of ${total} lines of ${values.inputs} can't be a run's input; no run was started.`);
     }
     const reduceContent = values["reduce-input"];
     const reduceForm = formOf(agents.reduce);
@@ -249,8 +326,14 @@ export const TEAM_RUN = {
     const again = `agentrun team run --map ${values.map} --inputs ${values.inputs} --reduce ${values.reduce} --batch ${batch}`;
     io.stderr.write(`Batch ${batch}: ${lines.length} line${lines.length === 1 ? "" : "s"} on ${values.map}, ${concurrency} at a time. Its runs carry the label ${TEAM_LABEL}:${batch}. To resume it: ${again}\n`);
     const keyOf = (line) => mapKey(batch, line.n, line.text);
-    const mapBody = (line) => ({ input: line.input, labels: { [TEAM_LABEL]: batch, [LINE_LABEL]: String(line.n) } });
-    let rows = await pool(lines, concurrency, async (line) => ({ line, key: keyOf(line), ...(await startOne(cli, target, io, values.map, mapBody(line), keyOf(line), timeout, `Line ${line.n}: `)) }));
+    const mapBody = (line) => ({ input: line.input, ...capped, labels: { [TEAM_LABEL]: batch, [LINE_LABEL]: String(line.n) } });
+    // When a run of the batch last ended (startOne): a hold read as held this soon after may be one of ours, not yet let go.
+    const ended = { at: 0 };
+    const mapLine = async (line, key, others) => {
+      const got = await startOne(cli, target, io, values.map, mapBody(line), key, timeout, `Line ${line.n}: `, others, ended);
+      return got.again ? got : { line, key, ...got };
+    };
+    let rows = await pool(lines, concurrency, (line, others) => mapLine(line, keyOf(line), others));
 
     if (values["retry-failed"]) {
       // A failed line's runs, read by the batch's label (no run started): its first run, then each retry, in the order
@@ -269,7 +352,7 @@ export const TEAM_RUN = {
       }
       const fresh = plan.filter((one) => one.fresh);
       io.stderr.write(`--retry-failed: ${fresh.length} new run${fresh.length === 1 ? "" : "s"}${fresh.length ? ` (line${fresh.length === 1 ? "" : "s"} ${fresh.map((one) => one.row.line.n).join(", ")})` : ""}, each a paid run of ${values.map}.\n`);
-      const retried = await pool(plan, concurrency, async ({ row, key }) => ({ line: row.line, key, ...(await startOne(cli, target, io, values.map, mapBody(row.line), key, timeout, `Line ${row.line.n}: `)) }));
+      const retried = await pool(plan, concurrency, ({ row, key }, others) => mapLine(row.line, key, others));
       const byLine = new Map(retried.map((row) => [row.line.n, row]));
       rows = rows.map((row) => byLine.get(row.line.n) ?? row);
     }
@@ -292,33 +375,32 @@ export const TEAM_RUN = {
       : { line: row.line.n, run_id: row.run?.run_id ?? null, status: row.run?.status ?? "not started", error: row.run?.error ?? { message: outcomeWords(row) } }));
     const bytes = Buffer.from(`${results.map((one) => JSON.stringify(one)).join("\n")}\n`);
     const failedCount = results.filter((one) => one.status !== "completed").length;
-    const { client, kept } = lineClient(cli, target, io, "Reduce: ");
-    const up = await cli.uploaded(client, RESULTS, bytes, `team-${batch}`);
+    const up = await cli.uploaded(cli.clientOf(target, io), RESULTS, bytes, `team-${batch}`);
     if (up.code !== undefined) return io.stderr.write(`The results were not uploaded, so the reducer was not started. Run it again to resume: ${again}\n`), up.code;
     if (up.id === undefined) return io.stderr.write("The server's answer to the results' upload names no file_id; the reducer was not started.\n"), 1;
     const content = reduceContent ?? `Combine the results in inputs/${RESULTS}: one JSON line per input, in input order, each {line, run_id, status, result}.${failedCount ? ` ${failedCount} of ${results.length} lines failed: those have status ${"failed"} (or cancelled, or not started) and an error in place of a result.` : ""}`;
-    const body = { input: { content }, file_ids: [up.id], labels: { [TEAM_LABEL]: batch } };
+    const body = { input: { content }, file_ids: [up.id], ...capped, labels: { [TEAM_LABEL]: batch } };
     const req = { method: "POST", path: `/agents/${encodeURIComponent(values.reduce)}/runs`, headers: { "Idempotency-Key": `reduce-${batch}-${sha(bytes).slice(0, 32)}` }, body: JSON.stringify(body), type: "application/json" };
     io.stderr.write(`Every line has its run${failedCount ? ` (${failedCount} failed, collected)` : ""}; results uploaded as ${RESULTS} (${up.id}); starting ${values.reduce}.\n`);
-    if (!values.json) {
-      // The reducer's start, or its run with --wait, printed as runs start prints it.
-      if (!values.wait) return cli.keyedStart(cli.clientOf(target, io), req);
-      return cli.startAndWait({ ...cli.clientOf(target, io) }, req, values.reduce, timeout);
-    }
+    // The reducer's start, or its run with --wait, printed as runs start prints it; with --json, kept for the summary.
+    let out = "";
+    let run;
+    const reduceIo = values.json ? { stdin: io.stdin, stdout: { isTTY: false, write: (text) => ((out += String(text)), true) }, stderr: io.stderr } : io;
     let code;
-    let reduce;
-    if (values.wait) {
-      code = await cli.startAndWait(client, req, values.reduce, timeout);
-      reduce = kept.run ?? null;
-    } else {
-      let out = "";
-      const captured = { ...cli.clientOf(target, { stdin: io.stdin, stdout: { isTTY: false, write: (text) => ((out += String(text)), true) }, stderr: io.stderr }) };
-      code = await cli.keyedStart(captured, req);
+    for (let tries = 1; ; tries++) {
+      const { client, kept } = reduceClient(cli, target, reduceIo, ended);
+      const print = values.json && values.wait ? { print: (value) => (run = value) } : {};
+      code = values.wait ? await cli.startAndWait({ ...client, ...print }, req, values.reduce, timeout) : await cli.keyedStart(client, req);
+      if (!kept.again) break;
+      out = "";
+      await pause(backoff(tries));
+    }
+    if (!values.json) return code;
+    let reduce = run ?? null;
+    if (!values.wait) {
       try {
         reduce = JSON.parse(out);
-      } catch {
-        reduce = null;
-      }
+      } catch {}
     }
     io.stdout.write(`${JSON.stringify({ batch, map: values.map, reduce_agent: values.reduce, on_item_failure: onItemFailure, lines: summary, results_file_id: up.id, reduce }, null, 2)}\n`);
     return code;
