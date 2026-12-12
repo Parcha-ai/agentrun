@@ -31,9 +31,9 @@ import { absorbedProviders } from "../prices.js";
 import { learningCeilingOf, learningOverCapOf } from "../learning-work.js";
 import { connectedLaterWords } from "../mcp-probe.js";
 import { durableWait } from "../workflow/pi-versions.js";
-import { genAiTracing, type GenAiTracing, type RunTrace, serveVersion } from "../otel/tracer.js";
-import { inputSaid } from "../otel/content.js";
-import { requestModel, type SpecTrace, tracedEvent, tracedOwner } from "../otel/genai.js";
+import { type GenAiTracing, type RunTrace, serveVersion } from "../otel/tracer.js";
+import { requestModel, type SpecTrace } from "../otel/genai.js";
+import { observeTrace } from "./loop/observe.js";
 import { foldCapRaiseState } from "./cap-raise-state.js";
 
 /** The root entries a claim writes before its turn, whatever the run's turns are (its session's key, a phase row, a
@@ -1214,15 +1214,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   const retry = options.retry ?? MODEL_RETRY;
   const stream = options.stream ?? MODEL_STREAM;
   const now = options.now ?? Date.now;
-  /** The runs' GenAI tracing (none unless the env turns it on), and this claim's trace of its run, open once its spec is
-   *  known: its chat spans from the session's model port (counted), its tool spans from the session's events (io.onEvent),
-   *  ended with the claim (traced). */
-  let tracing: { readonly now: GenAiTracing | undefined } | undefined;
-  const tracingMade = (options.tracing ?? genAiTracing()).then(
-    (now) => (tracing = { now }),
-    () => (tracing = { now: undefined }),
-  );
-  let trace: RunTrace | undefined;
+  const observation = observeTrace(options.tracing, {
+    get redact() { return deps.redact; },
+    mcp: (name) => mcp?.catalogOf(specNow?.facts?.hostName?.(name) ?? name) !== undefined,
+    run,
+  });
   /** The gate's clock as main's card says a time: ISO. */
   const isoNow = () => new Date(now()).toISOString();
   const inbox: Command[] = [];
@@ -2181,22 +2177,6 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     return session!.turnEnd();
   };
 
-  /** run(claim), its trace ended with it: every span still open ends, with the claim's failure where it failed, handed to
-   *  the exporter, which sends it in the background (tracer.ts: the claim's end never waits on a collector, and never
-   *  throws). In a run's own process the end is posted to its runner, which exports; neither side flushes for it. */
-  async function traced(claim: Claim): Promise<LoopEnd> {
-    try {
-      const end = await run(claim);
-      await trace?.end(end.state === "failed" ? end.error.code : undefined);
-      return end;
-    } catch (error) {
-      await trace?.end("run-error");
-      throw error;
-    } finally {
-      trace = undefined;
-    }
-  }
-
   async function run(claim: Claim): Promise<LoopEnd> {
     const claimedAt = Date.now();
     runnerNow = claim.runner;
@@ -2558,15 +2538,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           }
           throw error;
         }
-        // The run's trace, from its claim's start, once its spec says what runs (a restart's spec changes nothing of it).
-        // The tracing is made long before (as the loop is): waited for only on the rare claim whose spec beat it.
-        // Its content (otel/content.ts, where the runner captures it) goes through the runner's redactor first.
-        const traceOn = (tracing ?? (await tracingMade)).now;
-        trace ??= traceOn?.open({ startedAt: claimedAt, redact: deps.redact });
-        // Its agent and its caller, as the spec read them, cut by the runner's redactor and of every secret shape (tracedOwner).
-        const { agent, caller, ...route } = spec.trace ?? {};
-        trace?.known({ runId: claim.runId, ...tracedOwner({ agent, caller }, deps.redact), harness: spec.adapter.id, ...(spec.facts?.wire === "plan" ? { plan: true } : {}), ...route });
-        if (traceOn?.content && spec.session.system.length) trace?.event({ type: "instructions", parts: spec.session.system });
+        const traceOn = (observation.ready ?? (await observation.pending)).now;
+        observation.open(traceOn, claim.runId, claimedAt, spec);
         mcp = spec.mcp;
         specNow = spec;
         modelPass.spec = spec;
@@ -3402,9 +3375,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               // Its chat span names the model asked only when the run knows it (a route's model, or one its price table names by
               // that same id: a CLI's table prices every id as the session's model, so a priced id alone proves nothing, and a
               // body's model is the client's words), else its route's model; whichever, cut (genai.ts requestModel).
-              if (ticket && trace && request.paid === undefined) {
+              if (ticket && observation.trace && request.paid === undefined) {
                 const model = requestModel(request.model, request.route, { ...(specNow?.trace ? { trace: specNow.trace } : {}), priced: (asked) => specNow?.runCap.modelOf(asked)?.id, redact: deps.redact });
-                chats.set(ticket.turn, trace.request(model, request.route));
+                chats.set(ticket.turn, observation.trace.request(model, request.route));
               }
               // The conversation that asked, as its client named it (pi's, one of several asking at once): whose answer reads
               // this request's booking (bookedCost).
@@ -3665,12 +3638,15 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         const permission = spec.gate?.sessionPermission ?? spec.gate?.permission;
         // After a CLI's question to the person (TurnCut armed): what its model says is not on the record, as pi's turn says
         // nothing after the question; a call of another tool lets the turn go on.
-        const onEvent = (theRecord: CliRecord) => (event: Parameters<PiSessionIO["onEvent"]>[0]) => {
+        const onEvent = (event: Parameters<PiSessionIO["onEvent"]>[0]) => {
+          // Trace every harness event before the optional CLI record sees it.
+          observation.event(event);
+          if (!record) return;
           // The model took a steer: its record entry, and its row, follow (steerCli).
           if (event.type === "message_taken") return tookNow(event.ids);
           if (askCut.armed && event.type === "text") return;
           if (askCut.armed && event.type === "tool_start") askCut.disarm();
-          theRecord.onEvent(event);
+          record.onEvent(event);
         };
         // A call of the CLI's own that its host tool calls run inside (Codex's code-mode `exec`): on its record as a call, and
         // each call it makes named under it, so its rows read as a codemode script's do on every other harness. Its start is
@@ -3684,13 +3660,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               ended: (callId, output, failed) => ownWrite(record.end(callId, failed ? "failed" : "done", output).catch(unlessSealed)),
             }
           : undefined;
-        // Every harness's events reach its trace first (its tool calls, a plan harness's turns), with a record or without.
-        const recorded = record ? onEvent(record) : undefined;
-        const traceAnd = (event: Parameters<PiSessionIO["onEvent"]>[0]) => {
-          trace?.event(tracedEvent(event, { mcp: (name) => mcp?.catalogOf(specNow?.facts?.hostName?.(name) ?? name) !== undefined, redact: deps.redact, ...(tracing?.now?.content ? { content: true } : {}) }));
-          recorded?.(event);
-        };
-        const io: PiSessionIO = { writer, models: counted, signal: deps.signal, onEvent: traceAnd, gate: sessionGate, ...(permission ? { permission } : {}), hostTool: hosted, ...(ownCalls ? { ownCalls } : {}), bookedCost, keepCalls, ...(record ? {} : { nestedEnded }), ...(tracing?.now?.content ? { content: true as const } : {}) };
+        const io: PiSessionIO = { writer, models: counted, signal: deps.signal, onEvent, gate: sessionGate, ...(permission ? { permission } : {}), hostTool: hosted, ...(ownCalls ? { ownCalls } : {}), bookedCost, keepCalls, ...(record ? {} : { nestedEnded }), ...(observation.content ? { content: true as const } : {}) };
         // The end-of-run turn an earlier claim asked and never saw end (its runner lost mid look-back or mid compile): the
         // root's newest input still in flight is that turn's (end-of-run.ts REFLECT_PREFIX), which pi picks up again as its
         // session opens. The job's turn ended before it, answered: this pass runs no job turn (no recovery as the job's, no
@@ -3712,7 +3682,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // A harness's own search defers only where the host offers none (its facts' ownToolSearch).
         // Where the runner captures content, each message the model is given (its input, a follow-up, a steer) is its trace's.
         const sessionOpened = await spec.adapter.open({ ...spec.session, tools, deferCatalog: deferred && !offered }, io);
-        session = tracing?.now?.content ? inputSaid(sessionOpened, (text) => trace?.event({ type: "input", text })) : sessionOpened;
+        session = observation.inputs(sessionOpened);
         root = await harness.root(context);
         // The root as the claim found it, before this pass writes anything of its own there (the computer's show-up, a
         // takeover's note): what the reopen check below reads, so a fresh reopen is told by the run's own last entry.
@@ -5590,7 +5560,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
 
   return {
     start(claim) {
-      const finished = traced(claim);
+      const finished = observation.traced(claim);
       loopStop.move({ type: "attach", settled: finished });
       return finished;
     },
