@@ -1,5 +1,0 @@
----
-packages: @parcha/agentrun-serve
-kind: fix
----
-A run's view no longer re-reads a large input whole on every poll once many runs are polled. Whether the input is served (its cut leaves it as given, and the person scrubber cuts nothing of it) was kept with a copy of the input's text as its key, in the same byte-bounded memo as served answers and outputs (`AGENTRUN_CUT_CACHE_MB`, an eighth of it). A few hundred kilobytes of input cost about twice that in the memo, so with more than a couple of dozen such runs polled in turn each input pushed another out, and every poll read its input whole under the cut again, on the event loop. A run's input never changes once its launch is written and its messages are only added, so the verdicts are now kept by run (and by the held value set, which still moves when a message adds a value or a key rotates) with no text of the input, and the person's texts are gathered again only when the run's message count or last message id moves. What is served is unchanged.
