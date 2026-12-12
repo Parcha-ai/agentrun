@@ -33,6 +33,7 @@ import { connectedLaterWords } from "../mcp-probe.js";
 import { durableWait } from "../workflow/pi-versions.js";
 import { type GenAiTracing, type RunTrace, serveVersion } from "../otel/tracer.js";
 import { requestModel, type SpecTrace } from "../otel/genai.js";
+import { createClaimPhase } from "./loop/claim-phase.js";
 import { claimMcpLifetime } from "./loop/claim-mcp.js";
 import { observeTrace } from "./loop/observe.js";
 import { foldCapRaiseState } from "./cap-raise-state.js";
@@ -1275,9 +1276,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   let standing: Promise<ReadonlySet<string>> | undefined;
   /** The run is parking at its cap (the early pause, from its commit on): a raise row is left for the next claim. */
   let pausing = false;
-  /** Resolved once the claim's Harness is open and its root known: a command's check reads the journal through it. */
-  let opened: () => void = () => {};
-  const ready = new Promise<void>((resolve) => (opened = resolve));
+  const claimPhase = createClaimPhase({
+    get settled() { return loopStop.snapshot.settled; },
+  });
+  const { ready, opened, readyOrOver, over } = claimPhase;
   let held: { detach(): void } | undefined;
   /** The run's computer hold's journal side, for the current pass (AdapterRunSpec.computer). */
   let computerNow: JournalHold | undefined;
@@ -1335,11 +1337,6 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   const projectCall = <T>(call: () => Promise<T>, strict = !!specNow?.projectCheckpoint): Promise<T> => strict ? projectWork.run(call) : call();
   /** The current pass ended in a park that keeps its computer (keepAtPark), for this cause, until its release reads it. */
   let parkedNow: ParkCause | undefined;
-  /** From the end-of-run step's start (or a claim that found its turn open: lookingBackOpen, from its session's open)
-   *  until the claim ends: a steer is left for the end, and every request is learning's, never the job's: the cap's wrap-up note is never told to it,
-   *  and a refusal of one never parks the run (learningRefused). Held between the step's asks too: a turn a takeover
-   *  resumed may send its next request while the step still reads an earlier answer. */
-  let reflecting = false;
   /** A cap refusal of a request of the end-of-run turn, until that turn's ask reads it: the run has answered, so it parks
    *  nothing; the ask fails in the refusal's words, and the learning is dropped visibly (reflect-hook.ts CAP_REFUSAL:
    *  learning_bound). Its requests are admitted under learning's ceiling (capAdmitting), never the run's cap alone. An
@@ -1481,12 +1478,12 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   let raisedCapUsd: number | undefined;
   /** The run's cap now: the newest raise's, else the spec's. */
   const capNow = (): number | undefined => raisedCapUsd ?? specNow?.runCap.capUsd();
-  /** What a request is admitted under now: the run's cap (capNow), or, while the run learns (`reflecting`: its end-of-run
+  /** What a request is admitted under now: the run's cap (capNow), or, while the run learns (`claimPhase.reflecting`: its end-of-run
    *  step, its compile turn's requests), learning's ceiling over it (learning-work.ts learningCeilingOf). The cap bounds
    *  the agent's work, never its learning: a run that spent its whole cap still sends its compile turn, held only by
    *  learning's runaway bound, and what it spends past the cap is the server's (the run read's `cost.learning_spend`). A
    *  learning child (AdapterRunSpec.learningChild: a replay, a shadow) is held to its own cap, already learning's share. */
-  const learnsPastCap = (): boolean => reflecting && specNow?.learningChild !== true;
+  const learnsPastCap = (): boolean => claimPhase.reflecting && specNow?.learningChild !== true;
   const capAdmitting = (): number | undefined => {
     const cap = capNow();
     return cap !== undefined && learnsPastCap() ? learningCeilingOf(cap) : cap;
@@ -1578,7 +1575,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
    *  when this claim can no longer say, as an approval's (waitsFor): its Harness never opened, or its pass is over. */
   const handBack = (command: Command): Promise<CommandOutcome> => {
     const turn = handing.then(async (): Promise<CommandOutcome> => {
-      await Promise.race([ready, (loopStop.snapshot.settled ?? new Promise<never>(() => {})).then(() => undefined, () => undefined)]);
+      await readyOrOver();
       const [theGate, theHarness, theRoot] = [gate, harness, root];
       if (!theGate || !theHarness || !theRoot || theGate.sealed) return { later: HAND_BACK_LATER };
       try {
@@ -1614,7 +1611,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
    *  hold the one before it left. */
   const computerCommand = (command: Command): Promise<CommandOutcome> => {
     const turn = handing.then(async (): Promise<CommandOutcome> => {
-      await Promise.race([ready, (loopStop.snapshot.settled ?? new Promise<never>(() => {})).then(() => undefined, () => undefined)]);
+      await readyOrOver();
       const [theGate, journal] = [gate, computerNow];
       if (!theGate || theGate.sealed) return { later: "the run is parking or ending: the row waits for its next claim" };
       if (!journal) return { refused: "This run has no desktop or phone up now." };
@@ -1635,7 +1632,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
    *  (its entry carries the row's id); refused in words when it changed nothing. One at a time, in the take-over's turn. */
   const heldCommand = (command: Command): Promise<CommandOutcome> => {
     const turn = handing.then(async (): Promise<CommandOutcome> => {
-      await Promise.race([ready, (loopStop.snapshot.settled ?? new Promise<never>(() => {})).then(() => undefined, () => undefined)]);
+      await readyOrOver();
       const [theGate, theHeld] = [gate, heldNow];
       if (!theGate || theGate.sealed) return { later: "the run is parking or ending: the row waits for its next claim" };
       if (!theHeld) return { refused: "This run does not hold its computer: start it with hold: true." };
@@ -1662,7 +1659,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
    * computer that takes calls, is parking or ending, or held its computer and let it go.
    */
   const channelCommand = async (command: Command): Promise<CommandOutcome> => {
-    await Promise.race([ready, (loopStop.snapshot.settled ?? new Promise<never>(() => {})).then(() => undefined, () => undefined)]);
+    await readyOrOver();
     const [theGate, pass, theHeld] = [gate, channelNow, heldNow];
     if (!theGate || theGate.sealed || projectWork.closed || callsEnd.signal.aborted) return { refused: "The run's computer is not up now: the run is starting, parking or ending." };
     if (!pass) return { refused: specNow?.computer ? "The run's computer is not up now: the run is starting, parking or ending." : "This run has no computer that takes protocol calls: none, or a browser." };
@@ -1752,11 +1749,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     if (data.capUsd > 0 && data.keyUsd !== undefined) raisedKeyUsd = data.keyUsd;
   }
 
-  const over = () => (loopStop.snapshot.settled ?? new Promise<never>(() => {})).then(() => undefined, () => undefined);
   const steer = async (command: Command): Promise<CommandOutcome> => {
     // Handed over before the session is open: placed once it is, its outcome the real one (never taken and then dropped).
     // Awaited even with a session there: until the claim is ready it has not said whether this message reopens the run.
-    await Promise.race([ready, over()]);
+    await readyOrOver();
     // The session never opened, or the run is parking or stopping (its journal sealed, its session closed): left
     // untaken for the next claim, which hands it on again; never refused for good.
     if (!gate || !session || gate.sealed) return { later: "the run is parking: the steer waits for its resume" };
@@ -1832,7 +1828,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // The run's job has answered and it is looking back before its end: a person's message is not the end-of-run turn's
     // to answer. Left untaken, the run's end opens a completed run again with it as a new turn (store run-patch.ts
     // refuseLeftovers).
-    if (reflecting) return { later: "the run has answered and is ending: the message opens it again as a new turn once its end is in" };
+    if (claimPhase.reflecting) return { later: "the run has answered and is ending: the message opens it again as a new turn once its end is in" };
     if (handingBack) return { later: "the run has answered and waits for its computer to be handed back before it ends: the message opens it again as a new turn once its end is in" };
     const text = typeof (command.body as { text?: unknown } | null)?.text === "string" ? (command.body as { text: string }).text : "";
     const requestId = commandRequest(command.id);
@@ -2584,7 +2580,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // A request that waited for room while the run parked (the cap let it leave the line): refused in the pause's
           // words, as any request after the pause is.
           if (!over && answer && "refuse" in answer && pendingPause !== undefined) answer = pendingPause;
-          if (answer && "refuse" in answer && reflecting) learningRefused ??= answer;
+          if (answer && "refuse" in answer && claimPhase.reflecting) learningRefused ??= answer;
           else if (answer && "refuse" in answer) {
             refused = answer;
             // A request of the session's own answers refused: no model answers it, so what its harness writes of the refusal
@@ -2774,7 +2770,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         let carried: (ServerNote & { at: number; turn?: number }) | undefined;
         const takeNote = (model: string, asked?: NoteRequest): string | undefined => {
           if (carried && (carried.turn !== undefined || Date.now() - carried.at < WRAP_UP_OFFER_MS)) return undefined;
-          const first = reflecting ? undefined : computerNotes[0];
+          const first = claimPhase.reflecting ? undefined : computerNotes[0];
           const note = first !== undefined && !first.files ? first : (wrapUpNote(model, asked) ?? first);
           carried = note ? { ...note, at: Date.now() } : undefined;
           return note?.words;
@@ -2815,7 +2811,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
          *  the free limit's. */
         const wrapUpNote = (model: string, asked?: NoteRequest): ServerNote | undefined => {
           // The end-of-run turn comes after the run's answer: "finish now with your answer" is the job's note, never its.
-          if (reflecting) return undefined;
+          if (claimPhase.reflecting) return undefined;
           const config = specNow?.runCap;
           const capModel = config?.modelOf(model);
           // Each as the cap reads it: on a run with rates, every charge at its provider's rate (capSpentUsd, capHeldUsd).
@@ -3550,7 +3546,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         const rootFound = await harness.conversation(ROOT_CONVERSATION_ID, context);
         const { jobKept, pending: pendingLookBack } = lookBackAtOpen(lookingBackOpen,
           rootFound ? await entriesOf(gate.journal, rootFound.id, context) : undefined);
-        reflecting = pendingLookBack;
+        claimPhase.move({ type: "recovery", pending: pendingLookBack });
         // The MCP tools are host tools like any other (mcp.tools, wrapped above): every harness gets them on its own channel
         // for host tools, each call through the gate before its intent.
         // A harness's own search defers only where the host offers none (its facts' ownToolSearch).
@@ -4315,7 +4311,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       heldNow = undefined;
       channelNow = undefined;
       handingBack = false;
-      reflecting = false;
+      claimPhase.move({ type: "cleanup" });
       learningRefused = undefined;
       deps.live?.(() => undefined);
       // A tool host's beforeRelease, when no end or park let it go first (a shutdown, a lost claim): the Harness still open.
@@ -4602,7 +4598,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
    *  steer that comes as the run parks is (#2292: the read went through the closed Harness and threw). */
   async function waitsFor(approval: string | undefined): Promise<boolean | "later"> {
     if (approval === undefined) return false;
-    await Promise.race([ready, (loopStop.snapshot.settled ?? new Promise<never>(() => {})).then(() => undefined, () => undefined)]);
+    await readyOrOver();
     const [theGate, theHarness] = [gate, harness];
     if (!theGate || !theHarness || theGate.sealed || parkPending) return "later";
     try {
@@ -4876,7 +4872,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     get signal() { return deps.signal; },
     get stop() { return stopAbort.signal; },
     said, ask: askEndOfRun,
-    begin() { reflecting = true; },
+    begin() { claimPhase.move({ type: "look-back" }); },
   });
 
   /** The end-of-run turn: one more turn through the run's session, its request id one per round of the run (a repeat is
