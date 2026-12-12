@@ -282,7 +282,6 @@ import { PAYLOAD_KEPT_BYTES } from "./trigger-adapter.js";
 import { appliedChoices, applyBodyOf, NOT_GRANTED, grantFix, checkWorkflowPackage, choiceUnrunnable, COMPOSIO_TRIGGER_FIX, composioTriggerSkipped, COMPUTER_FIX, compiled, feedLeftEmpty, feedTriggerEmpty, githubTriggerUnconnected, githubTriggerWords, madeTriggerIssues, mcpNeedName, mcpSetUp, type McpServed, onServerName, onServers, type Package, packageDetail, packageModel, packageTiers, pickComputer, readPackages, notSetUpYet, serversFor, type ShellHere, TEMPLATES_DIR, TemplateRegistry, type TemplatesDeps, workflowTriggerInputIssues } from "./templates.js";
 import { applyImported, deleteTemplate, dropRemovedUploads, importTemplate, loadImported, type TemplateImportDeps, UPLOAD_PREFIX } from "./template-import.js";
 import { Marketplace, marketplaceUrlOf } from "./marketplace.js";
-import { templateInstallLink, templateLink, templatesLink } from "./console-links.js";
 import { GITHUB_HOSTS, IMPORT_LIMITS } from "./template-source.js";
 import { externalIssues, inputIssuesOf, runRevisionSelector, workflowInputIssues } from "./routes/run-input.js";
 import { checkDefinitionBody, DEFAULT_INPUT_SCHEMA, type DefinitionBody, definitionBodyIssues, ID, IDEMPOTENCY_TTL_S, inputIssues, inputSchemaOf, isObject, type Json, runIdIssues, stable, unknownFields } from "./validate.js";
@@ -5628,7 +5627,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     data, store, runReadsDeps, homeWrites, ownedReadAt, needRun, needAgent, agentWrite, bytesOf, send,
   });
 
-  const { needTemplate, planTemplate, listTemplates, listMarketplaceTemplates, getTemplate, getTemplateSample } = templateCatalogRoutes({
+  const { needTemplate, planTemplate, listTemplates, listMarketplaceTemplates, getTemplate, getTemplateSample, importRoute, deleteRoute } = templateCatalogRoutes({
+    packageDetail, UPLOAD_PREFIX, uploadBody: (req) => bodyOf(req, TEMPLATE_UPLOAD_BODY),
+    importPackage: (body, signal) => importTemplate(importDeps, body, signal),
+    deletePackage: (id, sha) => deleteTemplate(importDeps, id, sha),
     registry, marketplace, harnesses, editOn, computerHere, tiersHere, prepareApply,
     hasMonidKey: () => Boolean(env[MONID_KEY_ENV]?.trim()), hasPublicUrl: () => Boolean(options.publicUrl),
     updateDefinition, editToolsUnnamed, becameAgentic, agentWorkspace: (id) => store.agents.workspace(id),
@@ -7752,16 +7754,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         return await listMarketplaceTemplates(res);
       }
       case "importTemplate": {
-        // Read from GitHub, or uploaded whole ({files}), and checked; a dry run answers it (200), else it is stored and
-        // served (201). The answer shows the package whole, its instructions and every skill file, for a person to read
-        // before they apply it. An upload's body carries the package's bytes (base64 among them), up to the import's own
-        // limit (TEMPLATE_UPLOAD_BODY).
-        const body = await bodyOf(req, TEMPLATE_UPLOAD_BODY);
-        const done = new AbortController();
-        res.once("close", () => done.abort());
-        const imported = await importTemplate(importDeps, body, done.signal);
-        const uploaded = imported.pkg.id.startsWith(UPLOAD_PREFIX);
-        return send(res, imported.status, { ...packageDetail(imported.pkg, await computerHere([imported.pkg]), await tiersHere([imported.pkg])), publisher_trusted: imported.trusted, stored: imported.status === 201, replaced: imported.replaced, console_url: imported.status === 201 ? templateLink(linkOrigin(req), imported.pkg.id) : uploaded ? templatesLink(linkOrigin(req)) : templateInstallLink(linkOrigin(req), imported.pkg.origin?.source ?? imported.pkg.id) });
+        return await importRoute(req, res);
       }
       case "getTemplate": {
         return await getTemplate(req, res, id);
@@ -7770,10 +7763,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         return getTemplateSample(res, id, second);
       }
       case "deleteTemplate":
-        // A request deletes its own workspace's package alone (deleteTemplate): another's reads as a missing one. With
-        // ?sha=, only the package of that sha256: another stored under the id since is 412 and stays.
-        await deleteTemplate(importDeps, id, url.searchParams.get("sha") ?? undefined);
-        return void res.writeHead(204, { "cache-control": "no-store" }).end();
+        return await deleteRoute(res, id, url);
       case "applyTemplate": {
         const pkg = needTemplate(id);
         const body = await bodyOf(req);

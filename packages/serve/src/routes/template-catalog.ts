@@ -1,14 +1,15 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { type AgentEntry, type editOn, makeRevision } from "../agents-store.js";
 import { composioNoPublicUrl } from "../composio-triggers.js";
-import { templateLink } from "../console-links.js";
+import { templateInstallLink, templateLink, templatesLink } from "../console-links.js";
 import { ApiError, type InputIssue } from "../errors.js";
 import { typeOf } from "../file-types.js";
 import { hereOf, type Marketplace } from "../marketplace.js";
 import { MONID_KEY_ENV, pinMonid } from "../monid.js";
 import { NOT_SET_UP } from "../runnable.js";
 import type { AgenticBody, NewRevision, RevisionRow, TriggerRow } from "../store/index.js";
-import { type compiled, feedTriggerEmpty, type McpNeed, notSetUpYet, type Package, packageDetail, packageView, type pickComputer, type TemplateRegistry } from "../templates.js";
+import type { importTemplate, UPLOAD_PREFIX } from "../template-import.js";
+import { type compiled, feedTriggerEmpty, type McpNeed, notSetUpYet, type Package, type packageDetail, packageView, type pickComputer, type TemplateRegistry } from "../templates.js";
 import { checkDefinitionBody, isObject, type Json } from "../validate.js";
 import { workspaceNow } from "../workspace-scope.js";
 
@@ -32,6 +33,11 @@ interface PreparedPlan {
 }
 
 interface TemplateCatalogDeps {
+  readonly packageDetail: typeof packageDetail;
+  readonly UPLOAD_PREFIX: typeof UPLOAD_PREFIX;
+  uploadBody(req: IncomingMessage): Promise<Json>;
+  importPackage(body: Json, signal: AbortSignal): ReturnType<typeof importTemplate>;
+  deletePackage(id: string, sha?: string): Promise<void>;
   readonly registry: Pick<TemplateRegistry, "get" | "list">;
   readonly marketplace: Pick<Marketplace, "list">;
   readonly harnesses: readonly string[];
@@ -54,6 +60,7 @@ interface TemplateCatalogDeps {
 }
 
 export function templateCatalogRoutes({
+  packageDetail, UPLOAD_PREFIX, uploadBody, importPackage, deletePackage,
   registry, marketplace, harnesses, editOn, computerHere, tiersHere, prepareApply, hasMonidKey, hasPublicUrl,
   updateDefinition, editToolsUnnamed, becameAgentic, agentWorkspace, saveWarnings, triggerUnavailable,
   twinsOf, unpinnedWarnings, linkOrigin, send,
@@ -174,6 +181,26 @@ export function templateCatalogRoutes({
     return send(res, 200, { ...read, templates: read.templates.map((entry) => { const id = hereOf(entry, here); return id ? { ...entry, here: id } : entry; }) });
   }
 
+  async function importRoute(req: IncomingMessage, res: ServerResponse) {
+    // Read from GitHub, or uploaded whole ({files}), and checked; a dry run answers it (200), else it is stored and
+    // served (201). The answer shows the package whole, its instructions and every skill file, for a person to read
+    // before they apply it. An upload's body carries the package's bytes (base64 among them), up to the import's own
+    // limit (TEMPLATE_UPLOAD_BODY).
+    const body = await uploadBody(req);
+    const done = new AbortController();
+    res.once("close", () => done.abort());
+    const imported = await importPackage(body, done.signal);
+    const uploaded = imported.pkg.id.startsWith(UPLOAD_PREFIX);
+    return send(res, imported.status, { ...packageDetail(imported.pkg, await computerHere([imported.pkg]), await tiersHere([imported.pkg])), publisher_trusted: imported.trusted, stored: imported.status === 201, replaced: imported.replaced, console_url: imported.status === 201 ? templateLink(linkOrigin(req), imported.pkg.id) : uploaded ? templatesLink(linkOrigin(req)) : templateInstallLink(linkOrigin(req), imported.pkg.origin?.source ?? imported.pkg.id) });
+  }
+
+  async function deleteRoute(res: ServerResponse, id: string, url: URL) {
+    // A request deletes its own workspace's package alone (deleteTemplate): another's reads as a missing one. With
+    // ?sha=, only the package of that sha256: another stored under the id since is 412 and stays.
+    await deletePackage(id, url.searchParams.get("sha") ?? undefined);
+    return void res.writeHead(204, { "cache-control": "no-store" }).end();
+  }
+
   async function getTemplate(req: IncomingMessage, res: ServerResponse, id: string) {
     // One package whole, a bundled one's too: as the list shows it, with the files an import's answer shows, for a
     // person (or a coding agent) to read before they apply it.
@@ -195,5 +222,5 @@ export function templateCatalogRoutes({
     return void res.end(bytes);
   }
 
-  return { needTemplate, planTemplate, listTemplates, listMarketplaceTemplates, getTemplate, getTemplateSample };
+  return { needTemplate, planTemplate, listTemplates, listMarketplaceTemplates, getTemplate, getTemplateSample, importRoute, deleteRoute };
 }
