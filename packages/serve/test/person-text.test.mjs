@@ -7,8 +7,9 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { test } from "node:test";
+import { ROOT_CONVERSATION_ID, UserEntry } from "@earendil-works/pi-durable";
 import { clip } from "@parcha/agentrun-web/server";
-import { forgetPersonText, importedTexts, PERSON_CUT, personClean, personHeldBudget, personKept, personSaid, personScrubs, personTexts, saidOf, titleHeadHeld } from "../dist/person-text.js";
+import { forgetPersonText, importedTexts, PERSON_CUT, personClean, personHeldBudget, personKept, personSaid, personSaidBy, personScrubs, personTexts, saidOf, titleHeadHeld } from "../dist/person-text.js";
 import { forgetServedAnswers, servedSince } from "../dist/store-reads/journal.js";
 import { runCutValues } from "../dist/run-cut.js";
 import { builtOfNow, listingOverStore } from "../dist/store-view.js";
@@ -52,6 +53,35 @@ test("what is held of a person's texts: each value the scrubber cuts, never a pe
   assert.equal(forgetPersonText(store, "run-1"), false, "nothing kept once forgotten");
   await personSaid(store, "run-1", texts, servedSince(store));
   assert.equal(personScrubs.count, at + 9, "forgotten: read again");
+});
+
+test("a run's person words known by their signature (its messages' count and last id) are neither gathered nor digested again until it moves, a forget or a purge a read overlapped keeps none", async () => {
+  const key = stripe();
+  const store = storeLike();
+  let gathered = 0;
+  const texts = [`STRIPE_KEY=${key} and then`];
+  const of = (list) => () => {
+    gathered++;
+    return list;
+  };
+  const at = personScrubs.count;
+  assert.deepEqual(await personSaidBy(store, "run-1", "1 0 0", of(texts), servedSince(store)), [key]);
+  assert.equal(gathered, 1);
+  assert.deepEqual(await personSaidBy(store, "run-1", "1 0 0", of(texts), servedSince(store)), [key]);
+  assert.equal(gathered, 1, "same signature: the texts are not gathered");
+  const next = stripe();
+  const moved = [...texts, `and the next: ${next}`];
+  assert.deepEqual([...(await personSaidBy(store, "run-1", "1 1 7", of(moved), servedSince(store)))].sort(), [key, next].sort());
+  assert.equal(gathered, 2, "a message added: gathered again");
+  assert.equal(personScrubs.count, at + 2, "only the new message scrubbed");
+  assert.equal(forgetPersonText(store, "run-1"), true);
+  await personSaidBy(store, "run-1", "1 1 7", of(moved), servedSince(store));
+  assert.equal(gathered, 3, "forgotten: gathered again under the same signature");
+  const since = servedSince(store);
+  forgetServedAnswers(store, "another-run");
+  await personSaidBy(store, "run-2", "1 0 0", of(texts), since);
+  await personSaidBy(store, "run-2", "1 0 0", of(texts), servedSince(store));
+  assert.equal(gathered, 5, "a read a purge overtook keeps nothing under its signature");
 });
 
 test("an imported session's later messages are a person's words: each user entry's text, none of the model's, none too short", async () => {
@@ -200,6 +230,32 @@ test("a run list built before a person's words were held is built again; under t
   const message = `${words}${key} and more after it`;
   await store.runs.create({ id: "run-2", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { message }, title: clip(message, 80), place: { mode: "runner" } } });
   assert.equal((await listingOverStore(store, "run-2", deps)).item.title, `${words}…`);
+});
+
+test("an imported run's person message that lands in its journal alone, no message command, is held on the next read of its cut", async (t) => {
+  const { store } = await storeOn(t);
+  const later = stripe();
+  const at = Date.now();
+  const n = Number(ROOT_CONVERSATION_ID);
+  const user = (id, text) => ({ type: "entry", value: { id, conversationId: ROOT_CONVERSATION_ID, kind: UserEntry.kind, model: [{ role: "user", content: [{ type: "text", text }], timestamp: at }] } });
+  const answer = (id, text) => ({ type: "entry", value: { id, conversationId: ROOT_CONVERSATION_ID, kind: "pi.assistant", model: [{ role: "assistant", stopReason: "stop", content: [{ type: "text", text }], usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: { total: 0 } }, timestamp: at }] } });
+  const first = [{ type: "conversation", value: { id: ROOT_CONVERSATION_ID } }, user(n + 1, "Look at the notes, please."), answer(n + 2, "Read them.")];
+  await store.agents.create({ id: "agent-1", name: "Imported" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer." } });
+  const imported = (id, transcript) => store.importRun({
+    id, agentId: "agent-1", revisionId: "rev-1", importedFrom: { source: "claude-code", session: `synthetic-${id}` },
+    launch: { body: { input: { content: "Look at the notes, please." }, title: "Look at the notes", place: { mode: "runner" } } },
+    state: "ended", summary: "Done.", startedAt: at, endedAt: at, transcript: [transcript],
+  });
+  await imported("imp-1", first);
+  // The same run's journal once a person's message landed in it alone: imp-2's, read as imp-1's. No command was written.
+  await imported("imp-2", [...first, user(n + 3, `and then use STRIPE_KEY=${later} for it`), answer(n + 4, "Done.")]);
+  const deps = { serverSecrets: () => [], sealKey: undefined };
+  const before = await runCutValues(deps, store, "imp-1");
+  assert.ok(before !== "unreadable" && !before.values.includes(later));
+  const readJournal = (runId, ...rest) => store.readJournal(runId === "imp-1" ? "imp-2" : runId, ...rest);
+  const grown = new Proxy(store, { get: (target, name) => (name === "readJournal" ? readJournal : typeof target[name] === "function" ? target[name].bind(target) : target[name]) });
+  const after = await runCutValues(deps, grown, "imp-1");
+  assert.ok(after !== "unreadable" && after.values.includes(later), "the journal's new message is held on the next read");
 });
 
 test("a run's cut read while a purge lands between reading the person's words and scrubbing them keeps nothing of what it held", async (t) => {
