@@ -74,6 +74,7 @@ import { claimCutClient, tripwireHeld, TripwireRefused, type TripwireWatch, trip
 import type { AttachableComputer, AttachCaller, MountCheck, ReadBackOptions } from "./attach.js";
 import { type AttachedComputers, namesPaired, pairedProvider, scopedPairedWords, withPaired } from "./attached-computers.js";
 import { computerHold, type HeldComputer, heldHands } from "./computer-hold.js";
+import { launchFields, launchResult } from "./claim-launch-result.js";
 import { endingDeletes, figuresOf, type IntervalWrites, intervalWrites, stderrLog } from "./computer-intervals.js";
 import { byProvider, noteStart, type StartNote } from "./provider-last-start.js";
 import { bookOwed, type ComputeLedger, type ComputeMeter, computeMeter, type ComputeMeterOptions, teeMeter } from "../compute-cost.js";
@@ -1558,16 +1559,7 @@ export async function computerForClaim(
   let made: { readonly id: string; readonly machine?: string; readonly watch?: WatchOf; readonly gone?: () => Promise<boolean> } | undefined;
   /** The provider entry it was started from: a phone's platform where the computer did not say it. */
   let madeBy: ProviderEntry | undefined;
-  /** Set when the computer this claim made fresh replaced an earlier claim's. */
-  let replaced: Replaced | undefined;
-  /** The kind of the computer this claim made the run fresh, or took back (ComputerForClaimDeps.onMade). */
-  let ownKind: MadeKind | undefined;
-  /** The computer outlives the run: a paired one or the agent's own (ClaimComputer.outlives). */
-  let outlives = false;
-  /** This claim started the computer (ClaimComputer.fresh). */
-  let startedHere = false;
-  /** Where the computer made, or taken back, reaches (ClaimComputer.reach). */
-  let reach: Reach | undefined;
+  let outcome = launchResult({ source: "none" });
   const now = deps.now ?? Date.now;
   // Each create's end, kept for the provider list beside its `ready` (provider-last-start.ts); a paired computer's none:
   // it is no provider's computer (no interval either).
@@ -1849,7 +1841,7 @@ export async function computerForClaim(
    * new one is made only once the first one's delete answered ok and the run's row still has this claim's epoch.
    */
   const lazyLaunch = async (entry: ProviderEntry, provider: ComputerProvider, { keys, configuration, image, gpu, size, volumes, signal, lazy }: { readonly keys: Readonly<Record<string, string>>; readonly configuration: KindCapabilities; readonly image?: CallerImage; readonly gpu?: ComputerSpec["gpu"]; readonly size?: ComputerSize; readonly volumes?: Readonly<Record<string, string>>; readonly signal?: AbortSignal; readonly lazy: LazyStart }): Promise<ProviderComputer> => {
-    reach = reachSpec(entry, provider, "sandbox", configuration);
+    const reach = reachSpec(entry, provider, "sandbox", configuration);
     // The journal is serve's own store: a read that fails is said in its words, never as the provider's.
     const journalSays = launch.epoch > 1 && (await deps.hadComputer?.().catch((error: unknown) => {
       throw asOwnWords(error instanceof Error ? error : new Error(String(error)));
@@ -1859,8 +1851,8 @@ export async function computerForClaim(
     const releaseAt = stepNow();
     const releasedOlder = (await releaseOlderClaims(provider, launch, signal, { entry: entry.id, writes })).length > 0;
     stepMarks(launch.runId, deps.log ?? stderrLog)("computer.release_older", releaseAt);
-    if (releasedOlder || journalSays) replaced = { kind: "sandbox", folderKept: deps.mode === 2 && lazy.folder !== undefined };
-    startedHere = true;
+    const replaced = releasedOlder || journalSays ? { kind: "sandbox" as const, folderKept: deps.mode === 2 && lazy.folder !== undefined } : undefined;
+    outcome = launchResult({ source: "lazy", previous: outcome, reach, replaced });
     /** Whether the run's row still has this claim's epoch: one a later claim took, or that ended, has another, and a row
      *  that can't be read is no proof. */
     const stillOurs = async (): Promise<boolean> => runs === undefined || (await runs.get(launch.runId).catch(() => undefined))?.epoch === launch.epoch;
@@ -1914,7 +1906,7 @@ export async function computerForClaim(
             throw error;
           }
           madeWith = spec;
-          ownKind = "sandbox";
+          outcome = { ...outcome, ownKind: "sandbox" };
           keepable = { provider, entry: entry.id, kind: "sandbox", computer: sandbox, pinned: pinnedHere(entry, configuration), epoch: launch.epoch, disk: undefined };
           made = { id: fresh.id, machine: fresh.machine };
           madeBy = entry;
@@ -1950,8 +1942,7 @@ export async function computerForClaim(
       deps.inheritMount?.();
       const again = back.kind === "sandbox" ? lostAware(taken, renewalOf(provider, entry, keys, () => specOf(entry, provider, kind, configuration, deps.signal, { gpu, size, image, keys, volumes }), folder)) : taken;
       keepable = { provider, entry: entry.id, kind: back.kind, computer: again, pinned: pinnedHere(entry, configuration), epoch: back.epoch, disk: back.disk };
-      ownKind = back.kind;
-      reach = reachSpec(entry, provider, back.kind, configuration);
+      outcome = launchResult({ source: "left", kind: back.kind, reach: reachSpec(entry, provider, back.kind, configuration) });
       const screen = back.kind === "sandbox" ? undefined : back.kind;
       made = { id: again.id, machine: again.machine, ...(again.watch && screen ? { watch: again.watch, gone: goneOf(provider, again.id, claimLabels(launch, back.epoch), screen) } : {}) };
       madeBy = entry;
@@ -2076,9 +2067,8 @@ export async function computerForClaim(
         // claim's, made from this claim's spec, its folder mounted.
         const again = record.kind === "sandbox" ? lostAware(taken, renewalOf(provider, entry, keys, () => specOf(entry, provider, kind, configuration, deps.signal, { gpu, size, image, keys, volumes }), folder)) : taken;
         keepable = { provider, entry: entry.id, kind: record.kind, computer: again, pinned: pinnedHere(entry, configuration), epoch: record.epoch, disk: record.disk };
-        ownKind = record.kind;
-        // Made under this launch by the claim that parked it, so with the network this claim's spec asks.
-        reach = reachSpec(entry, provider, record.kind, configuration);
+        // Use this claim's requested network even though the parked computer carries its earlier epoch.
+        outcome = launchResult({ source: "kept", kind: record.kind, reach: reachSpec(entry, provider, record.kind, configuration) });
         const screen = record.kind === "sandbox" ? undefined : record.kind;
         made = { id: again.id, machine: again.machine, ...(again.watch && screen ? { watch: again.watch, gone: goneOf(provider, again.id, claimLabels(launch, record.epoch), screen) } : {}) };
         madeBy = entry;
@@ -2107,20 +2097,20 @@ export async function computerForClaim(
         const ownWatch = (own as unknown as { watch?: WatchOf }).watch;
         made = { id: own.id, ...(ownWatch ? { watch: ownWatch } : {}) };
         madeBy = entry;
-        startedHere = true;
+        outcome = launchResult({ source: "injected", previous: outcome });
         return own;
       }
       // Under a runner of its own process, through its relay: the box is routed under the run's claim (launch.claim, a
       // store Claim from each claim's launch), so a claim another runner superseded is Fenced at the route.
       const provider = pairedRow ? pairedProvider(pairedRow, deps.attached?.hub, deps.attached?.relay, launch.claim as Claim | undefined) : await vendorProvider(entry, keys, configuration);
-      outlives = pairedRow !== undefined || persistent === true;
+      const outlives = pairedRow !== undefined || persistent === true;
       // A paired computer's refusals are serve's own (the attach hub's and computerd's, on the person's own machine, in
       // words that name the fix): no vendor's text, so they pass as they are.
       const saying = <T>(step: Promise<T>): Promise<T> => (pairedRow ? step.catch((error: unknown) => { throw asOwnWords(error instanceof Error ? error : new Error(String(error))); }) : step);
       if (lazy && kind === "sandbox" && !pairedRow && !persistent) return lazyLaunch(entry, provider, { keys, configuration, ...(image === undefined ? {} : { image }), gpu, size, ...(volumes ? { volumes } : {}), signal, lazy });
       const spec: ComputerSpec = { ...(await saying(specOf(entry, provider, kind, configuration, signal, { gpu, size, image, keys, volumes }))), ...(mount ? { mount } : {}) };
       // A paired computer is a person's own, its network theirs: the spec's network says nothing of it.
-      reach = !pairedRow && kind !== "browser" ? reachOf(spec.network) : undefined;
+      const reach = !pairedRow && kind !== "browser" ? reachOf(spec.network) : undefined;
       // A browser makes nothing here: the run's browser tool opens each session through it, so a session lives (and is
       // booked) only while the tool holds it.
       if (kind === "browser") {
@@ -2131,10 +2121,12 @@ export async function computerForClaim(
         const swept = await saying(releaseOlderClaims(provider, launch, signal, { entry: entry.id, writes }));
         const sweptAt = new Date().toISOString();
         const opened = claimBrowser(provider, spec, serverId, startNote(entry, "browser", signal));
+        outcome = launchResult({ source: "browser", outlives });
         madeBy = entry;
         const browser = swept.length > 0 ? { ...opened.browser, sweptOlder: new Map(swept.map((ref) => [ref.id, sweptAt])) } : opened.browser;
         return { id: entry.id, groups: ["cdp"], browser, release: opened.release };
       }
+      let replaced: Replaced | undefined;
       let launched: Awaited<ReturnType<typeof ownedLaunch>> | ProviderComputer;
       /** The labels the provider lists this computer under: its owner's for the agent's own, else the run's. */
       let listedUnder = spec.labels ?? {};
@@ -2179,11 +2171,14 @@ export async function computerForClaim(
         const startedWith = withImage(spec, fresh.startedFrom);
         const held = kind === "sandbox" && !pairedRow ? lostAware(fresh, renewalOf(provider, entry, keys, async () => startedWith, mount?.kind)) : fresh;
         launched = held;
-        startedHere = !pairedRow;
-        if (!pairedRow) ownKind = kind as MadeKind;
         if (!pairedRow && (kind === "desktop" || kind === "phone" || kind === "sandbox")) keepable = { provider, entry: entry.id, kind, computer: held, pinned: pinnedHere(entry, configuration), epoch: launch.epoch, disk: undefined };
         if (!pairedRow && (releasedOlder || journalSays || lost || heldThere || refused)) replaced = { kind: kind as MadeKind, folderKept: deps.mode === 2 && mount !== undefined, ...(lost ? { lost: true as const } : heldThere ? { elsewhere: true as const } : lapsed ? { lapsed: true as const } : {}), ...(refused ? { refused: true as const } : {}) };
       }
+      outcome = persistent
+        ? launchResult({ source: "persistent", reach })
+        : pairedRow
+          ? launchResult({ source: "paired" })
+          : launchResult({ source: "fresh", kind: kind as MadeKind, reach, replaced });
       made = { id: launched.id, machine: launched.machine, ...(launched.watch ? { watch: launched.watch, ...(kind === "desktop" || kind === "phone" ? { gone: goneOf(provider, launched.id, listedUnder, kind) } : {}) } : {}) };
       madeBy = entry;
       const { os, osVersion, arch } = launched.hello;
@@ -2382,16 +2377,13 @@ export async function computerForClaim(
       }
     })());
   // The run's journal told of the computer this claim made or took back (a lazy sandbox's, once made).
-  if (ownKind) await deps.onMade?.(ownKind);
+  if (outcome.ownKind) await deps.onMade?.(outcome.ownKind);
   const keepsKind = keepsNow()?.kind ?? (lazy && computer && store.settings ? "sandbox" : undefined);
   return {
     ...(runComputer ? { computer: runComputer } : {}),
     ...(hold ? { hold } : {}),
     ...(held ? { held } : {}),
-    ...(replaced ? { replaced } : {}),
-    ...(startedHere ? { fresh: true as const } : {}),
-    ...(outlives ? { outlives: true as const } : {}),
-    ...(reach && runComputer && runComputer.kind !== "browser" ? { reach } : {}),
+    ...launchFields(outcome, runComputer),
     ...(keepsKind ? { keeps: keepsKind } : {}),
     ...(meter ? { settle: async () => {
       await meter.stopAll();
@@ -2399,7 +2391,7 @@ export async function computerForClaim(
     } } : {}),
     // A computer this claim made, or took back, through its provider (keepable, once a lazy sandbox is made): that
     // provider's tunnel to its port. A browser, a paired computer and --faux's open none.
-    ...(lazy || keepable ? { port: (port: number, signal?: AbortSignal): Promise<Result<PortOpen>> => portOf(keepable, reach, port, signal) } : {}),
+    ...(lazy || keepable ? { port: (port: number, signal?: AbortSignal): Promise<Result<PortOpen>> => portOf(keepable, outcome.reach, port, signal) } : {}),
     release,
     async syncProject(signal) {
       const cancellation = signal && deps.signal ? AbortSignal.any([signal, deps.signal]) : signal ?? deps.signal;
