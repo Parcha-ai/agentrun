@@ -107,7 +107,7 @@ const someoneWrote = (entries: readonly EntryRecord[]): boolean => {
   return false;
 };
 import { failureOf } from "./failure-of.js";
-import { type AlsoRow, type Claim, ClaimRefused, type Command, type CommandOutcome, deniedText, type EndOfRunAnswer, type EndRepair, type EndOfRunKept, type EndOfRunTurn, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, CAP_CUT, CONTINUE_WORDS, NO_ANSWER_WORDS, noAnswerEnd, noteOf, OUTPUT_LIMIT, RELEASE_MARGIN_MS, stopEnd, type StopReason } from "./loop-contract.js";
+import { type AlsoRow, type Claim, ClaimRefused, type Command, type CommandOutcome, deniedText, type EndOfRunAnswer, type EndRepair, type EndOfRunKept, type EndOfRunTurn, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, CAP_CUT, CONTINUE_WORDS, NO_ANSWER_WORDS, noAnswerEnd, noteOf, OUTPUT_LIMIT, stopEnd, type StopReason } from "./loop-contract.js";
 import { createReleaseWindow } from "./loop/release.js";
 import { createStopControl } from "./loop/stop.js";
 import { type AskOptions, jobEndEntry, jobEndKept, keepJobEnd, lookBackAtOpen, lookBackSteps, reflectionOpen, replayCliAsk } from "./loop/look-back.js";
@@ -1230,6 +1230,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   const releaseWindow = createReleaseWindow(deps, {
     get gate() { return gate; },
     get settled(): Promise<LoopEnd> | undefined { return loopStop.snapshot.settled; },
+    get specNow() { return specNow; },
     get hostReleased() { return hostReleased; },
   });
   const { endCut } = releaseWindow;
@@ -1317,36 +1318,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     endWait();
     if (hostReleased || !on) return;
     hostReleased = true;
-    const release = async (): Promise<void> => {
-      const hooks = specNow?.lifecycle?.beforeRelease ?? [];
-      if (hooks.length === 0) return;
-      const began = Date.now();
-      let finished = 0;
-      let cut = false;
-      const running = (async () => {
-        for (const stop of hooks) {
-          if (cut) return;
-          await Promise.resolve().then(() => stop(on)).catch((error: unknown) => console.warn(`[runner] a tool host's beforeRelease failed: ${(error as Error)?.message ?? String(error)}`));
-          finished += 1;
-        }
-      })();
-      const { late, clear, boundMs } = releaseWindow.hookTimer(began);
-      const ended = await Promise.race([running.then(() => "done" as const), late]);
-      clear();
-      if (ended === "done") return;
-      cut = true;
-      const bound = boundMs();
-      const data = { bound_ms: bound, after_ms: Date.now() - began, hooks: hooks.length, finished };
-      console.warn(`[runner] the run's tool hosts did not let it go within ${bound} ms (${finished} of ${hooks.length} finished): the loop goes on without them`);
-      const books = specNow?.lifecycle?.releaseCut ?? [];
-      if (books.length > 0) {
-        let bookTimer: NodeJS.Timeout | undefined;
-        const booking = Promise.all(books.map((book) => Promise.resolve().then(() => book(on)).catch((error: unknown) => console.warn(`[runner] a tool host's releaseCut failed: ${(error as Error)?.message ?? String(error)}`))));
-        await Promise.race([booking, new Promise<void>((resolve) => (bookTimer = setTimeout(resolve, deps.releaseMarginMs ?? RELEASE_MARGIN_MS)))]);
-        clearTimeout(bookTimer);
-      }
-      await on.commit((tx) => tx.appendEntry(ROOT_CONVERSATION_ID, { kind: KINDS.releaseCut, data }), BACKGROUND_CONTEXT).catch((error: unknown) => console.warn(`[runner] the release's cut could not be written: ${(error as Error)?.message ?? String(error)}`));
-    };
+    const release = releaseWindow.hooksFor(on);
     const journal = gate;
     await (journal ? journal.through(release, shutDown) : release());
   };

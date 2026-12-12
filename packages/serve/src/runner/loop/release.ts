@@ -1,11 +1,22 @@
-import { type LoopDeps, type LoopEnd, releaseBoundMs } from "../loop-contract.js";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { type Harness, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
+import { KINDS } from "../journal-kinds.js";
+import { type LoopDeps, type LoopEnd, RELEASE_MARGIN_MS, releaseBoundMs } from "../loop-contract.js";
 import type { Gate } from "../loop.js";
+
+type ReleaseHook = (harness: Harness) => void | Promise<void>;
 
 /** An end, a host hook and a shutdown hold share a default bound. Each
  *  applies the close window differently and reads it at its own time. */
-export function createReleaseWindow(deps: Pick<LoopDeps, "releaseBy" | "releaseBoundMs">, live: {
+export function createReleaseWindow(deps: Pick<LoopDeps, "releaseBy" | "releaseBoundMs" | "releaseMarginMs">, live: {
   readonly gate: Gate | undefined;
   readonly settled: Promise<LoopEnd> | undefined;
+  readonly specNow: {
+    readonly lifecycle?: {
+      readonly beforeRelease: readonly ReleaseHook[];
+      readonly releaseCut?: readonly ReleaseHook[];
+    };
+  } | undefined;
   readonly hostReleased: boolean;
 }) {
   const bound = (): number => deps.releaseBoundMs ?? releaseBoundMs();
@@ -62,6 +73,46 @@ export function createReleaseWindow(deps: Pick<LoopDeps, "releaseBy" | "releaseB
     return { late, clear, boundMs };
   }
 
+  /** The release runs inside the journal gate. Stop hooks run in order.
+   *  After a cut the current hosts book in parallel, within one margin. */
+  function hooksFor(on: Harness) {
+    function invoke(fn: ReleaseHook, name: "beforeRelease" | "releaseCut") {
+      const warn = (error: unknown) => console.warn(`[runner] a tool host's ${name} failed: ${(error as Error)?.message ?? String(error)}`);
+      return Promise.resolve().then(() => fn(on)).catch(warn);
+    }
+
+    return async function release(): Promise<void> {
+      const hooks = live.specNow?.lifecycle?.beforeRelease ?? [];
+      if (hooks.length === 0) return;
+      const began = Date.now();
+      let finished = 0;
+      let cut = false;
+      const running = (async () => {
+        for (const stop of hooks) {
+          if (cut) return;
+          await invoke(stop, "beforeRelease");
+          finished += 1;
+        }
+      })();
+      const { late, clear, boundMs } = hookTimer(began);
+      const ended = await Promise.race([running.then(() => "done" as const), late]);
+      clear();
+      if (ended === "done") return;
+      cut = true;
+      const bound = boundMs();
+      const data = { bound_ms: bound, after_ms: Date.now() - began, hooks: hooks.length, finished };
+      console.warn(`[runner] the run's tool hosts did not let it go within ${bound} ms (${finished} of ${hooks.length} finished): the loop goes on without them`);
+      const books = live.specNow?.lifecycle?.releaseCut ?? [];
+      if (books.length > 0) {
+        let bookTimer: NodeJS.Timeout | undefined;
+        const booking = Promise.all(books.map((book) => invoke(book, "releaseCut")));
+        await Promise.race([booking, new Promise<void>((resolve) => (bookTimer = setTimeout(resolve, deps.releaseMarginMs ?? RELEASE_MARGIN_MS)))]);
+        clearTimeout(bookTimer);
+      }
+      await on.commit((tx) => tx.appendEntry(ROOT_CONVERSATION_ID, { kind: KINDS.releaseCut, data }), BACKGROUND_CONTEXT).catch((error: unknown) => console.warn(`[runner] the release's cut could not be written: ${(error as Error)?.message ?? String(error)}`));
+    };
+  }
+
   /** A shutdown's stop seals the claim's journal while the run may still be making a commit it began before (its claim's
    *  open booking what an earlier claim left, a turn's step): a commit refused there fails the run's Session, and its tool
    *  hosts' release with it. So the stop holds the journal open (Gate.through) from the seal until the release has run
@@ -88,7 +139,7 @@ export function createReleaseWindow(deps: Pick<LoopDeps, "releaseBy" | "releaseB
   };
 
   return {
-    endCuts, endCut, hookTimer, holdForRelease,
+    endCuts, endCut, hookTimer, hooksFor, holdForRelease,
     get releaseRearm() { return releaseRearm; },
     get releaseHold() { return releaseHold; },
   };
