@@ -259,13 +259,13 @@ test("capabilities say why each web tool resolves as it does on each harness, on
   assert.equal(caps.tools.filter((tool) => tool.why).length, 3, "web_search, web_fetch and browser, where resolves is");
 });
 
-// QA: the browser runs only on the runner, which the server refused at the save and never said beforehand, so the
-// console's Tools step could not say it. Capabilities mark each runner-only tool, as they mark each sandbox-only one.
-test("capabilities mark the runner-only tools runner_only (the browser, and only it), each one the save refuses in a sandbox place", () => {
+// The browser runs beside a sandbox (its files through the run's filed Workspace), so no tool is marked runner-only:
+// capabilities carry no runner_only on any tool, and only the sandbox-only ones carry a place mark.
+test("capabilities mark no tool runner_only: the browser is offered in a sandbox place as on the runner", () => {
   const view = toolsView({});
-  assert.deepEqual(view.filter((tool) => tool.runner_only).map((tool) => tool.name), ["browser"], "the browser alone is runner-only");
-  assert.deepEqual(view.filter((tool) => tool.runner_only === true).map((tool) => tool.name), Object.entries(TOOLS).filter(([, entry]) => entry.runnerOnly).map(([name]) => name), "every tool the table marks runnerOnly, and no other");
-  assert.equal(view.find((tool) => tool.name === "bash").runner_only, undefined, "a sandbox-only tool is not runner-only");
+  assert.deepEqual(view.filter((tool) => "runner_only" in tool).map((tool) => tool.name), [], "no tool is runner-only");
+  assert.ok(view.some((tool) => tool.name === "browser"), "the browser is listed");
+  assert.deepEqual(Object.entries(TOOLS).filter(([, entry]) => "runnerOnly" in entry).map(([name]) => name), [], "the table marks none");
 });
 
 test("with no box on the server, a sandbox-only tool reads unavailable for that reason, and each web tool keeps its resolves and its why beside it", () => {

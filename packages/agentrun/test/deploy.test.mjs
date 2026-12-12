@@ -220,6 +220,29 @@ test("agentrun deploy exits 3 when the target lacks a key the package needs, wit
   assert.equal(existsSync(join(pkg, ".agentrun", "deploy.json")), false);
 });
 
+test("the deploy's plan prints each warning the apply would give, before it asks to apply: a model with no price under the package's budget, on a line of its own; an MCP need's is its tools row", { timeout: 180_000 }, async (t) => {
+  const { dir, env } = scratch();
+  const b = await server(t, dir, env, "b");
+  const pkg = folder(dir);
+  // The target's plan for it, as a gateway host whose model the catalog does not list answers it (serve's own test,
+  // template-plan-warnings.test.mjs, makes the real one: these servers' faux model is never unpriced).
+  const priceless = { field: "definition.model", reason: "not_set_up_here", message: "The model not-a-catalog-model has no price here, so a run's spend cap cannot be kept on it.", fix: "Set its price." };
+  const unserved = { field: "mcp.slack", reason: "not_set_up_here", message: "No saved MCP server is composio slack, so the agent was made without its tools (SLACK_SEND_MESSAGE)." };
+  const plan = { action: "create", agent_id: null, current_revision_id: null, twins: [], missing_secrets: [], unmatched_mcp: [{ source: "composio", toolkit: "slack", required: false }], mcp_tools: [], triggers: [{ name: "daily", kind: "schedule", action: "create" }], computer: null, warnings: [priceless, unserved] };
+  const target = await recorder(t, b.base, { [`${new URL(b.base).pathname}/templates/${encodeURIComponent("upload:pr-alert")}/apply`]: { status: 200, body: { plan } } });
+  const result = await cli(env, ["deploy", pkg, "--to", target.base], { AGENTRUN_API_KEY: b.token });
+  assert.equal(result.code, 2, result.err);
+  assert.match(result.err, /Not applied: off a terminal/);
+  const lines = result.err.split("\n");
+  const at = lines.findIndex((line) => line.startsWith("Plan for "));
+  assert.ok(at >= 0, result.err);
+  assert.ok(lines.includes(`  ! Warning (definition.model): ${priceless.message}`), result.err);
+  assert.ok(lines.indexOf(`  ! Warning (definition.model): ${priceless.message}`) > at, "below the plan's header");
+  assert.match(result.err, /\? tools\s+slack \(composio\)\s+missing: the agent runs without them/);
+  assert.ok(!result.err.includes("Warning (mcp.slack)"), "an MCP need is said once, as its tools row");
+  assert.deepEqual((await b.api("GET", "/agents")).body.agents, [], "nothing was applied");
+});
+
 test("agentrun deploy refuses a folder holding a link, a missing --to, and --pause-source on a folder, before it sends anything", { timeout: 60_000 }, async () => {
   const { dir, env } = scratch();
   const pkg = folder(dir);

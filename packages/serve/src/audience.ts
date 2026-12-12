@@ -21,7 +21,7 @@ const CUSTOMER = [
   "getAgentArchil", "getAgentLearning", "getCaller", "getCapabilities", "getCapacity", "getFile",
   "getLearnedWorkflowReplay", "getLearningCorrections", "getLearningCost", "getLearningLoop", "getNative",
   "getObservations", "getOpenapi", "getRevisionSkills", "getRun", "getRunExport", "getRunGraph", "getRunLearning",
-  "getRunLearningDiff", "getRunTrace", "getRunUsage", "getSdkRun", "getSourceSync", "getStats", "getSuggestion",
+  "getRunLearningDiff", "getRunTrace", "getRunUsage", "listRollouts", "listRunRollouts", "getSdkRun", "getSourceSync", "getStats", "getSuggestion",
   "getTemplate", "getTemplateSample", "getTimeline", "getTrigger", "getTriggerConversation", "getTriggerFiring", "getUsage", "getWorkspaceDisk", "getWrapped",
   "gradeRun", "handBackRunComputer",
   "importTemplate", "listAgents", "listAllRuns", "listFiles", "listHomeFiles", "listLearnedWorkflowRevisions",
@@ -71,6 +71,8 @@ const MACHINE = [
 const OPERATOR = [
   // The price of a fal job at a fal unit price (fal-quote.ts): for a backend that charges for fal jobs on its own key.
   "quoteFalJob",
+  // A script run here whose calls the backend answers (remote-script.ts): its users' code mode over the backend's own API.
+  "answerScript", "startScript", "stopScript",
 ];
 
 /** Each operation's audience, by operationId. */

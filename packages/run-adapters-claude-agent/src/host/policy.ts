@@ -313,6 +313,16 @@ export function limitAnthropicOutput(body: Record<string, unknown>, max: number)
   return out;
 }
 
+/** A Claude model id as the refusal below may name it: a family and its version numbers (claude-opus-4-8, with a date or
+ *  [1m] after). A refusal carries none of the request's own words, so any other model is "another model". */
+const CLAUDE_ID = /^claude-(?:opus|sonnet|haiku|fable|mythos)-\d{1,2}(?:-\d{1,2})?(?:-\d{8})?(?:\[1m\])?$/;
+
+/** Why a request for model `asked` is refused, the session's model being `pinned`. The pinned CLI asks for another model by
+ *  itself when a safeguard flags a response, and shows a 401 or 403 as "Please run /login": the refusal is a 400, which
+ *  it shows as it is, and says how to go back to the session's model. */
+const offPin = (pinned: string, asked: unknown): string =>
+  `This session's model is pinned to ${pinned}; the CLI asked for ${typeof asked === "string" && CLAUDE_ID.test(asked) ? asked : "another model"} instead, as it does by itself when a safeguard flags a response. Run /model ${pinned} to go on with this session's model.`;
+
 /** The client tools a body offers, by name: the host's own side request (ProxyRequestContext.host) offers its own (a
  *  learned workflow node's `submit`), never a provider-hosted one. */
 const clientToolNames = (tools: unknown): string[] => (Array.isArray(tools) ? tools.filter((tool) => isPlain(tool) && (tool.type === undefined || tool.type === "custom") && typeof tool.name === "string").map((tool) => (tool as { name: string }).name) : []);
@@ -340,7 +350,7 @@ export function applyAnthropic(body: unknown, route: ProxyRoute, options: Anthro
   const chosen = isPlain(choice) && typeof choice.name === "string" && (allowed.has(choice.name) || (options.webSearch === true && choice.name === "web_search"));
   if (isPlain(choice) && choice.type === "tool" && !chosen) refuse(403, "tool_choice names a tool this session does not have");
   const small = options.smallModel ?? options.model;
-  if (body.model !== options.model && body.model !== small) refuse(403, "the model is not this session's");
+  if (body.model !== options.model && body.model !== small) refuse(400, offPin(options.model, body.model));
   // On a set clock, the CLI's date lines say its day, in its own system messages only (messageOnDay). The host's own side
   // requests carry none of the CLI's lines, and are left as they are.
   const day = context.host === undefined ? options.day?.() : undefined;

@@ -2,8 +2,8 @@
 // call node's native search) on the run's one route: the session's model proxy (AdapterSession.port), under a side key
 // minted for LEARNED_WORKFLOW_TOOL. Through it each request gets what the harness's own get: the policy that shapes and
 // checks its body, the provider's origin and credential (the operator's gateway, OpenRouter, the vendor's API: whatever
-// the harness's requests use), the harness's price, and the session's booking, under the run's one cap (harness-app.ts
-// guard), labelled on its runner.request record. No client of their own, no second meter.
+// the harness's requests use), the harness's price and the session's booking under the same run cap.
+// The runner.request record labels the request. The side key adds no second meter.
 //
 // The models here are pi-ai's (the learned node runner and the completer take a pi-ai registry), with one model: the
 // session's, at the proxy, in the API the proxy serves, with the side key as its bearer token. pi-ai's own cost on an
@@ -16,7 +16,7 @@ import { clampMaxTokensToContext } from "@earendil-works/pi-ai/api/simple-option
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai/utils/event-stream";
 import { createProvider } from "@earendil-works/pi-ai/models";
 import type { SessionPort } from "@parcha/agentrun-kernel";
-import { CONVERSATION_HEADER, conversationLabel } from "@parcha/agentrun-kernel/host";
+import { CONVERSATION_HEADER, conversationLabel, REQUEST_OUTCOME_HEADER } from "@parcha/agentrun-kernel/host";
 import { ANSWER_TOKENS_LEAST } from "@parcha/agentrun-kernel/kernel/cap";
 import { attachingImages } from "./attach-images.js";
 import { HEADERS_GRACE_MS, uncutFetch } from "./uncut-fetch.js";
@@ -27,9 +27,8 @@ export const PORT_PROVIDER = "agentrun-session";
  *  own beside the session's (AdapterSession.port's `tier`). */
 export const tierProvider = (tier: string): string => `${PORT_PROVIDER}-${tier}`;
 
-/** Where pi-ai's client of `api` is pointed to reach a session's proxy at `url`: Anthropic's SDK adds /v1/messages to its
- *  base; OpenAI's adds /responses to a base that holds /v1. The one rule for the port's models and pi's own (runner
- *  adapters/pi.ts). */
+/** Anthropic appends /v1/messages to the proxy URL. OpenAI appends /responses, so its base includes /v1.
+ *  Pi and the port use the same base for each API. */
 export const sessionBaseUrl = (api: SessionPort["api"], url: string): string => (api === "anthropic-messages" ? url : `${url}/v1`);
 
 /** The effort a model asks for at each thinking level, as pi-ai's catalog says (null: no effort sent). */
@@ -53,7 +52,7 @@ export type SessionModelPort = SessionPort & { readonly like?: SessionLike };
 /** The context window pi's session takes for a model whose route names none. */
 export const STAND_IN_WINDOW = 200_000;
 
-/** The one model of a session's route as pi-ai lists it, for the port's requests and for pi's own (runner adapters/pi.ts):
+/** Pi and the port share the route's model definition in pi-ai. It lists
  *  `model` in `api` at the proxy `url` (sessionBaseUrl), under `provider`, with `headers` (the session key as the proxy
  *  reads one, a bearer token), its reasoning, limits, price, input and input limits from `like` (the catalog's entry),
  *  `reasoning` when it says none. With no input said it takes images on either wire: a host tool's images (a screenshot)
@@ -87,13 +86,13 @@ export function sessionModel(api: SessionPort["api"], url: string, model: string
  *  (attach-images.ts): one a provider would refuse goes as a text saying why. `wait`: the proxy's own stall bound, when
  *  it was given one (ModelProxyOptions.stallMs; a local model's 30 minutes): the client then waits on the proxy that
  *  long and no less (sessionApi). */
-export function sessionProvider(api: SessionPort["api"], proxy: { readonly url: string; readonly key: string }, model: string, options: { provider: string; keyName: string; like?: SessionLike; reasoning: boolean; wait?: number }): ReturnType<typeof createProvider> {
+export function sessionProvider(api: SessionPort["api"], proxy: { readonly url: string; readonly key: string }, model: string, options: { provider: string; keyName: string; like?: SessionLike; reasoning: boolean; wait?: number; keepOutcome?: true }): ReturnType<typeof createProvider> {
   return createProvider({
     id: options.provider,
     baseUrl: sessionBaseUrl(api, proxy.url),
     auth: { apiKey: { name: options.keyName, resolve: async () => ({ auth: { apiKey: proxy.key }, source: "session" }) } },
     models: [sessionModel(api, proxy.url, model, { provider: options.provider, ...(api === "anthropic-messages" ? { headers: { authorization: `Bearer ${proxy.key}` } } : {}), ...(options.like ? { like: options.like } : {}), reasoning: options.reasoning })],
-    api: sessionApi(api, options.like, options.wait),
+    api: sessionApi(api, options.like, options.wait, options.keepOutcome),
   } as never);
 }
 
@@ -105,7 +104,7 @@ export function sessionProvider(api: SessionPort["api"], proxy: { readonly url: 
  *  fetch with no transport bounds and waits that long and a minute for the proxy's headers: Node's fetch would cut a
  *  request the proxy is still waiting on after 5 minutes, as "terminated", which pi asks again on, so a local model's
  *  30 minutes never ended in the proxy's words. */
-function sessionApi(api: SessionPort["api"], like?: SessionLike, wait?: number): ProviderStreams {
+function sessionApi(api: SessionPort["api"], like?: SessionLike, wait?: number, keepOutcome?: true): ProviderStreams {
   const own = attachingImages(api === "anthropic-messages" ? anthropicMessagesApi() : openAIResponsesApi());
   const translated = api === "anthropic-messages" && like?.translatedChatCompletions === true;
   const waiting = wait === undefined ? undefined : { fetch: proxyNetwork(), timeoutMs: wait + HEADERS_GRACE_MS };
@@ -121,14 +120,48 @@ function sessionApi(api: SessionPort["api"], like?: SessionLike, wait?: number):
       ...(!translated ? {} : options?.cacheRetention === "none" ? { metadata: { ...options.metadata, user_id: "" } } : options?.sessionId ? { metadata: { ...options.metadata, user_id: options.sessionId } } : {}),
     };
   };
+  const stream: ProviderStreams["stream"] = (model, context, options) =>
+    keepOutcome ? withRequestOutcome(own.stream, model, context, withSession(options)) : own.stream(model, context, withSession(options));
+  const streamSimple: ProviderStreams["streamSimple"] = (model, context, options) =>
+    keepOutcome ? withRequestOutcome(own.streamSimple, model, context, withSession(options)) : own.streamSimple(model, context, withSession(options));
   return {
     ...own,
-    stream: (model, context, options) => own.stream(model, context, withSession(options)),
+    stream,
     streamSimple: (model, context, options) => {
       const refusal = roomRefusal(model, context, options);
-      return refusal === undefined ? own.streamSimple(model, context, withSession(options)) : unsent(model, refusal, CONTEXT_WINDOW_REFUSAL);
+      return refusal === undefined ? streamSimple(model, context, options) : unsent(model, refusal, CONTEXT_WINDOW_REFUSAL);
     },
   };
+}
+
+const refusedByCap = new WeakSet<AssistantMessage>();
+
+/** Request provenance for the journal writer, observed on this message's session-proxy response. */
+export const sessionRequestOutcome = (message: AssistantMessage) =>
+  refusedByCap.has(message) ? { kind: "refused", category: "cap" } as const : { kind: "answer" } as const;
+
+function withRequestOutcome<O extends { fetch?: typeof fetch }>(
+  start: (model: Model<Api>, context: TranscriptContext, options?: O) => AssistantMessageEventStream,
+  model: Model<Api>, context: TranscriptContext, options: O,
+): AssistantMessageEventStream {
+  const network = options.fetch ?? globalThis.fetch;
+  let cap = false;
+  const stream = start(model, context, {
+    ...options,
+    fetch: async (...args: Parameters<typeof fetch>) => {
+      cap = false;
+      const response = await network(...args);
+      cap = !response.ok && response.headers.get(REQUEST_OUTCOME_HEADER) === "cap";
+      return response;
+    },
+  });
+  // Pi persists the result after consuming the stream. Keep the verdict on that result before its hook runs.
+  const result = stream.result().then((message) => {
+    if (cap && message.stopReason === "error") refusedByCap.add(message);
+    return message;
+  });
+  stream.result = () => result;
+  return stream;
 }
 
 /**

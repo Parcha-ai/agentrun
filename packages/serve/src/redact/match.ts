@@ -1,4 +1,4 @@
-// The one matcher served text is redacted with (learn/secrets.ts redactSecrets and redactLearned run on it): the secret
+// The one matcher served text is redacted with (redact/secrets.ts redactSecrets and redactLearned run on it): the secret
 // and bank shapes as scanners, the held values' forms found as they stand, and the whole-text check over the views a
 // value can hide in (whitespace gone, NFKC, percent-decoded, folded, a JSON text's strings joined). Shape scans start
 // at known prefixes. A scan of an unbounded run advances past it. A format regex reads only a bounded run of that
@@ -550,7 +550,7 @@ const BEARER_TOKEN: Pick<Shape, "scan"> = {
 };
 
 /** Each name a credential parameter goes by, as written after "?" or "&" and lowered; and each key, lowered, of a held
- *  JSON value whose string is held as itself (learn/secrets.ts heldFields). */
+ *  JSON value whose string is held as itself (redact/secrets.ts heldFields). */
 export const CREDENTIAL_NAMES: ReadonlySet<string> = new Set([
   ...["api", "access", "auth", "id", "refresh", "client"].flatMap((head) => {
     const tail = head === "api" ? "key" : head === "client" ? "secret" : "token";
@@ -782,7 +782,7 @@ export function shapeKinds(text: string, shapes: readonly Shape[]): string[] {
 
 // ---- Held values.
 
-/** What the matcher looks for of a set of held values (learn/secrets.ts derives it of each value and its spellings):
+/** What the matcher looks for of a set of held values (redact/secrets.ts derives it of each value and its spellings):
  *  - `forms`: found as they stand and cut in place (as written, as JSON writes it, squeezed, base64, percent);
  *  - `hexes`: a value's hex, lowered, found in any case and cut in place;
  *  - `folds`: a hex identifier's digits, found in any case with one separator ("-", "_", ":", ".") allowed between any
@@ -908,6 +908,29 @@ const MARKS = /\p{M}+/gu;
  *  value's accents are dropped the same way, so it reads as itself with them or without: more cutting, never less.
  *  SEPARATOR goes too, so no needle holds it (a join's view keeps it, never squeezing it). */
 export const squeeze = (text: string): string => text.replace(IGNORABLE, "").normalize("NFKD").replace(MARKS, "").normalize("NFKC").replace(GONE, "");
+
+/** The longest stretch a view's build squeezes once and reuses (UTF-16 units), and how many it keeps. */
+const SQUEEZE_KEPT_MAX = 16;
+const SQUEEZE_KEPT_COUNT = 4096;
+
+/** squeeze for one view's build: each short stretch squeezed once and its result reused. An ordinary long text with
+ *  non-ASCII characters squeezes the same few stretches (an accented letter, a quote, an emoji) again and again, and
+ *  squeeze normalizes twice per call. A text whose stretches never repeat would only fill the map, so it keeps the
+ *  first SQUEEZE_KEPT_COUNT stretches and squeezes any other each time, as with no map. squeeze is a function of its
+ *  text alone, so the view is the same. The map is the build's own and is gone with it: nothing read is kept past the
+ *  call. */
+function squeezeOnce(): (text: string) => string {
+  const made = new Map<string, string>();
+  return (text) => {
+    if (text.length > SQUEEZE_KEPT_MAX) return squeeze(text);
+    let out = made.get(text);
+    if (out === undefined) {
+      out = squeeze(text);
+      if (made.size < SQUEEZE_KEPT_COUNT) made.set(text, out);
+    }
+    return out;
+  };
+}
 
 /** What a view decodes where its trigger character stands: given the text and that place, the end of what it decoded,
  *  each character it decodes to handed to `unit` with the text it came from; or -1 where nothing there decodes. `name`
@@ -1207,6 +1230,16 @@ const CASED_PREFIXES: ReadonlySet<string> = new Set(["N", "E", "X", "L", "u8"]);
 /** JSON's punctuation between its values. */
 const STRUCTURE = only("{}[],:");
 
+/** Whether a run outside a string can end at `code` (partsOf): a quote, whitespace, JSON's punctuation, or at level 1 a
+ *  "\", which unitAt reads as an escape. */
+const endsRun = (code: number, level: 0 | 1): boolean => code === 0x22 || (level === 1 && code === 0x5c) || isSpace(code) || STRUCTURE(code);
+
+/** Whether each character of `text` is Latin-1 (below U+0100). */
+function latin1(text: string): boolean {
+  for (let k = 0; k < text.length; k++) if (text.charCodeAt(k) > 0xff) return false;
+  return true;
+}
+
 /** The character of a JSON text at `at` (before `to`) as `level` reads it, and where it ends: at level 0 each raw
  *  character is itself; at level 1, the text of a string, an escape is the character it stands for ("\" and one
  *  character, "\u" and four hex digits), so a string written in that string has its quotes as "\"". */
@@ -1294,6 +1327,11 @@ function partsOf(text: string, from: number, to: number, level: 0 | 1, out: Part
       } else if (bare < 0) [bare, lone] = [at, char];
       else lone = lone.length === 1 ? lone + char : "";
       at = end;
+      // The rest of a run no longer an operator, to the next character that could end it, read as unitAt reads it:
+      // each unit is itself, but an escape at level 1, and the quoted join's apostrophes and words are left to the loop.
+      if (bare >= 0 && lone === "" && kind !== "quoted") {
+        for (let code = text.charCodeAt(at); at < to && !endsRun(code, level); code = text.charCodeAt(++at)) scanned.chars++;
+      }
       continue;
     }
     endBare(at);
@@ -1301,7 +1339,18 @@ function partsOf(text: string, from: number, to: number, level: 0 | 1, out: Part
     [string, operators] = [true, []];
     // The string: to its closing quote, each escape (a "\" and the character after it) passed over whole.
     let close = end;
-    while (close < to) {
+    // A string at level 0, where each unit is the character itself: read to its closing quote as the loop below does.
+    if (level === 0 && char === '"') {
+      while (close < to) {
+        const unit = text.charCodeAt(close);
+        scanned.chars++;
+        if (unit === 0x22) break;
+        if (unit === 0x5c && close + 1 < to) {
+          scanned.chars++;
+          close += 2;
+        } else close++;
+      }
+    } else while (close < to) {
       const inner = unitAt(text, close, to, level);
       if (inner.char === char) break;
       if (char === "'" && !main && (inner.char === "\n" || inner.char === "\r")) {
@@ -1428,6 +1477,7 @@ function bothOf(first: Join, second: Join): Join {
  *  covered stretches: where every character comes from inside one cut. With `ends`, the place in `text` after what each
  *  character of the view comes from, in order (shownEnds). */
 function viewOf(text: string, spec: ViewSpec, cuts?: readonly Span[], separates = false, screen?: Screen, ends?: number[], limit = Number.POSITIVE_INFINITY): View {
+  const squeezed = squeezeOnce();
   const out: string[] = [];
   const covered: Span[] = [];
   let length = 0;
@@ -1489,13 +1539,13 @@ function viewOf(text: string, spec: ViewSpec, cuts?: readonly Span[], separates 
     if (!group) return;
     // The stretch squeezed twice: whole, and without its lead.
     scanned.chars += 2 * group.chars.length;
-    const made = squeeze(group.chars);
+    const made = squeezed(group.chars);
     const { lead } = group;
-    const rest = lead ? squeeze(group.chars.slice(lead.char.length)) : "";
+    const rest = lead ? squeezed(group.chars.slice(lead.char.length)) : "";
     // Where nothing composed onto the ASCII character, it comes from itself alone: a value cut in place right before
     // a non-ASCII character is still covered to its last character. A stretch that squeezes to nothing (characters that
     // render as nothing) adds nothing to the view, as whitespace adds nothing.
-    if (lead && made === squeeze(lead.char) + rest) {
+    if (lead && made === squeezed(lead.char) + rest) {
       held = lead;
       flushHeld();
       emit(rest, lead.to, group.to);
@@ -1695,6 +1745,7 @@ function sequenceAt(units: SequenceUnits, intro: number, from: number): { end: n
  *  is not the join's are nothing, and each stretch of non-ASCII characters is squeezed with the ASCII character before
  *  it, whitespace too. */
 function textOf(text: string, spec: ViewSpec, separates: boolean): string | undefined {
+  const squeezed = squeezeOnce();
   // The text read once; what the decoders read and what is squeezed are counted as they are read.
   scanned.chars += text.length;
   const { decoderAt } = spec;
@@ -1712,11 +1763,19 @@ function textOf(text: string, spec: ViewSpec, separates: boolean): string | unde
     if (count > 0) pieces.push(bytes.toString("latin1", 0, count));
     count = 0;
   };
+  // A stretch that squeezes to Latin-1 characters no more than its own (an accented Latin letter squeezes to its ASCII
+  // letter) goes on in `bytes`, which then never holds more than the characters read; any other is a piece of its own.
   const flushGroup = () => {
     scanned.chars += group.length;
-    flushBytes();
-    pieces.push(squeeze(group));
+    const out = squeezed(group);
+    const made = group.length;
     group = "";
+    if (out.length <= made && latin1(out)) {
+      for (let k = 0; k < out.length; k++) bytes[count++] = out.charCodeAt(k);
+      return;
+    }
+    flushBytes();
+    pieces.push(out);
   };
   const read = (code: number) => {
     if (code >= 128) {

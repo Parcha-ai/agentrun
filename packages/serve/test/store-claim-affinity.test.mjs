@@ -10,7 +10,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { queued, storeOn } from "./store-helpers.mjs";
 
-const { KEEP_MS, keptKeyOf, keptTaken, readKept, takeKept, writeKept } = await import("../dist/workspace/computer-kept.js");
+const { KEEP_MS, keptKeyOf, keptTaken, readKept, takeKept } = await import("../dist/workspace/computer-kept.js");
 const { RUNNER_STALE_MS } = await import("../dist/store/index.js");
 
 const RUN = "run-1";
@@ -118,10 +118,10 @@ test("store: the pin ends with the keep or with its runner's refusal: a keep pas
   assert.deepEqual((await store.runs.claimMany("runner-b", 1)).map((one) => one.runner), ["runner-b"], "unpinned: any runner");
 });
 
-test("store: a park's keep keeps its runner and incarnation through writeKept and readKept, and the resume's compare-and-set takes it", async (t) => {
+test("store: a kept row retains its runner and incarnation, and the resume's compare-and-set takes it", async (t) => {
   const { store, clock } = await storeOn(t);
   const row = { provider: "docker", kind: "desktop", id: "a-d1", name: "a-d1", epoch: 2, until: clock.now + KEEP_MS, folder: "bind", runner: "runner-a", incarnation: "inc-a" };
-  await writeKept(store.settings, "run-2", row);
+  await store.settings.put(keptKeyOf("run-2"), row);
   const read = await readKept(store.settings, "run-2");
   assert.deepEqual(read, row, "the row names the runner that holds the machine and its incarnation");
   const taking = await takeKept(store.settings, "run-2", read, 3);

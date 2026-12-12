@@ -1105,10 +1105,14 @@ test("a shim the kernel refuses (prctl failing) is dropped once, said on the run
   const refused = [...shim.slice(0, 3), "999999"];
   const lines = [];
   const { loop } = await childLoopOn(t, [process.execPath, "-e", "setInterval(() => {}, 60000)"], { subreaper: refused, log: (line) => lines.push(line) });
-  const root = await until(() => loop.processes()?.root);
-  assert.ok(root, "the run's process started");
-  const argv = readFileSync(`/proc/${root}/cmdline`, "utf8").split("\0");
-  assert.equal(argv[0], process.execPath, "it is the run's own program, no shim in front of it");
+  // Linux can expose the child PID while exec is still filling its procfs command line.
+  const executable = await until(() => {
+    const root = loop.processes()?.root;
+    if (root === undefined) return undefined;
+    return readFileSync(`/proc/${root}/cmdline`, "utf8").split("\0", 1)[0];
+  });
+  assert.ok(executable, "the run's process published its command line");
+  assert.equal(executable, process.execPath, "it is the run's own program, no shim in front of it");
   assert.equal(lines.filter((line) => /subreaper/.test(line)).length, 1, lines.join("\n"));
   assert.match(lines.find((line) => /subreaper/.test(line)), /failed its probe \(agentrun: the run.s process could not be made its tree.s subreaper/);
 });

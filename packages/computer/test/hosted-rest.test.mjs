@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import test from "node:test";
-import { allPages, httpCode, httpsBase, keyBase, rest } from "../dist/hosted/rest.js";
+import { allPages, httpCode, httpsBase, keyBase, rateResetMs, rest } from "../dist/hosted/rest.js";
 
 const answers = (...replies) => {
 	const calls = [];
@@ -79,7 +79,7 @@ test("httpCode maps a status to one code", () => {
 test("a 409 on a named call (a create by the machine's name) is exists; on any other call it stays invalid", async () => {
 	const conflict = () => answers({ status: 409, body: '{"error":"name taken"}' }).fetch;
 	const named = await client(conflict()).api.call("POST", "https://api.example.test/machines", { json: { name: "computer-0123456789ab" }, named: true });
-	assert.deepEqual(named, { ok: false, error: { code: "exists", message: 'POST /machines: 409 {"error":"name taken"}' } });
+	assert.deepEqual(named, { ok: false, error: { code: "exists", message: 'POST /machines: 409 {"error":"name taken"}', status: 409 } });
 	const unnamed = await client(conflict()).api.call("PATCH", "https://api.example.test/machines/m1", { json: { ttl: 60 } });
 	assert.equal(unnamed.error.code, "invalid");
 });
@@ -94,7 +94,7 @@ test("a call carries the header, a JSON Content-Type, and never follows a redire
 	assert.deepEqual(calls[0].init.headers, { Authorization: "Bearer k", "Content-Type": "application/json" });
 	const bad = answers({ status: 404, body: "no   such\nthing" });
 	const failed = await client(bad.fetch).api.call("GET", "https://api.example.test/y?secret=1");
-	assert.deepEqual(failed, { ok: false, error: { code: "not_found", message: "GET /y: 404 no such thing" } });
+	assert.deepEqual(failed, { ok: false, error: { code: "not_found", message: "GET /y: 404 no such thing", status: 404 } });
 	const redirect = await client(answers(new TypeError("fetch failed", { cause: new Error("unexpected redirect") })).fetch).api.call("GET", "https://api.example.test/z");
 	assert.equal(redirect.error.code, "vendor");
 	assert.match(redirect.error.message, /redirect, which is never followed/);
@@ -129,7 +129,7 @@ test("a real fetch answered 303 is refused unfollowed and marked: the key never 
 
 test("an answer that is not a 2xx keeps its status when its words break off; a 2xx whose body breaks is no answer", async () => {
 	const broken = (status) => async () => new Response(new ReadableStream({ start: (controller) => controller.error(new Error("socket hang up")) }), { status });
-	assert.deepEqual(await client(broken(401)).api.call("GET", "https://api.example.test/a"), { ok: false, error: { code: "denied", message: "GET /a: 401 " } });
+	assert.deepEqual(await client(broken(401)).api.call("GET", "https://api.example.test/a"), { ok: false, error: { code: "denied", message: "GET /a: 401 ", status: 401 } });
 	assert.deepEqual(await client(broken(404)).api.call("GET", "https://api.example.test/a", { accept: () => true }), { ok: true, value: { status: 404, bytes: new Uint8Array() } });
 	assert.deepEqual(await client(broken(200)).api.call("GET", "https://api.example.test/a"), { ok: false, error: { code: "vendor", vendor: "acme", message: "GET /a: socket hang up" } });
 });
@@ -214,7 +214,7 @@ test("accept makes a status a value, and explain gives the vendor's code and wor
 	const { api } = client(fetch);
 	assert.deepEqual(await api.call("GET", "https://api.example.test/a", { accept: (s) => s === 404 }), { ok: true, value: { status: 404, bytes: new TextEncoder().encode("x") } });
 	const own = client(answers({ status: 400, body: "quota hit" }).fetch, { explain: ({ text, what }) => (/quota/.test(text) ? { code: "limit", message: `${what} over quota` } : {}) });
-	assert.deepEqual((await own.api.call("GET", "https://api.example.test/a")).error, { code: "limit", message: "GET /a over quota" });
+	assert.deepEqual((await own.api.call("GET", "https://api.example.test/a")).error, { code: "limit", message: "GET /a over quota", status: 400 });
 });
 
 test("an aborted signal and a timeout are told apart", async () => {
@@ -297,4 +297,96 @@ test("allPages reads every page, refuses a repeated cursor, and refuses a listin
 	assert.equal(long.error.message, "list ran past 3 pages");
 	const cut = await allPages(async () => (n++ === 0 ? { ok: true, value: { items: [1], next: "x" } } : { ok: false, error: { code: "timeout", message: "slow" } }), 5, { vendor: "acme", what: "list" });
 	assert.equal(cut.error.message, "slow");
+});
+
+// A caller reads whether the vendor's own server answered (a 500) or a gateway did for it (a 502) from this field, never
+// from the words, which a vendor's body or a gateway can fill with any status.
+test("a failure that is the vendor's answer carries its HTTP status; one with no answer (a socket, a bound) carries none", async () => {
+	const answered = await client(answers({ status: 500, body: '{"message":"upstream answered 502"}' }).fetch).api.call("POST", "https://api.example.test/sandbox");
+	assert.deepEqual(answered.error, { code: "vendor", vendor: "acme", message: 'POST /sandbox: 500 {"message":"upstream answered 502"}', status: 500 });
+	const gateway = await client(answers({ status: 502, body: "upstream answered 500" }).fetch).api.call("POST", "https://api.example.test/sandbox");
+	assert.equal(gateway.error.status, 502);
+	const dropped = await client(answers(new TypeError("socket hang up")).fetch).api.call("POST", "https://api.example.test/sandbox");
+	assert.equal(Object.hasOwn(dropped.error, "status"), false, JSON.stringify(dropped.error));
+});
+
+test("a rate window (retry.limited): a 429 is sent again past the attempts, each pause its reset or Retry-After with jitter, until the pauses would pass the call's bound; other answers keep the attempts", async () => {
+	const limited = (headers = {}) => async () => new Response("", { status: 429, headers });
+	const sequence = (...replies) => {
+		const calls = [];
+		return { calls, fetch: async (url) => (calls.push(String(url)), replies[Math.min(calls.length - 1, replies.length - 1)]()) };
+	};
+	const ok200 = async () => new Response("{}", { status: 200 });
+	const paced = (fetch, limitedOptions = { resetMs: rateResetMs, jitter: () => 0 }, timeoutMs = 60_000) => {
+		const pauses = [];
+		return { pauses, api: rest({ base: "https://api.example.test", headers: () => ({}), vendor: "acme", fetch, timeoutMs, retry: { attempts: 3, baseMs: 2, pause: async (ms) => void pauses.push(ms), limited: limitedOptions }, explain: ({ status }) => ({ ...(status === 429 ? { rateLimited: true } : {}) }) }) };
+	};
+	// Five 429s, then an answer: past the three attempts, each pause the window's reset.
+	const five = sequence(...Array.from({ length: 5 }, () => limited({ "x-ratelimit-reset": "4" })), ok200);
+	const one = paced(five.fetch);
+	assert.equal((await one.api.call("GET", "https://api.example.test/r", { retry: true })).ok, true);
+	assert.deepEqual(one.pauses, [4_000, 4_000, 4_000, 4_000, 4_000]);
+	// Retry-After longer than the reset wins; jitter is added, the pause never past what is left of the bound.
+	const after = paced(sequence(limited({ "x-ratelimit-reset": "1", "retry-after": "3" }), ok200).fetch, { resetMs: rateResetMs, jitter: (ms) => ms / 10 });
+	await after.api.call("GET", "https://api.example.test/r", { retry: true });
+	assert.deepEqual(after.pauses, [3_300]);
+	// Past the bound: the 429 as it was answered, rateLimited, its words naming the waits.
+	const storm = paced(sequence(limited({ "x-ratelimit-reset": "25" })).fetch);
+	const failed = await storm.api.call("GET", "https://api.example.test/r", { retry: true });
+	assert.deepEqual([failed.ok, failed.error.code, failed.error.status, failed.error.rateLimited], [false, "limit", 429, true]);
+	assert.match(failed.error.message, /still refused after 3 tries and 50 s of waits for its rate limit, the next wait \(25 s\) past the call's bound of 60 s/);
+	assert.deepEqual(storm.pauses, [25_000, 25_000]);
+	// A call not retried is sent once, 429 or not; a 5xx keeps the three attempts.
+	const single = paced(sequence(limited({ "x-ratelimit-reset": "1" })).fetch);
+	assert.equal((await single.api.call("POST", "https://api.example.test/w")).ok, false);
+	assert.deepEqual(single.pauses, []);
+	const down = sequence(async () => new Response("", { status: 503 }));
+	const fives = paced(down.fetch);
+	assert.equal((await fives.api.call("GET", "https://api.example.test/r", { retry: true })).ok, false);
+	assert.equal(down.calls.length, 3);
+	// No rate window: a 429 keeps the attempts, as before.
+	const plain = sequence(limited());
+	const { api } = client(plain.fetch);
+	assert.equal((await api.call("GET", "https://api.example.test/r", { retry: true })).ok, false);
+	assert.equal(plain.calls.length, 3);
+});
+
+test("rateResetMs reads seconds until the reset, or a Unix time in seconds, and nothing else", () => {
+	const of = (value) => rateResetMs(new Headers(value === undefined ? {} : { "x-ratelimit-reset": value }));
+	assert.equal(of("24"), 24_000);
+	assert.equal(of("1.5"), 1_500);
+	assert.equal(of(undefined), undefined);
+	assert.equal(of("soon"), undefined);
+	const at = of(String(Math.floor(Date.now() / 1000) + 10));
+	assert.ok(at > 8_000 && at <= 10_000, String(at));
+	assert.equal(of(String(Math.floor(Date.now() / 1000) - 10)), 0);
+});
+
+test("a rate window's tries share the call's one bound: the time an answer takes counts, and a try after a pause gets only what is left", async () => {
+	// Each 429 takes 150 ms to come; the window resets in 100 ms; the call's bound is 400 ms. By pauses alone the call
+	// would try four times; with the answers' time counted, it stops after the second.
+	const calls = [];
+	const slow = async (url, init) => {
+		calls.push(init.signal);
+		await new Promise((done) => setTimeout(done, 150));
+		return new Response("", { status: 429, headers: { "x-ratelimit-reset": "0.1" } });
+	};
+	const pauses = [];
+	const api = rest({ base: "https://api.example.test", headers: () => ({}), vendor: "acme", fetch: slow, timeoutMs: 400, retry: { attempts: 3, baseMs: 2, pause: async (ms) => void pauses.push(ms), limited: { resetMs: rateResetMs, jitter: () => 0 } } });
+	const failed = await api.call("GET", "https://api.example.test/r", { retry: true });
+	assert.deepEqual([failed.ok, failed.error.status], [false, 429]);
+	assert.equal(calls.length, 2, String(pauses));
+	assert.deepEqual(pauses, [100]);
+	// A try that hangs after a pause is cut at what is left of the bound, not given the whole bound again.
+	let tries = 0;
+	const hangs = async (url, init) => {
+		if (++tries === 1) return new Response("", { status: 429, headers: { "x-ratelimit-reset": "0.2" } });
+		await new Promise((done, fail) => init.signal.addEventListener("abort", () => fail(init.signal.reason), { once: true }));
+	};
+	const real = rest({ base: "https://api.example.test", headers: () => ({}), vendor: "acme", fetch: hangs, timeoutMs: 600, retry: { attempts: 3, baseMs: 2, limited: { resetMs: rateResetMs, jitter: () => 0 } } });
+	const began = Date.now();
+	const cut = await real.call("GET", "https://api.example.test/r", { retry: true });
+	const took = Date.now() - began;
+	assert.equal(cut.ok, false);
+	assert.ok(took < 900, `the call ended within its bound and some slack, not after a second full bound: ${took} ms`);
 });

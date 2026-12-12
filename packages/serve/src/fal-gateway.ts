@@ -48,7 +48,8 @@ import { clip, URL_MAX } from "@parcha/agentrun-web/server";
 import { extensionOf, typeOf } from "./file-types.js";
 import { FAL_PRICES_ENV, FAL_TOOL, falModelIdIssue, falModelsOf, falModelsPriced, falOperatorPrices } from "./fal-gateway-models.js";
 import { ApiError, type InputIssue } from "./errors.js";
-import { falMeter, PRICE_TTL_MS, priceIn, publicMedia } from "./fal-price.js";
+import { FAL_LENGTH_RULES, type FalInputFields, type FalLengthRules } from "./fal-length-rule.js";
+import { falEstimating, falHidden, falMeter, PRICE_TTL_MS, priceIn, publicMedia } from "./fal-price.js";
 import { type GatewayRunKeyReader, gatewayRunKeyOf } from "./gateway-run-key.js";
 import { carriedLedger, paidStep, unbookedRefusal } from "./paid-calls.js";
 import { gatewayBase } from "./provider.js";
@@ -71,11 +72,26 @@ export const FAL_QUEUE_PATH = "/fal-queue";
 export const FAL_PRICING_PATH = "/fal-pricing";
 /** The header a model gateway's answer states what it charged the key for the request in, in USD (LiteLLM's). */
 export const FAL_COST_HEADER = "x-litellm-response-cost";
+/** The header fal states the units it billed a request in (its "billable units"), set by the model's app on its answer
+ *  and replayed on the queue's result read: read there, on the gateway (which passes it on) and direct. A record of fal's
+ *  own figure only: no price and no booking reads it. */
+export const FAL_BILLABLE_UNITS_HEADER = "x-fal-billable-units";
 /** fal's own queue, which a server with no model gateway reaches on its own fal key (FAL_KEY_ENV). */
 export const FAL_QUEUE_DIRECT = "https://queue.fal.run";
 /** fal's pricing API: an endpoint's unit price and unit, the answer fal's MCP server's get_pricing gives. It reads a price
  *  and makes no job. */
 export const FAL_PRICING = "https://api.fal.ai/v1/models/pricing";
+
+/** What a fal job whose price this server can't work out holds on its run's cap on the model gateway, at most, in USD.
+ *  Such a job is sent, not refused: fal's price could not be read, fal states none, or the job's units are not set by its
+ *  input and no worst case bounds them. The gateway prices it when it sends it (fal's price, else the price it keeps for
+ *  the model) and states its charge, which the job is booked at; one it states no charge for is booked at $0, never at
+ *  this hold. The hold only keeps room on the cap while the job runs: $3 covers most single image, audio and short video
+ *  jobs at fal's prices, and a run with less left holds what it has left (FAL_UNPRICED_LEAST_USD). */
+export const FAL_UNPRICED_HOLD_USD = 3;
+/** The least an unpriced job is held at: a run whose cap has less left than FAL_UNPRICED_HOLD_USD holds what it has left,
+ *  and one with less than this is refused for room in the cap's words. */
+export const FAL_UNPRICED_LEAST_USD = 0.01;
 /** The server's own fal key, read only where it names no model gateway: a self-hosted server's own account, as with any
  *  provider. A server that names one (AGENT_MODEL_BASE_URL) never reads it. */
 export const FAL_KEY_ENV = "FAL_KEY";
@@ -94,9 +110,9 @@ export const FAL_ANSWER_LOST = "fal_answer_lost";
 const POLL_MS = [500, 1_000, 1_000, 2_000, 2_000, 3_000, 5_000];
 /** The most output files one job saves. */
 export const FAL_FILES_MAX = 16;
-/** The extensions an output is saved under: images, audio and video alone, whose bytes web_save checks against their type.
- *  Any other output (a JSON file, a 3D model) is answered unsaved with its URL, for web_save to save where the agent says. */
-const SAVED_EXTENSIONS: ReadonlySet<string> = new Set(["png", "jpg", "jpeg", "gif", "webp", "wav", "mp3", "ogg", "mp4", "m4a", "webm"]);
+/** The extensions an output is saved under: images, audio, video and binary glTF 3D models alone, whose bytes web_save
+ *  checks against their type. Any other output (a JSON file) is answered unsaved with its URL. */
+const SAVED_EXTENSIONS: ReadonlySet<string> = new Set(["png", "jpg", "jpeg", "gif", "webp", "wav", "mp3", "ogg", "mp4", "m4a", "webm", "glb"]);
 /** fal's request ids (UUIDs): nothing that could turn a path. */
 const REQUEST_ID = /^[A-Za-z0-9][A-Za-z0-9-]{7,63}$/;
 /** The most of one gateway answer the tool reads, in bytes: a submit's, a status's or a result's. A result names its
@@ -111,14 +127,15 @@ const URL_SHOWN_MAX = 1_000;
 const WORDS_SHOWN_MAX = 500;
 const TYPE_SHOWN_MAX = 100;
 
-/** What one call answers. */
+/** What one call answers. `billable_units`: the units fal billed the job, as its result's answer stated them
+ *  (FAL_BILLABLE_UNITS_HEADER); null where it stated none or none that reads. On an error, only where the result was read. */
 /** One output in the run's folder. `kept`: an earlier collection of the same job saved it there, and it is kept as is. */
 export type FalSaved = { path: string; bytes: number; content_type: string; duration_s?: number; url: string; kept?: true };
 export type FalAnswer =
-  | { ok: true; model: string; request_id: string; usd?: number; files: FalSaved[]; unsaved?: { url: string; refused?: string; error?: string }[]; result: unknown }
+  | { ok: true; model: string; request_id: string; billable_units: number | null; usd?: number; files: FalSaved[]; unsaved?: { url: string; refused?: string; error?: string }[]; result: unknown; sized?: string }
   | { ok: false; model: string; request_id?: string; pending: true; status: string; words: string }
   | { ok: false; model: string; request_id?: string; refused: string }
-  | { ok: false; model: string; request_id?: string; error: string };
+  | { ok: false; model: string; request_id?: string; billable_units?: number | null; error: string };
 
 /** How a server reaches fal (falRouteOf): through its model gateway on each run's own model key, or, with no gateway,
  *  straight to fal's queue on the server's own fal key. */
@@ -143,9 +160,18 @@ export type FalJobDeps = {
   wait?: (ms: number, signal?: AbortSignal) => Promise<void>;
   deadlineMs?: number;
   now?: () => number;
+  /** (tests) fal's OpenAPI readings a job's length rule, an unsized job's default image size and a job's worst case are
+   *  read from; FAL_LENGTH_RULES by default. */
+  lengths?: FalLengthRules;
+  /** The input fields `model`'s submit request takes, as its OpenAPI states them (falInputFieldsOf): a job naming a field
+   *  outside them, or leaving out one they require, is refused unsent. None (tests): no job is checked. */
+  inputs?: (model: string, signal: AbortSignal) => Promise<FalInputFields>;
   /** On the gateway: whether fal's catalog has a model the agent does not list, as one this server can price (falFind).
    *  None: only the agent's models make jobs. */
   find?: (model: string, signal?: AbortSignal) => Promise<{ found: true } | { why: string }>;
+  /** A job whose units can't be worked out from its input is held at its worst case (fal-price.ts worstJob), not
+   *  refused: the server's AGENT_FAL_ESTIMATE (falEstimating). */
+  estimate?: boolean;
 };
 
 /** The model gateway's base at AGENT_MODEL_BASE_URL by the one rule a run's model key goes by (provider.ts gatewayBase:
@@ -187,6 +213,16 @@ export const falNoRunKey = `fal runs through the model gateway at AGENT_MODEL_BA
 
 /** A price as the model reads it: dollars, at most four decimals. */
 const money = (usd: number): string => `$${Number(usd.toFixed(4))}`;
+
+/** What a fal answer's `usd` is: the price this server booked the job at, which a hosted bill can add a margin to. A
+ *  run read it as its own cost before. */
+export const FAL_MARGIN_WORDS = "the run's bill for it can be higher where a margin is added";
+/** `usd` on each route: on the gateway, the charge it stated for the job, else the price the job was held at (the
+ *  operator's price for the model, else fal's list price for its input); on fal's own key, fal's list price. */
+export const falUsdWords = (route: FalRoute): string =>
+  route === "direct"
+    ? `usd: fal's list price for the job's input; ${FAL_MARGIN_WORDS}`
+    : `usd: what the model gateway stated it charged for the job, else the price the job was held at (the operator's price for the model where one is named below, else fal's list price for its input), or 0 for a job whose price could not be worked out when the gateway states no charge for it; ${FAL_MARGIN_WORDS}`;
 
 /** The agent's valid model ids, in its own order (an id that falModelIdIssue refuses left out). */
 function listed(models: FalJobDeps["models"]): string[] {
@@ -384,7 +420,7 @@ const overWords = `larger than ${FAL_ANSWER_MAX_BYTES / (1024 * 1024)} MiB, more
 /** One request on the job's key (the gateway's on the run's key as a bearer, fal's own on the server's key as fal names
  *  it): its status and text, read only to FAL_ANSWER_MAX_BYTES (`over` past that). A redirect is an error, never followed
  *  with the key. */
-async function ask(deps: FalJobDeps, key: string, method: "GET" | "POST", url: string, body?: unknown, ms = FAL_REQUEST_MS): Promise<{ status: number; text: string; over?: true; callId?: string; cost?: number }> {
+async function ask(deps: FalJobDeps, key: string, method: "GET" | "POST", url: string, body?: unknown, ms = FAL_REQUEST_MS): Promise<{ status: number; text: string; over?: true; callId?: string; cost?: number; billableUnits: number | null }> {
   const signal = AbortSignal.any([AbortSignal.timeout(ms), ...(deps.signal ? [deps.signal] : [])]);
   const response = await (deps.fetch ?? fetch)(url, {
     method,
@@ -395,21 +431,23 @@ async function ask(deps: FalJobDeps, key: string, method: "GET" | "POST", url: s
   });
   const callId = callIdOf(response);
   const cost = costOf(response);
+  const billableUnits = billableUnitsOf(response);
   let read: { text: string; over?: true };
   try {
     read = await boundedText(response);
   } catch (error) {
     // The answer's head arrived (its status and any charge it states) and its body was cut: both are kept, so a submit
     // the gateway took and charged is booked at that charge, never at a guess.
-    throw new AnswerCut(error, response.status, cost);
+    throw new AnswerCut(error, response.status, cost, billableUnits);
   }
-  return { status: response.status, ...read, ...(callId ? { callId } : {}), ...(cost === undefined ? {} : { cost }) };
+  return { status: response.status, ...read, ...(callId ? { callId } : {}), ...(cost === undefined ? {} : { cost }), billableUnits };
 }
 
 /** An answer whose status and headers arrived and whose body was cut (a dropped connection, a timeout mid-body): its
- *  `status` and the charge it states (`cost`, FAL_COST_HEADER). */
+ *  `status`, the charge it states (`cost`, FAL_COST_HEADER) and the units fal says it billed (`billableUnits`,
+ *  FAL_BILLABLE_UNITS_HEADER), as a whole answer's are read. */
 class AnswerCut extends Error {
-  constructor(cause: unknown, readonly status: number, readonly cost: number | undefined) {
+  constructor(cause: unknown, readonly status: number, readonly cost: number | undefined, readonly billableUnits: number | null) {
     super(String((cause as Error)?.message ?? cause));
   }
 }
@@ -421,6 +459,15 @@ function costOf(response: Response): number | undefined {
   if (!said || !/^\d+(\.\d+)?([eE][-+]?\d+)?$/.test(said)) return undefined;
   const usd = Number(said);
   return Number.isFinite(usd) && usd >= 0 ? usd : undefined;
+}
+
+/** The units fal says it billed for the request (FAL_BILLABLE_UNITS_HEADER): a plain decimal number, 0 or more and finite,
+ *  as costOf reads a cost. Anything else (none, empty, a word, a sign, past what a number holds) is null. */
+function billableUnitsOf(response: Response): number | null {
+  const said = response.headers.get(FAL_BILLABLE_UNITS_HEADER)?.trim();
+  if (!said || !/^\d+(\.\d+)?([eE][-+]?\d+)?$/.test(said)) return null;
+  const units = Number(said);
+  return Number.isFinite(units) && units >= 0 ? units : null;
 }
 
 /** fal's unit prices read through each gateway (liveQuote), by gateway and endpoint, each kept PRICE_TTL_MS: fal's price
@@ -435,10 +482,11 @@ export const forgetGatewayPrices = (): void => gatewayPrices.clear();
  *  price read from fal's pricing API: direct, on the server's own fal key; on the gateway, through its pricing route
  *  (FAL_PRICING_PATH, fal's API's answer) on the run's own model key, kept PRICE_TTL_MS. Its units are read from the input
  *  (and the length of its input media, read through the job's download guard, where fal bills by that). A job whose price
- *  can't be worked out (an input that leaves its size or length to the model's default, a unit this server can't count,
- *  no price read) is refused: nothing is sent unpriced. Direct, fal's answer states no cost, so the job is booked at it;
+ *  can't be worked out (an input that leaves its length to the model's default, or its size where the model's OpenAPI
+ *  states no default size (falJob names it where it does), a unit this server can't count, no price read) is refused:
+ *  nothing is sent unpriced. Direct, fal's answer states no cost, so the job is booked at it;
  *  on the gateway, the gateway prices the job by the same rules, and its answer states what it charged. */
-async function liveQuote(deps: FalJobDeps, key: string, model: string, input: Record<string, unknown>): Promise<{ holdUsd: number; basis: string } | { refused: string }> {
+async function liveQuote(deps: FalJobDeps, key: string, model: string, input: Record<string, unknown>, estimate = false): Promise<{ holdUsd: number; basis: string } | { refused: string; why: string }> {
   const signal = AbortSignal.any([AbortSignal.timeout(FAL_REQUEST_MS), ...(deps.signal ? [deps.signal] : [])]);
   const gateway = deps.route !== "direct";
   const now = deps.now ?? Date.now;
@@ -453,7 +501,14 @@ async function liveQuote(deps: FalJobDeps, key: string, model: string, input: Re
     try {
       const at = gateway ? `${deps.base}${FAL_PRICING_PATH}` : FAL_PRICING;
       const answer = await ask(deps, key, "GET", `${at}?${new URLSearchParams({ endpoint_id: endpoint })}`);
-      if (answer.over || answer.status < 200 || answer.status >= 300) return { isError: true };
+      // Not a price: the status and the gateway's own words go with it (scrubbed of the key with the refusal), so a job
+      // refused or held for it says why fal's price could not be read.
+      if (answer.over) return { isError: true, content: [{ type: "text", text: `${answer.status}: an answer ${overWords}` }] };
+      if (answer.status < 200 || answer.status >= 300) {
+        // The key out before the clip: a key cut across the clip is a fragment scrub can't match.
+        const said = clip(withoutKey(detailOf(answer.text), key).replace(/\s+/g, " ").trim(), 200);
+        return { isError: true, content: [{ type: "text", text: said ? `${answer.status}: ${said}` : String(answer.status) }] };
+      }
       const body = JSON.parse(answer.text) as unknown;
       const price = gateway ? priceIn(body, endpoint) : undefined;
       if (price && price.unitPrice > 0) {
@@ -471,10 +526,22 @@ async function liveQuote(deps: FalJobDeps, key: string, model: string, input: Re
   // fal, a header state less than it plays. With no guard, none is read and such a job is refused as unpriceable.
   const guard = deps.guard;
   const media = guard ? publicMedia(async () => guard, deps.slots) : undefined;
-  const quote = await falMeter({ ...(media ? { media } : {}), onlyFalMedia: true }).quote("run_model", { endpoint_id: model, input }, pricing, signal);
+  const quote = await falMeter({ ...(media ? { media } : {}), ...(deps.lengths ? { lengths: deps.lengths } : {}), onlyFalMedia: true, estimate }).quote("run_model", { endpoint_id: model, input }, pricing, signal);
   const whose = gateway ? "This run's model key pays for it through the model gateway" : "This server pays fal for it on its own key";
-  if (quote.unpriceable !== undefined) return { refused: scrub(`refused: fal's price for this ${model} job could not be worked out: ${quote.unpriceable}. ${whose}, so it sends no job unpriced. Nothing was sent.`, key) };
+  if (quote.unpriceable !== undefined) return { refused: scrub(`refused: fal's price for this ${model} job could not be worked out: ${quote.unpriceable}. ${whose}, so it sends no job unpriced. Nothing was sent.`, key), why: scrub(quote.unpriceable, key) };
   return { holdUsd: quote.holdUsd, basis: gateway ? `${quote.basis} (fal's pricing API, read through the model gateway), on the run's own model key` : `${quote.basis} (fal's pricing API), on this server's own fal key` };
+}
+
+/** fal's models no job of is sent unpriced, whatever the route: OpenRouter's video routers, billed at whatever model their
+ *  input routes to. */
+const NEVER_UNPRICED: ReadonlySet<string> = new Set(["openrouter/router/video", "openrouter/router/video/enterprise"]);
+
+/** Whether a job of `model` whose price can't be worked out here is sent all the same: only on the model gateway, which
+ *  prices each job it sends and states its charge, with estimates on (AGENT_FAL_ESTIMATE, the switch that turns every
+ *  job not priced from its own input off), and never for a model refused by name (NEVER_UNPRICED; a session endpoint is
+ *  refused before any price is read). */
+function unpricedOn(deps: FalJobDeps, model: string): boolean {
+  return deps.route !== "direct" && deps.estimate === true && !NEVER_UNPRICED.has(model);
 }
 
 /** One fal job (`args`: { model, input } to make one, { model, request_id } to collect one made before), as the tool
@@ -486,6 +553,9 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
   if (given.model === undefined) return { ok: false, model, refused: "refused: name a model to make a job ({ model, input }), or search fal's catalog to find one ({ search }). Nothing was sent." };
   const idIssue = falModelIdIssue(given.model);
   if (idIssue) return { ok: false, model, refused: `refused: ${JSON.stringify(model)} ${idIssue}. Nothing was sent.` };
+  // A session endpoint (fal-price.ts HIDDEN) makes no job, listed, priced by the operator or found: refused by name.
+  const session = falHidden(model);
+  if (session) return { ok: false, model, refused: `refused: ${model} is ${session}. Nothing was sent.` };
   const list = listed(deps.models);
   if (!list.includes(model)) {
     // On the gateway, a model the agent does not list makes a job too where fal's catalog has it as one this server can
@@ -516,22 +586,62 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
   // (liveQuote, below).
   const operator = deps.route === "direct" ? undefined : operatorPrice(deps.prices, model);
   if (typeof operator === "object") return { ok: false, model, refused: operator.refused };
+  // Before any hold or charge: a field the model does not take is dropped by fal unread, and a job missing the input it
+  // needs fails at fal after it is paid for (a reference-to-video job sent image_urls, not reference_image_urls).
+  const fieldIssue = await inputFieldIssue(deps, model, input as Record<string, unknown>);
+  if (fieldIssue) return { ok: false, model, refused: fieldIssue };
 
   const ledger = carriedLedger();
   if (!ledger?.paid) return { ok: false, model, refused: unbookedRefusal(`fal ${model}`) };
   // The operator's price for one job where its list names the model; else fal's list price for this input (liveQuote).
   let hold: number;
   let basis: string;
+  // The input sent: the job's own, or (sizedByDefault) the same with fal's default image_size named.
+  let sent = input as Record<string, unknown>;
+  let sized: string | undefined;
+  // Sent with no price this server could work out (unpricedOn): held at FAL_UNPRICED_HOLD_USD, booked at the gateway's charge.
+  let unpriced = false;
   if (typeof operator === "number") {
     hold = operator;
     basis = `the operator's price for one ${model} job (${FAL_PRICES_ENV}), the model gateway's price for its route`;
   } else {
-    const quoted = await liveQuote(deps, key, model, input as Record<string, unknown>);
-    if ("refused" in quoted) return { ok: false, model, refused: quoted.refused };
-    ({ holdUsd: hold, basis } = quoted);
+    let quoted = await liveQuote(deps, key, model, sent);
+    // A job refused that names no image_size is quoted once more at the size fal renders it at by default, read from the
+    // model's OpenAPI, and sent with that size named: the size priced is the size made. A model billed per megapixel
+    // can't be priced without one, and a model's default is never assumed (they differ by model).
+    if ("refused" in quoted && sent.image_size === undefined) {
+      const byDefault = await sizedByDefault(deps, model, sent);
+      if (byDefault) {
+        const again = await liveQuote(deps, key, model, byDefault.input);
+        if (!("refused" in again)) {
+          sent = byDefault.input;
+          sized = byDefault.words;
+          quoted = { ...again, basis: `${again.basis}; ${byDefault.words}` };
+        }
+      }
+    }
+    // Only a job neither its own input nor fal's default size prices is held at its worst case (the most the model's
+    // OpenAPI lets one job make), where the operator left estimates on: a price its input sets is never replaced by a
+    // bound. A job no worst case bounds either is refused, in words that say why for both.
+    if ("refused" in quoted && deps.estimate === true) quoted = await liveQuote(deps, key, model, sent, true);
+    if ("refused" in quoted) {
+      // On the model gateway, a job whose price can't be worked out here is sent all the same (unpricedOn): the gateway
+      // prices it and states its charge. Direct, on this server's own fal key, with estimates off, or a model refused by
+      // name, it is refused in the pricer's words.
+      if (!unpricedOn(deps, model)) return { ok: false, model, refused: quoted.refused };
+      unpriced = true;
+      hold = FAL_UNPRICED_HOLD_USD;
+      basis = `fal's price for this ${model} job could not be worked out here (${clip(quoted.why, 300)}): held at up to ${money(FAL_UNPRICED_HOLD_USD)} while it runs, and booked at the charge the model gateway states for it, else at $0`;
+    } else {
+      ({ holdUsd: hold, basis } = quoted);
+    }
   }
-  /** What a submit the gateway took is settled at: what its answer says the gateway charged the key, else the hold. */
-  const takenAt = (result: { cost?: number }): number => (deps.route !== "direct" && result.cost !== undefined ? result.cost : hold);
+  /** What a submit the gateway took is settled at: what its answer says the gateway charged the key, else the hold; an
+   *  unpriced job's at $0, never its hold. */
+  const takenAt = (result: { cost?: number }): number => (deps.route !== "direct" && result.cost !== undefined ? result.cost : unpriced ? 0 : hold);
+  /** A charge the step would book at its hold (null) is $0 for an unpriced job: the gateway states no charge, and the
+   *  hold is never booked for a job whose price no one worked out. */
+  const absorbed = (charge: number | null): number | null => (unpriced && charge === null ? 0 : charge);
   let submitted: { status: number; text: string; over?: true; callId?: string; cost?: number; routes: GatewayRoutes };
   try {
     const stepped = await paidStep(
@@ -539,20 +649,20 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
       ledger.call,
       deps.route === "direct"
         ? { name: `fal ${model}`, holdUsd: hold, basis, by: FAL_TOOL, tool: FAL_TOOL }
-        : { name: `fal ${model}`, holdUsd: hold, basis, by: FAL_TOOL, tool: FAL_TOOL, onModelKey: true },
+        : { name: `fal ${model}`, holdUsd: hold, basis, by: FAL_TOOL, tool: FAL_TOOL, onModelKey: true, ...(unpriced ? { least: { usd: FAL_UNPRICED_LEAST_USD, basis } } : {}) },
       // A gateway whose submit route answers 404 has none (one before it): the job is sent once more to its queue route.
       // A 404 makes no job and charges nothing, so the one paid step covers both.
       async () => {
-        const sent = await ask(deps, key, "POST", `${submitOf(deps, "current")}/${model}`, input, FAL_SUBMIT_MS);
-        if (deps.route === "direct" || sent.status !== 404) return { ...sent, routes: "current" as const };
-        return { ...(await ask(deps, key, "POST", `${submitOf(deps, "legacy")}/${model}`, input, FAL_SUBMIT_MS)), routes: "legacy" as const };
+        const answer = await ask(deps, key, "POST", `${submitOf(deps, "current")}/${model}`, sent, FAL_SUBMIT_MS);
+        if (deps.route === "direct" || answer.status !== 404) return { ...answer, routes: "current" as const };
+        return { ...(await ask(deps, key, "POST", `${submitOf(deps, "legacy")}/${model}`, sent, FAL_SUBMIT_MS)), routes: "legacy" as const };
       },
       // Taken: what the gateway says it charged the key (FAL_COST_HEADER), else its price (direct: fal states none).
       // Refused (a 4xx: the gateway's budget or route check, or fal's own check of the input; or the gateway's pricer
       // refusing it before sending, GATEWAY_REFUSED_UNSENT, a 503 included): nothing, as a refused submit makes no job. Any
       // other 408 or 5xx, or an answer lost after it was sent: its hold, since the job may have been made.
       // An answer cut mid-body after its head said the gateway took and charged the job: that charge (FAL_COST_HEADER).
-      (outcome) => ("thrown" in outcome ? (outcome.thrown instanceof AnswerCut && outcome.thrown.status >= 200 && outcome.thrown.status < 300 && deps.route !== "direct" && outcome.thrown.cost !== undefined ? outcome.thrown.cost : null) : outcome.result.status >= 200 && outcome.result.status < 300 ? takenAt(outcome.result) : (outcome.result.status === 408 || outcome.result.status >= 500) && !(deps.route !== "direct" && refusedUnsent(outcome.result.text)) ? null : 0),
+      (outcome) => absorbed("thrown" in outcome ? (outcome.thrown instanceof AnswerCut && outcome.thrown.status >= 200 && outcome.thrown.status < 300 && deps.route !== "direct" && outcome.thrown.cost !== undefined ? outcome.thrown.cost : null) : outcome.result.status >= 200 && outcome.result.status < 300 ? takenAt(outcome.result) : (outcome.result.status === 408 || outcome.result.status >= 500) && !(deps.route !== "direct" && refusedUnsent(outcome.result.text)) ? null : 0),
       ledger.pause,
       ledger.raises,
       ledger.refused,
@@ -561,14 +671,14 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
     submitted = stepped.result;
   } catch (error) {
     const stated = error instanceof AnswerCut && error.status >= 200 && error.status < 300 && deps.route !== "direct" ? error.cost : undefined;
-    const booked = stated === undefined ? "is booked at its price" : `is charged ${money(stated)}, as the gateway's answer stated`;
+    const booked = stated === undefined ? (unpriced ? "is booked at $0, as no price was worked out for it" : "is booked at its price") : `is charged ${money(stated)}, as the gateway's answer stated`;
     return { ok: false, model, error: scrub(`the submit's answer was lost (${String((error as Error)?.message ?? error)}): the job may have been made, and ${booked}; it is not sent again. Call fal again only to make a new job.`, key) };
   }
   if (deps.route !== "direct" && budgetSpent(submitted.status, submitted.text)) return { ok: false, model, refused: `refused: the model gateway refused this run's model key, whose budget is spent: no job was made and nothing was charged. No other key is tried.` };
   if (submitted.status < 200 || submitted.status >= 300) return { ok: false, model, error: scrub(notTaken(deps, key, model, submitted), key) };
   // The gateway sent the job and fal's answer was lost: settled above as taken (the gateway's stated charge, else the
   // hold), and never sent again. No request id came back, so there is nothing to collect.
-  if (deps.route !== "direct" && answerLost(submitted)) return { ok: false, model, error: `the model gateway sent this job to fal, but fal's answer was lost: the job may have run, and it is charged ${money(takenAt(submitted))}. Its result was lost and no request id came back to collect it by, so it is not sent again. Call fal again only to make a new job.` };
+  if (deps.route !== "direct" && answerLost(submitted)) return { ok: false, model, error: `the model gateway sent this job to fal, but fal's answer was lost: the job may have run, and it is charged ${money(takenAt(submitted))} (the price this server booked for it; ${FAL_MARGIN_WORDS}). Its result was lost and no request id came back to collect it by, so it is not sent again. Call fal again only to make a new job.` };
   if (submitted.over) return { ok: false, model, error: `${peer(deps)} took the job (it is charged) but its answer was ${overWords}, so no request id could be read from it to collect the job by.` };
   let id: unknown;
   try {
@@ -577,7 +687,46 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
     id = undefined;
   }
   if (typeof id !== "string" || !REQUEST_ID.test(id)) return { ok: false, model, error: `${peer(deps)} took the job (it is charged) but its answer named no request id to collect it by.` };
-  return collect(deps, key, model, id, takenAt(submitted), submitted.routes);
+  const done = await collect(deps, key, model, id, takenAt(submitted), submitted.routes);
+  return sized && done.ok ? { ...done, sized } : done;
+}
+
+/** The most of the input fields' words a refusal carries. */
+const FIELDS_SHOWN_MAX = 2_000;
+
+/** Why `input` can't make a job of `model`, by the input fields its OpenAPI states (deps.inputs): a field it does not
+ *  take (unless the schema lets an input carry others) or one it requires left out, in words that list its fields. None
+ *  where the input fits, where no reader is wired, and where the schema can't be read: such a job is sent as before. */
+async function inputFieldIssue(deps: FalJobDeps, model: string, input: Record<string, unknown>): Promise<string | undefined> {
+  if (!deps.inputs) return undefined;
+  const signal = AbortSignal.any([AbortSignal.timeout(FAL_REQUEST_MS), ...(deps.signal ? [deps.signal] : [])]);
+  let read: FalInputFields;
+  try {
+    read = await deps.inputs(model, signal);
+  } catch {
+    return undefined;
+  }
+  if ("why" in read || read.fields.length === 0) return undefined;
+  const named = new Set(read.fields.map((field) => field.name));
+  const unknown = read.open ? [] : Object.keys(input).filter((name) => !named.has(name));
+  const missing = read.fields.filter((field) => field.required && (input[field.name] === undefined || input[field.name] === null)).map((field) => field.name);
+  if (!unknown.length && !missing.length) return undefined;
+  const list = (names: string[]) => names.map((name) => JSON.stringify(clip(name, 80))).join(", ");
+  const why = [unknown.length ? `takes no input field ${list(unknown)}` : "", missing.length ? `needs ${list(missing)}, which input leaves out` : ""].filter(Boolean).join(", and ");
+  const fields = read.fields.map((field) => `${field.name}${field.required ? " (required)" : ""}${field.type ? ` ${field.type}` : ""}${field.about ? `: ${field.about}` : ""}`).join("; ");
+  return `refused: ${model} ${why} (its OpenAPI on fal). Its input fields: ${clip(fields, FIELDS_SHOWN_MAX)}. Nothing was sent and nothing was charged: call again with input in these fields.`;
+}
+
+/** `input` with image_size named at the size fal renders `model` at by default, as its OpenAPI states it (sizeFor), and
+ *  words saying so; undefined where no default is read. */
+async function sizedByDefault(deps: FalJobDeps, model: string, input: Record<string, unknown>): Promise<{ input: Record<string, unknown>; words: string } | undefined> {
+  const rules = deps.lengths ?? FAL_LENGTH_RULES;
+  if (!rules.sizeFor) return undefined;
+  const signal = AbortSignal.any([AbortSignal.timeout(FAL_REQUEST_MS), ...(deps.signal ? [deps.signal] : [])]);
+  const reading = await rules.sizeFor(model, signal);
+  if ("why" in reading) return undefined;
+  const named = typeof reading.size === "string" ? reading.size : `${reading.size.width}x${reading.size.height}`;
+  return { input: { ...input, image_size: reading.size }, words: `image_size ${named}, the size fal makes ${model} at by default (its OpenAPI), named in the job since its input named none` };
 }
 
 /** Waits for job `id` of `model`, then saves its outputs: its answer. `usd`: what this call charged for it (none when it
@@ -619,19 +768,23 @@ async function collect(deps: FalJobDeps, key: string, model: string, id: string,
       return { ok: false, model, request_id: id, error: `stopped while it waited: call fal again with { model: "${model}", request_id: "${id}" } to collect it, at no new charge.${charged}` };
     }
   }
-  let answered: { status: number; text: string; over?: true };
+  let answered: { status: number; text: string; over?: true; billableUnits: number | null };
   try {
     answered = await ask(deps, key, "GET", at);
   } catch (error) {
-    return { ok: false, model, request_id: id, error: scrub(`its result could not be read (${String((error as Error)?.message ?? error)}): call fal again with { model, request_id: "${id}" } to collect it, at no new charge.${charged}`, key) };
+    // A result whose head arrived and whose body was cut still says fal's units for the job; one with no answer says none.
+    const billable_units = error instanceof AnswerCut ? error.billableUnits : null;
+    return { ok: false, model, request_id: id, billable_units, error: scrub(`its result could not be read (${String((error as Error)?.message ?? error)}): call fal again with { model, request_id: "${id}" } to collect it, at no new charge.${charged}`, key) };
   }
-  if (answered.status < 200 || answered.status >= 300) return { ok: false, model, request_id: id, error: scrub(`fal answered ${answered.status} for its result: ${answered.over ? `an answer ${overWords}` : detailOf(answered.text)}.${charged}`, key) };
-  if (answered.over) return { ok: false, model, request_id: id, error: `its result is ${overWords}: the job is made and its outputs stay at fal, but this tool cannot read which they are.${charged}` };
+  // fal's units for the job, as its result's answer states them: on the answer whether it reads or not.
+  const billable_units = answered.billableUnits;
+  if (answered.status < 200 || answered.status >= 300) return { ok: false, model, request_id: id, billable_units, error: scrub(`fal answered ${answered.status} for its result: ${answered.over ? `an answer ${overWords}` : detailOf(answered.text)}.${charged}`, key) };
+  if (answered.over) return { ok: false, model, request_id: id, billable_units, error: `its result is ${overWords}: the job is made and its outputs stay at fal, but this tool cannot read which they are.${charged}` };
   let result: unknown;
   try {
     result = JSON.parse(answered.text);
   } catch {
-    return { ok: false, model, request_id: id, error: `its result is not JSON.${charged}` };
+    return { ok: false, model, request_id: id, billable_units, error: `its result is not JSON.${charged}` };
   }
   const files: FalSaved[] = [];
   const unsaved: { url: string; refused?: string; error?: string }[] = [];
@@ -642,7 +795,7 @@ async function collect(deps: FalJobDeps, key: string, model: string, id: string,
     try {
       const extension = extensionFor(file);
       if (!SAVED_EXTENSIONS.has(extension)) {
-        unsaved.push({ url: clip(file.url, URL_SHOWN_MAX), refused: `not saved: fal says it is ${file.content_type ? clip(file.content_type, 80) : `a .${extension} file`}, and fal saves images, audio and video alone; web_save saves it where you say` });
+        unsaved.push({ url: clip(file.url, URL_SHOWN_MAX), refused: `not saved: fal says it is ${file.content_type ? clip(file.content_type, 80) : `a .${extension} file`}, and fal saves images, audio, video and .glb 3D models alone` });
         continue;
       }
       const path = `${MEDIA_DIR}/${stem}-${n + 1}.${extension}`;
@@ -659,7 +812,7 @@ async function collect(deps: FalJobDeps, key: string, model: string, id: string,
       unsaved.push({ url: clip(file.url, URL_SHOWN_MAX), error: clip(`not saved: ${String((error as Error)?.message ?? error)}`, WORDS_SHOWN_MAX) });
     }
   }
-  return { ok: true, model, request_id: id, ...(usd === undefined ? {} : { usd }), files, ...(unsaved.length ? { unsaved } : {}), result: shown(result) };
+  return { ok: true, model, request_id: id, billable_units, ...(usd === undefined ? {} : { usd }), files, ...(unsaved.length ? { unsaved } : {}), result: shown(result) };
 }
 
 /** An answer as the model reads it. */
@@ -719,34 +872,36 @@ export async function falSearch(args: unknown, search: FalSearch | undefined, si
 
 /** What the tool tells the model: the agent's models, on the server's `route` to fal, each with the operator's price of one
  *  job on the gateway where its list (`prices`) names one, else priced at fal's price for its input. */
-export function falDescription(models: FalJobDeps["models"], route: FalRoute = "gateway", prices?: FalJobDeps["prices"]): string {
+export function falDescription(models: FalJobDeps["models"], route: FalRoute = "gateway", prices?: FalJobDeps["prices"], onlyListed = false, estimate = false): string {
   const list = listed(models);
+  // Held to its own models (only_listed), a gateway tool makes jobs as a direct one does: on the listed models alone.
+  const held = route === "direct" || onlyListed;
   const priceOf = (id: string): string => {
     if (route === "direct") return id;
     const usd = operatorPrice(prices, id);
     return typeof usd === "number" ? `${id} (${money(usd)})` : usd ? `${id} (no price on this server: refused)` : `${id} (fal's price for its input)`;
   };
-  const names = list.length ? list.map(priceOf).join(", ") : route === "direct" ? "none: this agent lists no fal models, so every call is refused" : "none listed: search fal's catalog for a model to use";
+  const names = list.length ? list.map(priceOf).join(", ") : held ? "none: this agent lists no fal models, so every call is refused" : "none listed: search fal's catalog for a model to use";
   const how = route === "direct"
     ? "on fal.ai with this server's own fal key: it is priced at fal's list price for its input and counts toward the run's spend as a tool's, so name what fal bills it by in input (image_size and num_images, a duration, ...), and give a job billed by its media's length media on fal.media (a file fal made): a job whose price can't be read from its input is refused unsent"
-    : "through this server's model gateway, on the run's own model key: its price is charged to the run like a model request, at fal's price for its input unless the model's price of one job is named below, so name what fal bills it by in input (image_size and num_images, a duration, ...), and give a job billed by its media's length media on fal.media (a file fal made): a job whose price can't be read from its input is refused unsent";
+    : `through this server's model gateway, on the run's own model key: its price is charged to the run like a model request, at fal's price for its input unless the model's price of one job is named below, so name what fal bills it by in input (image_size and num_images, a duration, ...), and give a job billed by its media's length media on fal.media (a file fal made): ${estimate ? "a job whose units can't be read from its input is held and charged at its worst case, fal's price for the most the model's own input schema lets one job make (its longest duration, its most outputs, its largest size), and its usd says so: name the duration, count and size to pay for what you ask for; a job whose price can't be worked out at all (no schema bounds it, or fal's price could not be read) is still sent: it holds up to ${money(FAL_UNPRICED_HOLD_USD)} on the run while it runs and is charged what the gateway states for it, which its usd says" : "a job whose price can't be read from its input is refused unsent"}`;
   const heading = route === "direct" ? "Models (each job is priced at fal's price for its own input)" : "Models, with the price of one job where this server's operator names one";
-  return `Make one fal job (an image, a video, audio) ${how}. { model, input } submits it, waits for it and saves each output file into the run's folder under ${MEDIA_DIR}/ (the run's Files show and play them): { ok: true, request_id, usd, files: [{ path, bytes, content_type, duration_s?, url }], result } (result: fal's answer). input is the model's own input as fal documents it (prompt, image_url, duration, ...); give input files as public URLs. A job still running after ${FAL_DEADLINE_MS / 60_000} minutes answers { ok: false, pending: true, request_id }: call again with { model, request_id } to collect it at no new charge. A refusal ({ ok: false, refused }) sent nothing and charged nothing. To find a model (a newer one, or one the user names), call { search: "<words>" }, with category (such as text-to-image) and cursor (an answer's next_cursor) where you need them: it lists fal's models this server can price, with no job and no charge. Search before telling the user a model is not available; ${route === "direct" ? "a model found makes a job only once this agent's fal models name it" : "any model a search finds makes a job, priced as the ones below are"}. ${heading}: ${names}.`;
+  return `Make one fal job (an image, a video, audio) ${how}. { model, input } submits it, waits for it and saves each output file into the run's folder under ${MEDIA_DIR}/ (the run's Files show and play them): { ok: true, request_id, usd, files: [{ path, bytes, content_type, duration_s?, url }], result } (${falUsdWords(route)}; result: fal's answer). input is the model's own input as fal documents it, and its field names differ by model (one takes image_url, another image_urls, a reference-to-video model reference_image_urls): a job naming a field the model's OpenAPI does not have, or leaving out one it requires, is refused unsent, at no charge, with the model's fields listed; give input files as public URLs. A job still running after ${FAL_DEADLINE_MS / 60_000} minutes answers { ok: false, pending: true, request_id }: call again with { model, request_id } to collect it at no new charge. A refusal ({ ok: false, refused }) sent nothing and charged nothing. To find a model (a newer one, or one the user names), call { search: "<words>" }, with category (such as text-to-image) and cursor (an answer's next_cursor) where you need them: it lists fal's models this server can price, with no job and no charge. Search before telling the user a model is not available; ${held ? "a model found makes a job only once this agent's fal models name it" : "any model a search finds makes a job, priced as the ones below are"}. ${heading}: ${names}.${onlyListed && route !== "direct" ? " This agent's fal tool makes jobs on only these models." : ""}`;
 }
 
 /** The fal tool on `deps` (falJob), each call's signal its own. */
-export function falTool(deps: () => Promise<Omit<FalJobDeps, "signal">> | Omit<FalJobDeps, "signal">, models: FalJobDeps["models"], route: FalRoute = "gateway", prices?: FalJobDeps["prices"], search?: FalSearch): ToolRegistration<TSchema, JsonValue> {
+export function falTool(deps: () => Promise<Omit<FalJobDeps, "signal">> | Omit<FalJobDeps, "signal">, models: FalJobDeps["models"], route: FalRoute = "gateway", prices?: FalJobDeps["prices"], search?: FalSearch, onlyListed = false, estimate = false): ToolRegistration<TSchema, JsonValue> {
   return defineTool({
     name: FAL_TOOL,
-    description: falDescription(models, route, prices),
+    description: falDescription(models, route, prices, onlyListed, estimate),
     parameters: {
       type: "object",
       additionalProperties: false,
       properties: {
-        model: { type: "string", description: "The fal model id: one this tool lists, or on the model gateway one a search found, e.g. fal-ai/flux/schnell. Required to make or collect a job." },
+        model: { type: "string", description: `The fal model id: one this tool lists${route === "gateway" && !onlyListed ? ", or on the model gateway one a search found" : ""}, e.g. fal-ai/flux/schnell. Required to make or collect a job.` },
         input: { type: "object", description: "The model's input as fal documents it, e.g. {\"prompt\": \"...\"}. Required to make a job." },
         request_id: { type: "string", description: "To collect a job this run made before (an answer's request_id): no new job, no new charge. Leave out to make one." },
-        search: { type: "string", description: "Words to search fal's catalog for (a model's name or id), in place of model: lists the models this server can price, with no job and no charge. Empty lists them all." },
+        search: { type: "string", description: `Words to search fal's catalog for (a model's name or id), in place of model: lists the models this server can price, with no job and no charge${route === "gateway" && !onlyListed ? "" : " (a job is made only on a model this tool lists)"}. Empty lists them all.` },
         category: { type: "string", description: "With search: one fal category, such as text-to-image, image-to-video or text-to-speech." },
         cursor: { type: "string", description: "With search: an earlier search answer's next_cursor, for the page after it." },
       },
@@ -776,12 +931,20 @@ export function falStartWords(env: NodeJS.ProcessEnv): { line: string; level: "w
 }
 
 /** A save's warnings on an agent's fal models (`toolSettings`, its definition's tool_settings), on a server whose `env`
- *  reaches fal as falRouteOf says: prices written beside the ids (the shape before), which are not used; and, on the
- *  gateway, an operator price list (AGENT_FAL_PRICES) that does not read, which refuses every job unsent. Never a
- *  refusal: the save keeps the models as written. */
-export function falSaveWarnings(toolSettings: unknown, env: NodeJS.ProcessEnv): InputIssue[] {
-  const given = (toolSettings as { fal?: { models?: unknown } } | undefined)?.fal?.models;
+ *  reaches fal as falRouteOf says: only_listed with no models listed on an agent that grants fal (`tools`; every agent
+ *  where they are not given), which makes no job; prices written beside the ids
+ *  (the shape before), which are not used; and, on the gateway, an operator price list (AGENT_FAL_PRICES) that does not
+ *  read, which refuses every job unsent. Never a refusal: the save keeps the models as written. */
+export function falSaveWarnings(toolSettings: unknown, env: NodeJS.ProcessEnv, tools?: readonly string[]): InputIssue[] {
+  const fal = (toolSettings as { fal?: { models?: unknown; only_listed?: unknown } } | undefined)?.fal;
+  const given = fal?.models;
   const models = falModelsOf(given);
+  // only_listed with no models, on an agent that grants fal (`tools`, where the caller knows them): the fal tool makes no
+  // job at all, and an export of the agent is blocked (agent-package.ts).
+  if (!models && fal?.only_listed === true && (tools === undefined || tools.includes(FAL_TOOL))) {
+    const held = `definition.tool_settings.${FAL_TOOL}.only_listed`;
+    return [{ field: held, reason: "not_an_option", message: `${held} holds the fal tool to its listed models, and it lists none (definition.tool_settings.${FAL_TOOL}.models): every fal job is refused unsent, and the agent's package can't be exported while it grants fal. List the models, or leave only_listed out.` }];
+  }
   if (!models) return [];
   const field = `definition.tool_settings.${FAL_TOOL}.models`;
   const warnings: InputIssue[] = [];
@@ -801,7 +964,11 @@ export function falSaveWarnings(toolSettings: unknown, env: NodeJS.ProcessEnv): 
  *  operator's prices on the gateway where it sets them (AGENT_FAL_PRICES in `env`), the run's
  *  Workspace and web_save's guard and slots for the outputs. */
 export function falToolOf(host: { env: NodeJS.ProcessEnv; toolSettings?: unknown; saveSlots?: SaveSlots }, work: () => Workspace, guard: () => Promise<Omit<PublicFetchOptions, "maxBytes" | "signal">>): ToolRegistration<TSchema, JsonValue> {
-  const models = falModelsOf((host.toolSettings as { fal?: { models?: unknown } } | undefined)?.fal?.models);
+  const settings = (host.toolSettings as { fal?: { models?: unknown; only_listed?: unknown } } | undefined)?.fal;
+  const models = falModelsOf(settings?.models);
+  // only_listed: the agent's own models alone make jobs, on the gateway too (no catalog lookup of another model), so a
+  // package that promises its runs one cheap model keeps that promise on a hosted server.
+  const onlyListed = settings?.only_listed === true;
   // A server that names no gateway and holds no fal key binds the gateway's route, whose every job is refused unsent.
   const { route, base, key } = falRouteOf(host.env) ?? { route: "gateway" as const, base: undefined, key: undefined };
   // The operator's prices, read where the server is configured: never from the agent (its settings name ids alone).
@@ -811,14 +978,21 @@ export function falToolOf(host: { env: NodeJS.ProcessEnv; toolSettings?: unknown
     const { falModelOptions } = await import("./fal-catalog.js");
     return falModelOptions(params, host.env, signal ? { signal } : {});
   };
-  const find = route === "gateway" ? falFind : undefined;
-  return falTool(async () => ({ route, base, key, models, prices, work: work(), guard: await guard(), ...(find ? { find } : {}), ...(host.saveSlots ? { slots: host.saveSlots } : {}) }), models, route, prices, search);
+  // A job serve can't price from its input is held at its worst case unless the operator turned estimates off.
+  const estimate = falEstimating(host.env);
+  const find = route === "gateway" && !onlyListed ? (model: string, signal?: AbortSignal) => falFind(model, signal, estimate) : undefined;
+  // Each job's input is checked against its model's input fields, read from the OpenAPI the pricer reads and kept with it.
+  const inputs = (model: string, signal: AbortSignal) => FAL_LENGTH_RULES.inputFor!(model, signal);
+  return falTool(async () => ({ route, base, key, models, prices, work: work(), guard: await guard(), estimate, inputs, ...(find ? { find } : {}), ...(host.saveSlots ? { slots: host.saveSlots } : {}) }), models, route, prices, search, onlyListed, estimate);
 }
 
 /** Whether fal's catalog has `model` as one this server can price (fal-catalog.ts falCatalogModel and offerOf, read with
  *  no key and kept as a catalog page is), or why not, in words that complete "<model> is not one of this agent's fal
- *  models, and ...". */
-export async function falFind(model: string, signal?: AbortSignal): Promise<{ found: true } | { why: string }> {
+ *  models, and ...". With `estimate`, any model fal's catalog has: a job its input can't price is held at its worst case, or refused where no schema bounds it. */
+export async function falFind(model: string, signal?: AbortSignal, estimate = false): Promise<{ found: true } | { why: string }> {
+  // A session endpoint (fal-price.ts HIDDEN) is never found, estimates on or off, and no catalog is read for it.
+  const session = falHidden(model);
+  if (session) return { why: `it is ${session}` };
   const { falCatalogModel, offerOf } = await import("./fal-catalog.js");
   let entry: Awaited<ReturnType<typeof falCatalogModel>>;
   try {
@@ -827,6 +1001,6 @@ export async function falFind(model: string, signal?: AbortSignal): Promise<{ fo
     return { why: `fal's catalog could not be read to look it up (${clip(String((error as Error)?.message ?? error), 200)})` };
   }
   if (!entry) return { why: "fal's catalog has no such model" };
-  if (!offerOf(entry)) return { why: "fal's catalog has it, but this server can't price its jobs (a video model whose length no input is known to set, or one whose rate is not decided)" };
+  if (!estimate && !offerOf(entry)) return { why: "fal's catalog has it, but this server can't price its jobs (a video model whose length no input is known to set, or one whose rate is not decided)" };
   return { found: true };
 }

@@ -55,10 +55,19 @@ const RUN = "run-1";
 /** A case's bound, and the cap on a wait for a runner process's own event: caps on waits for events, never a sleep. */
 const CASE_TIMEOUT_MS = 180_000;
 const EVENT_WAIT_MS = 60_000;
+const FENCED_RENEW_WAIT_MS = 15_000;
 /** A cancelled run's summary, as main's cancel ends a run: its state stopped, its summary "cancelled" (runs.ts settle). */
 const CANCELLED = "cancelled";
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+/** A fixture's revival retries only a skipped row. Fenced and every other answer are final. */
+export async function retryBusy<T extends { kind: string }>(attempt: () => Promise<T | undefined>, by: number, { now = Date.now, wait = sleep }: { now?: () => number; wait?: (ms: number) => Promise<unknown> } = {}): Promise<T | undefined> {
+  for (;;) {
+    const answer = await attempt();
+    if (answer?.kind !== "busy" || now() >= by) return answer;
+    await wait(Math.min(10, Math.max(0, by - now())));
+  }
+}
 async function until<T>(check: () => Promise<T | false | undefined | null> | T | false | undefined | null, what: string, ms = 10_000): Promise<T> {
   const deadline = Date.now() + ms;
   for (;;) {
@@ -391,7 +400,7 @@ interface Case {
 }
 
 /** One event of the runner process (child.ts): a claim, a lost claim, a commit's outcome by epoch, and when. */
-export type Seen = { type?: string; at?: number; epoch?: number; name?: string; why?: string; claim?: { epoch: number }; end?: string };
+export type Seen = { type?: string; at?: number; runId?: string; epoch?: number; name?: string; why?: string; kind?: string; claim?: { runId?: string; epoch: number }; end?: string };
 
 /** What the process wrote after it said it stops at the point, in its file's order (each line is appended synchronously),
  *  or everything when it never said so. One millisecond of the clock can hold the loop's last write before the stop and
@@ -399,6 +408,19 @@ export type Seen = { type?: string; at?: number; epoch?: number; name?: string; 
 export function afterStop<T extends { type?: string }>(events: readonly T[]): readonly T[] {
   const stop = events.findIndex((event) => event.type === "stopping");
   return stop < 0 ? events : events.slice(stop + 1);
+}
+
+/** The store can refuse the fixture's revival once a fresh claim has moved the run's epoch. */
+export function assertLaterRenewal(events: readonly Seen[], runId: string, epoch: number, freshClaimWins: boolean): void {
+  const at = events.findIndex((event) => event.type === "later-renew" && event.runId === runId && event.epoch === epoch);
+  const history = JSON.stringify(events);
+  if (!freshClaimWins) {
+    assert.equal(events[at]?.kind, "renewed", `the fixture renews the refused epoch before the fresh claim: ${history}`);
+    return;
+  }
+  assert.equal(events[at]?.kind, "fenced", `the old revival is fenced after a fresh claim: ${history}`);
+  assert.ok(events.slice(0, at).some((event) => event.type === "claimed" && event.claim?.runId === runId && event.claim.epoch > epoch),
+    `a higher epoch of the same run was claimed before the fenced revival: ${history}`);
 }
 
 /**
@@ -555,12 +577,28 @@ const childEnv = () => {
 
 /** As crashThenResume, with the first runner a process of its own that SIGKILLs itself at `point`: nothing it had not
  *  committed survives, as in a real crash. The tools count their runs in a file both processes append to. */
-async function processCrashThenResume(subject: ConformanceSubject, t: { after(fn: () => unknown): void }, tool: ToolName, point: keyof KernelHooks, { stall = false }: { stall?: boolean } = {}) {
+async function processCrashThenResume(subject: ConformanceSubject, t: { after(fn: () => unknown): void }, tool: ToolName, point: keyof KernelHooks, { stall = false, freshClaimWins = false }: { stall?: boolean; freshClaimWins?: boolean } = {}) {
   const w = await world(subject, t);
   const countFile = join(w.dir, "tool-runs");
   const { tools, ran } = suiteTools(countFile);
   const eventsFile = join(w.dir, "runner-process-events.jsonl");
-  const config = { dataDir: w.dir, storeEnv: w.storeEnv, module: subject.process!.module, export: subject.process!.export, tool, point, countFile, eventsFile, clockFile: w.clockFile, ...(stall ? { stopOnce: true } : {}) };
+  const config = {
+    dataDir: w.dir,
+    storeEnv: w.storeEnv,
+    module: subject.process!.module,
+    export: subject.process!.export,
+    tool,
+    point,
+    countFile,
+    eventsFile,
+    clockFile: w.clockFile,
+    ...(freshClaimWins ? { freshClaimWins } : {}),
+    // The stalled case resumes between renews on purpose: its first write reaches the expired lease before a periodic
+    // renew can decide the claim, as a process paused at any point in its renew interval can.
+    // After the stale write is refused, the fixture tries to revive that epoch. The child orders the revival and the
+    // next claim explicitly, so the case can check either store outcome without relying on the poll's timing.
+    ...(stall ? { stopOnce: true, renewEveryMs: STEADY.renewEveryMs, pollMs: 1_000, renewAfterFencedMs: 250, renewAfterFencedWaitMs: FENCED_RENEW_WAIT_MS } : {}),
+  };
   const launch = processLaunch(config, w.storeUrl);
   const child = spawn(process.execPath, launch.args, { env: childEnv(), stdio: ["pipe", "ignore", "pipe"] });
   child.stdin!.end(launch.stdin);
@@ -587,6 +625,30 @@ async function processCrashThenResume(subject: ConformanceSubject, t: { after(fn
     // A write before the stop can share the millisecond in which the case went on. Only consider events after the stop.
     const outcome = (event: Seen) => (event.at ?? 0) >= continuedAt && (event.type === "commit-landed" || event.type === "commit-refused");
     await until(() => child.exitCode !== null || child.signalCode !== null || afterStop(childEvents(eventsFile) as Seen[]).some(outcome), "the old loop writes once it goes on, or the process ends", 15_000);
+    const after = afterStop(childEvents(eventsFile) as Seen[]);
+    const refused = after.find((event) => event.type === "commit-refused" && event.name === "Fenced");
+    assert.ok(refused, `the controlled stale commit is refused by the store fence: ${JSON.stringify(childEvents(eventsFile))}`);
+    assert.ok(refused.epoch !== undefined, "the refused commit names its epoch");
+    const renewed = await until(
+      () => {
+        const events = afterStop(childEvents(eventsFile) as Seen[]);
+        return events.some((event) => event.type === "later-renew" && event.runId === RUN && event.epoch === refused.epoch) && events;
+      },
+      "the fixture tries to revive the refused epoch",
+      FENCED_RENEW_WAIT_MS,
+    );
+    assertLaterRenewal(renewed, RUN, refused.epoch, freshClaimWins);
+    await until(
+      () => afterStop(childEvents(eventsFile) as Seen[]).some((event) => event.type === "claim-lost" || event.type === "released" || event.type === "error" || (event.type === "claimed" && event.claim !== undefined && event.claim.epoch > refused.epoch!)),
+      "the fenced commit records the claim lost",
+      15_000,
+    );
+    const decided = afterStop(childEvents(eventsFile) as Seen[]).find((event) => event.type === "claim-lost" || event.type === "claim-revived" || event.type === "released" || event.type === "error");
+    assert.deepEqual(
+      decided && { type: decided.type, epoch: decided.epoch, why: decided.why },
+      { type: "claim-lost", epoch: refused.epoch, why: "fenced" },
+      `the fenced commit loses its claim before a revival or end: ${JSON.stringify(childEvents(eventsFile))}`,
+    );
     const revivedEpoch = fenceHeld(childEvents(eventsFile) as Seen[], continuedAt);
     if (revivedEpoch !== undefined) {
       const finished = await until(async () => {
@@ -623,6 +685,17 @@ async function processCrashThenResume(subject: ConformanceSubject, t: { after(fn
   resumedOnceByB([...childEvents(eventsFile), ...w.events], row);
   saidTakenOver(await w.servedRows(), "runner-process");
   return { ...(await w.read()), ran, events: childEvents(eventsFile) as { type?: string; at?: number; epoch?: number; name?: string; claim?: { epoch: number } }[], continuedAt };
+}
+
+async function stalledLease(subject: ConformanceSubject, t: Parameters<Case["body"]>[1], freshClaimWins = false): Promise<void> {
+  const { calls, ran, events, continuedAt } = await processCrashThenResume(subject, t, "effect", "beforeIntent", { stall: true, freshClaimWins });
+  // Check the whole history now, after the first outcome checked in the process helper.
+  if (fenceHeld(events, continuedAt) === undefined) {
+    const claims = events.filter((event) => event.type === "claimed").map((event) => event.claim!.epoch);
+    assert.ok(claims.length >= 2 && claims[1]! > claims[0]!, `the process lost its claim and took the run back at a new epoch, with a fresh loop: ${JSON.stringify(events)}`);
+  }
+  assert.equal(ran.effect, 1, "the effect ran once");
+  assert.deepEqual(calls.map((call) => [call.tool, call.status]), [["effect", "done"]]);
 }
 
 const CASES: readonly Case[] = [
@@ -665,16 +738,7 @@ const CASES: readonly Case[] = [
   {
     id: "stalled-past-lease-process",
     title: "a runner process paused past its lease before a tool's intent: a revived claim or a fresh loop runs the tool once",
-    async body(subject, t) {
-      const { calls, ran, events, continuedAt } = await processCrashThenResume(subject, t, "effect", "beforeIntent", { stall: true });
-      // Check the whole history now, after the first outcome checked in the process helper.
-      if (fenceHeld(events, continuedAt) === undefined) {
-        const claims = events.filter((event) => event.type === "claimed").map((event) => event.claim!.epoch);
-        assert.ok(claims.length >= 2 && claims[1]! > claims[0]!, `the process lost its claim and took the run back at a new epoch, with a fresh loop: ${JSON.stringify(events)}`);
-      }
-      assert.equal(ran.effect, 1, "the effect ran once");
-      assert.deepEqual(calls.map((call) => [call.tool, call.status]), [["effect", "done"]]);
-    },
+    body: stalledLease,
   },
   {
     // #1933's read: a task restart re-ran a node's effects (pi's restartLimit masked it). A fault after the effect ran
@@ -1345,7 +1409,7 @@ async function settledRun(w: { run(): Promise<RunRow> }): Promise<RunRow> {
  *  skipped with its reason, never passed. */
 /** Registers the suite's cases for `subject` with `test`. `storeUrl`: the Postgres store every case's world opens (each
  *  in a schema of its own), handed by the caller; without it, the data directory's SQLite store. */
-export function registerHarnessConformance(given: ConformanceSubject, { test, storeUrl }: { test: TestFunction; storeUrl?: string }): void {
+export function registerHarnessConformance(given: ConformanceSubject, { test, storeUrl, freshLeaseClaim = false }: { test: TestFunction; storeUrl?: string; freshLeaseClaim?: boolean }): void {
   // The subject object the cases are handed, which names the store their worlds open.
   const subject: ConformanceSubject = Object.create(given) as ConformanceSubject;
   if (storeUrl) STORE_URLS.set(subject, storeUrl);
@@ -1363,5 +1427,8 @@ export function registerHarnessConformance(given: ConformanceSubject, { test, st
     const onPostgres = storeUrl ? POSTGRES_PENDING[entry.id] : undefined;
     const skip = byFacts ? `${subject.name} does not do this by design: ${byFacts}` : notYet ? `${subject.name} cannot model this yet: ${notYet}` : onPostgres ? `on Postgres, ${onPostgres}` : undefined;
     test(`${subject.name}: ${entry.title}`, { timeout: CASE_TIMEOUT_MS, ...(skip ? { skip } : {}) }, (t) => entry.body(subject, t));
+    if (freshLeaseClaim && entry.id === "stalled-past-lease-process") {
+      test(`${subject.name}: a runner process paused past its lease is fenced after a fresh claim wins`, { timeout: CASE_TIMEOUT_MS, ...(skip ? { skip } : {}) }, (t) => stalledLease(subject, t, true));
+    }
   }
 }

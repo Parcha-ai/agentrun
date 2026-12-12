@@ -30,7 +30,7 @@ export const isFigure = (usd: unknown): usd is number => typeof usd === "number"
  *  it whole (the figure a cut of its answer names): its worst case at all it asks, and the keep-back beside it when one
  *  was asked (with the float's tail judgeModel keeps it with), so at that cap the same request is sent whole and the
  *  keep-back stays free. */
-export type Judged = { heldUsd: number; outputTokensMax?: number; thinkingBudget?: number; stoppedUsd(streamedTokens: number, input?: InputRead): number; uncutUsd?: number };
+export type Judged = { heldUsd: number; outputTokensMax?: number; thinkingBudget?: number; stoppedUsd(streamedTokens: number, input?: InputRead, seenOnly?: boolean): number; uncutUsd?: number };
 
 /** A model request priced: its output asked and least, and its price at an output (price.ts requestPrice): its worst
  *  case, or with a cached prefix (ModelCapRequest.cachedInputTokens) that prefix at the cache-read rate. Every reader of
@@ -84,9 +84,10 @@ function judgeModel(request: ModelCapRequest, { capUsd, spentUsd: spent, heldUsd
   }
   const heldUsd = p.cost(output);
   // A stop counts what streamed and the allowance, with its input: as its answer reported it when it did (its cache read
-  // at the cache-read rate), else its whole input bound uncached. Never past its hold (stoppedUsd).
-  const stoppedPrice = (streamed: number, read?: InputRead) => {
-    const counted = Math.min(output, streamed + STOP_ALLOWANCE_TOKENS);
+  // at the cache-read rate), else its whole input bound uncached. Never past its hold (stoppedUsd). `seenOnly` (a stop
+  // behind a gateway that keeps no record of it, booking.ts): what streamed alone, no allowance.
+  const stoppedPrice = (streamed: number, read?: InputRead, seenOnly?: boolean) => {
+    const counted = Math.min(output, seenOnly === true ? streamed : streamed + STOP_ALLOWANCE_TOKENS);
     if (read === undefined) return p.cost(counted);
     const usd = readInputPrice(price, read, counted, request.feeUsd ?? 0);
     return request.rate === undefined ? usd : usd * request.rate;
@@ -97,7 +98,7 @@ function judgeModel(request: ModelCapRequest, { capUsd, spentUsd: spent, heldUsd
     ...(p.asked === undefined ? {} : { outputTokensMax: output }),
     ...(thinking === undefined ? {} : { thinkingBudget: thinking }),
     ...(p.asked !== undefined && output < p.asked ? { uncutUsd: p.cost(p.asked) + (keepBack ?? 0) } : {}),
-    stoppedUsd: (streamed, read) => Math.min(heldUsd, stoppedPrice(streamed, read)),
+    stoppedUsd: (streamed, read, seenOnly) => Math.min(heldUsd, stoppedPrice(streamed, read, seenOnly)),
   };
 }
 

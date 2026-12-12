@@ -75,7 +75,7 @@ import type { McpPin } from "../mcp-gateway.js";
 import { pinAnnotations, type Recorded, recordedCalls, type ReplayCalls, replayCalls, type Skipped, SKIPPED_WRITE, toolClassOf, toolWord, unmarkedWords } from "../learn/replay-calls.js";
 import { listed } from "../learning-words.js";
 import { isObject, type Json } from "../validate.js";
-import { agentRun, lastOwnRuns, newCompileAttempt, sinceReset, STOP_RESTARTS, stoppedRecord, stopsOf } from "../learn/compile.js";
+import { agentRun, deniedInLaunch, lastOwnRuns, newCompileAttempt, sinceReset, STOP_RESTARTS, stoppedRecord, stopsOf } from "../learn/compile.js";
 import { answerAt, answerValue, type CheckBar, type CheckDisagreement, type CheckKnown, type CheckRecord, type CheckTurns, checkShares, CHECK_TEXT_MAX, championOf, compareAnswers, type Compared, comparedGrade, comparedOf, correctionCounts, gradesOf, knownAnswerText, type PromotionRecord, promotionOf, promotionStartOf, promotionsOf, recordPromotion, servedLastOf, type ReplayLaunch, type ReplayOutcomes, type ReplayScore, replayingOf, sameAnswer, type SkippedTool, skippedToolsOf, valueAtPath } from "../learn/promote.js";
 import { CORRECTIONS_CAP, correctionWords } from "../learn/corrections.js";
 import { check as checkFields, type CheckInput, type CheckTally, type FieldAnswers, jointSaid, KNOWN, READABLE_MIN, tallyOf, unreadWords } from "../learn/field-check.js";
@@ -83,7 +83,7 @@ import { sendCommand } from "./commands.js";
 import { ClaimRefused } from "./loop-contract.js";
 import { LearningMerged, readView, learningOf, writeLearning } from "../learn/rows.js";
 import { type FirstChoice, fits, laidFor, type Promoted, type ReplayOutcome, servedOf, type Serving, workflowDigest, workflowFirstOf } from "./workflow-first.js";
-import { excerptShown } from "../learn/secrets.js";
+import { excerptShown } from "../redact/secrets.js";
 import { dslRefusalOf } from "../learn/workflow-draft.js";
 import type { Shown } from "../learning.js";
 import { workflowsAt } from "./learning-seed.js";
@@ -592,11 +592,9 @@ async function decide(deps: PromotionDeps, workflow: LearnedWorkflow, digest: st
   return startCheck(deps, workflow, digest, from);
 }
 
-/** The loop's numbers (learning-setting.ts) of the run the claim runs: the settings its start asked to learn with (its
- *  launch's `learning.settings`, learning-setting.ts runLearningOf), else its revision's definition's `learning`, each one
- *  left out at its default, and the answer paths its check compares on (its agree_on; none, the whole answer). A read
- *  that fails throws: no check is saved on defaults (a bar with no agree_on would compare the whole answer for the
- *  check's life); the claim's gate leaves the run to its agent and the next claim reads it again (#3182 review). */
+/** Read the loop settings from the run's launch or, if the launch specifies none, its revision. Omitted values use
+ *  their defaults. The `agree_on` setting selects the answer paths to compare. If the read fails, leave the run to its
+ *  agent and retry on a later claim. Saving a check on defaults could make it compare the whole answer for its lifetime. */
 async function loopOfRevision(deps: Pick<PromotionDeps, "store" | "revisionId"> & Partial<Pick<PromotionDeps, "launch">>): Promise<{ readonly loop: CheckLoop; readonly early: boolean }> {
   // With `early`: whether that `learning` drafts before its check (learning-setting.ts draftsEarly).
   const setting = await learningOfRevision(deps, deps.launch);
@@ -671,8 +669,13 @@ async function checkInputs(deps: Pick<PromotionDeps, "store" | "agentId" | "runI
   }
   // Each with its launch; a check for one caller's run reads that caller's runs alone (run-caller.ts): the named and
   // audited ones are read by bare id, so each is held to it here.
-  const own = (await Promise.all(listed.map(async (row) => ({ row, launch: await deps.store.runs.launch(row.id).then((one) => readLaunchBody(one.body), () => undefined) }))))
-    .filter(({ launch }) => !("caller" in of) || launch?.caller === of.caller);
+  // A run whose start denied tools (RunCreate tool_settings) is outside learning (runs-over-store.ts learningStartFor):
+  // lastOwnRuns passes over it, and the named, audited and self runs read by bare id are held to it here, where a replay
+  // would run its caller's input with the tools that caller denied.
+  const own = (await Promise.all(listed.map(async (row) => {
+    const body = await deps.store.runs.launch(row.id).then((one) => one.body, () => undefined);
+    return { row, launch: readLaunchBody(body), denied: deniedInLaunch(body) };
+  }))).filter(({ launch, denied }) => !denied && (!("caller" in of) || launch?.caller === of.caller));
   // A run whose agent answered through this very revision (its learned_workflow call ran it and answered: an unchecked
   // draft the agent may call, toolFlowsFor) holds the draft's own answer, so the draft would agree with itself there: no
   // input, unless its newest grade gives the owner's known answer for what the check compares (trustedGrade). A grade
@@ -1100,7 +1103,7 @@ async function settleCheck(deps: PromotionDeps, workflow: LearnedWorkflow, diges
 /** A check's rows judged field by field (learn/field-check.ts check) on its bar, added to `before` (a connected agent's
  *  turns checked so far): each field of agree_on, else the whole answer (checkInputOf), against its best known answer;
  *  the inputs it did not agree on (not answered alone, or a field wrong), each naming the fields it had wrong, each text
- *  cut of the host's secrets whole, then shortened (learn/secrets.ts excerptShown); and the model that compared, when it
+ *  cut of the host's secrets whole, then shortened (redact/secrets.ts excerptShown); and the model that compared, when it
  *  read any input's answers: the fast model, else the agent's own (`own`). */
 async function judgeRows(deps: Pick<DecideDeps, "shown">, bar: CheckBar, rows: readonly CheckRow[], before: CheckTurns | undefined) {
   const ran = rows.filter((row) => row.outcome !== "skipped_write");

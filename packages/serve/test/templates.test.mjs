@@ -646,6 +646,13 @@ test("a parameter is an input: the inputs' grammar and rule (required unless req
     ["parameters.topic", "missing", "parameters.topic is required"],
     ["parameters.words", "invalid", "parameters.words must be >= 50"],
   ], "a blank declared one is missing, a blank undeclared one is still refused; the rest as a run's input is refused");
+  // A parameter with a default given empty is refused, never filled with its default in silence: left out, it takes the
+  // default. One with no default given empty is still left out (a package may say what blank means).
+  const empty = await api("POST", "/templates/nightly/apply", { parameters: { topic: "payments", words: "" } });
+  assert.equal(empty.status, 422, JSON.stringify(empty.body));
+  assert.deepEqual(empty.body.error.fields.map((f) => [f.field, f.reason, f.message]), [["parameters.words", "too_short", "parameters.words is empty: give it a value, or leave it out to take its default (200)"]]);
+  const left = await api("POST", "/templates/nightly/apply", { parameters: { topic: "payments" }, dry_run: true });
+  assert.equal(left.status, 200, JSON.stringify(left.body));
   for (const [to, said] of [
     ["focus: { type: string, default: x, description: x }", /parameters\.focus is required and has a default: a default is for one that may be left out \(required: false\)/],
     ["focus: { type: integer, required: false, format: cron }", /parameters\.focus\.format is one of uri, email, hostname, date, date-time, uuid, cron, timezone, on a string/],
@@ -1075,12 +1082,11 @@ test("pickComputer takes the first entry this server meets: shell where it has o
   assert.equal(pickComputer({ name: "web-brief", computer: ["shell", "none"], tools: ["read", "web_fetch", "bash"] }, docker).note, null, "bash runs in it");
   assert.equal(pickComputer({ name: "web-brief", computer: ["shell"] }, docker).note, null, "no tools named: it gets the shell's own");
   assert.equal(pickComputer({ name: "web-brief", computer: ["shell"], tools: ["web_search", "web_fetch"] }, exec).note, null, "Archil's exec starts nothing until a command asks");
-  // A runner-only tool (browser) cannot run in a box: where the shell is a sandbox, the list falls to its next entry, in words.
+  // The browser runs beside a box (on the runner, its files through the run's Workspace): a package with it and bash takes
+  // the sandbox, as one with bash alone does, and on Archil's exec too.
   const browsing = pickComputer({ name: "surfer", computer: ["shell", "none"], tools: ["browser", "read", "bash"] }, docker);
-  assert.equal(browsing.entry, "none");
-  assert.deepEqual(browsing.computer, { kind: "none" });
-  assert.match(browsing.note, /The docker sandbox runs browser nowhere, so the agent was made with the template's next choice, no computer/);
-  assert.match(pickComputer({ name: "surfer", computer: ["shell"], tools: ["browser"] }, docker).refused, /needs a shell, and the docker sandbox runs browser nowhere/);
+  assert.deepEqual([browsing.entry, browsing.computer, browsing.dropped, browsing.note], ["shell", { kind: "sandbox", provider: "docker" }, [], null]);
+  assert.equal(pickComputer({ name: "surfer", computer: ["shell"], tools: ["browser"] }, docker).entry, "shell", "the browser alone in a box: taken, its note that no tool runs in it");
   assert.equal(pickComputer({ name: "surfer", computer: ["shell", "none"], tools: ["browser", "read", "bash"] }, exec).entry, "shell", "Archil's exec is no sandbox: the browser runs on the runner beside it");
   // compiled writes the pick: its computer, the tools less those dropped, and no bash policy without bash.
   const reader = readPackage(join(REVIEW));
@@ -1185,6 +1191,21 @@ test("a package names its fal models in tool_policy.fal: apply writes them as fa
   const before = readPackage(falPackage(join(await scratch(t), "fal-images"), { policy: '{ fal: { models: { "fal-ai/flux/schnell": 0, "fal-ai/ideogram/v3": 0.03 } } }' }));
   assert.deepEqual(before.toolPolicy, { fal: { models: ["fal-ai/flux/schnell", "fal-ai/ideogram/v3"] } });
   assert.deepEqual(compiled(before, {}, { mcp: [], defaultTools: [], grants: [] }).agent.definition.tool_settings.fal, { models: ["fal-ai/flux/schnell", "fal-ai/ideogram/v3"] });
+});
+
+test("a package holds its fal tool to its own models with tool_policy.fal.only_listed: apply writes it beside the models", async (t) => {
+  const p = readPackage(falPackage(join(await scratch(t), "fal-images"), { policy: '{ fal: { models: ["fal-ai/flux/schnell"], only_listed: true } }' }));
+  assert.deepEqual(p.toolPolicy, { fal: { models: ["fal-ai/flux/schnell"], only_listed: true } });
+  assert.deepEqual(compiled(p, {}, { mcp: [], defaultTools: [], grants: [] }).agent.definition.tool_settings.fal, { models: ["fal-ai/flux/schnell"], only_listed: true });
+  const refused = async (policy) => {
+    try {
+      readPackage(falPackage(join(await scratch(t), "fal-images"), { policy }));
+    } catch (error) {
+      return error.problems.join("\n");
+    }
+    return "";
+  };
+  assert.match(await refused('{ fal: { models: ["fal-ai/flux/schnell"], only_listed: false } }'), /tool_policy\.fal\.only_listed is true/);
 });
 
 test("a package's fal models are refused where they could not hold: no fal in its tools, a model id that could reach another route, a listing that is not one, or another key", async (t) => {

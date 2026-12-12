@@ -401,12 +401,14 @@ export function ToolCard({ e, readFile, zoom, compact = false, shared = false, s
   const raw = e.output;
   // An answer of false, 0 or "" is an answer: only an absent one is not.
   const answered = raw !== null && raw !== undefined;
-  const out = (raw && typeof raw === "object" ? raw : null) as { pages?: { page: number; image: string }[]; text?: string; error?: { code?: string; message?: string } } | null;
+  const out = (raw && typeof raw === "object" ? raw : null) as { pages?: { page: number; image: string }[]; text?: string; warning?: unknown; error?: { code?: string; message?: string } } | null;
+  // A tool's own warning in its answer (an llm call whose model wrote no text): shown, never only inside the output.
+  const warning = typeof out?.warning === "string" && out.warning.trim() ? out.warning : null;
   const going = !e.endedAt && !["done", "ok", "failed", "stopped"].includes(e.status);
   const failure = e.error ?? (out?.error ? `${out.error.code ? `${out.error.code}: ` : ""}${out.error.message ?? ""}` : null);
   // A cut call (stopped) says why it stopped, muted: the sibling the graph shows failed, else the words the cut left
   // (often the sibling's failure; a tool's own abort says only that it was aborted). A cut code node records only the
-  // bare word "stopped" (runner/code-wasm.ts), which says nothing past the status.
+  // bare word "stopped" (packages/serve/src/runner/code-wasm.ts), which says nothing past the status.
   const stopped = e.status === "stopped";
   const cutBy = !stopped ? null : sibling ? `Stopped when ${sibling} failed.` : failure && failure !== "stopped" ? `Stopped: ${failure}` : null;
   const failed = stopped ? null : failure;
@@ -425,6 +427,7 @@ export function ToolCard({ e, readFile, zoom, compact = false, shared = false, s
           : <div><p className="caps mb-1 text-micro text-muted-foreground">Input</p><Pre value={e.input} small /></div>}
         {failed && <p className="font-mono text-small text-destructive-text">{failed}</p>}
         {cutBy && <p className="font-mono text-small text-muted-foreground">{cutBy}</p>}
+        {warning && !failure && <p className="font-mono text-small text-warning-text" role="status">{warning}</p>}
         {!!out?.pages?.length && (
           <div className="flex flex-wrap gap-3">
             {out.pages.map((p) => shared ? (

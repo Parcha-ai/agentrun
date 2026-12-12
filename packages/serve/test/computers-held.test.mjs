@@ -13,7 +13,7 @@ import { builtImageName, defineProvider, entryOf, PROVIDERS, ROUTE_TABLE } from 
 import { claimSeam, DAY_MS, heldServer, letGoSeen, memoryWalks, tableNow } from "./computers-held-fixture.mjs";
 import { scratch, startRun } from "./support.mjs";
 
-const { attemptBody, attemptId, EXEC_KEEP_MS, HELD_CAP_WORDS, heldComputersRoute, KEY_SPACE, SIZE_FILE, sizeEnv, WALK } = await import("../dist/computers-held.js");
+const { attemptBody, attemptId, EXEC_KEEP_MS, HELD_CAP_WORDS, heldComputersRoute, KEY_SPACE, runOverIn, SIZE_FILE, sizeEnv, WALK } = await import("../dist/computers-held.js");
 const { fauxComputers } = await import("../dist/faux-computers.js");
 const { ApiError } = await import("../dist/errors.js");
 const { registryHere } = await import("../dist/workspace/index.js");
@@ -351,7 +351,9 @@ function fakeRoutes({ script = {}, kind = "desktop", ready = ["faux-desktop", "f
     }
     return answer(200, readOf(runId, run, true));
   };
-  const deps = (timing) => ({ providers, ready: async () => ({ ok: true }), table, now, timing, walks, deleteVolume, runOwner: async (runId) => runs.get(runId)?.owner, ...NO_RUNNER_FACTS, ...(intervals ? { intervals } : {}) });
+  // runOver: the store's own read, no caller's scope (the sweep's): over once its status is terminal.
+  const runOver = async (runId) => (runs.has(runId) ? ["completed", "failed", "cancelled"].includes(readOf(runId, runs.get(runId), false).status) : undefined);
+  const deps = (timing) => ({ providers, ready: async () => ({ ok: true }), table, now, timing, walks, deleteVolume, runOwner: async (runId) => runs.get(runId)?.owner, runOver, ...NO_RUNNER_FACTS, ...(intervals ? { intervals } : {}) });
   const route = (name, request = {}, timing = { pollMs: 5, startMs: 1_000 }) => heldComputersRoute(name, call, deps(timing), { query: new URLSearchParams(), ...request });
   return { calls, bodies, keys, runs, walks, call, route, computerCalls };
 }
@@ -509,7 +511,7 @@ test("GET /computers/providers shows each pick's sizes (range, named sizes, GPUs
   const routes = fakeRoutes({ kind: "sandbox", ready: ["daytona", "e2b", "modal"], providers: async () => PROVIDERS, table: [] });
   const ask = async (query) => (await routes.route("listComputerProviders", { query: new URLSearchParams(query) })).body;
   const plain = Object.fromEntries((await ask({ kind: "sandbox" })).picks.map((one) => [one.provider, one]));
-  assert.deepEqual(plain.modal.sizes.range, { cpus: { least: 0.25, most: 128, whole: false }, memory_gb: { least: 0.125, most: 512, whole: false } });
+  assert.deepEqual(plain.modal.sizes.range, { cpus: { least: 0.25, most: 128, whole: false }, memory_gb: { least: 0.125, most: 336, whole: false } });
   assert.deepEqual(plain.modal.sizes.gpus.find((one) => one.type === "T4"), { type: "T4", max: 8, per_gpu: null }, "Modal's GPU computer: its CPUs and memory the range's");
   assert.deepEqual(plain.daytona.sizes.gpus, [{ type: "H100", max: 1, per_gpu: { cpus: 16, memory_gb: 100, disk_gb: 400 } }]);
   assert.deepEqual(plain.daytona.sizes.types.map((one) => [one.name, one.via, one.cpus, one.memory_gb]), [["daytona-small", "configuration", 1, 1], ["daytona-medium", "configuration", 2, 4], ["daytona-large", "configuration", 4, 8], ["default", "default", 1, 1]]);
@@ -696,6 +698,37 @@ test("a sized start answered 202 (wait: false) gets its size file once: the firs
   assert.deepEqual(sizeRows(), []);
 });
 
+test("a start's sweep never takes another workspace's live computer's rows: a run its caller can't read (404) is judged by the server's own run, not as gone", async () => {
+  let hidden;
+  const routes = fakeRoutes({ script: { modal: [UP] }, kind: "sandbox", ready: ["modal"], providers: async () => PROVIDERS, table: [], fail: ({ method, path }) => (method === "GET" && hidden !== undefined && path === `/runs/${hidden}` ? answer(404, { error: { code: "not_found", message: `no run ${hidden}` } }) : undefined) });
+  const other = (await routes.route("startHeldComputer", { body: { kind: "sandbox" } })).body;
+  // The other workspace's computer, still up: its push's files_hash, a command with no end kept, and its exec gate.
+  const rows = [`computers.push.${other.id}.work`, `computers.exec.${other.id}.p1`, `computers.execgate.${other.id}`];
+  await routes.walks.putIfAbsent(rows[0], { files_hash: "h1" });
+  await routes.walks.putIfAbsent(rows[1], { started_at: 1 });
+  await routes.walks.putIfAbsent(rows[2], { releasing: false, started: [] });
+  // The next start is another workspace's: its scoped read of this run answers 404, as a run it does not own.
+  hidden = other.id;
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  await routes.route("startHeldComputer", { body: { kind: "sandbox", wait: false } }, { pollMs: 5, startMs: 1_000, walkMs: 5 });
+  assert.deepEqual(rows.filter((key) => routes.walks.rows.has(key)), rows, "every row of the live computer stays");
+  // Once its run has ended, the same sweep takes them, whoever's start it is.
+  hidden = undefined;
+  await routes.route("releaseHeldComputer", { id: other.id });
+  hidden = other.id;
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  await routes.route("startHeldComputer", { body: { kind: "sandbox", wait: false } }, { pollMs: 5, startMs: 1_000, walkMs: 5 });
+  assert.deepEqual(rows.filter((key) => routes.walks.rows.has(key)), [], "and go once it has ended");
+});
+
+test("the sweep's runOver reads the store's own state: ended, stopped (a cancel's) and failed are over, a live one is not, and no row is gone", async () => {
+  const states = { e: "ended", s: "stopped", f: "failed", q: "queued", r: "running", p: "parked" };
+  const runOver = runOverIn({ get: async (id) => (states[id] ? { id, state: states[id] } : undefined) });
+  const read = {};
+  for (const id of [...Object.keys(states), "none"]) read[id] = await runOver(id);
+  assert.deepEqual(read, { e: true, s: true, f: true, q: false, r: false, p: false, none: undefined });
+});
+
 test("a held computer's size as its commands' env (sizeEnv): AGENTRUN_CPUS, AGENTRUN_MEMORY_MB (memory_gb in MiB, rounded up), AGENTRUN_DISK_GB and AGENTRUN_SIZE where the size says each; none for no size", () => {
   assert.deepEqual(sizeEnv({ via: "configuration", name: "daytona-medium", cpus: 2, memory_gb: 4, disk_gb: 8 }), { AGENTRUN_CPUS: "2", AGENTRUN_MEMORY_MB: "4096", AGENTRUN_DISK_GB: "8", AGENTRUN_SIZE: "daytona-medium" });
   assert.deepEqual(sizeEnv({ via: "range", cpus: 0.5, memory_gb: 0.3 }), { AGENTRUN_CPUS: "0.5", AGENTRUN_MEMORY_MB: "308" });
@@ -751,6 +784,29 @@ test("a walk keeps the size asked: each next provider gets its own fit of it, an
  *  the reader a run's start resolves its setting with). */
 const NAMED_IMAGES = { AGENTRUN_E2B_TEMPLATE: "my-template", AGENTRUN_DAYTONA_SNAPSHOT: "my-snapshot" };
 const namedHere = async () => (await registryHere({ PROVIDERS }, async (name) => NAMED_IMAGES[name])).PROVIDERS;
+
+test("Daytona desktop discovery and start price the shipped box snapshot's fixed size", async () => {
+  const { recipeHash } = await import("../../computer/box/recipe.mjs");
+  const snapshot = `agentrun-box-${recipeHash()}`;
+  const here = async (image) => (await registryHere({ PROVIDERS }, async (name) => name === "AGENTRUN_DAYTONA_SNAPSHOT" ? image : undefined)).PROVIDERS;
+  const routes = fakeRoutes({ script: { daytona: [UP] }, kind: "desktop", ready: ["daytona"], providers: () => here(snapshot), table: [] });
+  const ask = async (extra = {}) => (await routes.route("listComputerProviders", { query: new URLSearchParams({ kind: "desktop", ...extra }) })).body;
+  const fixed = { via: "default", name: "default", cpus: 2, memory_gb: 4, disk_gb: 10 };
+  assert.deepEqual((await ask()).picks.find((one) => one.provider === "daytona")?.size, fixed);
+  assert.deepEqual((await ask({ image: snapshot, cpus: "2", memory_gb: "4" })).picks.find((one) => one.provider === "daytona")?.size, fixed);
+  assert.equal((await ask({ cpus: "3" })).picks.some((one) => one.provider === "daytona"), false);
+
+  const answer = await routes.route("startHeldComputer", { body: { kind: "desktop", provider: "daytona", needs: { image: snapshot, cpus: 2, memory_gb: 4 } } });
+  assert.equal(answer.status, 201);
+  assert.deepEqual(answer.body.size, fixed);
+  assert.deepEqual(routes.bodies[0].definition.computer, { kind: "desktop", provider: "daytona", image: snapshot }, "a snapshot start sends no mutable size");
+
+  for (const image of [undefined, "agentrun-box-ffffffffffff"]) {
+    const other = fakeRoutes({ kind: "desktop", ready: ["daytona"], providers: () => here(image), table: [] });
+    const listed = await other.route("listComputerProviders", { query: new URLSearchParams({ kind: "desktop" }) });
+    assert.equal(listed.body.picks.find((one) => one.provider === "daytona")?.size, null, "only the configured stock snapshot has a known size");
+  }
+});
 
 test("an image the operator names here (E2B's template, Daytona's snapshot) is offered first, routed by and started, as a run's start takes it", async () => {
   const routes = fakeRoutes({ script: { e2b: [UP], daytona: [UP] }, kind: "sandbox", ready: ["daytona", "e2b", "modal"], providers: namedHere, table: [] });

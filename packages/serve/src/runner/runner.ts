@@ -25,6 +25,7 @@ import { inLogOrder, isCliRecord } from "../store-reads/journal.js";
 import { bookCutRequests } from "./book-cut.js";
 import { type BoundTimer, REAL_TIMER } from "./loop.js";
 import { type Claim, ClaimRefused, closeMayHandBack, endTraceAfter, PlatformEnded, RunProcessDied, RunProcessGone, type Command, type Journal, type Loop, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, recoveriesDone, releaseBoundMs, stopEnd, type StopReason } from "./loop-contract.js";
+import { type ClaimEvent, type ClaimState, initialClaim, move, renewalDue } from "./claim-state.js";
 import { ReadsBusy } from "./big-reads.js";
 import { FrameTooLarge, TurnTooLarge } from "./run-channel.js";
 import type { EndableRun, StartingRun } from "./memory-pressure.js";
@@ -35,11 +36,13 @@ import { Unanswered } from "../store/postgres/connection.js";
 import { isFinalRunState } from "../store/run-states.js";
 import { markStoreFault, storeFault, type StoreFaultKind } from "../store/fault.js";
 import { closedForGood, RUN_SELF_CLOSE_RESUMES, RUN_STORE_FAULT_RESUMES, RunDeaths, storeFailedForGood, storeRefused, turnCount } from "./run-death.js";
-import { clearWaitEnded } from "../browser-wait-ended.js";
+import { clearWaitEnded, waitForBrowserWait } from "../browser-wait-ended.js";
 import { clearBrowserHeld } from "../browser-hold.js";
 import { keptBy, readKept } from "../workspace/computer-kept.js";
 import { causeOfEnd, type FailureCause, isFailureCause } from "./failure-cause.js";
+import { hostedOutcomeFields, outcomeModelPhase, type ModelPhase, type OutcomeFields } from "./outcome-fields.js";
 import { failureOf } from "./failure-of.js";
+import { errorOfRow } from "../run-failure.js";
 import { cutCarriedWrites, headCut, heldRedactor, mustSeed, processSecretRedactor, type Redact, SHOWN_HEAD_CHARS } from "./redact.js";
 import { carriedCutAlready, carriedUse, cutOffLoop } from "./run-cut-pool.js";
 import { type LiveTickerOptions, withLiveTicker } from "./live-ticker.js";
@@ -393,12 +396,12 @@ export interface RunnerMemory {
 export type RunnerEvent =
   | { type: "claimed"; claim: Claim }
   /** A run's start, once: its first claim (from queued). `agent` and `kind` are ids, never a secret. */
-  | { type: "started"; runId: string; agent: string; kind: string }
+  | { type: "started"; runId: string; agent: string; kind: string; hosted?: OutcomeFields }
   /** A run's end, once it is final (ended, stopped, failed): its state and the cost its row holds, exact (null when
    *  unknown or only a bound), and `costAtMostUsd` when what it holds is the most the run can have cost. */
   /** `cause` on a failed run's: the failure's class (failure-cause.ts). Never the run's words: the runner's cut is not
    *  the run's own (run-cut.ts), which its error is served under. */
-  | { type: "ended"; runId: string; agent: string; status: RunState | "cancelled"; costUsd: number | null; costAtMostUsd?: number; cause?: FailureCause }
+  | { type: "ended"; runId: string; agent: string; status: RunState | "cancelled"; costUsd: number | null; costAtMostUsd?: number; cause?: FailureCause; hosted?: OutcomeFields; modelPhase?: ModelPhase; failureCode?: string }
   /** `lateMs`: for a claim lost to its deadline (not-renewed), how late that deadline fired, in ms (0 on time). */
   | { type: "claim-lost"; runId: string; epoch: number; why: "fenced" | "not-renewed"; lateMs?: number }
   /** A claim whose loss deadline fired `lateMs` late (this process was held), kept by the one renew that followed. */
@@ -472,13 +475,17 @@ export interface Runner {
   kill(): void;
 }
 
-/** A claim's fence as its runner keeps it: `lost`, nothing more of the claim is written (loseClaim); `reviving`, the
- *  renewal prompted by a late deadline is pending; `revives`, how many late deadlines started a renewal. The
- *  claim's commits, including a commit refused after a late deadline fires, wait for the revival's answer. */
+/** The journal and runner share one reference to the current snapshot. */
 interface Fence {
-  lost: boolean;
-  reviving?: Promise<void>;
-  revives: number;
+  state: ClaimState;
+}
+
+/** Install the next snapshot before any caller effects. An ignored loss leaves the old one in place. */
+function advance(fence: Fence, event: ClaimEvent): boolean {
+  const next = move(fence.state, event);
+  if (next === fence.state) return false;
+  fence.state = next;
+  return true;
 }
 
 /** The first store fault a claim's journal (fenced) threw, as store/fault.ts judges it: the store's own error, seen where it
@@ -493,7 +500,7 @@ interface Held {
   /** The rows handed on past a blocked row (PASSES_A_BLOCKED_ROW), by id: the cursor stays before the blocked row, so a
    *  later delivery reads them again and must not hand them on twice. */
   passed: Set<number>;
-  claim: Claim;
+  readonly claim: Claim;
   loop: Loop;
   fence: Fence;
   /** The store fault its journal threw, read when its loop ends (storeFaulted). */
@@ -507,24 +514,12 @@ interface Held {
   abort: AbortController;
   /** Rows above this id have not been read for this claim. */
   cursor: number;
-  /** A stop is on its way to the loop, or the loop's start() has returned. */
-  stopping: boolean;
-  /** The first stop asked of the loop: a shutdown's release says the run was drained (run_attempts cut). */
-  stoppedFor?: StopReason["kind"];
   /** A hand-back under way (LoopDeps.handBack): its read of the run's untaken stop rows, then its stop. */
   handingBack?: Promise<void>;
-  /** start() has returned: the run's end (its sweep, flush and release) is under way. A Fenced answer now is no lost claim. */
-  ending: boolean;
   /** Its start threw PlatformEnded (the runner killed its processes for its machine's memory, endable) and its end was
    *  written: `failed` in the cause's words, or `stopped`/`cancelled` for a person's stop or cancel that was waiting.
    *  Unset when it ended on its own terms. */
   platformEnded?: "failed" | "stopped" | "cancelled";
-  /** The write that ends the run has landed (the loop's own end commit, or the runner's end of it): the claim is spent,
-   *  and renewed no more. Until then an ending claim is still renewed, while its end waits (its census, censusMs). */
-  landed: boolean;
-  /** No more of the claim is written: set once the end stops waiting for an in-flight delivery, before its sweep. */
-  sealed: boolean;
-  renewing: boolean;
   /** The claim's first delivery has begun (hold): no delivery before it. A reopened run's claim waits for its earlier hold
    *  to settle before its loop starts, while polls and written rows come due: a loop not started yet cannot take a row
    *  (a run process's host answers { later }, which moves the cursor past it for the whole claim; the adapter loop holds a
@@ -556,8 +551,9 @@ interface Held {
 /** A claim that only ends its run, with no loop (endRetried), or one a batch claimed and its loop has not taken up yet
  *  (claimMore's `waiting`): renewed with the held claims until its end lands, or until it is taken up. A renew's answer
  *  is kept for the one taken up: `renewedAt`, when that renew was asked, and `claim`, the renewed lease; `fenced`, the
- *  claim was lost meanwhile. */
-type EndOnly = { claim: Claim; landed: boolean; renewing: boolean; renewedAt?: number; fenced?: boolean };
+ *  claim was lost meanwhile. `answered`: settles once a renew of it still out has answered, which a batch's hand-off
+ *  waits for, so the hold takes that renew's claim, never the one before it. */
+type EndOnly = { claim: Claim; landed: boolean; renewing: boolean; renewedAt?: number; fenced?: boolean; answered?: Promise<void> };
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
@@ -652,7 +648,8 @@ export function startRunner(options: RunnerOptions): Runner {
       const run = await store.runs.get!(claim.runId);
       if (!run) return;
       const revision = await store.agents!.revision(run.revisionId);
-      emit({ type: "started", runId: claim.runId, agent: run.agentId, kind: revision?.kind ?? "unknown" });
+      const { made: hosted } = await within(hostedOutcomeFields(store, run, revision), 500);
+      emit({ type: "started", runId: claim.runId, agent: run.agentId, kind: revision?.kind ?? "unknown", ...(hosted ? { hosted } : {}) });
     })().catch(() => undefined);
     startLines.set(claim.runId, said);
     // Once said the entry has done its work: a run another runner ends would otherwise leave it here for good.
@@ -661,17 +658,26 @@ export function startRunner(options: RunnerOptions): Runner {
   };
   /** A run's end, said once its row is final: read after the run's release, so a stop that only released it (a shutdown,
    *  a lost claim: the run still running) says nothing. What its earlier claims left goes first (runEnded). */
-  const announceEnd = async (claim: Claim, cause?: FailureCause): Promise<void> => {
+  const announceEnd = async (claim: Claim, cause?: FailureCause, asked?: boolean): Promise<void> => {
     if (!store.runs.get) return;
     try {
       await startLines.get(claim.runId);
       const run = await store.runs.get(claim.runId);
-      if (!run || !isFinalRunState(run.state)) return;
+      if (!run || !isFinalRunState(run.state) || (claim.startedAt !== undefined && run.startedAt !== claim.startedAt)) return;
       await runEnded?.(claim).catch((error: unknown) => emit({ type: "error", runId: claim.runId, step: "run end", message: message(error) }));
       // A failed run's class, as its loop or this runner knew it (internal when neither did, or one a run's process told
       // that is no class).
       const failed = run.state === "failed" ? { cause: isFailureCause(cause) ? cause : ("internal" as const) } : {};
-      emit({ type: "ended", runId: claim.runId, agent: run.agentId, status: endedStatus(run), costUsd: run.costUsd === null || run.costUsd === undefined ? null : Number(run.costUsd.toFixed(6)), ...(typeof run.costAtMostUsd === "number" ? { costAtMostUsd: Number(run.costAtMostUsd.toFixed(6)) } : {}), ...failed });
+      const { made: hosted } = await within(
+        Promise.resolve().then(async () => hostedOutcomeFields(store, run, await store.agents?.revision(run.revisionId))),
+        500,
+      );
+      const dimensions = !hosted ? {} : run.state !== "failed" ? { hosted } : {
+        hosted,
+        failureCode: errorOfRow(run.summary).code,
+        modelPhase: outcomeModelPhase(hosted, asked, claim.from === "queued" && claim.epoch === 1),
+      };
+      emit({ type: "ended", runId: claim.runId, agent: run.agentId, status: endedStatus(run), costUsd: run.costUsd === null || run.costUsd === undefined ? null : Number(run.costUsd.toFixed(6)), ...(typeof run.costAtMostUsd === "number" ? { costAtMostUsd: Number(run.costAtMostUsd.toFixed(6)) } : {}), ...failed, ...dimensions });
     } catch {
       // A line that could not be read is not said; the run's end stands.
     }
@@ -709,12 +715,13 @@ export function startRunner(options: RunnerOptions): Runner {
   };
   /** Whether `held`'s run, whose process is gone, is handed back for this runner's close: the runner closes, or begins
    *  to within RUN_GONE_CLOSE_WAIT_MS, and the claim is neither lost nor killed nor stopped by any stop but the
-   *  shutdown's. If so it is marked stopped for the shutdown, so its release cuts it drain. */
+   *  shutdown's, before the wait or in it (a person's stop that lands then is the run's end, never a resume). If so it is
+   *  marked stopped for the shutdown, so its release cuts it drain. */
   const closesUnder = async (held: Held): Promise<boolean> => {
-    if (killed || held.fence.lost || (held.stopping && held.stoppedFor !== "shutdown")) return false;
-    if (!(await closingWithin(RUN_GONE_CLOSE_WAIT_MS))) return false;
-    held.stopping = true;
-    held.stoppedFor ??= "shutdown";
+    const endsOtherwise = () => killed || held.fence.state.lost || (held.fence.state.stopping && held.fence.state.stoppedFor !== "shutdown");
+    if (endsOtherwise()) return false;
+    if (!(await closingWithin(RUN_GONE_CLOSE_WAIT_MS)) || endsOtherwise()) return false;
+    advance(held.fence, { type: "stop", reason: "shutdown" });
     return true;
   };
   /** close() is letting its held runs go on to their own ends (drainMs): nothing is claimed, commands still reach them. */
@@ -819,7 +826,7 @@ export function startRunner(options: RunnerOptions): Runner {
    *  read could. A store fault its calls throw, a commit's or a read's, is noted in `faults` as it passes, never changed
    *  (FaultSeen): pi fails its Session on a commit's and says so in words of its own, so only here is the store's own
    *  error seen. */
-  const fenced = (journal: Journal, fence: Fence, runId: string, ended: () => void, faults: FaultSeen): Journal => {
+  const fenced = (journal: Journal, fence: Fence, runId: string, ended: () => void, lost: () => void, faults: FaultSeen): Journal => {
     // A commit's fault: the first stands (pi's Session failed on it), over any read's before it. Each is marked with its
     // kind as it passes (markStoreFault), so a run's process, past which its class and cause do not cross, judges it so too.
     const noted = (error: unknown) => {
@@ -887,14 +894,13 @@ export function startRunner(options: RunnerOptions): Runner {
         // pi's commit is async and pi chains on it (group commit, the publish queue): the refusal is a rejected promise,
         // so it fails that commit on the path pi already handles, never a throw out of a caller that is not async.
         return (...args: unknown[]) => {
-          if (fence.lost) return Promise.reject(new ClaimLost(`run ${runId}: this runner lost its claim; the commit is not written`));
+          if (fence.state.lost) return Promise.reject(new ClaimLost(`run ${runId}: this runner lost its claim; the commit is not written`));
           const effect = finalEffect;
           const batches = (Array.isArray(args[0]) ? args[0] : [args[0]]) as unknown[];
           const at = effect === undefined ? -1 : batches.findIndex((batch) => (Array.isArray(batch) ? batch : [batch]).some((write) => Number((write as { value?: { id?: unknown } } | undefined)?.value?.id) === effect));
           const before = ending;
           const carrying = at >= 0 ? finalStaged : undefined;
-          const applied = (async () => {
-            await before?.catch(() => undefined);
+          const applied = (before?.catch(() => undefined) ?? Promise.resolve()).then(async () => {
             if (carrying) {
               const { census: made } = await carrying.census;
               // Staged again only while it is still the final patch staged, with its census beside it.
@@ -902,22 +908,29 @@ export function startRunner(options: RunnerOptions): Runner {
             }
             // A late deadline's renew on its way (revive): the store would refuse the commit on the lease that ran out, so
             // it waits for the renew's answer, and is written under the claim it keeps, or refused with the claim lost.
-            while (fence.reviving) await fence.reviving;
-            if (fence.lost) throw new ClaimLost(`run ${runId}: this runner lost its claim; the commit is not written`);
+            while (fence.state.reviving) await fence.state.reviving;
+            if (fence.state.lost) throw new ClaimLost(`run ${runId}: this runner lost its claim; the commit is not written`);
             const sent = [await carriedOffLoop(args[0]), ...args.slice(1)];
-            const revives = fence.revives;
+            const revives = fence.state.revives;
+            if (carrying) advance(fence, { type: "final-sent", pending: committed });
             try {
               return (await value.apply(target, sent)) as { stored?: number };
             } catch (error) {
               // Refused by the fence (nothing written) with a late deadline's renew sent after this commit was: the process
               // was held while it was on its way, and it reached the store after the lease ran out. The renew's answer
               // decides: written once more under the claim it keeps, or refused with the claim lost.
-              if (!isFenced(error) || fence.revives === revives) throw error;
-              while (fence.reviving) await fence.reviving;
-              if (fence.lost) throw new ClaimLost(`run ${runId}: this runner lost its claim; the commit is not written`);
+              if (!isFenced(error)) throw error;
+              // No revival began after this commit was sent: the refusal itself proves this claim is gone. Record that
+              // in memory now, before the loop can turn the storage refusal into a failed run under a later renewal.
+              if (fence.state.revives === revives) {
+                lost();
+                throw error;
+              }
+              while (fence.state.reviving) await fence.state.reviving;
+              if (fence.state.lost) throw new ClaimLost(`run ${runId}: this runner lost its claim; the commit is not written`);
               return (await value.apply(target, sent)) as { stored?: number };
             }
-          })().then((result) => {
+          }).then((result) => {
             // The store took the run's next step: a read's fault seen before it ended nothing.
             if (faults.seen?.read === true) faults.seen = undefined;
             return result;
@@ -926,12 +939,16 @@ export function startRunner(options: RunnerOptions): Runner {
             throw error;
           });
           if (carrying || before) ending = applied;
-          return applied.then((result) => {
+          const committed = applied.then((result) => {
             if (at >= 0 && at < (result?.stored ?? 0) && finalEffect === effect) {
               finalEffect = undefined;
               ended();
             }
             return result;
+          });
+          if (!carrying) return committed;
+          return committed.finally(() => {
+            advance(fence, { type: "final-answered", pending: committed });
           });
         };
       },
@@ -960,7 +977,8 @@ export function startRunner(options: RunnerOptions): Runner {
    *  with it: a renew goes out at once (revive) before the claim is given up. */
   const deadlineFired = (held: Held, at: number) => {
     const lateMs = Math.max(0, clock.now() - at);
-    if (lateMs <= lateMarginMs || held.fence.lost || held.ending || killed) return loseClaim(held, "not-renewed", lateMs);
+    if (held.fence.state.renewalFenced) return loseClaim(held, "fenced");
+    if (lateMs <= lateMarginMs || held.fence.state.lost || held.fence.state.ending || killed) return loseClaim(held, "not-renewed", lateMs);
     void revive(held, lateMs);
   };
 
@@ -970,11 +988,11 @@ export function startRunner(options: RunnerOptions): Runner {
    *  loses the claim. */
   const revive = async (held: Held, lateMs: number) => {
     let answered!: () => void;
-    held.fence.reviving = new Promise<void>((resolve) => (answered = resolve));
-    held.fence.revives += 1;
+    const pending = new Promise<void>((resolve) => (answered = resolve));
+    advance(held.fence, { type: "revive", pending });
     const windowMs = leaseMs - stopMarginMs;
     const reviveBy = clock.now() + windowMs;
-    const inactive = () => held.fence.lost || held.ending || killed;
+    const inactive = () => held.fence.state.lost || held.fence.state.ending || killed;
     const renew = async () => {
       while (!inactive()) {
         const sentAt = clock.now();
@@ -1007,15 +1025,15 @@ export function startRunner(options: RunnerOptions): Runner {
     // The claim is settled before its waiting commits go on: written under the renewed claim, or refused as lost.
     if (!inactive()) {
       if (renewed !== undefined) {
-        held.claim = renewed.claim;
+        advance(held.fence, { type: "renewed", claim: renewed.claim });
         armDeadline(held, deadlineOf(held.claim, renewed.sentAt));
         emit({ type: "claim-revived", runId: held.claim.runId, epoch: held.claim.epoch, lateMs });
       } else {
-        held.fence.reviving = undefined;
+        advance(held.fence, { type: "revival-done" });
         loseClaim(held, "not-renewed", lateMs);
       }
     }
-    held.fence.reviving = undefined;
+    advance(held.fence, { type: "revival-done" });
     answered();
   };
 
@@ -1025,8 +1043,8 @@ export function startRunner(options: RunnerOptions): Runner {
     // A run that is ending gave its claim up itself (or is about to): a Fenced answer to a call that was in flight then
     // is no lost claim, and its loop has already stopped. A write refused while a late deadline's renew is on its way was
     // refused on the lease that ran out: that renew's answer says whether the claim is lost.
-    if (held.fence.lost || held.ending || killed || (why === "fenced" && held.fence.reviving)) return;
-    held.fence.lost = true;
+    if (killed || (why === "fenced" && held.fence.state.reviving)) return;
+    if (!advance(held.fence, { type: "lose" })) return;
     clock.clearTimeout(held.deadline);
     emit({ type: "claim-lost", runId: held.claim.runId, epoch: held.claim.epoch, why, ...(lateMs === undefined ? {} : { lateMs }) });
     // Its attempt was cut by the lapse, said while this runner is still there (run_attempts); a store it cannot reach
@@ -1039,14 +1057,14 @@ export function startRunner(options: RunnerOptions): Runner {
   const stopLoop = (held: Held, reason: StopReason) => {
     // A person's stop of a run that keeps its computer for its owner ends its agent only: its rows (the owner's calls,
     // the release, a cancel) are still handed on until the computer is let go.
-    if (!held.loop.keepsComputer?.(reason)) held.stopping = true;
-    held.stoppedFor ??= reason.kind;
+    const keeping = held.loop.keepsComputer?.(reason) ?? false;
+    advance(held.fence, { type: "stop", reason: reason.kind, keeping });
     held.loop.stop(reason).catch((error: unknown) => emit({ type: "error", runId: held.claim.runId, step: "stop", message: message(error) }));
   };
 
   /** Held claims renew in batches (store.renewMany). Fenced loses a claim. Busy leaves its lease alone so the
    *  next tick can try it. A store failure is tried at the next renew too. Each run's deadline stops its loop
-   *  if none lands. An ending claim is renewed too, until the write that ends its run lands (Held.landed): its end waits
+   *  if none lands. An ending claim is renewed too, until the write that ends its run lands (ClaimState.landed): its end waits
    *  for the run's census (up to censusMs, longer than a lease), and a claim that ran out meanwhile would have that write
    *  refused (Fenced), the run left unfinished and claimed again. Its renew's answer is not read: an ending claim is never
    *  lost (loseClaim) and has no deadline. So are the claims that only end a run (endRetried), until theirs lands. Once an
@@ -1055,23 +1073,37 @@ export function startRunner(options: RunnerOptions): Runner {
     if (killed) return;
     beat();
     // A claim a late deadline is renewing (revive) waits for that renew's answer.
-    const due = [...runs.values()].filter((held) => !held.renewing && !held.fence.lost && !held.fence.reviving && !held.landed);
+    const due = [...runs.values()].filter((held) => renewalDue(held.fence.state));
     const ends = [...endOnly].filter((only) => !only.renewing && !only.landed);
     if (due.length === 0 && ends.length === 0) return;
-    for (const one of [...due, ...ends]) one.renewing = true;
+    for (const held of due) advance(held.fence, { type: "renewing", active: true });
+    for (const only of ends) only.renewing = true;
+    let answer = () => {};
+    const answered = new Promise<void>((resolve) => (answer = resolve));
+    for (const only of ends) only.answered = answered;
     const sentAt = clock.now();
     try {
       const results = await store.renewMany([...due, ...ends].map((one) => one.claim), { leaseMs });
       results.slice(0, due.length).forEach((result, i) => {
         const held = due[i]!;
         // A late deadline fired while this renew was out (its lease ran out first): its own renew decides (revive).
-        if (held.fence.lost || held.ending || held.fence.reviving || killed) return;
+        if (held.fence.state.lost || held.fence.state.ending || held.fence.state.reviving || killed) return;
         switch (result.kind) {
           case "renewed":
-            held.claim = result;
+            advance(held.fence, { type: "renewed", claim: result });
             armDeadline(held, deadlineOf(held.claim, sentAt));
             break;
-          case "fenced": loseClaim(held, "fenced"); break;
+          case "fenced": {
+            // The store can renew after the final commit lands but before it replies to that commit.
+            // Let the commit confirm its own end first. The claim's existing expiry still applies.
+            const finalCommit = held.fence.state.finalCommit;
+            if (finalCommit) {
+              advance(held.fence, { type: "defer-fence" });
+              const lose = () => loseClaim(held, "fenced");
+              void finalCommit.then(lose, lose);
+            } else loseClaim(held, "fenced");
+            break;
+          }
           case "busy": break;
           default: throw new TypeError(`Unknown lease renewal result ${result satisfies never}`);
         }
@@ -1092,7 +1124,9 @@ export function startRunner(options: RunnerOptions): Runner {
     } catch (error) {
       for (const one of [...due, ...ends]) emit({ type: "error", runId: one.claim.runId, step: "renew", message: message(error) });
     } finally {
-      for (const one of [...due, ...ends]) one.renewing = false;
+      for (const held of due) advance(held.fence, { type: "renewing", active: false });
+      for (const only of ends) only.renewing = false;
+      answer();
     }
   };
   const renewTimer = setInterval(() => void renewAll(), renewEveryMs);
@@ -1102,7 +1136,7 @@ export function startRunner(options: RunnerOptions): Runner {
    *  once the end has sealed the claim, an answer still to come is dropped: nothing written, nothing said. `given`: the
    *  rows the runner's one read of every run found for it (deliverAll), else it reads its own. */
   const deliver = (held: Held, given?: readonly Command[]): Promise<void> => {
-    if (!held.opened || held.delivering || held.stopping || held.ending || held.fence.lost || killed) return Promise.resolve();
+    if (!held.opened || held.delivering || held.fence.state.stopping || held.fence.state.ending || held.fence.state.lost || killed) return Promise.resolve();
     held.delivering = true;
     // Declared before it is assigned: its own finally reads it.
     let delivery: Promise<void> | undefined;
@@ -1115,7 +1149,7 @@ export function startRunner(options: RunnerOptions): Runner {
         // the blocked row, which the next poll delivers again; the error is said once the rows are read.
         let blocked: { error: unknown } | undefined;
         for (const row of rows) {
-          if (held.stopping || held.ending || held.fence.lost || killed) break;
+          if (held.fence.state.stopping || held.fence.state.ending || held.fence.state.lost || killed) break;
           // A row another delivery handed on since the runner's read is not handed on again.
           if (row.id <= held.cursor) continue;
           // The cursor moves past a row only once its delivery went through (handed to the loop, and any refusal written):
@@ -1150,7 +1184,7 @@ export function startRunner(options: RunnerOptions): Runner {
               }
               held.passed.add(row.id);
             } catch (error) {
-              if (isFenced(error) || held.sealed || killed) throw error;
+              if (isFenced(error) || held.fence.state.sealed || killed) throw error;
             }
             continue;
           }
@@ -1158,11 +1192,11 @@ export function startRunner(options: RunnerOptions): Runner {
           try {
             outcome = COMMAND_KINDS.has(row.kind) ? await held.loop.command(row) : { refused: `no command is of kind ${JSON.stringify(row.kind)}` };
           } catch (error) {
-            if (isFenced(error) || held.sealed || killed) throw error;
+            if (isFenced(error) || held.fence.state.sealed || killed) throw error;
             blocked = { error };
             continue;
           }
-          if (held.sealed || killed) return;
+          if (held.fence.state.sealed || killed) return;
           // `taken`: the loop's commit took it. `later`: left untaken for the run's next claim. Only a refusal is written here.
           if ("refused" in outcome) {
             await store.take(held.claim, row.id, "refused", outcome.refused);
@@ -1172,7 +1206,7 @@ export function startRunner(options: RunnerOptions): Runner {
         }
         if (blocked) throw blocked.error;
       } catch (error) {
-        if (held.sealed || killed) return;
+        if (held.fence.state.sealed || killed) return;
         if (isFenced(error)) loseClaim(held, "fenced");
         else emit({ type: "error", runId: held.claim.runId, step: "commands", message: message(error) });
       } finally {
@@ -1194,7 +1228,7 @@ export function startRunner(options: RunnerOptions): Runner {
   const deliverAll = () => {
     if (!delivering()) return;
     void (async () => {
-      const due = [...runs.values()].filter((held) => held.opened && !(held.delivering || held.stopping || held.ending || held.fence.lost));
+      const due = [...runs.values()].filter((held) => held.opened && !(held.delivering || held.fence.state.stopping || held.fence.state.ending || held.fence.state.lost));
       if (due.length === 0) return;
       try {
         const rows = await store.commandsOf(due.map((held) => ({ runId: held.claim.runId, after: held.cursor })));
@@ -1469,7 +1503,7 @@ export function startRunner(options: RunnerOptions): Runner {
     const seen = held.faults.seen;
     const loopThrew = threw && end.state === "failed" && end.error.code === "loop-threw";
     const closedItself = !threw && end.state === "interrupted" && end.died === undefined;
-    if (!seen || killed || held.fence.lost || held.stopping || !(loopThrew || closedItself)) {
+    if (!seen || killed || held.fence.state.lost || held.fence.state.stopping || !(loopThrew || closedItself)) {
       if (end.state !== "interrupted") storeFaults.lived(claim.runId);
       return { end, threw };
     }
@@ -1497,7 +1531,7 @@ export function startRunner(options: RunnerOptions): Runner {
    *  words that say its harness session closed itself that many times. Before, such a run was handed back for ever. */
   const selfClosed = (held: Held, end: LoopEnd, threw: boolean): { end: LoopEnd; threw: boolean } => {
     const { claim } = held;
-    if (threw || end.state !== "interrupted" || end.died !== undefined || held.faultedBack || held.givenBack || killed || held.fence.lost || held.stopping) {
+    if (threw || end.state !== "interrupted" || end.died !== undefined || held.faultedBack || held.givenBack || killed || held.fence.state.lost || held.fence.state.stopping) {
       if (end.state !== "interrupted") selfCloses.lived(claim.runId);
       return { end, threw };
     }
@@ -1510,16 +1544,16 @@ export function startRunner(options: RunnerOptions): Runner {
     return { end: { state: "failed", error: { code: SESSION_CLOSED, message: closedForGood(count, RUN_SELF_CLOSE_RESUMES) } }, threw: true };
   };
 
-  const finish = async (held: Held, end: LoopEnd, threw: boolean) => {
-    // Whether the runner asked the loop to stop before it ended (only stopLoop sets this).
-    const stoppedBefore = held.stopping;
-    held.ending = true;
+  const finish = async (held: Held, end: LoopEnd, threw: boolean, loopClaim: Claim) => {
+    // Whether the runner asked the loop to stop before it ended.
+    const stoppedBefore = held.fence.state.stopping;
+    advance(held.fence, { type: "begin-end" });
     clock.clearTimeout(held.deadline);
     clearTimeout(held.learningTimer);
     const { claim } = held;
     // The runner's own end of the run, once its write lands: the claim is renewed until then (renewAll), no further.
     const landed = () => {
-      held.landed = true;
+      advance(held.fence, { type: "land" });
     };
     // A command still with the loop: its refusal is written before anything of the end, never after the release. A loop
     // that does not answer within endWaitMs has its answer dropped (the claim is sealed first).
@@ -1528,14 +1562,14 @@ export function startRunner(options: RunnerOptions): Runner {
       await Promise.race([held.inFlight, new Promise<void>((resolve) => (waited = setTimeout(resolve, endWaitMs)))]);
       clearTimeout(waited);
     }
-    held.sealed = true;
+    advance(held.fence, { type: "seal" });
     try {
       if (killed) return;
       // A loop that came back with a final end wrote it: its end commit landed, and a write that makes the run final is its
       // release (the store's rule). A renew answered Fenced after that commit is expected, never a lost claim: the end goes
       // on as any end does, made durable (a flush) before the runner says released. Any other lost claim writes nothing.
       const endedItself = !threw && isFinalRunState(end.state);
-      if (held.fence.lost && !endedItself) return;
+      if (held.fence.state.lost && !endedItself) return;
       // A parked run brought back (a raise, an approval) whose loop threw before it could start stays parked: its waking
       // row keeps one more try, and the run is claimable again after a backoff; after the last try that row is refused
       // with why, and a person can raise again or stop it (#1944-5). A claim its spec refuses (ClaimRefused: a handed
@@ -1589,7 +1623,12 @@ export function startRunner(options: RunnerOptions): Runner {
       // with neither a death nor a store fault is a Session that closed itself alone, which the turn's next claim counts
       // (selfClosed).
       const died = end.state === "interrupted" ? end.died : undefined;
-      const cut = end.state !== "interrupted" ? undefined : died !== undefined ? "retry" as const : closedItself ? (held.givenBack ? "drain" as const : "retry" as const) : held.stoppedFor === "shutdown" ? "drain" as const : undefined;
+      const cut = end.state !== "interrupted" ? undefined : died !== undefined ? "retry" as const : closedItself ? (held.givenBack ? "drain" as const : "retry" as const) : held.fence.state.stoppedFor === "shutdown" ? "drain" as const : undefined;
+      if (end.state === "parked") {
+        // Renewal replaces held.claim. The binding registered its queue with the object passed to loop.start.
+        const wait = waitForBrowserWait(loopClaim, releaseBoundMs(cleanupMs, releaseMarginMs));
+        if (wait) await wait;
+      }
       const wakeAt = end.state === "parked" ? parkedWake(held, end.wakeAt) : undefined;
       // A reopen since this end's commit (the run's release) has moved the epoch: this release has nothing left to write.
       await release(claim, {
@@ -1606,12 +1645,12 @@ export function startRunner(options: RunnerOptions): Runner {
         // the turn's store faults (Claim.storeFaults). A death, when there is one, is the cause instead.
         ...(held.faultedBack && died === undefined && end.state === "interrupted" ? { fault: "store" as const } : {}),
       }).catch((error: unknown) => {
-        if (!held.landed || !isFenced(error)) throw error;
+        if (!held.fence.state.landed || !isFenced(error)) throw error;
       });
       emit({ type: "released", runId: claim.runId, epoch: claim.epoch, end: end.state });
       // Left running for another claim: a hand-back, by its cause (this runner's close stopped its loop, or it ended so).
       if (end.state === "interrupted") emit({ type: "handed-back", runId: claim.runId, epoch: claim.epoch, cause: closed && !closedItself ? "drain" : "interrupted" });
-      if (isFinalRunState(end.state)) await announceEnd(claim, end.state === "failed" ? causeOfEnd(end) : undefined);
+      if (isFinalRunState(end.state)) await announceEnd(claim, end.state === "failed" ? causeOfEnd(end) : undefined, held.asked());
     } catch (error) {
       emit({ type: "error", runId: claim.runId, step: isFenced(error) ? "release (fenced)" : "release", message: message(error) });
     } finally {
@@ -1648,7 +1687,7 @@ export function startRunner(options: RunnerOptions): Runner {
       // A stop never waits on a loop that cannot start: the run ends stopped here, its stop row taken, and every other
       // untaken row refused as a stopped run's.
       // One write: the run ends stopped with its stop row taken, or neither (a final run never keeps its stop untaken).
-      if (await endStopped(claim, stop, () => (held.landed = true))) await releaseStopped(claim, stop);
+      if (await endStopped(claim, stop, () => advance(held.fence, { type: "land" }))) await releaseStopped(claim, stop);
       return;
     }
     if (woke) {
@@ -1678,7 +1717,7 @@ export function startRunner(options: RunnerOptions): Runner {
    *  slot: this claim is held and renewed meanwhile, and its loop starts, and its rows are delivered, only once that
    *  hold has settled. */
   const hold = (claim: Claim, sentAt: number, mib = 0, learningDeadline?: number, after?: Promise<void>) => {
-    const fence: Fence = { lost: false, revives: 0 };
+    const fence: Fence = { state: initialClaim(claim) };
     const abort = new AbortController();
     const pastDeadline = learningDeadline === undefined ? undefined : new AbortController();
     let firstDelivered!: () => void;
@@ -1696,15 +1735,15 @@ export function startRunner(options: RunnerOptions): Runner {
     const loop = loopsOf({
       ...(incarnation ? { incarnation } : {}),
       modelAsked: () => void (asked = true),
-      journal: (forClaim) => fenced(store.journal(forClaim), fence, forClaim.runId, () => ending(), faults),
+      journal: (forClaim) => fenced(store.journal(forClaim), fence, forClaim.runId, () => ending(), () => heldNow && loseClaim(heldNow, "fenced"), faults),
       // The claim's own: its journal's lazy commits proven held by the store (Store.flush's claim).
       flush: () => store.flush(claim),
       signal: abort.signal,
       // The claim's own fence (loseClaim), read at the run's end: a shutdown's abort leaves it held while its claim is
       // renewed, and a loss after it still says lost.
-      stillHolds: () => !fence.lost && !killed,
+      stillHolds: () => !fence.state.lost && !killed,
       // Lost while this runner goes on claiming: its next poll may take the run back, and its computer with it.
-      claimLost: () => fence.lost && !closed,
+      claimLost: () => fence.state.lost && !closed,
       ...(pastDeadline ? { pastDeadline: pastDeadline.signal } : {}),
       delivered,
       // A delivery under way first (its rows are the loop's already), then one more read of the run's new rows.
@@ -1720,18 +1759,18 @@ export function startRunner(options: RunnerOptions): Runner {
       // more under the claim it keeps: the row's cursor is past it, so a refusal dropped here is not asked again.
       refuse: async (commandId, reason) => {
         const held = heldNow;
-        if (!held || held.sealed || killed) return;
+        if (!held || held.fence.state.sealed || killed) return;
         for (let tries = 0; ; tries += 1) {
-          while (held.fence.reviving) await held.fence.reviving;
-          if (held.fence.lost || held.sealed || killed) return;
-          const revives = held.fence.revives;
+          while (held.fence.state.reviving) await held.fence.state.reviving;
+          if (held.fence.state.lost || held.fence.state.sealed || killed) return;
+          const revives = held.fence.state.revives;
           try {
             await store.take(held.claim, commandId, "refused", reason);
             break;
           } catch (error) {
-            if (held.sealed || killed) return;
+            if (held.fence.state.sealed || killed) return;
             if (!isFenced(error)) throw error;
-            if (tries > 0 || held.fence.revives === revives) return void loseClaim(held, "fenced");
+            if (tries > 0 || held.fence.state.revives === revives) return void loseClaim(held, "fenced");
           }
         }
         emit({ type: "refused", runId: held.claim.runId, commandId, reason });
@@ -1747,27 +1786,35 @@ export function startRunner(options: RunnerOptions): Runner {
       // back (cut "drain") and its turn resumes on the next claim.
       handBack: () => {
         const now = heldNow;
-        if (!closed || !now || now.ending || now.stopping || now.fence.lost) return now?.handingBack ?? Promise.resolve();
+        if (!closed || !now || now.fence.state.ending || now.fence.state.stopping || now.fence.state.lost) return now?.handingBack ?? Promise.resolve();
         now.handingBack ??= (async () => {
           const end = (await closingEnds([now])).get(now.claim.runId);
-          if (now.ending || now.stopping || now.fence.lost) return;
+          if (now.fence.state.ending || now.fence.state.stopping || now.fence.state.lost) return;
           if (end) {
             now.cursor = Math.max(now.cursor, end.id);
             stopLoop(now, { kind: "command", commandId: end.id, ...(end.kind === "cancel" ? { cancel: true as const } : {}) });
-            if (now.stopping) return;
+            if (now.fence.state.stopping) return;
           }
           stopLoop(now, { kind: "shutdown" });
           now.abort.abort(new Error("the runner is closing"));
         })();
         return now.handingBack;
       },
+      // A loop whose CLI ended with nobody stopping it (a pane's) asks whether this runner's close is why, as a run whose
+      // process is gone does (closesUnder): handed back cut drain if so, else it ends failed as before.
+      closesUnder: async () => (heldNow ? closesUnder(heldNow) : false),
     });
-    const held: Held = { passed: new Set(), claim, loop, fence, faults, abort, cursor: 0, stopping: false, ending: false, landed: false, sealed: false, renewing: false, opened: false, delivering: false, deliverAgain: false, mib, asked: () => asked, ...(learningDeadline !== undefined && pastDeadline ? { learningDeadline, pastDeadline } : {}) };
+    const held: Held = {
+      passed: new Set(),
+      get claim() { return fence.state.claim; },
+      loop, fence, faults, abort, cursor: 0, opened: false, delivering: false, deliverAgain: false,
+      mib, asked: () => asked,
+      ...(learningDeadline !== undefined && pastDeadline ? { learningDeadline, pastDeadline } : {}),
+    };
     heldNow = held;
     // The loop's own end landed: the run is ending from here, its teardown included (no renew, no lost claim).
     ending = () => {
-      held.ending = true;
-      held.landed = true;
+      advance(held.fence, { type: "committed" });
       clock.clearTimeout(held.deadline);
       clearTimeout(held.learningTimer);
     };
@@ -1786,8 +1833,8 @@ export function startRunner(options: RunnerOptions): Runner {
         // folders back from under whoever holds the run now. Its end is a stopped loop's, with nothing written.
         // A runner that holds secrets its redactor cuts none of (each shorter than MIN_SECRET) runs no claim: refused for
         // good, in words (redact.ts mustSeed). A claim's spec checks again once it has opened the claim's own (holdClaimed).
-        if (!(settled && (held.fence.lost || held.stopping || held.abort.signal.aborted || killed))) mustSeed(redact);
-        end = settled && (held.fence.lost || held.stopping || held.abort.signal.aborted || killed) ? { state: "interrupted" } : await loop.start(claim);
+        if (!(settled && (held.fence.state.lost || held.fence.state.stopping || held.abort.signal.aborted || killed))) mustSeed(redact);
+        end = settled && (held.fence.state.lost || held.fence.state.stopping || held.abort.signal.aborted || killed) ? { state: "interrupted" } : await loop.start(claim);
         // Handed back before its harness started, for its host's own cause (no free slot): this runner's give-back.
         if (end.state === "interrupted" && end.unstarted) held.givenBack = true;
         busyInARow.delete(claim.runId);
@@ -1838,7 +1885,7 @@ export function startRunner(options: RunnerOptions): Runner {
       // Held for the repairs' sweep from here until its end's repair is handed over: finish() lets the run go first.
       handing.add(claim.runId);
       try {
-        await finish(held, end, threw);
+        await finish(held, end, threw, claim);
         // An end the loop wrote with its cost or metrics unknown for want of an answer: read again after it, never waited
         // on. The ended row's epoch is the claim's one on (an ending patch moves it, store/sqlite/run-patch.ts): the repair
         // writes only while the row is still that end's.
@@ -1930,7 +1977,7 @@ export function startRunner(options: RunnerOptions): Runner {
 
   /** A hold of a run whose claim this runner still has: not lost, its end not landed. A claim of its run by this runner's
    *  own poll can only be given back. */
-  const liveHold = (held: Held | undefined): boolean => held !== undefined && !held.fence.lost && !held.landed;
+  const liveHold = (held: Held | undefined): boolean => held !== undefined && !held.fence.state.lost && !held.fence.state.landed;
   const claimMore = async () => {
     if (polling || closed || killed) return;
     polling = true;
@@ -2003,6 +2050,8 @@ export function startRunner(options: RunnerOptions): Runner {
         if (only) {
           endOnly.delete(only);
           waiting.delete(claimed);
+          // A renew of it still out answers first: its claim and its time are the ones the hold takes (or it was fenced).
+          if (only.renewing) await only.answered;
         }
         const claim = only?.claim ?? claimed;
         const leaseFrom = only?.renewedAt ?? sentAt;
@@ -2223,14 +2272,14 @@ export function startRunner(options: RunnerOptions): Runner {
    *  learning child's spend on its run's key (learning_work.deadline_at). A cancel not written is tried again at the next
    *  poll (endOverdue); its gate stays shut meanwhile. */
   const cancelOverdue = (held: Held) => {
-    if (held.overdue || held.ending || held.fence.lost) return;
+    if (held.overdue || held.fence.state.ending || held.fence.state.lost) return;
     held.overdue = true;
     held.pastDeadline?.abort();
     emit({ type: "learning-deadline", runId: held.claim.runId });
     if (!store.command) return;
     void sendCommand(store as CommandSink, held.claim.runId, { kind: "cancel", body: {} }).then(
       () => {
-        if (held.sealed || !delivering()) return;
+        if (held.fence.state.sealed || !delivering()) return;
         if (held.delivering) held.deliverAgain = true;
         else void deliver(held);
       },
@@ -2245,7 +2294,7 @@ export function startRunner(options: RunnerOptions): Runner {
   /** Held learning child `held`'s deadline, on the learning clock: cancelOverdue at it, by a timer on its own (re-armed
    *  while the deadline is past a timer's longest wait), so neither waits for a poll. */
   const armLearningDeadline = (held: Held) => {
-    if (held.learningDeadline === undefined || held.ending || held.sealed) return;
+    if (held.learningDeadline === undefined || held.fence.state.ending || held.fence.state.sealed) return;
     const wait = held.learningDeadline - learningClock();
     if (wait <= 0) return cancelOverdue(held);
     // Unref'd: a runner killed with the child held (a crash) leaves nothing that keeps its process up.
@@ -2328,7 +2377,7 @@ export function startRunner(options: RunnerOptions): Runner {
     const read = async (): Promise<Map<string, Command>> => {
       // A delivery in flight finishes first: it may be handing on that same row.
       await Promise.all(going.map((held) => held.inFlight?.catch(() => undefined)));
-      const still = going.filter((held) => !held.stopping && !held.ending && !held.fence.lost);
+      const still = going.filter((held) => !held.fence.state.stopping && !held.fence.state.ending && !held.fence.state.lost);
       if (still.length === 0) return ends;
       const rows = await store.commandsOf(still.map((held) => ({ runId: held.claim.runId, after: held.cursor })));
       const found = new Map<string, Command>();
@@ -2368,10 +2417,10 @@ export function startRunner(options: RunnerOptions): Runner {
   return {
     name,
     ...(incarnation ? { incarnation } : {}),
-    held: () => [...runs.values()].filter((held) => !held.fence.lost && !held.ending).map((held) => held.claim),
+    held: () => [...runs.values()].filter((held) => !held.fence.state.lost && !held.fence.state.ending).map((held) => held.claim),
     endable: () =>
       [...runs.values()]
-        .filter((held) => !held.fence.lost && !held.ending && !held.stopping && held.loop.processes && held.loop.endFor)
+        .filter((held) => !held.fence.state.lost && !held.fence.state.ending && !held.fence.state.stopping && held.loop.processes && held.loop.endFor)
         .map((held) => ({
           runId: held.claim.runId,
           processes: () => held.loop.processes!(),
@@ -2417,7 +2466,7 @@ export function startRunner(options: RunnerOptions): Runner {
       // them), its claims renewed, for up to drainMs from the close's start; a turn in flight then finishes, never cut
       // and paid again on the resume. Whatever is still going at the bound is stopped below, for a shutdown, where it can
       // resume.
-      const going = [...runs.values()].filter((held) => !held.fence.lost && !held.ending);
+      const going = [...runs.values()].filter((held) => !held.fence.state.lost && !held.fence.state.ending);
       const drainFrom = Date.now();
       if (draining && going.length > 0) {
         let bound: NodeJS.Timeout | undefined;
@@ -2426,9 +2475,9 @@ export function startRunner(options: RunnerOptions): Runner {
       }
       draining = false;
       // How long the drain took, and what it left for the shutdown to hand back (the runner's metrics: runner-metrics.ts).
-      if (going.length > 0) emit({ type: "drained", ms: Date.now() - drainFrom, held: going.length, left: going.filter((held) => !held.ending && !held.fence.lost).length });
+      if (going.length > 0) emit({ type: "drained", ms: Date.now() - drainFrom, held: going.length, left: going.filter((held) => !held.fence.state.ending && !held.fence.state.lost).length });
       clearTimeout(commandTimer);
-      const live = [...runs.values()].filter((held) => !held.fence.lost);
+      const live = [...runs.values()].filter((held) => !held.fence.state.lost);
       // One window for the stop after the drain, the one runnerCloseBoundMs counts (runnerStopBy): the read below and
       // the loops' stop, their tool hosts' release included, share it, so the close is never longer than a deployment's
       // stop grace allows for.
@@ -2440,17 +2489,17 @@ export function startRunner(options: RunnerOptions): Runner {
       // A stop or cancel a person sent before the close is the run's end, never a resume: one no delivery has handed on
       // yet (the command poll's tick had not come) is read here, once, for every run still going, and stops its loop as
       // its delivery would. Its end is in the store when the close is done, and the next start never resumes the turn.
-      const ends = await closingEnds(live.filter((held) => !held.ending && !held.stopping));
+      const ends = await closingEnds(live.filter((held) => !held.fence.state.ending && !held.fence.state.stopping));
       for (const held of live) {
-        if (held.ending) continue;
+        if (held.fence.state.ending) continue;
         const end = ends.get(held.claim.runId);
-        if (end && !held.stopping) {
+        if (end && !held.fence.state.stopping) {
           held.cursor = Math.max(held.cursor, end.id);
           stopLoop(held, { kind: "command", commandId: end.id, ...(end.kind === "cancel" ? { cancel: true as const } : {}) });
         }
         // A loop a stop or cancel already stops writes that end: it is never cut for the close, but its release under way
         // is cut by the close's window (releaseBy), as a shutdown's would be.
-        if (held.stopping) {
+        if (held.fence.state.stopping) {
           held.loop.closing?.();
           continue;
         }
@@ -2480,8 +2529,8 @@ export function startRunner(options: RunnerOptions): Runner {
       await recoveriesDone(closedAt, drainMs, stopBy, releaseMarginMs);
       // A loop still going at the window's end (one a stop row stops, whose signal was kept whole for its end) has its
       // signal aborted before its claim is given up: no request of it outlives the close.
-      for (const held of live) if (!held.ending && !held.abort.signal.aborted) held.abort.abort(new Error("the runner is closing"));
-      for (const held of runs.values()) held.fence.lost = true;
+      for (const held of live) if (!held.fence.state.ending && !held.abort.signal.aborted) held.abort.abort(new Error("the runner is closing"));
+      for (const held of runs.values()) advance(held.fence, { type: "invalidate" });
       stopTimers();
       // Its end repairs stop at once, each still pending in the store, for this runner's next start to take up (resume):
       // every wait of theirs (a pause, a read, a write, a mark's write) lets go at the stop, and the close waits for them

@@ -119,6 +119,16 @@ export class LoopWatch {
     return this.#holds.reduce((sum, hold) => sum + within(hold.at, hold.ms), within(at, Math.max(0, at - this.#last - this.#tickMs)));
   }
 
+  /** The part within the window of the loop's longest single hold (a hold still going among them), in ms. Load shedding
+   *  takes it out of busyMs, so one stall alone is never a loop behind however long it was (load-shed.ts). */
+  longestMs(): number {
+    const at = this.#now();
+    this.#forget(at);
+    const from = at - this.#windowMs;
+    const within = (end: number, ms: number) => Math.max(0, end - Math.max(end - ms, from));
+    return this.#holds.reduce((longest, hold) => Math.max(longest, within(hold.at, hold.ms)), within(at, Math.max(0, at - this.#last - this.#tickMs)));
+  }
+
   answer(): Live {
     return this.heldMs() >= this.stallMs ? { status: "failing", checks: { event_loop: "stalled" } } : LIVE_OK;
   }

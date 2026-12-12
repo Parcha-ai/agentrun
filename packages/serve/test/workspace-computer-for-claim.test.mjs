@@ -22,6 +22,11 @@ import { computerReadyWords, computerStartingWords } from "../dist/workspace/com
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { GPU_ARCHIL_KINDS, KINDS } from "./workspace-kinds-fixture.mjs";
 
+/** Whose run each claim here is (computer-for-claim.ts ClaimIdentity): this server's id, and the run row's start. */
+const SERVER = "0123456789ab";
+const STARTED = 1_764_547_200_000;
+const WHOSE = { server: SERVER, startedAt: STARTED };
+
 const dirs = [];
 after(() => { for (const dir of dirs) rmSync(dir, { recursive: true, force: true }); });
 function scratch() {
@@ -110,10 +115,13 @@ function views(refusal) {
  *  lazyLaunch): `run` makes it as such a call does (its `lazy.make()` inside a tool call of the run's) before it answers,
  *  so what these tests read of a made sandbox is there, unless `lazy`, which leaves it as the claim answered it. Each
  *  kind the claim tells the run's journal of (onMade) is in `made`. `startNow`: the claim's own (a held run's). */
-async function claim(setting, { mode = 1, keys = {}, groups = ["exec", "files", "processes"], existing, view, machine, unprepared = false, kinds = KINDS, onConnected, onStarting, hostWhy, hadComputer, epoch = 3, list, spec = SPEC, workspaceExec, networks, boxAllow, lazy = false, startNow = false, port, agent } = {}) {
+async function claim(setting, { mode = 1, keys = {}, groups = ["exec", "files", "processes"], existing, view, machine, unprepared = false, kinds = KINDS, onConnected, onStarting, hostWhy, hadComputer, epoch = 3, list, spec = SPEC, workspaceExec, networks, boxAllow, lazy = false, startNow = false, port, agent, runWorkspace } = {}) {
   const root = scratch();
-  // `agent`: the run's agent, {id, workspace} (undefined workspace: the store has no such agent).
-  const store = { ...memoryStore(), ...(agent ? { agents: { revision: async () => undefined, workspace: async (id) => (id === agent.id ? agent.workspace : undefined) } } : {}) };
+  // `agent`: the run's agent, {id, workspace} (undefined workspace: the store has no such agent). `runWorkspace`: the
+  // run's own workspace (null: none), and the store has the run's row, its workspace read as Runs.workspace reads it:
+  // its own, else its agent's; undefined, the store has no runs.
+  const runs = runWorkspace === undefined ? {} : { runs: { get: async (id) => (id === "run-1" ? { epoch, runner: null } : undefined), workspace: async (id) => (id === "run-1" ? (runWorkspace ?? (agent ? agent.workspace : null)) : undefined) } };
+  const store = { ...memoryStore(), ...runs, ...(agent ? { agents: { revision: async () => undefined, workspace: async (id) => (id === agent.id ? agent.workspace : undefined) } } : {}) };
   const sealKey = randomBytes(32);
   for (const [name, value] of Object.entries(keys)) await putSealedKey(store, sealKey, name, value);
   const record = { created: [], released: [], options: [], ...(existing ? { existing } : {}) };
@@ -124,7 +132,7 @@ async function claim(setting, { mode = 1, keys = {}, groups = ["exec", "files", 
   const workspace = localWorkspace(root);
   if (workspaceExec) { const execute = workspace.exec.bind(workspace); workspace.exec = (argv, options) => workspaceExec(argv, options, execute); }
   const run = async () => {
-    const answer = await computerForClaim({ runId: "run-1", epoch, computer: setting, ...(boxAllow ? { boxAllow } : {}), ...(agent ? { agentId: agent.id } : {}) }, store, { mode, kinds, sealKey, providers, spec, workspace, check: { readBackOf, epoch }, revokeMount, onMade: (kind) => void made.push(kind), ...(startNow ? { startNow: true } : {}), ...(view ? { openComputerView: view.open } : {}), ...(onConnected ? { onConnected } : {}), ...(onStarting ? { onStarting } : {}), ...(hostWhy ? { hostWhy } : {}), ...(hadComputer ? { hadComputer } : {}) });
+    const answer = await computerForClaim({ runId: "run-1", epoch, ...WHOSE, computer: setting, ...(boxAllow ? { boxAllow } : {}), ...(agent ? { agentId: agent.id } : {}) }, store, { mode, kinds, sealKey, providers, spec, workspace, check: { readBackOf, epoch }, revokeMount, onMade: (kind) => void made.push(kind), ...(startNow ? { startNow: true } : {}), ...(view ? { openComputerView: view.open } : {}), ...(onConnected ? { onConnected } : {}), ...(onStarting ? { onStarting } : {}), ...(hostWhy ? { hostWhy } : {}), ...(hadComputer ? { hadComputer } : {}) });
     if (!lazy && answer.computer?.lazy) await bookedIn({ call: "toolu_0", pause: async () => {} }, () => answer.computer.lazy.make());
     return answer;
   };
@@ -144,8 +152,8 @@ test("a Mode 1 sandbox on Docker is made under the run's labels with the run's f
   const answer = await run();
   assert.equal(answer.computer.kind, "sandbox");
   assert.equal(record.created.length, 1);
-  assert.deepEqual(record.created[0].labels, { "agentrun.run": "run-1", "agentrun.epoch": "3" });
-  assert.deepEqual(record.requests, ["run-1#3"], "create's request is the claim: the run and its epoch, so a retry of the claim finds its computer");
+  assert.deepEqual(record.created[0].labels, { "agentrun.run": "run-1", "agentrun.epoch": "3", "agentrun.run.server": SERVER, "agentrun.run.start": String(STARTED) });
+  assert.deepEqual(record.requests, [`${SERVER}:${STARTED}:run-1#3`], "create's request is the claim: this server, the run's start, the run and its epoch, so a retry of the claim finds its computer and no other server's or freed id's");
   assert.equal(record.created[0].mount?.kind, "bind", "the run's folder, as the provider binds it");
   assert.equal(record.created[0].image, "agentrun/computer:prepared", "the tag Docker's prepareImage() answered, over the spec's");
   assert.equal(record.options[0][2], "function", "the provider is handed the store's ledger");
@@ -218,8 +226,8 @@ test("a Mode 2 Modal sandbox starts from the image its prepareImage() answers (t
 test("a sandbox's named volumes reach its provider as their owner's: two workspaces' agents and the server's own naming \"shared-cache\" mount three volumes, each its owner's alone, no workspace's name in any; an agent gone mounts none", async () => {
   const spec = () => ({ lifetimeMs: 60_000, network: "none" });
   const setting = { kind: "sandbox", provider: "modal", volumes: { "/data": "shared-cache" } };
-  const mounted = async (agent) => {
-    const { record, run } = await claim(setting, { mode: 2, keys: { MODAL_TOKEN_ID: "mi", MODAL_TOKEN_SECRET: "ms" }, spec, ...(agent ? { agent } : {}) });
+  const mounted = async (agent, runWorkspace) => {
+    const { record, run } = await claim(setting, { mode: 2, keys: { MODAL_TOKEN_ID: "mi", MODAL_TOKEN_SECRET: "ms" }, spec, ...(agent ? { agent } : {}), ...(runWorkspace === undefined ? {} : { runWorkspace }) });
     const answer = await run();
     await answer.release();
     return record.created[0].volumes["/data"];
@@ -227,13 +235,24 @@ test("a sandbox's named volumes reach its provider as their owner's: two workspa
   const a = await mounted({ id: "agent-a", workspace: "tenant-a" });
   const b = await mounted({ id: "agent-b", workspace: "tenant-b" });
   const own = await mounted({ id: "agent-own", workspace: null });
-  const held = await mounted(undefined);
   for (const name of [a, b, own]) {
     assert.match(name, /^ar-[0-9a-f]{12}-shared-cache$/, "the owner's tag before the name, a name a provider takes");
     assert.doesNotMatch(name, /tenant/, "never the workspace's own name");
   }
   assert.equal(new Set([a, b, own]).size, 3, "one volume each: no owner's name reaches another's volume");
-  assert.equal(held, own, "a computer of no agent's (one POST /computers/held started) is the server's own, as an agent in no workspace");
+  // A computer of no agent's (one POST /computers/held started) is its run's workspace's: the workspace its start was
+  // made in, as the held routes key its volume's row (computers-held.ts ownerNow), or the server's own for one made
+  // unscoped. Never the server's own for a workspace's start, so two workspaces naming a volume mount two. Its claim
+  // carries its agent as every claim does (adapter-run-spec.ts: runRow.agentId), and that agent is every held
+  // computer's of its kind and provider, in no workspace: the run's own workspace wins over it.
+  const shared = { id: "held-shared", workspace: null };
+  assert.equal(await mounted(shared, "tenant-a"), a, "a held computer started in tenant-a mounts tenant-a's volume");
+  assert.equal(await mounted(shared, "tenant-b"), b, "and tenant-b's its own");
+  assert.equal(await mounted(shared, null), own, "one started unscoped mounts the server's own");
+  assert.equal(await mounted(undefined, "tenant-a"), a, "a launch naming no agent, the same");
+  const { record: unread, run: noRun } = await claim(setting, { mode: 2, keys: { MODAL_TOKEN_ID: "mi", MODAL_TOKEN_SECRET: "ms" }, spec });
+  await assert.rejects(noRun(), (error) => (assert.equal(error.code, "computer_unavailable"), assert.match(error.message, /run run-1 can't be read/), true), "a held computer whose run can't be read mounts no one's volume");
+  assert.equal(unread.created.length, 0, "nothing made");
   assert.equal(await mounted({ id: "agent-a", workspace: "tenant-a" }), a, "the same owner and name, the same volume every time");
   const { record, run } = await claim(setting, { mode: 2, keys: { MODAL_TOKEN_ID: "mi", MODAL_TOKEN_SECRET: "ms" }, spec, agent: { id: "agent-gone", workspace: undefined } });
   await assert.rejects(run(), (error) => (assert.equal(error.code, "computer_unavailable"), assert.match(error.message, /agent-gone is gone, so whose they are can't be told/), true));
@@ -289,7 +308,7 @@ test("a desktop's view is told whether its computer is gone by the provider's li
   const answer = await run();
   const [gone] = view.gones;
   assert.equal(typeof gone, "function", "the view is given the question");
-  const info = (id, state) => ({ ref: { id, name: id }, labels: { "agentrun.run": "run-1", "agentrun.epoch": "3" }, deadline: undefined, state, network: "none" });
+  const info = (id, state) => ({ ref: { id, name: id }, labels: { "agentrun.run": "run-1", "agentrun.epoch": "3", "agentrun.run.server": SERVER, "agentrun.run.start": String(STARTED) }, deadline: undefined, state, network: "none" });
   answers.push(
     { ok: true, value: [info("c1", "running")] },
     { ok: true, value: [info("c1", "stopped")] },
@@ -299,7 +318,7 @@ test("a desktop's view is told whether its computer is gone by the provider's li
     { ok: true, value: [info("c2", "running")] },
   );
   assert.deepEqual([await gone(), await gone(), await gone(), await gone(), await gone()], [false, false, false, true, true]);
-  assert.deepEqual(asked, Array(5).fill({ "agentrun.run": "run-1", "agentrun.epoch": "3" }), "listed under the run's own labels");
+  assert.deepEqual(asked, Array(5).fill({ "agentrun.run": "run-1", "agentrun.epoch": "3", "agentrun.run.server": SERVER, "agentrun.run.start": String(STARTED) }), "listed under the run's own labels");
   await answer.release();
 });
 
@@ -312,7 +331,7 @@ test("a phone ended under the run, outside its release (the service listing it c
   const answer = await run();
   const [gone] = view.gones;
   assert.equal(typeof gone, "function", "the phone's view is given the question");
-  const info = (id, state) => ({ ref: { id, name: id }, labels: { "agentrun.run": "run-1", "agentrun.epoch": "3" }, deadline: undefined, state, network: "open" });
+  const info = (id, state) => ({ ref: { id, name: id }, labels: { "agentrun.run": "run-1", "agentrun.epoch": "3", "agentrun.run.server": SERVER, "agentrun.run.start": String(STARTED) }, deadline: undefined, state, network: "open" });
   answers.push(
     { ok: true, value: [info("c1", "running")] },
     { ok: false, error: { code: "vendor", vendor: "phone-harness", message: "GET /sessions answered 503" } },
@@ -320,7 +339,7 @@ test("a phone ended under the run, outside its release (the service listing it c
     { ok: true, value: [] },
   );
   assert.deepEqual([await gone(), await gone(), await gone(), await gone()], [false, false, true, true]);
-  assert.deepEqual(asked, Array(4).fill({ "agentrun.run": "run-1", "agentrun.epoch": "3" }), "listed under the run's own labels");
+  assert.deepEqual(asked, Array(4).fill({ "agentrun.run": "run-1", "agentrun.epoch": "3", "agentrun.run.server": SERVER, "agentrun.run.start": String(STARTED) }), "listed under the run's own labels");
   await answer.release();
 });
 
@@ -401,7 +420,7 @@ test("a sandbox opens no live view", async () => {
 });
 
 test("the run's computer of an earlier claim is released before this claim's is made", async () => {
-  const older = { ref: { id: "old", name: "old" }, labels: { "agentrun.run": "run-1", "agentrun.epoch": "2" } };
+  const older = { ref: { id: "old", name: "old" }, labels: { "agentrun.run": "run-1", "agentrun.epoch": "2", "agentrun.run.server": SERVER, "agentrun.run.start": String(STARTED) } };
   const { record, run } = await claim({ kind: "sandbox", provider: "docker" }, { existing: [older] });
   const answer = await run();
   assert.deepEqual(record.released, [["old", "delete"]], "epoch 2's released first");
@@ -415,7 +434,7 @@ test("the run's computer of an earlier claim is released before this claim's is 
 // journal holds the record an earlier claim wrote when it got the run a computer of its own (`made`, the
 // agentrun.computer.made entry; that claim deleted its computer at a server's stop, or at a park).
 const NEW_WORDS = (kind) => `It's a new ${kind}: the one before is gone, with what was on it.`;
-const OLDER = { ref: { id: "old", name: "old" }, labels: { "agentrun.run": "run-1", "agentrun.epoch": "2" } };
+const OLDER = { ref: { id: "old", name: "old" }, labels: { "agentrun.run": "run-1", "agentrun.epoch": "2", "agentrun.run.server": SERVER, "agentrun.run.start": String(STARTED) } };
 const DESKTOP = ["exec", "files", "processes", "screen", "input.pointer", "input.keys"];
 
 test("a resumed claim on a fresh computer, its earlier claim's let go, says it's a new one once, in the ready words", async () => {
@@ -530,7 +549,7 @@ test("a computer that isn't the run's own is neither recorded nor called a new o
 
   const faux = fauxComputers();
   const fauxDeps = { mode: 1, kinds: faux.kinds, keyTable: faux.keyTable, launch: faux.launch, providers: {}, spec: () => ({ image: "faux", lifetimeMs: 60_000, network: "open" }), check: { readBackOf }, workspace: localWorkspace(scratch()), hadComputer, onMade };
-  const fauxDesk = await computerForClaim({ runId: "run-1", epoch: 3, computer: { kind: "desktop", provider: "faux-desktop" } }, memoryStore(), fauxDeps);
+  const fauxDesk = await computerForClaim({ runId: "run-1", epoch: 3, ...WHOSE, computer: { kind: "desktop", provider: "faux-desktop" } }, memoryStore(), fauxDeps);
   assert.deepEqual([told, fauxDesk.replaced], [[], undefined], "--faux's desktop");
   assert.equal(fauxDesk.fresh, true, "--faux's desktop is started by the claim all the same");
   await fauxDesk.release();
@@ -545,7 +564,7 @@ test("a computer that isn't the run's own is neither recorded nor called a new o
     const said = [];
     const store = memoryStore();
     const pairedDeps = { mode: 1, kinds: KINDS, sealKey: randomBytes(32), providers: {}, spec: () => ({ image: "attached", lifetimeMs: 60_000, network: "open" }), check: { readBackOf, epoch: 3 }, workspace: localWorkspace(scratch()), attached: { rows: async () => [row], hub }, hadComputer, onMade, onConnected: (one) => void said.push(one) };
-    const held = await computerForClaim({ runId: "run-1", epoch: 3, computer: { kind: "desktop", provider: row.id } }, store, pairedDeps);
+    const held = await computerForClaim({ runId: "run-1", epoch: 3, ...WHOSE, computer: { kind: "desktop", provider: row.id } }, store, pairedDeps);
     assert.deepEqual([told, held.replaced], [[], undefined], "a paired computer");
     assert.equal(held.fresh, undefined, "a paired computer is never one the claim started: a person's own machine");
     assert.deepEqual(said.map((one) => one.replaced), [undefined], "its ready line says no new one");
@@ -568,14 +587,26 @@ test("a run of an agent in a workspace never takes a paired computer: its claim 
   const deps = { mode: 1, kinds: KINDS, sealKey: randomBytes(32), providers: {}, spec: () => ({ image: "attached", lifetimeMs: 60_000, network: "open" }), check: { readBackOf, epoch: 3 }, workspace: localWorkspace(scratch()), attached: { rows: async () => [row], hub } };
   const setting = { kind: "desktop", provider: row.id };
   try {
-    await assert.rejects(computerForClaim({ runId: "run-w", epoch: 1, agentId: "agent-w", computer: setting }, store, deps), (error) => {
+    await assert.rejects(computerForClaim({ runId: "run-w", epoch: 1, ...WHOSE, agentId: "agent-w", computer: setting }, store, deps), (error) => {
       assert.equal(error.code, "computer_unavailable");
       assert.equal(error.message, scopedPairedWords(row.id));
       return true;
     });
-    const held = await computerForClaim({ runId: "run-free", epoch: 1, agentId: "agent-free", computer: setting }, store, deps);
+    const held = await computerForClaim({ runId: "run-free", epoch: 1, ...WHOSE, agentId: "agent-free", computer: setting }, store, deps);
     assert.equal(held.computer?.kind, "desktop", "an agent in no workspace takes it");
     await held.release();
+    // A held computer started in a workspace: its claim carries the shared held agent (in no workspace), and its run is
+    // the workspace's own (Runs.workspace: its own, else its agent's). The run's workspace refuses it.
+    const runWorkspaces = { "run-held-w": "org:w1", "run-held-free": null };
+    const heldStore = { ...store, runs: { get: async () => ({ epoch: 1, runner: null }), workspace: async (id) => runWorkspaces[id] ?? workspaces["agent-free"] } };
+    await assert.rejects(computerForClaim({ runId: "run-held-w", epoch: 1, ...WHOSE, agentId: "agent-free", computer: setting }, heldStore, deps), (error) => {
+      assert.equal(error.code, "computer_unavailable");
+      assert.equal(error.message, scopedPairedWords(row.id));
+      return true;
+    }, "a held computer started in a workspace never takes a paired computer");
+    const unscoped = await computerForClaim({ runId: "run-held-free", epoch: 1, ...WHOSE, agentId: "agent-free", computer: setting }, heldStore, deps);
+    assert.equal(unscoped.computer?.kind, "desktop", "one started unscoped takes it, as before");
+    await unscoped.release();
   } finally {
     driver.close();
   }
@@ -599,11 +630,11 @@ test("a run's first claim (epoch 1) makes its computer without asking the provid
   const first = await claim({ kind: "desktop", provider: "e2b" }, { keys: { E2B_API_KEY: "e2b-key" }, groups: ["screen", "input.pointer"], epoch: 1 });
   const made = await first.run();
   assert.equal(first.record.listed, undefined, "no list before the first claim's create");
-  assert.deepEqual(first.record.created.map((spec) => spec.labels), [{ "agentrun.run": "run-1", "agentrun.epoch": "1" }]);
+  assert.deepEqual(first.record.created.map((spec) => spec.labels), [{ "agentrun.run": "run-1", "agentrun.epoch": "1", "agentrun.run.server": SERVER, "agentrun.run.start": String(STARTED) }]);
   await made.release();
   const later = await claim({ kind: "desktop", provider: "e2b" }, { keys: { E2B_API_KEY: "e2b-key" }, groups: ["screen", "input.pointer"], epoch: 2 });
   const remade = await later.run();
-  assert.deepEqual(later.record.listed, [{ "agentrun.run": "run-1" }], "the run's computers listed once, by its label, before the create");
+  assert.deepEqual(later.record.listed, [{ "agentrun.run.server": SERVER, "agentrun.run.start": String(STARTED), "agentrun.run": "run-1" }], "the run's computers listed once, by its label, this server's and its start, before the create");
   await remade.release();
 });
 
@@ -647,7 +678,7 @@ test("a desktop whose setting names an image is made with that configuration's o
     const providers = { "acme-desk": (given) => (record.options.push(given), fakeProvider(root, record, ["screen", "input.pointer", "input.keys"])) };
     const spec = (entry, kind, run, named) => (specs.push(named), { ...SPEC(), ...(named ? { image: named } : {}) });
     const setting = { kind: "desktop", provider: "acme-desk", ...(image ? { image } : {}) };
-    const answer = await computerForClaim({ runId: "run-1", epoch: 3, computer: setting }, store, { mode: 1, kinds, keyTable, sealKey, providers, spec, workspace: localWorkspace(root), check: { readBackOf, epoch: 3 }, revokeMount: async () => {} });
+    const answer = await computerForClaim({ runId: "run-1", epoch: 3, ...WHOSE, computer: setting }, store, { mode: 1, kinds, keyTable, sealKey, providers, spec, workspace: localWorkspace(root), check: { readBackOf, epoch: 3 }, revokeMount: async () => {} });
     assert.equal(answer.computer.kind, "desktop", String(image));
     assert.deepEqual(record.options, [options], "the configuration's options beside the keys'");
     assert.deepEqual(specs, [started], "the spec is asked for the configuration's image");

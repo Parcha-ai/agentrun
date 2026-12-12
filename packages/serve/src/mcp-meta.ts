@@ -18,8 +18,8 @@ type MetaTool = {
 };
 
 export const MCP_META_TOOLS: readonly MetaTool[] = [
-  // Composio's session MCP and Connect (ComposioHQ/composio@29698b7e5, ts/packages/cli/src/utils/meta-tool-slugs.ts and
-  // docs/public/data/meta-tools.json): up to 50 tools by slug, Python in a remote workbench, a shell, raw HTTP to an app.
+  // Composio's session MCP and Connect (ComposioHQ/composio@29698b7e5) expose multi-tool
+  // execution, a remote Python workbench, remote shell execution and raw HTTP proxying.
   ...["COMPOSIO_MULTI_EXECUTE_TOOL", "COMPOSIO_REMOTE_WORKBENCH", "COMPOSIO_REMOTE_BASH_TOOL", "COMPOSIO_PROXY_EXECUTE"].map((name) => ({ name, source: "composio@29698b7e5 meta-tool-slugs.ts, meta-tools.json" })),
   // Klavis Strata (klavis@7cab53e94, open-strata/src/strata/tools.py and docs/concepts/strata.mdx): server_name + action_name.
   { name: "execute_action", hosts: ["klavis.ai"], source: "klavis@7cab53e94 open-strata tools.py, docs/concepts/strata.mdx" },

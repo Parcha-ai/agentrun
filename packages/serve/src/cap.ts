@@ -1,7 +1,10 @@
 // What a run's spend cap leaves behind in serve once the kernel's cap (run-adapters kernel/cap) holds the money: the
 // refusal's code and words as every reader of a refusal reads them, the cap modes a run is created with, and the spend
 // and /usage meters read back from a run's entries (spentFrom, meterFiguresFrom), over marks the kernel's cap also reads.
-import { compactionAnswers, type EntryLike, REQUEST_COST, REQUEST_COST_LATE, REQUEST_ENDED, REQUEST_REFUSED, REQUEST_STARTED, REQUEST_CONTINUED, timelineOf, timelineOfYielding, type TimelineEvent, TOOL_COST, TOOL_STARTED } from "./timeline/index.js";
+import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
+import { compactionAnswers, type EntryLike, legacyCapRefusal, LEGACY_CAP_REFUSAL_PREFIX, REQUEST_COST, REQUEST_COST_LATE, REQUEST_ENDED, REQUEST_REFUSED, REQUEST_STARTED, REQUEST_CONTINUED, requestOutcomeOf, timelineOf, timelineOfYielding, type TimelineEvent, TOOL_COST, TOOL_STARTED } from "./timeline/index.js";
+import { KINDS } from "./runner/journal-kinds.js";
+import { obj } from "./timeline/util.js";
 
 /** How a request the cap refused begins its error, which the server ends the run with. */
 export const SPEND_CAP_REACHED = "spend_cap_reached";
@@ -44,13 +47,44 @@ export const NATIVE_SEARCH_ALLOWANCE_TOKENS = 8 * 25_000;
 /** The code a cap's refusal begins with: `spend_cap_reached: `, or with a note after it, as a request it limited refuses
  *  in (CAP_REFUSAL_CODE, "spend_cap_reached (out of budget): "). Every reader of a refusal's text (a run's end, its
  *  learning, the spend read back) reads the code through this, never a bare prefix. */
-export const CAP_REFUSAL_PREFIX = /^spend_cap_reached(?: \([^)]*\))?: /;
+export const CAP_REFUSAL_PREFIX = LEGACY_CAP_REFUSAL_PREFIX;
 
-/** Whether `entry` is pi's answer to a request this cap refused (capModels): an error that begins spend_cap_reached. */
-const refusedHere = (entry: EntryLike): boolean => {
-  const message = entry.kind === "pi.assistant" ? (entry.model?.[0] as { stopReason?: unknown; errorMessage?: unknown } | undefined) : undefined;
-  return message?.stopReason === "error" && typeof message.errorMessage === "string" && CAP_REFUSAL_PREFIX.test(message.errorMessage);
-};
+/** Entries excluded from spend by a before-send refusal or an unresolved legacy hold.
+ * Old REQUEST_STARTED refusal marks and the exact released words still read as before. */
+function refusedEntriesOf(rows: readonly EntryLike[]): Set<number> {
+  const refused = new Set<number>();
+  let explicit = 0;
+  let cancellations = 0;
+  let continuations = 0;
+  rows.forEach((entry, at) => {
+    const data = (entry.data ?? {}) as Record<string, unknown>;
+    const message = entry.kind === "pi.assistant" ? entry.model?.[0] : undefined;
+    if (entry.kind === REQUEST_STARTED) {
+      if (data[CAP_REFUSED_FIELD] === true) {
+        explicit += 1;
+      } else if (typeof data.request !== "string") explicit = 0;
+    } else if (entry.kind === REQUEST_REFUSED) cancellations += 1;
+    else if (entry.kind === REQUEST_CONTINUED) continuations += 1;
+    else if (message?.stopReason === "error") {
+      if (explicit > 0) {
+        explicit -= 1;
+        refused.add(at);
+      } else {
+        const outcome = requestOutcomeOf(message);
+        if (outcome === "cap") {
+          if (cancellations === 0 && continuations === 0) refused.add(at);
+        } else if (legacyCapRefusal(message.errorMessage) === "spend_opening") {
+          if (outcome === "legacy" || unsettledLegacyHold(rows, at, refused)) refused.add(at);
+        }
+      }
+    }
+    if (message && !refused.has(at)) {
+      if (message.stopReason === "error" && cancellations > 0) cancellations -= 1;
+      else if (continuations > 0) continuations -= 1;
+    }
+  });
+  return refused;
+}
 
 /** Whether `entry` is pi's error for a request whose start mark could not be written (request-start.ts, MARK_NOT_WRITTEN):
  *  it never left and has no mark of its own, so it answers no request, and read as an answer it would close another's. */
@@ -121,6 +155,55 @@ function openFigures(entries: readonly EntryLike[]): { generation: Figure[]; com
   return open;
 }
 
+const generationStart = (entry: EntryLike): boolean => {
+  const data = obj(entry.data);
+  return entry.kind === REQUEST_STARTED && typeof data?.request !== "string" && data?.[CAP_REFUSED_FIELD] !== true;
+};
+
+/** Some old start marks carry a hold but have no identity. A modern answer that quotes the old spend opening can
+ *  replace that hold only with a complete, identifiable booking already present when the answer was written. */
+function unsettledLegacyHold(rows: readonly EntryLike[], at: number, excluded: ReadonlySet<number>): boolean {
+  const answer = rows[at]!;
+  const usd = costOf(answer);
+  const before = rows.slice(0, at).filter((entry, index) => !excluded.has(index) &&
+    !notSentHere(entry) && !endUnrecorded(entry) && entry.model?.[0]?.stopReason !== "aborted" &&
+    !(entry.kind === REQUEST_STARTED && obj(entry.data)?.[CAP_REFUSED_FIELD] === true));
+  const { generation } = openFigures(before);
+  if (!generation.some((figure) => figure !== undefined)) return false;
+  if (generation.length !== 1 || usd <= 0) return true;
+
+  const own = (entry: EntryLike) => entry.conversationId === answer.conversationId;
+  const startAt = before.findLastIndex((entry) => own(entry) && generationStart(entry));
+  if (startAt < 0 || generation[0] !== obj(before[startAt]?.data)?.heldUsd) return true;
+  // A later generation or close makes it ambiguous which request is still open, even when the holds are equal.
+  if (before.slice(startAt + 1).some((entry) => generationStart(entry) || entry.kind === "pi.assistant" ||
+      entry.kind === "pi.compaction" || (entry.kind === REQUEST_ENDED && typeof obj(entry.data)?.request !== "string"))) return true;
+  const previous = before.findLastIndex((entry, index) => index < startAt && own(entry) &&
+    (generationStart(entry) || entry.kind === "pi.assistant" || entry.kind === REQUEST_ENDED || entry.kind === "pi.compaction"));
+  const session = before.find((entry) => own(entry) && entry.kind === KINDS.sessionKey && obj(entry.data)?.key === "root");
+  const conversation = obj(session?.data)?.conversation;
+  if (typeof conversation !== "number" || conversation === answer.conversationId) return true;
+  const booking = before.slice(previous + 1).filter((entry) => entry.conversationId === conversation &&
+    (entry.kind === RUNNER_RECORDS.request || entry.kind === RUNNER_RECORDS.response || entry.kind === RUNNER_RECORDS.turn));
+  const [request, response, receipt] = booking;
+  if (booking.length !== 3 || request?.kind !== RUNNER_RECORDS.request ||
+      response?.kind !== RUNNER_RECORDS.response || receipt?.kind !== RUNNER_RECORDS.turn ||
+      before.indexOf(request) >= startAt || before.indexOf(response) <= startAt) return true;
+
+  const admitted = obj(request.data);
+  const seen = obj(response.data);
+  const settled = obj(receipt.data);
+  if (!admitted || !seen || !settled || typeof admitted.turn !== "number" || admitted.pending === true ||
+      admitted.hold === true || admitted.reserve === true || admitted.side === true || typeof admitted.host === "string" ||
+      admitted.heldUsd !== generation[0] || admitted.turn !== seen.turn || admitted.turn !== settled.turn) return true;
+  const ids = obj(seen.providerIds);
+  const bookedIds = obj(settled.providerIds);
+  if (!ids || !bookedIds || !Object.keys(ids).length ||
+      !Object.entries(ids).every(([key, value]) => typeof value === "string" && value.length > 0 && bookedIds[key] === value)) return true;
+  return settled.usd !== usd || settled.bookedUsd !== usd || settled.cut === true || settled.atMost === true ||
+    settled.givenBack === true || settled.unsent === true || settled.stopped === true || settled.rule === "pending";
+}
+
 /** What the run's model requests cost, from its entries in log order: the one computation, which the one-store reader
  *  (store-reads/cap.ts spentOverStore) runs over A's journal. These readings are the cap's
  *  own, on its copy of the entries (the run's shown cost is the timeline's, unchanged): a request stopped before its end
@@ -145,6 +228,7 @@ function capEntriesOf(rows: readonly EntryLike[]): EntryLike[] {
   // The store's own entries, as read (without the answers written below for a stopped request): openFigures reads them.
   const entries: EntryLike[] = [];
   const read: EntryLike[] = [];
+  const refusedAt = refusedEntriesOf(rows);
   let marked = false;
   // pi's error entry for a request that ended on an error after its response began is left out, as an aborted one is: its
   // end mark (`error`) counts it at its hold. pi writes the entry as the mark is written, before it or after, so each such
@@ -168,14 +252,13 @@ function capEntriesOf(rows: readonly EntryLike[]): EntryLike[] {
   let refusals = 0;
   rows.forEach((entry, at) => {
     if (entry.kind === REQUEST_REFUSED) refusals += 1;
-    else if (entry.kind === "pi.assistant" && stopOf(entry) === "error" && !refusedHere(entry) && !notSentHere(entry) && !endUnrecorded(entry)) {
+    else if (entry.kind === "pi.assistant" && stopOf(entry) === "error" && !refusedAt.has(at) && !notSentHere(entry) && !endUnrecorded(entry)) {
       if (refusals > 0) refusals -= 1;
       else errorsAt.push(at);
     } else if (entry.kind === "pi.assistant" && stopOf(entry) !== "error" && stopOf(entry) !== "aborted") answersAt.push(at);
   });
   const taken = new Set<number>();
   const fieldsOf = (entry: EntryLike) => (entry.data ?? {}) as Record<string, unknown>;
-  const generationStart = (entry: EntryLike) => entry.kind === REQUEST_STARTED && typeof fieldsOf(entry).request !== "string" && fieldsOf(entry)[CAP_REFUSED_FIELD] !== true;
   // Each such end mark, with the earliest start holding its figure (-1 for none: any error entry then).
   const endsOf = (field: "error" | "lost" | "unpriced") => rows.flatMap((entry, at) => entry.kind === REQUEST_ENDED && fieldsOf(entry)[field] === true
     ? [{ at, from: rows.findIndex((start, i) => i < at && generationStart(start) && figureOf(fieldsOf(start)[HELD_FIELD]) === figureOf(fieldsOf(entry)[HELD_FIELD])) }]
@@ -205,7 +288,7 @@ function capEntriesOf(rows: readonly EntryLike[]): EntryLike[] {
     // has the entry alone, which the timeline would count as answering an earlier request a crash cut). Nor did one
     // whose start mark could not be written, whose error entry has no mark at all. A cancel's refusal is its mark
     // (REQUEST_REFUSED) and pi's error for it, which close nothing together (openFigures, and the timeline).
-    if (refusedHere(entry) || notSentHere(entry) || (entry.kind === REQUEST_STARTED && data[CAP_REFUSED_FIELD] === true)) continue;
+    if (refusedAt.has(at) || notSentHere(entry) || (entry.kind === REQUEST_STARTED && data[CAP_REFUSED_FIELD] === true)) continue;
     // A paid call settled at a charge it did not say: at the figure its mark holds, the cap's bound for it.
     const bound = entry.kind === TOOL_COST && figureOf(data.usd) === undefined ? figureOf(calls.get(data.call)) : undefined;
     if (entry.kind === TOOL_STARTED) calls.set(data.call, data[HELD_FIELD]);
@@ -260,9 +343,10 @@ function spentOfUsage(entries: readonly EntryLike[], rows: readonly TimelineEven
 /** /usage's meters for a run that ended, from its store: `tools`, each TOOL_COST's `usd`, unknown (null) when one is,
  *  or when a call was cut (marked, never settled: what it charged no one knows); and `tokens`, the rest of its root
  *  conversation as its settled timeline prices it; `browser`, the part of `tools` that is browser session time
- *  (browser-cost.ts), with its seconds; and `others`, the rest of `tools`, each unknown (null) apart; and `notMetered`, the tool calls it ran with no price (TOOL_UNMETERED, an MCP tool its owner set none for), outside every figure here (absent when none). A mark is never a charge here (the cap's alone). Never for a live run: its process
+ *  (browser-cost.ts), with its seconds; `compute`, the part of `tools` that is its computers' time (compute-cost.ts
+ *  COMPUTE_TOOL); and `others`, the rest of `tools`, each unknown (null) apart; and `notMetered`, the tool calls it ran with no price (TOOL_UNMETERED, an MCP tool its owner set none for), outside every figure here (absent when none). A mark is never a charge here (the cap's alone). Never for a live run: its process
  *  holds the store exclusively. */
-export type Meters = { tools: number | null; tokens: number | null; browser: { usd: number | null; seconds: number }; others: number | null; notMetered?: number };
+export type Meters = { tools: number | null; tokens: number | null; browser: { usd: number | null; seconds: number }; compute: number | null; others: number | null; notMetered?: number };
 /** A browser charge's record on the run's root when the run books its money on the runner's one ledger (browser-cost.ts
  *  browserSpend's `paid`): the same record a browser TOOL_COST is, for what the browser's process holds and the seconds
  *  it was for, under a kind no cost reads. The charge's money is the ledger's paid step alone, which the cap counts and
@@ -270,6 +354,9 @@ export type Meters = { tools: number | null; tokens: number | null; browser: { u
  *  as every paid tool's on the runner: a TOOL_COST beside it would count the same charge twice. Its seconds are the
  *  browser_time meter's (meterFiguresFrom). */
 export const BROWSER_CHARGED = "agentrun.browser_charged";
+/** The tool a computer's time names on the run's ledger (compute-cost.ts books it): GET /runs/{run_id}/usage reads its
+ *  bookings as its `compute_time` lines, and /usage's meters (meterFiguresFrom) as its `compute` figure. */
+export const COMPUTE_TOOL = "compute";
 /** The tag prefix of a BROWSER_CHARGED record for a browser a create race left running that the run never held
  *  (browser-cost.ts unheldTag): its time is booked on the run's ledger and absorbed, never billed (run-usage.ts). */
 export const UNHELD_BROWSER_TAG = "unheld:";
@@ -300,7 +387,7 @@ export async function meterFiguresFromYielding(rows: readonly { conversation: nu
 }
 
 /** A run's /usage meters with each meter's known dollars (meterFiguresFrom). */
-type MeterFigures = Meters & { known: { tokens: number; browser: number; others: number } };
+export type MeterFigures = Meters & { known: { tokens: number; browser: number; compute: number; others: number } };
 
 /** meterFiguresFrom's figures read off the charges alone, and `rest`: the root's entries its tokens meter is rendered from. */
 function meterPartsOf(rows: readonly { conversation: number; entry: EntryLike }[]) {
@@ -308,10 +395,11 @@ function meterPartsOf(rows: readonly { conversation: number; entry: EntryLike }[
   const marks = new Set<unknown>();
   const charges: (number | undefined)[] = [];
   const browser = { usd: 0 as number | null, seconds: 0 };
+  const compute: (number | undefined)[] = [];
   const others: (number | undefined)[] = [];
   // Each meter's known dollars, whether or not one of its charges is unknown: what a run of unknown cost is known to
   // have spent on it (server.ts /usage).
-  const known = { tokens: 0, browser: 0, others: 0 };
+  const known = { tokens: 0, browser: 0, compute: 0, others: 0 };
   for (const { entry } of rows) {
     const data = (entry.data ?? {}) as Record<string, unknown>;
     // On the runner a browser charge's money reaches here from the run's ledger (a TOOL_COST of tool "browser", with no
@@ -319,7 +407,9 @@ function meterPartsOf(rows: readonly { conversation: number; entry: EntryLike }[
     if (entry.kind === BROWSER_CHARGED && data.tool === "browser") browser.seconds += figureOf(data.seconds) ?? 0;
     if (entry.kind === TOOL_STARTED) marks.add(data.call);
     else if (entry.kind === TOOL_COST) marks.delete(data.call), charges.push(figureOf(data.usd));
-    if (entry.kind === TOOL_COST && data.tool !== "browser") others.push(figureOf(data.usd)), (known.others += figureOf(data.usd) ?? 0);
+    // A computer's time (compute-cost.ts) is its own meter, never another paid call's.
+    if (entry.kind === TOOL_COST && data.tool === COMPUTE_TOOL) compute.push(figureOf(data.usd)), (known.compute += figureOf(data.usd) ?? 0);
+    else if (entry.kind === TOOL_COST && data.tool !== "browser") others.push(figureOf(data.usd)), (known.others += figureOf(data.usd) ?? 0);
     if (entry.kind !== TOOL_COST || data.tool !== "browser") continue;
     const usd = figureOf(data.usd);
     known.browser += usd ?? 0;
@@ -328,18 +418,20 @@ function meterPartsOf(rows: readonly { conversation: number; entry: EntryLike }[
   }
   const tools = marks.size || charges.some((usd) => usd === undefined) ? null : (charges as number[]).reduce((sum, usd) => sum + usd, 0);
   const rest = rows.filter(({ conversation, entry }) => conversation === root && entry.kind !== TOOL_STARTED && entry.kind !== TOOL_COST).map(({ entry }) => entry);
-  return { marks, charges, browser, others, known, tools, rest };
+  return { marks, charges, browser, compute, others, known, tools, rest };
 }
 
 /** The meters from their `parts` (meterPartsOf) and the settled `rows` of the root's rest, rendered with a hold read as no
  *  charge (/usage says no "at most"): a cost no one knows, beside the exact charges. */
-function metersOfUsage({ marks, others, known: charged, tools, browser }: ReturnType<typeof meterPartsOf>, rows: readonly TimelineEvent[]): MeterFigures {
+function metersOfUsage({ marks, compute, others, known: charged, tools, browser }: ReturnType<typeof meterPartsOf>, rows: readonly TimelineEvent[]): MeterFigures {
   const known = { ...charged };
   const usage = rows.find((row) => row.kind === "usage");
+  // A call still marked (cut, never settled) is a paid call's, never a computer's: computer time is booked with no call.
   const otherTools = marks.size || others.some((usd) => usd === undefined) ? null : (others as number[]).reduce((sum, usd) => sum + usd, 0);
+  const computeTime = compute.some((usd) => usd === undefined) ? null : (compute as number[]).reduce((sum, usd) => sum + usd, 0);
   known.tokens = usage ? (usage.usage?.usd ?? usage.usage?.so_far_usd ?? 0) : 0;
   const notMetered = usage?.usage?.not_metered;
-  return { tools, tokens: usage ? (usage.usage?.usd ?? null) : 0, browser, others: otherTools, known, ...(notMetered ? { notMetered } : {}) };
+  return { tools, tokens: usage ? (usage.usage?.usd ?? null) : 0, browser, compute: computeTime, others: otherTools, known, ...(notMetered ? { notMetered } : {}) };
 }
 
 /** An amount in words: two decimals, or as many as it takes (up to eight) to show it whole ($0.50, $0.105, $0.0005). */

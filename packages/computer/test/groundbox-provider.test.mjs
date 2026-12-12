@@ -153,14 +153,16 @@ test("create is sent again on no answer under the same Idempotency-Key and body,
 
 test("create's refusals: the API's code as the adapter's, in its words and never the key; a sandbox Groundbox could not start; a label its metadata can't hold", async () => {
 	const refused = async (status, code, message) => {
-		const { host } = hostOf(() => [status, refusal(code, message)]);
+		// A 429 is waited out within the call's bound (the tests below): its pauses here are none.
+		const { host } = hostOf(() => [status, refusal(code, message)], fakeCommands(), { pause: async () => {} });
 		return host.create(request(), CTX).then(
 			() => assert.fail("create answered"),
 			(error) => error,
 		);
 	};
 	const capped = await refused(429, "concurrency_limit", "This team can run 5 sandboxes at once");
-	assert.deepEqual([capped.code, capped.message], ["limit", "POST /v1/sandboxes answered 429 concurrency_limit: This team can run 5 sandboxes at once"]);
+	assert.deepEqual([capped.code, capped.rateLimited], ["limit", undefined]);
+	assert.match(capped.message, /^POST \/v1\/sandboxes answered 429 concurrency_limit: This team can run 5 sandboxes at once; still refused after \d+ tries/);
 	assert.equal((await refused(402, "insufficient_balance", "Add credits")).code, "limit");
 	assert.equal((await refused(401, "unauthorized", "Unknown API key")).code, "denied");
 	assert.equal((await refused(402, "paid_plan_required", "Sandboxes need the paid plan")).code, "denied");
@@ -1134,4 +1136,189 @@ test("the conformance module's daemon: an option's path over COMPUTER_GROUNDBOX_
 	const drifted = await (await createDriftedProvider(options)).create(spec, { requestId: "req-untangle-groundbox-2" });
 	assert.equal(drifted.ok, false);
 	assert.match(drifted.error.message, /no daemon binary at \/nonexistent\/untangle-drift\/computerd/);
+});
+
+// Groundbox's rate limit: a 429 is waited out within the call's bound, never a lost machine.
+const RATE = (reset = "24") => [429, refusal("rate_limited", "Too many requests for this API key"), { "x-ratelimit-limit": "10000", "x-ratelimit-remaining": "0", "x-ratelimit-reset": reset }];
+/** A host whose pauses are recorded, not waited, and whose jitter is none, so a test reads each wait. */
+function pacedHostOf(route, streams = fakeCommands(), onPause = () => {}) {
+	const pauses = [];
+	const pause = async (ms) => {
+		pauses.push(ms);
+		onPause(pauses.length);
+	};
+	return { pauses, ...hostOf(route, streams, { pause, jitter: () => 0 }) };
+}
+
+test("a create Groundbox's rate limit refuses waits out its window (x-ratelimit-reset) and is sent again under the same Idempotency-Key, past the three tries", async () => {
+	let sent = 0;
+	const { calls, host, pauses } = pacedHostOf(() => (++sent <= 4 ? RATE() : [200, sandbox()]));
+	assert.deepEqual(await host.create(request(), { timeoutMs: 120_000 }), { id: ID });
+	assert.equal(calls.length, 5);
+	assert.deepEqual(pauses, [24_000, 24_000, 24_000, 24_000]);
+	assert.equal(new Set(calls.map((call) => call.headers["Idempotency-Key"])).size, 1);
+	// A reset given as a Unix time is waited until then; Retry-After, when longer, wins.
+	let again = 0;
+	const at = String(Math.floor(Date.now() / 1000) + 30);
+	const timed = pacedHostOf(() => (++again === 1 ? RATE(at) : [200, sandbox()]));
+	await timed.host.create(request(), { timeoutMs: 120_000 });
+	assert.ok(timed.pauses[0] > 28_000 && timed.pauses[0] <= 31_000, String(timed.pauses[0]));
+});
+
+test("a rate limit that outlasts the call's bound fails it as the rate limit, code limit and rateLimited, never as capacity; a concurrency_limit is waited out too but stays capacity", async () => {
+	const { calls, host, pauses } = pacedHostOf(() => RATE());
+	const error = await host.create(request(), { timeoutMs: 60_000 }).then(() => assert.fail("create answered"), (thrown) => thrown);
+	assert.deepEqual([error.code, error.status, error.rateLimited], ["limit", 429, true]);
+	assert.match(error.message, /POST \/v1\/sandboxes answered 429 rate_limited: Too many requests for this API key; still refused after 3 tries and 48 s of waits for its rate limit/);
+	assert.deepEqual(pauses, [24_000, 24_000]);
+	assert.equal(calls.length, 3);
+	// The waits add up to the bound at most, jitter and all.
+	const jittered = hostOf(() => RATE("20"), fakeCommands(), { pause: async (ms) => void jitteredPauses.push(ms) });
+	const jitteredPauses = [];
+	await assert.rejects(jittered.host.create(request(), { timeoutMs: 60_000 }), (thrown) => thrown.rateLimited === true);
+	assert.ok(jitteredPauses.reduce((sum, ms) => sum + ms, 0) <= 60_000, String(jitteredPauses));
+	assert.ok(jitteredPauses.every((ms) => ms >= 20_000 && ms <= 25_000), String(jitteredPauses));
+	// The team's sandboxes at once: waited out as well (one may end meanwhile), and past the bound it is capacity.
+	let free = 0;
+	const capped = pacedHostOf(() => (++free <= 2 ? [429, refusal("concurrency_limit", "This team can run 5 sandboxes at once")] : [200, sandbox()]));
+	assert.deepEqual(await capped.host.create(request(), { timeoutMs: 120_000 }), { id: ID });
+	const full = await pacedHostOf(() => [429, refusal("concurrency_limit", "This team can run 5 sandboxes at once")]).host.create(request(), { timeoutMs: 5_000 }).then(() => assert.fail("create answered"), (thrown) => thrown);
+	assert.deepEqual([full.code, full.rateLimited], ["limit", undefined]);
+});
+
+test("a get, a delete and an upload wait out a 429 as a create does", async () => {
+	let read = 0;
+	const reads = pacedHostOf(() => (++read === 1 ? RATE("2") : [200, sandbox()]));
+	assert.equal((await reads.host.get(ID, { timeoutMs: 30_000 })).state, "running");
+	assert.deepEqual(reads.pauses, [2_000]);
+	let gone = 0;
+	const deletes = pacedHostOf(() => (++gone === 1 ? RATE("2") : [200, sandbox({ status: "stopping" })]));
+	await deletes.host.delete(ID, { timeoutMs: 30_000 });
+	assert.equal(deletes.calls.length, 2);
+	let put = 0;
+	const uploads = pacedHostOf(() => (++put === 1 ? RATE("2") : [200, {}]));
+	await uploads.host.upload(ID, "/tmp/x", new Uint8Array([1]), { timeoutMs: 30_000 });
+	assert.equal(uploads.calls.length, 2);
+});
+
+test("a write's POST .../exec refused for the rate limit is sent again once its window resets, so the command reads its stdin; a 5xx, which may have run it, is never sent again", async (t) => {
+	const streams = fakeCommands();
+	t.after(streams.stopAll);
+	const real = streams.exec;
+	let posts = 0;
+	streams.exec = (body) => (++posts === 1 ? RATE("3") : real(body));
+	const { calls, host, pauses } = pacedHostOf(() => undefined, streams);
+	const proc = await host.exec(ID, ["sh", "-c", 'read -r line; echo "got $line"'], CTX);
+	await proc.write(Buffer.from("one\n"));
+	assert.deepEqual([await textOf(proc.stdout), await proc.wait()], ["got one\n", 0]);
+	assert.deepEqual(pauses, [3_000]);
+	const writes = calls.filter((call) => call.path === `/v1/sandboxes/${ID}/exec`);
+	assert.equal(writes.length, 2);
+	assert.deepEqual(writes[1].body, writes[0].body);
+	// A 5xx: the write may have gone in, so it is never sent twice.
+	const other = fakeCommands();
+	t.after(other.stopAll);
+	other.exec = () => [503, refusal("internal", "upstream hiccup")];
+	const once = pacedHostOf(() => undefined, other);
+	const failing = await once.host.exec(ID, ["sh", "-c", "read -r line"], CTX);
+	await assert.rejects(failing.write(Buffer.from("two\n")), /503/);
+	assert.equal(once.calls.filter((call) => call.path === `/v1/sandboxes/${ID}/exec`).length, 1);
+	assert.deepEqual(once.pauses, []);
+	await failing.kill().catch(() => {});
+});
+
+test("a stream whose upgrade is refused on a sandbox that reads running is opened again, nothing sent before, and the command runs once; the sandbox read waits out a 429", async (t) => {
+	const streams = fakeCommands();
+	t.after(streams.stopAll);
+	streams.refuse(true);
+	let read = 0;
+	// The second refused upgrade's read is refused for the rate limit, then answers; the upgrade goes through on the third open.
+	const { host, pauses } = pacedHostOf(() => (++read === 2 ? RATE("2") : [200, sandbox()]), streams, (count) => {
+		if (count === 3) streams.refuse(false);
+	});
+	const proc = await host.exec(ID, ["sh", "-c", "echo ran"], { timeoutMs: 60_000 });
+	assert.deepEqual([await textOf(proc.stdout), await proc.wait()], ["ran\n", 0]);
+	assert.equal(streams.opened.length, 3);
+	assert.deepEqual(streams.opened.map((one) => one.sent.length), [0, 0, 1]);
+	assert.deepEqual(pauses, [1_000, 2_000, 2_000]);
+	// A sandbox that stays refused fails within the start's bound, in the read's words.
+	const stuck = fakeCommands();
+	stuck.refuse(true);
+	const never = pacedHostOf(() => [200, sandbox()], stuck);
+	await assert.rejects(never.host.exec(ID, ["true"], { timeoutMs: 20_000 }), /the command stream failed.*Groundbox reads the sandbox as "running"/);
+	assert.ok(stuck.opened.length >= 2 && stuck.opened.length <= 6, String(stuck.opened.length));
+});
+
+test("through the provider's create: a daemon upload Groundbox's rate limit keeps refusing past its waits fails the create code limit, rateLimited, its sandbox deleted", async (t) => {
+	const dir = mkdtempSync(join(process.env.TMPDIR ?? "/tmp", "gbx-rate-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const daemonPath = join(dir, "computerd");
+	writeFileSync(daemonPath, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+	// One sandbox: made with the create's labels, read back as they were given, gone once deleted.
+	let metadata;
+	let deleted = false;
+	const { calls, fetch } = recorder((method, path, body) => {
+		if (method === "POST" && path === "/v1/sandboxes") return [200, sandbox({ metadata: (metadata = body.metadata) })];
+		if (method === "PUT" && path.startsWith(`/v1/sandboxes/${ID}/files`)) return RATE();
+		if (method === "DELETE") return (deleted = true), [200, sandbox({ metadata, status: "stopping" })];
+		if (method === "GET" && path.startsWith("/v1/sandboxes?")) return [200, { data: deleted || !metadata ? [] : [sandbox({ metadata })], next_cursor: null }];
+		if (method === "GET") return [200, sandbox({ metadata, status: deleted ? "stopped" : "running" })];
+		return undefined;
+	});
+	const pauses = [];
+	const streams = fakeCommands();
+	t.after(streams.stopAll);
+	allStreams.add(streams);
+	const provider = new GroundboxProvider({ apiKey: KEY, apiUrl: API, fetch, webSocket: streams.webSocket, daemonPath, pause: async (ms) => void pauses.push(ms), jitter: () => 0, timeouts: { uploadMs: 60_000 } });
+	const made = await provider.create({ image: GROUNDBOX_OWN_IMAGE, lifetimeMs: 600_000, network: "open" }, { requestId: "rate-limited-upload" });
+	assert.equal(made.ok, false, JSON.stringify(made));
+	assert.deepEqual([made.error.code, made.error.rateLimited, made.error.status], ["limit", true, 429], JSON.stringify(made.error));
+	assert.ok(pauses.length >= 2 && pauses.every((ms) => ms === 24_000), String(pauses));
+	assert.ok(calls.some((call) => call.method === "DELETE"), "the sandbox the create made is deleted");
+});
+
+test("a daemon handshake whose stdin write the rate limit refused past its waits fails as that limit, its status and flag kept, never as a daemon not listening yet", async () => {
+	const { openBridge } = await import("../dist/hosted/process.js");
+	const { HostError } = await import("../dist/host.js");
+	// A bridge whose stdout stays open (a daemon that would answer) and whose stdin writes the vendor's rate limit refuses.
+	let release;
+	const open = new Promise((done) => (release = done));
+	const stream = async function* () {
+		await open;
+	};
+	const proc = { stdout: stream(), stderr: stream(), write: async () => { throw new HostError("limit", "POST /v1/sandboxes/sbx_1/exec answered 429 rate_limited: Too many requests; still refused after 3 tries", 429, true); }, end: async () => {}, wait: async () => 0, kill: async () => void release() };
+	const host = { descriptor: { id: "groundbox", label: "Groundbox" }, exec: async () => proc };
+	const opened = await openBridge(host, "sbx_1", { argv: ["computerd", "stdio"], name: "computer-1", version: "0", requestMs: 5_000, helloMs: 5_000 });
+	assert.equal(opened.ok, false);
+	assert.deepEqual([opened.error.code, opened.error.status, opened.error.rateLimited, opened.notListening], ["limit", 429, true, undefined], JSON.stringify(opened));
+	assert.match(opened.error.message, /hello to the daemon in computer-1 could not be written: .*429 rate_limited/);
+	// Any other refused write is a bridge with no daemon yet, as before: tried again.
+	let releaseOther;
+	const other = new Promise((done) => (releaseOther = done));
+	const ending = async function* () {
+		await other;
+	};
+	const plain = { stdout: ending(), stderr: ending(), write: async () => { releaseOther(); throw new Error("the process has ended"); }, end: async () => {}, wait: async () => 0, kill: async () => void releaseOther() };
+	const before = await openBridge({ descriptor: { id: "groundbox", label: "Groundbox" }, exec: async () => plain }, "sbx_1", { argv: ["computerd", "stdio"], name: "computer-1", version: "0", requestMs: 5_000, helloMs: 5_000 });
+	assert.deepEqual([before.ok, before.error.rateLimited, before.notListening], [false, undefined, true], JSON.stringify(before));
+});
+
+test("a command stream opened again after refused upgrades is given what is left of the start's bound, its sandbox read too, never the whole bound again", async (t) => {
+	const streams = fakeCommands();
+	t.after(streams.stopAll);
+	streams.refuse(true);
+	// The first read of the sandbox answers running after 1.5 s; the second never answers, so only its bound ends it.
+	let reads = 0;
+	const fetch = (url, init) => {
+		reads += 1;
+		if (reads === 1) return new Promise((done) => setTimeout(() => done(new Response(JSON.stringify(sandbox()), { status: 200 })), 1_500));
+		return new Promise((_, fail) => init.signal.addEventListener("abort", () => fail(init.signal.reason), { once: true }));
+	};
+	const { host } = hostOf(() => undefined, streams, { fetch, pause: async () => {}, jitter: () => 0 });
+	const began = Date.now();
+	await assert.rejects(host.exec(ID, ["true"], { timeoutMs: 5_000 }));
+	const took = Date.now() - began;
+	assert.equal(reads, 2);
+	// The second try had what the first left (about 3.5 s), not the whole 5 s again (which would end near 6.5 s).
+	assert.ok(took < 5_800, `ended within the start's bound and some slack: ${took} ms`);
 });

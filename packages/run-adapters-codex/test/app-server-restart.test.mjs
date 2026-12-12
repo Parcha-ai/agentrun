@@ -96,10 +96,11 @@ test("each turn has its own restarts: a turn after one that used both still rest
 });
 
 /** A writer whose reads once its app-server died (the rebuild's read of the log) wait for `gate`, or fail with `fail`. */
-const heldAfterDeath = (gate, fail) => (writer, logs) => ({
+const heldAfterDeath = (gate, fail, reached) => (writer, logs) => ({
   ...writer,
   read: async () => {
     if (logs.some((line) => /app-server exited mid-drive/.test(line))) {
+      reached?.();
       await gate;
       if (fail) throw new Error(fail);
     }
@@ -107,20 +108,33 @@ const heldAfterDeath = (gate, fail) => (writer, logs) => ({
   },
 });
 
-test("an interrupt that lands while a dead app-server's drive is rebuilt stops the turn: no new app-server turn starts", async (t) => {
-  let open;
-  const gate = new Promise((resolve) => (open = resolve));
-  const { s, logs, started } = await session(t, ['die', 'all done'], [], heldAfterDeath(gate));
-  await s.send('Work.');
-  for (const end = Date.now() + 20_000; !logs.some((line) => /app-server exited mid-drive/.test(line)); await new Promise((r) => setTimeout(r, 20))) assert.ok(Date.now() < end, logs.join('\n'));
-  const stopping = s.interrupt();
-  open();
-  await stopping;
-  const end = await s.turnEnd();
-  assert.equal(end.status, 'interrupted', JSON.stringify(end));
-  await new Promise((r) => setTimeout(r, 500));
-  assert.equal(started(), 1, 'only the turn that died: none on the rebuilt drive');
-});
+for (const stop of ['interrupt', 'close']) {
+  test(`${stop} during a drive rebuild stops the replacement before its first turn`, async (t) => {
+    const gate = Promise.withResolvers();
+    const reading = Promise.withResolvers();
+    const wrap = heldAfterDeath(gate.promise, undefined, reading.resolve);
+    const { s, started, events } = await session(t, ['die', 'silent'], [], wrap);
+    await s.send('Work.');
+    const result = s.turnEnd();
+    try {
+      assert.equal(await Promise.race([reading.promise, result]), undefined, 'rebuild reached the read');
+      const stopping = s[stop]();
+      if (stop === 'close') {
+        assert.strictEqual(s.close(), stopping, 'both close callers await the very same promise');
+        assert.equal(s.port('side'), undefined);
+      }
+      gate.resolve();
+      await stopping;
+    } finally {
+      gate.resolve();
+    }
+    assert.deepEqual(await result, { status: 'interrupted' });
+    assert.deepEqual(await s.turnEnd(), { status: 'interrupted' });
+    assert.deepEqual(events.filter((e) => e.type === 'turn_end').map((e) => e.status), ['interrupted']);
+    assert.equal(started(), 1, 'only the turn that died');
+    assert.equal(s.state, 'open_turn');
+  });
+}
 
 test("a rebuild whose read of the log fails ends the turn failed, saying so: never a rejection its host does not catch", async (t) => {
   const { s, events } = await session(t, ['die', 'all done'], [], heldAfterDeath(Promise.resolve(), 'the store is gone'));

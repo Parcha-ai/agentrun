@@ -9,20 +9,22 @@
 // The host's skills (`skills`) are the only skills Codex lists to the model: written into the session's CODEX_HOME at the
 // start of every drive, where Codex finds a user's skills even in a turn with no environment, and Codex's own bundled
 // skills turned off. With no shell, the model reads a skill's files with `read_skill_file`.
+import { existsSync } from "node:fs";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { HOST_RESULT_MAX_CHARS, READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, toolArgumentProblems, toolSchemaProblems, withdrawnSince, type HostSkill } from "@parcha/agentrun-kernel";
 import type { AdapterEvent, AdapterSession, AgentAdapter, CapCut, GateCall, HostTool, SessionIO, SessionSpec, TurnStatus } from "@parcha/agentrun-kernel";
-import { abortedOutcome, openDrive, Restart, SessionHalt, type Drive } from "@parcha/agentrun-kernel/kernel";
+import { abortedOutcome, createSessionController, openDrive, Restart, SessionHalt, type Drive } from "@parcha/agentrun-kernel/kernel";
 import { pendingSubmissions } from "@parcha/agentrun-kernel/kernel";
 import { bridgeTool, NativeJournal, recoveryNote, settleTurn, transcriptOf, windowBudget } from "@parcha/agentrun-kernel/process";
 import { codexOffered, codexSchemaProblems, describedDescription, needsArgumentCheck } from "./schema.js";
 import { markParked } from "./scripts.js";
 import { withCheckedBinary } from "./host/sandbox.js";
 import { verifyCodex } from "./verify.js";
-import { codexTarget } from "./binary.js";
+import { type CodeModeHostJail, codeModeHostJailOf, heldBackEnv, hostJailFor, replaceableCodexWords, unjailedHostWords, walkBeyond } from "./host-jail.js";
+import { codexTarget, findCodex } from "./binary.js";
 import { codexRunsCodeMode } from "./catalog.js";
-import { CODEX_BINARY_SHA256, CODEX_VERSION } from "./versions.js";
+import { CODEX_BINARY_SHA256, CODEX_VERSION, CodexHostJailNotInstalled } from "./versions.js";
 import { APP_SERVER_RESTARTS, codexHarness, type CodexHarnessOptions, owedSubmissions } from "./harness.js";
 import { isRolloutPath, isSessionMeta, rolloutStream, summarizeRollout, THREAD_STREAM, type ThreadRecord } from "./rollout.js";
 import { type ConfineChild, localMachine, type MachineSeed, sessionDir } from "./host/machine.js";
@@ -120,6 +122,11 @@ export interface CodexAdapterOptions {
   stateSeed?: { root: string; owner: number } | HeldStateSeed;
   /** For tests: the fetch the model proxy forwards with. */
   fetch?: typeof fetch;
+  /** The code-mode host's jail (host-jail.ts): off, or required with the jail's binary. Default: serve's script-jail
+   *  setting in this process's environment (AGENTRUN_SCRIPT_JAIL, AGENTRUN_SCRIPT_JAIL_PATH), read when the adapter is
+   *  made. Required: a code-mode model's session opens only with the host's wrapper in Codex's package and the jail there,
+   *  else it is refused in words before Codex starts. Off: the host runs as Codex starts it, and `log` says so once. */
+  codeModeHostJail?: CodeModeHostJail;
 }
 
 /** The adapter's event for a harness live event, if it has one: a tool's by the host's name for it (`hostName`). */
@@ -170,9 +177,33 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
   const skillsWrong = skillProblems(skills);
   if (skillsWrong.length) throw new Error(`agentrun-harness-codex: ${skillsWrong.join("; ")}`);
   const seed = skills.length ? skillsSeed(skills) : undefined;
+  // The code-mode host's jail: read once, as serve's script jail reads its setting; "off" is said once, at the first
+  // code-mode session that runs its host unjailed.
+  const hostJail = options.codeModeHostJail ?? codeModeHostJailOf();
+  // Under required, a Codex the run user could change runs no code-mode model: its sessions are refused before Codex
+  // starts (hostJailOf). Its classic models still run, and the pin check's --version below still runs it: Codex and
+  // everything it starts run as this process's uid, the run user's (a slot's run makes its adapter in its own process,
+  // serve's codexOf; confine only adds a no_new_privs prefix), so a file the run user swapped runs as the run user, with
+  // nothing it doesn't already have. Off keeps the check as it was.
+  let binary = options.binary;
+  let reachable: string | undefined;
+  if (!options.standIn && hostJail.mode === "required") {
+    // A Codex that isn't there runs nothing either: verifyCodex says it is not installed.
+    const found = options.binary ?? findCodex();
+    if (found && existsSync(found.path)) {
+      const walked = walkBeyond(found.path);
+      if ("why" in walked) {
+        reachable = walked.why;
+        options.log?.(`codex: ${replaceableCodexWords(found.path, walked.why)}`, { codex: found.path });
+      }
+      // Beyond the run user's reach: hashed, run for its version and started by the real path the walk ends at, never a
+      // name a link could point elsewhere by then.
+      else binary = { ...found, path: walked.real };
+    }
+  }
   // The binary is checked once, here, against the pins: a mismatch or a missing binary is the host's to report, before
   // any run starts (CodexPinMismatch, CodexNotInstalled). A test's stand-in runs no Codex.
-  const checked = options.standIn ? undefined : verifyCodex(options.binary).path;
+  const checked = options.standIn ? undefined : verifyCodex(binary).path;
   // The seed is for the binary checked above: its pinned version and sha256 (a stand-in has none).
   const pinnedSha = CODEX_BINARY_SHA256[codexTarget()?.target ?? ""];
   // A seed is shared by every run after this one: only a process of another uid than its owner's may be given it, as it
@@ -189,6 +220,23 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
   const heldWhy = !held ? undefined : checked === undefined || !pinnedSha ? "no checked binary" : held.codex !== CODEX_VERSION ? `it was made by Codex ${JSON.stringify(String(held.codex).slice(0, 40))}, and this binary is ${CODEX_VERSION}` : held.sha256 !== pinnedSha ? `it was made by another binary (sha256 ${String(held.sha256).slice(0, 12)}), not this one (${pinnedSha.slice(0, 12)})` : undefined;
   if (held && heldWhy) options.log?.(`codex: no state seed (${heldWhy}); Codex makes its own databases`, { version: CODEX_VERSION });
   const heldSeed = held && !heldWhy ? { files: held.files } : undefined;
+  let saidUnjailed = false;
+  const hostJailOf = (model: string): Record<string, string> => {
+    if (checked === undefined) return {};
+    // A Codex the run user could change (reachable): a code-mode model's session refused, in words, before anything
+    // starts; a classic model's opens, its wrapper (if there) told no jail, so it runs no host if Codex ever started one.
+    if (reachable !== undefined) {
+      if (codexRunsCodeMode(model)) throw new CodexHostJailNotInstalled(unjailedHostWords(`the run user could change Codex: ${reachable}`));
+      return heldBackEnv(checked);
+    }
+    const verdict = hostJailFor(checked, hostJail, codexRunsCodeMode(model));
+    if ("refused" in verdict) throw new CodexHostJailNotInstalled(verdict.refused);
+    if (verdict.unjailed && !saidUnjailed) {
+      saidUnjailed = true;
+      options.log?.("codex: the code-mode host runs unjailed: AGENTRUN_SCRIPT_JAIL is off", { model });
+    }
+    return verdict.env;
+  };
   const modelFor = (spec: SessionSpec): string => {
     if (typeof options.model === "string") return options.model;
     return (spec.tier && spec.tier !== "default" ? options.model[spec.tier] : undefined) ?? options.model.default;
@@ -232,6 +280,8 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
     async open(spec, io) {
       const problems = this.check(spec);
       if (problems.length) throw new Error(`agentrun-harness-codex: ${problems.join("; ")}`);
+      // A code-mode model's host jailed, or the session refused before anything starts.
+      const appServerEnv = hostJailOf(modelFor(spec));
       const dir = io.dir ?? (options.sessionsDir ? join(options.sessionsDir, createHash("sha256").update(spec.key).digest("hex").slice(0, 32)) : undefined);
       if (!dir) throw new Error("agentrun-harness-codex: a session needs a private directory: the host lends one (io.dir), or pass sessionsDir");
 
@@ -295,6 +345,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         ...(options.standIn ? { test: { command: options.standIn.command, args: options.standIn.args ?? [] } } : {}),
         machine: {
           ...(options.standIn?.env ? { env: options.standIn.env } : {}),
+          ...(Object.keys(appServerEnv).length ? { appServerEnv } : {}),
           acquire: localMachine({
             dir,
             // The host's workspace, when it names one: Codex works where the host's file tools write (io.cwd).
@@ -338,20 +389,14 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
       const initial = drive.state();
       // A turn is open while the session holds input no turn placed, or a turn with no end (its recovery note).
       const holdsTurn = (folded: typeof initial) => Boolean(recoveryNote(folded)) || pendingSubmissions(folded).length > 0;
-      let state: AdapterSession["state"] = holdsTurn(initial)
+      const initialState: AdapterSession["state"] = holdsTurn(initial)
         ? "open_turn"
         : initial.submissions.length === 0 && turnsIn(drive).length === 0 ? "new" : "idle";
 
-      let running: Promise<{ status: TurnStatus; error?: string }> | undefined;
-      let closed = false;
-      // Each interrupt or close, counted: a turn whose drive is rebuilt reads whether one landed meanwhile.
-      let halts = 0;
-      // The session's one close, which every caller waits for: a second close returns when the first is done.
-      let closing: Promise<void> | undefined;
       const run = () => {
         const before = turnsIn(drive).length;
-        state = "idle";
-        running = (async () => {
+        return session.start(async (finish) => {
+          let next: "idle" | "open_turn" = "idle";
           let outcome: { status: TurnStatus; error?: string } | undefined;
           // A turn whose answer the model cut at its output limit says so on its turn_end: stopReason "length", with the cut
           // answer's output tokens when the provider said them, and the cap's figures when the limit was the cap's.
@@ -369,40 +414,40 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
                 // was still recording its prompt) found no turn to stop, and reads the session as it was: the turn is open
                 // now, its prompt pending, so it reads open_turn.
                 outcome = abortedOutcome(current.signal, io.signal);
-                state = holdsTurn(current.state()) ? "open_turn" : "idle";
+                next = holdsTurn(current.state()) ? "open_turn" : "idle";
               }
               // app-server died mid-turn (harness.ts `Restart`): the drive is rebuilt from the log and the turn resumes on a
               // new app-server, as the Claude adapter restarts its CLI, APP_SERVER_RESTARTS times a turn at most (counted
               // here, so each turn has its own). A stop that lands while the drive is rebuilt (interrupt, close: it halted
               // the dead drive) halts the new one before it runs, and a rebuild that fails fails the turn.
               else if (error instanceof Restart && attempt < APP_SERVER_RESTARTS) {
-                const seen = halts;
+                const seen = session.haltEpoch;
                 try {
                   drive = await open(attempt + 1);
                 } catch (rebuild) {
                   outcome = { status: "failed", error: `the turn's app-server died, and its drive could not be rebuilt: ${String((rebuild as Error)?.message ?? rebuild)}`.slice(0, 500) };
                   continue;
                 }
-                if (halts !== seen || closed) {
-                  drive.halt?.(new SessionHalt(closed ? "closed" : "interrupted"));
+                if (session.haltEpoch !== seen || session.phase === "closed") {
+                  drive.halt?.(new SessionHalt(session.phase === "closed" ? "closed" : "interrupted"));
                   outcome = abortedOutcome(drive.signal, io.signal);
-                  state = holdsTurn(drive.state()) ? "open_turn" : "idle";
+                  next = holdsTurn(drive.state()) ? "open_turn" : "idle";
                 }
               }
               // Halted by anything else: failed, naming why.
               else outcome = { status: "failed", error: String((error as Error)?.message ?? error).slice(0, 500) };
             }
           }
+          finish(next);
           io.onEvent({ type: "turn_end", status: outcome.status, ...stop });
           return outcome;
-        })();
-        return running;
+        });
       };
       // A drive that was halted (an interrupt) holds the session no more: the next turn opens a fresh one, on the same
       // writer (the adapter never opens the session itself).
       const ready = async () => {
-        if (closed) throw new Error("agentrun-harness-codex: the session is closed");
-        if (running) await running;
+        if (session.phase === "closed") throw new Error("agentrun-harness-codex: the session is closed");
+        if (session.running) await session.running;
         if (drive.signal.aborted && !io.signal.aborted) drive = await open();
       };
 
@@ -439,21 +484,28 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
       if (io.signal.aborted) await closeHost();
       // A new session's Codex starts now (its machine, its app-server, initialized), while the host writes its first
       // message: the drive its send begins takes it. Let go with the session, or when that drive stops before.
-      const letGo = state === "new" && !io.signal.aborted ? harness.warm(drive) : undefined;
+      const session = createSessionController({
+        name: "agentrun-harness-codex",
+        initial: initialState,
+        halt: (reason) => drive.halt?.(reason),
+        holdsTurn: () => holdsTurn(drive.state()),
+        releaseWarm: initialState === "new" && !io.signal.aborted ? harness.warm(drive) : undefined,
+        closeHost,
+      });
       return {
-        get state() { return state; },
+        get state() { return session.state; },
         async send(text) {
           await ready();
           await drive.submit({ id: randomUUID(), kind: "prompt", text });
           void run();
         },
         async recover() {
-          if (state !== "open_turn") throw new Error("agentrun-harness-codex: there is no turn to recover");
+          if (session.state !== "open_turn") throw new Error("agentrun-harness-codex: there is no turn to recover");
           await ready();
           void run();
         },
         async settleOpenTurn(options = {}) {
-          if (state !== "open_turn") throw new Error("agentrun-harness-codex: there is no turn to settle");
+          if (session.state !== "open_turn") throw new Error("agentrun-harness-codex: there is no turn to settle");
           await ready();
           // The turn's end in the session's own transcript, as a turn that ends writes it: the next open finds no open turn,
           // and the next turn carries no recovery of this one. Nothing is sent. A prompt the turn placed that Codex never
@@ -465,34 +517,14 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           const rollout = await resumedRollout(new NativeJournal(drive), spec.withdrawable);
           const unsent = owedSubmissions(folded, recoveryNote(folded)?.turn.placed ?? [], summarizeRollout(rollout).clientIds).map((s) => s.id);
           await settleTurn(drive, { unsent, ...(options.opening === undefined ? {} : { host: options.opening }) });
-          state = "idle";
+          session.settled();
         },
-        async turnEnd() {
-          if (!running) throw new Error("agentrun-harness-codex: no turn is in flight");
-          return running;
-        },
-        async interrupt() {
-          halts += 1;
-          drive.halt?.(new SessionHalt("interrupted"));
-          await running?.catch(() => {});
-          // The turn it stopped is still open in the session (an interrupt writes no end, and a prompt it stopped before
-          // the harness placed it is still pending): open_turn, so a host that is done with it settles it here.
-          if (holdsTurn(drive.state())) state = "open_turn";
-        },
-        close() {
-          closed = true;
-          halts += 1;
-          closing ??= (async () => {
-            drive.halt?.(new SessionHalt("closed"));
-            await running?.catch(() => {});
-            await letGo?.();
-            await closeHost();
-          })();
-          return closing;
-        },
+        turnEnd: session.turnEnd,
+        interrupt: session.interrupt,
+        close: session.close,
         // The session's one model route, for the host's own request beside Codex's: the session's host port, which never
         // restarts once closed.
-        port: (label: string) => (closed || hostClosed ? undefined : { url: hostPort.url, key: hostPort.sideKey(label), model: modelFor(spec), api: "openai-responses" as const }),
+        port: (label: string) => (session.phase === "closed" || hostClosed ? undefined : { url: hostPort.url, key: hostPort.sideKey(label), model: modelFor(spec), api: "openai-responses" as const }),
       };
     },
   };

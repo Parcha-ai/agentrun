@@ -3,11 +3,14 @@
 // save's pin: monid-save.test.mjs; a pinned endpoint through the loop: runner-monid-endpoint.test.mjs). No network, no
 // real key.
 import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { test } from "node:test";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { FAUX_ENV } from "../dist/model.js";
-import { chargeOf, CLIP, FAUX_MONID_ENV, fixedUsd, MONID_KEY_ENV, monidClient, monidPace, monidReads, monidText, pinMonid, PROVIDER_ERROR_MAX, providerWords } from "../dist/monid.js";
+import { chargeOf, CLIP, FAUX_MONID_ENV, fixedUsd, MONID_KEY_ENV, monidClient, monidPace, monidReads, monidText, pinMonid, PROVIDER_ERROR_MAX, providerWords, rateWaitOf } from "../dist/monid.js";
 import { bookedIn } from "../dist/paid-calls.js";
 import { monidForClaim, SCRIPT_VALUE_MAX } from "../dist/runner/monid-run.js";
 import { scriptValue } from "../dist/runner/meta-tools.js";
@@ -233,19 +236,21 @@ test("a key's pace: as many at once as the window holds, then each when the wind
   t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
   const pace = monidPace({ windowMs: 1_000, limit: 3 });
   const waits = [];
-  const sleep = async (ms) => void waits.push(ms);
+  const sleep = async (ms) => { waits.push(ms); t.mock.timers.tick(ms); };
   const end = 1_000_000 + 10_000;
   for (let n = 0; n < 5; n++) assert.equal(await pace.slot(end, sleep), true);
-  assert.deepEqual(waits, [1_000, 1_000], "three at once, then the window's first two a window on");
+  assert.deepEqual(waits, [1_000], "three at once, then two together in the next window");
   waits.length = 0;
   t.mock.timers.setTime(1_000_000 + 3_000);
   pace.hold(500);
-  for (let n = 0; n < 4; n++) assert.equal(await pace.slot(end, sleep), true);
-  assert.deepEqual(waits, [500, 500, 500, 1_500], "none before monid's hold ends, then three, then a window on");
+  for (let n = 0; n < 3; n++) assert.equal(await pace.slot(end, sleep), true);
+  assert.deepEqual(waits, [500], "all three slots are due as soon as the hold ends");
   waits.length = 0;
   assert.equal(await pace.slot(1_000_000 + 4_500, sleep), false, "due at the save's end: not sent");
-  assert.equal(await pace.slot(end, sleep), true, "a read refused for its time reserved nothing");
-  assert.deepEqual(waits, [1_500]);
+  assert.equal(await pace.slot(end, sleep), true);
+  assert.deepEqual(waits, [1_000], "the fourth read waits a full window after the hold");
+  for (let n = 0; n < 2; n++) assert.equal(await pace.slot(end, sleep), true);
+  assert.deepEqual(waits, [1_000], "the refusal leaves all three slots free in the next window");
   // A read's own wait (a 5xx, an unanswered read) is waited first.
   waits.length = 0;
   t.mock.timers.setTime(1_000_000 + 8_000);
@@ -253,7 +258,155 @@ test("a key's pace: as many at once as the window holds, then each when the wind
   assert.deepEqual(waits, [700]);
 });
 
-test("monid's hold on a key holds every save's reads on it: a 429's whole Retry-After, and RateLimit-Remaining 0 until RateLimit-Reset", async () => {
+test("a clock tick during a slot check does not delay a read when there is room", async (t) => {
+  let now = 1_000_000;
+  t.mock.method(Date, "now", () => now++);
+  const pace = monidPace({ windowMs: 60_000, limit: 55 });
+  const waits = [];
+  const sleep = async (ms) => void waits.push(ms);
+  for (let read = 0; read < 50; read++) assert.equal(await pace.slot(1_045_000, sleep), true);
+  assert.deepEqual(waits, []);
+});
+
+test("a Monid sleep that leaves the clock unchanged returns after one wait", async (t) => {
+  const start = 1_000_000;
+  t.mock.timers.enable({ apis: ["Date"], now: start });
+  const pace = monidPace({ windowMs: 1_000, limit: 1 });
+  const waits = [];
+  const sleep = async (ms) => {
+    assert.equal(waits.length, 0, "a sleep that leaves the clock unchanged is called only once");
+    waits.push(ms);
+  };
+  assert.equal(await pace.slot(start + 5_000, sleep, undefined, 700), true);
+  assert.deepEqual(waits, [700]);
+});
+
+test("a Monid slot delegates a wait to the injected sleep once", async (t) => {
+  const start = 1_000_000;
+  t.mock.timers.enable({ apis: ["Date"], now: start });
+  const pace = monidPace({ windowMs: 1_000, limit: 1 });
+  const waits = [];
+  const sleep = async (ms) => {
+    waits.push(ms);
+    t.mock.timers.tick(waits.length === 1 ? 1 : ms);
+  };
+  assert.equal(await pace.slot(start + 5_000, sleep, undefined, 700), true);
+  assert.deepEqual(waits, [700]);
+});
+
+test("a ticking clock preserves the retry delay and full-window wait", async (t) => {
+  let now = 1_000_000;
+  const end = now + 5_000;
+  t.mock.method(Date, "now", () => now++);
+  const waits = [];
+  const sleep = async (ms) => { waits.push(ms); now += ms; };
+  const retry = monidPace({ windowMs: 1_000, limit: 1 });
+  assert.equal(await retry.slot(end, sleep, undefined, 700), true);
+  assert.deepEqual(waits, [700]);
+
+  const windowMs = 1_000;
+  const full = monidPace({ windowMs, limit: 1 });
+  assert.equal(await full.slot(end, sleep), true);
+  const first = Date.now();
+  assert.equal(await full.slot(end, sleep), true);
+  assert.ok(Date.now() >= first + windowMs, "the second send is at least one window after the first");
+});
+
+function pacedInspects(windowMs) {
+  const sent = [];
+  const client = monidClient({ key: KEY, pace: monidPace({ windowMs, limit: 1 }), fetch: async () => {
+    sent.push(Date.now());
+    return Response.json({});
+  } });
+  return { sent, inspect: (signal) => client.inspect({ provider: "faux", endpoint: "/person/enrich" }, signal) };
+}
+
+function mockMonidTime(t, now) {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now });
+  const timerNow = Date.now.bind(Date);
+  let elapsed = 0;
+  let wallOffset = 0;
+  // A wall-clock step must not move the pending timers or the elapsed clock.
+  const wall = t.mock.method(Date, "now", () => timerNow() + wallOffset);
+  const monotonic = t.mock.method(performance, "now", () => elapsed);
+  syncBuiltinESMExports();
+  t.after(() => {
+    wall.mock.restore();
+    monotonic.mock.restore();
+    t.mock.timers.reset();
+    syncBuiltinESMExports();
+  });
+  return {
+    tick(ms) { elapsed += ms; t.mock.timers.tick(ms); },
+    stepWall(ms) { wallOffset += ms; },
+  };
+}
+
+for (const [name, windowMs, shortfall] of [["a second wake in the same millisecond", 1_000, 1],
+  ["a five-millisecond shortfall in a five-second window", 5_000, 5]]) {
+  test(`the default Monid sleep waits through ${name}`, async (t) => {
+    const start = 1_000_000;
+    const due = start + windowMs;
+    const clock = mockMonidTime(t, start);
+    const { sent, inspect } = pacedInspects(windowMs);
+    await inspect();
+    const pending = inspect();
+    assert.deepEqual(sent, [start]);
+
+    clock.stepWall(-shortfall);
+    clock.tick(windowMs);
+    await nextTurn();
+    if (shortfall === 1) {
+      clock.stepWall(-1);
+      clock.tick(1);
+      await nextTurn();
+    }
+    clock.tick(shortfall);
+    await pending;
+    assert.deepEqual(sent, [start, due], "the second read waits until the full window elapses");
+  });
+}
+
+test("a one-second default Monid sleep ends at its monotonic cap after a ten-second backward step", async (t) => {
+  const windowMs = 1_000;
+  const step = 10_000;
+  const slack = 3;
+  const clock = mockMonidTime(t, 1_000_000);
+  const { inspect } = pacedInspects(windowMs);
+  await inspect();
+  let elapsed;
+  const pending = inspect().then(() => { elapsed = performance.now(); });
+  clock.tick(500);
+  clock.stepWall(-step);
+  clock.tick(500);
+  await nextTurn();
+  clock.tick(slack);
+  await nextTurn();
+  // Let a regressed sleep complete too, so the assertion reports its elapsed time.
+  if (elapsed === undefined) clock.tick(step - slack);
+  await pending;
+  assert.equal(elapsed, windowMs + slack, "the backward step cannot extend the wait past its monotonic cap");
+});
+
+test("the default Monid sleep removes its abort listener on a normal wake or abort", async (t) => {
+  const clock = mockMonidTime(t, 1_000_000);
+  for (const abort of [true, false]) {
+    const { sent, inspect } = pacedInspects(1_000);
+    const controller = new AbortController();
+    const { signal } = controller;
+    await inspect();
+    const pending = inspect(signal);
+    assert.equal(getEventListeners(signal, "abort").length, 1);
+    if (abort) controller.abort();
+    else clock.tick(1_000);
+    await pending;
+    assert.equal(sent.length, abort ? 1 : 2);
+    assert.equal(getEventListeners(signal, "abort").length, 0);
+  }
+});
+
+test("monid's hold on a key holds every save's reads on it: a 429's whole Retry-After, and RateLimit-Remaining 0 until RateLimit-Reset", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 2_000_000 });
   for (const headers of [{ status: 429, headers: { "retry-after": "30" } }, { status: 200, headers: { "ratelimit-remaining": "0", "ratelimit-reset": "30" } }]) {
     const shared = monidReads();
     let first = true;
@@ -264,12 +417,12 @@ test("monid's hold on a key holds every save's reads on it: a 429's whole Retry-
       return new Response(headers.status === 429 ? JSON.stringify({ message: "Rate limited." }) : await res.text(), headers);
     };
     const waits = [];
-    const sleep = async (ms) => void waits.push(ms);
+    const sleep = async (ms) => { waits.push(ms); t.mock.timers.tick(ms); };
     const pinned = await pinMonid([ENRICH], { key: KEY, fetch: once, shared, sleep, budgetMs: 120_000 });
     assert.ok("pin" in pinned, JSON.stringify(pinned));
     const after = await pinMonid(["monid:apollo/people/match"], { key: KEY, fetch: once, shared, sleep, budgetMs: 120_000 });
     assert.ok("pin" in after);
-    assert.ok(waits.length >= 1 && waits.every((ms) => ms > 29_000 && ms <= 30_000), `${headers.status}: ${waits}`);
+    assert.deepEqual(waits, [30_000], `hold from ${headers.status}`);
     // A save whose time ends inside the hold is refused at once, unsent.
     const short = await pinMonid(["monid:apollo/organizations/enrich"], { key: KEY, fetch: async () => assert.fail("sent inside monid's hold"), shared: (shared.paces.forEach((pace) => pace.hold(30_000)), shared), sleep, budgetMs: 1_000 });
     assert.deepEqual(short.refused, [{ tool: "monid:apollo/organizations/enrich", message: "monid:apollo/organizations/enrich could not be pinned: monid's listing of it could not be read (not sent: the key's reads under monid's rate are spent for this save's time; saved again in 30 s or later, it reads on from what this save read).", cause: "unread" }]);
@@ -281,12 +434,21 @@ test("a read waiting its turn that another read's 429 holds waits out the hold t
   const pace = monidPace({ windowMs: 1_000, limit: 3 });
   const waits = [];
   // While this read waits its 2 s (a 503's), another read on the key is answered 429 with Retry-After 5.
-  const sleep = async (ms) => (waits.push(ms), waits.length === 1 && pace.hold(5_000));
+  const sleep = async (ms) => {
+    waits.push(ms);
+    if (waits.length === 1) pace.hold(5_000);
+    t.mock.timers.tick(ms);
+  };
   assert.equal(await pace.slot(3_000_000 + 10_000, sleep, undefined, 2_000), true);
-  assert.deepEqual(waits, [2_000, 5_000], "woken inside the hold, it waits for the hold's end");
+  assert.deepEqual(waits, [2_000, 3_000], "woken inside the hold, it waits for the hold's end");
   waits.length = 0;
-  const sooner = async (ms) => (waits.push(ms), waits.length === 1 && pace.hold(20_000));
-  assert.equal(await pace.slot(3_000_000 + 10_000, sooner), false, "the hold runs past the save's time: not sent");
+  const tooLate = async (ms) => {
+    waits.push(ms);
+    pace.hold(20_000);
+    t.mock.timers.tick(ms);
+  };
+  assert.equal(await pace.slot(3_000_000 + 10_000, tooLate, undefined, 2_000), false, "the hold runs past the save's time: not sent");
+  assert.deepEqual(waits, [2_000]);
 });
 
 test("a grant a save could not pin says why as monid's read of it did: `unread` (its words: could not be read) for no answer, 408, 429 or a 5xx; `refused`, never in those words, for 401, 402, 403, another 4xx or one monid does not list", async (t) => {
@@ -471,6 +633,54 @@ test("an async run whose reads hang unanswered is stopped once the first hanging
   assert.deepEqual(reads, ["GET /v1/runs/<run>", "POST /v1/runs/<run>/stop", "GET /v1/runs/<run>"], "one hanging read, then the stop and the read after it");
 });
 
+for (const { name, wallAtAbort, elapsedAtAbort, waits } of [
+  { name: "the wall clock is one millisecond behind the read timer", wallAtAbort: 199, elapsedAtAbort: 200, waits: [1] },
+  { name: "less than a minimum read remains", wallAtAbort: 198, elapsedAtAbort: 198.5, waits: [1, 1.5] },
+]) {
+  test(`a hanging poll uses the unread window when ${name}`, async (t) => {
+    let wall = 1_000_000;
+    let elapsed = 0;
+    let firstRead;
+    let timers = 0;
+    const delay = AbortSignal.timeout.bind(AbortSignal);
+    const slept = [];
+    const reads = [];
+    t.mock.method(Date, "now", () => Math.floor(wall));
+    t.mock.method(performance, "now", () => elapsed);
+    t.mock.method(AbortSignal, "timeout", (ms) => {
+      if (ms > 200) return delay(ms);
+      const timer = new AbortController();
+      const first = timers++ === 0;
+      queueMicrotask(() => {
+        wall += first ? wallAtAbort : ms;
+        elapsed += first ? elapsedAtAbort : ms;
+        timer.abort(new DOMException("the read timed out", "TimeoutError"));
+      });
+      return timer.signal;
+    });
+    const ended = await monid({
+      pollMs: 1, unreadMs: 200, requestMs: 20_000, waitMs: 60_000,
+      sleep: async (ms) => {
+        slept.push(ms);
+        assert.ok(slept.length <= 3, "the poll should have reached its unread deadline");
+        wall += ms;
+        elapsed += ms;
+      },
+      fetch: (url, init) => {
+        const path = new URL(url).pathname.replace(/run\d+/, "<run>");
+        if (path.startsWith("/v1/runs/")) {
+          firstRead ??= elapsed;
+          reads.push([`${init.method} ${path}`, elapsed - firstRead]);
+        }
+        return fakeMonid(url, init);
+      },
+    }).run({ provider: "faux", endpoint: "/stuck-hang" });
+    assert.deepEqual(reads, [["GET /v1/runs/<run>", 0], ["POST /v1/runs/<run>/stop", 200], ["GET /v1/runs/<run>", 200]]);
+    assert.deepEqual(slept, waits);
+    assert.deepEqual([ended.status, ended.cost], ["COMPLETED", { value: 0.002, currency: "USD" }], JSON.stringify(ended));
+  });
+}
+
 test("what a run charged: its cost; nothing when monid charged nothing; unknown, never $0, when it may have charged", async () => {
   const charged = async (endpoint, extra = {}, signal) => chargeOf(await monid(extra).run({ provider: "faux", endpoint, input: { body: { name: "Ada" } } }, signal));
   assert.deepEqual(await Promise.all(["/person/enrich", "/tweets", "/missing"].map((endpoint) => charged(endpoint))), [0.003, 0.012, 0], "reported: a micro-dollar charge in dollars, a provider's error at $0");
@@ -543,6 +753,29 @@ test("a provider's error reaches the model in its own words, whatever its shape:
   for (const error of [`bad key ${KEY}`, { error: `bad key ${KEY}` }, { message: `bad key ${KEY}`, request: { auth: KEY } }]) {
     assert.doesNotMatch(providerWords(error, KEY), new RegExp(KEY), JSON.stringify(error));
   }
+});
+
+test("a 429, monid's or a provider's, is marked with the wait it names: a Retry-After header, else a number its error gives, else its words; any other answer, or a 429 naming none, is not", async () => {
+  const run = (endpoint, body, fetch = fakeMonid) => monidClient({ key: KEY, fetch }).run({ provider: endpoint === "/search" ? "picky" : "faux", endpoint, input: { body } });
+  // AnyAPI's, as prod met it: the wait in its words, and no charge.
+  const words = await run("/limited", {});
+  assert.equal(rateWaitOf(words), 80881);
+  assert.equal(chargeOf(words), 0);
+  assert.equal(rateWaitOf(await run("/limited-header", { wait: 3600 })), 3600, "its Retry-After header");
+  const answering = (status, record, headers = {}) => async () => new Response(JSON.stringify(record), { status, headers: { "content-type": "application/json", ...headers } });
+  const provider = (error, httpStatus = 429) => ({ runId: "r1", status: "COMPLETED", output: null, providerResponse: { httpStatus, error }, billing: { reportedCost: { value: 0, unit: "MICRO_DOLLAR", currency: "USD" } } });
+  assert.equal(rateWaitOf(await run("/x", {}, answering(429, provider({ message: "slow down", retry_after: 7200 })))), 7200, "a number its error gives");
+  assert.equal(rateWaitOf(await run("/x", {}, answering(429, provider("slow down")))), undefined, "a 429 naming no wait");
+  // monid's own limit on the key, refused as sent: its Retry-After.
+  const own = await run("/x", {}, answering(429, { message: "Rate limited." }, { "retry-after": "3" }));
+  assert.equal(rateWaitOf(own), 3);
+  assert.equal(chargeOf(own), undefined, "refused as sent: no charge");
+  // A Retry-After written as an HTTP date: the seconds until it.
+  const dated = rateWaitOf(await run("/x", {}, answering(429, provider("slow down"), { "retry-after": new Date(Date.now() + 7_200_000).toUTCString() })));
+  assert.ok(dated >= 7_195 && dated <= 7_200, String(dated));
+  // A provider's other refusal, even one whose words name a time, is no rate limit.
+  assert.equal(rateWaitOf(await run("/x", {}, answering(400, provider("retry in 60 seconds", 400)))), undefined);
+  assert.equal(rateWaitOf(await run("/search", { shape: "string" })), undefined);
 });
 
 test("a call is sent with maxCost in whole micro-dollars, rounded down; monid's refusal for it is no charge", async () => {

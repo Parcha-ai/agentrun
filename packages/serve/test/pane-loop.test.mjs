@@ -6,16 +6,37 @@
 // and a stand-in sandbox: a computer client whose processes run on this machine. Nothing is rented or downloaded.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { channel } from "node:diagnostics_channel";
 import { createServer } from "node:http";
 import { EventEmitter } from "node:events";
-import { appendFileSync, closeSync, existsSync, linkSync, mkdtempSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync, writeSync } from "node:fs";
+import { appendFileSync, chmodSync, closeSync, existsSync, linkSync, mkdtempSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test as nodeTest } from "node:test";
 import { parse as parseToml } from "smol-toml";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { registerHooks } from "node:module";
+import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { dropSchema, freshSchema, onPostgres, PG_URL } from "./store-target.mjs";
 
+// Observe work starting even while other work is alive, so a receipt can wait for the next admission in the retry test.
+const paneLoopUrl = new URL("../dist/runner/pane-loop.js", import.meta.url).href;
+const clockUrl = new URL("../dist/runner/activity-clock.js", import.meta.url).href;
+const workStarted = "agentrun.test.pane.workStarted";
+const observedClock = `data:text/javascript,${encodeURIComponent(`
+  import { channel } from "node:diagnostics_channel";
+  import { activityClock as create } from ${JSON.stringify(clockUrl)};
+  export function activityClock(...args) {
+    const clock = create(...args);
+    return { ...clock, work: { ...clock.work, start() { clock.work.start(); channel(${JSON.stringify(workStarted)}).publish(); } } };
+  }
+`)}`;
+const clockHook = registerHooks({
+  resolve(specifier, context, next) {
+    if (context.parentURL === paneLoopUrl && specifier === "./activity-clock.js") return { url: observedClock, shortCircuit: true };
+    return next(specifier, context);
+  },
+});
 const { openSqliteStore, openStore } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
@@ -24,6 +45,7 @@ const { SANDBOX_MCP } = await import("../dist/runner/pty-pane.js");
 const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
 const { createPaneLoop, mirrorThreads, ownGrowth, paneModel, pushThroughBox, restoreThreads, ROLLOUT } = await import("../dist/runner/pane-loop.js");
+clockHook.deregister();
 const { bridgeConnection, sharedBox } = await import("../dist/runner/codex-attach.js");
 const { activityClock } = await import("../dist/runner/activity-clock.js");
 const { CODEX_TUI_FLAG, paneIssues, paneOf } = await import("../dist/attach-clis.js");
@@ -38,6 +60,7 @@ const { TOOL_PLANE_ENV } = await import("../dist/tool-plane.js");
 const { paidRequest } = await import("../dist/paid-calls.js");
 const { parallelSearchFee } = await import("@parcha/agentrun-web/server");
 const { putSealedKey } = await import("../dist/server-keys.js");
+const { intervalWrites } = await import("../dist/workspace/computer-intervals.js");
 const { saveToolSettings } = await import("../dist/tool-plane.js");
 const { descendantEnvs, filesUnder } = await import("./fixtures/descendants.mjs");
 const { saveArchilSettings } = await import("../dist/archil-settings.js");
@@ -48,6 +71,7 @@ const { archilControlFetch } = await import("./archil-control-fake.mjs");
 
 const APP_SERVER = fileURLToPath(new URL("./fixtures/fake-codex-app-server.mjs", import.meta.url));
 const FAKE_AGY_ASKS = fileURLToPath(new URL("./fixtures/fake-agy-asks.mjs", import.meta.url));
+const FAKE_AGY_ESC = fileURLToPath(new URL("./fixtures/fake-agy-esc.mjs", import.meta.url));
 const FAKE_JAIL = fileURLToPath(new URL("./fixtures/fake-pane-jail.mjs", import.meta.url));
 const REFUSING_JAIL = fileURLToPath(new URL("./fixtures/refusing-pane-jail.sh", import.meta.url));
 const EXEC_SERVER = fileURLToPath(new URL("./fixtures/fake-codex-exec-server.mjs", import.meta.url));
@@ -281,11 +305,28 @@ test("threads: a tick mirror reads each file once, so a live CLI that keeps a li
   assert.equal(puts, 1, "one read of the file, one line mirrored; the rest waits for the next tick");
 });
 
-test("threads: a line longer than one mirror's read is mirrored in pieces, each cut at a character's start, and restored whole; the lines after it are mirrored too", async (t) => {
+test("threads: a line longer than one mirror's read goes whole, in one piece, once its end is written; the lines after it are mirrored too", async (t) => {
+  const home = scratch(t, "pane-threads-long-whole");
+  mkdirSync(join(home, "sessions"), { recursive: true });
+  const file = join(home, "sessions", "rollout-long.jsonl");
+  // Past one read's 16 MiB, its end not yet written: the mirror waits for it rather than send half a line.
+  const head = `{"a":"${"x".repeat(17 * 1024 * 1024)}`;
+  writeFileSync(file, head);
+  const sizes = new Map();
+  const pieces = [];
+  const put = async (path, text) => void pieces.push({ kind: ROLLOUT, data: { path, text } });
+  await mirrorThreads(home, sizes, put);
+  assert.equal(pieces.length, 0, "half a line is not sent");
+  appendFileSync(file, '"}\n{"after":1}\n');
+  for (let pass = 0; pass < 2; pass++) await mirrorThreads(home, sizes, put);
+  assert.deepEqual(pieces.map((p) => p.data.text), [`${head}"}\n{"after":1}\n`], "the long line whole, with the line after it, in one piece");
+});
+
+test("threads: a line longer than a mirror reads whole (32 MiB) is mirrored in pieces, each cut at a character's start, and restored whole; the lines after it are mirrored too", async (t) => {
   const home = scratch(t, "pane-threads-long");
   mkdirSync(join(home, "sessions"), { recursive: true });
-  // Past 16 MiB, its last bytes 'é' (two bytes each) so a cut at a byte count would split one.
-  const long = `{"a":"${"x".repeat(16 * 1024 * 1024 - 7)}${"é".repeat(8)}"}\n`;
+  // Past 32 MiB, its last bytes 'é' (two bytes each) so a cut at a byte count would split one.
+  const long = `{"a":"${"x".repeat(32 * 1024 * 1024 - 7)}${"é".repeat(8)}"}\n`;
   const file = join(home, "sessions", "rollout-long.jsonl");
   writeFileSync(file, long);
   const sizes = new Map();
@@ -467,11 +508,14 @@ test("the bridge sends the frames that came while a write was on its way in one 
   assert.deepEqual(counts, { busy: 1, idle: 1 });
 });
 
-/** A sandbox's computer client whose processes run here (process.* and exec.run as the computer protocol has them). */
-function localSandbox() {
+/** A sandbox's computer client whose processes run here (process.* and exec.run as the computer protocol has them).
+ *  `releaseWaits`: each release, once begun (counted in `releasing`), ends when that promise does, as a vendor's delete
+ *  that takes its time (Archil's, about 30 s). `intervals`: each sandbox's interval written as the claim's provider
+ *  writes it (computer-intervals.ts): opened at its create, ended when its delete answers ok, at the release's end. */
+function localSandbox({ releaseWaits, intervals } = {}) {
   const procs = new Map();
   let next = 0;
-  const made = { count: 0, released: 0, started: [], startNow: [], workspaces: [], settings: [], lost: [] };
+  const made = { count: 0, releasing: 0, released: 0, started: [], startNow: [], workspaces: [], settings: [], lost: [] };
   const client = {
     async call(method, params) {
       if (method === "process.start") {
@@ -509,13 +553,15 @@ function localSandbox() {
     // What the claim tells when its provider is found to have lost the sandbox (computer-for-claim.ts onLost).
     made.lost.push(deps.onLost);
     // Whether what the claim holds (its Archil keys, its signal) was still held when the sandbox was let go.
-    return { computer: { kind: "sandbox", computer: { client } }, release: async () => { made.released += 1; made.heldAtRelease = !deps.signal.aborted; for (const p of procs.values()) p.child.kill("SIGKILL"); } };
+    const id = `box-${made.count}`;
+    await intervals?.opened("archil", id, RUN, "sandbox", { cpus: 2, memoryMb: 4096, gpuType: null, gpuCount: null, diskGb: null });
+    return { computer: { kind: "sandbox", computer: { client } }, release: async () => { made.releasing += 1; await releaseWaits; await intervals?.ended("archil", id); made.released += 1; made.heldAtRelease = !deps.signal.aborted; for (const p of procs.values()) p.child.kill("SIGKILL"); } };
   };
   return { computerForClaim, made };
 }
 
 /** A pane run on the real store, its runner started over createPaneLoop. The model is a loopback Responses gateway. */
-async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, launched = {}, hosted = {}, setup, journalOf = (journal) => journal, storeOpen = openSqliteStore, instructions = "Code.", revised, ownProcesses = false, hostEnv = {}, answer, outputCeiling = 4096 } = {}) {
+async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, launched = {}, hosted = {}, setup, journalOf = (journal) => journal, storeOpen = openSqliteStore, instructions = "Code.", revised, ownProcesses = false, hostEnv = {}, answer, outputCeiling = 4096, releaseWaits, intervals = false } = {}) {
   const dir = scratch(t, "pane-run");
   const server = await storeOpen({ dataDir: dir, role: "server" });
   const store = await storeOpen({ dataDir: dir, role: "runner" });
@@ -552,7 +598,7 @@ async function paneRun(t, { idleMs = 60_000, mirrorMs = 50, turnSettleMs, launch
   const origin = `http://127.0.0.1:${gw.address().port}`;
   const route = { provider: { api: "openai-responses", origin, credential: async () => "not-a-secret" }, model: "gpt-5.4-mini", outputCeiling, cost: { input: 1, output: 4, cacheRead: 0.1, cacheWrite: 0 }, price: (_model, usage) => (usage.input * 1 + usage.output * 4) / 1e6 };
 
-  const sandbox = localSandbox();
+  const sandbox = localSandbox({ releaseWaits, ...(intervals ? { intervals: intervalWrites(store) } : {}) });
   const logged = [];
   const host = {
     // The model's gateway: Codex's wire sends the run's model there (paneModel), priced by the route (routeOf).
@@ -658,7 +704,7 @@ test("a pane on a host where the jail can't hold (neither tier) runs its CLI wit
   assert.equal(await readAgentAttach(failing.server, SEAL_KEY, RUN, "codex"), undefined, "nothing handed over");
   // Its class, on the end the run's error is served from.
   const failedView = await viewOverStore(failing.server, RUN, { origin: "https://run.test", serverSecrets: () => [], sealKey: SEAL_KEY });
-  assert.deepEqual(failedView.error?.details, { reason: "harness_error" }, JSON.stringify(failedView.error));
+  assert.deepEqual(failedView.error?.details, { reason: "harness_error", model: "openai/gpt-5.4-mini" }, JSON.stringify(failedView.error));
 
   const jailed = await paneRun(t, {});
   await until(async () => (await readAgentAttach(jailed.server, SEAL_KEY, RUN, "codex")) !== undefined, `the jailed pane is handed over: ${jailed.logged.join("\n")}`);
@@ -709,6 +755,73 @@ test("a pane's sandbox found lost is let go, so the session's next need makes a 
   assert.equal((await server.runs.get(RUN)).state, "running", "the pane goes on");
   await sendCommand(server, RUN, { kind: "stop" });
   await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+});
+
+test("a person's stop ends a pane's run without waiting on its sandbox's release (Archil's takes about 30 s): the run reads stopped while the release runs on; the release ends once, with the claim's holds still held, and ends the sandbox's interval once, after the run's end", { timeout: 120_000 }, async (t) => {
+  let finish;
+  const releaseWaits = new Promise((resolve) => (finish = resolve));
+  t.after(() => finish());
+  const { server, sandbox, logged } = await paneRun(t, { releaseWaits, intervals: true });
+  const said = () => logged.join("\n");
+  const intervals = () => server.computerIntervals.forRun(RUN);
+  assert.ok(await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${said()}`));
+  await until(() => sandbox.made.count === 1, `the session's sandbox made: ${said()}`);
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(() => sandbox.made.releasing === 1, `the stop lets the sandbox go: ${said()}`);
+  const row = await until(async () => {
+    const now = await server.runs.get(RUN);
+    return now.state === "stopped" && now;
+  }, `the run reads stopped while its sandbox's release still runs: ${said()}`, 10_000);
+  assert.deepEqual([row.outcome, row.summary], ["cancelled", "stopped by a person"]);
+  assert.equal(sandbox.made.released, 0, "the release is still running");
+  assert.deepEqual((await intervals()).map((one) => [one.providerId, one.endedAt]), [["box-1", null]], "the sandbox's time runs on, open, until its delete answers");
+  finish();
+  await until(() => sandbox.made.released === 1, `the release ends: ${said()}`);
+  assert.equal(sandbox.made.heldAtRelease, true, "the claim's holds (its Archil keys, its signal) were still held when the release ended");
+  const [ended] = await intervals();
+  assert.ok(ended.endedAt !== null && ended.endedAt >= row.endedAt, `the interval ends at the delete's answer, after the run's end: ${JSON.stringify(ended)}`);
+  // The run's end sweep or the janitor deleting it again later finds it gone: an interval ends once.
+  await intervalWrites(server).ended("archil", "box-1");
+  assert.deepEqual((await intervals()).map((one) => [one.providerId, one.endedAt]), [["box-1", ended.endedAt]], "a later end changes nothing");
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.deepEqual([sandbox.made.releasing, sandbox.made.released, sandbox.made.count], [1, 1, 1], "one sandbox, let go once");
+  assert.doesNotMatch(said(), /release failed/);
+});
+
+test("a runner gone between a stopped pane's end and its sandbox's release: the run is final with the sandbox's interval open, and the end sweep's or the janitor's delete ends it, once; the release's own answer after it changes nothing", { timeout: 120_000 }, async (t) => {
+  let finish;
+  const releaseWaits = new Promise((resolve) => (finish = resolve));
+  t.after(() => finish());
+  const { server, sandbox, logged } = await paneRun(t, { releaseWaits, intervals: true });
+  const said = () => logged.join("\n");
+  const intervals = async () => (await server.computerIntervals.forRun(RUN)).map((one) => [one.providerId, one.endedAt]);
+  assert.ok(await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${said()}`));
+  await until(() => sandbox.made.count === 1, `the session's sandbox made: ${said()}`);
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the run reads stopped: ${said()}`, 10_000);
+  // What a crash here leaves: a final run, its sandbox's interval open (computer-janitor.test.mjs: a computer the sweep
+  // deleted ends its run's interval at the sweep's time). The sweep's delete answers first.
+  assert.deepEqual(await intervals(), [["box-1", null]]);
+  await intervalWrites(server, undefined, () => 1_234).ended("archil", "box-1");
+  assert.deepEqual(await intervals(), [["box-1", 1_234]], "the sweep's delete ends it");
+  finish();
+  await until(() => sandbox.made.released === 1, `the release ends: ${said()}`);
+  assert.deepEqual(await intervals(), [["box-1", 1_234]], "the release's answer after the sweep's ends nothing again");
+});
+
+test("a pane with no stop is unchanged: its park still waits for its sandbox's release before the run reads parked", { timeout: 120_000 }, async (t) => {
+  let finish;
+  const releaseWaits = new Promise((resolve) => (finish = resolve));
+  t.after(() => finish());
+  const { server, sandbox, logged } = await paneRun(t, { idleMs: 1_500, turnSettleMs: 100, releaseWaits, intervals: true });
+  const said = () => logged.join("\n");
+  await until(() => sandbox.made.releasing === 1, `the park lets the sandbox go: ${said()}`, 30_000);
+  await new Promise((resolve) => setTimeout(resolve, 1_000));
+  assert.equal((await server.runs.get(RUN)).state, "running", "not parked while its release runs");
+  finish();
+  await until(async () => (await server.runs.get(RUN)).state === "parked", `parked once the release ends: ${said()}`);
+  assert.equal(sandbox.made.released, 1);
+  assert.equal((await server.computerIntervals.forRun(RUN))[0].endedAt !== null, true, "its interval ended at the release");
 });
 
 test("a stop closes the session's attached clients as the run ends, with a close frame that says so: a TLS edge in between passes a frame on at once, where it may hold a bare TCP close for seconds", { timeout: 120_000 }, async (t) => {
@@ -962,7 +1075,7 @@ test("an agy pane on OpenRouter (no model gateway), its model named as the start
   };
   t.after(() => { globalThis.fetch = real; });
   const { server, logged, entries } = await paneRun(t, {
-    launched: { pane: "agy", model: { provider: "openrouter", modelId: "google/gemini-4-neon" }, maxCostUsd: 2 },
+    launched: { pane: "agy", model: { provider: "openrouter", modelId: "google/gemini-4-neon" }, max_cost_usd: 2 },
     hostEnv: { AGENT_MODEL_BASE_URL: undefined, OPENROUTER_API_KEY: `not-a-secret-${"openrouter"}`, FAKE_AGY_MODEL: "gemini-4-neon" },
     hosted: { routeOf, paneAgy: { binary: FAKE_AGY_ASKS }, mcpLoopback: true },
   });
@@ -991,6 +1104,167 @@ test("an agy pane on OpenRouter (no model gateway), its model named as the start
   assert.deepEqual(asked, ["google/gemini-4-neon", "google/gemini-4-neon"]);
 });
 
+// A person's Esc on an agy pane on OpenRouter, measured on a live run: the stopped request was booked at the bound of
+// what it can have streamed, which counts the unseen thinking at the fastest speed, where OpenRouter charged about a
+// quarter of that (an Esc 8 s into Gemini's thinking: $0.081 booked, about $0.021 charged). OpenRouter keeps a record of
+// each request (GET /api/v1/generation?id=), which says what it charged: the stopped request is booked at that.
+const STOPPED_GEN = "gen-1765396800-StoppedByEscAbCdEf";
+/** An agy pane on OpenRouter whose first request a person stops once its first piece came, OpenRouter answering its
+ *  generation record as `generation(n)` does on the n-th ask (a Response). The second turn is asked once `askAgain()`. */
+async function escPane(t, { generation, maxCostUsd = 2, generationWaitMs = 10_000 }) {
+  const { RUNNER_RECORDS } = await import("@parcha/agentrun-kernel");
+  const { routeOf } = await import("../dist/runner/model-route.js");
+  const asks = [];
+  let chats = 0;
+  const real = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    const href = String(url);
+    if (!href.startsWith("https://openrouter.ai/")) return real(url, init);
+    if (href.startsWith("https://openrouter.ai/api/v1/generation?")) {
+      asks.push({ id: new URL(href).searchParams.get("id"), auth: new Headers(init.headers).get("authorization") });
+      return generation(asks.length);
+    }
+    chats += 1;
+    const piece = (c) => `data: ${JSON.stringify(c)}\n\n`;
+    if (chats === 1) {
+      // The first turn: its first piece, then the stream held open, as Gemini thinks on, until the Esc's abort ends it.
+      return new Response(new ReadableStream({
+        start(c) {
+          c.enqueue(new TextEncoder().encode(piece({ id: STOPPED_GEN, model: "google/gemini-4-neon", choices: [{ index: 0, delta: { role: "assistant", content: "one" }, finish_reason: null }] })));
+          init.signal?.addEventListener("abort", () => c.error(new Error("aborted")), { once: true });
+        },
+      }), { status: 200, headers: { "content-type": "text/event-stream" } });
+    }
+    const chunks = [
+      { id: "gen-1765396900-SecondTurnAbCdEf", model: "google/gemini-4-neon", choices: [{ index: 0, delta: { role: "assistant", content: "two" }, finish_reason: "stop" }] },
+      // OpenRouter's charge, apart from the table's price for it ($3 in, $15 out per million tokens: $0.0075).
+      { id: "gen-1765396900-SecondTurnAbCdEf", model: "google/gemini-4-neon", choices: [], usage: { prompt_tokens: 2000, completion_tokens: 100, total_tokens: 2100, cost: 0.0061, is_byok: false } },
+    ];
+    return new Response(`${chunks.map(piece).join("")}data: [DONE]\n\n`, { status: 200, headers: { "content-type": "text/event-stream" } });
+  };
+  t.after(() => { globalThis.fetch = real; });
+  // A pane's agy gets an env of its own, none of the server's: the file the second turn waits for is named in a launcher.
+  const esc = scratch(t, "esc-again");
+  const againFile = join(esc, "again");
+  const binary = join(esc, "agy.mjs");
+  writeFileSync(binary, `#!/usr/bin/env node\nprocess.env.FAKE_AGY_AGAIN = ${JSON.stringify(againFile)};\nawait import(${JSON.stringify(pathToFileURL(FAKE_AGY_ESC).href)});\n`);
+  chmodSync(binary, 0o755);
+  const { server, logged, entries } = await paneRun(t, {
+    launched: { pane: "agy", model: { provider: "openrouter", modelId: "google/gemini-4-neon" }, max_cost_usd: maxCostUsd },
+    hostEnv: { AGENT_MODEL_BASE_URL: undefined, OPENROUTER_API_KEY: `not-a-secret-${"openrouter"}`, FAKE_AGY_MODEL: "gemini-4-neon" },
+    hosted: { routeOf, paneAgy: { binary }, mcpLoopback: true, paneTimes: { idleMs: 60_000, mirrorMs: 50, generationWaitMs } },
+  });
+  const said = () => logged.join("\n");
+  const { runPtyPane } = await import("../../agentrun/lib/pty-pane.mjs");
+  const { WebSocket } = await import("ws");
+  const handover = await until(() => readAgentAttach(server, SEAL_KEY, RUN, "agy"), `the session handed over: ${said()}`);
+  const screen = { columns: 100, rows: 30, written: "", start: () => undefined, stop: () => undefined, write: (bytes) => void (screen.written += Buffer.from(bytes).toString("utf8")) };
+  runTestPtyPane(t, runPtyPane, { url: `ws://127.0.0.1:${handover.port}`, token: handover.token, terminal: screen, hello: { pty: "new" }, WebSocketImpl: WebSocket, pingMs: 200 });
+  await until(() => /STOPPED 200 /.test(screen.written), `the first turn stopped: ${JSON.stringify(screen.written)} ${said()}`);
+  const turns = async () => (await entries()).filter((e) => e.kind === RUNNER_RECORDS.turn).map((e) => e.data);
+  const askAgain = async () => {
+    writeFileSync(againFile, "");
+    return until(() => /ASKED AGAIN [^\r]*\r/.exec(screen.written)?.[0], `the second turn asked: ${JSON.stringify(screen.written)} ${said()}`);
+  };
+  return { server, asks, turns, askAgain, said, entries };
+}
+
+const notYet = () => new Response(JSON.stringify({ error: { code: 404, message: "Generation not found" } }), { status: 404 });
+const record = (data) => new Response(JSON.stringify({ data: { id: STOPPED_GEN, ...data } }), { status: 200 });
+
+test("an agy pane on OpenRouter: a request a person stopped is booked at what OpenRouter's record of it says it cost, asked again until the record comes, its bound kept beside it; the run's next request is judged on that", { timeout: 120_000 }, async (t) => {
+  const { server, asks, turns, askAgain, said } = await escPane(t, { generation: (n) => (n < 3 ? notYet() : record({ total_cost: 0.0004, is_byok: false })) });
+  const first = await until(async () => (await turns()).find((d) => d.turn === 1), `the stopped request booked: ${said()}`);
+  assert.deepEqual(asks.map((a) => a.id), [STOPPED_GEN, STOPPED_GEN, STOPPED_GEN], "asked by OpenRouter's id of the answer, again until its record came");
+  assert.ok(asks.every((a) => a.auth === `Bearer not-a-secret-openrouter`), "on the server's OpenRouter key");
+  assert.equal(first.rule, "stopped");
+  assert.equal(first.usd, 0.0004, `booked at OpenRouter's figure: ${JSON.stringify(first)}`);
+  assert.equal(first.bookedUsd, 0.0004);
+  assert.ok(first.tableUsd > first.usd, `the stop's bound kept beside it, above what was charged: ${JSON.stringify(first)}`);
+  assert.equal(first.estimated, undefined, "a reported figure, not an estimate");
+  assert.equal(first.streamed, undefined);
+  assert.match(await askAgain(), /ASKED AGAIN 200 two/);
+  const both = await until(async () => ((await turns()).length >= 2 ? await turns() : undefined), `the second turn booked: ${said()}`);
+  const second = both.find((d) => d.turn !== 1);
+  assert.deepEqual([second.usd, second.tableUsd, second.estimated], [0.0061, 0.0075, undefined], `the second turn at what OpenRouter stated in its answer, reported, the table's price beside it: ${JSON.stringify(second)}`);
+  // Both requests carry OpenRouter's own figure: the run's cost is reported, never an estimate.
+  const { cost } = await viewOverStore(server, RUN, { origin: "", serverSecrets: () => [], sealKey: SEAL_KEY });
+  assert.equal(cost.basis, "reported", JSON.stringify(cost));
+  assert.ok(Math.abs(cost.usd - (0.0004 + 0.0061)) < 1e-9, JSON.stringify(cost));
+});
+
+test("an agy pane on OpenRouter: a stopped request whose record never comes stays at its bound, an estimate, beside a later answer at OpenRouter's stated charge: the run's cost is an estimate", { timeout: 120_000 }, async (t) => {
+  const { server, turns, askAgain, said } = await escPane(t, { generation: () => notYet(), generationWaitMs: 1_500 });
+  const first = await until(async () => (await turns()).find((d) => d.turn === 1), `the stopped request booked: ${said()}`);
+  assert.equal(first.tableUsd, undefined, "no figure of OpenRouter's for the stop");
+  assert.match(await askAgain(), /ASKED AGAIN 200 two/);
+  const second = await until(async () => (await turns()).find((d) => d.turn !== 1), `the second turn booked: ${said()}`);
+  assert.deepEqual([second.usd, second.tableUsd, second.estimated], [0.0061, 0.0075, undefined], JSON.stringify(second));
+  const { cost } = await viewOverStore(server, RUN, { origin: "", serverSecrets: () => [], sealKey: SEAL_KEY });
+  assert.equal(cost.basis, "estimate", `the stop's bound is an estimate: ${JSON.stringify(cost)}`);
+});
+
+test("an agy pane on OpenRouter: a stopped request OpenRouter says cost nothing (a GPT request stopped in its reasoning was charged $0) is booked at $0, not at its bound", { timeout: 120_000 }, async (t) => {
+  const { turns, said } = await escPane(t, { generation: () => record({ total_cost: 0, is_byok: false }) });
+  const first = await until(async () => (await turns()).find((d) => d.turn === 1), `the stopped request booked: ${said()}`);
+  assert.equal(first.rule, "stopped");
+  assert.equal(first.usd, 0, `OpenRouter's $0 is a figure: ${JSON.stringify(first)}`);
+  assert.equal(first.bookedUsd, 0);
+  assert.ok(first.tableUsd > 0, "its bound kept beside it");
+  assert.equal(first.estimated, undefined);
+});
+
+for (const [why, generation] of [
+  ["its record never comes in the wait", () => notYet()],
+  ["its record states no cost", () => record({ total_cost: null })],
+  ["OpenRouter fails each ask", () => new Response("upstream error", { status: 502 })],
+  ["OpenRouter refuses the key", () => new Response(JSON.stringify({ error: { code: 401 } }), { status: 401 })],
+]) {
+  test(`an agy pane on OpenRouter: a stopped request whose cost OpenRouter does not say (${why}) is booked at its bound, as before, never $0`, { timeout: 120_000 }, async (t) => {
+    const { RUNNER_RECORDS } = await import("@parcha/agentrun-kernel");
+    const { asks, turns, said, entries } = await escPane(t, { generation, generationWaitMs: 1_500 });
+    const first = await until(async () => (await turns()).find((d) => d.turn === 1), `the stopped request booked: ${said()}`);
+    const held = (await entries()).find((e) => e.kind === RUNNER_RECORDS.request && e.data.turn === 1)?.data.heldUsd;
+    assert.ok(asks.length >= 1, "OpenRouter was asked");
+    if (why.includes("refuses")) assert.equal(asks.length, 1, "a refused key is asked no more");
+    assert.equal(first.rule, "stopped");
+    assert.equal(first.usd, null);
+    assert.equal(first.tableUsd, undefined, "no figure of OpenRouter's beside it");
+    // The stop's bound: what it can have streamed, else its hold (`atMost`), as every stop is booked.
+    assert.ok(first.bookedUsd > 0 && first.bookedUsd <= held, `at the stop's bound, never $0: ${JSON.stringify(first)} held ${held}`);
+    assert.ok(first.streamed === true || first.atMost === true, `booked as a stop is: ${JSON.stringify(first)}`);
+  });
+}
+
+test("an agy pane on OpenRouter: a stopped request OpenRouter says cost more than its bound is booked at that, and a cap it passes refuses the next request for room", { timeout: 120_000 }, async (t) => {
+  const { turns, askAgain, said } = await escPane(t, { maxCostUsd: 0.5, generation: () => record({ total_cost: 0.75 }) });
+  const first = await until(async () => (await turns()).find((d) => d.turn === 1), `the stopped request booked: ${said()}`);
+  assert.equal(first.usd, 0.75, "what OpenRouter charged, above the bound and the cap");
+  assert.ok(first.tableUsd < first.usd);
+  const again = await askAgain();
+  assert.doesNotMatch(again, /ASKED AGAIN 200/, `the next request is refused, unsent: ${again}`);
+  assert.equal((await turns()).length, 1, "nothing more booked");
+  assert.match(said() + again, /cap|budget/i, "refused for the cap");
+});
+
+test("an agy pane on OpenRouter stopped by a person while a stopped request waits for OpenRouter's record: the run ends without the whole wait, the request booked at its bound in the run's cost", { timeout: 120_000 }, async (t) => {
+  const { server, asks, turns, said } = await escPane(t, { generation: () => notYet(), generationWaitMs: 120_000 });
+  await until(() => asks.length >= 1, `the stopped request's booking asks OpenRouter: ${said()}`);
+  assert.equal((await turns()).length, 0, "not booked while it waits");
+  const asked = Date.now();
+  await sendCommand(server, RUN, { kind: "stop" });
+  const row = await until(async () => {
+    const now = await server.runs.get(RUN);
+    return now.state === "stopped" && now;
+  }, `the stop ends the pane: ${said()}`, 40_000);
+  assert.ok(Date.now() - asked < 30_000, "the end waited at most its settle, never the record's whole wait");
+  const first = (await turns()).find((d) => d.turn === 1);
+  assert.ok(first, `the stopped request booked before the end: ${said()}`);
+  assert.equal(first.usd, null);
+  assert.ok(first.bookedUsd > 0);
+  assert.equal(row.costUsd, first.bookedUsd, "the run's cost counts it at its bound");
+});
+
 for (const [stated, usd, basis, why] of [
   [{ cost: 0.007, is_byok: false }, 0.007, "reported", "OpenRouter states what it charged: that figure, reported"],
   [{}, (4000 * 2 + 300 * 10) / 1e6, "estimate", "OpenRouter states no cost: serve's list price for it, an estimate"],
@@ -1017,7 +1291,7 @@ for (const [stated, usd, basis, why] of [
     };
     const route = await routeOf("openrouter/anthropic/claude-sonnet-5.5", { OPENROUTER_API_KEY: `not-a-secret-${"openrouter"}` }, "default", ["anthropic-messages"], openRouter);
     const { server, logged, entries } = await paneRun(t, {
-      launched: { pane: "claude", model: { provider: "openrouter", modelId: "anthropic/claude-sonnet-5.5" }, maxCostUsd: 2 },
+      launched: { pane: "claude", model: { provider: "openrouter", modelId: "anthropic/claude-sonnet-5.5" }, max_cost_usd: 2 },
       hosted: { routeOf: async () => route, paneClaude: { binary: FAKE_CLAUDE_ASKS } },
     });
     const said = () => logged.join("\n");
@@ -1080,7 +1354,7 @@ test("an agy pane's run reads working while its turn asks its model and between 
   const { routeOf } = await import("../dist/runner/model-route.js");
   const { server, logged } = await paneRun(t, {
     turnSettleMs: 200,
-    launched: { pane: "agy", model: { provider: "openrouter", modelId: "google/gemini-4-neon" }, maxCostUsd: 2 },
+    launched: { pane: "agy", model: { provider: "openrouter", modelId: "google/gemini-4-neon" } },
     hostEnv: { AGENT_MODEL_BASE_URL: undefined, OPENROUTER_API_KEY: `not-a-secret-${"openrouter"}`, FAKE_AGY_MODEL: "gemini-4-neon" },
     hosted: { routeOf, paneAgy: { binary: FAKE_AGY_ASKS }, mcpLoopback: true },
   });
@@ -1105,7 +1379,7 @@ test("an agy pane's run reads working while its turn asks its model and between 
   await done;
 });
 
-storeTest("a pane retries a busy turn whose journal commit failed before the next turn, on either store", { timeout: 120_000 }, async (t) => {
+async function retriesBusyPublication(t, requests) {
   const schema = onPostgres ? await freshSchema() : undefined;
   const storeOpen = (options) => openStore({
     ...options,
@@ -1113,6 +1387,11 @@ storeTest("a pane retries a busy turn whose journal commit failed before the nex
     env: { ...process.env, ...(schema ? { AGENTRUN_STORE_SCHEMA: schema } : {}) },
   });
   let failed = 0;
+  let started = 0;
+  let overlapped = false;
+  const onWork = () => { started += 1; };
+  channel(workStarted).subscribe(onWork);
+  t.after(() => channel(workStarted).unsubscribe(onWork));
   const journalOf = (real) => new Proxy(real, {
     get(target, key) {
       if (key === "commit") {
@@ -1122,6 +1401,11 @@ storeTest("a pane retries a busy turn whose journal commit failed before the nex
             failed = 1;
             throw new Error("the busy turn write was refused");
           }
+          const firstReceipt = batches.flat().some((write) => write.type === "entry" && write.value.kind === RUNNER_RECORDS.turn && write.value.data?.turn === 1);
+          if (requests === 2 && firstReceipt) {
+            await until(() => started === 2, "the second request starts before the first receipt commits", 5_000);
+            overlapped = true;
+          }
           return target.commit(batches, ...rest);
         };
       }
@@ -1129,18 +1413,16 @@ storeTest("a pane retries a busy turn whose journal commit failed before the nex
       return typeof value === "function" ? value.bind(target) : value;
     },
   });
-  let releaseSecond;
-  const held = new Promise((resolve) => (releaseSecond = resolve));
-  let sawSecond;
-  const second = new Promise((resolve) => (sawSecond = resolve));
+  const held = Promise.withResolvers();
+  const active = Promise.withResolvers();
   let asked = 0;
   const real = globalThis.fetch;
   globalThis.fetch = async (url, init) => {
     if (!String(url).startsWith("https://openrouter.ai/")) return real(url, init);
     asked += 1;
-    if (asked === 2) {
-      sawSecond();
-      await held;
+    if (asked === requests) {
+      active.resolve(true);
+      await held.promise;
     }
     const chunks = [
       { id: `gen-${asked}`, model: "google/gemini-4-neon", choices: [{ index: 0, delta: { role: "assistant", content: asked === 1 ? "one" : "two" }, finish_reason: null }] },
@@ -1149,17 +1431,25 @@ storeTest("a pane retries a busy turn whose journal commit failed before the nex
     ];
     return new Response(`${chunks.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join("")}data: [DONE]\n\n`, { status: 200, headers: { "content-type": "text/event-stream" } });
   };
-  t.after(() => { globalThis.fetch = real; });
+  t.after(() => { held.resolve(); globalThis.fetch = real; });
   const { routeOf } = await import("../dist/runner/model-route.js");
+  let binary = FAKE_AGY_ASKS;
+  if (requests === 1) {
+    binary = join(scratch(t, "one-request-agy"), "agy.mjs");
+    writeFileSync(binary, `#!/usr/bin/env node
+process.env.FAKE_AGY_REQUESTS = "1";
+await import(${JSON.stringify(pathToFileURL(FAKE_AGY_ASKS).href)});
+`, { mode: 0o755 });
+  }
   let pane;
   try {
     pane = await paneRun(t, {
       storeOpen,
       journalOf,
-      turnSettleMs: 5_000,
-      launched: { pane: "agy", model: { provider: "openrouter", modelId: "google/gemini-4-neon" }, maxCostUsd: 2 },
+      turnSettleMs: 200,
+      launched: { pane: "agy", model: { provider: "openrouter", modelId: "google/gemini-4-neon" } },
       hostEnv: { AGENT_MODEL_BASE_URL: undefined, OPENROUTER_API_KEY: `not-a-secret-${"openrouter"}`, FAKE_AGY_MODEL: "gemini-4-neon" },
-      hosted: { routeOf, paneAgy: { binary: FAKE_AGY_ASKS }, mcpLoopback: true },
+      hosted: { routeOf, paneAgy: { binary }, mcpLoopback: true },
     });
   } catch (error) {
     if (schema) await dropSchema(schema);
@@ -1177,15 +1467,26 @@ storeTest("a pane retries a busy turn whose journal commit failed before the nex
   let input;
   const screen = { columns: 100, rows: 30, written: "", start: (onInput) => (input = onInput), stop: () => undefined, write: (bytes) => void (screen.written += Buffer.from(bytes).toString("utf8")) };
   const done = runTestPtyPane(t, runPtyPane, { url: `ws://127.0.0.1:${handover.port}`, token: handover.token, terminal: screen, hello: { pty: "new" }, WebSocketImpl: WebSocket, pingMs: 200 });
-  await Promise.race([second, new Promise((_, reject) => setTimeout(() => reject(new Error(`the second request did not start: ${said()}`)), 10_000))]);
+  await Promise.race([active.promise, new Promise((_, reject) => {
+    const timer = setTimeout(() => reject(new Error(`the held request did not start: ${said()}`)), 10_000);
+    t.after(() => clearTimeout(timer));
+  })]);
+  assert.equal(overlapped, requests === 2, "the first receipt was held across the second admission in the overlap case");
   assert.equal(failed, 1, "the first busy write was refused once");
-  assert.equal(await until(async () => ((await statusOf()) === "working/working" ? "working/working" : undefined), "the second turn reads busy", 5_000).catch(statusOf), "working/working");
-  releaseSecond();
+  assert.equal(asked, requests);
+  assert.equal(await until(async () => ((await statusOf()) === "working/working" ? "working/working" : undefined), "the held request reads busy", 5_000).catch(statusOf), "working/working");
+  held.resolve();
   assert.equal(await until(async () => ((await statusOf()) === "working/idle" ? "working/idle" : undefined), "the settled turn reads idle").catch(statusOf), "working/idle");
-  assert.deepEqual((await pane.entries()).filter((entry) => entry.kind === PANE_TURN).map((entry) => entry.data.busy), [true, false], "the successful start and end are each committed once, in order");
+  const entries = await pane.entries();
+  assert.deepEqual(entries.filter((entry) => entry.kind === PANE_TURN).slice(-2).map((entry) => entry.data.busy), [true, false], "activity ends with the successful start and idle marker in order");
+  assert.deepEqual(entries.filter((entry) => entry.kind === RUNNER_RECORDS.turn).map((entry) => entry.data.turn), requests === 1 ? [1] : [1, 2]);
   input(Buffer.from([0x1d]));
   await done;
-});
+}
+
+for (const [scenario, requests] of [["overlapping requests", 2], ["one long request", 1]]) {
+  storeTest(`a pane retries a failed busy publication during ${scenario}, on either store`, { timeout: 120_000 }, (t) => retriesBusyPublication(t, requests));
+}
 
 test("a pane's web tools run on the server with the run's resolved tool plane, as a headless claim's do", { timeout: 120_000 }, async (t) => {
   const plane = { web_search: "firecrawl-keyless", web_fetch: "firecrawl-keyless" };
@@ -1571,6 +1872,63 @@ function endingAppServer(t, ms, code) {
   writeFileSync(file, ms === 0 ? `#!/usr/bin/env node\nprocess.exit(${code});\n` : `#!/usr/bin/env node\nawait import(${JSON.stringify(APP_SERVER)});\nsetTimeout(() => process.exit(${code}), ${ms});\n`, { mode: 0o755 });
   return file;
 }
+
+/** An app-server for `paneCodex.binary` that ends itself (exit 0, as Codex's ends on a SIGTERM) once `flag` exists: the
+ *  CLI a stop's signal to the runner's whole process group (Ctrl+C on the terminal, a systemd stop) ends at once. */
+function flaggedAppServer(t) {
+  const dir = scratch(t, "flagged-app-server");
+  const flag = join(dir, "end");
+  const file = join(dir, "app-server.mjs");
+  writeFileSync(file, `#!/usr/bin/env node\nimport { existsSync } from "node:fs";\nawait import(${JSON.stringify(APP_SERVER)});\nsetInterval(() => existsSync(${JSON.stringify(flag)}) && process.exit(0), 20);\n`, { mode: 0o755 });
+  return { file, flag };
+}
+
+test("a pane whose CLI ends as its runner closes (a stop's signal to the whole process group, heard first) is handed back, not failed", { timeout: 120_000 }, async (t) => {
+  const app = flaggedAppServer(t);
+  const { server, runner, logged, entries } = await paneRun(t, { hosted: { paneCodex: { binary: app.file, boxBinary: "/fake/codex", jail: FAKE_JAIL } } });
+  const said = () => logged.join("\n");
+  await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${said()}`);
+  // The CLI's death is heard first; the runner's own signal is handled a moment later (runner.ts RUN_GONE_CLOSE_WAIT_MS).
+  writeFileSync(app.flag, "");
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  await runner.close();
+  const row = await server.runs.get(RUN);
+  assert.notEqual(row.state, "failed", `the machine's stop failed the pane: ${JSON.stringify(row)} ${said()}`);
+  assert.equal(row.runner, null, "its claim was let go");
+  assert.deepEqual((await entries()).filter((e) => e.kind === KINDS.end), [], "no end written: the next claim resumes it");
+});
+
+test("a person's stop that lands while a pane whose CLI ended waits on its runner's close still ends it, stopped: never handed back", { timeout: 120_000 }, async (t) => {
+  const app = flaggedAppServer(t);
+  const { server, runner, logged, entries } = await paneRun(t, { hosted: { paneCodex: { binary: app.file, boxBinary: "/fake/codex", jail: FAKE_JAIL } } });
+  const said = () => logged.join("\n");
+  await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${said()}`);
+  // The CLI ends with nobody stopping it, so the pane waits on its runner's close (RUN_GONE_CLOSE_WAIT_MS); a person's
+  // stop lands in that wait, and the runner closes before it ends.
+  writeFileSync(app.flag, "");
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  await sendCommand(server, RUN, { kind: "stop" });
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  await runner.close();
+  const row = await server.runs.get(RUN);
+  assert.deepEqual([row.state, row.outcome, row.summary, row.runner], ["stopped", "cancelled", "stopped by a person", null], `the person's stop ends the pane: ${JSON.stringify(row)} ${said()}`);
+  assert.equal((await entries()).filter((e) => e.kind === KINDS.end).length, 1, "its end is written once");
+  const stop = (await server.commands(RUN, 0)).find((one) => one.kind === "stop");
+  assert.ok(stop.takenAt !== null && stop.refused === null, `the stop's row is taken by the end: ${JSON.stringify(stop)}`);
+});
+
+test("a pane whose CLI ends with no runner closing still fails, in the same words", { timeout: 120_000 }, async (t) => {
+  const app = flaggedAppServer(t);
+  const { server, logged } = await paneRun(t, { hosted: { paneCodex: { binary: app.file, boxBinary: "/fake/codex", jail: FAKE_JAIL } } });
+  const said = () => logged.join("\n");
+  await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${said()}`);
+  writeFileSync(app.flag, "");
+  const row = await until(async () => {
+    const now = await server.runs.get(RUN);
+    return now.state === "failed" && now.runner === null && now;
+  }, `the pane fails: ${said()}`);
+  assert.equal(row.summary, "Codex's session ended: app-server exited (0)");
+});
 
 test("a pane's GitHub App MCP token is let go at every claim's end: a park revokes it, the woken claim mints its own, and a stop revokes that one", { timeout: 120_000 }, async (t) => {
   const { server, github, state, revokedAll, logged } = await githubAppPane(t, { idleMs: 1_500 });

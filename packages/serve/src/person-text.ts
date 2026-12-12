@@ -8,7 +8,7 @@
 // says: only what the person said is read by them. The cut is a read's: the model still gets the message as typed, the
 // store keeps it so, and a run made before reads cut.
 import { createHash } from "node:crypto";
-import { MIN_SECRET } from "./learn/secrets.js";
+import { MIN_SECRET } from "./redact/secrets.js";
 import { SCRUB_RULES, scrub } from "./secret-cut.js";
 import { decodedTimes, VIEW_DEPTH } from "./secret-rules.js";
 import { servedSince } from "./store-reads/journal.js";
@@ -58,7 +58,24 @@ export function personTexts(launch: unknown, commands: readonly Pick<Command, "b
 
 /** How a person's text is counted: the scrubber's count mode (a test hands its own). */
 type Count = (text: string) => Promise<{ readonly cuts: readonly { readonly kind: string; readonly start: number; readonly end: number }[]; readonly blocked: boolean }>;
-const counted: Count = (text) => scrub(text, { mode: "count" });
+/** Each text's count by its SHA-256 (digestOf), the newest COUNTS_KEPT: what is held of a text (saidOf) and whether an
+ *  input is clean (cleanOnce) read one count of the same string, so a run's view scrubs each once (a long input took a
+ *  second a scrub). Each cut's kind and offsets are kept, never the text; a count that threw is not kept, and a forget
+ *  drops them all (forgetPersonText). */
+const COUNTS_KEPT = 16;
+const counts = new Map<string, ReturnType<Count>>();
+const counted: Count = (text) => {
+  const digest = digestOf(text);
+  const kept = counts.get(digest);
+  if (kept) return kept;
+  const count = scrub(text, { mode: "count" }).then(({ cuts, blocked }) => ({ cuts: cuts.map(({ kind, start, end }) => ({ kind, start, end })), blocked }));
+  counts.set(digest, count);
+  count.catch(() => {
+    if (counts.get(digest) === count) counts.delete(digest);
+  });
+  if (counts.size > COUNTS_KEPT) counts.delete(counts.keys().next().value!);
+  return count;
+};
 
 /** The person's words an imported session's journal holds past its first prompt (its launch's input): each user
  *  entry's text. An import cuts keys of a known format and the server's own values (import.ts secretCut), never the
@@ -174,11 +191,12 @@ export async function personSaid(store: Keyed, runId: string, texts: readonly st
   return held;
 }
 
-/** Run `runId`'s person-said values dropped from what this process keeps of `store`'s (store-view.ts forgetServed):
- *  whether it kept any. */
+/** Run `runId`'s person-said values dropped from what this process keeps of `store`'s (store-view.ts forgetServed),
+ *  and every text's count (counted): whether it kept any of the run's. */
 export function forgetPersonText(store: Keyed, runId: string): boolean {
   const said = heldByStore.get(keyOf(store))?.delete(runId) ?? false;
   const clean = cleanByStore.get(keyOf(store))?.delete(runId) ?? false;
+  counts.clear();
   return said || clean;
 }
 
@@ -188,8 +206,8 @@ async function cleanOnce(input: unknown): Promise<boolean> {
   personScrubs.count++;
   for (const text of [...stringsOf(input), ...wholeOf(input)]) {
     try {
-      const counted = await scrub(text, { mode: "count" });
-      if (counted.cuts.length > 0 || counted.blocked) return false;
+      const count = await counted(text);
+      if (count.cuts.length > 0 || count.blocked) return false;
     } catch {
       return false;
     }

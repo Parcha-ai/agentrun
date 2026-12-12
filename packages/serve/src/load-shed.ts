@@ -7,7 +7,8 @@
 // is refused when
 //   - the event loop is behind: over the last 5 s, the 99th percentile of how late its watch's ticks came (liveness.ts
 //     LoopWatch, the measure GET /v2/live answers from) is LAG_MS or more, and the loop was held for HELD_PCT of that
-//     time or more, so one stall of a second is not a loop behind but holds one after another are. A loop that falls behind again soon after reads
+//     time or more by holds other than its longest, so one stall is not a loop behind however long it was (once it is
+//     over the loop is free, and the reads that waited on it are answered) but holds one after another are. A loop that falls behind again soon after reads
 //     were let back in keeps them refused for longer each time (a cool-off from COOL_MS, doubling up to COOL_MAX_MS), so
 //     reads that hold the loop are not let in again every 5 s;
 //   - READS reads are in flight on the server; or
@@ -99,10 +100,12 @@ export interface ShedLane {
  *  long its caller should wait. */
 export type ShedVerdict = { readonly release: () => void } | { readonly refused: ShedReason; readonly retryAfterMs: number };
 
-/** The loop as shedding reads it: its lag (LoopWatch.lagMs) and how long it was held in the window (LoopWatch.busyMs). */
+/** The loop as shedding reads it: its lag (LoopWatch.lagMs), how long it was held in the window (LoopWatch.busyMs), and
+ *  how much of that was its longest single hold (LoopWatch.longestMs; 0 when not given). */
 export interface LoopNow {
   readonly lagMs: number;
   readonly busyMs: number;
+  readonly longestMs?: number;
 }
 
 /** The shedding of one server. `loop()`: the loop now. `now` (ms, monotonic) is a test's to set; `windowMs` is the watch's. */
@@ -172,13 +175,14 @@ export class LoadShed {
   }
 
   /** Whether reads are refused for the loop's lag now. While the lag is LAG_MS or more and the loop was held for HELD_PCT
-   *  of the window they are; once it is under, only
+   *  of the window by holds other than its longest they are; once it is under, only
    *  for this lag's cool-off from when a read first found it gone. A lag that comes back within RECUR_MS and the last cool-off of
    *  reads being let back in doubles the cool-off (COOL_MS at least, COOL_MAX_MS at most); one that comes later has none. */
   #loopBehind(): boolean {
     const now = this.#now();
     const loop = this.#loop();
-    if (loop.lagMs >= this.settings.lagMs && loop.busyMs * 100 >= this.#windowMs * this.settings.heldPct) {
+    const heldMs = loop.busyMs - (loop.longestMs ?? 0);
+    if (loop.lagMs >= this.settings.lagMs && heldMs * 100 >= this.#windowMs * this.settings.heldPct) {
       if (!this.#behind) {
         this.#behind = true;
         this.#coolMs = now - this.#letIn <= RECUR_MS + this.#coolMs ? Math.min(COOL_MAX_MS, Math.max(COOL_MS, this.#coolMs * 2)) : 0;

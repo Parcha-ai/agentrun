@@ -951,3 +951,197 @@ test("the run read carries the agent's approvals setting (never when unattended)
   const view2 = await viewOverStore(store, "run-2", deps);
   assert.equal(view2.approvals, "ask");
 });
+
+// Replay the same root entries and final row on either store. The expectations below are the
+// public records in full, including which fields are absent from a list item.
+const request = (content) => ({
+  kind: "pi.user", model: [{ role: "user", content, timestamp: T0 }],
+});
+const reply = (text) => ({
+  kind: "pi.assistant",
+  model: [{ role: "assistant", stopReason: "length", content: [{ type: "text", text }], usage: { cost: { total: 1 } }, timestamp: T0 }],
+});
+const endEntry = (data) => ({ kind: "agentrun.end", data });
+const oldCut = "the model stopped at its output limit (32 tokens) before finishing its answer";
+const capWords = "the run's $1.00 cap stopped the model at 32 tokens before it finished its answer: raise the cap to at least $2.00 to let it finish";
+
+async function writeRoot(store, claim, entries) {
+  const journal = store.journal(claim);
+  const writes = [{ type: "conversation", value: { id: ROOT } }];
+  for (const entry of entries) {
+    writes.push({ type: "entry", value: { id: await journal.mintId(), conversationId: ROOT, ...entry } });
+  }
+  await commitWrites(journal, writes, context);
+}
+
+async function expectEnd(t, { entries, summary, reopen = false }, { error, result, refused = 0 }) {
+  const { store, file } = await storeOn(t);
+  await agent(store);
+  await store.runs.create(
+    { id: "draft", agentId: "agent-1", revisionId: "rev-1" },
+    { body: { input: { message: "Draft it." }, title: "Draft", place: { mode: "runner" }, max_cost_usd: 1 } },
+  );
+  const claim = await store.claim("draft", "runner-a", { leaseMs: 60_000 });
+  await writeRoot(store, claim, entries);
+  await store.runs.update(claim, { state: "failed", summary, endedAt: T0 + 2_000, costUsd: 1 });
+
+  if (reopen) await store.close();
+  const reader = reopen ? (await storeOn(t, { file })).store : store;
+  const fixed = { ...deps, now: () => T0 + 3_000 };
+  const item = {
+    run_id: "draft",
+    agent_id: "agent-1",
+    agent_version: 1,
+    console_url: "https://run.test/#/runs/draft",
+    revision: "rev-1",
+    kind: "agentic",
+    labels: {},
+    sha: null,
+    status: "failed",
+    state: "idle",
+    title: "Draft",
+    created_at: "2026-11-08T05:00:00.000Z",
+    ended_at: "2026-11-08T05:00:02.000Z",
+    error,
+    review: null,
+    pending: null,
+    cost: { usd: 1, basis: "estimate", charge_state: null, cap_usd: 1 },
+    stopped_for: null,
+    budget_refused_calls: refused,
+    archived_at: null,
+    imported_from: null,
+    trigger: null,
+    learning: null,
+    path: "agent",
+    workflow: null,
+  };
+  assert.deepEqual(await viewOverStore(reader, "draft", fixed), {
+    ...item,
+    input: { message: "Draft it." },
+    file_ids: [],
+    place: { mode: "runner" },
+    claim: null,
+    updated_at: "2026-11-08T05:00:02.000Z",
+    result,
+    audit_of: null,
+    learning_work: { state: "none", runs: [], ended_at: null, deadline_at: null },
+    paid_calls_refused: [],
+    approvals: "ask",
+    workflow_calls: [],
+    first_choice: null,
+    poll_after_ms: 0,
+    last_progress_at: null,
+  });
+  assert.deepEqual(await summaryOverStore(reader, "draft", fixed), item);
+}
+
+test("a cap cut keeps the paid text and names the cap on the run and its list item", async (t) => {
+  await expectEnd(t, {
+    entries: [
+      request("Draft it."),
+      reply("Chapter one"),
+      endEntry({ state: "failed", summary: capWords, stop: "cap_cut", outputTokens: 32 }),
+    ],
+    summary: capWords,
+  }, {
+    error: { code: "run_failed", message: capWords, retryable: false, details: { reason: "cap_cut" } },
+    result: { output: null, final_answer: "Chapter one" },
+  });
+});
+
+test("current behaviour: a cap cut with different wording names the reason but drops the paid text", async (t) => {
+  await expectEnd(t, {
+    entries: [
+      request("Draft it."),
+      reply("Chapter one"),
+      endEntry({ state: "failed", summary: "The budget ran out.", stop: "cap_cut", outputTokens: 32 }),
+    ],
+    summary: "The budget ran out.",
+  }, {
+    error: { code: "run_failed", message: "The budget ran out.", retryable: false, details: { reason: "cap_cut" } },
+    result: null,
+  });
+});
+
+test("a restored run from before cuts were recorded keeps its last answer without inferring a reason", async (t) => {
+  await expectEnd(t, {
+    reopen: true,
+    entries: [request("Draft it."), reply("Unfinished"), endEntry({ state: "failed", summary: oldCut })],
+    summary: oldCut,
+  }, {
+    error: { code: "run_failed", message: oldCut, retryable: false },
+    result: { output: null, final_answer: "Unfinished" },
+  });
+});
+
+test("a follow-up reads its own cut and cannot borrow the previous turn's answer", async (t) => {
+  await expectEnd(t, {
+    entries: [
+      request("Draft it."),
+      reply("First draft"),
+      endEntry({ state: "failed", summary: oldCut, stop: "output_limit", outputTokens: 32 }),
+      request("Start again."),
+      endEntry({ state: "failed", summary: capWords, stop: "cap_cut", outputTokens: 32 }),
+    ],
+    summary: capWords,
+  }, {
+    error: { code: "run_failed", message: capWords, retryable: false, details: { reason: "cap_cut" } },
+    result: { output: null, final_answer: null },
+  });
+});
+
+test("a replayed refusal counts once and the learner's refused call does not count", async (t) => {
+  const refusal = { kind: "agentrun.cap_refused", data: { callId: "draft-call", capUsd: 1 } };
+  await expectEnd(t, {
+    entries: [
+      request("Draft it."),
+      refusal,
+      refusal,
+      {
+        kind: "agentrun.end-of-run.turn",
+        data: { role: "person", requestId: "learn-reflect-draft", text: "Look back." },
+      },
+      { kind: "agentrun.cap_refused", data: { callId: "learn-call", capUsd: 1 } },
+      endEntry({ state: "failed", summary: "Draft failed." }),
+    ],
+    summary: "Draft failed.",
+  }, {
+    error: { code: "run_failed", message: "Draft failed.", retryable: false },
+    result: null,
+    refused: 1,
+  });
+});
+
+test("the run and list show the second question after a reply in the same claim", async (t) => {
+  const { store } = await storeOn(t);
+  await agent(store);
+  await store.runs.create(
+    { id: "room", agentId: "agent-1", revisionId: "rev-1" },
+    { body: { input: { message: "Book a room." }, title: "Book a room", place: { mode: "runner" } } },
+  );
+  const claim = await store.claim("room", "runner-a", { leaseMs: 60_000 });
+  const ask = (id, question, at) => [
+    { kind: "pi.assistant", model: [{
+      role: "assistant", stopReason: "toolUse", timestamp: at,
+      content: [{ type: "toolCall", id, name: "ask_person", arguments: { question } }],
+    }] },
+    { kind: "pi.tool-result", model: [{ role: "tool", toolCallId: id, content: [{ type: "text", text: "ok" }], timestamp: at }] },
+    { kind: "agentrun.person.asked", data: { callId: id, inClaim: true, at } },
+  ];
+  const entries = [
+    request("Book a room."),
+    ...ask("ask-1", "Which floor?", T0 + 1_000),
+    request("Third."),
+    { kind: "agentrun.person.asked", data: { callId: "ask-1", inClaim: true, answered: true } },
+    ...ask("ask-2", "Which room?", T0 + 2_000),
+  ];
+  await writeRoot(store, claim, entries);
+  await store.runs.update(claim, { summary: "Waiting for your reply" });
+  for (const read of [viewOverStore, summaryOverStore]) {
+    const { status, state, pending } = await read(store, "room", { ...deps, now: () => T0 + 3_000 });
+    assert.deepEqual({ status, state, pending }, {
+      status: "input_required", state: "waiting",
+      pending: { kind: "question", question: "Which room?", asked_at: "2026-11-08T05:00:02.000Z" },
+    });
+  }
+});

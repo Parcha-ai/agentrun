@@ -33,7 +33,7 @@ const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { journalRecords } = await import("../dist/runner/journal-reader.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
-const { computerForClaim } = await import("../dist/workspace/index.js");
+const { claimComputer } = await import("../dist/workspace/index.js");
 const { fauxComputers } = await import("../dist/faux-computers.js");
 const { runUsageOverStore } = await import("../dist/run-usage.js");
 const { childLoops } = await import("../dist/runner/run-child-host.js");
@@ -120,7 +120,7 @@ async function pricedRun(t, { patch = () => {}, ms = 60_000, env = PRICES, spec 
   const vendor = fauxVendor();
   patch(vendor);
   const computerDeps = { kinds: FAUX.kinds, keyTable: FAUX.keyTable, providers: { "faux-desktop": () => vendor.provider }, spec: () => ({ image: "faux", lifetimeMs: 600_000, network: "open", ...spec }), check: { readBackOf } };
-  const deps = { env, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim, computerDeps };
+  const deps = { env, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: claimComputer, computerDeps };
   runner = startRunner({
     store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000,
     createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (name, given) => (name === "pi" ? createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(given, run, deps, claim)) : undefined) }),
@@ -282,7 +282,7 @@ async function stretchRun(t, { where, capUsd }) {
   // The runner's computerForClaim on the test's clock and stretches, each pause of the run's cap seen on its way.
   const metered = (launch, on, given) => {
     const compute = given.compute && { ...given.compute, every: clock.every, ledger: { ...given.compute.ledger, pause: async (refusal) => { await given.compute.ledger.pause(refusal); paused.push(refusal); } } };
-    return computerForClaim(launch, on, { ...given, now: clock.now, ...(compute ? { compute } : {}) });
+    return claimComputer(launch, on, { ...given, now: clock.now, ...(compute ? { compute } : {}) });
   };
   const deps = { env, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf, computerForClaim: metered, computerDeps, log: () => {} };
   const createLoop = where === "process"

@@ -55,8 +55,9 @@ export interface ModelRoute {
    *  this route's own translation of one (ROUTE_ORIGIN). */
   /** `key`: the server's own key the route sends (model.ts MODEL_KEYS' id), never a run's model key or a gateway's: what
    *  its provider says of that key a run's proxy tells the runner (key-refusals.ts), through `watch` once the run's spec
-   *  gives it one (watchedRoute). */
-  readonly provider: { readonly api: Wire; readonly origin: string; readonly credential: () => string | Promise<string>; readonly headers?: Readonly<Record<string, string>>; readonly auth?: "bearer" | "x-api-key"; readonly plan?: boolean; readonly refused?: (credential: string) => Promise<void>; readonly key?: string; readonly watch?: KeyWatch };
+   *  gives it one (watchedRoute). `maxOutputTokens`: the most output its proxy's policy lets a request ask, on a gateway
+   *  model's Responses route alone (its ceiling, model.ts gatewayOutputCeiling); absent, the policy's own (codex's 32,000). */
+  readonly provider: { readonly api: Wire; readonly origin: string; readonly credential: () => string | Promise<string>; readonly headers?: Readonly<Record<string, string>>; readonly auth?: "bearer" | "x-api-key"; readonly plan?: boolean; readonly refused?: (credential: string) => Promise<void>; readonly key?: string; readonly watch?: KeyWatch; readonly maxOutputTokens?: number };
   readonly model: string;
   /** The model as the run names it (`provider/model-id`, chooseModel's): what the `llm` tool's answer says it ran on,
    *  never the session provider the runner reaches it through. */
@@ -125,7 +126,7 @@ export async function routeOf(model: string | PinnedModel | undefined, env: Node
 /** `route` with its window held under its model's first price tier (the input size past which the catalog prices every
  *  token higher, `cost.tiers`): the window pi's session reads (`like`, else STAND_IN_WINDOW) and the one each tool result
  *  is held to its share of (`contextWindow`). pi compacts at the tier, so no request of a long conversation pays the higher
- *  rate (Haiku 5.5's 100k, qwen3-coder-flash's 32k), on every route alike, as the gateway already holds gpt-6.1 and gpt-6.2
+ *  rate (Haiku 5.5's 100k, qwen3-coder-flash's 32k), on every route alike, as the gateway already holds gpt-6.1 to gpt-6.3
  *  (model.ts catalogWindow). A window under the tier stays as it is: nothing goes up. A route with no price of its own
  *  (`unpriced`: a ChatGPT plan's, a model serve has no price for) takes no tier. */
 function underPriceTier(route: ModelRoute): ModelRoute {
@@ -188,9 +189,12 @@ async function routeFor(model: string | PinnedModel | undefined, env: NodeJS.Pro
     // developer message (the plan takes no system one).
     const onPlan = to.billing === "plan";
     const plan = onPlan ? { price: () => null, unpriced: true as const } : {};
+    // A gateway model's proxy lets a request ask its whole ceiling (gatewayOutputCeiling), which pi asks for: the codex
+    // policy the wire takes (pi.ts policyFor) would cut it to 32,000. Any other model's keeps the policy's own.
+    const most = chosen.model.provider === MODEL_PROVIDER && target.maxTokens ? { maxOutputTokens: target.maxTokens } : {};
     return {
       ...route, ...heldOn(to), model: to.modelId, ...plan,
-      provider: { api: "openai-responses", origin: to.origin, credential: to.credential, auth: to.auth, ...(to.headers ? { headers: to.headers } : {}), ...(onPlan ? { plan: true } : {}), ...(to.refused ? { refused: to.refused } : {}) },
+      provider: { api: "openai-responses", origin: to.origin, credential: to.credential, auth: to.auth, ...(to.headers ? { headers: to.headers } : {}), ...(onPlan ? { plan: true } : {}), ...(to.refused ? { refused: to.refused } : {}), ...most },
       like: onPlan ? { ...settings, developerRole: true } : settings,
     };
   }
@@ -213,7 +217,7 @@ async function routeFor(model: string | PinnedModel | undefined, env: NodeJS.Pro
 
 /** The context window pi's session takes for `target`, a model the route translates (pi-ai's entry, its id `vendor/model`
  *  on OpenRouter): its own, never past the stand-in pi takes for one that names none (STAND_IN_WINDOW), so no conversation
- *  grows longer than before; a model the gateway raises (model.ts windowRaised: gpt-6.1, gpt-6.2) takes its own under its
+ *  grows longer than before; a model the gateway raises (model.ts windowRaised: gpt-6.1 to gpt-6.3) takes its own under its
  *  first price tier, as there (272k). None when the entry names none. routeOf then holds either under the model's first
  *  price tier (underPriceTier). */
 function translatedWindow(target: PiModel): number | undefined {

@@ -41,6 +41,18 @@ export interface ComputerError {
 	 * operator's (the message names it).
 	 */
 	readonly serverLacks?: "relay" | "public_url";
+	/**
+	 * The HTTP status the vendor's API answered with, where the failure is that answer (hosted/rest.ts, orgo-channel.ts):
+	 * absent where no answer came (a socket not opened, a bound passed) or the provider has no HTTP API. A caller reads
+	 * whether the vendor's own server answered from it (a 500) or a gateway did for it (a 502), never from the words.
+	 */
+	readonly status?: number;
+	/**
+	 * With code limit: the vendor's API kept answering its rate limit (a 429 that is no capacity or quota of the
+	 * account's) past the waits the call had. Its window moves on in seconds, so the same call goes through shortly: a
+	 * caller tells it from capacity by this, never by the words.
+	 */
+	readonly rateLimited?: true;
 }
 
 export const ok = <T>(value: T): Result<T, never> => ({ ok: true, value });
@@ -53,7 +65,8 @@ export const errorOf = (code: ComputerErrorCode, message: string, vendor: string
 export const failFor =
 	(vendor: string) =>
 	(code: ComputerErrorCode, message: string): Result<never> => ({ ok: false, error: errorOf(code, message, vendor) });
-/** `error` in new words. The vendor and gone reason stay with their respective codes. */
+/** `error` in new words. The vendor and gone reason stay with their respective codes; the status the vendor answered with
+ *  stays. */
 export const failAs = (error: ComputerError, message: string, code: ComputerErrorCode = error.code): Result<never> => ({
 	ok: false,
 	error: {
@@ -61,5 +74,7 @@ export const failAs = (error: ComputerError, message: string, code: ComputerErro
 		...(code === "vendor" && error.vendor !== undefined ? { vendor: error.vendor } : {}),
 		message,
 		...(code === "gone" && error.code === "gone" && error.goneReason !== undefined ? { goneReason: error.goneReason } : {}),
+		...(error.status !== undefined ? { status: error.status } : {}),
+		...(code === "limit" && error.rateLimited === true ? { rateLimited: true as const } : {}),
 	},
 });

@@ -70,6 +70,8 @@ export interface HarnessEntry {
   readonly runner?: RunnerHarness;
   /** Whether it takes a message mid-turn; else a message waits for the turn's end. */
   readonly steer: boolean;
+  /** A managed run's own admitted requests reach the runner's first-model-request hook. */
+  readonly observesFirstModelRequest?: true;
   /** What one of its runs reserves in memory while its process lives, in MiB (host.ts). */
   readonly runMib: number;
   /** A server too small for even one of its runs still runs one at a time (pi's, as before runs were admitted by memory). */
@@ -100,7 +102,7 @@ export interface HarnessEntry {
   pins?(): Promise<HarnessPins>;
   /** A runner's pass of its binary in the image's install at `root`, which the runner checked (runner/harness-look.ts),
    *  for a claim's own process to keep in place of its own check (AdapterNeeds.cliVouch); none where the runner can't
-   *  vouch for it, and that process checks it itself. claude-agent's: adapters.ts claudeCliVouch. */
+   *  vouch for it, and that process checks it itself. claude-agent's: adapters.ts claudeCliVouch; Codex's: codexVouch. */
   vouch?(root: string): Promise<string | undefined>;
   /** A runner's look at the image's install of an owner-installed harness (agy's: harness-owned.ts ownedLook), for a
    *  claim's own process, which holds the install to it where it can't see owners (runner/harness-look.ts
@@ -222,7 +224,7 @@ const PI: HarnessEntry = Object.freeze({
 const onOpenRouter = (id: string, vendor: string): boolean => new RegExp(`^openrouter/${vendor}/[^/]+$`).test(id);
 
 /** An adapter harness's entry, from its facts and the factory that builds its adapter. */
-function adapterEntry(facts: AdapterFacts, make: (env: NodeJS.ProcessEnv, needs: AdapterNeeds) => Promise<AgentAdapter>, extra: Pick<HarnessEntry, "skillCheck" | "pins" | "vouch" | "promises" | "hidden"> = {}): HarnessEntry {
+function adapterEntry(facts: AdapterFacts, make: (env: NodeJS.ProcessEnv, needs: AdapterNeeds) => Promise<AgentAdapter>, extra: Pick<HarnessEntry, "skillCheck" | "pins" | "vouch" | "promises" | "hidden" | "observesFirstModelRequest"> = {}): HarnessEntry {
   const { wire, id } = facts;
   // A harness billed to its own plan is acpEntryOf's plan-billed entry (Cursor's): this one is for a model wire of ours.
   if (!modelWire(wire)) throw new Error(`${id} is billed to its own plan, so its table entry is its own, never adapterEntry's`);
@@ -627,8 +629,10 @@ const BUILTIN: Readonly<Record<HarnessId, HarnessEntry>> = Object.freeze({
     vouch: async (root) => (await import("./adapters.js")).claudeCliVouch(root),
   }),
   [codexFacts.id]: adapterEntry(codexFacts, async (env, needs) => (await import("./adapters.js")).codexOf(env, needs), {
+    observesFirstModelRequest: true,
     skillCheck: async () => (await import("./adapters.js")).packageSkillCheck(() => import("@parcha/agentrun-harness-codex")),
     pins: async () => (await import("./adapters.js")).codexPins(),
+    vouch: async (root) => (await import("./adapters.js")).codexVouch(root),
   }),
   [openCodeFacts.id]: adapterEntry(openCodeFacts, async (env, needs) => (await import("./adapters.js")).opencodeOf(env, needs), {
     // Checked as OpenCode is handed them (servedSkills, opencodeOf's): one size check on what it gets.

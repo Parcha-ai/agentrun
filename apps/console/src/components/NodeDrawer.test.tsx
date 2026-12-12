@@ -17,6 +17,12 @@ describe("ToolCard", () => {
       expect(h).not.toContain("Running");
     }
   });
+  it("shows a call's warning in its answer (an llm call whose model wrote no text) above its output", () => {
+    const h = html(effect({ tool: "llm", output: { text: "", model: "faux/m", usage: null, cost_usd: null, warning: "The model wrote no text (it stopped: length)." } }));
+    expect(h).toContain("The model wrote no text (it stopped: length).");
+    expect(h).toContain("text-warning-text");
+    expect(html(effect({ tool: "llm", output: { text: "A report.", model: "faux/m", usage: null, cost_usd: null } }))).not.toContain("text-warning-text");
+  });
   it("says a finished call with no output finished, and a call in flight is running", () => {
     expect(html(effect({ output: null }))).toContain("Finished with no output.");
     expect(html(effect({ output: null, status: "working", endedAt: null }))).toContain("Running");
@@ -25,7 +31,7 @@ describe("ToolCard", () => {
     const cut = html(effect({ status: "stopped", output: null, error: 'call node "ask": llm failed: the provider refused the request' }));
     expect(cut).toContain("Stopped: call node");
     expect(cut).not.toContain("text-destructive-text");
-    // A cut code node: serve writes its receipt as the output and only the word "stopped" as the error (runner/code-wasm.ts).
+    // A cut code node: serve writes its receipt as the output and only the word "stopped" as the error (packages/serve/src/runner/code-wasm.ts).
     const receipt = { engine: "quickjs-wasm", vm_ms: 0, run_ms: 0, in_bytes: 12, out_bytes: 0 };
     for (const output of [receipt, null]) {
       const bare = html(effect({ tool: "code", status: "stopped", output, error: "stopped" }));

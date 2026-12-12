@@ -251,3 +251,154 @@ test("whether Slack hears a wait follows its URL and its run.needs_input event",
   await posts.remove();
   assert.equal(posts.hears("run.needs_input"), false, "removed");
 });
+
+// A single claim seen at successive polls. Save every delivery attempt, including repeated markers,
+// so a subscriber's own deduplication cannot hide a change to the follower.
+const heldRow = Object.freeze({
+  id: "room", agentId: "desk", state: "running", epoch: 7, runner: "worker",
+  summary: "Waiting for your reply", endedAt: null,
+});
+const question = {
+  status: "input_required", state: "waiting", title: "Book a room",
+  pending: { kind: "question", question: "Which floor?" },
+};
+const firstAsk = { id: "ask-1", kind: "waiting" };
+const firstNotice = {
+  run_id: "room", agent_id: "desk", agent_name: "Reception", status: "input_required",
+  title: "Book a room", pending: { kind: "question" },
+};
+
+function watchClaim() {
+  const reads = [];
+  const deliveries = [];
+  const retries = [];
+  const clock = { now: 0 };
+  const listeners = new Set();
+  const frame = { view: question, rows: [firstAsk] };
+  const waits = new Waits({
+    now: () => clock.now,
+    rereadMs: 5_000,
+    shadow: (id) => id === "shadow",
+    view: async (id) => {
+      reads.push(["view", id]);
+      return frame.view;
+    },
+    timeline: async (id) => {
+      reads.push(["timeline", id]);
+      if (frame.rows instanceof Error) throw frame.rows;
+      return frame.rows;
+    },
+    agentName: async (id) => {
+      assert.equal(id, "desk");
+      return "Reception";
+    },
+    subscribers: ["hook", "chat"].map((name) => ({
+      hears: () => listeners.has(name),
+      tell: (notice, wait, marker) => deliveries.push([name, marker, notice, wait]),
+    })),
+    toldAll: async (_id, calls) => {
+      for (const call of calls) await call();
+      return true;
+    },
+    unread: (id, reason) => retries.push(["unread", id, reason]),
+  });
+  const poll = async (at, rows = [heldRow]) => {
+    clock.now = at;
+    await waits.readHeld(async () => {
+      reads.push(["list"]);
+      return rows;
+    }, () => false, (id) => retries.push(["left", id]));
+  };
+  return { waits, poll, listeners, frame, reads, deliveries, retries };
+}
+
+test("a second question between polls reaches each listener under its own marker in the same claim", async () => {
+  const { poll, frame, listeners, reads, deliveries } = watchClaim();
+  await poll(0);
+  assert.deepEqual(reads, []);
+  listeners.add("hook");
+  await poll(250, [heldRow, { ...heldRow, id: "shadow" }, { ...heldRow, id: "busy", summary: "Working" }]);
+  frame.rows = [firstAsk, { id: "reply", kind: "user_message" }, { id: "ask-2", kind: "waiting" }];
+  frame.view = { ...question, pending: { kind: "question", question: "Which room?" } };
+  listeners.add("chat");
+  await poll(5_249);
+  assert.deepEqual(reads, [["list"], ["view", "room"], ["timeline", "room"], ["list"]]);
+  await poll(5_250);
+  frame.rows.push({ id: "later", kind: "usage" });
+  listeners.delete("hook");
+  await poll(10_250);
+  assert.deepEqual(deliveries, [
+    ["hook", "ask-1", firstNotice, { kind: "question" }],
+    ["hook", "ask-2", firstNotice, { kind: "question" }],
+    ["chat", "ask-2", firstNotice, { kind: "question" }],
+    ["chat", "ask-2", firstNotice, { kind: "question" }],
+  ]);
+});
+
+test("current behaviour: a live question under a stale working summary is missed until the summary changes", async () => {
+  const { poll, listeners, reads, deliveries } = watchClaim();
+  listeners.add("hook");
+  await poll(0, [{ ...heldRow, summary: "Working" }]);
+  await poll(5_000, [{ ...heldRow, summary: null }]);
+  assert.deepEqual(reads, [["list"], ["list"]]);
+  assert.deepEqual(deliveries, []);
+  await poll(10_000);
+  assert.deepEqual(deliveries, [["hook", "ask-1", firstNotice, { kind: "question" }]]);
+});
+
+test("current behaviour: a stale question summary with no pending wait reads no timeline and sends nothing", async () => {
+  const { poll, frame, listeners, reads, deliveries } = watchClaim();
+  frame.view = { state: "working", status: "working" };
+  listeners.add("chat");
+  await poll(0);
+  await poll(250);
+  assert.deepEqual(reads, [["list"], ["view", "room"], ["list"]]);
+  assert.deepEqual(deliveries, []);
+});
+
+test("an unreadable timeline leaves the question for the next poll without waiting a full interval", async () => {
+  const { poll, listeners, frame, deliveries, retries } = watchClaim();
+  listeners.add("chat");
+  frame.rows = new Error("journal unavailable");
+  await poll(0);
+  assert.deepEqual(retries, [["unread", "room", "journal unavailable"], ["left", "room"]]);
+  assert.deepEqual(deliveries, []);
+  frame.rows = [firstAsk];
+  await poll(250);
+  assert.deepEqual(deliveries, [["chat", "ask-1", firstNotice, { kind: "question" }]]);
+});
+
+test("a stop waits for the end time and keeps that marker across late timeline rows", async () => {
+  const { waits, frame, listeners, deliveries } = watchClaim();
+  listeners.add("hook");
+  frame.view = { ...question, state: "idle", pending: { kind: "stopped" } };
+  assert.equal(await waits.tell(heldRow), true);
+  assert.deepEqual(deliveries, []);
+  const stopped = { ...heldRow, state: "stopped", runner: null, endedAt: 1_000 };
+  assert.equal(await waits.tell(stopped), true);
+  frame.rows.push({ id: "late", kind: "tool_result" });
+  assert.equal(await waits.tell({ ...stopped, summary: "Stopped" }), true);
+  const notice = { ...firstNotice, pending: { kind: "stopped" } };
+  assert.deepEqual(deliveries, [
+    ["hook", "stopped:1970-01-01T00:00:01.000Z", notice, { kind: "stopped" }],
+    ["hook", "stopped:1970-01-01T00:00:01.000Z", notice, { kind: "stopped" }],
+  ]);
+});
+
+test("a browser handover uses the time it was asked even if the timeline still shows an earlier question", async () => {
+  const { poll, frame, listeners, deliveries } = watchClaim();
+  const browser = { ...heldRow, summary: "Waiting for you in the browser" };
+  frame.view = {
+    ...question,
+    pending: { kind: "browser", asked_at: "2026-11-08T05:00:00.000Z", id: "open-browser" },
+  };
+  listeners.add("chat");
+  await poll(0, [browser]);
+  frame.view = { ...frame.view, pending: { ...frame.view.pending, asked_at: "2026-11-08T05:00:04.000Z" } };
+  await poll(5_000, [browser]);
+  const notice = { ...firstNotice, pending: { kind: "browser" } };
+  assert.deepEqual(deliveries, [
+    ["chat", "browser:2026-11-08T05:00:00.000Z", notice, { kind: "browser" }],
+    ["chat", "browser:2026-11-08T05:00:04.000Z", notice, { kind: "browser" }],
+  ]);
+});

@@ -7,8 +7,9 @@ import { connect, createServer } from "node:net";
 
 /** The proxy to `target` (a postgres:// URL), closed after test `t`: `url`, the target through it; `connections`, each with
  *  its application_name (`app`), round trips (`trips`) and messages (`log`); `count()`, the round trips of every
- *  connection but a store's lease connection (its renews run on their own timer, never in a run's step). */
-export async function roundTripProxy(t, target) {
+ *  connection but a store's lease connection (its renews run on their own timer, never in a run's step).
+ *  `onReady` observes a ReadyForQuery and can close that connection. `onTrip` observes the first message of a trip. */
+export async function roundTripProxy(t, target, { onReady, onTrip } = {}) {
   const to = new URL(target);
   const connections = [];
   const sockets = new Set();
@@ -48,10 +49,13 @@ export async function roundTripProxy(t, target) {
         if (fromClient.length < 1 + length) break;
         const body = fromClient.subarray(5, 1 + length);
         fromClient = fromClient.subarray(1 + length);
-        if (type === "Q") seen.log.push({ from: "client", type, sql: text(body) });
-        else if (type === "P") seen.log.push({ from: "client", type, sql: text(body, Buffer.byteLength(text(body)) + 1) });
+        const sql = type === "Q" ? text(body) : type === "P" ? text(body, Buffer.byteLength(text(body)) + 1) : undefined;
+        if (sql !== undefined) seen.log.push({ from: "client", type, sql });
         if ("QPBEDC".includes(type)) {
-          if (pending === 0 && !open) seen.trips += 1;
+          if (pending === 0 && !open) {
+            seen.trips += 1;
+            onTrip?.(seen, type, sql);
+          }
           if (type === "Q") pending += 1;
           else open = true;
         } else if (type === "S") {
@@ -72,6 +76,7 @@ export async function roundTripProxy(t, target) {
         if (type === "Z") {
           pending = Math.max(0, pending - 1);
           seen.log.push({ from: "server", type });
+          onReady?.(seen, end);
         }
       }
     });

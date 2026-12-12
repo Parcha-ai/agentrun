@@ -11,9 +11,11 @@ import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 
 const FAUX_HARNESS = new URL("./fixtures/faux-harness.mjs", import.meta.url).pathname;
+/** The model a run here starts on, as its start pins it (provider/model). */
+const MODEL = "faux/faux-1";
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // A logfmt line's fields: a quoted value holds no quote (print.ts value), so it ends at the next one.
-const fields = (line) => Object.fromEntries([...line.matchAll(/([a-z_]+)=("[^"]*"|\S+)/g)].map(([, k, v]) => [k, v.replace(/^"|"$/g, "")]));
+const fields = (line) => Object.fromEntries([...line.matchAll(/([a-z_][a-z0-9_]*)=("[^"]*"|\S+)/g)].map(([, k, v]) => [k, v.replace(/^"|"$/g, "")]));
 
 /** The fields of run `runId`'s run_ended line, once the runner has said it. */
 async function endedLine(lines, runId) {
@@ -37,6 +39,30 @@ async function failed(server, lines, id, content, extra = {}) {
   return { line, error: view.error };
 }
 
+test("a scoped run logs start and terminal outcome labels without workspace or failure text", { timeout: 90_000 }, async (t) => {
+  const lines = [];
+  const server = await serve(t, { apiOnly: true, harnessTable: fauxTable(FAUX_HARNESS), log: (line) => lines.push(line) });
+  const workspace = "org:outcome-fixture";
+  const scoped = (method, path, body) => server.api(method, path, body, { "agentrun-workspace": workspace });
+  const created = await scoped("POST", "/agents", agent("outcome-fixture", {
+    harness: "codex", instructions: "Fail with: fixture error words",
+  }));
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+
+  const queued = await scoped("POST", `/agents/${created.body.agent_id}/runs`, { input: { content: "hi" } });
+  assert.equal(queued.status, 202, JSON.stringify(queued.body));
+  const id = queued.body.run_id;
+  await follow(scoped, id, ["failed"], { deadlineMs: 55_000 });
+  const end = await endedLine(lines, id);
+  const start = lines.find((line) => line.includes(" event=run_started ") && line.includes(` run=${id} `));
+  assert.ok(start);
+  assert.equal(fields(start).run_outcomes_v1, "1");
+  assert.deepEqual([fields(start).analytics, fields(start).harness, fields(start).model], ["hosted", "codex", "unknown"]);
+  assert.deepEqual([end.analytics, end.harness, end.model, end.failure_code, end.cause],
+    ["hosted", "codex", "unknown", "run_failed", "harness_error"]);
+  assert.ok(!start.includes(workspace) && !end.whole.includes(workspace) && !end.whole.includes("fixture error words"));
+});
+
 test("a run whose model's provider refused it: run_ended says model_error, and its error says it beside the provider's words", { timeout: 90_000 }, async (t) => {
   const lines = [];
   const server = await serve(t, { log: (line) => lines.push(line) });
@@ -48,7 +74,9 @@ test("a run whose model's provider refused it: run_ended says model_error, and i
   assert.equal(line.said, undefined, "the line says no words of the run's");
   assert.equal(error.code, "run_failed");
   assert.match(error.message, /the provider refused the request/, JSON.stringify(error));
-  assert.deepEqual(error.details, { reason: "model_error" }, JSON.stringify(error));
+  // Beside the class, as data: the run's model as its start pinned it; no status, as the provider's words name none in
+  // an envelope of a harness's.
+  assert.deepEqual(error.details, { reason: "model_error", model: MODEL }, JSON.stringify(error));
 });
 
 test("a run whose CLI harness's turn ended on its own error: run_ended says harness_error, and its error the harness's words", { timeout: 90_000 }, async (t) => {
@@ -58,8 +86,39 @@ test("a run whose CLI harness's turn ended on its own error: run_ended says harn
   assert.equal(line.cause, "harness_error", JSON.stringify(line));
   assert.equal(line.said, undefined, "the line says no words of the run's");
   assert.match(error.message, /the harness could not reach its door/, JSON.stringify(error));
-  assert.deepEqual(error.details, { reason: "harness_error" }, JSON.stringify(error));
+  assert.deepEqual(error.details, { reason: "harness_error", model: MODEL }, JSON.stringify(error));
 });
+
+test("a run whose Claude Code turn refused its input as too long for its window: run_ended says limit, not harness_error", { timeout: 90_000 }, async (t) => {
+  const lines = [];
+  const server = await serve(t, { harnessTable: fauxTable(FAUX_HARNESS), log: (line) => lines.push(line) });
+  // The CLI's own result text for such an input, as its turn ends before any request.
+  const { line, error } = await failed(server, lines, "too-long", "hi", { harness: "claude-agent", instructions: "Fail with: Prompt is too long" });
+  assert.equal(line.cause, "limit", JSON.stringify(line));
+  assert.match(error.message, /Prompt is too long/, JSON.stringify(error));
+  assert.deepEqual(error.details, { reason: "limit" }, JSON.stringify(error));
+});
+
+// A CLI harness's turn that ended on its model request's failed status, as each one words it: run_ended says
+// model_error, as pi's does, and its error carries the status and its model as data, its words as they came. The model
+// proxy's own words for a provider's refusal of the model (the kernel's modelRefusedWords) are one, on every CLI harness.
+for (const [harness, words, status] of [
+  ["codex", "unexpected status 404 Not Found: the model api error (500) is not deployed", 404],
+  ["claude-agent", "API Error: 404 There's an issue with the selected model (faux-1). It may not exist or you may not have access to it.", 404],
+  ["claude-agent", "the model provider does not serve faux-1 (HTTP 404): name a model it serves", 404],
+  ["codex", "the model provider does not serve faux-1 (HTTP 400): name a model it serves", 400],
+  ["opencode", "the model provider does not serve faux-1 (HTTP 404): name a model it serves", 404],
+]) {
+  test(`a ${harness} run whose model request failed with ${status} (${words.slice(0, 40)}…): run_ended says model_error, and its error carries the status and its model as data, beside its words`, { timeout: 90_000 }, async (t) => {
+    const lines = [];
+    const server = await serve(t, { harnessTable: fauxTable(FAUX_HARNESS), log: (line) => lines.push(line) });
+    const { line, error } = await failed(server, lines, "missing", "hi", { harness, instructions: `Fail with: ${words}` });
+    assert.equal(line.cause, "model_error", JSON.stringify(line));
+    assert.equal(error.code, "run_failed");
+    assert.ok(error.message.endsWith(words), JSON.stringify(error));
+    assert.deepEqual(error.details, { reason: "model_error", model: MODEL, status }, JSON.stringify(error));
+  });
+}
 
 test("a run whose own process exited before its loop ended: run_ended says child_exit, and its error the exit code", { timeout: 90_000 }, async (t) => {
   const lines = [];
@@ -94,6 +153,9 @@ test("a failure's class is read off its type or its setup code, never its words;
   const { ChannelClosed, FrameTooLarge } = await import("../dist/runner/run-channel.js");
   assert.equal(failureOf(Object.assign(new Error("Claude Agent SDK not installed"), { code: "CLAUDE_AGENT_NOT_INSTALLED" })), "harness_install");
   assert.equal(failureOf(Object.assign(new Error("not the pinned build"), { code: "CODEX_PIN_MISMATCH" })), "harness_install");
+  // A code-mode Codex session a runner refused because it can't jail its host: the runner's install is the fix.
+  const { CodexHostJailNotInstalled } = await import("@parcha/agentrun-harness-codex");
+  assert.equal(failureOf(new CodexHostJailNotInstalled("the run user could change Codex: / is the run user's (uid 1001)")), "harness_install");
   assert.equal(failureOf(new ClaimRefused("a handed sign-in will not read back", { failure: "harness_signin" })), "harness_signin");
   assert.equal(failureOf(new ClaimRefused("an MCP pin was refused")), "refused");
   // One made again across the channel (run-channel.ts) has only the fields it was sent: an unknown one reads refused.

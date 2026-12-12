@@ -96,31 +96,79 @@ test("a key's version is the environment's key, or a saved key by when it was sa
   assert.equal(keyVersion(false, undefined), undefined);
 });
 
-/** A store stand-in: store.settings a Map with compare-and-set, each read and write a turn of the event loop apart (so two
- *  writers' reads can both come before either's write, as two runners' can), each write recorded, `fail` making the next
- *  write throw; and store.sealedKeys the saved keys' rows, `saved` each field's updated_at, read at each `all()`. */
+/** A store stand-in that steps reads and writes in waves, so both writers can read before either writes. */
 function fakeStore(saved = { ANTHROPIC_API_KEY: 100, OPENAI_API_KEY: 200 }) {
   const rows = new Map();
   const puts = [];
   const reads = { sealed: 0 };
-  const turn = () => new Promise((resolve) => setImmediate(resolve));
+  const misses = [];
+  const pending = [];
+  const turn = (kind) => new Promise((release) => pending.push({ kind, release }));
+  async function settle({ bothRead = false } = {}) {
+    const maxOperations = 64;
+    let operations = 0;
+    for (;;) {
+      // Promise jobs enqueue the next store operations before the next check phase.
+      await new Promise((resolve) => setImmediate(resolve));
+      if (bothRead) {
+        assert.deepEqual(pending.map(({ kind }) => kind), ["get", "get"], "both writers read before either can write");
+        bothRead = false;
+      }
+      const wave = pending.splice(0);
+      if (wave.length === 0) return;
+      assert.ok(operations + wave.length <= maxOperations,
+        `Key refusal fixture drain exceeded its operation budget after ${operations} operations (${wave.length} pending, limit ${maxOperations})`);
+      operations += wave.length;
+      for (const { release } of wave) release();
+    }
+  }
   const failing = () => { if (!settings.fail) return; settings.fail = false; throw new Error("the disk is full"); };
   const settings = {
     fail: false,
-    async get(key) { await turn(); return structuredClone(rows.get(key)); },
-    async putIfAbsent(key, value) { await turn(); failing(); if (!rows.has(key)) { rows.set(key, structuredClone(value)); puts.push(key); } return structuredClone(rows.get(key)); },
-    async replaceIf(key, was, value) { await turn(); failing(); if (JSON.stringify(rows.get(key)) !== JSON.stringify(was)) return false; rows.set(key, structuredClone(value)); puts.push(key); return true; },
+    async get(key) { await turn("get"); return structuredClone(rows.get(key)); },
+    async putIfAbsent(key, value) {
+      await turn("insert");
+      failing();
+      if (rows.has(key)) misses.push("insert");
+      else {
+        rows.set(key, structuredClone(value));
+        puts.push(key);
+      }
+      return structuredClone(rows.get(key));
+    },
+    async replaceIf(key, was, value) {
+      await turn("replace");
+      failing();
+      if (JSON.stringify(rows.get(key)) !== JSON.stringify(was)) {
+        misses.push("replace");
+        return false;
+      }
+      rows.set(key, structuredClone(value));
+      puts.push(key);
+      return true;
+    },
   };
   const sealedKeys = { async all() { reads.sealed++; return Object.entries(saved).map(([name, updatedAt]) => ({ name, sealed: new Uint8Array(1), updatedAt })); } };
-  return { store: { settings, sealedKeys }, rows, puts, saved, reads };
+  return { store: { settings, sealedKeys }, rows, puts, saved, reads, misses, settle };
 }
-const settle = () => new Promise((resolve) => setTimeout(resolve, 30));
+
+/** Notifications in these sequential tests get distinct times without sleeping between them. */
+function clockedWriter(t) {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-01T00:00:00.000Z") });
+  return (...args) => {
+    const tell = keyRefusalsWriter(...args);
+    return (key, heard) => {
+      t.mock.timers.tick(1);
+      tell(key, heard);
+    };
+  };
+}
 const refusalIn = (rows, key) => keyRefusalsOf(rows.get(KEY_REFUSALS_KEY)).get(key);
 
-test("the runner's writer keeps each key's latest refusal with its run, time and key version, clears it on a later request taken on that version, keeps a later one another run told, and drops a write that fails, saying so", async () => {
-  const { store, rows, puts } = fakeStore();
+test("the runner's writer keeps each key's latest refusal with its run, time and key version, clears it on a later request taken on that version, keeps a later one another run told, and drops a write that fails, saying so", async (t) => {
+  const { store, rows, puts, settle } = fakeStore();
   const lines = [];
-  const one = keyRefusalsWriter(store, {}, "run-1", (line) => lines.push(line));
+  const one = clockedWriter(t)(store, {}, "run-1", (line) => lines.push(line));
   one("anthropic", { taken: true });
   await settle();
   assert.deepEqual(puts, [], "a request taken with nothing kept writes nothing");
@@ -149,32 +197,36 @@ test("the runner's writer keeps each key's latest refusal with its run, time and
   assert.equal(refusalIn(rows, "anthropic")?.kind, "refused", "a later write after one that failed is kept");
 });
 
-test("two runs' writers at once never lose each other's write: each is a compare-and-set of the row, read again when the other wrote first", async () => {
-  const { store, rows } = fakeStore();
+test("two runs' writers at once never lose each other's write: each is a compare-and-set of the row, read again when the other wrote first", async (t) => {
+  const { store, rows, misses, settle } = fakeStore();
   const never = (line) => assert.fail(line);
-  const one = keyRefusalsWriter(store, {}, "run-1", never);
-  const two = keyRefusalsWriter(store, {}, "run-2", never);
+  const writer = clockedWriter(t);
+  const one = writer(store, {}, "run-1", never);
+  const two = writer(store, {}, "run-2", never);
   // Both read the row before either writes it: no row yet.
   one("anthropic", { refused: "no_credit", status: 400, words: CREDIT });
   two("openai", { refused: "no_credit", status: 429, words: "You exceeded your current quota." });
-  await settle();
+  await settle({ bothRead: true });
+  assert.deepEqual(misses, ["insert"], "one insert loses and reads the new row");
   assert.deepEqual([refusalIn(rows, "anthropic")?.run_id, refusalIn(rows, "openai")?.run_id], ["run-1", "run-2"]);
   // And a row there: one clears the openai key's refusal (its request taken) while the other keeps the anthropic key's.
   rows.set(KEY_REFUSALS_KEY, { v: 1, keys: { openai: { kind: "no_credit", status: 429, words: "quota", at: "2026-01-01T00:00:00.000Z", run_id: "run-0", key_version: "saved:200" } } });
   one("openai", { taken: true });
   two("anthropic", { refused: "refused", status: 401, words: "invalid x-api-key" });
-  await settle();
+  await settle({ bothRead: true });
+  assert.deepEqual(misses, ["insert", "replace"], "one replace loses and reads the changed row");
   assert.deepEqual([...keyRefusalsOf(rows.get(KEY_REFUSALS_KEY))].map(([key, refusal]) => [key, refusal.run_id]), [["anthropic", "run-2"]]);
 });
 
-test("a writer names each refusal by the version of the key its claim read as it began: a run on a key since replaced neither marks the new key nor clears its refusal, and a run on the same key clears another run's", async () => {
-  const { store, rows, saved, reads } = fakeStore();
+test("a writer names each refusal by the version of the key its claim read as it began: a run on a key since replaced neither marks the new key nor clears its refusal, and a run on the same key clears another run's", async (t) => {
+  const { store, rows, saved, reads, settle } = fakeStore();
   const never = (line) => assert.fail(line);
-  const before = keyRefusalsWriter(store, {}, "run-old", never);
+  const writer = clockedWriter(t);
+  const before = writer(store, {}, "run-old", never);
   await settle();
   saved.ANTHROPIC_API_KEY = 500; // the key saved again while run-old runs on the one it replaced
-  const after = keyRefusalsWriter(store, {}, "run-new", never);
-  const also = keyRefusalsWriter(store, {}, "run-also", never);
+  const after = writer(store, {}, "run-new", never);
+  const also = writer(store, {}, "run-also", never);
   await settle();
   assert.equal(reads.sealed, 3, "each claim's writer reads the saved keys once, as it begins");
   before("anthropic", { refused: "no_credit", status: 400, words: CREDIT });
@@ -191,28 +243,29 @@ test("a writer names each refusal by the version of the key its claim read as it
   // A key the claim's environment holds is the environment's: no saved key's read is needed when it holds every one.
   const envKeys = { ANTHROPIC_API_KEY: fakeKey("env-a"), OPENAI_API_KEY: fakeKey("env-o"), PARTICLE_API_KEY: fakeKey("env-p"), GEMINI_API_KEY: fakeKey("env-g"), XAI_API_KEY: fakeKey("env-x"), DEEPSEEK_API_KEY: fakeKey("env-d"), OPENROUTER_API_KEY: fakeKey("env-r") };
   const readBefore = reads.sealed;
-  const onEnv = keyRefusalsWriter(store, envKeys, "run-env", never);
+  const onEnv = writer(store, envKeys, "run-env", never);
   onEnv("anthropic", { refused: "no_credit", status: 400, words: CREDIT });
   await settle();
   assert.equal(refusalIn(rows, "anthropic").key_version, "env");
   assert.equal(reads.sealed, readBefore);
   // A key with neither (removed since): what its run hears is not kept.
   delete saved.OPENAI_API_KEY;
-  const none = keyRefusalsWriter(store, {}, "run-none", never);
+  const none = writer(store, {}, "run-none", never);
   none("openai", { refused: "no_credit", status: 429, words: "quota" });
   await settle();
   assert.equal(refusalIn(rows, "openai"), undefined);
 });
 
-test("a refusal of a key saved again since never replaces the one kept of the key in use: a run still on the old key leaves the new key's refusal for Settings, whichever was told first and whatever the saves' stamps", async () => {
+test("a refusal of a key saved again since never replaces the one kept of the key in use: a run still on the old key leaves the new key's refusal for Settings, whichever was told first and whatever the saves' stamps", async (t) => {
   const never = (line) => assert.fail(line);
+  const writer = clockedWriter(t);
   const shown = (rows) => [refusalIn(rows, "anthropic")?.run_id, refusalIn(rows, "anthropic")?.key_version];
   for (const order of ["new first", "old first"]) {
-    const { store, rows, saved } = fakeStore();
-    const old = keyRefusalsWriter(store, {}, "run-old", never);
+    const { store, rows, saved, settle } = fakeStore();
+    const old = writer(store, {}, "run-old", never);
     await settle();
     saved.ANTHROPIC_API_KEY = 500; // the key saved again while run-old runs on the one it replaced
-    const fresh = keyRefusalsWriter(store, {}, "run-new", never);
+    const fresh = writer(store, {}, "run-new", never);
     await settle();
     const tell = { old: () => old("anthropic", { refused: "refused", status: 401, words: "invalid x-api-key" }), fresh: () => fresh("anthropic", { refused: "no_credit", status: 400, words: CREDIT }) };
     for (const who of order === "new first" ? ["fresh", "old"] : ["old", "fresh"]) {
@@ -228,13 +281,13 @@ test("a refusal of a key saved again since never replaces the one kept of the ke
   // Which key is in use is read from the saved keys as they are now, never from the order of their stamps: a key saved
   // with a stamp before the one it replaced (a clock set back between the saves) is the key in use all the same.
   {
-    const { store, rows, saved } = fakeStore();
-    const old = keyRefusalsWriter(store, {}, "run-old", never);
+    const { store, rows, saved, settle } = fakeStore();
+    const old = writer(store, {}, "run-old", never);
     await settle();
     old("anthropic", { refused: "refused", status: 401, words: "invalid x-api-key" });
     await settle();
     saved.ANTHROPIC_API_KEY = 50;
-    const fresh = keyRefusalsWriter(store, {}, "run-new", never);
+    const fresh = writer(store, {}, "run-new", never);
     await settle();
     fresh("anthropic", { refused: "no_credit", status: 400, words: CREDIT });
     await settle();
@@ -244,9 +297,9 @@ test("a refusal of a key saved again since never replaces the one kept of the ke
     assert.deepEqual(shown(rows), ["run-new", "saved:50"]);
   }
   // Between a key the runner's environment holds and a saved one, each is the key in use to its own runner: the latest is kept.
-  const { store, rows } = fakeStore();
-  const onSaved = keyRefusalsWriter(store, {}, "run-saved", never);
-  const onEnv = keyRefusalsWriter(store, { ANTHROPIC_API_KEY: fakeKey("env-a") }, "run-env", never);
+  const { store, rows, settle } = fakeStore();
+  const onSaved = writer(store, {}, "run-saved", never);
+  const onEnv = writer(store, { ANTHROPIC_API_KEY: fakeKey("env-a") }, "run-env", never);
   await settle();
   onSaved("anthropic", { refused: "refused", status: 401, words: "invalid x-api-key" });
   await settle();

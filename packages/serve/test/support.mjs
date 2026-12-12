@@ -10,6 +10,7 @@ import dnsPromises from "node:dns/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { after } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { claudeAgentExecutable } from "@parcha/agentrun-harness-claude";
 import { codexTarget } from "../../run-adapters-codex/dist/binary.js";
@@ -400,6 +401,7 @@ const FAST_MODEL_RETRY = { retry: { enabled: true, maxRetries: 8, baseDelayMs: 1
  *  apart from its server's). */
 export async function startInProcessRunner(data, { faux, githubApi, githubWeb, githubMcpOrigin, composioMcpOrigin, gradeTimeoutMs, computerForClaim, computers: own, mcpOwn, harnessLocks, runnerTiming, modelRetry = FAST_MODEL_RETRY, log, failRunsUpdate, failAgentsGet, failJournalCommit, fauxVendorApi, evalFakes, childRuns, census, archil, ownData, onEvent, serverFacts = () => ({ runner: { placement: "beside" } }), envWith = {}, ...switches } = {}) {
   const opened = await openStore({ dataDir: data, role: "runner" });
+  switches.watchRunnerStore?.(opened);
   // A runner commits to this store from this thread as a server does: the store is a live one from here until the runner
   // has closed (fixtures/sqlite-guard.mjs), also when its server closed before it.
   const release = holdStore(data);
@@ -521,6 +523,7 @@ export async function startInProcessRunner(data, { faux, githubApi, githubWeb, g
       // locks of a test's fake registry, the server's harnessLocks seam: a claim's first-use install takes the same.
       createLoop: (deps) => {
         const loop = createLoop(deps);
+        switches.watchRunnerLoop?.(loop);
         loops.push(loop);
         return loop;
       },
@@ -594,9 +597,6 @@ export async function serve(t, { harnesses: asked, runner: wantRunner = true, co
   // A handle of the test's own on the server's store (as a runner's), for what a test reads of its rows: server.store. The
   // store the server opened: SQLite in its data, or the Postgres AGENTRUN_STORE_URL names (openStore).
   const store = await openStore({ dataDir: data, role: "runner" });
-  // A server on another's data (a restart's): its owner's hook closes it before the directory goes.
-  if (dir) sharing.set(data, new Set());
-  else sharing.get(data)?.add(server);
   // Under a fake docker (fixtures/fake-docker.mjs), a box command that asked for sudo fails the test: the stand-in refused
   // it, and noted it here.
   const dockerState = process.env.FAKE_DOCKER_STATE;
@@ -609,14 +609,16 @@ export async function serve(t, { harnesses: asked, runner: wantRunner = true, co
     await store.close().catch(() => {});
     await server.close();
   })());
+  // A fixture on another's data shares its lifetime with the owner, which stops it before removing the directory.
+  if (dir) sharing.set(data, new Set());
+  else sharing.get(data)?.add(stop);
   t.after(async () => {
     // The runner releases its claims and closes its store handle before the server's directory goes.
     await stop();
-    // The servers a test started on this one's data close before it goes: node:test runs after-hooks in the order they
-    // were added, so this one runs before theirs, and a directory removed under a server still writing there fails with
-    // ENOTEMPTY (and a hook that throws skips the rest, their closes among them, so the file hangs).
+    // The owner's after-hook runs before the sharing fixtures' hooks. Stop their runners and stores here, while the
+    // directory is still available, so they cannot write into it during removal.
     if (dir) {
-      for (const other of sharing.get(data) ?? []) await other.close();
+      for (const stopShared of sharing.get(data) ?? []) await stopShared();
       sharing.delete(data);
     }
     const sudo = dockerState ? (await import("./fixtures/sudo-stand-in.mjs")).sudoStandIn(dockerState).calls() : [];
@@ -698,6 +700,27 @@ export function client(baseUrl, token, { owner = false } = {}) {
     if (raiseCheck && method === "PATCH" && answer.status === 200 && answer.body?.resumed === true) await raisedReadsQueued(baseUrl, token, path);
     return answer;
   };
+}
+
+/** The outbound delivery log, read again if Serve briefly sheds the request. */
+export async function webhookDeliveryLog(api, wait = delay) {
+  // The in-flight delivery has its own 45 s bound. Keep read retries inside that window.
+  let remainingMs = 30_000;
+  for (let attempt = 1; ; attempt++) {
+    const { status, headers, body } = await api("GET", "/settings/webhook/deliveries");
+    const answer = `GET /settings/webhook/deliveries returned ${status}: ${JSON.stringify(body)}`;
+    if (status >= 200 && status < 300) {
+      assert.ok(Array.isArray(body?.attempts), answer);
+      return body;
+    }
+    const error = body?.error;
+    const retry = headers.get("retry-after");
+    const ms = /^\d+$/.test(retry ?? "") ? Number(retry) * 1000 : NaN;
+    const transient = status === 503 && (error?.code === "unavailable" || error?.details?.reason === "loop_behind");
+    if (!transient || attempt === 3 || !(ms <= remainingMs)) assert.fail(answer);
+    remainingMs -= ms;
+    await wait(ms);
+  }
 }
 
 /** The owner's session on the server at `baseUrl` (its /v2), for the client's secret writes. With accounts on, the client

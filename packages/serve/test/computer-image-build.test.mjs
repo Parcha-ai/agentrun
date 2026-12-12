@@ -75,7 +75,7 @@ async function claimer(t, sdk, Provider = ModalProvider, extra = {}) {
     const workspace = archilWorkspace(new FakeArchilDisk(), `agents/a/runs/${runId}/work`, { region: "aws-us-east-1", mountToken: async () => `tok-${randomBytes(16).toString("hex")}` });
     try {
       // A computer held with no agent (`extra.noFolder`) starts at the claim; an agent's sandbox at its first use.
-      const answer = await computerForClaim({ runId, epoch: 1, computer: { kind: "sandbox", provider: "modal", image: SPEC } }, store, {
+      const answer = await computerForClaim({ runId, epoch: 1, server: "0123456789ab", startedAt: 1_764_547_200_000, computer: { kind: "sandbox", provider: "modal", image: SPEC } }, store, {
         mode: 2, kinds: KINDS, sealKey,
         providers: { modal: async ({ app }) => new Provider({ sdk: sdk.sdk, app, daemonPath: DAEMON_PATH }) },
         spec: computerSpecOf({}), workspace, check: { readBackOf, epoch: 1 }, log: (line) => lines.push(line), ...extra,
@@ -114,10 +114,14 @@ test("a stale pin heals: a start whose pinned image the vendor no longer has dro
   // Lost again, and the rebuild fails: the run is answered in words, once, and no pin is left to a gone image.
   sdk.gone.add("im-built2");
   sdk.failing.build = true;
+  await store.settings.remove("computer.last_start.modal");
   const refused = await claim("01a1d0b9-3e8b-7352-9497-a407e2909f14");
   assert.equal(sdk.builds.length, 3, "one rebuild tried, no more");
   assert.match(refused, /no longer has the image .* built for this spec, and building it again failed/, refused);
   assert.equal(await pinnedImage(store.settings, "modal", SPEC), undefined);
+  // The provider list's last start (provider-last-start.ts) keeps the rebuild's failure, the provider's, in serve's words.
+  const kept = await store.settings.get("computer.last_start.modal");
+  assert.deepEqual({ ...kept, at: typeof kept?.at }, { at: "number", ok: false, words: "Modal answered with an error. The server log has the details.", class: "other" }, JSON.stringify(kept));
 });
 
 test("a held computer's claim (noFolder) keeps the image its run started from, by run, as the held read says it: the build's, then the pin's, then a heal's rebuild; an agent's run keeps none", async (t) => {
@@ -169,7 +173,7 @@ test("a sandbox's spec image: built by the provider at its run's first computer 
   const lines = [];
   const claim = async (runId) => {
     const workspace = archilWorkspace(new FakeArchilDisk(), `agents/a/runs/${runId}/work`, { region: "aws-us-east-1", mountToken: async () => `tok-${randomBytes(16).toString("hex")}` });
-    const answer = await computerForClaim({ runId, epoch: 1, computer: { kind: "sandbox", provider: "modal", image: SPEC } }, store, {
+    const answer = await computerForClaim({ runId, epoch: 1, server: "0123456789ab", startedAt: 1_764_547_200_000, computer: { kind: "sandbox", provider: "modal", image: SPEC } }, store, {
       mode: 2, kinds: KINDS, sealKey,
       providers: { modal: async ({ app }) => new ModalProvider({ sdk: sdk.sdk, app, daemonPath: DAEMON_PATH }) },
       spec: computerSpecOf({}), workspace, check: { readBackOf, epoch: 1 }, log: (line) => lines.push(line),

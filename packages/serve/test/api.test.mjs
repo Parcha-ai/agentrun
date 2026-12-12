@@ -44,6 +44,15 @@ test("capabilities answer without a credential and say what this server offers: 
   assert.deepEqual(body.regions, [{ id: "local", jurisdiction: null, state: "live" }]);
 });
 
+test("capabilities say of each tool whether it reads or writes: web_fetch, web_search, pdf_pages and llm read, every other built-in writes", async (t) => {
+  const { baseUrl } = await serve(t);
+  const { tools } = (await client(baseUrl)("GET", "/capabilities")).body;
+  assert.deepEqual(tools.filter((tool) => !("effect" in tool)).map((tool) => tool.name), [], "every row says its effect");
+  assert.deepEqual(tools.filter((tool) => tool.effect === "read").map((tool) => tool.name).sort(), ["llm", "pdf_pages", "web_fetch", "web_search"]);
+  for (const name of ["read", "write", "bash", "web_save", "email_send", "browser", "subagent", "codemode"]) assert.equal(tools.find((tool) => tool.name === name)?.effect, "write", name);
+  assert.deepEqual([...new Set(tools.map((tool) => tool.effect))].sort(), ["read", "write"]);
+});
+
 test("without a default model a revision that names none is refused before it starts, and so is one whose model has no key here (409)", async (t) => {
   // No model key either: a provider's key gives the host a default (model.ts' MODEL_KEYS).
   withEnv(t, {}, ["AGENT_MODEL_BASE_URL", "AGENT_MODEL", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"]);

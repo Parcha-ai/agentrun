@@ -9,9 +9,8 @@
  * zod is passed in (`import { z } from 'zod'`, v3 or v4) so this package
  * does not pin one: use the one the harness SDK was built against.
  *
- * Adapted from the AI SDK's bridge (vercel/ai cbb6b49,
- * `packages/harness-claude-code/src/bridge/json-schema-to-zod.ts`,
- * Apache-2.0); changed to take `z` as a parameter and to export the shape.
+ * Adapted from the AI SDK's JSON Schema to Zod bridge (vercel/ai cbb6b49, Apache-2.0).
+ * This version takes `z` as a parameter and exports the resulting shape.
  */
 
 // biome-ignore lint/suspicious/noExplicitAny: whichever zod the caller passes.

@@ -40,8 +40,8 @@ export interface ArchilSettings {
   readonly image?: string;
 }
 
-/** The S3 endpoint of each region serve knows: its control plane's host (ARCHIL_CONTROL_URLS, Archil's SDK's own table)
- *  with its leading `control.` made `s3.`, as the SDK derives it (`disk` 1.12.0, src/regions.ts deriveS3BaseUrl). */
+/** The S3 endpoint of each region Serve knows. As in the Archil SDK (`disk` 1.12.0), replace the control-plane host's leading
+ *  `control.` with `s3.`. */
 export const ARCHIL_S3_URLS: Readonly<Record<string, string>> = Object.freeze(Object.fromEntries(
   Object.entries(ARCHIL_CONTROL_URLS).map(([region, control]) => [region, control.replace(/^https:\/\/control\./, "https://s3.")])));
 
@@ -172,6 +172,10 @@ export async function providerSettingsNow(given: Readonly<Record<string, string 
  *  (noExecRegionOf), in the words each refusal and note of it starts from. */
 export const noExecWords = (region: string): string => `this server's Archil region ${region} has no serverless exec`;
 
+/** What an agent's owner, or its run, is told for the same thing: what it means for the agent, with no word of the
+ *  infrastructure behind it (the region is the operator's, said in the start banner by noExecWords). */
+export const NO_SHELL_WORDS = "agents without a computer have no shell on this server";
+
 /** Whether the server is in Mode 2 (the Archil settings are set, in `env` or saved). */
 export async function inArchilMode(store: { settings: Pick<Settings, "get"> }, env: KeyEnv = {}): Promise<boolean> {
   return (await loadArchilSettings(store, env)) !== undefined;
@@ -228,6 +232,11 @@ export async function runDiskKept(store: { settings: Pick<Settings, "get"> }, ru
 /** Keeps disk `diskId` as the one run `runId` mounts. */
 export async function keepRunDisk(store: { settings: Pick<Settings, "put"> }, runId: string, diskId: string): Promise<void> {
   await store.settings.put(runDiskKey(runId), { diskId });
+}
+
+/** Drop the pin after folder cleanup. Until then a retried DELETE still needs the disk id. */
+export function forgetRunDisk(settings: Pick<Settings, "remove">, runId: string): Promise<void> {
+  return settings.remove(runDiskKey(runId));
 }
 
 /** The settings key of the workspace launch disk `diskId` belongs to (launchDiskHolder). */

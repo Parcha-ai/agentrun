@@ -50,6 +50,11 @@ export const CODE_MODE_HOST_SHA256: Readonly<Record<string, string>> = Object.fr
   "aarch64-apple-darwin": "24a9270b23b65f641f97a07ff2c33eee455b9a3be4e5891a716f04414129c3e2",
 });
 
+/** The sha256 of the code-mode host's wrapper (host-jail.ts CODE_MODE_HOST_WRAPPER), a pin of the adapter's own: a file
+ *  where Codex looks for its host first (codex-resources/) runs only if it is the pinned host or this wrapper, byte for
+ *  byte, and the wrapper only with the pinned host beside it in bin/ (verify.ts). */
+export const CODE_MODE_HOST_WRAPPER_SHA256 = "8c5f0991ec6c333a3c927fd0ec5a6f090d5a00049df64821f60a1767e5548fbb";
+
 /** The pinned Codex's bundled model catalog (`codex debug models --bundled`): each model id, and whether its `tool_mode` is
  *  `code_mode_only`, a model Codex runs its own code mode for (catalog.ts codexRunsCodeMode). test/own-codemode.test.mjs
  *  reads it from the pinned binary, so a pin bump that changes the catalog fails there until this is its copy. */
@@ -81,6 +86,17 @@ export class CodexPinMismatch extends Error {
     const what = pin === "package_version" ? "platform package" : pin === "code_mode_host_sha256" ? "code-mode host" : "binary";
     super(`agentrun-harness-codex: the Codex ${what}${path ? ` at ${path}` : ""} is not the pinned build: its ${pin === "code_mode_host_sha256" ? "sha256" : pin.replace("_", " ")} is ${found}, not ${expected}`);
     this.name = "CodexPinMismatch";
+  }
+}
+
+/** A code-mode model's session refused before anything ran, because this runner can't jail the code-mode host: no
+ *  jail or wrapper, AGENTRUN_SCRIPT_JAIL misset, or a Codex the run user could change. Its words say which. The code
+ *  ends in _NOT_INSTALLED, like CodexNotInstalled's, because the fix is the runner's install, not the run. */
+export class CodexHostJailNotInstalled extends Error {
+  readonly code = "CODEX_HOST_JAIL_NOT_INSTALLED";
+  constructor(readonly why: string) {
+    super(`agentrun-harness-codex: ${why}`);
+    this.name = "CodexHostJailNotInstalled";
   }
 }
 

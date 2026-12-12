@@ -126,6 +126,43 @@ test("one stall, however long its lag, is not a loop behind: reads are refused o
   assert.ok("release" in calm.admit(caller("d")), "held all along in short holds under the lag bound");
 });
 
+test("one stall that is over is not a loop behind however long it was: the reads that waited on it are answered; holds one after another still are", () => {
+  let now = 0;
+  const watch = new LoopWatch({ now: () => now, tickMs: 250, windowMs: 5_000 });
+  const advance = (ms) => ((now += ms), watch.tick());
+  const shed = new LoadShed({ ...SETTINGS, reads: 100, callerReads: 100 }, () => ({ lagMs: watch.lagMs(), busyMs: watch.busyMs(), longestMs: watch.longestMs() }), { now: () => now });
+  for (let i = 0; i < 20; i++) advance(250);
+  // One 4.4 s hold (a run's start planning its holds), then the loop on time again.
+  advance(250 + 4_400);
+  assert.ok(watch.lagMs() >= 4_000 && watch.busyMs() >= 2_500, "lag and busy time both past their bounds");
+  assert.ok("release" in shed.admit(caller("a")), "the read that waited on the stall is answered");
+  advance(250);
+  assert.ok("release" in shed.admit(caller("b")));
+  assert.equal(shed.refused().loop_behind, 0);
+  // Holds one after another: six of 600 ms.
+  for (let i = 0; i < 20; i++) advance(250);
+  for (let i = 0; i < 6; i++) advance(250 + 600);
+  assert.ok(watch.busyMs() - watch.longestMs() >= 2_500, "held for half the window by holds other than the longest");
+  assert.equal(shed.admit(caller("c")).refused, "loop_behind");
+});
+
+test("the loop watch's longest hold is its part within the window, a hold still going among them", () => {
+  let now = 0;
+  const watch = new LoopWatch({ now: () => now, tickMs: 250, windowMs: 5_000 });
+  const advance = (ms) => ((now += ms), watch.tick());
+  for (let i = 0; i < 4; i++) advance(250);
+  assert.equal(watch.longestMs(), 0);
+  advance(250 + 800);
+  advance(250 + 700);
+  assert.equal(watch.longestMs(), 800);
+  now += 250 + 900;
+  assert.equal(watch.longestMs(), 900, "a hold still going counts");
+  watch.tick();
+  // The 900 ms hold ran from 3.25 s to 4.15 s. With the loop on time for 4.5 s after it, the window starts at 3.65 s.
+  for (let i = 0; i < 18; i++) advance(250);
+  assert.equal(watch.longestMs(), 500, "its part within the window");
+});
+
 test("the loop watch's busy time is all its holds within its window, a hold still going among them", () => {
   let now = 0;
   const watch = new LoopWatch({ now: () => now, tickMs: 250, windowMs: 5_000 });
@@ -260,7 +297,8 @@ test("while the loop is behind, reads are 503 before they start; the health chec
   const { as, hold, calm } = await heldServer(t, undefined);
   const host = as(undefined);
   assert.equal((await host("GET", "/runs")).status, 200);
-  hold(3_000);
+  // Holds one after another: six of 600 ms, the loop held for 3.6 s of the 5 s window.
+  for (let i = 0; i < 6; i++) hold(600);
   const refused = await answer(await host("GET", "/runs"));
   assert.equal(refused.status, 503, JSON.stringify(refused.body));
   assert.equal(refused.body.error.details.reason, "loop_behind");
@@ -272,6 +310,16 @@ test("while the loop is behind, reads are 503 before they start; the health chec
   assert.ok(start.status >= 400 && start.status < 500, `a start is answered in its own words, not refused: ${start.status}`);
   calm();
   assert.equal((await host("GET", "/runs")).status, 200, "served again once the loop caught up");
+});
+
+test("a server serves the reads that waited on one stall once it is over, however long it was", { timeout: 60_000 }, async (t) => {
+  const { as, hold } = await heldServer(t, undefined);
+  const host = as(undefined);
+  // One 4.4 s hold (a run's start planning its holds), then a tick on time.
+  hold(4_400);
+  hold(0);
+  const read = await answer(await host("GET", "/runs"));
+  assert.equal(read.status, 200, JSON.stringify(read.body));
 });
 
 test("AGENTRUN_SHED=0's server (shed: false) refuses no read, whatever the loop's lag", { timeout: 60_000 }, async (t) => {

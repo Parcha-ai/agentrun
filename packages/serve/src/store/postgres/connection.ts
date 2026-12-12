@@ -1,7 +1,7 @@
-// The store's connection on Postgres (sqlite/connection.ts StoreConnection): a pool of node-postgres clients, every one in
+// The store's connection on Postgres (packages/serve/src/store/sqlite/connection.ts StoreConnection): a pool of node-postgres clients, every one in
 // the store's schema (search_path), its lock waits bounded (lock_timeout) and its commits durable (synchronous_commit on),
 // but a journal's lazy commit (TransactionOptions.lazy: synchronous_commit off, durable at the next flush). Statements are the shared code's, with `?` parameters, numbered here. Postgres has many writers, so unlike SQLite's one
-// queue, calls run side by side; what must not interleave locks (postgres/dialect.ts), and a fenced statement that changes
+// queue, calls run side by side; what must not interleave locks (packages/serve/src/store/postgres/dialect.ts), and a fenced statement that changes
 // no row rolls its transaction back with the typed error, as SQLite's worker does. A server's connection also holds the
 // store's owner lock (one server per schema): a session advisory lock on a client of its own, held until close. Beside its
 // pool it keeps two connections of their own, each a pool of one: the lease connection (a claim's renew) and the readiness
@@ -98,7 +98,7 @@ const connectTimedOut = (error: unknown): boolean => says(error, CONNECT_TIMEOUT
 const COMMIT_FLOOR_MS = 1_000;
 /** How long the ROLLBACK after a failed statement may go unanswered before its client is let go (destroyed) instead:
  *  nothing waits on its answer, and a destroyed session's transaction is rolled back by the database. */
-const ROLLBACK_ANSWER_MS = 2_000;
+export const ROLLBACK_ANSWER_MS = 2_000;
 /** A claim renew's bound, from its call (TransactionOptions.lease): its connect, its statements and its commit (with
  *  COMMIT_FLOOR_MS, 9 s in all), under the runner's renew interval (RUNNER_RENEW_EVERY_MS, 10 s), so a renew on a
  *  connection gone silent has failed before the next tick, which renews on a fresh connection instead of being skipped
@@ -142,6 +142,11 @@ export class Unanswered extends Error {
     super(`the store's Postgres did not answer ${what} within ${ms} ms: its connection is taken as silent and let go${what === "its commit" ? ", and whether the commit landed is unknown" : ""}`);
     this.name = "Unanswered";
   }
+}
+
+/** A setup transaction could not confirm its commit or rollback. Its client must be discarded. */
+export class SetupTransactionUncertain extends Error {
+  readonly name = "SetupTransactionUncertain";
 }
 
 /** The least wall-clock ceiling on a statement's or commit's answer bounded by the time this process could run
@@ -1173,7 +1178,7 @@ export class PgConnection implements StoreConnection {
         client.release();
         return result;
       } catch (error) {
-        client.release(error instanceof Unanswered ? error : undefined);
+        client.release(error instanceof Unanswered || error instanceof SetupTransactionUncertain ? error : undefined);
         throw error;
       }
     });

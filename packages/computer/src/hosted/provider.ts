@@ -23,7 +23,7 @@ import { builtImageName, type ImageSpec, imageSpecIssues } from "../image-spec.j
 import { declaredNetwork, readOwnNetwork, TOOL_USER } from "../isolation.js";
 import { releaseOlder, runServerMatches } from "../janitor.js";
 import type { KindCapabilities } from "../kinds.js";
-import { EPOCH_LABEL, epochOf, RUN_LABEL, RUN_SERVER_LABEL, serverRequestId } from "../labels.js";
+import { EPOCH_LABEL, epochOf, RUN_LABEL, RUN_SERVER_LABEL, RUN_START_LABEL, serverRequestId } from "../labels.js";
 import { checkMount, type MountKind, type MountReadBack, type Unmounted } from "../mount.js";
 import {
 	ARCHIL_TOOL_UID,
@@ -77,7 +77,7 @@ import {
 	VOLUME_NAME,
 } from "../provider.js";
 import type { ComputerClient, DaemonMethod, DaemonMethods } from "../protocol.js";
-import { type ComputerError, failFor, ok, type Result } from "../result.js";
+import { type ComputerError, failAs, failFor, ok, type Result } from "../result.js";
 import { daemonWatch, type ScreenWatch, type ScreenWatchHandlers, type WatchOptions } from "../screen-watch.js";
 import { countTested } from "../test-connection.js";
 import { waitUntil } from "../wait.js";
@@ -527,6 +527,8 @@ export class HostedProvider implements ComputerProvider {
 	readonly #configuration: KindCapabilities;
 	readonly #label: string;
 	readonly #fail: ReturnType<typeof failFor>;
+	/** `error` in new words, as #fail names this provider, keeping the status its vendor answered with (failAs). */
+	readonly #failAs = (error: ComputerError, message: string): Result<never> => failAs({ ...error, vendor: error.vendor ?? this.id }, message);
 	readonly #daemonPath: string;
 	readonly #kind: "desktop" | "linux";
 	readonly #desktop: Required<DesktopOptions> | undefined;
@@ -784,8 +786,8 @@ export class HostedProvider implements ComputerProvider {
 	#dialed(): { attach: string; daemon: string; dial: HostedDial } | { problem: string; lacks: "relay" | "public_url" } {
 		if (this.#dial === undefined) {
 			// No dial: a runner in a process of its own (serve's runner subcommand, the image's server-and-runner) that relays
-			// no socket. The fixes are the ones a paired computer's refusal names (serve's workspace/attached-computers.ts
-			// RELAY_FIX, then ONE_PROCESS_FIX).
+			// no socket. The remedies match the paired-computer refusal in packages/serve/src/workspace/attached-computers.ts
+			// (RELAY_FIX, then ONE_PROCESS_FIX).
 			return {
 				problem: `${this.#label} machines dial in to this server, and this runner runs in a process of its own and relays no machine's socket: give the runner AGENTRUN_PUBLIC_URL (this server's public address), or start the image with the server options alone, without server-and-runner (outside the image: agentrun-serve without --no-runner)`,
 				lacks: "relay",
@@ -877,7 +879,7 @@ export class HostedProvider implements ComputerProvider {
 		const labels = this.#labelsOf(spec, name, "2026-11-16T04:15:29.481Z", "2026-11-17T04:05:29.481Z");
 		if (packed) {
 			const { [RUN_SERVER_LABEL]: _, ...required } = labels;
-			const fit = this.#stored(required, name);
+			const fit = this.#stored(labels[RUN_START_LABEL] === undefined ? required : labels, name);
 			return "problem" in fit ? { bytes: true, why: fit.problem } : undefined;
 		}
 		const keys = Object.keys(labels);
@@ -989,7 +991,7 @@ export class HostedProvider implements ComputerProvider {
 		const differ = Object.entries(asked)
 			// The GPU is checked in read-back. A packed host may have omitted the optional server label.
 			.filter(([key, value]) => key !== DEADLINE_LABEL && key !== MAX_LABEL && key !== GPU_LABEL && labels[key] !== value)
-			.filter(([key]) => key !== RUN_SERVER_LABEL || labels[key] !== undefined || packedRoom(this.host) === undefined)
+			.filter(([key]) => key !== RUN_SERVER_LABEL || labels[key] !== undefined || spec.labels?.[RUN_START_LABEL] !== undefined || packedRoom(this.host) === undefined)
 			.map(([key, value]) => `label ${key}: asked ${show(value)}, ${seen} ${show(labels[key])}`);
 		const extra = Object.keys(callerLabels(labels)).filter((key) => !Object.hasOwn(asked, key));
 		if (extra.length > 0) differ.push(`labels ${extra.join(", ")}: ${seen}, never asked for`);
@@ -1321,7 +1323,7 @@ export class HostedProvider implements ComputerProvider {
 		let labels = this.#labelsOf(spec, name, deadline, maxDeadline);
 		// Pack the actual create labels. The server marker is optional when the required labels alone fit.
 		let stored = this.#stored(labels, name);
-		if ("problem" in stored && labels[RUN_SERVER_LABEL] !== undefined) {
+		if ("problem" in stored && labels[RUN_SERVER_LABEL] !== undefined && labels[RUN_START_LABEL] === undefined) {
 			const { [RUN_SERVER_LABEL]: _, ...required } = labels;
 			labels = required;
 			stored = this.#stored(labels, name);
@@ -1402,7 +1404,7 @@ export class HostedProvider implements ComputerProvider {
 			if (!mayHaveMade(code)) return created;
 			this.#end(name);
 			const swept = await this.#deleteNamed(name, nameAsk(this.host, spec));
-			return this.#fail(code, `${this.#label} did not create the machine: ${message}${swept}`);
+			return this.#failAs(created.error, `${this.#label} did not create the machine: ${message}${swept}`);
 		}
 		this.#requests.made(name);
 		const bakes = key === undefined ? {} : image === undefined ? { bake: key } : { baked: { key, image } };
@@ -1439,7 +1441,7 @@ export class HostedProvider implements ComputerProvider {
 		const key = this.#bakeKeyOf({ image, lifetimeMs: 0, network: "none" }, read.sha256);
 		if (key === undefined) return this.#fail("unsupported", `${this.#label} computers here install the daemon in each machine: no image is baked`);
 		const baked = await this.#bake(key, image, read);
-		return baked.ok ? ok(baked.image) : this.#fail(baked.error.code, baked.error.message);
+		return baked.ok ? ok(baked.image) : this.#failAs(baked.error, baked.error.message);
 	}
 
 	/**
@@ -1664,7 +1666,7 @@ export class HostedProvider implements ComputerProvider {
 			: gone.error.code === "aborted"
 				? `was deleted, and the wait for it to go was aborted; ${this.#label} ends it at its deadline if the delete did not take`
 				: `could not be deleted (${gone.error.message}); it ends at its deadline`;
-		return this.#fail(error.code, `the computer ${ref.name} ${after}: ${error.message}`);
+		return this.#failAs(error, `the computer ${ref.name} ${after}: ${error.message}`);
 	}
 
 	/**
@@ -1789,7 +1791,7 @@ export class HostedProvider implements ComputerProvider {
 		if (spec.mount?.kind !== "archil") return started();
 		const root = rootOf(this.host, ref.id, ref.name);
 		at = performance.now();
-		const mounted = await this.#mountArchil(root, ref, { mount: spec.mount, run: spec.labels?.[RUN_LABEL] as string, epoch: claimEpoch(spec.labels), serverId: spec.labels?.[RUN_SERVER_LABEL] }, signal);
+		const mounted = await this.#mountArchil(root, ref, { mount: spec.mount, run: spec.labels?.[RUN_LABEL] as string, epoch: claimEpoch(spec.labels), serverId: spec.labels?.[RUN_SERVER_LABEL], startedAt: spec.labels?.[RUN_START_LABEL] }, signal);
 		marked(mark, "mount", at);
 		if (!mounted.ok) return mounted;
 		if (this.host.facts.daemon === "pid1") {
@@ -1837,7 +1839,7 @@ export class HostedProvider implements ComputerProvider {
 			? await this.#call(`the daemon's upload into ${ref.name}`, (ctx) => upload(ref.id, staging, bytes, ctx), uploadMs, signal)
 			: await uploadThroughExec(this.host, ref.id, staging, bytes, uploadMs, signal);
 		marked(mark, "upload", at);
-		if (!uploaded.ok) return this.#fail(uploaded.error.code, `the daemon's upload was refused: ${uploaded.error.message}`);
+		if (!uploaded.ok) return this.#failAs(uploaded.error, `the daemon's upload was refused: ${uploaded.error.message}`);
 		return ok(undefined);
 	}
 
@@ -2145,7 +2147,7 @@ export class HostedProvider implements ComputerProvider {
 	}
 
 	/** The shared Archil steps (archilMount) through root, with the takeover of this provider's lower epochs. */
-	#mountArchil(root: ArchilRoot, computer: ComputerRef, { mount, run, epoch, serverId }: { mount: ArchilMount; run: string; epoch: number; serverId?: string | undefined }, signal?: AbortSignal): Promise<Result<void>> {
+	#mountArchil(root: ArchilRoot, computer: ComputerRef, { mount, run, epoch, serverId, startedAt }: { mount: ArchilMount; run: string; epoch: number; serverId?: string | undefined; startedAt?: string | undefined }, signal?: AbortSignal): Promise<Result<void>> {
 		// A computer of the same folder holds it with or without the view at /ws.
 		const folderHolders = async (): Promise<Result<ComputerInfo[]>> => {
 			const { view: _view, ...bare } = mount;
@@ -2161,7 +2163,7 @@ export class HostedProvider implements ComputerProvider {
 			root,
 			mount,
 			self: computer,
-			releaseOlder: () => releaseOlder(this, run, epoch, { serverId, ...(signal ? { signal } : {}) }),
+			releaseOlder: () => releaseOlder(this, run, epoch, { serverId, ...(startedAt === undefined ? {} : { labels: { [RUN_START_LABEL]: startedAt } }), ...(signal ? { signal } : {}) }),
 			timeoutMs: this.#timeouts.mountMs,
 			...(this.#takeOvers.has(computer.name) ? { takeOver: this.#takeOvers.get(computer.name)! } : {}),
 			holders: async () => {
@@ -3109,8 +3111,9 @@ function nameAsk(host: MachineHost, spec: ComputerSpec): Record<string, string> 
 	const run = spec.labels?.[RUN_LABEL];
 	const epoch = spec.labels?.[EPOCH_LABEL];
 	const server = spec.labels?.[RUN_SERVER_LABEL];
+	const start = spec.labels?.[RUN_START_LABEL];
 	return host.facts.labels?.named && typeof run === "string" && typeof epoch === "string"
-		? { [RUN_LABEL]: run, [EPOCH_LABEL]: epoch, ...(server === undefined ? {} : { [RUN_SERVER_LABEL]: server }) }
+		? { [RUN_LABEL]: run, [EPOCH_LABEL]: epoch, ...(server === undefined ? {} : { [RUN_SERVER_LABEL]: server }), ...(start === undefined ? {} : { [RUN_START_LABEL]: start }) }
 		: undefined;
 }
 

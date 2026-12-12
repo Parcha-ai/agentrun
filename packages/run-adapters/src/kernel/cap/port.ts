@@ -256,11 +256,20 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
           const more = input === undefined ? undefined : priced({ ...sized, inputTokens: input + tokens });
           return now?.asked !== undefined && more?.asked !== undefined ? raiseFrom - now.cost(now.asked) + more.cost(more.asked) : undefined;
         };
-        const capCut = raiseFrom === undefined ? undefined : { capUsd, raiseToUsd: raiseFigure(capUsd, raiseFrom), ...(again ? { again } : {}) };
+        // A model whose ceiling was raised above the one its host held it at (CapModel.baseCeiling): a request the cap still
+        // sent with that much output (or all it asked, where it asked fewer) is sent as it was at that ceiling, so an
+        // answer cut there is the model's output limit's, never the cap's. A share's sizing is its own (sharedOutput).
+        const base = baseOf(sized.model);
+        const baseSent = !shareCut && base !== undefined && judged.outputTokensMax !== undefined && judged.outputTokensMax >= Math.min(base, asked.outputAsked ?? base);
+        const capCut = raiseFrom === undefined || baseSent ? undefined : { capUsd, raiseToUsd: raiseFigure(capUsd, raiseFrom), ...(again ? { again } : {}) };
         // On a run with rates, what is held and booked for it is its provider's dollars: the host's figure at its rate.
         const modelRate = sized.rate;
-        const provided = modelRate === undefined ? { holdUsd: judged.heldUsd, stoppedUsd: judged.stoppedUsd } : { holdUsd: judged.heldUsd / modelRate, stoppedUsd: (streamed: number, read?: InputRead) => judged.stoppedUsd(streamed, read) / modelRate };
-        return { holdUsd: provided.holdUsd, ...(judged.outputTokensMax === undefined ? {} : { outputTokensMax: judged.outputTokensMax }), stoppedUsd: provided.stoppedUsd, ...(capCut ? { capCut } : {}) };
+        const provided = modelRate === undefined ? { holdUsd: judged.heldUsd, stoppedUsd: judged.stoppedUsd } : { holdUsd: judged.heldUsd / modelRate, stoppedUsd: (streamed: number, read?: InputRead, seenOnly?: boolean) => judged.stoppedUsd(streamed, read, seenOnly) / modelRate };
+        // What it is booked at if it ends with no usage reported: its input and at most the base ceiling's output, never
+        // past its hold (noUsageOf). Absent: its hold, as ever.
+        const noUsage = base === undefined ? undefined : noUsageOf(sized, judged.outputTokensMax, base);
+        const noUsageUsd = noUsage === undefined ? undefined : Math.min(provided.holdUsd, modelRate === undefined ? noUsage : noUsage / modelRate);
+        return { holdUsd: provided.holdUsd, ...(judged.outputTokensMax === undefined ? {} : { outputTokensMax: judged.outputTokensMax }), stoppedUsd: provided.stoppedUsd, ...(capCut ? { capCut } : {}), ...(noUsageUsd !== undefined && noUsageUsd < provided.holdUsd ? { noUsageUsd } : {}) };
       } catch (error) {
         // Its words, and what the run's end is decided from (parkOf): for good, or for room with its figures.
         if (error instanceof CapRefused) return refusalOf(error);
@@ -288,6 +297,22 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
     }
     return judge(request.inputTokensMax);
   };
+}
+
+/** A model's base ceiling (CapModel.baseCeiling) where it is a whole number of tokens below its ceiling; else undefined. */
+const baseOf = (model: CapModel): number | undefined => {
+  const base = model.baseCeiling;
+  return typeof base === "number" && Number.isSafeInteger(base) && base > 0 && (model.outputCeiling === null || base < model.outputCeiling) ? base : undefined;
+};
+
+/** What `sized` (sent with `sent` output tokens, else what it asks) costs at its input worst case and at most `base` output
+ *  tokens, in the host's dollars as the rule prices it (priced: its rate, its tier): the figure a request that reports no
+ *  usage is booked at. Undefined when it cannot be priced (it is booked at its hold). */
+function noUsageOf(sized: ModelCapRequest, sent: number | undefined, base: number): number | undefined {
+  const p = priced(sized);
+  if (!p) return undefined;
+  const output = sent ?? p.asked;
+  return p.cost(output === undefined ? base : Math.min(output, base));
 }
 
 /** `sized`, admitted by the cap as `capped`, judged against the run's model key (`key`: what it holds, what its model

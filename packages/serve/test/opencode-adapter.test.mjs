@@ -2,7 +2,9 @@
 // session's real proxy to a scripted provider and its tool calls through the adapter's real MCP server. No network, no
 // OpenCode binary.
 import assert from "node:assert/strict";
+import { channel } from "node:diagnostics_channel";
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -259,6 +261,64 @@ test("twenty follow-ups, each in a new OpenCode process that took the session ba
   assert.equal(traced().filter((l) => l.replayed).length, 19, "every drive after the first took the session back with /sync/replay");
   assert.equal(reopened, 0);
   assert.equal(s.events.filter((e) => e.type === "text").map((e) => e.delta).join(" "), Array.from({ length: 20 }, (_, i) => `Answer ${i + 1}.`).join(" "));
+});
+
+test("new and restored sessions wait for the verified project and server.connected", { timeout: 30_000 }, async (t) => {
+  let gates;
+  const gate = createServer((req, res) => {
+    const hold = req.method === "POST" && gates?.get(req.url);
+    if (!hold) return res.writeHead(404).end();
+    gates.delete(req.url);
+    hold.resolve(() => res.writeHead(204).end());
+  });
+  await new Promise((resolve) => gate.listen(0, "127.0.0.1", resolve));
+  let target;
+  let frame;
+  let requests = [];
+  const outgoing = channel("http.client.request.start");
+  const observe = ({ request }) => {
+    if (request.getHeader("host") === target) requests.push([request.method, request.path]);
+  };
+  outgoing.subscribe(observe);
+  const fixture = adapter([{ text: "First." }, { text: "Again." }], {
+    standInEnv: {
+      FAKE_OPENCODE_GATE_STARTUP: "1",
+      FAKE_OPENCODE_TURN_GATE_ORIGIN: `http://127.0.0.1:${gate.address().port}`,
+    },
+    options: { log(message, fields) {
+      if (message === "opencode: OpenCode listens") target = new URL(fields.url).host;
+      if (message === "opencode: an event that is not JSON was skipped") frame.resolve();
+    } },
+  });
+  let s;
+  t.after(async () => {
+    outgoing.unsubscribe(observe);
+    gate.closeAllConnections();
+    await Promise.all([s?.session.close(), new Promise((resolve) => gate.close(resolve))]);
+  });
+  s = await session(fixture.adapter, memorySessionStore(), spec([]));
+  const projectProbes = [["GET", "/path"], ["GET", "/api/location"]];
+  for (const [index, path] of ["/session", "/sync/replay"].entries()) {
+    const project = Promise.withResolvers();
+    const connected = Promise.withResolvers();
+    frame = Promise.withResolvers();
+    gates = new Map([["/project", project], ["/connected", connected]]);
+    requests = [];
+    await s.session.send(`Message ${index + 1}.`);
+    const releaseProject = await project.promise;
+    assert.deepEqual(requests, projectProbes);
+    releaseProject();
+    const [releaseConnected] = await Promise.all([connected.promise, frame.promise]);
+    // Let requests enabled by the SSE headers or marker reach the HTTP client's request start.
+    await new Promise(setImmediate);
+    assert.deepEqual(requests, [...projectProbes, ["GET", "/event"]]);
+    assert.equal(fixture.provider.seen.length, index);
+    releaseConnected();
+    assert.deepEqual(await s.session.turnEnd(), { status: "completed" });
+    assert.deepEqual(requests[3], ["POST", path]);
+    assert.equal(fixture.provider.seen.length, index + 1);
+    assert.equal(s.booked.length, index + 1);
+  }
 });
 
 test("an event stream that does not open is opened again and the turn completes; one that never opens fails the drive by name", { timeout: 60_000 }, async () => {

@@ -242,6 +242,7 @@ export type DefinitionInput = {
     fal?: {
       permission?: "allow" | "ask" | "deny";
       models?: Array<string> | Record<string, number>;
+      only_listed?: true;
     };
     email_search?: {
       permission?: "allow" | "ask" | "deny";
@@ -653,7 +654,7 @@ export type Cost = {
     }>;
     rates?: Record<string, number>;
   };
-  unknown?: "booking_unread";
+  unknown?: "booking_unread" | "job_unsplit";
   repair?: "pending" | "gave_up";
   cut_at_end?: number;
   tokens?: {
@@ -700,7 +701,10 @@ export type RunError = {
   retryable: boolean;
   next_action?: NextAction;
   details?: {
-    reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "unreached" | "start_refused" | "output_limit" | "cap_cut" | "workflow_failed" | "model_error" | "harness_error" | "harness_install" | "harness_signin" | "child_exit" | "refused" | "setup" | "protocol" | "platform" | "limit" | "internal";
+    reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "unreached" | "rate_limited" | "start_refused" | "output_limit" | "cap_cut" | "workflow_failed" | "model_error" | "harness_error" | "harness_install" | "harness_signin" | "child_exit" | "refused" | "setup" | "protocol" | "platform" | "limit" | "no_answer" | "internal";
+    model?: string;
+    provider?: string;
+    status?: number;
   };
   limit?: "usd" | "requests";
 };
@@ -891,12 +895,20 @@ export type Run = {
     reason?: string;
     used: number;
   }>;
+  tool_settings?: Record<string, {
+    permission: "deny";
+  }>;
   cap_pricing?: "expected";
   raises?: "never";
   paid_calls_refused?: Array<{
     provider: string;
     allowance: "none" | "short" | null;
     calls: number;
+  }>;
+  refused_messages?: Array<{
+    message_id: string;
+    reason: string;
+    refused_at: string;
   }>;
   approvals?: "ask" | "never";
   last_progress_at?: string | null;
@@ -1216,6 +1228,9 @@ export type RunCreateInline = {
     check?: boolean;
     reason?: string;
   }>;
+  tool_settings?: Record<string, {
+    permission: "deny";
+  }>;
   pane?: "codex" | "pi" | "claude" | "agy";
 };
 
@@ -1250,6 +1265,7 @@ export type RunFile = {
 export type MessageCreate = {
   content: string;
   question_asked_at?: string;
+  expect_mode?: "steer" | "answer" | "follow_up";
   said?: string;
   learn?: boolean;
   model_key?: string;
@@ -1331,6 +1347,9 @@ export type RunCreate = {
     ask?: boolean;
     check?: boolean;
     reason?: string;
+  }>;
+  tool_settings?: Record<string, {
+    permission: "deny";
   }>;
   pane?: "codex" | "pi" | "claude" | "agy";
   trigger_firing?: {
@@ -1578,6 +1597,7 @@ export type Capabilities = {
     blurb?: string;
     nodes: boolean;
     calls: boolean;
+    effect: "read" | "write";
     output_schema?: Record<string, unknown>;
     input_schema?: Record<string, unknown>;
     call_only?: boolean;
@@ -1685,6 +1705,7 @@ export type Features = {
     steer_workflow_runs: boolean;
     said?: boolean;
     learn?: boolean;
+    expect_mode?: boolean;
   };
   timeline: {
     long_poll: boolean;
@@ -1721,6 +1742,7 @@ export type Features = {
   caller_revoke?: boolean;
   replay_only?: boolean;
   tool_quotas?: boolean;
+  run_tool_denies?: boolean;
   tool_quota_check?: boolean;
   caller_run_id?: boolean;
   run_learning?: boolean;
@@ -1744,7 +1766,7 @@ export type Features = {
   };
   mcp_client?: {
     transports: Array<"streamable-http">;
-    auth: Array<"none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run">;
+    auth: Array<"none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway">;
     at_rest: "sealed";
     harnesses: Array<string>;
     composio_key_envs?: Array<string>;
@@ -1814,7 +1836,7 @@ export type Features = {
   };
 };
 
-export type Meter = "tokens" | "agent_time" | "browser_time" | "disk" | "tools" | "learning";
+export type Meter = "tokens" | "agent_time" | "browser_time" | "disk" | "tools" | "learning" | "compute_time";
 
 export type Region = {
   id: string;
@@ -4930,6 +4952,11 @@ export type ListComputersResponse = {
       }>;
       required: Array<string>;
       ready: boolean;
+      last_start: {
+        at: string;
+        ok: boolean;
+        words: string | null;
+      } | null;
       runs_refused: string | null;
       folder: "bind" | "archil" | "sync" | null;
       shell: "computer" | "local" | "none";
@@ -5373,8 +5400,10 @@ export type SaveComposioServerResponse = {
     url: string;
     source: "composio" | "github" | "url";
     toolkit: string | null;
+    tool_prefix?: string;
+    tools_from?: "declared" | "listed";
     auth: {
-      type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
+      type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway";
       headers?: Array<string>;
       api_key_env?: "COMPOSIO_API_KEY" | "AGENTRUN_COMPOSIO_API_KEY";
     };
@@ -5439,6 +5468,11 @@ export type SaveComputerKeysResponse = {
   }>;
   required: Array<string>;
   ready: boolean;
+  last_start: {
+    at: string;
+    ok: boolean;
+    words: string | null;
+  } | null;
   runs_refused: string | null;
   folder: "bind" | "archil" | "sync" | null;
   shell: "computer" | "local" | "none";
@@ -5806,8 +5840,10 @@ export type GetMcpServerResponse = {
   url: string;
   source: "composio" | "github" | "url";
   toolkit: string | null;
+  tool_prefix?: string;
+  tools_from?: "declared" | "listed";
   auth: {
-    type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
+    type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway";
     headers?: Array<string>;
     api_key_env?: "COMPOSIO_API_KEY" | "AGENTRUN_COMPOSIO_API_KEY";
   };
@@ -5858,8 +5894,10 @@ export type ListMcpServersResponse = {
     url: string;
     source: "composio" | "github" | "url";
     toolkit: string | null;
+    tool_prefix?: string;
+    tools_from?: "declared" | "listed";
     auth: {
-      type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
+      type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway";
       headers?: Array<string>;
       api_key_env?: "COMPOSIO_API_KEY" | "AGENTRUN_COMPOSIO_API_KEY";
     };
@@ -5911,10 +5949,11 @@ export type McpOAuthClientResponse = Record<string, unknown>;
 export type PreviewMcpServerBody = {
   url: string;
   auth?: {
-    type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
+    type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway";
     token?: string;
     headers?: Record<string, string>;
   };
+  tool_prefix?: string | null;
   name?: string;
 } | {
   name: string;
@@ -5958,8 +5997,10 @@ export type RefreshMcpServerResponse = {
     url: string;
     source: "composio" | "github" | "url";
     toolkit: string | null;
+    tool_prefix?: string;
+    tools_from?: "declared" | "listed";
     auth: {
-      type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
+      type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway";
       headers?: Array<string>;
       api_key_env?: "COMPOSIO_API_KEY" | "AGENTRUN_COMPOSIO_API_KEY";
     };
@@ -6008,20 +6049,31 @@ export type RefreshMcpServerResponse = {
 export type SaveMcpServerBody = {
   url: string;
   auth?: {
-    type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
+    type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway";
     token?: string;
     headers?: Record<string, string>;
   };
   prices?: Record<string, number>;
   toolkit?: string | null;
+  tool_prefix?: string | null;
+  tools?: Array<{
+    name: string;
+    title?: string;
+    description?: string;
+    input_schema: Record<string, unknown>;
+    output_schema?: Record<string, unknown>;
+    annotations?: Record<string, unknown>;
+  }>;
 };
 export type SaveMcpServerResponse = {
   name: string;
   url: string;
   source: "composio" | "github" | "url";
   toolkit: string | null;
+  tool_prefix?: string;
+  tools_from?: "declared" | "listed";
   auth: {
-    type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
+    type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway";
     headers?: Array<string>;
     api_key_env?: "COMPOSIO_API_KEY" | "AGENTRUN_COMPOSIO_API_KEY";
   };
@@ -6196,6 +6248,26 @@ export type SetCurrentResponse = Agent;
 export type GetRevisionSkillsResponse = {
   revision: string;
   skills: Record<string, string>;
+};
+
+/** EXPERIMENTAL: the pane runs whose session files can be read (GET /rollouts). */
+export interface ListRolloutsParams {
+  after?: string;
+  limit?: number;
+  agent?: string;
+  since?: string;
+}
+export type ListRolloutsResponse = {
+  runs: Array<{
+    run_id: string;
+    agent_id: string;
+    harness: string;
+    state: string;
+    started_at: string;
+    ended_at: string | null;
+  }>;
+  cursor: string | null;
+  has_more: boolean;
 };
 
 /** Answer a tool call that waits for the owner's approval (POST /runs/{run_id}/approvals/{approval_id}). */
@@ -6643,6 +6715,23 @@ export type ResumeRunResponse = {
   status: RunStatus;
 };
 
+/** EXPERIMENTAL: a pane run's session files as its CLI wrote them, piece by piece (GET /runs/{run_id}/rollouts). */
+export interface ListRunRolloutsParams {
+  after?: string;
+  limit?: number;
+}
+export type ListRunRolloutsResponse = {
+  run_id: string;
+  harness: string;
+  rollouts: Array<{
+    entry_id: number;
+    path: string;
+    text: string;
+  }>;
+  cursor: string;
+  has_more: boolean;
+};
+
 /** Start a run (POST /agents/{agent_id}/runs). */
 export type CreateRunBody = RunCreate;
 export interface CreateRunParams {
@@ -6712,6 +6801,7 @@ export type GetRunTraceResponse = {
     input_preview: string | null;
     result_preview: string | null;
     result_size_bytes: number | null;
+    billable_units?: number | null;
   }>;
   dropped: number;
 };
@@ -6804,7 +6894,7 @@ export type GetRunUsageResponse = {
     billable: boolean;
   }> | null;
   infra_usd: number | null;
-  reason: "running" | "not_booked" | "credits" | null;
+  reason: "running" | "settling" | "not_booked" | "credits" | null;
   credits_charged?: number;
   credits_held?: number;
   charge_state?: "held" | "settled" | "released" | null;
@@ -7348,6 +7438,7 @@ export type GetTemplateResponse = {
       bash?: "read-only";
       fal?: {
         models: Array<string> | Record<string, number>;
+        only_listed?: true;
       };
     } | null;
     computer: Array<"shell" | "none"> | null;
@@ -7474,6 +7565,7 @@ export type ImportTemplateResponse = {
       bash?: "read-only";
       fal?: {
         models: Array<string> | Record<string, number>;
+        only_listed?: true;
       };
     } | null;
     computer: Array<"shell" | "none"> | null;
@@ -7593,6 +7685,7 @@ export type ListTemplatesResponse = {
       bash?: "read-only";
       fal?: {
         models: Array<string> | Record<string, number>;
+        only_listed?: true;
       };
     } | null;
     computer: Array<"shell" | "none"> | null;
@@ -9357,6 +9450,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   listRevisions: {"method":"GET","path":"/agents/{agent_id}/revisions","pathParams":["agent_id"],"multiSegment":[],"query":["limit","cursor"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   setCurrent: {"method":"POST","path":"/agents/{agent_id}/current","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getRevisionSkills: {"method":"GET","path":"/agents/{agent_id}/revisions/{revision}/skills","pathParams":["agent_id","revision"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  listRollouts: {"method":"GET","path":"/rollouts","pathParams":[],"multiSegment":[],"query":["after","limit","agent","since"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   answerApproval: {"method":"POST","path":"/runs/{run_id}/approvals/{approval_id}","pathParams":["run_id","approval_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"none","secret":false,"publicFields":[],"tagged":false},
   archiveRun: {"method":"POST","path":"/runs/{run_id}/archive","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   cancelRun: {"method":"POST","path":"/runs/{run_id}/cancel","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -9382,6 +9476,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   raiseRunCap: {"method":"PATCH","path":"/runs/{run_id}","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   readRunFile: {"method":"GET","path":"/runs/{run_id}/files/{path}","pathParams":["run_id","path"],"multiSegment":["path"],"query":["download","cut"],"headers":["Range"],"body":null,"answer":"bytes","secret":false,"publicFields":[],"tagged":false},
   resumeRun: {"method":"POST","path":"/runs/{run_id}/resume","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  listRunRollouts: {"method":"GET","path":"/runs/{run_id}/rollouts","pathParams":["run_id"],"multiSegment":[],"query":["after","limit"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   createRun: {"method":"POST","path":"/agents/{agent_id}/runs","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key","AgentRun-Replay-Only","AgentRun-Fetch-Group","AgentRun-Browser-Sends","AgentRun-Browser-Sends-Note"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   startRun: {"method":"POST","path":"/runs/{run_id}/start","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":false,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   stopRun: {"method":"POST","path":"/runs/{run_id}/stop","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -9801,6 +9896,10 @@ export function resources(call: Call) {
       /** Read all skill files saved with one agent revision (GET /agents/{agent_id}/revisions/{revision}/skills). */
       skills: (agentId: string, revision: string, options?: RequestOptions): Promise<GetRevisionSkillsResponse> => call("getRevisionSkills", [agentId, revision], undefined, undefined, options),
     },
+    rollouts: {
+      /** EXPERIMENTAL: the pane runs whose session files can be read (GET /rollouts). */
+      list: (params?: ListRolloutsParams, options?: RequestOptions): Promise<ListRolloutsResponse> => call("listRollouts", [], undefined, params, options),
+    },
     runs: {
       /** Archive the run: hidden from the lists, kept with its history (POST /runs/{run_id}/archive). */
       archive: (runId: string, options?: RequestOptions): Promise<ArchiveRunResponse> => call("archiveRun", [runId], undefined, undefined, options),
@@ -9844,6 +9943,8 @@ export function resources(call: Call) {
       readFile: <S extends boolean = false>(runId: string, path: string, params?: ReadRunFileParams, options?: DownloadOptions<S>): Promise<S extends true ? Response : Uint8Array> => call("readRunFile", [runId, path], undefined, params, options),
       /** Resume a paused workflow run (POST /runs/{run_id}/resume). Its second argument may be the options, as it was before it took parameters. */
       resume: (runId: string, params?: ResumeRunParams | RequestOptions, options?: RequestOptions): Promise<ResumeRunResponse> => call("resumeRun", [runId], undefined, ...paramsOrOptions(params, options, ["Idempotency-Key"])),
+      /** EXPERIMENTAL: a pane run's session files as its CLI wrote them, piece by piece (GET /runs/{run_id}/rollouts). */
+      rollouts: (runId: string, params?: ListRunRolloutsParams, options?: RequestOptions): Promise<ListRunRolloutsResponse> => call("listRunRollouts", [runId], undefined, params, options),
       /** Start a run (POST /agents/{agent_id}/runs). */
       start: (agentId: string, body: CreateRunBody, params?: CreateRunParams, options?: RequestOptions): Promise<CreateRunResponse> => call("createRun", [agentId], body, params, options),
       /** Start a held run's agent (POST /runs/{run_id}/start). */

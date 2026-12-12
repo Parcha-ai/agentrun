@@ -22,7 +22,7 @@
 //     rows: a hold is a function of the ledger alone.
 //   applyHold: at least hold_disagree disagreements in the newest hold_window rows of the digest's current promotion
 //     hold the workflow (a promotion hold carrying `audit`, with those rows, each text cut of the host's secrets before
-//     it is shortened, learn/secrets.ts excerptShown): the agent's next run asks one recompile with them as data
+//     it is shortened, redact/secrets.ts excerptShown): the agent's next run asks one recompile with them as data
 //     (runner/learning-end.ts compileAskOf), which S3a's check decides on its inputs plus the disagreeing ones. A second
 //     hold within stop_window served runs of the first stops it: no compile, the stop said on the record. A step-down
 //     (learn/step-down.ts) has each of its first STEP_DOWN_AUDITED served runs drawn, and one disagreement among them
@@ -51,7 +51,7 @@ import { addAuditLines, type AuditRow, type AuditStarted, auditableLaunch, audit
 import { STEP_DOWN_AUDITED, STEP_DOWN_BACK } from "../learn/step-down.js";
 import { lastRunsOf, sinceReset } from "../learn/compile.js";
 import { type AuditDisagreement, CHECK_TEXT_MAX, compareAnswers, comparedGrade, comparedOf, gradesOf, type PromotionRecord, promotionOf, promotionsOf, promotionStartOf, recordPromotion, servingOf } from "../learn/promote.js";
-import { excerptShown } from "../learn/secrets.js";
+import { excerptShown } from "../redact/secrets.js";
 import type { Shown } from "../learning.js";
 import { auditRoomOf } from "./learning-end.js";
 import { rateOfLimits } from "../run-limits.js";
@@ -115,11 +115,9 @@ export async function auditLoopOfAgent(store: Pick<Store, "agents" | "runs" | "s
   }
 }
 
-/** The answer paths an audit of run `run` compares on, as its check does (learning-setting.ts agreeOnOf: its agree_on,
- *  read from the settings its start asked to learn with, else its revision's definition: runLearningOf); undefined, the
- *  whole answer. A read that fails throws: settleAudits leaves the row to a later claim, never comparing on the whole
- *  answer an agent that named its fields (#3182 review). A run with no launch (one made before launches, or purged) reads
- *  its revision's. */
+/** An audit uses the same answer paths as the run's check. Read `agree_on` from the launch's learning settings,
+ *  or from the revision's definition when the launch specifies no settings. An unset value means the whole answer.
+ *  A read failure leaves the audit to a later claim, so a temporary failure cannot broaden the comparison. */
 export async function agreeOnOfRun(store: Pick<Store, "agents" | "runs">, run: Pick<RunRow, "id" | "revisionId">): Promise<readonly string[] | undefined> {
   const launch = await store.runs.launch(run.id).then((one) => readLaunchBody(one.body), (error: unknown) => {
     if (error instanceof StoreLaunchMissing) return undefined;
@@ -491,7 +489,7 @@ async function applyHold(deps: AuditDeps, rows: readonly AuditRow[], loop: Audit
   const since = first ? Date.parse(first.at) : undefined;
   const servedSince = since === undefined ? 0 : (await servedRuns(store, agentId, loop.stop_window, workflow, undefined, (row) => row.startedAt >= since)).length;
   const stopped = first !== undefined && servedSince < loop.stop_window;
-  // Each text cut of the host's secrets whole, then shortened (learn/secrets.ts excerptShown), as a check's are.
+  // Each text cut of the host's secrets whole, then shortened (redact/secrets.ts excerptShown), as a check's are.
   const shown = await deps.shown();
   const cut = (text: string) => excerptShown(text, shown, CHECK_TEXT_MAX);
   const disagreements: AuditDisagreement[] = [];

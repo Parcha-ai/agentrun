@@ -257,8 +257,11 @@ export interface ModelRequest {
    *  gateway on model_key), whose gateway bills that key for it: written on its record, so the run's usage marks its line
    *  and leaves it out of the paid tools' figure. `least`: the least it may be sent at (a scrape asking fewer pages) and why: a fee
    *  that does not fit is held at what the cap has left when that holds the least (its admission's fitUsd says what was
-   *  held), and its sender asks no more than that buys. Not written on its record: the record's hold is the hold. */
-  paid?: { name: string; basis: string; call?: string; charged_by?: string; tool?: string; tag?: string; owed?: true; hold?: true; pending?: true; ref?: string; under?: string; reported?: true; on_model_key?: true; least?: { usd: number; basis: string } };
+   *  held), and its sender asks no more than that buys. Not written on its record: the record's hold is the hold.
+   *  `reserve`: a call's reserve that its own model request takes over (a workflow `llm` call node's hold, given back
+   *  before that request is written): nothing is ever sent under it, so a lost claim's is given back, never booked as
+   *  cut, as a hold-only step's is; judged in flight like any step (never `stays`). Written on its record. */
+  paid?: { name: string; basis: string; call?: string; charged_by?: string; tool?: string; tag?: string; owed?: true; hold?: true; reserve?: true; pending?: true; ref?: string; under?: string; reported?: true; on_model_key?: true; least?: { usd: number; basis: string } };
   /** A side call, never its turn's own: on another model than the session's (a client's title, a summary), or the
    *  host's own request beside the harness's (`host`). */
   side?: true;
@@ -619,6 +622,10 @@ export interface AdapterFacts {
    *  only that fetch reaches (one the host's route translates onto its wire: an Ollama model on Messages or Responses) is
    *  its to run. Absent: the host offers it no such model, names none as its default, and refuses one a run names. */
   readonly forwardsRoute?: true;
+  /** Whether `error`, the words a turn of it failed in (a host may name the harness before them), are its own refusal of an input too long for the context window
+   *  it allows the run's model, before any request is sent: the host ends such a run at a limit of its own, never at
+   *  its harness's error. Absent: no failure of it is read as one. */
+  readonly refusedForItsWindow?: (error: string) => boolean;
   /** The model as the harness names it (Anthropic's id has no dot). */
   normalizeModel(model: { provider: string; modelId: string }): { provider: string; modelId: string };
   /** How it is installed and pinned: the line that installs it into a project, the package it pins, and the codes its

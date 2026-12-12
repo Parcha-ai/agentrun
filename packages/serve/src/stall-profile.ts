@@ -1,4 +1,4 @@
-// What code held the server's event loop: a `server_stall_profile` line with the busiest functions of a CPU profile taken
+// What code held a process's event loop: a `server_stall_profile` line (a runner's: `runner_stall_profile`, with its name) with the busiest functions of a CPU profile taken
 // while the loop was held. A stall's own line (server.ts, server_loop_stall) names the requests and builds under way, and
 // on a busy server most of those only waited behind the one that held the loop.
 //
@@ -11,6 +11,7 @@
 // since before the profiler started may read as its caller, since V8 does not name code it compiled mid-loop.
 //
 // A profile holds function names, files and line numbers, never a value. AGENTRUN_STALL_PROFILE=0 turns it off.
+import { performance } from "node:perf_hooks";
 import { Worker } from "node:worker_threads";
 import { logLine } from "./print.js";
 import { serveFile } from "./serve-file.js";
@@ -29,7 +30,6 @@ const BEAT_MS = 100;
 /** How many functions a line names, and how many callers of each. */
 const NAMED = 3;
 const CALLERS = 4;
-
 /** A CPU profile, as far as a line reads it (V8's Profiler.Profile). */
 export interface StallProfile {
   readonly nodes: readonly { readonly id: number; readonly callFrame: { readonly functionName: string; readonly url: string; readonly lineNumber: number }; readonly children?: readonly number[] }[];
@@ -43,6 +43,9 @@ export interface StallProfileWatch {
   readonly forMs: number;
   readonly everyMs: number;
 }
+
+/** The event a server's profile line has. */
+export const SERVER_STALL_PROFILE = "server_stall_profile";
 
 /** V8's own names for time in no function. */
 const NO_WORK = new Set(["(root)", "(idle)", "(program)"]);
@@ -76,25 +79,52 @@ export function busiest(profile: StallProfile): { busy: number; top: { percent: 
   return { busy, top: top.map(([path, count]) => ({ percent: Math.round((count * 100) / busy), path })) };
 }
 
-/** The line of a profile that started once the loop was held `heldMs`; undefined for one that saw no work. */
-export function stallProfileLine(profile: StallProfile, heldMs: number): string | undefined {
+/** The fields of a profile that started once the loop was held `heldMs`; undefined for one that saw no work. */
+export function stallProfileFields(profile: StallProfile, heldMs: number): Record<string, string | number> | undefined {
   const { busy, top } = busiest(profile);
   if (!busy) return undefined;
-  return logLine("server_stall_profile", { started_after_ms: Math.round(heldMs), samples: busy, ...Object.fromEntries(top.map(({ percent, path }, at) => [`top${at + 1}`, `${percent}% ${path}`])), level: "warn" });
+  return { started_after_ms: Math.round(heldMs), samples: busy, ...Object.fromEntries(top.map(({ percent, path }, at) => [`top${at + 1}`, `${percent}% ${path}`])) };
 }
+
+/** The line of a profile that started once the loop was held `heldMs`; undefined for one that saw no work. */
+export function stallProfileLine(profile: StallProfile, heldMs: number, event = SERVER_STALL_PROFILE, fields: Readonly<Record<string, string>> = {}): string | undefined {
+  const own = stallProfileFields(profile, heldMs);
+  return own && logLine(event, { ...fields, ...own, level: "warn" });
+}
+
+/** `fields` with each name after `prefix_`. */
+const prefixed = (prefix: string, fields: Record<string, string | number>) => Object.fromEntries(Object.entries(fields).map(([name, value]) => [`${prefix}_${name}`, value]));
 
 /** Watches this thread's event loop from a worker, and says a line through `write` for each profile, until stop(). Neither
  *  the worker nor the timer holds the process up. A worker that fails or can't start ends the watch alone, and says so in
- *  one `server_stall_profile_off` line. `workerUrl` is a test's to set. */
-export function startStallProfile({ write, afterMs = STALL_PROFILE_AFTER_MS, forMs = STALL_PROFILE_FOR_MS, everyMs = STALL_PROFILE_EVERY_MS, workerUrl = serveFile("dist/stall-profile-worker.js") }: { write: (line: string) => void; afterMs?: number; forMs?: number; everyMs?: number; workerUrl?: URL }): { stop: () => Promise<void> } {
+ *  one `<event>_off` line. `event` and `fields` name the line (a runner's: `runner_stall_profile`, `runner`). `snapshot`
+ *  (a runner's: open-steps.ts heldSnapshot) is taken on this thread at each beat, and a line carries the hold's length
+ *  and two of them: the last one before the hold (`before_`) and the first after it (`after_`), of the latest hold
+ *  before the line. A snapshot can't be taken while the loop is held, nor by the worker, which sees none of this
+ *  thread's state. `workerUrl` is a test's to set. */
+export function startStallProfile({ write, afterMs = STALL_PROFILE_AFTER_MS, forMs = STALL_PROFILE_FOR_MS, everyMs = STALL_PROFILE_EVERY_MS, workerUrl = serveFile("dist/stall-profile-worker.js"), event = SERVER_STALL_PROFILE, fields = {}, snapshot }: { write: (line: string) => void; afterMs?: number; forMs?: number; everyMs?: number; workerUrl?: URL; event?: string; fields?: Readonly<Record<string, string>>; snapshot?: () => Record<string, string | number> }): { stop: () => Promise<void> } {
   const beat = new Int32Array(new SharedArrayBuffer(4));
-  const timer = setInterval(() => void Atomics.add(beat, 0, 1), BEAT_MS);
+  let last = performance.now();
+  let before = snapshot?.();
+  let held: Record<string, string | number> | undefined;
+  /** A beat, or a line come in before the beat after a hold: a gap of `afterMs` since the last is a hold. */
+  const look = () => {
+    if (!snapshot) return;
+    const now = performance.now();
+    const after = snapshot();
+    if (now - last >= afterMs) held = { held_ms: Math.round(now - last), ...prefixed("before", before!), ...prefixed("after", after) };
+    (before = after), (last = now);
+  };
+  const timer = setInterval(() => {
+    Atomics.add(beat, 0, 1);
+    look();
+  }, BEAT_MS);
   timer.unref();
   /** The watch over, its reason named by its code or its name, never its message. */
   const off = (error: unknown) => {
     clearInterval(timer);
     const { code, name } = error as { code?: unknown; name?: unknown };
-    said(logLine("server_stall_profile_off", { why: String(code ?? name ?? "unknown"), level: "warn" }));
+    said(logLine(`${event}_off`, { ...fields, why: String(code ?? name ?? "unknown"), level: "warn" }));
   };
   const said = (line: string) => {
     try {
@@ -107,7 +137,11 @@ export function startStallProfile({ write, afterMs = STALL_PROFILE_AFTER_MS, for
   try {
     // No process flags and none of its environment: it needs neither, and the environment holds keys.
     worker = new Worker(workerUrl, { execArgv: [], env: {}, workerData: { beat, afterMs, forMs, everyMs } satisfies StallProfileWatch, resourceLimits: { maxOldGenerationSizeMb: 64 } });
-    worker.on("message", said);
+    worker.on("message", (own: Record<string, string | number>) => {
+      look();
+      said(logLine(event, { ...fields, ...own, ...held, level: "warn" }));
+      held = undefined;
+    });
     worker.on("error", off);
     worker.unref();
   } catch (error) {

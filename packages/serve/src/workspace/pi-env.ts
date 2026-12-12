@@ -32,6 +32,9 @@ export const OUTPUT_DIR = ".agentrun/output";
 const SPILL_FLUSH_BYTES = 1024 * 1024;
 /** How much one step of a line scan reads. */
 const SCAN_CHUNK = 1024 * 1024;
+/** The largest file a reader reads whole at its first read (BinaryReader in piEnv): a text file pi shows, or an image
+ *  it sends, is read whole anyway, and one read is one round trip where pi's ranged looks at it were several. */
+const WHOLE_READ_BYTES = 1024 * 1024;
 
 /** The refusal of a path outside the run's folder: pi's FileError, its message naming no path (fileTools names it by
  *  the path the call gave). */
@@ -127,16 +130,43 @@ export function piEnv(workspace: Workspace, options: PiEnvOptions): ExecutionEnv
   const unoffered = (name: string) => async (): Promise<Result<never, FileError>> =>
     err(new FileError("not_supported", `${name} is not offered here: the run's file tools read, write and edit, and bash runs commands`));
 
-  const reader = (rel: string, abs: string): BinaryReader => ({
+  /** A file read through one reader: what one read tool call opens. On a remote disk each Workspace call is a round
+   *  trip, and pi's read looks at a file several times (its type, then its text, each in ranges), so the reader keeps
+   *  what it has: its first info() is the stat it was opened with, and a file of at most WHOLE_READ_BYTES is read whole
+   *  at its first read (one read bounded at that size, keep) and its ranges cut from that. Any later info() is a fresh stat and drops the kept bytes, so pi's
+   *  re-read of a file that changed while it was read (read.ts: one retry) reads it anew. */
+  const reader = (rel: string, abs: string, opened: Stat): BinaryReader => {
+    let first: Stat | undefined = opened;
+    let kept: Uint8Array | undefined;
+    let size = opened.size;
+    /** The file whole into `kept`, by one read bounded at WHOLE_READ_BYTES + 1: a file that grew past the bound since
+     *  its stat (replaced by a bigger one) is read in ranges, as any file over the bound is, never fetched whole. */
+    const keep = async (): Promise<void> => {
+      if (kept !== undefined || size > WHOLE_READ_BYTES) return;
+      const bytes = await workspace.read(rel, { offset: 0, length: WHOLE_READ_BYTES + 1 });
+      if (bytes.length > WHOLE_READ_BYTES) size = bytes.length;
+      else kept = bytes;
+    };
+    return {
     info: async () => {
       try {
-        return ok(infoOf(await fileAt(rel, abs), abs));
+        if (first !== undefined) {
+          const stat = first;
+          first = undefined;
+          return ok(infoOf(stat, abs));
+        }
+        kept = undefined;
+        const stat = await fileAt(rel, abs);
+        size = stat.size;
+        return ok(infoOf(stat, abs));
       } catch (error) {
         return err(failure(error, abs));
       }
     },
     read: async (offset, length) => {
       try {
+        await keep();
+        if (kept !== undefined) return ok(kept.subarray(Math.min(offset, kept.length), Math.min(offset + length, kept.length)));
         return ok(await workspace.read(rel, { offset, length }));
       } catch (error) {
         return err(failure(error, abs));
@@ -145,8 +175,9 @@ export function piEnv(workspace: Workspace, options: PiEnvOptions): ExecutionEnv
     scanLines: async ({ startLine, endLine }) => {
       try {
         const scanner = new LineScanner(startLine, endLine);
+        await keep();
         for (let offset = 0; ;) {
-          const chunk = await workspace.read(rel, { offset, length: SCAN_CHUNK });
+          const chunk = kept !== undefined ? kept.subarray(Math.min(offset, kept.length), Math.min(offset + SCAN_CHUNK, kept.length)) : await workspace.read(rel, { offset, length: SCAN_CHUNK });
           if (chunk.length === 0) break;
           scanner.push(chunk);
           offset += chunk.length;
@@ -157,8 +188,11 @@ export function piEnv(workspace: Workspace, options: PiEnvOptions): ExecutionEnv
         return err(failure(error, abs));
       }
     },
-    close: async () => undefined,
-  });
+    close: async () => {
+      kept = undefined;
+    },
+    };
+  };
 
   async function exec(command: string | readonly string[], given: ShellExecOptions | undefined, context: Context): Promise<Result<ShellExecResult, ExecutionError>> {
     const where = relative(given?.cwd ?? cwd);
@@ -276,10 +310,7 @@ export function piEnv(workspace: Workspace, options: PiEnvOptions): ExecutionEnv
       await fileAt(rel, abs);
       return workspace.read(rel);
     }),
-    openBinaryReader: (path) => on(path, async (rel, abs) => {
-      await fileAt(rel, abs);
-      return reader(rel, abs);
-    }),
+    openBinaryReader: (path) => on(path, async (rel, abs) => reader(rel, abs, await fileAt(rel, abs))),
     openTextLineReader: unoffered("openTextLineReader"),
     readTextLines: unoffered("readTextLines"),
     writeFile: (path, content) => on(path, async (rel, abs) => {

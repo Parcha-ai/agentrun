@@ -29,6 +29,8 @@ class Selection(Envelope):
 
 class Identity(Envelope):
     workspace_ids: list[Annotated[str, Field(min_length=1, max_length=256)]]
+    # The workspace the credential acts in when its caller names none; a destination that names none leaves it None.
+    default_workspace_id: Annotated[str, Field(min_length=1, max_length=256)] | None = None
 
 
 class Capabilities(Envelope):

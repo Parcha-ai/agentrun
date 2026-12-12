@@ -91,7 +91,7 @@ it; **from the code** means read, not run.
 6. **Without `accept`, a webhook trigger skips notes.** Verified while building this: three of four notes sent together
    were skipped, "The last run ... is still queued". `accept` makes each note its own run, so the trigger here has one.
    A `stream` trigger might be concurrent by default, as a GitHub trigger is.
-7. **No shadow mode, and no rate limit.** Verified: a paused trigger refuses a note `401` and records nothing, where the
+7. **No shadow mode, and no rate limit.** Verified: a paused trigger refuses a note `409 trigger_off` and records nothing, where the
    post rolled out by logging matches without waking the bot. From the code: `max_active_runs` bounds runs at once,
    not runs an hour.
 8. **Testing locally.** Verified: `agentrun-serve` has no switch for a fake Jev (only the test harness's `fauxJev`

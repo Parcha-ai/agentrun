@@ -32,7 +32,7 @@ const hmacWith = (key: Buffer, id: string, timestamp: string, body: string | Buf
   createHmac("sha256", key).update(`${id}.${timestamp}.`).update(body).digest();
 const hmacOf = (secret: string, id: string, timestamp: string, body: string | Buffer): Buffer => hmacWith(keyOf(secret), id, timestamp, body);
 
-/** Each spelling of `value` a cut needs beyond the ones redaction derives of any text (learn/secrets.ts redactSecrets:
+/** Each spelling of `value` a cut needs beyond the ones redaction derives of any text (redact/secrets.ts redactSecrets:
  *  as written, its hex, its base64): for a `whsec_` secret, itself, its key as written after the prefix, that key as
  *  base64url (- and _ for + and /, no padding), and the key's bytes as hex, in either case; each padded one printed
  *  without its trailing = too (openssl base64 | tr -d =, Python's rstrip(b"=")); and each that holds a / as a JSON

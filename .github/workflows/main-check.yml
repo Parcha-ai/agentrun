@@ -1,0 +1,65 @@
+name: Main check
+
+# A push to main runs this one job; ci.yml runs on pull requests and in the merge queue only. The queue tested exactly the
+# commit main moves to (its group's head, HEADGREEN), every suite, and that run is the one the release gate trusts
+# (scripts/release-ci-gate.mjs), so ci.yml's whole suite on the push ran the same tests on the same commit again. What can
+# still differ after the queue is the registry: this job builds the commit main now holds, packs every package and installs
+# each into a clean npm consumer with no lockfile, as a user's install resolves it (scripts/verify-packages.mjs, the packages
+# shard's check). It runs beside release-cut.yml, which does not wait for it: a release's own verify job installs the
+# archives it publishes into a clean consumer again before anything is published. Its dependency audit only reports: an
+# advisory published today is not the commit's to fix, and the nightly release audit files it in its issue. On GitHub's runners, as main's
+# push run was, so main keeps the pnpm store in the Actions cache that the pull requests on GitHub's runners restore.
+# No re-run: a red run here is a person's to read (release-retry.yml re-runs release runs only).
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# ci.yml's registry retries: pnpm installs the workspace, npm stays the consumer the package checks install into.
+env:
+  pnpm_config_fetch_retries: '5'
+  pnpm_config_fetch_retry_mintimeout: '20000'
+  pnpm_config_fetch_retry_maxtimeout: '120000'
+  npm_config_fetch_retries: '5'
+  npm_config_fetch_retry_mintimeout: '20000'
+  npm_config_fetch_retry_maxtimeout: '120000'
+
+jobs:
+  packages:
+    name: packages on main
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.3'
+          cache: pnpm
+          # ci.yml's build job's key: a pull request's build on GitHub's runners (a fork's) restores main's store.
+          cache-dependency-path: |
+            pnpm-lock.yaml
+            apps/console/pnpm-lock.yaml
+      - run: npm install --global npm@11.21.0 --ignore-scripts
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - run: pnpm run build
+      # @parcha/agentrun-computer publishes the daemon, which Go builds; verify-packages checks the packed package carries it.
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: packages/computer/daemon/go.mod
+          cache: false
+      - run: pnpm --filter @parcha/agentrun-computer run build:daemon
+      - name: Every package packed and installed into a clean consumer, the server with its console
+        env:
+          AGENTRUN_AUDIT: report
+        run: node scripts/verify-packages.mjs --console
+      - name: Retain package verification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: package-verification-main
+          path: .release/
+          include-hidden-files: true
+          if-no-files-found: ignore

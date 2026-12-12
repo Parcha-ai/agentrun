@@ -10,6 +10,10 @@ import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { GEMINI_VISIBLE_MARGIN, geminiImageTokens, OPENAI_IMAGE_TOKENS_MAX, startModelProxy } from '@parcha/agentrun-kernel/host';
 import { AGY_OUTPUT_SHARE, AGY_RETRIED_STATUSES, AGY_SIDE_MODEL, AGY_TRIES, agyToolName, applyGemini, geminiAnswer, GEMINI_THINKING_ALLOWED, geminiPolicy, geminiProxy, geminiRoutes, geminiUsage, interruptedReplies, limitGeminiOutput, streamFailureOf } from '@parcha/agentrun-harness-acp';
 
+// Every request here comes from this test's own process, never agy's: the peer check (PEER_CHECK_ENV), which enforces by
+// default, is off in this file but for the test that enforces it.
+process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK = 'off';
+
 const MODEL = 'gemini-4-neon';
 const PROVIDER_KEY = 'fake-provider-key-the-agent-never-holds';
 const RATES = { input: 2, output: 12, cacheRead: 0.2 };
@@ -1198,4 +1202,33 @@ test("a pane's cut answer names the cap for the step asked again: every part it 
   const whole = { candidates: [{ content: { role: 'model', parts: events.flat() }, finishReason: 'MAX_TOKENS', index: 0 }], usageMetadata: usage };
   await policy.capCutAnswer(new Response(JSON.stringify(whole), { headers: { 'content-type': 'application/json' } }), { capUsd: 1, raiseToUsd: 1.42 }, { path: `/v1beta/models/${MODEL}:generateContent`, body }).text();
   assert.deepEqual(named, [{ capUsd: 1, raiseToUsd: 1.42 }]);
+});
+
+test("agy's gateway counts a stopped request's input at LiteLLM's Gemini countTokens, with its contents, system instruction and tools, and reads only a count its provider made", async () => {
+  const { geminiStoppedCounter } = await import('@parcha/agentrun-harness-acp');
+  assert.equal(geminiStoppedCounter.path('/v1beta/models/gemini-4-neon:streamGenerateContent'), '/v1beta/models/gemini-4-neon:countTokens');
+  assert.equal(geminiStoppedCounter.path('/v1beta/models/gemini-4-neon:generateContent'), '/v1beta/models/gemini-4-neon:countTokens');
+  assert.equal(geminiStoppedCounter.path('/v1beta/models/gemini-4-neon:countTokens'), undefined);
+  const body = { contents: [{ role: 'user', parts: [{ text: 'hi' }] }], systemInstruction: { parts: [{ text: 'be brief' }] }, tools: [{ functionDeclarations: [{ name: 'f' }] }], generationConfig: { maxOutputTokens: 9 }, input: 'hi' };
+  assert.deepEqual(geminiStoppedCounter.body(body), { contents: body.contents, systemInstruction: body.systemInstruction, tools: body.tools });
+  assert.deepEqual(geminiStoppedCounter.body({}), { contents: [] });
+  assert.equal(geminiStoppedCounter.tokensOf({ totalTokens: 12_500, litellm_count_source: 'provider' }), 12_500);
+  assert.equal(geminiStoppedCounter.tokensOf({ totalTokens: 9_000, litellm_count_source: 'local_estimate' }), undefined, "the gateway's own estimate");
+  assert.equal(geminiStoppedCounter.tokensOf({ totalTokens: 9_000 }), undefined, 'no source said');
+  // Behind a gateway (a bearer key) only: Google's own API keeps no gateway record to stand in for.
+  assert.equal(geminiPolicy({ model: 'gemini-4-neon' }).countStoppedInput, geminiStoppedCounter);
+  assert.equal(geminiPolicy({ model: 'gemini-4-neon', auth: 'x-goog-api-key' }).countStoppedInput, undefined);
+});
+
+test("a failed count of a stopped request's input fails no turn: only a generation endpoint's answer can be the turn's", async () => {
+  const { watchTurnFailures } = await import('@parcha/agentrun-harness-acp');
+  const halts = [];
+  const base = async () => new Response('{"error":{"code":404}}', { status: 404, headers: { 'content-type': 'application/json' } });
+  const watched = watchTurnFailures((reason) => halts.push(reason.message), base);
+  // The count carries the turn's contents and tools, as the turn's own request does.
+  const body = JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'hi' }] }], tools: [{ functionDeclarations: [{ name: 'f' }] }] });
+  await watched('https://gateway.invalid/v1beta/models/gemini-4-neon:countTokens', { method: 'POST', body });
+  assert.deepEqual(halts, [], 'a count that answered 404 halts nothing');
+  await watched('https://gateway.invalid/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse', { method: 'POST', body });
+  assert.equal(halts.length, 1, "the turn's own request that answered 404 still fails the turn");
 });

@@ -8,13 +8,16 @@
 // The claim is the one fence for a run: claim() moves the run's epoch up by one, and every write a runner makes for the
 // run (its row, its journal commits, a command taken) carries the epoch it holds. A write under a lower epoch than the
 // run's is refused (Fenced) and writes nothing.
+import type { CommandEvent, CommandReply } from "../native/remote-command-state.js";
 import type { Context } from "@earendil-works/chord/context";
 import type { Storage, StorageWrite } from "@earendil-works/pi-durable";
 import type { Source } from "@parcha/agentrun-import";
 import type { JournalPage } from "./journal/storage.js";
 import type { MonidPinBody } from "./agent-body.js";
+import { decodeRunLife } from "./run-life.js";
 import { FINAL_RUN_STATES, type FinalRunState } from "./run-states.js";
 import type { LedgerRow, SpendRow } from "../learn/ledger.js";
+import type { PauseRequest } from "../run-pause-state.js";
 
 /** A run's state. queued: a row, no runner yet. running: a runner holds the claim. parked: waiting for a person (an
  *  approval, a raised cap) with no claim held; a command row or its wake_at makes it claimable again. ended, stopped and
@@ -40,6 +43,8 @@ export interface Claim {
   readonly epoch: number;
   readonly until: number;
   readonly from: RunState;
+  /** The run row's start when this claim took it. Some external stores do not provide it. */
+  readonly startedAt?: number;
   /** The runner that held the run when this claim took it over: its lease ran out with the run still running (that
    *  runner was lost, or lost its claim). Its loop says so on the run's timeline. Absent for any other claim. */
   readonly lost?: { readonly runner: string };
@@ -214,6 +219,16 @@ export interface RevisionRow {
  *  failed run says so in its state. */
 export type RunOutcome = "completed" | "escalated" | "stopped" | "cancelled";
 
+/** A pane run as Runs.paneRuns reads it: its row's few fields and its pane's CLI (its launch's `pane`). */
+export interface PaneRunRow {
+  readonly id: string;
+  readonly agentId: string;
+  readonly harness: string;
+  readonly state: RunState;
+  readonly startedAt: number;
+  readonly endedAt: number | null;
+}
+
 /** A runs list's filter (Runs.listed). */
 export interface ListedFilter {
   readonly agentId?: string;
@@ -300,7 +315,7 @@ export interface RunListing {
 }
 
 export function stoppedByPerson(run: Pick<RunRow, "state" | "outcome" | "importedFrom">, kind: string): boolean {
-  return run.state === "stopped" && run.outcome === "stopped" && kind === "agentic" && run.importedFrom === null;
+  return decodeRunLife(run, kind).tag === "idle";
 }
 
 /** The harness an imported run came from. */
@@ -1343,11 +1358,13 @@ export interface Runs {
    *  whose first use this is) and the revision (one per `version`, made current on its first use) are written or read, then
    *  the run, its origin and its launch. Idempotent — a later run under the same (`ref`, `version`) reuses that revision and
    *  changes nothing; a different body under an existing version is refused (ExternalBodyConflict), nothing written. The
-   *  revision's `note` is kept by its first use, as an edit's note is; it is not part of its body. */
+   *  revision's `note` is kept by its first use, as an edit's note is; it is not part of its body. `run.workspace`: the
+   *  run's own workspace (a computer held with no agent, started in one: runs-over-store.ts StartOptions.workspace),
+   *  written with it; absent, none, and the run is its agent's. */
   createInline(input: {
     agent: { id: string; name: string; description?: string | null; ref: string };
     revision: { id: string; version: string; kind: string; body: unknown; skills?: unknown; note?: string; mcpPin?: unknown; monidPin?: MonidPinBody };
-    run: { id: string; origin?: RunOrigin; labels?: RunLabels; fetchGroup?: string };
+    run: { id: string; origin?: RunOrigin; labels?: RunLabels; fetchGroup?: string; workspace?: string };
     launch: RunLaunchInput;
   }): Promise<RunRow>;
   get(id: string): Promise<RunRow | undefined>;
@@ -1383,6 +1400,12 @@ export interface Runs {
    *  that member alone: what a runner reads for a whole batch of claims before any loop starts on them. A run that is no
    *  learning child, or has no launch row, is absent. */
   learningDeadlines(runIds: readonly string[]): Promise<Map<string, number>>;
+  /** EXPERIMENTAL (GET /v2/rollouts): the pane runs (a launch whose body names a `pane`), newest first, each with its pane's
+   *  CLI. Neither purged nor archived (its own or its agent's), of `workspace` (a run's own, else its agent's) and
+   *  `agentId` when given. `since` (ms): only runs started at or after it, or still going (queued, running or parked),
+   *  read with runs_claimable. `after`: a scan's place, as ListedFilter.after. Existing indexes only: with `agentId`,
+   *  runs_by_agent; without, the runs a GET /runs would read. */
+  paneRuns(filter: { readonly workspace?: string; readonly agentId?: string; readonly since?: number; readonly after?: { readonly startedAt: number; readonly id: string }; readonly limit: number }): Promise<{ rows: PaneRunRow[]; more: boolean }>;
   /** Only the immutable CLI accounting identity/turn and (when requested) SDK completion usage. Projects these JSON
    *  members in the database: no launch input, policy, sealed bytes, completion answer or replay events are returned.
    *  Undefined for an absent run; absent members stay undefined. Historical identity may be read without completion.
@@ -1786,6 +1809,14 @@ export interface Settings {
   /** Sole writer of the agent's computer record. Compare the hold's exact bytes before publishing, replacing or
    *  removing it. A replace or removal also compares the exact record bytes supplied by the reader. */
   moveAgentComputerRecord(agentId: string, expectedHold: string, change: AgentComputerRecordChange): Promise<boolean>;
+  /** Exact stored JSON of a run's browser take. The text can predate the current writer. */
+  browserHoldText(runId: string): Promise<string | undefined>;
+  /** Compares the exact text (or absence) of a run's browser take before writing. Publishing needs a live claim. */
+  moveBrowserHold(runId: string, change: BrowserHoldChange): Promise<boolean>;
+  /** Exact stored JSON of a run's ended browser wait, including legacy spellings. */
+  browserWaitText(runId: string): Promise<string | undefined>;
+  /** Mark under the live claim, or clear the exact text. Screen cleanup also checks the current run state. */
+  moveBrowserWait(runId: string, change: BrowserWaitChange): Promise<boolean>;
   /** Saves `value` under `key` only when the key has no row yet; the value saved after (this one, or the one there before).
    *  With `capacity`, count and insert share a namespace lock and transaction across store handles. Every raw key under
    *  the exact prefix counts, without decoding values. An existing key wins even at capacity; undefined means a new key
@@ -1807,6 +1838,15 @@ export interface Settings {
   /** Settings by key, optionally selecting a namespace and native connector owner before values are read. */
   all(filter?: { readonly prefix: string; readonly connectorId?: string }): Promise<SettingRow[]>;
 }
+
+export type BrowserHoldChange =
+  | { readonly kind: "publish"; readonly claim: Claim; readonly expected: string | undefined; readonly value: string }
+  | { readonly kind: "clear"; readonly expected: string };
+
+export type BrowserWaitChange =
+  | { readonly kind: "mark"; readonly claim: Claim; readonly expected: string | undefined; readonly value: string }
+  | { readonly kind: "clear"; readonly expected: string }
+  | { readonly kind: "screen"; readonly expected: string };
 
 /** A sealed key as a row (store schema `sealed_keys`): its name and the bytes the server sealed (store/seal.ts, AAD
  *  sealed_keys|<name>|sealed), which the store never opens. */
@@ -1948,6 +1988,8 @@ export interface ComputerOwedRow {
 
 /** The labels of the sessions a provider runs with none of its own (a phone provider's), so its list, an attach by
  *  labels and the janitor outlive a restart. */
+type ComputerLedgerEntry = Pick<ComputerLedgerRow, "sessionId" | "labels" | "detail">;
+
 export interface ComputerLedger {
   /** Saves `labels` and `detail` for `provider`'s session `sessionId`, inserted or replaced in place. */
   put(provider: string, sessionId: string, labels: Readonly<Record<string, string>>, detail: Readonly<Record<string, unknown>>): Promise<void>;
@@ -1960,6 +2002,8 @@ export interface ComputerLedger {
   list(provider: string): Promise<ComputerLedgerRow[]>;
   /** The session's row goes. */
   remove(provider: string, sessionId: string): Promise<void>;
+  /** Consumes an exact row and optionally claims its replacement ID, in one transaction. Keeps an existing target. */
+  consume(provider: string, was: ComputerLedgerEntry, into?: ComputerLedgerEntry): Promise<boolean>;
   /** Replaces the session's `labels` and `detail` only while its row still holds `was`'s, in one statement (a
    *  compare-and-set, so two writers that read one row never both write it): true when it was replaced; false, with
    *  nothing written, when the row changed since or is gone. */
@@ -2380,6 +2424,8 @@ export type SecureRewriteOptions = { readonly vacuum?: boolean };
 export interface NativeCommands {
   /** Count this connector's pending commands and insert the queued command in one transaction. */
   admit(command: { readonly command_id: string; readonly connector_id: string; readonly state: "queued" }): Promise<"admitted" | "full" | "collision">;
+  /** Decide a command transition while the command's row is locked. */
+  move(connectorId: string, commandId: string, event: CommandEvent): Promise<CommandReply>;
 }
 
 export interface Store {
@@ -2515,6 +2561,11 @@ export interface Store {
   command(runId: string, command: { kind: string; body?: unknown }, options?: CommandWrite): Promise<Command>;
   /** The run's commands with an id above `after`, in id order. */
   commands(runId: string, after: number): Promise<Command[]>;
+  /** The run's steer and deny commands that were refused (its end, a cancel that won them, a runner's refusal), in id
+   *  order: the rows a person's message wrote among them (store-view.ts refusedMessagesOf). */
+  refusedMessages(runId: string): Promise<Command[]>;
+  /** The newest pause or resume request accepted for the run, without reading its command history. */
+  pauseRequest(runId: string): Promise<PauseRequest>;
   /** Every run's commands with an id above its own cursor, in id order, in one read: a runner's poll of all it holds. A run
    *  with none is absent from the map. */
   commandsOf(cursors: readonly { runId: string; after: number }[]): Promise<Map<string, Command[]>>;

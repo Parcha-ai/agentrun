@@ -21,7 +21,7 @@ import { ApiError, invalid } from "./errors.js";
 import { FETCH_USER_AGENT } from "./fetch-user-agent.js";
 import { FAL_KEY_ENV, falRouteOf, falStartWords } from "./fal-gateway.js";
 import { FAL_PRICES_ENV, falModelIdIssue, falOperatorPrices } from "./fal-gateway-models.js";
-import { falPricedBy } from "./fal-price.js";
+import { falHidden, falPricedBy } from "./fal-price.js";
 
 /** fal's public model catalog. */
 export const FAL_CATALOG = "https://api.fal.ai/v1/models";
@@ -206,8 +206,8 @@ export function offerOf(model: FalCatalogModel): FalOfferedModel | undefined {
 }
 
 /** How a job on the gateway is priced, and on a server's own fal key. */
-export const GATEWAY_PRICING = `each job is held at fal's list price for its input, read through the model gateway when it runs: a model with no price shown is priced when it runs (by its length from the input that sets it, or by its count where fal bills it per image, megapixel, audio or 1000 characters), and a job whose price can't be worked out is refused unsent; a model with a price shown is held at the operator's price of one job (${FAL_PRICES_ENV}, this server's config)`;
-export const DIRECT_PRICING = `each job is priced at fal's list price for its input, read from fal's pricing API on this server's own fal key (${FAL_KEY_ENV}) when it is made: a model priced by its length from the input that sets it, one priced by its count only where fal bills it per image, megapixel, audio or 1000 characters and its input states how many; a job whose price can't be worked out is refused unsent`;
+export const GATEWAY_PRICING = `each job is held at fal's list price for its input, read through the model gateway when it runs: a model with no price shown is priced when it runs (by its length from the input that sets it, or by its count where fal bills it per image, megapixel, audio or 1000 characters, or at the most its input lets it cost where fal bills it in a unit no input counts exactly), and a job whose price can't be worked out is refused unsent; a model with a price shown is held at the operator's price of one job (${FAL_PRICES_ENV}, this server's config)`;
+export const DIRECT_PRICING = `each job is priced at fal's list price for its input, read from fal's pricing API on this server's own fal key (${FAL_KEY_ENV}) when it is made: a model priced by its length from the input that sets it, one priced by its count only where fal bills it per image, megapixel, audio or 1000 characters and its input states how many, one held at the most its input lets it cost where fal bills it in a unit no input counts exactly (booked at the cost fal reports, up to that); a job whose price can't be worked out is refused unsent`;
 /** Why a server with no route to fal offers nothing. */
 export const NO_ROUTE = `this server reaches fal neither through a model gateway (AGENT_MODEL_BASE_URL) nor on its own fal key (${FAL_KEY_ENV}), so the fal tool makes no job and no model is offered`;
 
@@ -228,7 +228,8 @@ export async function falModelOptions(params: URLSearchParams, env: NodeJS.Proce
     const needle = query.q?.toLowerCase();
     // The operator's models a first page lists beside fal's (none on a later page or under a category: they name none).
     const operator = (shown: ReadonlySet<string>): FalPricedModel[] => (query.cursor || query.category ? [] : [...prices]
-      .filter(([id]) => !shown.has(id) && (!needle || id.toLowerCase().includes(needle)))
+      // A session endpoint (fal-price.ts HIDDEN) is listed by no one, the operator's price or not: it makes no job.
+      .filter(([id]) => !shown.has(id) && !falHidden(id) && (!needle || id.toLowerCase().includes(needle)))
       .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
       .map(([id, price_usd]) => ({ id, price_usd })));
     let page: FalCatalogPage;
