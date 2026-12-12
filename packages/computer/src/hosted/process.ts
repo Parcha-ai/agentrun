@@ -389,10 +389,16 @@ export async function openBridge(
 			// Its words are what came before.
 		}
 	})();
+	// The first write the bridge's stdin refused: the client reads only its words, so a vendor's rate limit there (a
+	// HostError marked rateLimited) is kept here for hello's failure to say.
+	let refused: unknown;
 	const sent = (bytes: Uint8Array, done: (error?: Error | null) => void) =>
 		proc.write(bytes).then(
 			() => done(),
-			(error: unknown) => done(error instanceof Error ? error : new Error(String(error))),
+			(error: unknown) => {
+				refused ??= error;
+				done(error instanceof Error ? error : new Error(String(error)));
+			},
 		);
 	const writable = new Writable({
 		write(chunk: Buffer, _encoding, done) {
@@ -417,6 +423,9 @@ export async function openBridge(
 		await close();
 		if (signal?.aborted) return fail("aborted", `hello to the daemon in ${name} was aborted`);
 		if (hello.error.code === "aborted") return fail("timeout", `the daemon in ${name} did not answer hello within ${seconds(helloMs)}`);
+		// A write the vendor's rate limit refused past its waits: that limit, its status and flag kept, never a daemon not
+		// listening yet (which would open another bridge, more calls under the same limit).
+		if (refused instanceof HostError && refused.rateLimited === true) return withStatusOf(fail(refused.code, `hello to the daemon in ${name} could not be written: ${refused.message}`), refused);
 		if (hello.error.code !== "gone") return hello;
 		// Its stderr may come a moment after its stdout ended.
 		await pause(20);

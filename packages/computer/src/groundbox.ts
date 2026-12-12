@@ -573,7 +573,9 @@ class GroundboxHost implements MachineHost {
 		let waited = 0;
 		for (let wait = REOPEN_MIN_MS; ; wait = Math.min(wait * 2, REOPEN_MAX_MS)) {
 			try {
-				await this.#connect(command, first, ctx);
+				// Each try, and its read of the sandbox, within what is left of the start's one bound.
+				const left = Math.max(1, ctx.timeoutMs - Math.max(Date.now() - since, waited));
+				await this.#connect(command, first, { ...ctx, timeoutMs: left });
 				return command;
 			} catch (error) {
 				const ms = wait + Math.max(0, this.#jitter?.(wait) ?? Math.floor(Math.random() * (wait / 4)));
@@ -764,8 +766,9 @@ class GroundboxHost implements MachineHost {
 			socket.close(first.type === "start" ? END : DROP);
 			const name = (error as { name?: unknown }).name;
 			if (error instanceof HostError || name === "AbortError" || name === "TimeoutError") throw error;
-			// The read waits out Groundbox's rate limit, as every read does: a 429 here is no answer about the sandbox.
-			const read = await this.#api.json("GET", this.#api.url(`/sandboxes/${encodeURIComponent(command.sandbox)}`), { retry: true, timeoutMs: ctx.timeoutMs }, ctx.signal);
+			// The read waits out Groundbox's rate limit: a 429 here is no answer about the sandbox. Only a 429 is sent again,
+			// within the try's bound; a read with no answer is not, so the try ends within what the start left it.
+			const read = await this.#api.json("GET", this.#api.url(`/sandboxes/${encodeURIComponent(command.sandbox)}`), { retry: (status) => status === 429, timeoutMs: ctx.timeoutMs }, ctx.signal);
 			if (!read.ok) throw new HostError(read.error.code, `${(error as Error).message}; ${read.error.message}`, read.error.status, read.error.rateLimited);
 			const status = (read.value as Sandbox | null)?.status;
 			const words = `${(error as Error).message}; Groundbox reads the sandbox as ${show(status)}`;

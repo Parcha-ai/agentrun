@@ -1276,3 +1276,49 @@ test("through the provider's create: a daemon upload Groundbox's rate limit keep
 	assert.ok(pauses.length >= 2 && pauses.every((ms) => ms === 24_000), String(pauses));
 	assert.ok(calls.some((call) => call.method === "DELETE"), "the sandbox the create made is deleted");
 });
+
+test("a daemon handshake whose stdin write the rate limit refused past its waits fails as that limit, its status and flag kept, never as a daemon not listening yet", async () => {
+	const { openBridge } = await import("../dist/hosted/process.js");
+	const { HostError } = await import("../dist/host.js");
+	// A bridge whose stdout stays open (a daemon that would answer) and whose stdin writes the vendor's rate limit refuses.
+	let release;
+	const open = new Promise((done) => (release = done));
+	const stream = async function* () {
+		await open;
+	};
+	const proc = { stdout: stream(), stderr: stream(), write: async () => { throw new HostError("limit", "POST /v1/sandboxes/sbx_1/exec answered 429 rate_limited: Too many requests; still refused after 3 tries", 429, true); }, end: async () => {}, wait: async () => 0, kill: async () => void release() };
+	const host = { descriptor: { id: "groundbox", label: "Groundbox" }, exec: async () => proc };
+	const opened = await openBridge(host, "sbx_1", { argv: ["computerd", "stdio"], name: "computer-1", version: "0", requestMs: 5_000, helloMs: 5_000 });
+	assert.equal(opened.ok, false);
+	assert.deepEqual([opened.error.code, opened.error.status, opened.error.rateLimited, opened.notListening], ["limit", 429, true, undefined], JSON.stringify(opened));
+	assert.match(opened.error.message, /hello to the daemon in computer-1 could not be written: .*429 rate_limited/);
+	// Any other refused write is a bridge with no daemon yet, as before: tried again.
+	let releaseOther;
+	const other = new Promise((done) => (releaseOther = done));
+	const ending = async function* () {
+		await other;
+	};
+	const plain = { stdout: ending(), stderr: ending(), write: async () => { releaseOther(); throw new Error("the process has ended"); }, end: async () => {}, wait: async () => 0, kill: async () => void releaseOther() };
+	const before = await openBridge({ descriptor: { id: "groundbox", label: "Groundbox" }, exec: async () => plain }, "sbx_1", { argv: ["computerd", "stdio"], name: "computer-1", version: "0", requestMs: 5_000, helloMs: 5_000 });
+	assert.deepEqual([before.ok, before.error.rateLimited, before.notListening], [false, undefined, true], JSON.stringify(before));
+});
+
+test("a command stream opened again after refused upgrades is given what is left of the start's bound, its sandbox read too, never the whole bound again", async (t) => {
+	const streams = fakeCommands();
+	t.after(streams.stopAll);
+	streams.refuse(true);
+	// The first read of the sandbox answers running after 1.5 s; the second never answers, so only its bound ends it.
+	let reads = 0;
+	const fetch = (url, init) => {
+		reads += 1;
+		if (reads === 1) return new Promise((done) => setTimeout(() => done(new Response(JSON.stringify(sandbox()), { status: 200 })), 1_500));
+		return new Promise((_, fail) => init.signal.addEventListener("abort", () => fail(init.signal.reason), { once: true }));
+	};
+	const { host } = hostOf(() => undefined, streams, { fetch, pause: async () => {}, jitter: () => 0 });
+	const began = Date.now();
+	await assert.rejects(host.exec(ID, ["true"], { timeoutMs: 5_000 }));
+	const took = Date.now() - began;
+	assert.equal(reads, 2);
+	// The second try had what the first left (about 3.5 s), not the whole 5 s again (which would end near 6.5 s).
+	assert.ok(took < 5_800, `ended within the start's bound and some slack: ${took} ms`);
+});
