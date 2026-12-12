@@ -6578,7 +6578,10 @@ count; `message` says it, e.g. "The answer was cut at the model's output limit (
 the text the model wrote before the cut, never with the note in it. `cut` is absent on every other run, never null; its
 `reason` is a closed set, `output_limit` alone today. An answer cut at the output the run's spend cap left still fails
 the run (`run_failed`, in the cap's words, with `details.reason` `cap_cut`, read from the answer's stop on every harness
-AgentRun caps: pi, Claude Agents, Codex, Goose and agy).
+AgentRun caps: pi, Claude Agents, Codex, Goose and agy). An answer the model's output limit cut before it wrote any text
+(all of its output went to its reasoning) is no answer: the run fails (`run_failed`, "the model stopped at its output
+limit before finishing its answer", `details.reason` `output_limit`, failure class `limit`), never completed with nothing
+to serve, and it is not asked to go on.
 
 Every completed run's `result` also has `artifact` (`x-agentrun-serve: "artifact/1"`): `{main, embeds, problem}`, the
 deliverable a console shows first. What names it travels with the agent, never a guess from a file's name:

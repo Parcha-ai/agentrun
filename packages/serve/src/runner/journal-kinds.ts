@@ -328,6 +328,11 @@ export interface TurnRecordData {
   /** "length" when its adapter's turn_end said the model's output limit cut the turn: kept here as well as on the turn's
    *  last model message, since a turn cut before it said anything has none. Absent otherwise. */
   readonly cut?: "length";
+  /** With `cut`: what the cut answer used, when its adapter's turn_end said, and the run's cap when the cap's output limit
+   *  made the cut (turn_end's capCut), kept here since a turn cut before it said anything has no model message to carry
+   *  them. Absent otherwise. */
+  readonly outputTokens?: number;
+  readonly capCut?: { readonly capUsd: number; readonly raiseToUsd: number };
 }
 
 export interface MessageData {

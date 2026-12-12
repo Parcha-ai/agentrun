@@ -60,7 +60,8 @@ import { journalEntries } from "./journal-reader.js";
 import { KINDS, PANE_TURN, toolCalls } from "./journal-kinds.js";
 import { failureOf } from "./failure-of.js";
 import { GENERATION_WAIT_MS, openRouterGenerationCost } from "./openrouter-generation.js";
-import { endedBy, stopEnd, type Claim, type Command, type CommandOutcome, type LoopFactory, type StopReason } from "./loop-contract.js";
+import { endedBy, stopEnd, type Claim, type Command, type CommandOutcome, type LoopFactory } from "./loop-contract.js";
+import { LoopStop } from "./loop/loop-stop.js";
 import { runCostOf } from "./metrics.js";
 import { TOOL_PLANE_ENV } from "../tool-plane.js";
 import { bookedIn, type Ledger, type PaidBooking } from "../paid-calls.js";
@@ -147,9 +148,8 @@ async function paneWorkspace(store: PaneHost["store"], runId: string): Promise<{
 export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
   return (deps) => {
     const redact = mustHold(deps.redact, "A pane");
-    let stopped: StopReason | undefined;
+    const stop = new LoopStop("latest");
     let wake: (() => void) | undefined;
-    let settled: Promise<unknown> | undefined;
     const idleMs = host.paneTimes?.idleMs ?? PANE_IDLE_MS;
     const mirrorMs = host.paneTimes?.mirrorMs ?? MIRROR_MS;
     // A raise of the run's cap, taken by the claim once it has read the run's records (raiseOn); before that, left for it.
@@ -160,8 +160,9 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
         return { refused: paneMessageRefusal(launch.pane) };
       },
       stop: async (reason) => {
-        stopped = reason;
+        stop.move({ type: "stop", reason });
         wake?.();
+        const { settled } = stop.snapshot;
         await settled?.catch(() => undefined);
       },
       start(claim) {
@@ -197,7 +198,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
           // Entries of `kind`, each of `datas`, in one commit (commitEntries).
           const appendAll = (kind: string, datas: readonly unknown[], patch?: RunPatch, take?: number) => commitEntries(datas.map((data) => ({ kind, data })), patch, take);
           const append = (kind: string, data: unknown, patch?: RunPatch, take?: number) => appendAll(kind, [data], patch, take);
-          const interrupted = () => deps.signal.aborted || stopped?.kind === "claim-lost" || stopped?.kind === "shutdown";
+          const interrupted = () => deps.signal.aborted || stop.snapshot.reason?.kind === "claim-lost" || stop.snapshot.reason?.kind === "shutdown";
           const previous = await journalEntries(journal, ctx);
           if (previous.some((e) => e.kind === KINDS.end)) return { state: "ended" as const };
           // A stop or a cancel that woke a parked pane ends it here, before a session (and the sandbox its eager connection
@@ -255,7 +256,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
           // claim drops them at once, since another runner may hold the run now.
           const held = new AbortController();
           const drop = () => held.abort(deps.signal.reason);
-          const cut = () => void (stopped?.kind !== "shutdown" && drop());
+          const cut = () => void (stop.snapshot.reason?.kind !== "shutdown" && drop());
           deps.signal.addEventListener("abort", cut, { once: true });
           if (deps.signal.aborted) cut();
           const holds = new SpecHolds();
@@ -278,7 +279,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
           // growth (what Codex wrote as it stopped) is mirrored under it then, bounded, before the home is deleted, so the
           // next claim restores the thread whole. A lost claim writes nothing more.
           const lastMirror = async (drained: boolean) => {
-            if (stopped?.kind !== "shutdown" || !mirror) return;
+            if (stop.snapshot.reason?.kind !== "shutdown" || !mirror) return;
             writeCtx = withAbortSignal(AbortSignal.timeout(LAST_MIRROR_MS), BACKGROUND_CONTEXT);
             await mirror(drained).catch((error: unknown) => host.log?.(`pane ${claim.runId}: its threads' last growth could not be mirrored at the runner's stop: ${(error as Error)?.message ?? error}`));
           };
@@ -439,7 +440,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                   if (liveBox === box) liveBox = undefined;
                   const going = release();
                   boxGoing = going.catch(() => undefined);
-                  if (stopped?.kind !== "command") return going;
+                  if (stop.snapshot.reason?.kind !== "command") return going;
                   going.catch((error: unknown) => host.log?.(`pane ${claim.runId}: the sandbox's release failed: ${(error as Error)?.message ?? String(error)}`));
                   return Promise.resolve();
                 },
@@ -943,7 +944,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               sessionEnd = why;
               wake?.();
             });
-            while (!stopped && !deps.signal.aborted && sessionEnd === undefined) {
+            while (!stop.snapshot.reason && !deps.signal.aborted && sessionEnd === undefined) {
               // One wait per tick: its abort listener goes with it, whether the timer, a wake or the abort ends it, so a
               // long-lived pane holds one at a time.
               await new Promise<void>((resolve) => {
@@ -964,6 +965,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // told why: a person's stop ends the run, anything else leaves it to attach to again.
             // Its turn is told no more: the session's end, parked or stopped, is the run's state now.
             quietTurn();
+            const { reason: stopped } = stop.snapshot;
             await session.stop(stopped?.kind === "command" ? RUN_ENDED : SESSION_GONE);
             session = undefined;
             if (interrupted()) return (await lastMirror(true), { state: "interrupted" as const });
@@ -972,7 +974,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // the CLI's end heard first. Handed back as a run whose process is gone then is (runner.ts closesUnder), its
             // files mirrored first, for the next claim to resume; never failed for the machine's stop. A person's stop wins,
             // one that lands in that wait too (closesUnder answers no): the pane ends stopped below.
-            if (sessionEnd !== undefined && !stopped && (await deps.closesUnder?.())) {
+            if (sessionEnd !== undefined && !stop.snapshot.reason && (await deps.closesUnder?.())) {
               await mirror(true).catch((error: unknown) => host.log?.(`pane ${claim.runId}: its session files could not be mirrored at the runner's stop: ${(error as Error)?.message ?? error}`));
               return { state: "interrupted" as const };
             }
@@ -980,7 +982,8 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             await settleStopped();
             await settlePaid();
             const patch = { costUsd: spend() };
-            if (stopped?.kind === "command") {
+            if (stop.snapshot.reason?.kind === "command") {
+              const { reason: stopped } = stop.snapshot;
               const end = paneEnd(stopped.cancel);
               await append(KINDS.end, end, { ...end, ...patch }, stopped.commandId);
               return { state: "stopped" as const };
@@ -1004,7 +1007,8 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             await settleStopped().catch(() => undefined);
             await settlePaid().catch(() => undefined);
             const message = redact(error instanceof Error ? error.message : String(error));
-            if (stopped?.kind === "command") {
+            if (stop.snapshot.reason?.kind === "command") {
+              const { reason: stopped } = stop.snapshot;
               const end = paneEnd(stopped.cancel);
               await append(KINDS.end, end, { ...end, costUsd: spend() }, stopped.commandId);
               return { state: "stopped" as const };
@@ -1037,7 +1041,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
           }
         };
         const running = work();
-        settled = running;
+        stop.move({ type: "attach", settled: running });
         return running;
       },
     };
