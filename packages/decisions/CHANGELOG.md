@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+## 0.1.0-beta.588 (2026-12-11)
+
+- Internal restructuring of the Web hold handoff, workflow call-effect settlement, connector edits, Decisions provider retries and source authority access, with no change in behaviour. <!-- changes/internal-restructuring-no-behaviour-change.md -->
+
+## 0.1.0-beta.432 (2026-12-08)
+
+- The Anthropic decision provider reads which Claude models refuse a temperature and take an effort from pi-ai's catalog (`compat.supportsTemperature`, `compat.forceAdaptiveThinking`) when `@earendil-works/pi-ai` is installed. A Claude model that pi-ai lists but the family rules don't name now gets the right request: no temperature where the catalog says it refuses one, and an effort where the catalog says it takes one. Before, it got temperature 0 and no effort until the rules were updated by hand. The family rules still answer for every id. A refusal or an effort from either source stands, because the catalog lacks Fable's temperature refusal and Opus 4.5's effort. `claudeFacts(model)` returns what the catalog says. `temperatureFor` and `takesEffort` take those facts as an optional second argument. pi-ai is an optional peer: without it, the family rules alone answer, as before. <!-- changes/claude-catalog-facts.md -->
+
+## 0.1.0-beta.245 (2026-12-04)
+
+- `openrouterProvider` now lists the Decisions models in OpenRouter's public catalog. `listedModels()` returns the ids from the last successful read and never waits or sends a request; before a read succeeds it returns undefined. `readCatalog()` starts that read, or joins the one in progress, and returns the ids, or null when the catalog can't be read. Listing and `priceOf` share one read, so listing a model and pricing it cost a single catalog request. <!-- changes/decisions-openrouter-listed-models.md -->
+
 ## 0.1.0-beta.60 (2026-11-26)
 
 - OpenRouter, Anthropic and Parallel now map a 402 (the account is out of credit) to `payment_required`, as Jev does. It was `http`. A workflow decision on an out-of-credit account is now booked at $0, and serve's run cost says $0, where it booked the hold. <!-- changes/decisions-payment-required.md -->
