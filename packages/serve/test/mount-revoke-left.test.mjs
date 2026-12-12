@@ -161,3 +161,109 @@ test("a row that is no left remove is removed, and nothing is asked of Archil fo
   const { failed } = await sweepMountRevokes({ settings, revoke: async (runId) => void asked.push(runId), deleteMs: 1_000, start: {} });
   assert.deepEqual([failed, asked, settings.rows.size], [[], [], 0]);
 });
+
+test("one deadline cuts a hanging run row and the next pass reaches the extra disk before wrapping", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const settings = memorySettings();
+  await leaveMountRevoke(settings, "run-1", row(2));
+  await leaveMountRevoke(settings, "run-1", { ...row(3), disk: "disk-2" });
+  const start = {};
+  const calls = [];
+  const first = Promise.withResolvers();
+  const revoke = async (run, left, signal) => {
+    calls.push([run, left.disk, start.after]);
+    if (calls.length === 1) {
+      first.resolve(signal);
+      await new Promise(() => {});
+    }
+  };
+  const pass = () => sweepMountRevokes({ settings, start, revoke, deleteMs: 100 });
+  const pending = pass();
+  const signal = await first.promise;
+  t.mock.timers.tick(100);
+  const { failed } = await pending;
+  assert.equal(signal.aborted, true);
+  assert.match(failed[1], /1 more .*not asked/);
+  const legacy = ["run-1", "disk-1", "archil_revoke:run-1"];
+  assert.deepEqual(calls, [legacy]);
+  assert.equal(settings.rows.size, 2);
+  assert.deepEqual(await pass(), { failed: [] });
+  assert.deepEqual(calls, [legacy, ["run-1", "disk-2", 'archil_revoke_disk:["run-1","disk-2"]'], legacy]);
+  assert.equal(settings.rows.size, 0);
+});
+
+test("an extra disk coalesces only its own epochs and gets its own three comparisons", async () => {
+  const settings = memorySettings();
+  const run = "run-1";
+  const disk = "disk-2";
+  const key = 'archil_revoke_disk:["run-1","disk-2"]';
+  await leaveMountRevoke(settings, run, row(9));
+  const extra = { ...row(4), disk };
+  await leaveMountRevoke(settings, run, extra);
+  await leaveMountRevoke(settings, run, { ...row(3), disk });
+  await leaveMountRevoke(settings, run, { ...row(4, 2_000), disk });
+  assert.deepEqual(await settings.get(key), { run, ...extra });
+  const attempts = [];
+  const changing = {
+    ...settings,
+    async replaceIf(at, was, value) {
+      attempts.push([at, was, value]);
+      await settings.put(at, { ...was, until: was.until + 1 });
+      return false;
+    },
+  };
+  const next = { ...row(5), disk };
+  await assert.rejects(leaveMountRevoke(changing, run, next), /its row kept changing/);
+  assert.deepEqual(attempts, [1_000, 1_001, 1_002].map((until) => [key, { run, ...extra, until }, { run, ...next }]));
+  assert.deepEqual(await settings.get(mountRevokeKeyOf(run)), row(9));
+});
+
+test("colons in run and disk names cannot alias two extra rows", async () => {
+  const settings = memorySettings();
+  for (const [run, disk] of [["a:b", "c"], ["a", "b:c"]]) {
+    await leaveMountRevoke(settings, run, row(2));
+    await leaveMountRevoke(settings, run, { ...row(2), disk });
+  }
+  const calls = [];
+  const revoke = async (run, left) => { calls.push([run, left.disk]); };
+  assert.deepEqual(await sweepMountRevokes({ settings, start: {}, revoke }), { failed: [] });
+  assert.deepEqual(calls, [["a", "disk-1"], ["a:b", "disk-1"], ["a", "b:c"], ["a:b", "c"]]);
+  assert.equal(settings.rows.size, 0);
+});
+
+test("a late extra-disk reply leaves its successor even when the run row is still failing", async () => {
+  const settings = memorySettings();
+  const run = "work";
+  const first = row(8);
+  const extra = { ...row(3), disk: "disk-2" };
+  const next = { ...extra, epoch: 4 };
+  await leaveMountRevoke(settings, run, first);
+  await leaveMountRevoke(settings, run, extra);
+  const calls = [];
+  const revoke = async (id, left) => {
+    calls.push([id, left]);
+    if (left.disk === first.disk) throw new Error("offline");
+    if (left.epoch === 3) await leaveMountRevoke(settings, run, next);
+  };
+  const start = {};
+  for (let i = 0; i < 2; i += 1) {
+    const { failed } = await sweepMountRevokes({ settings, start, revoke });
+    assert.deepEqual(failed, ["the Archil mount credential of run work: offline"]);
+  }
+  assert.deepEqual(calls, [[run, first], [run, extra], [run, first], [run, next]]);
+  assert.deepEqual([...settings.rows], [["archil_revoke:work", first]]);
+});
+
+test("an extra row with a missing or mismatched owner cannot revoke another run's mount", async () => {
+  const settings = memorySettings();
+  const first = row(2);
+  const key = 'archil_revoke_disk:["work","disk-1"]';
+  const calls = [];
+  const revoke = async (run, left) => { calls.push([run, left]); };
+  for (const value of [first, { run: "other", ...first }, { run: "work", ...first, disk: "disk-2" }]) {
+    await settings.put(key, value);
+    assert.deepEqual(await sweepMountRevokes({ settings, start: {}, revoke }), { failed: [] });
+    assert.equal(await settings.get(key), undefined);
+  }
+  assert.deepEqual(calls, []);
+});
