@@ -1,7 +1,7 @@
 // What the image's build sees: the repository's .dockerignore over a context with a file of every kind, copied by
 // BuildKit as a Dockerfile's COPY copies it. A secret (.env, .env.*, .npmrc) stays out wherever it is, and so do
-// installed dependencies, build output and the packages' and scripts' test files. Skipped where Docker's buildx is
-// missing. And what the image is built from, in stages cut so an edit rebuilds only the stages that read what it changed.
+// installed dependencies, build output and the packages' and scripts' test files. Only this check needs live Docker.
+// The remaining tests read the build stages without calling Docker.
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { copyFile, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
@@ -12,9 +12,13 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { scratch } from "./support.mjs";
 
 const ROOT = fileURLToPath(new URL("../../../", import.meta.url));
-const buildx = spawnSync("docker", ["buildx", "version"], { stdio: "ignore" }).status === 0;
+const LIVE = process.env.AGENTRUN_COMPUTER_LIVE_DOCKER === "1";
 
-test("the image's build context holds the workspace and the console's sources, and never a .env, an .npmrc, node_modules, dist or a test file of a package's test folder or of the scripts", { skip: !buildx && "docker buildx is not installed", timeout: 120_000 }, async (t) => {
+test("the image's build context holds the workspace and the console's sources, and never a .env, an .npmrc, node_modules, dist or a test file of a package's test folder or of the scripts", {
+  skip: LIVE ? false : "set AGENTRUN_COMPUTER_LIVE_DOCKER=1 to run on real Docker",
+  timeout: 120_000,
+}, async (t) => {
+  if (spawnSync("docker", ["buildx", "version"], { stdio: "ignore" }).status !== 0) return t.skip("docker buildx is not installed");
   const dir = await scratch(t);
   const context = join(dir, "context");
   const kept = ["connector/LICENSE", "connector/NOTICE", "connector/PROVENANCE.md", "connector/src/agentrun_connector/remote.py", "connector/src/agentrun_connector/secret_shapes.json", "package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", "tsconfig.base.json", "packages/serve/src/server.ts", "packages/serve/docker/Dockerfile", "packages/serve/scripts/dial-conformance.mjs", "packages/serve/docker/build-inputs.mjs", "packages/serve/test/fixtures/run-export/golden.json", "packages/serve/test/support.mjs", "packages/computer/test-fixture-free.ts", "scripts/build-workspaces.mjs", "scripts/test-helpers.mjs", "apps/console/package.json", "apps/console/pnpm-lock.yaml", "apps/console/pnpm-workspace.yaml", "apps/console/index.html", "apps/console/src/main.tsx",
