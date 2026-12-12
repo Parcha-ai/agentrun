@@ -85,6 +85,7 @@ import { type Left, leaveComputer, takeLeft } from "./computer-left.js";
 import { type BrowserHolds, type ClaimBrowser, type ClaimSide, type ComputerSetting, type ComputerSettingKind, type ComputerSize, type KindCapabilities, type KindRegistry, type LaunchedComputer, type LazyStart, type ProviderEntry, providerKeys, pushUnanswered, registryHere, resolveComputer, runShellOf, type ShellPlace, type UnheldOptions, type UnheldSession } from "./resolve-computer.js";
 import { computerDenied } from "../tool-gate.js";
 import { type RunToolSettings, withRunToolSettings } from "../run-tool-settings.js";
+import { ClaimRelease, type Reservation } from "./claim-release.js";
 import { loadToolSettings } from "../tool-plane.js";
 import { computerDeniedWords, computerStillOffWords } from "../refusal-words.js";
 import type { LazySandbox, RunComputer, RunHold } from "./run-tools.js";
@@ -2316,16 +2317,16 @@ export async function computerForClaim(
     hold = (ports) => heldHands(ports as never, theHold);
     held = { kind: computer.kind, hold: theHold };
   }
-  let released: Promise<void> | undefined;
-  /** The park's row, once written (keepRow, or park() itself): its row as written and this process's clock when its end
-   *  was stamped; undefined when the park keeps nothing. */
-  let keeping: Promise<{ readonly row: Kept; readonly stamped: number } | undefined> | undefined;
+  // Keep the work with its caller. Release can join a pending reservation, and
+  // a caller arriving after a leave or park has published its close joins that
+  // same promise, including a failure.
+  const closing = new ClaimRelease();
   const release = (why: ViewEnd = "released"): Promise<void> =>
-    (released ??= (async () => {
+    closing.release(async () => {
       // A row written for a park that never followed (the run's timeline refused its keep line: a lost claim) is taken
       // off, only while it reads as written: its machine goes here, and a row naming this live runner would keep a later
       // claim's park from keeping anything (keepKept).
-      const reserved = await keeping?.catch(() => undefined);
+      const reserved = await closing.reserved();
       if (reserved && store.settings) await dropKept(store.settings, launch.runId, reserved.row).catch(() => false);
       await Promise.all(recordings.map((one) => one.stop(typeof why === "object" ? "parked" : why)));
       await Promise.resolve(view?.close(why)).catch(() => undefined);
@@ -2340,7 +2341,7 @@ export async function computerForClaim(
         // time waits on an upload; the claim's release still does, so the runner never goes before they are there.
         await Promise.all(recordings.map((one) => one.kept()));
       }
-    })());
+    });
   // A park keeps the desktop, phone or sandbox this claim made or took back, while the claim still holds it (park(): one its
   // release already let go is not). A sandbox made at the run's first call of it is keepable once made: before, a park
   // keeps nothing, and the run's next claim starts its sandbox at its first call again.
@@ -2354,10 +2355,10 @@ export async function computerForClaim(
    *  Every write is under this claim (keepKept's claim, the store's fence): one that lost the run by now (its lease ran
    *  out, another claim may have parked and kept since) writes and marks nothing. No clock read, no row, a row this park
    *  may not write over, or a claim fenced: undefined, and the park keeps nothing. */
-  const keepRow = (): Promise<{ readonly row: Kept; readonly stamped: number } | undefined> =>
-    (keeping ??= (async () => {
-      const keeps = keepsNow();
-      if (!keeps || !settings || released) return undefined;
+  const keepRow = (): Promise<Reservation | undefined> =>
+    closing.reserve(async () => {
+      const keeps = closing.available(keepsNow());
+      if (!keeps || !settings) return undefined;
       if (started.sync && !(await started.sync()).ok) return undefined;
       try {
         const at = await storeClock();
@@ -2370,7 +2371,7 @@ export async function computerForClaim(
       } catch {
         return undefined;
       }
-    })());
+    });
   // The run's journal told of the computer this claim made or took back (a lazy sandbox's, once made).
   if (outcome.ownKind) await deps.onMade?.(outcome.ownKind);
   const keepsKind = keepsNow()?.kind ?? (lazy && computer && store.settings ? "sandbox" : undefined);
@@ -2411,16 +2412,16 @@ export async function computerForClaim(
     },
     async leave(): Promise<boolean> {
       const holder = launch.holder;
-      const keeps = keepsNow();
-      if (!keeps || !holder || released) {
+      const keeps = closing.available(keepsNow());
+      if (!keeps || !holder) {
         await release();
         return false;
       }
       const ref = keeps.computer.ref;
       const disk = resolved.folder === "archil" ? keeps.disk ?? deps.mountDisk?.() : undefined;
-      released = (async () => {
+      const close = closing.publish((async () => {
         // A park row written ahead of a park that never followed (keepRow) is taken off, as the release does.
-        const reserved = await keeping?.catch(() => undefined);
+        const reserved = await closing.reserved();
         if (reserved && settings) await dropKept(settings, launch.runId, reserved.row).catch(() => false);
         await writes.kept(keeps.entry, ref.id);
         await Promise.all(recordings.map((one) => one.stop("released")));
@@ -2430,8 +2431,8 @@ export async function computerForClaim(
         await meter?.stopAll();
         // Its recordings' files on the run's disk before the claim lets its disk go, as the release waits for them.
         await Promise.all(recordings.map((one) => one.kept()));
-      })();
-      await released;
+      })());
+      await close;
       // Its delete, its interval's end and its mount credential's remove, where no claim takes it back.
       const drop = async (): Promise<void> => {
         try {
@@ -2448,8 +2449,8 @@ export async function computerForClaim(
       // delta that did not land, no clock read, a row this park may not write over): nothing to find it by, so it goes as
       // at the run's end.
       const kept = await keepRow();
-      const keeps = keepsNow();
-      if (!kept || !keeps || !settings || released) {
+      const keeps = closing.available(keepsNow());
+      if (!kept || !keeps || !settings) {
         await release();
         return false;
       }
@@ -2462,7 +2463,7 @@ export async function computerForClaim(
       // kept, never that it ended; the hold with it; the machine and its mount stay. A provider that parks by pause
       // (capabilities.parks) pauses it then (release stop): its memory, processes and mount kept, no compute while the
       // run waits, and the resume's attach runs it again. A pause that fails leaves it running, kept as any other is.
-      released = (async () => {
+      const close = closing.publish((async () => {
         // The recording pauses: the claim that resumes the run goes on in a new file.
         await Promise.all(recordings.map((one) => one.stop("parked")));
         // The viewer counts down on this process's clock, so it is told the end on it.
@@ -2475,8 +2476,8 @@ export async function computerForClaim(
           const paused = await keeps.provider.release(ref, "stop").catch((error: unknown) => ({ ok: false as const, error: { message: error instanceof Error ? error.message : String(error) } }));
           if (!paused.ok) (deps.log ?? stderrLog)(`the ${keeps.kind} kept for run ${launch.runId} was left running, as its pause failed: ${paused.error.message}`);
         }
-      })();
-      await released;
+      })());
+      await close;
       // Its end at its time, by this process (KEEP_MS after the stamp, counted on its own clock, so the store's clock
       // being off from it changes nothing); the janitor's (computer-kept.ts sweepKept) whatever becomes of it. Either
       // deletes it, a synced folder with no read-back. A delete or a mount revoke that fails leaves the row ending, said
