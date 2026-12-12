@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { Harness } from "@earendil-works/pi-durable";
+import { valueOf } from "../dist/computer-exec.js";
+import { waitForExit } from "../dist/computers-held.js";
 import { claimSeam, mcpClient, tableNow } from "./computers-held-fixture.mjs";
-import { scratch, serve } from "./support.mjs";
+import { until } from "./runner-support.mjs";
+import { scratch, secretWritePath, serve } from "./support.mjs";
 import { ofType, PRIVATE_OK, receiver, settled, verifies } from "./webhook-support.mjs";
 
 test("a background command's exit reaches the signed webhook without a poll, once even when its end is read again on release", async (t) => {
@@ -77,4 +81,87 @@ test("a lifetime cap sends the runner's process exit and release, with no usage 
   const messages = (type) => ofType(hook.got, type).map(({ body }) => JSON.parse(body).data);
   assert.deepEqual(messages("computer.released"), [{ id, provider, ended_by: "cap" }]);
   assert.deepEqual(messages("computer.process_exited"), [{ id, process_id: "p1", exit_code: null, signal: "KILL", ended_by: "cap" }]);
+});
+
+secretWritePath(["DELETE"], /^\/settings\/webhook$/);
+
+async function watchingDesktop(t) {
+  const hook = await receiver(t);
+  const seam = claimSeam(await scratch(t));
+  const { api } = await serve(t, { ...PRIVATE_OK, mcpRouteTable: tableNow(), computerForClaim: seam.computerForClaim });
+  const { id } = (await api("POST", "/computers/held", { kind: "desktop" })).body;
+  const path = `/computers/held/${id}`;
+  const box = seam.boxes[0];
+  let starts = 0;
+  box.overrides["process.start"] = () => ({ id: `p${++starts}`, pid: starts });
+  const enable = () => api("PUT", "/settings/webhook", { url: hook.url });
+  const exec = async () => assert.equal((await api("POST", `${path}/exec`, { argv: ["make"] })).status, 200);
+  const exit = (pid) => until(() => ofType(hook.got, "computer.process_exited").some(({ body }) => JSON.parse(body).data.process_id === pid), `exit for ${pid} while held`);
+  return { api, path, box, enable, exec, exit };
+}
+
+test("enabling and re-enabling the webhook follows commands started while it was off", async (t) => {
+  const { api, enable, exec, exit } = await watchingDesktop(t);
+  await exec();
+  await enable();
+  await exit("p1");
+  assert.equal((await api("DELETE", "/settings/webhook")).status, 204);
+  await exec();
+  await enable();
+  await exit("p2");
+});
+
+test("the exit watcher retries a failed connection after a delay while the computer stays up", async (t) => {
+  const { box, enable, exec, exit } = await watchingDesktop(t);
+  await enable();
+  box.overrides["process.wait"] = { result: { ok: false, error: { code: "gone", message: "connection closed" } } };
+  const start = Date.now();
+  await exec();
+  await until(() => box.methods().includes("process.wait"), "first wait");
+  delete box.overrides["process.wait"];
+  await exit("p1");
+  assert.ok(Date.now() - start >= 500);
+  assert.equal(box.methods().filter((method) => method === "process.wait").length, 2);
+});
+
+test("a permanent refusal, a release or a disabled webhook stops exit retries", async () => {
+  const run = { run_id: "held", labels: {} };
+  for (const stop of ["not_found", "release", "disabled"]) {
+    const deps = { walks: { get: async () => ({ releasing: stop === "release" }) }, runOver: async () => false };
+    let calls = 0;
+    const wait = waitForExit(deps, run, "p1", async (method) => {
+      assert.equal(++calls, 1);
+      return valueOf(method, { ok: false, error: { code: stop === "not_found" ? stop : "timeout" } });
+    }, () => !calls || stop !== "disabled");
+    if (stop === "not_found") await assert.rejects(wait, /not_found/);
+    else assert.equal(await wait, undefined);
+  }
+});
+
+test("a failed watch write keeps its answer for the next channel commit without repeating the wait", async (t) => {
+  const open = Harness.open;
+  let writes = 0;
+  t.mock.method(Harness, "open", async (...args) => {
+    const harness = await open(...args);
+    const commit = harness.commit.bind(harness);
+    t.mock.method(harness, "commit", (change, context) => commit((tx) => change(new Proxy(tx, {
+      get(target, key) {
+        const method = Reflect.get(target, key, target);
+        if (key !== "appendEntry") return typeof method === "function" ? method.bind(target) : method;
+        return (conversation, entry) => {
+          if (entry.kind === "computer.process_watch" && ++writes === 1) throw new Error("write failed");
+          return method.call(target, conversation, entry);
+        };
+      },
+    })), context));
+    return harness;
+  });
+  const { api, path, box, enable, exec, exit } = await watchingDesktop(t);
+  await enable();
+  await exec();
+  await until(() => writes === 1, "failed watch write");
+  await api("POST", `${path}/call`, { method: "ping" });
+  await exit("p1");
+  assert.equal(writes, 2);
+  assert.equal(box.methods().filter((method) => method === "process.wait").length, 1);
 });
