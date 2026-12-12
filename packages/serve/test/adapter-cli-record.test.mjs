@@ -683,12 +683,70 @@ test("a CLI turn its output limit cut with no text (turn_end stopReason length) 
   }, "the run ended and released", 10_000);
   assert.deepEqual(sent, ["Say hello."], "never asked to go on");
   assert.equal(row.state, "failed", JSON.stringify(row));
-  assert.equal(row.summary, "the model stopped at its output limit before finishing its answer", JSON.stringify(row));
+  assert.equal(row.summary, "the model stopped at its output limit (1024 tokens) before finishing its answer", JSON.stringify(row));
   const { entries } = await journalRecords(opened.server.journal({ runId: "run-1", runner: "reader", epoch: row.epoch, until: 0, from: row.state }), BACKGROUND_CONTEXT);
   assert.equal(entries.findLast((entry) => entry.kind === KINDS.turnEnd)?.data?.cut, "length", "the turn's end keeps the cut");
   const { view } = await runViewOverStore(opened.server, "run-1", { origin: "", serverSecrets: () => [], sealKey: undefined });
   // As a reader sees it: failed at the model's own output limit, never completed with nothing to serve.
   assert.deepEqual({ status: view.status, final_answer: view.result?.final_answer ?? null, code: view.error?.code, reason: view.error?.details?.reason, stopped_for: view.stopped_for }, { status: "failed", final_answer: null, code: "run_failed", reason: "output_limit", stopped_for: null }, JSON.stringify(view.error));
+});
+
+test("a CLI turn its cap's output limit cut with no text (turn_end capCut) fails at the cap, never blamed on the model's own limit", async (t) => {
+  const opened = await stores({ runners: 1 });
+  await queue(opened.server, "run-1");
+  const sent = [];
+  const adapter = {
+    id: "stand-in-cli",
+    capabilities: () => ({}),
+    check: () => [],
+    async open(_spec, io) {
+      let state = "new";
+      let turn;
+      return {
+        get state() { return state; },
+        async send(text) {
+          sent.push(text);
+          state = "idle";
+          // The run's cap left the model too little output: it spent it on reasoning and was cut there, with no text.
+          turn = (async () => {
+            io.onEvent({ type: "turn_end", status: "completed", stopReason: "length", outputTokens: 1024, capCut: { capUsd: 0.5, raiseToUsd: 0.75 } });
+            return { status: "completed" };
+          })();
+        },
+        async recover() {},
+        async settleOpenTurn() { state = "idle"; },
+        turnEnd: () => turn,
+        async interrupt() {},
+        async close() {},
+      };
+    },
+  };
+  const createLoop = createAdapterLoop(() => ({
+    adapter,
+    session: { key: "root", label: "root", system: [], tools: [], context: "fresh" },
+    input: "Say hello.",
+    runCap: { capUsd: () => undefined, modelOf: () => undefined },
+    record: "loop",
+    hooks: quiet,
+    gate: () => "allow",
+  }));
+  const runner = startRunner({ store: observed(opened.runners[0], recorder()), createLoop, name: "runner-a", ...STEADY });
+  t.after(async () => {
+    await runner.close();
+    await release(opened);
+  });
+  const row = await until(async () => {
+    const now = await opened.server.runs.get("run-1");
+    return ["ended", "failed"].includes(now.state) && now.runner === null && now;
+  }, "the run ended and released", 10_000);
+  assert.deepEqual(sent, ["Say hello."], "never asked to go on");
+  assert.equal(row.state, "failed", JSON.stringify(row));
+  assert.equal(row.summary, "the run's $0.50 cap stopped the model at 1024 tokens before it finished its answer: raise the cap to at least $0.75 to let it finish", JSON.stringify(row));
+  const { entries } = await journalRecords(opened.server.journal({ runId: "run-1", runner: "reader", epoch: row.epoch, until: 0, from: row.state }), BACKGROUND_CONTEXT);
+  assert.deepEqual(entries.findLast((entry) => entry.kind === KINDS.turnEnd)?.data?.capCut, { capUsd: 0.5, raiseToUsd: 0.75 }, "the turn's end keeps the cap's cut");
+  const { view } = await runViewOverStore(opened.server, "run-1", { origin: "", serverSecrets: () => [], sealKey: undefined });
+  // As a reader sees it: failed at the cap (cap_cut), which a larger cap lets finish, never the model's own limit.
+  assert.deepEqual({ status: view.status, final_answer: view.result?.final_answer ?? null, code: view.error?.code, reason: view.error?.details?.reason, stopped_for: view.stopped_for }, { status: "failed", final_answer: null, code: "run_failed", reason: "cap_cut", stopped_for: null }, JSON.stringify(view.error));
 });
 
 test("a continue whose turn ended with no answer, its runner lost before the run's end, is never sent again: the next claim fails the run with no answer", async (t) => {

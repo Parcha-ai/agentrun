@@ -358,20 +358,24 @@ export function saidNothing(entries: readonly EntryRecord[], cli: boolean): bool
   return Array.isArray(content) && !content.some((block) => block?.type === "toolCall" || (block?.type === "text" && typeof block.text === "string" && block.text.trim() !== ""));
 }
 
-/** Whether the turn the run would end on was cut at the model's output limit before the model wrote any text: all of its
- *  output went to thinking, or to a call the cut left unfinished. Such a cut is no answer to end on. On pi, its newest
- *  assistant message stopped at its length (stop reason "length") with no text; on a CLI's record (`cli`), its newest turn
- *  ended on the record with the cut (TurnRecordData.cut), which its end keeps even when the turn said nothing, and holds no
- *  model message with text. */
-export function cutBlank(entries: readonly EntryRecord[], cli: boolean): boolean {
+/** The cut of the turn the run would end on when that turn was cut at an output limit before the model wrote any text (all
+ *  of its output went to thinking, or to a call the cut left unfinished): such a cut is no answer to end on. On pi, its
+ *  newest assistant message stopped at its length (stop reason "length") with no text; on a CLI's record (`cli`), its
+ *  newest turn ended on the record with the cut (TurnRecordData.cut), which its end keeps even when the turn said nothing,
+ *  with the cut's output and the cap whose output limit made it (`cap`), and holds no model message with text. Undefined
+ *  for any other turn. pi's cap cut is read by cutOf from its answer's request, as for a cut answer with text. */
+export function cutBlank(entries: readonly EntryRecord[], cli: boolean): AnswerCut | undefined {
   if (cli) {
     const turn = entries.slice(entries.findLastIndex((entry) => entry.kind === KINDS.turnStart) + 1);
-    const ended = turn.find((entry) => entry.kind === KINDS.turnEnd);
-    if ((ended?.data as TurnRecordData | undefined)?.cut !== "length") return false;
-    return !turn.some((entry) => entry.kind === KINDS.message && (entry.data as { role?: unknown } | undefined)?.role === "model" && String((entry.data as { text?: unknown }).text ?? "").trim() !== "");
+    const ended = turn.find((entry) => entry.kind === KINDS.turnEnd)?.data as TurnRecordData | undefined;
+    if (ended?.cut !== "length") return undefined;
+    if (turn.some((entry) => entry.kind === KINDS.message && (entry.data as { role?: unknown } | undefined)?.role === "model" && String((entry.data as { text?: unknown }).text ?? "").trim() !== "")) return undefined;
+    const tokens = ended.outputTokens !== undefined ? { outputTokens: ended.outputTokens } : {};
+    return capCutOf(ended.capCut, tokens) ?? { by: "limit", ...tokens };
   }
-  const message = (entries.findLast((entry) => entry.kind === "pi.assistant") as { model?: { stopReason?: string }[] } | undefined)?.model?.[0];
-  return message?.stopReason === PI_STOP.length && lastAnswerText(entries).trim() === "";
+  const message = (entries.findLast((entry) => entry.kind === "pi.assistant") as { model?: { stopReason?: string; usage?: { output?: number } }[] } | undefined)?.model?.[0];
+  if (message?.stopReason !== PI_STOP.length || lastAnswerText(entries).trim() !== "") return undefined;
+  return { by: "limit", ...(message.usage?.output !== undefined ? { outputTokens: message.usage.output } : {}) };
 }
 
 /** A tool result pi wrote for a call it cut off at its restart limit, as its message, if any. */
