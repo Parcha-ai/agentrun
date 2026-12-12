@@ -462,7 +462,7 @@ test("the owed computer time migration (0044) is additive: the floor stays at 43
   const all = migrationsIn();
   const owed = all.find((m) => m.version === 44);
   assert.deepEqual([owed?.name, owed?.breaking], ["computer_owed", false], "0044_computer_owed.sql, additive");
-  assert.deepEqual(all.slice(-2).map((m) => m.version), [43, 44], "0043 then 0044, in order");
+  assert.deepEqual(all.slice(42, 44).map((m) => m.version), [43, 44], "0043 then 0044, in order");
   assert.match(owed.sql, /CREATE TABLE IF NOT EXISTS computer_owed/);
   const state = { version: 44, runnerFloor: floorAt(44) };
   assert.equal(state.runnerFloor, 43);
