@@ -15,6 +15,12 @@ function packageOf(dir, name, required) {
   writeFileSync(join(dir, name, "agent.md"), `---\nname: ${name}\nversion: 1.0.0\ndescription: Uses two tools of the fake MCP server.\ntools: []\nmcp:\n  - source: url\n    toolkit: fake\n    tools: [add, delete_thing]\n    required: ${required}\napprovals: never\n---\nCall the tool you are asked to call.\n`);
 }
 
+/** A package of the same need whose apply takes a parameter (its value may be a secret: never echoed in a fix). */
+function packageWithParameter(dir, name) {
+  mkdirSync(join(dir, name), { recursive: true });
+  writeFileSync(join(dir, name, "agent.md"), `---\nname: ${name}\nversion: 1.0.0\ndescription: Uses a tool of the fake MCP server with a token.\ntools: []\nmcp:\n  - source: url\n    toolkit: fake\n    tools: [add]\n    required: true\nparameters:\n  api_token: { type: string, required: false, description: "the service's token" }\napprovals: never\n---\nCall the tool you are asked to call.\n`);
+}
+
 const tools = (granted) => ["add", "delete_thing"].map((tool) => ({ tool: `mcp:fake/${tool}`, toolkit: "fake", granted: granted.includes(tool) }));
 const grantWarnings = (warnings) => (warnings ?? []).filter((one) => one.field === "grants");
 
@@ -52,6 +58,10 @@ test("an apply's plan lists each MCP tool granted or not, and warns of a require
   assert.match(warned.message, /mcp:fake\/add/);
   assert.match(warned.message, /mcp:fake\/delete_thing/);
   assert.match(warned.fix ?? "", /grants/);
+  // The plan's fix is the same apply with every tool granted, as a line to run: no agent is made yet, so no --agent-id.
+  assert.ok(warned.fix.includes("agentrun template apply needs-fake --grant-all"), warned.fix);
+  assert.ok(warned.fix.includes("--grant mcp:fake/add --grant mcp:fake/delete_thing"), warned.fix);
+  assert.doesNotMatch(warned.fix, /--agent-id/);
 
   // One of the required need's two granted: still warned, of the one left.
   const one = await plan("needs-fake", { grants: ["mcp:fake/add"] });
@@ -73,11 +83,44 @@ test("an apply's plan lists each MCP tool granted or not, and warns of a require
   const nothing = await plan("may-use-fake", {});
   assert.equal(grantWarnings(nothing.warnings).length, 1, JSON.stringify(nothing.warnings));
 
-  // The apply answers the plan's warning, word for word; granted in full, none.
+  // The apply answers the plan's warning in the same words, and its fix names the agent it made: an apply again without
+  // --agent-id makes a second agent, so the line it gives updates this one. Granted in full, none.
   const applied = await whenFree(() => api("POST", "/templates/needs-fake/apply", {}));
   assert.equal(applied.status, 201, JSON.stringify(applied.body));
-  assert.deepEqual(grantWarnings(applied.body.warnings), grantWarnings(none.warnings));
+  const [made, ...also] = grantWarnings(applied.body.warnings);
+  assert.deepEqual(also, [], JSON.stringify(applied.body.warnings));
+  assert.deepEqual({ ...made, fix: undefined }, { ...warned, fix: undefined });
+  const id = applied.body.agent_id;
+  assert.ok(made.fix.includes(`agentrun template apply needs-fake --agent-id ${id} --grant-all`), made.fix);
+  assert.ok(made.fix.includes(`agentrun template apply needs-fake --agent-id ${id} --grant mcp:fake/add --grant mcp:fake/delete_thing`), made.fix);
+  assert.doesNotMatch(made.fix, /Apply again with grants/);
+
+  // An apply onto that agent that still grants none: the same line, its agent's id. Its plan says the same.
+  const again = await whenFree(() => api("POST", "/templates/needs-fake/apply", { agent_id: id }));
+  assert.equal(again.status, 200, JSON.stringify(again.body));
+  assert.equal(grantWarnings(again.body.warnings)[0]?.fix, made.fix);
+  assert.equal(grantWarnings((await plan("needs-fake", { agent_id: id })).warnings)[0]?.fix, made.fix);
   const full = await whenFree(() => api("POST", "/templates/needs-fake/apply", { grants: ["mcp:fake/add", "mcp:fake/delete_thing"] }));
   assert.equal(full.status, 201, JSON.stringify(full.body));
   assert.deepEqual(grantWarnings(full.body.warnings), []);
+});
+
+test("a grant warning's line, for an apply given parameters, says to send them again by name and never echoes a value", { timeout: 120_000 }, async (t) => {
+  const dir = join(await scratch(t), "templates");
+  packageWithParameter(dir, "fake-with-token");
+  const { api } = await serve(t, { templates: dir, runner: false });
+  const fake = await startFakeMcp();
+  t.after(() => fake.close());
+  assert.equal((await api("PUT", "/settings/mcp-servers/fake", { url: fake.url, auth: { type: "none" }, toolkit: "fake" })).status, 200);
+
+  const applied = await whenFree(() => api("POST", "/templates/fake-with-token/apply", { parameters: { api_token: "tok-not-shown-123" } }));
+  assert.equal(applied.status, 201, JSON.stringify(applied.body));
+  const [warned] = grantWarnings(applied.body.warnings);
+  assert.ok(warned?.fix.includes(`agentrun template apply fake-with-token --agent-id ${applied.body.agent_id} --grant-all`), JSON.stringify(applied.body.warnings));
+  assert.match(warned.fix, /api_token/);
+  assert.doesNotMatch(JSON.stringify(applied.body.warnings), /tok-not-shown-123/);
+
+  // Given none, nothing is said of parameters.
+  const bare = await whenFree(() => api("POST", "/templates/fake-with-token/apply", {}));
+  assert.doesNotMatch(grantWarnings(bare.body.warnings)[0]?.fix ?? "", /parameters|api_token/);
 });

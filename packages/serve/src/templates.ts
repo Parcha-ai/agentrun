@@ -1542,6 +1542,22 @@ export type ComputerPick = { entry: ComputerEntry; computer: PickedSetting; shel
 /** What to do where a package's computer list has no shell to take: in the apply's refusal and its fallback warning. */
 /** An apply's warning reason for MCP tools of its package that it leaves ungranted (server.ts prepareApply). */
 export const NOT_GRANTED = "not_granted";
+
+/** A word as a shell reads it: as it is when it holds nothing a shell treats specially, else in single quotes. */
+const shellWord = (word: string): string => (/^[\w@%+=:,./-]+$/.test(word) ? word : `'${word.replace(/'/g, "'\\''")}'`);
+
+/** The fix of an apply's NOT_GRANTED warning: the CLI line that applies the template `templateId` again with its MCP
+ *  tools granted, every one (--grant-all) or each by name (`tools`, the ones of a saved server here: an apply's grants
+ *  are the agent's whole list, so a tool granted before is named again). Onto the agent `agentId` names, the one the
+ *  apply made or updated, since an apply again without it makes a second agent; none in a fresh apply's plan, which
+ *  makes it. The parameters it was given (`parameters`) are named, never their values (one may be a token): an apply
+ *  without them sets each to its default. */
+export function grantFix(templateId: string, agentId: string | undefined, tools: readonly string[], parameters: readonly string[]): string {
+  const apply = `agentrun template apply ${shellWord(templateId)}${agentId === undefined ? "" : ` --agent-id ${shellWord(agentId)}`}`;
+  const what = agentId === undefined ? "Apply with the tools the agent should have granted" : `Apply again onto the agent ${agentId} with the tools it should have granted (without --agent-id, an apply makes a second agent)`;
+  const sent = parameters.length ? ` Send this apply's parameters with it again (${parameters.join(", ")}, in the body's parameters): an apply without one sets it to its default.` : "";
+  return `${what}: \`${apply} --grant-all\` grants every MCP tool the template lists, or \`${apply} ${tools.map((tool) => `--grant ${shellWord(tool)}`).join(" ")}\` names each (leave out any it should not have).${sent}`;
+}
 export const COMPUTER_FIX = "Turn on Archil in Settings → Workspace, or run AgentRun where Docker answers, then apply again to give it a shell.";
 /** What to do where a package that needs programs (`needs`) has no sandbox to take: a Docker box whose image has them. */
 export const NEEDS_FIX = `Run AgentRun where Docker answers, with Archil off in Settings → Workspace. ${DOCKER_IMAGE_FIX} Then apply again.`;

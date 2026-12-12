@@ -773,6 +773,7 @@ async function command(entry, argv, env, io) {
   if (entry.operationId === "stopRun") return stopAndSettle(client, req, args[0]);
   if (entry.operationId === "listWorkspaceDiskFiles") return diskListed(client, req);
   if (!waits && starting) return keyedStart(client, req);
+  if (!waits && entry.operationId === "applyTemplate") return appliedTemplate(client, req);
   if (!waits) {
     const code = await send(client, req);
     // Whoever reads the answer (a person, or a coding agent running this) is told whose text it holds, on a pipe too.
@@ -785,6 +786,32 @@ async function command(entry, argv, env, io) {
 }
 
 const IDEMPOTENCY_KEY = "Idempotency-Key";
+
+/** `template apply`: the answer as `send` prints it, then, when the apply left the package's MCP tools ungranted (its
+ *  not_granted warning), the line that grants them to the agent it made or updated, on stderr (grantLine). */
+async function appliedTemplate(client, req) {
+  const { response, bytes, code } = await request(client, req);
+  if (code !== undefined) return code;
+  const printedCode = printed(client, req, response, bytes);
+  const line = grantLine(jsonOf(bytes)?.value, req.body === undefined ? undefined : jsonOf(req.body)?.value);
+  if (line) client.io.stderr.write(`${line}\n`);
+  return printedCode;
+}
+
+/** A word as a shell reads it: as it is when it holds nothing a shell treats specially, else in single quotes. */
+const shellWord = (word) => (/^[\w@%+=:,./-]+$/.test(word) ? word : `'${word.replace(/'/g, "'\\''")}'`);
+
+/** The line an apply's answer (`applied`) that warns not_granted ends with: the same template applied onto the agent it
+ *  made (so no second agent is made) with every MCP tool the package lists granted. The parameters the request sent
+ *  (`sent`) are named, never their values (one may be a token): an apply without them sets each to its default. None for
+ *  a plan, or an apply that granted what it should. */
+function grantLine(applied, sent) {
+  if (!applied || typeof applied.agent_id !== "string" || typeof applied.template !== "string") return undefined;
+  if (!(Array.isArray(applied.warnings) ? applied.warnings : []).some((one) => one?.reason === "not_granted")) return undefined;
+  const names = sent?.parameters && typeof sent.parameters === "object" && !Array.isArray(sent.parameters) ? Object.keys(sent.parameters) : [];
+  const again = names.length ? ` Send this apply's parameters again with it (${names.join(", ")}, in --body's parameters): an apply without one sets it to its default.` : "";
+  return `Agent ${applied.agent_id} can't call the template's MCP tools it was not granted. To grant them all to it: agentrun template apply ${shellWord(applied.template)} --agent-id ${shellWord(applied.agent_id)} --grant-all${again}`;
+}
 
 /** The line a failed start ends with: its key, to send it again with and get the run it may have made, never a second. */
 const keyLine = (key) => `This start's Idempotency-Key is ${key}: send it again with --idempotency-key ${key} to get the run it may have started rather than a second one.`;

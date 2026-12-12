@@ -917,6 +917,39 @@ test("template apply --grant names each MCP tool to grant, added to a --body's g
   assert.match(help.out, /--grant-all/);
 });
 
+test("template apply that leaves the package's MCP tools ungranted ends with the line that grants them to the agent it made, on stderr; a parameter is named, never its value", async (t) => {
+  const { env } = scratch(t);
+  const template = "github:acme/agents/quick";
+  const warned = (agent) => ({ template, version: "1.0.0", agent_id: agent, warnings: [{ field: "grants", reason: "not_granted", message: "This apply grants none of the quick template's MCP tools: mcp:fal/run_model.", fix: "..." }] });
+  let answer = warned("ag_made_1");
+  const server = await listener(t, (request) => (request.url.endsWith("/apply") ? [201, "application/json", JSON.stringify(answer)] : [404, "application/json", "{}"]));
+  const extra = { AGENTRUN_API_KEY: "fake-test-key" };
+  const at = ["--base-url", server.base];
+
+  const made = await run(env, ["template", "apply", template, "--body", "{}", ...at], { extra });
+  assert.equal(made.code, 0, made.err);
+  assert.equal(JSON.parse(made.out).agent_id, "ag_made_1", "the answer is printed as it was");
+  assert.ok(made.err.includes(`agentrun template apply ${template} --agent-id ag_made_1 --grant-all`), made.err);
+  assert.doesNotMatch(made.out, /--grant-all/, "the line is on stderr, never in the answer");
+
+  // Given parameters: the line says to send them again, by name; the value is never printed.
+  const given = await run(env, ["template", "apply", template, "--body", '{"parameters":{"api_token":"tok-not-shown-123"}}', ...at], { extra });
+  assert.equal(given.code, 0, given.err);
+  assert.ok(given.err.includes("--agent-id ag_made_1 --grant-all"), given.err);
+  assert.match(given.err, /api_token/);
+  assert.doesNotMatch(given.err, /tok-not-shown-123/);
+
+  // Every tool granted (no not_granted warning), or a dry run's plan: no line.
+  answer = { template, version: "1.0.0", agent_id: "ag_made_2", warnings: [] };
+  const granted = await run(env, ["template", "apply", template, "--body", "{}", ...at], { extra });
+  assert.equal(granted.code, 0, granted.err);
+  assert.doesNotMatch(granted.err, /--grant-all/);
+  answer = { plan: { action: "create" }, warnings: [] };
+  const planned = await run(env, ["template", "apply", template, "--body", "{}", "--dry-run", ...at], { extra });
+  assert.equal(planned.code, 0, planned.err);
+  assert.doesNotMatch(planned.err, /--grant-all/);
+});
+
 // `runs stop`: the server answers with the run as it reads when the stop is taken, and the runner applies it a few seconds
 // later, so a stopped turn's answer said `working`. The CLI reads the run until it settles (10 s at most) and prints that.
 const RUN = "01a25ada-d13c-7000-82d1-b1afb33ea354";
