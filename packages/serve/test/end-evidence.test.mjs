@@ -20,7 +20,7 @@ const wrap = (capUsd) => ({ kind: "agentrun.cap_wrapup", data: { capUsd } });
 const refused = (callId) => ({ kind: "agentrun.cap_refused", data: { capUsd: 1, callId } });
 const end = (summary, stop) => ({ kind: "agentrun.end", data: { state: "failed", summary, stop } });
 
-async function read(t, { kind = "agentic", harness = "pi", entries, summary, completed = false }) {
+async function read(t, { kind = "agentic", harness = "pi", entries, summary, completed = false, lookingBack = false, secrets = [] }) {
   const { store } = await storeOn(t);
   const body = kind === "workflow" ? { workflow: {} } : { instructions: "Answer.", harness };
   await store.agents.create({ id: "writer", name: "Writer" }, { id: "v1", kind, body });
@@ -31,21 +31,24 @@ async function read(t, { kind = "agentic", harness = "pi", entries, summary, com
   const claim = await store.claim("draft", "runner-a", { leaseMs: 60_000 });
   const journal = store.journal(claim);
   const writes = [{ type: "conversation", value: { id: 1 } }];
-  for (const entry of entries) {
-    writes.push({ type: "entry", value: { id: await journal.mintId(), conversationId: 1, ...entry } });
+  const childId = entries.some((entry) => entry.child) ? await journal.mintId() : undefined;
+  if (childId !== undefined) writes.push({ type: "conversation", value: { id: childId } });
+  for (const { child, ...entry } of entries) {
+    writes.push({ type: "entry", value: { id: await journal.mintId(), conversationId: child ? childId : 1, ...entry } });
   }
   await commitWrites(journal, writes, BACKGROUND_CONTEXT);
-  await store.runs.update(claim, {
+  if (!lookingBack) await store.runs.update(claim, {
     ...(completed ? { state: "ended", outcome: "completed" } : { state: "failed" }),
     summary, endedAt: T0 + 2_000, costUsd: 1,
   });
-  return [await viewOverStore(store, "draft", deps), await summaryOverStore(store, "draft", deps)];
+  const fixed = { ...deps, serverSecrets: () => secrets };
+  return [await viewOverStore(store, "draft", fixed), await summaryOverStore(store, "draft", fixed)];
 }
 
 // These are the full GET and list item fixtures in wire order. Compare each serialization
 // independently, including omitted fields and nulls, without projecting the list from the GET.
 function expectBytes([view, item], {
-  kind = "agentic", status = "failed", error = null, result = null, stopped = null, calls = 0, unpriced = false,
+  kind = "agentic", status = "failed", error = null, result = null, stopped = null, calls = 0, usd = 1, unpriced = false,
 }) {
   const identity = {
     run_id: "draft",
@@ -66,7 +69,7 @@ function expectBytes([view, item], {
     review: null,
     pending: null,
     cost: unpriced ? { usd: null, basis: "unpriced", charge_state: null, cap_usd: 1, so_far_usd: 0, unpriced: 1 }
-      : { usd: 1, basis: "estimate", charge_state: null, cap_usd: 1 },
+      : { usd, basis: "estimate", charge_state: null, cap_usd: 1 },
     stopped_for: stopped,
     budget_refused_calls: calls,
   };
@@ -163,4 +166,217 @@ test("only a wrap-up within tolerance of the current cap marks a completed run",
       result: { output: null, final_answer: "Done.", artifact: { main: { kind: "report", field: "final_answer" }, embeds: [], problem: null } },
     });
   }
+});
+
+const changedWords = "No room for the rest of this reply.";
+const cutEnd = {
+  kind: "agentrun.end",
+  data: { state: "failed", summary: changedWords, stop: "cap_cut", cause: "limit", outputTokens: 32 },
+};
+const cutError = failed(changedWords, "cap_cut");
+const keptText = (final_answer) => ({ output: null, final_answer });
+const text = (value) => ({
+  ...draft,
+  model: [{ ...draft.model[0], content: [{ type: "text", text: value }] }],
+});
+
+test("a recorded spend cut keeps the final turn's paid answer in the full view only", async (t) => {
+  const entries = [
+    ask, draft, end("Earlier failure", "output_limit"),
+    ask, text("Second draft"), cutEnd,
+  ];
+  const pair = await read(t, { entries, summary: changedWords });
+  expectBytes(pair, { error: cutError, result: keptText("Second draft"), usd: 2 });
+  assert.equal("result" in pair[1], false);
+  assert.equal("cut" in pair[0].result, false);
+});
+
+test("a recorded cap cut uses the served summary for display even if the note used different words", async (t) => {
+  const summary = "The run stopped at its spending limit.";
+  expectBytes(await read(t, {
+    entries: [ask, draft, cutEnd],
+    summary,
+  }), {
+    error: failed(summary, "cap_cut"),
+    result: keptText("First draft"),
+  });
+});
+
+test("a cap cut with a long answer serves the whole text and masks held values beyond the preview", async (t) => {
+  const head = "Part one. ".repeat(300);
+  const value = "a private phrase for this run";
+  const tail = " End of the paid text.";
+  // A partial block is clipped in the timeline. Unlike a final answer it needs
+  // a whole-text read when the run keeps the paid text.
+  const block = text(head + value + tail);
+  block.model[0].stopReason = "toolUse";
+  const entries = [ask, block, cutEnd];
+  const pair = await read(t, { entries, summary: changedWords, secrets: [value] });
+  assert.equal(JSON.stringify(pair).includes(value), false);
+  expectBytes(pair, { error: cutError, result: keptText(head + "[redacted]" + tail) });
+});
+
+test("a changed summary with no paid text has no result, even after an answered turn", async (t) => {
+  for (const entries of [
+    [ask, cutEnd],
+    [ask, draft, end("Earlier failure", "output_limit"), ask, cutEnd],
+  ]) {
+    expectBytes(await read(t, { entries, summary: changedWords }), { error: cutError });
+  }
+});
+
+test("a wrap-up and a refused call do not turn a failed cap cut into a completed budget stop", async (t) => {
+  const entries = [
+    ask, wrap(1), refused("again"), refused("again"),
+    draft, cutEnd,
+  ];
+  expectBytes(await read(t, { entries, summary: changedWords }), {
+    error: cutError,
+    result: keptText("First draft"),
+    calls: 1,
+  });
+});
+
+test("the summary alone cannot supply a cap reason or recover a draft from a different failure", async (t) => {
+  for (const stop of [undefined, "other", "output_limit"]) {
+    const entries = [ask, draft, end(changedWords, stop)];
+    const error = failed(changedWords, stop === "output_limit" ? "output_limit" : undefined);
+    expectBytes(await read(t, { entries, summary: changedWords }), { error });
+  }
+});
+
+test("a later end without a cut supersedes the old cap note", async (t) => {
+  const summary = "The next turn failed.";
+  expectBytes(await read(t, {
+    entries: [ask, draft, cutEnd, ask, text("New reply"), end(summary)],
+    summary,
+  }), { error: failed(summary), usd: 2 });
+});
+
+test("an earlier cut cannot release a later draft if the follow-up has no end note", async (t) => {
+  const entries = [ask, draft, cutEnd, ask, text("Not part of the cut")];
+  // The existing failure detail stays unchanged. The later text is outside that cut.
+  expectBytes(await read(t, { entries, summary: changedWords }), { error: cutError, usd: 2 });
+});
+
+test("a child's cap note cannot release text from the root conversation", async (t) => {
+  const entries = [ask, draft, { ...cutEnd, child: true }];
+  const [view, item] = await read(t, { entries, summary: changedWords });
+  assert.equal(view.result, null);
+  assert.equal("result" in item, false);
+});
+
+test("a child's answer cannot supply the text missing from the root's cap cut", async (t) => {
+  const entries = [ask, { ...text("Child only"), child: true }, cutEnd];
+  const [view, item] = await read(t, { entries, summary: changedWords });
+  assert.equal(view.result, null);
+  assert.deepEqual(item.error, cutError);
+});
+
+const reflection = {
+  kind: "agentrun.end-of-run.turn",
+  data: { role: "person", requestId: "learn-reflect-draft", text: "Look back." },
+};
+
+for (const lookingBack of [true, false]) {
+  const when = lookingBack ? "during look-back" : "after look-back";
+  test(`the cap cut keeps the job's answer ${when} and ignores the learner's words`, async (t) => {
+    const kept = { kind: "agentrun.end-of-run.job", data: { end: cutEnd.data, endedAt: T0 + 2_000 } };
+    const entries = [ask, draft, kept, reflection, text("Learning notes")];
+    const [view, item] = await read(t, {
+      entries: lookingBack ? entries : [...entries, cutEnd],
+      summary: changedWords,
+      lookingBack,
+    });
+    assert.equal(view.status, "failed");
+    assert.deepEqual(view.error, cutError);
+    assert.deepEqual(view.result, keptText("First draft"));
+    assert.deepEqual(item.error, cutError);
+    assert.equal(item.stopped_for, null);
+    assert.equal("result" in item, false);
+  });
+}
+
+test("a learner's text alone cannot become a paid answer", async (t) => {
+  const entries = [ask, reflection, text("Learning notes"), cutEnd];
+  const [view, item] = await read(t, { entries, summary: changedWords });
+  assert.equal(view.result, null);
+  assert.deepEqual(item.error, cutError);
+});
+
+test("a previously cut answer is not served when the kept job ended without a cut", async (t) => {
+  const summary = "No answer this time.";
+  const entries = [
+    ask, draft, cutEnd,
+    ask, text("New reply"),
+    { kind: "agentrun.end-of-run.job", data: { end: { state: "failed", summary }, endedAt: T0 + 2_000 } },
+    reflection,
+  ];
+  const [view, item] = await read(t, { entries, summary, lookingBack: true });
+  assert.equal(view.result, null);
+  assert.deepEqual(view.error, failed(summary));
+  assert.deepEqual(item.error, failed(summary));
+});
+
+const cliAsk = { kind: "agentrun.message", data: { role: "person", text: "Draft it." } };
+const cliDraft = {
+  kind: "agentrun.message",
+  data: {
+    role: "model",
+    text: "A partial reply from the CLI",
+    stopReason: "length",
+    outputTokens: 32,
+    capCut: { capUsd: 1, raiseToUsd: 2 },
+  },
+};
+
+test("the CLI's cap-cut answer is shown without changing the amount or the failure", async (t) => {
+  const [view, item] = await read(t, {
+    harness: "codex",
+    entries: [cliAsk, cliDraft, cutEnd],
+    summary: changedWords,
+  });
+  assert.deepEqual(view.result, keptText("A partial reply from the CLI"));
+  assert.equal("result" in item, false);
+  for (const row of [view, item]) {
+    assert.equal(row.status, "failed");
+    assert.deepEqual(row.error, cutError);
+    assert.equal(row.cost.cap_usd, 1);
+    assert.equal(row.stopped_for, null);
+    assert.equal(row.budget_refused_calls, 0);
+  }
+  assert.deepEqual(view.cost, item.cost);
+});
+
+test("a CLI message marked as cut does not override the current job's failure", async (t) => {
+  const summary = "The next step failed.";
+  const [view, item] = await read(t, {
+    harness: "codex",
+    entries: [cliAsk, cliDraft, end(summary)],
+    summary,
+  });
+  assert.equal(view.result, null);
+  assert.deepEqual(view.error, failed(summary));
+  assert.deepEqual(item.error, failed(summary));
+});
+
+test("a note with a cap stop on a nonfailed end cannot release paid text", async (t) => {
+  const inconsistent = {
+    kind: "agentrun.end",
+    data: { state: "ended", stop: "cap_cut" },
+  };
+  const entries = [ask, draft, inconsistent];
+  // As before, a reader shows the recorded reason even for an inconsistent old end.
+  expectBytes(await read(t, { entries, summary: changedWords }), { error: cutError });
+});
+
+test("a fresh output limit followed by different wording never borrows the previous cap cut", async (t) => {
+  const entries = [
+    ask, draft, cutEnd,
+    ask, text("Limited by the model"), end(changedWords, "output_limit"),
+  ];
+  expectBytes(await read(t, { entries, summary: changedWords }), {
+    error: failed(changedWords, "output_limit"),
+    usd: 2,
+  });
 });

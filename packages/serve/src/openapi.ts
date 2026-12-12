@@ -43,7 +43,7 @@ import { HELD_KINDS, HOLD_MAX_MINUTES, HOLD_MINUTES } from "./computer-held.js";
 import { CALL_GRACE_MS, CALL_MAX_MS, CALL_MS, PROTOCOL_METHODS } from "./computer-channel.js";
 import { WORKFLOW_FAILED_REASON } from "./workflow-run.js";
 import { CAPACITY_REASON, RATE_LIMITED_REASON, START_REFUSED_REASON, UNREACHED_REASON } from "./computer-capacity.js";
-import { CAP_CUT, OUTPUT_LIMIT } from "./runner/loop-contract.js";
+import { ANSWER_CUT_REASONS, CAP_CUT, OUTPUT_LIMIT } from "./runner/loop-contract.js";
 import { HARNESS_ID_PATTERN, HARNESSES } from "./harness.js";
 import { HARNESS_KEY_REENTER } from "./server-keys.js";
 import { COMPILE_NOT_DUE, COMPILE_REFUSED, LEARNING_LABEL, LEARNING_MODES, LEARNING_REASONS, LEARNING_STATES, RUN_LEARNING_USE, SAID_MAX } from "./learning.js";
@@ -5652,7 +5652,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     details: {
       type: "object", additionalProperties: false, required: ["reason"],
       properties: {
-        reason: { enum: [...new Set([LAUNCH_LOST, SETUP_LOST, CAPACITY_REASON, UNREACHED_REASON, RATE_LIMITED_REASON, START_REFUSED_REASON, OUTPUT_LIMIT, CAP_CUT, WORKFLOW_FAILED_REASON, ...FAILURE_CAUSES])] },
+        reason: { enum: [...new Set([LAUNCH_LOST, SETUP_LOST, CAPACITY_REASON, UNREACHED_REASON, RATE_LIMITED_REASON, START_REFUSED_REASON, ...ANSWER_CUT_REASONS, WORKFLOW_FAILED_REASON, ...FAILURE_CAUSES])] },
         model: { type: "string", description: "With `model_error` or `harness_error`: the run's model as its start pinned it, `provider/model`. Absent on a run that pinned none." },
         provider: { type: "string", description: `With \`${RATE_LIMITED_REASON}\`: the computer provider whose rate limit refused the run's computer, by its id (\`groundbox\`). Absent for a provider that is not built in.` },
         status: { type: "integer", minimum: 400, maximum: 599, description: "With `rate_limited`: 429, what the computer provider kept answering. With `model_error` or `harness_error`: the HTTP status the run's model request failed with (its provider's, or a gateway's in front of it), read from where the run's harness puts it at the start of its error (`401: …`, `… API error (404): …`, `API Error: 529 …`, `unexpected status 404 …`), or from AgentRun's own words for a provider's refusal of the run's model, which a CLI harness's run ends on (`the model provider does not serve <model> (HTTP 404): …`), never from the provider's words. Absent when the error starts with none." },
