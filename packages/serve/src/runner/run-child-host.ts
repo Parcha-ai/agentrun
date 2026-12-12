@@ -65,7 +65,7 @@ import { shadowRunId } from "../learn/audit.js";
 import { agreeOnOf } from "../learning-setting.js";
 import { childLearningOf } from "./child-learning.js";
 import { mountRefused, openedAtUse, openRunWorkspace } from "../workspace/run-workspace.js";
-import { archilClaim, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
+import { type ArchilClaim, archilClaim, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
 import { agentDirName, recordingsFolder, runFolder, scratchFolder } from "../workspace/paths.js";
 import { paneHarnessOf } from "../attach-clis.js";
 import { diskRecordings } from "../recordings-disk.js";
@@ -858,6 +858,33 @@ interface ClaimReads {
    *  on its seam with the harness look (HarnessLook.slotUid), never in its environment. None: a process of the runner's
    *  own user. */
   readonly slotUid?: number;
+  /** Mode 2's Archil claim of the run (archilClaimFor), begun by the runner with the claim's other steps: the one the
+   *  claim's inputs, its process and its computer use. None: begun at its first use. */
+  readonly archil?: EarlyArchilClaim;
+}
+
+interface EarlyArchilClaim {
+  readonly claim: Promise<ArchilClaim | undefined>;
+  admit(): void;
+  close(): void;
+}
+
+/** Mode 2's Archil claim of run `claim` of agent `agentId` (archil-claim.ts): the server's Archil settings, its key, and
+ *  the run's disk (its launch's, else its agent's, read at Archil, made where the agent has none). Undefined in Mode 1.
+ *  Its mount credential is minted at its first use (token()), never here: a claim that ends before any use mints none. */
+function archilClaimFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, claim: Claim, agentId: string, launch: RunLaunch, log: (line: string) => void, early?: { readonly signal: AbortSignal; readonly beforeDiskUse: () => Promise<void> }): Promise<ArchilClaim | undefined> {
+  return (async () => {
+    if (launch.hold?.agent === false) return undefined;
+    const at = stepNow();
+    const settings = await loadArchilSettings(deps.store, deps.env);
+    stepMarks(claim.runId, log)("claim.archil.settings", at);
+    if (settings === undefined) return undefined;
+    const minted = stepNow();
+    const made = await archilClaim({ settings, keys: deps.store.sealedKeys, sealKey: deps.sealKey, signal: early?.signal ?? new AbortController().signal, ...(early ? { beforeDiskUse: early.beforeDiskUse } : {}), env: deps.env, mount: { runId: claim.runId, epoch: claim.epoch, ttlMs: MOUNT_TTL_MS }, ...(deps.mountControl ? { control: deps.mountControl } : {}), run: { agentId, ...(launch.archilDisk ? { launch: launch.archilDisk } : {}), store: deps.store }, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) });
+    // The disk's check (made where the run has none); its mount credential is minted at its first use.
+    stepMarks(claim.runId, log)("claim.archil", minted);
+    return made;
+  })();
 }
 
 /** The email tools a revision may grant. */
@@ -993,14 +1020,8 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   const github = () => githubAppAccess(store, sealKey, launch.input, { run: claim.runId, ...(deps.githubApi ? { api: deps.githubApi } : {}), fromGitHub, hold, ...(launch.repo !== undefined ? { repo: launch.repo } : {}) });
   /** The run's folder as the computer this claim made mounts it (Mode 2), where the claim's MCP files once it is made. */
   let mountedFolder: Workspace | undefined;
-  /** Mode 2's Archil claim, made once for the claim on the runner, its folder the run's. */
-  let archil: Promise<Awaited<ReturnType<typeof archilClaim>> | undefined> | undefined;
-  /** The claim's run is a computer held with no agent (hold.agent false), as this runner reads its launch, whatever its
-   *  process asks: no Archil claim (its Workspace the local one, Mode 1), no inputs laid, and its computer mounting no run's
-   *  folder (noFolder), as its spec asks (adapter-run-spec.ts, cli-run-spec.ts). */
+  /** A folderless hold reads settings for placement, without claiming a disk. */
   const agentless = launch.hold?.agent === false;
-  /** The server's Archil settings, read once for the claim. A computer held with no agent claims no disk, yet takes the
-   *  region from them: an Archil sandbox needs it, as any other provider setting (withArchilRegion, below). */
   let archilSettings: ReturnType<typeof loadArchilSettings> | undefined;
   const archilSettingsOf = () =>
     (archilSettings ??= (async () => {
@@ -1009,17 +1030,18 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       stepMarks(claim.runId, log)("claim.archil.settings", at);
       return settings;
     })());
-  const archilOf = () =>
-    (archil ??= (async () => {
-      const settings = await archilSettingsOf();
-      if (settings === undefined || agentless) return undefined;
-      const minted = stepNow();
-      const made = await archilClaim({ settings, keys: store.sealedKeys, sealKey, signal: new AbortController().signal, env: deps.env, mount: { runId: claim.runId, epoch: claim.epoch, ttlMs: MOUNT_TTL_MS }, ...(deps.mountControl ? { control: deps.mountControl } : {}), run: { agentId: run.agentId, ...(launch.archilDisk ? { launch: launch.archilDisk } : {}), store }, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) });
-      // The disk's check (made where the run has none) and the claim's mount credential minted.
-      stepMarks(claim.runId, log)("claim.archil", minted);
-      releases.push(() => made.release());
+  /** Mode 2's Archil claim, begun with the runner's other claim steps or at first use. */
+  let archil: Promise<ArchilClaim | undefined> | undefined;
+  const archilOf = () => {
+    if (reads.archil) {
+      reads.archil.admit();
+      return reads.archil.claim;
+    }
+    return (archil ??= archilClaimFor(deps, claim, run.agentId, launch, log).then((made) => {
+      if (made) releases.push(() => made.release());
       return made;
-    })());
+    }));
+  };
   /** The run's Workspace for this claim (run-workspace.ts), opened once at its first use and held by every use after it:
    *  the inputs, the archil and computer answers, the MCP's filing. Mode 2's open ensures the run's folder and sweeps its
    *  exec spill folder (a lost earlier claim's too) once, at the inputs, before the run's process starts and so before
@@ -2043,6 +2065,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
   return {
     start(claim) {
       claimed = claim.runId;
+      let archilBegun: EarlyArchilClaim | undefined;
       // However its start ends, a throw before its process is up among them (a store read, the server's settings, its
       // keys), a command or stop handed over waits no longer: it finds no channel and says so.
       return (started ??= (async (): Promise<LoopEnd> => {
@@ -2094,6 +2117,33 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           ready();
           return { state: "interrupted" };
         }
+        // Read Archil settings and the existing disk while the runner prepares the claim. Disk creation and bindings
+        // wait for inputs, after slot admission. A handback before inputs cancels the read and leaves no disk writes.
+        let openInputs!: () => void;
+        const admission = new Promise<void>((resolve) => { openInputs = resolve; });
+        const prefetch = new AbortController();
+        let admitted = false;
+        const beforeDiskUse = async () => {
+          await admission;
+          prefetch.signal.throwIfAborted();
+          loopDeps.signal?.throwIfAborted();
+        };
+        const early = archilClaimFor({ ...deps, env: claimEnv }, claim, runRow.agentId, launch, log, { signal: prefetch.signal, beforeDiskUse });
+        early.catch(() => undefined);
+        archilBegun = {
+          claim: early,
+          admit() {
+            admitted = true;
+            openInputs();
+          },
+          close() {
+            if (!admitted) {
+              prefetch.abort();
+              openInputs();
+            }
+            void early.then((made) => made?.release(), () => undefined);
+          },
+        };
         const savedGateway = savedGatewayIn(claimEnv);
         // What the run's provider says of the server's own model key, told by its process (`keyHeard` below), kept by this
         // runner (key-refusals.ts): its writer made before the claim opens its keys, so it names the key the run sends.
@@ -2165,7 +2215,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         // viewer hand-over of this claim names. Closed here once the process holds it, and at the claim's end.
         const viewer = await openRunViewer(deps, claim.runId, log);
         mark("runner.viewer", at);
-        const heldSide = heldFor({ ...deps, env: claimEnv }, { claim, run: runRow, launch, revision, claimed: gatewayKey ? withGatewayKey(claimed, gatewayKey) : claimed, signal: loopDeps.signal, login, ...(loopDeps.incarnation ? { incarnation: loopDeps.incarnation } : {}), ...(loopDeps.handBack ? { handBack: loopDeps.handBack } : {}), ...(viewer ? { viewer: viewer.at } : {}), ...(isolation.kind === "uid" && slot !== undefined ? { slotUid: slotId(slot) } : {}) }, cut, log, bigs);
+        const heldSide = heldFor({ ...deps, env: claimEnv }, { claim, run: runRow, launch, revision, claimed: gatewayKey ? withGatewayKey(claimed, gatewayKey) : claimed, signal: loopDeps.signal, login, ...(loopDeps.incarnation ? { incarnation: loopDeps.incarnation } : {}), ...(loopDeps.handBack ? { handBack: loopDeps.handBack } : {}), ...(viewer ? { viewer: viewer.at } : {}), ...(isolation.kind === "uid" && slot !== undefined ? { slotUid: slotId(slot) } : {}), archil: archilBegun }, cut, log, bigs);
         // The run's trace: its process posts each call of it (tracer.ts postedTracing), and this runner's tracing makes the
         // spans and exports them in the background. No exporter, flush or OTLP setting is ever the process's, so neither
         // its exit nor this claim's release waits on a collector. Made inside the claim's cleanup, so nothing it waits on
@@ -2209,8 +2259,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           mark("runner.scratch", at);
           if (startLetGo(loopDeps.signal, claim.runId, "its inputs and mount", log)) return settled({ state: "interrupted" });
           // The run's uploads and opening message, placed by the runner before its process starts (their hold is the
-          // server's alone), then given to the slot with its folders. Its Archil claim and workspace open are steps of their
-          // own inside it (heldFor: claim.archil, workspace.open).
+          // server's alone), then given to the slot with its folders. Its wait for the Archil claim begun above, and its
+          // workspace open, are in it (heldFor); claim.archil and workspace.open are their own steps.
           at = stepNow();
           await heldSide.inputs();
           mark("runner.inputs", at);
@@ -2464,7 +2514,11 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
             }
           }
         }
-      })().finally(() => ready()));
+      })().finally(() => {
+        // Abandon an unused read without waiting for Archil, and release the disk key once the claim settles.
+        archilBegun?.close();
+        ready();
+      }));
     },
     async command(command: Command): Promise<CommandOutcome> {
       // A row handed over before the run's process is up waits for it (never `later`: an approve that comes as the claim
