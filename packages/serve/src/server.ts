@@ -320,7 +320,7 @@ import { type FauxComputers, fauxComputers } from "./faux-computers.js";
 import { writesHeld } from "./workspace.js";
 import { type AgentDeleteHost, type AgentDeleteStep, type DeleteLearning, deleteExternalAgent, oneAtATime, purgeAgent, purgeBegun, purgeRun, purgingKey } from "./agent-delete.js";
 import { type LearningResetHost, resetLearning } from "./learning-reset.js";
-import { agentComputerHoldKey } from "./workspace/agent-computer.js";
+import { agentComputerEvents } from "./workspace/agent-computer-event.js";
 import { forgetSdkInbox } from "./sdk/runs.js";
 import { agentComputerOf, agentComputerView, agentDirName, agentFolder, agentHomeFolder, claimKinds, runFolder, scratchFolder, computerProviderFactories, computerProviderMakers, boxMaxTunnelsOf, computerReadiness, dockerHostAddressesOf, isWorkspaceError, localWorkspace, reconcileAgentComputer, removeFolderHeld, registryHere, runShellOf, serverRecordingsWorkspace, serverRunWorkspace, settingOf, type ShellPlace, storeLedger, type Workspace } from "./workspace/index.js";
 import { keyReader } from "./key-meta.js";
@@ -4039,9 +4039,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     removeOwnComputer: async (agentId) => {
       // Archived, the agent has no use for its own computer: deleted at its provider now, waited for.
       await reconcileAgentComputer(store, agentId, (provider, image) => computersOf().providerFor(provider, image));
-      const left = await agentComputerOf(store, agentId);
-      if (left) throw new ApiError("unavailable", `The agent ${agentId}'s own computer ${left.name} is not deleted yet${left.why ? ` (${left.why})` : ""}. It starts no run meanwhile: send the DELETE again to finish it.`, { retry_after_ms: 5_000 });
-      await store.settings.remove(agentComputerHoldKey(agentId));
+      const decision = agentComputerEvents.purge(agentId, await agentComputerOf(store, agentId));
+      if (decision.action === "wait") {
+        const left = decision.record;
+        throw new ApiError("unavailable", `The agent ${agentId}'s own computer ${left.name} is not deleted yet${left.why ? ` (${left.why})` : ""}. It starts no run meanwhile: send the DELETE again to finish it.`, { retry_after_ms: 5_000 });
+      }
+      await store.settings.remove(decision.key);
     },
     removeDisk: async (agentId) => {
       // The disk stored on the agent, read whatever the Archil settings are now: with Archil off the route below removes
