@@ -1,14 +1,36 @@
 import type { Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
-import { type Conversation, type Harness, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
+import { type Conversation, type ConversationId, type ConversationRecord, defineDoc, type Harness, ROOT_CONVERSATION_ID, type Tx } from "@earendil-works/pi-durable";
 import { HOST_PHASE } from "../../timeline/index.js";
 import { KINDS } from "../journal-kinds.js";
 
 type Entry = { kind: string; data: JsonValue };
 
+type ConversationSpec = {
+  readonly lifecycle?: {
+    readonly onConversation: readonly ((tx: Tx, conversationId: number) => void | Promise<void>)[];
+  };
+};
+
+/** The conversations a tool host sees (onConversation), as main's harness gives them: the agent's, the root and any
+ *  subagent's pi opens (its record names its owner: the task, and the conversation it ran in), never the loop's own
+ *  session records (no owner, and not the root). */
+export function agentConversation(record: { readonly id: number | ConversationId; readonly owner?: { readonly taskId: unknown } }): boolean {
+  return Number(record.id) === Number(ROOT_CONVERSATION_ID) || record.owner !== undefined;
+}
+
+/** On the run's root: the spec's onConversation writes for it are owed (a phase made the root while the spec was built,
+ *  before the spec's lifecycle was known). Set in the root's creating commit, cleared in the commit that makes them, so a
+ *  claim lost in between leaves them to the next claim. */
+const RootWritesOwed = defineDoc<{ owed: boolean }>({ kind: "agentrun.root-writes-owed", version: 1, scope: "conversation", history: "latest", fork: "initial", initial: () => ({ owed: false }), checkpointWhen: () => false });
+
 /** A restart replaces the pass's harness and pending writes. The
  *  computer belongs to the claim across all of those passes. */
-export function createClaimOpen(live: { readonly context: Context; said(error: unknown): string }) {
+export function createClaimOpen(live: {
+  readonly context: Context;
+  readonly specNow: ConversationSpec | undefined;
+  said(error: unknown): string;
+}) {
   /** The run's own computer was recorded in its journal on this claim (AdapterRun.computerMade): once per claim. */
   let computerTold = false;
 
@@ -23,6 +45,18 @@ export function createClaimOpen(live: { readonly context: Context; said(error: u
      *  first made (a computer that could not start says why on a phase the moment before). */
     const phaseWrites = new Set<Promise<void>>();
 
+    // A root made by a phase while the spec was built, before the spec's own lifecycle was known: its
+    // onConversation writes for the root are owed (RootWritesOwed, on the root), made once the spec is (after specOf).
+    let specKnown = false;
+
+    function publishSpec() {
+      specKnown = true;
+    }
+
+    function waitForRoot() {
+      return rootMaking?.catch(() => undefined);
+    }
+
     // The caller skips the lookup once the root is made. Check again
     // here because its creating commit may have run during the lookup.
     function queueIfMissing(found: Conversation | undefined, entry: Entry): boolean {
@@ -34,6 +68,29 @@ export function createClaimOpen(live: { readonly context: Context; said(error: u
     function takeForCreation() {
       rootMade = true;
       return beforeRoot.splice(0);
+    }
+
+    async function conversationCreated(tx: Tx, record: ConversationRecord): Promise<void> {
+      if (!agentConversation(record)) return;
+      if (Number(record.id) === Number(ROOT_CONVERSATION_ID)) {
+        for (const entry of takeForCreation()) await tx.appendEntry(record.id, entry);
+        if (!specKnown) {
+          (await tx.doc(RootWritesOwed, record.id)).owed = true;
+          return;
+        }
+      }
+      for (const write of live.specNow?.lifecycle?.onConversation ?? []) await write(tx, Number(record.id));
+    }
+
+    // Read the opening pass’s own hooks after checking the document.
+    // A restart can replace the live spec while the commit waits.
+    function writeOwed(spec: ConversationSpec) {
+      return async (tx: Tx): Promise<void> => {
+        const owed = await tx.doc(RootWritesOwed, ROOT_CONVERSATION_ID);
+        if (!owed.owed) return;
+        owed.owed = false;
+        for (const write of spec.lifecycle?.onConversation ?? []) await write(tx, Number(ROOT_CONVERSATION_ID));
+      };
     }
 
     function bind(phasing: Harness) {
@@ -74,6 +131,7 @@ export function createClaimOpen(live: { readonly context: Context; said(error: u
 
     return {
       bind, queueIfMissing, takeForCreation, phaseWrites,
+      conversationCreated, publishSpec, waitForRoot, writeOwed,
       get rootMade() { return rootMade; },
       get rootMaking() { return rootMaking; },
     };
