@@ -60,8 +60,9 @@ import { settledListStatus } from "./run-life-sql.js";
 // miss them, so it must not open the store.
 // The server upgrades these in place at its open (listingUpgrade from 11, relayUpgrade from 12, purgeUpgrade from 13,
 // diskUpgrade from 14, ledgerUpgrade from 15, learningRowsUpgrade from 16, splitUpgrade from 17, then effectKeyUpgrade
-// from 18); a runner of this build waits for it.
-export const SCHEMA_VERSION = 19;
+// from 18 and the learning checks from 19). Version 20 requires positive learning versions and valid JSON in
+// non-null workflow writers. A runner of this build waits for the server to install both tables' checks.
+export const SCHEMA_VERSION = 20;
 
 /** One answer per approval of a run: a second approve or deny command naming the same approval is refused
  *  (StoreConstraint), so the first answer a person gives wins from the moment it is written, before the runner takes it
@@ -373,10 +374,10 @@ export const HAND_BACKS_KEPT_MS = 24 * 60 * 60_000;
  *  that first writes a lifecycle or note record whose data names another run extends the purge's scrub
  *  (learning-rows.ts forgetRunRecords) in the same PR.
  *  In STORE_DDL, and made at a server open on a store an earlier build of this version made. */
-export const LEARNING_ROWS: readonly string[] = [
-  `CREATE TABLE IF NOT EXISTS learning_saves (
+export const LEARNING_TABLES = {
+  learning_saves: `(
     agent_id TEXT NOT NULL,
-    version INTEGER NOT NULL,
+    version INTEGER NOT NULL CHECK (version >= 1),
     id TEXT NOT NULL,
     at INTEGER NOT NULL,
     kind TEXT NOT NULL CHECK (kind IN ('init', 'run', 'person', 'purged')),
@@ -385,26 +386,35 @@ export const LEARNING_ROWS: readonly string[] = [
     ${json("change")},
     PRIMARY KEY (agent_id, version)
   ) STRICT`,
-  "CREATE UNIQUE INDEX IF NOT EXISTS learning_saves_id ON learning_saves (agent_id, id)",
-  "CREATE UNIQUE INDEX IF NOT EXISTS learning_saves_merge ON learning_saves (agent_id, merge_key)",
-  "CREATE INDEX IF NOT EXISTS learning_saves_run ON learning_saves (by_run)",
-  `CREATE TABLE IF NOT EXISTS learning_items (
+  learning_items: `(
     agent_id TEXT NOT NULL,
     kind TEXT NOT NULL CHECK (kind IN ('note', 'workflow', 'label')),
     name TEXT NOT NULL,
-    version INTEGER NOT NULL,
+    version INTEGER NOT NULL CHECK (version >= 1),
     body TEXT,
     by_run TEXT,
     change TEXT NOT NULL,
     person INTEGER NOT NULL,
     pos INTEGER NOT NULL,
     digest TEXT,
-    writers TEXT,
+    ${json("writers", true)},
     at INTEGER NOT NULL,
     PRIMARY KEY (agent_id, kind, name, version)
   ) STRICT`,
+} as const;
+
+export const LEARNING_INDEXES: readonly string[] = [
+  "CREATE UNIQUE INDEX IF NOT EXISTS learning_saves_id ON learning_saves (agent_id, id)",
+  "CREATE UNIQUE INDEX IF NOT EXISTS learning_saves_merge ON learning_saves (agent_id, merge_key)",
+  "CREATE INDEX IF NOT EXISTS learning_saves_run ON learning_saves (by_run)",
   "CREATE INDEX IF NOT EXISTS learning_items_version ON learning_items (agent_id, version)",
   "CREATE INDEX IF NOT EXISTS learning_items_run ON learning_items (by_run)",
+];
+
+export const LEARNING_ROWS: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS learning_saves ${LEARNING_TABLES.learning_saves}`,
+  `CREATE TABLE IF NOT EXISTS learning_items ${LEARNING_TABLES.learning_items}`,
+  ...LEARNING_INDEXES,
   `CREATE TABLE IF NOT EXISTS learning_records (
     agent_id TEXT NOT NULL,
     kind TEXT NOT NULL CHECK (kind IN ('promotion', 'grade', 'audit', 'lifecycle', 'note')),

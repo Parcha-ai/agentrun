@@ -41,6 +41,9 @@ export const cutByCap = (cut: { capUsd: number; raiseToUsd: number }, tokens?: n
  *  beside the cap's words (cutByCap) and the code run_failed. */
 export const CAP_CUT = "cap_cut";
 
+/** Answer stops in the order served by RunError.details.reason. */
+export const ANSWER_CUT_REASONS = [OUTPUT_LIMIT, CAP_CUT] as const;
+
 /** The words of a run cut at the model's output limit (cutAtLimit), and of one its cap cut (cutByCap, the cap as money
  *  says it). */
 export const CUT_AT_LIMIT = /^the model stopped at its output limit( \(\d+ tokens\))? before finishing its answer$/;

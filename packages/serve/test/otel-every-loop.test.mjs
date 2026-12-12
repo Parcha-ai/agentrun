@@ -1,8 +1,9 @@
 // A run's GenAI trace on every loop beside the adapter loop (otel-genai.test.mjs has that one): the workflow loop, the SDK
 // loop and the native loop each give the claim one invoke_agent span in the run's trace (traceIdOf), with the same
 // attributes the adapter loop's has, over a chat span per model request it sees (its usage on it) and an execute_tool span
-// per call. Each through the real loop over a real store, its spans in the SDK's in-memory exporter; no OTLP endpoint is
-// ever reached (the endpoint below only turns tracing on). No span holds content: no prompt, answer, argument or result.
+// per call. Every span names the run's caller (agentrun.caller) as its launch holds it, and none of a run with no caller
+// does. Each through the real loop over a real store, its spans in the SDK's in-memory exporter; no OTLP endpoint is ever
+// reached (the endpoint below only turns tracing on). No span holds content: no prompt, answer, argument or result.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createServer } from "node:http";
@@ -54,9 +55,9 @@ const byOperation = (spans, operation) => spans.filter((span) => span.attributes
 const parentOf = (span) => span.parentSpanContext?.spanId;
 
 /** The trace's shape every loop gives: one trace, the run's; one invoke_agent span, the root, naming the agent and the
- *  harness; every other span its child, in the run's conversation; usage on chat spans alone; no string in `content` on
- *  any span. */
-function assertOneRunTrace(spans, { runId, agent, harness, content }) {
+ *  harness; every other span its child, in the run's conversation; `caller` on every span (agentrun.caller), and on
+ *  none when it is undefined; usage on chat spans alone; no string in `content` on any span. */
+function assertOneRunTrace(spans, { runId, agent, harness, caller, content }) {
   assert.deepEqual([...new Set(spans.map((span) => span.spanContext().traceId))], [traceIdOf(runId)], "one trace, the run's");
   const [root, ...others] = byOperation(spans, "invoke_agent");
   assert.equal(others.length, 0, "one invoke_agent span: the claim's");
@@ -69,6 +70,10 @@ function assertOneRunTrace(spans, { runId, agent, harness, content }) {
     assert.equal(parentOf(span), root.spanContext().spanId, `${span.name} is the run's span's child`);
     assert.equal(span.attributes["gen_ai.conversation.id"], runId, `${span.name} is in the run's conversation`);
     assert.equal(span.attributes["agentrun.harness"], harness, `${span.name} names the harness`);
+  }
+  for (const span of spans) {
+    if (caller === undefined) assert.equal(Object.hasOwn(span.attributes, "agentrun.caller"), false, `${span.name} names no caller`);
+    else assert.equal(span.attributes["agentrun.caller"], caller, `${span.name} names the run's caller`);
   }
   for (const span of spans.filter((one) => one.attributes["gen_ai.operation.name"] !== "chat")) {
     assert.deepEqual(Object.keys(span.attributes).filter((key) => key.startsWith("gen_ai.usage.")), [], `${span.name} carries no usage`);
@@ -106,12 +111,13 @@ const lookThenSay = {
 // in words.
 const SCRIPT = [{ call: "web_search", args: { objective: OBJECTIVE, n: 3 } }, { call: "submit", args: { answer: 42 } }];
 
-/** One workflow run of lookThenSay through the real loop and spec, its trace from `tracingOf(server)` into `exporter`. */
-async function workflowRun(t, tracingOf, exporter) {
+/** One workflow run of lookThenSay through the real loop and spec, its trace from `tracingOf(server)` into `exporter`;
+ *  `caller`: who its launch says it was started for (none: a run with no caller). */
+async function workflowRun(t, tracingOf, exporter, caller) {
   const { store: server, file } = await storeOn(t);
   const { store } = await storeOn(t, { file, role: "runner" });
   await server.agents.create({ id: "agent-1", name: "Flow" }, { id: "rev-1", kind: "workflow", body: { workflow: lookThenSay } });
-  await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: {}, title: "t", place: { mode: "runner" }, max_cost_usd: 100, plane: { web_search: "parallel" } } });
+  await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: {}, title: "t", place: { mode: "runner" }, max_cost_usd: 100, plane: { web_search: "parallel" }, ...(caller ? { caller } : {}) } });
   const requests = [];
   const providerOf = () => ({
     modelId: "faux-priced", api: "anthropic-messages", origin: "https://faux.invalid", credential: () => `not-a-secret-${"m"}`,
@@ -123,7 +129,7 @@ async function workflowRun(t, tracingOf, exporter) {
   const spans = await claimSpans(exporter, "the workflow run");
   const row = await server.runs.get("run-1");
   assert.equal(row.state, "ended", JSON.stringify({ state: row.state, summary: row.summary }));
-  assertOneRunTrace(spans, { runId: "run-1", agent: { id: "agent-1", name: "Flow" }, harness: "workflow", content: [LOOK_WORDS, SAY_WORDS, OBJECTIVE, "(not offered"] });
+  assertOneRunTrace(spans, { runId: "run-1", agent: { id: "agent-1", name: "Flow" }, harness: "workflow", caller, content: [LOOK_WORDS, SAY_WORDS, OBJECTIVE, "(not offered"] });
   const chats = byOperation(spans, "chat");
   assert.equal(chats.length, requests.length, `a chat span per model request: ${requests.length} sent, ${chats.length} spans`);
   assert.equal(chats.length, 3, "the model node's two requests and the call node's one");
@@ -140,20 +146,38 @@ async function workflowRun(t, tracingOf, exporter) {
   assert.deepEqual(tools, [["execute_tool llm", "llm", 0], ["execute_tool web_search", "web_search", 0]], "the node's search and the call node, each once");
 }
 
-test("workflow: a run's claim is one invoke_agent span over a chat span per model request (its model node's and its llm call's, each with its usage) and an execute_tool span per call (the node's search, the call node)", { timeout: 60_000 }, async (t) => {
+/** A backend's person on server token `host` (run-caller.ts tokenCaller). */
+const CALLER = "token:host/user:person-1";
+/** The person a backend names in a start's AgentRun-Caller header (run-caller.ts CALLER_NAME). */
+const PERSON = "user:person-1";
+
+/** The caller a run's launch holds, started by the test's server token for PERSON: `token:<its id>/user:person-1`. */
+async function launchCaller(store, runId) {
+  const caller = (await store.runs.launch(runId)).body.caller;
+  assert.match(caller ?? "", /^token:[^/]+\/user:person-1$/, `the launch's caller: ${caller}`);
+  return caller;
+}
+
+test("workflow: a run's claim is one invoke_agent span over a chat span per model request (its model node's and its llm call's, each with its usage) and an execute_tool span per call (the node's search, the call node), each naming the run's caller", { timeout: 60_000 }, async (t) => {
+  const { exporter, tracing } = memoryTracing();
+  await workflowRun(t, () => tracing, exporter, CALLER);
+});
+
+test("workflow: a run with no caller has the same tree, its spans naming none", { timeout: 60_000 }, async (t) => {
   const { exporter, tracing } = memoryTracing();
   await workflowRun(t, () => tracing, exporter);
 });
 
-test("workflow in a run's own process: its trace, posted to its runner across the channel (V8-serialized) and made there, is the same tree", { timeout: 60_000 }, async (t) => {
+test("workflow in a run's own process: its trace, posted to its runner across the channel (V8-serialized) and made there, is the same tree, its caller the one the runner read from the launch", { timeout: 60_000 }, async (t) => {
   const { exporter, tracing } = memoryTracing();
   const tracer = await tracing;
   await workflowRun(t, (server) => {
     let posts;
-    const made = agentOfRun(server.agents, "agent-1").then((agent) => (posts = tracePosts(tracer, "run-1", (text) => text, agent)));
+    // The runner's reads, as run-child-host.ts makes them: the agent from the store, the caller from the run's launch.
+    const made = Promise.all([agentOfRun(server.agents, "agent-1"), server.runs.launch("run-1")]).then(([agent, launch]) => (posts = tracePosts(tracer, "run-1", (text) => text, agent, launch.body.caller)));
     // The run's process posts each call of its trace in order; the runner reads each as a frame would carry it.
     return made.then(() => postedTracing((method, args) => posts.post(method, deserialize(serialize(args)))));
-  }, exporter);
+  }, exporter, CALLER);
 });
 
 test("workflow through the runner's dispatch: a workflow agent's run on a server with tracing on reaches the collector, its harness `workflow`", { timeout: 90_000 }, async (t) => {
@@ -230,10 +254,10 @@ function askRoute(asks) {
   };
 }
 
-test("sdk: a backend run's claim is one invoke_agent span over an execute_tool span per call its backend reported, a chat span with the usage it reported, and a chat span per end-of-run ask", { timeout: 60_000 }, async (t) => {
+test("sdk: a backend run's claim is one invoke_agent span over an execute_tool span per call its backend reported, a chat span with the usage it reported, and a chat span per end-of-run ask, each naming the caller its backend's start named", { timeout: 60_000 }, async (t) => {
   const runtime = "claude-agent-sdk", server = await serve(t, { runner: false }), agentId = "sdk-traced";
   assert.equal((await server.api("POST", "/agents", { definition: { id: agentId, name: "Backend", instructions: SDK_INSTRUCTIONS, sdk: { runtime }, learning: { compile_after: 1 }, tools: [], output_schema: status.output_schema } })).status, 201);
-  const started = await server.api("POST", `/agents/${agentId}/sdk-runs`, { runtime, input: SDK_INPUT, instructions: SDK_INSTRUCTIONS, model: "backend-model", workflow_tools: [status] }, { "Idempotency-Key": "traced" });
+  const started = await server.api("POST", `/agents/${agentId}/sdk-runs`, { runtime, input: SDK_INPUT, instructions: SDK_INSTRUCTIONS, model: "backend-model", workflow_tools: [status] }, { "Idempotency-Key": "traced", "AgentRun-Caller": PERSON });
   assert.equal(started.status, 201, JSON.stringify(started.body));
   const runId = started.body.run_id, sdk = client(server.baseUrl, started.body.token);
   const batch = { sequence: 1, events: [
@@ -253,7 +277,7 @@ test("sdk: a backend run's claim is one invoke_agent span over an execute_tool s
   assert.equal((await loop.start(claim)).state, "ended");
   const spans = await claimSpans(exporter, "the SDK run");
   assert.ok(!JSON.stringify(spans.map((span) => [span.name, span.attributes])).includes(HELD), "a held value in a reported name is cut");
-  assertOneRunTrace(spans, { runId, agent: { id: agentId, name: "Backend" }, harness: runtime, content: [SDK_INSTRUCTIONS, SDK_INPUT, SDK_ANSWER, "the-tool-argument", "the-tool-result", "No notes."] });
+  assertOneRunTrace(spans, { runId, agent: { id: agentId, name: "Backend" }, harness: runtime, caller: await launchCaller(server.store, runId), content: [SDK_INSTRUCTIONS, SDK_INPUT, SDK_ANSWER, "the-tool-argument", "the-tool-result", "No notes."] });
   const tools = byOperation(spans, "execute_tool");
   assert.deepEqual(tools.map((span) => [span.name, span.attributes["gen_ai.tool.call.id"], span.status.code]), [["execute_tool release_status_[redacted]", "tool-1", 0]]);
   const [job, ...asked] = byOperation(spans, "chat");
@@ -313,7 +337,7 @@ const claudeTurn = [
   { type: "result", subtype: "success", session_id: SESSION, result: "the-native-answer", usage: { input_tokens: 7, output_tokens: 4 }, total_cost_usd: 0.25 },
 ];
 
-test("native: a native job's claim is one invoke_agent span over a chat span per turn (its CLI's requests are its own: the turn's usage) and an execute_tool span per call its CLI reported", { timeout: 60_000 }, async (t) => {
+test("native: a native job's claim is one invoke_agent span over a chat span per turn (its CLI's requests are its own: the turn's usage) and an execute_tool span per call its CLI reported, each naming the run's caller", { timeout: 60_000 }, async (t) => {
   const f = await nativeFixture(t);
   withEnv(t, { ...Object.fromEntries(["PATH", "HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "NATIVE_TEST_LOG"].map((key) => [key, f.env[key]])), NATIVE_TEST_EVENTS: JSON.stringify(claudeTurn), TRACE_CANARY_TOKEN: NATIVE_HELD });
   const { api, data } = await serve(t, { runner: false });
@@ -330,12 +354,12 @@ test("native: a native job's claim is one invoke_agent span over a chat span per
     await runner.close();
     await store.close();
   });
-  const start = await api("POST", `/agents/${agent}/runs`, { input: { content: NATIVE_TASK } });
+  const start = await api("POST", `/agents/${agent}/runs`, { input: { content: NATIVE_TASK } }, { "AgentRun-Caller": PERSON });
   assert.equal(start.status, 202, JSON.stringify(start.body));
   const runId = start.body.run_id;
   await follow(api, runId, ["completed"]);
   const spans = await claimSpans(exporter, "the native run");
-  assertOneRunTrace(spans, { runId, agent: { id: agent, name: agentName }, harness: "claude-code", content: [NATIVE_TASK, "the-native-argument", "the-native-result", "the-native-answer", NATIVE_HELD] });
+  assertOneRunTrace(spans, { runId, agent: { id: agent, name: agentName }, harness: "claude-code", caller: await launchCaller(store, runId), content: [NATIVE_TASK, "the-native-argument", "the-native-result", "the-native-answer", NATIVE_HELD] });
   const [turn, ...more] = byOperation(spans, "chat");
   assert.equal(more.length, 0, "one turn, one chat span");
   // Named by the model the job asks its CLI for (its target's), as a request's span is by the model asked; none: the

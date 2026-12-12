@@ -773,6 +773,7 @@ async function command(entry, argv, env, io) {
   if (entry.operationId === "stopRun") return stopAndSettle(client, req, args[0]);
   if (entry.operationId === "listWorkspaceDiskFiles") return diskListed(client, req);
   if (!waits && starting) return keyedStart(client, req);
+  if (!waits && entry.operationId === "applyTemplate") return appliedTemplate(client, req, values);
   if (!waits) {
     const code = await send(client, req);
     // Whoever reads the answer (a person, or a coding agent running this) is told whose text it holds, on a pipe too.
@@ -785,6 +786,41 @@ async function command(entry, argv, env, io) {
 }
 
 const IDEMPOTENCY_KEY = "Idempotency-Key";
+
+/** `template apply`: the answer as `send` prints it, then, when the apply left the package's MCP tools ungranted (its
+ *  not_granted warning), the line that grants them to the agent it made or updated, on stderr (grantLine). */
+async function appliedTemplate(client, req, values) {
+  const { response, bytes, code } = await request(client, req);
+  if (code !== undefined) return code;
+  const printedCode = printed(client, req, response, bytes);
+  const line = grantLine(jsonOf(bytes)?.value, req.body === undefined ? undefined : jsonOf(req.body)?.value, values);
+  if (line) client.io.stderr.write(`${line}\n`);
+  return printedCode;
+}
+
+/** A word as a shell reads it: as it is when it holds nothing a shell treats specially, else in single quotes. */
+const shellWord = (word) => (/^[\w@%+=:,./-]+$/.test(word) ? word : `'${word.replace(/'/g, "'\\''")}'`);
+
+/** What an apply's body (`sent`) chose beyond the apply itself, by name, as the server's appliedChoices names them: each
+ *  parameter named, never its value (one may be a token), its server picks, its overrides. */
+const choicesOf = (sent) => (sent && typeof sent === "object" && !Array.isArray(sent) ? Object.entries(sent) : []).flatMap(([key, value]) => {
+  if (["grants", "agent_id", "dry_run", "revision", "sha"].includes(key) || value === undefined || value === null) return [];
+  if (key !== "parameters" || typeof value !== "object" || Array.isArray(value)) return [key];
+  return Object.keys(value).length ? [`parameters (${Object.keys(value).join(", ")})`] : [];
+});
+
+/** The line an apply's answer (`applied`) that warns not_granted ends with: the same template applied onto the agent it
+ *  made (so no second agent is made) with every MCP tool the package lists granted, on the server this one went to (its
+ *  --base-url and --data, from `values`). What the request chose (choicesOf) is named, to send again: an update without
+ *  it does not keep it. None for a plan, or an apply that granted what it should. */
+function grantLine(applied, sent, values) {
+  if (!applied || typeof applied.agent_id !== "string" || typeof applied.template !== "string") return undefined;
+  if (!(Array.isArray(applied.warnings) ? applied.warnings : []).some((one) => one?.reason === "not_granted")) return undefined;
+  const target = ["base-url", "data"].flatMap((name) => (typeof values[name] === "string" ? [` --${name} ${shellWord(values[name])}`] : [])).join("");
+  const choices = choicesOf(sent);
+  const again = choices.length ? ` Send this apply's ${choices.join(", ")} again with it, in --body: an apply without them does not keep them.` : "";
+  return `Agent ${applied.agent_id} can't call the template's MCP tools it was not granted. To grant them all to it: agentrun template apply ${shellWord(applied.template)} --agent-id ${shellWord(applied.agent_id)} --grant-all${target}${again}`;
+}
 
 /** The line a failed start ends with: its key, to send it again with and get the run it may have made, never a second. */
 const keyLine = (key) => `This start's Idempotency-Key is ${key}: send it again with --idempotency-key ${key} to get the run it may have started rather than a second one.`;
