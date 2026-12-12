@@ -136,6 +136,7 @@ import { screenWaitEnded } from "./browser-wait-ended.js";
 import { durationMs, logLine, requestLevel } from "./print.js";
 import { stepMarks, stepNow } from "./step-marks.js";
 import { type RunMoment, type State, type Status } from "./run-view.js";
+import { agentWriteRoutes } from "./routes/agent-writes.js";
 import { cursorOf, limitOf, nextCursor } from "./routes/pagination.js";
 import { agentReadRoutes } from "./routes/agents.js";
 import { runCommandRoutes } from "./routes/run-commands.js";
@@ -2697,7 +2698,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       createAgent(store, body, { ...(check ? { check } : {}), ...(fresh ? { fresh } : {}), ...(template ? { template } : {}), ...scopeOf() }),
     commit: (entry: AgentEntry, body: DefinitionBody, options: { ifCurrent?: string | null; check?: SaveCheck; prepare?: SavePrepare; contract?: boolean; template?: TemplatePackage; fromPackage?: boolean; inTurn?: InTurn } = {}) => commitAgent(store, entry, body, options),
     revision: (agentId: string, revisionId: string) => agentRevision(store, agentId, revisionId),
-    setCurrent: (entry: AgentEntry, revisionId: string) => setCurrentRevision(store, entry, revisionId),
     setArchived: (kind: "agent" | "run", id: string, archived: boolean) => (kind === "agent" ? setAgentArchived(store, id, archived) : archiveRun(store, id, archived)),
     request: <T>(fn: () => T | Promise<T>): Promise<T> => Promise.resolve(fn()),
     dir: data,
@@ -5709,6 +5709,20 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const { listRuns, listAllRuns } = runListRoutes({
     store, ctx, lister, viewDepsFor, serverSecrets, scopeOf, needAgent, linkOrigin, send,
   });
+  const agentWrites = agentWriteRoutes({
+    store, triggers, pastVersion, refuseExternal, setCurrentRevision, revisionOf: agents.revision,
+    restoreTriggers: () => Boolean(options.apiOnly && options.launchHook),
+    needAgent, agentWrite, createAgentOf, reviseAgentOf, reconcileComputer, refuseHarness,
+    bodyOf, linkOrigin, agentExtra, idempotent, send,
+    deleteAgentInTurn: (id) => deleteInTurn(id, async () => {
+      const { agent } = await needAgent(id);
+      if (agent.purgedAt !== null) return;
+      if (ownedElsewhere(agent)) return deleteExternalAgent(agentDeleteHost, id);
+      if (agent.archivedAt === null) throw new ApiError("agent_not_archived", `The agent ${id} is not archived: archive it first (POST /v2/agents/${id}/archive), which stops new runs and turns its triggers off, then send the DELETE again. Nothing was purged.`);
+      await purgeAgent(agentDeleteHost, id);
+    }),
+    dropRemovedUploads: () => dropRemovedUploads({ registry, store }),
+  });
   const runCommands = runCommandRoutes({
     store, needRun, runStatusState, idempotent, send,
     readView: (req, id) => viewOverStore(store, id, runReadDepsFor(linkOrigin(req))),
@@ -6480,48 +6494,14 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         return send(res,200,{native:nativeOf(changed.revision?.body)});
       }
       case "createAgent": {
-        const body = await bodyOf(req);
-        if (isObject(body.definition) && body.definition.cli_learning !== undefined) throw new ApiError("input_invalid", "CLI learning references are registered only through /cli-learning/connections on the source machine.");
-    if (isObject(body.definition) && body.definition.native !== undefined) throw new ApiError("input_invalid", "Native references are registered only through /native/connect on the source machine.");
-        const answer = await idempotent(req, "/agents", body, async () => {
-          const { entry, warnings } = await createAgentOf(body);
-          return { status: 201, body: { ...agentView(entry, linkOrigin(req), await agentExtra(entry)), warnings }, headers: { location: `/v2/agents/${entry.agent.id}`, etag: etagOf(entry) } };
-        });
-        return send(res, answer.status, answer.body, answer.headers);
+        return await agentWrites.createAgent(req, res);
       }
       case "listAgents":
         return await agentReads.listAgents(req, res, url);
       case "getAgent":
         return await agentReads.getAgent(req, res, id);
       case "updateDefinition": {
-        const entry = await needAgent(id);
-        const match = req.headers["if-match"];
-        if (match !== undefined && match !== etagOf(entry)) throw new ApiError("precondition_failed", `If-Match is ${match}, and the agent's current revision is ${etagOf(entry)}`);
-        const body = await bodyOf(req);
-        // Two bodies, told apart by one rule: this server's own form holds the definition under `definition`; the
-        // contract's is the definition itself, and takes the contract's preconditions: If-Match, and a version past the
-        // current one.
-        const contract = !("definition" in body);
-        const cliEdit=contract?body.cli_learning:isObject(body.definition)?body.definition.cli_learning:undefined;
-        if(cliEdit!==undefined&&stable(cliEdit)!==stable(cliLearningOf(entry.revision?.body)))throw new ApiError("input_invalid","CLI learning bindings are changed only through their enrollment endpoints.");
-        const nativeEdit = contract ? body.native : isObject(body.definition) ? body.definition.native : undefined;
-        if (nativeEdit !== undefined && stable(nativeEdit) !== stable(nativeOf(entry.revision?.body))) throw new ApiError("input_invalid", "Native references are changed only through the native connection endpoints. Normal edits retain the existing reference.");
-        // Check explicit native selectors before canonicalization (the ordinary default harness, pi, is not stored).
-        const definition = contract ? body : body.definition;
-        if (nativeOf(entry.revision?.body) && isObject(definition)) {
-          const execution = nativeExecutionOverrides({ ...definition, native: nativeOf(entry.revision?.body) });
-          if (execution.length) throw invalid(execution.map(field => ({ field: `definition.${field}`, reason: "not_allowed", message: NATIVE_EXECUTION_SETTINGS_UNSUPPORTED })));
-        }
-        if (contract) {
-          if (match === undefined) throw new ApiError("precondition_failed", "If-Match is required: the agent's ETag, as GET /agents/{agent_id} returned it.");
-          if (body.version === undefined || (typeof body.version === "number" && body.version <= entry.version)) throw invalid([{ field: "definition.version", reason: body.version === undefined ? "missing" : "not_an_option", message: `definition.version must be greater than the current one, ${entry.version}`, ...pastVersion(entry.version) }]);
-        }
-        // The checks above are a fast path on the agent as the request found it, its body read after. The commit reads the
-        // agent again in its delete turn (reviseAgentOf, agentWrite): one whose body arrived once the agent was purged is
-        // 410, nothing written. The store compares If-Match again inside the commit, so of two edits that read the same
-        // revision exactly one lands.
-        const { entry: edited, warnings } = await reviseAgentOf(entry, contract ? { definition: body } : body, { contract, ...(match === undefined ? {} : { ifCurrent: entry.revision?.id ?? null }) });
-        return send(res, 200, { ...agentView(edited, linkOrigin(req), await agentExtra(edited)), warnings }, { etag: etagOf(edited) });
+        return await agentWrites.updateDefinition(req, res, id);
       }
       case "listRevisions":
         return await agentReads.listRevisions(res, url, id);
@@ -6553,73 +6533,14 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         return send(res, 200, answer);
       }
       case "setCurrent": {
-        // The body read first, outside the agent's delete turn; the move made in it (agentWrite), as an edit's revision is:
-        // one whose body arrives while the agent is purged is 410 (the store refuses it too, AgentPurged).
-        const body = await bodyOf(req);
-        const moved = await agentWrite(id, async () => {
-          const entry = await needAgent(id);
-          const extra = unknownFields(body, BODY_FIELDS.setCurrent);
-          if (extra.length) throw invalid(extra);
-          const revision = body.revision;
-          if (typeof revision !== "string" || !ID.test(revision)) throw invalid([{ field: "revision", reason: revision === undefined ? "missing" : "wrong_type", message: "revision is a revision id of this agent" }]);
-          const candidate = await agents.revision(id, revision);
-          if (!candidate) throw invalid([{ field: "revision", reason: "not_an_option", message: `${revision} is not a revision of the agent ${id}` }]);
-          // A revision on a harness this server does not offer (harness-allow.ts) is not made current, as its save would not
-          // be. It stays listed and readable.
-          const runsHere = !nativeOf(candidate.revision.body) && !cliLearningOf(candidate.revision.body) && !sdkOf(candidate.revision.body);
-          if (runsHere) await refuseHarness(harnessOfBody(candidate.revision.body as { harness?: string }));
-          if (sourceSyncOf(candidate.revision.body)?.id !== sourceSyncOf(entry.revision?.body)?.id) throw new ApiError("input_invalid", "A revision restore cannot change this agent’s source ownership. Keep a revision from after Move.");
-          if (stable(cliLearningOf(candidate.revision.body)) !== stable(cliLearningOf(entry.revision?.body))) throw new ApiError("input_invalid", "A revision restore cannot change the enrolled CLI learning connection.");
-          if (stable(nativeOf(candidate.revision.body)) !== stable(nativeOf(entry.revision?.body))) throw new ApiError("input_invalid", "This revision changes the native connection. Reconnect or verify through the native connection controls; ordinary revision restore cannot change its source or connection state.");
-          if (nativeOf(candidate.revision.body)) {
-            const overrides = nativeModelOverrides(candidate.revision.body);
-            if (overrides.length) throw invalid(overrides.map(field => ({ field: `definition.${field}`, reason: "not_allowed", message: NATIVE_MODEL_SETTINGS_UNSUPPORTED })));
-            const execution = nativeExecutionOverrides(candidate.revision.body);
-            if (execution.length) throw invalid(execution.map(field => ({ field: `definition.${field}`, reason: "not_allowed", message: NATIVE_EXECUTION_SETTINGS_UNSUPPORTED })));
-          }
-          return agents.setCurrent(entry, revision);
-        });
-        reconcileComputer(id);
-        return send(res, 200, agentView(moved, linkOrigin(req), await agentExtra(moved)), { etag: etagOf(moved) });
+        return await agentWrites.setCurrent(req, res, id);
       }
       case "deleteAgent": {
-        // Another system's agent deleted whole; one made here purged once archived (agent-delete.ts). One delete of an agent
-        // at a time, the agent read in its turn, so a DELETE after one that finished is 404 (deleted) or 204 (purged).
-        try {
-          await deleteInTurn(id, async () => {
-            const { agent } = await needAgent(id);
-            if (agent.purgedAt !== null) return;
-            if (ownedElsewhere(agent)) return deleteExternalAgent(agentDeleteHost, id);
-            if (agent.archivedAt === null) throw new ApiError("agent_not_archived", `The agent ${id} is not archived: archive it first (POST /v2/agents/${id}/archive), which stops new runs and turns its triggers off, then send the DELETE again. Nothing was purged.`);
-            await purgeAgent(agentDeleteHost, id);
-          });
-        } finally {
-          // An upload its purge took with it is no longer served: also after a purge that committed and then failed, and on
-          // the DELETE sent again. A store that cannot answer leaves it to the next DELETE, or the next start's load.
-          await dropRemovedUploads({ registry, store }).catch(() => undefined);
-        }
-        res.writeHead(204, { "cache-control": "no-store", "x-content-type-options": "nosniff" });
-        return void res.end();
+        return await agentWrites.deleteAgent(res, id);
       }
       case "archiveAgent":
       case "unarchiveAgent": {
-        // An agent another system owns is that system's to keep or drop: archiving it here is refused, as an edit is.
-        refuseExternal((await needAgent(id)).agent);
-        // No run sweep on archive: a runner reads an archived agent's run rows directly, nothing to sweep.
-        // The engine archives (or unarchives) the agent itself: archived, every trigger that runs as it turns off with
-        // agent_archived in that same store transaction; unarchived, none turns on. Never archived first by another path,
-        // which would turn its triggers off with no reason and leave the answer empty. Both answer the triggers off for
-        // the archive, each turned on again by PATCH /triggers/{id} {enabled: true}.
-        // In the agent's delete turn (agentWrite): an unarchive sent while its purge runs waits for it and is 410, so no
-        // run of it starts between the purge's live check and its tombstone.
-        // On an API-only server with the launch hook the unarchive turns its schedule and feed triggers on again (the ones
-        // its apply makes there), so a backend's redeploy needs no PATCH of each.
-        const turnOn = options.apiOnly && options.launchHook ? (trigger: { source: { kind: string }; target: { kind: string } }) => apiOnlyTurnsOn(trigger.source.kind, trigger.target.kind, true) : undefined;
-        const triggersOff = await agentWrite(id, () => (found.name === "archiveAgent" ? triggers.agentArchived(id) : triggers.agentUnarchived(id, turnOn)));
-        // An archived agent's own computer is deleted (an unarchived one gets a new one at its next persistent run).
-        if (found.name === "archiveAgent") reconcileComputer(id);
-        const entry = await needAgent(id);
-        return send(res, 200, { ...agentView(entry, linkOrigin(req), await agentExtra(entry)), triggers_off: triggersOff }, { etag: etagOf(entry) });
+        return await agentWrites.archiveAgent(req, res, id, found.name);
       }
       case "getAgentArchil":
       case "deleteAgentArchil": {
