@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { IncomingMessage, ServerResponse } from "node:http";
 import { test } from "node:test";
 import { format } from "node:util";
@@ -71,7 +71,7 @@ async function fixture(t, { owner = false, scoped = false } = {}) {
   let auth = { host: "127.0.0.1:7340", authorization: "Bearer " + server.token };
   if (owner) {
     const origin = "http://127.0.0.1:" + server.port;
-    const setup = await call(server.port, { method: "POST", path: "/v2/setup", headers: { origin, "content-type": "application/json" }, body: { password: "fixture-local-owner" } });
+    const setup = await call(server.port, { method: "POST", path: "/v2/setup", headers: { origin, "content-type": "application/json" }, body: { password: randomBytes(24).toString("hex") } });
     assert.equal(setup.status, 201);
     auth = { cookie: cookieOf(setup), origin, "content-type": "application/json" };
     // Pin the store timestamp used in the public key metadata.
