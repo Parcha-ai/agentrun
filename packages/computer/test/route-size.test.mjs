@@ -74,11 +74,33 @@ test("without a size the router ranks declared defaults at the table price", () 
 	assert.deepEqual(skipped, []);
 	assert.deepEqual(picks.map(({ provider, size, why }) => [provider, size, why.usdPerHour]), [
 		["daytona", { via: "default", name: "default", cpus: 1, memoryGb: 1 }, 0.1],
-		["agent37", { via: "default", name: "cpu-2x4", cpus: 2, memoryGb: 4, diskGb: 4 }, 0.2],
+		["agent37", { via: "default", name: "cpu-2x4", cpus: 2, memoryGb: 4, diskGb: 4, usdPerHour: 0.006466 }, 0.2],
 		["render", { via: "default", name: "2c-4g", cpus: 2, memoryGb: 4, diskGb: 40 }, 0.3],
 		["groundbox", { via: "default", name: "default", cpus: 2, memoryGb: 4 }, 0.4],
 		["modal", { via: "default", name: "default", cpus: 2, memoryGb: 4 }, 0.5],
 	]);
+});
+
+test("a vendor that prices each size is priced by the size a pick gets: Agent37's default and its largest, unmeasured or measured with no price; a measured price stays the row's", () => {
+	const at = "2026-01-01T00:00:00Z";
+	const measured = (more = {}) => [{ provider: "agent37", kind: "sandbox", measuredAt: at, measuredFrom: "us", conformancePassedAt: at, bootMs: 10, ...more }];
+	const price = (ask, table) => {
+		const [pick] = routeComputer({ kind: "sandbox", prefer: "cheap", ...ask }, everyone([by.agent37]), table, { maxAgeDays: 7 }).picks;
+		return pick.unmeasured ? pick.usdPerHour : pick.why.usdPerHour;
+	};
+	for (const table of [[], measured()]) {
+		assert.equal(price({}, table), 0.006466, "the default cpu-2x4: (2 x 0.80 + 4 x 0.70 + 4 x 0.08) / 730");
+		assert.equal(price({ size: "cpu-4x32" }, table), 0.037699, "cpu-4x32: (4 x 0.80 + 32 x 0.70 + 24 x 0.08) / 730");
+		assert.equal(price({ cpus: 4, memoryGb: 16 }, table), 0.021041);
+	}
+	assert.equal(price({ size: "cpu-4x32" }, measured({ usdPerHour: 0.5 })), 0.5);
+	const flat = entry("flat", { usdPerHour: 3, sizes: { sandbox: { types: [{ name: "small", cpus: 1, memoryGb: 2 }, { name: "big", cpus: 4, memoryGb: 16, usdPerHour: 7 }] } } });
+	const flatPrice = (ask) => route(ask, [flat]).picks[0].usdPerHour;
+	assert.deepEqual([flatPrice({ size: "big" }), flatPrice({ size: "small" }), flatPrice({})], [7, 3, 3], "a size with no price of its own takes the provider's");
+	const words = "sizes.sandbox.types is a list of named sizes, each {name, cpus, memoryGb, diskGb?} above 0 and usdPerHour? a finite list price, 0 or more";
+	for (const bad of [-1, Number.NaN, Number.POSITIVE_INFINITY, "3"]) {
+		assert.throws(() => entry("bad", { sizes: { sandbox: { types: [{ name: "one", cpus: 1, memoryGb: 1, usdPerHour: bad }] } } }), (error) => error.message.includes(words), String(bad));
+	}
 });
 
 test("a default plan is still sent as a named type when requested, and listed once", () => {
