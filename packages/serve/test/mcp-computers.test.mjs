@@ -70,7 +70,7 @@ test("computer output schemas validate tool results, including MCP additions and
   await check("computers_port", { id, port: 80 }, { id, port: 80, url: "https://example.test", auth: { type: "provider_token", header: "x-token", value: "test" } });
   await check("computers_volumes", {}, { volumes: [{ name: "data", provider: "fake", size_bytes: null, created_at: new Date().toISOString(), mounted_by: [id] }] });
   await check("computers_volume_delete", { name: "data" }, { name: "data", provider: "fake", deleted: true });
-  await check("computers_release", { id }, { id, released: true, run_status: "cancelled", processes: [{ process_id: "p1", exit_code: 0, signal: null, ended_by: "itself" }] });
+  await check("computers_release", { id }, { id, released: true, run_status: "cancelled", processes: [{ process_id: "p1", argv: ["true"], started_at: 1000, exit_code: 0, signal: null, ended_by: "itself" }] });
   const release = tool("computers_release");
   const requested = await release.run({ id }, { call: () => new Promise(() => {}), timing: { startMs: 1 } });
   assert.equal(requested.structuredContent.released, "requested");
