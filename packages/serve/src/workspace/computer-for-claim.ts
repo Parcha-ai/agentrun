@@ -93,6 +93,7 @@ import { redactSecrets } from "../redact/secrets.js";
 import type { Workspace } from "./workspace.js";
 import { BOX_ALLOW_ENV } from "../box-settings.js";
 import { ownedVolumes, type VolumeOwner } from "../volume-owner.js";
+import { initialRenewal, move, type RenewalEvent, superseded } from "./computer-renewal.js";
 
 /** Whose claim a run's computer is made for: the run, the claim's epoch, the server whose run it is (its id, serverIdOf:
  *  a run id is a caller's, one run's within one server's store alone), and when the run's row was made (its started_at,
@@ -1108,19 +1109,14 @@ type Renewal = {
  * machine: nothing reads them before.
  */
 function lostAware(first: ProviderComputer | undefined, renewal: Renewal): ProviderComputer {
-  let current = first;
-  /** Why the current one is lost, until a new one replaces it. */
-  let lost: ComputerError | undefined;
-  /** How many new ones this claim started. */
-  let made = 0;
-  /** The current one was let go since it was lost (a failed start's retry does not let it go again). */
-  let letGo = false;
-  /** The bound was passed: every call answers this. */
-  let spent: ComputerError | undefined;
-  let renewing: Promise<ComputerError | undefined> | undefined;
-  let released = false;
-  /** Why the first one could not be made, as its start threw it (its code with it): what `lazy.make` throws after. */
-  let startError: unknown;
+  let state = initialRenewal(first);
+  const record = (event: RenewalEvent<ProviderComputer>): void => {
+    state = move(state, event);
+  };
+  const share = (pending: Promise<ComputerError | undefined>) => {
+    record({ type: "pending", pending });
+    return pending;
+  };
   /** What makes the first one ready for the run once it is up (run-tools.ts: the run's folder attached to it and its
    *  scratch folder made), each part of its start (lazy.setUp). */
   const setUps: ((computer: AttachableComputer) => Promise<void>)[] = [];
@@ -1163,14 +1159,14 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
   const lose = async (held: ProviderComputer, why: ComputerError): Promise<ComputerError> => {
     const words = renewal.said(why, "lost");
     renewal.lost?.(words);
-    if (made < renewal.max) {
-      lost = { code: why.code, message: words };
-      letGo = false;
+    if (state.made < renewal.max) {
+      record({ type: "lost", error: { code: why.code, message: words } });
       return cutBy(held, why);
     }
-    spent = { code: "gone", message: lostEnd(renewal.max, words) };
-    await renewal.stop(spent.message);
-    return spent;
+    const error: ComputerError = { code: "gone", message: lostEnd(renewal.max, words) };
+    record({ type: "spent", error });
+    await renewal.stop(error.message);
+    return state.spent!;
   };
   /** `held`'s own client, for a synced folder's sync, which stays on the machine it holds and starts nothing: a loss it
    *  finds while `held` is the current one marks it lost as any call's does (lose), so the run's next call starts the new
@@ -1178,8 +1174,8 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
   const ownOf = (held: ProviderComputer): ComputerClient => ({
     async call<M extends DaemonMethod>(method: M, params: DaemonMethods[M]["params"], options?: { signal?: AbortSignal }): Promise<Result<DaemonMethods[M]["result"]>> {
       const answered = await held.client.call(method, params, options);
-      if (answered.ok || spent || held !== current || lost) return answered;
-      if (!(await goneFrom(held, answered.error)) || spent || held !== current || lost) return answered;
+      if (answered.ok || state.spent || superseded(state, held)) return answered;
+      if (!(await goneFrom(held, answered.error)) || state.spent || superseded(state, held)) return answered;
       return { ok: false, error: await lose(held, answered.error) };
     },
     close() {
@@ -1190,132 +1186,134 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
   const begin = async (): Promise<ComputerError | undefined> => {
     let fresh: ProviderComputer;
     try {
-      fresh = await renewal.first!(ownOf, setUpIn, () => !released && renewal.may());
+      fresh = await renewal.first!(ownOf, setUpIn, () => !state.released && renewal.may());
     } catch (error) {
-      startError = error;
-      spent = { code: "refused", message: error instanceof Error ? error.message : String(error) };
+      const refusal: ComputerError = { code: "refused", message: error instanceof Error ? error.message : String(error) };
+      record({ type: "start-failed", cause: error, error: refusal });
       // A tripwire's refusal stopped the run in its words already, once.
-      if (!(error instanceof TripwireRefused)) await renewal.stop(spent.message);
-      return spent;
+      if (!(error instanceof TripwireRefused)) await renewal.stop(refusal.message);
+      return state.spent!;
     }
-    if (released) {
+    record({ type: "started", computer: fresh });
+    if (state.released) {
       await fresh.release().catch(() => undefined);
       return { code: "refused", message: NO_COMPUTER_YET };
     }
-    current = fresh;
     return undefined;
   };
   /** A new one in place of the lost one, or why the run has none now. */
   const renew = async (why: ComputerError, gone: ProviderComputer): Promise<ComputerError | undefined> => {
     // The lost one's resources go first: a vendor's delete of one it no longer has is done already.
-    if (!letGo) {
+    if (!state.loss?.letGo) {
       await gone.release().catch(() => undefined);
-      letGo = true;
+      record({ type: "let-go" });
     }
     let fresh: ProviderComputer;
     try {
-      fresh = await renewal.remake(made + 1, ownOf);
+      fresh = await renewal.remake(state.made + 1, ownOf);
     } catch (error) {
       // The new one's tripwire failed: no loss, so nothing more is made; the run was stopped in its words already, and
       // every later call answers them.
-      if (error instanceof TripwireRefused) return (spent = { code: "refused", message: error.message });
+      if (error instanceof TripwireRefused) {
+        const refusal: ComputerError = { code: "refused", message: error.message };
+        record({ type: "spent", error: refusal });
+        return refusal;
+      }
       // Serve's own refusal (a folder over a cap, the run's spend cap) stands as it is; a provider's is said in serve's words.
       return { code: "gone", message: `the computer ${gone.ref.name} was lost, and a new one could not be started: ${isOwnWords(error) ? error.message : renewal.said(error, "lost-start")}` };
     }
-    if (released) {
+    record({ type: "replaced", computer: fresh });
+    if (state.released) {
       await fresh.release().catch(() => undefined);
       return why;
     }
-    made += 1;
-    current = fresh;
-    lost = undefined;
     renewal.started(fresh.ref.name);
     return undefined;
   };
   /** The first one made, inside one of the run's tool calls, or why there is none: outside one, none yet. */
   const firstMade = (): Promise<ComputerError | undefined> =>
-    renewal.may() ? (renewing ??= begin().finally(() => (renewing = undefined))) : Promise.resolve({ code: "refused", message: NO_COMPUTER_YET });
+    renewal.may() ? (state.pending ?? share(begin().finally(() => record({ type: "settled" })))) : Promise.resolve({ code: "refused", message: NO_COMPUTER_YET });
   const readBack = (options?: ReadBackOptions): Promise<Result<MountReadBack>> =>
-    current ? current.readBack(options) : Promise.resolve({ ok: false, error: { code: "refused", message: NO_COMPUTER_YET } });
+    state.current ? state.current.readBack(options) : Promise.resolve({ ok: false, error: { code: "refused", message: NO_COMPUTER_YET } });
   /** The hop of the run's process's first ask to make the first one was marked (renewal.hop). */
   let hopped = false;
   const client: ComputerClient = {
     async call<M extends DaemonMethod>(method: M, params: DaemonMethods[M]["params"], options?: { signal?: AbortSignal }): Promise<Result<DaemonMethods[M]["result"]>> {
-      if (spent) return { ok: false, error: spent };
-      if (current === undefined) {
+      if (state.spent) return { ok: false, error: state.spent };
+      if (state.current === undefined) {
         const failed = await firstMade();
         if (failed) return { ok: false, error: failed };
       }
-      if (lost) {
-        if (!renewal.may()) return { ok: false, error: lost };
-        const [why, gone] = [lost, current!];
-        const failed = await (renewing ??= renew(why, gone).finally(() => (renewing = undefined)));
+      if (state.loss) {
+        if (!renewal.may()) return { ok: false, error: state.loss.error };
+        const [why, gone] = [state.loss.error, state.current!];
+        const failed = await (state.pending ?? share(renew(why, gone).finally(() => record({ type: "settled" }))));
         if (failed) return { ok: false, error: failed };
       }
-      const held = current!;
+      const held = state.current!;
       const answered = await held.client.call(method, params, options);
-      if (answered.ok || spent) return answered;
+      if (answered.ok || state.spent) return answered;
       // Another call found `held` lost, or replaced it, while this one was in flight on it (a command's stdout and stderr
       // read side by side): an answer that says gone is this call's cut by the same loss, never sent again either. Any
       // other answer stands, and starts nothing.
-      if (held !== current || lost) return answered.error.code === "gone" ? { ok: false, error: cutBy(held, answered.error) } : answered;
+      if (superseded(state, held)) return answered.error.code === "gone" ? { ok: false, error: cutBy(held, answered.error) } : answered;
       const gone = await goneFrom(held, answered.error);
       if (!gone) return answered;
       // Read back after another call replaced it, or found it lost, or the run ended: cut by that loss, nothing more.
-      if (spent) return answered;
-      if (held !== current || lost) return { ok: false, error: cutBy(held, answered.error) };
+      if (state.spent) return answered;
+      if (superseded(state, held)) return { ok: false, error: cutBy(held, answered.error) };
       return { ok: false, error: await lose(held, answered.error) };
     },
     close() {
-      current?.client.close();
+      state.current?.client.close();
     },
   };
   // Read only once it is made: before, there is nothing to say (undefined).
   return {
     get id() {
-      return current?.id as string;
+      return state.current?.id as string;
     },
     get ref() {
-      return current?.ref as ProviderComputer["ref"];
+      return state.current?.ref as ProviderComputer["ref"];
     },
     get groups() {
-      return current?.groups as ProviderComputer["groups"];
+      return state.current?.groups as ProviderComputer["groups"];
     },
     get machine() {
-      return current?.machine as string;
+      return state.current?.machine as string;
     },
     get hello() {
-      return current?.hello as ProviderComputer["hello"];
+      return state.current?.hello as ProviderComputer["hello"];
     },
     client,
     // The current one's own (ownOf): a synced folder's sync through it marks a loss it finds and starts nothing.
     get own() {
-      return current ? ownOf(current) : client;
+      return state.current ? ownOf(state.current) : client;
     },
     readBack,
     close: async () => {
-      await current?.close();
+      await state.current?.close();
     },
     async release() {
-      released = true;
-      await current?.release();
+      record({ type: "released" });
+      await state.current?.release();
     },
     ...(first === undefined
       ? {
           lazy: {
-            made: () => current !== undefined,
+            made: () => state.current !== undefined,
             async make(askedAt) {
               if (askedAt !== undefined && !hopped) {
                 hopped = true;
                 renewal.hop?.(askedAt);
               }
-              const failed = spent ?? (current === undefined ? await firstMade() : undefined);
-              if (startError !== undefined) throw startError;
+              const failed = state.spent ?? (state.current === undefined ? await firstMade() : undefined);
+              if (state.startError !== undefined) throw state.startError;
               if (failed) throw ownWords(failed.message);
-              return current!.id;
+              return state.current!.id;
             },
             async starting() {
-              if (current === undefined) await renewing;
+              if (state.current === undefined) await state.pending;
             },
             setUp(step) {
               setUps.push(step);
