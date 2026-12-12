@@ -196,7 +196,7 @@ import { captureFault, routeTag } from "./sentry.js";
 import { keepGrade } from "./runner/feedback-round.js";
 import { gradeRow } from "./runner/audit.js";
 import { auditsOffWords, auditWriterOf, isShadowRun, readAudits, servingLinesOf, shadowRunId } from "./learn/audit.js";
-import { auditLoopOf, COMPILE_AFTER_MAX, holdsReservedKey, RESERVED_SEGMENT, RUN_LEARNING_NEEDS_CAP, RUN_LEARNING_OFF, runLearningIssues, triggerLearningIssue } from "./learning-setting.js";
+import { auditLoopOf, COMPILE_AFTER_MAX, holdsReservedKey, RESERVED_SEGMENT, runLearningIssues } from "./learning-setting.js";
 import { askedLearningOf, forgetRunLearning, learningOfAgentNow } from "./agent-run-learning.js";
 import { FINAL_STATES, RUN_CHANGES_PAGE, type RunChange, type RunChangeCursor } from "./store/store.js";
 import { isStopCandidate } from "./store/run-life.js";
@@ -285,7 +285,7 @@ import { Marketplace, marketplaceUrlOf } from "./marketplace.js";
 import { templateInstallLink, templateLink, templatesLink } from "./console-links.js";
 import { GITHUB_HOSTS, IMPORT_LIMITS } from "./template-source.js";
 import { inputIssuesOf, runRevisionSelector, workflowInputIssues } from "./routes/run-input.js";
-import { inlineRunRoute } from "./routes/run-inline.js";
+import { runCreateRoutes } from "./routes/run-create.js";
 import { checkDefinitionBody, DEFAULT_INPUT_SCHEMA, type DefinitionBody, definitionBodyIssues, ID, IDEMPOTENCY_TTL_S, inputIssues, inputSchemaOf, isObject, type Json, runIdIssues, stable, unknownFields } from "./validate.js";
 import { BROWSER_VENDOR_IDS, browserKeyRow, webKeyRow, DEFAULT_BROWSER_VENDOR, isUnavailable, keptVendor, loadToolSettings, type Plane, recheckPlane, settingsIssues, type ToolSettingsMap, whyUnavailable, withDefaults } from "./tool-plane.js";
 import { wakeAnsweredBySetting } from "./settings-wake.js";
@@ -354,9 +354,6 @@ const TEMPLATE_UPLOAD_BODY = Math.ceil((IMPORT_LIMITS.packageBytes * 4) / 3) + M
  *  owner's yes is dropped: an import that fails the same way each time is not taken up at every start for good. */
 const IMPORT_STARTS = 3;
 const MAX_MESSAGE = 20_000;
-/** A run body's fields that a launch hook's host can't set on a firing's run (RunCreate `trigger_firing`): its trigger's
- *  target fixes them, and the server makes the run's id (a trigger keeps its last run by the newest id). */
-const HANDED_FIXED = ["revision", "hold", "hold_minutes", "run_id", "pane"] as const;
 /** Why MessageCreate's `trigger_firing` is refused from any caller but the launch hook's host (403 forbidden). */
 export const HOST_FIRING_ONLY = "trigger_firing is taken only from the launch hook's host: a request a server token (AGENTRUN_TOKENS) opened, naming no person (no AgentRun-Caller). A key made in the console, a console or owner session, or a server token sent for a person can't deliver a trigger's message.";
 /** How often the server fails the runs still queued while no runner here can take them (runner/presence.ts). */
@@ -5029,63 +5026,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     store, mcpStore, mcpServers, options, stopping, sealKey, getEnv: () => env,
   });
 
-  async function startCreatedRun(req: IncomingMessage, agentId: string) {
-    const entry = await needRunnableAgent(agentId);
-    const raw = await bodyOf(req);
-    // A run that asks to learn with its own settings spends its own key, all its learning work with it, bounded by its own
-    // cap and learning's runaway bound past it (learning-work.ts learningCeilingOf):
-    // asked with no model_key or no max_cost_usd of its own, nothing starts and nothing is stored. On a server whose
-    // learning is off it could learn nothing: refused in words, never started given nothing.
-    if (isObject(raw) && isObject(raw.learning) && learning === "off") throw new ApiError("learning_off", RUN_LEARNING_OFF);
-    if (isObject(raw) && isObject(raw.learning) && (raw.model_key === undefined || capOfBody(raw) === undefined)) throw new ApiError("learning_needs_cap", RUN_LEARNING_NEEDS_CAP);
-    const { body, handed } = handedLaunchSecrets(raw, handedBy(req));
-    // Its mcp_auth checked against the servers its agent's runs call: the agent's workspace's, whoever starts it.
-    const runIn = (await store.agents.workspace(agentId)) ?? null;
-    // The host's run for a firing the launch hook handed it: the firing's own run, under the firing's key (a second start
-    // answers that run), started by the trigger's target policy as a firing here starts one (its cap, which the host's may
-    // lower, its effort when it sets one, its previous result, its trigger, origin and title), with the host's body and
-    // launch secrets over it. The firing is its key, so it takes no Idempotency-Key, whose check across a restart is the run's origin.
-    if (body.trigger_firing !== undefined) {
-      if (req.headers["idempotency-key"] !== undefined) throw invalid([{ field: "trigger_firing", reason: "not_allowed", message: "A run for a trigger firing is keyed by the firing, and a second start answers its run: send it without Idempotency-Key." }]);
-      // It starts on its trigger's target as a firing here would: on the agent's current revision, holding no computer.
-      const fixed = HANDED_FIXED.filter((field) => body[field] !== undefined);
-      if (fixed.length) throw invalid(fixed.map((field) => ({ field, reason: "not_allowed", message: `A run for a trigger firing starts on its trigger's target, on the agent's current revision, holding no computer and under a run id the server makes: send it without ${field}.` })));
-      // It learns as its trigger's run does (its revision's learning): refused before its firing's room is held, nothing
-      // stored (prepareLaunch refuses it for every trigger start too).
-      if (isObject(body.learning)) throw invalid([triggerLearningIssue()]);
-      const { trigger_firing: given, ...rest } = body;
-      // The firing's room is checked and held as drive's is while its run is written; the firing is started with the run.
-      const run = await triggers.handedStart(given, agentId, async (firing) => {
-        const secrets = await handed(runIn);
-        const seal = startSeal(secrets);
-        // What the server writes of the start (its input, which the run's title is read from) is cut of what it hands.
-        const cut = cutHanded(rest, handedSecretValues(secrets));
-        return targets.start(firing.target, cut.input, firing.trigger, firing.from, firing.title, firing.previous, { body: cut, admittedAt: firing.admittedAt, ...(firing.told !== undefined ? { told: firing.told } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...fetchGroupStart(req) });
-      });
-      return { status: 202, body: await viewOverStore(store, run.run_id, viewDepsFor(linkOrigin(req))), headers: { location: `/v2/runs/${run.run_id}`, ...(run.replayed ? { "idempotent-replayed": "true" } : {}) } };
-    }
-    return idempotent(req, `/agents/${agentId}/runs`, body, async (origin) => {
-      // A run the store started under this key, though no answer was kept (its server went down first): that run, as it is now.
-      const first = origin && (await agents.request(() => agents.store.runOfOrigin(origin.key)));
-      if (first) {
-        if (first.existing?.fingerprint !== origin.fingerprint) throw mismatch();
-        const headers: Record<string, string> = { location: `/v2/runs/${first.runId}`, "idempotent-replayed": "true" };
-        return { status: 202, body: await inputAsSent(await withFileWarning(await viewOverStore(store, first.runId, viewDepsFor(linkOrigin(req))), first.runId, body.file_ids), first.runId, body.input), headers };
-      }
-      await refuseTakenRunId(body);
-      const secrets = await handed(runIn);
-      const seal = startSeal(secrets);
-      // What the server writes of the start (its input, which the run's title is read from) is cut of what it hands; the
-      // idempotency fingerprint stays the body's as sent.
-      const run = await startRunOf(entry, cutHanded(body, handedSecretValues(secrets)), { ...(origin ? { origin } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...fetchGroupStart(req) });
-      // EXPERIMENTAL: a pane start that found its agent's live pane (an agent has one) answers it, as it is: 200, its view
-      // and `existing`. Nothing was started, so nothing of this request's input is in it.
-      if (run.existing) return { status: 200, body: { ...(await viewOverStore(store, run.id, viewDepsFor(linkOrigin(req)))), existing: true }, headers: { location: `/v2/runs/${run.id}` } };
-      // Its view from the store: the run and its launch were inserted in one transaction, so the view reads it whole.
-      return { status: 202, body: await inputAsSent(await withFileWarning(await viewOverStore(store, run.id, viewDepsFor(linkOrigin(req))), run.id, body.file_ids), run.id, body.input), headers: { location: `/v2/runs/${run.id}` } };
-    });
-  }
-
   /** The fetch group a start's request names (fetch-group.ts), as its start's option: written with the run it makes, never
    *  part of the idempotency fingerprint (a header, not the body), so a replay under the key answers the run the first made. */
   const fetchGroupStart = (req: IncomingMessage): { fetchGroup?: string; browserSends?: BrowserSendLimits } => {
@@ -5096,10 +5036,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     return { ...(fetchGroup === undefined ? {} : { fetchGroup }), ...(browserSends ? { browserSends } : {}) };
   };
 
-  const startInlineRun = inlineRunRoute({
+  const { startCreatedRun, startInlineRun } = runCreateRoutes({
     store, agents, harnesses, log, bodyOf, handedBy, handedLaunchSecrets, startSeal, carriedOf,
     runBodyIssues, saveable, idempotent, refuseTakenRunId, startDepsFor, fetchGroupStart, scopeOf,
     linkOrigin, viewDepsFor, withFileWarning, inputAsSent,
+    learning, needRunnableAgent, triggers, targets, startRunOf, mismatch,
   });
 
   /** A run create's answer goes back to the caller who sent its body, and an Idempotency-Key replay of it only to a caller
