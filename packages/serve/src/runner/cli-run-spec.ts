@@ -1146,7 +1146,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   const session: SessionSpec = {
     key: `run:${claim.runId}`,
     label: runRow.agentId,
-    system: systemPrompt({ environment: environmentLine(now, zone, tools.cwd === COMPUTER_ROOT ? COMPUTER_ROOT : undefined), note: checkout?.note, instructions, web: webOn.filter((tool) => webGranted.includes(tool)), ...(browserSection ? { browser: { section: browserSection } } : {}), outputSchema: body.outputSchema, learned: seeded(served), guidance }),
+    system: systemPrompt({ operatorSystem: launch.operatorSystem, environment: environmentLine(now, zone, tools.cwd === COMPUTER_ROOT ? COMPUTER_ROOT : undefined), note: checkout?.note, instructions, web: webOn.filter((tool) => webGranted.includes(tool)), ...(browserSection ? { browser: { section: browserSection } } : {}), outputSchema: body.outputSchema, learned: seeded(served), guidance }),
     tools: sessionTools,
     context: "fresh",
     // A run whose start holds learned text: the host's verdict on that text, and so this prompt, may change at each claim.

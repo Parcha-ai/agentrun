@@ -148,7 +148,7 @@ import { templateCatalogRoutes } from "./routes/template-catalog.js";
 import { MAX_WAIT_MS, PAGE_ROWS, runTimelineRoute } from "./routes/run-timeline.js";
 import { uploadRoutes } from "./routes/uploads.js";
 import { usageRoute } from "./routes/usage.js";
-import { harnessBehind, keepPresence, messageFieldsKnown, offersRunnersRun, type Presence, refusedEnd, refuseRunToolDeniesWhileEarlierRunner, runnersRefused, runToolDeniesKnown } from "./runner/presence.js";
+import { RUNNER_VERSION, harnessBehind, keepPresence, messageFieldsKnown, offersRunnersRun, type Presence, refusedEnd, refuseRunToolDeniesWhileEarlierRunner, runnersRefused, runToolDeniesKnown } from "./runner/presence.js";
 import { openRoundsOf } from "./learning-rounds.js";
 import { approve, archiveRun, cancel, idempotencyMismatch, message, MESSAGE_MODES, type MessageMode, modeNotExpected, modeOf, takesAs, prepareLaunch, raiseBudgets, raiseCap, RUN_ID_RESERVATION_STALE_MS, runExists, type StartDeps, type StartedRun, startInline, type StartOptions, startRun } from "./runs-over-store.js";
 import { capOfBody, ceilingIssues, type KnownProviders, limitsBody, limitsIssues } from "./run-limits.js";
@@ -1422,6 +1422,7 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       /** POST /agents/{agent_id}/runs and POST /runs take `run_id`: the run is made under the caller's UUIDv7 (validate.ts
        *  runIdIssues), so a host that queues runs can name the id before the launch. */
       caller_run_id: true,
+      operator_system: true as boolean,
       /** POST /agents/{agent_id}/runs and POST /runs take `tool_quotas` (toolquotas/1, tool-quotas.ts): an operator's
        *  limits on some of the run's tools, at most `most` calls and/or a person's approval of each, kept by its gate; its
        *  read serves them with `used`. */
@@ -3265,8 +3266,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   /** Whether the launch hook's host sent this request: a server token (AGENTRUN_TOKENS) opened it, and it names no person
    *  (no AgentRun-Caller). A key made in the console, the owner's or the console's session, or a server token sent for a
    *  person is not the host. MessageCreate's `trigger_firing` is taken only from it (HOST_FIRING_ONLY). */
-  const byHost = (req: IncomingMessage): boolean =>
-    tokenUsed.has(req) && !keyUsed.has(req) && !byOwnerSession(req) && !byConsoleSession(req) && req.headers[CALLER_HEADER] === undefined;
+  const byHost = (req: IncomingMessage): boolean => byServerToken(req) && req.headers[CALLER_HEADER] === undefined;
+  const byServerToken = (req: IncomingMessage): boolean =>
+    tokenUsed.has(req) && !keyUsed.has(req) && !byOwnerSession(req) && !byConsoleSession(req);
   // The share host's routes (share-host.ts), with its own store under DIR/shares: a token's id owns each share, and the
   // values it holds (its keys, its tokens) refuse an upload that carries one.
   const shareRoute = options.shareHost ? shareHost({
@@ -5346,9 +5348,25 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     return keyAtWork(req, `/agents/${agentId}/runs`, () => startCreatedRun(req, agentId));
   }
 
+  // During a rolling upgrade a different runner may claim the launch and silently omit the section.
+  const operatorSystemAvailable = async () =>
+    store.runners.live(RUNNER_STALE_MS).then((rows) => rows.every((row) => row.version === RUNNER_VERSION), () => false);
+
+  async function runBody(req: IncomingMessage): Promise<Json> {
+    const body = await bodyOf(req);
+    if (isObject(body) && body.operator_system !== undefined) {
+      if (!byServerToken(req)) throw new ApiError("forbidden", "Only a server token can set operator_system.");
+      if (typeof body.operator_system !== "string" || !body.operator_system.length) {
+        throw invalid([{ field: "operator_system", reason: "wrong_type", message: "operator_system must be nonempty text." }]);
+      }
+      if (!await operatorSystemAvailable()) throw new ApiError("unavailable", "The runners must match the server build to accept operator_system.");
+    }
+    return body;
+  }
+
   async function startCreatedRun(req: IncomingMessage, agentId: string) {
     const entry = await needRunnableAgent(agentId);
-    const raw = await bodyOf(req);
+    const raw = await runBody(req);
     // A run that asks to learn with its own settings spends its own key, all its learning work with it, bounded by its own
     // cap and learning's runaway bound past it (learning-work.ts learningCeilingOf):
     // asked with no model_key or no max_cost_usd of its own, nothing starts and nothing is stored. On a server whose
@@ -5426,7 +5444,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   }
 
   async function startInlineRun(req: IncomingMessage) {
-    const { body, handed } = handedLaunchSecrets(await bodyOf(req), handedBy(req));
+    const { body, handed } = handedLaunchSecrets(await runBody(req), handedBy(req));
     // Its create's step mark (step-marks.ts) holds the body's checks, the inline agent and revision work and the start, as
     // startRunOf's holds a stored agent's.
     const at = stepNow();
@@ -5937,7 +5955,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // which serves no connected agent's route, its answer is managed agents'.
       // Its words, as the caller reads them (capability-words.ts): the operator's remedies on a server that serves no one
       // else or for a caller who may write its secrets; to every other, the same facts with no remedy, variable or address.
-      const doc = { ...answer, learning_model: servedLearningModel(answer.learning_model, servesConnectedLearning(options.apiOnly === true)), harnesses, workflows: withListedModels(answer.workflows), learning: { ...answer.learning, ...learningKeptOf(options.apiOnly === true, options.launchHook !== undefined) }, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, webhooks: { ...answer.features.webhooks, env: options.envWebhook !== undefined }, messages: { ...answer.features.messages, ...messageFields }, computers: await computerCapabilities(computersOf(), { scoped: workspaceNow() !== undefined }), triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true }, tool_quota_check: options.launchHook !== undefined, run_tool_denies: runToolDenies } };
+      const doc = { ...answer, learning_model: servedLearningModel(answer.learning_model, servesConnectedLearning(options.apiOnly === true)), harnesses, workflows: withListedModels(answer.workflows), learning: { ...answer.learning, ...learningKeptOf(options.apiOnly === true, options.launchHook !== undefined) }, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, webhooks: { ...answer.features.webhooks, env: options.envWebhook !== undefined }, messages: { ...answer.features.messages, ...messageFields }, computers: await computerCapabilities(computersOf(), { scoped: workspaceNow() !== undefined }), triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true }, tool_quota_check: options.launchHook !== undefined, run_tool_denies: runToolDenies, operator_system: await operatorSystemAvailable() } };
       // Whom it serves now (serves-others.ts), its API keys as they are counted now among the facts: a key made since its start counts.
       if (readsRemedies({ servesOthers: await servesOthersOf(serverFacts()), writesSecrets: mayHoldSecrets(req) })) return send(res, 200, doc);
       // An unsigned caller reads no variable of the server's by name either; a signed one (an API-only server's backend)

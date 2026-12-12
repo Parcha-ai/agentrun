@@ -49,3 +49,12 @@ test("a console key or session may start ordinary runs but cannot set operator t
     }
   }
 });
+
+test("an incompatible runner keeps operator text unavailable without preventing an ordinary start", async (t) => {
+  const { api, store } = await serve(t, { runner: false });
+  await api("POST", "/agents", agent("writer"));
+  await store.runners.put({ runner: "old", incarnation: "old", refused: null, slots: 1, version: "0.1.0-beta.1" });
+  assert.equal((await api("GET", "/capabilities")).body.features.operator_system, false);
+  assert.equal((await api("POST", saved, { input, operator_system: section })).status, 503);
+  assert.equal((await api("POST", saved, { input })).status, 202);
+});

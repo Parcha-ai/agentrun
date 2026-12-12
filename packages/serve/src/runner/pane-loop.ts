@@ -912,9 +912,10 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               ...(process.env.PATH ? { path: process.env.PATH } : {}),
               redact,
               log: paneLog,
-              // The agent's own instructions, as a headless run of it is given them, then what the claim made of its repository,
+              // The operator and agent instructions, then what the claim made of its repository,
               // then the sections the runner's sources generate for this claim (pane-instructions.ts).
               instructions: composePaneInstructions({
+                operatorSystem: launch.operatorSystem,
                 agent: typeof body.instructions === "string" ? body.instructions : "",
                 repoNote: repoNote.note,
                 // The workspace's and the agent's AGENTS.md on the workspace disk, where the pane is on one.

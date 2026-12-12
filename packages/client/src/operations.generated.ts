@@ -1193,6 +1193,7 @@ export type RunCreateInline = {
   effort?: Effort;
   max_cost_usd?: number;
   quote_id?: string;
+  operator_system?: string;
   limits?: {
     time_usd: number;
     other_usd: number;
@@ -1294,6 +1295,7 @@ export type RunCreate = {
   effort?: Effort;
   max_cost_usd?: number;
   quote_id?: string;
+  operator_system?: string;
   revision?: string;
   limits?: {
     time_usd: number;
@@ -1744,6 +1746,7 @@ export type Features = {
   tool_quotas?: boolean;
   run_tool_denies?: boolean;
   tool_quota_check?: boolean;
+  operator_system?: boolean;
   caller_run_id?: boolean;
   run_learning?: boolean;
   browser_live?: {
