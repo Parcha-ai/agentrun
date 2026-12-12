@@ -16,7 +16,7 @@ export const AGENT37_SIZE_TYPES = [
 	{ name: "cpu-4x32", cpus: 4, memoryGb: 32, diskGb: 24 },
 ] as const;
 
-const AGENT37_SIZES = { types: AGENT37_SIZE_TYPES };
+const AGENT37_SIZES = { types: AGENT37_SIZE_TYPES, default: AGENT37_SIZE_TYPES[0] };
 
 export const AGENT37 = defineProvider({
 	id: "agent37",

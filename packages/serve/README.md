@@ -1692,6 +1692,12 @@ or reinstall it; a daemon whose sha256 is not this release's is code `daemon_mis
 the parts run one release, its log line with both sha256s); the provider's own words go to one runner log line, `run <id> <site>: <class>: <words>`, secrets cut. A provider error that does not show the sandbox gone (a 5xx, a timeout, its read of the machine failing) starts
 nothing. A desktop, a phone, a paired computer and an agent's own computer are never started again this way.
 
+**A one-phone plan.** Set `PHONE_HARNESS_SESSION_LIMIT=1` on the server if the account can run one phone at a time.
+While the server's ledger has a live or pending session, `computers_providers` skips that provider and
+`computers_start` explains that the phone is in use. Leave the setting unset for larger plans. The provider
+decides concurrent starts and sessions outside this server. Its one-session refusal gives the same explanation.
+The router shows the phone's list price even without a speed measurement. This does not change run metering.
+
 **A phone's apps.** A phone has its stock apps. To give every phone more, the operator names APK files on the machine
 that drives the phones (the server's, or its runner's) in that machine's environment, each pinned by its sha256:
 `PHONE_HARNESS_APKS=/opt/apks/wikipedia.apk@sha256:<64 hex digits>`, a comma list. Only the operator sets it: no agent
@@ -1799,7 +1805,7 @@ agentrun computers release "$ID"
   is not seen stops the start there (409 `computer_cleanup_unconfirmed`, with its id to `DELETE`). No provider left is
   409 `computer_unavailable`, with what it skipped or tried, and so is a start whose computer is not up 375 s after it
   began: no other provider is tried after that. The answer is 201 once the computer is up: its `id`, the
-  provider, `until` (when it is let go if no call comes), its image and GPUs as its run reads them, and why it was
+  provider, `until` (when it is let go if no call comes), its starting image (including a provider default), its GPUs, and why it was
   picked. With `wait: false` it is 202 at once, and each `GET /v2/computers/held/{id}` moves the start on, 202 while
   it starts and 200 once it is up. An `Idempotency-Key` makes a retry answer the same computer and start none, two
   sent at once too; a retry that asks another computer is 409 `idempotency_mismatch`, and once that computer is let go
@@ -1809,14 +1815,18 @@ agentrun computers release "$ID"
 - **Use.** `POST /v2/computers/held/{id}/call` sends one [computer protocol](../../spec/computer) call, answered as
   `POST /v2/runs/{id}/computer/call` answers it; each call holds the computer for its minutes again.
   `GET /v2/computers/held` lists the ones still held and the ones let go in the last day (`state: "ended"`, with
-  `ended_by`: `release`, `cancel` for a `POST /v2/runs/{id}/cancel` of its run, `cap`, `idle` or `lost`), so a client
+  `ended_by`: `release`, `cancel` for a `POST /v2/runs/{id}/cancel` of its run, `expired`, `idle` or `lost`), so a client
   that lost its ids finds what ran; `?name=` lists one name's.
 - **Name and bound it.** `name` (64 characters at most) labels the computer on every answer and in the list.
-  `limits.max_seconds` is its whole lifetime from its start: then it is let go whatever runs on it, each command still
-  running killed and its end kept (`ended_by: "cap"`), and a call or `/exec` past it is 409 `computer_not_live`. No
-  computer is made past it, and a start not up by then is let go and refused (409 `computer_unavailable`, its details
-  `ended_by: "cap"`), so a slow start bills no longer than the cap. It bounds time, and so what a GPU computer costs;
-  no money cap applies to a held computer. Every answer, `GET` and the
+  The server sets a maximum lifetime of 24 hours by default. Operators can set `AGENTRUN_HELD_MAX_SECONDS` to a
+  whole number from 1 to 604800 before starting the server. A caller can shorten the lifetime with
+  `limits.max_seconds` (`max_seconds` on `computers_start`). A longer request returns 422.
+  The start, read and list answers show the effective `limits.max_seconds` and the fixed deadline `expires_at`.
+  Time starts with the first attempt. Retries, calls and running processes never move that deadline.
+  The idle deadline `until` can come sooner. At expiry the runner releases the computer (`ended_by: "expired"`),
+  kills running commands and keeps their ends (`ended_by: "cap"`). A late call or `/exec` returns 409
+  `computer_not_live`. A start still pending at expiry returns 409 `computer_unavailable` with
+  `ended_by: "expired"` in its details. No money cap applies to a held computer. Every answer, `GET` and the
   list say its `age_s` and `gpu_seconds` (seconds from its provider's create to its delete, or to now while held,
   times its GPUs): live while it is held, final once it is gone.
 - **Run long.** `POST /v2/computers/held/{id}/exec` with `{argv, cwd?, env?}` starts a command in the background
@@ -4169,6 +4179,16 @@ its browser, desktop or phone, or a stopped turn) and `run.ended` when it ends
 (completed, failed or cancelled, once the run's end is written). A [schedule](#schedules) whose firing fails sends a third,
 `trigger.failed`; a server with no triggers never sends one.
 
+For a computer started with `POST /v2/computers/held` or `computers_start`, both messages use the computer's `id`.
+
+- `computer.process_exited` reports `id`, `process_id`, `exit_code`, `signal` and `ended_by` for a background command
+  started with `computers_exec`. An exit on its own says `itself`. A command killed when the computer is let go says
+  `release`, `cap` or `idle`. The exit code and signal can be null. Read the output with
+  `GET /v2/computers/held/{id}/exec/{process_id}`.
+- `computer.released` reports `id`, `provider` and `ended_by` when the computer is let go. When the provider's
+  intervals are complete, `compute_seconds` counts the time from creation to deletion and `gpu_seconds` counts
+  that time multiplied by the number of GPUs, both rounded to whole seconds.
+
 The server follows the store's run-change feed: each run that reaches its end, or that its runner lets go waiting on a
 person, is told once, in order, whichever runner wrote it, so a receiver that reads the run back on its message
 (`GET /v2/runs/{id}`) reads it as the message says. The end's time is the store's, so the row's `ended_at` and the
@@ -4190,7 +4210,7 @@ the webhook was set is never sent.
             "url": "https://agents.example.com/#/runs/…", "pending": { "kind": "question" } } }
 ```
 
-A message is thin: ids, the agent's name, the status, the title and a link to the run on the page; never a tool's
+A run message is thin: ids, the agent's name, the status, the title and a link to the run on the page; never a tool's
 arguments, an output or an input, which the API reads (`GET /v2/runs/{id}`). `agent_name` is the agent's name as the
 message is built (a rename after it is not sent again), or its id when it has none. The title is the run's own, as the store holds it: a trigger's
 run is titled from its trigger, `<Source> <name>` and the event when its source names one ("Webhook reviews:
@@ -4990,12 +5010,12 @@ runtime alternative too. Purged runs retain numeric counters but no private sour
 remain conservative alternatives to potentially overlapping source views. Otherwise an unproven remainder is
 counted in `unknown_runs` coverage rather than silently discarded or guessed as zero.
 Historical identity remains valid when learning is
-disabled or revoked. Archiving a learning profile does not disconnect its observed source. Multiple collectors
-reporting the same verified session use the copy with the largest reported total for each UTC day, then the freshest
-receipt and stable session id. Disjoint days remain included; overlapping same-day copies are never added because
-the server retains daily aggregates rather than request identities. This may leave unknown coverage when collectors
-hold disjoint requests within the same day; their aggregate intersection cannot be inferred. The selected figure
-is then a lower bound, not a complete count of that session.
+disabled or revoked. Archiving a learning profile does not disconnect its observed source. With compatible
+polling connectors, each native request contributes once to the workspace, even when collectors watch the
+same files. Later cumulative Claude Code readings update that request on its earliest reported UTC day.
+Distinct identified requests from different collectors can therefore contribute on the same day. For older
+reports that carry only aggregate counts, the server chooses the largest coherent view of a verified session
+on each day. Its coverage can be incomplete.
 Unbound observations have no native identity proof and remain distinct. Display names and project labels never
 establish identity, so an unbound collector cannot deduplicate a separately recorded run.
 

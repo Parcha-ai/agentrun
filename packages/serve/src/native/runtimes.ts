@@ -5,6 +5,7 @@ type ObservationProtocol = {
   readonly activityEvents: Readonly<Record<string, "working" | "unknown">>;
   readonly usageEvents: readonly string[];
   readonly requireCacheUsage: boolean;
+  readonly cumulativeRequestUsage: boolean;
 };
 
 export const NATIVE_RUNTIME_FACTS = Object.freeze({
@@ -21,6 +22,7 @@ export const NATIVE_RUNTIME_FACTS = Object.freeze({
       }),
       usageEvents: Object.freeze(["api_request", "claude_code.api_request"]),
       requireCacheUsage: true,
+      cumulativeRequestUsage: true,
     } as const satisfies ObservationProtocol),
   } as const),
   codex: Object.freeze({
@@ -36,6 +38,7 @@ export const NATIVE_RUNTIME_FACTS = Object.freeze({
       }),
       usageEvents: Object.freeze(["codex.response_usage"]),
       requireCacheUsage: false,
+      cumulativeRequestUsage: false,
     } as const satisfies ObservationProtocol),
   } as const),
 });

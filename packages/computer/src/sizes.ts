@@ -79,7 +79,8 @@ export function sizeCatalog(sizes: ComputerSizes | undefined, typed: readonly Si
 	const types = [
 		...(sizes?.types ?? []).map((one) => ({ ...one, via: "type" as const })),
 		...typed.map((one) => ({ ...one, via: "configuration" as const })),
-		...(sizes?.default ? [{ ...sizes.default, via: "default" as const }] : []),
+		// A default that is also a named plan stays a type for explicit requests, so create still receives its size.
+		...(sizes?.default && !sizes.types?.some((one) => one.name === sizes.default?.name) ? [{ ...sizes.default, via: "default" as const }] : []),
 	];
 	return { ...(sizes?.range ? { range: sizes.range } : {}), types };
 }

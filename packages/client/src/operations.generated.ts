@@ -1776,7 +1776,7 @@ export type Features = {
   tool_permissions?: boolean;
   webhooks?: {
     routes: boolean;
-    events: Array<"run.needs_input" | "run.ended" | "trigger.failed">;
+    events: Array<"run.needs_input" | "run.ended" | "trigger.failed" | "computer.released" | "computer.process_exited">;
     signing: "standard-webhooks/v1";
     at_rest: "sealed";
     env?: boolean;
@@ -3091,7 +3091,7 @@ export type GetHeldComputerResponse = {
   provider: string | null;
   kind: string | null;
   state: "starting" | "waiting" | "ended" | null;
-  ended_by: "release" | "cancel" | "cap" | "idle" | "lost" | null;
+  ended_by: "release" | "cancel" | "expired" | "idle" | "lost" | null;
   until: string | null;
   image: {
     ref: string;
@@ -3113,6 +3113,7 @@ export type GetHeldComputerResponse = {
   limits: {
     max_seconds: number;
   } | null;
+  expires_at: string | null;
   age_s: number | null;
   gpu_seconds: number;
   run_status: RunStatus;
@@ -3145,6 +3146,7 @@ export type GetHeldComputerResponse = {
   limits: {
     max_seconds: number;
   } | null;
+  expires_at: string | null;
   age_s: number | null;
   gpu_seconds: number;
   tried: Array<{
@@ -3194,7 +3196,7 @@ export type ListHeldComputersResponse = {
     provider: string | null;
     kind: string | null;
     state: "starting" | "waiting" | "ended";
-    ended_by: "release" | "cancel" | "cap" | "idle" | "lost" | null;
+    ended_by: "release" | "cancel" | "expired" | "idle" | "lost" | null;
     until: string | null;
     size: {
       via: "range" | "type" | "configuration" | "default";
@@ -3207,6 +3209,7 @@ export type ListHeldComputersResponse = {
     limits: {
       max_seconds: number;
     } | null;
+    expires_at: string | null;
     age_s: number | null;
     gpu_seconds: number;
   }>;
@@ -3477,6 +3480,7 @@ export type StartHeldComputerResponse = {
   limits: {
     max_seconds: number;
   } | null;
+  expires_at: string | null;
   age_s: number | null;
   gpu_seconds: number;
   why: {
@@ -3566,6 +3570,7 @@ export type StartHeldComputerResponse = {
   limits: {
     max_seconds: number;
   } | null;
+  expires_at: string | null;
   age_s: number | null;
   gpu_seconds: number;
   tried: Array<{
@@ -9082,7 +9087,7 @@ export type GetUsageResponse = Usage;
 export type ListWebhookDeliveriesResponse = {
   attempts: Array<{
     webhook_id: string;
-    type: "run.needs_input" | "run.ended" | "trigger.failed" | "webhook.test";
+    type: "run.needs_input" | "run.ended" | "trigger.failed" | "computer.released" | "computer.process_exited" | "webhook.test";
     at: string;
     status_code: number | null;
     latency_ms: number;
@@ -9111,7 +9116,7 @@ export type GetWebhookResponse = {
 /** Send a message of the log again, once now, under the same webhook-id and body (POST /settings/webhook/deliveries/{webhook_id}/redeliver). */
 export type RedeliverWebhookResponse = {
   webhook_id: string;
-  type: "run.needs_input" | "run.ended" | "trigger.failed" | "webhook.test";
+  type: "run.needs_input" | "run.ended" | "trigger.failed" | "computer.released" | "computer.process_exited" | "webhook.test";
   at: string;
   status_code: number | null;
   latency_ms: number;
@@ -9175,7 +9180,7 @@ export type SaveWebhookResponse = {
 /** Send a `webhook.test` message now, once, and say how it went (POST /settings/webhook/test). */
 export type TestWebhookResponse = {
   webhook_id: string;
-  type: "run.needs_input" | "run.ended" | "trigger.failed" | "webhook.test";
+  type: "run.needs_input" | "run.ended" | "trigger.failed" | "computer.released" | "computer.process_exited" | "webhook.test";
   at: string;
   status_code: number | null;
   latency_ms: number;

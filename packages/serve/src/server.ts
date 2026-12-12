@@ -1,8 +1,6 @@
-import { decidingNow, decisionPlaces, modelsInFlight, placesShown } from "./in-flight.js";
-import { driverPin } from "./graph-view.js";
+import { PHONE_IN_USE } from "./computer-capacity.js";
 import { attachRoute, paneAttach, proxyAgentAttach } from "./agent-attach.js";
 import { type AttachCli, CODEX_TUI_FLAG, paneHarnessOf, paneIssues, paneModelRevision } from "./attach-clis.js";
-import { CALLS_PAGE_ROWS } from "./timeline/index.js";
 import { prepareProjectSkillEdit } from "./source-sync/skill-edits.js";
 import { sourceSyncOf } from "./source-sync/types.js";
 import { sourceService, SOURCE_BODY_BYTES } from "./source-sync/service.js";
@@ -112,7 +110,8 @@ import { purgedRun } from "./purged-workflow.js";
 import { removeWorkflowTemp } from "./runner/workflow-temp.js";
 import { answerLlms, mcpEndpoint } from "./mcp.js";
 import type { McpTiming } from "./mcp-tool.js";
-import { type ComputersDeps, execStarted, heldComputersRoute, heldRunOf, refusePastCap, runOverIn, sizedOf, sizeEnv } from "./computers-held.js";
+import { callComputer } from "./computer-channel.js";
+import { COMPUTER_LABEL, computerEnd, type ComputersDeps, execStarted, heldComputersRoute, heldMaxSeconds, heldRunOf, refusePastCap, runOverIn, sizedOf, sizeEnv, startedProcesses, waitForExit } from "./computers-held.js";
 import { MAX_PUSH_BYTES, pushAnswer } from "./computers-push.js";
 import { execRoute, sizedCall, valueOf } from "./computer-exec.js";
 import { portRoute } from "./computer-ports.js";
@@ -137,13 +136,18 @@ import { screenWaitEnded } from "./browser-wait-ended.js";
 import { durationMs, logLine, requestLevel } from "./print.js";
 import { stepMarks, stepNow } from "./step-marks.js";
 import { type RunMoment, type State, type Status } from "./run-view.js";
-import { archivedParam, type ReadSources, runListFilters, runReadRoutes, runsOnly } from "./routes/run-read.js";
+import { cursorOf, limitOf, nextCursor } from "./routes/pagination.js";
+import { runCommandRoutes } from "./routes/run-commands.js";
+import { runListRoutes } from "./routes/run-list.js";
+import { archivedParam, type ReadSources, runReadRoutes } from "./routes/run-read.js";
+import { MAX_WAIT_MS, PAGE_ROWS, runTimelineRoute } from "./routes/run-timeline.js";
+import { usageRoute } from "./routes/usage.js";
 import { harnessBehind, keepPresence, messageFieldsKnown, offersRunnersRun, type Presence, refusedEnd, refuseRunToolDeniesWhileEarlierRunner, runnersRefused, runToolDeniesKnown } from "./runner/presence.js";
 import { openRoundsOf } from "./learning-rounds.js";
-import { approve, archiveRun, cancel, idempotencyMismatch, message, MESSAGE_MODES, type MessageMode, modeNotExpected, modeOf, takesAs, pause as pauseRunOverStore, prepareLaunch, raiseBudgets, raiseCap, resume as resumeRunOverStore, RUN_ID_RESERVATION_STALE_MS, runExists, type StartDeps, type StartedRun, startInline, type StartOptions, startRun, stop as stopRunOverStore } from "./runs-over-store.js";
+import { approve, archiveRun, cancel, idempotencyMismatch, message, MESSAGE_MODES, type MessageMode, modeNotExpected, modeOf, takesAs, prepareLaunch, raiseBudgets, raiseCap, RUN_ID_RESERVATION_STALE_MS, runExists, type StartDeps, type StartedRun, startInline, type StartOptions, startRun } from "./runs-over-store.js";
 import { capOfBody, ceilingIssues, type KnownProviders, limitsBody, limitsIssues } from "./run-limits.js";
 import { warnSchemaUnread } from "./store-schema-warning.js";
-import { builtOfNow, factsOverStore, keptFactory, listedItem, liveOf, lookingBackEnd, momentOverStore, summaryOverStore, timelineOverStore, type ViewDeps, viewOverStore, withheldOverStore } from "./store-view.js";
+import { factsOverStore, lookingBackEnd, momentOverStore, summaryOverStore, timelineOverStore, type ViewDeps, viewOverStore, withheldOverStore } from "./store-view.js";
 import { healEndedCosts } from "./cost-heal.js";
 import { reconcileProjectCheckpoints } from "./source-sync/checkpoints.js";
 import { acknowledgeProjects } from "./source-sync/checkpoint-gate.js";
@@ -163,7 +167,7 @@ import { type HeldRefusal, readLaunchBody } from "./run-launch.js";
 import { runRevision, runTools } from "./default-tools.js";
 import { modelKeyMisfit, modelKeyOf, modelKeyRequired, noServerKeyFor, runModelOrigin, serverKeyMissing } from "./run-model-key.js";
 import { exportReadsOverStore } from "./run-export-store.js";
-import { listRunFiles as listRunFilesOverStore, readRunFile as readRunFileOverStore, runGraphView, type RunReadsDeps, runTimelines } from "./run-reads-over-store.js";
+import { listRunFiles as listRunFilesOverStore, readRunFile as readRunFileOverStore, runGraphView, type RunReadsDeps } from "./run-reads-over-store.js";
 import { type CutScrub, ExportFailed, restoreIdsOf, runExport } from "./run-export.js";
 import { exportOffLoop } from "./export-pool.js";
 import { SHARE_HOST_ROUTES, shareHost } from "./share-host.js";
@@ -173,11 +177,8 @@ import { labelsIssues } from "./run-labels.js";
 import { toolQuotasIssues } from "./tool-quotas.js";
 import { runDeniedWords, runToolSettingsIssues } from "./run-tool-settings.js";
 import { listRuns as listRunsOverStore, readRun as readRunOverStore, runOfOrigin as runOfOriginOverStore } from "./store-reads/runs.js";
-import { observationOf } from "./factory-activity.js";
-import { factoryRunsPage } from "./factory-runs.js";
 import { runEntries } from "./store-reads/journal.js";
 import { metersOverStore, spendOverStore } from "./store-reads/cap.js";
-import { timelineWake } from "./live/timeline-wake.js";
 import { stats as statsOverStore } from "./store-reads/stats.js";
 import { analytics as analyticsOverStore } from "./store-reads/analytics.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -189,7 +190,7 @@ import { gradeRow, notAuditableOf } from "./runner/audit.js";
 import { auditsOffWords, auditWriterOf, isShadowRun, readAudits, servingLinesOf, shadowRunId } from "./learn/audit.js";
 import { auditLoopOf, COMPILE_AFTER_MAX, holdsReservedKey, RESERVED_SEGMENT, RUN_LEARNING_FOLLOW_UP_NEEDS_KEY, RUN_LEARNING_NEEDS_CAP, RUN_LEARNING_OFF, runLearningIssues, triggerLearningIssue } from "./learning-setting.js";
 import { askedLearningOf, forgetRunLearning, learningOfAgentNow } from "./agent-run-learning.js";
-import { FINAL_STATES, type ListedFilter, RUN_CHANGES_PAGE, type RunChange, type RunChangeCursor } from "./store/store.js";
+import { FINAL_STATES, RUN_CHANGES_PAGE, type RunChange, type RunChangeCursor } from "./store/store.js";
 import { isStopCandidate } from "./store/run-life.js";
 import { championOf, forgetRunCopies, type Grade, GRADE_SOURCES, GRADES_KEPT, type GradeSource, gradeView, LABEL_MAX, promotionsOf, promotionsShown, servingOf, servingStateOf, shownDeep } from "./learn/promote.js";
 import { workflowNodesOf } from "./learn/workflow-nodes.js";
@@ -199,7 +200,6 @@ import { runModelRef } from "./model.js";
 import { fullTag, type LocalModelDeps, localModelView, localPulls, type Machine, pullLocalModel, pullThrough, readMachine } from "./local-model.js";
 import { ollamaForget, ollamaHostOf, ollamaHostRefused, ollamaListing, ollamaModels, ollamaReading } from "./ollama-provider.js";
 import { REDACTED } from "./secret-cut.js";
-import { runLines } from "./usage-lines.js";
 import { type BoxOffer, boxesByDefault, boxesLog, type ContainerFacts, DOCKER_NO_SOCKET, enabledBoxes, LOCAL_BOXES, placeOffers, withNetworks } from "./place-offers.js";
 import { dockerComputerRefusal, type DockerPaths, dockerPathsOf, FAUX_MOUNTINFO_ENV, remoteDockerOnce } from "./box-paths.js";
 import { dockerDaemonCheck, type DockerDaemon } from "./docker-daemon.js";
@@ -222,11 +222,10 @@ import { DRAIN_TIMEOUT } from "./runner/beside.js";
 import { runnerName } from "./runner/runner.js";
 import { analyticsFilter, analyticsView, statsView } from "./stats.js";
 import { loggedReads, within, WRAPPED_WAIT_MS, wrappedView } from "./wrapped.js";
-import { type CostBasis, joinedBasis } from "./runner/metrics.js";
 import { unifiedUsage } from "./unified-usage.js";
 import { agentLoopOverStore } from "./store-reads/loop.js";
 import { printable } from "./learn/index.js";
-import { agentCostOverStore, agentLearningOverStore, costStopOverStore, learningCountsOverStore, learningSpendOverStore, runLearningEnd } from "./store-reads/learning.js";
+import { agentCostOverStore, agentLearningOverStore, costStopOverStore, learningCountsOverStore, runLearningEnd } from "./store-reads/learning.js";
 import { costCsv, learningCostQuery, RUN_PATHS } from "./learning-cost.js";
 import { keyOf, SEAL_KEY_ENV, TOOL_FIELDS } from "./tool-keys.js";
 import { toolKeysOverStore } from "./tool-keys-store.js";
@@ -280,7 +279,8 @@ import { hereOf, Marketplace, marketplaceUrlOf } from "./marketplace.js";
 import { templateInstallLink, templateLink, templatesLink } from "./console-links.js";
 import { typeOf } from "./file-types.js";
 import { GITHUB_HOSTS, IMPORT_LIMITS } from "./template-source.js";
-import { checkDefinitionBody, DEFAULT_INPUT_SCHEMA, type DefinitionBody, definitionBodyIssues, EXTERNAL_NAME, ID, IDEMPOTENCY_TTL_S, inputIssues, inputSchemaOf, isObject, type Json, runIdIssues, stable, unknownFields } from "./validate.js";
+import { externalIssues, inputIssuesOf, runRevisionSelector, workflowInputIssues } from "./routes/run-input.js";
+import { checkDefinitionBody, DEFAULT_INPUT_SCHEMA, type DefinitionBody, definitionBodyIssues, ID, IDEMPOTENCY_TTL_S, inputIssues, inputSchemaOf, isObject, type Json, runIdIssues, stable, unknownFields } from "./validate.js";
 import { agentTools, BROWSER_VENDOR_IDS, browserKeyRow, webKeyRow, DEFAULT_BROWSER_VENDOR, isUnavailable, keptVendor, loadToolSettings, type Plane, recheckPlane, settingsIssues, type ToolSettingsMap, whyUnavailable, withDefaults } from "./tool-plane.js";
 import { wakeAnsweredBySetting } from "./settings-wake.js";
 import { toolSettingsOverStore } from "./tool-settings-store.js";
@@ -348,7 +348,6 @@ const TEMPLATE_UPLOAD_BODY = Math.ceil((IMPORT_LIMITS.packageBytes * 4) / 3) + M
  *  owner's yes is dropped: an import that fails the same way each time is not taken up at every start for good. */
 const IMPORT_STARTS = 3;
 const MAX_MESSAGE = 20_000;
-const MAX_WAIT_MS = 25_000;
 /** The file records a scoped file list reads at once while it fills a page from every workspace's newest-first ids. */
 const FILE_LIST_BATCH = 64;
 /** A run body's fields that a launch hook's host can't set on a firing's run (RunCreate `trigger_firing`): its trigger's
@@ -371,7 +370,6 @@ const planClosed = (plan: ChatGPTPlan, ms: number): Promise<void> => {
  *  Every shipped deploy's stop grace is at least this (test/runner-beside-flags.test.mjs, which finds each one by a scan):
  *  a platform that kills sooner loses it. */
 export const PLAN_STOP_BOUND_MS = PLAN_CLOSE_MS + RENEWAL_DRAIN_MS;
-const PAGE_ROWS = 500;
 const FILE_LIST_CAP = 2_000;
 /** Where the stop's lines go (ServeOptions.notice). Best-effort: a notice that throws never stops a close or a start. */
 const noticeOf = (options: Pick<ServeOptions, "notice">) => (line: string): void => {
@@ -1503,29 +1501,6 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
   };
 }
 
-function cursorOf(value: string | null): number {
-  if (value === null) return 0;
-  const offset = Number(Buffer.from(value, "base64url").toString("utf8"));
-  if (!Number.isSafeInteger(offset) || offset < 0) throw new ApiError("bad_request", "cursor is not one this server gave");
-  return offset;
-}
-/** The most rows a status-filtered list reads at once (runsPage): each read is the rows up to its page's end and the one
- *  match past it, at most this many. */
-const STATUS_READ_MOST = 1_000;
-/** Most builds of one run's listing a list makes when writes keep moving its mark (runsPage listNow). */
-const LIST_TRIES = 3;
-const nextCursor = (offset: number, total: number) => (offset < total ? Buffer.from(String(offset)).toString("base64url") : null);
-function limitOf(value: string | null): number {
-  if (value === null) return 20;
-  const n = Number(value);
-  if (!/^\d+$/.test(value) || n < 1 || n > 100) throw new ApiError("bad_request", "limit is an integer from 1 to 100");
-  return n;
-}
-function integerParam(value: string | null, name: string, max: number): number {
-  if (value === null) return 0;
-  if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value)) || Number(value) > max) throw new ApiError("bad_request", `${name} is an integer from 0 to ${max}`);
-  return Number(value);
-}
 
 /** Why a server started on its owner's own sign-in makes no API key for an app, in one line. */
 export const HARNESS_SIGN_IN_REFUSES_API_KEYS = "This server runs on its owner's own sign-in (--harness-sign-in), which is one person's: it creates no API key for an app, and a key created before opens nothing here. Revoke the ones listed that you no longer want.";
@@ -1697,6 +1672,7 @@ async function whileReplaced<T>(take: () => Promise<T> | T, held: (error: unknow
 
 async function startHolding(options: ServeOptions, data: string, checked: { maxRuns: number; minFreeBytes: number; listerTimes: { minMs: number; passMs: number }; learning: LearningMode; boxAllow: readonly string[] | "none"; templates: Package[]; ollamaHost: string | undefined; notOwn: readonly string[]; lookup: Lookup; boundLoopback: boolean }, stops: Array<() => Promise<void>>): Promise<Serve> {
   const { maxRuns, minFreeBytes, learning, boxAllow, templates, ollamaHost, notOwn, lookup } = checked;
+  const maxHeldSeconds = heldMaxSeconds(process.env.AGENTRUN_HELD_MAX_SECONDS);
   // Read again once it listens, from the address it is bound to.
   let boundLoopback = checked.boundLoopback;
   // Whom this server serves, from its own options and what it holds (serves-others.ts): the API-only profile, a public
@@ -3008,6 +2984,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     clearInterval(localSourceTimer);
     await localSourceSweep;
   });
+  const pinnedOf = runRevisionSelector(agents.revision);
   const startDeps: StartDeps = {
     project: { ...sourceProjects, place: async given => {
       try { return await sourceProjects.place(given); }
@@ -3189,12 +3166,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     liveViewer: (runId: string) => liveViewerLink(store, sealKey, runId, answers(runId)),
     ...(options.cutMs !== undefined ? { cutMs: options.cutMs } : {}),
   };
-  // The run timeline reader over the store (run-reads-over-store runTimelines): one change-numbered RowLog per run, synced
-  // from its journal (store-reads) on each read, its view (viewOverStore) for status/state/cost and whether it is final.
-  // The route frames the SSE around its `page`, which long-polls the journal, byte-identical to the old live run's page.
   const timelineDepsFor = (from: ReadSources): ServedTimelineDeps => ({ serverSecrets: from.serverSecrets, signIns: from.signIns, sealKey, keyEnv: from.keyEnv, statuses: from.statuses, ...(options.noCostWords ? { costWords: false } : {}) });
   const servedTimelineDeps = timelineDepsFor(readSources);
-  const timelines = runTimelines({
+  const timeline = runTimelineRoute({
+    store, servedTimelineDeps, keptAnswers, send, sendJson,
     context: ctx,
     ...(options.timelinePollMs !== undefined ? { pollMs: options.timelinePollMs } : {}),
     // The run's rows as served (run-timeline-served.ts), by its one cut (run-cut.ts, read for each page: a secret rotated
@@ -3204,15 +3179,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // from its journal, which keeps what the run said whole.
     timelineRows: (forStore, runId, context, calls) => servedTimelineRows(timelineDepsFor(sourcesOf(forStore)), forStore, runId, context, calls),
     runView: (forStore, runId) => viewOverStore(forStore, runId, viewDepsFor(ownOriginOf(), sourcesOf(forStore))),
-    // A live run's model requests sent and not answered (in-flight.ts), from its booking's records in its journal; a
-    // workflow decision among them at the execution path its saved progress asks it at, read only while one is in flight.
-    // The path is the run's own words (a route's branch names): one the run's cut would change is not given (placesShown).
-    inFlight: async (forStore, runId, context) => {
-      const entries = await runEntries(forStore, runId, context);
-      if (!decidingNow(entries)) return modelsInFlight(entries);
-      const [pin, cut] = await Promise.all([driverPin(forStore, runId, context), runCutValues(servedTimelineDeps, forStore, runId)]);
-      return modelsInFlight(entries, placesShown(decisionPlaces(pin), cut));
-    },
   });
   /** `text`, a person's words written into run `runId`, cut of `handed` and of what the run holds now, read inside runWrite:
    *  a message (sendMessage, and a trigger's message_run) and an approval's note (answerApproval). A seal that doesn't
@@ -5332,29 +5298,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     return explain(issues, openapi, schema, { examples: dsl ? [] : examplesOf("createRun"), body, check });
   }
 
-  /** A run's input: an agentic run's what its revision's input schema in force takes (`{content: string}` with none), a
-   *  workflow run's what its workflow's input schema takes. */
-  async function inputIssuesOf(revision: Revision, input: Json) {
-    if (revision.kind === "agentic") return inputIssues(input, inputSchemaOf((revision.body as { inputSchema?: unknown }).inputSchema));
-    const { validateWorkflow } = await import("@parcha/agentrun-dsl");
-    return workflowInputIssues(validateWorkflow, revision, input);
-  }
-
-  /** A workflow run's input against its workflow's input schema, as the DSL checks it before the first node. */
-  function workflowInputIssues(validateWorkflow: typeof import("@parcha/agentrun-dsl").validateWorkflow, revision: Revision, input: Json): InputIssue[] {
-    if (revision.kind !== "workflow") return [];
-    // The revision is stored: a reserved name its save would now refuse is no reason to refuse its run.
-    const checked = validateWorkflow(revision.body.workflow, { executeCode: false, input, reservedNames: "warn" });
-    if (checked.ok) return [];
-    return checked.issues.map((i) => {
-      // An input problem has no path of its own; its message names the schema's path and why (the DSL's schemaProblems
-      // reports schema paths, never the input's data), so it is said as it is, and the field carries that path (#1926).
-      const said = !i.path && i.code === "INPUT_INVALID" && i.message ? i.message.replace(/^input:\s*/, "") : `${i.code}${i.path ? ` at ${i.path}` : ""}`;
-      const at = i.path || /^(#\/\S*?):\s/.exec(said)?.[1];
-      return { field: `input${at ? ` at ${at}` : ""}`, reason: "invalid", message: `the workflow does not take this input: ${said}` };
-    });
-  }
-
   /** Where a person opens a page an answer to `req` names (a run's or an agent's console_url, console-links.ts): the
    *  server's public URL when it has one; else the address the request reached it at, which passed the Host check (a
    *  tunnel's own port, say); else, with no Host, its own. Links made outside a request (the owner's, the webhooks') are
@@ -5679,26 +5622,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     return { ...view, warnings: [unreadFilesWarning()] };
   }
 
-  /** An inline run's `external`, field by field: its source and kind (no colon, which the reference's key splits on), its
-   *  id in its source (text), and its version there (text or a whole number). */
-  function externalIssues(external: unknown): InputIssue[] {
-    if (external === undefined) return [{ field: "external", reason: "missing", message: "external is the agent's reference in the system that owns it: {source, kind, id, version}" }];
-    if (!isObject(external)) return [{ field: "external", reason: "wrong_type", message: "external is an object: {source, kind, id, version}" }];
-    const issues: InputIssue[] = unknownFields(external, ["source", "kind", "id", "version"]).map((issue) => ({ ...issue, field: `external.${issue.field}`, message: `external keeps no field ${issue.field}.` }));
-    for (const key of ["source", "kind"] as const) {
-      const value = external[key];
-      if (value === undefined) issues.push({ field: `external.${key}`, reason: "missing", message: `external.${key} is required` });
-      else if (typeof value !== "string") issues.push({ field: `external.${key}`, reason: "wrong_type", message: `external.${key} is text` });
-      else if (!EXTERNAL_NAME.test(value)) issues.push({ field: `external.${key}`, reason: "bad_format", message: `external.${key} does not match ${EXTERNAL_NAME.source}` });
-    }
-    if (external.id === undefined) issues.push({ field: "external.id", reason: "missing", message: "external.id is required" });
-    else if (typeof external.id !== "string" || external.id.length < 1 || external.id.length > 255) issues.push({ field: "external.id", reason: "wrong_type", message: "external.id is the agent's id in its source: text of 1 to 255 characters" });
-    const { version } = external;
-    if (version === undefined) issues.push({ field: "external.version", reason: "missing", message: "external.version is required" });
-    else if (!((typeof version === "string" && version.length >= 1 && version.length <= 128) || (Number.isSafeInteger(version) && (version as number) >= 0))) issues.push({ field: "external.version", reason: "wrong_type", message: "external.version is the agent's version in its source: text of 1 to 128 characters, or a whole number" });
-    return issues;
-  }
-
   /** A run of `entry`'s agent from a create's body, checked as POST /agents/{id}/runs checks it: that route's, and a
    *  trigger's firing's, which names itself as the run's `trigger`. Under `origin`, a key that already started a run
    *  gets that run (the agent store's run_origins). */
@@ -5732,15 +5655,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  id's reservation or the store's refusal (runs-over-store.ts reserveRunId, refusedStart). */
   async function refuseTakenRunId(body: Json): Promise<void> {
     if (typeof body.run_id === "string" && (await store.runs.get(body.run_id))) throw runExists(body.run_id);
-  }
-
-  /** The revision a run of `entry` starts on: the one `body.revision` pins, else the agent's current; undefined when the
-   *  pin names none, or the agent has no revision. */
-  async function pinnedOf(entry: AgentEntry, body: Json): Promise<{ revision: Revision; version: number } | undefined> {
-    const found = typeof body.revision === "string" ? await agents.revision(entry.agent.id, body.revision) : entry.revision && { revision: entry.revision, version: entry.version };
-    // A store RevisionRow is the same revision the run path reads as a pi Revision (its body is the revision body JSON); the
-    // run write half (StartDeps) types it as Revision, so the row is handed across as one.
-    return found ? { revision: found.revision as unknown as Revision, version: found.version } : undefined;
   }
 
   /** A run create's body as POST /agents/{id}/runs checks it before it reads the agent: each field issue. */
@@ -5782,159 +5696,18 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     return issues;
   }
 
-  const { runRead, getRun, getRunGraph, lightRunsPage } = runReadRoutes({
+  const { runRead, getRun, getRunGraph } = runReadRoutes({
     readSources, keptAnswers, ctx, learning, learningShown, runReadDepsFor, needRun,
     graphOf: (id) => runGraphView(store, id, runReadsDeps),
-    scopeOf, limitOf, cursorOf, nextCursor, send, sendJson,
+    send, sendJson,
   });
-
-  /** A page of runs from the store, newest first: `agent`, `revision` and `status` narrow it. */
-  async function runsPage(url: URL, filter: { agent?: string; revision?: string }, origin: string, only: Pick<ListedFilter, "source" | "startedFrom" | "startedBefore" | "model"> = {}) {
-    const vd = viewDepsFor(origin);
-    // The Agent Factory's page, from the rows too: each run's list item and what its listing keeps for the factory
-    // (store-view.ts KeptFactory), built once per change of the run as the list below builds them, so a refresh builds no
-    // view of a run that has not moved, however many runs the board holds and however long they ran. Two reads for the
-    // page (the listings, the runners' ticks), then per run only what is read as it stands now: who observes it
-    // (observationOf) and its computer (runComputerRead, which reads a journal only for a desktop or phone that is up,
-    // or a computer held for its owner). A listing behind, cut of other secrets, or built before listings kept the
-    // factory's part is built first, once: the page shows that build whether or not its write landed (a run that moved
-    // again meanwhile stays behind, for the lister or the next page), so a busy run costs one build a page, never the
-    // several a status filter makes below (listNow), which this page has no need of.
-    if (url.searchParams.has("scope")) return factoryRunsPage(store, url, { ...filter, ...scopeOf() }, async (rows) => {
-      const secrets = serverSecrets();
-      const now = vd.now ?? Date.now;
-      const ids = rows.map((row) => row.id);
-      const kept = new Map((await store.runs.listings(ids)).map((read) => [read.id, read]));
-      const ticks = new Map((await store.live.read(ids)).map((tick) => [tick.runId, tick.updatedAt]));
-      const runs: Record<string, unknown>[] = [];
-      for (const row of rows) {
-        const read = kept.get(row.id);
-        // A run purged since the page's rows were read has no listing to show (Runs.listings).
-        if (!read) continue;
-        const held = read.listing !== null && !read.behind && builtOfNow(read.listing, secrets) && keptFactory(read.listing, secrets) ? read.listing : undefined;
-        const listing = held ?? (await lister.build(row.id, read.listMark, vd)).listing;
-        const factory = listing && keptFactory(listing, secrets);
-        if (!listing || !factory) continue;
-        const observation = await observationOf(store, factory.observed, liveOf(row, now()), ticks.get(row.id), now);
-        const summary = { ...listedItem(listing, origin, row.archivedAt ?? read.agentArchivedAt, secrets), factory: { ...factory.activity, observation } };
-        runs.push({ ...summary, ...(await runComputerRead(store, row.id, summary, { context: ctx })) });
-      }
-      return runs;
-    });
-    const limit = limitOf(url.searchParams.get("limit"));
-    const offset = cursorOf(url.searchParams.get("cursor"));
-    const { status, archived, labels } = runListFilters(url, filter);
-    // The page from the runs' rows alone (store/schema.ts RUN_LISTING_COLUMNS): filtered (`status` on the listing's status),
-    // ordered and cut to the page in one query, so a list costs the same at ten runs and at thousands, however long their
-    // journals. An audit's shadow run is no row of the list (learn/audit.ts): it is read by id, and its cost is its served
-    // run's. A run's archive is its own or its agent's.
-    const where = { ...(filter.agent !== undefined ? { agentId: filter.agent } : {}), ...(filter.revision !== undefined ? { revisionId: filter.revision } : {}), ...(labels ? { labels } : {}), ...only, archived, ...scopeOf() };
-    const listNow = async (runId: string, read: number) => {
-      for (let mark: number | undefined = read, tries = 1; ; tries++) {
-        const { listing, written } = await lister.build(runId, mark, vd);
-        if (!listing || written || tries === LIST_TRIES) return listing;
-        if ((mark = await store.runs.listMark(runId)) === undefined) return listing;
-      }
-    };
-    const secrets = serverSecrets();
-    const runs: Record<string, unknown>[] = [];
-    // A status filter: only a run still going whose listing is behind can show another status than its row says (a
-    // settled run's list_status is set by the write that settled it, and a current listing's by its build), so the rows
-    // the status names are read together with those runs (orStale), in the list's order, and only those are built, once
-    // each, as far as the page reaches. A build whose write a newer write beat still shows the run as it read it. What a
-    // page costs is its matches and the runs still going ahead of its end, never the scope's whole history, and never a
-    // pass over every run still going: the lister's passes write the rest back.
-    if (status !== null) {
-      // The offset counts matches as their fresh builds say, so it is applied here, not in the read. Each read is the rows
-      // after the last one read (ListedFilter.after), never an offset: a build in between moves a row out of the set. With
-      // nothing behind, one read of the page's rows answers it, as the plain page does.
-      let skipped = 0;
-      const batch = Math.min(offset + limit, STATUS_READ_MOST);
-      for (let after: { startedAt: number; id: string } | undefined; ; ) {
-        const read = await store.runs.listed({ ...where, status, orStale: true, limit: batch, ...(after ? { after } : {}) });
-        // A full page with a row past it has a next page. That row may be a run whose fresh build says another status, so
-        // the next page can come back short, never one that leaves out a match.
-        const full = () => ({ runs, next_cursor: nextCursor(offset + limit, Infinity) });
-        for (const { row, agentArchivedAt, listing, listMark, listStatus, behind } of read.rows) {
-          if (runs.length === limit) return full();
-          // A row the offset skips is built only when its row may not say its status: an ended or failed run's does.
-          if (skipped < offset && listStatus === status && (row.state === "ended" || row.state === "failed")) { skipped++; continue; }
-          const kept = listing === null || behind || !builtOfNow(listing, secrets) ? (await lister.build(row.id, listMark, vd)).listing : listing;
-          if (!kept || kept.item.status !== status) continue;
-          if (skipped < offset) { skipped++; continue; }
-          runs.push(listedItem(kept, origin, row.archivedAt ?? agentArchivedAt, secrets));
-        }
-        const last = read.rows.at(-1)?.row;
-        if (!read.more || !last) return { runs, next_cursor: null };
-        if (runs.length === limit) return full();
-        after = { startedAt: last.startedAt, id: last.id };
-      }
-    }
-    const page = await store.runs.listed({ ...where, limit, offset });
-    for (const { row, agentArchivedAt, listing, listMark, behind } of page.rows) {
-      // One cut of other secrets (a secret saved since, or the server's own keys at another start) is built again too: at most the page's `limit` builds, and each writes
-      // its listing back, so the next list finds it current.
-      const kept = listing === null || behind || !builtOfNow(listing, secrets) ? await listNow(row.id, listMark) : listing;
-      if (kept) runs.push(listedItem(kept, origin, row.archivedAt ?? agentArchivedAt, secrets));
-    }
-    return { runs, next_cursor: nextCursor(offset + limit, offset + limit + (page.more ? 1 : 0)) };
-  }
-
-  /** `ended`: the run's row is in a final state, so its page may be a kept one (kept-answers.ts). */
-  async function timeline(req: IncomingMessage, res: ServerResponse, url: URL, runId: string, ended: boolean): Promise<void> {
-    const after = integerParam(url.searchParams.get("after"), "after", Number.MAX_SAFE_INTEGER);
-    const waitMs = integerParam(url.searchParams.get("wait_ms"), "wait_ms", MAX_WAIT_MS);
-    // `calls=whole`: each call's arguments and its output too, whole to CALL_RESULT_CHARS (tool_input, tool_result_text), for a grader.
-    const shape = url.searchParams.get("calls");
-    if (shape !== null && shape !== "whole") throw new ApiError("bad_request", "calls is whole, or absent");
-    const calls = shape === "whole";
-    // This server's own: a page of at most `limit` rows, for a client that reads a little at a time (the MCP tool's). A
-    // calls=whole page holds at most CALLS_PAGE_ROWS, as each row's result may be CALL_RESULT_CHARS long.
-    const most = calls ? CALLS_PAGE_ROWS : PAGE_ROWS;
-    const asked = url.searchParams.get("limit");
-    if (asked !== null && !(/^\d+$/.test(asked) && Number(asked) >= 1 && Number(asked) <= most)) throw new ApiError("bad_request", `limit is an integer from 1 to ${most}${calls ? " with calls=whole" : ""}`);
-    const limit = asked === null ? most : Number(asked);
-    // The run's page from the store (runTimelines): run_id/status/state/reset/rows/drop/next_after/unchanged/has_more/final/
-    // cost, byte-identical to the old live page. TODO(learning-row freshness): a learning row approved or retired since the
-    // journal wrote it reads its journal state here (store-view owns the fresh learning view); folded in with learning-1.
-    if (!String(req.headers.accept ?? "").includes("text/event-stream")) {
-      const pageOf = async (from: Store) => {
-        const page = await timelines.page(from, runId, after, waitMs, limit, calls);
-        return { body: { ...page, poll_after_ms: page.final || page.has_more ? 0 : 1000 }, final: page.final };
-      };
-      if (!ended) return send(res, 200, (await pageOf(store)).body);
-      // A final page answers at once, whatever the wait asked, so the wait is no part of which page it is.
-      return sendJson(res, 200, await keptAnswers.read(runId, `timeline ${after} ${limit} ${calls}`, (from) => pageOf(from.store)));
-    }
-    const last = req.headers["last-event-id"];
-    if (last !== undefined && !/^[0-9]+$/.test(String(last))) throw new ApiError("bad_request", "Last-Event-ID is a change number");
-    let cursor = last !== undefined ? Number(last) : after;
-    res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache, no-transform", connection: "keep-alive", "x-content-type-options": "nosniff" });
-    const beat = setInterval(() => res.write(": keepalive\n\n"), 15_000);
-    const controller = new AbortController();
-    const { signal } = controller;
-    res.once("close", () => controller.abort());
-    const wake = timelineWake(store, runId, signal);
-    try {
-      let seen = await wake.mark();
-      for (let first = true; !signal.aborted; first = false) {
-        const page = await timelines.page(store, runId, cursor, 0, limit, calls);
-        if (signal.aborted) break;
-        if (first || !page.unchanged || page.final) res.write(`event: rows\nid: ${page.next_after}\ndata: ${JSON.stringify(page)}\n\n`);
-        cursor = page.next_after;
-        if (page.final && !page.has_more) {
-          res.write(`event: end\ndata: ${JSON.stringify({ reason: "terminal" })}\n\n`);
-          break;
-        }
-        // A terminal run can still have rows left to send. The page tells us when its last one has been sent.
-        if (!page.final) seen = await wake.wait(seen);
-      }
-    } finally {
-      clearInterval(beat);
-      controller.abort();
-      res.end();
-    }
-  }
+  const { listRuns, listAllRuns } = runListRoutes({
+    store, ctx, lister, viewDepsFor, serverSecrets, scopeOf, needAgent, linkOrigin, send,
+  });
+  const runCommands = runCommandRoutes({
+    store, needRun, runStatusState, idempotent, send,
+    readView: (req, id) => viewOverStore(store, id, runReadDepsFor(linkOrigin(req))),
+  });
 
   // ---- files ----------------------------------------------------------------------------------------------------------
 
@@ -5971,102 +5744,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     throw error;
   }
 
-  // ---- usage ----------------------------------------------------------------------------------------------------------
-
-  // Each ended run's meters, over the one store (store-reads/cap metersOverStore, cap.ts meterFiguresFrom over A's journal):
-  // kept, as a settled run's journal no longer changes, keyed by its end and its cost, so a run opened again and ended
-  // again is read again: a grade's round ends it again at the same end time (its look-back keeps the end), its cost moved
-  // by the round's spend. A run whose journal cannot be read leaves it all tokens.
-  const endedMeters = new Map<string, Awaited<ReturnType<typeof metersOverStore>>>();
-  const metersOf = async (row: { id: string; endedAt?: string | null; costUsd?: number | null }) => {
-    const key = `${row.id} ${row.endedAt} ${row.costUsd}`;
-    let meters = endedMeters.get(key);
-    if (!meters) {
-      // An ended run's meter figures over the one store: cap.ts meterFiguresFrom over A's journal, its paid tools' charges
-      // folded back from the paid-tools session (store-reads/journal withPaidCosts).
-      meters = await metersOverStore(store, row.id, ctx);
-      endedMeters.set(key, meters);
-    }
-    return meters;
-  };
-
-  async function usage(url: URL) {
-    const now = new Date();
-    const fromText = url.searchParams.get("from");
-    const toText = url.searchParams.get("to");
-    const from = fromText === null ? Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1) : Date.parse(fromText);
-    const to = toText === null ? now.getTime() : Date.parse(toText);
-    if (!Number.isFinite(from) || !Number.isFinite(to)) throw new ApiError("bad_request", "from and to are RFC 3339 times");
-    const group = url.searchParams.get("group_by") ?? "meter";
-    if (!["meter", "agent", "key", "day", "region"].includes(group)) throw new ApiError("bad_request", "group_by is meter, agent, key, day or region");
-    const lines = new Map<string, { usd: number; unpriced: number }>();
-    // Tool calls run with no price (an MCP tool its owner set none for): outside every cost, counted on `tools`.
-    let notMetered = 0;
-    const total = { usd: 0, unpriced: 0 };
-    // How the runs' costs in the window were reached (metrics.ts joinedBasis over each run's costBasis).
-    const bases: CostBasis[] = [];
-    // The browser_time line's seconds: its ended runs' (their stores keep each charge's), none once a live run is in it.
-    let browserSeconds: number | null = 0;
-    // A cost that is unknown adds no dollars, so no sum turns unknown; it is counted as unpriced instead, so it never
-    // passes as $0.
-    const add = (key: string, usd: number | null) => {
-      const line = lines.get(key) ?? lines.set(key, { usd: 0, unpriced: 0 }).get(key)!;
-      for (const sum of [line, total]) {
-        if (usd === null) sum.unpriced++;
-        else sum.usd += usd;
-      }
-    };
-    // A line's key for the ledger's entries, as each run's is above: by agent, by day, by meter, or one line.
-    const lineKey = (agent: string, at: string, meter: string) => (group === "agent" ? agent : group === "day" ? at.slice(0, 10) : group === "meter" ? meter : "local");
-    for (const row of await agents.request(() => agents.store.listRuns())) {
-      const at = Date.parse(row.startedAt);
-      if (!(at >= from && at < to)) continue;
-      // A running run's cost is its booked-so-far spend (store-reads/runs listRuns reads it over the store with
-      // spentOverStore); an ended run's is its stored cost. A null cost (a running run with none yet) counts unpriced.
-      const usd = row.costUsd ?? null;
-      bases.push(row.costBasis);
-      const key = group === "agent" ? row.agent : group === "day" ? row.startedAt.slice(0, 10) : group === "meter" ? "tokens" : "local";
-      // By meter, what a run's paid tools charged (monid's) is `tools`, its browser session time `browser_time`, its
-      // computers' time `compute_time`, the rest `tokens`, all from the same records: a live run's rows (a call still marked is no charge), else its store as it
-      // ended (a call a crash cut makes `tools` unknown, never `tokens`). An unknown meter counts the run as unpriced on it.
-      // An ended run's are its store's figures (metersOf keeps them, never its timeline), read for its lines by meter and,
-      // by any group, for what a run of unknown cost is known to have spent. Read once per run (the store read is async): by
-      // meter (its lines and its not-metered calls), and for any group of a run of unknown cost (its known so-far).
-      const all = group === "meter" || usd === null ? await metersOf(row) : undefined;
-      const read = (group === "meter" && usd !== 0) || usd === null ? all : undefined;
-      // A run whose cost is unknown still spent what is known of it (so_far: each meter's known dollars): that is in the
-      // total and its lines, and the run is counted unpriced, so a total is never below a line of its own and reads as
-      // the lower bound unpriced_runs says it is.
-      const soFar = usd !== null || !read ? 0 : read.known.tokens + read.known.browser + read.known.compute + read.known.others;
-      const meters = group === "meter" && usd !== 0 ? read : undefined;
-      if (meters && meters.browser.usd !== 0) browserSeconds = browserSeconds === null || meters.browser.seconds === null ? null : browserSeconds + meters.browser.seconds;
-      // Its parts of the lines (usage-lines.ts): an unknown one counts the run unpriced there and adds what is known of it.
-      // An unpriced MCP call is in none of them: counted apart as not metered on the tools line, which a $0 run shows only
-      // when it made one.
-      const unmetered = group !== "meter" ? 0 : (all?.notMetered ?? 0);
-      notMetered += unmetered;
-      if (unmetered && !lines.has("tools")) lines.set("tools", { usd: 0, unpriced: 0 });
-      for (const part of runLines({ usd, soFar, key, meters })) {
-        const line = lines.get(part.name) ?? lines.set(part.name, { usd: 0, unpriced: 0 }).get(part.name)!;
-        line.usd += part.usd;
-        if (part.unpriced) line.unpriced++;
-      }
-      if (usd === null) total.unpriced++;
-      total.usd += usd ?? soFar;
-    }
-    // What learning spent on this server, outside any run (store-reads/learning.ts learningSpendOverStore): each run's grade, on
-    // the day its learning ended.
-    for (const entry of await learningSpendOverStore(store, { from, to })) {
-      const at = Date.parse(entry.at);
-      if (at >= from && at < to) add(lineKey(entry.agent, entry.at, "learning"), entry.cost);
-    }
-    const round = (v: number) => Math.round(v * 1e6) / 1e6;
-    return {
-      from: new Date(from).toISOString(), to: new Date(to).toISOString(), currency: "USD", basis: joinedBasis(bases), group_by: group, total_usd: round(total.usd), unpriced_runs: total.unpriced,
-      lines: [...lines].map(([key, line]) => ({ group: key, ...(group === "meter" ? { meter: key } : {}), ...(key === "browser_time" && group === "meter" && browserSeconds !== null ? { quantity: round(browserSeconds), unit: "second" } : {}), usd: round(line.usd), unpriced_runs: line.unpriced, ...(group === "meter" && key === "tools" && notMetered ? { not_metered_calls: notMetered } : {}) })),
-      account: null,
-    };
-  }
+  const usage = usageRoute({ store, ctx, agents });
 
   // ---- the owner ------------------------------------------------------------------------------------------------------
 
@@ -7004,14 +6682,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         return send(res, answer.status, answer.body, answer.headers);
       }
       case "listRuns":
-        await needAgent(id);
-        return send(res, 200, await runsPage(url, { agent: id }, linkOrigin(req)));
-      case "listAllRuns": {
-        if (url.searchParams.has("view")) return send(res, 200, await lightRunsPage(url));
-        const agent = url.searchParams.get("agent") ?? undefined;
-        const revision = url.searchParams.get("revision") ?? undefined;
-        return send(res, 200, await runsPage(url, { ...(agent ? { agent } : {}), ...(revision ? { revision } : {}) }, linkOrigin(req), runsOnly(url)));
-      }
+        return listRuns(req, res, url, id);
+      case "listAllRuns":
+        return listAllRuns(req, res, url);
       case "getRun":
         return getRun(res, id, linkOrigin(req), ended);
       case "getTimeline":
@@ -7139,12 +6812,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         res.writeHead(204, { "cache-control": "no-store", "x-content-type-options": "nosniff" });
         return void res.end();
       }
-      case "stopRun": {
-        const run = await needRun(id);
-        const stopped = await stopRunOverStore(store, run);
-        const { status, state } = await runStatusState(run.id);
-        return send(res, 200, { run_id: run.id, stopped, status, state });
-      }
+      case "stopRun":
+        return await runCommands.stop(res, id);
       case "cancelRun": {
         const run = await needRun(id);
         const requested = await cancel(store, run);
@@ -7213,11 +6882,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         return send(res, 200, { ...kept, workflow: kept.workflow === null ? null : shown ? shown.name(kept.workflow) : REDACTED });
       }
       case "archiveRun":
-      case "unarchiveRun": {
-        const run = await needRun(id);
-        await archiveRun(store, run.id, found.name === "archiveRun");
-        return send(res, 200, await viewOverStore(store, run.id, runReadDepsFor(linkOrigin(req))));
-      }
+      case "unarchiveRun":
+        return await runCommands.archive(req, res, id, found.name);
       case "getRunBrowser":
       case "getRunComputer": {
         // One read for both families, over the one store: the computer family's answer, and the browser's own in its base
@@ -7362,7 +7028,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
           const started = await execRoute(onComputer, run.run_id, await bodyOf(req), sizeEnv(sizedOf(run)));
           // Kept as started, so the computer's release keeps its end for its task and GET; killed and refused when that
           // release began first (computers-held.ts execStarted).
-          if (typeof started.process_id === "string") await execStarted(heldComputers, run, started.process_id, onComputer);
+          if (typeof started.process_id === "string") {
+            await execStarted(heldComputers, run, started.process_id, onComputer);
+            watchProcess(run.run_id, run.labels ?? {}, started.process_id);
+          }
           return send(res, 200, started, { "cache-control": "no-store" });
         }
         if (found.name === "pushHeldComputer") {
@@ -7626,24 +7295,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // Timeline is; a run withheld is refused (403), as its graph is.
         return send(res, 200, await servedRunTrace(servedTimelineDeps, store, id, ctx));
       case "pauseRun":
-      case "resumeRun": {
-        // A workflow run's pause or resume is a command its runner reads and applies (runs-over-store.pauseOrResume): an
-        // agentic run has none (501, its turn is stopped instead), an ended or cancelling one takes none (409). The route
-        // adds the run's status from its view.
-        // Under an Idempotency-Key a retry answers as the first did and writes no second command: a resume retried after a
-        // newer pause would otherwise undo that pause, and a pause retried after a newer resume would undo that resume. The
-        // routes take no body, so the key's fingerprint is its path alone.
-        const run = await needRun(id);
-        const verb = found.name === "pauseRun" ? "pause" : "resume";
-        // The key's origin is kept on the command itself (runs-over-store.pauseOrResume): a retry after a restart lost the
-        // kept answer, or one sent to another server on the store, finds it there and writes nothing.
-        const answer = await idempotent(req, `/runs/${run.id}/${verb}`, {}, async (origin) => {
-          const { paused, replayed } = await (verb === "pause" ? pauseRunOverStore : resumeRunOverStore)(store, run, origin?.key);
-          const { status } = await runStatusState(run.id);
-          return { status: 200, body: { run_id: run.id, paused, status }, ...(replayed ? { headers: { "idempotent-replayed": "true" } } : {}) };
-        });
-        return send(res, answer.status, answer.body, answer.headers);
-      }
+      case "resumeRun":
+        return await runCommands.pauseOrResume(req, res, id, found.name);
       case "readRunFile": {
         await needRun(id);
         // One of a run's files through the server's read-only Workspace, streamed as the file route streams it; a withheld
@@ -8395,7 +8048,14 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "saveWebhook": {
         // Never through `idempotent`: its record would keep the answer, and the first one holds the secret.
         // Its minted secret to the owner's session alone (trigger-secrets-shown.ts); the token gets its metadata and the words.
-        const saved = await webhooks.save(await bodyOf(req));
+        const body = await bodyOf(req);
+        const listening = webhooks.hears("computer.process_exited");
+        const saved = await webhooks.save(body);
+        if (!listening) {
+          // The setting is saved. A failed read must not cost the owner the one response carrying the secret.
+          void store.runs.list({ state: "running" }).then(watchStartedProcesses)
+            .catch((error: Error) => log?.(logLine("webhook", { condition: "process_list_unread", error: error.message })));
+        }
         return send(res, saved.created ? 201 : 200, webhookSaved(saved.view, saved.secret, mayHoldSecrets(req)));
       }
       case "rotateWebhookSecret": {
@@ -8618,10 +8278,20 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // holds no run's folder, so a vendor's sandbox is ready in Mode 1 too, where an agent's run (Settings' `ready`) is not.
   // Its server settings too, as the claim's registry reads them (settingOptions): a provider whose machines dial this
   // server offers no caller image (descriptor.ts dialImages), so no start of one is made to be refused at its claim.
-  const heldComputers: ComputersDeps = { providers: async () => {
+  const heldComputers: ComputersDeps = { maxSeconds: maxHeldSeconds, providers: async () => {
     const settings = archilProviderSettings(await loadArchilSettings(store, process.env).catch(() => undefined));
     return (await registryHere({ PROVIDERS: options.faux ? fauxOf().kinds.PROVIDERS : COMPUTER_PROVIDERS }, runnerKeys(), (provider) => settingOptions(provider, settings))).PROVIDERS;
-  }, ready: (setting) => computerReady(setting, { noFolder: true }), table: options.mcpRouteTable ?? ROUTE_TABLE, now: () => new Date(), walks: store.settings,
+  }, ready: async (setting) => {
+    const ready = await computerReady(setting, { noFolder: true });
+    if ("refused" in ready || setting.kind !== "phone") return ready;
+    // Only a known one-device plan is full after one session. The provider decides races and sessions elsewhere.
+    const limit = COMPUTER_PROVIDERS.find((one) => one.id === setting.provider)?.ledger?.sessionLimitEnv;
+    if (limit && process.env[limit] === "1") {
+      const sessions = await store.computerLedger.list(setting.provider);
+      if (sessions.some(({ detail }) => detail.released === undefined && typeof detail.deadline === "string" && Date.parse(detail.deadline) > Date.now())) return { refused: PHONE_IN_USE };
+    }
+    return ready;
+  }, table: options.mcpRouteTable ?? ROUTE_TABLE, now: () => new Date(), walks: store.settings,
     // The ends its runner kept as it let the computer go itself (runner/held-run.ts), from the hold's journal entries.
     runnerEnds: async (runId) => heldIn(await entriesOf(store, runId))?.ends ?? {},
     intervals: (runId) => store.computerIntervals.forRun(runId), deleteVolume: deleteComputerVolume,
@@ -8629,6 +8299,33 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     runOwner: (runId) => store.runs.workspace(runId),
     // Read with no caller's scope: the sweep judges every workspace's rows (computers-held.ts sweepWalks).
     runOver: runOverIn(store.runs) };
+  // A process can end while the computer stays up and its owner never polls. Wait through the
+  // computer's own channel. The run's end supplies any exits still outstanding, including release kills.
+  async function watchStartedProcesses(rows: readonly RunRow[]): Promise<void> {
+    if (closing || !webhooks.hears("computer.process_exited")) return;
+    for (const row of rows) {
+      if (row.state !== "running" || row.labels[COMPUTER_LABEL.key] !== COMPUTER_LABEL.value) continue;
+      for (const processId of await startedProcesses(heldComputers, row.id)) watchProcess(row.id, row.labels, processId);
+    }
+  }
+  const watching = new Set<string>();
+  function watchProcess(run_id: string, labels: Record<string, string>, processId: string): void {
+    const key = `${run_id}:${processId}`;
+    const listening = () => !closing && webhooks.hears("computer.process_exited");
+    if (!listening() || watching.has(key)) return;
+    watching.add(key);
+    void waitForExit(heldComputers, { run_id, labels }, processId, async (method, params) =>
+      valueOf(method, await callComputer(store, run_id, { method, params }, { watchExit: true })), listening)
+      .then(async (exit) => {
+        if (!exit) return;
+        const at = new Date().toISOString();
+        while (listening() && await webhooks.emitComputer("computer.process_exited", exit, at) === "unsaved") {
+          await new Promise((resolve) => setTimeout(resolve, 1_000).unref());
+        }
+      })
+      .catch((error: Error) => { if (!closing) log?.(logLine("webhook", { condition: "process_exit_unread", run: run_id, error: error.message })); })
+      .finally(() => watching.delete(key));
+  }
   /** Deletes `provider`'s named volume `name` with this server's keys for it: unbuildable here 503, its refusal 424. */
   async function deleteComputerVolume(provider: string, name: string): Promise<{ deleted: boolean }> {
     const made = await computersOf().providerFor(provider, undefined).catch((error: unknown) => {
@@ -9073,6 +8770,19 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const row = await store.runs.get(id);
     const summary = row && (await summaryOverStore(store, id, viewDepsFor(ownOriginOf())));
     if (!row || !summary) return null;
+    // This read also runs during webhook catch-up. Save the computer's notices before run.ended
+    // so an interrupted write is retried on the next read, including after a restart.
+    if (row.endedAt !== null && row.labels[COMPUTER_LABEL.key] === COMPUTER_LABEL.value && webhooks.hears("computer.released")) {
+      const at = new Date(row.endedAt).toISOString();
+      const end = await computerEnd(heldComputers, { run_id: id, labels: row.labels, status: String(summary.status), ...await runComputerRead(store, id, summary) });
+      if (end) {
+        for (const { process_id, exit_code, signal, ended_by } of end.processes) {
+          const exited = { id, process_id, exit_code, signal, ended_by };
+          if (await webhooks.emitComputer("computer.process_exited", exited, at) === "unsaved") throw new Error("its computer.process_exited is not saved yet");
+        }
+        if (await webhooks.emitComputer("computer.released", end.released, at) === "unsaved") throw new Error("its computer.released is not saved yet");
+      }
+    }
     return { ...endOf(row), notice: { run_id: id, agent_id: row.agentId, agent_name: await agentNameOf(row.agentId), status: String(summary.status), title: typeof summary.title === "string" ? summary.title : "" } };
   });
   /** The run-end read's look at a run: its end from its row alone when it has none, or one told already; else its
@@ -9254,6 +8964,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const unsaved = await webhooks.catchUp(ends, (id) => endNotice(id).catch((error: Error) => (endsLeft.add(id), Promise.reject(error))));
     for (const id of unsaved) endsLeft.add(id);
     for (const id of await slack.catchUp(ends, (id) => endNotice(id).catch((error: Error) => (endsLeft.add(id), Promise.reject(error))))) endsLeft.add(id);
+    await watchStartedProcesses(rows);
     // A run that stands at a person's stop waits too (tellWait reads its view: one its stop ended reads no wait).
     for (const row of rows) if (!closing && (letGo(row) || stopRow(row)) && !(await tellWait(row).catch((error: Error) => (sayUnread(row.id, error.message), false)))) waitsLeft.add(row.id);
   };
