@@ -733,9 +733,8 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         }
       };
       const launchFailure = async (error: unknown): Promise<Error> => {
-        // A create its provider refused for capacity: the server's words, the same for every provider (its vendor's went
-        // to the server's log where it was thrown).
-        if (error instanceof CapacityRefused) return unavailable(capacityEnd(entry.label, kind));
+        // A capacity refusal uses the server's words. The vendor's went to the log where it was thrown.
+        if (error instanceof CapacityRefused) return unavailable(capacityEnd(entry.label, kind, error));
         // Its provider's rate limit past the waits, at the create or a launch's call (ComputerError.rateLimited): the
         // server's words too, so no reader takes it for capacity or a refused start; a provider's own went to the log.
         if (error instanceof RateLimited) return unavailable(rateLimitedEnd(entry.label, kind));

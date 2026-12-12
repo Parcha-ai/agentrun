@@ -1692,6 +1692,12 @@ or reinstall it; a daemon whose sha256 is not this release's is code `daemon_mis
 the parts run one release, its log line with both sha256s); the provider's own words go to one runner log line, `run <id> <site>: <class>: <words>`, secrets cut. A provider error that does not show the sandbox gone (a 5xx, a timeout, its read of the machine failing) starts
 nothing. A desktop, a phone, a paired computer and an agent's own computer are never started again this way.
 
+**A one-phone plan.** Set `PHONE_HARNESS_SESSION_LIMIT=1` on the server if the account can run one phone at a time.
+While the server's ledger has a live or pending session, `computers_providers` skips that provider and
+`computers_start` explains that the phone is in use. Leave the setting unset for larger plans. The provider
+decides concurrent starts and sessions outside this server. Its one-session refusal gives the same explanation.
+The router shows the phone's list price even without a speed measurement. This does not change run metering.
+
 **A phone's apps.** A phone has its stock apps. To give every phone more, the operator names APK files on the machine
 that drives the phones (the server's, or its runner's) in that machine's environment, each pinned by its sha256:
 `PHONE_HARNESS_APKS=/opt/apks/wikipedia.apk@sha256:<64 hex digits>`, a comma list. Only the operator sets it: no agent

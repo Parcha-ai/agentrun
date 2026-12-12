@@ -53,6 +53,8 @@ export interface ComputerError {
 	 * caller tells it from capacity by this, never by the words.
 	 */
 	readonly rateLimited?: true;
+	/** With code limit, the concurrent sessions the account allows, when the provider reported it. */
+	readonly sessionLimit?: number;
 }
 
 export const ok = <T>(value: T): Result<T, never> => ({ ok: true, value });
@@ -76,5 +78,6 @@ export const failAs = (error: ComputerError, message: string, code: ComputerErro
 		...(code === "gone" && error.code === "gone" && error.goneReason !== undefined ? { goneReason: error.goneReason } : {}),
 		...(error.status !== undefined ? { status: error.status } : {}),
 		...(code === "limit" && error.rateLimited === true ? { rateLimited: true as const } : {}),
+		...(code === "limit" && error.sessionLimit !== undefined ? { sessionLimit: error.sessionLimit } : {}),
 	},
 });

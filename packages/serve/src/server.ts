@@ -1,3 +1,4 @@
+import { PHONE_IN_USE } from "./computer-capacity.js";
 import { attachRoute, paneAttach, proxyAgentAttach } from "./agent-attach.js";
 import { type AttachCli, CODEX_TUI_FLAG, paneHarnessOf, paneIssues, paneModelRevision } from "./attach-clis.js";
 import { prepareProjectSkillEdit } from "./source-sync/skill-edits.js";
@@ -8280,7 +8281,17 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const heldComputers: ComputersDeps = { maxSeconds: maxHeldSeconds, providers: async () => {
     const settings = archilProviderSettings(await loadArchilSettings(store, process.env).catch(() => undefined));
     return (await registryHere({ PROVIDERS: options.faux ? fauxOf().kinds.PROVIDERS : COMPUTER_PROVIDERS }, runnerKeys(), (provider) => settingOptions(provider, settings))).PROVIDERS;
-  }, ready: (setting) => computerReady(setting, { noFolder: true }), table: options.mcpRouteTable ?? ROUTE_TABLE, now: () => new Date(), walks: store.settings,
+  }, ready: async (setting) => {
+    const ready = await computerReady(setting, { noFolder: true });
+    if ("refused" in ready || setting.kind !== "phone") return ready;
+    // Only a known one-device plan is full after one session. The provider decides races and sessions elsewhere.
+    const limit = COMPUTER_PROVIDERS.find((one) => one.id === setting.provider)?.ledger?.sessionLimitEnv;
+    if (limit && process.env[limit] === "1") {
+      const sessions = await store.computerLedger.list(setting.provider);
+      if (sessions.some(({ detail }) => detail.released === undefined && typeof detail.deadline === "string" && Date.parse(detail.deadline) > Date.now())) return { refused: PHONE_IN_USE };
+    }
+    return ready;
+  }, table: options.mcpRouteTable ?? ROUTE_TABLE, now: () => new Date(), walks: store.settings,
     // The ends its runner kept as it let the computer go itself (runner/held-run.ts), from the hold's journal entries.
     runnerEnds: async (runId) => heldIn(await entriesOf(store, runId))?.ends ?? {},
     intervals: (runId) => store.computerIntervals.forRun(runId), deleteVolume: deleteComputerVolume,
