@@ -277,3 +277,19 @@ test("a failed delete still stops the meter before revoking the mount", async (t
   assert.equal(c.release(), release);
   assert.deepEqual(c.events, [...closed, ["delete", "c1"], ["meter stopped"], ["revoke"]]);
 });
+
+test("a frozen coordinator shares the caller's promises and exposes no writable slots", async () => {
+  const { ClaimRelease } = await import("../dist/workspace/claim-release.js");
+  const closing = Object.freeze(new ClaimRelease());
+  const unexpected = () => assert.fail("work started twice");
+  const keep = Promise.resolve(undefined);
+  const first = Promise.resolve();
+  const second = Promise.resolve();
+  assert.equal(closing.reserve(() => keep), keep);
+  assert.equal(closing.reserve(unexpected), keep);
+  assert.equal(closing.release(() => first), first);
+  assert.equal(closing.release(unexpected), first);
+  assert.equal(closing.publish(second), second);
+  assert.equal(closing.release(unexpected), second);
+  assert.deepEqual(Reflect.ownKeys(closing), []);
+});

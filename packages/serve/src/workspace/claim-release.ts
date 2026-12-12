@@ -10,18 +10,35 @@ export type Reservation = {
 
 /** The caller starts the work and publishes the original promises here. */
 export class ClaimRelease {
-  /** One attempt, including a miss or a rejection. A release or leave can join it
-   *  to remove a reservation whose park never followed. */
-  keeping?: Promise<Reservation | undefined>;
+  #keeping: Promise<Reservation | undefined> | undefined;
+  #released: Promise<void> | undefined;
 
-  /** Ordinary release fills this once. Leave and park publish their own close
-   *  after checking availability. In particular a park checks before writing the
-   *  kept interval and publishes after the write, even if another close intervened. */
-  released?: Promise<void>;
+  /** One attempt, including a miss or a rejection. */
+  reserve(start: () => Promise<Reservation | undefined>): Promise<Reservation | undefined> {
+    return (this.#keeping ??= start());
+  }
+
+  /** Release and leave remove a reservation whose park never followed.
+   *  A failed attempt has no row for them to remove. */
+  reserved(): Promise<Reservation | undefined> | undefined {
+    return this.#keeping?.catch(() => undefined);
+  }
+
+  /** Join the currently published close, even if it failed. */
+  release(start: () => Promise<void>): Promise<void> {
+    return (this.#released ??= start());
+  }
+
+  /** Leave and park check availability before starting their close. A park
+   *  publishes after writing the kept interval, even if another close intervened. */
+  publish(close: Promise<void>): Promise<void> {
+    this.#released = close;
+    return close;
+  }
 
   /** Only a claim that has yet to publish a close can offer its computer for
    *  reservation, local handoff or park. Check each offer at the point of use. */
   available<T>(computer: T | undefined): T | undefined {
-    return this.released ? undefined : computer;
+    return this.#released ? undefined : computer;
   }
 }
