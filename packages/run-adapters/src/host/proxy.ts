@@ -267,7 +267,18 @@ export interface ProviderPolicy {
    *  the cap that sends that (capCutAgain); `request.body`: the body its client sent; `request.cutSaid`: told the cut's
    *  figures, in numbers, as the answer is ended in its words (the run's log line, CapCutSaid). Absent: the answer goes as
    *  it came. */
+  /** The provider's answer to the turn's own request (`answers`) that the run's cap sent with less output than it asked
+   *  (ModelTicket.capCut), as its client gets it: for a client that discards an answer cut at its limit and asks again
+   *  (agy), one that ends it in the cut's words. Its usage must be the provider's, as it came: the answer is booked from
+   *  what this returns. `cut.again`: what its figure grows by when the step is asked again with more input (CapCutAgain:
+   *  agy keeps the cut answer whole in its history, and its person sends the prompt again), for a policy whose words name
+   *  the cap that sends that (capCutAgain); `request.body`: the body its client sent; `request.cutSaid`: told the cut's
+   *  figures, in numbers, as the answer is ended in its words (the run's log line, CapCutSaid). Absent: the answer goes as
+   *  it came. */
   capCutAnswer?(response: Response, cut: CapCut & { again?: CapCutAgain }, request: { path: string; body?: Record<string, unknown>; cutSaid?: (said: CapCutSaid) => void }): Response;
+  /** Whether this proxy writes SSE comment keepalives (`: keepalive\n\n`) while an event stream is silent.
+   *  Default true. Set false for clients whose SSE parser rejects comment lines (such as Google's Go genai SDK). */
+  readonly keepAlive?: boolean;
 }
 
 /** A cut answer's figures as its policy ended it in the cut's words (ProviderPolicy.capCutAnswer): the output it
@@ -2849,7 +2860,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         say(`model proxy (${policy.id}): the response watcher could not start`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
         try { policy.unwatched?.(); } catch {}
       }
-      downstream.startKeepAlive(eventStream);
+      downstream.startKeepAlive(eventStream && policy.keepAlive !== false);
       if (upstream.body) {
         for await (const chunk of upstream.body as unknown as AsyncIterable<Uint8Array>) {
           // A route's own fetch may end its answer on the stall's abort with an event of its own ("aborted"): never
