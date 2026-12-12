@@ -623,6 +623,29 @@ test("a sized computer's start writes the size it got to SIZE_FILE on it, once i
   assert.ok(!refusing.calls.some((one) => one.endsWith("/cancel") || one.endsWith("/computer/release")), "nothing let go");
 });
 
+test("without a size or declared default, a start leaves CPU and memory to the provider", async () => {
+  for (const provider of ["archil", "smolcloud", "fly", "maritime", "instabox"]) {
+    const routes = fakeRoutes({ script: { [provider]: [UP] }, kind: "sandbox", ready: [provider], providers: async () => PROVIDERS, table: [] });
+    const started = await routes.route("startHeldComputer", { body: { kind: "sandbox" } });
+    assert.deepEqual(routes.bodies[0].definition.computer, { kind: "sandbox", provider }, provider);
+    assert.equal(started.body.size, null, provider);
+  }
+});
+
+test("without a size, providers and start agree on the declared plan without overriding the adapter's create", async () => {
+  for (const [provider, size] of [
+    ["render", { via: "default", name: "2c-4g", cpus: 2, memory_gb: 4, disk_gb: 40 }],
+    ["agent37", { via: "default", name: "cpu-2x4", cpus: 2, memory_gb: 4, disk_gb: 4 }],
+  ]) {
+    const routes = fakeRoutes({ script: { [provider]: [UP] }, kind: "sandbox", ready: [provider], providers: async () => PROVIDERS, table: [] });
+    const listed = await routes.route("listComputerProviders", { query: new URLSearchParams({ kind: "sandbox" }) });
+    const started = await routes.route("startHeldComputer", { body: { kind: "sandbox" } });
+    assert.deepEqual(routes.bodies[0].definition.computer, { kind: "sandbox", provider }, provider);
+    assert.deepEqual(listed.body.picks[0].size, size);
+    assert.deepEqual(started.body.size, size);
+  }
+});
+
 test("a start that asks no size, on a provider whose catalog says the size it gives with none asked (its default), answers that size via default, writes it to SIZE_FILE and reads it back; one whose catalog says none answers size null and writes nothing", async () => {
   // Daytona's default snapshot: 1 CPU, 1 GB (descriptors/daytona.ts sizes.sandbox.default). Modal's create with no
   // CPUs or memory asked: 2 CPUs, 4 GiB (modal.ts create, DEFAULT_CPUS and DEFAULT_MEMORY_MB).

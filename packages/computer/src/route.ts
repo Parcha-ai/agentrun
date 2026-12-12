@@ -167,6 +167,15 @@ export function offerRefusal(request: OfferRequest, entry: ProviderEntry): strin
 
 type OfferRequest = Omit<RouteRequest, "prefer" | "region">;
 
+/** A size fixed by the default image does not apply to a different operator or caller image. */
+function sizesForImage(entry: Pick<ProviderEntry, "sizes" | "namedImage" | "defaultImage">, kind: ComputerSettingKind, image?: string) {
+	const own = entry.sizes?.[kind as SizedKind];
+	const defaultImage = entry.defaultImage?.[kind];
+	const other = (entry.namedImage !== undefined && entry.namedImage !== defaultImage) ||
+		(image !== undefined && image !== defaultImage);
+	return own?.default !== undefined && other ? { ...own, default: undefined } : own;
+}
+
 /**
  * `entry`'s size catalog for a computer of `kind` (sizes.ts sizeCatalog): its descriptor's sizes, the size of each
  * exact type among its configurations that serve the kind, and its GPU types (gpus), each with what comes with one GPU
@@ -176,11 +185,7 @@ type OfferRequest = Omit<RouteRequest, "prefer" | "region">;
  */
 export function providerSizes(entry: Pick<ProviderEntry, "sizes" | "capabilities" | "namedImage" | "defaultImage">, kind: ComputerSettingKind, image?: string): SizeCatalog {
 	if (!(SIZED_KINDS as readonly string[]).includes(kind)) return { types: [] };
-	const own = entry.sizes?.[kind as SizedKind];
-	const defaultImage = entry.defaultImage?.[kind];
-	const other = (entry.namedImage !== undefined && entry.namedImage !== defaultImage) ||
-		(image !== undefined && image !== defaultImage);
-	const sizes = own?.default !== undefined && other ? { ...own, default: undefined } : own;
+	const own = sizesForImage(entry, kind, image);
 	const serving = entry.capabilities.filter((one) => servingRefusals(one, kind).length === 0);
 	const typed = serving.filter((one) => one.type !== undefined && one.size !== undefined).map((one) => ({ name: one.type!, ...one.size! }));
 	const gpus = new Map<string, SizeGpu>();
@@ -188,15 +193,20 @@ export function providerSizes(entry: Pick<ProviderEntry, "sizes" | "capabilities
 		const per = gpu!.perGpu !== undefined && own?.range === undefined ? { cpus: gpu!.perGpu.cpus, memoryGb: gpu!.perGpu.memoryMb / 1024, diskGb: gpu!.perGpu.diskMb / 1024 } : undefined;
 		for (const type of gpu!.types) if (!gpus.has(type)) gpus.set(type, { type, max: gpu!.max, ...(per === undefined ? {} : { perGpu: per }) });
 	}
-	const catalog = sizeCatalog(sizes, typed);
+	const catalog = sizeCatalog(own, typed);
 	return gpus.size === 0 ? catalog : { ...catalog, gpus: [...gpus.values()] };
 }
 
 /** The size `request` gets on `entry`, by its catalog; a GPU computer's, where the provider fixes it by its GPUs
- *  (GpuCapability.perGpu) and sizes none per call, is that size alone. Undefined when no size is asked. */
+ *  (GpuCapability.perGpu) and sizes none per call, is that size alone. With no size asked, only a metered provider's declared default is known. */
 function sizeOf(request: OfferRequest, entry: ProviderEntry, serving: readonly KindCapabilities[]): { fit?: SizeFit } | { reason: string } {
 	const ask = { ...(request.size === undefined ? {} : { size: request.size }), ...(request.cpus === undefined ? {} : { cpus: request.cpus }), ...(request.memoryGb === undefined ? {} : { memoryGb: request.memoryGb }) };
-	if (!asksSize(ask)) return {};
+	if (!asksSize(ask)) {
+		if (!entry.metered || request.gpu !== undefined || request.type !== undefined) return {};
+		const image = request.image === undefined ? undefined : selectingImage(entry, callerImageKey(request.image));
+		const declared = sizesForImage(entry, request.kind, image)?.default;
+		return declared ? { fit: { via: "default", ...declared } } : {};
+	}
 	if (!(SIZED_KINDS as readonly string[]).includes(request.kind)) return { reason: `only a ${SIZED_KINDS.join(" or a ")} computer takes a size, not a ${request.kind} one` };
 	const gpu = request.gpu;
 	const perGpu = gpu === undefined || entry.sizes?.sandbox?.range !== undefined ? undefined : serving.find((one) => one.type === undefined && one.gpu?.perGpu !== undefined)?.gpu?.perGpu;
@@ -209,7 +219,7 @@ function sizeOf(request: OfferRequest, entry: ProviderEntry, serving: readonly K
 
 /**
  * What `entry` gives `request`, as the router reads it for a pick: its exact setting (a type and its pinned image) where
- * the request or its size picks one, and the size it gets where one is asked; caller where the image asked is the
+ * the request or its size picks one, and the size it gets where known; caller where the image asked is the
  * caller's own (one this provider names none of, or a spec: kinds.ts imageChoice); or why it gives none, in words. A held
  * computer's walk reads each next provider's with this, as its start's router read the first's.
  */
