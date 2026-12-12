@@ -323,7 +323,11 @@ function imageIssues(image: unknown, kind: unknown): InputIssue[] {
 
 /** What POST /computers/held asks: its body, checked (422 by field). */
 type StartAsk = { kind: string; named: string; needs: Needs; prefer: Prefer; region?: string; minutes?: number; wait: boolean; name?: string; maxSeconds?: number };
-function startAsk(body: Json, ceiling: number): StartAsk {
+/** limits.max_seconds above `ceiling`, in words: the server's limit for a new start, or MAX_SECONDS for any body. */
+const secondsIssue = (ceiling: number) => issue("limits.max_seconds", "not_an_option", `limits.max_seconds is a whole number of seconds from 1 to ${ceiling} on this server: the computer is let go that long after its start, whatever runs on it`);
+/** The body checked against MAX_SECONDS alone: the server's limit applies to a new start only (startAnswer), so a keyed
+ *  retry of a start made under a higher limit still finds it. */
+function startAsk(body: Json, ceiling: number = MAX_SECONDS): StartAsk {
   const needs = body.needs === undefined ? {} : body.needs;
   const limits = body.limits === undefined ? {} : body.limits;
   const issues = [
@@ -332,7 +336,7 @@ function startAsk(body: Json, ceiling: number): StartAsk {
     ...(isObject(limits)
       ? [
           ...Object.keys(limits).filter((key) => key !== "max_seconds").map((key) => issue(`limits.${key}`, "not_allowed", key === "max_cost_usd" ? HELD_CAP_WORDS : `limits keeps no field ${key}: max_seconds`)),
-          limits.max_seconds === undefined || (Number.isSafeInteger(limits.max_seconds) && (limits.max_seconds as number) >= 1 && (limits.max_seconds as number) <= ceiling) ? undefined : issue("limits.max_seconds", "not_an_option", `limits.max_seconds is a whole number of seconds from 1 to ${ceiling} on this server: the computer is let go that long after its start, whatever runs on it`),
+          limits.max_seconds === undefined || (Number.isSafeInteger(limits.max_seconds) && (limits.max_seconds as number) >= 1 && (limits.max_seconds as number) <= ceiling) ? undefined : secondsIssue(ceiling),
         ]
       : [issue("limits", "wrong_type", "limits is an object: {max_seconds?}")]),
     kindIssue("kind", body.kind),
@@ -1344,13 +1348,15 @@ async function replayAnswer(call: Dispatch, deps: ComputersDeps, made: string, a
  *  named. A retry under `key` answers the walk its first call made, starting none. */
 async function startAnswer(call: Dispatch, deps: ComputersDeps, body: Json, key: string | undefined): Promise<HeldAnswer> {
   const ceiling = deps.maxSeconds ?? DEFAULT_SECONDS;
-  const ask = startAsk(body, ceiling);
+  const ask = startAsk(body);
   if (key !== undefined && (key.length < 1 || key.length > MAX_KEY)) throw new ApiError("bad_request", `Idempotency-Key is 1 to ${MAX_KEY} characters`);
   await sweepWalks(deps);
 
-  // A retry: the walk the first call made under the key, read and stepped until it ends. Nothing new is made.
+  // A retry: the walk the first call made under the key, read and stepped until it ends. Nothing new is made, so the
+  // server's limit now (lowered since, say) does not refuse it: the walk keeps the deadline it was made with.
   const made = key === undefined ? undefined : await madeUnder(call, key);
   if (made !== undefined) return replayAnswer(call, deps, made, ask);
+  if (ask.maxSeconds !== undefined && ask.maxSeconds > ceiling) throw invalid([secondsIssue(ceiling)]);
 
   // Volumes a computer here mounted before are on their provider: the start is that provider's alone. Each name is the
   // caller's own (volume-owner.ts): another owner's volume of the name is another volume.

@@ -8,9 +8,10 @@
 // rented. gpu_seconds is read from the computers' intervals, which --faux's computers have none of, so it is checked
 // over a fake of the routes it calls.
 import assert from "node:assert/strict";
+import { join } from "node:path";
 import { test } from "node:test";
-import { claimSeam, heldServer, mcpClient, memoryWalks } from "./computers-held-fixture.mjs";
-import { scratch, withEnv } from "./support.mjs";
+import { claimSeam, heldServer, mcpClient, memoryWalks, tableNow } from "./computers-held-fixture.mjs";
+import { scratch, serve, withEnv } from "./support.mjs";
 
 const { attemptId, HELD_CAP_WORDS, heldComputersRoute, JOB, MAX_NAME, MAX_SECONDS } = await import("../dist/computers-held.js");
 const { uuidv7, uuidv7Ms } = await import("../dist/ids.js");
@@ -82,6 +83,30 @@ test("served: a caller can shorten the server lifetime but cannot exceed it", as
   assert.equal(shorter.status, 201);
   assert.equal(shorter.body.expires_at, new Date(uuidv7Ms(shorter.body.id) + 60_000).toISOString());
   await server.api("DELETE", `/computers/held/${shorter.body.id}`);
+});
+
+test("served: a keyed retry of a start made under a higher server limit still answers it once the limit is lowered; a new start is held to the new limit", { timeout: 120_000 }, async (t) => {
+  withEnv(t, { AGENTRUN_HELD_MAX_SECONDS: "7200" });
+  const seam = claimSeam(await scratch(t));
+  const data = join(await scratch(t), "agents");
+  const before = await serve(t, { data, mcpRouteTable: tableNow(), computerForClaim: seam.computerForClaim });
+  const body = { kind: "desktop", limits: { max_seconds: 3600 } };
+  const made = await before.api("POST", "/computers/held", body, { "idempotency-key": "job-lowered" });
+  assert.equal(made.status, 201, JSON.stringify(made.body));
+  // The operator lowers the limit and restarts: the store's one server stops, and the next reads the limit at its start.
+  await before.stop();
+  process.env.AGENTRUN_HELD_MAX_SECONDS = "1800";
+  const after = await serve(t, { data, mcpRouteTable: tableNow(), computerForClaim: seam.computerForClaim });
+  const again = await after.api("POST", "/computers/held", { ...body, wait: false }, { "idempotency-key": "job-lowered" });
+  assert.ok([201, 202].includes(again.status), JSON.stringify(again.body));
+  assert.deepEqual([again.headers.get("idempotent-replayed"), again.body.id, again.body.expires_at], ["true", made.body.id, made.body.expires_at], JSON.stringify(again.body));
+  const listed = async () => (await after.api("GET", "/computers/held")).body.computers.map((one) => one.id).sort();
+  const held = await listed();
+  const fresh = await after.api("POST", "/computers/held", body, { "idempotency-key": "job-new" });
+  assert.deepEqual([fresh.status, fresh.body.error?.fields?.[0]?.field], [422, "limits.max_seconds"], JSON.stringify(fresh.body));
+  assert.match(fresh.body.error.fields[0].message, /from 1 to 1800 on this server/);
+  assert.deepEqual(await listed(), held, "the refusal starts none");
+  await after.api("DELETE", `/computers/held/${again.body.id}`);
 });
 
 test("served: an invalid operator lifetime refuses startup", async (t) => {
