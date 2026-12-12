@@ -212,7 +212,9 @@ test("delivery observes rejection before the timer starts and waits at most five
 
 for (const result of ["resolve", "reject"]) {
   test("delivery can " + result + " before the timer expires", async t => {
-    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const handle = {};
+    const schedule = t.mock.method(globalThis, "setTimeout", () => handle);
+    const cancel = t.mock.method(globalThis, "clearTimeout", () => {});
     const delivery = Promise.withResolvers();
     const { race, clear } = deliveryRace(delivery.promise);
     const seen = [];
@@ -221,8 +223,10 @@ for (const result of ["resolve", "reject"]) {
     else delivery.reject(new Error("lost"));
     await drain();
     assert.deepEqual(seen, [undefined]);
+    assert.equal(schedule.mock.callCount(), 1);
+    assert.equal(cancel.mock.callCount(), 0);
     clear();
-    t.mock.timers.tick(5000);
-    assert.deepEqual(seen, [undefined]);
+    assert.equal(cancel.mock.callCount(), 1);
+    assert.equal(cancel.mock.calls[0].arguments[0], handle);
   });
 }
