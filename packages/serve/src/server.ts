@@ -64,7 +64,6 @@ import { rm } from "node:fs/promises";
 import { homedir, hostname, tmpdir } from "node:os";
 import type { Revision, RunOrigin } from "./agent-rows.js";
 import { pinFirst as pinFirstOf } from "./mcp-pin-first.js";
-import { agentPackage } from "./agent-package.js";
 import { uuidv7 } from "./ids.js";
 import { type AgentEntry, type AgentLearningView, type InTurn, agentRevision, agentRevisions, agentView, commitAgent, createAgent, definitionOf, editOn, etagOf, externalKey, getAgent, listAgents, makeRevision, ownedElsewhere, pastVersion, refuseExternal, revisionView, type SaveCheck, type SavePrepare, type SaveStamp, setAgentArchived, setCurrentRevision } from "./agents-store.js";
 import { WORKFLOW_ADAPTERS } from "./runner/workflow-adapters.js";
@@ -5684,6 +5683,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     store, list: agents.list, agentRevisions, revisionView, settings,
     getEnv: () => env, getCaps: () => caps, needAgent, linkOrigin,
     agentExtra, metaSeen, shellOfRevision, runBlockersOf, send,
+    triggers, registry, definitionOf, metaPackaged,
+    packageNow: () => options.triggerClock?.now() ?? Date.now(),
   });
   const learningReads = learningReadRoutes({
     store, agentCostOverStore, COMPILE_AFTER_MAX, needAgent, needRunnableAgent, bodyOf,
@@ -6467,29 +6468,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "getRevisionSkills":
         return await agentReads.getRevisionSkills(res, id, second);
       case "getAgentPackage": {
-        const entry = await needAgent(id);
-        const { agent, revision } = entry;
-        // An agent whose source is somewhere else has no package here: its project or application holds it.
-        const body = (revision?.body ?? {}) as Json;
-        const elsewhere = ownedElsewhere(agent) ? "another system's agent, which that system defines" : body.native ? "a native agent, which its project on its own machine defines" : body.cli_learning ? "a CLI learning agent, which its CLI's sessions define" : body.sdk ? "an SDK agent, which its application's code defines" : undefined;
-        if (elsewhere) throw new ApiError("not_exportable", `The agent ${id} is ${elsewhere}: export it from there.`);
-        if (!revision || revision.kind !== "agentic") throw new ApiError("not_exportable", `The agent ${id} ${revision ? "is a workflow, and an export writes an agentic package only: a workflow template's agent is its template, applied again" : "has no revision to export"}.`);
-        // Its triggers: those that start its runs and those that message one of them (each row names the agent it runs as).
-        const own = new Set((await store.triggers.list(id)).map((row) => row.id));
-        const views = (await triggers.list()).triggers.filter((view) => own.has(view.id)) as unknown as Json[];
-        const answer = agentPackage({
-          agent: { id, name: agent.name, description: agent.description ?? null },
-          definition: definitionOf(agent, revision, entry.version),
-          skills: (isObject(revision.skills) ? revision.skills : {}) as Record<string, string>,
-          template: entry.template ? { id: entry.template.id, version: entry.template.version, ...(entry.template.secrets ? { secrets: entry.template.secrets } : {}) } : null,
-          // The package of its template id in the agent's own workspace, whoever exports it.
-          origin: entry.template ? registry.get(entry.template.id, (await store.agents.workspace(id)) ?? null) : undefined,
-          servers: metaPackaged(),
-          triggers: views,
-          signIns: await store.signIns.list(id),
-          now: options.triggerClock?.now() ?? Date.now(),
-        });
-        return send(res, 200, answer);
+        return await agentReads.getAgentPackage(res, id);
       }
       case "setCurrent": {
         return await agentWrites.setCurrent(req, res, id);
