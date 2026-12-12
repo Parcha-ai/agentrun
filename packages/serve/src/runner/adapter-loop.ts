@@ -35,7 +35,7 @@ import { type GenAiTracing, type RunTrace, serveVersion } from "../otel/tracer.j
 import { requestModel, type SpecTrace } from "../otel/genai.js";
 import { createClaimOpen } from "./loop/claim-open.js";
 import { createClaimPhase } from "./loop/claim-phase.js";
-import { createClaimTurn, waitForPlacement } from "./loop/claim-turn.js";
+import { createClaimTurn, firstWorkflowIn, type Served, waitForPlacement, workflowAnswer } from "./loop/claim-turn.js";
 import { claimMcpLifetime } from "./loop/claim-mcp.js";
 import { observeTrace } from "./loop/observe.js";
 import { foldCapRaiseState } from "./cap-raise-state.js";
@@ -45,9 +45,6 @@ import { foldCapRaiseState } from "./cap-raise-state.js";
  *  whether the run's root ends on its end (a fresh reopen). */
 const CLAIM_BOOKKEEPING: ReadonlySet<string> = new Set([KINDS.sessionKey, HOST_PHASE, RUN_RESUMED, KINDS.learningLaid, KINDS.computerMade, "computer.hold", HELD_KIND, CALL_KIND, PROCESS_WATCH, COMPUTER_CALLS, REQUEST_STARTED, REQUEST_ENDED]);
 
-/** What the run's learned workflow did when it ran first: answered (`text` its answer) or handed the job back (`text`
- *  the agent's first input, runner/workflow-first.ts handbackText). */
-type Served = { readonly outcome: "answered" | "handed_back"; readonly text: string };
 /** A learned workflow's handback is the server's message to the agent, never the person's. */
 const HANDED_BACK_ORIGIN: MessageOrigin = { kind: "server", reason: "handed_back" };
 /** A raised run's follow-up is the server's message (the kernel cap's followUpOf), never the person's. */
@@ -157,15 +154,14 @@ import { CODEMODE, defersCatalog, isCatalogWire, TOOLS_CALL, TOOLS_SEARCH } from
 import { metaTools } from "./meta-tools.js";
 import { Fenced } from "../store/index.js";
 import { storeFault } from "../store/fault.js";
-import { answerAsServed } from "../answer-json.js";
 import type { ClaimMcp } from "./mcp-run.js";
 import { inFlightAt, type RequestFigures, reserveFor, stepAndAnswerFor, type WrapUpRead, wrappingUp, wrapUpTaken, wrapUpText } from "../wrap-up.js";
-import { LEARNED_CARD_FIELDS, LEARNED_CLIP, LEARNED_WORKFLOW_TOOL, learnedApprovedTools } from "../learned-workflow.js";
+import { LEARNED_CARD_FIELDS, LEARNED_WORKFLOW_TOOL, learnedApprovedTools } from "../learned-workflow.js";
 import { failedRecord, LEARNED_ALLOWED, LEARNED_NODES, learnedCallRan, refusedRecord } from "../learned-nodes.js";
 import { warnHoldShort, warnNoUsage } from "../print.js";
 import { stepNow } from "../step-marks.js";
 import { type FeedbackData, feedbackOf, pendingFeedbackOf } from "./feedback-round.js";
-import { handbackText, servedAnswerOf, servedAnswerText, WORKFLOW_FIRST, WORKFLOW_FIRST_CALL, type WorkflowFirst, type WorkflowFirstData, type WorkflowRevise } from "./workflow-first.js";
+import { servedAnswerOf, servedAnswerText, WORKFLOW_FIRST, WORKFLOW_FIRST_CALL, type WorkflowFirst, type WorkflowFirstData, type WorkflowRevise } from "./workflow-first.js";
 import type { Withheld } from "./learning-served.js";
 import { unsentWhile } from "./unsent-models.js";
 
@@ -1402,9 +1398,6 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     askParking = true;
     return undefined;
   };
-  /** While the run's learned workflow runs first (AdapterRunSpec.workflowFirst): a message waits for it, then goes the way
-   *  any message goes once the workflow answered (the run is ending) or handed the job back (the agent's turn runs). */
-  let servingFirst: Promise<void> | undefined;
   /** The wait in the claim is over (an answer placed, a lapse, the run's end, park, restart or loss): its holds go. `of`:
    *  only while it is that wait's (a wait that settles late never ends a later one). */
   const endWait = (of?: object): void => {
@@ -1774,7 +1767,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // claim that ends first (a stop, a park, the workflow's answer) leaves the row untaken, for the run's end or its next
     // claim to settle, as any message the run's end finds untaken. Once the claim sends nothing more (turnsOver), nothing
     // waits: the message is the run's next claim's.
-    if (!turnsOver && (turnInput.waitingFirst > 0 || (!reopen && session.state === "new") || servingFirst)) {
+    if (!turnsOver && (turnInput.waitingFirst > 0 || (!reopen && session.state === "new") || turnInput.servingFirst)) {
       turnInput.enqueue(command, placeSteer);
       return { taken: true };
     }
@@ -1792,7 +1785,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       if (!gate || !session || gate.sealed) return { later: "the run is parking: the steer waits for its resume" };
     }
     // The run's learned workflow is running first: nothing is sent to the agent until it answered or handed the job back.
-    if (servingFirst) await servingFirst;
+    if (turnInput.servingFirst) await turnInput.servingFirst;
     if (!gate || !session || gate.sealed) return { later: "the run is parking: the steer waits for its resume" };
     // The run's job has answered and it is looking back before its end: a person's message is not the end-of-run turn's
     // to answer. Left untaken, the run's end opens a completed run again with it as a new turn (store run-patch.ts
@@ -3756,21 +3749,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           const [on, theRoot, theGate] = [harness!, root!, gate!];
           const args = { name: first.name, input: first.input };
           const call = { callId: WORKFLOW_FIRST_CALL, tool: LEARNED_WORKFLOW_TOOL, args };
-          const job = (text: string): Served => ({ outcome: "handed_back", text: handbackText(first.name, text, spec.input) });
-          const kept = findData<WorkflowFirstData>(await entriesOf(theGate.journal, theRoot.id, context), WORKFLOW_FIRST, () => true);
+          const { job, taken, recorded } = workflowAnswer(first, spec);
+          const kept = firstWorkflowIn(await entriesOf(theGate.journal, theRoot.id, context));
           const rec = record ?? (await openCliRecord(on, theGate.journal, context, now, spec.cwd));
           const ended = rec.endOf(WORKFLOW_FIRST_CALL);
-          /** The call's answer as the run takes it: one the agent could not stand behind goes back to it, either one the
-           *  tool cut (learnedText: no agent turn could recover its ending) or, for an agent with an output schema, one that
-           *  cannot be shaped to it (answerAsServed: the answer as the run serves it, the one replay and grading read; why
-           *  goes back with it). Pure in the call's end, so a claim that recovers a handback rebuilds the same words. */
-          const taken = (got: { text: string; isError: boolean }): { text: string; isError: boolean } => {
-            if (got.isError) return got;
-            if (got.text.length > LEARNED_CLIP) return { ...got, isError: true };
-            const asServed = answerAsServed(got.text, first.outputSchema);
-            return "why" in asServed ? { text: `${got.text}\n\n[${asServed.why}]`, isError: true } : { ...got, text: asServed.text };
-          };
-          const recorded = (end: NonNullable<typeof ended>) => ({ text: end.output ?? (end.status === "interrupted" ? endedAnswer(LEARNED_WORKFLOW_TOOL, end).text : ""), isError: end.status !== "done" });
           if (kept?.outcome === "answered") return { outcome: "answered", text: ended?.output ?? "" };
           // Handed back on an earlier claim whose handback never reached the agent (the session is still new): sent now, in
           // the words that claim would have sent (its why included), with or without the tool now (the money rule may have
@@ -3837,13 +3819,13 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // A workflow this run already served or handed back on an earlier claim (its end on the root): recovered whatever the
         // money rule says now (its stop, or its fail-closed read of an unreadable past), so a crash before the handback never
         // makes the agent redo finished work. Only a run that learns keeps one.
-        const keptFirst = spec.workflowFirst || !spec.learningLaid || followedUp || firstUnplaced || session!.state !== "new" ? undefined : findData<WorkflowFirstData>(await entriesOf(gate!.journal, root!.id, context), WORKFLOW_FIRST, () => true);
+        const keptFirst = spec.workflowFirst || !spec.learningLaid || followedUp || firstUnplaced || session!.state !== "new" ? undefined : firstWorkflowIn(await entriesOf(gate!.journal, root!.id, context));
         const recovered: WorkflowFirst | undefined = keptFirst && keptFirst.outcome !== "needs_revision" ? { name: keptFirst.workflow, digest: keptFirst.digest, revision: keptFirst.revision, input: {}, ...(spec.outputSchema !== undefined ? { outputSchema: spec.outputSchema } : {}) } : undefined;
         const firstToServe = spec.workflowFirst ?? recovered;
         // A fitting workflow the money rule stopped: why, on the root, once for the run, as the agent takes it.
         if (spec.workflowRevise && !followedUp && !firstUnplaced && session!.state === "new") {
           const [on, theRoot, theGate] = [harness!, root!, gate!];
-          if (!findData<WorkflowFirstData>(await entriesOf(theGate.journal, theRoot.id, context), WORKFLOW_FIRST, () => true)) {
+          if (!firstWorkflowIn(await entriesOf(theGate.journal, theRoot.id, context))) {
             const { workflow, digest, revision, served_usd, by_hand_usd, runs } = spec.workflowRevise;
             const data: WorkflowFirstData = { workflow, digest, revision, outcome: "needs_revision", served_usd, by_hand_usd, runs };
             await on.commit(async (tx) => {
@@ -3853,8 +3835,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         }
         // Never again for a job whose end is kept (jobKept): what the workflow did is in that end.
         if (firstToServe && !followedUp && !firstUnplaced && !jobKept && session!.state === "new") {
-          let release!: () => void;
-          servingFirst = new Promise<void>((resolve) => (release = resolve));
+          const release = turnInput.beginWorkflow();
           try {
             const step = await serveFirst(firstToServe);
             // A stop while it ran, or while it was asked, ends the run stopped, its call ended interrupted (or its ask
@@ -3882,7 +3863,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               await session!.send(text, { origin: HANDED_BACK_ORIGIN });
             }
           } finally {
-            servingFirst = undefined;
+            turnInput.clearWorkflow();
             release();
           }
         }
