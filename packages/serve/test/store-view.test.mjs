@@ -1049,7 +1049,7 @@ test("a cap cut keeps the paid text and names the cap on the run and its list it
   });
 });
 
-test("current behaviour: a cap cut with different wording names the reason but drops the paid text", async (t) => {
+test("a cap cut keeps the paid text and names the reason even when the wording changes", async (t) => {
   await expectEnd(t, {
     entries: [
       request("Draft it."),
@@ -1059,7 +1059,7 @@ test("current behaviour: a cap cut with different wording names the reason but d
     summary: "The budget ran out.",
   }, {
     error: { code: "run_failed", message: "The budget ran out.", retryable: false, details: { reason: "cap_cut" } },
-    result: null,
+    result: { output: null, final_answer: "Chapter one" },
   });
 });
 
