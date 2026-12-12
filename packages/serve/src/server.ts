@@ -149,7 +149,7 @@ import { acknowledgeProjects } from "./source-sync/checkpoint-gate.js";
 import { LocalSources } from "./source-sync/local.js";
 import { beginSourceIO } from "./source-sync/io.js";
 import { createLister, listerTimesOf } from "./run-listing.js";
-import { heldWait, heldWaitRereadMsOf, type WaitSubscriber, Waits } from "./held-waits.js";
+import { heldWaitRereadMsOf, type WaitSubscriber, Waits } from "./held-waits.js";
 import { type ServedTimelineDeps, servedTimelineRows } from "./run-timeline-served.js";
 import { servedRunTrace } from "./run-trace.js";
 import { keptRunUsage, purgedRunUsage, servedRunUsage } from "./run-usage.js";
@@ -9237,6 +9237,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   /** The waits the follower tells (held-waits.ts), each once per ask to every wait subscriber that hears one now. A held
    *  wait is read again every AGENTRUN_HELD_WAIT_REREAD_MS (read at start), and not at all while no subscriber hears. */
   const waits = new Waits({
+    store,
     view: (id) => viewOverStore(store, id, viewDepsFor(ownOriginOf())),
     timeline: (id) => timelineOverStore(store, id, viewDepsFor(ownOriginOf())),
     agentName: agentNameOf,
@@ -9293,8 +9294,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   /** A run's row as the store holds it now: undefined when there is no such run, UNREAD when the read failed. */
   const UNREAD = Symbol("unread");
   const rowNow = (id: string) => store.runs.get(id).catch((): typeof UNREAD => UNREAD);
-  /** A run waiting on its person: let go by its runner (parked, or running with none), or held in its claim (heldWait). */
-  const letGo = (row: RunRow) => row.state === "parked" || (row.state === "running" && row.runner === null) || heldWait(row);
+  /** A run waiting on its person: let go by its runner. Held runs go through readHeld, including the first poll after catch-up. */
+  const letGo = (row: RunRow) => row.state === "parked" || (row.state === "running" && row.runner === null);
   /** One change of the feed, handled: an end told, a wait told, or nothing to tell. One not done goes to endsLeft or
    *  waitsLeft, by its run, which each read tries first until it is: a run that stays undone holds back no other. A wait is
    *  read from the run as it is now (a run gone since, or moved on, has none to tell). */

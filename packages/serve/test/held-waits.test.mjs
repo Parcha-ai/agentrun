@@ -32,6 +32,7 @@ function follower({ rows, heard, rereadMs = HELD_WAIT_REREAD_MS, asks = {}, tell
   const told = [];
   const bump = (map, id) => map.set(id, (map.get(id) ?? 0) + 1);
   const waits = new Waits({
+    store: history([]).store,
     view: async (id) => (bump(renders.view, id), { status: "input_required", state: "waiting", pending: { kind: "question" }, title: `run ${id}` }),
     timeline: async (id) => (bump(renders.timeline, id), [{ id: `${id}:start`, kind: "message" }, { id: asks[id] ?? `${id}:ask-1`, kind: "waiting" }]),
     agentName: async (agentId) => agentId,
@@ -268,7 +269,7 @@ const firstNotice = {
   title: "Book a room", pending: { kind: "question" },
 };
 
-function watchClaim() {
+function watchClaim(store = history([]).store) {
   const reads = [];
   const deliveries = [];
   const retries = [];
@@ -276,6 +277,7 @@ function watchClaim() {
   const listeners = new Set();
   const frame = { view: question, rows: [firstAsk] };
   const waits = new Waits({
+    store,
     now: () => clock.now,
     rereadMs: 5_000,
     shadow: (id) => id === "shadow",
@@ -335,19 +337,53 @@ test("a second question between polls reaches each listener under its own marker
   ]);
 });
 
-test("current behaviour: a live question under a stale working summary is missed until the summary changes", async () => {
-  const { poll, listeners, reads, deliveries } = watchClaim();
-  listeners.add("hook");
-  await poll(0, [{ ...heldRow, summary: "Working" }]);
-  await poll(5_000, [{ ...heldRow, summary: null }]);
-  assert.deepEqual(reads, [["list"], ["list"]]);
-  assert.deepEqual(deliveries, []);
-  await poll(10_000);
-  assert.deepEqual(deliveries, [["hook", "ask-1", firstNotice, { kind: "question" }]]);
+const asked = (id, callId = "a", extra = {}) => ({
+  id, kind: "agentrun.person.asked", data: { callId, inClaim: true, at: 0, ...extra },
 });
 
-test("current behaviour: a stale question summary with no pending wait reads no timeline and sends nothing", async () => {
-  const { poll, frame, listeners, reads, deliveries } = watchClaim();
+function history(entries, onlyRun) {
+  const scans = [];
+  const store = {
+    commands: async () => [],
+    readJournal: (run) => ({
+      conversation: async () => ({ id: 1 }),
+      scanEntries: async ({ conversationId, order, minEntryId = 0 }, limit) => {
+        assert.deepEqual([conversationId, order], [1, "ascending"]);
+        scans.push([run, minEntryId]);
+        if (store.fail) throw new Error("unreadable");
+        const remaining = onlyRun && run !== onlyRun ? [] : entries.filter((entry) => entry.id >= minEntryId);
+        return { items: remaining.slice(0, limit), next: remaining.length > limit ? "more" : undefined };
+      },
+      close: async () => {},
+    }),
+  };
+  return { store, scans };
+}
+
+test("a held question reaches the first poll even under a working or blank summary", async () => {
+  for (const summary of ["Working", null]) {
+    const { store } = history([asked(2)]);
+    const { poll, listeners, reads, deliveries } = watchClaim(store);
+    listeners.add("hook");
+    await poll(0, [{ ...heldRow, summary }]);
+    assert.deepEqual(reads, [["list"], ["view", "room"], ["timeline", "room"]]);
+    assert.deepEqual(deliveries, [["hook", "ask-1", firstNotice, { kind: "question" }]]);
+  }
+});
+
+test("an answer beats a stale waiting summary without rendering the run", async () => {
+  const { store } = history([asked(2), asked(3, "a", { answered: true })]);
+  const { poll, frame, listeners, reads, deliveries } = watchClaim(store);
+  frame.view = { state: "working", status: "working" };
+  listeners.add("chat");
+  await poll(0);
+  await poll(250);
+  assert.deepEqual(reads, [["list"], ["list"]]);
+  assert.deepEqual(deliveries, []);
+});
+
+test("a legacy waiting summary without journal evidence still reads the view once", async () => {
+  const { poll, frame, listeners, reads, deliveries } = watchClaim(history([]).store);
   frame.view = { state: "working", status: "working" };
   listeners.add("chat");
   await poll(0);
@@ -401,4 +437,111 @@ test("a browser handover uses the time it was asked even if the timeline still s
     ["chat", "browser:2026-11-08T05:00:00.000Z", notice, { kind: "browser" }],
     ["chat", "browser:2026-11-08T05:00:04.000Z", notice, { kind: "browser" }],
   ]);
+});
+
+test("discovery rotates 40 cold runs through 16, 16 and 8 pages and waits for each interval", async () => {
+  const { store, scans } = history([]);
+  const { poll, listeners, reads } = watchClaim(store);
+  const rows = Array.from({ length: 40 }, (_, i) => ({ ...heldRow, id: String(i), summary: "Working" }));
+  await poll(0, rows);
+  assert.deepEqual([reads.length, scans.length], [0, 0]);
+  listeners.add("hook");
+  for (const [at, count] of [[250, 16], [500, 32], [750, 40], [5_249, 40], [5_250, 56]]) {
+    await poll(at, rows);
+    assert.equal(scans.length, count);
+  }
+  assert.equal(new Set(scans.slice(0, 40).map(([id]) => id)).size, 40);
+  assert.deepEqual(reads, Array(5).fill(["list"]));
+});
+
+test("the journal cursor retries a failed page and never publishes an ask before reaching its answer", async () => {
+  const entries = [asked(2), ...Array.from({ length: 127 }, (_, i) => ({ id: i + 3, kind: "usage" }))];
+  const { store, scans } = history([...entries, asked(130, "a", { answered: true })]);
+  const { poll, listeners, deliveries, retries } = watchClaim(store);
+  const rows = [{ ...heldRow, summary: null }];
+  listeners.add("hook");
+  await poll(0, rows);
+  store.fail = true;
+  await poll(250, rows);
+  assert.deepEqual(retries, [["unread", "room", "unreadable"], ["left", "room"]]);
+  store.fail = false;
+  await poll(500, rows);
+  assert.deepEqual(scans, [["room", 0], ["room", 130], ["room", 130]]);
+  assert.deepEqual(deliveries, []);
+});
+
+test("discovery finds an older open question, then a second ask in the same epoch and forgets a released claim", async () => {
+  const entries = [asked(2), ...Array.from({ length: 128 }, (_, i) => ({ id: i + 3, kind: "usage" }))];
+  const { store, scans } = history(entries);
+  const { poll, listeners, frame, deliveries } = watchClaim(store);
+  const rows = [{ ...heldRow, summary: null }];
+  listeners.add("hook");
+  await poll(0, rows);
+  await poll(250, rows);
+  entries.push({ id: 131, kind: "pi.user" }, asked(132, "b"), asked(133, "a", { answered: true }));
+  frame.rows = [{ id: "ask-2", kind: "waiting" }];
+  await poll(5_250, rows);
+  assert.deepEqual(deliveries.map(([, marker]) => marker), ["ask-1", "ask-2"]);
+  await poll(5_500, []);
+  await poll(5_750, [{ ...heldRow, epoch: 8 }]);
+  assert.deepEqual(scans.map(([, from]) => from), [0, 130, 131, 0]);
+});
+
+test("a queued hand-back, an answer or expiry closes only the matching handover", async () => {
+  const open = { id: 2, kind: "agent.handover", data: { state: "waiting", id: "one", expires_at: "1970-01-01T00:00:01.000Z" } };
+  for (const [id, at, answered, count] of [["other", 999, false, 1], ["one", 999, false, 0], ["other", 1_000, false, 0], ["other", 0, true, 0]]) {
+    const { store } = history(answered ? [open, { ...open, id: 3, data: { id: "one", state: "done" } }] : [open]);
+    store.commands = async () => [{ kind: "browser_hand_back", body: { ask: id, outcome: "done" } }];
+    const { poll, listeners, frame, deliveries } = watchClaim(store);
+    frame.view = { ...question, pending: { kind: "browser", asked_at: "1970-01-01T00:00:00.000Z" } };
+    listeners.add("chat");
+    await poll(at, [{ ...heldRow, summary: count ? null : "Waiting for you in the browser" }]);
+    assert.equal(deliveries.length, count);
+  }
+});
+
+test("discovery finds a question at entry 129 on the next poll", async () => {
+  const entries = Array.from({ length: 128 }, (_, i) => ({ id: i + 1, kind: "usage" }));
+  const { store, scans } = history([...entries, asked(129)]);
+  const { poll, listeners, deliveries } = watchClaim(store);
+  listeners.add("hook");
+  const rows = [{ ...heldRow, summary: null }];
+  await poll(0, rows);
+  assert.deepEqual(deliveries, []);
+  await poll(250, rows);
+  assert.deepEqual(scans, [["room", 0], ["room", 129]]);
+  assert.deepEqual(deliveries, [["hook", "ask-1", firstNotice, { kind: "question" }]]);
+});
+
+test("discovery serves both pages of 40 cold runs even with a full poll of new arrivals every tick", async () => {
+  const entries = Array.from({ length: 128 }, (_, i) => ({ id: i + 1, kind: "usage" }));
+  const { store, scans } = history([...entries, asked(129)]);
+  const { poll, listeners, deliveries } = watchClaim(store);
+  listeners.add("hook");
+  const group = (prefix, size) => Array.from({ length: size }, (_, i) => ({ ...heldRow, id: prefix + i, summary: null }));
+  const cold = group("cold-", 40);
+  const rows = [...cold];
+  for (let tick = 0; tick < 7; tick++) {
+    if (tick) rows.unshift(...group(`new-${tick}-`, 16));
+    await poll(tick * 250, rows);
+    assert.equal(scans.length, (tick + 1) * 16);
+    if (tick === 2) assert.deepEqual(scans.slice(0, 40).map(([id]) => id), cold.map((row) => row.id));
+    if (tick === 5) assert.equal(deliveries.filter(([, , notice]) => notice.run_id.startsWith("cold-")).length, 32);
+  }
+  const told = deliveries.map(([, , notice]) => notice.run_id).filter((id) => id.startsWith("cold-"));
+  assert.deepEqual(told, cold.map((row) => row.id));
+});
+
+test("a visible question last among 40 cold runs reaches the hook on the first poll", async () => {
+  const { store, scans } = history([asked(2)], "room");
+  const { poll, listeners, deliveries } = watchClaim(store);
+  const busy = Array.from({ length: 39 }, (_, i) => ({ ...heldRow, id: String(i), summary: "Working" }));
+  listeners.add("hook");
+  const rows = [...busy, heldRow];
+  await poll(0, rows);
+  assert.deepEqual(deliveries, [["hook", "ask-1", firstNotice, { kind: "question" }]]);
+  assert.ok(scans.length <= 16);
+  await poll(250, rows);
+  await poll(500, rows);
+  assert.equal(deliveries.length, 1);
 });
