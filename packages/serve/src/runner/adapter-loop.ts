@@ -33,6 +33,7 @@ import { learningCeilingOf, learningOverCapOf } from "../learning-work.js";
 import { connectedLaterWords } from "../mcp-probe.js";
 import { type GenAiTracing, type RunTrace, serveVersion } from "../otel/tracer.js";
 import { requestModel, type SpecTrace } from "../otel/genai.js";
+import { createApprovalReads } from "./loop/approval-reads.js";
 import { createClaimOpen } from "./loop/claim-open.js";
 import { createClaimPhase } from "./loop/claim-phase.js";
 import { createClaimTurn, firstWorkflowIn, type Placement, type Served, waitForPlacement, workflowAnswer } from "./loop/claim-turn.js";
@@ -1233,8 +1234,6 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   let refusals = 0;
   /** The claim's first delivery is done (LoopDeps.delivered): every row the runner read is with the loop. */
   let delivered = false;
-  /** The calls this run's journal had asked about and not answered when the claim first read it (askStands). */
-  let standing: Promise<ReadonlySet<string>> | undefined;
   /** The run is parking at its cap (the early pause, from its commit on): a raise row is left for the next claim. */
   let pausing = false;
   const claimPhase = createClaimPhase({
@@ -1245,6 +1244,14 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     get stopping() { return stopping; },
   });
   const { parking, ready, opened, readyOrOver, over } = claimPhase;
+  const { approvedOf, askStands, waitsFor, inboxAnswer } = createApprovalReads({
+    inbox, readyOrOver,
+    get gate() { return gate; },
+    get harness() { return harness; },
+    get context() { return context; },
+    get delivered() { return deps.delivered; },
+    get parkPending() { return claimPhase.parkPending; },
+  });
   let held: { detach(): void } | undefined;
   /** The run's computer hold's journal side, for the current pass (AdapterRunSpec.computer). */
   let computerNow: JournalHold | undefined;
@@ -4265,7 +4272,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       return "park";
     }
     for (;;) {
-      const row = inbox.find((command) => (command.kind === "approve" || command.kind === "deny") && approvalOf(command) === call.callId);
+      const row = inboxAnswer(call);
       if (row) {
         inbox.splice(inbox.indexOf(row), 1);
         const approved = row.kind === "approve";
@@ -4309,7 +4316,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // Decided only once the claim's stored commands are with the loop (deps.delivered): pi's recovery starts tool tasks while
     // the session opens, before command() can put a person's stored deny into the inbox, and the setting must not win over it.
     await (deps.delivered ?? Promise.resolve());
-    const row = inbox.find((command) => (command.kind === "approve" || command.kind === "deny") && approvalOf(command) === call.callId);
+    const row = inboxAnswer(call);
     if (row?.kind === "deny") return answerOf(call, price, asked);
     const conversation = await harness!.root(context);
     const data: AnswerData = { callId: call.callId, approved: true, decision: "allow", answeredAt: isoNow(), by: "setting" };
@@ -4327,7 +4334,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   async function deniedBySetting(call: PreIntentCall, asked: string): Promise<AnswerData | "park"> {
     // As allowedBySetting: decided only once the claim's stored commands are with the loop.
     await (deps.delivered ?? Promise.resolve());
-    const row = inbox.find((command) => (command.kind === "approve" || command.kind === "deny") && approvalOf(command) === call.callId);
+    const row = inboxAnswer(call);
     if (row?.kind === "deny") return answerOf(call, null, asked);
     const conversation = await harness!.root(context);
     const answeredAt = isoNow();
@@ -4337,43 +4344,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     return data;
   }
 
-  /** Whether a person was asked about this call and has not answered yet (an ask in the journal, no answer): its card is
-   *  theirs, so the call waits for that answer (answerOf) even when its tool's setting reads allow by now, and runs on
-   *  their allow, its rows reading so. Let through on the setting alone, it ran with its ask unanswered, which the run's
-   *  end reads withdrawn: its rows said "Not run: the run ended while it waited" of a call that ran. A deny set since still
-   *  refuses it first. Read from the journal once a claim: an ask written later in the claim parks it, and an answer
-   *  written later is read by answerOf itself. */
   /** The calls of `tool` the run's journal shows now (toolCalls): run to a good end, and every one with a result. Read
    *  over every agent conversation of the run (agentEntriesOf): the root's and each subagent's, so a child's calls count
    *  on the claim after a pause as on the one they ran in. */
   async function ranOf(tool: string | ((name: string, args: unknown) => boolean)): Promise<ToolCalls> {
     return toolCalls(await agentEntriesOf(gate!.journal, context), tool);
-  }
-
-  /** Whether a person approved the call `callId`, as answerOf reads it: its answer in the journal stands; else the
-   *  approve or deny for it among the claim's commands (read once they are all with the loop, deps.delivered), which
-   *  answerOf takes next. */
-  async function approvedOf(callId: string): Promise<boolean> {
-    const conversation = await harness!.root(context);
-    const known = findData<AnswerData>(await entriesOf(gate!.journal, conversation.id, context), KINDS.answer, (data) => data.callId === callId);
-    if (known) return known.approved;
-    await (deps.delivered ?? Promise.resolve());
-    return inbox.find((command) => (command.kind === "approve" || command.kind === "deny") && approvalOf(command) === callId)?.kind === "approve";
-  }
-
-  async function askStands(callId: string): Promise<boolean> {
-    standing ??= (async () => {
-      const conversation = await harness!.root(context);
-      const entries = await entriesOf(gate!.journal, conversation.id, context);
-      const answered = new Set(entries.filter((entry) => entry.kind === KINDS.answer).map((entry) => (entry.data as unknown as AnswerData).callId));
-      return new Set(entries.filter((entry) => entry.kind === KINDS.ask).map((entry) => (entry.data as unknown as AskData).callId).filter((id) => !answered.has(id)));
-    })();
-    // A read that failed (a seal while it ran) is read again by the next call, never kept.
-    const read = standing;
-    return (await read.catch((error: unknown) => {
-      if (standing === read) standing = undefined;
-      throw error;
-    })).has(callId);
   }
 
   /** A call parked from inside its run (a rerun asked again): held unrun until its signal aborts (the pass ends on the
@@ -4383,27 +4358,6 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       if (signal.aborted) return reject(new Error("parked"));
       signal.addEventListener("abort", () => reject(new Error("parked")), { once: true });
     });
-  }
-
-  /** Whether a call of this run waits for the answer `approval` names: asked, and not answered yet. `later` when this
-   *  claim can no longer say: its Harness never opened, or its pass is parking, ending or stopping (the journal sealed,
-   *  closeSession closing the Harness behind the seal). The row is left untaken and the run's next claim checks it, as a
-   *  steer that comes as the run parks is (#2292: the read went through the closed Harness and threw). */
-  async function waitsFor(approval: string | undefined): Promise<boolean | "later"> {
-    if (approval === undefined) return false;
-    await readyOrOver();
-    const [theGate, theHarness] = [gate, harness];
-    if (!theGate || !theHarness || theGate.sealed || claimPhase.parkPending) return "later";
-    try {
-      const conversation = await theHarness.root(context);
-      const entries = await entriesOf(theGate.journal, conversation.id, context);
-      const asked = findData<AskData>(entries, KINDS.ask, (data) => data.callId === approval) !== undefined;
-      return asked && findData<AnswerData>(entries, KINDS.answer, (data) => data.callId === approval) === undefined;
-    } catch (error) {
-      // Sealed while it read: closeSession seals, then closes the Harness the read went through.
-      if (theGate.sealed) return "later";
-      throw error;
-    }
   }
 
   async function reportHeld(session: Harness, conversationId: ConversationId): Promise<void> {
