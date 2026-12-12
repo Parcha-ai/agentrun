@@ -148,6 +148,7 @@ import { runListRoutes } from "./routes/run-list.js";
 import { type ReadSources, runReadRoutes } from "./routes/run-read.js";
 import { templateCatalogRoutes } from "./routes/template-catalog.js";
 import { MAX_WAIT_MS, PAGE_ROWS, runTimelineRoute } from "./routes/run-timeline.js";
+import { workspaceRoutes } from "./routes/workspace.js";
 import { uploadRoutes } from "./routes/uploads.js";
 import { usageRoute } from "./routes/usage.js";
 import { harnessBehind, keepPresence, messageFieldsKnown, offersRunnersRun, type Presence, refusedEnd, refuseRunToolDeniesWhileEarlierRunner, runnersRefused, runToolDeniesKnown } from "./runner/presence.js";
@@ -175,7 +176,7 @@ import { type HeldRefusal, readLaunchBody } from "./run-launch.js";
 import { runRevision, runTools } from "./default-tools.js";
 import { noServerKeyFor, serverKeyMissing } from "./run-model-key.js";
 import { exportReadsOverStore } from "./run-export-store.js";
-import { FILE_LIST_CAP, runGraphView, type RunReadsDeps } from "./run-reads-over-store.js";
+import { runGraphView, type RunReadsDeps } from "./run-reads-over-store.js";
 import { type CutScrub, ExportFailed, restoreIdsOf, runExport } from "./run-export.js";
 import { exportOffLoop } from "./export-pool.js";
 import { SHARE_HOST_ROUTES, shareHost } from "./share-host.js";
@@ -294,8 +295,6 @@ import { readApprovers, writeApprovers } from "./server-approvers.js";
 import { besideLearningJudge, learningKeptOf, startLearningRelay, writeLearningJudge } from "./learning-judge.js";
 import { MAX_FILES_PER_RUN, MAX_UPLOAD_BYTES, Uploads, UPLOADS_DIR, type UploadStore } from "./uploads.js";
 import { archilUploads, runKeepsUploads, UPLOAD_RETENTION_ENV, UPLOAD_SWEEP_EVERY_MS, uploadRetentionMs } from "./uploads-archil.js";
-import { entryAt, listFiles, sendFile as sendWorkspaceFile, viewOf } from "./run-files.js";
-import { diskFilePath, LISTED_BY_DEFAULT } from "./workspace-disk-files.js";
 import { recordingsOf, recordingsWorkspace } from "./run-recordings.js";
 import { keptRecordingsReader, recordingsOnBoth } from "./recordings-disk.js";
 import { recordingsFolder } from "./workspace/paths.js";
@@ -311,7 +310,7 @@ import { namesPaired, pairedRefusal, scopedPairedWords, withPaired } from "./wor
 import { PAIRED_ROUTE_MS, readRoute } from "./workspace/paired-route.js";
 import { COMPUTER_TOOLS, hostToolDefs } from "@parcha/agentrun-kernel/kernel";
 import { freeModelRequestsOf } from "@parcha/agentrun-kernel/kernel/cap";
-import { archilRoute, type ArchilRoutesOptions, createArchilRoutes, liveRunsOnDisk } from "./archil-routes.js";
+import { type ArchilRoutesOptions, createArchilRoutes, liveRunsOnDisk } from "./archil-routes.js";
 import { noAccount, openAccount } from "./email/account.js";
 import { emailRoute } from "./email/routes.js";
 import { addressForms, openCalendar } from "./calendar/address.js";
@@ -5109,6 +5108,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     data, store, runReadsDeps, homeWrites, ownedReadAt, needRun, needAgent, agentWrite, bytesOf, send,
   });
 
+  const workspaceDisks = workspaceRoutes({
+    archil, store, needAgent, listAgents: agents.list, boxesAgain,
+    jsonBody, bodyOf, bytesOf, send,
+  });
+
   const { needTemplate, planTemplate, listTemplates, listMarketplaceTemplates, getTemplate, getTemplateSample, importRoute, deleteRoute } = templateCatalogRoutes({
     packageDetail, UPLOAD_PREFIX, uploadBody: (req) => bodyOf(req, TEMPLATE_UPLOAD_BODY),
     importPackage: (body, signal) => importTemplate(importDeps, body, signal),
@@ -5900,13 +5904,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       }
       case "getAgentArchil":
       case "deleteAgentArchil": {
-        // The agent's Archil disk (archil-routes.ts): its rules are the handler's; the dispatch reads the agent (archived, or
-        // managed by its source) and how to count the live runs on a disk.
-        const entry = await needAgent(id);
-        const controller = new AbortController();
-        req.once("close", () => controller.abort());
-        const agent = { id, archived: entry.agent.archivedAt != null, external: ownedElsewhere(entry.agent), liveOn: (diskId: string) => liveRunsOnDisk(store.runs, id, diskId) };
-        return send(res, 200, await archilRoute(archil, found.name, { agent, signal: controller.signal }), { "cache-control": "no-store" });
+        return await workspaceDisks.agentDisk(req, res, found.name, id);
       }
       case "forgetSignIn": {
         await needAgent(id);
@@ -6322,101 +6320,23 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "putWorkspaceArchil":
       case "deleteWorkspaceArchil":
       case "testWorkspaceArchil": {
-        // The owner's Archil settings, Mode 2 on and off (archil-routes.ts): the rules are the handler's.
-        const body = found.name === "putWorkspaceArchil" ? await bodyOf(req) : undefined;
-        const controller = new AbortController();
-        req.once("close", () => controller.abort());
-        // Archil's settings saved or turned off read the boxes again before the answer (boxesAgain): Archil's box needs its
-        // account key and its region.
-        const answer = await archilRoute(archil, found.name, { ...(body !== undefined ? { body } : {}), signal: controller.signal }).finally(() => (found.name === "putWorkspaceArchil" || found.name === "deleteWorkspaceArchil" ? boxesAgain() : undefined));
-        return send(res, 200, answer, { "cache-control": "no-store" });
+        return await workspaceDisks.settings(req, res, found.name);
       }
       case "getWorkspaceDisk":
       case "ensureWorkspaceDisk": {
-        // The request's workspace's own disk (archil-routes.ts, workspace/workspace-disk.ts): the rules are the handler's;
-        // the dispatch names the workspace (none for a request with no header) and its agents, unarchived ones, each of
-        // which gets its folder. A request with no workspace lays out the agents that are in none.
-        const workspace = workspaceNow() ?? null;
-        const controller = new AbortController();
-        req.once("close", () => controller.abort());
-        const agentsOf = async (): Promise<string[]> => {
-          const ids: string[] = [];
-          for (const entry of await agents.list({ archived: false })) if (workspace !== null || ((await store.agents.workspace(entry.agent.id)) ?? null) === null) ids.push(entry.agent.id);
-          return ids;
-        };
-        return send(res, 200, await archilRoute(archil, found.name, { workspace: { name: workspace, agents: agentsOf }, signal: controller.signal }), { "cache-control": "no-store" });
+        return await workspaceDisks.workspaceDisk(req, res, found.name);
       }
       case "listWorkspaceDiskFiles": {
-        // The workspace disk's files (workspace-disk-files.ts): desk/ and agents/ by default, or the folder `under` names
-        // (another pane's wt/<pane>, say), walked as an agent's home is, up to FILE_LIST_CAP files. Each root is sorted
-        // on its own and they keep their order, desk/ first: one sort over both put agents/ first, so a disk with
-        // FILE_LIST_CAP agent files listed no desk/ file at all, desk/AGENTS.md included.
-        const under = url.searchParams.get("under");
-        const roots = under === null ? [...LISTED_BY_DEFAULT] : [diskFilePath(under.replace(/\/+$/, ""), false, { decoded: true })];
-        const files: { path: string }[] = [];
-        let deep = false;
-        for (const root of roots) {
-          const walked = await listFiles(await archil.workspaceDiskFiles(workspaceNow() ?? null, root), FILE_LIST_CAP);
-          files.push(...walked.files.map((file) => ({ ...file, path: `${root}/${file.path}` })).sort((a, b) => a.path.localeCompare(b.path)));
-          deep ||= walked.deep;
-        }
-        // `complete` is the run-files lists' (false while a backend still syncs a run's files); this disk is read as it
-        // is now, so it is true. Where the list stopped is `truncated`'s.
-        return send(res, 200, { files: files.slice(0, FILE_LIST_CAP), complete: true, truncated: deep || files.length > FILE_LIST_CAP }, { "cache-control": "no-store" });
+        return await workspaceDisks.listFilesOnDisk(res, url);
       }
       case "readWorkspaceDiskFile": {
-        // A Workspace over the path's first folder (an Archil workspace's root is a folder, never the disk's root): a file
-        // at the root itself is none, since the root holds its folders only.
-        const rel = diskFilePath(first!, false);
-        const cut = rel.indexOf("/");
-        if (cut < 0) throw new ApiError("not_found", "no such file");
-        return sendWorkspaceFile(req, res, url, await archil.workspaceDiskFiles(workspaceNow() ?? null, rel.slice(0, cut)), rel.slice(cut + 1), "a pane");
+        return await workspaceDisks.readFile(req, res, url, first!);
       }
       case "writeWorkspaceDiskFile": {
-        // Under desk/ and agents/<agent>/ alone (workspace-disk-files.ts); each write lands whole, and of two at once the
-        // last one wins.
-        // A workspace with no disk is 404 before the path's rules are said, as a read's is.
-        await archil.workspaceDiskFiles(workspaceNow() ?? null, "desk");
-        const rel = diskFilePath(first!, true);
-        const cut = rel.indexOf("/");
-        const disk = await archil.workspaceDiskFiles(workspaceNow() ?? null, rel.slice(0, cut));
-        // The raw body is the file; a JSON body is {content}, its text as UTF-8 (the console's, whose writes are JSON).
-        let bytes: Buffer;
-        if (jsonBody(req)) {
-          const body = await bodyOf(req);
-          const issues = unknownFields(body, BODY_FIELDS.writeWorkspaceDiskFile);
-          if (typeof (body as { content?: unknown } | null)?.content !== "string") issues.push({ field: "content", reason: "missing", message: "a JSON body is { content }: the file's text" });
-          if (issues.length) throw invalid(issues);
-          bytes = Buffer.from((body as { content: string }).content, "utf8");
-        } else bytes = await bytesOf(req);
-        await disk.write(rel.slice(cut + 1), bytes).catch((error: unknown) => {
-          throw new ApiError("upstream_failed", `The workspace's disk did not take ${rel}: ${String((error as Error)?.message ?? error).slice(0, 300)}`);
-        });
-        const written = await entryAt(disk, rel.slice(cut + 1)).catch((error: unknown) => {
-          throw new ApiError("upstream_failed", `The workspace's disk took ${rel} but could not be read back: ${String((error as Error)?.message ?? error).slice(0, 300)}`);
-        });
-        if (written?.kind !== "file") throw new ApiError("not_found", "no such file");
-        return send(res, 200, viewOf(rel, written), { "cache-control": "no-store" });
+        return await workspaceDisks.writeFile(req, res, first!);
       }
       case "deleteWorkspaceDiskFile": {
-        // A file under desk/ or agents/<agent>/ alone, by the write's rules (workspace-disk-files.ts), and a workspace with no
-        // disk is 404 before them, as a write's is. A file alone: a folder is 400, as an agent's home file's delete says.
-        await archil.workspaceDiskFiles(workspaceNow() ?? null, "desk");
-        const rel = diskFilePath(first!, true, { verb: "removed" });
-        const cut = rel.indexOf("/");
-        const disk = await archil.workspaceDiskFiles(workspaceNow() ?? null, rel.slice(0, cut));
-        // The disk's listing is a call to it as much as the remove is: a failure of either is 424, in words.
-        const entry = await entryAt(disk, rel.slice(cut + 1)).catch((error: unknown) => {
-          throw new ApiError("upstream_failed", `The workspace's disk could not be read at ${rel}: ${String((error as Error)?.message ?? error).slice(0, 300)}`);
-        });
-        if (entry?.kind === "dir") throw new ApiError("invalid_file_path", `${rel} is a folder: name a file in it`);
-        if (entry === undefined) throw new ApiError("not_found", "no such file");
-        await disk.remove(rel.slice(cut + 1)).catch((error: unknown) => {
-          if (isWorkspaceError(error, "NOT_FOUND")) throw new ApiError("not_found", "no such file");
-          throw new ApiError("upstream_failed", `The workspace's disk did not remove ${rel}: ${String((error as Error)?.message ?? error).slice(0, 300)}`);
-        });
-        res.writeHead(204, { "cache-control": "no-store", "x-content-type-options": "nosniff" });
-        return void res.end();
+        return await workspaceDisks.deleteFile(res, first!);
       }
       case "listRunFiles":
         return await files.listRunFiles(res, url, id);
