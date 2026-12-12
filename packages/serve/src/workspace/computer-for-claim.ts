@@ -57,14 +57,14 @@
 // id and the agent's), found again by its owner at each later claim and attached under the new claim, and detached, not
 // deleted, at the run's end. A run that finds it held by another run still going is refused, naming that run.
 import { randomUUID } from "node:crypto";
+import type { ArchilTakeOver, BrowserComputerProvider, BrowserSpec, CallerImage, ComputerClient, ComputerConnection, ComputerError, ComputerInfo, ComputerOwner, ComputerProvider, ComputerRef, ComputerSpec, DaemonMethod, DaemonMethods, HelloResult, ImageSpec, MountKind, MountReadBack, PortOpen, Result, ScreenWatch, ScreenWatchHandlers, WatchOptions } from "@parcha/agentrun-computer";
 import { accountOf, dropPin, keepStartedImage, type PinnedImage, pinImage, pinnedImage } from "../image-builds.js";
-import { type ArchilTakeOver, type BrowserComputerProvider, type BrowserSpec, type CallerImage, type ComputerClient, type ComputerConnection, type ComputerError, type ComputerInfo, type ComputerOwner, type ComputerProvider, type ComputerRef, type ComputerSpec, type DaemonMethod, type DaemonMethods, type HelloResult, type ImageSpec, type MountKind, type MountReadBack, type PortOpen, type Result, type ScreenWatch, type ScreenWatchHandlers, type WatchOptions, epochOf, isBrowserProvider, ownerFilter, ownerOf, releaseOlder, releaseUnheld, RUN_LABEL, RUN_SERVER_LABEL, RUN_START_LABEL, runLabels } from "@parcha/agentrun-computer";
+import { epochOf, isBrowserProvider, ownerFilter, ownerOf, releaseOlder, releaseUnheld, RUN_LABEL, RUN_SERVER_LABEL, RUN_START_LABEL, runLabels } from "@parcha/agentrun-computer";
 import { type RecordInput, type Recording, type RecordWatch, startRecording } from "../computer-record.js";
 import { computerOfPlace, type ComputerSetting as RevisionComputer, type PlaceView } from "../computer-setting.js";
 import { KEY_TABLE, type KeyTable, type ProviderSettings, providerOptions, settingOptions } from "../computer-keys.js";
 import { capacityEndMessage, createRefusal, startRefusedEnd, startRefusedEndMessage, unreachedEndMessage } from "../computer-capacity.js";
 import { LOST_RECREATES, lostEnd, lostInCallWords, lostRecreatedWords } from "../computer-lost.js";
-import { ClaimRelease, type Reservation } from "./claim-release.js";
 import { missingNeeds, needsNoSandboxWords, needsWords } from "../computer-needs.js";
 import { inToolCall, stopRun } from "../paid-calls.js";
 import { getSealedKey } from "../server-keys.js";
@@ -83,6 +83,7 @@ import { type Left, leaveComputer, takeLeft } from "./computer-left.js";
 import { type BrowserHolds, type ClaimBrowser, type ClaimSide, type ComputerSetting, type ComputerSettingKind, type ComputerSize, type KindCapabilities, type KindRegistry, type LaunchedComputer, type LazyStart, type ProviderEntry, providerKeys, pushUnanswered, registryHere, resolveComputer, runShellOf, type ShellPlace, type UnheldOptions, type UnheldSession } from "./resolve-computer.js";
 import { computerDenied } from "../tool-gate.js";
 import { type RunToolSettings, withRunToolSettings } from "../run-tool-settings.js";
+import { ClaimRelease, type Reservation } from "./claim-release.js";
 import { loadToolSettings } from "../tool-plane.js";
 import { computerDeniedWords, computerStillOffWords } from "../refusal-words.js";
 import type { LazySandbox, RunComputer, RunHold } from "./run-tools.js";
@@ -103,7 +104,6 @@ export interface ClaimIdentity {
   readonly server: string;
   readonly startedAt: number;
 }
-
 /** What the claim knows of the run: its identity (ClaimIdentity), and where its computer setting is (the launch's own,
  *  else the revision's, else the launch's place, its v2 view). */
 export interface ClaimLaunch extends ClaimIdentity {
