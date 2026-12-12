@@ -222,7 +222,7 @@ export const FAL_MARGIN_WORDS = "the run's bill for it can be higher where a mar
 export const falUsdWords = (route: FalRoute): string =>
   route === "direct"
     ? `usd: fal's list price for the job's input; ${FAL_MARGIN_WORDS}`
-    : `usd: what the model gateway stated it charged for the job, else the price the job was held at (the operator's price for the model where one is named below, else fal's list price for its input); ${FAL_MARGIN_WORDS}`;
+    : `usd: what the model gateway stated it charged for the job, else the price the job was held at (the operator's price for the model where one is named below, else fal's list price for its input), or 0 for a job whose price could not be worked out when the gateway states no charge for it; ${FAL_MARGIN_WORDS}`;
 
 /** The agent's valid model ids, in its own order (an id that falModelIdIssue refuses left out). */
 function listed(models: FalJobDeps["models"]): string[] {

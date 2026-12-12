@@ -11,6 +11,8 @@ test("the fal tool's description says what usd is on its route, and that the run
   assert.ok(gateway.includes(`(${falUsdWords("gateway")}; result: fal's answer)`), gateway);
   // Catches: the operator's price (AGENT_FAL_PRICES) called fal's own.
   assert.match(falUsdWords("gateway"), /else the price the job was held at \(the operator's price for the model where one is named below, else fal's list price for its input\)/);
+  // Catches: an unpriced job's usd of 0 (no price worked out, no charge stated) explained as the price it was held at.
+  assert.match(falUsdWords("gateway"), /or 0 for a job whose price could not be worked out when the gateway states no charge for it; /);
   const direct = falDescription(["fal-ai/flux/schnell"], "direct");
   assert.ok(direct.includes(`(${falUsdWords("direct")}; result: fal's answer)`), direct);
   assert.match(falUsdWords("direct"), /^usd: fal's list price for the job's input; /);
@@ -19,5 +21,5 @@ test("the fal tool's description says what usd is on its route, and that the run
 
 test("the fal tool's catalog lines say usd is the price this server booked, which the run's bill can exceed", () => {
   const fal = TOOLS.fal;
-  for (const line of [fal.summary, fal.callerSummary]) assert.match(line, /usd: the price this server booked for the job, .*the run's bill for it can be higher where a margin is added/);
+  for (const line of [fal.summary, fal.callerSummary]) assert.match(line, /usd: the price this server booked for the job, .*, 0 for a job whose price could not be worked out and whose charge the gateway did not state; the run's bill for it can be higher where a margin is added/);
 });
