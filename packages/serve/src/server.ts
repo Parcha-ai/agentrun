@@ -50,11 +50,10 @@ import { inWorkspace, outOfScope, outsideWorkspace, scopedSettings, scopedSlot, 
 import { mcpRowKey, mcpRowWorkspace, mcpView, requestNames } from "./mcp-workspace.js";
 import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, RUN_KEYS_ENV } from "./env-switch.js";
 import { holdBrowserNoPerson } from "./browser-no-person.js";
-import { budgetProviders, pricesInForce, TOOL_PROVIDERS } from "./prices.js";
+import { budgetProviders, TOOL_PROVIDERS } from "./prices.js";
 import { composioOutsideNamespaceServers, holdApiOnlyMcpOrigins, offApiOnlyMcpOrigins, offApiOnlyMcpServers } from "./mcp-api-only-origins.js";
 import { keysOwed, keysOwedRefusal, runKeysTriggerSkipped, withCarried } from "./run-keys.js";
 import { runLaunchSecrets } from "./routes/run-launch-secrets.js";
-import { capacityOverStore, capacityWindowOf } from "./capacity.js";
 import { carriedFields } from "./answer-json.js";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -72,13 +71,10 @@ import { type AgentEntry, type AgentLearningView, type InTurn, agentRevision, ag
 import { WORKFLOW_ADAPTERS } from "./runner/workflow-adapters.js";
 import type { ListedModels, PricedModels } from "@parcha/agentrun-decisions";
 import { DECISION_ADAPTER, type DecisionOffer, decisionsOf, FAUX_JEV_ENV, FAUX_OPENROUTER_ENV, FAUX_PARALLEL_ENV, fauxFetch } from "./decisions.js";
-import { FAUX_EXA_ENV, FAUX_FIRECRAWL_ENV, FAUX_FIRECRAWL_KEYED_ENV, FAUX_WEB_ENV, fetchOptions, withHeld } from "./web-run.js";
+import { FAUX_EXA_ENV, FAUX_FIRECRAWL_ENV, FAUX_FIRECRAWL_KEYED_ENV, FAUX_WEB_ENV, withHeld } from "./web-run.js";
 import { FAUX_MONID_ENV, MONID_KEY_ENV, monidReads, pinMonid, PRICED_BY_USAGE } from "./monid.js";
 import { FAUX_BROWSER_ENV, grantedTools, NODE_TOOLS, shellTools, toolOf, toolsView } from "./tools.js";
 import { ApiError, type InputIssue, invalid, sentence, unsupported } from "./errors.js";
-import { falModelOptions } from "./fal-catalog.js";
-import { falEstimating, publicMedia } from "./fal-price.js";
-import { FAL_QUOTE_OPERATOR_ONLY, quoteFalJob } from "./fal-quote.js";
 import { ANSWER_BODY_MAX, answerScript, SCRIPT_BACKEND_ONLY, startScript, stopScript } from "./remote-script.js";
 import { opensFiles, unreadFilesWarning } from "./run-manifest.js";
 import { deref, explain } from "./explain.js";
@@ -127,7 +123,7 @@ import { API_KEYS_LIMIT, ApiKeys } from "./api-keys.js";
 import { acceptedTokens, type ApiToken, bearerCheck, tokenProblem } from "./api-token.js";
 import { asCaller, CALLER, CALLER_HEADER, CALLER_NAME, callerNow, keyCaller, tokenCaller } from "./run-caller.js";
 import { answerPage, byConsoleSession, byOwnerSession, ConsoleSessions, consoleEntry, heldSessions, isJson, overHttps, ownerCookie, ownerCookieName, ownOrigin, sessionsAtEveryPort, sendHostRefused, sendMoved, sendMovedPage, signedIn } from "./page.js";
-import { hostFix, hostName, isLoopbackName, loopbackNames, movedFix } from "./host-check.js";
+import { hostFix, hostName, loopbackNames, movedFix } from "./host-check.js";
 import { movedAddress, publicAddressChanged, readPublicAddress } from "./public-address.js";
 import { computerViewerLink, familyReaches, type LiveFamily, type LiveHandover, liveViewerById, liveViewerFor, liveViewerLink, OpenViewers, proxyLiveUpgrade, serveViewerFile, viewerAnswers } from "./browser-live.js";
 import { browserHandBack, handBackTarget } from "./browser-commands.js";
@@ -144,6 +140,7 @@ import { fileRoutes } from "./routes/files.js";
 import { agentReadRoutes } from "./routes/agents.js";
 import { learningReadRoutes } from "./routes/learning-reads.js";
 import { runCommandRoutes } from "./routes/run-commands.js";
+import { serverReadRoutes } from "./routes/server-reads.js";
 import { runListRoutes } from "./routes/run-list.js";
 import { type ReadSources, runReadRoutes } from "./routes/run-read.js";
 import { templateCatalogRoutes } from "./routes/template-catalog.js";
@@ -187,8 +184,6 @@ import { runDeniedWords, runToolSettingsIssues } from "./run-tool-settings.js";
 import { listRuns as listRunsOverStore, readRun as readRunOverStore, runOfOrigin as runOfOriginOverStore } from "./store-reads/runs.js";
 import { runEntries } from "./store-reads/journal.js";
 import { metersOverStore, spendOverStore } from "./store-reads/cap.js";
-import { stats as statsOverStore } from "./store-reads/stats.js";
-import { analytics as analyticsOverStore } from "./store-reads/analytics.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { type AgenticBody, type AgentRow, LearningRecordRefused, type McpCredentialMark, type MonidPinBody, type NewRevision, openStore, type RevisionPlace, type RevisionRow, RUNNER_STALE_MS, type RunRow, type Store, StoreLaunchMissing, StoreOwned, storeTarget, type TemplatePackage, type WorkflowBody } from "./store/index.js";
 import { agentDeleting, answerOf, clientGone, logged, purgedAgent } from "./agents.js";
@@ -227,12 +222,10 @@ import { recordDataRoot } from "./runner/disk-free.js";
 import { recordRunEnv, runFacingNames, STORE_URL_ENV } from "./runner/runner-check.js";
 import { DRAIN_TIMEOUT } from "./runner/beside.js";
 import { runnerName } from "./runner/runner.js";
-import { analyticsFilter, analyticsView, statsView } from "./stats.js";
-import { loggedReads, within, WRAPPED_WAIT_MS, wrappedView } from "./wrapped.js";
-import { unifiedUsage } from "./unified-usage.js";
+import { loggedReads } from "./wrapped.js";
 import { agentLoopOverStore } from "./store-reads/loop.js";
 import { printable } from "./learn/index.js";
-import { agentCostOverStore, learningCountsOverStore, runLearningEnd } from "./store-reads/learning.js";
+import { agentCostOverStore, runLearningEnd } from "./store-reads/learning.js";
 import { RUN_PATHS } from "./learning-cost.js";
 import { keyOf, SEAL_KEY_ENV, TOOL_FIELDS } from "./tool-keys.js";
 import { toolKeysOverStore } from "./tool-keys-store.js";
@@ -5118,6 +5111,14 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     updateDefinition, editToolsUnnamed, becameAgentic, agentWorkspace: (id) => store.agents.workspace(id),
     saveWarnings, triggerUnavailable, twinsOf, unpinnedWarnings, linkOrigin, send,
   });
+  const serverReads = serverReadRoutes({
+    store, send, bodyOf, byHost, readWrapped, wrappedWaitMs: () => options.wrappedWaitMs,
+    ownershipIssues: () => whyNotOwnersServer(options, data, options.apiOnly === true || options.harnessSignIn === true ? 0 : apiKeys.count),
+    runningViews: () => {
+      const vd = viewDepsFor(ownOriginOf());
+      return (id) => viewOverStore(store, id, vd);
+    },
+  });
   const usage = usageRoute({ store, ctx, agents });
   const uploadFiles = uploadRoutes({ uploadsHere, bodyOf, idempotent, send, log, limitOf, cursorOf, nextCursor });
 
@@ -6515,28 +6516,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "getUsage":
         return send(res, 200, await usage(url));
       case "getCapacity":
-        return send(res, 200, await capacityOverStore(store.runners, capacityWindowOf(url)));
+        return await serverReads.getCapacity(res, url);
       case "getWrapped": {
-        // The session files of the machine this server runs on, read for whoever holds a token: only one owner's server on
-        // their own machine answers (whyNotOwnersServer: loopback, no public URL, an owner, one API token and no live API key
-        // made in the console, its own SQLite store). Keys are counted at each ask: they are made and revoked while it runs.
-        // Dormant keys (API-only, --harness-sign-in) open nothing, so they are not callers here. A name an operator allowed (--allow-host) passes the server's Host check for its other routes, but a page
-        // that rebound one to this address must not read the machine's files: here the Host is a loopback name or address.
-        const notOwn = whyNotOwnersServer(options, data, options.apiOnly === true || options.harnessSignIn === true ? 0 : apiKeys.count);
-        if (!isLoopbackName(hostName(req.headers.host))) notOwn.push("was reached at a name that is not this machine's own");
-        if (notOwn.length) throw new ApiError("forbidden", `wrapped reads this machine's own session files, so only one owner's server on their own machine, reached by a loopback name, answers it. This one ${notOwn.join("; ")}.`);
-        const given = url.searchParams.get("year");
-        const year = given === null ? new Date().getFullYear() : Number(given);
-        if (given !== null && !/^[1-9]\d{3}$/.test(given)) throw new ApiError("bad_request", "year is a four-digit year");
-        if (year > new Date().getFullYear()) throw new ApiError("bad_request", "year is this year or an earlier one");
-        // A long home is read on, shared, past the wait: the answer says when to ask again rather than hold the request.
-        // A failed read is kept for its minute (keptReads): each ask in it is this 500, the reason in the server's log.
-        const read = await within(readWrapped(year), options.wrappedWaitMs ?? WRAPPED_WAIT_MS).catch(() => {
-          throw new ApiError("internal", `This machine's session history for ${year} could not be read: the server's log says why. Ask again in a minute to read it again.`);
-        });
-        if (!read) throw new ApiError("unavailable", `This machine's session history for ${year} is still being read: ask again in a few seconds.`, { retry_after_ms: 5_000 });
-        const analytics = await analyticsOverStore(store, { from: new Date(year, 0, 1).toISOString(), to: new Date(year + 1, 0, 1).toISOString() });
-        return send(res, 200, wrappedView(read.wrapped, analytics.bySource.filter((g) => g.source !== "live").map((g) => ({ source: g.source, runs: g.runs })), read.unread, analytics.cache, analytics.secrets));
+        return await serverReads.getWrapped(req, res, url);
       }
       case "getCaller": {
         // caller/1: who opened this request, from the credential the gate above took, on every request and kept nowhere.
@@ -6568,40 +6550,15 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         return void res.writeHead(204, { "cache-control": "no-store" }).end();
       }
       case "getStats": {
-        const filter = analyticsFilter(url);
-        // The store's counts and cost sums (store-reads/stats), the runs' metrics summed (store-reads/analytics), and the
-        // runs over the store for the learning counts. No in-process pending set and no held Runs: the runner writes a
-        // run's end to the store before it lets it go.
-        const [s, a, tokens] = await Promise.all([statsOverStore(store), analyticsOverStore(store, { ...filter }), unifiedUsage(store, filter)]);
-        // Each running row's status over the store (viewOverStore), for the active/needs_input/unknown buckets.
-        const vd = viewDepsFor(ownOriginOf());
-        const runningStatus = new Map<string, Status>();
-        await Promise.all(s.running.map(async (id) => { const v = await viewOverStore(store, id, vd); if (v?.status) runningStatus.set(id, v.status as Status); }));
-        // How the runs that tried to learn fared, over the store (learning-1's learningCountsOverStore): the same figures the
-        // ledger gave, run for run; no held run's learning from memory.
-        const learning = await learningCountsOverStore(store, filter);
-        return send(res, 200, { ...statsView(s, (id) => runningStatus.get(id)), analytics: { ...analyticsView(a, filter), usage: tokens }, learning });
+        return await serverReads.getStats(res, url);
       }
       case "getPrices":
-        // Read at each request from this process's settings, where the runner beside it reads them too.
-        return send(res, 200, pricesInForce(process.env));
+        return serverReads.getPrices(res);
       case "listFalModels": {
-        // The priced models alone (fal-catalog.ts), read at each request from this process's settings: the operator's
-        // price list on the gateway, or fal's public catalog (no key read or sent) on the server's own fal key. Stores nothing.
-        const controller = new AbortController();
-        req.once("close", () => controller.abort());
-        return send(res, 200, await falModelOptions(url.searchParams, process.env, { signal: controller.signal }), { "cache-control": "no-store" });
+        return await serverReads.listFalModels(req, res, url);
       }
       case "quoteFalJob": {
-        // The operator's alone (fal-quote.ts): its own token, for no person. A workspace's request never reaches here
-        // (WORKSPACE_ROUTES leaves it out: 403 not_scoped). Pure: no fal key read or sent, nothing stored.
-        if (!byHost(req)) throw new ApiError("forbidden", FAL_QUOTE_OPERATOR_ONLY);
-        const body = await bodyOf(req);
-        const done = new AbortController();
-        res.once("close", () => done.abort());
-        // Media fal bills a job by the length of is read on fal's own media alone, through web_save's public-host guard.
-        const media = publicMedia(() => fetchOptions(process.env, FAUX_ENV));
-        return send(res, 200, await quoteFalJob(body, { media, signal: done.signal, estimate: falEstimating(process.env) }), { "cache-control": "no-store" });
+        return await serverReads.quote(req, res);
       }
       case "startScript":
       case "answerScript":
