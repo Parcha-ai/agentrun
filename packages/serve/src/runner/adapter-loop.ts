@@ -108,12 +108,12 @@ const someoneWrote = (entries: readonly EntryRecord[]): boolean => {
 import { failureOf } from "./failure-of.js";
 import { type AlsoRow, type Claim, ClaimRefused, type Command, type CommandOutcome, deniedText, type EndOfRunAnswer, type EndRepair, type EndOfRunKept, type EndOfRunTurn, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, CAP_CUT, CONTINUE_WORDS, NO_ANSWER_WORDS, noAnswerEnd, noteOf, OUTPUT_LIMIT, RELEASE_MARGIN_MS, releaseBoundMs, stopEnd, type StopReason } from "./loop-contract.js";
 import { LoopStop } from "./loop/loop-stop.js";
-import { jobEndEntry, jobEndKept, keepJobEnd } from "./loop/look-back.js";
+import { firstPiKeep, jobEndEntry, jobEndKept, keepJobEnd, keptBy, lookBackAtOpen, reflectionOpen, replayCliAsk } from "./loop/look-back.js";
 import { carriedRecordCut, type HeldRedact, mustHold, requestCut } from "./redact.js";
 import { deniedText as setToDenyText, ENDED_WHILE_WAITING, refusedText, STOPPED_WHILE_WAITING } from "../refusal-words.js";
 import { ADAPTER_API } from "../turn-end.js";
 import { providerStatus } from "../key-refusal.js";
-import { answerText, REFLECT_PREFIX, reflectRequestId } from "./end-of-run.js";
+import { answerText, reflectRequestId } from "./end-of-run.js";
 import { END_CUT_FIELD } from "./metrics.js";
 import { agentEntriesOf, approvalOf, BOOKING_WRITE_MS, CLOSE_MS, CUT_STEP_MS, END_PATCH_MS, END_SIBLINGS_MS, END_PATCH_UNKNOWN, endRepairMs, PARK_SIBLINGS_MS, REAL_TIMER, type BoundTimer, readAgain, STOP_SETTLE_MS, commandRequest, cutOf, cutWords, DEFAULT_RESTART_LIMIT, entriesOf, findData, Gate, heldReporter, INPUT_REQUEST, Interrupted, KernelFault, lastAnswerText, Parked, quiet, restartLimited, saidNothing, cutBlank, writesEntry, writesSubmission } from "./loop.js";
 import { outputMiss, outputRetryWords } from "../answer-json.js";
@@ -159,7 +159,7 @@ import { LEARNED_CARD_FIELDS, LEARNED_CLIP, LEARNED_WORKFLOW_TOOL, learnedApprov
 import { failedRecord, LEARNED_ALLOWED, LEARNED_NODES, learnedCallRan, refusedRecord } from "../learned-nodes.js";
 import { warnHoldShort, warnNoUsage } from "../print.js";
 import { type StepMarks, stepMarks, stepNow } from "../step-marks.js";
-import { type FeedbackData, feedbackOf, jobEndOpen, pendingFeedbackOf } from "./feedback-round.js";
+import { type FeedbackData, feedbackOf, pendingFeedbackOf } from "./feedback-round.js";
 import { handbackText, servedAnswerOf, servedAnswerText, WORKFLOW_FIRST, WORKFLOW_FIRST_CALL, type WorkflowFirst, type WorkflowFirstData, type WorkflowRevise } from "./workflow-first.js";
 import type { Withheld } from "./learning-served.js";
 import { unsentWhile } from "./unsent-models.js";
@@ -924,14 +924,9 @@ async function openCliRecord(harness: Harness, journal: Gate["journal"], context
   // The end-of-run turn asked last, while no turn of the job's (its input, a message, a follow-up) opened after it.
   let lastAsked: string | undefined;
   for (const entry of await entriesOf(journal, root.id, context)) {
-    const data = (entry.data ?? {}) as { callId?: unknown; role?: unknown; status?: CallStatus; output?: unknown; parked?: unknown; nests?: unknown; replaySafe?: unknown; requestId?: unknown; commandId?: unknown; kept?: unknown };
+    const data = (entry.data ?? {}) as { callId?: unknown; role?: unknown; status?: CallStatus; output?: unknown; parked?: unknown; nests?: unknown; replaySafe?: unknown; requestId?: unknown; commandId?: unknown };
     if (entry.kind === KINDS.messageSending && typeof data.commandId === "number") sending.add(data.commandId);
-    if (entry.kind === KINDS.endOfRunTurn && data.role === "person" && typeof data.requestId === "string") {
-      askedAt.set(data.requestId, entry.id as EntryId);
-      lastAsked = data.requestId;
-      if (data.kept && typeof data.kept === "object" && !Array.isArray(data.kept)) askedKept.set(data.requestId, data.kept as EndOfRunKept);
-    }
-    if (entry.kind === KINDS.turnStart || (entry.kind === KINDS.message && data.role === "person") || entry.kind === KINDS.input) lastAsked = undefined;
+    lastAsked = replayCliAsk(entry, askedAt, askedKept, lastAsked);
     if (entry.kind === KINDS.callEnd && typeof data.callId === "string") ends.set(data.callId, { status: data.status ?? "done", ...(typeof data.output === "string" ? { output: data.output } : {}) });
     if (entry.kind === KINDS.callStart && typeof data.callId === "string" && data.parked === true) parked.add(data.callId);
     if (entry.kind === KINDS.callStart && typeof data.callId === "string" && data.nests === true) nesting.add(data.callId);
@@ -3702,15 +3697,16 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // wrap-up note, no park on its spend), and the end-of-run step's ask, under the same request id, waits on it (a
         // CLI's look-back has no submission until it ends: its record's lookingBack, below). Read before the session
         // opens, so its first request is already learning's.
-        const lookingBackOpen = (await harness.inspect(context)).submissions.filter((one) => one.type === "input" && Number(one.conversationId) === Number(ROOT_CONVERSATION_ID)).at(-1)?.requestId?.startsWith(REFLECT_PREFIX) === true;
+        const lookingBackOpen = reflectionOpen((await harness.inspect(context)).submissions);
         // The job's end an earlier claim kept for its look-back, with no run end after it (feedback-round.ts jobEndOpen):
         // its runner was lost after keeping it, maybe before the look-back's first ask (no input in flight then). The job
         // ended there too: this pass runs no job turn, and the run ends on that end at its time (jobEndKept), never on one
         // worked out again now, which would move the end every reader served. A follow-up's turn after the run's last end
         // has kept none, so it is never taken for one.
         const rootFound = await harness.conversation(ROOT_CONVERSATION_ID, context);
-        const jobKept = rootFound ? jobEndOpen(await entriesOf(gate.journal, rootFound.id, context)) : false;
-        reflecting = lookingBackOpen || jobKept;
+        const { jobKept, pending: pendingLookBack } = lookBackAtOpen(lookingBackOpen,
+          rootFound ? await entriesOf(gate.journal, rootFound.id, context) : undefined);
+        reflecting = pendingLookBack;
         // The MCP tools are host tools like any other (mcp.tools, wrapped above): every harness gets them on its own channel
         // for host tools, each call through the gate before its intent.
         // A harness's own search defers only where the host offers none (its facts' ownToolSearch).
@@ -4146,7 +4142,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // The end-of-run turn found open (lookingBackOpen), or the job's end found kept before that turn's first ask
         // (jobKept), with no turn of this claim's sent before it: never recovered as the job's; the run goes to its
         // end-of-run step, on the job's end the claim that kept it kept (jobEndKept).
-        const lookingBack = (lookingBackOpen || jobKept) && !followedUp && served === undefined;
+        const lookingBack = pendingLookBack && !followedUp && served === undefined;
         if (served || followedUp || firstUnplaced || lookingBack) {
           // The workflow answered, or handed back and its handback is the turn; the follow-up is the turn this claim runs,
           // or there is none.
@@ -5042,9 +5038,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     return (round) => {
       const requestId = reflectRequestId(claim.runId, false, round);
       if (record) return record.keptOf(requestId);
-      const first = entries.find((entry) => entry.kind === KINDS.endOfRunKept && (entry.data as { requestId?: unknown } | undefined)?.requestId === requestId);
-      const kept = (first?.data as { kept?: unknown } | undefined)?.kept;
-      return kept && typeof kept === "object" && !Array.isArray(kept) ? kept as EndOfRunKept : undefined;
+      return keptBy(firstPiKeep(entries, requestId));
     };
   }
 
@@ -5111,11 +5105,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
    *  ask's `keep` on the run's root (KINDS.endOfRunKept), an earlier claim's when it asked first, else `keep`, written
    *  there now, before the turn's first request leaves. A CLI's record keeps it with the turn's prompt (answering). */
   async function keptOnRoot(on: Harness, journal: Gate["journal"], conversation: Conversation, requestId: string, keep: EndOfRunKept | undefined): Promise<EndOfRunKept | undefined> {
-    const first = (await entriesOf(journal, conversation.id, context)).find((entry) => entry.kind === KINDS.endOfRunKept && (entry.data as { requestId?: unknown } | undefined)?.requestId === requestId);
-    if (first) {
-      const kept = (first.data as { kept?: unknown }).kept;
-      return kept && typeof kept === "object" && !Array.isArray(kept) ? (kept as EndOfRunKept) : undefined;
-    }
+    const first = firstPiKeep(await entriesOf(journal, conversation.id, context), requestId);
+    if (first) return keptBy(first);
     if (!keep) return undefined;
     await on.commit((tx) => tx.appendEntry(conversation.id, { kind: KINDS.endOfRunKept, data: { requestId, kept: keep } as unknown as JsonValue }), context);
     return keep;
