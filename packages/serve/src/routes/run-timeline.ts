@@ -1,0 +1,109 @@
+// One timeline reader per server serves both JSON pages and the event stream.
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { ApiError } from "../errors.js";
+import { driverPin } from "../graph-view.js";
+import { decidingNow, decisionPlaces, modelsInFlight, placesShown } from "../in-flight.js";
+import type { KeptAnswers } from "../kept-answers.js";
+import { timelineWake } from "../live/timeline-wake.js";
+import { runCutValues } from "../run-cut.js";
+import { runTimelines, type TimelineDeps } from "../run-reads-over-store.js";
+import type { ServedTimelineDeps } from "../run-timeline-served.js";
+import { runEntries } from "../store-reads/journal.js";
+import type { Store } from "../store/store.js";
+import { CALLS_PAGE_ROWS } from "../timeline/index.js";
+import type { ReadSources } from "./run-read.js";
+
+export const MAX_WAIT_MS = 25_000;
+export const PAGE_ROWS = 500;
+
+function integerParam(value: string | null, name: string, max: number): number {
+  if (value === null) return 0;
+  if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value)) || Number(value) > max) throw new ApiError("bad_request", `${name} is an integer from 0 to ${max}`);
+  return Number(value);
+}
+
+interface RunTimelineDeps extends Pick<TimelineDeps, "context" | "pollMs" | "timelineRows" | "runView"> {
+  readonly store: Store;
+  readonly servedTimelineDeps: ServedTimelineDeps;
+  readonly keptAnswers: Pick<KeptAnswers<ReadSources>, "read">;
+  send(res: ServerResponse, status: number, body: unknown): void;
+  sendJson(res: ServerResponse, status: number, json: Buffer): void;
+}
+
+export function runTimelineRoute({
+  store, servedTimelineDeps, keptAnswers, send, sendJson, context, pollMs, timelineRows, runView,
+}: RunTimelineDeps) {
+  const timelines = runTimelines({
+    context,
+    ...(pollMs !== undefined ? { pollMs } : {}),
+    timelineRows,
+    runView,
+    // A live run's model requests sent and not answered (in-flight.ts), from its booking's records in its journal; a
+    // workflow decision among them at the execution path its saved progress asks it at, read only while one is in flight.
+    // The path is the run's own words (a route's branch names): one the run's cut would change is not given (placesShown).
+    inFlight: async (forStore, runId, context) => {
+      const entries = await runEntries(forStore, runId, context);
+      if (!decidingNow(entries)) return modelsInFlight(entries);
+      const [pin, cut] = await Promise.all([driverPin(forStore, runId, context), runCutValues(servedTimelineDeps, forStore, runId)]);
+      return modelsInFlight(entries, placesShown(decisionPlaces(pin), cut));
+    },
+  });
+
+  /** `ended`: the run's row is in a final state, so its page may be a kept one (kept-answers.ts). */
+  async function timeline(req: IncomingMessage, res: ServerResponse, url: URL, runId: string, ended: boolean): Promise<void> {
+    const after = integerParam(url.searchParams.get("after"), "after", Number.MAX_SAFE_INTEGER);
+    const waitMs = integerParam(url.searchParams.get("wait_ms"), "wait_ms", MAX_WAIT_MS);
+    // `calls=whole`: each call's arguments and its output too, whole to CALL_RESULT_CHARS (tool_input, tool_result_text), for a grader.
+    const shape = url.searchParams.get("calls");
+    if (shape !== null && shape !== "whole") throw new ApiError("bad_request", "calls is whole, or absent");
+    const calls = shape === "whole";
+    // This server's own: a page of at most `limit` rows, for a client that reads a little at a time (the MCP tool's). A
+    // calls=whole page holds at most CALLS_PAGE_ROWS, as each row's result may be CALL_RESULT_CHARS long.
+    const most = calls ? CALLS_PAGE_ROWS : PAGE_ROWS;
+    const asked = url.searchParams.get("limit");
+    if (asked !== null && !(/^\d+$/.test(asked) && Number(asked) >= 1 && Number(asked) <= most)) throw new ApiError("bad_request", `limit is an integer from 1 to ${most}${calls ? " with calls=whole" : ""}`);
+    const limit = asked === null ? most : Number(asked);
+    // The run's page from the store (runTimelines): run_id/status/state/reset/rows/drop/next_after/unchanged/has_more/final/
+    // cost, byte-identical to the old live page. TODO(learning-row freshness): a learning row approved or retired since the
+    // journal wrote it reads its journal state here (store-view owns the fresh learning view); folded in with learning-1.
+    if (!String(req.headers.accept ?? "").includes("text/event-stream")) {
+      const pageOf = async (from: Store) => {
+        const page = await timelines.page(from, runId, after, waitMs, limit, calls);
+        return { body: { ...page, poll_after_ms: page.final || page.has_more ? 0 : 1000 }, final: page.final };
+      };
+      if (!ended) return send(res, 200, (await pageOf(store)).body);
+      // A final page answers at once, whatever the wait asked, so the wait is no part of which page it is.
+      return sendJson(res, 200, await keptAnswers.read(runId, `timeline ${after} ${limit} ${calls}`, (from) => pageOf(from.store)));
+    }
+    const last = req.headers["last-event-id"];
+    if (last !== undefined && !/^[0-9]+$/.test(String(last))) throw new ApiError("bad_request", "Last-Event-ID is a change number");
+    let cursor = last !== undefined ? Number(last) : after;
+    res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache, no-transform", connection: "keep-alive", "x-content-type-options": "nosniff" });
+    const beat = setInterval(() => res.write(": keepalive\n\n"), 15_000);
+    const controller = new AbortController();
+    const { signal } = controller;
+    res.once("close", () => controller.abort());
+    const wake = timelineWake(store, runId, signal);
+    try {
+      let seen = await wake.mark();
+      for (let first = true; !signal.aborted; first = false) {
+        const page = await timelines.page(store, runId, cursor, 0, limit, calls);
+        if (signal.aborted) break;
+        if (first || !page.unchanged || page.final) res.write(`event: rows\nid: ${page.next_after}\ndata: ${JSON.stringify(page)}\n\n`);
+        cursor = page.next_after;
+        if (page.final && !page.has_more) {
+          res.write(`event: end\ndata: ${JSON.stringify({ reason: "terminal" })}\n\n`);
+          break;
+        }
+        // A terminal run can still have rows left to send. The page tells us when its last one has been sent.
+        if (!page.final) seen = await wake.wait(seen);
+      }
+    } finally {
+      clearInterval(beat);
+      controller.abort();
+      res.end();
+    }
+  }
+
+  return timeline;
+}

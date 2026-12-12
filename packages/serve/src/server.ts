@@ -1,8 +1,5 @@
-import { decidingNow, decisionPlaces, modelsInFlight, placesShown } from "./in-flight.js";
-import { driverPin } from "./graph-view.js";
 import { attachRoute, paneAttach, proxyAgentAttach } from "./agent-attach.js";
 import { type AttachCli, CODEX_TUI_FLAG, paneHarnessOf, paneIssues, paneModelRevision } from "./attach-clis.js";
-import { CALLS_PAGE_ROWS } from "./timeline/index.js";
 import { prepareProjectSkillEdit } from "./source-sync/skill-edits.js";
 import { sourceSyncOf } from "./source-sync/types.js";
 import { sourceService, SOURCE_BODY_BYTES } from "./source-sync/service.js";
@@ -140,6 +137,7 @@ import { type RunMoment, type State, type Status } from "./run-view.js";
 import { cursorOf, limitOf, nextCursor } from "./routes/pagination.js";
 import { runListRoutes } from "./routes/run-list.js";
 import { archivedParam, type ReadSources, runReadRoutes } from "./routes/run-read.js";
+import { MAX_WAIT_MS, PAGE_ROWS, runTimelineRoute } from "./routes/run-timeline.js";
 import { harnessBehind, keepPresence, messageFieldsKnown, offersRunnersRun, type Presence, refusedEnd, refuseRunToolDeniesWhileEarlierRunner, runnersRefused, runToolDeniesKnown } from "./runner/presence.js";
 import { openRoundsOf } from "./learning-rounds.js";
 import { approve, archiveRun, cancel, idempotencyMismatch, message, MESSAGE_MODES, type MessageMode, modeNotExpected, modeOf, takesAs, pause as pauseRunOverStore, prepareLaunch, raiseBudgets, raiseCap, resume as resumeRunOverStore, RUN_ID_RESERVATION_STALE_MS, runExists, type StartDeps, type StartedRun, startInline, type StartOptions, startRun, stop as stopRunOverStore } from "./runs-over-store.js";
@@ -165,7 +163,7 @@ import { type HeldRefusal, readLaunchBody } from "./run-launch.js";
 import { runRevision, runTools } from "./default-tools.js";
 import { modelKeyMisfit, modelKeyOf, modelKeyRequired, noServerKeyFor, runModelOrigin, serverKeyMissing } from "./run-model-key.js";
 import { exportReadsOverStore } from "./run-export-store.js";
-import { listRunFiles as listRunFilesOverStore, readRunFile as readRunFileOverStore, runGraphView, type RunReadsDeps, runTimelines } from "./run-reads-over-store.js";
+import { listRunFiles as listRunFilesOverStore, readRunFile as readRunFileOverStore, runGraphView, type RunReadsDeps } from "./run-reads-over-store.js";
 import { type CutScrub, ExportFailed, restoreIdsOf, runExport } from "./run-export.js";
 import { exportOffLoop } from "./export-pool.js";
 import { SHARE_HOST_ROUTES, shareHost } from "./share-host.js";
@@ -177,7 +175,6 @@ import { runDeniedWords, runToolSettingsIssues } from "./run-tool-settings.js";
 import { listRuns as listRunsOverStore, readRun as readRunOverStore, runOfOrigin as runOfOriginOverStore } from "./store-reads/runs.js";
 import { runEntries } from "./store-reads/journal.js";
 import { metersOverStore, spendOverStore } from "./store-reads/cap.js";
-import { timelineWake } from "./live/timeline-wake.js";
 import { stats as statsOverStore } from "./store-reads/stats.js";
 import { analytics as analyticsOverStore } from "./store-reads/analytics.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -348,7 +345,6 @@ const TEMPLATE_UPLOAD_BODY = Math.ceil((IMPORT_LIMITS.packageBytes * 4) / 3) + M
  *  owner's yes is dropped: an import that fails the same way each time is not taken up at every start for good. */
 const IMPORT_STARTS = 3;
 const MAX_MESSAGE = 20_000;
-const MAX_WAIT_MS = 25_000;
 /** The file records a scoped file list reads at once while it fills a page from every workspace's newest-first ids. */
 const FILE_LIST_BATCH = 64;
 /** A run body's fields that a launch hook's host can't set on a firing's run (RunCreate `trigger_firing`): its trigger's
@@ -371,7 +367,6 @@ const planClosed = (plan: ChatGPTPlan, ms: number): Promise<void> => {
  *  Every shipped deploy's stop grace is at least this (test/runner-beside-flags.test.mjs, which finds each one by a scan):
  *  a platform that kills sooner loses it. */
 export const PLAN_STOP_BOUND_MS = PLAN_CLOSE_MS + RENEWAL_DRAIN_MS;
-const PAGE_ROWS = 500;
 const FILE_LIST_CAP = 2_000;
 /** Where the stop's lines go (ServeOptions.notice). Best-effort: a notice that throws never stops a close or a start. */
 const noticeOf = (options: Pick<ServeOptions, "notice">) => (line: string): void => {
@@ -1503,11 +1498,6 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
   };
 }
 
-function integerParam(value: string | null, name: string, max: number): number {
-  if (value === null) return 0;
-  if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value)) || Number(value) > max) throw new ApiError("bad_request", `${name} is an integer from 0 to ${max}`);
-  return Number(value);
-}
 
 /** Why a server started on its owner's own sign-in makes no API key for an app, in one line. */
 export const HARNESS_SIGN_IN_REFUSES_API_KEYS = "This server runs on its owner's own sign-in (--harness-sign-in), which is one person's: it creates no API key for an app, and a key created before opens nothing here. Revoke the ones listed that you no longer want.";
@@ -3171,12 +3161,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     liveViewer: (runId: string) => liveViewerLink(store, sealKey, runId, answers(runId)),
     ...(options.cutMs !== undefined ? { cutMs: options.cutMs } : {}),
   };
-  // The run timeline reader over the store (run-reads-over-store runTimelines): one change-numbered RowLog per run, synced
-  // from its journal (store-reads) on each read, its view (viewOverStore) for status/state/cost and whether it is final.
-  // The route frames the SSE around its `page`, which long-polls the journal, byte-identical to the old live run's page.
   const timelineDepsFor = (from: ReadSources): ServedTimelineDeps => ({ serverSecrets: from.serverSecrets, signIns: from.signIns, sealKey, keyEnv: from.keyEnv, statuses: from.statuses, ...(options.noCostWords ? { costWords: false } : {}) });
   const servedTimelineDeps = timelineDepsFor(readSources);
-  const timelines = runTimelines({
+  const timeline = runTimelineRoute({
+    store, servedTimelineDeps, keptAnswers, send, sendJson,
     context: ctx,
     ...(options.timelinePollMs !== undefined ? { pollMs: options.timelinePollMs } : {}),
     // The run's rows as served (run-timeline-served.ts), by its one cut (run-cut.ts, read for each page: a secret rotated
@@ -3186,15 +3174,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // from its journal, which keeps what the run said whole.
     timelineRows: (forStore, runId, context, calls) => servedTimelineRows(timelineDepsFor(sourcesOf(forStore)), forStore, runId, context, calls),
     runView: (forStore, runId) => viewOverStore(forStore, runId, viewDepsFor(ownOriginOf(), sourcesOf(forStore))),
-    // A live run's model requests sent and not answered (in-flight.ts), from its booking's records in its journal; a
-    // workflow decision among them at the execution path its saved progress asks it at, read only while one is in flight.
-    // The path is the run's own words (a route's branch names): one the run's cut would change is not given (placesShown).
-    inFlight: async (forStore, runId, context) => {
-      const entries = await runEntries(forStore, runId, context);
-      if (!decidingNow(entries)) return modelsInFlight(entries);
-      const [pin, cut] = await Promise.all([driverPin(forStore, runId, context), runCutValues(servedTimelineDeps, forStore, runId)]);
-      return modelsInFlight(entries, placesShown(decisionPlaces(pin), cut));
-    },
   });
   /** `text`, a person's words written into run `runId`, cut of `handed` and of what the run holds now, read inside runWrite:
    *  a message (sendMessage, and a trigger's message_run) and an approval's note (answerApproval). A seal that doesn't
@@ -5772,62 +5751,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const { listRuns, listAllRuns } = runListRoutes({
     store, ctx, lister, viewDepsFor, serverSecrets, scopeOf, needAgent, linkOrigin, send,
   });
-
-  /** `ended`: the run's row is in a final state, so its page may be a kept one (kept-answers.ts). */
-  async function timeline(req: IncomingMessage, res: ServerResponse, url: URL, runId: string, ended: boolean): Promise<void> {
-    const after = integerParam(url.searchParams.get("after"), "after", Number.MAX_SAFE_INTEGER);
-    const waitMs = integerParam(url.searchParams.get("wait_ms"), "wait_ms", MAX_WAIT_MS);
-    // `calls=whole`: each call's arguments and its output too, whole to CALL_RESULT_CHARS (tool_input, tool_result_text), for a grader.
-    const shape = url.searchParams.get("calls");
-    if (shape !== null && shape !== "whole") throw new ApiError("bad_request", "calls is whole, or absent");
-    const calls = shape === "whole";
-    // This server's own: a page of at most `limit` rows, for a client that reads a little at a time (the MCP tool's). A
-    // calls=whole page holds at most CALLS_PAGE_ROWS, as each row's result may be CALL_RESULT_CHARS long.
-    const most = calls ? CALLS_PAGE_ROWS : PAGE_ROWS;
-    const asked = url.searchParams.get("limit");
-    if (asked !== null && !(/^\d+$/.test(asked) && Number(asked) >= 1 && Number(asked) <= most)) throw new ApiError("bad_request", `limit is an integer from 1 to ${most}${calls ? " with calls=whole" : ""}`);
-    const limit = asked === null ? most : Number(asked);
-    // The run's page from the store (runTimelines): run_id/status/state/reset/rows/drop/next_after/unchanged/has_more/final/
-    // cost, byte-identical to the old live page. TODO(learning-row freshness): a learning row approved or retired since the
-    // journal wrote it reads its journal state here (store-view owns the fresh learning view); folded in with learning-1.
-    if (!String(req.headers.accept ?? "").includes("text/event-stream")) {
-      const pageOf = async (from: Store) => {
-        const page = await timelines.page(from, runId, after, waitMs, limit, calls);
-        return { body: { ...page, poll_after_ms: page.final || page.has_more ? 0 : 1000 }, final: page.final };
-      };
-      if (!ended) return send(res, 200, (await pageOf(store)).body);
-      // A final page answers at once, whatever the wait asked, so the wait is no part of which page it is.
-      return sendJson(res, 200, await keptAnswers.read(runId, `timeline ${after} ${limit} ${calls}`, (from) => pageOf(from.store)));
-    }
-    const last = req.headers["last-event-id"];
-    if (last !== undefined && !/^[0-9]+$/.test(String(last))) throw new ApiError("bad_request", "Last-Event-ID is a change number");
-    let cursor = last !== undefined ? Number(last) : after;
-    res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache, no-transform", connection: "keep-alive", "x-content-type-options": "nosniff" });
-    const beat = setInterval(() => res.write(": keepalive\n\n"), 15_000);
-    const controller = new AbortController();
-    const { signal } = controller;
-    res.once("close", () => controller.abort());
-    const wake = timelineWake(store, runId, signal);
-    try {
-      let seen = await wake.mark();
-      for (let first = true; !signal.aborted; first = false) {
-        const page = await timelines.page(store, runId, cursor, 0, limit, calls);
-        if (signal.aborted) break;
-        if (first || !page.unchanged || page.final) res.write(`event: rows\nid: ${page.next_after}\ndata: ${JSON.stringify(page)}\n\n`);
-        cursor = page.next_after;
-        if (page.final && !page.has_more) {
-          res.write(`event: end\ndata: ${JSON.stringify({ reason: "terminal" })}\n\n`);
-          break;
-        }
-        // A terminal run can still have rows left to send. The page tells us when its last one has been sent.
-        if (!page.final) seen = await wake.wait(seen);
-      }
-    } finally {
-      clearInterval(beat);
-      controller.abort();
-      res.end();
-    }
-  }
 
   // ---- files ----------------------------------------------------------------------------------------------------------
 
