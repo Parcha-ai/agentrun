@@ -23,12 +23,8 @@ function labeledPaths(entries) {
   return entries.map(({ label, path }) => [label, path]).sort();
 }
 
-test("known differences contain only the outstanding learning checks", () => {
-  assert.deepEqual(labeledPaths(KNOWN_DIFFERENCES), [
-    ["D6", "learning_items.checks"],
-    ["D7", "learning_items.checks"],
-    ["D8", "learning_saves.checks"],
-  ]);
+test("the store catalogs have no outstanding differences", () => {
+  assert.deepEqual(KNOWN_DIFFERENCES, []);
 });
 
 test("intended differences identify refusal collations, runner widths, journal index and firing tie key", () => {

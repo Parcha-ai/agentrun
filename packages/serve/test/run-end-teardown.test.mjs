@@ -9,9 +9,9 @@
 // (computer-for-claim.ts) and the run's end (run-end-computers.ts) as the runner process composes them, on the real
 // Docker provider. Each claim's create is held at its computer's docker run by a wrapper in front of docker (while the
 // test's hold file is there), and its runner is killed there, as a runner killed mid-create leaves it. Two hosts: the fake
-// Docker (computer/test/fake-docker.mjs), which CI runs, and the real Docker daemon, skipped in words on a host where
-// Docker does not answer or the images are not there (nothing is pulled, no network is made). On the real daemon each
-// end's time from the run's terminal state to its last container gone is said in the log (TEARDOWN_MS lines).
+// Docker (computer/test/fake-docker.mjs), which always runs, and the real daemon, only with AGENTRUN_COMPUTER_LIVE_DOCKER=1.
+// The live cases need a working daemon, local images and the egress bridge. They pull nothing and create no network.
+// On the real daemon TEARDOWN_MS records the time from the run's terminal state to its last container removal.
 import assert from "node:assert/strict";
 import { execFile, spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -59,14 +59,17 @@ const until = async (done, what, ms = 60_000) => {
   }
 };
 
-/** The docker program on PATH, or undefined. */
+const LIVE = process.env.AGENTRUN_COMPUTER_LIVE_DOCKER === "1";
+/** Look for the docker program on PATH only when the live tests were requested. */
 const dockerBin = (() => {
+  if (!LIVE) return undefined;
   const found = spawnSync("sh", ["-c", "command -v docker"], { encoding: "utf8" });
   return found.status === 0 ? found.stdout.trim() : undefined;
 })();
 /** Why the real Docker host can't be used here, or false: Docker answers, and the images and the egress bridge are there
  *  (nothing is pulled, and no network is made on a shared host). */
 const NO_DOCKER = (() => {
+  if (!LIVE) return "set AGENTRUN_COMPUTER_LIVE_DOCKER=1 to run on real Docker";
   if (dockerBin === undefined) return "no docker command on PATH";
   const ran = (args) => spawnSync(dockerBin, args, { encoding: "utf8", timeout: 15_000 });
   if (ran(["info", "--format", "{{.ServerVersion}}"]).status !== 0) return "Docker does not answer (docker info failed)";

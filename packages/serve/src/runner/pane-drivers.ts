@@ -171,7 +171,7 @@ export async function paneModel(pinned: ModelRef | undefined, ref: string | unde
   const provider = providerFor(CODEX_WIRE, env, chosen.model, CODEX_CLI);
   const plan = provider.billing === "plan";
   const price = plan ? undefined : (await askRouteOf(`${provider.priceModel.provider}/${provider.priceModel.modelId}`, env, routeOf)).price;
-  return { model: provider.modelId, origin: provider.origin, credential: provider.credential, ...(plan ? { plan } : {}), ...(price ? { price } : {}), ...(provider.fetch ? { fetch: provider.fetch } : {}), ...(provider.headers ? { headers: provider.headers } : {}) };
+  return { model: provider.modelId, origin: provider.origin, credential: provider.credential, ...(plan ? { plan } : {}), ...(price ? { price } : {}), ...(provider.fetch ? { fetch: provider.fetch } : {}), ...(provider.headers ? { headers: provider.headers } : {}), ...(provider.gateway ? { gateway: provider.gateway } : {}) };
 }
 
 /** Codex (codex-attach.ts): app-server on the runner, in the pane's jail where it holds (pane-jail.ts), the person's own
@@ -395,7 +395,7 @@ export const agyDriver: PaneDriver<AgyRoute, string> = {
       model: provider.modelId,
       ...(priced?.price ? { price: priced.price } : {}),
       ...(provider.fetch ? { fetch: provider.fetch } : {}),
-      provider: { origin: provider.origin, credential: provider.credential, auth: provider.auth, ...(provider.headers ? { headers: provider.headers } : {}), ...(provider.refused ? { refused: provider.refused } : {}) },
+      provider: { origin: provider.origin, credential: provider.credential, auth: provider.auth, ...(provider.headers ? { headers: provider.headers } : {}), ...(provider.gateway ? { gateway: provider.gateway } : {}), ...(provider.refused ? { refused: provider.refused } : {}) },
     };
     const cap: ModelRoute | undefined = priced ? { ...priced, model: provider.modelId } : undefined;
     return { model: route, name: route.model, plan: false, ...(cap ? { route: cap } : {}) };

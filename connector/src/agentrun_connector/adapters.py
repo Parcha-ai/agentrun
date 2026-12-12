@@ -15,6 +15,7 @@ from websockets.exceptions import WebSocketException
 
 from . import __version__
 from .session_labels import native_labels
+from .native_usage import native_rows
 from .learning_association import session_role
 
 class Candidate(BaseModel):
@@ -264,7 +265,7 @@ def candidates(state, harness, rows, *, selections=None, diagnostic=None):
                                     label=harness.title() + " " + re.sub(r"[^A-Za-z0-9_-]", "", native)[:8],
                                     native_id=native, activity=activity, display_name=display_name, project_name=project_name,
                                     project_path=cwd, session_role=session_role(harness, row),
-                                    usage_path=row.get("path") if harness == "codex" and isinstance(row.get("path"), str) else None,
+                                    usage_path=row.get("path") if isinstance(row.get("path"), str) else None,
                                     model=row.get("model") if harness == "codex" and isinstance(row.get("model"), str) else None))
     return candidates
 
@@ -273,11 +274,18 @@ def discover(state):
     claude = command_json(["claude", "agents", "--json", "--all"])
     claude_diagnostic = {"harness": "claude", "status": "available" if isinstance(claude, list) else "unavailable",
                          "reason": None if isinstance(claude, list) else "interface_unavailable"}
+    since = time.time() - 30 * 86400
+    claude = native_rows('claude', since, claude)
+    if claude and claude_diagnostic['status'] == 'unavailable':
+        claude_diagnostic.update(status='partial', reason='native_history')
     rows = candidates(state, "claude", claude, diagnostic=claude_diagnostic)
     claude_diagnostic["sessions"] = len(rows)
     diagnostics = [claude_diagnostic]
     codex_diagnostic = {"harness": "codex"}
-    codex = candidates(state, "codex", codex_rows(diagnostic=codex_diagnostic), diagnostic=codex_diagnostic)
+    native = native_rows('codex', since, codex_rows(diagnostic=codex_diagnostic))
+    if native and codex_diagnostic.get('status') == 'unavailable':
+        codex_diagnostic.update(status='partial', reason='native_history')
+    codex = candidates(state, "codex", native, diagnostic=codex_diagnostic)
     codex_diagnostic["sessions"] = len(codex)
     diagnostics.append(codex_diagnostic)
     rows.extend(codex)
@@ -286,7 +294,8 @@ def discover(state):
     return rows
 
 
-def observe(state, stopping=None):
+def observe(state, stopping=None, *, usage_since=None):
+    usage_since = usage_since or {}
     if stopping is not None and stopping():
         return []
     selections = state.data["selections"]
@@ -296,6 +305,8 @@ def observe(state, stopping=None):
         claude = command_json(["claude", "agents", "--json", "--all"])
         diagnostic = {"harness": "claude", "status": "available" if isinstance(claude, list) else "unavailable",
                       "reason": None if isinstance(claude, list) else "interface_unavailable"}
+        if 'claude' in usage_since:
+            claude = native_rows('claude', usage_since['claude'], claude)
         observed = candidates(state, "claude", claude, selections=selections, diagnostic=diagnostic)
         diagnostic["sessions"] = len(observed)
         diagnostics.append(diagnostic)
@@ -310,9 +321,12 @@ def observe(state, stopping=None):
         diagnostic = {"harness": "codex"}
         saved_poll = state.data.get('codex_poll', {})
         poll_state = {key: saved_poll[key] for key in ('explicit', 'loaded', 'next', 'retry') if key in saved_poll} if isinstance(saved_poll, dict) else {}
-        observed = candidates(state, "codex", codex_rows(native_ids,
+        native = codex_rows(native_ids,
                               diagnostic=diagnostic, stopping=stopping, loaded_only=any(source["mode"] != "session" for source in codex),
-                              poll_state=poll_state), selections=selections, diagnostic=diagnostic)
+                              poll_state=poll_state)
+        if 'codex' in usage_since:
+            native = native_rows('codex', usage_since['codex'], native)
+        observed = candidates(state, "codex", native, selections=selections, diagnostic=diagnostic)
         state.data['codex_poll'] = poll_state
         diagnostic["sessions"] = len(observed)
         diagnostics.append(diagnostic)

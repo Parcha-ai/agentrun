@@ -1799,6 +1799,8 @@ export type AgentComputerRecordChange =
   | { readonly kind: "replace"; readonly expected: string; readonly value: unknown }
   | { readonly kind: "remove"; readonly expected: string };
 
+export const OBSERVATION_MEASUREMENT_PREFIX = "observation.measurement.";
+
 export interface Settings {
   /** The value saved under `key`, or undefined when none is (a value saved as null reads as null, told apart from none). */
   get(key: string): Promise<unknown | undefined>;
@@ -1831,6 +1833,11 @@ export interface Settings {
    *  With source guards, lock their keys and this destination key in sorted order, compare the guards, then perform
    *  the same CAS. A changed/missing guard refuses the transaction; a stale destination still answers false. */
   replaceIf(key: string, was: unknown, value: unknown, claim?: Claim, guards?: readonly SettingsGuard[]): Promise<boolean>;
+  /** Compare and replace all rows in one transaction. An absent expected value means insert only.
+   * Each key occurs once. A concurrent change returns false with every row left as it was. */
+  replaceManyIf(changes: readonly { key: string; was: unknown; value: unknown }[]): Promise<boolean>;
+  /** Drop retained native polling receipts strictly before this UTC day. */
+  pruneObservationMeasurements(beforeDay: string): Promise<void>;
   /** The key's row goes only while it still holds `was`, in one statement: true when it went. */
   removeIf(key: string, was: unknown): Promise<boolean>;
   /** The key's row goes; a key with no row is left as it is. */

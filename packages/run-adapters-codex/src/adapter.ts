@@ -71,6 +71,8 @@ export interface CodexProvider {
    *  `{ "x-litellm-spend-logs-metadata": "{\"agentrun_run_id\":...}" }`). Codex can neither set nor override them, and
    *  they never reach its process. Send a gateway's only to it. */
   headers?: Readonly<Record<string, string>>;
+  /** The upstream is a LiteLLM gateway, as the host's configuration says (ModelProxyOptions.gateway). */
+  gateway?: "litellm";
 }
 
 /** Codex's own web search, as a session may turn it on: `live` (it searches the web as it runs). */
@@ -367,6 +369,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
               ...(options.provider.plan ? { plan: true } : {}),
               ...(options.provider.refused ? { credentialRefused: options.provider.refused } : {}),
               ...(options.provider.headers ? { headers: options.provider.headers } : {}),
+              ...(options.provider.gateway ? { gateway: options.provider.gateway } : {}),
               ...(options.fetch ? { fetch: options.fetch } : {}),
               // The proxy waits on a silent model as long as Codex does on one (a model on the host's own machine).
               ...(options.streamIdleMs !== undefined ? { stallMs: options.streamIdleMs } : {}),
@@ -467,6 +470,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         credential: async () => (await options.provider.credential()) ?? "",
         ...(options.provider.refused ? { credentialRefused: options.provider.refused } : {}),
         ...(options.provider.headers ? { headers: options.provider.headers } : {}),
+        ...(options.provider.gateway ? { gateway: options.provider.gateway } : {}),
         ...(options.price ? { price: search ? withWebSearches(options.price) : options.price } : {}),
         ...(options.log ? { log: options.log } : {}),
         ...(options.fetch ? { fetch: options.fetch } : {}),

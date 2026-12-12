@@ -3,6 +3,7 @@
 import fcntl
 import os
 import random
+import re
 import selectors
 import select
 import signal
@@ -54,15 +55,21 @@ def tick(state, queue, stopping=None):
     api_origin, token = state.data["origin"], state.data["credential"]
     prefix = "/connectors/" + state.data["connector_id"]
     online = True
+    usage_scope = None
     checked = getattr(queue, 'usage_capability_checked_at', None)
     if checked is not None and (checked == 0 or time.monotonic() - checked > 300):
         try:
-            capabilities = request(api_origin, None, 'GET', '/connectors/capabilities')
-            queue.polling_usage_enabled = (capabilities.get('token_usage') or {}).get('polling') is True
+            capabilities = request(api_origin, None, 'GET', '/connectors/capabilities?usage_ids=true')
+            usage = capabilities.get('token_usage') or {}
+            supported = usage.get('supported_harnesses', ['codex'])
+            queue.usage_harnesses = {h for h in ('codex', 'claude') if h in supported} if usage.get('polling') is True and isinstance(supported, list) else set()
+            queue.measurement_ids = usage.get('measurement_ids') is True
+            if queue.measurement_ids and usage.get('cumulative_request') is not True:
+                queue.usage_harnesses.discard('claude')
             queue.session_labels_enabled = capabilities.get('session_labels') is True
             queue.learning_associations_enabled = (capabilities.get('cli_learning') or {}).get('session_association') is True
         except (APIError, OSError):
-            queue.polling_usage_enabled = False
+            queue.usage_harnesses = set()
             queue.session_labels_enabled = False
             queue.learning_associations_enabled = False
         queue.usage_capability_checked_at = time.monotonic()
@@ -70,6 +77,7 @@ def tick(state, queue, stopping=None):
         response = request(api_origin, token, "POST", prefix + "/heartbeat", {"dropped_events": queue.dropped()})
         if not state.accept_heartbeat(heartbeat, response, queue.retain_sources):
             return "connection_changed"
+        usage_scope = response.get('usage_scope')
     except APIError as error:
         if error.status == 401:
             return revoked(state, connection)
@@ -82,13 +90,35 @@ def tick(state, queue, stopping=None):
             return "connection_changed"
     if not state.data.get("observing"):
         return "observation_stopped"
+    if getattr(queue, 'measurement_ids', False) and (not isinstance(usage_scope, str) or not re.fullmatch(r'[a-f0-9]{64}', usage_scope)):
+        # The receiver supplies one canonical scope across the same workspace's aliases.
+        # Leave native checkpoints and unacknowledged receipts intact until it answers.
+        if online:
+            state.apply_connection_epoch(state.heartbeat_epoch(), lambda _:
+                {"delivery_state": "configuration_refresh_required", "retry_after_seconds": 5})
+        return "usage_scope_unavailable"
     # Discovery may refresh State while another enrollment publishes. Its candidates
     # still belong to this immutable consent, never to the refreshed revision.
     epoch = state.heartbeat_epoch()
     selected = epoch["selections"]
     if stopping is not None and stopping():
         return "observation_stopped"
-    candidates = observe(state, stopping=stopping)
+    usage_harnesses = getattr(queue, 'usage_harnesses', set())
+    since = {}
+    if usage_harnesses:
+        sources = {source['source_id'] for source in selected if source['harness'] in usage_harnesses}
+        def enable(_latest):
+            queue.begin_usage(sources, time.time())
+            since.update(queue.usage_sources())
+        if not state.apply_connection_epoch(epoch, enable):
+            return "connection_changed"
+    usage_since = {}
+    for source in selected:
+        harness = source['harness']
+        if harness in usage_harnesses:
+            start = since[source['source_id']]
+            usage_since[harness] = min(start, usage_since.get(harness, start))
+    candidates = observe(state, stopping=stopping, usage_since=usage_since)
     learning_reports = {}
     if getattr(queue, 'learning_associations_enabled', False):
         cache = {}
@@ -101,20 +131,22 @@ def tick(state, queue, stopping=None):
         # A failed session can still have final counters since its last poll.
         # Keep reading its checkpointed tail while selected, under the same
         # 32 MiB rotating budget as the loaded sessions.
-        eligible = [candidate.id for candidate in candidates if candidate.harness == 'codex' and
-                    candidate.activity in {'working', 'waiting_input', 'idle', 'failed'} and getattr(candidate, 'usage_path', None)]
+        eligible = [candidate.id for candidate in candidates if candidate.harness in usage_harnesses and getattr(candidate, 'usage_path', None)]
         cursor = getattr(queue, 'usage_cursor', 0) % max(1, len(eligible))
         selected_usage = set((eligible[cursor:] + eligible[:cursor])[:32])
         queue.usage_cursor = cursor + 32
         for candidate in candidates:
-            source = next((source for source in selected if source["harness"] == candidate.harness and
-                           ((source["mode"] == "session" and source["external_session_id"] == candidate.id) or
-                            (source["include_future_sessions"] and (source["mode"] == "harness" or
-                             (source["mode"] == "project" and source["source_id"] == candidate.project_id))))), None)
-            if source:
+            matching = [source for source in selected if source["harness"] == candidate.harness and
+                        ((source["mode"] == "session" and source["external_session_id"] == candidate.id) or
+                         (source["include_future_sessions"] and (source["mode"] == "harness" or
+                          (source["mode"] == "project" and source["source_id"] == candidate.project_id))))]
+            if matching:
+                source = matching[0]
                 options = {}
-                if getattr(queue, 'polling_usage_enabled', False) and candidate.id in selected_usage:
-                    options['collect_usage'] = True
+                if candidate.id in selected_usage:
+                    options.update(collect_usage=True, since=min(since[item['source_id']] for item in matching))
+                    if getattr(queue, 'measurement_ids', False):
+                        options['usage_workspace'] = usage_scope
                 if getattr(queue, 'session_labels_enabled', False):
                     options['collect_labels'] = True
                 if candidate.id in learning_reports:
@@ -259,7 +291,7 @@ def run(state, once=False, interval=30, ready_fd=None):
             queue = Queue(state.directory, max_events=state.data.get("queue_limit", 1000),
                           max_bytes=state.data.get("queue_byte_limit", 1_000_000), refresh_seconds=state.data.get("refresh_seconds", 60),
                           binding=destination(state))
-        queue.polling_usage_enabled = False
+        queue.usage_harnesses = set()
         queue.session_labels_enabled = False
         queue.learning_associations_enabled = False
         queue.usage_capability_checked_at = 0

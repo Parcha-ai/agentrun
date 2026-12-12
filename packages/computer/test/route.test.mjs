@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { mock } from "node:test";
 import { DaytonaProvider } from "../dist/daytona.js";
-import { defineProvider, descriptorProblems, dialVolumes, entryOf, ISOLATIONS, PROVIDERS, ROUTE_TABLE } from "../dist/index.js";
+import { defineProvider, descriptorProblems, dialVolumes, entryOf, gpuStartingImage, ISOLATIONS, PROVIDERS, ROUTE_TABLE } from "../dist/index.js";
 import { ISOLATION_NEEDS, ISOLATION_RANK, offerRefusal, routeComputer } from "../dist/route.js";
 
 const SANDBOX = { kind: "linux", groups: ["exec", "files", "processes"], isolation: "microvm" };
@@ -306,7 +306,7 @@ test("over the real providers: an H100 is Daytona's or Modal's, as their descrip
 	for (const one of PROVIDERS) for (const configuration of one.capabilities) assert.ok(ISOLATIONS.includes(configuration.isolation), `${one.id}: ${configuration.isolation}`);
 });
 
-test("over the real providers: GPUs and an image are judged together, as the provider's check() judges them: Daytona's GPU computers start from its GPU snapshot or its default alone, so a snapshot the operator names gives none", (t) => {
+test("over the real providers: GPUs and an image are judged together, as the provider's check() judges them: Daytona's GPU computers start from its GPU snapshot or its default alone, so a snapshot the operator names gives none when asked by name, and a GPU start that names no image starts from the GPU snapshot", (t) => {
 	const gpu = { type: "H100", count: 1 };
 	const daytona = PROVIDERS.find((one) => one.id === "daytona");
 	const dir = mkdtempSync(join(tmpdir(), "route-daytona-"));
@@ -314,19 +314,28 @@ test("over the real providers: GPUs and an image are judged together, as the pro
 	const daemonPath = join(dir, "computerd");
 	writeFileSync(daemonPath, "a stand-in for computerd\n");
 	const provider = new DaytonaProvider({ apiKey: "fake-test-key", apiUrl: "https://api.daytona.test/api", daemonPath, fetch: async () => assert.fail("no request") });
-	// The image serve starts a Daytona sandbox from (computer-deps.ts computerSpecOf): the operator's snapshot, else the
-	// kind's default. The router says yes exactly where check() takes that image with the GPUs, the image asked or not.
+	// The image serve starts a Daytona sandbox from (computer-for-claim.ts specOf): the image asked; with none, the
+	// operator's snapshot, else the kind's default, and for a GPU computer the GPU snapshot where that is not one its GPUs
+	// start from (gpuStartingImage). The router says yes exactly where check() takes that image with the GPUs.
+	const config = daytona.capabilities.find((one) => one.gpu !== undefined);
 	for (const named of [undefined, "my-snapshot", "daytona-gpu", "default"]) {
 		const entry = named === undefined ? daytona : { ...daytona, namedImage: named };
-		const checked = provider.check({ image: named ?? daytona.defaultImage.sandbox, lifetimeMs: 600_000, network: "none", gpu });
 		for (const asked of named === undefined ? [undefined] : [undefined, named]) {
+			const image = asked ?? gpuStartingImage(config, named ?? daytona.defaultImage.sandbox);
+			const checked = provider.check({ image, lifetimeMs: 600_000, network: "none", gpu });
 			const refused = offerRefusal({ kind: "sandbox", gpu, ...(asked === undefined ? {} : { image: asked }) }, entry);
-			assert.equal(refused === undefined, checked.length === 0, `named ${named}, asked ${asked}: the router says ${refused}, check() ${JSON.stringify(checked)}`);
+			assert.equal(refused === undefined, checked.length === 0, `named ${named}, asked ${asked}: the router says ${refused}, check() of ${image} ${JSON.stringify(checked)}`);
 		}
 	}
 	const snapshot = { ...daytona, namedImage: "my-snapshot" };
 	assert.equal(offerRefusal({ kind: "sandbox", image: "my-snapshot", gpu }, snapshot), 'Daytona: a GPU computer here starts from daytona-gpu or default alone, not "my-snapshot"');
 	assert.equal(offerRefusal({ kind: "sandbox", image: "my-snapshot" }, snapshot), undefined, "with no GPU, the snapshot is one of Daytona's");
+	// A GPU start that names no image, on a server whose operator names its box snapshot (AGENTRUN_DAYTONA_SNAPSHOT):
+	// Daytona is a pick, its computer made from the GPU snapshot, not refused for the box snapshot it never starts from.
+	assert.equal(gpuStartingImage(config, "my-snapshot"), "daytona-gpu");
+	assert.equal(gpuStartingImage(config, "default"), "default", "an image its GPUs start from is kept");
+	assert.equal(offerRefusal({ kind: "sandbox", gpu }, snapshot), undefined);
+	assert.ok(ids(routeComputer({ kind: "sandbox", gpu, prefer: "fast" }, everyone([snapshot, ...PROVIDERS.filter((one) => one.id !== "daytona")]), [], OPTIONS).picks).includes("daytona"));
 	const routed = routeComputer({ kind: "sandbox", image: "my-snapshot", gpu, prefer: "fast" }, everyone([snapshot, ...PROVIDERS.filter((one) => one.id !== "daytona")]), [], OPTIONS);
 	// The snapshot is Daytona's by name: no other provider takes it as its caller's own (a Modal registry pull).
 	assert.deepEqual(routed.picks, [], "no provider gives an H100 from my-snapshot");

@@ -425,20 +425,28 @@ export function mustHold(redact: HeldRedact | undefined, where: string): HeldRed
 export function heldRedactor(base: Redact): HeldRedact {
   if (isHeld(base)) return base;
   const held = new Set<string>();
+  /** `held` as one array, made again only when `hold` adds a value it did not hold: redactedAnswer's needles are derived
+   *  once per array (redact/secrets.ts derivedOf), so a new array per text derived every held value's forms again for
+   *  every text, and a run's end, cutting each of its records, held the runner's loop for seconds. */
+  let heldList: readonly string[] = [];
   /** Each run's carried values and their cut, made at its first use after a carry. */
   const carried = new Map<string, { values: Set<string>; cut?: Redact }>();
   const cut = ((text: string) => {
     const once = base(text);
-    return once && held.size ? redactedAnswer(once, [...held]) : once;
+    return once && heldList.length ? redactedAnswer(once, heldList) : once;
   }) as HeldRedact;
   /** Every value handed to `hold` that a redactor can cut, read apart from what it keeps (mustSeed). */
   const offered = new Set<string>();
   cut.hold = (values) => {
+    let grew = false;
     for (const value of values) {
       if (!cuttable(value)) continue;
       offered.add(value);
+      if (held.has(value)) continue;
       held.add(value);
+      grew = true;
     }
+    if (grew) heldList = [...held];
   };
   cut.carry = (runId, values) => {
     cut.hold(values);

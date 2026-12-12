@@ -222,7 +222,7 @@ def serve(test: unittest.TestCase) -> Served:
     folder = tempfile.mkdtemp(prefix="agentrun-python-")
     test.addCleanup(shutil.rmtree, folder, True)
     env = {name: value for name, value in os.environ.items() if name not in DROPPED}
-    env.update(HOME=folder, XDG_CONFIG_HOME=os.path.join(folder, ".config"), AGENTRUN_ACCOUNTS="0", AGENTRUN_SEAL_KEY=base64.b64encode(os.urandom(32)).decode())
+    env.update(HOME=folder, XDG_CONFIG_HOME=os.path.join(folder, ".config"), AGENTRUN_BOXES="none", AGENTRUN_ACCOUNTS="0", AGENTRUN_SEAL_KEY=base64.b64encode(os.urandom(32)).decode())
     Path(folder, "faux.mjs").write_text(FAUX)
     data = Path(folder, "data")
     runner = node()

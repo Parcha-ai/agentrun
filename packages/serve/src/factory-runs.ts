@@ -46,7 +46,7 @@ export async function factoryRunsPage(
   const rows = await store.runs.list({ scope, agentId: filter.agent, revisionId: filter.revision, ...(workspace !== undefined ? { workspace } : {}), before, limit: limit + 1 });
   const page = rows.slice(0, limit);
   // The page's rows go to the caller together, so what it reads beside them is read once for the page, never per run
-  // (server.ts runsPage: each run's kept listing). Failures are surfaced, never hidden as empty.
+  // (routes/run-list.ts runsPage: each run's kept listing). Failures are surfaced, never hidden as empty.
   const runs = await summarize(page);
   const last = page.at(-1);
   const next_cursor = rows.length > limit && last
