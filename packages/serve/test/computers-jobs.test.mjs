@@ -128,7 +128,7 @@ test("served: a computer started with a name and limits.max_seconds says them on
   assert.deepEqual([run.labels[JOB.name], run.labels[JOB.maxSeconds]], ["train-42", "4"]);
 
   const box = seam.boxes[0];
-  const { signals } = processes(box);
+  const { procs, signals } = processes(box);
   const exec = await server.api("POST", `/computers/held/${got.id}/exec`, { argv: ["sleep", "600"] });
   assert.equal(exec.status, 200, JSON.stringify(exec.body));
   const listedUp = (await server.api("GET", "/computers/held?name=train-42")).body.computers;
@@ -139,7 +139,7 @@ test("served: a computer started with a name and limits.max_seconds says them on
   const ended = (await server.api("GET", `/computers/held/${got.id}`)).body;
   assert.deepEqual([ended.state, ended.ended_by, ended.until, ended.name, ended.limits], ["ended", "expired", null, "train-42", { max_seconds: 4 }], JSON.stringify(ended));
   assert.equal(ended.expires_at, got.until);
-  assert.deepEqual(ended.processes, [{ process_id: exec.body.process_id, exit_code: null, signal: "KILL", ended_by: "cap" }], JSON.stringify(ended.processes));
+  assert.deepEqual(ended.processes, [{ process_id: exec.body.process_id, argv: ["sleep", "600"], started_at: procs.get(exec.body.process_id).startedAt, exit_code: null, signal: "KILL", ended_by: "cap" }], JSON.stringify(ended.processes));
   assert.ok(Date.now() - startedAt < 4_000 + 15_000, "let go soon after its cap");
   assert.deepEqual(signals, [{ id: exec.body.process_id, signal: "KILL" }], "the runner killed the command before it let the computer go");
   const kept = (await server.api("GET", `/computers/held/${got.id}/exec/${exec.body.process_id}`)).body;
@@ -231,7 +231,7 @@ test("served: an exec racing its computer's cap is refused and its process kille
   const ended = (await server.api("GET", `/computers/held/${got.id}`)).body;
   assert.equal(ended.ended_by, "expired");
   const first = ended.processes.find((one) => one.process_id === before.body.process_id);
-  assert.deepEqual(first, { process_id: before.body.process_id, exit_code: null, signal: "KILL", ended_by: "cap" }, JSON.stringify(ended.processes));
+  assert.deepEqual(first, { process_id: before.body.process_id, argv: ["make"], started_at: procs.get(before.body.process_id).startedAt, exit_code: null, signal: "KILL", ended_by: "cap" }, JSON.stringify(ended.processes));
   assert.equal((await server.api("GET", `/computers/held/${got.id}/exec/${before.body.process_id}`)).body.ended_by, "cap");
 });
 

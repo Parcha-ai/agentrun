@@ -621,7 +621,7 @@ async function endsOf(deps: ComputersDeps, runId: string) {
     if (end) ends.set(row.key.slice(execPrefix(runId).length), end);
   }
   return [...ends]
-    .map(([process_id, end]) => ({ process_id, exit_code: end.exit_code ?? null, signal: end.signal ?? null, ended_by: end.ended_by ?? null }))
+    .map(([process_id, end]) => ({ process_id, argv: end.argv, started_at: end.started_at, exit_code: end.exit_code ?? null, signal: end.signal ?? null, ended_by: end.ended_by ?? null }))
     .sort((a, b) => a.process_id.localeCompare(b.process_id, "en", { numeric: true }));
 }
 

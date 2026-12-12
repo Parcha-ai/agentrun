@@ -4820,6 +4820,8 @@ class GetHeldComputerResponseObject1TriedItem(_GetHeldComputerResponseObject1Tri
 
 class GetHeldComputerResponseObject1ProcessesItem(TypedDict):
     process_id: str
+    argv: list[str]
+    started_at: float
     exit_code: int | None
     signal: str | None
     ended_by: Literal["itself", "release", "cap", "idle"] | None
@@ -5182,6 +5184,8 @@ class ReleaseHeldComputerResponse(TypedDict):
 
 class ReleaseHeldComputerResponseProcessesItem(TypedDict):
     process_id: str
+    argv: list[str]
+    started_at: float
     exit_code: int | None
     signal: str | None
     ended_by: Literal["itself", "release", "cap", "idle"] | None

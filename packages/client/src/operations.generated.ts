@@ -3127,6 +3127,8 @@ export type GetHeldComputerResponse = {
   }>;
   processes?: Array<{
     process_id: string;
+    argv: Array<string>;
+    started_at: number;
     exit_code: number | null;
     signal: string | null;
     ended_by: "itself" | "release" | "cap" | "idle" | null;
@@ -3413,6 +3415,8 @@ export type ReleaseHeldComputerResponse = {
   run_status: RunStatus;
   processes: Array<{
     process_id: string;
+    argv: Array<string>;
+    started_at: number;
     exit_code: number | null;
     signal: string | null;
     ended_by: "itself" | "release" | "cap" | "idle" | null;

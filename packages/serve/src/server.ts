@@ -8776,8 +8776,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       const at = new Date(row.endedAt).toISOString();
       const end = await computerEnd(heldComputers, { run_id: id, labels: row.labels, status: String(summary.status), ...await runComputerRead(store, id, summary) });
       if (end) {
-        for (const process of end.processes) {
-          if (await webhooks.emitComputer("computer.process_exited", { id, ...process }, at) === "unsaved") throw new Error("its computer.process_exited is not saved yet");
+        for (const { process_id, exit_code, signal, ended_by } of end.processes) {
+          const exited = { id, process_id, exit_code, signal, ended_by };
+          if (await webhooks.emitComputer("computer.process_exited", exited, at) === "unsaved") throw new Error("its computer.process_exited is not saved yet");
         }
         if (await webhooks.emitComputer("computer.released", end.released, at) === "unsaved") throw new Error("its computer.released is not saved yet");
       }

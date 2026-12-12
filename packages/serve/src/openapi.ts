@@ -1720,11 +1720,14 @@ const HELD_JOB = {
 const HELD_COMPUTER_ENDED_BY = { type: ["string", "null"], enum: ["release", "cancel", "expired", "idle", "lost", null], description: "Why it was let go: `release`, DELETE /computers/held/{id}; `cancel`, POST /runs/{id}/cancel on its run; `expired`, it reached `expires_at`; `idle`, no call came for its `hold_minutes` with no process of yours running; `lost`, the runner that held it lost it, or its run failed while it held it. Null while it is held, or where its run does not say." };
 /** A stream of a command, as its end is kept: its size, and its last bytes from offset `from`. */
 const HELD_STREAM = closed({ size: { type: "integer", minimum: 0, description: "The stream's whole size in bytes." }, from: { type: "integer", minimum: 0, description: "The offset its `data` starts at." }, data: { type: "string", contentEncoding: "base64", description: "Its last bytes (24 KiB at most once it ended, its ends while it runs), base64." }, encoding: { const: "base64", description: "How `data` is written: base64 of the bytes as they are (as a call's answer says its own `encoding`)." } });
+const HELD_PROCESS_START = {
+  argv: { type: "array", items: { type: "string" } },
+  started_at: { type: "number", description: "When it started, in ms since the epoch." },
+};
 const HELD_EXEC_READ = {
   ...closedWith({
     id: ref("schemas/Id"), process_id: { type: "string" }, running: { type: "boolean" },
-    argv: { type: "array", items: { type: "string" } },
-    started_at: { type: "number", description: "When it started, in ms since the epoch." },
+    ...HELD_PROCESS_START,
     ended_at: { type: ["number", "null"], description: "When it ended, in ms since the epoch; null while it runs, or not seen to end." },
     exit_code: { type: ["integer", "null"] }, signal: { type: ["string", "null"] }, ended_by: HELD_ENDED_BY,
     kept_until: { type: ["integer", "null"], description: "When its kept end goes, in ms since the epoch: it is read here at least until then (a day after it was kept). Null while it runs, for a process exec did not start (its end is not kept), and for an end its computer's hold kept as it let the computer go at its cap or idle minutes (kept as long as its run is)." },
@@ -1737,7 +1740,7 @@ const HELD_EXEC_READ = {
 const HELD_RELEASED_PROCESSES = {
   type: "array",
   description: "What became of each command POST /computers/held/{id}/exec started on it, and each process.start through POST /computers/held/{id}/call: before the computer was let go, the release read each one's end (killing any still running) and kept it, readable a day with GET /computers/held/{id}/exec/{process_id}. Empty for none.",
-  items: closed({ process_id: { type: "string" }, exit_code: { type: ["integer", "null"] }, signal: { type: ["string", "null"] }, ended_by: HELD_ENDED_BY }),
+  items: closed({ process_id: { type: "string" }, ...HELD_PROCESS_START, exit_code: { type: ["integer", "null"] }, signal: { type: ["string", "null"] }, ended_by: HELD_ENDED_BY }),
 };
 const HELD_KEY = { name: "Idempotency-Key", in: "header", required: false, description: `Makes a start safe to retry: a retry under the same key answers the computer the first start got (\`why\` \`replayed\`, with \`Idempotent-Replayed: true\`), or where its walk is, and starts none. One that asks another computer (another kind, provider or needs) is 409 idempotency_mismatch; once that computer is let go, the retry is 409 computer_unavailable and starts none either: send a new key. At most ${MAX_HELD_KEY} characters.`, schema: { type: "string", minLength: 1, maxLength: MAX_HELD_KEY } };
 /** needs.image: a name, or a sandbox's spec to build (the computer package's image-spec.ts). */
