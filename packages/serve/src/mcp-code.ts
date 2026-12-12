@@ -21,6 +21,7 @@
 import { renderDeclarations } from "@earendil-works/pi-codemode";
 import type { HostTool, JsonValue, NestedCalls, NestedResult, ToolImage } from "@parcha/agentrun-kernel";
 import { rankDocuments, type ScriptAnswer, type ScriptBinding, runScript, schemaWords, tokenize } from "./runner/meta-tools.js";
+import { TEXT_OUTPUT } from "./mcp-computer-schemas.js";
 import { ArgumentError, type Context, MCP_TIMING, ownResult, READ, text, type Tool, withKey } from "./mcp-tool.js";
 import { freeScriptPlace, MAX_SCRIPTS, takeScriptPlace } from "./script-places.js";
 import { isObject, type Json } from "./validate.js";
@@ -172,6 +173,7 @@ function codeResult(answer: ScriptAnswer, left: Left): Json {
   const line = leftLine(left);
   const words = [answer.text, line].filter(Boolean).join("\n");
   return {
+    structuredContent: { text: words },
     content: [{ type: "text", text: words }, ...(answer.images ?? []).map((image) => ({ type: "image", data: image.data, mimeType: image.mimeType }))],
     ...(answer.isError ? { isError: true } : {}),
   };
@@ -185,17 +187,20 @@ export function codeTools(tools: readonly Tool[]): Tool[] {
     {
       name: COMPUTERS_SEARCH, title: "Search the computers API", annotations: READ,
       description: `The typed \`${COMPUTERS.name}\` API a computers_code script calls (${names}): TypeScript declarations of the calls matching query, best first, each with its docs; without query, all of them. Each call is the computers_ tool of its name, with its arguments.`,
+      outputSchema: TEXT_OUTPUT,
       inputSchema: { type: "object", properties: { query: { type: "string", description: "Optional: what the call should do, in a few words (\"run a command\", \"GPU sizes\")." } } },
       run: async (args) => {
         const query = args.query === undefined ? "" : text(args, "query");
         const matched = query ? searchCalls(query, tools) : tools;
         if (matched.length === 0) return ownResult({ error: { code: "not_found", message: `no call of the ${COMPUTERS.name} API matches ${JSON.stringify(query)}; its calls are ${names}: computers_search with no query answers them all` } }, true);
-        return { content: [{ type: "text", text: declarations(matched) }] };
+        const words = declarations(matched);
+        return { content: [{ type: "text", text: words }], structuredContent: { text: words } };
       },
     },
     {
       name: COMPUTERS_CODE, title: "Run a script over computers", annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
       description: `Runs a script that calls the \`${COMPUTERS.name}\` API, in one tool call: \`await ${COMPUTERS.name}.start({kind: "sandbox"})\`, \`${COMPUTERS.name}.call({id, method: "exec.run", params: {argv: ["sh", "-c", "..."]}})\`, \`${COMPUTERS.name}.release({id})\` (computers_search has the typed API: ${names}). Each call is the computers_ tool of its name, with your token; one that fails throws its words. JavaScript (default; the body of an async function) runs its calls as it makes them, so \`await Promise.all(...)\` fans them out; Python (\`await ${COMPUTERS.name}.start(kind="sandbox")\`, Monty's subset) runs them one after another. The script has no network, environment, keys or files: its console output (print) and its returned value are the answer. It has ${Math.round((MCP_TIMING.answerMs * CODE_SHARE) / 1000)} s in all; a computer it started and did not release is named in the answer, held and billed until released.`,
+      outputSchema: TEXT_OUTPUT,
       inputSchema: {
         type: "object", required: ["code"],
         properties: {

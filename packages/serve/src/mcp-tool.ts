@@ -36,6 +36,10 @@ export type Context = { call: (call: Call, limit?: number) => Promise<Answered>;
  *  by computers_search (mcp-code.ts) with the tool's declaration. */
 export type Tool = { name: string; title: string; description: string; inputSchema: Json; outputSchema?: Json; annotations: Json; run: (args: Json, context: Context) => Promise<Json>; keyed?: string; late?: (args: Json) => string; docs?: string };
 
+/** Tools can return the route's error envelope on any call. Some clients validate refusals too. */
+const REFUSAL = { type: "object", required: ["error"], properties: { error: { type: "object", required: ["code", "message"], properties: { code: { type: "string" }, message: { type: "string" } } } } };
+export const output = (...shapes: Json[]): Json => ({ type: "object", anyOf: [...shapes, REFUSAL] });
+
 /** The most characters of an Idempotency-Key the routes take (server.ts keyOf). */
 const MAX_KEY = 255;
 /** A keyed tool's arguments as it runs with them: an idempotency_key made (mcp-<uuid>) when none was given, so a call
