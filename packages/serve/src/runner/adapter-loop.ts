@@ -1795,8 +1795,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     };
     // The server follows an exit without making an owner's call, so a webhook never resets the idle
     // clock or holds a release open. The wait completes off the delivery turn, as a call does below.
+    // It skips the person's hold: a wait for a process to end drives nothing, so it never keeps a
+    // take-over pending, and an exit while the person holds the computer is still noticed.
     if (call.method === "process.wait" && (command.body as { watchExit?: boolean }).watchExit) {
-      void run().then((done) => keepAnswer(PROCESS_WATCH, done));
+      const { hold: _personHold, ...unheld } = pass.computer;
+      void runChannelCall(unheld, call, AbortSignal.any([deps.signal, AbortSignal.timeout(callBudgetMs(call))]), now, callsEnd.signal).then((done) => keepAnswer(PROCESS_WATCH, done));
       return { taken: true };
     }
     void (async () => {

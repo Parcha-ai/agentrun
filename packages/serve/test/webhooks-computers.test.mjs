@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { Harness } from "@earendil-works/pi-durable";
 import { valueOf } from "../dist/computer-exec.js";
 import { waitForExit } from "../dist/computers-held.js";
+import { computerHold } from "../dist/workspace/computer-hold.js";
 import { claimSeam, mcpClient, tableNow } from "./computers-held-fixture.mjs";
 import { until } from "./runner-support.mjs";
 import { scratch, secretWritePath, serve } from "./support.mjs";
@@ -99,6 +100,27 @@ async function watchingDesktop(t) {
   const exit = (pid) => until(() => ofType(hook.got, "computer.process_exited").some(({ body }) => JSON.parse(body).data.process_id === pid), `exit for ${pid} while held`);
   return { api, path, box, enable, exec, exit };
 }
+
+test("the server's exit wait skips the person's hold: a take-over goes through at once, and an exit while held is sent", async (t) => {
+  const hook = await receiver(t);
+  const seam = claimSeam(await scratch(t), { hold: () => computerHold() });
+  const { api } = await serve(t, { ...PRIVATE_OK, mcpRouteTable: tableNow(), computerForClaim: seam.computerForClaim });
+  const { id } = (await api("POST", "/computers/held", { kind: "desktop" })).body;
+  const box = seam.boxes[0];
+  const hold = seam.holds[0];
+  const ended = Promise.withResolvers();
+  box.overrides["process.start"] = () => ({ id: "p1", pid: 1 });
+  box.overrides["process.wait"] = () => ended.promise;
+  await api("PUT", "/settings/webhook", { url: hook.url });
+  assert.equal((await api("POST", `/computers/held/${id}/exec`, { argv: ["make"] })).status, 200);
+  await until(() => box.methods().includes("process.wait"), "the server's exit wait");
+  assert.equal(hold.take(), true);
+  assert.equal(hold.state(), "person", "the take is the person's at once, not pending behind the server's wait");
+  const at = Date.now();
+  ended.resolve({ id: "p1", running: false, exitCode: 0, signal: null, startedAt: at, endedAt: at });
+  await until(() => ofType(hook.got, "computer.process_exited").length === 1, "the exit, sent while the person holds it");
+  assert.equal(hold.state(), "person");
+});
 
 test("enabling and re-enabling the webhook follows commands started while it was off", async (t) => {
   const { api, enable, exec, exit } = await watchingDesktop(t);
