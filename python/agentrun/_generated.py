@@ -4762,7 +4762,7 @@ class _GetHeldComputerResponseObject1Required(TypedDict):
     provider: str | None
     kind: str | None
     state: Literal["starting", "waiting", "ended"] | None
-    ended_by: Literal["release", "cancel", "cap", "idle", "lost"] | None
+    ended_by: Literal["release", "cancel", "expired", "idle", "lost"] | None
     until: str | None
     image: GetHeldComputerResponseObject1Image | None
     gpu: GetHeldComputerResponseObject1Gpu | None
@@ -4770,6 +4770,7 @@ class _GetHeldComputerResponseObject1Required(TypedDict):
     size_file: str | None
     name: str | None
     limits: GetHeldComputerResponseObject1Limits | None
+    expires_at: str | None
     age_s: int | None
     gpu_seconds: int
     run_status: RunStatus
@@ -4832,6 +4833,7 @@ class GetHeldComputerResponseObject2(TypedDict):
     image: GetHeldComputerResponseObject2Image | None
     name: str | None
     limits: GetHeldComputerResponseObject2Limits | None
+    expires_at: str | None
     age_s: int | None
     gpu_seconds: int
     tried: list[GetHeldComputerResponseObject2TriedItem]
@@ -4892,11 +4894,12 @@ class ListHeldComputersResponseComputersItem(TypedDict):
     provider: str | None
     kind: str | None
     state: Literal["starting", "waiting", "ended"]
-    ended_by: Literal["release", "cancel", "cap", "idle", "lost"] | None
+    ended_by: Literal["release", "cancel", "expired", "idle", "lost"] | None
     until: str | None
     size: ListHeldComputersResponseComputersItemSize | None
     name: str | None
     limits: ListHeldComputersResponseComputersItemLimits | None
+    expires_at: str | None
     age_s: int | None
     gpu_seconds: int
 
@@ -5240,6 +5243,7 @@ class StartHeldComputerResponseObject1(TypedDict):
     size_file: str | None
     name: str | None
     limits: StartHeldComputerResponseObject1Limits | None
+    expires_at: str | None
     age_s: int | None
     gpu_seconds: int
     why: StartHeldComputerResponseObject1Why | Literal["named", "volumes", "replayed"]
@@ -5390,6 +5394,7 @@ class StartHeldComputerResponseObject2(TypedDict):
     image: StartHeldComputerResponseObject2Image | None
     name: str | None
     limits: StartHeldComputerResponseObject2Limits | None
+    expires_at: str | None
     age_s: int | None
     gpu_seconds: int
     tried: list[StartHeldComputerResponseObject2TriedItem]

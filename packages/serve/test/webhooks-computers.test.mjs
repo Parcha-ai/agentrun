@@ -61,7 +61,7 @@ test("a background command's exit reaches the signed webhook without a poll, onc
   for (const message of hook.got) assert.ok(verifies(set.signing_secret, message));
 });
 
-test("a lifetime cap sends the runner's process exit and release, with no usage when no interval was measured", async (t) => {
+test("an expired lifetime sends the runner's process exit (cap) and the computer's release (expired), with no usage when no interval was measured", async (t) => {
   const hook = await receiver(t);
   const seam = claimSeam(await scratch(t));
   const { api, data } = await serve(t, { ...PRIVATE_OK, mcpRouteTable: tableNow(), computerForClaim: seam.computerForClaim });
@@ -80,7 +80,7 @@ test("a lifetime cap sends the runner's process exit and release, with no usage 
   await hook.when((got) => ofType(got, "run.ended").length, "the capped run's end");
   await settled(data);
   const messages = (type) => ofType(hook.got, type).map(({ body }) => JSON.parse(body).data);
-  assert.deepEqual(messages("computer.released"), [{ id, provider, ended_by: "cap" }]);
+  assert.deepEqual(messages("computer.released"), [{ id, provider, ended_by: "expired" }]);
   assert.deepEqual(messages("computer.process_exited"), [{ id, process_id: "p1", exit_code: null, signal: "KILL", ended_by: "cap" }]);
 });
 
