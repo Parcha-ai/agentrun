@@ -6,10 +6,10 @@ import {cliPolicyOf} from "./sdk/runs.js";
 // onto. viewOverStore answers the run read, summaryOverStore the run list, momentOverStore the one acceptance each act reads.
 import { isDeepStrictEqual } from "node:util";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
+import { budgetStopOf, cutTurnRowOf, rootModelError, withFailureReason } from "./end-evidence.js";
 import { CAPS, type EntryLike, isMessageRow, type TimelineEvent } from "./timeline/index.js";
 import { runLink } from "./console-links.js";
-import { providerStatus, redacted, redactedAnswer, redactedOutput, redactedOutputWhole, withoutLoopback } from "./key-refusal.js";
+import { redacted, redactedAnswer, redactedOutput, redactedOutputWhole, withoutLoopback } from "./key-refusal.js";
 import { structuredAnswer } from "./answer-json.js";
 import { isObject } from "./validate.js";
 import { currentLearning, holdsForOk, type ItemStatus, type Learning, learningView, LEARNING_LABEL, secretsShown, shortOf, type Shown } from "./learning.js";
@@ -61,7 +61,6 @@ import { isTerminalStatus } from "./run-status.js";
 import { reflects, type Reflect } from "./reflect-range.js";
 import { absorbedUsdOf, holdsAbsorbed, withoutAbsorbed, withoutModelKeyed } from "./run-usage.js";
 import { overCapMessage, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
-import { WORKFLOW_FAILED_REASON } from "./workflow-run.js";
 import { booksDecisions, decisionsOverStore, parallelChargedDecisions } from "./store-reads/decisions.js";
 import { type BookedSpend, bookedDecisionsOf, bookedSpend, cliModelWorked, type CostBasis, costBasisOf, costWordsOf, endCostOf, endCutsOf, type RunCost, runCostOf, storedBasisOf } from "./runner/metrics.js";
 import { journalRecords, recordOf, sessionEntriesOf } from "./runner/journal-reader.js";
@@ -218,27 +217,6 @@ export const answerOf = (timeline: readonly TimelineEvent[]): string | null => {
   return row && rows.lastIndexOf(row) > asked ? row.text ?? null : null;
 };
 
-/** The row holding the answer a cut run's last turn wrote: the newest answer row after the last message the run took (as
- *  answerOf bounds a completed run's), else (a response cut at its length) the newest text that turn said. A run opened
- *  again whose follow-up was cut serves that follow-up's text, never the answer an earlier turn finished. */
-const cutTurnRowOf = (timeline: readonly TimelineEvent[]): TimelineEvent | undefined => {
-  const rows = withoutFeedbackRounds(timeline);
-  const turn = rows.slice(rows.findLastIndex((r) => isMessageRow(r) && r.agent_label === null && r.text !== null) + 1);
-  return turn.findLast((r) => r.kind === "final_answer" && r.agent_label !== LEARNING_LABEL) ?? turn.findLast((r) => r.kind === "text_block" && r.agent_label !== LEARNING_LABEL);
-};
-
-/** Beside a run's model_error or harness_error class, as data: the run's model as its start pinned it (`provider/model`),
- *  and the failure status its model request failed with, read from its harness's envelope at the start of the error it ended on
- *  (key-refusal.ts providerStatus), never from the provider's words. Either is left out when the run has none. */
-function modelFailureOf(run: Pick<StoreRun, "failureCause" | "launch">, said: string | null): { model?: string; status?: number } {
-  if (run.failureCause !== "model_error" && run.failureCause !== "harness_error") return {};
-  const pinned = run.launch?.model;
-  const status = providerStatus(said ?? undefined);
-  return { ...(pinned ? { model: `${pinned.provider}/${pinned.modelId}` } : {}), ...(status !== undefined ? { status } : {}) };
-}
-
-/** What a model said or did, as rows; a person's message (isMessageRow) bounds its turn. */
-const MODEL_ROWS: ReadonlySet<string> = new Set(["thinking", "text_block", "final_answer", "tool_use", "error"]);
 /** The model error a failed agentic run ended on: its root's newest row of these, when that is an error. One the run went
  *  on from (an earlier turn's) or a subagent's, its call answered or not, is none. A CLI's error row is written in its
  *  end's own commit, or before the message whose turn followed it, so as the newest it says why whatever the summary (the
@@ -251,8 +229,7 @@ const endErrorOf = (run: Pick<StoreRun, "rows" | "harness">, summary: string | n
   const cli = entry === undefined || entry.facts !== undefined;
   if (!cli && summary !== null && !isNoAnswerEnd(summary)) return undefined;
   const rows = cli ? run.rows : withoutFeedbackRounds(run.rows).filter((r) => r.agent_label !== LEARNING_LABEL);
-  const last = rows.findLast((r) => r.conversation_id === ROOT_CONVERSATION_ID && !r.parent_tool_use_id && (isMessageRow(r) || MODEL_ROWS.has(r.kind)));
-  return last?.kind === "error" ? last : undefined;
+  return rootModelError(rows);
 };
 
 /** An escalated run's review: as its end kept it (`kept`, the escalate node's kind, label and summary), else its row's
@@ -1111,14 +1088,8 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
   const errorWords = status === "failed" && !unshown ? await runErrorWordsOf({ ...deps, keyEnv: deps.keyEnv ?? (() => process.env) }, store, runId, { workflow: row.kind === "workflow" }) : undefined;
   const withheld = unshown || errorWords === "unreadable";
   if (read) read.withheld = withheld;
-  // A workflow run's run_failed served in its own summary's words (where it failed and why, never a model's error row) says
-  // so: details.reason workflow_failed.
   const rowError = errorOfRow(failedReason, run.stop);
-  const workflowWords = row.kind === "workflow" && errorRow === undefined && rowError.code === "run_failed" && rowError.details === undefined;
-  // Any other run_failed with no reason of its own says its end's class (EndData.cause), so its error tells which part of
-  // the run failed whatever words it is served in; a model's or a harness's failure, its model and its model request's status
-  // too, as data (modelFailureOf).
-  const ownError = workflowWords ? { ...rowError, details: { reason: WORKFLOW_FAILED_REASON } } : rowError.code === "run_failed" && rowError.details === undefined && run.failureCause ? { ...rowError, details: { reason: run.failureCause, ...modelFailureOf(run, failedReason) } } : rowError;
+  const ownError = withFailureReason(rowError, row.kind === "workflow", errorRow, run, failedReason);
   const error = status === "failed" ? (withheld ? { code: "run_failed", message: WITHHELD_SIGN_IN, retryable: false } : servedRunErrorWith(errorWords ?? shownWords, ownError)) : null;
   const review = endedAtMs === null ? null : servedReviewWith(shownWords, unshown, reviewAt(reviewOfRow(row.state, row.summary ?? null, kept), iso(endedAtMs)));
   // The card the run shows while it waits, in the order the file-backed view (runs.ts) picks them: a tool call parked for a
@@ -1178,11 +1149,7 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
     pending,
     // Its own spend: an audit's shadow run of it is learning (GET /runs/{id}'s cost.learning_usd), never its cost.usd.
     cost: costOfView(run),
-    // Why a completed run stopped: `budget` when it wound down to stay under its cap (its model told to wrap up, or its
-    // tool calls refused, under the cap it has now: windDownOf), else null; and how many tool calls the cap's wrap-up
-    // refused (stoppedfor/1). A run paused at its cap (pending budget) or failed for it (spend_cap_reached) says so there.
-    stopped_for: status === "completed" && run.windDown.woundDown ? "budget" : null,
-    budget_refused_calls: run.windDown.refusedCalls,
+    ...budgetStopOf(status, run.windDown),
     // The paid calls it went on without, on a run no raise will come to (paidrefused/1): no wind-down for its cap.
     paid_calls_refused: run.paidCallsRefused,
     // The messages it refused after their 202 said they were written (refusedMessagesOf), on the run read alone: each reason
