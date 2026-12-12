@@ -138,6 +138,7 @@ import { screenWaitEnded } from "./browser-wait-ended.js";
 import { durationMs, logLine, requestLevel } from "./print.js";
 import { stepMarks, stepNow } from "./step-marks.js";
 import { type RunMoment, type State, type Status } from "./run-view.js";
+import { learningWriteRoutes } from "./routes/learning-writes.js";
 import { agentWriteRoutes } from "./routes/agent-writes.js";
 import { cursorOf, limitOf, nextCursor } from "./routes/pagination.js";
 import { fileRoutes } from "./routes/files.js";
@@ -5100,6 +5101,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     }),
     dropRemovedUploads: () => dropRemovedUploads({ registry, store }),
   });
+  const learningWrites = learningWriteRoutes({
+    store, lister, MAX_BODY, needAgent, learningShown, learningValues, agentWrite, learnedDraftToolsOf, send,
+    correctionsView, correctionsWrite, textBody, changeWorkflow, sendText,
+    reset: (id) => resetLearning(learningResetHost, id),
+  });
   const runCommands = runCommandRoutes({
     store, needRun, runStatusState, idempotent, send,
     readView: (req, id) => viewOverStore(store, id, runReadDepsFor(linkOrigin(req))),
@@ -7006,28 +7012,13 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "listLearningLog":
         return await learningReads.listLearningLog(res, url, id);
       case "getLearningCorrections": {
-        await needAgent(id);
-        // corrections.md whole, as every run of the agent is served it under # Learned, with its ETag in the body and the header.
-        const read = await correctionsView(store, id, await learningShown(id));
-        return send(res, 200, read, { etag: read.etag });
+        return await learningWrites.getLearningCorrections(res, id);
       }
       case "putLearningCorrections": {
-        await needAgent(id);
-        const text = await textBody(req, MAX_BODY);
-        // What it refuses is what the reads cut: the host's secrets and the agent's sign-in pointers.
-        const refuse = await learningValues(id);
-        // A write to the agent's learning: in its delete turn (agentWrite), the body read before, outside it.
-        const written = await agentWrite(id, () => correctionsWrite(store, id, { text, ifMatch: typeof req.headers["if-match"] === "string" ? req.headers["if-match"] : undefined, refuse }));
-        return send(res, 200, written, { etag: written.etag });
+        return await learningWrites.putLearningCorrections(req, res, id);
       }
       case "deleteAgentLearning": {
-        // The agent's learning reset (learning-reset.ts), a write to its learning: in its delete turn (agentWrite), which
-        // reads the agent there (404 unknown) and refuses one being deleted.
-        await agentWrite(id, () => resetLearning(learningResetHost, id));
-        // A run's list row that read a workflow of the agent's says what the folder says now, at the next list.
-        await lister.learningChanged(id);
-        res.writeHead(204, { "cache-control": "no-store", "x-content-type-options": "nosniff" });
-        return void res.end();
+        return await learningWrites.deleteAgentLearning(res, id);
       }
       case "listLearnedWorkflowRevisions":
         return await learningReads.listLearnedWorkflowRevisions(res, url, id, second);
@@ -7036,14 +7027,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "retireLearningFile":
       case "approveLearningFile":
       case "restoreLearningFile": {
-        await needAgent(id);
-        const refuse = await learningValues(id);
-        const action = found.name === "approveLearningFile" ? "approve" : found.name === "restoreLearningFile" ? "restore" : "retire";
-        // A change to a workflow is a write to the agent's learning: in its delete turn (agentWrite).
-        const written = await agentWrite(id, () => changeWorkflow(store, id, second!, { action, ifMatch: typeof req.headers["if-match"] === "string" ? req.headers["if-match"] : undefined, refuse, draftTools: () => learnedDraftToolsOf(id) }));
-        // A run's list row that read a workflow held for the owner's OK says what the folder says now, at the next list.
-        await lister.learningChanged(id);
-        return sendText(res, written.status, { ...written, text: secretsShown(refuse).text(written.text) });
+        return await learningWrites.changeLearningFile(req, res, id, second, found.name);
       }
       case "startLearnedWorkflowReplay": {
         return await learningReads.startLearnedWorkflowReplay(req, res, id, found.pattern, path);
