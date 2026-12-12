@@ -14,5 +14,5 @@ parameters:
   max_spread: { type: number, required: false, default: 0.35, minimum: 0, maximum: 1, description: "The widest gap between the highest and the lowest juror's probability that still counts as agreement." }
   yes_at: { type: number, required: false, default: 0.7, minimum: 0, maximum: 1, description: "An agreed mean probability at or above this is decided gambling without a person." }
   no_below: { type: number, required: false, default: 0.3, minimum: 0, maximum: 1, description: "An agreed mean probability below this is decided not gambling without a person." }
-budget: { per_run_usd: 0.25 }
+budget: { per_run_usd: 0.50 }
 ---
