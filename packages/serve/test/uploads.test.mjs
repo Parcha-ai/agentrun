@@ -226,6 +226,18 @@ test("a run's hold of its files goes at its claim's copy; one left by a run that
   assert.equal((await readFile(join(data, "files", notes.file_id, "bytes"), "utf8")), "held\n", "and the upload itself stays");
 });
 
+test("placing a run's inputs says how many uploads it copied: all of them at its first claim, none at a resumed claim that finds them there", async (t) => {
+  const data = join(await scratch(t), "agents");
+  const server = await serve(t, { data, runner: false });
+  const [a, b] = [await upload(server, "notes.txt", Buffer.from("one\n")), await upload(server, "more/data.csv", Buffer.from("a,b\n"))];
+  const runId = "01a1c9c0-0000-7000-8000-0000000000aa";
+  const work = await scratch(t);
+  await new Uploads(join(data, "files")).hold(runId, [a.file_id, b.file_id]);
+  assert.equal(await placeRunInputs(data, runId, workspaceAt(work), [a.file_id, b.file_id], "Read the notes."), 2);
+  assert.equal(await placeRunInputs(data, runId, workspaceAt(work), [a.file_id, b.file_id], "Read the notes."), 0, "resumed: inputs/ is there, nothing copied");
+  assert.equal(await placeRunInputs(data, "01a1c9c0-0000-7000-8000-0000000000ab", workspaceAt(await scratch(t)), [], "No files."), 0, "a message alone copies no upload");
+});
+
 test("a copy that fails ends the run failed with why, its first turn never sent, and the server keeps serving", async (t) => {
   const server = await serve(t);
   const { api } = server;
