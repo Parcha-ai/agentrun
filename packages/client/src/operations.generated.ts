@@ -1193,6 +1193,7 @@ export type RunCreateInline = {
   effort?: Effort;
   max_cost_usd?: number;
   quote_id?: string;
+  operator_system?: string;
   media_program?: {
     version: 1;
     language: "javascript" | "python";
@@ -1299,6 +1300,7 @@ export type RunCreate = {
   effort?: Effort;
   max_cost_usd?: number;
   quote_id?: string;
+  operator_system?: string;
   media_program?: {
     version: 1;
     language: "javascript" | "python";
@@ -1758,6 +1760,7 @@ export type Features = {
   tool_quotas?: boolean;
   run_tool_denies?: boolean;
   tool_quota_check?: boolean;
+  operator_system?: boolean;
   media_program?: boolean;
   caller_run_id?: boolean;
   run_learning?: boolean;

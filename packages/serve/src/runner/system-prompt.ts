@@ -1,5 +1,5 @@
 // A run's system prompt, in the one order every harness's spec lays it (adapter-run-spec.ts, cli-run-spec.ts): the
-// environment line, the checkout's note, the revision's instructions with its skills, the run's web tools where it has
+// optional operator section, the environment line, the checkout's note, the revision's instructions with its skills, the run's web tools where it has
 // any (webSection: on every harness, the one place a run is told the built-in web_search and web_fetch are the ones to use),
 // the browser's section where the session has the browser and its harness renders none of its own (pi renders pi-browser's
 // section itself, from the same text: browserSection), the output schema it answers in
@@ -12,6 +12,7 @@ import { learnedBlock } from "../learning.js";
 /** What a run's system prompt is made of. `learned` is set for a run that learns (its section, undefined when its owner
  *  corrected nothing yet); a run that does not learn gets no # Learned. */
 export interface SystemParts {
+  operatorSystem?: string | undefined;
   environment: string;
   note?: string | undefined;
   instructions: string;
@@ -49,4 +50,4 @@ export function webSection(web: readonly string[], browser = false): string | un
 
 /** The run's system prompt, one entry per section, in order (see the file's head). */
 export const systemPrompt = (parts: SystemParts): string[] =>
-  [parts.environment, parts.note, parts.instructions, parts.web && webSection(parts.web, parts.browser !== undefined), parts.browser?.section && `# Browser\n${parts.browser.section}`, outputContract(parts.outputSchema), parts.learned && learnedBlock(parts.learned.section), parts.guidance].filter((line): line is string => Boolean(line));
+  [parts.operatorSystem, parts.environment, parts.note, parts.instructions, parts.web && webSection(parts.web, parts.browser !== undefined), parts.browser?.section && `# Browser\n${parts.browser.section}`, outputContract(parts.outputSchema), parts.learned && learnedBlock(parts.learned.section), parts.guidance].filter((line): line is string => Boolean(line));

@@ -47,10 +47,16 @@ type Models = {
   completeSimple(model: never, context: never, options?: never): Promise<{ content: { type: string; text?: string }[]; usage?: { input: number; output: number; cacheRead?: number; cacheWrite?: number; cost?: { total: number } }; stopReason?: string; errorMessage?: string }>;
 };
 
+/** The system text the call holds for and sends to the model. */
+export function llmSystemPrompt(operatorSystem: string | undefined, system: unknown): string | undefined {
+  const text = typeof system === "string" ? system : undefined;
+  return operatorSystem ? [operatorSystem, text].filter(Boolean).join("\n\n") : text;
+}
+
 /** The completer over `models`, each call on `pick(tier)`'s model at `thinking`. An answer names the model as `named`
  *  (the run's own name for it) when the pick reaches it through another provider (a runner's session proxy), else as
  *  `<provider>/<model id>`. */
-export function completer(models: Models, pick: (tier: string | undefined) => { provider: string; modelId: string; named?: string } | undefined, thinking: ModelThinkingLevel): Complete {
+export function completer(models: Models, pick: (tier: string | undefined) => { provider: string; modelId: string; named?: string } | undefined, thinking: ModelThinkingLevel, operatorSystem?: string): Complete {
   return async (args, signal) => {
     const { prompt, system, maxTokens, tier } = args;
     if (typeof prompt !== "string" || !prompt.trim()) throw new Error("llm: prompt is a non-empty string");
@@ -64,7 +70,8 @@ export function completer(models: Models, pick: (tier: string | undefined) => { 
     if (!ref) throw new Error(tier === undefined ? "llm: this run has no model" : `llm: tier ${tier as string} has no model in this run`);
     const model = models.getModel(ref.provider, ref.modelId) as { cost?: { input: number; output: number } } | undefined;
     if (!model) throw new Error(`llm: the model ${ref.provider}/${ref.modelId} is not known here`);
-    const context = { ...(system ? { systemPrompt: system } : {}), messages: [{ role: "user", content: prompt, timestamp: Date.now() }] };
+    const systemPrompt = llmSystemPrompt(operatorSystem, system);
+    const context = { ...(systemPrompt ? { systemPrompt } : {}), messages: [{ role: "user", content: prompt, timestamp: Date.now() }] };
     const message = await models.completeSimple(model as never, context as never, { signal, reasoning: thinking, ...(maxTokens ? { maxTokens } : {}) } as never);
     if (message.stopReason === "error" || message.stopReason === "aborted") throw new Error(`llm: ${message.errorMessage ?? message.stopReason}`);
     const text = message.content.filter((part) => part.type === "text").map((part) => part.text ?? "").join("");
