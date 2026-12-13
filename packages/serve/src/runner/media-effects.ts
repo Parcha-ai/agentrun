@@ -26,6 +26,7 @@ export interface MediaHost {
   signal: AbortSignal;
   gateway: FalJobDeps;
   paid: PaidBooking;
+  capUsd?: number;
   cancelled(): boolean;
   recovered?: MediaReceipt;
   overrun(): Promise<boolean>;
@@ -216,6 +217,7 @@ export async function mediaEffects(program: MediaProgram, host: MediaHost, histo
           await cancelAccepted(host, prior);
         }
         const job = await driveMediaJob({
+          ...(host.capUsd !== undefined ? { capUsd: host.capUsd } : {}),
           runId: host.runId, index, digest, model, signal: host.signal, gateway: host.gateway,
           paid: { ...host.paid, admit: async (...args) => { await admit(); return host.paid.admit(...args); },
             settle: (...args) => host.paid.settle(...args) }, ...(prior ? { prior } : {}),

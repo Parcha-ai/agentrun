@@ -12,6 +12,7 @@ import { saveOnce } from "../save-once.js";
 import { SAVE_MAX_BYTES, SAVE_TIMEOUT_MS, SERVER_SLOTS, savePath, typeFor } from "../web-save.js";
 import { relativePath } from "../workspace/paths.js";
 import type { MediaAsset, MediaSource } from "./media-program.js";
+import { MediaProblem } from "./media-failure.js";
 
 export type MediaResolver = (source: Exclude<MediaSource, string>, maxBytes: number, signal: AbortSignal) =>
   Promise<{ bytes: Uint8Array; mime: string }>;
@@ -327,20 +328,20 @@ export function mediaAssets(deps: Dependencies) {
         await recheck(pin);
         const at = savePath(path);
         if (at.length > 1024 || !at.startsWith("media/") || /^media\/(?:inputs\/|fal-)/i.test(at)) {
-          throw new Error("Choose a new output path under media/.");
+          throw new MediaProblem({ kind: "save_path" });
         }
         const bytes = await read(pin.path, pin.bytes, pin.sha256);
         const checked = typeFor(bytes, pin.mime, at);
-        if ("refused" in checked || checked.type !== pin.mime) throw new Error("Choose a matching media extension.");
+        if ("refused" in checked || checked.type !== pin.mime) throw new MediaProblem({ kind: "save_extension" });
         signal.throwIfAborted();
         const recovering = deps.recoveringSave?.path === at && deps.recoveringSave.ref === file.ref;
         if (!recovering) {
-          if (await work.stat(at)) throw new Error("Media path is already in use.");
+          if (await work.stat(at)) throw new MediaProblem({ kind: "save_exists" });
           await deps.beforeSave?.({ path: at, ref: file.ref });
         }
         signal.throwIfAborted();
         if ("held" in await saveOnce(work, at, bytes)) {
-          if (!recovering) throw new Error("Media path is already in use.");
+          if (!recovering) throw new MediaProblem({ kind: "save_exists" });
           await read(at, pin.bytes, pin.sha256);
         }
         return { run_id: deps.runId, path: at, mime: pin.mime, bytes: pin.bytes };

@@ -3,7 +3,9 @@
 import { createHash } from "node:crypto";
 import { modelPortFor, RUNNER_RECORDS, sessionSpendOf, type SessionWriter } from "@parcha/agentrun-kernel";
 import { falJob, isQueueApp, FAL_REQUESTS_PATH, type FalAnswer, type FalJobDeps } from "../fal-gateway.js";
-import { bookedIn, type PaidBooking } from "../paid-calls.js";
+import { roomLeftUsd } from "@parcha/agentrun-kernel/kernel/cap";
+import { bookedIn, type PaidBooking, roomOf } from "../paid-calls.js";
+import { MediaProblem } from "./media-failure.js";
 
 type Intent = { step: string; index: number; digest: string; model: string; failures?: number };
 export type MediaReceipt = Intent & { request_id: string; usd: number; app?: string };
@@ -20,6 +22,7 @@ export interface MediaJob {
   input(): Promise<Record<string, unknown>>;
   gateway: Omit<FalJobDeps, "submitOnly" | "deadlineMs">;
   paid: PaidBooking;
+  capUsd?: number;
   signal: AbortSignal;
   prior?: MediaJobState;
   /** A fenced journal commit and flush. A failure stops this claim. */
@@ -123,15 +126,29 @@ export async function driveMediaJob(job: MediaJob): Promise<JobResult> {
   // Hold the existing settlement until the gateway can supply a lost receipt. The admission
   // and booking ID are the original ones, including when the reported amount exceeds the hold.
   let settlement: Parameters<PaidBooking["settle"]> | undefined;
+  let budget: MediaProblem | undefined;
   const paid: PaidBooking = {
-    admit: (request) => job.paid.admit(request),
+    async admit(request) {
+      try {
+        return await job.paid.admit(request);
+      } catch (error) {
+        // Capture only the ledger's numbers before paidStep turns the refusal into tool text.
+        const figures = roomOf(error)?.figures;
+        if (figures?.step && job.capUsd !== undefined) {
+          const left = job.capUsd - figures.spentUsd - (figures.heldUsd ?? 0);
+          const available = Math.max(0, figures.allowance ? Math.min(left, roomLeftUsd(figures.allowance)) : left);
+          budget = new MediaProblem({ kind: "budget", hold: figures.step.holdUsd, available });
+        }
+        throw error;
+      }
+    },
     async settle(...args) { settlement = args; },
   };
   const answer = await bookedIn({ call: `media-${step}`, paid, raises: "never" }, () =>
     falJob({ model, input }, { ...gateway, signal, submitOnly: { step } }));
   let receipt: MediaReceipt | undefined;
   try {
-    if (!answer.ok && "refused" in answer) throw new Error("Media submission refused by the run budget, model or input policy.");
+    if (!answer.ok && "refused" in answer) throw budget ?? new Error("Media submission refused. No job was made for that step.");
     receipt = !answer.ok && "pending" in answer ? receiptOf(intent, { ...answer, step }) : await reconcile(job, intent);
   } finally {
     // Leave an interrupted claim's still-open turn for recovery on its successor.
