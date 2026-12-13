@@ -4181,7 +4181,11 @@ save's `422` says, under a harness id when that harness's own MCP client would d
   reads `input_required` with `pending.kind: "approval"`, the tool, its arguments and its price (or "not metered"),
   until the owner answers `POST /v2/runs/{id}/approvals/{approval_id}` from their password session. Allowed, the run
   sends the call once and resumes with its result; denied, it resumes with the refusal. A restart while a call is
-  parked loses nothing.
+  parked loses nothing. With accounts off (`AGENTRUN_ACCOUNTS=0`, the API-only profile, a hosted server) there is no
+  password session to answer, so an asked call is refused at once instead of parking. A save there warns, on each tool
+  the agent has whose calls would ask (`definition.tools[i]`, or `definition.tool_settings.<tool>` for a tool it gets
+  by default), naming the tool: set it to allow or deny. The agent still saves. Under `approvals: "never"` an ask runs
+  unattended, so nothing is warned.
 - **Pins.** An MCP tool's own key (`mcp:<server>/<tool>`, never the wildcard) may also carry `pin`, 1 to 8 of the
   tool's top-level arguments, each to the one JSON scalar its calls must carry (`null`: the argument left out), or a
   list of 1 to 16 of them, the argument one of the list, compared strictly:
