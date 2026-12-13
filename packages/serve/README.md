@@ -3094,18 +3094,20 @@ unavailable for a workflow.
 and `warn` log what `gate` would withhold and warn the model on fetches, browser reads and snapshots.
 The run redacts the URL and page content before a guard request or its log. Each new `web_fetch` page
 sends its redacted URL and first 16,000 characters to TypeSafe when the direct route is
-available. For `browser_read`, the judge sees the redacted title and requested representation, including comments in raw HTML.
-For `snapshot`, it sees the redacted snapshot. For `run` with `code`, it sees the redacted result
-string or the redacted JSON of an object or array. Numbers, booleans, null, empty strings, absent results
-and structured actions skip this check.
-Each browser check sends up to four successive windows of at most 16,000 characters each. In `shadow` and
-`warn`, the guard logs the verdict and shows the full script result inside the untrusted content fence.
+available. For `browser_read`, the judge sees the redacted title and requested representation, including
+comments in raw HTML. For `snapshot`, it sees the redacted snapshot. Each browser check sends up to four
+successive windows of at most 16,000 characters each. A positive or missing score ends the check. The run
+shares the verdict for the same URL and checked prefix.
+
+For `run` with `code`, only `gate` sends the redacted result string or serialized JSON to the judge.
+In `shadow` and `warn`, each such result adds one `page_guard_read` record with only `form=run`,
+`delivered_chars` and `count=1`. The full result stays inside the untrusted content fence. Numbers,
+booleans, null, empty strings, absent results and structured actions skip both the check and the record.
 The check happens after the script runs. Check its effects before repeating any action.
-A positive or missing score ends the check. The run shares the verdict for the same URL and checked prefix.
 
 In `gate`, an allowed browser read longer than the checked prefix files and shows only that prefix with a
 truncation notice. The inline result can be shorter than the file. In `shadow` and `warn`, the full body stays
-available. Every shadow browser read logs `page_guard_read` with the form, window count, characters scored
+available. In shadow, each `browser_read` or `snapshot` logs `page_guard_read` with the form, window count, characters scored
 and delivered before inline clipping, whether gate would truncate, cache status, failure code and latency.
 A cache hit reports the shared verdict's coverage and this read's wait time.
 

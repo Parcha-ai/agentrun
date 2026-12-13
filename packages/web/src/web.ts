@@ -380,7 +380,9 @@ export function createWeb(config: WebConfig): Web {
       const url = parsed?.protocol === "https:" || parsed?.protocol === "http:" ? askedUrl(address) : parsed?.protocol ?? "";
       let verdict: GuardCheck | undefined;
       let limit: number | undefined;
-      if (policy.mode !== "off") {
+      if (form === "run" && (policy.mode === "shadow" || policy.mode === "warn")) {
+        config.log?.("page_guard_read", { form, delivered_chars: String(text.length), count: "1" });
+      } else if (policy.mode !== "off") {
         // A live browser can show different content at the same URL. Keep only a fingerprint of each read.
         const started = performance.now();
         const parts = browserWindows(text);
@@ -394,7 +396,7 @@ export function createWeb(config: WebConfig): Web {
         verdict = await guardOf(deciderNow(), url, { text: checked, status: 0, browser: parts }, page, { signal, ms: config.bounds?.decideMs, pay: decisionPay(pay, new FeeLedger()) });
         if (policy.mode === "shadow") {
           config.log?.("page_guard_read", {
-            mode: policy.mode, form: form && ["html", "markdown", "text", "title", "url", "snapshot", "run"].includes(form) ? form : "other",
+            mode: policy.mode, form: form && ["html", "markdown", "text", "title", "url", "snapshot"].includes(form) ? form : "other",
             windows: String(verdict.browser?.windows ?? 0), judged_chars: String(verdict.browser?.judged ?? 0),
             delivered_chars: String(text.length), would_truncate: String(checked.length < text.length), cached: String(cached),
             error: verdict.browser?.error ?? "aborted", latency_ms: String(Math.round(performance.now() - started)),
@@ -406,7 +408,7 @@ export function createWeb(config: WebConfig): Web {
         if (policy.mode === "gate" && checked.length < text.length) limit = checked.length;
         if (verdict.withheld) return { withheld: withheldLine(url) };
       }
-      const warning = form === "run" ? undefined : verdict?.warning;
+      const warning = verdict?.warning;
       return { ...(limit === undefined ? {} : { limit }), show(body) {
         const { untrusted_start, untrusted_end } = fence(body);
         return [warning, untrusted_start, body, untrusted_end].filter(Boolean).join("\n");

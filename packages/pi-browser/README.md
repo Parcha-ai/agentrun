@@ -238,7 +238,8 @@ Every failure is one envelope: `ok: false`, a `code`, `retryable`, `effect` (`no
 **Read policy.** A host can supply `redact.page` to apply its own redactor to page text and URLs before
 the browser checks, clips or files them. A host can pass `decisions.guardRead({ url, text, form, callId }, signal)` for `browser_read`
 and `snapshot`, and for `run` with `code`. It receives the redacted title and requested body together, the
-redacted snapshot, or the script's redacted string or serialized JSON result. Numbers, booleans, empty
+redacted snapshot, or the script's redacted string or serialized JSON result. AgentRun Serve checks script
+results only in `gate`. In `shadow` and `warn` it logs only form, size and count. Numbers, booleans, empty
 strings, null, absent results and structured actions skip the check. A retryable failure of the check
 leaves the script's effects in place. Check those effects before repeating the script.
 Return `{ withheld: line }` to withhold before filing, adding `retryable: true` for a failed check. The reply

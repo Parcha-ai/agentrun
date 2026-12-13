@@ -221,12 +221,12 @@ console.log(page.answer.found); // [{ offset, relevance, text }, ...], up to 8 c
 
 For browser text, call `await web.guardRead({ url, text, form }, signal)` before filing a page. Pass the
 redacted title and requested content together as `text`, or the redacted snapshot or script result.
-Use `form: "run"` for text or serialized JSON returned by browser code. Shadow and warn log positive
-script results and fence the full result. Gate checks script results under the same limit as other reads.
+Use `form: "run"` for text or serialized JSON returned by browser code. Only gate checks script results.
+Shadow and warn fence the full result and log only its form, character count and `count=1`.
 The check reads up to four windows of 16,000 characters each. Return `withheld` if present. A failed browser
 check in gate mode sets `retryable: true` and withholds the page. Otherwise, when `limit` is present, keep
 only that many characters of `text` for display and filing. Use `show(rendered)` on the final inline text to
-add the warning and fence. Shadow logs sizes, latency and failures as `page_guard_read` on every read.
+add the warning and fence. For other forms, shadow logs sizes, latency and failures as `page_guard_read`.
 The run keeps up to eight browser fingerprints, keyed by URL and checked prefix, separately from fetched pages.
 
 A fetch takes `find` or `part`, never both. If Jev fails or runs out of time, the results come back unsifted, the
