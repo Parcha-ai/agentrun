@@ -102,6 +102,13 @@ for (const [language, code] of Object.entries(chain)) {
     assert.deepEqual(await runMediaProgram({ language, code: "return 42" }, [], signal), { status: "complete", value: 42 });
   });
 
+  test(`${language} preserves image-shaped JSON, including nested values in a recorded result`, async () => {
+    const program = { language, code: 'return await media.run({"model":"demo/up","input":{}})' };
+    const first = await pending(program);
+    const value = { files: [], data: [{ type: "image", data: "label" }, { type: "image" }] };
+    assert.deepEqual(await runMediaProgram(program, [record(first, value)], signal), { status: "complete", value });
+  });
+
   test(`${language} rejects concurrent paid calls before dispatching the second`, async () => {
     const run = 'media.run({"model":"demo/up","input":{}})';
     const program = { language, code: language === "javascript" ? `await Promise.all([${run}, ${run}])` : `a = ${run}\nb = ${run}\nreturn await b` };
@@ -151,7 +158,7 @@ test("invalid controls, sources, file paths and payloads never produce an intent
     ["upload", { file_id: "f", attachment_id: "a" }],
     ["upload", { context_path: "/absolute" }],
     ["upload", { disk_path: "a/../b" }],
-    ["upload", "https://user:password@example.org"],
+    ["upload", "https://user@example.org"],
     ["upload", "http://example.org"],
     ["save", { file: clip, path: "../escape" }],
     ["run", { model: "demo", input: [], price: 1 }],

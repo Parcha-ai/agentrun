@@ -16,7 +16,7 @@ export const MEDIA_MAX_CALLS = 32;
 const PASS_MS = 10_000;
 const CODE_BYTES = 64 * 1024;
 const VALUE_BYTES = 256 * 1024;
-const binding = { name: "media", owner: "media", members: "calls" };
+const binding = { name: "media", owner: "media", members: "calls", jsonResult: true as const };
 
 const object = <P extends TProperties>(properties: P) => Type.Object(properties, { additionalProperties: false });
 const word = Type.String({ minLength: 1, maxLength: 1024, pattern: "\\S" });
