@@ -3213,6 +3213,10 @@ export type ListHeldComputersResponse = {
     state: "starting" | "waiting" | "ended";
     ended_by: "release" | "cancel" | "expired" | "idle" | "lost" | null;
     until: string | null;
+    image: {
+      ref: string;
+      id: string | null;
+    } | null;
     size: {
       via: "range" | "type" | "configuration" | "default";
       name?: string;

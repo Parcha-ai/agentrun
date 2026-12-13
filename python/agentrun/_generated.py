@@ -868,6 +868,7 @@ __all__ = [
     "ListHarnessKeysResponseHarnessesItemReenterItem",
     "ListHeldComputersResponse",
     "ListHeldComputersResponseComputersItem",
+    "ListHeldComputersResponseComputersItemImage",
     "ListHeldComputersResponseComputersItemLimits",
     "ListHeldComputersResponseComputersItemSize",
     "ListHomeFilesResponse",
@@ -4901,12 +4902,18 @@ class ListHeldComputersResponseComputersItem(TypedDict):
     state: Literal["starting", "waiting", "ended"]
     ended_by: Literal["release", "cancel", "expired", "idle", "lost"] | None
     until: str | None
+    image: ListHeldComputersResponseComputersItemImage | None
     size: ListHeldComputersResponseComputersItemSize | None
     name: str | None
     limits: ListHeldComputersResponseComputersItemLimits | None
     expires_at: str | None
     age_s: int | None
     gpu_seconds: int
+
+
+class ListHeldComputersResponseComputersItemImage(TypedDict):
+    ref: str
+    id: str | None
 
 
 class _ListHeldComputersResponseComputersItemSizeRequired(TypedDict):
