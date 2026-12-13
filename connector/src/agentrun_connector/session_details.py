@@ -10,6 +10,7 @@ import re
 
 from .native_usage import native_file, native_root
 from .codex_usage import MAX_READ_BYTES
+from .secret_redact import redact_shapes
 from .harnesses import (
     EXTRA_HARNESSES,
     _opencode_legacy_entries_from_messages,
@@ -41,7 +42,9 @@ def clean(text, secrets):
     text = text.replace('\0', '\uFFFD').encode('utf-8', errors='replace').decode('utf-8')
     for value in secrets:
         text = text.replace(value, '[redacted]')
-    return SECRET_ASSIGNMENT.sub(r'\1"[redacted]"', SECRET_VALUE.sub('[redacted]', PRIVATE_KEY.sub('[redacted]', text)))
+    text = SECRET_ASSIGNMENT.sub(r'\1"[redacted]"', SECRET_VALUE.sub('[redacted]', PRIVATE_KEY.sub('[redacted]', text)))
+    # Every shape the connector ships (secret_shapes.json): URL passwords, Google keys, AgentRun keys and the rest.
+    return redact_shapes(text)
 
 
 def clipped(text):
