@@ -1,7 +1,0 @@
----
-packages: @parcha/agentrun-serve, @parcha/agentrun-kernel
-kind: fix
----
-A run that carries its own tool keys no longer fails its next turn with `journal blob <sha> ... is missing`. The runner cuts those keys out of every journal commit the run writes, and that cut used to put a whole stretch of text as `[redacted]` wherever it read 8,192 characters with no whitespace, or something shaped like a secret, even when no carried key was in it. A CLI harness keeps a record over 32 KiB of its own journal (a Codex rollout line holding a tool's compact JSON output, a reasoning item's encrypted content) as pieces named by the sha256 of its text. Cut like that, the pieces no longer matched their name, and the next drive that read the rollout back (a follow-up message's turn, or a drive rebuilt after a lost link) failed the run. Shorter records were changed the same way, with no error. The cut now works in place, as a model request's does: each carried key, in each form found, becomes `[redacted]`, and the rest of the text is written as it came.
-- A blob whose pieces are there but no longer hash to its name now fails in words that say so (`... is in <session>, but its pieces no longer join to text with that hash ...`), apart from one with no pieces at all (`... is missing from ...`).
-- A CLI turn that fails now says so on the run's log too: `run <id>: its <harness> turn failed (...): <its words>`, cut of held secrets. A CLI harness's own log may not reach the runner's.
