@@ -66,7 +66,31 @@ test("one snapshot and one upload for explicit, inline and nested media, never a
   assert.equal(init.body.get("file").type, mime);
   assert.deepEqual(new Uint8Array(await init.body.get("file").arrayBuffer()), PNG);
   assert.equal(deps.pins[0].sha256, createHash("sha256").update(PNG).digest("hex"));
-  assert.doesNotMatch(JSON.stringify([deps.pins, asset]), /https:|photo|file_id/);
+  assert.doesNotMatch(JSON.stringify(deps.pins), /https:/);
+  assert.doesNotMatch(JSON.stringify(asset), /https:|photo|file_id/);
+});
+
+test("a reclaimed input rechecks access and content before staging its snapshot", async (t) => {
+  const { deps, calls } = await fixture(t);
+  const file = await mediaAssets(deps).upload(photo);
+  const input = { image_url: file };
+  await assert.rejects(mediaAssets({ ...deps, resolve: async () => { throw new Error("gone"); } }).stage(input, schema));
+  await assert.rejects(mediaAssets({ ...deps, resolve: async () => ({ bytes: new Uint8Array(3), mime }) }).stage(input, schema));
+  assert.equal(calls.length, 1);
+});
+
+test("only an interrupted save with the same intent and content can keep a matching destination", async (t) => {
+  const { deps } = await fixture(t);
+  let intent;
+  const media = mediaAssets({ ...deps, beforeSave: async (value) => { intent = value; } });
+  const file = await media.upload(photo);
+  const request = { file, path: "recovered.png" };
+  const saved = await media.save(request);
+  await assert.rejects(mediaAssets(deps).save(request), /already in use/);
+  const replay = mediaAssets({ ...deps, recoveringSave: intent });
+  assert.deepEqual(await replay.save(request), saved);
+  await deps.work.write(saved.path, "changed");
+  await assert.rejects(replay.save(request), /changed/);
 });
 
 test("only the host resolves owned sources and distinct references with the same bytes share a transfer", async (t) => {
@@ -83,7 +107,7 @@ test("bad inline fields fail before any resolution, transfer or checkpoint", asy
   const { deps, calls, reads } = await fixture(t);
   const media = mediaAssets(deps);
   for (const image_url of [
-    "file:///x", "data:image/png;base64,abc", "https://user:pass@cdn.example/a", "http://cdn.example/a",
+    "file:///x", "data:image/png;base64,abc", "https://user@cdn.example/a", "http://cdn.example/a",
     "aGVsbG8=", [1, 2], { bytes: [1] }, { ...photo, attachment_id: "a" }, { file_id: "" },
     { context_path: "/x" }, { disk_path: "../x" }, { run_id: "run", path: "a/../x" }, { ref: "guess", bytes, mime },
   ]) await assert.rejects(media.stage({ image_url }, schema));

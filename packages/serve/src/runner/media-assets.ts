@@ -15,13 +15,16 @@ import type { MediaAsset, MediaSource } from "./media-program.js";
 
 export type MediaResolver = (source: Exclude<MediaSource, string>, maxBytes: number, signal: AbortSignal) =>
   Promise<{ bytes: Uint8Array; mime: string }>;
-export type MediaPin = MediaAsset & { path: string; sha256: string; sourceHash?: string };
+export type MediaPin = MediaAsset & { path: string; sha256: string; sourceHash?: string; source?: Exclude<MediaSource, string> };
 type Dependencies = Pick<FalJobDeps, "work" | "key" | "base" | "guard" | "fetch" | "slots" | "route"> & {
   runId: string;
   signal: AbortSignal;
   resolve?: MediaResolver;
   pins: readonly MediaPin[];
   checkpoint: (pins: MediaPin[]) => Promise<void>;
+  /** A save that may already have copied its file before an interrupted claim. */
+  recoveringSave?: { path: string; ref: string };
+  beforeSave?: (intent: { path: string; ref: string }) => Promise<void>;
 };
 
 const INPUT_MAX = 50 * 1024 * 1024;
@@ -193,6 +196,13 @@ export function mediaAssets(deps: Dependencies) {
   const { work, signal } = deps;
   const urls = new Map<string, string>();
   let pins = [...deps.pins];
+  const checked = new Set<string>();
+  async function recheck(pin: MediaPin) {
+    if (!pin.source || checked.has(pin.ref)) return;
+    const current = await resolve(pin.source);
+    if (hash(current.bytes) !== pin.sha256) throw new Error("Media source changed.");
+    checked.add(pin.ref);
+  }
 
   async function limited<T>(action: () => Promise<T>): Promise<T> {
     signal.throwIfAborted();
@@ -258,12 +268,16 @@ export function mediaAssets(deps: Dependencies) {
     const path = "media/inputs/" + sha256 + "." + extensionOf(mime);
     const saved = await saveOnce(work, path, bytes);
     if ("held" in saved) await read(path, bytes.byteLength, sha256);
-    return register({ ref: randomUUID(), path, sha256, sourceHash, bytes: bytes.byteLength, mime });
+    const pin = await register({ ref: randomUUID(), path, sha256, sourceHash, bytes: bytes.byteLength, mime,
+      ...(typeof ref === "string" ? {} : { source: ref }) });
+    checked.add(pin.ref);
+    return pin;
   }
 
   async function prepare(file: MediaSource | MediaPin) {
     return limited(async () => {
       const pin = typeof file !== "string" && "ref" in file ? file : await snapshot(file);
+      await recheck(pin);
       if (pin.bytes > INPUT_MAX) throw new Error("Media inputs must fit in 50 MiB.");
       let url = urls.get(pin.sha256);
       if (!url) {
@@ -310,6 +324,7 @@ export function mediaAssets(deps: Dependencies) {
       return limited(async () => {
         const pin = asset(file);
         if (!pathOk(path) || link.test(path)) throw new Error("Expected a relative media path.");
+        await recheck(pin);
         const at = savePath(path);
         if (at.length > 1024 || !at.startsWith("media/") || /^media\/(?:inputs\/|fal-)/i.test(at)) {
           throw new Error("Choose a new output path under media/.");
@@ -318,7 +333,16 @@ export function mediaAssets(deps: Dependencies) {
         const checked = typeFor(bytes, pin.mime, at);
         if ("refused" in checked || checked.type !== pin.mime) throw new Error("Choose a matching media extension.");
         signal.throwIfAborted();
-        if ("held" in await saveOnce(work, at, bytes)) throw new Error("Media path is already in use.");
+        const recovering = deps.recoveringSave?.path === at && deps.recoveringSave.ref === file.ref;
+        if (!recovering) {
+          if (await work.stat(at)) throw new Error("Media path is already in use.");
+          await deps.beforeSave?.({ path: at, ref: file.ref });
+        }
+        signal.throwIfAborted();
+        if ("held" in await saveOnce(work, at, bytes)) {
+          if (!recovering) throw new Error("Media path is already in use.");
+          await read(at, pin.bytes, pin.sha256);
+        }
         return { run_id: deps.runId, path: at, mime: pin.mime, bytes: pin.bytes };
       });
     },
