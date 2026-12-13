@@ -39,10 +39,12 @@ test("Parallel is asked after as source_policy.after_date; a server afterDate se
   assert.equal("source_policy" in parallelSearchBody({ objective: "news", queries: ["q"], n: 5 }).advanced_settings, false, "no after, no source policy");
 });
 
-test("keyed Firecrawl is asked after as tbs's custom date range (M/D/YYYY), in place of a server tbs setting for that call", () => {
+test("keyed Firecrawl is asked after as tbs's custom date range (M/D/YYYY), narrowing a server tbs setting for that call", () => {
+  const now = Date.parse("2026-12-13T15:00:00.000Z");
   assert.equal(firecrawlSearchBody("q", 4, {}, "2026-12-11").tbs, "cdr:1,cd_min:12/11/2026");
   assert.equal(firecrawlSearchBody("q", 4, {}, "2026-03-05").tbs, "cdr:1,cd_min:3/5/2026", "no leading zeros");
-  assert.equal(firecrawlSearchBody("q", 4, { tbs: "qdr:w" }, "2026-12-11").tbs, "cdr:1,cd_min:12/11/2026", "the call's date replaces the server's tbs");
+  assert.equal(firecrawlSearchBody("q", 4, { tbs: "qdr:w" }, "2026-12-11", now).tbs, "cdr:1,cd_min:12/11/2026", "a call's date inside the server's week narrows it");
+  assert.equal(firecrawlSearchBody("q", 4, { tbs: "qdr:w" }, "2026-11-01", now).tbs, "qdr:w", "a call's date before the server's week leaves it as it is");
   assert.equal(firecrawlSearchBody("q", 4, { tbs: "qdr:w" }).tbs, "qdr:w", "no after: the server's tbs");
   assert.deepEqual(firecrawlSearchBody("q", 4), { query: "q", limit: 4 }, "neither: no tbs");
 });
@@ -67,7 +69,7 @@ test("Web.search sends a call's after to Parallel and keeps it on the answer", a
 
 test("Web.search sends a call's after to keyed Firecrawl and keyed Exa in each one's form", async (t) => {
   const fc = await keyedServer(t, () => ok({ success: true, data: { web: [{ url: "https://fc.example/1", title: "One", description: "d" }] }, creditsUsed: 2 }));
-  const fw = web.createWeb({ order: { search: ["firecrawl"], fetch: [] }, keys: { firecrawl: "fc-after-canary" }, endpoints: { firecrawl: fc.url }, settings: { firecrawl: { tbs: "qdr:m" } } });
+  const fw = web.createWeb({ order: { search: ["firecrawl"], fetch: [] }, keys: { firecrawl: "fc-after-canary" }, endpoints: { firecrawl: fc.url }, settings: { firecrawl: { tbs: "qdr:m" } }, now: () => Date.parse("2026-12-13T15:00:00.000Z") });
   await fw.search({ objective: "news", queries: ["a", "b"], after: "2026-12-11" });
   assert.deepEqual(fc.got.map((one) => one.body.tbs), ["cdr:1,cd_min:12/11/2026", "cdr:1,cd_min:12/11/2026"], "each query's request");
   const exa = await keyedServer(t, () => exaResults([{ id: "https://exa.example/1", url: "https://exa.example/1", title: "One", publishedDate: `${today()}T08:00:00.000Z`, highlights: ["h"] }]));
