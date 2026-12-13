@@ -19,6 +19,7 @@ const { fauxComputers } = await import("../dist/faux-computers.js");
 const { ApiError } = await import("../dist/errors.js");
 const { registryHere } = await import("../dist/workspace/index.js");
 const { imageKey, keepStartedImage, pinImage } = await import("../dist/image-builds.js");
+const { workspaceHeldProviders, unavailableHere } = await import("../dist/workspace-held-providers.js");
 const { inWorkspace, workspaceNow } = await import("../dist/workspace-scope.js");
 
 /** An owner's tag as volume-owner.ts makes it, spelled out here: it is stable across servers, so a change to it fails here. */
@@ -380,7 +381,7 @@ function fakeRoutes({ script = {}, kind = "desktop", ready = ["faux-desktop", "f
   const runOver = async (runId) => (runs.has(runId) ? ["completed", "failed", "cancelled"].includes(readOf(runId, runs.get(runId), false).status) : undefined);
   const deps = (timing) => ({ providers, ready: async () => ({ ok: true }), table, now, timing, walks, deleteVolume, runOwner: async (runId) => runs.get(runId)?.owner, runOver, ...NO_RUNNER_FACTS, ...(intervals ? { intervals } : {}) });
   const route = (name, request = {}, timing = { pollMs: 5, startMs: 1_000 }) => heldComputersRoute(name, call, deps(timing), { query: new URLSearchParams(), ...request });
-  return { calls, bodies, keys, runs, walks, call, route, computerCalls };
+  return { calls, bodies, keys, runs, walks, call, route, computerCalls, deps };
 }
 
 const STARTING = { status: "queued", computer: { held: { state: "starting" } } };
@@ -1049,6 +1050,38 @@ async function threeWay(byPlace, timing, fail, key) {
   plan.forEach((provider, i) => (script[provider] = byPlace[i]));
   return { routes, first, plan };
 }
+
+// A restarted server keeps the store and the plan on its runs, but parses the workspace policy anew.
+function restarted(routes, policy) {
+  const allowed = workspaceHeldProviders(policy);
+  const ready = async ({ kind, provider }) => allowed(kind, provider) ? { ok: true } : { refused: unavailableHere(kind) };
+  const deps = { ...routes.deps({ pollMs: 5, startMs: 1_000 }), ready };
+  return (name, request) => heldComputersRoute(name, routes.call, deps, { query: new URLSearchParams(), ...request });
+}
+
+test("workspace fallback after restart refuses a saved plan with no remaining allowed provider before POST /runs", () => inWorkspace("ws-a", async () => {
+  const { routes, first, plan } = await threeWay([[FAILED], [UP], [UP]]);
+  const route = restarted(routes, `sandbox:${plan[0]}`);
+  await assert.rejects(route("getHeldComputer", { id: first }), refusedWith("computer_unavailable"));
+  assert.deepEqual(routes.calls.filter((call) => call === "POST /runs"), ["POST /runs"]);
+  assert.deepEqual(routes.bodies.map((body) => body.definition.computer.provider), [plan[0]]);
+}));
+
+test("workspace fallback after restart skips a removed provider on replay and keeps the new computer readable and releasable", () => inWorkspace("ws-a", async () => {
+  const key = "workspace-start";
+  const { routes, first, plan } = await threeWay([[FAILED], [UP], [UP]], undefined, undefined, key);
+  const route = restarted(routes, `sandbox:${plan[2]}`);
+  const retry = await route("startHeldComputer", { body: { kind: "sandbox", wait: false }, key });
+  assert.deepEqual([retry.status, retry.body.provider], [202, plan[2]]);
+  assert.deepEqual(routes.bodies.map((body) => body.definition.computer.provider), [plan[0], plan[2]]);
+  const closed = restarted(routes, "");
+  const read = await closed("getHeldComputer", { id: first });
+  assert.deepEqual([read.status, read.body.id, read.body.provider], [200, attemptId(first, 1), plan[2]]);
+  assert.deepEqual(read.body.tried.map((one) => one.provider), [plan[0], plan[2]]);
+  assert.equal((await closed("releaseHeldComputer", { id: first })).body.released, true);
+  assert.ok(routes.runs.get(read.body.id).cancelled);
+  assert.equal(routes.bodies.length, 2);
+}));
 
 test("DELETE of a start during its fallback lets the attempt on go, not only the first, and stops the walk: no later provider is tried", async () => {
   const timing = { pollMs: 5, startMs: 1_000 };
