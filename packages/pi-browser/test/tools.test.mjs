@@ -1969,3 +1969,29 @@ for (const retryable of [false, true]) {
     assert.deepEqual(marks, [["told", "earlier", "script"], ["finished", "script"]]);
   });
 }
+
+for (const tool of ["snapshot", "browser_read"]) {
+  for (const retryable of [false, true]) {
+    test(`a withheld ${tool} keeps the repeat hold and refused cut until a visible look (retryable ${retryable})`, async () => {
+      const { createRepeatGuard } = await import("../dist/core/guard.js");
+      const guard = createRepeatGuard();
+      const code = "return 1";
+      const key = sha(JSON.stringify(code));
+      guard.hold("run", key);
+      const tools = pageTools({ guards: new Map([[1, guard]]) });
+      const cut = { callId: "prior", url: START, refused: true, told: true, codeSha: key };
+      const settled = [];
+      const driver = { url: async () => START, page: async () => ARTICLE, snapshot: async () => ARTICLE.text };
+      const port = { session: async () => ({ driver, record: {}, cuts: [cut] }), settle: async id => settled.push(id) };
+      const call = { callId: "look", conversationId: 1, redact: (s) => s, evidence: { file: async () => null } };
+      const hidden = await tools[tool]({}, port, { ...call, guardRead: async () => ({ withheld: "Page withheld.", retryable }) });
+      assert.match(hidden.content[0].text, /Page withheld/);
+      assert.equal(guard.held("run", key), true);
+      assert.deepEqual(settled, []);
+      const visible = await tools[tool]({}, port, { ...call, guardRead: async () => ({ show: body => body }) });
+      assert.match(visible.content[0].text, /Acme/);
+      assert.equal(guard.held("run", key), false);
+      assert.deepEqual(settled, ["prior"]);
+    });
+  }
+}
