@@ -1,5 +1,5 @@
 // The tools an agentic run gets by default, beside the ones its definition names: each tool the catalog marks `byDefault`
-// (tools.ts: the browser), decided once, at the run's start (runs-over-store.ts startRun), and kept in its launch. Every
+// (tools.ts: web_fetch, web_search and the browser), decided once, at the run's start (runs-over-store.ts startRun), and kept in its launch. Every
 // reader after that (the plane resolved at the start, the claim's run spec on pi and on each CLI harness, the gate, the
 // plane browser's keys, the run-end sweep and GET /runs/{id}/browser) takes the run's tools from runTools, never from
 // the definition alone, so they cannot drift. Nothing is written back into a stored definition: an existing agent gets the

@@ -2790,9 +2790,16 @@ agent_not_runnable`, with `details.unbound` and `details.missing`).
 `bash` and the background tools run only in a box: a runner agent, and a workflow, get no shell on this machine (see [Safety](#safety)). In a
 sandbox place `read`, `write` and `edit` run in the box too.
 
-**The browser is on by default.** Every agentic run gets `browser` whether its definition names it or not, existing
-agents included, at their next run: nothing is written into a saved definition. `GET /capabilities` marks it
-`by_default: true`. The run's start decides it once and keeps it in the run's launch: the run gets the browser where an
+**The web and the browser are on by default.** Every agentic run gets `web_search`, `web_fetch` and `browser` whether
+its definition names them or not, on every harness (pi, codex, claude-agent), existing agents included, at their next
+run: nothing is written into a saved definition. `GET /capabilities` marks each `by_default: true`. They are the
+server's own web tools, on the providers Settings → Tools picks for them, never a catalog's. A paid search or page read
+books on the run's ledger and is held to its cap as a named grant's is, and a run that never reads the web spends
+nothing on it. Each is decided as the browser is, below, and turned off the same way, with its own name
+(`"tool_settings": {"web_search": {"permission": "deny"}}`); one the run can't be given (a provider picked `off`, or
+picked with no key) is left out, its run's launch keeping why.
+
+The browser, like them, is decided once at the run's start and kept in its launch: the run gets the browser where an
 agent that named it would run it here (the server holds a browser key, the agent's place takes it, its harness binds it),
 and starts without it otherwise, its record saying why (`GET /runs/{run_id}/browser` answers `off` with that `reason`),
 never refused for a tool its agent did not ask for. A session opens at the browser's first call, so a run that never
