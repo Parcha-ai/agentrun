@@ -1,35 +1,229 @@
-# @parcha/agentrun-dsl
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/readme/dsl-machine-dark.svg" />
+  <img width="100%" alt="AgentRun Workflow DSL. A call feeds a map, three judges answer in parallel, code filters the results and pick selects one." src="../../docs/assets/readme/dsl-machine-light.svg" />
+</picture>
 
-Typed workflows that your agent writes. It drafts a workflow, checks it, dry-runs it for free, then runs it; `@parcha/agentrun-dsl/graph` turns the workflow into its graph. The core provides the v2 workflow types, validator, interpreter, events, schema, and an offline CLI. Supply agent, judgment, and effect functions only when a workflow needs them.
+**A model writes the plan once. AgentRun runs it step by step. Jev makes the judgment calls.**
 
-Beta, on npm under the `latest` dist-tag (`npm view @parcha/agentrun-dsl dist-tags`). Requires Node 24.22.3+; TypeScript consumers require TypeScript 5.4+.
+An agent loop can spend tokens deciding the next step on every ticket. The DSL saves the steps as typed JSON **nodes**. Jev can answer “Is this urgent?” while code applies your routing rules.
+
+AgentRun checks schemas and data paths **before the first tool call**. Dry-run the plan for free with synthetic answers. Save run events as a durable trace to inspect each decision, then rerun the workflow on fresh input.
+
+[Docs](https://agentrun.ai/docs) · [Playground](https://console.agentrun.ai/#/playground) · [17 nodes](#all-17-node-kinds) · [Durable runs](#durable-runs) · [API](#public-api)
+
+## Try it in 60 seconds
+
+**Node.js 24.22.3+** · No API key. Once npm fetches the package, the demo runs offline with scripted judgments.
 
 ```sh
-npm install @parcha/agentrun-dsl@latest
 npx @parcha/agentrun-dsl@latest demo
 ```
 
-For the JavaScript API, save this as `demo.mjs` and run `node demo.mjs`:
+A ticket asks for a refund on a duplicate charge. The trace ends with a confidence check and a routing decision.
 
-```js
-import { runTriageDemo } from '@parcha/agentrun-dsl/demo';
-const { result } = await runTriageDemo('billing');
-console.log(result.output); // { queue: 'billing', priority: 'normal' }
+```text
+  check-confidence · escalate.evaluated
+  choose-queue · node.start
+  choose-queue · code.patch
+  choose-queue · node.end
+
+Status: complete
+{
+  "queue": "billing",
+  "priority": "normal"
+}
 ```
 
-The demo runs real control flow with scripted judgments. `ambiguous` escalates. No model SDK or API key is required by the core. The optional `@parcha/agentrun-jev` adapter adds live judgments; your host supplies agent steps through `runNode`.
+### Run it with no key
 
-## From a draft to a run
+What if the ticket could go either way? Run the same workflow on both inputs. Install the [npm package](https://www.npmjs.com/package/@parcha/agentrun-dsl) from the `latest` tag (currently a beta). TypeScript consumers need TypeScript 5.4+.
 
-A workflow is a JSON document of typed nodes: each node that asks a model names the JSON Schema its answer must match, and the workflow names the schemas of its input and output. An agent writes the document. This package checks it, tries it without a model, and runs it.
+```sh
+npm install @parcha/agentrun-dsl@latest
+```
 
-1. **Draft.** In your own host, `authorWorkflow` gives your agent the packaged author contract and keeps the candidate and its feedback without running it.
-2. **Check.** `validateWorkflow(workflow)` checks the structure, the schemas, the state paths between nodes and the predicates, with no model call. A refused workflow lists its `issues`: each names the node or schema at fault with a JSON Pointer `path`, and the rule it breaks with a `code`, so the agent repairs that node and checks again. `inspectWorkflow` shows the tree and the tools and adapters it needs, without running any code.
-3. **Dry-run, for free.** `dryRunWorkflow(workflow)` runs the whole workflow on synthetic values made from its schemas, with no model, Jev or tool call. Its `status` is `passed` when every check ran, `failed` with the `problems`, or `not_run` when a check could not run, with the reasons in `skipped`. A `not_run` dry run proves nothing.
-4. **Run.** `runWorkflow(workflow, input, deps)` runs it with your agent, judgment and effect functions, and returns an output that matches the output schema, or an escalation. `deps` is the object of adapters your application supplies (`runNode`, `runJudge`, `runEffect`); [Integrate with your application](https://github.com/Parcha-ai/agentrun/blob/main/docs/host-integration.md) says what each one owes the engine.
-5. **Watch every node.** `workflowGraph(workflow)` from `@parcha/agentrun-dsl/graph` lists every node and edge from the JSON alone, and `nodeStatus` marks each node `done`, `working`, `failed` or `not-run` from what a durable run kept, and `escalated` where the run's terminal result says it stopped. The AgentRun console draws the same graph for a workflow run, with each node's state as the run goes.
+Save this as `demo.mjs`.
 
-The same checks from a shell, in the project where you installed the package, on one of the author skill's examples that ships with it (an agent extracts the change in each release note, then summarizes the migration):
+```js
+import { runTriageDemo } from '@parcha/agentrun-dsl/demo'
+
+for (const scenario of ['billing', 'ambiguous']) {
+  const { result } = await runTriageDemo(scenario)
+  const outcome = result.status === 'complete'
+    ? result.output.queue
+    : result.escalation.kind
+  console.log(scenario, result.status, outcome)
+}
+```
+
+```sh
+node demo.mjs
+```
+
+```text
+billing complete billing
+ambiguous escalated human_review
+```
+
+Below 0.7 confidence in the category, `check-confidence` stops the run for a person. The second ticket never reaches `choose-queue`.
+
+## Five nodes, one bug report
+
+> “Crop is broken.”<br>
+> “Could you add more fonts?”<br>
+> “Undo crop crashes the editor on a second click.”
+
+Two bugs, one feature request. Which bug can you reproduce? Follow the [workflow in the illustration](docs/feedback.json). Its `chain` runs `call` → `map` → `code` → `pick`. The `judge` runs **inside** the map.
+
+### 1. `call` reads the reports
+
+Your application runs `feedback_list`. AgentRun checks the result against the `Page` schema. The field `as` gives that result a name in the run’s state, so the next node can read `page.reports`.
+
+```json
+{
+  "node": "call", "label": "read-reports",
+  "via": "tool", "tool": "feedback_list",
+  "args": {}, "deadline_s": 10,
+  "out": "Page", "as": "page"
+}
+```
+
+### 2. `map` gives each report its own judge
+
+Up to three reports can be in flight at once. Each copy of the body sees its own `item`. The map collects each `verdict` into `checks` in input order, even if the answers arrive out of order.
+
+```json
+{ "node": "map", "label": "check-each",
+  "itemsPath": "page.reports", "as": "checks",
+  "resultPath": "verdict", "maxConcurrency": 3,
+  "body": { "node": "judge", "label": "is-bug",
+    "state": { "report": "{item}" },
+    "out": "Question", "as": "verdict" } }
+```
+
+### 3. `judge` asks one typed question
+
+Here’s that body up close. The `Question` schema declares a boolean called `bug`. Its description asks “Does the report describe a bug?” With the [Jev adapter](../jev/README.md), Jev returns a probability. AgentRun turns a value of 0.5 or higher into `true`.
+
+```json
+{
+  "node": "judge", "label": "is-bug",
+  "state": { "report": "{item}" },
+  "out": "Question", "as": "verdict"
+}
+```
+
+### 4. `code` keeps the two bugs
+
+The scripted answers give us `true`, `false`, `true`. The position of each answer tells us which report to keep. A JavaScript filter drops the font request.
+
+```json
+{
+  "node": "code", "label": "keep-bugs",
+  "as": "bugs",
+  "code": "s => s.page.reports.filter((_, i) => s.checks[i].bug)"
+}
+```
+
+### 5. `pick` chooses an existing report
+
+The judge chooses between the two remaining items. AgentRun looks up the selected item in `bugs`. The workflow’s `output.path` is `best.item`, so you get the **original words**.
+
+```json
+{
+  "node": "pick", "label": "clearest",
+  "itemsPath": "bugs", "as": "best",
+  "describe": "{item}",
+  "instructions": "Which report is easiest to reproduce?"
+}
+```
+
+> **Undo crop crashes the editor on a second click.**
+
+<details>
+<summary><strong>Run these five nodes offline with a local tool and scripted decisions</strong></summary>
+
+Save [the workflow JSON](docs/feedback.json) as `feedback.json` beside `demo.mjs`. Review the JavaScript in the `code` node before running it. Save this as `feedback.mjs`.
+
+```js
+import { runWorkflow } from '@parcha/agentrun-dsl'
+import workflow from './feedback.json' with { type: 'json' }
+
+const reports = [
+  'Crop is broken.',
+  'Could you add more fonts?',
+  'Undo crop crashes the editor on a second click.'
+]
+
+const result = await runWorkflow(workflow, {}, {
+  async runEffect() { return { reports } },
+  async runJudge({ kind, state }) {
+    if (kind === 'pick') {
+      return { answers: { pick: {
+        type: 'choice', choice: 'item_1',
+        probabilities: { item_0: 0.1, item_1: 0.9 }, confidence: 0.9
+      } } }
+    }
+    const probability = [0.93, 0.05, 0.99][reports.indexOf(state.report)]
+    return { answers: { bug: { type: 'noul', noul: probability } } }
+  }
+})
+
+console.log(result.state.checks.map(check => check.bug))
+console.log(result.output)
+```
+
+```sh
+node feedback.mjs
+```
+
+```text
+[ true, false, true ]
+Undo crop crashes the editor on a second click.
+```
+
+The example assumes at least one report survives. For a batch that might have no bugs, put an `escalate` node with an `empty` predicate on `bugs` before `pick`.
+
+</details>
+
+## All 17 node kinds
+
+These names come from [`WORKFLOW_NODE_KINDS`](src/vocabulary.ts) in `@parcha/agentrun-dsl/vocabulary`. See the [language reference](skills/author/references/language.md) for each field and [Jev decisions](skills/author/references/jev-decisions.md) for question design.
+
+| Node | What it does |
+| --- | --- |
+| `chain` | Run steps in order. |
+| `code` | Transform state with a synchronous JavaScript function. |
+| `agent` | Gather evidence with the tools your host allows. |
+| `decide` | Ask an agent to decide from the evidence in state. |
+| `extract` | Copy facts from the input into a typed record. |
+| `report` | Write the final report as Markdown. |
+| `artifact` | Produce a file or prose deliverable. |
+| `map` | Run a body per item and collect results in order. |
+| `parallel` | Run branches from the same state and merge distinct keys. |
+| `loop` | Repeat a body until a predicate holds or the iteration limit is reached. |
+| `escalate` | Stop for review when a condition holds. |
+| `call` | Ask the host to run a tool, executor or shell command. |
+| `workflow` | Run a child workflow with its own input, state and schemas. |
+| `judge` | Turn typed questions into booleans, choices or scores. |
+| `pick` | Select one item from a list, optionally allowing no selection. |
+| `sift` | Judge items in batches and keep those that pass. |
+| `route` | Choose a branch by a stored value or a judgment. |
+
+## Draft, check, dry-run, run
+
+1. **Draft.** `authorWorkflow` gives your model the [author contract](../../docs/authoring.md#one-author-contract) and keeps the proposed workflow and feedback. It leaves execution to you.
+2. **Check.** `inspectWorkflow` shows the tree and required adapters without executing code. `validateWorkflow` checks structure, schemas, paths and predicates. Each issue has a JSON Pointer `path` and a rule `code` so the author can fix the offending node.
+3. **Dry-run.** `dryRunWorkflow` uses synthetic answers without contacting a model or tool. Look for `passed`. A `failed` result lists `problems`. With `not_run`, read `skipped` to see what went untested.
+4. **Run.** `runWorkflow(workflow, input, deps)` uses [your adapters](../../docs/host-integration.md) and returns a schema-checked output or an escalation. Execution and verification errors throw.
+5. **Follow the run.** Have your host persist events from `deps.onEvent` to keep a trace. In `@parcha/agentrun-dsl/graph`, `workflowGraph(workflow)` builds the graph from JSON and `nodeStatus` shows progress from durable run data.
+
+**Review the code before using `--trusted`.** Workflow JavaScript can run during validation, dry runs and execution. The CLI runs it in your process without a sandbox.
+
+<details>
+<summary><strong>Inspect, validate and dry-run a packaged workflow</strong></summary>
+
+After the npm install above, copy the release notes example. It extracts each change and summarizes the migration. The first command after copying the file only reads its structure.
 
 ```sh
 cp node_modules/@parcha/agentrun-dsl/skills/author/examples/review-release-notes.json workflow.json
@@ -38,11 +232,97 @@ npx @parcha/agentrun-dsl@latest validate workflow.json --trusted
 npx @parcha/agentrun-dsl@latest dry-run workflow.json --trusted
 ```
 
-Its dry run is `passed`: every node ran on synthetic values, with no model call. The demo's workflow (`npx @parcha/agentrun-dsl@latest example demo.json`) comes back `not_run` instead: its confidence check escalates on a synthetic answer, so the queue choice after it is not exercised, and `skipped` says so. `dry-run --strict` exits 3 on `not_run`, for a script that must stop there; a failure exits 1.
+The dry run exercises every node with synthetic data.
 
-### Run it with no key
+```json
+{
+  "ok": true,
+  "status": "passed"
+}
+```
 
-`runWorkflow` calls back into your application for every model step. To see a run end to end with no key and no network, give it a `runNode` that returns a fixed record. Save this as `run.mjs` next to `node_modules` and run `node run.mjs`:
+The demo has a different outcome. `npx @parcha/agentrun-dsl@latest example demo.json` saves its workflow, refusing to overwrite a file. A synthetic answer triggers the confidence gate and skips queue selection.
+
+```sh
+npx @parcha/agentrun-dsl@latest dry-run demo.json --trusted --strict
+```
+
+```json
+{
+  "ok": true,
+  "status": "not_run",
+  "skipped": [
+    "escalated:human_review@triage on synthetic values"
+  ]
+}
+```
+
+A `not_run` result exits 0 by default and 3 with `--strict`. A failed check exits 1. Both `validate` and `dry-run` accept an optional input JSON file after the workflow filename. Without it, `dry-run` generates input from the schema or starts with `{}` if there is no input schema. Use `inspect` or `demo` with `--json` for machine-readable output.
+
+</details>
+
+<details>
+<summary><strong>Use the CLI to run a deterministic workflow</strong></summary>
+
+The `agentrun-dsl` CLI provides `demo`, `example`, `inspect`, `validate`, `dry-run` and `run`. The last command supplies no adapters. Use it for a self-contained workflow such as this sum. Save it as `total.json`.
+
+```json
+{
+  "v": 2,
+  "name": "total",
+  "schemas": {
+    "Input": { "type": "object", "properties": { "items": { "type": "array", "items": { "type": "number" } } }, "required": ["items"] },
+    "Output": { "type": "object", "properties": { "total": { "type": "number" } }, "required": ["total"] }
+  },
+  "input": { "schemaId": "Input" },
+  "output": { "schemaId": "Output" },
+  "root": { "node": "code", "label": "sum", "code": "(s) => ({ total: s.items.reduce((a, b) => a + b, 0) })" }
+}
+```
+
+Save this as `total.input.json`.
+
+```json
+{ "items": [1, 2, 3] }
+```
+
+```sh
+npx @parcha/agentrun-dsl@latest run total.json total.input.json --trusted
+```
+
+The status is `complete`. The output includes the input and the new field.
+
+```text
+  "output": {
+    "items": [
+      1,
+      2,
+      3
+    ],
+    "total": 6
+  }
+```
+
+For the packaged examples, use `runWorkflow` in JavaScript. `review-release-notes.json` needs `runNode`, `evidence-gate.json` needs `runJudge`, and `read-file.json` and `read-source-decision.json` need `runEffect`. The last one also needs `runJudge`. A missing adapter raises an error naming it and the node.
+
+</details>
+
+[Build a workflow](../../docs/authoring.md) · [Connect your application](../../docs/host-integration.md) · [Browse examples](../../docs/examples.md) · [Open the Playground](https://console.agentrun.ai/#/playground)
+
+## Connect your own tools and models
+
+Your application controls permissions, budgets, file delivery, idempotency and activation. A workflow can ask for a tool. Only the host can grant it. The core needs no model SDK or API key.
+
+The three adapters in `WorkflowDeps` connect the interpreter to your application.
+
+- **`runNode`** handles `agent`, `decide`, `extract` and `report`. Forward `kind`, `label`, `system`, `user`, `schema`, `tools` and `signal` to your agent. Return a record that satisfies the schema.
+- **`runJudge`** handles `judge`, `pick`, `sift`, judged `route` nodes and `ask` predicates. Read `label`, `kind`, `state` and `questions`. Return an object containing `answers`.
+- **`runEffect`** handles `call`. Use `node`, `input`, `attempt`, `idempotencyKey` and `signal`. Return the tool result.
+
+<details>
+<summary><strong>Run the release notes example with no key</strong></summary>
+
+Save this as `run.mjs` in the project where you installed the package. The host supplies a fixed answer for each model step. AgentRun still checks both schemas.
 
 ```js
 import { readFileSync } from 'node:fs';
@@ -65,50 +345,29 @@ const deps = {
 };
 
 const result = await runWorkflow(workflow, input, deps);
-console.log(result.status, result.output);
+console.log(result.status, result.output.summary);
 ```
-
-It prints `complete` and a report with the two changes. Each answer is checked against the node's schema: a `runNode` that returns `{}` makes the run throw `submission does not satisfy schema "Change"`. A node whose adapter you did not supply fails with a message that names the node and the adapter (`extract node "extract-change" requires runNode`). The three adapters take different parameters, listed in `WorkflowDeps`: `runNode` (agent, decide, extract and report nodes) receives `kind`, `label`, `system`, `user`, `schema`, `tools` and `signal`, which a real host forwards to its agent; `runJudge` (judge, pick, sift, route and ask) receives `label`, `kind`, `state` and `questions`, and returns an object with the `answers`; `runEffect` (call nodes) receives `node`, `input`, `attempt`, `idempotencyKey` and `signal`, and returns the tool's result.
-
-The `run` command of the CLI supplies no adapters, so it runs only a workflow that needs none, such as one made of `code` nodes. Save this as `total.json`:
-
-```json
-{
-  "v": 2,
-  "name": "total",
-  "schemas": {
-    "Input": { "type": "object", "properties": { "items": { "type": "array", "items": { "type": "number" } } }, "required": ["items"] },
-    "Output": { "type": "object", "properties": { "total": { "type": "number" } }, "required": ["total"] }
-  },
-  "input": { "schemaId": "Input" },
-  "output": { "schemaId": "Output" },
-  "root": { "node": "code", "label": "sum", "code": "(s) => ({ total: s.items.reduce((a, b) => a + b, 0) })" }
-}
-```
-
-Save its input as `total.input.json`:
-
-```json
-{ "items": [1, 2, 3] }
-```
-
-Then run it:
 
 ```sh
-npx @parcha/agentrun-dsl@latest run total.json total.input.json --trusted
+node run.mjs
 ```
 
-It prints `"status": "complete"` and an output with `"total": 6`. The shipped examples each need an adapter, so `run` stops on them naming it: `review-release-notes.json` needs `runNode`, `evidence-gate.json` needs `runJudge`, and `read-file.json` and `read-source-decision.json` need `runEffect` (the latter also `runJudge`). Run those with `runWorkflow` and your own adapters.
+```text
+complete 2 breaking changes.
+```
 
-The `agentrun-dsl` CLI provides `demo`, `example`, `inspect`, `validate`, `dry-run`, and deterministic `run`. `inspect workflow.json [--json]` displays structure without executing code. Validation/run require `--trusted` because workflow JavaScript can execute, including during validation. This package is not an isolation boundary.
+Return `{}` from the first step and the run throws `submission does not satisfy schema "Change"`. Omit the adapter and it throws `extract node "extract-change" requires runNode`.
 
-`runWorkflow(workflow, input, deps)` returns a complete schema-validated output or an escalation; its TypeScript output type is `unknown`. `defineWorkflow` binds Standard JSON Schema contracts, including supported Zod schemas, to a frozen v2 document; `runTypedWorkflow` infers those input/output types and delegates to the same interpreter. Intermediate state paths remain runtime-validated. Execution and verification failures throw. Hosts own tools, file delivery, idempotency and activation, and choose where a run's journal lives; the package ships the recovery driver (see Durable runs below). A durable run's store keeps each effect's arguments as given, so redact secrets before they reach an effect.
-
-Raw JSON schemas retain `unknown` boundary types. Zod transforms, refinements, defaults and coercion are rejected rather than silently dropped. The core does not depend on Zod at runtime. Other Standard JSON Schema providers must faithfully represent their contracts. Typed execution accepts the original `defineWorkflow` result; copied or deserialized documents use `runWorkflow`.
+</details>
 
 ### A judge on any model
 
-`runJudge` is a plain function: it receives the node's `questions` and returns `answers`, so any model can stand behind it. This one answers every question with a fixed probability, so it runs with no key; replace its body with a call to your model that returns a probability for each question. Save this as `judge.mjs` next to `node_modules` and run `node judge.mjs`:
+Use [`@parcha/agentrun-jev`](../jev/README.md) for live judgments through TypeSafe’s Jev service. To use another model, implement `runJudge` or adapt a [decision provider](../../docs/host-integration.md) with `judgeFromProvider`.
+
+<details>
+<summary><strong>Test a confidence gate with a fixed probability</strong></summary>
+
+Save this as `judge.mjs`. The example asks a yes/no question. Each `noul` value is the probability of a yes.
 
 ```js
 import { readFileSync } from 'node:fs';
@@ -127,11 +386,28 @@ const result = await runWorkflow(workflow, input, { runJudge });
 console.log(result.status, result.output?.accepted);
 ```
 
-It prints `complete true`: the workflow's own code gate accepts a yes-probability of 0.90 or more. Set `noul` to `0.5` and it prints `escalated undefined` instead. The Jev adapter, `@parcha/agentrun-jev`, is this same function backed by TypeSafe's judgment service.
+```sh
+node judge.mjs
+```
+
+```text
+complete true
+```
+
+The workflow’s code accepts a probability of at least 0.90. Change `0.95` to `0.5` and it prints `escalated undefined`.
+
+</details>
 
 ### Durable runs
 
-`@parcha/agentrun-dsl/recovery` journals a run so a process that dies can continue it. `openRecovery(store, workflow, { key })` opens the run's journal (`fileStore(directory)` keeps it in a directory, `memoryStore()` in memory) and `withRecovery(driver, deps)` wraps your adapters. A run opened again with the same key answers each committed step from the journal and runs only the rest; a tool call that was in flight when the process died has an unknown outcome and is refused, not repeated, unless your `reconcile` option settles it. The same journal opened for a completed run runs nothing. Save this as `durable.mjs` and run it three times: `CRASH=1 node durable.mjs` (the process exits before the last step commits), then `node durable.mjs` (it runs one model step, the one that did not commit), then `node durable.mjs` again (zero steps):
+Use `@parcha/agentrun-dsl/recovery` to resume a run after a process exits. `openRecovery(store, workflow, { key })` opens a journal. `withRecovery(driver, deps)` wraps the adapters. Choose `fileStore(directory)` for disk or `memoryStore()` for memory.
+
+Reopen the same key with the same workflow and input. Committed steps come from the journal. A completed run invokes no adapters. An in-flight tool call has an unknown outcome after a crash, so the driver refuses to repeat it unless your `reconcile` option settles it. The journal keeps effect arguments as supplied. Redact secrets before passing them to an effect.
+
+<details>
+<summary><strong>Stop before the last step commits, then resume twice</strong></summary>
+
+Save this as `durable.mjs` in a fresh project with the package installed.
 
 ```js
 import { readFileSync } from 'node:fs';
@@ -159,68 +435,231 @@ try {
 } finally { await driver.close(); }
 ```
 
-The first run exits with code 1 and leaves `run-journal/`; the second prints `complete model steps run this time: 1`; the third prints `complete model steps run this time: 0`. Delete `run-journal/` to start over. The key names the run, so use one per run; the journal is bound to the workflow and input it was opened with, and a change to either is refused. Hosts keep the store, the key and the decision to resume: see [Integrate with your application](https://github.com/Parcha-ai/agentrun/blob/main/docs/host-integration.md#recovery-and-versions).
+Run `CRASH=1 node durable.mjs` in a POSIX shell. It intentionally exits 1 and leaves a `run-journal/` directory. Run the next two commands separately.
+
+```sh
+node durable.mjs
+node durable.mjs
+```
+
+```text
+complete model steps run this time: 1
+complete model steps run this time: 0
+```
+
+The journal rejects a change to the workflow or input. To rerun the workflow on fresh input, use a new key. Your host chooses where to store the journal and when to resume. See [Recovery and versions](../../docs/host-integration.md#recovery-and-versions).
+
+</details>
 
 ## Public API
 
-The package root exports a deliberate API. The beta retains agent, structured-output, report, artifact, effect, child-workflow and focused-evaluation paths. Hosts supply their adapters and policy; a workflow cannot grant itself tool permissions.
+Import the core from `@parcha/agentrun-dsl`. The [package entry point](src/index.ts) lists every export. Choose a group to see the functions and types.
 
-| Group | Exports and purpose |
+<details>
+<summary><strong>Typed authoring</strong></summary>
+
+`defineWorkflow`, `runTypedWorkflow`, `WorkflowSchemaConversionError`. `StandardJSONSchema`, `AuthoringSchema`, `TypedWorkflow`, `WorkflowInput`, `WorkflowOutput`, `TypedWorkflowRunResult`.
+
+</details>
+
+<details>
+<summary><strong>Structural inspection</strong></summary>
+
+`inspectWorkflow`, `formatWorkflowTree`. `WorkflowInspection`, `WorkflowInspectionNode`. Reads structure and capability requirements without semantic validation or code probes.
+
+</details>
+
+<details>
+<summary><strong>Run and inspect</strong></summary>
+
+`runWorkflow`, `validateWorkflow`, `workflowSha256`, `dryRunWorkflow`. Core contracts `Workflow`, `WorkflowNode`, `WorkflowDeps`, `WorkflowRunResult`, `ValidationIssue` and `ValidationCode` (each validation error's JSON Pointer and rule), plus the named node, predicate, effect, effort and result types.
+
+</details>
+
+<details>
+<summary><strong>Recognize outcomes</strong></summary>
+
+`WorkflowInvalidError`, `WorkflowInputInvalidError`, `WorkflowOutputInvalidError`, `WorkflowVerificationError`, `EffectFailure`, `EffectDeadlineExceededError`, `EffectOutcomeUnknownError`, `EscalationSignal`. A concurrent failure may contain typed outcomes in `AggregateError.errors`. Inspect them before deciding whether an effect is safe to retry.
+
+</details>
+
+<details>
+<summary><strong>Build judgment adapters</strong></summary>
+
+`compileQuestions`, `validateAnswers`, `answersToValue`, `answersSidecar`, `answerConfidence`, `deriveConfidence`, `completeConfidence`, `refusedQuestions`, `SYSTEM_ONE_LIMITS`, `SystemOneError`. `SystemOneQuestion`, `SystemOneAnswer`, `SystemOneResult`, `SystemOneRetryClass`, `CompiledQuestions`, `AnswersSidecar`, `ConfidenceSource`.
+
+</details>
+
+<details>
+<summary><strong>Plug in a decision model</strong></summary>
+
+`judgeFromProvider` (a `DecisionProvider` as `runJudge`), `checkCapabilities`, `DecisionProviderError`. `DecisionProvider`, `DecisionCapabilities`, `DecisionRequest`, `DecisionContext`, `DecisionOutcome`, `DecisionEvidence`, `ProviderAnswer`, `CostBasis`. `@parcha/agentrun-dsl/testing` has `registerDecisionProviderConformance`, a suite covering exact answers, unknown costs, typed errors, cancellation, deadlines, key handling, capability limits and refusals. Jev's provider is `jevProvider` in `@parcha/agentrun-jev`. Parallel's is in `@parcha/agentrun-decisions`.
+
+</details>
+
+<details>
+<summary><strong>Integrate a host</strong></summary>
+
+`runWorkflowSlice`, `assertWorkflowCapabilities`, `desugarWorkflow`, `resolveSchemaForWorkflow`, `stageSchemaForNode`, `submissionSchemaForNode`, `mergeStageDelta`, `REPORT_SCHEMA`, `SHELL_RESULT_SCHEMA`, `getPath`, `predicateMatches`, `deniedGlobalReferences`.
+
+</details>
+
+<details>
+<summary><strong>Author workflows</strong></summary>
+
+`authorContract`, `renderAuthorContract` (text and sha256), `renderAuthorHostAddendum`, `authorWorkflow`, `applyHostOutputTypes`, `authorSkillDirectory`, `loadAuthorReference`, `loadAuthorSkillBundle`. `AuthorHostAddendum`, `AuthorWorkflowOptions`, `AuthoredWorkflow`, `CandidatePolicyOptions`. The package ships one author contract and the `skills/author` skill. A host adds only an addendum. See [the author contract](../../docs/authoring.md#one-author-contract).
+
+</details>
+
+<details>
+<summary><strong>Language vocabulary</strong></summary>
+
+`GENERATIVE_NODE_KINDS`, `JUDGMENT_NODE_KINDS`, `NODE_FIELDS`, `HOST_NODE_FIELDS`, `IGNORED_NODE_FIELDS`, `WORKFLOW_PREDICATES`, `MECHANICAL_PREDICATES`, `PREDICATE_FIELDS`, `FIELD_TYPES`, `EFFORT_LEVELS`, `THINKING_LEVELS`, `MODEL_TIERS`, `AGENT_CONTEXTS`, `CALL_TRANSPORTS`, `CALL_RETRY_CLASSES`, `EFFECT_FAILURE_CODES`, `PROSE_ARTIFACT_TYPES`. `WorkflowNodeKind`, `WorkflowPredicateName`, `FieldType`. The validator and the author contract read these same constants.
+
+</details>
+
+<details>
+<summary><strong>Test without a model</strong></summary>
+
+`synthesizeInstance`, `synthesizeAnswers`, `DryRunOptions`, `DryRunResult`. Synthetic answers test mechanics. Evaluating judgment quality requires real cases. A dry run stops after `maxSteps` synthetic steps (10,000 by default) or at its `signal`, with `skipped` saying so.
+
+</details>
+
+### Contracts and execution
+
+`runWorkflow` returns a schema-validated output with TypeScript type `unknown` on completion, or an escalation. `defineWorkflow` binds Standard JSON Schema contracts, including supported Zod schemas, to a frozen v2 document. `runTypedWorkflow` infers input and output types from the original document and uses the same interpreter. Intermediate state paths are checked at run time. Use `runWorkflow` for copies or deserialized documents.
+
+Raw JSON schemas keep `unknown` boundary types. The core has no runtime Zod dependency. It rejects Zod transforms, refinements, defaults and coercion. Other providers must represent their contracts faithfully.
+
+<details>
+<summary><strong>Code execution, effect failures and retry timing</strong></summary>
+
+The default executor runs `code` in the host process. Shadowing common globals provides no isolation. For untrusted authors, provide `deps.runCode` with appropriate isolation. It receives the node, state and transform context. The interpreter applies the same patch rules and state checks without executing the code itself, including validation probes. `dryRunWorkflow` accepts the same option. For separate synchronous validation, pass `{ executeCode: false }` to `validateWorkflow`, as both runners do when given `runCode`. Use `deniedGlobalReferences` for linting only.
+
+`EffectFailure.code` comes from `EFFECT_FAILURE_CODES`. An `effect.failed` event carries that code or `null` for other errors. Another typed error’s own code goes in `error_code`. `retry.on` accepts codes and retry classes.
+
+A host can pass a provider’s parsed Retry-After as `EffectFailure.retryAfterMs`. The delay is the longer of that and `backoff_s` × attempt, capped by the poll window. The event records `retry_after_ms`. The host should bound third-party values because the engine imposes no other ceiling.
+
+</details>
+
+<details>
+<summary><strong>Workflow slices, child workflows and schema helpers</strong></summary>
+
+`runWorkflowSlice` runs selected root steps against supplied state and optional seed data. It returns the slice state without checking the terminal output contract. Use `runWorkflow` to check the full run.
+
+`getPath` reads dot-separated keys and canonical in-bounds array indexes. It returns `undefined` if a segment cannot be resolved. `predicateMatches` evaluates mechanical predicates only. Use `field_equals` with an explicit path for a stored label.
+
+Schema helpers use the owning workflow’s catalog. `stageSchemaForNode` and `submissionSchemaForNode` name the same submission contract. Validate the submission before `mergeStageDelta` stores the declared fields under the node’s output key. Internal traversal, compilation, CSV, reference-file and input-normalization helpers are outside the package-root API.
+
+Child workflows can nest inside maps, loops, routes, parallel branches and other children, and can contain those structures. Each child has isolated input, state and schemas. The parent owns terminal report and artifact delivery. Composed recovery requires a path-aware store. Adapters, events, checkpoint and recovery hooks receive `executionPath`. Host validation and durable cursor limits still apply.
+
+</details>
+
+### Subpaths
+
+Import these entries under `@parcha/agentrun-dsl/`. The graph, edit, vocabulary, pointer-warning and system-one entries can run in a browser.
+
+- `demo` — The support triage workflow and `runTriageDemo`.
+- `schema` — Generated JSON Schema. In ESM use `import schema from '@parcha/agentrun-dsl/schema' with { type: 'json' }`. Omitting the attribute throws `ERR_IMPORT_ATTRIBUTE_MISSING`. CommonJS uses `require('@parcha/agentrun-dsl/schema')`.
+- `vocabulary` — `WORKFLOW_NODE_KINDS`, `NODE_FIELDS` and the shared enumerations, including `AGENT_CONTEXTS`.
+- `graph`, `edit` — Build, compare and edit workflow graphs in a browser or host.
+- `pointer-warning` — `formatPointerWarning(code, pointer, message)` writes a warning. `parsePointerWarning(text)` returns `{ code, pointer, message }` or `null`.
+- `system-one` — Pure typed-question functions. `compileQuestions(schema)` produces questions or explains why it cannot. `answersToValue(answers, questions)` decodes the answers.
+- `author-references` — `AUTHOR_REFERENCES` and `AuthorReferenceName` for the bundled author skill.
+- `recovery`, `recovery/testing` — Journal drivers, stores and recovery test helpers.
+- `testing` — `registerDecisionProviderConformance` for provider implementations.
+
+<details>
+<summary><strong>Read a graph, find a specific iteration or compare revisions</strong></summary>
+
+`@parcha/agentrun-dsl/graph` has no imports. It works in a static viewer. `workflowGraph(workflow)` returns `{ nodes, edges }` from the JSON alone.
+
+- Each node has a `path`, `kind` and `label`. A call can include `via`. Decision nodes can also carry provider, model, question and image information. Its `path` is the same JSON Pointer used by inspection and validation, such as `/root/steps/1`, `/root/branches/<name>/body`, `/root/body` or `/root/workflow/root`.
+- An edge is `{ from, to, kind }`. Its kind is `next` for a chain or a loop entering its body, `branch` for parallel branches, `route` for route branches, `item` for a map or `child` for a nested workflow.
+
+`nodeStatus(graph, source)` reports `done`, `working`, `failed` or `not-run` from the recovery frame (the frozen snapshot’s `pin`), keyed map item records (`agentrun.items`) or both as `{ pin, items }`. Each iteration counts toward its body. By default the body is done when the map or loop is done. Pass `{ item: "<map path>/items/<index>" }` as a third argument to inspect one item on its own.
+
+At the end, pass `{ pin, items, result }`. For an escalated result, `result.escalation.executionPath` identifies the node and enclosing containers to mark `escalated`. A map or loop on that path has ended, so finished work inside it counts as done. Without the result, only the recorded progress is visible.
+
+`graphNodeOf(graph, executionPath)` returns `{ path, at }`. The `at` list gives each `{ kind: "item", index }` or `{ kind: "iteration", index }` from outermost to innermost. The engine inserts `items/<i>` before a map body and `iterations/<i>` before a loop body. It walks by node kind, so a route branch called `items` remains a branch. An unknown path returns `undefined`.
+
+`graphDiff(prev, next)` matches nodes by `(kind, label)` when unique in both graphs, falling back to path otherwise. Inserting a step can move later steps without changing them.
+
+| Result | Meaning |
 | --- | --- |
-| Typed authoring | `defineWorkflow`, `runTypedWorkflow`, `WorkflowSchemaConversionError`; `StandardJSONSchema`, `AuthoringSchema`, `TypedWorkflow`, `WorkflowInput`, `WorkflowOutput`, `TypedWorkflowRunResult`. |
-| Structural inspection | `inspectWorkflow`, `formatWorkflowTree`; `WorkflowInspection`, `WorkflowInspectionNode`. Reads structure and capability requirements; does not perform semantic validation or run code probes. |
-| Run and inspect | `runWorkflow`, `validateWorkflow`, `workflowSha256`, `dryRunWorkflow`; core contracts `Workflow`, `WorkflowNode`, `WorkflowDeps`, `WorkflowRunResult`, `ValidationIssue` and `ValidationCode` (each validation error's JSON Pointer and rule), plus the named node, predicate, effect, effort and result types. |
-| Recognize outcomes | `WorkflowInvalidError`, `WorkflowInputInvalidError`, `WorkflowOutputInvalidError`, `WorkflowVerificationError`, `EffectFailure`, `EffectDeadlineExceededError`, `EffectOutcomeUnknownError`, `EscalationSignal`. A concurrent failure may contain typed outcomes in `AggregateError.errors`; inspect them before deciding whether an effect is safe to retry. |
-| Build judgment adapters | `compileQuestions`, `validateAnswers`, `answersToValue`, `answersSidecar`, `answerConfidence`, `deriveConfidence`, `completeConfidence`, `refusedQuestions`, `SYSTEM_ONE_LIMITS`, `SystemOneError`; `SystemOneQuestion`, `SystemOneAnswer`, `SystemOneResult`, `SystemOneRetryClass`, `CompiledQuestions`, `AnswersSidecar`, `ConfidenceSource`. |
-| Plug in a decision model | `judgeFromProvider` (a `DecisionProvider` as `runJudge`), `checkCapabilities`, `DecisionProviderError`; `DecisionProvider`, `DecisionCapabilities`, `DecisionRequest`, `DecisionContext`, `DecisionOutcome`, `DecisionEvidence`, `ProviderAnswer`, `CostBasis`. `@parcha/agentrun-dsl/testing` has `registerDecisionProviderConformance`, the suite a provider's own tests register: exact answers, a null cost never read as 0, typed errors, abort and deadline, no key in what it returns or throws, its declared limits refused before sending, a refusal kept as one. Jev's provider is `jevProvider` in `@parcha/agentrun-jev`; Parallel's is in `@parcha/agentrun-decisions`. |
-| Integrate a host | `runWorkflowSlice`, `assertWorkflowCapabilities`, `desugarWorkflow`, `resolveSchemaForWorkflow`, `stageSchemaForNode`, `submissionSchemaForNode`, `mergeStageDelta`, `REPORT_SCHEMA`, `SHELL_RESULT_SCHEMA`, `getPath`, `predicateMatches`, `deniedGlobalReferences`. |
-| Author workflows | `authorContract`, `renderAuthorContract` (text and sha256), `renderAuthorHostAddendum`, `authorWorkflow`, `applyHostOutputTypes`, `authorSkillDirectory`, `loadAuthorReference`, `loadAuthorSkillBundle`; `AuthorHostAddendum`, `AuthorWorkflowOptions`, `AuthoredWorkflow`, `CandidatePolicyOptions`. The one author contract and its packaged skill (`skills/author`); a host adds only an addendum. See [the author contract](../../docs/authoring.md#one-author-contract). |
-| Language vocabulary | `GENERATIVE_NODE_KINDS`, `JUDGMENT_NODE_KINDS`, `NODE_FIELDS`, `IGNORED_NODE_FIELDS`, `WORKFLOW_PREDICATES`, `MECHANICAL_PREDICATES`, `PREDICATE_FIELDS`, `FIELD_TYPES`, `EFFORT_LEVELS`, `THINKING_LEVELS`, `MODEL_TIERS`, `CALL_TRANSPORTS`, `CALL_RETRY_CLASSES`, `EFFECT_FAILURE_CODES`, `PROSE_ARTIFACT_TYPES`; `WorkflowNodeKind`, `WorkflowPredicateName`, `FieldType`. The validator and the author contract read these same constants. |
-| Test without a model | `synthesizeInstance`, `synthesizeAnswers`, `DryRunOptions`, `DryRunResult`. Synthetic answers exercise execution mechanics; they do not establish judgment quality. A dry run stops after `maxSteps` synthetic steps (10,000 by default) or at its `signal`, with `skipped` saying so. |
+| `added`, `removed` | New nodes at their next paths and deleted nodes at their previous paths. |
+| `moved` | The same node at different paths, given as `{ prev, next }`. |
+| `changed` | A different kind or label at a matched path. `{ prev, next, was, now }` gives both paths and both `{ kind, label }` pairs. |
+| `rewritten` | The same kind and label with changed fields, given as `{ prev, next, kind, label }`. |
+| `edges.added`, `edges.removed` | Edges unique to one graph in that graph’s paths. |
 
-A `code` node runs in the host process through the package's own executor, which shadows common globals and is not a sandbox. A host that runs code from an untrusted author supplies `deps.runCode`: the interpreter then hands it each code node with the state and the transform's context, merges what it returns under the same patch rules and state checks, and never executes a code body itself, not even as a validation probe. `dryRunWorkflow` takes the same `runCode` option and honors it the same way. `validateWorkflow` is synchronous and cannot call a host executor: a host that has one validates with `executeCode: false`, as `runWorkflow` and `dryRunWorkflow` do for it. `deniedGlobalReferences` names the globals a code body reaches for (a lint, never a boundary), so such a host can refuse the node before it runs. A failed effect carries a closed `code` from `EFFECT_FAILURE_CODES` on its `EffectFailure` and on every `effect.failed` event (null when the failure is not an `EffectFailure` with a listed code; any other typed error's own code rides as `error_code`), and `retry.on` names codes as well as retry classes. A host that parsed a provider's Retry-After passes it as `retryAfterMs` on the `EffectFailure`: the retry then waits the longer of that and the linear `backoff_s` × attempt, still capped by the poll window, and the attempt's `effect.failed` event carries it as `retry_after_ms`. The engine puts no other ceiling on it, so a host bounds a value it read from a third party.
+The node’s `changeCheck` detects rewrites using eight hex digits of FNV-1a over its canonical JSON fields, excluding children. Use `workflowSha256` for a revision digest.
 
-`runWorkflowSlice` runs selected root steps against supplied state and optional seed data. It returns the slice state without checking the full workflow's terminal output contract. Use `runWorkflow` for a complete run. `getPath` reads dot-separated record keys and canonical in-bounds array indexes, returning `undefined` when a segment cannot be resolved. `predicateMatches` evaluates mechanical predicates only; use `field_equals` with an explicit path for a stored label.
+</details>
 
-The schema helpers resolve the owning workflow's schema catalog; `stageSchemaForNode` and `submissionSchemaForNode` name the same submission contract. `mergeStageDelta` stores declared submission fields under the node's output key; callers must validate the submission first. Internal traversal, compilation, CSV, reference-file and input-normalization helpers are not package-root APIs.
+<details>
+<summary><strong>Edit a document and inspect fields in scope</strong></summary>
 
-`@parcha/agentrun-dsl/graph` imports nothing, so a static viewer bundles it and a reader with no Node runs it. `workflowGraph(workflow)` returns `{ nodes, edges }` for a workflow document, computed from its JSON alone: a node is `{ path, kind, label, via? }` with `path` a JSON Pointer into the document as written (`/root/steps/1`, `/root/branches/<name>/body`, `/root/body` for a map's or a loop's body, `/root/workflow/root` for a child; the pointers `inspectWorkflow` and a validation issue use), and an edge is `{ from, to, kind }` with `kind` one of `next` (a chain's steps in order, a loop into its body), `branch` (a parallel node's branches), `route` (a route's branches), `item` (a map into its body) and `child` (a workflow node into its child's root). `nodeStatus(graph, source)` says, for each node, `done`, `working`, `failed` or `not-run`, read from what the recovery driver kept: its frame (the `pin` of the frozen snapshot), the map items' records (`agentrun.items`, keyed layout), or both as `{ pin, items }`. A run's map item or loop iteration has no node of its own: its instances count toward the body's node, and a node inside a map's or loop's body is done only once the map or loop is. Once the run has ended, pass its terminal result as `{ pin, items, result }`: an escalation (`result.status` `escalated`, with `result.escalation.executionPath` as `runWorkflow` returns it) marks the escalate node that fired and every container on its path `escalated`, since the frame holds no mark for that node, and a map or loop on that path has ended, so what finished inside it is done. Without a result the status is what it was. To read one item's record on its own, pass `{ item: "<map path>/items/<index>" }` as a third argument: that item is then the instance, and its body is done when the item is. `graphNodeOf(graph, executionPath)` names the node an execution path (an event's or a record's) ran at: `{ path, at }`, where `path` is the node's pointer and `at` lists the map items (`{ kind: "item", index }`) and loop iterations (`{ kind: "iteration", index }`) it ran in, outermost first. An execution path is the node's pointer with `items/<i>` before a map's `body` and `iterations/<i>` before a loop's; the path is read by walking the graph by node kind, so a route branch named `items` stays a branch, and a path the graph does not have is `undefined`. `graphDiff(prev, next)` says what changed between two graphs of a workflow, such as two saved revisions of one: `{ added, removed, changed, moved, edges: { added, removed } }`. A node is the same in both when its `(kind, label)` is unique in each graph, so a step inserted before others is one `added` node (its path in `next`) and the steps after it `moved` (`{ prev, next }` paths), never a run of changes; a node whose `(kind, label)` repeats, or is in one graph only, is matched by its path, and the same path with a new kind or label is `changed` (`{ prev, next, was, now }`, `was` and `now` each `{ kind, label }`). `removed` holds nodes of `prev` only, at their paths there; `rewritten` holds matched nodes whose kind and label stayed but whose own fields changed (new instructions, a new budget: `{ prev, next, kind, label }`); `edges.added` and `edges.removed` hold the edges of one graph only, each in its own graph's paths. Each graph node carries a `changeCheck` for this: 8 hex digits, the FNV-1a hash of the node's own fields as canonical JSON, its children left out as the walk leaves them out. It detects a change; it is not an identity, and not a saved revision's sha256. The pi session's text view draws the same graph.
+`@parcha/agentrun-dsl/edit` imports only the graph and vocabulary. Its pure functions take JSON documents and graph paths. Each edit returns `{ doc, moved, added, removed, changed }`. Unchanged subtrees are shared with the input. `moved` maps old paths to new paths and the other lists identify nodes added, removed or changed in their own fields.
 
-`@parcha/agentrun-dsl/edit` edits a workflow document as JSON, one pure function per edit, for a visual editor, a CLI or a server. It imports only the graph and the node vocabulary, so a browser bundles it, and it names a node by its graph path. `insert(doc, parentPath, slot, index, node)`, `remove(doc, path)`, `move(doc, fromPath, toParentPath, slot, index)`, `duplicate(doc, path)`, `wrap(doc, paths, kind)` (in a map, loop, route, parallel or chain), `unwrap(doc, path, branch?)`, `addBranch(doc, path, node, name?)`, `removeBranch(doc, path, branch)`, `renameBranch(doc, path, from, to)`, `setField(doc, path, field, value)`, `rename(doc, path, name)` and `renameKey(doc, path, name, options?)` each return `{ doc, moved, added, removed, changed }`. `doc` is the next document: the input is never mutated, and every subtree the edit did not touch is shared with it, byte for byte. `moved` maps each node whose path changed, old path to new; `added` and `removed` list the nodes only one of the two documents has; `changed` lists the nodes whose own fields changed. A slot is where a child sits under its parent: `steps`, `branches`, `body`, `branches/<name>/body`, `workflow/root`, or `root` under the parent path `""`; `locate(doc, path)` says which one holds a node, and `move` counts its index in the document as given, the drop point between two steps. An edit that would break the document's structure (a report inside a map, a chain with no steps, a parallel with one branch, a node of no known kind or without a required field) throws an `EditError` with a `code` from `EDIT_ERROR_CODES` and the `path` it is about, and writes nothing. Whether each reference is produced and each field filled in is still `validateWorkflow`'s to say: `wrap` gives its new container placeholders the validator flags on it (an empty `itemsPath`, `valuePath` or `until` predicate). `rename` changes a label. When the label is the key the node writes (an agent, decide, extract or code node with no `as`; a code node writes there when its code returns something other than a record), every `{placeholder}` and state path that reads the key in scope follows it, and the code and shell sources that mention it, or one of its `<key>$...` keys, are listed in `mentions`, unchanged. A renamed code node's own code is listed too when it names the key, since a record it returns with that key still writes the old name. `renameKey` renames the key a node writes the same way: its `as` when it has one, any kind's, else its label when that is the key, where it gives the document `rename` gives; `{ field: "failedAs" }` renames a map's `failedAs` instead. No edit gives a label, an `as`, a `failedAs` or a route branch a name `Object.prototype` has (`constructor`, `toString`, `__proto__` and the rest) or `prototype`: `rename`, `renameKey`, `renameBranch` and `setField` refuse one, and `insert` and `addBranch` refuse a node with one anywhere inside it; `validateWorkflow` refuses a document written with one (`NODE_FIELD_INVALID`, saying to rename it). With `{ reservedNames: "warn" }`, the check a run makes of a document already stored (`runWorkflow` and `runWorkflowSlice` make it so), each such name is a warning instead, listed in the result's `reserved` (`{ path, field, name }`): the engine reads every label, key, branch and state path as an own key, so a stored document that has one runs as written, and a read of `constructor` that nothing wrote is unset. No edit gives a label a `/` either, since a run names a child workflow's steps `<child>/<step>` and a label `a/b` beside a child `a`'s step `b` would name two nodes: `rename`, `setField`, `insert` and `addBranch` refuse one, `duplicate` gives a copy of a stored one `_` for each `/` (`read/write` copies as `read_write_2`), and `validateWorkflow` refuses a document written with one, or warns of it under `reservedNames: "warn"` (listed in `reserved` as a `label`). A stored document whose `/` label does name a node twice is still refused where a run needs each name once (frozen recovery's duplicate-label check). `renameBranch` carries the route's `otherwise` and `unsure`, but not a value elsewhere that compares against the old branch name (a `field_equals` on the route's `as`, or the value a route by value reads), which the caller must change. `duplicate` copies code as it is, so a copied code node writes the same record keys as its source: duplicating a code branch of a parallel gives two branches that write one key, which the run refuses. The copy's reads of a copied code node's label follow its fresh label, so when that code returns a record naming the old label, those reads find nothing; `duplicate` lists the copy's code and shell sources that mention a key it renamed in `mentions`, as `rename` does. `editableFields(node)` and `requiredFields(node)` are the schema's fields for a node, as `setField` writes them.
+- **Locate and arrange.** `locate(doc, path)` names the parent and slot. Use `insert(doc, parentPath, slot, index, node)`, `remove(doc, path)`, `move(doc, fromPath, toParentPath, slot, index)` or `duplicate(doc, path)`. Slots are `steps`, `branches`, `body`, `branches/<name>/body`, `workflow/root` or `root` under `""`. A move counts gaps between steps before moving.
+- **Group.** `wrap(doc, paths, kind)` creates a map, loop, route, parallel node or chain. `unwrap(doc, path, branch?)` reverses a grouping. `addBranch(doc, path, node, name?)` and `removeBranch(doc, path, branch)` edit branches.
+- **Edit.** Use `setField(doc, path, field, value)`, `rename(doc, path, name)`, `renameKey(doc, path, name, options?)` and `renameBranch(doc, path, from, to)`. `editableFields(node)` and `requiredFields(node)` list the fields.
+- **Fill in.** `freshName(doc, base)` finds a free name, adding `_2`, `_3` and so on. `placeholderNode(doc, kind)` creates a minimal leaf with `FIELD_PLACEHOLDERS`. `validateWorkflow` flags placeholders such as a missing `itemsPath`, `valuePath` or `until` predicate.
+- **Validate.** An edit that breaks structure throws `EditError` with a `code` from `EDIT_ERROR_CODES` and a `path`. It writes nothing. Run `validateWorkflow` to check references and completeness after editing.
 
-Three more subpaths import no other package and none of Node's builtins, so an editor in a browser bundles them beside `./graph` and `./edit`. `@parcha/agentrun-dsl/vocabulary` is the closed vocabulary the validator admits: `WORKFLOW_NODE_KINDS`, the generative and judgment kinds, `NODE_FIELDS` per kind, and the enumerations a field takes (`EFFORT_LEVELS`, `THINKING_LEVELS`, `MODEL_TIERS`, `CALL_TRANSPORTS`, `AGENT_CONTEXTS`). `@parcha/agentrun-dsl/pointer-warning` is the text format of a warning about one part of a workflow: `formatPointerWarning(code, pointer, message)` writes it and `parsePointerWarning(text)` reads back `{ code, pointer, message }`, or `null` for any other text, so a canvas draws the warning on the node its JSON Pointer names. `@parcha/agentrun-dsl/system-one` holds the System One question and answer types and their pure functions: `compileQuestions(schema)` turns an output schema into the questions a judgment node asks, or lists why it can't, and `answersToValue(answers, questions)` reads the answers back as the node's value.
+**Names and references**
 
-The same module answers what a property panel asks. `setBranchCriteria(doc, path, branch, criteria)` writes or removes (`undefined`) a judged route branch's criteria. `setSchema(doc, id, schema, scope?)` writes or removes a schema of the document, or of the child workflow of the workflow node at `scope`, and refuses to remove one that `schemaUsers(doc, id, scope?)` says is named: it lists the JSON Pointers of the workflow's `input.schemaId` and `output.schemaId`, each node's `out` and `verify.out`, and each `$ref` to `#/definitions/<id>` in another schema. `setWorkflowField(doc, field, value)` writes the document's own `input` or `output` (`{ schemaId }`, and the output's optional `path`), or removes the input (`undefined`); `outputNames(doc)` lists the names that `path` may read, as `namesInScope` lists a node's: the input keys and the keys written outside any map body or child workflow, a terminal's fixed key among them (`report_markdown` for a report or a prose artifact, `artifact` for a file artifact). Like `namesInScope`, it cannot list a key only a code node's returned record writes. `namesInScope(doc, path, field?)` lists the names the node at `path` may read, each `{ name, from }` with `from` the path of the node that writes it, `"input"` or `"engine"` (a map body's `item` and `item_index`), by the scope rules `rename` carries a key along; `field` asks for one field where it sees more (a map's `resultPath`, a loop's `until`, `verify`, a pick's or sift's `describe`, a workflow node's `workflow`). It cannot list a key only a code node's returned record writes, nor the keys of an input whose schema lists no properties. `readsOf(doc, path)` lists each `{placeholder}` and state path the node reads as `{ pointer, name }`, the references `rename` carries, and `openPlaceholderAt(text, offset)` finds the `{` open at a cursor and the name typed after it. `freshName(doc, base)` gives `base` or `<base>_<n>`, free in every scope (a child workflow's with no node yet included), and `placeholderNode(doc, kind)` the smallest node of a kind that holds no nodes, each required field holding its `FIELD_PLACEHOLDERS` value, which the validator flags until it is filled in.
+When a label is the output key, `rename` updates placeholders and state paths in scope. `renameKey` updates the node’s `as` or its implicit output key. Pass `{ field: "failedAs" }` for a map’s failure key. A code node without `as` writes a non-record under its label. A returned record writes its own keys, so changing the label cannot rename them. Duplicating a parallel branch that writes the same record keys will fail at run time.
 
-The separate `@parcha/agentrun-dsl/demo` entrypoint provides the support-triage example. `@parcha/agentrun-dsl/schema` provides the generated workflow JSON Schema, a JSON file: import it with `import schema from '@parcha/agentrun-dsl/schema' with { type: 'json' };` (a plain `import` throws `ERR_IMPORT_ATTRIBUTE_MISSING`), or load it with `require('@parcha/agentrun-dsl/schema')` in CommonJS.
+`rename` and `duplicate` leave code and shell sources intact. Their `mentions` list identifies sources that may use a renamed key, including its engine-owned `$` keys. `renameBranch` carries `otherwise` and `unsure` along. Update any separate comparisons or stored routing values yourself.
 
-Children can contain maps, loops, routes, parallel branches and other children, and appear inside those structures. Their input/state and schema catalogs stay isolated; terminal report/artifact delivery remains parent-owned. New composed structures require path-aware recovery stores when recovery is enabled. `executionPath` is supplied to adapters, events and checkpoint/recovery hooks. Existing host validators and durable-cursor limits remain authoritative.
+Editors refuse `Object.prototype` keys and `prototype` for labels, state keys and branch names. A slash in a label would collide with child step names. `duplicate` replaces those slashes with underscores. Validation reports `NODE_FIELD_INVALID`. Stored documents run with `reservedNames: "warn"` and return `reserved` warnings as `{ path, field, name }`. The engine reads only own keys. An actual duplicate at a point that requires unique names, such as frozen recovery, still fails.
+
+**Schemas and state**
+
+- `setBranchCriteria(doc, path, branch, criteria)` sets criteria on a judged route. Pass `undefined` to remove them.
+- `setSchema(doc, id, schema, scope?)` edits a schema at the root or in the child at `scope`. `schemaUsers(doc, id, scope?)` lists pointers to input and output contracts, `out`, `verify.out` and `$ref` references to `#/definitions/<id>`. Remove references before deleting a schema with `undefined`.
+- `setWorkflowField(doc, field, value)` edits input or output contracts. Set `schemaId` and optionally the output `path`. An `undefined` input removes it.
+- `outputNames(doc)` lists input keys and outputs visible outside map bodies and children, including the terminal keys `report_markdown` and `artifact`. `namesInScope(doc, path, field?)` lists `{ name, from }` with the source pointer, `input` or `engine` for `item` and `item_index`. Scope depends on the field, including `resultPath`, `until`, `verify`, `describe` and `workflow`. Neither helper can infer keys from a code node’s returned record or an input schema without properties.
+- `readsOf(doc, path)` lists placeholders and path reads as `{ pointer, name }`. `openPlaceholderAt(text, offset)` detects an unfinished placeholder at the cursor.
+
+</details>
 
 ## Bounds
 
-These are the current beta's validation rules. The numeric knobs below carry no upper ceiling: the author picks the number, and a host may set its own default, but the validator never caps how high it goes. What remains are lower bounds and structural requirements (a floor a value must sit at or above, a field that must be present), plus the parser's own safety guards, and the System-One question shape (a bounded multiple choice). Hosts may still impose their own budgets as defaults.
+The validator enforces these structural limits and minimums. Authors can raise iteration counts and deadlines without an engine-defined maximum. Hosts can impose their own budgets.
 
 | Setting | Bound |
 | --- | --- |
-| Document traversal | At most 100,000 visited values and 128 levels of object nesting; cycles, accessors and proxies rejected |
-| `loop.maxIters` | Integer >= 1 |
-| `loop.expect_iters` | Integer >= 1, optional (gate prices the loop at this; default the floor) |
-| `verify.maxDrives` | Integer >= 1; default 2 |
-| `call.deadline_s` | Required; a finite number greater than 0 seconds |
-| `call.retry.attempts` | Integer >= 1, including the first attempt |
-| `call.retry.backoff_s` | Finite number >= 0 |
+| Document traversal | At most 100,000 visited values and 128 levels of object nesting. Cycles, accessors and proxies rejected |
+| `loop.maxIters` | Integer ≥ 1 |
+| `loop.expect_iters` | Optional integer ≥ 1. The gate uses this estimate to price the loop and defaults to the minimum. |
+| `verify.maxDrives` | Integer ≥ 1. Default 2 |
+| `call.deadline_s` | Required. A finite number greater than 0 seconds |
+| `call.retry.attempts` | Integer ≥ 1, including the first attempt |
+| `call.retry.backoff_s` | Finite number ≥ 0 |
 | `call.poll.interval_s` | Finite number, at least 0.1 seconds (busy-loop guard) |
 | `call.poll.deadline_s` | Finite number, at least the call deadline |
-| Choice options / route branches | At most 240; `pick.allowNone` reserves one option |
+| Choice options / route branches | At most 240. `pick.allowNone` reserves one option |
 | Score rubric | 2–10 levels, indexed from 0 |
-| Questions per judgment request | Default 256; override with host-owned `WorkflowDeps.maxQuestionsPerRequest` |
-| Judge state bytes per request | No default; host-owned `WorkflowDeps.maxStateBytesPerRequest` (UTF-8 JSON bytes) |
-| Jev context | Selected provider's token limits; an adapter host may configure an additional byte guard |
+| Questions per request | Default 256 |
+| Judge state | No default byte limit |
+| Jev context | Provider token limit and any host byte limit |
 
-The question-count guard applies after collection expansion, including `sift` items multiplied by their questions. It is a host budget guard, not a claim about a provider's service limit. A `sift` over either limit is split, in item order, into requests that each fit, run up to four at a time. Each request carries the sift's `state` and only its own items.
+The host can set `WorkflowDeps.maxQuestionsPerRequest` and `WorkflowDeps.maxStateBytesPerRequest`. The byte limit uses the UTF-8 size of JSON.
 
-`System One` names TypeSafe's typed-question interface used by the judgment types. A `noul` answer is a truth probability from 0 to 1; `answersToValue` turns values at least 0.5 into `true`. Choice and score confidence comes from the adapter response; Noul confidence is `2 × |probability − 0.5|`. Neither is a calibration guarantee. When a provider gives a choice or score its probabilities but no confidence, `completeConfidence` derives one with the formulas TypeSafe documents for Jev (`(p − 1/n) / (1 − 1/n)` for the chosen option; for a score, 1 minus the weighted distance from the most likely level over that of an even spread, floored at 0), and the decision receipt's `confidence_source` says which were derived. An answer `{ "type": "refusal" }` never decodes to a value. The run ends `escalated` for a person (kind `DECISION_REFUSED`, `"decision_refused"`, stage `"decision"`, the decision's label and the workflow state at the node), so the case is kept, not lost to a failed run; the request's receipt is `failed`. A route with an `unsure` branch takes that branch instead (`{ branch: null, taken, unsure: true, refused: true }`). Either way the receipt lists the refused questions in `refused`, and `answersToValue` refuses a refusal (`SystemOneError`, reason `refusal`). A provider's `outcome_unknown` error, a request sent whose outcome was lost, ends the run `escalated` as an interrupted decision (kind `"decision_interrupted"`, stage `"decision"`), booked at the cost the error carries and never asked again.
+The question limit applies **after** collection expansion. For `sift`, multiply the item count by the questions per item. The host sets this budget independently of provider limits. If a sift exceeds either the question or state limit, AgentRun splits it in order and runs up to four requests at once. Each request carries the shared state and just its own items.
+
+### Probabilities and refusals
+
+System One is TypeSafe’s typed-question interface. A `noul` answer is a probability from 0 to 1. `answersToValue` maps probabilities of at least 0.5 to `true`. Noul confidence is `2 × |probability − 0.5|`.
+
+Choice and score confidence normally comes from the adapter. If probabilities arrive without confidence, `completeConfidence` derives the value. For a choice it uses `(p − 1/n) / (1 − 1/n)` for the selected option. For a score it uses one minus the weighted distance from the most likely level divided by the corresponding distance for an even spread, floored at zero. The receipt records the source in `confidence_source`. These values carry no calibration guarantee.
+
+- **Refusal.** `{ "type": "refusal" }` escalates for human review with kind `DECISION_REFUSED` (`decision_refused`), stage `decision`, the label and state. The request receipt is `failed`. A route with an `unsure` branch takes it instead and returns `{ branch: null, taken, unsure: true, refused: true }`. In either case the receipt lists `refused` questions. Calling `answersToValue` on a refusal raises `SystemOneError` with reason `refusal`.
+- **Lost response.** A provider’s `outcome_unknown` means the request went out but its result was lost. The run escalates with kind `decision_interrupted` at stage `decision`. AgentRun records the cost from the error and does not repeat the request.
 
 ## License
 
-Apache-2.0. See the included LICENSE and NOTICE files.
+[Apache-2.0](LICENSE) · [NOTICE](NOTICE)
