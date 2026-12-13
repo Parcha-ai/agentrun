@@ -3091,22 +3091,32 @@ it is Parallel on the server's key, else keyless Firecrawl, or the provider pick
 unavailable for a workflow.
 
 **Page guard.** Set `AGENTRUN_PAGE_GUARD` on the server and on any separate runners. The default `shadow`
-and `warn` both warn the model and log what `gate` would withhold. Each new `web_fetch` page, `browser_read`
-page or text snapshot sends its URL and up to 16,000 characters to TypeSafe when the direct route is available.
-Browser tools use redacted visible text or snapshot text. A changed browser read gets a new check.
+and `warn` both warn the model and log what `gate` would withhold. Each new `web_fetch` page sends its URL and
+first 16,000 characters to TypeSafe when the direct route is available. For `browser_read`, the judge sees the
+redacted title and requested representation, including comments in raw HTML. For `snapshot`, it sees the
+redacted snapshot. Each browser check sends up to four successive windows of at most 16,000 characters each.
+A positive or missing score ends the check. The run shares the verdict for the same URL and checked prefix.
+
+In `gate`, an allowed browser read longer than the checked prefix files and shows only that prefix with a
+truncation notice. The inline result can be shorter than the file. In `shadow` and `warn`, the full body stays
+available. Every shadow browser read logs `page_guard_read` with the form, window count, characters scored
+and delivered before inline clipping, whether gate would truncate, cache status, failure code and latency.
+A cache hit reports the shared verdict's coverage and this read's wait time.
 
 The operator pays for page checks on the server's TypeSafe key (`TYPESAFE_API_KEY`, set or saved).
 Page checks never use a run's gateway key or enter its ledger. The startup log `page_guard_config` and
 `GET /capabilities` field `page_guard` report the mode and configured route. The route is `direct` with the
 key and web Jev enabled, otherwise `unavailable`. This reports configuration without probing TypeSafe.
 Each guard request writes a `page_guard_usage` server log record with the operator's usage and cost when known.
-A gateway-only server logs each unavailable decision and allows the fenced read.
+A gateway-only server logs each unavailable decision.
 
-In `gate`, a score at or above `AGENTRUN_PAGE_GUARD_THRESHOLD` (default 0.75, range 0 through 1) returns
-only a withholding notice and the URL. A withheld browser read files no body. The `page_guard` log records
-`would_withhold` or `withhold` with the host, path, score and character count. An unavailable judge, failure or
-timeout logs `allow` with a reason and leaves the page readable in every active mode. Choose `off` to skip page
-checks. All modes delimit the model's page text as untrusted content, including when Jev is disabled.
+In `gate`, a score at or above `AGENTRUN_PAGE_GUARD_THRESHOLD` (default 0.75, range 0 through 1) withholds
+the page. A browser check with no judge, a failure, timeout or missing score also withholds in `gate` and
+returns a retryable failure. A withheld read files no body and keeps browser notices about prior actions.
+The `page_guard` log records `would_withhold` or `withhold` with the host, path, score and character count
+for a positive verdict. Failed checks log their reason. Fetches in every active mode and browser reads in
+`shadow` or `warn` log `allow` on failure and keep the page readable. Choose `off` to skip page checks.
+All modes delimit the model's page text as untrusted content, including when Jev is disabled.
 
 Where the server holds a TypeSafe key (`TYPESAFE_API_KEY`, set or saved), Jev runs on the web tools by default, and
 run content goes to TypeSafe. Each `web_search` sends TypeSafe its objective and each result's URL, title, snippet and

@@ -39,17 +39,52 @@ export function fence(body: string): { untrusted_start: string; untrusted_end: s
 }
 
 type Read = { status: number; text: string };
+const BROWSER_WINDOWS = 4;
+export type GuardCheck = PageGuard & { browser?: { windows: number; judged: number; error: string } };
+
+/** A window ends before a surrogate pair that would straddle its boundary. */
+export function browserWindows(text: string): string[] {
+  const parts: string[] = [];
+  let from = 0;
+  do {
+    let end = from + GUARD_CHARS;
+    if (end < text.length && /[\uD800-\uDBFF]/.test(text[end - 1]!)) end--;
+    parts.push(text.slice(from, end));
+    from = end;
+  } while (from < text.length && parts.length < BROWSER_WINDOWS);
+  return parts;
+}
+
+function guardError(result: PageGuard): string {
+  const code = result.wall.error?.code ?? "unjudged";
+  return /^[a-z0-9_.-]{1,40}$/i.test(code) ? code : "error";
+}
+
+/** Score the bounded browser prefix in order. A positive or missing score ends the check. */
+export async function guardBrowser(decider: WebDecider | undefined, url: string, parts: string[], options: StepOptions, policy: Policy, log?: WebLog): Promise<GuardCheck> {
+  let windows = 0, judged = 0;
+  let first: PageGuard | undefined;
+  do {
+    const part = parts[windows]!;
+    const result = await guardPage(decider, url, { text: part, status: 0 }, options, policy, log, true);
+    windows++;
+    if (result.injection === "unjudged") return { ...result, browser: { windows, judged, error: guardError(result) } };
+    judged += part.length;
+    if (result.injection.verdict === "injection") return { ...result, browser: { windows, judged, error: "none" } };
+    first ??= result;
+  } while (windows < parts.length);
+  return { ...first, browser: { windows, judged, error: "none" } };
+}
 
 /** Record a positive or missing score once per check. Keep query, credentials, fragment and error text out of the log. */
-export async function guardPage(decider: WebDecider | undefined, url: string, read: Read, options: StepOptions, policy: Policy, log?: WebLog): Promise<PageGuard> {
+export async function guardPage(decider: WebDecider | undefined, url: string, read: Read, options: StepOptions, policy: Policy, log?: WebLog, browser = false): Promise<PageGuard> {
   const result: PageGuard = decider ? await scorePage(decider, url, read, options, policy.threshold)
     : { wall: { verdict: "unjudged", error: { code: "unavailable", message: "No page judge available" } }, injection: "unjudged" };
   const { injection } = result;
   const { mode } = policy;
   const chars = String(Math.min(read.text.length, GUARD_CHARS));
   if (injection === "unjudged") {
-    const code = result.wall.error?.code ?? "unjudged";
-    log?.("page_guard", { mode, chars, action: "allow", error: /^[a-z0-9_.-]{1,40}$/i.test(code) ? code : "error" });
+    log?.("page_guard", { mode, chars, action: browser && mode === "gate" ? "withhold" : "allow", error: guardError(result) });
   } else if (injection.verdict === "injection") {
     const target = URL.parse(url);
     log?.("page_guard", { mode, host: target?.host ?? "", path: target?.pathname ?? "", chars, action: mode === "gate" ? "withhold" : "would_withhold", score: String(injection.score) });

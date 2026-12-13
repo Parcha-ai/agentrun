@@ -213,13 +213,17 @@ console.log(page.answer.found); // [{ offset, relevance, text }, ...], up to 8 c
   warning for a wall or instructions aimed at an AI reader. With `"gate"`, instructions at or above the threshold
   withhold the page even if the wall question is unanswered. A wall alone remains a warning. Use
   `pageGuard: { mode: "gate", threshold: 0.9 }` to override the default threshold of 0.75.
-  Each check sends the page URL, status and first 16,000 characters. Cached parts share the check.
+  Each fetch check sends the page URL, status and first 16,000 characters. Cached parts share the check.
   `log` receives a `page_guard` event for a positive score at the threshold or above, with host, path, score and
   character count. A failed check logs an error code, allows the read and can be retried on the next read.
 
-For browser text, call `await web.guardRead({ url, text }, signal)` before filing a page. Return the
-`withheld` line if present. Otherwise use `show(rendered)` on the final inline text to add the warning and fence.
-The run keeps up to eight browser read fingerprints, keyed by URL and text, separately from fetched pages.
+For browser text, call `await web.guardRead({ url, text, form }, signal)` before filing a page. Pass the
+redacted title and requested content together as `text`. Optional `form` names the representation for logging.
+The check reads up to four windows of 16,000 characters each. Return `withheld` if present. A failed browser
+check in gate mode sets `retryable: true` and withholds the page. Otherwise, when `limit` is present, keep
+only that many characters of `text` for display and filing. Use `show(rendered)` on the final inline text to
+add the warning and fence. Shadow logs sizes, latency and failures as `page_guard_read` on every read.
+The run keeps up to eight browser fingerprints, keyed by URL and checked prefix, separately from fetched pages.
 
 A fetch takes `find` or `part`, never both. If Jev fails or runs out of time, the results come back unsifted, the
 answer's `sift` line says why, and a `find` answers its `fallback` part. `jevWebDecider` sends the pinned model

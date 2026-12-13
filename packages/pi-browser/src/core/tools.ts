@@ -128,6 +128,11 @@ const pause = (ms: number, signal: AbortSignal | undefined) => new Promise<void>
 const text = (value: unknown, isError = false): ToolOutput =>
   ({ content: [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value) }], ...(isError ? { isError: true } : {}) });
 const withNews = (news: string, body: string) => (news ? `${news}\n\n${body}` : body);
+const cutNotice = "\n\n(The page reached the browser read limit. The rest was not read.)";
+const withheldRead = (news: string, delivery: { withheld: string; retryable?: true }) => {
+  const message = withNews(news, delivery.withheld);
+  return delivery.retryable ? text(browserFailure("blocked", message, { retryable: true }), true) : text(message);
+};
 type Lost = { method: string; url: string };
 const LOST = Symbol("lost requests");
 /** An action's error carries the requests its call lost (`lost` is filled by the flush in the `finally` that follows the
@@ -505,8 +510,10 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
       const snapshot = await s.driver.snapshot(args ?? {});
       if (!call.guardRead) return text(withNews(news, snapshot));
       const body = call.redact(snapshot);
-      const delivery = await call.guardRead({ callId: call.callId, url: pageUrl(call, await s.driver.url()), text: body }, call.signal);
-      return text("withheld" in delivery ? delivery.withheld : delivery.show(withNews(news, body)));
+      const delivery = await call.guardRead({ callId: call.callId, url: pageUrl(call, await s.driver.url()), form: "snapshot", text: body }, call.signal);
+      if ("withheld" in delivery) return withheldRead(news, delivery);
+      const shown = delivery.limit === undefined ? body : body.slice(0, delivery.limit) + cutNotice;
+      return text(withNews(news, delivery.show(shown)));
     }),
 
     run: async (args, port, call) => {
@@ -648,18 +655,25 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
           : what === "html" ? { body: page.html, extractor: "raw", ext: "html" }
           : what === "text" ? { body: page.text, extractor: "inner-text", ext: "txt" }
           : { body: what === "url" ? pageUrl(call, page.url) : page.title, ext: "txt" };
-        const body = call.redact(read.body);
-        const [url, title] = [pageUrl(call, page.url), call.redact(page.title)];
-        const delivery = await call.guardRead?.({ callId: call.callId, url, text: call.redact(page.text) }, call.signal);
-        if (delivery && "withheld" in delivery) return text(delivery.withheld);
+        const url = pageUrl(call, page.url);
+        let title = call.redact(page.title);
+        let body = call.redact(read.body);
+        const heading = `title: ${title}\n---\n`;
+        const delivery = await call.guardRead?.({ callId: call.callId, url, form: what, text: heading + body }, call.signal);
+        if (delivery && "withheld" in delivery) return withheldRead(news, delivery);
+        if (delivery?.limit !== undefined) {
+          title = title.slice(0, Math.max(0, delivery.limit - "title: ".length));
+          body = body.slice(0, Math.max(0, delivery.limit - heading.length)) + cutNotice;
+        }
         const { frames, frameText } = await framesOf(page.html, page.url, call.redact);
         const verdict = call.classifyPage ? await call.classifyPage({ url, status: null, contentType: "text/html", text: call.redact(page.text), ...(frames.length ? { frames } : {}), ...(frameText.length ? { frameText } : {}) }).catch((): PageVerdict => ({ wall: "unjudged", injection: null, confidence: null })) : null;
         const wall = wallOf(verdict);
         const facts = { final_url: url, title, ...(read.extractor ? { extractor: read.extractor } : {}), via: "browser", ...(verdict?.guard ? { page_guard: call.redact(verdict.guard) } : {}) };
         const receipt = await file(s, call, { tool: "browser_read", args: { what }, status: wall ? "failed" : "ok", facts, body, ext: read.ext });
-        if (wall) throw new BrowserFailureError({ ...wallFailure(`The browser is on ${url}`, wall, call.redact(page.text)), evidence: receipt.path });
+        if (wall) throw new BrowserFailureError({ ...wallFailure(`The browser is on ${url}`, wall, delivery ? body : call.redact(page.text)), evidence: receipt.path });
         const prefix = `${news ? `${news}\n\n` : ""}url: ${url}\ntitle: ${title}\n${pageNotice(verdict)}evidence: ${receipt.path ?? "(not filed)"}\n---\n`;
-        const shown = call.evidence.inline ? call.evidence.inline(body, { path: receipt.path, bodyLine: receipt.bodyLine, prefix, filed: body }) : defaultInline(body, { path: receipt.path, prefix });
+        let shown = call.evidence.inline ? call.evidence.inline(body, { path: receipt.path, bodyLine: receipt.bodyLine, prefix, filed: body }) : defaultInline(body, { path: receipt.path, prefix });
+        if (delivery?.limit !== undefined && !shown.includes(cutNotice)) shown += cutNotice;
         return { content: [{ type: "text", text: delivery ? delivery.show(shown) : shown }], details: { evidence: receipt.path, sha256: receipt.sha256, url } };
       });
     },

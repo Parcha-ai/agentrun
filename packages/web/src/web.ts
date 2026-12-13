@@ -3,7 +3,7 @@
 import { createHash } from "node:crypto";
 import type { WebDecider } from "./decide/decider.js";
 import { decideFetch, type FetchAnswer } from "./decide/fetch.js";
-import { fence, guardPage, guardPolicy, type GuardSetting, withheldLine, type InjectionVerdict, type PageGuard, type WallVerdict } from "./decide/page-guard.js";
+import { browserWindows, fence, guardBrowser, guardPage, guardPolicy, type GuardCheck, type GuardSetting, withheldLine, type InjectionVerdict, type PageGuard, type WallVerdict } from "./decide/page-guard.js";
 import { decisionPay, type DecisionRecord, heldOnRefusal, type Sift, skipped, type StepOptions } from "./decide/record.js";
 import { type Ranking, siftSearch } from "./decide/search.js";
 import type { Trim } from "./decide/trim.js";
@@ -117,8 +117,9 @@ export type SearchInput = { objective: string; queries?: readonly string[]; n?: 
 export type Web = {
   search(input: SearchInput, options?: SearchOptions): Promise<{ answer: Search & Sift; receipt: Receipt }>;
   fetch(url: unknown, options?: FetchOptions): Promise<{ answer: FetchAnswer; receipt: Receipt }>;
-  /** Apply this run's guard to a browser read before filing it. Fence the final inline rendering after clipping. */
-  guardRead(page: { url: string; text: string }, signal?: AbortSignal): Promise<{ withheld: string } | { show(body: string): string }>;
+  /** Apply this run's guard to a browser read before filing it. A limit caps the characters of text the host may
+   *  file or show. Fence the final inline rendering after clipping. */
+  guardRead(page: { url: string; text: string; form?: string }, signal?: AbortSignal): Promise<{ withheld: string; retryable?: true } | { limit?: number; show(body: string): string }>;
   destinations(): Destinations;
 };
 
@@ -147,8 +148,8 @@ const stoppedGuard = (signal: AbortSignal): PageGuard => ({ wall: { verdict: "un
  *  its own signal stops it, the page then left unjudged for that call (stoppedGuard); the check itself is stopped only
  *  once every call waiting on it has stopped (one waiting with no signal never stops), and a stopped one is joined by
  *  no call after (`stopped`). */
-type SharedGuard = { verdict: Promise<PageGuard>; stopped(): boolean; wait(signal?: AbortSignal): Promise<PageGuard> };
-function sharedGuard(ask: (signal: AbortSignal) => Promise<PageGuard>): SharedGuard {
+type SharedGuard = { verdict: Promise<GuardCheck>; stopped(): boolean; wait(signal?: AbortSignal): Promise<GuardCheck> };
+function sharedGuard(ask: (signal: AbortSignal) => Promise<GuardCheck>): SharedGuard {
   const own = new AbortController();
   let waiting = 0;
   let settled = false;
@@ -281,7 +282,7 @@ export function createWeb(config: WebConfig): Web {
    *  and a page read again is asked about again, as is one whose guard failed. */
   const pageVerdicts = new WeakMap<object, SharedGuard>();
   const browserPages = new Map<string, object>();
-  const guardOf = (decider: WebDecider | undefined, url: string, read: { text: string; status: number }, page: object, step: StepOptions): Promise<PageGuard> => {
+  const guardOf = (decider: WebDecider | undefined, url: string, read: { text: string; status: number; browser?: string[] }, page: object, step: StepOptions): Promise<GuardCheck> => {
     // The identity is shared across URL fragments for fetches and unchanged text for browser reads.
     const known = pageVerdicts.get(page);
     // A check every waiter stopped is not joined, though it is the page's until its verdict settles: ask anew.
@@ -289,9 +290,11 @@ export function createWeb(config: WebConfig): Web {
     // A call already stopped starts no check.
     if (step.signal?.aborted) return Promise.resolve(stoppedGuard(step.signal));
     // The check is the page's, not the caller's: no caller's stop ends it while another call waits on it (sharedGuard).
-    const shared = sharedGuard((signal) => guardPage(decider, url, read, { ...step, signal }, policy, config.log));
+    const shared = sharedGuard((signal) => read.browser
+      ? guardBrowser(decider, url, read.browser, { ...step, signal }, policy, config.log)
+      : guardPage(decider, url, read, { ...step, signal }, policy, config.log));
     pageVerdicts.set(page, shared);
-    void shared.verdict.then((verdict) => verdict.wall.error && pageVerdicts.get(page) === shared && pageVerdicts.delete(page));
+    void shared.verdict.then((verdict) => (verdict.wall.error || (read.browser && verdict.injection === "unjudged")) && pageVerdicts.get(page) === shared && pageVerdicts.delete(page));
     return shared.wait(step.signal);
   };
   /** A receipt's `unsifted`, only in a run with a classifier. */
@@ -370,23 +373,40 @@ export function createWeb(config: WebConfig): Web {
 
   return {
     destinations: () => ({ search: config.order.search.map((id) => destinationOf(id, "search", runBreakers)), fetch: config.order.fetch.map((id) => destinationOf(id, "fetch", fetchBreakers)) }),
-    async guardRead({ url: address, text }, signal) {
+    async guardRead({ url: address, text, form }, signal) {
       // A non-web URL can contain the document itself. Only its scheme can appear in a refusal.
       const parsed = URL.parse(address);
       const url = parsed?.protocol === "https:" || parsed?.protocol === "http:" ? askedUrl(address) : parsed?.protocol ?? "";
-      let verdict: PageGuard | undefined;
+      let verdict: GuardCheck | undefined;
+      let limit: number | undefined;
       if (policy.mode !== "off") {
         // A live browser can show different content at the same URL. Keep only a fingerprint of each read.
-        const key = createHash("sha256").update(url).update("\0").update(text).digest("hex");
+        const started = performance.now();
+        const parts = browserWindows(text);
+        const checked = parts.join("");
+        const key = createHash("sha256").update(url).update("\0").update(checked, "utf16le").digest("hex");
         const page = browserPages.get(key) ?? {};
         browserPages.delete(key);
         browserPages.set(key, page);
         if (browserPages.size > PAGES_HELD) browserPages.delete(browserPages.keys().next().value!);
-        verdict = await guardOf(deciderNow(), url, { text, status: 0 }, page, { signal, ms: config.bounds?.decideMs, pay: decisionPay(pay, new FeeLedger()) });
+        const cached = pageVerdicts.has(page);
+        verdict = await guardOf(deciderNow(), url, { text: checked, status: 0, browser: parts }, page, { signal, ms: config.bounds?.decideMs, pay: decisionPay(pay, new FeeLedger()) });
+        if (policy.mode === "shadow") {
+          config.log?.("page_guard_read", {
+            mode: policy.mode, form: form && ["html", "markdown", "text", "title", "url", "snapshot"].includes(form) ? form : "other",
+            windows: String(verdict.browser?.windows ?? 0), judged_chars: String(verdict.browser?.judged ?? 0),
+            delivered_chars: String(text.length), would_truncate: String(checked.length < text.length), cached: String(cached),
+            error: verdict.browser?.error ?? "aborted", latency_ms: String(Math.round(performance.now() - started)),
+          });
+        }
+        if (policy.mode === "gate" && verdict.injection === "unjudged") {
+          return { withheld: `this page was withheld: the page guard is unavailable. Retry the read. ${url}`, retryable: true };
+        }
+        if (policy.mode === "gate" && checked.length < text.length) limit = checked.length;
         if (verdict.withheld) return { withheld: withheldLine(url) };
       }
       const warning = verdict?.warning;
-      return { show(body) {
+      return { ...(limit === undefined ? {} : { limit }), show(body) {
         const { untrusted_start, untrusted_end } = fence(body);
         return [warning, untrusted_start, body, untrusted_end].filter(Boolean).join("\n");
       } };
