@@ -2330,7 +2330,10 @@ class SqliteStore implements Store, LeaseStore {
         return await db.transaction(async (tx) => {
           // One conditional write: a message reopening the run (reopen) or another cancel that commits first leaves no row
           // that matches, and this writes nothing.
-          const ended = await tx.runCounted(`UPDATE runs SET outcome = 'cancelled', summary = 'cancelled' WHERE id = ? AND ${idleStoppedTurn}`, runId);
+          // Its end is the cancel's, at this commit's time, as a message's reopen clears the stop's and the next end writes
+          // its own: the stop was a wait, not the end. The end's time is its notice's marker too (run.ended), so a stop
+          // cancelled long after it is still told.
+          const ended = await tx.runCounted(`UPDATE runs SET outcome = 'cancelled', summary = 'cancelled', ended_at = ? WHERE id = ? AND ${idleStoppedTurn}`, now(), runId);
           if (ended === 0) return false;
           // The run-change feed (runs_changed) records a move of the state or the runner, and the state stays stopped: the
           // change is written here, so the follower reads the run again and tells its end (run.ended) as any cancel's.
