@@ -85,15 +85,16 @@ test("gate allows documentation at a scripted 0.749, and the threshold is config
   for (const threshold of [-1, 1.1, NaN, "0.75"]) assert.throws(() => run({ mode: "gate", threshold }), /threshold/);
 });
 
-test("a timed out guard allows and logs in every active mode", async () => {
+test("a timed out guard holds only in gate mode and logs the decision", async () => {
   const keepAlive = setTimeout(() => {}, 2000);
   try {
     for (const mode of ["shadow", "warn", "gate"]) {
       const { web, events } = run(mode, 0, DOC, { decider: { id: "slow", guard: () => new Promise(() => {}) }, bounds: { decideMs: 10 } });
       const { answer, receipt } = await web.fetch(PUBLIC);
-      assert.equal(answer.text, DOC);
+      if (mode === "gate") assertHeld(answer, receipt);
+      else assert.equal(answer.text, DOC);
       assert.equal(receipt.wall.error.code, "timeout");
-      assert.deepEqual([events[0].action, events[0].error], ["allow", "timeout"]);
+      assert.deepEqual([events[0].action, events[0].error], [mode === "gate" ? "withhold" : "allow", "timeout"]);
     }
   } finally {
     clearTimeout(keepAlive);
@@ -108,10 +109,39 @@ test("browser delivery never repeats inline document bytes in a URL or logs them
   assert.equal(calls()[0].request.state.page.url, "data:");
 });
 
-test("a judge failure keeps the page, without copying exception text or arbitrary codes to logs", async () => {
+test("a failed gate holds the page without copying exception text or arbitrary codes to logs", async () => {
   const failure = Object.assign(new Error("private message"), { code: "private code" });
   const { web, events } = run("gate", 0, DOC, { decider: { id: "failed", async guard() { throw failure; } } });
-  assert.equal((await web.fetch(PUBLIC)).answer.text, DOC);
+  const { answer, receipt } = await web.fetch(PUBLIC);
+  assertHeld(answer, receipt);
   assert.equal(events[0].error, "error");
   assert.doesNotMatch(JSON.stringify(events), /private/);
 });
+
+function assertHeld(answer, receipt) {
+  assert.equal(answer.ok, false, "a failed judge must never release the page in gate mode");
+  assert.equal(answer.withheld, true);
+  assert.equal(answer.retryable, true);
+  assert.match(webFetchText(answer), /page guard is unavailable.*retry/i);
+  assert.equal(answer.refused, webFetchText(answer));
+  assert.equal(receipt.unsifted, undefined);
+  assert.doesNotMatch(JSON.stringify({ answer, receipt }), /Security guide|Prompt injection|Long/);
+}
+
+for (const fault of ["error", "missing score"]) {
+  test(`gate holds a ranked fetch on ${fault}, then rechecks the cached page on retry`, async () => {
+    let calls = 0;
+    const decider = deciderFrom(scoringProvider().provider, { price: { requestUsd: 0.0002 } });
+    const { web, events } = run("gate", 0, DOC, { decider: { ...decider, async guard() {
+      if (++calls === 1 && fault === "error") throw new Error("unavailable");
+      return { wall: { content: 1 }, injection: calls === 1 ? null : 0.1 };
+    } } });
+    const { answer, receipt } = await web.fetch(PUBLIC, { find: "guide" });
+    assertHeld(answer, receipt);
+    assert.equal(events[0].action, "withhold");
+    const retried = await web.fetch(PUBLIC);
+    assert.equal(retried.receipt.cache, "hit");
+    assert.equal(retried.answer.text, DOC);
+    assert.equal(calls, 2);
+  });
+}

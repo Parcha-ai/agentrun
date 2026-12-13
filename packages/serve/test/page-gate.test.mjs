@@ -96,18 +96,21 @@ test("invalid operator modes and probabilities fail configuration without echoin
   }
 });
 
-test("an unavailable judge allows a fenced fetch but holds a browser gate for retry", async () => {
+test("an unavailable judge holds both fetch and browser gates for retry", async () => {
   const env = run({ TYPESAFE_API_KEY: undefined, AGENTRUN_PAGE_GUARD: "gate" });
   const { answer, events } = await logged(async () => {
     const result = await webFetchTool(env).execute({ url }, {}, {});
     const delivery = await webOf(env).guardRead({ url, text: "Article" });
-    return [result.output[0].text, delivery];
+    return [result, delivery];
   });
-  assert.match(answer[0], /untrusted_start.*Plain notes/);
+  assert.equal(answer[0].details[TOOL_VALUE].ok, false);
+  assert.equal(answer[0].details[TOOL_VALUE].retryable, true);
+  assert.match(answer[0].output[0].text, /page guard is unavailable.*retry/i);
+  assert.doesNotMatch(JSON.stringify(answer[0]), /Plain notes/);
   assert.equal(answer[1].retryable, true);
   assert.match(answer[1].withheld, /page guard.*unavailable/);
   assert.equal(events.length, 2);
-  assert.match(events[0], /action=allow error=unavailable/);
+  assert.match(events[0], /action=withhold error=unavailable/);
   assert.match(events[1], /action=withhold error=unavailable/);
 });
 
