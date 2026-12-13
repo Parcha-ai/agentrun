@@ -55,11 +55,11 @@ test("an incompatible runner keeps operator text unavailable without preventing 
   const { api, store } = await serve(t, { runner: false });
   await api("POST", "/agents", agent("writer"));
   const register = (version) => store.runners.put({ runner: "worker", incarnation: "worker", refused: null, slots: 1, version });
-  await register("0.1.0-beta.732");
+  await register("0.1.0-beta.734");
   assert.equal((await api("GET", "/capabilities")).body.features.operator_system, false);
   assert.equal((await api("POST", saved, { input, operator_system: section })).status, 503);
   assert.equal((await api("POST", saved, { input })).status, 202);
-  await register("0.1.0-beta.734");
+  await register(presence.OPERATOR_SYSTEM_FLOOR);
   assert.equal((await api("GET", "/capabilities")).body.features.operator_system, true);
   assert.equal((await api("POST", saved, { input, operator_system: section })).status, 202);
 });
