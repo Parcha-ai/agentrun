@@ -219,7 +219,9 @@ test("scouts share work only in one workspace on one server and clear a failed l
     hold.reject(new Error("lookup refused"));
     await rejected;
   }
-  assert.equal(await inWorkspace(workspace, a.scout), "east");
+  const retry = inWorkspace(workspace, a.scout);
+  assert.notEqual(retry, pending);
+  assert.equal(await retry, "east");
 });
 
 test("the suggestion handlers preserve the name, signal, response status and body", async (t) => {
