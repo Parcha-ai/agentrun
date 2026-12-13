@@ -246,7 +246,7 @@ import { getMcpServer, listMcpServers } from "./mcp-store.js";
 import { privateHostsRoute, saveServerOwn } from "./mcp-private-hosts.js";
 import { secretGrantsRoute } from "./onepassword/grants.js";
 import { metaToolOf } from "./mcp-meta.js";
-import { expandMcpGrants, type McpPin, mcpPinOf } from "./mcp-gateway.js";
+import { carriedTools, expandMcpGrants, type McpPin, mcpPinOf } from "./mcp-gateway.js";
 import { LOOPBACK, MCP_SETTINGS_PAGE, signInCookie, startedHere } from "./mcp-oauth.js";
 import { type EnvWebhook, WEBHOOK_EVENTS, WEBHOOK_FILE, Webhooks } from "./webhooks.js";
 import { SLACK_EVENTS, SlackPosts } from "./slack.js";
@@ -4171,7 +4171,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const bound = (server: string) => {
       const kept = carried.get(server);
       // A carried server's tools are checked as pinned, a meta tool marked at its URL then or now (as runnable does).
-      if (kept) return kept.tools.map((tool) => { const now = metaOf(server, workspace); const meta = metaToolOf(kept.url, tool.name) ?? (now ? metaToolOf(now.url, tool.name) : undefined); return meta ? { ...tool, grantable: false as const, reason: meta.reason } : tool; });
+      if (kept) return carriedTools(kept, metaOf(server, workspace)?.url);
       return listings.get(server)?.tools.map((tool) => ({ ...boundTool(tool), ...(tool.grantable === false ? { grantable: false as const, reason: tool.reason! } : {}) }));
     };
     return {
@@ -4183,7 +4183,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         if (!granted.length) return undefined;
         try {
           // A wildcard leaves out a tool the revision's harness would drop or retype, as the save's check does (runnable.ts).
-          return mcpPinOf(granted, { server: (name) => { const kept = carried.get(name); if (kept) return kept; const listing = listings.get(name); return listing && { url: listing.url, tools: listing.tools.map(boundTool), prices: listing.prices, toolkit: listing.toolkit }; } }, retypedBy(revision));
+          // A carried server's wildcard pins from its tools as the check read them: a meta tool of its host now is left out.
+          return mcpPinOf(granted, { server: (name) => { const kept = carried.get(name); if (kept) return { ...kept, tools: carriedTools(kept, metaOf(name, workspace)?.url) }; const listing = listings.get(name); return listing && { url: listing.url, tools: listing.tools.map(boundTool), prices: listing.prices, toolkit: listing.toolkit }; } }, retypedBy(revision));
         } catch (error) {
           throw invalid([{ field: "definition.tools", reason: "not_an_option", message: (error as Error).message }]);
         }

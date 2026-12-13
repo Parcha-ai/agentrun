@@ -185,6 +185,16 @@ export function mcpUngrantable(url: string, tool: McpTool & { readonly grantable
   return declared ? `it declares a header it cannot send: ${declared}` : undefined;
 }
 
+/** A server carried from an earlier pin (`kept`), its tools as that pin holds them, a meta tool marked (`grantable: false`)
+ *  at the URL it was pinned on or at the server's URL now (`now`): a server moved to a meta host since keeps no meta tool,
+ *  though it could not be listed. What a save checks a carried server's grants on and pins a wildcard of it from. */
+export function carriedTools(kept: McpPin[string], now: string | undefined): (McpTool & { readonly grantable?: false; readonly reason?: string })[] {
+  return kept.tools.map((tool) => {
+    const meta = metaToolOf(kept.url, tool.name) ?? (now ? metaToolOf(now, tool.name) : undefined);
+    return meta ? { ...tool, grantable: false as const, reason: meta.reason } : tool;
+  });
+}
+
 /** The pin of a revision granted `names`: each MCP tool among them, as its server lists it (the save's listing), and for
  *  a server's wildcard (`mcp:<server>/*`) every tool it lists that a grant can carry (mcpUngrantable: a name outside the
  *  grammar, a meta tool, a header it cannot send, a malformed resource operation are left out), each tool once. Keyed by
