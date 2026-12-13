@@ -21,10 +21,10 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import { type Conversation, type ConversationId, type ConversationRetryPolicy, type ConversationStreamOptions, createRegistry, type EntryId, type EntryRecord, Harness, LiveDoc, ROOT_CONVERSATION_ID, type Tx } from "@earendil-works/pi-durable";
 import { type AdapterFacts, type AdapterSession, type AgentAdapter, type BeforeRequest, billedToPlan, CUT_AT_HOLD, type HostTool, type ModelBooking, modelPortFor, type NestedCalls, type NoteRequest, type OwnCalls, ratedRecords, type Refusal, RUNNER_RECORDS, type SessionRecord, type SessionSpec, sessionSpendOf, turnCostOf } from "@parcha/agentrun-kernel";
 import type { KernelHooks, ToolCall } from "./conformance/subject.js";
-import { allowancesNowOf, type AnswerData, type ApprovalPrice, ASK_PERSON_WAITING, type AskData, type BudgetData, type CallEndData, type CallStartData, type CallStatus, capNowOf, ceilingNowOf, endedAnswer, type EndData, keyNowOf, KINDS, MESSAGE_SENT_AGAIN, type MessageData, type RaiseData, type ToolCalls, type TurnStop, toolCalls, withdrawnAnswers } from "./journal-kinds.js";
+import { allowancesNowOf, type AnswerData, type ApprovalPrice, type AskData, type BudgetData, type CallEndData, type CallStartData, type CallStatus, capNowOf, ceilingNowOf, endedAnswer, type EndData, keyNowOf, KINDS, MESSAGE_SENT_AGAIN, type MessageData, type RaiseData, type ToolCalls, type TurnStop, toolCalls, withdrawnAnswers } from "./journal-kinds.js";
 import { nextContinuation, pendingContinuation, joinedAnswers, OUTPUT_CONTINUE, OUTPUT_CONTINUE_WORDS } from "./output-continuation.js";
 import { piShaped, turnEndedOnAsk } from "../store-reads/journal.js";
-import { createPersonWait, type PersonWait } from "./loop/person-wait.js";
+import { createPersonWait, type PersonWait, turnCut } from "./loop/person-wait.js";
 import { CAP_REFUSED, CAP_WRAPUP, COMPUTER_NOTE, PAID_CALL_REFUSED, endsTurn, type EntryLike, HOST_PHASE, MESSAGE_ORIGIN, type MessageOrigin, originMatcher, originOf, REQUEST_ENDED, REQUEST_STARTED, RUN_RESUMED } from "../timeline/index.js";
 import { raiseFollowUpId, windDownOf } from "../run-view.js";
 import { computerStartRefused } from "../run-failure.js";
@@ -34,6 +34,7 @@ import { learningCeilingOf, learningOverCapOf } from "../learning-work.js";
 import { connectedLaterWords } from "../mcp-probe.js";
 import { type GenAiTracing, type RunTrace, serveVersion } from "../otel/tracer.js";
 import { requestModel, type SpecTrace } from "../otel/genai.js";
+import { createApprovalReads } from "./loop/approval-reads.js";
 import { createClaimOpen } from "./loop/claim-open.js";
 import { createClaimPhase } from "./loop/claim-phase.js";
 import { createClaimTurn, firstWorkflowIn, type Placement, type Served, waitForPlacement, workflowAnswer } from "./loop/claim-turn.js";
@@ -84,7 +85,7 @@ import { providerStatus } from "../key-refusal.js";
 import { answerText, reflectRequestId } from "./end-of-run.js";
 import { END_CUT_FIELD } from "./metrics.js";
 import { createSessionIO } from "./loop/session-io.js";
-import { agentEntriesOf, approvalOf, BOOKING_WRITE_MS, CLOSE_MS, END_PATCH_MS, END_SIBLINGS_MS, END_PATCH_UNKNOWN, endRepairMs, REAL_TIMER, type BoundTimer, readAgain, STOP_SETTLE_MS, commandRequest, cutOf, cutWords, DEFAULT_RESTART_LIMIT, entriesOf, findData, Gate, heldReporter, INPUT_REQUEST, Interrupted, KernelFault, lastAnswerText, Parked, quiet, restartLimited, saidNothing, cutBlank, writesEntry, writesSubmission } from "./loop.js";
+import { agentEntriesOf, approvalOf, BOOKING_WRITE_MS, CLOSE_MS, END_PATCH_MS, END_SIBLINGS_MS, END_PATCH_UNKNOWN, endRepairMs, REAL_TIMER, type BoundTimer, readAgain, settleRace, STOP_SETTLE_MS, commandRequest, cutOf, cutWords, DEFAULT_RESTART_LIMIT, entriesOf, findData, Gate, heldReporter, INPUT_REQUEST, Interrupted, KernelFault, lastAnswerText, Parked, quiet, restartLimited, saidNothing, cutBlank, writesEntry, writesSubmission } from "./loop.js";
 import { outputMiss, outputRetryWords } from "../answer-json.js";
 import type { PiRun, PiSessionIO, PreIntentAnswer, PreIntentCall } from "./adapters/pi.js";
 import { HAND_BACK } from "./hand-back.js";
@@ -391,9 +392,6 @@ export interface HostLifecycle {
   readonly personWait?: readonly ((harness: Harness, callId: string, since: number) => Promise<PersonWait | undefined>)[];
 }
 
-/** What a CLI's request held at a cut turn (TurnCut) is refused with: the turn ended at the person's question. */
-const TURN_CUT_AT_QUESTION = "the turn ended at its question to the person";
-
 /** What a learning child's request after its deadline (LoopDeps.pastDeadline) is refused with, once its cancel stopped it. */
 const PAST_LEARNING_DEADLINE = "this learning run reached its deadline: nothing more is sent";
 
@@ -405,53 +403,6 @@ const WAITS_ON: Readonly<Record<ParkCause, string>> = {
   refusal: "a raise of its cap",
   workflow: "a person's approval of a tool call",
 };
-
-/** A CLI's turn cut at a turn-ending host tool's call (ask_person; timeline endsTurn). pi ends its turn on the tool's
- *  control.terminate; a CLI hands the tool's answer to its model and goes on. So once the call's end is on the record
- *  (arm), the CLI's next request of its main model is held, never admitted or booked, and asks for the cut: the CLI has
- *  the answer by then, so the loop stops the turn there and reads it as ended on the question, as pi's is (the run parks
- *  on the person, or waits for them in its claim). While armed, what the model says is not on the record: pi's turn says
- *  nothing after the call either. Another call after it (one answer's several calls) disarms it, and the turn goes on, as
- *  pi's does when not every call of a round ends it. */
-interface TurnCut {
-  /** The turn-ending call `callId` ended on the record: the next main request cuts the turn. */
-  arm(callId: string): void;
-  /** Another call came after it: the turn goes on. */
-  disarm(): void;
-  readonly armed: boolean;
-  /** A main request while armed: held until the cut is done, then refused (TURN_CUT_AT_QUESTION). Asks for the cut. */
-  hold(): Promise<never>;
-  /** Resolves once a held request asks for the cut. */
-  readonly asked: Promise<void>;
-  /** The cut is done, or the turn ended without one: held requests refused, and the cut unarmed for the next turn. */
-  done(): void;
-}
-
-function turnCut(): TurnCut {
-  let armedAt: string | undefined;
-  let ask!: () => void;
-  let asked = new Promise<void>((resolve) => (ask = resolve));
-  const held: ((error: Error) => void)[] = [];
-  return {
-    arm: (callId) => void (armedAt = callId),
-    disarm: () => void (armedAt = undefined),
-    get armed() {
-      return armedAt !== undefined;
-    },
-    hold() {
-      ask();
-      return new Promise<never>((_, reject) => held.push(reject));
-    },
-    get asked() {
-      return asked;
-    },
-    done() {
-      armedAt = undefined;
-      for (const reject of held.splice(0)) reject(new Error(TURN_CUT_AT_QUESTION));
-      asked = new Promise<void>((resolve) => (ask = resolve));
-    },
-  };
-}
 
 /** A HostLifecycle and the ToolHost members that fill it: what a spec's ToolHost takes, and hands the loop. */
 export function hostLifecycle(): HostLifecycle & {
@@ -1199,8 +1150,6 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   let refusals = 0;
   /** The claim's first delivery is done (LoopDeps.delivered): every row the runner read is with the loop. */
   let delivered = false;
-  /** The calls this run's journal had asked about and not answered when the claim first read it (askStands). */
-  let standing: Promise<ReadonlySet<string>> | undefined;
   /** The run is parking at its cap (the early pause, from its commit on): a raise row is left for the next claim. */
   let pausing = false;
   const claimPhase = createClaimPhase({
@@ -1211,6 +1160,14 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     get stopping() { return stopping; },
   });
   const { parking, ready, opened, readyOrOver, over } = claimPhase;
+  const { approvedOf, askStands, waitsFor, inboxAnswer } = createApprovalReads({
+    inbox, readyOrOver,
+    get gate() { return gate; },
+    get harness() { return harness; },
+    get context() { return context; },
+    get delivered() { return deps.delivered; },
+    get parkPending() { return claimPhase.parkPending; },
+  });
   let held: { detach(): void } | undefined;
   /** The run's computer hold's journal side, for the current pass (AdapterRunSpec.computer). */
   let computerNow: JournalHold | undefined;
@@ -1318,8 +1275,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     askParking = true;
     return undefined;
   };
-  const { endWait, waitInClaim } = createPersonWait({
-    options, now, said, parkingOnAsk, takeIdle, turnOfRequest,
+  const { endWait, waitInClaim, parkOnAsk, cutAtQuestion } = createPersonWait({
+    options, now, said, parkingOnAsk, takeIdle, turnOfRequest, parkClaim,
+    get askCut() { return askCut; },
+    get closeParkAdmission() { return closeParkAdmission; },
     get specNow() { return specNow; },
     get session() { return session; },
     get gate() { return gate; },
@@ -3656,8 +3615,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               await harness!.waitForIdle(context).catch(() => {});
               return true as const;
             })();
-            let timer: NodeJS.Timeout | undefined;
-            const settled = await Promise.race([settling, new Promise<false>((resolve) => (timer = setTimeout(() => resolve(false), settleMs)))]);
+            const { race, timer } = settleRace(settling, settleMs);
+            const settled = await race;
             clearTimeout(timer);
             // A cancel ends the same way, in its own words (main's "cancelled") and its own outcome; the bound is the same.
             const stopped = stopEnd(stopReason.cancel);
@@ -4079,7 +4038,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       return "park";
     }
     for (;;) {
-      const row = inbox.find((command) => (command.kind === "approve" || command.kind === "deny") && approvalOf(command) === call.callId);
+      const row = inboxAnswer(call.callId);
       if (row) {
         inbox.splice(inbox.indexOf(row), 1);
         const approved = row.kind === "approve";
@@ -4123,7 +4082,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // Decided only once the claim's stored commands are with the loop (deps.delivered): pi's recovery starts tool tasks while
     // the session opens, before command() can put a person's stored deny into the inbox, and the setting must not win over it.
     await (deps.delivered ?? Promise.resolve());
-    const row = inbox.find((command) => (command.kind === "approve" || command.kind === "deny") && approvalOf(command) === call.callId);
+    const row = inboxAnswer(call.callId);
     if (row?.kind === "deny") return answerOf(call, price, asked);
     const conversation = await harness!.root(context);
     const data: AnswerData = { callId: call.callId, approved: true, decision: "allow", answeredAt: isoNow(), by: "setting" };
@@ -4141,7 +4100,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   async function deniedBySetting(call: PreIntentCall, asked: string): Promise<AnswerData | "park"> {
     // As allowedBySetting: decided only once the claim's stored commands are with the loop.
     await (deps.delivered ?? Promise.resolve());
-    const row = inbox.find((command) => (command.kind === "approve" || command.kind === "deny") && approvalOf(command) === call.callId);
+    const row = inboxAnswer(call.callId);
     if (row?.kind === "deny") return answerOf(call, null, asked);
     const conversation = await harness!.root(context);
     const answeredAt = isoNow();
@@ -4151,43 +4110,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     return data;
   }
 
-  /** Whether a person was asked about this call and has not answered yet (an ask in the journal, no answer): its card is
-   *  theirs, so the call waits for that answer (answerOf) even when its tool's setting reads allow by now, and runs on
-   *  their allow, its rows reading so. Let through on the setting alone, it ran with its ask unanswered, which the run's
-   *  end reads withdrawn: its rows said "Not run: the run ended while it waited" of a call that ran. A deny set since still
-   *  refuses it first. Read from the journal once a claim: an ask written later in the claim parks it, and an answer
-   *  written later is read by answerOf itself. */
   /** The calls of `tool` the run's journal shows now (toolCalls): run to a good end, and every one with a result. Read
    *  over every agent conversation of the run (agentEntriesOf): the root's and each subagent's, so a child's calls count
    *  on the claim after a pause as on the one they ran in. */
   async function ranOf(tool: string | ((name: string, args: unknown) => boolean)): Promise<ToolCalls> {
     return toolCalls(await agentEntriesOf(gate!.journal, context), tool);
-  }
-
-  /** Whether a person approved the call `callId`, as answerOf reads it: its answer in the journal stands; else the
-   *  approve or deny for it among the claim's commands (read once they are all with the loop, deps.delivered), which
-   *  answerOf takes next. */
-  async function approvedOf(callId: string): Promise<boolean> {
-    const conversation = await harness!.root(context);
-    const known = findData<AnswerData>(await entriesOf(gate!.journal, conversation.id, context), KINDS.answer, (data) => data.callId === callId);
-    if (known) return known.approved;
-    await (deps.delivered ?? Promise.resolve());
-    return inbox.find((command) => (command.kind === "approve" || command.kind === "deny") && approvalOf(command) === callId)?.kind === "approve";
-  }
-
-  async function askStands(callId: string): Promise<boolean> {
-    standing ??= (async () => {
-      const conversation = await harness!.root(context);
-      const entries = await entriesOf(gate!.journal, conversation.id, context);
-      const answered = new Set(entries.filter((entry) => entry.kind === KINDS.answer).map((entry) => (entry.data as unknown as AnswerData).callId));
-      return new Set(entries.filter((entry) => entry.kind === KINDS.ask).map((entry) => (entry.data as unknown as AskData).callId).filter((id) => !answered.has(id)));
-    })();
-    // A read that failed (a seal while it ran) is read again by the next call, never kept.
-    const read = standing;
-    return (await read.catch((error: unknown) => {
-      if (standing === read) standing = undefined;
-      throw error;
-    })).has(callId);
   }
 
   /** A call parked from inside its run (a rerun asked again): held unrun until its signal aborts (the pass ends on the
@@ -4197,27 +4124,6 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       if (signal.aborted) return reject(new Error("parked"));
       signal.addEventListener("abort", () => reject(new Error("parked")), { once: true });
     });
-  }
-
-  /** Whether a call of this run waits for the answer `approval` names: asked, and not answered yet. `later` when this
-   *  claim can no longer say: its Harness never opened, or its pass is parking, ending or stopping (the journal sealed,
-   *  closeSession closing the Harness behind the seal). The row is left untaken and the run's next claim checks it, as a
-   *  steer that comes as the run parks is (#2292: the read went through the closed Harness and threw). */
-  async function waitsFor(approval: string | undefined): Promise<boolean | "later"> {
-    if (approval === undefined) return false;
-    await readyOrOver();
-    const [theGate, theHarness] = [gate, harness];
-    if (!theGate || !theHarness || theGate.sealed || claimPhase.parkPending) return "later";
-    try {
-      const conversation = await theHarness.root(context);
-      const entries = await entriesOf(theGate.journal, conversation.id, context);
-      const asked = findData<AskData>(entries, KINDS.ask, (data) => data.callId === approval) !== undefined;
-      return asked && findData<AnswerData>(entries, KINDS.answer, (data) => data.callId === approval) === undefined;
-    } catch (error) {
-      // Sealed while it read: closeSession seals, then closes the Harness the read went through.
-      if (theGate.sealed) return "later";
-      throw error;
-    }
   }
 
   async function reportHeld(session: Harness, conversationId: ConversationId): Promise<void> {
@@ -4238,46 +4144,6 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     if (!observation) return;
     held = observation;
     report(observation.value);
-  }
-
-  /** The run parks on its question to the person (ask_person ended its turn), nothing open for them meanwhile: a
-   *  KINDS.personAsked entry naming that call carries the run patch to "parked" (as the cap park commits its pause on a
-   *  budget entry), so the runner leaves it for the person's message and never claims it again with nothing to answer; the
-   *  reader passes the entry over, and input_required with its question is the view's to read (the same
-   *  endedOnTurnEndingTool rule, over the ask_person call pi wrote). First write wins, so a second claim finding it does
-   *  not write it again. Then the cap park's move: the claim released, nothing more booked. The person's reply arrives as
-   *  the run's next user message and resumes it on the next claim, as on main: the ask_person tool result stays what pi
-   *  wrote, so nothing is re-asked or re-billed. The summary is plain words, never the question. */
-  async function parkOnAsk(on: Harness, conversation: Conversation, theGate: Gate, callId: string): Promise<LoopEnd> {
-    parkingOnAsk();
-    closeParkAdmission(theGate);
-    const parkedAt = theGate.expect(writesEntry(KINDS.personAsked, (entry) => entry.callId === callId), { run: { state: "parked", summary: ASK_PERSON_WAITING } });
-    parkedAt.catch(() => undefined);
-    await on.commit((tx) => tx.appendEntry(conversation.id, { kind: KINDS.personAsked, data: { callId } }), context);
-    await parkedAt;
-    return parkClaim(on, theGate, "answer");
-  }
-
-  /** A CLI's turn cut at its question to the person (TurnCut): its request after the question held, the turn is stopped
-   *  (interrupt), the held request refused once the stop is under way, and the turn the session still reads open settled,
-   *  as a host done with a stopped turn settles it. The turn reads completed, ended on the question, as pi's does. Bounded
-   *  as a stop is: a turn that does not settle in time fails the run in words. */
-  async function cutAtQuestion(theSession: AdapterSession, turn: Promise<unknown>, settleMs: number): Promise<TurnEnd> {
-    const settling = (async () => {
-      const stopped = theSession.interrupt().catch(() => {});
-      askCut.done();
-      await stopped;
-      await turn.catch(() => undefined);
-      if (theSession.state === "open_turn") await theSession.settleOpenTurn();
-      return true as const;
-    })().catch((error: unknown) => {
-      console.warn(`[runner] the turn cut at its question did not settle: ${said(error)}`);
-      return false as const;
-    });
-    let timer: NodeJS.Timeout | undefined;
-    const settled = await Promise.race([settling, new Promise<false>((resolve) => (timer = setTimeout(() => resolve(false), settleMs)))]);
-    clearTimeout(timer);
-    return settled ? { status: "completed" } : { status: "failed", error: `the turn did not stop at its question to the person within ${settleMs / 1000} s` };
   }
 
   const { endOfRunStep, cutRows, keptOnRoot } = lookBackSteps({

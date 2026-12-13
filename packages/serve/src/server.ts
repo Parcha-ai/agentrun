@@ -2,7 +2,7 @@ import { PHONE_IN_USE } from "./computer-capacity.js";
 import { attachRoute, paneAttach, proxyAgentAttach } from "./agent-attach.js";
 import { type AttachCli, CODEX_TUI_FLAG, paneHarnessOf, paneIssues, paneModelRevision } from "./attach-clis.js";
 import { prepareProjectSkillEdit } from "./source-sync/skill-edits.js";
-import { sourceSyncOf } from "./source-sync/types.js";
+import { sourceSyncRoutes } from "./routes/source-sync.js";
 import { sourceService, SOURCE_BODY_BYTES } from "./source-sync/service.js";
 import { destinationPreparation, bindSourceTool } from "./source-sync/destination.js";
 import { forgetSourceAuthority } from "./source-sync/store.js";
@@ -35,7 +35,7 @@ import { connectNative, launchNative, updateNative, verifyConnection } from "./n
 // The /v2 API over the agent store in a data directory: the contract agentrun.v2/0, served on loopback with a bearer
 // token.
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
-import { chmod, mkdir, readFile, realpath, rename, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
 import type { AddressInfo } from "node:net";
@@ -46,7 +46,7 @@ import { scrubberCheckLine } from "./scrubber-check.js";
 import { triggersInWorkspace } from "./trigger-scope.js";
 import { FETCH_GROUP_HEADER, FETCH_GROUP_NAME, fetchGroupOf, fetchGroupRefusal } from "./fetch-group.js";
 import { BROWSER_SENDS_HEADER, BROWSER_SENDS_NAME, BROWSER_SENDS_NOTE_HEADER, BROWSER_SENDS_NOTE_NAME, type BrowserSendLimits, browserSendsOf, browserSendsRefusal } from "./browser-sends.js";
-import { inWorkspace, outOfScope, outsideWorkspace, scopedSettings, scopedSlot, slotPath, WORKSPACE, WORKSPACE_HEADER, WORKSPACE_NAME, WORKSPACE_NO_GITHUB, WORKSPACE_TOKENS_ENV, workspaceNow, workspaceTokensFrom } from "./workspace-scope.js";
+import { inWorkspace, outOfScope, outsideWorkspace, scopedSettings, slotPath, WORKSPACE, WORKSPACE_HEADER, WORKSPACE_NAME, WORKSPACE_NO_GITHUB, WORKSPACE_TOKENS_ENV, workspaceNow, workspaceTokensFrom } from "./workspace-scope.js";
 import { mcpRowKey, mcpRowWorkspace, mcpView, requestNames } from "./mcp-workspace.js";
 import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, RUN_KEYS_ENV } from "./env-switch.js";
 import { holdBrowserNoPerson } from "./browser-no-person.js";
@@ -64,9 +64,8 @@ import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { homedir, hostname, tmpdir } from "node:os";
-import type { Revision, RunOrigin } from "./agent-rows.js";
+import type { Revision } from "./agent-rows.js";
 import { pinFirst as pinFirstOf } from "./mcp-pin-first.js";
-import { agentPackage } from "./agent-package.js";
 import { uuidv7 } from "./ids.js";
 import { type AgentEntry, type AgentLearningView, type InTurn, agentRevision, agentRevisions, agentView, commitAgent, createAgent, definitionOf, editOn, etagOf, getAgent, listAgents, makeRevision, ownedElsewhere, pastVersion, refuseExternal, revisionView, type SaveCheck, type SavePrepare, type SaveStamp, setAgentArchived, setCurrentRevision } from "./agents-store.js";
 import { WORKFLOW_ADAPTERS } from "./runner/workflow-adapters.js";
@@ -138,11 +137,13 @@ import { screenWaitEnded } from "./browser-wait-ended.js";
 import { durationMs, logLine, requestLevel } from "./print.js";
 import { stepMarks, stepNow } from "./step-marks.js";
 import { type RunMoment, type State, type Status } from "./run-view.js";
+import { learningWriteRoutes } from "./routes/learning-writes.js";
 import { agentWriteRoutes } from "./routes/agent-writes.js";
 import { cursorOf, limitOf, nextCursor } from "./routes/pagination.js";
 import { fileRoutes } from "./routes/files.js";
 import { agentReadRoutes } from "./routes/agents.js";
 import { learningReadRoutes } from "./routes/learning-reads.js";
+import { workflowValidation } from "./routes/workflow-validation.js";
 import { runCommandRoutes } from "./routes/run-commands.js";
 import { runListRoutes } from "./routes/run-list.js";
 import { type ReadSources, runReadRoutes } from "./routes/run-read.js";
@@ -152,7 +153,7 @@ import { uploadRoutes } from "./routes/uploads.js";
 import { usageRoute } from "./routes/usage.js";
 import { harnessBehind, keepPresence, messageFieldsKnown, offersRunnersRun, type Presence, refusedEnd, refuseRunToolDeniesWhileEarlierRunner, runnersRefused, runToolDeniesKnown } from "./runner/presence.js";
 import { openRoundsOf } from "./learning-rounds.js";
-import { approve, archiveRun, cancel, idempotencyMismatch, message, MESSAGE_MODES, type MessageMode, modeNotExpected, modeOf, takesAs, prepareLaunch, raiseBudgets, raiseCap, RUN_ID_RESERVATION_STALE_MS, runExists, type StartDeps, type StartedRun, type StartOptions, startRun } from "./runs-over-store.js";
+import { approve, archiveRun, cancel, idempotencyMismatch, message, MESSAGE_MODES, type MessageMode, modeNotExpected, modeOf, takesAs, prepareLaunch, raiseBudgets, raiseCap, runExists, type StartDeps, type StartedRun, type StartOptions, startRun } from "./runs-over-store.js";
 import { capOfBody, ceilingIssues, type KnownProviders, limitsBody, limitsIssues } from "./run-limits.js";
 import { warnSchemaUnread } from "./store-schema-warning.js";
 import { factsOverStore, lookingBackEnd, momentOverStore, summaryOverStore, timelineOverStore, type ViewDeps, viewOverStore, withheldOverStore } from "./store-view.js";
@@ -167,6 +168,7 @@ import { type ServedTimelineDeps, servedTimelineRows } from "./run-timeline-serv
 import { servedRunTrace } from "./run-trace.js";
 import { keptRunUsage, purgedRunUsage, servedRunUsage } from "./run-usage.js";
 import { KeptAnswers } from "./kept-answers.js";
+import { createIdempotency, type Kept, replayed } from "./idempotency.js";
 import { servedRunDiff, servedRunLearning } from "./run-learning-served.js";
 import { agentPointers, cutHanded, handedSecretValues, launchOf, launchValuesOf, WITHHELD_LEARNING, WITHHELD_MESSAGE } from "./handed-values.js";
 import { listRollouts, runRollouts } from "./rollouts.js";
@@ -800,13 +802,6 @@ async function tokenIn(file: string): Promise<{ token: string; made: boolean }> 
 }
 
 
-const sha256Hex = (text: string) => createHash("sha256").update(text).digest("hex");
-/** The header that makes a run create a read of what its Idempotency-Key holds (replayonly/1), as its words name it, and
- *  lower case, as Node keeps request headers. */
-const REPLAY_ONLY_NAME = "AgentRun-Replay-Only";
-const REPLAY_ONLY_HEADER = "agentrun-replay-only";
-/** The settings rows that mark a run create at work under a key (keyAtWork): `<prefix><origin>.<request>`. */
-const KEY_AT_WORK = "idempotency.at_work.";
 const SESSION_S = SESSION_MS / 1000;
 
 /** A route: `name` is its operationId in the OpenAPI document (openapi.ts); `capability`, when this server turns it off;
@@ -3291,26 +3286,20 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // engine), and says how many alone.
   const fingerprintKey = createHmac("sha256", sealKey).update("agentrun-serve idempotency fingerprint").digest();
   const fingerprintOf = (text: string) => createHmac("sha256", fingerprintKey).update(text).digest("hex");
-  type Kept = { fingerprint: string; at: number; answer?: { status: number; body: unknown; headers: Record<string, string> } };
-  /** A kept answer as its replay sends it, by the route its key was used on: a trigger create's (POST /triggers) with its
-   *  source as a read answers it now (shownTrigger); every other route's as it was, a run's input above all. */
-  const replayed = (path: string, body: unknown): unknown => (path === "/triggers" ? shownTrigger(body) : body);
   const keptFile = join(data, IDEMPOTENCY_FILE);
   const kept = JSON.parse(await readFile(keptFile, "utf8").catch(() => "null")) as { entries?: [string, Kept][] } | null;
   const idempotency = new Map<string, Kept>((kept?.entries ?? []).filter(([, v]) => v?.answer && Date.now() - v.at <= IDEMPOTENCY_TTL_S * 1000));
   /** How many entries the file held that the start did not keep (expired, or never answered): the file is written again
    *  without them at the start, so no body an older server kept stays on disk past it. */
   const keptDropped = (kept?.entries?.length ?? 0) - idempotency.size;
-  // A failed save rejects only its own caller: the next save starts from a settled chain and writes every kept key.
-  let saving: Promise<void> = Promise.resolve();
-  const keep = () =>
-    (saving = saving
-      .catch(() => undefined)
-      .then(async () => {
-        const entries = [...idempotency].filter(([, v]) => v.answer);
-        await writeFile(`${keptFile}.partial`, JSON.stringify({ version: 1, entries }), { mode: 0o600 });
-        await rename(`${keptFile}.partial`, keptFile);
-      }));
+  const { keep, forgetKept, idempotent, keyedCreate } = createIdempotency({
+    idempotency, keptFile, fingerprintOf, settings: store.settings,
+    beforeKeep: (path, answer) => options.beforeKeep?.(path, answer),
+    keyAtWorkAt: (step, mark) => options.keyAtWorkAt?.(step, mark),
+    linkOrigin: (req) => linkOrigin(req),
+    runOfOrigin: (origin) => agents.request(() => agents.store.runOfOrigin(origin)),
+    readRun: (runId, req) => viewOverStore(store, runId, viewDepsFor(linkOrigin(req))),
+  });
   const host = options.host ?? DEFAULT_HOST;
   // Open setup (no code) only where no one else reaches the port: a loopback listener (boundLoopback: a name only when
   // every address it resolves to is loopback). Bound to any other address (0.0.0.0 in the image, a LAN address, a name
@@ -3914,30 +3903,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       .then((done) => (done ? log?.(logLine("agent_computer", { agent: agentId, ...("deleted" in done ? { deleted: done.deleted } : { failed: done.failed, level: "error" }) })) : undefined))
       .catch((error: unknown) => log?.(logLine("agent_computer", { agent: agentId, failed: error instanceof Error ? error.message : String(error), level: "error" })));
   };
-  /** The runs and agents a delete forgot the kept answers of (forgetKept), as "run:<id>" or "agent:<id>", with when: kept
-   *  as long as a request under a key could still be at work (IDEMPOTENCY_TTL_S). */
-  const forgotten = new Map<string, number>();
-  /** Whether a kept answer, by its request's path and its body, names run or agent `id`. */
-  const namesForgotten = (kind: "run" | "agent", id: string, path: string, body: unknown): boolean =>
-    path.startsWith(`/${kind}s/${id}/`) || (isObject(body) && body[kind === "run" ? "run_id" : "agent_id"] === id);
-  /** Whether an answer, by its request's path and its body, names a run or an agent a delete forgot. */
-  const keptForgotten = (path: string, body: unknown): boolean => {
-    const named = /^\/(runs|agents)\/([^/]+)\//.exec(path);
-    if (named && forgotten.has(`${named[1] === "runs" ? "run" : "agent"}:${named[2]}`)) return true;
-    if (!isObject(body)) return false;
-    return (typeof body.run_id === "string" && forgotten.has(`run:${body.run_id}`)) || (typeof body.agent_id === "string" && forgotten.has(`agent:${body.agent_id}`));
-  };
-  /** The answers kept under idempotency keys (the in-memory map and its file) that name run or agent `id`, by the request's
-   *  path and the answer's body, dropped and the file written again: a deleted agent's and its runs' (agent-delete.ts). The
-   *  file is written every time, dropped or not: a save that failed before left the file holding answers memory no longer has,
-   *  so a retry that found nothing to drop still writes it (a restart in between reads them from the file again). A
-   *  failed write throws, and the delete stops before the rows that name them go. The run or agent is noted as forgotten
-   *  first (`forgotten`): a request under a key still at work when this passed keeps no answer naming it (idempotent). */
-  const forgetKept = async (kind: "run" | "agent", id: string): Promise<void> => {
-    forgotten.set(`${kind}:${id}`, Date.now());
-    for (const [slot, one] of idempotency) if (namesForgotten(kind, id, slotPath(slot), one.answer?.body)) idempotency.delete(slot);
-    await keep();
-  };
   const deleteInTurn = oneAtATime(options.deleteTurnQueued);
   /** `work`, a write to agent `id`'s home or learning (files a delete removes with the agent's folders, settings it leaves
    *  to deleteLearning, answers kept under its path), done in the agent's delete turn, the agent read there: a write sent
@@ -4136,148 +4101,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   };
 
   const mismatch = idempotencyMismatch;
-  /** Replays the first answer to a create with the same key and body; another body is a mismatch. `work` gets the key's
-   *  origin (its slot and the body, hashed) for a create the agent store records with the run it starts. */
-  /** A kept answer, replayed to `req`: its console page (a run's or an agent's console_url) at the address this request
-   *  reached (linkOrigin), not the first request's. */
-  const pageFor = (req: IncomingMessage, body: unknown): unknown => {
-    if (!isObject(body) || typeof body.console_url !== "string") return body;
-    const at = body.console_url.indexOf("/#/");
-    return at < 0 ? body : { ...body, console_url: `${linkOrigin(req)}${body.console_url.slice(at)}` };
-  };
-  /** The kept answers and forgotten names older than IDEMPOTENCY_TTL_S, dropped. */
-  const sweepKept = (now: number): void => {
-    for (const [k, v] of idempotency) if (now - v.at > IDEMPOTENCY_TTL_S * 1000) idempotency.delete(k);
-    for (const [k, at] of forgotten) if (now - at > IDEMPOTENCY_TTL_S * 1000) forgotten.delete(k);
-  };
-  /** A request's Idempotency-Key, undefined when it sends none; one that is not 1 to 255 characters is 400. */
-  const keyOf = (req: IncomingMessage): string | undefined => {
-    const key = req.headers["idempotency-key"];
-    if (key === undefined) return undefined;
-    if (typeof key !== "string" || key.length < 1 || key.length > 255) throw new ApiError("bad_request", "Idempotency-Key is 1 to 255 characters");
-    return key;
-  };
-  async function idempotent(req: IncomingMessage, path: string, body: Json, work: (origin?: RunOrigin) => Promise<{ status: number; body: unknown; headers?: Record<string, string> }>) {
-    const key = keyOf(req);
-    if (key === undefined) return work();
-    // A scoped request's keys are its workspace's alone (workspace-scope.ts): another's key never replays here.
-    const slot = scopedSlot(`${path}\n${key}`);
-    const text = stable(body);
-    const fingerprint = fingerprintOf(text);
-    const now = Date.now();
-    sweepKept(now);
-    const known = idempotency.get(slot);
-    if (known) {
-      if (known.fingerprint !== fingerprint) throw mismatch();
-      if (!known.answer) throw new ApiError("idempotency_in_progress", "the first request with this Idempotency-Key is still in flight", { retry_after_ms: 500 });
-      return { ...known.answer, body: pageFor(req, known.answer.body), headers: { ...known.answer.headers, "idempotent-replayed": "true" } };
-    }
-    idempotency.set(slot, { fingerprint, at: now });
-    let answer: { status: number; body: unknown; headers?: Record<string, string> };
-    try {
-      // The run's origin keeps the SHA-256 it always has: a run the store made under a key before this start compares to it.
-      answer = await work({ key: originOf(slot), fingerprint: sha256Hex(text) });
-    } catch (error) {
-      idempotency.delete(slot);
-      throw error;
-    }
-    await options.beforeKeep?.(path, answer.body);
-    // A DELETE /agents/{id} that forgot the run or agent this answer names while the work was in flight (forgetKept): the
-    // key keeps no answer, so it never replays a deleted run, even after a restart. The request's own answer is given.
-    // Read and dropped with no wait in between, so no sweep comes between them.
-    if (keptForgotten(path, answer.body)) {
-      idempotency.delete(slot);
-      return answer;
-    }
-    // The work happened, so the key keeps its answer in memory even when the file write fails: a retry replays it
-    // instead of doing the work twice. Only a restart before the next good save loses it, and a run's create not even
-    // then: the store keeps its run under the key's origin.
-    idempotency.set(slot, { fingerprint, at: now, answer: { status: answer.status, body: replayed(path, answer.body), headers: answer.headers ?? {} } });
-    await keep().catch((error: Error) => void process.stderr.write(`agentrun-serve: idempotency save: ${error.message}\n`));
-    return answer;
-  }
-
-  /** A run create's key as the store records it with the run it starts (its origin): the key's slot, hashed. */
-  const originOf = (slot: string): string => `idk_${sha256Hex(slot).slice(0, 32)}`;
-  /** `work`, a run create (POST /runs, POST /agents/{agent_id}/runs) sent under an Idempotency-Key, marked as at work in the
-   *  store from before its body is read until it answers: one settings row per request, under its key's origin. A
-   *  replay-only read (replayOnly) on any server on the store answers 409 idempotency_in_progress while one is there,
-   *  through the version's save and the run's insert, which a create does before the key's kept answer exists. A request
-   *  with no key, or a key idempotent() refuses, is not marked.
-   *  The mark never decides the create: a write the store refuses is logged and the create goes on unmarked, started once
-   *  as it would be marked (a read on another server finds no mark then, and answers 404 until the run is in the store);
-   *  a removal the store refuses is logged and the create answers as it would have. The removal is tried on every exit,
-   *  a create that throws included; a mark it could not remove is stale RUN_ID_RESERVATION_STALE_MS after it was written,
-   *  so a read answers 409 for it no longer than that, and none at all once the key's run is in the store. */
-  async function keyAtWork<T>(req: IncomingMessage, path: string, work: () => Promise<T>): Promise<T> {
-    let key: string | undefined;
-    try {
-      key = keyOf(req);
-    } catch {
-      return work();
-    }
-    if (key === undefined) return work();
-    const mark = `${KEY_AT_WORK}${originOf(scopedSlot(`${path}\n${key}`))}.${randomUUID()}`;
-    const at = { at: Date.now() };
-    const said = (step: string) => (error: unknown) => void process.stderr.write(`agentrun-serve: idempotency at-work ${step}: ${error instanceof Error ? error.message : String(error)}\n`);
-    await (async () => {
-      await options.keyAtWorkAt?.("mark", mark);
-      await store.settings.put(mark, at);
-    })().catch(said("mark"));
-    try {
-      await options.keyAtWorkAt?.("work", mark);
-      return await work();
-    } finally {
-      // Tried even when the write failed: a write the store made before it failed to answer is removed all the same.
-      await (async () => {
-        await options.keyAtWorkAt?.("unmark", mark);
-        await store.settings.removeIf(mark, at);
-      })().catch(said("unmark"));
-    }
-  }
-  /** A run create sent with `AgentRun-Replay-Only: true` (replayonly/1): the answer its Idempotency-Key holds at `path`,
-   *  read, never made. Its body is not read, and nothing is checked, saved, held or started: no agent, revision, run,
-   *  computer or folder. It answers what a retry under the key with the first body would get, as the key holds it now:
-   *   - the kept answer, marked replayed, with `input` null (the read holds no body to give it back to, inputAsSent);
-   *   - else the run the store started under the key (its origin), as it reads now, 202 and marked replayed, `input` null:
-   *     a key starts one run at most, so a create still at work under it can only answer that run;
-   *   - else, while a create under the key is at work on any server on the store (keyAtWork) or in this one's map,
-   *     409 idempotency_in_progress, retryable;
-   *   - else 404 not_found: no run was started under the key.
-   *  The body is the run's read (GET /runs/{run_id}): it holds none of the launch secrets its create was handed (mcp_auth,
-   *  model_key, keys: sealed with its launch, handedLaunchSecrets), and its words are cut of their values.
-   *  The key's slot is the create's own (the route's path, the request's workspace), and so is its origin, the slot hashed:
-   *  a key sent in another workspace or to the other create route holds no kept answer and no run here. A mark older than RUN_ID_RESERVATION_STALE_MS is one a server left
-   *  when it went down mid-create: it holds nothing, and the read removes it. */
-  async function replayOnly(req: IncomingMessage, path: string): Promise<{ status: number; body: unknown; headers: Record<string, string> }> {
-    if (req.headers[REPLAY_ONLY_HEADER] !== "true") throw new ApiError("bad_request", `${REPLAY_ONLY_NAME} is "true" or absent`);
-    const key = keyOf(req);
-    if (key === undefined) throw new ApiError("bad_request", `${REPLAY_ONLY_NAME} reads the answer kept under an Idempotency-Key: send the create's key`);
-    const slot = scopedSlot(`${path}\n${key}`);
-    const now = Date.now();
-    sweepKept(now);
-    const known = idempotency.get(slot);
-    const read = (body: unknown): unknown => (isObject(body) ? { ...body, input: null } : body);
-    if (known?.answer) return { status: known.answer.status, body: read(pageFor(req, known.answer.body)), headers: { ...known.answer.headers, "idempotent-replayed": "true" } };
-    const origin = originOf(slot);
-    // Read before the run: a create that ends between the two reads has its run in the store by then.
-    const marks = await store.settings.all({ prefix: `${KEY_AT_WORK}${origin}.` });
-    const stale = marks.filter((row) => !(isObject(row.value) && typeof row.value.at === "number" && now - row.value.at <= RUN_ID_RESERVATION_STALE_MS));
-    await Promise.all(stale.map((row) => store.settings.removeIf(row.key, row.value).catch(() => false)));
-    const first = await agents.request(() => agents.store.runOfOrigin(origin));
-    const view = first && (await viewOverStore(store, first.runId, viewDepsFor(linkOrigin(req))));
-    if (first && view) return { status: 202, body: read(view), headers: { location: `/v2/runs/${first.runId}`, "idempotent-replayed": "true" } };
-    if (known || marks.length > stale.length) throw new ApiError("idempotency_in_progress", "the first request with this Idempotency-Key is still in flight", { retry_after_ms: 500 });
-    throw new ApiError("not_found", "no run was started under this Idempotency-Key");
-  }
-
-  /** POST /agents/{agent_id}/runs and POST /runs: with `AgentRun-Replay-Only` a read of what its Idempotency-Key holds
-   *  (replayOnly), else the run's start, marked at work under its key while it runs (keyAtWork). */
-  async function keyedCreate<T>(req: IncomingMessage, path: string, start: () => Promise<T>) {
-    if (req.headers[REPLAY_ONLY_HEADER] !== undefined) return replayOnly(req, path);
-    return keyAtWork(req, path, start);
-  }
-
   // ---- runs -----------------------------------------------------------------------------------------------------------
 
   /** Why a run of the agent's current revision started now with no overrides would be refused (409 agent_not_runnable),
@@ -5048,6 +4871,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     store, list: agents.list, agentRevisions, revisionView, settings,
     getEnv: () => env, getCaps: () => caps, needAgent, linkOrigin,
     agentExtra, metaSeen, shellOfRevision, runBlockersOf, send,
+    triggers, registry, definitionOf, metaPackaged,
+    packageNow: () => options.triggerClock?.now() ?? Date.now(),
   });
   async function getLearningLoop(res: ServerResponse, id: string) {
     await needAgent(id);
@@ -5086,6 +4911,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const { listRuns, listAllRuns } = runListRoutes({
     store, ctx, lister, viewDepsFor, serverSecrets, scopeOf, needAgent, linkOrigin, send,
   });
+  const validateWorkflow = workflowValidation({
+    bodyOf, send, getEnv: () => env, getSettings: () => settings.get(),
+    blockersOf: (env, shape, settings) => blockersOf(env, shape, settings, { offers, mcp: mcpTools }),
+  });
   const agentWrites = agentWriteRoutes({
     store, triggers, pastVersion, refuseExternal, setCurrentRevision, revisionOf: agents.revision,
     restoreTriggers: () => Boolean(options.apiOnly && options.launchHook),
@@ -5099,6 +4928,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       await purgeAgent(agentDeleteHost, id);
     }),
     dropRemovedUploads: () => dropRemovedUploads({ registry, store }),
+  });
+  const learningWrites = learningWriteRoutes({
+    store, lister, MAX_BODY, needAgent, learningShown, learningValues, agentWrite, learnedDraftToolsOf, send,
+    correctionsView, correctionsWrite, textBody, changeWorkflow, sendText,
+    reset: (id) => resetLearning(learningResetHost, id),
   });
   const runCommands = runCommandRoutes({
     store, needRun, runStatusState, idempotent, send,
@@ -5120,6 +4954,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   });
   const usage = usageRoute({ store, ctx, agents });
   const uploadFiles = uploadRoutes({ uploadsHere, bodyOf, idempotent, send, log, limitOf, cursorOf, nextCursor });
+  const sourceRoutes = sourceSyncRoutes({
+    sources, bodyOf, needAgent, agentWrite, agentExtra, linkOrigin, send,
+    reconcileProjectCheckpoints: (id) => reconcileProjectCheckpoints(store, id),
+    acknowledgeProjects: (id, receipts) => acknowledgeProjects(store, id, receipts),
+    bindSourceTool: (id, requirement, server) => bindSourceTool(store, id, requirement, server),
+  });
 
   // ---- the owner ------------------------------------------------------------------------------------------------------
 
@@ -5769,52 +5609,18 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         if (!Number.isInteger(days) || days < 1 || days > 31) throw new ApiError("input_invalid", "Choose an observation window from 1 to 31 days.");
         return send(res, 200, await new Observations(store, Date.now, new ObservationLearning(store, new CliLearningConnections(store, sdkSecret), learning !== "off")).snapshot(days, url.searchParams.get("session_id") ?? undefined));
       }
-      case "getSourceSync": return send(res, 200, await sources.status(id));
-      case "reviewSourceProject": {
-        const body = await bodyOf(req), entry = await needAgent(id);
-        if (!sourceSyncOf(entry.revision?.body)) throw new ApiError("input_invalid", "This agent has no moved project to review.");
-        if (Object.keys(body).length !== 1 || !Object.hasOwn(body, "receipts")) throw new ApiError("input_invalid", "Choose the unresolved run receipts you reviewed.");
-        await reconcileProjectCheckpoints(store, id);
-        await acknowledgeProjects(store, id, body.receipts);
-        return send(res, 200, await sources.status(id));
-      }
-      case "setSourceSync": {
-        const body = await bodyOf(req);
-        if (Object.keys(body).length !== 1 || typeof body.enabled !== "boolean") throw new ApiError("input_invalid", "Set enabled to true or false.");
-        await sources.sync.setEnabled(id, body.enabled);
-        return send(res, 200, await sources.status(id));
-      }
-      case "moveSourceAgent": {
-        const body = await bodyOf(req);
-        if (Object.keys(body).length) throw new ApiError("input_invalid", "Move takes an empty object and uses the latest complete synchronized setup.");
-        try {
-          const entry = await agentWrite(id, () => sources.sync.move(id));
-          return send(res, 200, { agent: agentView(entry, linkOrigin(req), await agentExtra(entry)), source: await sources.status(id) });
-        } catch (error) {
-          if (error instanceof SourcePreparationError || error instanceof SnapshotError) throw new ApiError("agent_not_runnable", error.message);
-          throw error;
-        }
-      }
-      case "resolveSourceSync": {
-        const body = await bodyOf(req);
-        if (Object.keys(body).some(key => !(BODY_FIELDS.resolveSourceSync as readonly string[]).includes(key)) || typeof body.revision !== "string" || typeof body.snapshot !== "string") throw new ApiError("input_invalid", "Choose the source snapshot and current agent revision you reviewed.");
-        try {
-          const entry = await agentWrite(id, () => sources.sync.useSource(id, { revision: body.revision as string, snapshot: body.snapshot as string }));
-          return send(res, 200, { agent: agentView(entry, linkOrigin(req), await agentExtra(entry)), source: await sources.status(id) });
-        } catch (error) {
-          if (error instanceof SourcePreparationError || error instanceof SnapshotError) throw new ApiError("agent_not_runnable", error.message);
-          throw error;
-        }
-      }
-      case "bindSourceTool": {
-        const body = await bodyOf(req), record = await sources.sync.get(id);
-        if (Object.keys(body).some(key => !["tool", "server"].includes(key)) || typeof body.tool !== "string" || typeof body.server !== "string") throw new ApiError("input_invalid", "Choose a source tool and its destination connection.");
-        if (!record?.snapshot) throw new ApiError("agent_not_runnable", "Sync the complete setup before choosing its tool connections.");
-        const snapshot = await sources.sync.options.read(id, record.snapshot), requirement = snapshot.configuration.tools.find(tool => tool.name === body.tool);
-        if (!requirement) throw new ApiError("input_invalid", "Choose a tool required by this source setup.");
-        await bindSourceTool(store, id, requirement, body.server);
-        return send(res, 200, await sources.status(id));
-      }
+      case "getSourceSync":
+        return await sourceRoutes.getSourceSync(res, id);
+      case "reviewSourceProject":
+        return await sourceRoutes.reviewSourceProject(req, res, id);
+      case "setSourceSync":
+        return await sourceRoutes.setSourceSync(req, res, id);
+      case "moveSourceAgent":
+        return await sourceRoutes.moveSourceAgent(req, res, id);
+      case "resolveSourceSync":
+        return await sourceRoutes.resolveSourceSync(req, res, id);
+      case "bindSourceTool":
+        return await sourceRoutes.bindTool(req, res, id);
       case "listRemoteConnectors": return send(res, 200, await new RemoteConnectors(store).list());
       case "enrollRemoteConnector": return send(res, 200, await new RemoteConnectors(store).enroll(await bodyOf(req)));
       case "revokeRemoteConnector": return send(res, 200, await new RemoteConnectors(store).revoke(id));
@@ -5864,29 +5670,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "getRevisionSkills":
         return await agentReads.getRevisionSkills(res, id, second);
       case "getAgentPackage": {
-        const entry = await needAgent(id);
-        const { agent, revision } = entry;
-        // An agent whose source is somewhere else has no package here: its project or application holds it.
-        const body = (revision?.body ?? {}) as Json;
-        const elsewhere = ownedElsewhere(agent) ? "another system's agent, which that system defines" : body.native ? "a native agent, which its project on its own machine defines" : body.cli_learning ? "a CLI learning agent, which its CLI's sessions define" : body.sdk ? "an SDK agent, which its application's code defines" : undefined;
-        if (elsewhere) throw new ApiError("not_exportable", `The agent ${id} is ${elsewhere}: export it from there.`);
-        if (!revision || revision.kind !== "agentic") throw new ApiError("not_exportable", `The agent ${id} ${revision ? "is a workflow, and an export writes an agentic package only: a workflow template's agent is its template, applied again" : "has no revision to export"}.`);
-        // Its triggers: those that start its runs and those that message one of them (each row names the agent it runs as).
-        const own = new Set((await store.triggers.list(id)).map((row) => row.id));
-        const views = (await triggers.list()).triggers.filter((view) => own.has(view.id)) as unknown as Json[];
-        const answer = agentPackage({
-          agent: { id, name: agent.name, description: agent.description ?? null },
-          definition: definitionOf(agent, revision, entry.version),
-          skills: (isObject(revision.skills) ? revision.skills : {}) as Record<string, string>,
-          template: entry.template ? { id: entry.template.id, version: entry.template.version, ...(entry.template.secrets ? { secrets: entry.template.secrets } : {}) } : null,
-          // The package of its template id in the agent's own workspace, whoever exports it.
-          origin: entry.template ? registry.get(entry.template.id, (await store.agents.workspace(id)) ?? null) : undefined,
-          servers: metaPackaged(),
-          triggers: views,
-          signIns: await store.signIns.list(id),
-          now: options.triggerClock?.now() ?? Date.now(),
-        });
-        return send(res, 200, answer);
+        return await agentReads.getAgentPackage(res, id);
       }
       case "setCurrent": {
         return await agentWrites.setCurrent(req, res, id);
@@ -6429,21 +6213,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "deleteHomeFile":
         return await files.deleteHomeFile(res, id, second);
       case "validateWorkflow": {
-        const body = await bodyOf(req);
-        const extra = unknownFields(body, BODY_FIELDS.validateWorkflow);
-        if (extra.length) throw invalid(extra);
-        if (!isObject(body.workflow)) throw invalid([{ field: "workflow", reason: body.workflow === undefined ? "missing" : "wrong_type", message: "workflow is the workflow definition, an object" }]);
-        if (body.tools !== undefined && !(Array.isArray(body.tools) && body.tools.every((t) => typeof t === "string"))) throw invalid([{ field: "tools", reason: "wrong_type", message: "tools is a list of tool names" }]);
-        const { workflowIssues } = await import("./workflow-run.js");
-        const { issues, warnings } = await workflowIssues(body.workflow, body.tools as string[] | undefined);
-        // What a save refuses on this host (a model node's tool, a code node where none runs), and what it lacks yet.
-        if (!issues.length) {
-          for (const blocker of await blockersOf(env, { kind: "workflow", workflow: body.workflow as never, ...(body.tools ? { tools: body.tools as string[] } : {}) }, settings.get(), { offers, mcp: mcpTools }).catch(() => [])) {
-            if (blocker.host) warnings.push(blocker.message);
-            else issues.push({ path: "", code: "NOT_RUNNABLE_HERE", message: blocker.message });
-          }
-        }
-        return send(res, 200, { ok: issues.length === 0, issues, warnings });
+        return await validateWorkflow(req, res);
       }
       case "getRunGraph":
         return getRunGraph(res, id);
@@ -7006,28 +6776,13 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "listLearningLog":
         return await learningReads.listLearningLog(res, url, id);
       case "getLearningCorrections": {
-        await needAgent(id);
-        // corrections.md whole, as every run of the agent is served it under # Learned, with its ETag in the body and the header.
-        const read = await correctionsView(store, id, await learningShown(id));
-        return send(res, 200, read, { etag: read.etag });
+        return await learningWrites.getLearningCorrections(res, id);
       }
       case "putLearningCorrections": {
-        await needAgent(id);
-        const text = await textBody(req, MAX_BODY);
-        // What it refuses is what the reads cut: the host's secrets and the agent's sign-in pointers.
-        const refuse = await learningValues(id);
-        // A write to the agent's learning: in its delete turn (agentWrite), the body read before, outside it.
-        const written = await agentWrite(id, () => correctionsWrite(store, id, { text, ifMatch: typeof req.headers["if-match"] === "string" ? req.headers["if-match"] : undefined, refuse }));
-        return send(res, 200, written, { etag: written.etag });
+        return await learningWrites.putLearningCorrections(req, res, id);
       }
       case "deleteAgentLearning": {
-        // The agent's learning reset (learning-reset.ts), a write to its learning: in its delete turn (agentWrite), which
-        // reads the agent there (404 unknown) and refuses one being deleted.
-        await agentWrite(id, () => resetLearning(learningResetHost, id));
-        // A run's list row that read a workflow of the agent's says what the folder says now, at the next list.
-        await lister.learningChanged(id);
-        res.writeHead(204, { "cache-control": "no-store", "x-content-type-options": "nosniff" });
-        return void res.end();
+        return await learningWrites.deleteAgentLearning(res, id);
       }
       case "listLearnedWorkflowRevisions":
         return await learningReads.listLearnedWorkflowRevisions(res, url, id, second);
@@ -7036,14 +6791,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "retireLearningFile":
       case "approveLearningFile":
       case "restoreLearningFile": {
-        await needAgent(id);
-        const refuse = await learningValues(id);
-        const action = found.name === "approveLearningFile" ? "approve" : found.name === "restoreLearningFile" ? "restore" : "retire";
-        // A change to a workflow is a write to the agent's learning: in its delete turn (agentWrite).
-        const written = await agentWrite(id, () => changeWorkflow(store, id, second!, { action, ifMatch: typeof req.headers["if-match"] === "string" ? req.headers["if-match"] : undefined, refuse, draftTools: () => learnedDraftToolsOf(id) }));
-        // A run's list row that read a workflow held for the owner's OK says what the folder says now, at the next list.
-        await lister.learningChanged(id);
-        return sendText(res, written.status, { ...written, text: secretsShown(refuse).text(written.text) });
+        return await learningWrites.changeLearningFile(req, res, id, second, found.name);
       }
       case "startLearnedWorkflowReplay": {
         return await learningReads.startLearnedWorkflowReplay(req, res, id, found.pattern, path);
