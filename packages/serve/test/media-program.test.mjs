@@ -111,8 +111,15 @@ for (const [language, code] of Object.entries(chain)) {
 
   test(`${language} rejects concurrent paid calls before dispatching the second`, async () => {
     const run = 'media.run({"model":"demo/up","input":{}})';
-    const program = { language, code: language === "javascript" ? `await Promise.all([${run}, ${run}])` : `a = ${run}\nb = ${run}\nreturn await b` };
-    const first = await pending(program);
+    const other = run.replace("demo/up", "demo/second");
+    const program = { language, code: language === "javascript" ? `await Promise.all([${run}, ${other}])` : `a = ${run}\nb = ${other}\nreturn await b` };
+    // The VM can report the concurrent call before the host parks the first one.
+    // Either order must leave the second call undispatched, even on replay.
+    const first = await pending({ language, code: `return await ${run}` });
+    await runMediaProgram(program, [], signal).then(
+      step => assert.deepEqual(step, { status: "pending", call: first }),
+      error => assert.match(error.message, /failed|sequential/),
+    );
     await assert.rejects(runMediaProgram(program, [record(first, result(still))], signal), /failed|sequential/);
   });
 }
