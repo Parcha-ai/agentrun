@@ -35,7 +35,7 @@ import { connectNative, launchNative, updateNative, verifyConnection } from "./n
 // The /v2 API over the agent store in a data directory: the contract agentrun.v2/0, served on loopback with a bearer
 // token.
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
-import { chmod, mkdir, readFile, realpath, rename, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
 import type { AddressInfo } from "node:net";
@@ -46,7 +46,7 @@ import { scrubberCheckLine } from "./scrubber-check.js";
 import { triggersInWorkspace } from "./trigger-scope.js";
 import { FETCH_GROUP_HEADER, FETCH_GROUP_NAME, fetchGroupOf, fetchGroupRefusal } from "./fetch-group.js";
 import { BROWSER_SENDS_HEADER, BROWSER_SENDS_NAME, BROWSER_SENDS_NOTE_HEADER, BROWSER_SENDS_NOTE_NAME, type BrowserSendLimits, browserSendsOf, browserSendsRefusal } from "./browser-sends.js";
-import { inWorkspace, outOfScope, outsideWorkspace, scopedSettings, scopedSlot, slotPath, WORKSPACE, WORKSPACE_HEADER, WORKSPACE_NAME, WORKSPACE_NO_GITHUB, WORKSPACE_TOKENS_ENV, workspaceNow, workspaceTokensFrom } from "./workspace-scope.js";
+import { inWorkspace, outOfScope, outsideWorkspace, scopedSettings, slotPath, WORKSPACE, WORKSPACE_HEADER, WORKSPACE_NAME, WORKSPACE_NO_GITHUB, WORKSPACE_TOKENS_ENV, workspaceNow, workspaceTokensFrom } from "./workspace-scope.js";
 import { mcpRowKey, mcpRowWorkspace, mcpView, requestNames } from "./mcp-workspace.js";
 import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, RUN_KEYS_ENV } from "./env-switch.js";
 import { holdBrowserNoPerson } from "./browser-no-person.js";
@@ -64,7 +64,7 @@ import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { homedir, hostname, tmpdir } from "node:os";
-import type { Revision, RunOrigin } from "./agent-rows.js";
+import type { Revision } from "./agent-rows.js";
 import { pinFirst as pinFirstOf } from "./mcp-pin-first.js";
 import { uuidv7 } from "./ids.js";
 import { type AgentEntry, type AgentLearningView, type InTurn, agentRevision, agentRevisions, agentView, commitAgent, createAgent, definitionOf, editOn, etagOf, getAgent, listAgents, makeRevision, ownedElsewhere, pastVersion, refuseExternal, revisionView, type SaveCheck, type SavePrepare, type SaveStamp, setAgentArchived, setCurrentRevision } from "./agents-store.js";
@@ -153,7 +153,7 @@ import { uploadRoutes } from "./routes/uploads.js";
 import { usageRoute } from "./routes/usage.js";
 import { harnessBehind, keepPresence, messageFieldsKnown, offersRunnersRun, type Presence, refusedEnd, refuseRunToolDeniesWhileEarlierRunner, runnersRefused, runToolDeniesKnown } from "./runner/presence.js";
 import { openRoundsOf } from "./learning-rounds.js";
-import { approve, archiveRun, cancel, idempotencyMismatch, message, MESSAGE_MODES, type MessageMode, modeNotExpected, modeOf, takesAs, prepareLaunch, raiseBudgets, raiseCap, RUN_ID_RESERVATION_STALE_MS, runExists, type StartDeps, type StartedRun, type StartOptions, startRun } from "./runs-over-store.js";
+import { approve, archiveRun, cancel, idempotencyMismatch, message, MESSAGE_MODES, type MessageMode, modeNotExpected, modeOf, takesAs, prepareLaunch, raiseBudgets, raiseCap, runExists, type StartDeps, type StartedRun, type StartOptions, startRun } from "./runs-over-store.js";
 import { capOfBody, ceilingIssues, type KnownProviders, limitsBody, limitsIssues } from "./run-limits.js";
 import { warnSchemaUnread } from "./store-schema-warning.js";
 import { factsOverStore, lookingBackEnd, momentOverStore, summaryOverStore, timelineOverStore, type ViewDeps, viewOverStore, withheldOverStore } from "./store-view.js";
@@ -168,6 +168,7 @@ import { type ServedTimelineDeps, servedTimelineRows } from "./run-timeline-serv
 import { servedRunTrace } from "./run-trace.js";
 import { keptRunUsage, purgedRunUsage, servedRunUsage } from "./run-usage.js";
 import { KeptAnswers } from "./kept-answers.js";
+import { createIdempotency, type Kept, replayed } from "./idempotency.js";
 import { servedRunDiff, servedRunLearning } from "./run-learning-served.js";
 import { agentPointers, cutHanded, handedSecretValues, launchOf, launchValuesOf, WITHHELD_LEARNING, WITHHELD_MESSAGE } from "./handed-values.js";
 import { listRollouts, runRollouts } from "./rollouts.js";
@@ -801,13 +802,6 @@ async function tokenIn(file: string): Promise<{ token: string; made: boolean }> 
 }
 
 
-const sha256Hex = (text: string) => createHash("sha256").update(text).digest("hex");
-/** The header that makes a run create a read of what its Idempotency-Key holds (replayonly/1), as its words name it, and
- *  lower case, as Node keeps request headers. */
-const REPLAY_ONLY_NAME = "AgentRun-Replay-Only";
-const REPLAY_ONLY_HEADER = "agentrun-replay-only";
-/** The settings rows that mark a run create at work under a key (keyAtWork): `<prefix><origin>.<request>`. */
-const KEY_AT_WORK = "idempotency.at_work.";
 const SESSION_S = SESSION_MS / 1000;
 
 /** A route: `name` is its operationId in the OpenAPI document (openapi.ts); `capability`, when this server turns it off;
@@ -3292,26 +3286,20 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // engine), and says how many alone.
   const fingerprintKey = createHmac("sha256", sealKey).update("agentrun-serve idempotency fingerprint").digest();
   const fingerprintOf = (text: string) => createHmac("sha256", fingerprintKey).update(text).digest("hex");
-  type Kept = { fingerprint: string; at: number; answer?: { status: number; body: unknown; headers: Record<string, string> } };
-  /** A kept answer as its replay sends it, by the route its key was used on: a trigger create's (POST /triggers) with its
-   *  source as a read answers it now (shownTrigger); every other route's as it was, a run's input above all. */
-  const replayed = (path: string, body: unknown): unknown => (path === "/triggers" ? shownTrigger(body) : body);
   const keptFile = join(data, IDEMPOTENCY_FILE);
   const kept = JSON.parse(await readFile(keptFile, "utf8").catch(() => "null")) as { entries?: [string, Kept][] } | null;
   const idempotency = new Map<string, Kept>((kept?.entries ?? []).filter(([, v]) => v?.answer && Date.now() - v.at <= IDEMPOTENCY_TTL_S * 1000));
   /** How many entries the file held that the start did not keep (expired, or never answered): the file is written again
    *  without them at the start, so no body an older server kept stays on disk past it. */
   const keptDropped = (kept?.entries?.length ?? 0) - idempotency.size;
-  // A failed save rejects only its own caller: the next save starts from a settled chain and writes every kept key.
-  let saving: Promise<void> = Promise.resolve();
-  const keep = () =>
-    (saving = saving
-      .catch(() => undefined)
-      .then(async () => {
-        const entries = [...idempotency].filter(([, v]) => v.answer);
-        await writeFile(`${keptFile}.partial`, JSON.stringify({ version: 1, entries }), { mode: 0o600 });
-        await rename(`${keptFile}.partial`, keptFile);
-      }));
+  const { keep, forgetKept, idempotent, keyedCreate } = createIdempotency({
+    idempotency, keptFile, fingerprintOf, settings: store.settings,
+    beforeKeep: (path, answer) => options.beforeKeep?.(path, answer),
+    keyAtWorkAt: (step, mark) => options.keyAtWorkAt?.(step, mark),
+    linkOrigin: (req) => linkOrigin(req),
+    runOfOrigin: (origin) => agents.request(() => agents.store.runOfOrigin(origin)),
+    readRun: (runId, req) => viewOverStore(store, runId, viewDepsFor(linkOrigin(req))),
+  });
   const host = options.host ?? DEFAULT_HOST;
   // Open setup (no code) only where no one else reaches the port: a loopback listener (boundLoopback: a name only when
   // every address it resolves to is loopback). Bound to any other address (0.0.0.0 in the image, a LAN address, a name
@@ -3915,30 +3903,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       .then((done) => (done ? log?.(logLine("agent_computer", { agent: agentId, ...("deleted" in done ? { deleted: done.deleted } : { failed: done.failed, level: "error" }) })) : undefined))
       .catch((error: unknown) => log?.(logLine("agent_computer", { agent: agentId, failed: error instanceof Error ? error.message : String(error), level: "error" })));
   };
-  /** The runs and agents a delete forgot the kept answers of (forgetKept), as "run:<id>" or "agent:<id>", with when: kept
-   *  as long as a request under a key could still be at work (IDEMPOTENCY_TTL_S). */
-  const forgotten = new Map<string, number>();
-  /** Whether a kept answer, by its request's path and its body, names run or agent `id`. */
-  const namesForgotten = (kind: "run" | "agent", id: string, path: string, body: unknown): boolean =>
-    path.startsWith(`/${kind}s/${id}/`) || (isObject(body) && body[kind === "run" ? "run_id" : "agent_id"] === id);
-  /** Whether an answer, by its request's path and its body, names a run or an agent a delete forgot. */
-  const keptForgotten = (path: string, body: unknown): boolean => {
-    const named = /^\/(runs|agents)\/([^/]+)\//.exec(path);
-    if (named && forgotten.has(`${named[1] === "runs" ? "run" : "agent"}:${named[2]}`)) return true;
-    if (!isObject(body)) return false;
-    return (typeof body.run_id === "string" && forgotten.has(`run:${body.run_id}`)) || (typeof body.agent_id === "string" && forgotten.has(`agent:${body.agent_id}`));
-  };
-  /** The answers kept under idempotency keys (the in-memory map and its file) that name run or agent `id`, by the request's
-   *  path and the answer's body, dropped and the file written again: a deleted agent's and its runs' (agent-delete.ts). The
-   *  file is written every time, dropped or not: a save that failed before left the file holding answers memory no longer has,
-   *  so a retry that found nothing to drop still writes it (a restart in between reads them from the file again). A
-   *  failed write throws, and the delete stops before the rows that name them go. The run or agent is noted as forgotten
-   *  first (`forgotten`): a request under a key still at work when this passed keeps no answer naming it (idempotent). */
-  const forgetKept = async (kind: "run" | "agent", id: string): Promise<void> => {
-    forgotten.set(`${kind}:${id}`, Date.now());
-    for (const [slot, one] of idempotency) if (namesForgotten(kind, id, slotPath(slot), one.answer?.body)) idempotency.delete(slot);
-    await keep();
-  };
   const deleteInTurn = oneAtATime(options.deleteTurnQueued);
   /** `work`, a write to agent `id`'s home or learning (files a delete removes with the agent's folders, settings it leaves
    *  to deleteLearning, answers kept under its path), done in the agent's delete turn, the agent read there: a write sent
@@ -4137,148 +4101,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   };
 
   const mismatch = idempotencyMismatch;
-  /** Replays the first answer to a create with the same key and body; another body is a mismatch. `work` gets the key's
-   *  origin (its slot and the body, hashed) for a create the agent store records with the run it starts. */
-  /** A kept answer, replayed to `req`: its console page (a run's or an agent's console_url) at the address this request
-   *  reached (linkOrigin), not the first request's. */
-  const pageFor = (req: IncomingMessage, body: unknown): unknown => {
-    if (!isObject(body) || typeof body.console_url !== "string") return body;
-    const at = body.console_url.indexOf("/#/");
-    return at < 0 ? body : { ...body, console_url: `${linkOrigin(req)}${body.console_url.slice(at)}` };
-  };
-  /** The kept answers and forgotten names older than IDEMPOTENCY_TTL_S, dropped. */
-  const sweepKept = (now: number): void => {
-    for (const [k, v] of idempotency) if (now - v.at > IDEMPOTENCY_TTL_S * 1000) idempotency.delete(k);
-    for (const [k, at] of forgotten) if (now - at > IDEMPOTENCY_TTL_S * 1000) forgotten.delete(k);
-  };
-  /** A request's Idempotency-Key, undefined when it sends none; one that is not 1 to 255 characters is 400. */
-  const keyOf = (req: IncomingMessage): string | undefined => {
-    const key = req.headers["idempotency-key"];
-    if (key === undefined) return undefined;
-    if (typeof key !== "string" || key.length < 1 || key.length > 255) throw new ApiError("bad_request", "Idempotency-Key is 1 to 255 characters");
-    return key;
-  };
-  async function idempotent(req: IncomingMessage, path: string, body: Json, work: (origin?: RunOrigin) => Promise<{ status: number; body: unknown; headers?: Record<string, string> }>) {
-    const key = keyOf(req);
-    if (key === undefined) return work();
-    // A scoped request's keys are its workspace's alone (workspace-scope.ts): another's key never replays here.
-    const slot = scopedSlot(`${path}\n${key}`);
-    const text = stable(body);
-    const fingerprint = fingerprintOf(text);
-    const now = Date.now();
-    sweepKept(now);
-    const known = idempotency.get(slot);
-    if (known) {
-      if (known.fingerprint !== fingerprint) throw mismatch();
-      if (!known.answer) throw new ApiError("idempotency_in_progress", "the first request with this Idempotency-Key is still in flight", { retry_after_ms: 500 });
-      return { ...known.answer, body: pageFor(req, known.answer.body), headers: { ...known.answer.headers, "idempotent-replayed": "true" } };
-    }
-    idempotency.set(slot, { fingerprint, at: now });
-    let answer: { status: number; body: unknown; headers?: Record<string, string> };
-    try {
-      // The run's origin keeps the SHA-256 it always has: a run the store made under a key before this start compares to it.
-      answer = await work({ key: originOf(slot), fingerprint: sha256Hex(text) });
-    } catch (error) {
-      idempotency.delete(slot);
-      throw error;
-    }
-    await options.beforeKeep?.(path, answer.body);
-    // A DELETE /agents/{id} that forgot the run or agent this answer names while the work was in flight (forgetKept): the
-    // key keeps no answer, so it never replays a deleted run, even after a restart. The request's own answer is given.
-    // Read and dropped with no wait in between, so no sweep comes between them.
-    if (keptForgotten(path, answer.body)) {
-      idempotency.delete(slot);
-      return answer;
-    }
-    // The work happened, so the key keeps its answer in memory even when the file write fails: a retry replays it
-    // instead of doing the work twice. Only a restart before the next good save loses it, and a run's create not even
-    // then: the store keeps its run under the key's origin.
-    idempotency.set(slot, { fingerprint, at: now, answer: { status: answer.status, body: replayed(path, answer.body), headers: answer.headers ?? {} } });
-    await keep().catch((error: Error) => void process.stderr.write(`agentrun-serve: idempotency save: ${error.message}\n`));
-    return answer;
-  }
-
-  /** A run create's key as the store records it with the run it starts (its origin): the key's slot, hashed. */
-  const originOf = (slot: string): string => `idk_${sha256Hex(slot).slice(0, 32)}`;
-  /** `work`, a run create (POST /runs, POST /agents/{agent_id}/runs) sent under an Idempotency-Key, marked as at work in the
-   *  store from before its body is read until it answers: one settings row per request, under its key's origin. A
-   *  replay-only read (replayOnly) on any server on the store answers 409 idempotency_in_progress while one is there,
-   *  through the version's save and the run's insert, which a create does before the key's kept answer exists. A request
-   *  with no key, or a key idempotent() refuses, is not marked.
-   *  The mark never decides the create: a write the store refuses is logged and the create goes on unmarked, started once
-   *  as it would be marked (a read on another server finds no mark then, and answers 404 until the run is in the store);
-   *  a removal the store refuses is logged and the create answers as it would have. The removal is tried on every exit,
-   *  a create that throws included; a mark it could not remove is stale RUN_ID_RESERVATION_STALE_MS after it was written,
-   *  so a read answers 409 for it no longer than that, and none at all once the key's run is in the store. */
-  async function keyAtWork<T>(req: IncomingMessage, path: string, work: () => Promise<T>): Promise<T> {
-    let key: string | undefined;
-    try {
-      key = keyOf(req);
-    } catch {
-      return work();
-    }
-    if (key === undefined) return work();
-    const mark = `${KEY_AT_WORK}${originOf(scopedSlot(`${path}\n${key}`))}.${randomUUID()}`;
-    const at = { at: Date.now() };
-    const said = (step: string) => (error: unknown) => void process.stderr.write(`agentrun-serve: idempotency at-work ${step}: ${error instanceof Error ? error.message : String(error)}\n`);
-    await (async () => {
-      await options.keyAtWorkAt?.("mark", mark);
-      await store.settings.put(mark, at);
-    })().catch(said("mark"));
-    try {
-      await options.keyAtWorkAt?.("work", mark);
-      return await work();
-    } finally {
-      // Tried even when the write failed: a write the store made before it failed to answer is removed all the same.
-      await (async () => {
-        await options.keyAtWorkAt?.("unmark", mark);
-        await store.settings.removeIf(mark, at);
-      })().catch(said("unmark"));
-    }
-  }
-  /** A run create sent with `AgentRun-Replay-Only: true` (replayonly/1): the answer its Idempotency-Key holds at `path`,
-   *  read, never made. Its body is not read, and nothing is checked, saved, held or started: no agent, revision, run,
-   *  computer or folder. It answers what a retry under the key with the first body would get, as the key holds it now:
-   *   - the kept answer, marked replayed, with `input` null (the read holds no body to give it back to, inputAsSent);
-   *   - else the run the store started under the key (its origin), as it reads now, 202 and marked replayed, `input` null:
-   *     a key starts one run at most, so a create still at work under it can only answer that run;
-   *   - else, while a create under the key is at work on any server on the store (keyAtWork) or in this one's map,
-   *     409 idempotency_in_progress, retryable;
-   *   - else 404 not_found: no run was started under the key.
-   *  The body is the run's read (GET /runs/{run_id}): it holds none of the launch secrets its create was handed (mcp_auth,
-   *  model_key, keys: sealed with its launch, handedLaunchSecrets), and its words are cut of their values.
-   *  The key's slot is the create's own (the route's path, the request's workspace), and so is its origin, the slot hashed:
-   *  a key sent in another workspace or to the other create route holds no kept answer and no run here. A mark older than RUN_ID_RESERVATION_STALE_MS is one a server left
-   *  when it went down mid-create: it holds nothing, and the read removes it. */
-  async function replayOnly(req: IncomingMessage, path: string): Promise<{ status: number; body: unknown; headers: Record<string, string> }> {
-    if (req.headers[REPLAY_ONLY_HEADER] !== "true") throw new ApiError("bad_request", `${REPLAY_ONLY_NAME} is "true" or absent`);
-    const key = keyOf(req);
-    if (key === undefined) throw new ApiError("bad_request", `${REPLAY_ONLY_NAME} reads the answer kept under an Idempotency-Key: send the create's key`);
-    const slot = scopedSlot(`${path}\n${key}`);
-    const now = Date.now();
-    sweepKept(now);
-    const known = idempotency.get(slot);
-    const read = (body: unknown): unknown => (isObject(body) ? { ...body, input: null } : body);
-    if (known?.answer) return { status: known.answer.status, body: read(pageFor(req, known.answer.body)), headers: { ...known.answer.headers, "idempotent-replayed": "true" } };
-    const origin = originOf(slot);
-    // Read before the run: a create that ends between the two reads has its run in the store by then.
-    const marks = await store.settings.all({ prefix: `${KEY_AT_WORK}${origin}.` });
-    const stale = marks.filter((row) => !(isObject(row.value) && typeof row.value.at === "number" && now - row.value.at <= RUN_ID_RESERVATION_STALE_MS));
-    await Promise.all(stale.map((row) => store.settings.removeIf(row.key, row.value).catch(() => false)));
-    const first = await agents.request(() => agents.store.runOfOrigin(origin));
-    const view = first && (await viewOverStore(store, first.runId, viewDepsFor(linkOrigin(req))));
-    if (first && view) return { status: 202, body: read(view), headers: { location: `/v2/runs/${first.runId}`, "idempotent-replayed": "true" } };
-    if (known || marks.length > stale.length) throw new ApiError("idempotency_in_progress", "the first request with this Idempotency-Key is still in flight", { retry_after_ms: 500 });
-    throw new ApiError("not_found", "no run was started under this Idempotency-Key");
-  }
-
-  /** POST /agents/{agent_id}/runs and POST /runs: with `AgentRun-Replay-Only` a read of what its Idempotency-Key holds
-   *  (replayOnly), else the run's start, marked at work under its key while it runs (keyAtWork). */
-  async function keyedCreate<T>(req: IncomingMessage, path: string, start: () => Promise<T>) {
-    if (req.headers[REPLAY_ONLY_HEADER] !== undefined) return replayOnly(req, path);
-    return keyAtWork(req, path, start);
-  }
-
   // ---- runs -----------------------------------------------------------------------------------------------------------
 
   /** Why a run of the agent's current revision started now with no overrides would be refused (409 agent_not_runnable),
