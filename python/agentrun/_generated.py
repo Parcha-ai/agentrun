@@ -1229,6 +1229,7 @@ __all__ = [
     "RunCreateInlineLimits",
     "RunCreateInlineLimitsAllowancesItem",
     "RunCreateInlineMcpAuthValue",
+    "RunCreateInlineMediaProgram",
     "RunCreateInlineToolQuotasItem",
     "RunCreateInlineToolSettingsValue",
     "RunCreateLearning",
@@ -1236,6 +1237,7 @@ __all__ = [
     "RunCreateLimits",
     "RunCreateLimitsAllowancesItem",
     "RunCreateMcpAuthValue",
+    "RunCreateMediaProgram",
     "RunCreateToolQuotasItem",
     "RunCreateToolSettingsValue",
     "RunCreateTriggerFiring",
@@ -9596,6 +9598,7 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     effort: Effort
     max_cost_usd: float
     quote_id: str
+    media_program: RunCreateInlineMediaProgram
     limits: RunCreateInlineLimits
     cap_pricing: Literal["expected"]
     ceiling_usd: float
@@ -9621,6 +9624,12 @@ class ExternalRef(TypedDict):
     kind: str
     id: str
     version: str | int
+
+
+class RunCreateInlineMediaProgram(TypedDict):
+    version: Literal[1]
+    language: Literal["javascript", "python"]
+    code: str
 
 
 class _RunCreateInlineLimitsRequired(TypedDict):
@@ -10241,6 +10250,7 @@ class RunCreate(_RunCreateRequired, total=False):
     effort: Effort
     max_cost_usd: float
     quote_id: str
+    media_program: RunCreateMediaProgram
     revision: str
     limits: RunCreateLimits
     cap_pricing: Literal["expected"]
@@ -10261,6 +10271,12 @@ class RunCreate(_RunCreateRequired, total=False):
     tool_settings: dict[str, RunCreateToolSettingsValue]
     pane: Literal["codex", "pi", "claude", "agy"]
     trigger_firing: RunCreateTriggerFiring
+
+
+class RunCreateMediaProgram(TypedDict):
+    version: Literal[1]
+    language: Literal["javascript", "python"]
+    code: str
 
 
 class _RunCreateLimitsRequired(TypedDict):
@@ -10930,6 +10946,7 @@ class Features(_FeaturesRequired, total=False):
     tool_quotas: bool
     run_tool_denies: bool
     tool_quota_check: bool
+    media_program: bool
     caller_run_id: bool
     run_learning: bool
     browser_live: FeaturesBrowserLive

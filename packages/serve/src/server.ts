@@ -145,9 +145,10 @@ import { runListRoutes } from "./routes/run-list.js";
 import { type ReadSources, runReadRoutes } from "./routes/run-read.js";
 import { templateCatalogRoutes } from "./routes/template-catalog.js";
 import { MAX_WAIT_MS, PAGE_ROWS, runTimelineRoute } from "./routes/run-timeline.js";
+import { workspaceRoutes } from "./routes/workspace.js";
 import { uploadRoutes } from "./routes/uploads.js";
 import { usageRoute } from "./routes/usage.js";
-import { harnessBehind, keepPresence, messageFieldsKnown, offersRunnersRun, type Presence, refusedEnd, refuseRunToolDeniesWhileEarlierRunner, runnersRefused, runToolDeniesKnown } from "./runner/presence.js";
+import { harnessBehind, keepPresence, mediaRunnersReady, messageFieldsKnown, offersRunnersRun, type Presence, refusedEnd, refuseRunToolDeniesWhileEarlierRunner, runnersRefused, runToolDeniesKnown } from "./runner/presence.js";
 import { openRoundsOf } from "./learning-rounds.js";
 import { approve, archiveRun, cancel, idempotencyMismatch, message, MESSAGE_MODES, type MessageMode, modeNotExpected, modeOf, takesAs, prepareLaunch, raiseBudgets, raiseCap, runExists, type StartDeps, type StartedRun, type StartOptions, startRun } from "./runs-over-store.js";
 import { capOfBody, ceilingIssues, type KnownProviders, limitsBody, limitsIssues } from "./run-limits.js";
@@ -169,11 +170,11 @@ import { servedRunDiff, servedRunLearning } from "./run-learning-served.js";
 import { agentPointers, cutHanded, handedSecretValues, launchOf, launchValuesOf, WITHHELD_LEARNING, WITHHELD_MESSAGE } from "./handed-values.js";
 import { listRollouts, runRollouts } from "./rollouts.js";
 import { runCutValues } from "./run-cut.js";
-import { type HeldRefusal, readLaunchBody } from "./run-launch.js";
+import { type HeldRefusal, mediaLaunch, readLaunchBody } from "./run-launch.js";
 import { runRevision, runTools } from "./default-tools.js";
 import { noServerKeyFor, serverKeyMissing } from "./run-model-key.js";
 import { exportReadsOverStore } from "./run-export-store.js";
-import { FILE_LIST_CAP, runGraphView, type RunReadsDeps } from "./run-reads-over-store.js";
+import { runGraphView, type RunReadsDeps } from "./run-reads-over-store.js";
 import { type CutScrub, ExportFailed, restoreIdsOf, runExport } from "./run-export.js";
 import { exportOffLoop } from "./export-pool.js";
 import { SHARE_HOST_ROUTES, shareHost } from "./share-host.js";
@@ -192,7 +193,7 @@ import { captureFault, routeTag } from "./sentry.js";
 import { keepGrade } from "./runner/feedback-round.js";
 import { gradeRow } from "./runner/audit.js";
 import { auditsOffWords, auditWriterOf, isShadowRun, readAudits, servingLinesOf, shadowRunId } from "./learn/audit.js";
-import { auditLoopOf, COMPILE_AFTER_MAX, holdsReservedKey, RESERVED_SEGMENT, RUN_LEARNING_NEEDS_CAP, RUN_LEARNING_OFF, runLearningIssues, triggerLearningIssue } from "./learning-setting.js";
+import { auditLoopOf, COMPILE_AFTER_MAX, holdsReservedKey, RESERVED_SEGMENT, runLearningIssues } from "./learning-setting.js";
 import { askedLearningOf, forgetRunLearning, learningOfAgentNow } from "./agent-run-learning.js";
 import { FINAL_STATES, RUN_CHANGES_PAGE, type RunChange, type RunChangeCursor } from "./store/store.js";
 import { isStopCandidate } from "./store/run-life.js";
@@ -279,7 +280,7 @@ import { applyImported, deleteTemplate, dropRemovedUploads, importTemplate, load
 import { Marketplace, marketplaceUrlOf } from "./marketplace.js";
 import { GITHUB_HOSTS, IMPORT_LIMITS } from "./template-source.js";
 import { inputIssuesOf, runRevisionSelector, workflowInputIssues } from "./routes/run-input.js";
-import { inlineRunRoute } from "./routes/run-inline.js";
+import { runCreateRoutes } from "./routes/run-create.js";
 import { checkDefinitionBody, DEFAULT_INPUT_SCHEMA, type DefinitionBody, definitionBodyIssues, ID, IDEMPOTENCY_TTL_S, inputIssues, inputSchemaOf, isObject, type Json, runIdIssues, stable, unknownFields } from "./validate.js";
 import { BROWSER_VENDOR_IDS, browserKeyRow, webKeyRow, DEFAULT_BROWSER_VENDOR, isUnavailable, keptVendor, loadToolSettings, type Plane, recheckPlane, settingsIssues, type ToolSettingsMap, whyUnavailable, withDefaults } from "./tool-plane.js";
 import { wakeAnsweredBySetting } from "./settings-wake.js";
@@ -288,8 +289,6 @@ import { readApprovers, writeApprovers } from "./server-approvers.js";
 import { besideLearningJudge, learningKeptOf, startLearningRelay, writeLearningJudge } from "./learning-judge.js";
 import { MAX_FILES_PER_RUN, MAX_UPLOAD_BYTES, Uploads, UPLOADS_DIR, type UploadStore } from "./uploads.js";
 import { archilUploads, runKeepsUploads, UPLOAD_RETENTION_ENV, UPLOAD_SWEEP_EVERY_MS, uploadRetentionMs } from "./uploads-archil.js";
-import { entryAt, listFiles, sendFile as sendWorkspaceFile, viewOf } from "./run-files.js";
-import { diskFilePath, LISTED_BY_DEFAULT } from "./workspace-disk-files.js";
 import { recordingsOf, recordingsWorkspace } from "./run-recordings.js";
 import { keptRecordingsReader, recordingsOnBoth } from "./recordings-disk.js";
 import { recordingsFolder } from "./workspace/paths.js";
@@ -305,7 +304,7 @@ import { namesPaired, pairedRefusal, scopedPairedWords, withPaired } from "./wor
 import { PAIRED_ROUTE_MS, readRoute } from "./workspace/paired-route.js";
 import { COMPUTER_TOOLS, hostToolDefs } from "@parcha/agentrun-kernel/kernel";
 import { freeModelRequestsOf } from "@parcha/agentrun-kernel/kernel/cap";
-import { archilRoute, type ArchilRoutesOptions, createArchilRoutes, liveRunsOnDisk } from "./archil-routes.js";
+import { type ArchilRoutesOptions, createArchilRoutes, liveRunsOnDisk } from "./archil-routes.js";
 import { noAccount, openAccount } from "./email/account.js";
 import { emailRoute } from "./email/routes.js";
 import { addressForms, openCalendar } from "./calendar/address.js";
@@ -348,9 +347,6 @@ const TEMPLATE_UPLOAD_BODY = Math.ceil((IMPORT_LIMITS.packageBytes * 4) / 3) + M
  *  owner's yes is dropped: an import that fails the same way each time is not taken up at every start for good. */
 const IMPORT_STARTS = 3;
 const MAX_MESSAGE = 20_000;
-/** A run body's fields that a launch hook's host can't set on a firing's run (RunCreate `trigger_firing`): its trigger's
- *  target fixes them, and the server makes the run's id (a trigger keeps its last run by the newest id). */
-const HANDED_FIXED = ["revision", "hold", "hold_minutes", "run_id", "pane"] as const;
 /** Why MessageCreate's `trigger_firing` is refused from any caller but the launch hook's host (403 forbidden). */
 export const HOST_FIRING_ONLY = "trigger_firing is taken only from the launch hook's host: a request a server token (AGENTRUN_TOKENS) opened, naming no person (no AgentRun-Caller). A key made in the console, a console or owner session, or a server token sent for a person can't deliver a trigger's message.";
 /** How often the server fails the runs still queued while no runner here can take them (runner/presence.ts). */
@@ -1408,6 +1404,7 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       /** POST /agents/{agent_id}/runs and POST /runs take `run_id`: the run is made under the caller's UUIDv7 (validate.ts
        *  runIdIssues), so a host that queues runs can name the id before the launch. */
       caller_run_id: true,
+      media_program: false,
       /** POST /agents/{agent_id}/runs and POST /runs take `tool_quotas` (toolquotas/1, tool-quotas.ts): an operator's
        *  limits on some of the run's tools, at most `most` calls and/or a person's approval of each, kept by its gate; its
        *  read serves them with `used`. */
@@ -2977,6 +2974,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     harnessBehind: (harness: string) => harnessBehind(store.runners, harness),
     // A start with its own denies while a runner that would read its launch without them is there (runner/presence.ts).
     refuseRunToolDenies: () => refuseRunToolDeniesWhileEarlierRunner(store.runners),
+    mediaReady: () => mediaRunnersReady(store.runners).catch(() => false),
     runBodyIssues,
     boundRepos: async (agentId, own) => bindingOf(await store.triggers.list(agentId), agentId, own),
     pinnedOf,
@@ -4632,63 +4630,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     store, mcpStore, mcpServers, options, stopping, sealKey, getEnv: () => env,
   });
 
-  async function startCreatedRun(req: IncomingMessage, agentId: string) {
-    const entry = await needRunnableAgent(agentId);
-    const raw = await bodyOf(req);
-    // A run that asks to learn with its own settings spends its own key, all its learning work with it, bounded by its own
-    // cap and learning's runaway bound past it (learning-work.ts learningCeilingOf):
-    // asked with no model_key or no max_cost_usd of its own, nothing starts and nothing is stored. On a server whose
-    // learning is off it could learn nothing: refused in words, never started given nothing.
-    if (isObject(raw) && isObject(raw.learning) && learning === "off") throw new ApiError("learning_off", RUN_LEARNING_OFF);
-    if (isObject(raw) && isObject(raw.learning) && (raw.model_key === undefined || capOfBody(raw) === undefined)) throw new ApiError("learning_needs_cap", RUN_LEARNING_NEEDS_CAP);
-    const { body, handed } = handedLaunchSecrets(raw, handedBy(req));
-    // Its mcp_auth checked against the servers its agent's runs call: the agent's workspace's, whoever starts it.
-    const runIn = (await store.agents.workspace(agentId)) ?? null;
-    // The host's run for a firing the launch hook handed it: the firing's own run, under the firing's key (a second start
-    // answers that run), started by the trigger's target policy as a firing here starts one (its cap, which the host's may
-    // lower, its effort when it sets one, its previous result, its trigger, origin and title), with the host's body and
-    // launch secrets over it. The firing is its key, so it takes no Idempotency-Key, whose check across a restart is the run's origin.
-    if (body.trigger_firing !== undefined) {
-      if (req.headers["idempotency-key"] !== undefined) throw invalid([{ field: "trigger_firing", reason: "not_allowed", message: "A run for a trigger firing is keyed by the firing, and a second start answers its run: send it without Idempotency-Key." }]);
-      // It starts on its trigger's target as a firing here would: on the agent's current revision, holding no computer.
-      const fixed = HANDED_FIXED.filter((field) => body[field] !== undefined);
-      if (fixed.length) throw invalid(fixed.map((field) => ({ field, reason: "not_allowed", message: `A run for a trigger firing starts on its trigger's target, on the agent's current revision, holding no computer and under a run id the server makes: send it without ${field}.` })));
-      // It learns as its trigger's run does (its revision's learning): refused before its firing's room is held, nothing
-      // stored (prepareLaunch refuses it for every trigger start too).
-      if (isObject(body.learning)) throw invalid([triggerLearningIssue()]);
-      const { trigger_firing: given, ...rest } = body;
-      // The firing's room is checked and held as drive's is while its run is written; the firing is started with the run.
-      const run = await triggers.handedStart(given, agentId, async (firing) => {
-        const secrets = await handed(runIn);
-        const seal = startSeal(secrets);
-        // What the server writes of the start (its input, which the run's title is read from) is cut of what it hands.
-        const cut = cutHanded(rest, handedSecretValues(secrets));
-        return targets.start(firing.target, cut.input, firing.trigger, firing.from, firing.title, firing.previous, { body: cut, admittedAt: firing.admittedAt, ...(firing.told !== undefined ? { told: firing.told } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...fetchGroupStart(req) });
-      });
-      return { status: 202, body: await viewOverStore(store, run.run_id, viewDepsFor(linkOrigin(req))), headers: { location: `/v2/runs/${run.run_id}`, ...(run.replayed ? { "idempotent-replayed": "true" } : {}) } };
-    }
-    return idempotent(req, `/agents/${agentId}/runs`, body, async (origin) => {
-      // A run the store started under this key, though no answer was kept (its server went down first): that run, as it is now.
-      const first = origin && (await agents.request(() => agents.store.runOfOrigin(origin.key)));
-      if (first) {
-        if (first.existing?.fingerprint !== origin.fingerprint) throw mismatch();
-        const headers: Record<string, string> = { location: `/v2/runs/${first.runId}`, "idempotent-replayed": "true" };
-        return { status: 202, body: await inputAsSent(await withFileWarning(await viewOverStore(store, first.runId, viewDepsFor(linkOrigin(req))), first.runId, body.file_ids), first.runId, body.input), headers };
-      }
-      await refuseTakenRunId(body);
-      const secrets = await handed(runIn);
-      const seal = startSeal(secrets);
-      // What the server writes of the start (its input, which the run's title is read from) is cut of what it hands; the
-      // idempotency fingerprint stays the body's as sent.
-      const run = await startRunOf(entry, cutHanded(body, handedSecretValues(secrets)), { ...(origin ? { origin } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...fetchGroupStart(req) });
-      // EXPERIMENTAL: a pane start that found its agent's live pane (an agent has one) answers it, as it is: 200, its view
-      // and `existing`. Nothing was started, so nothing of this request's input is in it.
-      if (run.existing) return { status: 200, body: { ...(await viewOverStore(store, run.id, viewDepsFor(linkOrigin(req)))), existing: true }, headers: { location: `/v2/runs/${run.id}` } };
-      // Its view from the store: the run and its launch were inserted in one transaction, so the view reads it whole.
-      return { status: 202, body: await inputAsSent(await withFileWarning(await viewOverStore(store, run.id, viewDepsFor(linkOrigin(req))), run.id, body.file_ids), run.id, body.input), headers: { location: `/v2/runs/${run.id}` } };
-    });
-  }
-
   /** The fetch group a start's request names (fetch-group.ts), as its start's option: written with the run it makes, never
    *  part of the idempotency fingerprint (a header, not the body), so a replay under the key answers the run the first made. */
   const fetchGroupStart = (req: IncomingMessage): { fetchGroup?: string; browserSends?: BrowserSendLimits } => {
@@ -4699,10 +4640,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     return { ...(fetchGroup === undefined ? {} : { fetchGroup }), ...(browserSends ? { browserSends } : {}) };
   };
 
-  const startInlineRun = inlineRunRoute({
+  const { startCreatedRun, startInlineRun } = runCreateRoutes({
     store, agents, harnesses, log, bodyOf, handedBy, handedLaunchSecrets, startSeal, carriedOf,
     runBodyIssues, saveable, idempotent, refuseTakenRunId, startDepsFor, fetchGroupStart, scopeOf,
     linkOrigin, viewDepsFor, withFileWarning, inputAsSent,
+    learning, needRunnableAgent, triggers, targets, startRunOf, mismatch,
   });
 
   /** A run create's answer goes back to the caller who sent its body, and an Idempotency-Key replay of it only to a caller
@@ -4771,6 +4713,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   /** A run create's body as POST /agents/{id}/runs checks it before it reads the agent: each field issue. */
   function runBodyIssues(body: Json): InputIssue[] {
     const issues = unknownFields(body, RUN_FIELDS);
+    if (body.media_program !== undefined && !mediaLaunch(body.media_program)) {
+      issues.push({ field: "media_program", reason: "wrong_type", message: "Use version 1, language javascript or python, and nonempty code up to 64 KiB." });
+    }
     issues.push(...holdIssues(body), ...paneIssues(body));
     issues.push(...runIdIssues(body.run_id, Date.now()));
     if (body.repo !== undefined && !(typeof body.repo === "string" && REPO_NAME.test(body.repo))) issues.push({ field: "repo", reason: "wrong_type", message: "repo is a GitHub repository as owner/name, one the agent is bound to" });
@@ -4886,6 +4831,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   });
   const files = fileRoutes({
     data, store, runReadsDeps, homeWrites, ownedReadAt, needRun, needAgent, agentWrite, bytesOf, send,
+  });
+
+  const workspaceDisks = workspaceRoutes({
+    archil, store, needAgent, listAgents: agents.list, boxesAgain,
+    jsonBody, bodyOf, bytesOf, send,
   });
 
   const { needTemplate, planTemplate, listTemplates, listMarketplaceTemplates, getTemplate, getTemplateSample, importRoute, deleteRoute } = templateCatalogRoutes({
@@ -5188,6 +5138,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // features.run_tool_denies: whether every live runner's build knows a run's own tool_settings (runner/presence.ts
       // runToolDeniesKnown), since the runner that claims the run reads them, not this server; false on a read that failed.
       const runToolDenies = await runToolDeniesKnown(store.runners).catch(() => false);
+      const mediaReady = await mediaRunnersReady(store.runners).catch(() => false);
       // harnesses[].available: false, with why, for one a live runner of an earlier build does not run (runner/presence.ts
       // harnessBehind), as a start of it is refused then: such a runner would claim the run and fail it for good.
       const harnesses = await offersRunnersRun(store.runners, answer.harnesses);
@@ -5211,7 +5162,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // which serves no connected agent's route, its answer is managed agents'.
       // Its words, as the caller reads them (capability-words.ts): the operator's remedies on a server that serves no one
       // else or for a caller who may write its secrets; to every other, the same facts with no remedy, variable or address.
-      const doc = { ...answer, learning_model: servedLearningModel(answer.learning_model, servesConnectedLearning(options.apiOnly === true)), harnesses, workflows: withListedModels(answer.workflows), learning: { ...answer.learning, ...learningKeptOf(options.apiOnly === true, options.launchHook !== undefined) }, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, webhooks: { ...answer.features.webhooks, env: options.envWebhook !== undefined }, messages: { ...answer.features.messages, ...messageFields }, computers: await computerCapabilities(computersOf(), { scoped: workspaceNow() !== undefined }), triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true }, tool_quota_check: options.launchHook !== undefined, run_tool_denies: runToolDenies } };
+      const doc = { ...answer, learning_model: servedLearningModel(answer.learning_model, servesConnectedLearning(options.apiOnly === true)), harnesses, workflows: withListedModels(answer.workflows), learning: { ...answer.learning, ...learningKeptOf(options.apiOnly === true, options.launchHook !== undefined) }, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, webhooks: { ...answer.features.webhooks, env: options.envWebhook !== undefined }, messages: { ...answer.features.messages, ...messageFields }, computers: await computerCapabilities(computersOf(), { scoped: workspaceNow() !== undefined }), triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true }, tool_quota_check: options.launchHook !== undefined, run_tool_denies: runToolDenies, media_program: mediaReady } };
       // Whom it serves now (serves-others.ts), its API keys as they are counted now among the facts: a key made since its start counts.
       if (readsRemedies({ servesOthers: await servesOthersOf(serverFacts()), writesSecrets: mayHoldSecrets(req) })) return send(res, 200, doc);
       // An unsigned caller reads no variable of the server's by name either; a signed one (an API-only server's backend)
@@ -5621,13 +5572,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       }
       case "getAgentArchil":
       case "deleteAgentArchil": {
-        // The agent's Archil disk (archil-routes.ts): its rules are the handler's; the dispatch reads the agent (archived, or
-        // managed by its source) and how to count the live runs on a disk.
-        const entry = await needAgent(id);
-        const controller = new AbortController();
-        req.once("close", () => controller.abort());
-        const agent = { id, archived: entry.agent.archivedAt != null, external: ownedElsewhere(entry.agent), liveOn: (diskId: string) => liveRunsOnDisk(store.runs, id, diskId) };
-        return send(res, 200, await archilRoute(archil, found.name, { agent, signal: controller.signal }), { "cache-control": "no-store" });
+        return await workspaceDisks.agentDisk(req, res, found.name, id);
       }
       case "forgetSignIn": {
         await needAgent(id);
@@ -6043,101 +5988,23 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "putWorkspaceArchil":
       case "deleteWorkspaceArchil":
       case "testWorkspaceArchil": {
-        // The owner's Archil settings, Mode 2 on and off (archil-routes.ts): the rules are the handler's.
-        const body = found.name === "putWorkspaceArchil" ? await bodyOf(req) : undefined;
-        const controller = new AbortController();
-        req.once("close", () => controller.abort());
-        // Archil's settings saved or turned off read the boxes again before the answer (boxesAgain): Archil's box needs its
-        // account key and its region.
-        const answer = await archilRoute(archil, found.name, { ...(body !== undefined ? { body } : {}), signal: controller.signal }).finally(() => (found.name === "putWorkspaceArchil" || found.name === "deleteWorkspaceArchil" ? boxesAgain() : undefined));
-        return send(res, 200, answer, { "cache-control": "no-store" });
+        return await workspaceDisks.settings(req, res, found.name);
       }
       case "getWorkspaceDisk":
       case "ensureWorkspaceDisk": {
-        // The request's workspace's own disk (archil-routes.ts, workspace/workspace-disk.ts): the rules are the handler's;
-        // the dispatch names the workspace (none for a request with no header) and its agents, unarchived ones, each of
-        // which gets its folder. A request with no workspace lays out the agents that are in none.
-        const workspace = workspaceNow() ?? null;
-        const controller = new AbortController();
-        req.once("close", () => controller.abort());
-        const agentsOf = async (): Promise<string[]> => {
-          const ids: string[] = [];
-          for (const entry of await agents.list({ archived: false })) if (workspace !== null || ((await store.agents.workspace(entry.agent.id)) ?? null) === null) ids.push(entry.agent.id);
-          return ids;
-        };
-        return send(res, 200, await archilRoute(archil, found.name, { workspace: { name: workspace, agents: agentsOf }, signal: controller.signal }), { "cache-control": "no-store" });
+        return await workspaceDisks.workspaceDisk(req, res, found.name);
       }
       case "listWorkspaceDiskFiles": {
-        // The workspace disk's files (workspace-disk-files.ts): desk/ and agents/ by default, or the folder `under` names
-        // (another pane's wt/<pane>, say), walked as an agent's home is, up to FILE_LIST_CAP files. Each root is sorted
-        // on its own and they keep their order, desk/ first: one sort over both put agents/ first, so a disk with
-        // FILE_LIST_CAP agent files listed no desk/ file at all, desk/AGENTS.md included.
-        const under = url.searchParams.get("under");
-        const roots = under === null ? [...LISTED_BY_DEFAULT] : [diskFilePath(under.replace(/\/+$/, ""), false, { decoded: true })];
-        const files: { path: string }[] = [];
-        let deep = false;
-        for (const root of roots) {
-          const walked = await listFiles(await archil.workspaceDiskFiles(workspaceNow() ?? null, root), FILE_LIST_CAP);
-          files.push(...walked.files.map((file) => ({ ...file, path: `${root}/${file.path}` })).sort((a, b) => a.path.localeCompare(b.path)));
-          deep ||= walked.deep;
-        }
-        // `complete` is the run-files lists' (false while a backend still syncs a run's files); this disk is read as it
-        // is now, so it is true. Where the list stopped is `truncated`'s.
-        return send(res, 200, { files: files.slice(0, FILE_LIST_CAP), complete: true, truncated: deep || files.length > FILE_LIST_CAP }, { "cache-control": "no-store" });
+        return await workspaceDisks.listFilesOnDisk(res, url);
       }
       case "readWorkspaceDiskFile": {
-        // A Workspace over the path's first folder (an Archil workspace's root is a folder, never the disk's root): a file
-        // at the root itself is none, since the root holds its folders only.
-        const rel = diskFilePath(first!, false);
-        const cut = rel.indexOf("/");
-        if (cut < 0) throw new ApiError("not_found", "no such file");
-        return sendWorkspaceFile(req, res, url, await archil.workspaceDiskFiles(workspaceNow() ?? null, rel.slice(0, cut)), rel.slice(cut + 1), "a pane");
+        return await workspaceDisks.readFile(req, res, url, first!);
       }
       case "writeWorkspaceDiskFile": {
-        // Under desk/ and agents/<agent>/ alone (workspace-disk-files.ts); each write lands whole, and of two at once the
-        // last one wins.
-        // A workspace with no disk is 404 before the path's rules are said, as a read's is.
-        await archil.workspaceDiskFiles(workspaceNow() ?? null, "desk");
-        const rel = diskFilePath(first!, true);
-        const cut = rel.indexOf("/");
-        const disk = await archil.workspaceDiskFiles(workspaceNow() ?? null, rel.slice(0, cut));
-        // The raw body is the file; a JSON body is {content}, its text as UTF-8 (the console's, whose writes are JSON).
-        let bytes: Buffer;
-        if (jsonBody(req)) {
-          const body = await bodyOf(req);
-          const issues = unknownFields(body, BODY_FIELDS.writeWorkspaceDiskFile);
-          if (typeof (body as { content?: unknown } | null)?.content !== "string") issues.push({ field: "content", reason: "missing", message: "a JSON body is { content }: the file's text" });
-          if (issues.length) throw invalid(issues);
-          bytes = Buffer.from((body as { content: string }).content, "utf8");
-        } else bytes = await bytesOf(req);
-        await disk.write(rel.slice(cut + 1), bytes).catch((error: unknown) => {
-          throw new ApiError("upstream_failed", `The workspace's disk did not take ${rel}: ${String((error as Error)?.message ?? error).slice(0, 300)}`);
-        });
-        const written = await entryAt(disk, rel.slice(cut + 1)).catch((error: unknown) => {
-          throw new ApiError("upstream_failed", `The workspace's disk took ${rel} but could not be read back: ${String((error as Error)?.message ?? error).slice(0, 300)}`);
-        });
-        if (written?.kind !== "file") throw new ApiError("not_found", "no such file");
-        return send(res, 200, viewOf(rel, written), { "cache-control": "no-store" });
+        return await workspaceDisks.writeFile(req, res, first!);
       }
       case "deleteWorkspaceDiskFile": {
-        // A file under desk/ or agents/<agent>/ alone, by the write's rules (workspace-disk-files.ts), and a workspace with no
-        // disk is 404 before them, as a write's is. A file alone: a folder is 400, as an agent's home file's delete says.
-        await archil.workspaceDiskFiles(workspaceNow() ?? null, "desk");
-        const rel = diskFilePath(first!, true, { verb: "removed" });
-        const cut = rel.indexOf("/");
-        const disk = await archil.workspaceDiskFiles(workspaceNow() ?? null, rel.slice(0, cut));
-        // The disk's listing is a call to it as much as the remove is: a failure of either is 424, in words.
-        const entry = await entryAt(disk, rel.slice(cut + 1)).catch((error: unknown) => {
-          throw new ApiError("upstream_failed", `The workspace's disk could not be read at ${rel}: ${String((error as Error)?.message ?? error).slice(0, 300)}`);
-        });
-        if (entry?.kind === "dir") throw new ApiError("invalid_file_path", `${rel} is a folder: name a file in it`);
-        if (entry === undefined) throw new ApiError("not_found", "no such file");
-        await disk.remove(rel.slice(cut + 1)).catch((error: unknown) => {
-          if (isWorkspaceError(error, "NOT_FOUND")) throw new ApiError("not_found", "no such file");
-          throw new ApiError("upstream_failed", `The workspace's disk did not remove ${rel}: ${String((error as Error)?.message ?? error).slice(0, 300)}`);
-        });
-        res.writeHead(204, { "cache-control": "no-store", "x-content-type-options": "nosniff" });
-        return void res.end();
+        return await workspaceDisks.deleteFile(res, first!);
       }
       case "listRunFiles":
         return await files.listRunFiles(res, url, id);

@@ -1,0 +1,227 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { driveMediaJob, recoverMediaTurn } from "../dist/runner/media-job.js";
+
+const model = "fal-ai/flux/schnell";
+const request_id = "request-12345";
+
+function fixture() {
+  let now = 100;
+  let log;
+  let lookup;
+  const events = [];
+  const actions = [];
+  const job = {
+    model, runId: "example", index: 2, digest: "normalized", signal: new AbortController().signal,
+    input: async () => { events.push("stage"); return { prompt: "a pine tree" }; },
+    persist: async (state) => {
+      log = structuredClone(state);
+      events.push(state.request_id ? "receipt" : "intent");
+    },
+    paid: {
+      admit: async (fee) => { events.push("admit"); actions.push(fee); return {}; },
+      settle: async (id, usd) => { events.push("settle"); actions.push({ id, usd }); },
+    },
+    gateway: {
+      route: "gateway", base: "https://gateway.example", key: () => "run-key",
+      now: () => now, prices: { prices: new Map([[model, 0.25]]) }, models: [model],
+      fetch: async (url, init) => {
+        assert.equal(init.headers.authorization, "Bearer run-key");
+        assert.equal(init.redirect, "error");
+        const at = new URL(url);
+        if (init.method === "POST") {
+          events.push("submit");
+          assert.equal(at.pathname, "/fal-submit/" + model);
+          assert.equal(at.searchParams.get("media_step"), log.step);
+          assert.deepEqual(JSON.parse(init.body), { prompt: "a pine tree" });
+          lookup = { step: log.step, request_id, model, usd: 0.125 };
+          return Response.json({ request_id }, { headers: { "x-litellm-response-cost": "0.125" } });
+        }
+        assert.equal(init.method, "GET");
+        if (at.pathname === "/fal-requests/media-receipts/" + log.step) {
+          events.push("lookup");
+          return lookup ? Response.json(lookup) : new Response(null, { status: 404 });
+        }
+        const result = "/fal-requests/fal-ai/flux/requests/" + request_id;
+        if (at.pathname === result + "/status") {
+          events.push("status");
+          return Response.json({ status: now < 6000 ? "IN_QUEUE" : "COMPLETED" });
+        }
+        assert.equal(at.pathname, result);
+        events.push("result");
+        return Response.json({ seed: 17 });
+      },
+    },
+  };
+  return {
+    job, events, actions,
+    prior: () => structuredClone(log),
+    claim: (at = now) => { now = at; return driveMediaJob({ ...job, prior: structuredClone(log) }); },
+  };
+}
+
+test("an endpoint can return a different queue app for live and recovered receipts", async () => {
+  for (const lost of [false, true]) {
+    const f = fixture();
+    const requests = [];
+    f.job.gateway.fetch = async (url, init) => {
+      const path = new URL(url).pathname;
+      requests.push(path);
+      if (init.method === "POST") {
+        if (lost) throw new Error("lost");
+        return Response.json({ request_id, status_url: `https://queue.fal.run/demo/art/v2/requests/${request_id}/status` },
+          { headers: { "x-litellm-response-cost": "0.125" } });
+      }
+      if (path.includes("/media-receipts/")) {
+        return Response.json({ model, request_id, usd: 0.125, app: "demo/art/v2", step: f.prior().step });
+      }
+      return Response.json(path.endsWith("/status") ? { status: "COMPLETED" } : { seed: 17 });
+    };
+    const first = await f.claim();
+    assert.equal((await f.claim(first.wakeAt)).state, "complete");
+    assert.equal(requests[0], "/fal-submit/fal-ai/flux/schnell");
+    const result = "/fal-requests/demo/art/v2/requests/" + request_id;
+    assert.deepEqual(requests.slice(-2), [result + "/status", result]);
+    assert.equal(JSON.stringify(f.prior()).includes("https:"), false);
+  }
+});
+
+
+test("one admission and receipt, then each wake uses only the recorded request", async () => {
+  const f = fixture();
+  const first = await f.claim();
+  assert.deepEqual(first, { state: "parked", wakeAt: 2100 });
+  assert.deepEqual(f.events, ["stage", "intent", "admit", "submit", "settle", "receipt"]);
+  assert.equal(f.prior().usd, 0.125);
+  assert.equal(f.actions[0].call, "media-" + f.prior().step);
+  assert.equal(f.actions[0].holdUsd, 0.25);
+  assert.equal(f.actions[0].onModelKey, true);
+  assert.deepEqual(f.actions[1], { id: f.actions[0].id, usd: 0.125 });
+  assert.equal(JSON.stringify(f.prior()).includes("pine tree"), false);
+  assert.deepEqual(await f.claim(2000), first);
+  const second = await f.claim(first.wakeAt);
+  assert.deepEqual(second, { state: "parked", wakeAt: 6100 });
+  const done = await f.claim(second.wakeAt);
+  assert.equal(done.state, "complete");
+  assert.equal(done.receipt.usd, 0.125);
+  assert.equal(done.receipt.request_id, request_id);
+  assert.deepEqual(done.answer.result, { seed: 17 });
+  assert.deepEqual(f.events.slice(6), ["status", "receipt", "status", "result"]);
+  assert.equal(f.actions.length, 2);
+});
+
+test("a claim lost after POST reconciles before any other action, including file staging", async () => {
+  const f = fixture();
+  const commit = f.job.persist;
+  f.job.persist = async (state) => {
+    if (state.request_id) throw new Error("lost claim");
+    await commit(state);
+  };
+  await assert.rejects(f.claim(), /lost claim/);
+  f.job.persist = commit;
+  await f.claim();
+  assert.equal(f.prior().request_id, request_id);
+  assert.equal((await f.claim(9000)).state, "complete");
+  assert.deepEqual(f.events, ["stage", "intent", "admit", "submit", "settle", "lookup", "receipt", "status", "result"]);
+});
+
+test("a gateway that took the job but lost its reply can still return the receipt", async () => {
+  const f = fixture();
+  const send = f.job.gateway.fetch;
+  f.job.gateway.fetch = async (...args) => {
+    const response = await send(...args);
+    if (args[1].method === "POST") throw new Error("interrupted");
+    return response;
+  };
+  await f.claim();
+  assert.equal(f.prior().request_id, request_id);
+  assert.equal(f.actions.length, 2);
+  assert.deepEqual(f.events.slice(-3), ["lookup", "settle", "receipt"]);
+  assert.deepEqual(f.actions[1], { id: f.actions[0].id, usd: 0.125 });
+});
+
+test("a new process can finish the original tool turn before cut recovery, exactly once", async () => {
+  const f = fixture();
+  await f.claim();
+  const prior = f.prior();
+  const request = { kind: "runner.request", data: {
+    turn: 1, model: "paid:fal", heldUsd: 0.25, paid: true, call: f.actions[0].call, on_model_key: true,
+  } };
+  const rows = [request];
+  const writer = { key: "tools", read: async () => [...rows], append: async (added) => { rows.push(...added); }, sync: async () => {} };
+  const { step, index, model, digest } = prior;
+  await recoverMediaTurn(writer, f.job, { step, index, model, digest });
+  await recoverMediaTurn(writer, f.job, prior);
+  assert.equal(rows.length, 2);
+  assert.equal(rows[1].kind, "runner.turn");
+  assert.equal(rows[1].data.turn, 1);
+  assert.equal(rows[1].data.usd, 0.125);
+  assert.equal(f.events.filter((e) => e === "lookup").length, 1);
+});
+
+test("temporary status and result failures retain one receipt through bounded retries", async () => {
+  const f = fixture();
+  await f.claim();
+  const send = f.job.gateway.fetch;
+  const failures = [429, 503];
+  f.job.gateway.fetch = async (...args) => {
+    if (failures.length) return new Response(null, { status: failures.shift() });
+    return send(...args);
+  };
+  for (const at of [6500, 20000]) assert.equal((await f.claim(at)).state, "parked");
+  assert.equal((await f.claim(50000)).state, "complete");
+  assert.equal(f.actions.length, 2);
+});
+
+test("a missing or wrong receipt never permits another submit, including on a legacy gateway", async () => {
+  for (const answer of [new Response(null, { status: 404 }), Response.json({ step: "other", request_id, model, usd: 0 }), new Response("x".repeat(3000))]) {
+    const f = fixture();
+    const requests = [];
+    f.job.gateway.fetch = async (_, init) => {
+      requests.push(init.method);
+      return init.method === "POST" ? new Response(null, { status: 503 }) : answer.clone();
+    };
+    await assert.rejects(f.claim(), /outcome unknown/);
+    await assert.rejects(f.claim(), /outcome unknown/);
+    assert.deepEqual(requests, ["POST", "GET", "GET"]);
+  }
+});
+
+test("cancellation, failed staging and failed fencing prevent the admission", async () => {
+  for (const change of [
+    { signal: AbortSignal.abort() },
+    { input: async () => { throw new Error("expired"); } },
+    { persist: async () => { throw new Error("lost claim"); } },
+    { gateway: { route: "direct" } },
+  ]) {
+    const f = fixture();
+    Object.assign(f.job, change);
+    await assert.rejects(f.claim());
+    assert.equal(f.actions.length, 0);
+    assert.equal(f.events.includes("submit"), false);
+  }
+});
+
+test("an identical second paid call has its own admission and can be stopped at the cap", async () => {
+  const f = fixture();
+  await f.claim();
+  const prior = f.prior();
+  await f.claim(6500);
+  const job = { ...f.job, index: 3 };
+  job.paid.admit = async (fee) => {
+    assert.notEqual(fee.call, f.actions[0].call);
+    throw Object.assign(new Error("cap"), { code: "spend_cap_reached" });
+  };
+  await assert.rejects(driveMediaJob(job), /refused/);
+  assert.notEqual(f.prior().step, prior.step);
+  assert.equal(f.events.filter((x) => x === "submit").length, 1);
+});
+
+test("a changed program or another run cannot resume a receipt", async () => {
+  const f = fixture();
+  await f.claim();
+  for (const change of [{ digest: "new" }, { model: "another" }, { runId: "other" }, { index: 1 }]) {
+    await assert.rejects(driveMediaJob({ ...f.job, prior: f.prior(), ...change }), /diverged/);
+  }
+  assert.equal(f.events.length, 6);
+});
