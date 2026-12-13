@@ -1970,6 +1970,57 @@ for (const retryable of [false, true]) {
   });
 }
 
+for (const outcome of ["rejection", "abort", "allow"]) {
+  test(`run result check preserves requests and notices on ${outcome}`, async () => {
+    const controller = new AbortController();
+    const origin = new URL(START).origin;
+    let sent, lost, checkedSignal, runs = 0;
+    const effects = { record(onSent, onLost) { sent = onSent; lost = onLost; }, flush: async () => {} };
+    const driver = { url: async () => START, async run() {
+      runs++;
+      await sent({ method: "POST", origin, path: "/sent", held: null });
+      lost({ method: "PUT", origin, path: "/lost" });
+      return ARTICLE.text;
+    } };
+    const notices = ["Earlier send refused.", "New send refused."];
+    const sends = { told: () => [notices.shift()], settled: async () => {} };
+    const port = {
+      session: async () => ({ driver, record: { lastUrl: START }, sends, effects }),
+      dispatching: async () => {}, journal: async () => {}, mark: async () => {}, ended: async () => false,
+    };
+    const call = { callId: "script", conversationId: 1, redact: s => s, signal: controller.signal, async guardRead(page, signal) {
+      checkedSignal = signal;
+      if (outcome === "rejection") throw new Error("private guard error " + page.text);
+      if (outcome === "abort") controller.abort(new DOMException("private guard abort " + page.text, "AbortError"));
+      signal.throwIfAborted();
+      return { show: body => "<page>" + body + "</page>" };
+    } };
+    const out = await pageTools().run({ code: "return document.body.innerText" }, port, call);
+    assert.equal(runs, 1);
+    assert.equal(checkedSignal, controller.signal);
+    const shown = out.content[0].text;
+    if (outcome === "allow") {
+      assert.ok(!out.isError);
+      assert.ok(shown.includes("<page>" + ARTICLE.text + "</page>"));
+      assert.doesNotMatch(shown, /withheld|already ran/);
+    } else {
+      assert.equal(out.isError, true);
+      const failure = JSON.parse(shown);
+      assert.equal(failure.code, "blocked");
+      assert.equal(failure.retryable, true);
+      assert.equal(failure.effect, "possibly_effected");
+      assert.match(failure.message, /page guard is unavailable/i);
+      assert.ok(failure.message.includes("The code already ran. Check its effects before repeating it."));
+      assert.doesNotMatch(JSON.stringify(out), /private guard|Acme|7741234/);
+    }
+    assert.match(shown, /Earlier send refused/);
+    assert.match(shown, /New send refused/);
+    assert.match(shown, /lost a request.*PUT https:\/\/example\.test\/lost/);
+    assert.deepEqual(out.details.sent, [{ method: "POST", url: origin + "/sent", held: null }]);
+    assert.deepEqual(out.details.lost, [{ method: "PUT", url: origin + "/lost" }]);
+  });
+}
+
 for (const tool of ["snapshot", "browser_read"]) {
   for (const retryable of [false, true]) {
     test(`a withheld ${tool} keeps the repeat hold and refused cut until a visible look (retryable ${retryable})`, async () => {
