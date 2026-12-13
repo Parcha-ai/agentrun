@@ -96,6 +96,7 @@ test("shadow files the full body and logs bounded sizes on every read, including
   for (const [i, row] of reads.entries()) {
     assert.deepEqual([row.windows, row.judged_chars, row.delivered_chars, row.would_truncate, row.error],
       ["4", "64000", String(prefix.length + filed[i].body.length), "true", "none"]);
+    assert.equal(row.form, "html");
     assert.match(row.latency_ms, /^\d+$/);
     assert.doesNotMatch(JSON.stringify(row), /Notes|Guide/);
   }
@@ -119,7 +120,8 @@ test("a failed shadow read still delivers and records the failure without the er
   const { reads, read } = browser("shadow", () => { throw new Error("private"); });
   assert.match(await read(clean), /Notes/);
   assert.equal(reads.length, 1);
-  assert.notEqual(reads[0].error, "none");
+  assert.match(reads[0].error, /^(?!none$)[a-z0-9_.-]+$/i);
+  assert.equal(reads[0].judged_chars, "0");
   assert.equal(reads[0].would_truncate, "false");
   assert.doesNotMatch(JSON.stringify(reads), /private/);
 });
@@ -153,4 +155,22 @@ test("a browser timeout or missing score holds only the gate and never populates
   } finally {
     clearTimeout(alive);
   }
+});
+
+test("a window boundary keeps a character's pair together and never adds a fifth call", async () => {
+  const { inputs, filed, read } = browser("gate");
+  const html = "x".repeat(15999 - prefix.length) + "🌱" + long;
+  await read({ ...clean, html });
+  assert.deepEqual(inputs.map(s => s.length), [15999, 16000, 16000, 16000]);
+  assert.ok(inputs[1].startsWith("🌱"));
+  assert.equal(filed[0].body.split("\n\n")[0], html.slice(0, 63999 - prefix.length));
+});
+
+test("a wall detail is drawn from the guarded form when the browser also classifies the page", async () => {
+  const port = { session: async () => ({ driver: { page: async () => ({ ...clean, text: "other representation" }) }, record: {} }) };
+  const call = { callId: "read", conversationId: 1, redact: s => s, evidence: { file: async () => null },
+    classifyPage: async () => ({ wall: "login_wall" }), guardRead: async () => ({ show: s => s }) };
+  const answer = await pageTools().browser_read({ what: "html" }, port, call);
+  assert.equal(JSON.parse(answer.content[0].text).detail, clean.html);
+  assert.doesNotMatch(JSON.stringify(answer), /other representation/);
 });

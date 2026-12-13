@@ -1919,7 +1919,10 @@ test("the host can withhold a browser read before filing its body, and fence an 
   const blocked = await session(t, calls, { decisions });
   assert.deepEqual(blocked.texts, calls.map(() => withheld));
   assert.equal(inputs.length, calls.length);
-  assert.ok(inputs.every(({ url, text }) => url === START && text.includes("Acme Corp")));
+  assert.ok(inputs.every(({ url }) => url === START));
+  assert.match(inputs[0].text, /^title: Filing\n---\n.*Acme Corp/s);
+  assert.deepEqual(inputs.slice(1, 4).map(({ text }) => text), [ARTICLE.html, ARTICLE.text, ARTICLE.title].map(body => "title: Filing\n---\n" + body));
+  assert.match(inputs[4].text, /Acme Corp/);
   assert.doesNotMatch(JSON.stringify([blocked.seen, blocked.filed]), /7741234|Acme Corp|Filing/);
   const allowed = await session(t, calls, { decisions: { guardRead: async () => ({ show: (body) => "<page>" + body + "</page>" }) } });
   for (const shown of allowed.texts) assert.match(shown, /^<page>.*(Acme Corp|Filing).*<\/page>$/s);

@@ -30,6 +30,7 @@ async function logged(fn, paid = undefined) {
     const answer = await bookedIn({ call: "page", paid: paid ?? await toolLedger() }, fn);
     return {
       answer, events: lines.filter((line) => line.includes("event=page_guard ")),
+      reads: lines.filter((line) => line.includes("event=page_guard_read ")),
       usage: lines.filter((line) => line.includes("event=page_guard_usage ")),
     };
   } finally {
@@ -199,3 +200,18 @@ for (const [route, mode] of [["direct", "gate"], ["unavailable", "shadow"]]) {
     assert.ok(!starts[0].includes(CANARY));
   });
 }
+
+test("four browser windows cost the operator four reads, a cache hit logs again, and neither charges the run", async () => {
+  const paid = await toolLedger(0);
+  const web = webOf(run({ AGENTRUN_PAGE_GUARD_THRESHOLD: "0.99" }));
+  const { reads, usage } = await logged(async () => {
+    for (const end of ["a", "b"]) await web.guardRead({ url, form: "html", text: "x".repeat(64000) + end });
+  }, paid);
+  assert.deepEqual(await charges(paid), []);
+  assert.equal(usage.length, 4);
+  assert.equal(reads.length, 2);
+  for (const [i, line] of reads.entries()) {
+    for (const field of ["form=html", "windows=4", "judged_chars=64000", "delivered_chars=64001", "would_truncate=true", "error=none", "cached=" + Boolean(i)]) assert.ok(line.includes(field), field);
+    assert.match(line, /latency_ms=\d+/);
+  }
+});
