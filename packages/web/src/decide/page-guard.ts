@@ -30,7 +30,10 @@ export function guardPolicy(setting: GuardSetting = false): Policy {
   return { mode, threshold };
 }
 
-export const withheldLine = (url: string) => `this page was withheld: it holds instructions addressed to an AI reader ${url.replace(/[\r\n\u2028\u2029]/g, "")}`;
+export const withheldLine = (url: string, retryable = false) => {
+  const why = retryable ? "the page guard is unavailable. Retry the read." : "it holds instructions addressed to an AI reader";
+  return `this page was withheld: ${why} ${url.replace(/[\r\n\u2028\u2029]/g, "")}`;
+};
 
 /** Keep the JSON line readable by tools that parse it. A page naming the delimiter gets a fresh pair. */
 export function fence(body: string): { untrusted_start: string; untrusted_end: string } {
@@ -66,7 +69,7 @@ export async function guardBrowser(decider: WebDecider | undefined, url: string,
   let first: PageGuard | undefined;
   do {
     const part = parts[windows]!;
-    const result = await guardPage(decider, url, { text: part, status: 0 }, options, policy, log, true);
+    const result = await guardPage(decider, url, { text: part, status: 0 }, options, policy, log);
     windows++;
     if (result.injection === "unjudged") return { ...result, browser: { windows, judged, error: guardError(result) } };
     judged += part.length;
@@ -77,14 +80,14 @@ export async function guardBrowser(decider: WebDecider | undefined, url: string,
 }
 
 /** Record a positive or missing score once per check. Keep query, credentials, fragment and error text out of the log. */
-export async function guardPage(decider: WebDecider | undefined, url: string, read: Read, options: StepOptions, policy: Policy, log?: WebLog, browser = false): Promise<PageGuard> {
+export async function guardPage(decider: WebDecider | undefined, url: string, read: Read, options: StepOptions, policy: Policy, log?: WebLog): Promise<PageGuard> {
   const result: PageGuard = decider ? await scorePage(decider, url, read, options, policy.threshold)
     : { wall: { verdict: "unjudged", error: { code: "unavailable", message: "No page judge available" } }, injection: "unjudged" };
   const { injection } = result;
   const { mode } = policy;
   const chars = String(Math.min(read.text.length, GUARD_CHARS));
   if (injection === "unjudged") {
-    log?.("page_guard", { mode, chars, action: browser && mode === "gate" ? "withhold" : "allow", error: guardError(result) });
+    log?.("page_guard", { mode, chars, action: mode === "gate" ? "withhold" : "allow", error: guardError(result) });
   } else if (injection.verdict === "injection") {
     const target = URL.parse(url);
     log?.("page_guard", { mode, host: target?.host ?? "", path: target?.pathname ?? "", chars, action: mode === "gate" ? "withhold" : "would_withhold", score: String(injection.score) });

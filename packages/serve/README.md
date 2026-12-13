@@ -3111,11 +3111,11 @@ Each guard request writes a `page_guard_usage` server log record with the operat
 A gateway-only server logs each unavailable decision.
 
 In `gate`, a score at or above `AGENTRUN_PAGE_GUARD_THRESHOLD` (default 0.75, range 0 through 1) withholds
-the page. A browser check with no judge, a failure, timeout or missing score also withholds in `gate` and
-returns a retryable failure. A withheld read files no body and keeps browser notices about prior actions.
+the page. A fetch or browser check with no judge, a failure, timeout or missing score also withholds in
+`gate` and returns a retryable failure. The next read checks the page again. A withheld read files no body and keeps browser notices about prior actions.
 The `page_guard` log records `would_withhold` or `withhold` with the host, path, score and character count
-for a positive verdict. Failed checks log their reason. Fetches in every active mode and browser reads in
-`shadow` or `warn` log `allow` on failure and keep the page readable. Choose `off` to skip page checks.
+for a positive verdict. Failed checks log their reason. In `shadow` or `warn`, fetches and browser reads
+log `allow` on failure and keep the page readable. Choose `off` to skip page checks.
 All modes delimit the model's page text as untrusted content, including when Jev is disabled.
 
 Where the server holds a TypeSafe key (`TYPESAFE_API_KEY`, set or saved), Jev runs on the web tools by default, and

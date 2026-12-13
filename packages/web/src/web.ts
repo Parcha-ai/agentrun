@@ -294,7 +294,7 @@ export function createWeb(config: WebConfig): Web {
       ? guardBrowser(decider, url, read.browser, { ...step, signal }, policy, config.log)
       : guardPage(decider, url, read, { ...step, signal }, policy, config.log));
     pageVerdicts.set(page, shared);
-    void shared.verdict.then((verdict) => (verdict.wall.error || (read.browser && verdict.injection === "unjudged")) && pageVerdicts.get(page) === shared && pageVerdicts.delete(page));
+    void shared.verdict.then((verdict) => (verdict.wall.error || verdict.injection === "unjudged") && pageVerdicts.get(page) === shared && pageVerdicts.delete(page));
     return shared.wait(step.signal);
   };
   /** A receipt's `unsifted`, only in a run with a classifier. */
@@ -400,7 +400,7 @@ export function createWeb(config: WebConfig): Web {
           });
         }
         if (policy.mode === "gate" && verdict.injection === "unjudged") {
-          return { withheld: `this page was withheld: the page guard is unavailable. Retry the read. ${url}`, retryable: true };
+          return { withheld: withheldLine(url, true), retryable: true };
         }
         if (policy.mode === "gate" && checked.length < text.length) limit = checked.length;
         if (verdict.withheld) return { withheld: withheldLine(url) };
@@ -486,7 +486,10 @@ export function createWeb(config: WebConfig): Web {
       const part = webPart(whole, { ...(offset === undefined ? {} : { offset }), ...(maxChars === undefined ? {} : { maxChars }) });
       const provider = part.ok && part.via !== "stopped" && part.via !== "none" ? part.via : null;
       const decider = deciderNow();
-      const guard = policy.mode !== "off" && whole.ok && shared.ok ? (step: StepOptions) => guardOf(decider, asked, whole, shared, step) : undefined;
+      const guard = policy.mode !== "off" && whole.ok && shared.ok ? async (step: StepOptions) => {
+        const verdict = await guardOf(decider, asked, whole, shared, step);
+        return policy.mode === "gate" && verdict.injection === "unjudged" ? { ...verdict, withheld: true as const } : verdict;
+      } : undefined;
       // Found chunks are the whole page's: the sift line names the part's bounds a find left aside.
       const ignored = find ? [...(offset ? ["offset"] : []), ...(maxChars === undefined ? [] : ["max_chars"])] : [];
       const decided = await decideFetch(decider, asked, whole, part, { find, ignored, chunks: judge?.find?.chunks, signal, ms: config.bounds?.decideMs, pay, fees, guard });

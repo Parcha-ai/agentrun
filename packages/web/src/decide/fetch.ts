@@ -93,7 +93,9 @@ export async function decideFetch(decider: WebDecider | undefined, url: string, 
   else if (need && whole.ok && whole.text) answer = notApplied("no classifier in this run");
   const guard = await guarding;
   options.fees.add(guardFees.lines());
-  if (guard?.withheld) answer = { ok: false, withheld: true, url: part.url, status: part.status, title: "", text: "", links: [], refused: withheldLine(part.url) };
-  else if (guard?.warning) answer = { ...answer, warning: guard.warning };
+  if (guard?.withheld) {
+    const retryable = guard.injection === "unjudged";
+    answer = { ok: false, withheld: true, ...(retryable ? { retryable: true } : {}), url: part.url, status: part.status, title: "", text: "", links: [], refused: withheldLine(part.url, retryable) };
+  } else if (guard?.warning) answer = { ...answer, warning: guard.warning };
   return { answer, classifier, ...(guard ? { guard } : {}) };
 }

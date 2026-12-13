@@ -215,7 +215,8 @@ console.log(page.answer.found); // [{ offset, relevance, text }, ...], up to 8 c
   `pageGuard: { mode: "gate", threshold: 0.9 }` to override the default threshold of 0.75.
   Each fetch check sends the page URL, status and first 16,000 characters. Cached parts share the check.
   `log` receives a `page_guard` event for a positive score at the threshold or above, with host, path, score and
-  character count. A failed check logs an error code, allows the read and can be retried on the next read.
+  character count. A failed check logs an error code. In gate mode the page is withheld with `retryable: true`.
+  In shadow and warn modes the page stays readable. The next read can check the cached page again.
 
 For browser text, call `await web.guardRead({ url, text, form }, signal)` before filing a page. Pass the
 redacted title and requested content together as `text`. Optional `form` names the representation for logging.
