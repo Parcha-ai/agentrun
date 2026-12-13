@@ -115,6 +115,7 @@ export const FAL_FILES_MAX = 16;
 const SAVED_EXTENSIONS: ReadonlySet<string> = new Set(["png", "jpg", "jpeg", "gif", "webp", "wav", "mp3", "ogg", "mp4", "m4a", "webm", "glb"]);
 /** fal's request ids (UUIDs): nothing that could turn a path. */
 const REQUEST_ID = /^[A-Za-z0-9][A-Za-z0-9-]{7,63}$/;
+const temporaryRead = (status: number): boolean => status === 408 || status === 429 || status >= 500;
 /** The most of one gateway answer the tool reads, in bytes: a submit's, a status's or a result's. A result names its
  *  outputs by URL, so one past it is not read into memory shared with other runs: the answer says so, with the job's id. */
 export const FAL_ANSWER_MAX_BYTES = 4 * 1024 * 1024;
@@ -135,7 +136,7 @@ export type FalAnswer =
   | { ok: true; model: string; request_id: string; billable_units: number | null; usd?: number; files: FalSaved[]; unsaved?: { url: string; refused?: string; error?: string }[]; result: unknown; sized?: string }
   | { ok: false; model: string; request_id?: string; pending: true; status: string; words: string; usd?: number }
   | { ok: false; model: string; request_id?: string; refused: string }
-  | { ok: false; model: string; request_id?: string; billable_units?: number | null; error: string };
+  | { ok: false; model: string; request_id?: string; billable_units?: number | null; error: string; retryable?: boolean };
 
 /** How a server reaches fal (falRouteOf): through its model gateway on each run's own model key, or, with no gateway,
  *  straight to fal's queue on the server's own fal key. */
@@ -838,7 +839,7 @@ async function collect(deps: FalJobDeps, key: string, model: string, id: string,
     try {
       status = await ask(deps, key, "GET", `${at}/status`);
     } catch (error) {
-      return { ok: false, model, request_id: id, error: scrub(`its status could not be read (${String((error as Error)?.message ?? error)}): call fal again with { model, request_id: "${id}" } to collect it, at no new charge.${charged}`, key) };
+      return { ok: false, model, request_id: id, ...(deps.deadlineMs === 0 ? { retryable: true } : {}), error: scrub(`its status could not be read (${String((error as Error)?.message ?? error)}): call fal again with { model, request_id: "${id}" } to collect it, at no new charge.${charged}`, key) };
     }
     if (!known && status.status === 404) {
       // A gateway with no request routes: the job is read on its queue route (legacy), once.
@@ -847,7 +848,7 @@ async function collect(deps: FalJobDeps, key: string, model: string, id: string,
       continue;
     }
     known = true;
-    if (status.status < 200 || status.status >= 300 || status.over) return { ok: false, model, request_id: id, error: scrub(`its status read ${status.status}: ${status.over ? `an answer ${overWords}` : detailOf(status.text)}.${charged}`, key) };
+    if (status.status < 200 || status.status >= 300 || status.over) return { ok: false, model, request_id: id, ...(deps.deadlineMs === 0 && temporaryRead(status.status) ? { retryable: true } : {}), error: scrub(`its status read ${status.status}: ${status.over ? `an answer ${overWords}` : detailOf(status.text)}.${charged}`, key) };
     let state = "";
     try {
       state = String((JSON.parse(status.text) as { status?: unknown }).status ?? "");
@@ -868,11 +869,11 @@ async function collect(deps: FalJobDeps, key: string, model: string, id: string,
   } catch (error) {
     // A result whose head arrived and whose body was cut still says fal's units for the job; one with no answer says none.
     const billable_units = error instanceof AnswerCut ? error.billableUnits : null;
-    return { ok: false, model, request_id: id, billable_units, error: scrub(`its result could not be read (${String((error as Error)?.message ?? error)}): call fal again with { model, request_id: "${id}" } to collect it, at no new charge.${charged}`, key) };
+    return { ok: false, model, request_id: id, ...(deps.deadlineMs === 0 ? { retryable: true } : {}), billable_units, error: scrub(`its result could not be read (${String((error as Error)?.message ?? error)}): call fal again with { model, request_id: "${id}" } to collect it, at no new charge.${charged}`, key) };
   }
   // fal's units for the job, as its result's answer states them: on the answer whether it reads or not.
   const billable_units = answered.billableUnits;
-  if (answered.status < 200 || answered.status >= 300) return { ok: false, model, request_id: id, billable_units, error: scrub(`fal answered ${answered.status} for its result: ${answered.over ? `an answer ${overWords}` : detailOf(answered.text)}.${charged}`, key) };
+  if (answered.status < 200 || answered.status >= 300) return { ok: false, model, request_id: id, ...(deps.deadlineMs === 0 && temporaryRead(answered.status) ? { retryable: true } : {}), billable_units, error: scrub(`fal answered ${answered.status} for its result: ${answered.over ? `an answer ${overWords}` : detailOf(answered.text)}.${charged}`, key) };
   if (answered.over) return { ok: false, model, request_id: id, billable_units, error: `its result is ${overWords}: the job is made and its outputs stay at fal, but this tool cannot read which they are.${charged}` };
   let result: unknown;
   try {

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { driveMediaJob } from "../dist/runner/media-job.js";
+import { driveMediaJob, recoverMediaTurn } from "../dist/runner/media-job.js";
 
 const model = "fal-ai/flux/schnell";
 const request_id = "request-12345";
@@ -109,7 +109,41 @@ test("a gateway that took the job but lost its reply can still return the receip
   await f.claim();
   assert.equal(f.prior().request_id, request_id);
   assert.equal(f.actions.length, 2);
-  assert.deepEqual(f.events.slice(-2), ["lookup", "receipt"]);
+  assert.deepEqual(f.events.slice(-3), ["lookup", "settle", "receipt"]);
+  assert.deepEqual(f.actions[1], { id: f.actions[0].id, usd: 0.125 });
+});
+
+test("a new process can finish the original tool turn before cut recovery, exactly once", async () => {
+  const f = fixture();
+  await f.claim();
+  const prior = f.prior();
+  const request = { kind: "runner.request", data: {
+    turn: 1, model: "paid:fal", heldUsd: 0.25, paid: true, call: f.actions[0].call, on_model_key: true,
+  } };
+  const rows = [request];
+  const writer = { key: "tools", read: async () => [...rows], append: async (added) => { rows.push(...added); }, sync: async () => {} };
+  const { step, index, model, digest } = prior;
+  await recoverMediaTurn(writer, f.job, { step, index, model, digest });
+  await recoverMediaTurn(writer, f.job, prior);
+  assert.equal(rows.length, 2);
+  assert.equal(rows[1].kind, "runner.turn");
+  assert.equal(rows[1].data.turn, 1);
+  assert.equal(rows[1].data.usd, 0.125);
+  assert.equal(f.events.filter((e) => e === "lookup").length, 1);
+});
+
+test("temporary status and result failures retain one receipt through bounded retries", async () => {
+  const f = fixture();
+  await f.claim();
+  const send = f.job.gateway.fetch;
+  const failures = [429, 503];
+  f.job.gateway.fetch = async (...args) => {
+    if (failures.length) return new Response(null, { status: failures.shift() });
+    return send(...args);
+  };
+  for (const at of [6500, 20000]) assert.equal((await f.claim(at)).state, "parked");
+  assert.equal((await f.claim(50000)).state, "complete");
+  assert.equal(f.actions.length, 2);
 });
 
 test("a missing or wrong receipt never permits another submit, including on a legacy gateway", async () => {
