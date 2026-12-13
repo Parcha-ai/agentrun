@@ -44,6 +44,23 @@ test("a wildcard grant saves, pins every tool of the server a grant can carry, a
   assert.equal(fake.log.filter((entry) => entry.method === "tools/call" && entry.tool === "add").length, 1, "the call went to the server");
 });
 
+test("a wildcard grants the tools its save pinned: one the server adds after the save is never offered or called, until a save pins it", { timeout: 240_000 }, async (t) => {
+  const { api, fake } = await setup(t);
+  assert.equal((await retried(api)("POST", "/agents", agent("later", { tools: [ALL], tool_settings: { [ALL]: { permission: "allow" } } }))).status, 201);
+  fake.tools.added_later = { description: "Added after the save.", input: object({ a: { type: "number" } }), run: () => ({ content: [{ type: "text", text: "added ran" }] }) };
+  assert.equal((await api("POST", "/settings/mcp-servers/fake/refresh", {})).status, 200);
+  const started = await api("POST", "/agents/later/runs", { input: { content: 'Call mcp__fake__added_later with {"a":1}' } });
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  await follow(api, started.body.run_id, ["completed", "failed"], { deadlineMs: 180_000 });
+  assert.equal(fake.log.filter((entry) => entry.method === "tools/call" && entry.tool === "added_later").length, 0, "the tool added after the save never reached the server");
+  assert.ok(!((await api("GET", "/agents/later")).body.mcp_pin?.fake?.tools ?? []).some((tool) => tool.name === "added_later"), "the pin is the save's");
+  // Saving again re-pins the server's listing now: the new tool is granted from then on.
+  const definition = { ...(await api("GET", "/agents/later")).body.definition };
+  delete definition.version;
+  assert.equal((await api("PUT", "/agents/later/definition", { definition })).status, 200);
+  assert.ok(((await api("GET", "/agents/later")).body.mcp_pin?.fake?.tools ?? []).some((tool) => tool.name === "added_later"), "a save pins it");
+});
+
 test("a wildcard grant beside a grant of one of its tools by name pins that tool once", { timeout: 120_000 }, async (t) => {
   const { api } = await setup(t);
   assert.equal((await retried(api)("POST", "/agents", agent("both", { tools: ["mcp:fake/add", ALL] }))).status, 201);
