@@ -5,11 +5,16 @@ import { SYSTEM_ONE_LIMITS } from "./system-one.js";
 const QUESTION_ID = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const QUESTION_KEYS = ["type", "instructions", "criteria"] as const;
 
-/** Whether a property an `out` schema declares is a slot a runtime choice fills: a string with no enum. Any other
- *  declared property is a question of its own, and keeps its declared definition. */
+/** Whether a property an `out` schema declares is a slot a runtime choice fills: exactly {"type": "string"}, with at most
+ *  a description. Any other declared property is a question of its own and keeps its declared definition (a string with
+ *  any other rule is no question, and the validator refuses it). */
 export function isChoiceSlot(spec: unknown): boolean {
-  return isRecord(spec) && spec.type === "string" && spec.enum === undefined;
+  return isRecord(spec) && spec.type === "string" && Object.keys(spec).every((key) => key === "type" || key === "description");
 }
+
+/** The root keywords of a `choicesFrom` judge's `out` schema that binding keeps: every other rule would be dropped from
+ *  the schema the answers are checked against, so the validator refuses it. */
+export const CHOICES_FROM_OUT_KEYWORDS: ReadonlySet<string> = new Set(["type", "properties", "required", "additionalProperties", "title", "description", "definitions"]);
 
 /** The question schema properties a judge's `choicesFrom` value binds, for one invocation, or the problem that refuses
  *  it. `questions` maps each id to {type, instructions, criteria}: a choice ({option: description}, 2 to

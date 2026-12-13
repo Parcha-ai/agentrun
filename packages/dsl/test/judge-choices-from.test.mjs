@@ -270,3 +270,78 @@ test('a dry run whose synthetic values hold no question map ends not run; one gi
   const given = await dryRunWorkflow(doc, { input: input({ invoice: choiceQ, damaged: boolQ, urgency: scoreQ }) });
   assert.deepEqual(given, { ok: true, status: 'passed' });
 });
+
+test('only a bare {"type": "string"} property, with at most a description, is a slot; a constrained string is refused as a question', () => {
+  for (const spec of [{ type: 'string' }, { type: 'string', description: 'The invoice to refund' }]) {
+    const checked = validateWorkflow(flow(judge({ out: 'One' }), { One: { type: 'object', properties: { invoice: spec } } }));
+    assert.equal(checked.ok, true, `${JSON.stringify(spec)}: ${JSON.stringify(checked.errors ?? [])}`);
+  }
+  for (const spec of [{ type: 'string', pattern: '^inv_1042$' }, { type: 'string', minLength: 10 }, { type: 'string', const: 'inv_1042' }, { type: 'string', format: 'date' }]) {
+    const checked = validateWorkflow(flow(judge({ out: 'One' }), { One: { type: 'object', properties: { invoice: spec } } }));
+    assert.equal(checked.ok, false, `${JSON.stringify(spec)} is not a slot`);
+    assert.deepEqual(codesOf(checked), ['SCHEMA_INVALID'], JSON.stringify(checked.errors));
+    assert.match(checked.errors[0], /invoice/);
+  }
+});
+
+test('an out schema rule binding cannot keep is refused at validation, never dropped', () => {
+  const refusedOut = [
+    { type: 'object', maxProperties: 1 },
+    { type: 'object', allOf: [{ required: ['invoice'] }] },
+    { type: 'object', propertyNames: { pattern: '^inv' } },
+    { type: 'object', additionalProperties: { type: 'string' } },
+    { type: 'object', additionalProperties: false },
+    { type: 'object', required: ['invoice'] },
+    { type: 'object', properties: { invoice: { type: 'string' } }, required: ['other'] },
+  ];
+  for (const out of refusedOut) {
+    const checked = validateWorkflow(flow(judge({ out: 'Ruled' }), { Ruled: out }));
+    assert.equal(checked.ok, false, `${JSON.stringify(out)} is refused`);
+    assert.deepEqual(codesOf(checked), ['SCHEMA_INVALID'], JSON.stringify(checked.errors));
+    assert.match(checked.errors[0], /choicesFrom/);
+  }
+  for (const out of [
+    { type: 'object', title: 'Refund pick', description: 'What to refund', additionalProperties: true },
+    { type: 'object', properties: { invoice: { type: 'string' } }, required: ['invoice'], additionalProperties: false },
+  ]) {
+    const checked = validateWorkflow(flow(judge({ out: 'Ruled' }), { Ruled: out }));
+    assert.equal(checked.ok, true, `${JSON.stringify(out)}: ${JSON.stringify(checked.errors ?? [])}`);
+  }
+});
+
+test('a later node may read a runtime id of a judge whose out declares none; with declared properties those ids are its shape', () => {
+  const gate = (path) => ({ node: 'escalate', label: 'damagedGate', when: { predicate: 'field_true', path }, kind: 'damaged_item', stage: 'refund', summary: 'The item arrived damaged.' });
+  const open = validateWorkflow(flow({ node: 'chain', steps: [judge(), gate('picked.damaged')] }), { inputKeys: ['note', 'plan'] });
+  assert.equal(open.ok, true, JSON.stringify(open.errors ?? []));
+  const declared = validateWorkflow(flow({ node: 'chain', steps: [judge({ out: 'Slots' }), gate('picked.damaged')] }), { inputKeys: ['note', 'plan'] });
+  assert.equal(declared.ok, true, JSON.stringify(declared.errors ?? []));
+  const excluded = validateWorkflow(flow({ node: 'chain', steps: [judge({ out: 'Slots' }), gate('picked.urgency')] }, { Slots: { ...SCHEMAS.Slots, additionalProperties: false } }), { inputKeys: ['note', 'plan'] });
+  assert.equal(excluded.ok, false, 'an id out does not declare is still refused');
+});
+
+test('an image token in a runtime question\'s instructions is checked when the questions are bound', async () => {
+  const images = { '<receipt>': '{photo}' };
+  const pictured = { ...choiceQ, instructions: 'Which invoice matches the receipt in <receipt>?' };
+  const doc = flow(judge({ images }));
+  const checked = validateWorkflow(doc, { inputKeys: ['note', 'plan', 'photo'] });
+  assert.equal(checked.ok, true, JSON.stringify(checked.errors ?? []));
+  const asked = judgeWith();
+  const result = await runWorkflow(doc, { ...input({ invoice: pictured }), photo: 'receipts/march.png' }, { runJudge: asked.runJudge });
+  assert.equal(result.status, 'complete');
+  assert.deepEqual(asked.asked[0].images, { '<receipt>': 'receipts/march.png' });
+
+  const unused = judgeWith();
+  const failure = await runWorkflow(doc, { ...input({ invoice: choiceQ }), photo: 'receipts/march.png' }, { runJudge: unused.runJudge }).then(() => null, (error) => error);
+  assert.ok(failure instanceof WorkflowStateError, String(failure));
+  assert.equal(failure.reason, 'invalid_runtime_choice');
+  assert.match(failure.message, /images token "<receipt>" appears in neither the node's state nor its questions/);
+  assert.equal(unused.asked.length, 0);
+});
+
+test('a dry run given input whose question map is bad fails as the run would', async () => {
+  const doc = flow(judge());
+  const given = await dryRunWorkflow(doc, { input: input({ invoice: { ...choiceQ, criteria: { inv_1042: 'March' } } }) });
+  assert.equal(given.ok, false, JSON.stringify(given));
+  assert.equal(given.status, 'failed');
+  assert.match(given.problems.join(' '), /a choice takes 2 to 240 options/);
+});
