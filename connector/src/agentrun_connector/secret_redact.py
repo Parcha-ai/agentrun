@@ -23,9 +23,12 @@ _CREDENTIAL_NAMES = (
 )
 # A row whose secret is part of a longer match: the pattern's groups keep what is not secret.
 _KEEP = {
-    # The password runs to the last "@" before the host: a password may itself hold "@" or "/" unencoded.
+    # The password runs to the last "@" before the host: a password may itself hold "@" or "/" unencoded. A port and a
+    # path ("localhost:3000/@scope/pkg") are a host, not a user and password.
     "url-password": (
-        re.compile(r"""\b([A-Za-z][A-Za-z0-9+.-]*://[^\s"'`<>/:@]*:)(?:[^\s"'`<>@]*@)+(?=[A-Za-z0-9\[])"""),
+        re.compile(
+            r"""\b([A-Za-z][A-Za-z0-9+.-]*://[^\s"'`<>/:@]*:)(?!\d{1,5}/)(?:[^\s"'`<>@]*@)+(?=[A-Za-z0-9\[])"""
+        ),
         r"\1" + REDACTED + "@",
     ),
     "url-credential": (

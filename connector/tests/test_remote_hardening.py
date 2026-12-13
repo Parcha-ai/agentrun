@@ -50,6 +50,10 @@ class CleanRedactsShippedShapesTest(TestCase):
             self.assertIn("\\", serialized)
             self.assertNotIn(token, clean(serialized, ()), repr(separator))
 
+    def test_a_link_with_a_port_and_an_at_sign_in_its_path_is_left_as_it_is(self):
+        for link in ("http://localhost:3000/@scope/package", "https://example.com:8443/users/@alice/posts"):
+            self.assertEqual(clean(f"see {link} for it", ()), f"see {link} for it")
+
     def test_ordinary_instructions_are_left_as_they_are(self):
         text = "Run `npm test` before committing. See https://example.com/docs/setup?page=2 and AIzaShort."
 
