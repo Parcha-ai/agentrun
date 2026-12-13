@@ -37,6 +37,7 @@ export interface Ssh2ConnectConfig {
 	sock: Duplex;
 	username: string;
 	privateKey?: string;
+	certificate?: { host: string; line: string };
 	password?: string;
 	readyTimeout: number;
 	keepaliveInterval: number;
@@ -142,6 +143,7 @@ export interface SshLogin {
 	username: string;
 	/** A private key in the PEM armor ssh2 reads (see pemOf). */
 	privateKey?: string;
+	certificate?: { host: string; line: string };
 	password?: string;
 	/** What no error may carry, beside the key and the password, which never do: a key inside the username (Morph's). */
 	secrets?: readonly string[];
@@ -247,7 +249,7 @@ export class SshExec {
 	 * client are dropped.
 	 */
 	async #handshake(id: string, timeoutMs: number, stop: AbortSignal): Promise<Ssh2Client> {
-		const { username, privateKey, password, hostKey } = this.#loginOf(id);
+		const { username, privateKey, password, hostKey, certificate } = this.#loginOf(id);
 		if (this.#pinned && !(typeof hostKey === "string" && HOST_KEY_PIN.test(hostKey))) {
 			throw new HostError("vendor", `the SSH login to ${id} names no host key (SHA256:...) to pin its sshd by, and this host pins every login: no connection was made`);
 		}
@@ -271,7 +273,7 @@ export class SshExec {
 				new Promise<void>((resolve, reject) => {
 					client.once("ready", resolve);
 					client.once("error", reject);
-					client.connect({ sock: duplex, username, privateKey, password, readyTimeout: timeoutMs, keepaliveInterval: KEEPALIVE_MS, keepaliveCountMax: KEEPALIVE_COUNT_MAX, ...(hostKey === undefined ? {} : { hostVerifier: (key: Buffer) => fingerprintOf(key) === hostKey }) });
+					client.connect({ sock: duplex, username, privateKey, password, ...(certificate ? { certificate } : {}), readyTimeout: timeoutMs, keepaliveInterval: KEEPALIVE_MS, keepaliveCountMax: KEEPALIVE_COUNT_MAX, ...(hostKey === undefined ? {} : { hostVerifier: (key: Buffer) => fingerprintOf(key) === hostKey }) });
 				}),
 				quitted,
 			]);

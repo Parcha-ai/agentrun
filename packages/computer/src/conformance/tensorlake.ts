@@ -32,7 +32,7 @@ export function settingsFromEnv(env: Env = process.env): TensorlakeSettings {
 }
 
 export const conformanceNotes: string[] = [
-	"tensorlake: every computer is a Tensorlake sandbox (a microVM) from tensorlake/ubuntu-minimal unless COMPUTER_TENSORLAKE_IMAGE names another image of the project, its idle threshold at the backstop and no auto resume; the daemon is a child, started over SSH that the sandbox proxy enables for this process's own key and carries through its TCP tunnel, as tl-user with its sudo; the run, the epoch and the deadline are in the sandbox's name, every label in a root-only file the processes API reads; lifetime is the janitor's, by the deadline in the name, capped at 30 minutes for the run. Network none, open and a list are init's. No Archil mount and no desktop.",
+	"tensorlake: every computer is a Tensorlake sandbox (a microVM) from tensorlake/ubuntu-minimal unless COMPUTER_TENSORLAKE_IMAGE names another image of the project, its idle threshold at the backstop and no auto resume; the daemon is a child, started over OpenSSH with a pinned sandbox host key and a short-lived certificate and carries through its TCP tunnel, as tl-user with its sudo; the run, the epoch and the deadline are in the sandbox's name, every label in a root-only file the processes API reads; lifetime is the janitor's, by the deadline in the name, capped at 30 minutes for the run. Network none, open and a list are init's. No Archil mount and no desktop.",
 ];
 
 export interface TensorlakeModuleOptions extends HostedModuleOptions, Pick<TensorlakeProviderOptions, "ssh2" | "fetch" | "WebSocket" | "daemonPath" | "timeouts" | "onNote"> {}

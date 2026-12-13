@@ -1,0 +1,127 @@
+// OpenSSH user certificates need the certificate algorithm for the public key and the underlying
+// algorithm for the signature. ssh2 1.17 uses one for both. Use OpenSSH's native certificate support
+// over the provider's authenticated stream. Neither child receives the provider key or inherits the
+// server environment. The private socket directory also contains the one connection's key material.
+import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
+import { EventEmitter } from "node:events";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, type Server, type Socket } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { Ssh2Channel, Ssh2ConnectConfig, Ssh2Module } from "./ssh-exec.js";
+
+const PROXY = `ProxyCommand="$NODE" -e 'const s=require("node:net").connect("stream");s.pipe(process.stdout);process.stdin.pipe(s);s.on("close",()=>process.exit())'`;
+const BASE = ["-F", "/dev/null", "-T", "-S", "control", "-o", "BatchMode=yes", "-o", "IdentityAgent=none"];
+const TARGET = "tl-user@sandbox";
+// Commands may contain environment assignments. Send them on stdin, never in the local process list.
+// The remote shell reads one encoded line and leaves the remaining input for the command.
+const COMMAND = 'IFS= read -r line || exit 1; exec sh -c "$(printf %s "$line" | base64 -d)"';
+
+class CertificateClient extends EventEmitter {
+	#directory?: string;
+	#server?: Server;
+	#bridge?: Socket;
+	#master?: ChildProcessWithoutNullStreams;
+	#closed = false;
+	#ready = false;
+
+	#spawn(args: string[]) {
+		return spawn("ssh", [...BASE, ...args], { cwd: this.#directory, env: { PATH: "/usr/bin:/bin", NODE: process.execPath, LANG: "C" } });
+	}
+
+	connect(config: Ssh2ConnectConfig) {
+		const { certificate, privateKey, hostVerifier, sock } = config;
+		if (!certificate || !privateKey || !hostVerifier?.(Buffer.from(certificate.host.split(" ")[1]!, "base64"))) {
+			throw new Error("SSH host key verification failed");
+		}
+		const directory = mkdtempSync(join(tmpdir(), "tl-"));
+		this.#directory = directory;
+		const save = (file: string, text: string) => writeFileSync(join(directory, file), text.trim() + "\n", { mode: 0o600, flag: "wx" });
+		try {
+			save("identity", privateKey);
+			save("signed.pub", certificate.line);
+			save("hosts", "sandbox " + certificate.host);
+			const server = createServer((bridge) => {
+				if (this.#closed || this.#bridge) return bridge.destroy();
+				this.#bridge = bridge;
+				server.close();
+				bridge.on("error", () => sock.destroy());
+				bridge.on("close", () => sock.destroy());
+				sock.on("close", () => bridge.destroy());
+				sock.pipe(bridge).pipe(sock);
+			});
+			this.#server = server;
+			server.once("error", () => this.#fail("could not connect the SSH stream"));
+			server.listen(join(directory, "stream"), () => {
+				if (this.#closed) return server.close();
+				const master = this.#spawn(["-M", "-N", "-i", "identity", "-o", "CertificateFile=signed.pub",
+					"-o", "IdentitiesOnly=yes", "-o", "UserKnownHostsFile=hosts", "-o", "GlobalKnownHostsFile=/dev/null",
+					"-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no", "-o", PROXY,
+					"-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2", "-o", "PermitLocalCommand=yes",
+					"-o", "LocalCommand=echo ready", TARGET]);
+				this.#master = master;
+				let denied = false;
+				master.stderr.on("data", (line: Buffer) => { if (line.includes("Permission denied")) denied = true; });
+				master.on("error", () => this.#fail("Tensorlake requires the OpenSSH client"));
+				master.once("close", () => {
+					if (this.#ready || this.#closed) this.end();
+					else this.#fail(denied ? "SSH certificate refused" : "SSH handshake or host key verification failed", denied);
+				});
+				master.stdout.once("data", () => {
+					if (this.#closed) return;
+					this.#ready = true;
+					for (const file of ["identity", "signed.pub", "hosts"]) rmSync(join(directory, file), { force: true });
+					this.emit("ready");
+				});
+			});
+		} catch (error) {
+			this.end();
+			throw error;
+		}
+	}
+
+	#fail(message: string, denied = false) {
+		if (this.#closed) return;
+		this.emit("error", Object.assign(new Error(message), { level: denied ? "client-authentication" : "client-socket" }));
+		this.end();
+	}
+
+	exec(command: string, callback: (error: Error | undefined, channel: Ssh2Channel) => void) {
+		if (!this.#ready || this.#closed) throw new Error("SSH connection is closed");
+		// Only the authenticated master may open a channel. Never dial the host separately.
+		const child = this.#spawn(["-o", "ProxyCommand=false", TARGET, COMMAND]);
+		child.stdin.on("error", () => {});
+		child.stdin.write(Buffer.from(command).toString("base64") + "\n");
+		const channel = Object.assign(new EventEmitter(), {
+			stderr: child.stderr,
+			pipe: (destination: NodeJS.WritableStream) => child.stdout.pipe(destination),
+			resume: () => child.stdout.resume(),
+			write: (bytes: Uint8Array, done?: (error?: Error | null) => void) => child.stdin.write(bytes, done),
+			eof: () => child.stdin.end(),
+			close: () => child.kill(),
+		});
+		child.on("error", () => channel.emit("error", new Error("could not open the SSH command")));
+		child.on("close", (code) => {
+			channel.emit("exit", code);
+			channel.emit("close");
+		});
+		callback(undefined, channel);
+	}
+
+	end() {
+		if (this.#closed) return;
+		this.#closed = true;
+		this.#server?.close();
+		this.#bridge?.destroy();
+		this.#master?.kill();
+		if (this.#directory) rmSync(this.#directory, { recursive: true, force: true });
+		this.emit("close");
+	}
+
+	destroy() {
+		this.end();
+		this.#master?.kill("SIGKILL");
+	}
+}
+
+export const certificateSsh: Ssh2Module = { Client: CertificateClient };

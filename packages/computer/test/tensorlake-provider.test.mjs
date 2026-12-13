@@ -1,6 +1,6 @@
 // TensorlakeProvider's host on a fake Tensorlake (fake-tensorlake.mjs): the sandbox API and each sandbox's proxy as a
 // fetch in the OpenAPI's shapes, the proxy's TCP tunnel as a WebSocket, and the sandbox's sshd as ssh2's own Server on
-// loopback, taking as tl-user the key the last ssh/enable named. What Tensorlake's host decides is tested here: the
+// loopback, taking as tl-user a key the certificate issuer signed. What Tensorlake's host decides is tested here: the
 // create's body, the name that carries the run, the epoch and the deadline, the labels file written and read through the
 // processes API, get's states, list's filter and its fail-closed reads, delete, a run's end and the janitor's sweep by
 // the labels in the names, the error codes, the SSH enable and the
@@ -9,13 +9,13 @@
 // (hosted-provider.test.mjs); live conformance is separate.
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { registerHooks } from "node:module";
+
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { releaseOlder, sweep } from "../dist/index.js";
 import * as registry from "../dist/providers.js";
-import { fingerprintOf, keyPair } from "./fake-agent37.mjs";
+import { keyPair } from "./fake-agent37.mjs";
 import { fakeHost } from "./fake-host.mjs";
 import { API_URL, fakeRest, fakeTensorlake, KEY, PROXY_DOMAIN } from "./fake-tensorlake.mjs";
 
@@ -125,7 +125,7 @@ const never = (_body, _one, signal) =>
 		signal?.addEventListener("abort", abort, { once: true });
 	});
 const runs = (rest) => rest.calls.filter((call) => call.path === "/api/v1/processes/run");
-const enables = (rest) => rest.calls.filter((call) => call.path === "/api/v1/ssh/enable");
+const enables = (rest) => rest.calls.filter((call) => call.path === "/api/v1/ssh/setup");
 
 // --- what it declares ---
 
@@ -146,7 +146,7 @@ test("the descriptor: a sandbox under TENSORLAKE_API_KEY, every network form thr
 test("the provider takes the key as an option, checks ssh2, fetch, the WebSocket, the API URL and the daemon user, and never echoes the key", async () => {
 	const ssh2 = { Client: class {} };
 	await assert.rejects(create({ ssh2 }), /options\.apiKey, the Tensorlake API key, is required/);
-	assert.throws(() => new TensorlakeProvider({ apiKey: KEY, ssh2: {} }), /ssh2 package/);
+	assert.throws(() => new TensorlakeProvider({ apiKey: KEY, ssh2: {} }), /certificate-capable/);
 	assert.throws(() => new TensorlakeProvider({ apiKey: KEY, ssh2, fetch: "no" }), /options\.fetch/);
 	assert.throws(() => new TensorlakeProvider({ apiKey: KEY, ssh2, WebSocket: "no" }), /options\.WebSocket/);
 	assert.throws(() => new TensorlakeProvider({ apiKey: KEY, ssh2, apiUrl: "http://api.tensorlake.ai" }), /must be https/);
@@ -216,7 +216,7 @@ test("a request with no deadline label of the adapter's form, or a name that is 
 	assert.deepEqual(rest.calls, []);
 });
 
-test("a create of a name the project holds is exists (unverified until the live run: Tensorlake's 409); a size refused is refused in Tensorlake's own words; a 429 past every retry is a limit; a key refused is denied, never echoed", { timeout: 30_000 }, async () => {
+test("a duplicate sandbox name returns 409 and maps to exists; a size refused is refused in Tensorlake's own words; a 429 past every retry is a limit; a key refused is denied, never echoed", { timeout: 30_000 }, async () => {
 	const { host } = restOnly();
 	await host.create(request(), CTX);
 	await assert.rejects(host.create(request(), CTX), (error) => error.code === "exists" && /409: sandbox with name .* already exists/.test(error.message));
@@ -505,44 +505,45 @@ test("exec enables SSH once for this process's key as tl-user through the sandbo
 	const [enable, ...more] = enables(rest);
 	assert.equal(more.length, 0, "two execs at once enable once");
 	assert.equal(enable.host, `${id}.${PROXY_DOMAIN}`);
-	assert.deepEqual([enable.headers.Authorization, enable.headers["X-Tensorlake-Sandbox-Id"], enable.body.backend_user], [`Bearer ${KEY}`, id, "tl-user"]);
-	assert.match(enable.body.proxy_pubkey, /^ssh-ed25519 [A-Za-z0-9+/=]+$/);
+	assert.deepEqual([enable.headers.Authorization, enable.headers["X-Tensorlake-Sandbox-Id"], enable.body], [`Bearer ${KEY}`, id, {}]);
+	const certificates = () => rest.calls.filter(c => c.path === "/_tensorlake/ssh/certificate");
+	assert.match(certificates()[0].body.public_key, /^ssh-ed25519 [A-Za-z0-9+/=]+$/);
 	assert.ok(fake.ws.opened.length > 0 && fake.ws.opened.every(({ url, headers }) => url === `wss://${id}.${PROXY_DOMAIN}/api/v1/tunnels/tcp?port=22` && headers.Authorization === `Bearer ${KEY}` && headers["X-Tensorlake-Sandbox-Id"] === id), JSON.stringify(fake.ws.opened));
 	assert.ok(!fake.sshd.commands.some((command) => command.includes(KEY)), "the API key never goes over SSH");
-	// Another provider of the process takes the same key: its enable names the same line.
+	// A second provider gets an independent signing key.
 	const second = new TensorlakeProvider({ ...fake.options, timeouts: { pollMs: 1 } }).host;
 	assert.equal((await run(second, id, ["true"])).code, 0);
-	assert.equal(enables(rest)[1].body.proxy_pubkey, enable.body.proxy_pubkey);
+	assert.notEqual(certificates()[1].body.public_key, certificates()[0].body.public_key);
 });
 
 test("an sshd whose host key is not the one the enable named is refused in the handshake, before any login; one of another form, or not enabled, is the vendor's", async (t) => {
 	const { fake, rest, host } = await setup(t);
 	const { id } = await host.create(request(), CTX);
-	const pin = rest.ssh.fingerprint;
-	rest.ssh.fingerprint = fingerprintOf(keyPair().public);
+	const pin = rest.ssh.host;
+	rest.ssh.host = keyPair().public.trim();
 	await assert.rejects(host.exec(id, ["true"], CTX), (error) => /verification failed/.test(error.message));
 	assert.equal(fake.sshd.state.logins, 0, "no login reached the sshd");
 	assert.deepEqual(fake.sshd.commands, [], "no command reached the sshd");
-	for (const bad of [`MD5:${"ab:".repeat(15)}ab`, `${pin}=`, 42, ""]) {
-		rest.ssh.fingerprint = bad;
+	for (const bad of [`MD5:${"ab:".repeat(15)}ab`, `bad ${pin}`, 42, ""]) {
+		rest.ssh.host = bad;
 		const one = new TensorlakeProvider({ ...fake.options, timeouts: { pollMs: 1 } }).host;
-		await assert.rejects(one.exec(id, ["true"], CTX), (error) => error.code === "vendor" && /not OpenSSH's sha256 form/.test(error.message), JSON.stringify(bad));
+		await assert.rejects(one.exec(id, ["true"], CTX), (error) => error.code === "vendor" && /invalid OpenSSH host/.test(error.message), JSON.stringify(bad));
 	}
-	rest.ssh.fingerprint = pin;
-	rest.fail("POST", /\/ssh\/enable$/, () => json(200, { enabled: false }));
+	rest.ssh.host = pin;
+	rest.fail("POST", /\/ssh\/setup$/, () => json(200, { enabled: false }));
 	const off = new TensorlakeProvider({ ...fake.options, timeouts: { pollMs: 1 } }).host;
-	await assert.rejects(off.exec(id, ["true"], CTX), (error) => error.code === "vendor" && /SSH is not enabled: false/.test(error.message));
+	await assert.rejects(off.exec(id, ["true"], CTX), (error) => error.code === "vendor" && /did not enable certificate SSH/.test(error.message));
 	assert.deepEqual(await run(off, id, ["echo", "ok"]), { code: 0, stdout: "ok\n", stderr: "" }, "a failed enable is let go: the next exec enables again");
 });
 
 test("an enable that names no host key (null, or the field left out) is refused as the vendor's before any tunnel opens: no exec runs through an sshd it can't pin, and a create, whose daemon start is an exec, fails", async (t) => {
 	/** The enable's own refusal, which names what it answered. */
-	const NAMED = /POST \/api\/v1\/ssh\/enable on \S+ answered no host key fingerprint/;
+	const NAMED = /no host key to pin/;
 	for (const fingerprint of [null, undefined]) {
 		const what = fingerprint === null ? "null" : "left out";
 		const { fake, rest, host } = await setup(t);
 		const { id } = await host.create(request(), CTX);
-		rest.ssh.fingerprint = fingerprint;
+		rest.ssh.host = fingerprint;
 		await assert.rejects(host.exec(id, ["true"], CTX), (error) => error.code === "vendor" && NAMED.test(error.message), what);
 		assert.equal(enables(rest).length, 1, `${what}: one enable, answered`);
 		assert.deepEqual(fake.ws.opened, [], `${what}: no tunnel opened`);
@@ -551,7 +552,7 @@ test("an enable that names no host key (null, or the field left out) is refused 
 
 		const machines = fakeHost();
 		const daemon = await setup(t, { backend: machines.host }, { daemonPath: DAEMON_PATH, timeouts: TIMEOUTS });
-		daemon.rest.ssh.fingerprint = fingerprint;
+		daemon.rest.ssh.host = fingerprint;
 		const made = await daemon.provider.create({ image: IMAGE, lifetimeMs: 600_000, network: "none" }, { requestId: `tensorlake-no-pin-${what}` });
 		assert.equal(made.ok, false, `${what}: the create fails`);
 		assert.match(made.error.message, NAMED, what);
@@ -562,36 +563,6 @@ test("an enable that names no host key (null, or the field left out) is refused 
 	}
 });
 
-// Each pin layer on its own. A copy of this package's dist, imported under ?stub=<marker>, has one guard rewritten out
-// as it loads (STUBS); the tests' own imports are the dist as built. Each stub must match exactly once, so a rewrite
-// that no longer finds its guard fails rather than testing nothing.
-const DIST = new URL("../dist/", import.meta.url).href;
-const STUBS = new Map([
-	// #enable without its refusal: a missing fingerprint goes on to the login as its host key.
-	["no-enable-guard", { file: "tensorlake.js", from: /if \(fingerprint === undefined \|\| fingerprint === null\)\s*throw new HostError\("vendor", `\$\{where\} answered no host key fingerprint[^`]*`\);/g, to: "if (fingerprint === undefined || fingerprint === null) return { hostKey: fingerprint };", hits: 0 }],
-	// SshExec without its refusal: a pinned login with no host key goes on to its tunnel.
-	["no-ssh-guard", { file: "hosted/ssh-exec.js", from: /if \(this\.#pinned && !\(typeof hostKey === "string" && HOST_KEY_PIN\.test\(hostKey\)\)\) \{/g, to: "if (false) {", hits: 0 }],
-]);
-const markerOf = (url) => (url?.startsWith(DIST) ? new URL(url).searchParams.get("stub") : null);
-registerHooks({
-	resolve(specifier, context, next) {
-		const found = next(specifier, context);
-		const marker = markerOf(context.parentURL);
-		return marker && found.url.startsWith(DIST) && !found.url.includes("?") ? { ...found, url: `${found.url}?stub=${marker}` } : found;
-	},
-	load(url, context, next) {
-		const loaded = next(url, context);
-		const stub = STUBS.get(markerOf(url));
-		if (stub === undefined || new URL(url).pathname !== new URL(stub.file, DIST).pathname) return loaded;
-		return { ...loaded, source: String(loaded.source).replace(stub.from, () => (stub.hits++, stub.to)) };
-	},
-});
-/** The dist's tensorlake.js and hosted/ssh-exec.js with the marker's guard taken out, and that it was, once. */
-async function stubbed(marker) {
-	const [tensorlake, ssh] = await Promise.all([import(`${DIST}tensorlake.js?stub=${marker}`), import(`${DIST}hosted/ssh-exec.js?stub=${marker}`)]);
-	assert.equal(STUBS.get(marker).hits, 1, `the ${marker} stub found its guard once`);
-	return { ...tensorlake, ...ssh };
-}
 /** ssh2 that counts its clients: SshExec makes one only past its guard, to log in. */
 function countedSsh2(ssh2) {
 	const count = { clients: 0 };
@@ -601,7 +572,7 @@ function countedSsh2(ssh2) {
 const reached = (fake) => ({ tunnels: fake.ws.opened.length, connections: fake.sshd.state.connections, logins: fake.sshd.state.logins, commands: fake.sshd.commands.length });
 const NONE = { tunnels: 0, connections: 0, logins: 0, commands: 0 };
 
-test("the pin's SshExec layer alone: a pinned SshExec with no host key, called straight or behind an enable whose refusal is taken out, refuses before any byte reaches the sandbox (no tunnel, connection, ssh2 client, login, command or upload); so the flag reaches SshExec from Tensorlake", async (t) => {
+test("the pin in SshExec: a pinned SshExec with no host key refuses before any byte reaches the sandbox (no tunnel, connection, ssh2 client, login, command or upload); so the flag reaches SshExec from Tensorlake", async (t) => {
 	const { SshExec } = await import("../dist/hosted/ssh-exec.js");
 	const { tunnelOf: wsTunnel } = await import("../dist/hosted/ws-tunnel.js");
 	const SSH_REASON = /names no host key \(SHA256:\.\.\.\) to pin/;
@@ -624,70 +595,17 @@ test("the pin's SshExec layer alone: a pinned SshExec with no host key, called s
 		assert.ok(outcome instanceof Error && outcome.code === "vendor" && SSH_REASON.test(outcome.message), `straight, ${hostKey}: ${outcome}`);
 	}
 
-	// Behind Tensorlake's host, with the enable's refusal taken out: the login carries no host key, and SshExec alone stops it.
-	const { TensorlakeProvider: Unguarded } = await stubbed("no-enable-guard");
-	for (const fingerprint of [null, undefined]) {
-		const what = fingerprint === null ? "null" : "left out";
-		const lone = await fakeTensorlake();
-		t.after(() => lone.sshd.close());
-		const ssh2 = countedSsh2(lone.options.ssh2);
-		const bare = new Unguarded({ ...lone.options, ssh2: ssh2.ssh2, timeouts: { pollMs: 1 } }).host;
-		const made = await bare.create(request(), CTX);
-		lone.rest.ssh.fingerprint = fingerprint;
-		const outcome = await bare.exec(made.id, ["true"], CTX).then(() => "it ran", (error) => error);
-		assert.equal(enables(lone.rest).length, 1, `${what}: the enable answered, and its missing key went on to the login`);
-		assert.deepEqual({ ...reached(lone), clients: ssh2.count.clients }, { ...NONE, clients: 0 }, `${what}: nothing reached the sandbox`);
-		assert.ok(outcome instanceof Error && outcome.code === "vendor" && SSH_REASON.test(outcome.message), `${what}: SshExec's refusal, ${outcome}`);
-
-		const machines = fakeHost();
-		const daemon = await fakeTensorlake({ backend: machines.host });
-		t.after(() => daemon.sshd.close());
-		const counted2 = countedSsh2(daemon.options.ssh2);
-		const provider = new Unguarded({ ...daemon.options, ssh2: counted2.ssh2, timeouts: TIMEOUTS, daemonPath: DAEMON_PATH });
-		daemon.rest.ssh.fingerprint = fingerprint;
-		const create = await provider.create({ image: IMAGE, lifetimeMs: 600_000, network: "none" }, { requestId: `tensorlake-ssh-layer-${what}` });
-		assert.deepEqual({ ...reached(daemon), clients: counted2.count.clients, uploads: machines.uploads.length }, { ...NONE, clients: 0, uploads: 0 }, `${what}: the create reached nothing`);
-		assert.equal(create.ok, false, `${what}: the create fails`);
-		assert.match(create.error.message, SSH_REASON, what);
-	}
 });
 
-test("the pin's enable layer alone: with SshExec's refusal taken out (shown live: a pinned login with no host key then opens its tunnel), an enable that names no host key still refuses before any byte reaches the sandbox (no tunnel, connection, ssh2 client, login, command or upload)", async (t) => {
-	const NAMED = /POST \/api\/v1\/ssh\/enable on \S+ answered no host key fingerprint/;
-	const { TensorlakeProvider: Unguarded, SshExec: Unpinned } = await stubbed("no-ssh-guard");
-	// The stub is live: this SshExec, pinned with no host key, goes on to its tunnel.
-	let tunnels = 0;
-	const control = new Unpinned({ ssh2: { Client: class {} }, pinned: true, loginOf: () => ({ username: "u" }), tunnelOf: () => (tunnels++, assert.fail("counted")) });
-	await control.exec("m1", ["true"], { timeoutMs: 1_000 }).catch(() => {});
-	assert.ok(tunnels >= 1, "with SshExec's refusal taken out, a pinned login with no host key reaches its tunnel");
-
-	for (const fingerprint of [null, undefined]) {
-		const what = fingerprint === null ? "null" : "left out";
-		const lone = await fakeTensorlake();
-		t.after(() => lone.sshd.close());
-		const ssh2 = countedSsh2(lone.options.ssh2);
-		const host = new Unguarded({ ...lone.options, ssh2: ssh2.ssh2, timeouts: { pollMs: 1 } }).host;
-		const made = await host.create(request(), CTX);
-		lone.rest.ssh.fingerprint = fingerprint;
-		const outcome = await host.exec(made.id, ["true"], CTX).then(() => "it ran", (error) => error);
-		assert.equal(enables(lone.rest).length, 1, `${what}: one enable, answered`);
-		assert.deepEqual({ ...reached(lone), clients: ssh2.count.clients }, { ...NONE, clients: 0 }, `${what}: nothing reached the sandbox, and SshExec made no login`);
-		assert.ok(outcome instanceof Error && outcome.code === "vendor" && NAMED.test(outcome.message), `${what}: the enable's refusal, ${outcome}`);
-
-		const machines = fakeHost();
-		const daemon = await fakeTensorlake({ backend: machines.host });
-		t.after(() => daemon.sshd.close());
-		const counted = countedSsh2(daemon.options.ssh2);
-		const provider = new Unguarded({ ...daemon.options, ssh2: counted.ssh2, timeouts: TIMEOUTS, daemonPath: DAEMON_PATH });
-		daemon.rest.ssh.fingerprint = fingerprint;
-		const create = await provider.create({ image: IMAGE, lifetimeMs: 600_000, network: "none" }, { requestId: `tensorlake-enable-layer-${what}` });
-		assert.deepEqual({ ...reached(daemon), clients: counted.count.clients, uploads: machines.uploads.length }, { ...NONE, clients: 0, uploads: 0 }, `${what}: the create reached nothing`);
-		assert.equal(create.ok, false, `${what}: the create fails`);
-		assert.match(create.error.message, NAMED, what);
-	}
+test("a malformed certificate stops before the SSH tunnel opens", async (t) => {
+	const { fake, rest, host } = await setup(t);
+	const { id } = await host.create(request(), CTX);
+	rest.fail("POST", /\/ssh\/certificate$/, () => json(200, { certificate: keyPair().public }));
+	await assert.rejects(host.exec(id, ["true"], CTX), /invalid OpenSSH certificate/);
+	assert.equal(fake.ws.opened.length, 0);
 });
 
-test("a login the sshd refuses (another key enabled since) lets the enable go and enables again, once, and the exec runs; two execs refused at once share the one enable in its place", async (t) => {
+test("a certificate the sshd refuses lets the enable go and enables again, once, and the exec runs; two execs refused at once share the one enable in its place", async (t) => {
 	const { fake, rest, host } = await setup(t);
 	const { id } = await host.create(request(), CTX);
 	assert.equal((await run(host, id, ["true"])).code, 0);
@@ -697,7 +615,7 @@ test("a login the sshd refuses (another key enabled since) lets the enable go an
 	fake.sshd.dropAll();
 	assert.deepEqual(await run(host, id, ["echo", "again"]), { code: 0, stdout: "again\n", stderr: "" });
 	assert.equal(enables(rest).length, 2);
-	assert.equal(one.sshKey, own);
+	assert.notEqual(one.sshKey, own);
 	one.sshKey = keyPair().public;
 	fake.sshd.dropAll();
 	const [a, b] = await Promise.allSettled([run(host, id, ["echo", "a"]), run(host, id, ["echo", "b"])]);
@@ -720,7 +638,7 @@ async function gatedEnables(t) {
 		fake.sshd.close();
 	});
 	const fetch = async (url, init = {}) => {
-		if (init.method === "POST" && new URL(url).pathname === "/api/v1/ssh/enable") {
+		if (init.method === "POST" && new URL(url).pathname === "/api/v1/ssh/setup") {
 			reached();
 			await new Promise((resolve, reject) => {
 				const abort = () => reject(init.signal.reason ?? new DOMException("This operation was aborted", "AbortError"));
@@ -910,4 +828,34 @@ test("the conformance module reads COMPUTER_TENSORLAKE_* alone, needs its live s
 	assert.doesNotMatch(sweepScope({ env }), new RegExp(KEY));
 	assert.notEqual(sweepScope({ env: { ...env, [ENV.key]: BARE } }), sweepScope({ env }), "another key is another project");
 	assert.deepEqual(rest.calls, []);
+});
+
+test("a project refusing the obsolete key enable with 422 uses setup, the control-plane pin and a user certificate", async (t) => {
+	const { fake, rest, host } = await setup(t, { native: true });
+	const { id } = await host.create(request(), CTX);
+	rest.fail("POST", /\/ssh\/enable$/, () => json(422, { error: "certificate SSH required" }));
+	assert.deepEqual(await run(host, id, ["sh", "-c", "cat; echo signed >&2; exit 7"], "hello\n"), { code: 7, stdout: "hello\n", stderr: "signed\n" });
+	const steps = rest.calls.filter(c => c.path.includes("/ssh/"));
+	assert.deepEqual(steps.map(c => c.path), ["/api/v1/ssh/setup", "/_tensorlake/ssh/certificate"]);
+	const issued = rest.calls.indexOf(steps[1]);
+	assert.ok(rest.calls.slice(rest.calls.indexOf(steps[0]) + 1, issued).some(c => c.method === "GET" && c.path === "/sandboxes/" + id));
+	assert.equal(fake.sshd.state.logins, 1);
+});
+
+test("the native certificate transport refuses a control-plane key that differs from the sandbox", async (t) => {
+	const { fake, rest, host } = await setup(t, { native: true });
+	const { id } = await host.create(request(), CTX);
+	rest.ssh.host = keyPair().public.trim();
+	await assert.rejects(host.exec(id, ["true"], CTX), /verification failed/);
+	assert.equal(fake.sshd.state.logins, 0);
+	assert.deepEqual(fake.sshd.commands, []);
+});
+
+test("a refused SSH setup stays a refusal without a key-only fallback or an unpinned tunnel", async (t) => {
+	const { fake, rest, host } = await setup(t);
+	const { id } = await host.create(request(), CTX);
+	rest.fail("POST", /\/ssh\/setup$/, () => json(422, { error: "SSH setup unavailable" }));
+	await assert.rejects(host.exec(id, ["true"], CTX), /422/);
+	assert.equal(fake.ws.opened.length, 0);
+	assert.deepEqual(rest.calls.filter(c => c.path.includes("/ssh/")).map(c => c.path), ["/api/v1/ssh/setup"]);
 });

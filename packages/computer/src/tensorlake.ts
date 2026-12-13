@@ -2,9 +2,11 @@
 // a Bearer API key). Sources: O = the OpenAPI (https://docs.tensorlake.ai/api-reference/openapi.yaml), D = the docs
 // (https://docs.tensorlake.ai/llms.txt and the pages it lists). A sandbox is made, read by id, listed and deleted over
 // REST (O /sandboxes). Every command (the daemon's upload, its install, init's start, the stdio bridge) goes over SSH
-// through the shared SshExec (./hosted/ssh-exec.ts), to the sandbox's own sshd, which this host turns on with its own
-// ed25519 key through the sandbox's proxy (O /api/v1/ssh/enable: the key, and the user it logs in as) and reaches through
-// the proxy's TCP tunnel, a WebSocket that carries the bytes to 127.0.0.1:22 for the project's API key (O
+// through SshExec with OpenSSH user certificates (https://docs.tensorlake.ai/sandboxes/pty-sessions).
+// The proxy sets up SSH, the sandbox read API supplies the host key and the proxy signs a short-lived user key.
+// See O /api/v1/ssh/setup, SandboxInfo.ssh_host_public_key and Tensorlake's official client for certificate issuance,
+// https://github.com/tensorlakeai/tensorlake/blob/main/crates/cli/src/commands/sbx/ssh_cert.rs.
+// The proxy's TCP tunnel carries bytes to 127.0.0.1:22 for the project's API key (O
 // /api/v1/tunnels/tcp; D sandboxes/tunnels: no exposed port needed). The login is tl-user, uid 1000 with passwordless
 // sudo (D sandboxes/tensorlake-images), which the adapter's scripts take for root. The processes API runs a command with
 // its output as lines, their line ends dropped (O SandboxProcessOutputEvent), which can't carry the exec contract's
@@ -27,12 +29,6 @@
 // suspended stays so (no read of its labels wakes it, O SandboxAutoResumeDisabled) and the janitor ends it at its
 // deadline. A plan's longest session is a day with usage credits (D platform/billing), so a computer lives at most that.
 //
-// Unverified until the live run: ssh/enable with this host's key lets that key in as tl-user, and an enable with another
-// key (another process's) replaces it; sshd listens on 127.0.0.1:22 for the tunnel; host_key_fingerprint is OpenSSH's
-// sha256 form and never null (a null is refused: no exec runs unpinned); tunnel traffic counts as proxied traffic against the idle threshold; the processes API runs sudo
-// with no password, so the labels file is root's; a name of 63 characters of [a-z0-9-] is taken; a taken name answers
-// 409; a sandbox deleted reads 404 or terminated; sandbox_url is in every get's answer; the sandbox is amd64; root makes
-// network namespaces in the microVM; a silent SSH channel stays open through 75 s.
 import { createHash } from "node:crypto";
 import { TENSORLAKE, TENSORLAKE_IMAGE } from "./descriptors/tensorlake.js";
 import { COMPUTER_LABEL, DEADLINE_LABEL, show } from "./drift.js";
@@ -40,14 +36,14 @@ import { BACKSTOP_MARGIN_MS, type HostCall, HostError, type HostFacts, type Mach
 import { boundOf, eachAtMost, orThrow, pause, seconds } from "./hosted/process.js";
 import { HostedProvider, type HostedOptions, mayHaveMade, NAME_LABEL, timeoutsOf } from "./hosted/provider.js";
 import { allPages, httpsBase, jsonOf, type Rest, type RestInit, rest, sse } from "./hosted/rest.js";
-import { HOST_KEY_PIN, pemOf, type Ssh2Module, SshExec, SshTunnelError, type SshTunnel } from "./hosted/ssh-exec.js";
+import { pemOf, type Ssh2Module, SshExec, SshTunnelError, type SshTunnel } from "./hosted/ssh-exec.js";
 import { ed25519PublicOf, newEd25519 } from "./hosted/ssh-key.js";
 import { DOMAIN, dateOf, isWhole } from "./hosted/values.js";
 import { tunnelOf, type WebSocketClass } from "./hosted/ws-tunnel.js";
 import { EPOCH_LABEL, RUN_HASH_LABEL, RUN_LABEL, RUN_SERVER_LABEL, RUN_START_LABEL, runHashOf } from "./labels.js";
 import type { ComputerResources, ComputerSpec, Refusal } from "./provider.js";
 import { type ComputerErrorCode, ok } from "./result.js";
-import { vendorSdk } from "./vendor-sdk.js";
+import { certificateSsh } from "./hosted/certificate-ssh.js";
 
 /** A sandbox as Tensorlake answers it (O SandboxInfo), as far as this host reads it. */
 interface TensorlakeSandbox {
@@ -60,6 +56,7 @@ interface TensorlakeSandbox {
 	created_at?: number;
 	resources?: { cpus?: number; memory_mb?: number; disk_mb?: number } | null;
 	sandbox_url?: string | null;
+	ssh_host_public_key?: string | null;
 }
 
 /** A sandbox's proxy (O servers: its sandbox_url): the REST client of its management API, and its host. */
@@ -68,9 +65,11 @@ interface Proxy {
 	host: string;
 }
 
-/** What ssh/enable answered: the sshd's host key, which it must name (O SandboxSshStatus.host_key_fingerprint). */
+/** The control-plane pin and the user certificate are bound to one sandbox. */
 interface Login {
 	hostKey: string;
+	certificate: { host: string; line: string };
+	privateKey: string;
 }
 
 /** What a processes/run call answered once its command ended. */
@@ -84,7 +83,7 @@ interface RunAnswer {
 export interface TensorlakeProviderOptions extends Omit<HostedOptions, "kind" | "desktop"> {
 	/** The project's API key. The caller passes it; this provider never reads it from the environment. */
 	apiKey: string;
-	/** The ssh2 package: the host's own, or anything with the same slice. */
+	/** The certificate-capable SSH transport. Tests may supply a local implementation. */
 	ssh2: Ssh2Module;
 	/** The fetch every REST call goes through; default the global one. */
 	fetch?: typeof fetch;
@@ -94,7 +93,7 @@ export interface TensorlakeProviderOptions extends Omit<HostedOptions, "kind" | 
 	apiUrl?: string;
 }
 
-/** What create() takes: the provider's options, ssh2 optional (default the host's ssh2 package). */
+/** What create() takes: the provider's options, using the system OpenSSH client by default. */
 export interface TensorlakeOptions extends Omit<TensorlakeProviderOptions, "ssh2"> {
 	ssh2?: Ssh2Module;
 }
@@ -317,18 +316,27 @@ function explain({ status, bytes, text, what }: { status: number; bytes: Uint8Ar
 	return { message: `${what} answered ${status}${text.trim() ? `: ${text.trim()}` : ""}` };
 }
 
-/** This process's SSH key, made on first use: every sandbox it enables SSH on takes it, and no other process has it. */
-let ownKey: { privateKey: string; line: string } | undefined;
+/** Each certificate gets its own key. The private key never goes to the vendor. */
+function signingKey() {
+	const pem = newEd25519();
+	const privateKey = pemOf(pem);
+	const line = ed25519PublicOf(pem)?.line;
+	if (!privateKey || !line) throw new HostError("vendor", "could not create the SSH signing key");
+	return { privateKey, line };
+}
 
-function keyOfProcess(): { privateKey: string; line: string } {
-	if (ownKey === undefined) {
-		const pem = newEd25519();
-		const privateKey = pemOf(pem);
-		const line = ed25519PublicOf(pem)?.line;
-		if (privateKey === undefined || line === undefined) throw new HostError("vendor", "the SSH key this process made could not be read back");
-		ownKey = { privateKey, line };
+/** Parse a single OpenSSH line. Discard comments and reject controls before writing a known-host entry. */
+function sshLine(value: unknown, role: "host" | "certificate") {
+	const match = typeof value === "string" && /^([a-zA-Z0-9@.-]+) ([a-zA-Z0-9+/]+={0,2})(?: [^\r\n]*)?$/.exec(value);
+	if (match) {
+		const [, type, data] = match;
+		const bytes = Buffer.from(data!, "base64");
+		const valid = role === "host" ? /^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521))$/.test(type!) : type === "ssh-ed25519-cert-v01@openssh.com";
+		if (valid && bytes.length > 4 + type!.length && bytes.readUInt32BE(0) === type!.length && bytes.toString("utf8", 4, 4 + type!.length) === type && bytes.toString("base64") === data) {
+			return { line: type + " " + data, bytes };
+		}
 	}
-	return ownKey;
+	throw new HostError("vendor", "invalid OpenSSH " + role + " key from Tensorlake");
 }
 
 /** What this process keeps of a project's sandboxes, whichever provider made or read them (serve makes one per claim). */
@@ -394,10 +402,10 @@ class TensorlakeHost implements MachineHost {
 			loginOf: (id) => {
 				const login = this.#held.get(id);
 				if (login === undefined) throw new HostError("denied", `SSH is not enabled on ${id} for this process's key`);
-				return { username: SSH_USER, privateKey: keyOfProcess().privateKey, hostKey: login.hostKey };
+				return { username: SSH_USER, ...login };
 			},
 			tunnelOf: (id) => this.#tunnel(id),
-			// Every login carries the enable's host key: one without is refused before its tunnel opens.
+			// Require the control plane's key before opening any connection.
 			pinned: true,
 		});
 	}
@@ -723,11 +731,8 @@ class TensorlakeHost implements MachineHost {
 	}
 
 	/**
-	 * argv over SSH through the sandbox proxy's TCP tunnel (hosted/ssh-exec.ts), as tl-user with sudo, logged in with this
-	 * process's key. SSH is enabled for that key first when this host has not yet; a login the sshd refuses (another
-	 * process's key enabled since) lets the enable go and enables again, once; a fresh enable refused is denied. Execs
-	 * refused at once share the one enable in its place. Each step (the wait on the enable, the SSH start, and again on a
-	 * refusal) has what is left of ctx's time, and its signal.
+	 * Use the sandbox's certificate as tl-user. Retry a rejected cached certificate once.
+	 * Concurrent callers share setup, with independent cancellation and time limits.
 	 */
 	async exec(id: string, argv: readonly string[], ctx: HostCall): Promise<MachineProcess> {
 		sandboxId(id);
@@ -747,7 +752,7 @@ class TensorlakeHost implements MachineHost {
 	}
 
 	/**
-	 * The sandbox's SSH enable, made once for all the execs that ask at once. It is no one exec's: it runs within its own
+	 * The sandbox's SSH setup, made once for all the execs that ask at once. It is no one exec's: it runs within its own
 	 * CALL_MS and no exec's signal, and each exec waits on it within its own time and signal.
 	 */
 	async #login(id: string, ctx: HostCall): Promise<Login> {
@@ -761,7 +766,7 @@ class TensorlakeHost implements MachineHost {
 				() => this.#enables.get(id) === enable && this.#enables.delete(id),
 			);
 		}
-		const bound = boundOf(ctx.timeoutMs, ctx.signal, `the SSH enable on ${id}`);
+		const bound = boundOf(ctx.timeoutMs, ctx.signal, `the SSH setup on ${id}`);
 		try {
 			return await Promise.race([enabling, bound.promise]);
 		} finally {
@@ -769,28 +774,37 @@ class TensorlakeHost implements MachineHost {
 		}
 	}
 
-	/** Lets the refused login go, so an enable another exec already made in its place stays. */
+	/** Lets the refused login go, so a setup another exec already made in its place stays. */
 	#let(id: string, refused: Login): void {
 		if (this.#held.get(id) !== refused) return;
 		this.#enables.delete(id);
 		this.#held.delete(id);
 	}
 
-	/**
-	 * POST /api/v1/ssh/enable through the sandbox's proxy (O SandboxSshEnableRequest): this process's public key as the
-	 * one the sshd takes, for tl-user. Its answer must say enabled and name the sshd's host key fingerprint in OpenSSH's
-	 * sha256 form, which the login pins the sshd to: an answer with none (null) is refused, so no exec runs through an
-	 * sshd it can't verify.
-	 */
+	/** A setup response alone never authenticates a host. Wait for the control plane to report its identity. */
 	async #enable(id: string): Promise<Login> {
-		const where = `POST /api/v1/ssh/enable on ${id}`;
-		const proxy = await this.#proxyOf(id, { timeoutMs: CALL_MS });
-		const body = orThrow(await proxy.api.json("POST", proxy.api.url("/api/v1/ssh/enable"), { json: { proxy_pubkey: keyOfProcess().line, backend_user: SSH_USER }, timeoutMs: CALL_MS, retry: true }));
-		const { enabled, host_key_fingerprint: fingerprint } = (body ?? {}) as { enabled?: unknown; host_key_fingerprint?: unknown };
-		if (enabled !== true) throw new HostError("vendor", `${where} answered that SSH is not enabled: ${show(enabled)}`);
-		if (fingerprint === undefined || fingerprint === null) throw new HostError("vendor", `${where} answered no host key fingerprint, so there is no host key to pin its sshd by, and this host never runs a command through an sshd it can't verify: no connection was made`);
-		if (typeof fingerprint !== "string" || !HOST_KEY_PIN.test(fingerprint)) throw new HostError("vendor", `${where} answered a host key fingerprint that is not OpenSSH's sha256 form (SHA256:...): ${show(fingerprint)}`);
-		return { hostKey: fingerprint };
+		const end = Date.now() + CALL_MS;
+		const left = () => Math.max(1, end - Date.now());
+		const proxy = await this.#proxyOf(id, { timeoutMs: left() });
+		const setup = orThrow(await proxy.api.json("POST", proxy.api.url("/api/v1/ssh/setup"), { json: {}, timeoutMs: left(), retry: true }));
+		if ((setup as { auth?: string } | null)?.auth !== "certificate") throw new HostError("vendor", "Tensorlake did not enable certificate SSH");
+		const until = Math.min(end, Date.now() + 2_500);
+		let host;
+		for (;;) {
+			const found = await this.#read(id, { timeoutMs: left() });
+			if (!found || found.id !== id || found.status !== "running") throw new HostError("vendor", "sandbox unavailable during SSH setup");
+			if (found.ssh_host_public_key != null) {
+				host = sshLine(found.ssh_host_public_key, "host");
+				break;
+			}
+			if (Date.now() >= until) throw new HostError("vendor", "Tensorlake reported no host key to pin for SSH");
+			await pause(150);
+		}
+		const pair = signingKey();
+		const issued = orThrow(await proxy.api.json("POST", proxy.api.url("/_tensorlake/ssh/certificate"), { json: { public_key: pair.line }, timeoutMs: left() }));
+		const signed = sshLine((issued as { certificate?: string } | null)?.certificate, "certificate");
+		const hostKey = "SHA256:" + createHash("sha256").update(host.bytes).digest("base64").replace(/=+$/, "");
+		return { hostKey, privateKey: pair.privateKey, certificate: { host: host.line, line: signed.line } };
 	}
 
 	/** The SSH stream to the sandbox's sshd: the proxy's TCP tunnel to its port 22, a binary WebSocket, as a Duplex. */
@@ -823,17 +837,9 @@ class TensorlakeHost implements MachineHost {
 	}
 }
 
-/**
- * A TensorlakeProvider from its options alone; it reads no environment. The key is options.apiKey, nowhere else (serve
- * passes its TENSORLAKE_API_KEY, the conformance module what it reads), and ssh2 is the host's package unless given.
- */
+/** The caller supplies the API key and may inject an offline certificate transport. */
 export async function create(options: TensorlakeOptions): Promise<TensorlakeProvider> {
-	const { ssh2: given, ...rest } = options ?? ({} as TensorlakeOptions);
-	if (typeof rest.apiKey !== "string" || rest.apiKey === "") throw new Error(KEY_REQUIRED);
-	// ssh2 is CommonJS: its Client is a named export of the module, and of its default.
-	const loaded = given ?? (await vendorSdk<Partial<Ssh2Module> & { default?: Ssh2Module }>(TENSORLAKE.label, "ssh2"));
-	const ssh2 = typeof loaded.Client === "function" ? (loaded as Ssh2Module) : (loaded as { default?: Ssh2Module }).default;
-	return new TensorlakeProvider({ ...rest, ssh2: ssh2 as Ssh2Module });
+	return new TensorlakeProvider({ ...options, ssh2: options?.ssh2 ?? certificateSsh });
 }
 
 export const conformance = () => import("./conformance/tensorlake.js");
@@ -847,7 +853,7 @@ export class TensorlakeProvider extends HostedProvider {
 	constructor(options: TensorlakeProviderOptions) {
 		const { apiKey, ssh2, fetch: fetcher, WebSocket = globalThis.WebSocket as unknown as WebSocketClass, apiUrl = DEFAULT_API_URL, maxLifetimeMs = MAX_LIFETIME_MS, timeouts = {}, ...rest } = options ?? ({} as TensorlakeProviderOptions);
 		if (typeof apiKey !== "string" || apiKey === "") throw new Error(KEY_REQUIRED);
-		if (typeof (ssh2 as { Client?: unknown } | null)?.Client !== "function") throw new Error("options.ssh2 must be the ssh2 package (its Client class): the host installs it, as it does for Agent37 and InstaBox");
+		if (typeof (ssh2 as { Client?: unknown } | null)?.Client !== "function") throw new Error("options.ssh2 must supply a certificate-capable Client class");
 		if (fetcher !== undefined && typeof fetcher !== "function") throw new Error("options.fetch must be a function, as the global fetch is");
 		if (typeof WebSocket !== "function") throw new Error("options.WebSocket must be a WebSocket class that takes headers, as Node's global one does");
 		if (Number(rest.daemonUser?.split(":")[0]) === SANDBOX_UID) throw new Error(`the daemon user ${rest.daemonUser} is tl-user's uid, whose processes init refuses to run beside; choose another, such as 2510:2510`);

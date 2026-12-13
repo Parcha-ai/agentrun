@@ -1,18 +1,19 @@
 // A fake Tensorlake for the unit tests, in the shapes of its OpenAPI (https://docs.tensorlake.ai/api-reference/openapi.yaml):
 // the sandbox API as a fetch (POST /sandboxes with wait false answering 202 pending, GET by id or name, GET /sandboxes
 // paged by next_cursor and leaving out terminated ones, an idempotent DELETE, text/plain refusals), and each sandbox's
-// proxy on <id>.sandbox.tensorlake.test (ssh/enable, processes/run's server-sent events, the {error, code} refusals);
-// the TCP tunnel as fake-agent37.mjs's WebSocket, which admits the project's Bearer key with the sandbox's id, to an
-// sshd (fake-agent37.mjs's) that takes, as tl-user, the one key the sandbox's last ssh/enable named. The parts the docs
-// leave open are this fake's guesses, each pinned as unverified in src/tensorlake.ts: a taken name answers 409; the
-// processes API runs sudo with no password; an enable with another key replaces the one before.
-//
+// proxy models certificate setup and issuance. The sandbox read carries the pin independently of the proxy.
+// A separate native transport test signs a real OpenSSH certificate with a temporary offline CA.
 // processes/run interprets the two scripts src/tensorlake.ts sends, the labels file's write and read, against a file per
 // sandbox; proxy.script(body, one, signal), when set, may answer a run itself (an array of events, or a Response). A command over
 // SSH runs as the test machine's bash (the exec pre-check), or on backend's exec (fake-host.mjs's machines, for the
 // conformance suite) under withSh.
 import ssh2 from "ssh2";
-import { fakeSshd, fakeWebSocket, fingerprintOf } from "./fake-agent37.mjs";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { certificateSsh } from "../dist/hosted/certificate-ssh.js";
+import { fakeSshd, fakeWebSocket, keyPair } from "./fake-agent37.mjs";
 import { onBackend } from "./fake-instabox.mjs";
 import { withSh } from "./fake-text-host.mjs";
 
@@ -43,16 +44,16 @@ export function events(list) {
  * overList makes the listing answer terminated sandboxes too; dropTerminated makes a deleted sandbox read 404 at once,
  * else it reads terminated. capacity: false terminates each new sandbox no_capacity on its first read. fail(method,
  * path, response) answers the next call matching once; calls lists every call, its method, host, path, query, headers
- * and body. ssh.fingerprint is what ssh/enable answers as host_key_fingerprint; null names none.
+ * and body. ssh.host is the control-plane key.
  */
 export function fakeRest({ key = KEY, pageSize = 2, pendingReads = 1, overList = false, dropTerminated = false, capacity = true, backend } = {}) {
 	const sandboxes = new Map();
 	const calls = [];
 	const failures = [];
-	const ssh = { fingerprint: null };
+	const ssh = { host: null, issued: new Map() };
 	const proxy = { script: undefined };
 	const find = (idOrName) => sandboxes.get(idOrName) ?? [...sandboxes.values()].find((one) => one.sandbox.name === idOrName && one.sandbox.status !== "terminated");
-	const view = (one) => structuredClone(one.sandbox);
+	const view = (one) => structuredClone({ ...one.sandbox, ...(one.setup ? { ssh_host_public_key: ssh.host } : {}) });
 
 	const create = async (body) => {
 		const unknown = Object.keys(body).find((field) => !FIELDS.has(field));
@@ -118,12 +119,17 @@ export function fakeRest({ key = KEY, pageSize = 2, pendingReads = 1, overList =
 		if (one === undefined || one.sandbox.status === "terminated") return proxyError(404, "SANDBOX_NOT_FOUND", `sandbox ${id} not found`);
 		if (one.sandbox.status === "suspended" && !one.sandbox.auto_resume) return proxyError(409, "SANDBOX_AUTO_RESUME_DISABLED", `sandbox ${id} is suspended and auto_resume is disabled`);
 		if (one.sandbox.status !== "running") return proxyError(502, "SANDBOX_NOT_RUNNING", `sandbox ${id} is ${one.sandbox.status}`);
-		if (method === "POST" && pathname === "/api/v1/ssh/enable") {
-			if (typeof body?.proxy_pubkey !== "string" || !body.proxy_pubkey.startsWith("ssh-")) return proxyError(400, "BAD_REQUEST", "proxy_pubkey must be an OpenSSH public key");
-			// Unverified: an enable with another key replaces the one before.
-			one.sshKey = body.proxy_pubkey;
-			one.sshUser = body.backend_user ?? "tl-user";
-			return json(200, { enabled: true, pid: 77, host_key_fingerprint: ssh.fingerprint });
+		if (method === "POST" && pathname === "/api/v1/ssh/enable") return proxyError(422, "UNSUPPORTED", "certificate required");
+		if (method === "POST" && pathname === "/api/v1/ssh/setup") {
+			one.setup = true;
+			return json(200, { auth: "certificate" });
+		}
+		if (method === "POST" && pathname === "/_tensorlake/ssh/certificate") {
+			if (!one.setup || !body?.public_key?.startsWith("ssh-ed25519 ")) return proxyError(400, "BAD_REQUEST", "setup and public_key required");
+			one.sshKey = body.public_key;
+			const certificate = signed(one.sshKey);
+			ssh.issued.set(certificate.split(" ")[1], { one, key: one.sshKey });
+			return json(200, { certificate });
 		}
 		if (method === "POST" && pathname === "/api/v1/processes/run") {
 			const own = await proxy.script?.(body, one, signal);
@@ -176,18 +182,35 @@ export function fakeRest({ key = KEY, pageSize = 2, pendingReads = 1, overList =
 	return { fetch, calls, sandboxes, ssh, proxy, find, live: () => [...sandboxes.values()].filter((one) => one.sandbox.status !== "terminated"), fail: (method, path, response) => failures.push({ method, path, response }) };
 }
 
-/**
- * The tunnel and the sshd: a tunnel opens for the project's key with the sandbox's id, to a sandbox that runs with SSH
- * enabled; the sshd takes, as tl-user, the key the sandbox's last enable named. A command runs on backend when one is
- * given, else as bash here; gateway.script(command, stream, one), when set, may answer a command itself (true).
- */
-export async function fakeGateway(rest, { key = KEY, backend } = {}) {
+function signed(line) {
+	const dir = mkdtempSync(join(tmpdir(), "tlcert-"));
+	try {
+		writeFileSync(join(dir, "ca"), keyPair().private.trim() + "\n", { mode: 0o600 });
+		writeFileSync(join(dir, "user.pub"), line + "\n");
+		execFileSync("ssh-keygen", ["-q", "-s", "ca", "-I", "fixture", "-n", "tl-user", "-V", "-1m:+5m", "user.pub"], { cwd: dir });
+		return readFileSync(join(dir, "user-cert.pub"), "utf8").trim();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+}
+
+export async function fakeGateway(rest, { key = KEY, backend, native } = {}) {
 	const routes = new Map();
 	const exec = backend ? withSh(backend) : undefined;
 	const gateway = { script: undefined };
 	const sshd = await fakeSshd({
 		user: "tl-user",
 		routes,
+		accept: native ? (ctx) => {
+			if (ctx.method !== "publickey" || ctx.username !== "tl-user" || ctx.key.algo !== "ssh-ed25519-cert-v01@openssh.com") return false;
+			const entry = rest.ssh.issued.get(ctx.key.data.toString("base64"));
+			if (!entry || entry.one.sshKey !== entry.key) return false;
+			if (!ctx.signature) return true;
+			// ssh2 keeps the SSH string framing when the signature type differs from the certificate type.
+			const sig = ctx.signature;
+			return sig.length === 83 && sig.readUInt32BE(0) === 11 && sig.toString("ascii", 4, 15) === "ssh-ed25519"
+				&& sig.readUInt32BE(15) === 64 && ssh2.utils.parseKey(entry.key).verify(ctx.blob, sig.subarray(19)) === true;
+		} : undefined,
 		authorized: (id) => {
 			const one = rest.sandboxes.get(id);
 			return one?.sshKey && one.sandbox.status === "running" ? [one.sshKey] : [];
@@ -209,7 +232,7 @@ export async function fakeGateway(rest, { key = KEY, backend } = {}) {
 			return admitted && one?.sandbox.status === "running" ? id : undefined;
 		},
 	});
-	rest.ssh.fingerprint = fingerprintOf(sshd.hostKey);
+	rest.ssh.host = sshd.hostKey.trim();
 	return Object.assign(gateway, { sshd, ws, routes });
 }
 
@@ -217,5 +240,5 @@ export async function fakeGateway(rest, { key = KEY, backend } = {}) {
 export async function fakeTensorlake(options = {}) {
 	const rest = fakeRest(options);
 	const gateway = await fakeGateway(rest, options);
-	return { rest, gateway, sshd: gateway.sshd, ws: gateway.ws, options: { apiKey: KEY, ssh2, fetch: rest.fetch, WebSocket: gateway.ws.WebSocket, apiUrl: API_URL } };
+	return { rest, gateway, sshd: gateway.sshd, ws: gateway.ws, options: { apiKey: KEY, ssh2: options.native ? certificateSsh : ssh2, fetch: rest.fetch, WebSocket: gateway.ws.WebSocket, apiUrl: API_URL } };
 }
