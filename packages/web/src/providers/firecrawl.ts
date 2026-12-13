@@ -29,7 +29,8 @@ export const FIRECRAWL_PDF_PAGES_IN_TIME = Math.floor((FIRECRAWL_SCRAPE_TIMEOUT_
 /** How Firecrawl searches and reads, each setting optional (FIRECRAWL_DEFAULTS):
  *  - `onlyMainContent`: a scrape leaves out a page's headers, navigation and footers, default true;
  *  - `maxAgeMs`: the oldest cached page a scrape may answer from, 0 a fresh scrape; unset, Firecrawl's own (2 days);
- *  - `tbs`: a search's time filter in Firecrawl's words ("qdr:d" the past day, "qdr:w" the past week, ...); unset, none;
+ *  - `tbs`: a search's time filter in Firecrawl's words ("qdr:d" the past day, "qdr:w" the past week, ...); unset, none.
+ *    A search's after narrows it and never widens it (firecrawlTbs);
  *  - `includeDomains` or `excludeDomains` (not both): the hostnames a search keeps to or leaves out;
  *  - `country`: the country a search is made from, ISO 3166-1 alpha-2; unset, Firecrawl's own (US);
  *  - `highlights`: each result's description is its query-relevant highlight; unset, Firecrawl's own (true);
@@ -139,14 +140,88 @@ export function firecrawlMerged(provider: "firecrawl" | "firecrawl-keyless", { o
   return { answer: { provider, objective, queries, results }, ...held };
 }
 
-/** The /v2/search request for `query`, `n` results, under `settings`. It asks no scrape of its results: each result's
- *  snippet is Firecrawl's description of it (its query-relevant highlight unless `highlights` is false), as Exa's
- *  highlights and Parallel's excerpts are, and the search is Firecrawl's 2 credits per 10 results alone. */
-export function firecrawlSearchBody(query: string, n: number, settings: FirecrawlSettings = {}): Record<string, unknown> {
+/** A day written YYYY-MM-DD as Firecrawl's date, M/D/YYYY. */
+const firecrawlDate = (day: string): string => {
+  const [year, month, date] = day.split("-").map(Number);
+  return `${month}/${date}/${year}`;
+};
+/** A search's after (YYYY-MM-DD) as Firecrawl's time filter: a custom date range from that day, M/D/YYYY. */
+export const firecrawlTbsAfter = (after: string): string => `cdr:1,cd_min:${firecrawlDate(after)}`;
+
+/** Firecrawl's date (M/D/YYYY or MM/DD/YYYY) as YYYY-MM-DD, or undefined where it is no real date. */
+function dayOfFirecrawlDate(date: string): string | undefined {
+  const parts = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(date);
+  if (!parts) return undefined;
+  const ms = Date.UTC(Number(parts[3]), Number(parts[1]) - 1, Number(parts[2]));
+  const day = new Date(ms).toISOString().slice(0, 10);
+  return day === `${parts[3]}-${parts[1]!.padStart(2, "0")}-${parts[2]!.padStart(2, "0")}` ? day : undefined;
+}
+
+/** The UTC day `period` (qdr's h, d, w, m or y, the past hour, day, week, month or year) before `nowMs` begins in: a
+ *  month or a year back on the calendar, on the month's last day where it has fewer. */
+function qdrStart(period: "h" | "d" | "w" | "m" | "y", nowMs: number): string {
+  const back = { h: 3_600_000, d: 86_400_000, w: 7 * 86_400_000 } as const;
+  if (period === "h" || period === "d" || period === "w") return new Date(nowMs - back[period]).toISOString().slice(0, 10);
+  const now = new Date(nowMs);
+  const [year, month] = period === "y" ? [now.getUTCFullYear() - 1, now.getUTCMonth()] : [now.getUTCFullYear(), now.getUTCMonth() - 1];
+  const last = new Date(Date.UTC(year, month + 1, 0)).getUTCDate();
+  return new Date(Date.UTC(year, month, Math.min(now.getUTCDate(), last))).toISOString().slice(0, 10);
+}
+
+/** A tbs setting read for its window: the earliest UTC day it keeps (undefined where it sets no window), its cd_max
+ *  where it names one, and its other parts (sbd:1) in order; or undefined where a start is not read from it: a part
+ *  other than sbd, qdr, cdr:1, cd_min and cd_max, a qdr period other than h, d, w, m and y (Firecrawl documents no count
+ *  after one), qdr beside cdr or twice, or cdr whose cd_min is missing or no real date. */
+type TbsWindow = { start?: string; cdMax?: string; rest: string[] };
+function tbsWindow(tbs: string, nowMs: number): TbsWindow | undefined {
+  const rest: string[] = [];
+  const qdr: string[] = [];
+  let cdr = false;
+  let cdMin: string | undefined;
+  let cdMax: string | undefined;
+  for (const part of tbs.split(",")) {
+    const [key, value, ...more] = part.split(":");
+    if (more.length || value === undefined) return undefined;
+    if (key === "sbd") rest.push(part);
+    else if (key === "qdr") qdr.push(value);
+    else if (key === "cdr" && value === "1" && !cdr) cdr = true;
+    else if (key === "cd_min" && cdMin === undefined) cdMin = value;
+    else if (key === "cd_max" && cdMax === undefined) cdMax = value;
+    else return undefined;
+  }
+  if (qdr.length) {
+    const period = qdr[0]!;
+    if (qdr.length > 1 || cdr || cdMin !== undefined || cdMax !== undefined || !["h", "d", "w", "m", "y"].includes(period)) return undefined;
+    return { start: qdrStart(period as "h" | "d" | "w" | "m" | "y", nowMs), rest };
+  }
+  if (!cdr) return cdMin === undefined && cdMax === undefined ? { rest } : undefined;
+  const start = cdMin === undefined ? undefined : dayOfFirecrawlDate(cdMin);
+  return start ? { start, ...(cdMax === undefined ? {} : { cdMax }), rest } : undefined;
+}
+
+/** The time filter a search sends: the tbs setting, narrowed to `after` where one is given, never widened. With no
+ *  after, the setting as it is; with no setting, a range from after (firecrawlTbsAfter). With both, the setting's
+ *  earliest day is read (tbsWindow: qdr counted back from `nowMs` and floored to the UTC day, cdr's cd_min): an after
+ *  later than it is the range's cd_min, the setting's cd_max and other parts kept; else, or where no start is read
+ *  from the setting, the setting as it is (the Web's filter still keeps the results to after). */
+export function firecrawlTbs(setting: string | undefined, after: string | undefined, nowMs: number = Date.now()): string | undefined {
+  if (!after) return setting;
+  if (!setting) return firecrawlTbsAfter(after);
+  const window = tbsWindow(setting, nowMs);
+  if (!window || (window.start !== undefined && after <= window.start)) return setting;
+  return [...window.rest, firecrawlTbsAfter(after), ...(window.cdMax === undefined ? [] : [`cd_max:${window.cdMax}`])].join(",");
+}
+
+/** The /v2/search request for `query`, `n` results, under `settings`, kept from `after` where given (firecrawlTbs, on
+ *  the clock at `nowMs`). It asks no scrape of its results: each result's snippet is Firecrawl's description of it (its
+ *  query-relevant highlight unless `highlights` is false), as Exa's highlights and Parallel's excerpts are, and the
+ *  search is Firecrawl's 2 credits per 10 results alone. */
+export function firecrawlSearchBody(query: string, n: number, settings: FirecrawlSettings = {}, after?: string, nowMs: number = Date.now()): Record<string, unknown> {
+  const tbs = firecrawlTbs(settings.tbs, after, nowMs);
   return {
     query,
     limit: n,
-    ...(settings.tbs ? { tbs: settings.tbs } : {}),
+    ...(tbs ? { tbs } : {}),
     ...(settings.includeDomains ? { includeDomains: settings.includeDomains } : {}),
     ...(settings.excludeDomains ? { excludeDomains: settings.excludeDomains } : {}),
     ...(settings.country ? { country: settings.country } : {}),
@@ -154,15 +229,15 @@ export function firecrawlSearchBody(query: string, n: number, settings: Firecraw
   };
 }
 
-/** `{objective, queries?, n?}` (searchArgs) searched through `client` (null: the run holds no key) under `settings`:
+/** `{objective, queries?, n?, after?}` (searchArgs) searched through `client` (null: the run holds no key) under `settings`:
  *  up to FIRECRAWL_QUERIES_MAX of its queries, one paid request each, all at once, merged (firecrawlMerged), and the
  *  limit Firecrawl answered for the run's key, if any. */
-export async function firecrawlSearched(args: Record<string, unknown>, client: Keyed | null, settings: FirecrawlSettings = {}, signal?: AbortSignal): Promise<Searched> {
+export async function firecrawlSearched(args: Record<string, unknown>, client: Keyed | null, settings: FirecrawlSettings = {}, signal?: AbortSignal, nowMs: number = Date.now()): Promise<Searched> {
   const ask = searchArgs(args);
   if (!ask.objective) return { answer: { error: "web_search needs an objective" } };
   const { queries, limit } = firecrawlQueries(ask);
   const each = await Promise.all(queries.map(async (query): Promise<Hit[] | Failed> => {
-    const got = await keyedCall(client, "Firecrawl", "FIRECRAWL_API_KEY", "search", "/v2/search", firecrawlSearchBody(query, limit, settings), signal);
+    const got = await keyedCall(client, "Firecrawl", "FIRECRAWL_API_KEY", "search", "/v2/search", firecrawlSearchBody(query, limit, settings, ask.after, nowMs), signal);
     if ("error" in got) return got;
     return (got.json.success === false ? undefined : firecrawlHits(got.json.data)) ?? failed("error", "UNREADABLE", "Firecrawl's search answered no results this server reads");
   }));
@@ -203,11 +278,11 @@ export async function firecrawlRead(url: string, client: Keyed | null, settings:
 /** Firecrawl on the run's key, both tools on one client, as keyed Exa is. */
 export const firecrawl = defineProvider(
   { id: "firecrawl", label: "Firecrawl", key: { env: "FIRECRAWL_API_KEY" }, ops: ["search", "fetch"], fetch: { miss: { log: "web_fetch_provider_failed", when: "failed" } }, settings: settingsOf<FirecrawlSettings>(firecrawlSettingsProblems) },
-  ({ key, send, pay, endpoint, settings, ownerPaid }): ProviderRun => {
+  ({ key, send, pay, endpoint, settings, ownerPaid, now }): ProviderRun => {
     const asked = (settings ?? {}) as FirecrawlSettings;
     const client = key === undefined ? null : firecrawlClient(key, send ?? fetch, pay, endpoint ?? FIRECRAWL_API_URL, { ownerPaid: ownerPaid === true });
     return {
-      search: ({ ask, deadline, fees }) => firecrawlSearched(ask, keyedOn(client, fees), asked, deadline),
+      search: ({ ask, deadline, fees }) => firecrawlSearched(ask, keyedOn(client, fees), asked, deadline, now()),
       read: (url, { signal, fees }) => firecrawlRead(url as string, keyedOn(client, fees), asked, signal),
       unready: () => (!client ? failure("refused", "NO_KEY", "not tried: this run holds no Firecrawl key") : client.live() ? undefined : failure("refused", "KEY_REFUSED", "not tried: refused earlier in this run")),
     };

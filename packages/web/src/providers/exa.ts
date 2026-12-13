@@ -52,8 +52,9 @@ export const exaSettingsProblems = (settings: unknown): string[] => settingsProb
 /** Exa on `apiKey`, each request paid through `pay`. */
 export const exaClient = (apiKey: string, send: typeof fetch = fetch, pay?: Pay, base: string = EXA_API_URL): Keyed => keyedClient({ who: "Exa", base, headers: { "x-api-key": apiKey }, feeOf: exaFeeOf, timeoutMs: EXA_MS, refuseOn: [401, 403] }, send, pay);
 
-/** The /search request for `query`, `n` results, under `settings`. */
-export function exaSearchBody(query: string, n: number, settings: ExaSettings = {}): Record<string, unknown> {
+/** The /search request for `query`, `n` results, under `settings`, from `after` where given (startPublishedDate, the
+ *  start of that day in UTC). */
+export function exaSearchBody(query: string, n: number, settings: ExaSettings = {}, after?: string): Record<string, unknown> {
   const { snippetChars } = settings;
   const content = (settings.snippet ?? EXA_DEFAULTS.snippet) === "text" ? { text: { maxCharacters: snippetChars ?? SNIPPET_MAX } } : { highlights: snippetChars === undefined ? true : { maxCharacters: snippetChars } };
   return {
@@ -63,6 +64,7 @@ export function exaSearchBody(query: string, n: number, settings: ExaSettings = 
     ...(settings.includeDomains ? { includeDomains: settings.includeDomains } : {}),
     ...(settings.excludeDomains ? { excludeDomains: settings.excludeDomains } : {}),
     ...(settings.category ? { category: settings.category } : {}),
+    ...(after ? { startPublishedDate: `${after}T00:00:00.000Z` } : {}),
     contents: { ...content, ...(settings.maxAgeHours === undefined ? {} : { maxAgeHours: settings.maxAgeHours }) },
   };
 }
@@ -74,12 +76,12 @@ function snippetText(row: { highlights?: unknown; text?: unknown }, asked: "high
   return asked === "text" ? text || highlights : highlights || text;
 }
 
-/** `{objective, queries?, n?}` (searchArgs) searched through `client` (null: the run holds no key) under `settings`,
- *  the objective as Exa's query (Exa reads a goal in plain words), and the limit Exa answered for the run's key, if any. */
+/** `{objective, queries?, n?, after?}` (searchArgs) searched through `client` (null: the run holds no key) under
+ *  `settings`, the objective as Exa's query (Exa reads a goal in plain words), and the limit Exa answered for the run's key, if any. */
 export async function exaSearched(args: Record<string, unknown>, client: Keyed | null, settings: ExaSettings = {}, signal?: AbortSignal): Promise<Searched> {
-  const { objective, queries, n } = searchArgs(args);
+  const { objective, queries, n, after } = searchArgs(args);
   if (!objective) return { answer: { error: "web_search needs an objective" } };
-  const got = await keyedCall(client, "Exa", "EXA_API_KEY", "search", "/search", exaSearchBody(objective, n, settings), signal);
+  const got = await keyedCall(client, "Exa", "EXA_API_KEY", "search", "/search", exaSearchBody(objective, n, settings, after), signal);
   if ("error" in got) return searchFailed(got);
   const { results } = got.json;
   if (!Array.isArray(results)) return searchFailed(failed("error", "UNREADABLE", "Exa's search answered no results this server reads"));

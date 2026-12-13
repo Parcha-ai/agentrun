@@ -12,6 +12,7 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field
 
 from .codex_usage import read_usage
+from .harnesses import EXTRA_HARNESSES, extra_harness_usage_with_state
 from .native_usage import claude_usage
 from .session_labels import label
 from .session_details import read_page
@@ -33,7 +34,7 @@ Activity = Literal["unknown", "working", "idle", "waiting_input", "finished", "f
 class Metadata(BaseModel):
     model_config = ConfigDict(extra="forbid")
     activity: Activity
-    harness: Literal["claude", "codex"]
+    harness: Literal["claude", "codex", "pi", "opencode", "goose", "cursor", "antigravity", "copilot"]
     display_name: str | None = None
     project_name: str | None = None
     cli_learning: dict | None = None
@@ -69,6 +70,8 @@ class Queue:
           CREATE TABLE IF NOT EXISTS usage_sources (source TEXT PRIMARY KEY, since REAL NOT NULL);
           CREATE TABLE IF NOT EXISTS claude_offsets (path TEXT PRIMARY KEY, session TEXT NOT NULL, device INTEGER NOT NULL, inode INTEGER NOT NULL, offset INTEGER NOT NULL, skipping INTEGER NOT NULL);
           CREATE TABLE IF NOT EXISTS claude_requests (request TEXT PRIMARY KEY, session TEXT NOT NULL, counts TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS harness_requests (request TEXT PRIMARY KEY, session TEXT NOT NULL, counts TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS handled_commands (command_id TEXT PRIMARY KEY, status TEXT NOT NULL, handled_at REAL NOT NULL, payload TEXT);
           CREATE TABLE IF NOT EXISTS usage_checkpoints (session TEXT PRIMARY KEY, source TEXT NOT NULL, state TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS detail_checkpoints (session TEXT PRIMARY KEY, source TEXT NOT NULL, state TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS metadata_labels (session TEXT PRIMARY KEY, labels TEXT NOT NULL);
@@ -77,6 +80,8 @@ class Queue:
         """)
         if "observed_at" not in {row[1] for row in self.db.execute("PRAGMA table_info(observations)")}:
             self.db.execute("ALTER TABLE observations ADD COLUMN observed_at REAL NOT NULL DEFAULT 0")
+        if "payload" not in {row[1] for row in self.db.execute("PRAGMA table_info(handled_commands)")}:
+            self.db.execute("ALTER TABLE handled_commands ADD COLUMN payload TEXT")
         try:
             with self.db:
                 # Take the SQLite writer lock before reading either watermark. Seed from
@@ -90,7 +95,7 @@ class Queue:
                     if previous is None or previous[0] != binding:
                         self.db.execute("DELETE FROM events")
                         self.db.execute("DELETE FROM observations")
-                        for table in ('usage_sources', 'usage_checkpoints', 'claude_offsets', 'claude_requests', 'detail_checkpoints'):
+                        for table in ('usage_sources', 'usage_checkpoints', 'claude_offsets', 'claude_requests', 'harness_requests', 'detail_checkpoints', 'handled_commands'):
                             self.db.execute('DELETE FROM ' + table)
                         self.db.execute("DELETE FROM metadata_labels")
                         self.db.execute("UPDATE counters SET value=0 WHERE name='dropped'")
@@ -127,7 +132,7 @@ class Queue:
         self.db.execute("INSERT INTO events VALUES (?,?,?)", (event.event_id, source_id, event.model_dump_json(exclude_none=True)))
         return sequence
 
-    def observe(self, source_id, candidate, collect_usage=False, collect_labels=False, cli_learning=None, connector_id=None, since=None, usage_workspace=None):
+    def observe(self, source_id, candidate, collect_usage=False, collect_cost=False, collect_labels=False, cli_learning=None, connector_id=None, since=None, usage_workspace=None):
         with self.db:
             # Acquire the writer lock before reading counters or native checkpoints.
             # A crash cannot commit a cursor while losing its queued usage deltas.
@@ -151,11 +156,21 @@ class Queue:
                 if candidate.harness == 'claude':
                     usage_events = claude_usage(self.db, candidate, since)
                     self.db.execute("INSERT OR REPLACE INTO usage_checkpoints VALUES (?,?,?)", (candidate.id, source_id, '{}'))
+                elif candidate.harness in EXTRA_HARNESSES:
+                    saved = self.db.execute("SELECT state FROM usage_checkpoints WHERE session=?", (candidate.id,)).fetchone()
+                    prev_state = json.loads(saved[0]) if saved and saved[0] else {}
+                    usage_events, next_state = extra_harness_usage_with_state(self.db, candidate, since, prev_state)
+                    self.db.execute("INSERT OR REPLACE INTO usage_checkpoints VALUES (?,?,?)", (candidate.id, source_id, json.dumps(next_state)))
                 else:
                     saved = self.db.execute("SELECT state FROM usage_checkpoints WHERE session=?", (candidate.id,)).fetchone()
                     state, usage_events = read_usage(candidate, json.loads(saved[0]) if saved else None, since=since, measurement_ids=usage_workspace is not None)
                     if state is not None:
                         self.db.execute("INSERT OR REPLACE INTO usage_checkpoints VALUES (?,?,?)", (candidate.id, source_id, json.dumps(state)))
+                def strip_cost(payload):
+                    if collect_cost or not isinstance(payload, dict) or 'cost_usd' not in payload:
+                        return payload
+                    return {k: v for k, v in payload.items() if k != 'cost_usd'}
+
                 # Coalesce increments within each actual UTC day/model. Source dates
                 # remain truthful without flooding the receiver after a busy interval.
                 grouped = {}
@@ -164,19 +179,23 @@ class Queue:
                         identity = [usage_workspace, candidate.harness, event['record_key']]
                         digest = hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
                         cumulative = event.get('request_usage')
-                        self._enqueue(source_id, candidate, event['occurred_at'], cumulative or event['usage'],
+                        self._enqueue(source_id, candidate, event['occurred_at'], strip_cost(cumulative or event['usage']),
                                       labels, cli_learning, connector_id, digest, 'cumulative_request' if cumulative else None)
                         continue
-                    if event['usage']['input_tokens'] + event['usage']['output_tokens'] == 0:
+                    usage = strip_cost(event['usage'])
+                    if usage['input_tokens'] + usage['output_tokens'] == 0 and not (usage.get('cost_usd') or 0) > 0:
                         continue
                     day = datetime.fromisoformat(event['occurred_at'].replace('Z', '+00:00')).astimezone(timezone.utc).date().isoformat()
-                    usage = event['usage']; key = (day, usage['model'], tuple(sorted(usage)))
+                    key = (day, usage['model'], tuple(sorted(usage)))
                     if key not in grouped:
                         grouped[key] = {'occurred_at': event['occurred_at'], 'usage': dict(usage)}
                     else:
                         grouped[key]['occurred_at'] = event['occurred_at']
                         for counter in usage.keys() - {'model'}:
-                            grouped[key]['usage'][counter] += usage[counter]
+                            if counter == 'cost_usd':
+                                grouped[key]['usage'][counter] = round(grouped[key]['usage'][counter] + usage[counter], 8)
+                            else:
+                                grouped[key]['usage'][counter] += usage[counter]
                 for event in grouped.values():
                     if event['usage']['input_tokens'] + event['usage']['output_tokens'] > MAX_SEQUENCE:
                         self.db.execute("UPDATE counters SET value=value+1 WHERE name='dropped'")
@@ -245,7 +264,7 @@ class Queue:
             self.db.executemany("DELETE FROM detail_checkpoints WHERE session=?", removed_details)
             self.db.executemany("DELETE FROM usage_sources WHERE source=?", removed_sources)
             removed_usage = [(session,) for session, source in self.db.execute("SELECT session,source FROM usage_checkpoints") if source not in sources]
-            for table in ('usage_checkpoints', 'claude_offsets', 'claude_requests'):
+            for table in ('usage_checkpoints', 'claude_offsets', 'claude_requests', 'harness_requests'):
                 self.db.executemany('DELETE FROM ' + table + ' WHERE session=?', removed_usage)
             removed = [(identifier, json.loads(payload)["external_session_id"])
                        for identifier, source, payload in self.db.execute("SELECT id, source, payload FROM events")
@@ -259,6 +278,41 @@ class Queue:
         with self.db:
             self.db.execute("DELETE FROM events")
             self.db.execute("UPDATE observations SET observed_at=0")
+    def mark_command_started(self, command_id):
+        """Record command dispatch atomically before invoking a local harness; returns False if already started."""
+        with self.db:
+            cur = self.db.execute(
+                "INSERT OR IGNORE INTO handled_commands (command_id, status, handled_at, payload) VALUES (?, 'started', ?, NULL)",
+                (command_id, time.time()),
+            )
+            return cur.rowcount == 1
+
+    def get_command_result(self, command_id):
+        """Return persisted command status and cached completion payload (if finished), or None."""
+        row = self.db.execute(
+            "SELECT status, payload FROM handled_commands WHERE command_id=?",
+            (command_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        payload = None
+        if isinstance(row[1], str) and row[1]:
+            try:
+                parsed = json.loads(row[1])
+                if isinstance(parsed, dict):
+                    payload = parsed
+            except ValueError:
+                payload = None
+        return {"status": row[0], "payload": payload}
+
+    def mark_command_finished(self, command_id, status, payload=None):
+        encoded = json.dumps(payload, separators=(",", ":")) if isinstance(payload, dict) else None
+        with self.db:
+            self.db.execute(
+                "INSERT OR REPLACE INTO handled_commands (command_id, status, handled_at, payload) VALUES (?, ?, ?, ?)",
+                (command_id, status, time.time(), encoded),
+            )
+
     def count(self):
         return self.db.execute("SELECT count(*) FROM events").fetchone()[0]
 
