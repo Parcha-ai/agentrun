@@ -240,7 +240,7 @@ export function createNativeLoop(launch:RunLaunch,host:AdapterSpecDeps):LoopFact
     const content=inputMessage(launch.input);
     await append(KINDS.message,{role:'person',text:content,at:Date.now(),...(launch.inputOrigin?{origin:launch.inputOrigin}:{})});
     await append(`${MARK}.sending`,{phase:'task'});await deps.flush();
-    const context=[savedInstructions,learned.text,outputContract(outputSchema)].filter(Boolean).join('\n\n');
+    const context=[launch.operatorSystem,savedInstructions,learned.text,outputContract(outputSchema)].filter(Boolean).join('\n\n');
     session=broker?await openRemoteSession(broker,target,{context:context||undefined,runId:claim.runId,signal,onEvent}):await openNativeSession({target,context:context||undefined,signal,onEvent,env:nativeEnvironment()});
     const task=async(prompt:string)=>{
      const result=await send(prompt,'task');

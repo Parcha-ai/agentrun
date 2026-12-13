@@ -186,6 +186,7 @@ type RunModels = {
 };
 
 export type LearnedWorkflowRun = {
+  operatorSystem?: string | undefined;
   /** The run's learned workflows (learning.ts chooseWorkflows): those its claim's seed lay chose
    *  (runner/learning-seed.ts). */
   workflows: readonly LearnedWorkflow[];
@@ -520,7 +521,8 @@ export async function runLearned(run: LearnedWorkflowRun, flow: LearnedWorkflow,
     const user = cap === undefined ? request.user : capState(request.user, cap);
     // A state past the cap with every string cut to nothing is never sent: the node fails and the re-pick hands back.
     if (user === undefined) throw new Error(`${REPICK_STATE_REFUSED}: its node "${request.label}" holds more than learning.repick_max_chars (${cap}) characters of state with every string cut`);
-    const sent = user === request.user ? request : { ...request, user };
+    const system = run.operatorSystem ? [run.operatorSystem, ...request.system] : request.system;
+    const sent = { ...request, user, system };
     // Its own signal, which the DSL ties to the call's (a sibling's failure, a deadline, the call's stop).
     return fixed(`node:${nestedKey(request.label, request.executionPath, request.item)}`, async () => (await runnerFor(request.tier as string | undefined))(sent));
   };

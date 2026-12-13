@@ -7,6 +7,7 @@ import { agentlessCall } from "../in-process.js";
 import { RUN_LEARNING_NEEDS_CAP, RUN_LEARNING_OFF, triggerLearningIssue } from "../learning-setting.js";
 import { type LearningMode, RUN_LEARNING_USE } from "../learning.js";
 import { capOfBody } from "../run-limits.js";
+import { refuseOperatorSystemWhileEarlierRunner } from "../runner/presence.js";
 import { type StartDeps, type StartedRun, startInline, type StartOptions } from "../runs-over-store.js";
 import { stepMarks, stepNow } from "../step-marks.js";
 import type { runOfOrigin } from "../store-reads/runs.js";
@@ -42,7 +43,6 @@ interface RunCreateDeps<Handed> {
   readonly log?: (line: string) => void;
   bodyOf(req: IncomingMessage): Promise<Json>;
   byServerToken(req: IncomingMessage): boolean;
-  operatorSystemAvailable(): Promise<boolean>;
   handedBy(req: IncomingMessage): "token" | "owner";
   handedLaunchSecrets(body: Json, by: "token" | "owner"): { body: Json; handed(workspace?: string | null): Promise<Handed> };
   startSeal(handed: Handed): StartOptions["sealed"];
@@ -61,7 +61,7 @@ interface RunCreateDeps<Handed> {
 }
 
 export function runCreateRoutes<Handed extends Parameters<typeof handedSecretValues>[0]>({
-  byServerToken, operatorSystemAvailable,
+  byServerToken,
   store, agents, harnesses, log, bodyOf, handedBy, handedLaunchSecrets, startSeal, carriedOf,
   runBodyIssues, saveable, idempotent, refuseTakenRunId, startDepsFor, fetchGroupStart, scopeOf,
   linkOrigin, viewDepsFor, withFileWarning, inputAsSent,
@@ -82,7 +82,7 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
       if (typeof body.operator_system !== "string" || !body.operator_system.length) {
         throw invalid([{ field: "operator_system", reason: "wrong_type", message: "operator_system must be nonempty text." }]);
       }
-      if (!await operatorSystemAvailable()) throw new ApiError("unavailable", "The runners must match the server build to accept operator_system.");
+      await refuseOperatorSystemWhileEarlierRunner(store.runners);
     }
     return body;
   }
