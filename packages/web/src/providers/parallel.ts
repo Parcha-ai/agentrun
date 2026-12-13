@@ -115,12 +115,14 @@ const extractOn = (client: Extract | null, fees: FeeLedger | undefined): Extract
 /** The /v1/search request for `ask` (searchArgs), under `settings`, as Parallel's guidance for agents asks: the
  *  objective, a goal in plain words, as its objective; the keyword queries as search_queries; and the model and
  *  session of `client` (cut at SESSION_MAX) where the run knows them. Excerpts are Parallel's own length
- *  (max_chars_total where set). */
-export function parallelSearchBody({ objective, queries, n }: SearchAsk, settings: ParallelSettings = {}, client: WebClient = {}): Record<string, unknown> {
+ *  (max_chars_total where set). Its source policy's after_date is the later of the ask's after and the afterDate
+ *  setting, where either is given: a call narrows the server's window, never widens it. */
+export function parallelSearchBody({ objective, queries, n, after }: SearchAsk, settings: ParallelSettings = {}, client: WebClient = {}): Record<string, unknown> {
+  const afterDate = [settings.afterDate, after].filter((one): one is string => Boolean(one)).sort().at(-1);
   const source = {
     ...(settings.includeDomains ? { include_domains: settings.includeDomains } : {}),
     ...(settings.excludeDomains ? { exclude_domains: settings.excludeDomains } : {}),
-    ...(settings.afterDate ? { after_date: settings.afterDate } : {}),
+    ...(afterDate ? { after_date: afterDate } : {}),
   };
   return {
     objective,
@@ -132,7 +134,7 @@ export function parallelSearchBody({ objective, queries, n }: SearchAsk, setting
   };
 }
 
-/** `{objective, queries?, n?}` (searchArgs) searched through `parallel` (null: the run holds no key) under `settings`,
+/** `{objective, queries?, n?, after?}` (searchArgs) searched through `parallel` (null: the run holds no key) under `settings`,
  *  told `client`, and the limit Parallel answered for the run's key, if any. */
 export async function parallelSearched(args: Record<string, unknown>, parallel: Extract | null, signal?: AbortSignal, settings: ParallelSettings = {}, client: WebClient = {}): Promise<Searched> {
   const answer = (search: Search): Searched => ({ answer: search });

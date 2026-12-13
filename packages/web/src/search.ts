@@ -34,9 +34,10 @@ const MAX_WAIT_MS = 15 * 60_000;
 /** `relevance`, where the judge ranks (not where it drops): how likely the result holds what the search asks for, 0
  *  to 1. */
 export type Hit = { url: string; title: string; snippet: string; published?: string; relevance?: number };
-/** A search's answer: the provider that served it, the objective and the queries it was asked (searchArgs), and its
- *  results; or why there are none. */
-export type Search = { provider: SearchProvider; objective: string; queries: string[]; results: Hit[]; text?: string; omitted?: number } | { error: string };
+/** A search's answer: the provider that served it, the objective and the queries it was asked (searchArgs), the
+ *  earliest publish date its results were kept to (`after`, where the search asked one), and its results; or why there
+ *  are none. */
+export type Search = { provider: SearchProvider; objective: string; queries: string[]; after?: string; results: Hit[]; text?: string; omitted?: number } | { error: string };
 /** What a provider's failure said of the run's search: out of quota (until the reset `retryAfter` names, if it names
  *  one), or rate-limited, with the wait it named as it handed it back (a Retry-After header's value, delta-seconds or an
  *  HTTP date, or Exa's seconds). `repeatIsQuota`, the
@@ -241,20 +242,54 @@ export function snippetOf(raw: string): string {
   return `${(space > SNIPPET_MAX / 2 ? cut.slice(0, space) : cut).trimEnd()}…`;
 }
 
-/** What a search asks every provider: its objective, its keyword queries, and how many results. */
-export type SearchAsk = { objective: string; queries: string[]; n: number };
-/** `{objective, queries?, n?}` (or the deprecated `{query, n?}`) as every provider takes it: the objective trimmed and
- *  cut at OBJECTIVE_MAX; the queries a list of strings, each trimmed and cut at QUERY_MAX, blanks and repeats dropped,
- *  the first QUERIES_MAX kept; n 1 to RESULTS_MAX. A `query` stands for the objective where none is given, and for the
- *  one query where no queries are; with neither, the one query is the objective's first QUERY_MAX characters. An
- *  objective of "" asks nothing. */
-export function searchArgs(args: Record<string, unknown>): SearchAsk {
+/** What a search asks every provider: its objective, its keyword queries, how many results, and `after`, the earliest
+ *  publish date it keeps (YYYY-MM-DD, UTC), where it asks one. */
+export type SearchAsk = { objective: string; queries: string[]; n: number; after?: string };
+/** `{objective, queries?, n?, after?}` (or the deprecated `{query, n?}`) as every provider takes it: the objective
+ *  trimmed and cut at OBJECTIVE_MAX; the queries a list of strings, each trimmed and cut at QUERY_MAX, blanks and repeats
+ *  dropped, the first QUERIES_MAX kept; n 1 to RESULTS_MAX; after a real date written YYYY-MM-DD, trimmed, no later than
+ *  today in UTC at `nowMs` (afterOf), any other value dropped. A `query` stands for the objective where none is given,
+ *  and for the one query where no queries are; with neither, the one query is the objective's first QUERY_MAX
+ *  characters. An objective of "" asks nothing. */
+export function searchArgs(args: Record<string, unknown>, nowMs: number = Date.now()): SearchAsk {
   const text = (value: unknown, max: number) => (typeof value === "string" ? value.trim().slice(0, max) : "");
   const query = text(args.query, OBJECTIVE_MAX);
   const objective = text(args.objective, OBJECTIVE_MAX) || query;
   const given = Array.isArray(args.queries) ? args.queries.map((one) => text(one, QUERY_MAX)).filter(Boolean) : [];
   const queries = [...new Set(given.length ? given : [query.slice(0, QUERY_MAX) || objective.slice(0, QUERY_MAX)])].filter(Boolean).slice(0, QUERIES_MAX);
-  return { objective, queries, n: Math.max(1, Math.min(RESULTS_MAX, Math.floor(Number(args.n) || RESULTS_DEFAULT))) };
+  const after = afterOf(args.after, nowMs);
+  return { objective, queries, n: Math.max(1, Math.min(RESULTS_MAX, Math.floor(Number(args.n) || RESULTS_DEFAULT))), ...(after ? { after } : {}) };
+}
+
+/** `value` as a search's after: a string holding a real calendar date written YYYY-MM-DD (trimmed), no later than today
+ *  in UTC at `nowMs`; else undefined, as a date a search cannot keep to is no filter. */
+export function afterOf(value: unknown, nowMs: number = Date.now()): string | undefined {
+  const date = typeof value === "string" ? value.trim() : "";
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return undefined;
+  const ms = Date.parse(`${date}T00:00:00.000Z`);
+  if (!Number.isFinite(ms) || new Date(ms).toISOString().slice(0, 10) !== date) return undefined;
+  return date <= new Date(nowMs).toISOString().slice(0, 10) ? date : undefined;
+}
+
+/** The day a result says it was published, YYYY-MM-DD, or undefined where it names no day this reads. A date written
+ *  first in ISO form is taken as written (the publisher's own day, its offset aside); any other naming a year and a day
+ *  is read as a UTC date where it names no zone ("December 11, 2026"). A month or a year alone ("December 2026") and a
+ *  relative age ("3 days ago") name no day. */
+export function publishedDay(published: string | undefined): string | undefined {
+  if (!published) return undefined;
+  const iso = /^(\d{4}-\d{2}-\d{2})/.exec(published.trim());
+  if (iso) return iso[1];
+  if (!/\b\d{4}\b/.test(published) || !/\b\d{1,2}\b/.test(published)) return undefined;
+  const ms = [Date.parse(`${published} UTC`), Date.parse(published)].find(Number.isFinite);
+  return ms === undefined ? undefined : new Date(ms).toISOString().slice(0, 10);
+}
+
+/** `answer` kept to `after`, the one filter every provider's results pass: a result whose publish day is known and
+ *  earlier is dropped, an undated one kept, and the answer says the date it kept to. No after, or an error: as it is. */
+export function resultsAfter(answer: Search, after: string | undefined): Search {
+  if (!after || "error" in answer) return answer;
+  const { provider, objective, queries, results, after: _asked, ...rest } = answer;
+  return { provider, objective, queries, after, results: results.filter((hit) => (publishedDay(hit.published) ?? after) >= after), ...rest };
 }
 
 /** A backend a call of web_search asks: its name (its breaker's), and its one search, ended by `deadline`: the call's

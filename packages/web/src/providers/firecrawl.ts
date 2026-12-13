@@ -139,14 +139,22 @@ export function firecrawlMerged(provider: "firecrawl" | "firecrawl-keyless", { o
   return { answer: { provider, objective, queries, results }, ...held };
 }
 
-/** The /v2/search request for `query`, `n` results, under `settings`. It asks no scrape of its results: each result's
- *  snippet is Firecrawl's description of it (its query-relevant highlight unless `highlights` is false), as Exa's
- *  highlights and Parallel's excerpts are, and the search is Firecrawl's 2 credits per 10 results alone. */
-export function firecrawlSearchBody(query: string, n: number, settings: FirecrawlSettings = {}): Record<string, unknown> {
+/** A search's after (YYYY-MM-DD) as Firecrawl's time filter: a custom date range from that day, M/D/YYYY. */
+export const firecrawlTbsAfter = (after: string): string => {
+  const [year, month, day] = after.split("-").map(Number);
+  return `cdr:1,cd_min:${month}/${day}/${year}`;
+};
+
+/** The /v2/search request for `query`, `n` results, under `settings`, from `after` where given (its time filter in
+ *  place of the tbs setting, firecrawlTbsAfter). It asks no scrape of its results: each result's snippet is Firecrawl's
+ *  description of it (its query-relevant highlight unless `highlights` is false), as Exa's highlights and Parallel's
+ *  excerpts are, and the search is Firecrawl's 2 credits per 10 results alone. */
+export function firecrawlSearchBody(query: string, n: number, settings: FirecrawlSettings = {}, after?: string): Record<string, unknown> {
+  const tbs = after ? firecrawlTbsAfter(after) : settings.tbs;
   return {
     query,
     limit: n,
-    ...(settings.tbs ? { tbs: settings.tbs } : {}),
+    ...(tbs ? { tbs } : {}),
     ...(settings.includeDomains ? { includeDomains: settings.includeDomains } : {}),
     ...(settings.excludeDomains ? { excludeDomains: settings.excludeDomains } : {}),
     ...(settings.country ? { country: settings.country } : {}),
@@ -154,7 +162,7 @@ export function firecrawlSearchBody(query: string, n: number, settings: Firecraw
   };
 }
 
-/** `{objective, queries?, n?}` (searchArgs) searched through `client` (null: the run holds no key) under `settings`:
+/** `{objective, queries?, n?, after?}` (searchArgs) searched through `client` (null: the run holds no key) under `settings`:
  *  up to FIRECRAWL_QUERIES_MAX of its queries, one paid request each, all at once, merged (firecrawlMerged), and the
  *  limit Firecrawl answered for the run's key, if any. */
 export async function firecrawlSearched(args: Record<string, unknown>, client: Keyed | null, settings: FirecrawlSettings = {}, signal?: AbortSignal): Promise<Searched> {
@@ -162,7 +170,7 @@ export async function firecrawlSearched(args: Record<string, unknown>, client: K
   if (!ask.objective) return { answer: { error: "web_search needs an objective" } };
   const { queries, limit } = firecrawlQueries(ask);
   const each = await Promise.all(queries.map(async (query): Promise<Hit[] | Failed> => {
-    const got = await keyedCall(client, "Firecrawl", "FIRECRAWL_API_KEY", "search", "/v2/search", firecrawlSearchBody(query, limit, settings), signal);
+    const got = await keyedCall(client, "Firecrawl", "FIRECRAWL_API_KEY", "search", "/v2/search", firecrawlSearchBody(query, limit, settings, ask.after), signal);
     if ("error" in got) return got;
     return (got.json.success === false ? undefined : firecrawlHits(got.json.data)) ?? failed("error", "UNREADABLE", "Firecrawl's search answered no results this server reads");
   }));
