@@ -65,6 +65,19 @@ describe("AgentEditor, the web tools an agent gets without naming them", () => {
     expect(both.host.textContent).toContain("can't reach the web");
   });
 
+  it("a Monid grant that does one's work leaves it unticked, as its run goes without it; the other stays ticked", () => {
+    const form = mount({ ...agentWith(), definition: { ...agentWith().definition, tools: ["read", "monid:exa/agent/runs"] } });
+    expect(form.box("web_search").checked).toBe(false);
+    expect(form.box("web_fetch").checked).toBe(true);
+    act(() => root?.unmount());
+    document.body.innerHTML = "";
+    // Both displaced by a whole search provider: the agent still reaches the web, through Monid.
+    const both = mount({ ...agentWith(), definition: { ...agentWith().definition, tools: ["read", "monid:exa/*"] } });
+    expect(both.box("web_search").checked).toBe(false);
+    expect(both.box("web_fetch").checked).toBe(false);
+    expect(both.host.textContent).not.toContain("can't reach the web");
+  });
+
   it("ticked again after a deny, it is saved with the deny cleared", async () => {
     const form = mount(agentWith({ web_fetch: { permission: "deny" } }));
     form.click("web_fetch");

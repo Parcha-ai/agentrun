@@ -5,6 +5,7 @@ import type { LearningProblem } from "./learning";
 import type { Agent, Approvals, Computer, ToolSettings } from "./v2";
 import { decisionStarter, STARTER_PROVIDERS } from "./decisionStarter";
 import { workflowStarter } from "./workflowStarter";
+import { monidWebToolsOf } from "@agentrun/tool-names";
 
 export type HarnessId = "pi" | "claude-agent" | "codex" | "opencode";
 /** `learning`: whether the agent's runs learn (an agentic revision's; absent is off): true, its owner's corrections and a
@@ -259,9 +260,11 @@ export function defaultOptOut(before: readonly string[], after: readonly string[
 }
 
 /** The tools an agent's Tools list shows ticked: the ones it names, then each tool on by default (`by_default`: web_search,
- *  web_fetch and the browser) that its harness runs here and its settings don't deny, since every run gets those unnamed. */
+ *  web_fetch and the browser) that its harness runs here and its settings don't deny, since every run gets those unnamed.
+ *  A default whose work a named Monid grant does (monidWebToolsOf) is no tool of its runs (default-tools.ts): not ticked. */
 export function shownTools(named: readonly string[], settings: ToolSettings, offers: ToolOffer[], harness: string): string[] {
-  const implicit = toolsFor(harness, offers).filter((t) => t.by_default && t.available && !named.includes(t.name) && settings[t.name]?.permission !== "deny");
+  const displaced = new Set<string>(named.flatMap((grant) => monidWebToolsOf(grant)));
+  const implicit = toolsFor(harness, offers).filter((t) => t.by_default && t.available && !named.includes(t.name) && !displaced.has(t.name) && settings[t.name]?.permission !== "deny");
   return [...named, ...implicit.map((t) => t.name)];
 }
 
@@ -275,8 +278,8 @@ export function namedTools(named: readonly string[], before: readonly string[], 
 /** The tools that reach the web: a page read (web_fetch) or a search (web_search). The server's capabilities
  *  mark no tool as one, so they are named here. */
 export const WEB_TOOLS: readonly string[] = ["web_fetch", "web_search"];
-/** Whether an agent with these tools can reach the web: through any of WEB_TOOLS. */
-export const reachesWeb = (tools: readonly string[]) => tools.some((t) => WEB_TOOLS.includes(t));
+/** Whether an agent with these tools can reach the web: through any of WEB_TOOLS, or a Monid grant that does their work. */
+export const reachesWeb = (tools: readonly string[]) => tools.some((t) => WEB_TOOLS.includes(t) || monidWebToolsOf(t).length > 0);
 
 const LABEL: Record<HarnessId, string> = { pi: "Pi", "claude-agent": "Claude", codex: "Codex", opencode: "OpenCode" };
 /** Harnesses the console names but does not offer: Cursor's, whose chats the import reads (Wrapped's harness rows). */
