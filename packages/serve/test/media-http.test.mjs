@@ -18,25 +18,26 @@ async function start(t, code, options = {}) {
     [SCRIPT_JAIL_ENV]: "required",
   });
   t.after(() => keepWarmChild(false));
-  const { api } = await serve(t, { faux: undefined, ...options });
+  const { api, store } = await serve(t, { faux: undefined, learning: "on", ...options });
   const caps = await answered(api("GET", "/capabilities"), 200);
   assert.equal(caps.body.features.media_program, true);
-  await answered(api("POST", "/agents", agent("frames", { tools: ["fal"] })), 201);
+  await answered(api("POST", "/agents", agent("frames", { tools: ["fal"], learning: true })), 201);
   const { body } = await answered(api("POST", "/agents/frames/runs", {
     input: { content: "Count frames." },
     media_program: { version: 1, language: "javascript", code },
     model_key: "fake-run-key",
     max_cost_usd: 1,
   }), 202);
-  await follow(api, body.run_id, ["completed", "failed"]);
+  const { pages } = await follow(api, body.run_id, ["completed", "failed"]);
+  assert.equal((await store.runs.launch(body.run_id)).body.learning, undefined);
   const { body: run } = await answered(api("GET", `/runs/${body.run_id}`), 200);
   assert.equal(run.status, "completed", JSON.stringify(run.error));
   assert.equal(run.cost.cap_usd, 1);
-  return run;
+  return { run, pages };
 }
 
 test("a capped media program returns its result through the run API without a model call", async (t) => {
-  const run = await start(t, "return { frames: 24 * 3 }", { childRuns: {} });
+  const { run } = await start(t, "return { frames: 24 * 3 }", { childRuns: {} });
   assert.equal(run.cost.usd, 0);
   assert.equal(run.cost.tokens?.requests ?? 0, 0);
   assert.deepEqual(run.result.output, { frames: 72 });
@@ -60,11 +61,12 @@ test("the runner wakes for each receipt after the HTTP start returns", async (t)
     if (pathname === "/fal-requests/demo/edit/requests/request-" + steps.length) return Response.json({ text: "result-" + steps.length });
     return new Response(null, { status: 404 });
   });
-  const run = await start(t, `
+  const { run, pages } = await start(t, `
     const one = await media.run({model:"demo/edit",input:{prompt:"first"}});
     const two = await media.run({model:"demo/edit",input:{prompt:one.data.text}});
     return two.data.text;
   `);
+  assert.ok(pages.some(page => page.status === "working"), JSON.stringify(pages.map(page => page.status)));
   assert.deepEqual(inputs, ["first", "result-1"]);
   assert.equal(new Set(steps).size, 2);
   assert.equal(run.cost.usd, 0.25);

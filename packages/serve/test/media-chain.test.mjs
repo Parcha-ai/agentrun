@@ -231,6 +231,10 @@ async function durable(t, maxCostUsd = 1, { charge = 0.125, lose = false, refuse
     mediaProgram: { version: 1, language: "javascript", code: twice },
   });
   const launch = readLaunchBody(body);
+  assert.equal(body.place, undefined, "legacy launch readers require place and cannot dispatch this input");
+  assert.deepEqual(body.media_place, { mode: "runner" });
+  assert.equal(readLaunchBody({ ...body, place: body.media_place }), undefined);
+  assert.equal(readLaunchBody({ ...body, media_program: undefined }), undefined);
   assert.equal(launch.mediaProgram.code, twice);
   assert.equal(readLaunchBody({ ...body, media_program: { ...body.media_program, version: 0 } }), undefined);
   await store.agents.create({ id: agentId, name: "Edit" }, { id: revisionId, kind: "agentic", body: {

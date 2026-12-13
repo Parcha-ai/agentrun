@@ -289,7 +289,9 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.native ? {native:launch.native}:{}),
     title: launch.title,
     ...(launch.repo !== undefined ? { repo: launch.repo } : {}),
-    place: launch.place,
+    // An older runner ignores unknown fields but refuses a launch without a readable place.
+    // Keep the media placement separate so even a late joiner cannot run the input as a message.
+    ...(launch.mediaProgram ? { media_place: launch.place } : { place: launch.place }),
     ...(launch.harness !== undefined ? { harness: launch.harness } : {}),
     ...(launch.model ? { model: launch.model } : {}),
     ...(launch.effort !== undefined ? { effort: launch.effort } : {}),
@@ -364,7 +366,8 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
   if (stored.media_program !== undefined && !mediaProgram) return undefined;
   const sourceProject = sourceProjectOf(stored.source_project);
   if (stored.source_project !== undefined && !sourceProject) return undefined;
-  const place = readPlace(stored.place);
+  if (mediaProgram ? stored.place !== undefined : stored.media_place !== undefined) return undefined;
+  const place = readPlace(mediaProgram ? stored.media_place : stored.place);
   if (!place) return undefined;
   const trigger = readTrigger(stored.trigger);
   const inputOrigin = keepInputOrigin(stored.input_origin, trigger);

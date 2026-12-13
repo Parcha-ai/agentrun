@@ -663,7 +663,10 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   turns.noteRequests(sessionEntriesOf(records.entries), skip);
   // Working: a runner holds it and a turn is open. A workflow run takes no turns (its nodes are its work), so a runner
   // holding it is its work going: it reads working, never queued, until it pauses or ends (statusOf reads those first).
-  const working = !lookingBack && live && (row.kind === "workflow" || turns.open > 0);
+  // The program stays active between claims. A queued launch has no start entry yet.
+  const working = launch?.mediaProgram
+    ? !terminal && records.entries.some((entry) => entry.kind === "agentrun.media")
+    : !lookingBack && live && (row.kind === "workflow" || turns.open > 0);
   const progress = terminal || row.kind === "workflow" ? undefined : turns.progressAt();
   const lastProgressAt = progress === undefined ? null : iso(progress);
 
@@ -737,6 +740,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   // row (not refused) is the request, so a poll never reads working or completed between the request and the end.
   const cancelling = !terminal && (await commandsNow()).some((command) => command.kind === "cancel" && command.refused === null);
   const view: RunView = {
+    ...(launch?.mediaProgram ? { mediaProgram: true } : {}),
     id: row.id,
     agentId: row.agent,
     harness,
