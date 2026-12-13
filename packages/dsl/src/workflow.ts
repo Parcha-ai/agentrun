@@ -19,6 +19,7 @@ import { decisionFieldProblems, negated, predicateShapeErrors, resultPathMissing
 import { checkTerminalRendering, containsReportNode, workflowWarnings } from "./workflow-validation.js";
 import { resolveSchemaForWorkflow } from "./schema-references.js";
 import { isRecord } from "./record.js";
+import { isChoiceSlot, runtimeQuestionProperties } from "./runtime-questions.js";
 export { resolveSchemaForWorkflow } from "./schema-references.js";
 import { setLongTimeout, type LongTimer } from "./long-timer.js";
 import { isRecoveryError } from "./recovery/errors.js";
@@ -88,8 +89,13 @@ export type WorkflowNode =
 /** A judgment as typed questions. `state` is what the questions see, interpolated by value from the
  *  workflow state (a whole-string placeholder keeps its type); `out` is a flat schema of enums,
  *  booleans and level-integers — the question set. The schema-valid value lands at `as`, the raw
- *  answers with their confidences at `<as>$answers`. No tools, no turns, one request. */
-export type JudgeNode = { node: "judge"; label: string; state: Record<string, unknown>; out: string; as: string; requires?: string[]; provider?: string; model?: string; evidence?: DecisionEvidenceMode; timeoutMs?: number; images?: DecisionImages; metadata?: NodeMetadata };
+ *  answers with their confidences at `<as>$answers`. No tools, no turns, one request.
+ *  `choicesFrom` takes the questions from state at run time instead: exactly one placeholder (`"{plan.questions}"`)
+ *  whose value maps each question id to {type: "choice" | "boolean" | "score", instructions, criteria}. `out` is then
+ *  an object schema: with no properties it takes any ids; with properties the ids are exactly those, a bare
+ *  `{"type": "string"}` property takes a runtime choice and any other keeps its declared question. A map that breaks
+ *  these rules fails the node (WorkflowStateError, reason "invalid_runtime_choice") before its judge is asked. */
+export type JudgeNode = { node: "judge"; label: string; state: Record<string, unknown>; out: string; as: string; choicesFrom?: string; requires?: string[]; provider?: string; model?: string; evidence?: DecisionEvidenceMode; timeoutMs?: number; images?: DecisionImages; metadata?: NodeMetadata };
 /** One choice whose options are the items of a list. `describe` renders each item as its option
  *  text (`{item.field}`); `allowNone` adds a none-of-these option. The result at `as` is
  *  {index, item, none, option}; confidence is `<as>$answers.confidence.pick` and the
@@ -885,6 +891,19 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
     if (compiled.ok === false) { for (const e of compiled.errors) fail("SCHEMA_INVALID", `/schemas/${pointerKey(schemaId)}`, `${path} (${label}): schema "${schemaId}": ${e}`); return null; }
     return compiled.questions;
   };
+  /** A judge whose questions come from state: `choicesFrom` is one placeholder of a state path something upstream
+   *  produces, and `out` an object schema whose declared properties are runtime choice slots or questions of their own. */
+  const checkChoicesFrom = (node: JudgeNode, label: string, path: string): void => {
+    const from: unknown = node.choicesFrom;
+    if (typeof from !== "string" || !CHOICES_FROM.test(from)) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${label}): choicesFrom must be exactly one placeholder of a state path, such as "{plan.questions}"`);
+    else checkInterpolations(from, label, path);
+    const schema = typeof node.out === "string" && Object.hasOwn(workflow.schemas, node.out) ? workflow.schemas[node.out] : undefined;
+    if (!isRecord(schema) || schema.type !== "object") { fail("SCHEMA_UNKNOWN", ptrOf(path), `${path} (${label}): ${schema === undefined ? unknownOut(node.out) : `out schema "${node.out}" is not an object schema`}; a judge with choicesFrom binds its questions into one`); return; }
+    const own = isRecord(schema.properties) ? Object.entries(schema.properties).filter(([, spec]) => !isChoiceSlot(spec)) : [];
+    if (!own.length) return;
+    const compiled = compileQuestions({ ...schema, properties: Object.fromEntries(own) }, workflow.schemas as Record<string, unknown>);
+    if (compiled.ok === false) for (const e of compiled.errors) fail("SCHEMA_INVALID", `/schemas/${pointerKey(node.out)}`, `${path} (${label}): schema "${node.out}": ${e}`);
+  };
   // `within` names what takes only a mechanical predicate: a poll, or a `not`.
   const checkPredicate = (pred: unknown, label: string, path: string, field: string, within?: "poll" | "not"): boolean => {
     const name = (pred as any)?.predicate;
@@ -1103,7 +1122,8 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
         for (const problem of decisionFieldProblems(node as unknown as Record<string, unknown>)) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${label}): ${problem}`);
         if (!isRecord(node.state) || !Object.keys(node.state).length) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${label}): state must be a non-empty object map of what the questions see`);
         else checkStateMap(node.state, label, path);
-        checkQuestionSchema(node.out, label, path);
+        if (node.choicesFrom === undefined) checkQuestionSchema(node.out, label, path);
+        else checkChoicesFrom(node, label, path);
         checkImages(node.images, label, path, [node.state, typeof node.out === "string" && Object.hasOwn(workflow.schemas, node.out) ? workflow.schemas[node.out] : null]);
         if (!node.as?.trim()) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${label}): as required`);
         checkRequires({ label, requires: node.requires }, path);
@@ -1364,6 +1384,8 @@ export function placeholderValue(state: Record<string, unknown>, path: string): 
 
 /** A whole-string placeholder, marked optional or not (interpolateValue keeps its value's type). */
 const WHOLE_PLACEHOLDER = /^\{([a-zA-Z0-9_.$]+)(\?)?\}$/;
+/** A judge's `choicesFrom`: one whole placeholder of a state path, never marked optional. */
+const CHOICES_FROM = /^\{[a-zA-Z0-9_.$]+\}$/;
 /** A placeholder inside a longer string: never marked (`{x?}` there is literal text). */
 const INNER_PLACEHOLDER = /\{([a-zA-Z0-9_.$]+)\}/g;
 /** The placeholders a state value's string holds, as interpolateValue fills them: a whole string is one, marked optional
@@ -1555,7 +1577,7 @@ export class WorkflowCodeError extends Error {
 export class WorkflowStateError extends Error {
   readonly code = "state_invalid";
   constructor(summary: string, readonly stage: string, readonly path: string,
-    readonly reason: "required_nonempty" | "missing_interpolation" | "expected_list" | "empty_selection" | "missing_map_result" | "map_too_large" | "parallel_write_conflict" | "reserved_state_key" | "route_missing" | "route_unknown" | "route_type") {
+    readonly reason: "required_nonempty" | "missing_interpolation" | "expected_list" | "empty_selection" | "missing_map_result" | "map_too_large" | "parallel_write_conflict" | "reserved_state_key" | "route_missing" | "route_unknown" | "route_type" | "invalid_runtime_choice") {
     super(summary);
     this.name = "WorkflowStateError";
   }
@@ -2258,9 +2280,27 @@ const meteringOf = (decided: { model: string | null; cost_usd: number | null; re
 /** A decided node's sidecar: its answers' confidences, and the evidence it carries. */
 const sidecarOf = (decided: { answers: Record<string, SystemOneAnswer>; evidence?: DecisionEvidence[] }) => ({ ...answersSidecar(decided.answers), ...(decided.evidence ? { evidence: decided.evidence } : {}) });
 
+/** The workflow a judge with `choicesFrom` is asked through, for this invocation alone: its `out` schema replaced by the
+ *  questions its state holds now (runtimeQuestionProperties), checked against the host's question limit and decision
+ *  providers. The workflow itself is never changed: invocations running at once may each hold other questions. */
+function bindRuntimeQuestions(node: JudgeNode & { choicesFrom: string }, state: Record<string, unknown>, workflow: Workflow, deps: WorkflowDeps): Workflow {
+  const questions = interpolateValue(node.choicesFrom, state, node.label);
+  const declared = workflow.schemas[node.out] as Record<string, unknown>;
+  const bound = runtimeQuestionProperties(questions, isRecord(declared.properties) ? declared.properties : undefined);
+  const path = node.choicesFrom.slice(1, -1);
+  if (bound.ok === false) throw new WorkflowStateError(`judge node "${node.label}": ${path} does not hold a question map: ${bound.problem}`, node.label, path, "invalid_runtime_choice");
+  const properties = { ...bound.properties };
+  const schema = { ...(declared.definitions !== undefined ? { definitions: declared.definitions } : {}), type: "object", properties, required: Object.keys(properties), additionalProperties: false };
+  const asked: Workflow = { ...workflow, schemas: { ...workflow.schemas, [node.out]: schema } };
+  assertQuestionCount(deps, Object.keys(properties).length, node.label);
+  checkDecisionProviders(node, deps, asked);
+  return asked;
+}
+
 async function runJudgeNode(node: JudgeNode, state: Record<string, unknown>, workflow: Workflow, deps: WorkflowDeps): Promise<Record<string, unknown>> {
   assertNodeInputs(node, state);
-  const set = questionSetOf(workflow, node);
+  const asked = node.choicesFrom === undefined ? workflow : bindRuntimeQuestions(node as JudgeNode & { choicesFrom: string }, state, workflow, deps);
+  const set = questionSetOf(asked, node);
   const decided = await decide(deps, { workflowState: state, decision: decisionOf(node), images: resolveImages(node.images, state, node.label), nodeKind: "judge", kind: "judge", judgeKind: "judge", label: node.label, state: interpolateValue(node.state, state, node.label), questions: set.questions }, (answers) => {
     const value = set.decode(answers);
     return { rule: { kind: "judge" }, action: value, value };

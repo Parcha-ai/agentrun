@@ -1,5 +1,5 @@
 import { Compile } from "typebox/compile";
-import { runWorkflow, validateWorkflow, WorkflowInvalidError, WorkflowInputInvalidError, WorkflowOutputInvalidError, type Workflow, type WorkflowDeps } from "./workflow.js";
+import { runWorkflow, validateWorkflow, WorkflowInvalidError, WorkflowInputInvalidError, WorkflowOutputInvalidError, WorkflowStateError, type Workflow, type WorkflowDeps } from "./workflow.js";
 import { resolveSchemaForWorkflow } from "./schema-references.js";
 import { synthesizeAnswers } from "./system-one.js";
 import type { DecisionCapabilities, DecisionProvider } from "./decision-provider.js";
@@ -328,6 +328,11 @@ export async function dryRunWorkflow(workflow: Workflow, opts: DryRunOptions = {
       return { ok: false, status: "failed", problems: error.problems, stage: error.stage };
     }
     if (error instanceof WorkflowInputInvalidError) return { ok: false, status: "failed", problems: [error.message] };
+    // A judge's questions from state, on synthetic values, are as synthetic as the rest: an object schema synthesizes to
+    // no question map, and that proves nothing about real cases.
+    if (error instanceof WorkflowStateError && error.reason === "invalid_runtime_choice") {
+      return { ok: true, status: "not_run", skipped: [`judge "${error.stage}": its choicesFrom held no valid question map on synthetic values (${error.message}). Supply input that holds one`] };
+    }
     const message = error instanceof Error ? error.message : String(error);
     return { ok: false, status: "failed", problems: [`deterministic path threw over schema-conforming inputs${currentLabel ? ` (at "${currentLabel}")` : ""}: ${message.slice(0, 1200)}`], stage: currentLabel || undefined };
   }
