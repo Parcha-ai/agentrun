@@ -132,3 +132,19 @@ test("through the API: an agent that names no web tool gets both at its next run
   assert.equal(off.default_tools?.some((tool) => WEB.includes(tool)) ?? false, false, "denied: no web default");
   assert.equal(off.tools_left_out?.some((one) => WEB.includes(one.tool)) ?? false, false, "an opt-out is no drop");
 });
+
+test("an agent that grants a Monid endpoint doing a web tool's work keeps it: its run gets no default for that work", () => {
+  const withGrants = (...grants) => defaultTools(BB, on("pi", { tools: ["read", ...grants] }), RUNNER, {});
+  const research = withGrants("monid:exa/agent/runs");
+  assert.deepEqual(sorted(research.granted), ["browser", "web_fetch"], JSON.stringify(research));
+  assert.deepEqual(research.leftOut, [{ tool: "web_search", why: "web_search is on by default, and this run has none: its agent grants monid:exa/agent/runs, which does its work" }]);
+  const reader = withGrants("monid:exa/contents");
+  assert.deepEqual(sorted(reader.granted), ["browser", "web_search"], JSON.stringify(reader));
+  assert.equal(reader.leftOut[0]?.tool, "web_fetch");
+  // A whole provider whose endpoints search and read pages displaces both.
+  const provider = withGrants("monid:exa/*");
+  assert.deepEqual(provider.granted, ["browser"], JSON.stringify(provider));
+  assert.deepEqual(sorted(provider.leftOut.map((one) => one.tool)), WEB);
+  // A Monid endpoint that does neither leaves both on.
+  assert.deepEqual(sorted(withGrants("monid:apollo/people/search").granted), sorted([...WEB, "browser"]));
+});

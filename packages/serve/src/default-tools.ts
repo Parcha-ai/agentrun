@@ -13,6 +13,7 @@ import { permissionOf } from "./tool-gate.js";
 import { type RunToolSettings, withRunToolSettings } from "./run-tool-settings.js";
 import { adapterBinds } from "./tool-list.js";
 import { isUnavailable, type Pickable, PICKABLE, planeFor, type ToolSettingsMap, whyUnavailable } from "./tool-plane.js";
+import { monidWebToolsOf } from "./tool-names.js";
 import { placeRefusal, TOOLS } from "./tools.js";
 
 /** The tools an agentic run gets by default, in the catalog's order (ToolEntry.byDefault). */
@@ -71,6 +72,14 @@ export function defaultTools(env: NodeJS.ProcessEnv, given: DefaultOf, place: { 
     // tools_left_out, the browser's read).
     if (runSettings && Object.hasOwn(runSettings, tool)) {
       leftOut.push({ tool, why: `${tool} is on by default, and this run has none: its start denied it (tool_settings.${tool})` });
+      continue;
+    }
+    // A monid grant the agent names that does this tool's work (MONID_WEB: a search or a page read) is its choice of web:
+    // given this tool too, the run would not be offered that endpoint (runner/monid-run.ts besideBuiltInWeb), so the
+    // default leaves it be, and the run's record says why.
+    const chosen = named.find((grant) => monidWebToolsOf(grant).includes(tool as "web_search" | "web_fetch"));
+    if (chosen !== undefined) {
+      leftOut.push({ tool, why: `${tool} is on by default, and this run has none: its agent grants ${chosen}, which does its work` });
       continue;
     }
     const why = leftOutWhy(env, revision, tool, place, settings, capped);

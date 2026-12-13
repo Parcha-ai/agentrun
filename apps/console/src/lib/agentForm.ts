@@ -240,7 +240,7 @@ export const defaultTools = (harness: string, offers: ToolOffer[], place: Place 
   toolsFor(harness, offers).filter((t) => t.available && (place?.mode === "sandbox" ? !t.runner_only : !t.sandbox_only || runnerShell.has(t.name))).map((t) => t.name);
 
 /** An agent's tool settings after a tick in its tool list moved from `before` to `after`. A tool on by default (`by_default`:
- *  the browser) comes back at every run unless the agent denies it, so taking one away is a deny
+ *  web_search, web_fetch and the browser) comes back at every run unless the agent denies it, so taking one away is a deny
  *  (`tool_settings.<tool>.permission`), and ticking it again clears that deny; the tool's other settings stay. `settings`
  *  itself when nothing of a default tool moved. */
 export function defaultOptOut(before: readonly string[], after: readonly string[], settings: ToolSettings, offers: readonly ToolOffer[]): ToolSettings {
@@ -256,6 +256,20 @@ export function defaultOptOut(before: readonly string[], after: readonly string[
     }
   }
   return next;
+}
+
+/** The tools an agent's Tools list shows ticked: the ones it names, then each tool on by default (`by_default`: web_search,
+ *  web_fetch and the browser) that its harness runs here and its settings don't deny, since every run gets those unnamed. */
+export function shownTools(named: readonly string[], settings: ToolSettings, offers: ToolOffer[], harness: string): string[] {
+  const implicit = toolsFor(harness, offers).filter((t) => t.by_default && t.available && !named.includes(t.name) && settings[t.name]?.permission !== "deny");
+  return [...named, ...implicit.map((t) => t.name)];
+}
+
+/** The tools an agent names after its Tools list went from `before` to `after` (shownTools): every ticked tool, except one
+ *  on by default that was ticked only because it is (shown ticked, not named): it stays unnamed, as it was saved. */
+export function namedTools(named: readonly string[], before: readonly string[], after: readonly string[], offers: readonly ToolOffer[]): string[] {
+  const byDefault = new Set(offers.filter((offer) => offer.by_default).map((offer) => offer.name));
+  return after.filter((tool) => !byDefault.has(tool) || named.includes(tool) || !before.includes(tool));
 }
 
 /** The tools that reach the web: a page read (web_fetch) or a search (web_search). The server's capabilities

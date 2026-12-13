@@ -2797,7 +2797,11 @@ server's own web tools, on the providers Settings → Tools picks for them, neve
 books on the run's ledger and is held to its cap as a named grant's is, and a run that never reads the web spends
 nothing on it. Each is decided as the browser is, below, and turned off the same way, with its own name
 (`"tool_settings": {"web_search": {"permission": "deny"}}`); one the run can't be given (a provider picked `off`, or
-picked with no key) is left out, its run's launch keeping why.
+picked with no key) is left out, its run's launch keeping why. An agent that grants a Monid endpoint doing one's
+work (a Monid search or research endpoint, or a page read) keeps that endpoint, and its run gets no default built-in
+tool for it (the launch says which grant does its work); naming `web_search` or `web_fetch` still runs the built-in
+tool in that endpoint's place. An agent moved here from a source (source sync's Move) gets a deny for each default
+tool its source did not allow, so the move never widens what it could do.
 
 The browser, like them, is decided once at the run's start and kept in its launch: the run gets the browser where an
 agent that named it would run it here (the server holds a browser key, the agent's place takes it, its harness binds it),

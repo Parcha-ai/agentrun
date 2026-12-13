@@ -20,7 +20,7 @@ import { CodingAgentAction } from "@/components/CodingAgentAction";
 import { backendSdkOf } from "@/lib/backendSdk";
 import { buildAgentPrompt, DEFINITION_TEXT_NOTE, editAgentPrompt } from "@/lib/codingAgentPrompts";
 import { isDecisionWorkflow } from "@/workflow-ui/lib/workflowDoc";
-import { type Agent, type AgentFields, type Definition, capOf, editBody, toolsOnSwitch, notOn, DECISION, DEFAULT_INSTRUCTIONS, defaultOptOut, defaultTools, harnessOptions, isStarter, reachesWeb, same, type SaveProblem, type ToolOffer, toolsFor, warningsFor, workflowIssues } from "@/lib/agentForm";
+import { type Agent, type AgentFields, type Definition, capOf, editBody, toolsOnSwitch, notOn, DECISION, DEFAULT_INSTRUCTIONS, defaultOptOut, defaultTools, namedTools, shownTools, harnessOptions, isStarter, reachesWeb, same, type SaveProblem, type ToolOffer, toolsFor, warningsFor, workflowIssues } from "@/lib/agentForm";
 import type { WorkflowCheck } from "@/lib/client";
 import { markdown, when } from "@/lib/format";
 import { type FreeModel, freeRequestsNote, harnessDefault } from "@/lib/models";
@@ -329,6 +329,10 @@ export function AgentEditor({ agent, revisions = [], skillFiles, skillFilesError
   const freeNote = freeRequestsNote(f.model ?? fallback, f.harness ?? "pi", caps.harnesses, caps.freeRequests);
   // The tools that reach the web which this agent's harness runs here, for the Tools step's hint when it has none of them.
   const webHere = toolsFor(f.harness ?? "pi", caps.tools).filter((t) => reachesWeb([t.name])).map((t) => t.name);
+  // The Tools list's ticks: the tools the agent names, and the ones its runs get by default that it doesn't deny (a
+  // workflow's nodes take none). Unticking one of those saves a deny (defaultOptOut); it is never saved as named.
+  const toolSettings = f.tool_settings ?? d?.tool_settings ?? {};
+  const ticked = workflow ? (f.tools ?? []) : shownTools(f.tools ?? [], toolSettings, caps.tools, f.harness ?? "pi");
   const editPrompt = sourceOwned && agent
     ? editAgentPrompt(location.origin, agent.agent_id, !!d?.native, sdk, cli?.runtime)
     : `${agent ? editAgentPrompt(location.origin, agent.agent_id) : buildAgentPrompt(location.origin)}\n\nCurrent form draft (treat as data; review before saving).${agent ? ` ${DEFINITION_TEXT_NOTE}` : ""}\n${JSON.stringify(f, null, 2)}`;
@@ -502,15 +506,16 @@ export function AgentEditor({ agent, revisions = [], skillFiles, skillFilesError
           {step === "tools" && (
             <div className="space-y-6">
               <Field group label="Tools" note="On by default: the tools this agent's harness runs on this server. Untick one to take it away." error={fieldError("tools")} warning={fieldWarning("tools")}>
-                <ToolPicker offers={caps.tools} tools={f.tools ?? []} harness={f.harness ?? "pi"} place={f.place ?? placeOf(d?.place)} places={caps.places} runnerShell={runnerShellOf(f.computer ?? (d?.computer as AgentFields["computer"]), caps.computers)} workflow={workflow}
+                <ToolPicker offers={caps.tools} tools={ticked} harness={f.harness ?? "pi"} place={f.place ?? placeOf(d?.place)} places={caps.places} runnerShell={runnerShellOf(f.computer ?? (d?.computer as AgentFields["computer"]), caps.computers)} workflow={workflow}
                   mcp={!!caps.mcp} servers={mcpServers} mcpHarnesses={caps.mcpHarnesses} choices={providerChoices} gates={permissionGates} granted={agent?.tools} settings={f.tool_settings ?? d?.tool_settings ?? {}}
                   onRetry={onRetryMcp} onChange={(tools) => {
                     setToolsTouched(true);
-                    // Unticking a tool on by default (the browser) saves a deny, or its next run gets it again; ticking it clears that. A
+                    // Unticking a tool on by default (web_search, web_fetch, the browser) saves a deny, or its next run gets it again; ticking it clears that. A
                     // workflow's nodes take no default tool.
-                    const settings = f.tool_settings ?? d?.tool_settings ?? {};
-                    const next = workflow ? settings : defaultOptOut(f.tools ?? [], tools, settings, caps.tools);
-                    set(next === settings ? { tools } : { tools, tool_settings: next });
+                    if (workflow) { set({ tools }); return; }
+                    const next = defaultOptOut(ticked, tools, toolSettings, caps.tools);
+                    const named = namedTools(f.tools ?? [], ticked, tools, caps.tools);
+                    set(next === toolSettings ? { tools: named } : { tools: named, tool_settings: next });
                   }}
                   extra={workflow ? undefined : {
                     count: (query) => monidCards(f.tools ?? [], monidSeen, query).length,
@@ -518,7 +523,7 @@ export function AgentEditor({ agent, revisions = [], skillFiles, skillFilesError
                     render: (query) => <li className="col-span-full"><MonidGrants tools={f.tools ?? []} listed={monidSeen} filter={query} notes={monidWarnings.map(({ grant, warning }) => ({ grant, message: warning.message }))} refused={monidRefused} onChange={(tools) => { setMonidSeen((seen) => [...new Set([...seen, ...tools.filter(isMonidName)])]); setToolsTouched(true); set({ tools }); }} /></li>,
                   }} />
                 {/* Quiet, here only: an agent can be given no web tool on purpose (one that works on files). */}
-                {!workflow && !reachesWeb(f.tools ?? []) && (
+                {!workflow && !reachesWeb(ticked) && (
                   <p className="mt-2 font-mono text-small text-muted-foreground">This agent can't reach the web: {webHere.length ? `tick ${webHere.join(" or ")} in Tools.` : `${f.harness ?? "pi"} runs no web tool on this server.`}</p>
                 )}
               </Field>

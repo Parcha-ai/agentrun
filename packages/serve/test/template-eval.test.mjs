@@ -593,13 +593,14 @@ test("a web: case checks: unavailable or a fixture file of the case whose answer
   assert.match(problems, /web-bad\/fixtures\/web\.json: fetch\.answers\.0 is \{url, status\?, title\?, text\} or \{url, error\}/);
   const missing = await webPackage(t, "web-missing", "fixtures/none.json", [["web_search", { objective: "x" }]]);
   assert.throws(() => readCases(missing, ["web-missing"]), (e) => e instanceof CaseError && /web-missing\/case\.yaml: web is unavailable, or a fixture file in the case \(not "fixtures\/none\.json"\)/.test(e.message));
-  // A package with no web tool, its tools named without one or not named at all (its computer's shell tools, or none).
+  // An agentic package that names no web tool, its tools named without one or not named at all: its agent gets web_search
+  // and web_fetch by default, so its case fakes them.
   for (const tools of ["tools: [read, write, ask_person]\n", ""]) {
     const bare = await webPackage(t, "web-bare", "unavailable", [["web_search", { objective: "x" }]]);
     const manifest = readFileSync(join(bare, "agent.md"), "utf8");
     writeFileSync(join(bare, "agent.md"), manifest.replace("tools: [read, write, ask_person, web_search, web_fetch]\n", tools));
     assert.notEqual(readFileSync(join(bare, "agent.md"), "utf8"), manifest);
-    assert.throws(() => readCases(bare, ["web-bare"]), (e) => e instanceof CaseError && /web-bare\/case\.yaml: web fakes web_search, web_fetch and web_save, and the package's tools name none of them/.test(e.message), JSON.stringify(tools));
+    assert.doesNotThrow(() => readCases(bare, ["web-bare"]), JSON.stringify(tools));
   }
   // A package that names web_save alone gets the fake too: its files answer from the case.
   const saver = await webPackage(t, "web-save-only", "unavailable", []);
