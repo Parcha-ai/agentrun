@@ -96,8 +96,18 @@ def _read_json_safe(path, root):
         return None
 
 
+# A path segment that reads as a token, not a name: long, and mixing letters with digits, or very long. Path-token
+# MCP URLs (https://mcp.zapier.com/api/mcp/s/<secret>/mcp) carry their credential here.
+_PATH_TOKEN = re.compile(r"(?=[^/]*[A-Za-z])(?=[^/]*\d)[^/]{16,}|[^/]{32,}")
+
+
+def _redact_path(path):
+    return "/".join("redacted" if _PATH_TOKEN.fullmatch(segment) else segment for segment in path.split("/"))
+
+
 def _sanitize_mcp_url(raw_url):
-    """Strip userinfo (username/password), path params, query, and fragment from an HTTP(S) MCP URL."""
+    """Strip userinfo (username/password), path params, query, and fragment from an HTTP(S) MCP URL, and replace each
+    path segment that reads as a token with ``redacted``."""
     if not isinstance(raw_url, str) or not raw_url.startswith(("http://", "https://")):
         return None
     try:
@@ -115,7 +125,7 @@ def _sanitize_mcp_url(raw_url):
         return None
     if port is not None:
         netloc = f"{netloc}:{port}"
-    path = (parts.path or "").split(";", 1)[0]
+    path = _redact_path((parts.path or "").split(";", 1)[0])
     return urlunsplit((scheme, netloc, path, "", ""))
 
 
