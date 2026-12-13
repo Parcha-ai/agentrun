@@ -26,6 +26,8 @@ import { forModelBlocks } from "../result.js";
 import { portPath, relativePath } from "./paths.js";
 import { type Stat, type Workspace, WorkspaceError } from "./workspace.js";
 
+/** The most names a read of a folder lists (fileAt). */
+export const FOLDER_ENTRIES = 200;
 /** Where a long bash output is spilled whole, in the run's folder. */
 export const OUTPUT_DIR = ".agentrun/output";
 /** How much of a spill is held before it is appended to its file. */
@@ -117,12 +119,29 @@ export function piEnv(workspace: Workspace, options: PiEnvOptions): ExecutionEnv
   const infoOf = (stat: Stat, abs: string): FileInfo => ({
     name: posix.basename(abs), path: abs, kind: stat.kind === "dir" ? "directory" : stat.kind === "link" ? "symlink" : "file", size: stat.size, mtimeMs: stat.mtimeMs,
   });
-  /** What is at `rel`, a file to read: not there, a folder, a link or anything else is refused as pi's. */
+  /** A folder a file tool was pointed at, refused as pi's with what is in it: the run's tools have no listing tool of
+   *  their own, and bash may be off, so `read` of a folder (".") is how a model finds the files it was given. At most
+   *  FOLDER_ENTRIES names, a folder's with a trailing "/"; a folder that can't be listed is refused in pi's words alone. */
+  const folderRefusal = async (rel: string, abs: string): Promise<FileError> => {
+    const words = `EISDIR: illegal operation on a directory, read '${abs}'`;
+    let entries: string[];
+    try {
+      entries = (await workspace.list(rel)).map((entry) => (entry.kind === "dir" ? `${entry.name}/` : entry.name));
+    } catch {
+      return new FileError("is_directory", words, abs);
+    }
+    if (entries.length === 0) return new FileError("is_directory", `${words}. It is a folder, and it is empty.`, abs);
+    const shown = entries.slice(0, FOLDER_ENTRIES);
+    const more = entries.length > shown.length ? `\n…and ${entries.length - shown.length} more` : "";
+    return new FileError("is_directory", `${words}. It is a folder; read opens a file in it by its path. Its ${entries.length} entries:\n${shown.join("\n")}${more}`, abs);
+  };
+  /** What is at `rel`, a file to read: not there, a folder, a link or anything else is refused as pi's (a folder with
+   *  its entries, folderRefusal). */
   const fileAt = async (rel: string, abs: string): Promise<Stat> => {
-    if (rel === "") throw new FileError("is_directory", `EISDIR: illegal operation on a directory, read '${abs}'`, abs);
+    if (rel === "") throw await folderRefusal(rel, abs);
     const stat = await workspace.stat(rel);
     if (stat === undefined) throw new FileError("not_found", `ENOENT: no such file or directory, open '${abs}'`, abs);
-    if (stat.kind === "dir") throw new FileError("is_directory", `EISDIR: illegal operation on a directory, read '${abs}'`, abs);
+    if (stat.kind === "dir") throw await folderRefusal(rel, abs);
     if (stat.kind === "link") throw failure(new WorkspaceError("ESCAPE", "a link"), abs);
     if (stat.kind !== "file") throw new FileError("permission_denied", `${abs}: refused: it is not a regular file`, abs);
     return stat;
