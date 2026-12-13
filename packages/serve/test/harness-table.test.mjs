@@ -72,7 +72,7 @@ test("each adapter package exports its facts, and the table's entry for each id 
   const shape = (f) => ({ id: f.id, wire: f.wire, steer: f.steer, runMib: f.runMib, thinking: [...f.thinking], webSearch: f.webSearch, ownModel: f.ownModel, hostName: f.hostName?.(f.id === "claude-agent" ? "mcp__hands__x" : f.id === "codex" ? "mcp_s__x" : "hands_x"), schema: typeof f.schemaProblems });
   assert.deepEqual(shape(claude), { id: "claude-agent", wire: "anthropic-messages", steer: true, runMib: 288, thinking: ["low", "medium", "high", "xhigh", "max"], webSearch: "native", ownModel: true, hostName: "x", schema: "function" });
   assert.deepEqual(shape(codex), { id: "codex", wire: "openai-responses", steer: false, runMib: 256, thinking: ["low", "medium", "high", "xhigh"], webSearch: "live", ownModel: false, hostName: "mcp__s__x", schema: "function" });
-  assert.deepEqual(shape(opencode), { id: "opencode", wire: "openai-responses", steer: false, runMib: 704, thinking: ["low", "medium", "high", "xhigh"], webSearch: undefined, ownModel: false, hostName: "x", schema: "undefined" });
+  assert.deepEqual(shape(opencode), { id: "opencode", wire: "openai-responses", steer: false, runMib: 704, thinking: ["low", "medium", "high", "xhigh"], webSearch: undefined, ownModel: false, hostName: "x", schema: "function" });
   for (const facts of [claude, codex, opencode]) {
     const entry = builtinHarness(facts.id);
     assert.equal(entry.facts, facts, `${facts.id}'s entry holds its package's facts`);
