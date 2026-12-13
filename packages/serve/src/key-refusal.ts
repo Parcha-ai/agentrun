@@ -92,6 +92,9 @@ const ANSWER_PIECE = 8192;
 /** What the pass after the pieces puts between them: a control every matcher view drops, so a piece boundary joins text
  *  a view reads as one stretch without ending a quoted literal there or giving an escape decoder a character to read. */
 const PIECE_SEPARATOR = "\u0000";
+/** An ESC written as itself or as Python's or JSON's escape. A quoted Python-style repr with one can pair its
+ *  apostrophes differently at a piece boundary under the pre-separator newline reading. */
+const PYTHON_ESCAPED_ESC = /\u001b|\\[ux](?:001b|1b)/i;
 
 /** The most characters (as match.ts's `scanned` counts them) one read for the head or the tail of a run (peek, tailOf)
  *  visits before it stops and gives undefined, so the caller withholds the text. Each view reads such a read's stretch
@@ -206,8 +209,8 @@ function heldIn(seen: Seen, secrets: readonly string[], shown: string): boolean 
   if (valueLeft(seen.raw, secrets, seen.cuts, seen.boundaries)) return true;
   // A boundary can also stand where a line break would have let a quoted literal end. Read that possible parse too,
   // replacing only the controls this caller inserted: a NUL the text brought remains the character it was.
-  if (seen.boundaries.size === 0) return false;
-  const broken = [...seen.raw];
+  if (seen.boundaries.size === 0 || !seen.raw.includes("'") || !PYTHON_ESCAPED_ESC.test(seen.raw)) return false;
+  const broken = seen.raw.split("");
   for (const boundary of seen.boundaries) broken[boundary] = "\n";
   return valueLeft(broken.join(""), secrets, seen.cuts);
 }
