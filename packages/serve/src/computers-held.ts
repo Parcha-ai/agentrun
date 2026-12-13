@@ -1557,7 +1557,7 @@ async function listAnswer(call: Dispatch, deps: ComputersDeps, query: URLSearchP
       // Only a computer these routes hold (heldStart): an agent's held run carrying their label is not one.
       if (!run || !heldStart(run) || state === undefined || (isEnded(run) && !cameUpAndWent(run))) continue;
       held.push({
-        id: run.run_id, provider: run.computer?.provider ?? null, kind: run.computer?.kind ?? null, state, ended_by: null, until: untilOf(run), size: sizedOf(run), ...(await jobOf(deps, run)),
+        id: run.run_id, provider: run.computer?.provider ?? null, kind: run.computer?.kind ?? null, state, ended_by: null, until: untilOf(run), image: await imageOf(deps, run), size: sizedOf(run), ...(await jobOf(deps, run)),
         ...(isEnded(run) ? { state: "ended", ended_by: ENDED_BY[run.computer?.held?.why ?? ""] ?? null } : {}),
       });
     }

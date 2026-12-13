@@ -12,7 +12,7 @@
 // held until the test lets it go, and the endpoint's times shortened (serve's mcpTiming), so nothing is rented.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { claimSeam, tableNow } from "./computers-held-fixture.mjs";
+import { claimSeam, memoryWalks, tableNow } from "./computers-held-fixture.mjs";
 import { agent, scratch, serve } from "./support.mjs";
 
 const { computerTools, EXEC_MS } = await import("../dist/mcp-computers.js");
@@ -365,7 +365,7 @@ test("GET /computers/held lists a computer once when GET /runs's offset pages li
     if (method === "GET" && path === `/runs/${fresh.run_id}`) return reply(fresh);
     return assert.fail(`no step: ${method} ${path}`);
   };
-  const deps = { now: () => new Date(), runnerEnds: async () => ({}), intervals: async () => [] };
+  const deps = { now: () => new Date(), walks: memoryWalks(), runnerEnds: async () => ({}), intervals: async () => [] };
   const got = await heldComputersRoute("listHeldComputers", runs, deps, { query: new URLSearchParams() });
   assert.deepEqual(got.body.computers.map((one) => one.id), ["w-new", "w-up.1"]);
 });
