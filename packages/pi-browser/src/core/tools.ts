@@ -553,7 +553,13 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
         const details = sent.length || lost.length ? { details: { ...(sent.length ? { sent } : {}), ...(lost.length ? { lost } : {}) } } : {};
         if (args.code !== undefined && call.guardRead && shown && (typeof reported === "string" || (reported !== null && typeof reported === "object"))) {
           const body = call.redact(shown);
-          const delivery = await call.guardRead({ callId: call.callId, url: url ? pageUrl(call, url) : "", form: "run", text: body }, call.signal);
+          const page = { callId: call.callId, url: url ? pageUrl(call, url) : "", form: "run", text: body };
+          let delivery;
+          try {
+            delivery = await call.guardRead(page, call.signal);
+          } catch {
+            delivery = { withheld: "this page was withheld: the page guard is unavailable. Retry the read.", retryable: true } as const;
+          }
           if ("withheld" in delivery) {
             const notice = [news, ...notices].filter(Boolean).join("\n\n");
             return { ...withheldRead(notice, delivery, true), ...details };
