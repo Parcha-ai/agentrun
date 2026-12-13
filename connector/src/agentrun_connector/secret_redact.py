@@ -27,9 +27,9 @@ _KEEP = {
     # path ("localhost:3000/@scope/pkg") are a host, not a user and password.
     "url-password": (
         re.compile(
-            # Bounded repeats: an unbounded user or password part scans the rest of the text from every "://",
-            # which is quadratic on a long reply with no space in it.
-            r"""\b([A-Za-z][A-Za-z0-9+.-]*://[^\s"'`<>/:@]{0,256}:)(?!\d{1,5}/)(?:[^\s"'`<>@]{0,512}@){1,16}(?=[A-Za-z0-9\[])"""
+            # Bounded repeats: an unbounded scheme, user or password part scans the rest of the text from every letter
+            # or "://", which is quadratic on a long reply with no space in it. A scheme is at most 32 characters.
+            r"""\b([A-Za-z][A-Za-z0-9+.-]{0,31}://[^\s"'`<>/:@]{0,256}:)(?!\d{1,5}/)(?:[^\s"'`<>@]{0,512}@){1,16}(?=[A-Za-z0-9\[])"""
         ),
         r"\1" + REDACTED + "@",
     ),

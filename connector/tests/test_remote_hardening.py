@@ -45,8 +45,9 @@ class CleanRedactsShippedShapesTest(TestCase):
             self.assertIn("DATABASE_URL=postgres://app:" + "[redacted]@db/x and more", cleaned)
 
     def test_a_long_text_of_url_schemes_with_no_space_is_cleaned_in_linear_time(self):
-        # An unbounded user or password part rescans the rest of the text from every "://": 80 KB took about 10 s.
-        for text in ("a://" * 20_000, ("a://u:" + "p@") * 10_000 + "host"):
+        # An unbounded scheme, user or password part rescans the rest of the text from every letter or "://": 80 KB of
+        # "a://" took about 10 s, and 160 KB of "a-" about 27 s.
+        for text in ("a://" * 20_000, ("a://u:" + "p@") * 10_000 + "host", "a-" * 80_000, "a." * 80_000 + "://"):
             started = time.perf_counter()
             clean(text, ())
             self.assertLess(time.perf_counter() - started, 1.0, text[:12])
