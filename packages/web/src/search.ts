@@ -35,9 +35,9 @@ const MAX_WAIT_MS = 15 * 60_000;
  *  to 1. */
 export type Hit = { url: string; title: string; snippet: string; published?: string; relevance?: number };
 /** A search's answer: the provider that served it, the objective and the queries it was asked (searchArgs), the
- *  earliest publish date its results were kept to (`after`, where the search asked one), and its results; or why there
- *  are none. */
-export type Search = { provider: SearchProvider; objective: string; queries: string[]; after?: string; results: Hit[]; text?: string; omitted?: number } | { error: string };
+ *  earliest publish date its results were kept to (`after`, where the search asked one) and how many of the provider's
+ *  results that date left out (`dropped`, where it left any out), and its results; or why there are none. */
+export type Search = { provider: SearchProvider; objective: string; queries: string[]; after?: string; dropped?: number; results: Hit[]; text?: string; omitted?: number } | { error: string };
 /** What a provider's failure said of the run's search: out of quota (until the reset `retryAfter` names, if it names
  *  one), or rate-limited, with the wait it named as it handed it back (a Retry-After header's value, delta-seconds or an
  *  HTTP date, or Exa's seconds). `repeatIsQuota`, the
@@ -226,12 +226,16 @@ export function fitSearch(answer: Search): Search {
   return fitted;
 }
 
-/** A search as the model reads it: its JSON (fitSearch), then the line asking it to cite the URLs it relies on; an
- *  error's JSON alone. */
+/** A search as the model reads it: its JSON (fitSearch), the line saying how many results its after left out where it
+ *  left any out (droppedWords), then the line asking it to cite the URLs it relies on; an error's JSON alone. */
 export function searchText(answer: Search): string {
   const fitted = fitSearch(answer);
-  return "error" in fitted ? JSON.stringify(fitted) : `${JSON.stringify(fitted)}\n${CITE}`;
+  if ("error" in fitted) return JSON.stringify(fitted);
+  return [JSON.stringify(fitted), ...(fitted.dropped && fitted.after ? [droppedWords(fitted.dropped, fitted.after)] : []), CITE].join("\n");
 }
+
+/** `dropped` results left out by `after`, in one line: "2 results dropped by after=2026-12-11". */
+export const droppedWords = (dropped: number, after: string): string => `${dropped} result${dropped === 1 ? "" : "s"} dropped by after=${after}`;
 
 /** A result's text as its snippet: links reduced to their text, whitespace collapsed, cut at SNIPPET_MAX on a word. */
 export function snippetOf(raw: string): string {
@@ -285,14 +289,16 @@ export function publishedDay(published: string | undefined): string | undefined 
 }
 
 /** `answer` kept to `after`, the one filter every provider's results pass: a result whose publish day is known and
- *  earlier is dropped, an undated one kept, and the answer says the date it kept to. The provider's short answer
- *  (`text`) was written from every result it found, so it goes when any is dropped: an answer of earlier results alone
- *  then holds nothing, and the call goes on. No after, or an error: as it is. */
+ *  earlier is dropped, an undated one kept, and the answer says the date it kept to and how many it dropped, where it
+ *  dropped any (`dropped`). The provider's short answer (`text`) was written from every result it found, so it goes when
+ *  any is dropped: an answer of earlier results alone then holds nothing, and the call goes on. No after, or an error:
+ *  as it is. */
 export function resultsAfter(answer: Search, after: string | undefined): Search {
   if (!after || "error" in answer) return answer;
-  const { provider, objective, queries, results, after: _asked, text, ...rest } = answer;
+  const { provider, objective, queries, results, after: _asked, dropped: _counted, text, ...rest } = answer;
   const kept = results.filter((hit) => (publishedDay(hit.published) ?? after) >= after);
-  return { provider, objective, queries, after, results: kept, ...(text !== undefined && kept.length === results.length ? { text } : {}), ...rest };
+  const dropped = results.length - kept.length;
+  return { provider, objective, queries, after, ...(dropped ? { dropped } : {}), results: kept, ...(text !== undefined && !dropped ? { text } : {}), ...rest };
 }
 
 /** A backend a call of web_search asks: its name (its breaker's), and its one search, ended by `deadline`: the call's
@@ -300,8 +306,8 @@ export function resultsAfter(answer: Search, after: string | undefined): Search 
 export type Backend = { name: string; ask(deadline: AbortSignal): Promise<Searched> };
 /** One backend's turn in a call: answered (`ok`), answered no results (`empty`: a search passed on to the next
  *  backend), failed (`error`: its message, the failure typed where the provider typed it, the limit it met), or held by
- *  its breaker. */
-export type Try = { provider: string; outcome: "ok" | "empty" | "error" | "held"; error?: string; failure?: Failure; limit?: Limit; ms?: number };
+ *  its breaker. `dropped`: how many of its results the search's after left out, where it left any out (resultsAfter). */
+export type Try = { provider: string; outcome: "ok" | "empty" | "error" | "held"; error?: string; failure?: Failure; limit?: Limit; dropped?: number; ms?: number };
 /** The most one call of web_search spends across its backends together (the call's one deadline): one failing or timing
  *  out leaves the next what is left of it, never a fresh bound. Firecrawl's own bound inside it (FIRECRAWL_MS, 30 s) leaves Exa
  *  at least the rest. */
@@ -318,12 +324,16 @@ const SEARCH_STOPPED = "the search was stopped";
 const heldWords = (name: string, holding: Holding): string =>
   `${name} is ${holding.kind === "quota" ? "out of quota" : "rate-limited"} ${Number.isFinite(holding.until) ? `until ${new Date(holding.until).toISOString().replace(/\.\d{3}Z$/, "Z")}` : "for the rest of this run"}`;
 
+/** How many results a search's after left out of `answer` (Search.dropped): 0 for an error or none. */
+const droppedOf = (answer: Search): number => ("error" in answer ? 0 : (answer.dropped ?? 0));
+
 /** Whether a search's answer holds nothing for the model: no results and no short answer of its own (`text`). */
 const emptyAnswer = (answer: Search): boolean => !("error" in answer) && !answer.results.length && !answer.text;
 
 /** A call's search through `backends` in turn, each behind its breaker, all under one deadline (`boundMs` or `signal`):
  *  the first with results (or a short answer of its own) answers; one answering none passes the call on, and the first
- *  such answers only when no backend after it has results. None starts on a spent deadline: one spent before any was
+ *  such answers only when no backend after it has results (the first the search's after emptied, where one was, so the
+ *  answer says why it holds none). None starts on a spent deadline: one spent before any was
  *  asked answers SEARCH_STOPPED, a stopped turn of the first not held. None left: SEARCH_UNAVAILABLE
  *  where every backend is off (a lone backend's own answer where it was asked), else the last failure (one that met a
  *  limit in its breaker's words), else searchBusy for the shortest wait. */
@@ -352,9 +362,11 @@ export async function searchInTurn(backends: readonly Backend[], breakerOf: (nam
     const answer = breaker.read(searched);
     const outcome = "error" in answer ? "error" : emptyAnswer(answer) ? "empty" : "ok";
     // The receipt keeps what the provider said; the model reads the breaker's words for a limit.
-    tries?.push({ provider: backend.name, outcome, ...("error" in answer ? { error: "error" in searched.answer ? searched.answer.error : answer.error, ...(searched.failure ? { failure: searched.failure } : {}) } : {}), ...(searched.limit ? { limit: searched.limit } : {}), ms: Math.round(performance.now() - started) });
+    tries?.push({ provider: backend.name, outcome, ...("error" in answer ? { error: "error" in searched.answer ? searched.answer.error : answer.error, ...(searched.failure ? { failure: searched.failure } : {}) } : {}), ...(searched.limit ? { limit: searched.limit } : {}), ...(!("error" in answer) && answer.dropped ? { dropped: answer.dropped } : {}), ms: Math.round(performance.now() - started) });
     if (outcome === "ok") return answer;
-    if (outcome === "empty") empty ??= answer;
+    // Of the answers with none, the first whose results the search's after left out stands for them, so the answer says
+    // why it holds none; else the first.
+    if (outcome === "empty" && (!empty || (!droppedOf(empty) && droppedOf(answer)))) empty = answer;
     else last = answer;
   }
   const breakers = backends.map((backend) => breakerOf(backend.name));
@@ -368,7 +380,7 @@ export async function searchInTurn(backends: readonly Backend[], breakerOf: (nam
   if (empty) {
     const others = offs.filter(({ name }) => !("provider" in empty! && empty.provider === name));
     if (!others.length || "error" in empty) return empty;
-    return { error: `${empty.provider} found no results, and ${others.map(({ name, holding }) => heldWords(name, holding)).join("; ")}; search again after that or answer from what you have` };
+    return { error: `${empty.provider} found no results${empty.dropped && empty.after ? ` (${droppedWords(empty.dropped, empty.after)})` : ""}, and ${others.map(({ name, holding }) => heldWords(name, holding)).join("; ")}; search again after that or answer from what you have` };
   }
   if (breakers.every((breaker) => breaker.off())) {
     // A hold with a named reset says so; one with none keeps SEARCH_UNAVAILABLE, as does a lone backend's own words.
