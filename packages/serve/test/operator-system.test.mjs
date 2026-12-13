@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { test } from "node:test";
+import * as presence from "../dist/runner/presence.js";
 import { readLaunchBody } from "../dist/run-launch.js";
 import { agent, call, client, cookieOf, serve, withEnv } from "./support.mjs";
 
@@ -53,8 +54,29 @@ test("a console key or session may start ordinary runs but cannot set operator t
 test("an incompatible runner keeps operator text unavailable without preventing an ordinary start", async (t) => {
   const { api, store } = await serve(t, { runner: false });
   await api("POST", "/agents", agent("writer"));
-  await store.runners.put({ runner: "old", incarnation: "old", refused: null, slots: 1, version: "0.1.0-beta.1" });
+  const register = (version) => store.runners.put({ runner: "worker", incarnation: "worker", refused: null, slots: 1, version });
+  await register("0.1.0-beta.732");
   assert.equal((await api("GET", "/capabilities")).body.features.operator_system, false);
   assert.equal((await api("POST", saved, { input, operator_system: section })).status, 503);
   assert.equal((await api("POST", saved, { input })).status, 202);
+  await register("0.1.0-beta.734");
+  assert.equal((await api("GET", "/capabilities")).body.features.operator_system, true);
+  assert.equal((await api("POST", saved, { input, operator_system: section })).status, 202);
+});
+
+test("a shared release number below the operator floor cannot stand in for an exact canary build", async (t) => {
+  const { api, store } = await serve(t, { runner: false });
+  await api("POST", "/agents", agent("writer"));
+  const version = "0.1.0-beta.83";
+  await store.runners.put({ runner: "worker", incarnation: "worker", refused: null, slots: 1, version });
+  const start = await api("POST", saved, { input, operator_system: section });
+  assert.equal(start.status, 503);
+  assert.match(start.body.error.message, /operator_system/);
+  assert.ok(start.body.error.message.includes(presence.OPERATOR_SYSTEM_FLOOR));
+  assert.equal((await api("GET", "/capabilities")).body.features.operator_system, false);
+  assert.equal(presence.knowsOperatorSystem(version, version), false);
+  const canary = "0.1.0-canary.7.gabc1234";
+  assert.equal(presence.knowsOperatorSystem(canary, canary), true);
+  assert.equal(presence.knowsOperatorSystem(canary, "0.1.0-canary.8.gdef5678"), false);
+  assert.equal(presence.knowsOperatorSystem(null, canary), false);
 });

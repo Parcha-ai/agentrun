@@ -121,7 +121,7 @@ const until = async (done, what, ms = 40_000) => {
  *  the run's cap; `settleOn`: the run states it is read at once its runner lets it go (a park for a raise is "parked").
  *  `crashInCall`: the first runner is lost while the workflow's node request is out (nothing more it writes lands), and a
  *  second runner takes the run. */
-async function piRun(t, { input = { content: `${QUESTION}?`, question: QUESTION }, sure = true, learned = true, workflowFirst, toolSettings, approve = false, past = [], promotions, keptBefore: earlier = [], followUp, thenSend, mcpOf, personOnly, flows = FLOWS, saved = {}, answer, submitted, outputSchema, crashOnHandback = false, pastFromSecondClaim = false, pastUnreadFromSecondClaim = false, agentCall, holdNode: givenHold, agentText, beforeRun, crashBeforeEnd, crashInCall = false, onCompileAsk, maxCostUsd, settleOn = ["ended", "failed", "stopped"] } = {}) {
+async function piRun(t, { operatorSystem, input = { content: `${QUESTION}?`, question: QUESTION }, sure = true, learned = true, workflowFirst, toolSettings, approve = false, past = [], promotions, keptBefore: earlier = [], followUp, thenSend, mcpOf, personOnly, flows = FLOWS, saved = {}, answer, submitted, outputSchema, crashOnHandback = false, pastFromSecondClaim = false, pastUnreadFromSecondClaim = false, agentCall, holdNode: givenHold, agentText, beforeRun, crashBeforeEnd, crashInCall = false, onCompileAsk, maxCostUsd, settleOn = ["ended", "failed", "stopped"] } = {}) {
   const holdNode = givenHold ?? (crashInCall ? async () => crash() : undefined);
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-workflow-first-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
@@ -156,7 +156,7 @@ async function piRun(t, { input = { content: `${QUESTION}?`, question: QUESTION 
   for (const [name, value] of Object.entries(saved)) await putSealedKey(server, SEAL_KEY, name, value);
   // `beforeRun(dir)`: what changes on the agent's main after the run's seed was pinned, before the run starts.
   await beforeRun?.(dir);
-  const launch = { input, title: "t", place: { mode: "runner" }, caller: CALLER, model: { provider: "anthropic", modelId: MODEL }, ...(learned ? { learning: startAt(seed) } : {}), ...(workflowFirst === false ? { workflowFirst: false } : {}), ...(maxCostUsd !== undefined ? { maxCostUsd } : {}) };
+  const launch = { operator_system: operatorSystem, input, title: "t", place: { mode: "runner" }, caller: CALLER, model: { provider: "anthropic", modelId: MODEL }, ...(learned ? { learning: startAt(seed) } : {}), ...(workflowFirst === false ? { workflowFirst: false } : {}), ...(maxCostUsd !== undefined ? { maxCostUsd } : {}) };
   await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: launch });
   await server.flush?.();
   const price = (_model, usage) => ((usage.input ?? 0) * 3 + (usage.output ?? 0) * 15 + (usage.cacheRead ?? 0) * 0.3 + (usage.cacheWrite ?? 0) * 3.75) / 1e6;
@@ -491,12 +491,13 @@ test("the compact re-pick: the answer reads the fast extract's facts and its dra
   const quotes = [MISSED, FOUND];
   let answers = 0;
   const submitted = (body) => (textOf(body).includes(ANSWER_FROM_FACTS) ? { answer: "Lisbon", evidence: [{ quote: quotes[Math.min(answers++, 1)] }] } : { lines: [FOUND] });
-  const run = await piRun(t, { ...cited(MISSED), flows: [{ name: "answer", description: "Answers from a page, quoting it", workflow: compactRepickFlow }], submitted });
+  const run = await piRun(t, { ...cited(MISSED), operatorSystem: "Use headings.", flows: [{ name: "answer", description: "Answers from a page, quoting it", workflow: compactRepickFlow }], submitted });
   assert.equal(run.row.state, "ended", JSON.stringify(run.row));
   assert.deepEqual(run.entries.filter((entry) => entry.kind === WORKFLOW_FIRST).map((entry) => entry.data.outcome), ["answered"], "the first pass ran: its absent draft read as null");
   assert.equal(run.row.metrics?.path, "workflow", JSON.stringify(run.row.metrics));
   assert.deepEqual(run.row.metrics?.loops, [{ node: "repick", iterations: 2, met: true, repick: true, workflow: "answer" }]);
   const [facts, ...rest] = submits(run.gateway);
+  for (const { body } of [facts, ...rest]) assert.match(textOf({ system: body.system }), /^Use headings\.\n\n/, "each workflow node starts with the operator section");
   assert.ok(textOf(facts.body).includes("hand-made wallets"), "the fast extract reads the page");
   const [draft, again, ...more] = rest.filter((request) => textOf(request.body).includes(ANSWER_FROM_FACTS));
   assert.ok(draft && again && !more.length, `two answers, the draft and its re-pick: ${rest.length}`);
