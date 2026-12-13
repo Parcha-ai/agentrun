@@ -217,7 +217,7 @@ async function routeFor(model: string | PinnedModel | undefined, env: NodeJS.Pro
 
 /** The context window pi's session takes for `target`, a model the route translates (pi-ai's entry, its id `vendor/model`
  *  on OpenRouter): its own, never past the stand-in pi takes for one that names none (STAND_IN_WINDOW), so no conversation
- *  grows longer than before; a model the gateway raises (model.ts windowRaised: gpt-6.1 to gpt-6.3) takes its own under its
+ *  grows longer than before; a model the gateway raises (model.ts windowRaised, RAISED_WINDOWS) takes its own under its
  *  first price tier, as there (272k). None when the entry names none. routeOf then holds either under the model's first
  *  price tier (underPriceTier). */
 function translatedWindow(target: PiModel): number | undefined {
