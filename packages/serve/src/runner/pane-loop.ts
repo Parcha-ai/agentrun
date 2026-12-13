@@ -107,9 +107,9 @@ export const MIRROR_MS = 2_000;
 const SESSIONS = "sessions";
 
 /** The pane's web tools, the server's own on the claim's `env` (pane-web.ts), loaded at the first search or page. */
-const serverWeb = (env: NodeJS.ProcessEnv): NonNullable<PaneMcpOptions["web"]> => ({
+const serverWeb = (env: NodeJS.ProcessEnv, redact: (text: string) => string): NonNullable<PaneMcpOptions["web"]> => ({
   web_search: async (args, signal) => (await import("./pane-web.js")).paneSearch(env, args, signal),
-  web_fetch: async (args, signal) => (await import("./pane-web.js")).paneFetch(env, args, signal),
+  web_fetch: async (args, signal) => (await import("./pane-web.js")).paneFetch(env, args, signal, redact),
 });
 
 /** `web` with each call's paid requests booked on the run's one ledger under that call (paid-calls.ts bookedIn), as the
@@ -641,7 +641,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                 ? { pushFrom: pushThroughBox(() => clock, () => liveBox, () => boxGoing, async (live) => ({ workspace: await ws.workspace.attach(live.computer, mountCheckOf(live)), where: "copy" as const })) }
                 : {}),
               ...(host.githubApi ? { api: host.githubApi } : {}),
-              web: bookedWeb((host.paneWeb ?? serverWeb)(webEnv), (callId) => (panePaid ? { call: callId, paid: panePaid, ...(launch.raises === "never" ? { raises: "never" as const } : {}) } : undefined), { ending: webEnding.signal, calls: webCalls }),
+              web: bookedWeb(host.paneWeb?.(webEnv) ?? serverWeb(webEnv, redact), (callId) => (panePaid ? { call: callId, paid: panePaid, ...(launch.raises === "never" ? { raises: "never" as const } : {}) } : undefined), { ending: webEnding.signal, calls: webCalls }),
               gate: paneGated,
               ...(servers.length ? { servers } : {}),
               // On a workspace disk, desk_write: the server writes desk/ and the agent's own folder for the pane, whose /ws is

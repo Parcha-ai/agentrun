@@ -1502,6 +1502,10 @@ export type Capabilities = {
   features: Features;
   regions: Array<Region>;
   limits: Limits;
+  page_guard: {
+    mode: "off" | "warn" | "shadow" | "gate";
+    route: "direct" | "unavailable";
+  };
   hosted?: boolean;
   deployments?: boolean;
   sign_in?: {

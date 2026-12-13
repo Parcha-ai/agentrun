@@ -2,7 +2,7 @@
 // here, as the runner hands it), web_search's results are ranked by Jev on jev-1.14.0 under rerank+label, each request
 // booked on the run's ledger at the cost Jev reported, never above its hold. No TypeSafe key (an OpenRouter one alone,
 // or one only in this process's environment), or AGENTRUN_WEB_JEV_OFF=1, and there is no decider. A failing Jev leaves
-// the results unsifted; a fetch (no objective) is never judged and its page is whole. The runner hands the key only to
+// the results unsifted; a fetch without an objective asks only the page guard. The runner hands the key only to
 // a run whose web tools run, on TypeSafe's route, with Jev not off; capabilities' why says which. Jev is the fake
 // (fixtures/faux-jev-web.mjs over faux-jev.mjs), Parallel too; nothing leaves the machine. The key is the fake's canary,
 // and the test checks it is in no log line, answer, filed call or argv.
@@ -197,7 +197,7 @@ test("no decider without TypeSafe's key: an OpenRouter key alone, a key only in 
   assert.deepEqual(calls(), [], "Jev was never asked");
 });
 
-test("a failing Jev leaves the results unsifted, as without it; a fetch with no objective is never judged, its page whole and with no sift field", async (t) => {
+test("a failing Jev leaves the results unsifted, as without it; a fetch with no objective asks only the page guard and keeps its page whole", async (t) => {
   const calls = jevCalls(t);
   const without = (await onLedger(() => search(claimEnv()))).got;
   processEnv(t, "AGENTRUN_TEST_FAUX_JEV_STATUS", "503");
@@ -213,8 +213,10 @@ test("a failing Jev leaves the results unsifted, as without it; a fetch with no 
   const judged = await read(claimEnv({ TYPESAFE_API_KEY: JEV_KEY }));
   assert.equal(plain.ok, true, `the page was read: ${JSON.stringify(plain)}`);
   assert.equal(judged.text, plain.text, "the page is whole");
-  assert.equal(Object.hasOwn(judged, "sift"), false, `no sift field on a fetch Jev never judged: ${JSON.stringify(judged.sift)}`);
-  assert.equal(calls().length, before, "a fetch with no objective asks Jev nothing");
+  assert.equal(Object.hasOwn(judged, "sift"), false, `no sift field without an objective: ${JSON.stringify(judged.sift)}`);
+  assert.equal(calls().length, before + 1, "a fetch with no objective asks the guard once");
+  assert.equal(calls().at(-1).questions, 2);
+  assert.match(judged.warning, /addressed to an AI reader/);
 });
 
 test("the runner hands TypeSafe's key for web tools that run, on TypeSafe's route, unless Jev is off", () => {
@@ -241,6 +243,14 @@ test("a claim whose web tools run is handed the runner's TypeSafe key in its own
   assert.equal(handed(await claim({}, ["web_search", "web_fetch"], web)), "the key", "a run whose web tools run gets the key, as Parallel's is handed");
   assert.equal(handed(await claim({ AGENTRUN_WEB_JEV_OFF: "1" }, ["web_search", "web_fetch"], web)), "none", "Jev off: no key");
   assert.equal(handed(await claim({}, ["read"], {})), "none", "no web tool: no key");
+  const browser = { kind: "agentic", body: { tools: [], computer: { kind: "browser", provider: "browserbase" } } };
+  const { toolingOf } = await import("../dist/tools.js");
+  const onComputer = async (env) => {
+    const plane = planeFor(env, await toolingOf(browser), {});
+    return handed(await claimSecrets({ store, sealKey: seal, env: {}, redact: { carry() {} } }, browser, { plane }));
+  };
+  assert.equal(await onComputer({}), "the key", "a browser computer supplies browser reads without an explicit tool");
+  assert.equal(await onComputer({ AGENTRUN_WEB_JEV_OFF: "1" }), "none", "the server's switch travels to a separate runner");
 });
 
 /** A claim store holding TypeSafe's key sealed, and a claim of a revision on `harness` with `tools` on `plane`: whether
@@ -315,6 +325,15 @@ test("capabilities' why says what Jev does with web_search: on with TypeSafe's k
   assert.ok(/\bJev off\b/.test(off) && /AGENTRUN_WEB_JEV_OFF/.test(off) && !says(off, ON), `the switch: Jev off, naming it: ${off}`);
   assert.doesNotMatch(why({})[ours], /Jev/, "no key: the why is as it was");
   assert.ok(!JSON.stringify(explainsView({ TYPESAFE_API_KEY: JEV_KEY }, {})).includes(JEV_KEY), "the key is in no why");
+});
+
+test("capabilities disclose separate browser and fetch page guard limits", () => {
+  const env = { KERNEL_API_KEY: "fake-test-key", TYPESAFE_API_KEY: JEV_KEY };
+  const { browser, web_fetch } = explainsView(env, {});
+  assert.match(browser.why.pi, /URL.*up to four windows of 16,000 characters.*64,000.*redacted.*TypeSafe.*operator/);
+  assert.match(web_fetch.why.pi, /first 16,000 characters/);
+  assert.doesNotMatch(web_fetch.why.pi, /four windows|64,000/);
+  assert.doesNotMatch(explainsView({ ...env, AGENTRUN_PAGE_GUARD: "off" }, {}).browser.why.pi, /TypeSafe/);
 });
 
 test("capabilities' why for web_fetch says what goes to TypeSafe where Jev picks its chunks: the page's text and the objective; off, or with no TypeSafe key, it claims none", () => {
