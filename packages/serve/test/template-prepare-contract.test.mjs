@@ -3,9 +3,13 @@ import { Hmac } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
+import { ComposioTriggers } from "../dist/composio-triggers.js";
+import { ApiError } from "../dist/errors.js";
+import { webhook } from "../dist/trigger-webhook.js";
+import { startFakeComposio } from "./fixtures/fake-composio.mjs";
 import { openStore } from "../dist/store/index.js";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
-import { scratch, serve, serverLog, withEnv } from "./support.mjs";
+import { scratch, secretWritePath, serve, serverLog, withEnv } from "./support.mjs";
 import { fakeClock } from "./trigger-support.mjs";
 
 const token = "synthetic-parameter-for-preparation";
@@ -222,4 +226,91 @@ mcp:
   await apply({ ...body, agent_id }, 200);
   const [kept] = await store.triggers.list(agent_id);
   assert.deepEqual([kept.id, kept.templateId], [row.id, "other"]);
+});
+
+test("a same-kind unmarked trigger is adopted and a removed owned name disappears on update", async (t) => {
+  const { apply, store } = await setup(t, daily);
+  const { agent_id } = await apply({}, 201);
+  const [row] = await store.triggers.list(agent_id);
+  await store.triggers.update(row.id, { templateId: null });
+  await apply({ agent_id }, 200);
+  const [adopted] = await store.triggers.list(agent_id);
+  assert.deepEqual([adopted.id, adopted.templateId], [row.id, "note"]);
+  await store.triggers.update(row.id, { name: "previous" });
+  const { plan } = await apply({ agent_id, dry_run: true }, 200);
+  assert.deepEqual(plan.triggers.map(({ name, action }) => [name, action]), [["daily", "create"], ["previous", "remove"]]);
+  const headers = { "idempotency-key": "replace-name" };
+  const first = await apply({ agent_id }, 200, headers);
+  assert.deepEqual(await apply({ agent_id }, 200, headers), first);
+  const saved = await store.triggers.list(agent_id);
+  assert.deepEqual(saved.map(({ name }) => name), ["daily"]);
+  assert.notEqual(saved[0].id, row.id);
+});
+
+test("a sender change checks the incoming webhook before the previous one, on every plan", async (t) => {
+  const { apply, store } = await setup(t, daily.replace(/source: .*/, "source: { kind: webhook, signature: stream }"));
+  const { agent_id } = await apply({}, 201);
+  const [row] = await store.triggers.list(agent_id);
+  const order = [];
+  const given = webhook.givenSecret;
+  t.mock.method(webhook, "givenSecret", (source) => {
+    order.push(source.signature);
+    return given(source);
+  });
+  const kept = await apply({ agent_id, dry_run: true }, 200);
+  assert.deepEqual(kept.plan.triggers.map(({ action }) => action), ["update"]);
+  assert.deepEqual(order.splice(0), ["stream", "stream"]);
+  await store.triggers.update(row.id, { source: { kind: "webhook", signature: "github" } });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const { plan } = await apply({ agent_id, dry_run: true }, 200);
+    assert.deepEqual(plan.triggers.map(({ action }) => action), ["create"]);
+    assert.deepEqual(order.splice(0), ["stream", "github"]);
+  }
+  await store.triggers.update(row.id, { templateId: null });
+  const refused = await apply({ agent_id }, 409);
+  assert.equal(refused.error.code, "name_taken");
+  assert.equal((await store.triggers.list(agent_id))[0].id, row.id);
+});
+
+test("Composio checks the prior source, id and incoming source in order and only remakes on invalid input", async (t) => {
+  const fake = await startFakeComposio({
+    apiKey: token,
+    toolkits: { github: { no_auth: false, tools: [{ slug: "GITHUB_LIST_ISSUES", name: "Issues", description: "Lists issues." }] } },
+    authConfigs: { github: [{ id: "ac_managed", is_composio_managed: true }] }, active: ["github"],
+  });
+  t.after(() => fake.close());
+  const { api, apply, store } = await setup(t, `budget: { per_run_usd: 0.5 }
+mcp:
+  - { source: composio, toolkit: github, tools: [GITHUB_LIST_ISSUES], required: true }
+triggers:
+  - name: additions
+    source: { kind: composio, server: github, event: GITHUB_ISSUE_ADDED_EVENT, config: { owner: example, repo: notes } }
+    target: { kind: start_run, input: { content: "Read." } }`, {
+    publicUrl: "https://example.invalid", composioControl: { baseUrl: fake.baseUrl },
+  });
+  secretWritePath(["PUT"], /^\/settings\/mcp-servers\/issues\/composio$/);
+  await api("PUT", "/settings/mcp-servers/issues/composio", {
+    api_key: fake.apiKey, toolkit: "github", tools: ["GITHUB_LIST_ISSUES"], user_id: "fixture",
+  });
+  const { agent_id } = await apply({}, 201);
+  const [row] = await store.triggers.list(agent_id);
+  const original = ComposioTriggers.prototype.resent;
+  let failure;
+  const calls = [];
+  t.mock.method(ComposioTriggers.prototype, "resent", function (was, id, incoming) {
+    calls.push([this instanceof ComposioTriggers, was.instance_id, id, incoming.instance_id]);
+    if (failure) throw new ApiError(failure, "Cannot compare sources.");
+    return original.call(this, was, id, incoming);
+  });
+  const body = { agent_id, dry_run: true };
+  assert.equal((await apply(body, 200)).plan.triggers[0].action, "update");
+  failure = "input_invalid";
+  assert.equal((await apply(body, 200)).plan.triggers[0].action, "create");
+  failure = "forbidden";
+  for (const dry_run of [true, false]) {
+    assert.equal((await apply({ agent_id, dry_run }, 403)).error.message, "Cannot compare sources.");
+  }
+  assert.ok(row.source.instance_id);
+  assert.deepEqual(calls, Array(4).fill([true, row.source.instance_id, row.id, undefined]));
+  assert.deepEqual(await store.triggers.list(agent_id), [row]);
 });
