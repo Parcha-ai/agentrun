@@ -213,9 +213,11 @@ import { type Blocker, blockersOf, deniedComputer, issueOf, NOT_SET_UP, type Rev
 import { computerDeniedWords, learningOffWords } from "./refusal-words.js";
 import { hostSecrets, SECRET_NAMES, secret, type StoredKeys, withSecrets } from "./secrets.js";
 import { isSecretWriteOperation, type SecretRequest, secretPageFor, secretRefusalWords, secretsWritableFields, secretWriteRefusal, secretWriterFacts, writesSecretFor, writesSecretsAllowed } from "./secret-writes.js";
-import { ChatGPTPlan, planOf, PlanSignInRefused, RENEWAL_DRAIN_MS, SIGN_OUT_UNCONFIRMED, stopRenewals, withPlan } from "./chatgpt-plan.js";
+import { ChatGPTPlan, planOf, RENEWAL_DRAIN_MS, stopRenewals, withPlan } from "./chatgpt-plan.js";
 import { modelGatewayRoute, readSavedGateway, type SavedGateway, withSavedGateway } from "./model-gateway.js";
-import { CLAUDE_LOGIN_ROUTES, LOGIN_REFUSES_API_KEYS, oneOwnerDeps, ClaudeLoginRefused, claudeLoginOf, claudeLoginRouteOff, claudeLoginServed, claudeLoginSwitchedOff, claudeLoginSetting, claudeLoginView, type ClaudeLoginDeps, dropRefusedLogin, envAtPlace, LOGIN_HARNESS, loginOf, loginOnRunnerOnly, loopback, signOutClaudeLogin, startLoginHere, turnOffClaudeLogin, turnOnClaudeLogin, withClaudeLogin, signInHereOff, type PublicUrlFrom } from "./claude-login.js";
+import { CLAUDE_LOGIN_ROUTES, LOGIN_REFUSES_API_KEYS, oneOwnerDeps, claudeLoginOf, claudeLoginRouteOff, claudeLoginServed, claudeLoginSwitchedOff, claudeLoginSetting, claudeLoginView, type ClaudeLoginDeps, dropRefusedLogin, envAtPlace, LOGIN_HARNESS, loginOf, loginOnRunnerOnly, loopback, signOutClaudeLogin, startLoginHere, turnOffClaudeLogin, turnOnClaudeLogin, withClaudeLogin, signInHereOff, type PublicUrlFrom } from "./claude-login.js";
+import { claudeLoginRefresh } from "./claude-login-refresh.js";
+import { loginRoutes } from "./routes/login.js";
 import { falSaveWarnings, falStartWords } from "./fal-gateway.js";
 import { ClaudeSignIns } from "./claude-sign-in.js";
 import { bootSealKey, parametersDigest, withSealKey } from "./seal-key.js";
@@ -1202,16 +1204,6 @@ const GATEWAY_VARS = ["AGENT_MODEL_BASE_URL", "AGENT_MODEL_GATEWAY_IDS", "AGENT_
  *  listed when last asked (ollamaListing). Held to tell whether a write, or a new listing, needs the offers probed again,
  *  never shown. */
 const offersInputs = (env: NodeJS.ProcessEnv): readonly (string | undefined)[] => [...SECRET_NAMES.filter((name) => !TOOL_FIELDS.includes(name)).map((name) => env[name]), ...GATEWAY_VARS.map((name) => env[name]), planOf(env)?.state, planOf(env)?.models.join(" "), ...[claudeLoginOf(env)].map((login) => (login && "dir" in login ? login.dir : undefined)), ollamaListing(env)];
-
-/** A sign-in step's answer; its refusal (a stale or bad pasted address, no sign-in waiting, OpenAI's no) a 400 in words. */
-async function planStep<T>(step: () => Promise<T>): Promise<T> {
-  try {
-    return await step();
-  } catch (error) {
-    if (error instanceof PlanSignInRefused) throw new ApiError("bad_request", error.message);
-    throw error;
-  }
-}
 
 /** What a revision that names no model needs here (capabilities' `models.needs`): null when one runs, else chooseModel's
  *  `needs`, a provider's key or another model; and whether that model has a price here (`models.priced`: unpricedModels,
@@ -2265,32 +2257,21 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  key's save does. A sign-in this server starts opens a browser on its machine, so only where the console is on
    *  loopback here; it is kept for this process (claudeSignIns, above), and one still waiting is ended at the stop. */
   stops.push(async () => claudeSignIns.close());
-  // The latest hand-over of the login (a turn on or off, or a refresh), until env, needs and the offers are made from
-  // it. It never fails: a failed reading is answered to the request that handed the login over, as a key's save is.
-  let handing: Promise<void> = Promise.resolve();
-  // Which the latest hand-over was (`why`: a refresh's or a turn on's or off's), whether its reading is still going
-  // (`out`), and whether it failed (`failed`): the login held is then one env, needs and the offers were not made from,
-  // and the next refresh hands it over again, though it finds it unchanged.
-  let handed = { n: 0, why: "turn" as "refresh" | "turn", out: false, failed: false };
-  /** The server's login replaced by `login`, then env, needs and the offers made again from it (keysChanged). */
-  const handOver = (login: typeof claudeLogin, why: "refresh" | "turn"): Promise<void> => {
-    claudeLogin = login;
-    const mine = { n: handed.n + 1, why, out: true, failed: false };
-    handed = mine;
-    const made = keysChanged();
-    // Only the latest hand-over's end counts: an earlier one that ends after it says nothing of the login held.
-    const ended = (failed: boolean) => void (handed === mine && (handed = { ...mine, out: false, failed }));
-    handing = made.then(
-      () => ended(false),
-      () => ended(true),
-    );
-    return made;
-  };
-  const loginDeps = (): ClaudeLoginDeps => {
+  const { handOver, loginNow } = claudeLoginRefresh({
+    loginOff, log, keysChanged, needsNow, offersNow,
+    busy: () => claudeSignIns.busy,
+    serial: (work) => claudeSignIns.serial(work),
+    readSetting: () => claudeLoginSetting(store.settings),
+    resolveLogin: (setting) => loginOf(setting, data, base),
+    held: () => claudeLogin,
+    replace: (login) => { claudeLogin = login; },
+    offersCurrent: () => offersMadeFrom(offersInputs(env)),
+  });
+  const loginActions = () => {
     // A turn hands the login over inside its turn (`saved`) and waits for the reading after it (`changed`), outside the
     // turn, so a sign-in pressed meanwhile never waits on it; a refresh asked meanwhile waits for it (`handing`).
     let made: Promise<void> = Promise.resolve();
-    return {
+    const deps: ClaudeLoginDeps = {
       signIns: claudeSignIns,
       settings: store.settings,
       data,
@@ -2308,70 +2289,15 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       },
       changed: () => made,
     };
+    return {
+      view: () => claudeLoginView(deps),
+      turnOn: (body: unknown) => turnOnClaudeLogin(deps, body),
+      turnOff: () => turnOffClaudeLogin(deps),
+      start: () => startLoginHere(deps),
+      signOut: () => signOutClaudeLogin(deps),
+    };
   };
-  // The refresh asked and not yet started: a request that asks for one meanwhile shares it, since its look at the
-  // folders comes after that request asked. It answers the hand-over it waited for (handed.n).
-  let asked: Promise<number> | undefined;
-  // How many times a request looks at the login's folders (loginNow) before it gives up on a login that keeps changing.
-  const LOGIN_ROUNDS = 3;
-  /** One look at the login's folders (loginNow), and the wait for the latest hand-over's reading after it: answers which
-   *  hand-over that was, once its reading has ended. */
-  const refreshOnce = (): Promise<number> => {
-    if (asked) return asked;
-    if (claudeSignIns.busy) log?.(logLine("claude_login_wait", { why: "queue" }));
-    asked = claudeSignIns
-      .serial(async () => {
-        asked = undefined;
-        const login = loginOf(await claudeLoginSetting(store.settings), data, base);
-        if (!isDeepStrictEqual(login, claudeLogin) || handed.failed) return { made: handOver(login, "refresh"), n: handed.n };
-        if (handed.out) log?.(logLine("claude_login_wait", { why: handed.why }));
-        return { made: handing, n: handed.n };
-      })
-      .then(async ({ made, n }) => {
-        await made;
-        return n;
-      });
-    return asked;
-  };
-  /** The login runs here go on, as its folders are now (loginOf, one look at them), handed over where it differs from
-   *  the one held. The held one is the start's or the last turn's, and a folder mended with a chmod since (or refused
-   *  since) changes it with no turn: a run's check, a save's, a template's plan or apply (prepareApply) and capabilities
-   *  ask this first, so they agree with the Settings view, which looks at the folders itself (loginAt). It answers once env,
-   *  needs and the offers are made from the login it found, so no request sees a new login with the offers made before
-   *  it. The look and the hand-over are one turn on the sign-ins' queue, the one way the setting changes, so a turn on or
-   *  off asked meanwhile lands before the look or after the hand-over, never between them. The reading after the
-   *  hand-over (keysChanged) goes on outside the queue, as a turn on's or off's does, so a sign-in, a turn on or off and
-   *  the server's stop never wait on its probe of the offers; where a turn off lands during it, the turn off's own
-   *  reading overtakes it (keysChanged's latest probe stands). Every refresh then waits for the latest hand-over's
-   *  reading, its own or another's (a turn's, or another refresh's). A refresh that finds the login as held, where the
-   *  latest reading failed, hands it over again, so a failed reading is made again by the next request, never left. The
-   *  log says when a refresh waits: for its turn (why=queue), or for another's reading (why=refresh or why=turn).
-   *  A reading that ends is not always one the offers were made by: a later hand-over (a turn on or off asked meanwhile)
-   *  may have started a probe that dropped its own, or another's reading it waited for failed. So once its wait ends, a
-   *  request goes on only where the hand-over it waited for is still the latest and did not fail; else it looks again
-   *  (refreshOnce), which waits for the later one or hands a failed one over again. A reading its own hand-over started
-   *  that fails is answered to it. A probe with no hand-over (a key's save, a harness key's, a new Ollama listing) can
-   *  drop the hand-over's too, and then fail or still be out: the hand-over is still the latest and did not fail, yet the
-   *  offers held were made before it. So the request also goes on only where the offers held are made from the inputs
-   *  now (offersMadeFrom); where not, it makes them again as a key's save ends (offersNow: it waits for the probe out of
-   *  these inputs, or probes itself, and a probe of its own that fails is answered to it), with no run relisted, as no
-   *  key changed. It looks at most LOGIN_ROUNDS
-   *  times, then is refused (unavailable, retryable), so turns that keep coming never hold it for ever. */
-  const loginNow = async (): Promise<void> => {
-    if (loginOff !== undefined) return;
-    for (let round = 1; ; round++) {
-      const n = await refreshOnce();
-      const latest = () => handed.n === n && !handed.failed;
-      // The inputs moved on with no key changed (a new Ollama listing, the login): what a revision that names no model
-      // needs is made again from them first, as ollamaNow does, or the offers come back with a default it never read.
-      if (latest() && !offersMadeFrom(offersInputs(env))) {
-        await needsNow();
-        await offersNow();
-      }
-      if (latest() && offersMadeFrom(offersInputs(env))) return;
-      if (round >= LOGIN_ROUNDS) throw new ApiError("unavailable", `Claude Code's login on this machine was handed over again, or the offers made from it failed, each time this request waited for them, ${LOGIN_ROUNDS} times: ask again.`);
-    }
-  };
+  const login = loginRoutes({ plan, planNow, bodyOf, send, loginActions });
   // The boxes a place may name, read from the computers runs execute on (place-offers.ts): AGENTRUN_BOXES lists
   // them, the local box (Docker's) alone when it is not set; the local box by Docker's probe, a vendor's by its
   // provider's required keys, read as a run's claim reads them. Under --faux, `fauxDocker` stands in for Docker's
@@ -6049,44 +5975,21 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         if (answer === undefined) return void res.writeHead(204, { "cache-control": "no-store" }).end();
         return send(res, 200, answer, { "cache-control": "no-store" });
       }
-      // The ChatGPT sign-in (chatgpt-plan.ts): a step it refuses is 400 in its words; its token is in no answer.
       case "getChatGPTSignIn":
-        await planNow();
-        return send(res, 200, plan.view());
+        return await login.getChatGPTSignIn(res);
       case "startChatGPTSignIn":
-        return send(res, 200, await planStep(() => plan.startSignIn()));
-      case "finishChatGPTSignIn": {
-        const body = (await bodyOf(req)) as { redirect_url?: unknown };
-        return send(res, 200, await planStep(() => plan.finishSignIn(body?.redirect_url)));
-      }
-      case "signOutChatGPT": {
-        const { revoked } = await plan.signOut();
-        return send(res, 200, revoked ? { revoked } : { revoked, message: SIGN_OUT_UNCONFIRMED });
-      }
-      // Its sign-out (claude-login.ts signOutClaudeLogin): AgentRun's own login removed, the mode off; this machine's own
-      // login refused in words.
+        return await login.startChatGPTSignIn(res);
+      case "finishChatGPTSignIn":
+        return await login.finishChatGPTSignIn(req, res);
+      case "signOutChatGPT":
+        return await login.signOutChatGPT(res);
       case "signOutClaudeLogin":
-        try {
-          return send(res, 200, await signOutClaudeLogin(loginDeps()), { "cache-control": "no-store" });
-        } catch (error) {
-          if (error instanceof ClaudeLoginRefused) throw new ApiError(error.code, error.message);
-          throw error;
-        }
-      // Claude Code's login on this machine (claude-login.ts): only its status is read, by asking the CLI.
+        return await login.signOutClaudeLogin(res);
       case "getClaudeLogin":
       case "turnOnClaudeLogin":
       case "turnOffClaudeLogin":
-      case "startClaudeLogin": {
-        const body = found.name === "turnOnClaudeLogin" ? await bodyOf(req) : undefined;
-        const deps = loginDeps();
-        try {
-          const view = found.name === "getClaudeLogin" ? await claudeLoginView(deps) : found.name === "turnOnClaudeLogin" ? await turnOnClaudeLogin(deps, body) : found.name === "turnOffClaudeLogin" ? await turnOffClaudeLogin(deps) : await startLoginHere(deps);
-          return send(res, 200, view, { "cache-control": "no-store" });
-        } catch (error) {
-          if (error instanceof ClaudeLoginRefused) throw new ApiError(error.code, error.message);
-          throw error;
-        }
-      }
+      case "startClaudeLogin":
+        return await login.claudeLogin(found.name, req, res);
       // The model gateway saved in the console (model-gateway.ts): never through `idempotent`, as its body may hold the
       // key; a save or removal makes the reading again (gatewayChanged), so capabilities and the next run see it at once.
       case "getModelGateway":
