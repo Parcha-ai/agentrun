@@ -133,7 +133,7 @@ const TYPE_SHOWN_MAX = 100;
 export type FalSaved = { path: string; bytes: number; content_type: string; duration_s?: number; url: string; kept?: true };
 export type FalAnswer =
   | { ok: true; model: string; request_id: string; billable_units: number | null; usd?: number; files: FalSaved[]; unsaved?: { url: string; refused?: string; error?: string }[]; result: unknown; sized?: string }
-  | { ok: false; model: string; request_id?: string; pending: true; status: string; words: string }
+  | { ok: false; model: string; request_id?: string; pending: true; status: string; words: string; usd?: number }
   | { ok: false; model: string; request_id?: string; refused: string }
   | { ok: false; model: string; request_id?: string; billable_units?: number | null; error: string };
 
@@ -159,6 +159,9 @@ export type FalJobDeps = {
   signal?: AbortSignal;
   wait?: (ms: number, signal?: AbortSignal) => Promise<void>;
   deadlineMs?: number;
+  /** Durable gateway callers return after a single submit. The step identifies a receipt on this run's key.
+   *  It is never part of the model input, and is not a promise that a repeated POST would be safe. */
+  submitOnly?: { step: string };
   now?: () => number;
   /** (tests) fal's OpenAPI readings a job's length rule, an unsized job's default image size and a job's worst case are
    *  read from; FAL_LENGTH_RULES by default. */
@@ -660,6 +663,10 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
   const key = deps.key?.();
   if (typeof key !== "string" || key.trim() === "") return { ok: false, model, refused: deps.route === "direct" ? falNoServerKey : falNoRunKey };
   const requestId = given.request_id;
+  const step = deps.submitOnly?.step;
+  if (step !== undefined && (deps.route === "direct" || !/^[a-f0-9]{64}$/.test(step) || requestId !== undefined)) {
+    return { ok: false, model, refused: "A durable submit needs a gateway and a new step." };
+  }
   if (requestId !== undefined) {
     if (typeof requestId !== "string" || !REQUEST_ID.test(requestId)) return { ok: false, model, refused: "refused: request_id is the id fal's answer gave a job of this run (letters, digits and dashes). Nothing was sent." };
     return collect(deps, key, model, requestId, undefined);
@@ -738,8 +745,9 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
       // A gateway whose submit route answers 404 has none (one before it): the job is sent once more to its queue route.
       // A 404 makes no job and charges nothing, so the one paid step covers both.
       async () => {
-        const answer = await ask(deps, key, "POST", `${submitOf(deps, "current")}/${model}`, sent, FAL_SUBMIT_MS);
-        if (deps.route === "direct" || answer.status !== 404) return { ...answer, routes: "current" as const };
+        const suffix = step === undefined ? "" : `?media_step=${step}`;
+        const answer = await ask(deps, key, "POST", `${submitOf(deps, "current")}/${model}${suffix}`, sent, FAL_SUBMIT_MS);
+        if (step !== undefined || deps.route === "direct" || answer.status !== 404) return { ...answer, routes: "current" as const };
         return { ...(await ask(deps, key, "POST", `${submitOf(deps, "legacy")}/${model}`, sent, FAL_SUBMIT_MS)), routes: "legacy" as const };
       },
       // Taken: what the gateway says it charged the key (FAL_COST_HEADER), else its price (direct: fal states none).
@@ -772,6 +780,7 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
     id = undefined;
   }
   if (typeof id !== "string" || !REQUEST_ID.test(id)) return { ok: false, model, error: `${peer(deps)} took the job (it is charged) but its answer named no request id to collect it by.` };
+  if (step !== undefined) return { ok: false, pending: true, model, request_id: id, usd: takenAt(submitted), status: "SUBMITTED", words: "Collect this job by request_id." };
   const done = await collect(deps, key, model, id, takenAt(submitted), submitted.routes);
   return sized && done.ok ? { ...done, sized } : done;
 }
