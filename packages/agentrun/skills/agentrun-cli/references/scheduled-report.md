@@ -48,9 +48,10 @@ hasn't confirmed either way. `null` blocks nothing: its endpoints are listed as 
 one the server can't run is refused, naming it. An MCP client gets the same list from the
 `tools_catalog` tool. The catalogue is Cloud's alone; `agentrun server capabilities` does not include it.
 
-`agentrun mcp-servers list` lists the MCP servers already saved, with their tools. Slack, Gmail and many other apps
-come from Composio. List the toolkits Composio offers, then one toolkit's actions. The body goes on stdin: these routes
-also take a Composio key, so the CLI refuses a body on the command line.
+On AgentRun Cloud, the person adds a custom MCP server in the console's Connections; Cloud's API offers no save. On
+a server of your own, `agentrun mcp-servers list` lists the MCP servers already saved, with their tools. Slack, Gmail and many
+other apps come from Composio. List the toolkits Composio offers, then one toolkit's actions. The body goes on stdin:
+these routes also take a Composio key, so the CLI refuses a body on the command line.
 
 ```sh
 echo '{}' | agentrun api POST /settings/mcp-servers/composio/toolkits --body -
