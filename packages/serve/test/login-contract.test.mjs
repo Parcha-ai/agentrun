@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { inspect } from "node:util";
 import { ChatGPTPlan, PlanSignInRefused } from "../dist/chatgpt-plan.js";
+import { loginRoutes } from "../dist/routes/login.js";
 import { call, clientOwnerSession, serve, withEnv } from "./support.mjs";
 
 const refused = (code, message) => ({ error: { code, message, retryable: false, request_id: "login" } });
@@ -104,4 +105,17 @@ test("a disabled login refuses the operation by name before parsing its body", a
   const { check } = await fixture(t, "off");
   await check("PUT", "claude-login", "{", 404, refused("not_found",
     "turnOnClaudeLogin: Claude Code's login on this machine is off on this server: AGENTRUN_CLAUDE_CODE_LOGIN=off."));
+});
+
+test("errors other than a sign-in refusal reach the router unchanged", async () => {
+  const failure = Object.assign(new Error("host read failed"), { code: "forbidden" });
+  const fail = async () => { throw failure; };
+  const routes = loginRoutes({
+    plan: { startSignIn: fail },
+    loginActions: () => ({ view: fail, signOut: fail }),
+  });
+  const same = (error) => error === failure;
+  await assert.rejects(routes.startChatGPTSignIn(), same);
+  await assert.rejects(routes.claudeLogin("getClaudeLogin"), same);
+  await assert.rejects(routes.signOutClaudeLogin(), same);
 });
