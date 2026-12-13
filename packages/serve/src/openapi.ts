@@ -6451,6 +6451,8 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   const fields: string[] = [];
   // composioperrun/1 again: capabilities' mcp_client.composio_per_run says this server takes that binding (Features).
   fields.push("Features.mcp_client.composio_per_run");
+  // mcpservergrant/1: capabilities' mcp_client.server_grant says definition.tools takes mcp:<server>/* (Features).
+  fields.push("Features.mcp_client.server_grant");
   // workspaces/2: every answer served in a workspace names it (Features.workspaces.echoed).
   fields.push("Features.workspaces.echoed");
   // webhookenv/1: capabilities' webhooks.env says the webhook is the one the server was started with.
