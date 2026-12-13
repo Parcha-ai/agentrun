@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { test } from "node:test";
+import { setImmediate } from "node:timers/promises";
 import { ARCHIL_SETTINGS_ENV, ARCHIL_SETTINGS_KEY } from "../dist/archil-settings.js";
 import { LocalSources } from "../dist/source-sync/local.js";
 import { openStore } from "../dist/store/index.js";
@@ -15,7 +16,7 @@ function clock(t, trace) {
     const name = byTime.get(ms)?.shift();
     if (!name) return setInterval(fire, ms, ...args);
     const timer = {
-      name, fire, cancelled: Promise.withResolvers(), reads: 0,
+      name, fire, cancelled: Promise.withResolvers(), finish: Promise.withResolvers(), reads: 0,
       unref() { trace.push("start " + name); },
     };
     jobs.set(name, timer);
@@ -29,12 +30,24 @@ function clock(t, trace) {
   return jobs;
 }
 
-for (const failing of [true, false]) {
-  test(`${failing ? "failed start" : "close"} drains the server jobs before the store`, { timeout: 60_000 }, async t => {
+// Normal close cancels uploads early and joins them last. Leave either final job
+// blocked on its own so that a wait for the other one cannot hide a missing join.
+for (const [scenario, release] of [
+  ["failed start", ["source", "ledger", "refused", "uploads", "attach"]],
+  ["close with uploads last", ["source", "attach", "refused", "ledger", "uploads"]],
+  ["close with ledger last", ["source", "attach", "refused", "uploads", "ledger"]],
+]) {
+  test(`${scenario} drains the server jobs before the store`, { timeout: 60_000 }, async t => {
     withEnv(t, {}, Object.values(ARCHIL_SETTINGS_ENV));
     const trace = [];
     const jobs = clock(t, trace);
     const listener = createServer();
+    const failing = scenario === "failed start";
+    if (!failing) {
+      const close = listener.close.bind(listener);
+      t.mock.method(listener, "close", done => { trace.push("close listener"); return close(done); });
+    }
+    const ticked = Promise.withResolvers();
     let active = false;
     function tick() {
       active = true;
@@ -42,6 +55,7 @@ for (const failing of [true, false]) {
         job.fire();
         job.fire();
       }
+      ticked.resolve();
     }
     listener.address = () => {
       if (failing) {
@@ -52,10 +66,11 @@ for (const failing of [true, false]) {
     };
 
     const drained = [];
+    let closed = false;
     async function hold(name) {
       const job = jobs.get(name);
       job.reads++;
-      await job.cancelled.promise;
+      await job.finish.promise;
       drained.push(name);
     }
     t.mock.method(LocalSources.prototype, "publisher", () => ({
@@ -91,25 +106,46 @@ for (const failing of [true, false]) {
         t.mock.method(store, "rerecordReopened", async () => { await hold("ledger"); return false; });
         t.mock.method(store, "close", () => {
           // Jobs may finish in either order. All passes must finish before store close.
+          closed = true;
           trace.push(["store", drained.toSorted()]);
           return close();
         });
         return store;
       },
     });
-    if (failing) await assert.rejects(opening, /lost listener/);
+    let done;
+    if (failing) done = assert.rejects(opening, /lost listener/);
     else {
       const server = await opening;
       tick();
-      await server.close();
+      done = server.close();
+    }
+    await ticked.promise;
+    try {
+      for (const name of release) {
+        const job = jobs.get(name);
+        await job.cancelled.promise;
+        // Flush queued continuations while this job is still blocked.
+        await setImmediate();
+        assert.equal(closed, false, name);
+        trace.push("release " + name);
+        job.finish.resolve();
+      }
+    } finally {
+      for (const job of jobs.values()) job.finish.resolve();
+      await done;
     }
 
-    const start = ["start attach", "start uploads", "start refused", "start ledger", "start source", "abort source", "stop source"];
-    assert.deepEqual(trace, failing ? [
-      ...start, "stop ledger", "stop refused", "stop uploads", "stop attach",
-      ["store", ["attach", "ledger", "refused", "source", "uploads", "uploads"]],
+    const stops = failing ? [
+      "release source", "stop ledger", "release ledger", "stop refused", "release refused",
+      "stop uploads", "release uploads", "stop attach", "release attach",
     ] : [
-      ...start, "stop uploads", "stop attach", "stop refused", "stop ledger",
+      "stop uploads", "release source", "stop attach", "release attach", "close listener", "stop refused", "release refused",
+      "stop ledger", ...release.slice(-2).map(name => "release " + name),
+    ];
+    assert.deepEqual(trace, [
+      "start attach", "start uploads", "start refused", "start ledger", "start source",
+      "abort source", "stop source", ...stops,
       ["store", ["attach", "ledger", "refused", "source", "uploads", "uploads"]],
     ]);
     assert.deepEqual([...jobs.values()].map(job => job.reads), [1, 2, 1, 1, 1]);
