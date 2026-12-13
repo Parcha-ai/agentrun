@@ -170,7 +170,7 @@ import { agentPointers, cutHanded, handedSecretValues, launchOf, launchValuesOf,
 import { listRollouts, runRollouts } from "./rollouts.js";
 import { runCutValues } from "./run-cut.js";
 import { type HeldRefusal, mediaLaunch, readLaunchBody } from "./run-launch.js";
-import { runRevision, runTools } from "./default-tools.js";
+import { defaultTools, runRevision, runTools } from "./default-tools.js";
 import { serverKeyMissing } from "./run-model-key.js";
 import { exportReadsOverStore } from "./run-export-store.js";
 import { runGraphView, type RunReadsDeps } from "./run-reads-over-store.js";
@@ -286,7 +286,7 @@ import { BROWSER_VENDOR_IDS, browserKeyRow, webKeyRow, DEFAULT_BROWSER_VENDOR, i
 import { wakeAnsweredBySetting } from "./settings-wake.js";
 import { toolSettingsOverStore } from "./tool-settings-store.js";
 import { readApprovers, writeApprovers } from "./server-approvers.js";
-import { noApproverWarnings } from "./no-approver-warnings.js";
+import { noApproverWarnings, shellDecides } from "./no-approver-warnings.js";
 import { besideLearningJudge, learningKeptOf, startLearningRelay, writeLearningJudge } from "./learning-judge.js";
 import { MAX_FILES_PER_RUN, MAX_UPLOAD_BYTES, Uploads, UPLOADS_DIR, type UploadStore } from "./uploads.js";
 import { archilUploads, runKeepsUploads, UPLOAD_RETENTION_ENV, UPLOAD_SWEEP_EVERY_MS, uploadRetentionMs } from "./uploads-archil.js";
@@ -4100,7 +4100,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const fal = falSaveWarnings(body.toolSettings, envAtPlace(env, shape.place), granted);
     // Where no one can answer an ask (accounts off), each tool whose calls would ask is refused at every call: said here.
     // The approvers row is read only for a definition with a tool that would ask.
-    const asking = revision.kind === "agentic" ? noApproverWarnings(revision.body as AgenticBody, settings.get()) : [];
+    // A default tool its run would not get here (defaultTools) is no tool of it; the run's shell place is read only for a
+    // definition naming a tool it decides (bash asks first on a run with no computer).
+    const agentic = revision.body as AgenticBody;
+    const where = revision.kind === "agentic" && (agentic.tools ?? []).some(shellDecides) ? { computer: (await shellOf(settingOfDefinition(shape)?.computer ?? { kind: "none" })) === "computer" } : {};
+    const defaults = revision.kind === "agentic" ? defaultTools(envAtPlace(env, shape.place), { kind: "agentic", body: agentic }, shape.place, settings.get()).granted : [];
+    const asking = revision.kind === "agentic" ? noApproverWarnings(agentic, settings.get(), { defaults, where }) : [];
     const unapproved = asking.length && !(await readApprovers(store.settings)) ? asking : [];
     return { warnings: [...workflowWarnings, ...blockers.map(issueOf), ...off, ...unlearned, ...(metadata ? [metadata] : []), ...usage, ...fal, ...unapproved], checked };
   }

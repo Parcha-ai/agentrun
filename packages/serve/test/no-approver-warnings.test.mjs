@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { agent, serve } from "./support.mjs";
 
-const { noApproverWarnings, noApproverWords } = await import("../dist/no-approver-warnings.js");
+const { noApproverWarnings, noApproverWords, shellDecides } = await import("../dist/no-approver-warnings.js");
 
 const ASK = { permission: "ask" };
 const NAMED = /asks for the owner's approval at each call, and this server has no owner sign-in/;
@@ -34,9 +34,31 @@ test("approvals never lets every ask run, as at the gate, so nothing is named; r
   assert.equal(noApproverWarnings({ tools: ["mcp:docs/search"], toolSettings: { "mcp:docs/search": ASK } }, { "mcp:docs/*": { allow_reads: true } }).length, 1);
 });
 
-test("a tool the agent gets by default, set to ask, is named on its tool setting", () => {
-  assert.deepEqual(noApproverWarnings({ tools: ["read"], toolSettings: { browser: ASK } }, {}), [{ field: "definition.tool_settings.browser", reason: "not_set_up_here", message: noApproverWords("browser") }]);
-  assert.deepEqual(noApproverWarnings({ tools: ["read"] }, {}), [], "a default tool allows unless set to ask");
+test("a tool the agent's run gets by default, set to ask, is named on its tool setting; one its run would not get is not", () => {
+  const defaults = ["browser"];
+  assert.deepEqual(noApproverWarnings({ tools: ["read"], toolSettings: { browser: ASK } }, {}, { defaults }), [{ field: "definition.tool_settings.browser", reason: "not_set_up_here", message: noApproverWords("browser") }]);
+  assert.deepEqual(noApproverWarnings({ tools: ["read"] }, {}, { defaults }), [], "a default tool allows unless set to ask");
+  // No browser key here: defaultTools leaves the browser out of the run, so its ask is never met.
+  assert.deepEqual(noApproverWarnings({ tools: ["read"], toolSettings: { browser: ASK } }, {}, { defaults: [] }), []);
+});
+
+test("a server or provider wildcard grant names each tool under it a setting makes ask, on the wildcard's field", () => {
+  // The server allows the wildcard, and its search tool apart from it asks: every search call is refused.
+  const server = { "mcp:docs/*": { permission: "allow" }, "mcp:docs/search": ASK, "mcp:other/x": ASK };
+  assert.deepEqual(noApproverWarnings({ tools: ["read", "mcp:docs/*"] }, server), [{ field: "definition.tools[1]", reason: "not_set_up_here", message: noApproverWords("mcp:docs/search") }]);
+  // The agent's own setting of one tool counts the same; its deny of it is no ask.
+  assert.deepEqual(noApproverWarnings({ tools: ["mcp:docs/*"], toolSettings: { "mcp:docs/*": { permission: "allow" }, "mcp:docs/delete": ASK } }, {}).map((one) => one.message), [noApproverWords("mcp:docs/delete")]);
+  assert.deepEqual(noApproverWarnings({ tools: ["mcp:docs/*"], toolSettings: { "mcp:docs/search": { permission: "deny" } } }, server), []);
+  // A wildcard that asks is named itself, once.
+  assert.deepEqual(noApproverWarnings({ tools: ["monid:exa/*"] }, {}).map((one) => one.message), [noApproverWords("monid:exa/*")]);
+});
+
+test("bash asks first on a run with no computer (Mode 2's exec): named only where the run's shell is not on a computer", () => {
+  assert.equal(shellDecides("bash"), true);
+  assert.equal(shellDecides("read"), false);
+  assert.deepEqual(noApproverWarnings({ tools: ["read", "bash"] }, {}, { where: { computer: false } }).map((one) => one.message), [noApproverWords("bash")]);
+  assert.deepEqual(noApproverWarnings({ tools: ["read", "bash"] }, {}, { where: { computer: true } }), []);
+  assert.deepEqual(noApproverWarnings({ tools: ["bash"], toolSettings: { bash: { permission: "allow" } } }, {}, { where: { computer: false } }), []);
 });
 
 test("through the API with accounts off: create and revise warn, naming the tool, and the agent saves", { timeout: 60_000 }, async (t) => {

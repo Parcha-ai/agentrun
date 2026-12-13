@@ -3,9 +3,9 @@
 // in noApproverText's words (tool-gate.ts), so an agent whose tool asks at each call never runs that tool. The save says
 // so, naming each such tool, as a warning: the agent saves as before, and its owner sets the tool to allow or deny.
 import type { InputIssue } from "./errors.js";
-import { BY_DEFAULT } from "./default-tools.js";
 import { NOT_SET_UP } from "./runnable.js";
-import { permissionKeys, permissionOf } from "./tool-gate.js";
+import { defaultPermission, permissionFrom, permissionKeys, type ShellWhere } from "./tool-gate.js";
+import { parseToolName } from "./tool-names.js";
 import type { ToolSettingsMap } from "./tool-plane.js";
 
 /** The warning's words for `tool`. */
@@ -21,22 +21,40 @@ function readsMayLift(tool: string, server: ToolSettingsMap, agent: ToolSettings
   return agent[own!]?.permission === undefined && agent[wildcard]?.permission === undefined;
 }
 
+/** Whether `tool`'s permission depends on where the run's shell is (tool-gate.ts defaultPermission): bash asks first on a
+ *  run with no computer, which a save checks only for a definition naming such a tool (the shell's place costs reads). */
+export const shellDecides = (tool: string): boolean => defaultPermission(tool, { computer: false }) !== defaultPermission(tool);
+
+/** The tools a grant of a whole MCP server or Monid provider (`mcp:<server>/*`, `monid:<provider>/*`) covers that a
+ *  setting names on its own, in the agent's settings or the server's: only those can ask where the wildcard does not. */
+function coveredBySettings(grant: string, ...layers: readonly ToolSettingsMap[]): string[] {
+  const parsed = parseToolName(grant);
+  if (parsed?.kind !== "mcp-server" && parsed?.kind !== "monid-provider") return [];
+  const prefix = grant.slice(0, -1);
+  return [...new Set(layers.flatMap((layer) => Object.keys(layer)))].filter((key) => key !== grant && key.startsWith(prefix)).sort();
+}
+
 /**
  * The warnings of an agentic definition being saved on a server where no one can approve: one for each tool it has
- * whose calls would ask (permissionOf, with its `approvals`), on `definition.tools[i]` for a tool it names, and on
- * `definition.tool_settings.<tool>` for a tool it gets by default (default-tools.ts) without naming it. A tool set to
- * deny is no ask, and `approvals: "never"` lets each ask run unattended, as at the gate (tool-gate.ts permissionFrom). `server`: this server's tool settings.
+ * whose calls would ask (permissionFrom, with its `approvals`), on `definition.tools[i]` for a tool it names (each tool of
+ * a named server or provider wildcard its own or the server's settings set apart from the wildcard, on the wildcard's
+ * field), and on `definition.tool_settings.<tool>` for a tool its run gets by default (`defaults`: default-tools.ts
+ * defaultTools' granted, so a default its run would not get is never warned of). A tool set to deny is no ask, and
+ * `approvals: "never"` lets each ask run unattended, as at the gate (tool-gate.ts permissionFrom). `server`: this
+ * server's tool settings. `where`: where the run's shell is (a run with no computer: bash asks first), as its gate reads it.
  */
-export function noApproverWarnings(body: { readonly tools?: readonly string[]; readonly toolSettings?: unknown; readonly approvals?: string }, server: ToolSettingsMap): InputIssue[] {
+export function noApproverWarnings(body: { readonly tools?: readonly string[]; readonly toolSettings?: unknown; readonly approvals?: string }, server: ToolSettingsMap, { defaults = [], where = {} }: { readonly defaults?: readonly string[]; readonly where?: ShellWhere } = {}): InputIssue[] {
   const agent = (body.toolSettings ?? {}) as ToolSettingsMap;
   const approvals = body.approvals === "never" ? "never" : "ask";
-  const asks = (tool: string) => permissionOf(tool, server, agent, approvals) === "ask" && !readsMayLift(tool, server, agent);
+  const asks = (tool: string) => permissionFrom(tool, server, agent, approvals, where).permission === "ask" && !readsMayLift(tool, server, agent);
   const named = body.tools ?? [];
   const out: InputIssue[] = [];
   named.forEach((tool, index) => {
-    if (asks(tool)) out.push({ field: `definition.tools[${index}]`, reason: NOT_SET_UP, message: noApproverWords(tool) });
+    for (const one of [tool, ...coveredBySettings(tool, agent, server)]) {
+      if (asks(one)) out.push({ field: `definition.tools[${index}]`, reason: NOT_SET_UP, message: noApproverWords(one) });
+    }
   });
-  for (const tool of BY_DEFAULT) {
+  for (const tool of defaults) {
     if (!named.includes(tool) && asks(tool)) out.push({ field: `definition.tool_settings.${tool}`, reason: NOT_SET_UP, message: noApproverWords(tool) });
   }
   return out;
