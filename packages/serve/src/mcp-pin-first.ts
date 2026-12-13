@@ -9,6 +9,7 @@ import {cliLearningOf} from "./store/agent-body.js";
 import { readFile } from "node:fs/promises";
 import { nativeOf } from "./native/binding.js";
 import { sdkOf } from "./sdk/runs.js";
+import type { McpTool } from "@parcha/agentrun-kernel";
 import { type McpPin, mcpPinOf } from "./mcp-gateway.js";
 import type { OAuthNetwork } from "./mcp-oauth.js";
 import { boundTool } from "./mcp-probe.js";
@@ -30,6 +31,9 @@ export interface PinFirstDeps {
   pinListing(server: string): Promise<PinListing>;
   /** Agents.pinOnce: `pin` written only while the revision has none; the pin it has then. */
   pinOnce(revisionId: string, pin: McpPin): Promise<unknown>;
+  /** What a wildcard leaves out besides (mcpPinOf's leaveOut): a tool whose input the revision's harness would drop or
+   *  retype. None: every tool a grant carries. */
+  leaveOut?: (server: string, tool: McpTool) => boolean;
 }
 
 /** The revision's MCP pin: its own when it has one; else, when every server it grants a tool of is saved here and lists
@@ -63,7 +67,7 @@ export async function pinFirst(revision: { readonly id: string; readonly kind: s
   }
   let pin: McpPin;
   try {
-    pin = mcpPinOf(granted, { server: (name) => { const listing = listings.get(name); return listing && { url: listing.url, tools: listing.tools.map(boundTool), prices: listing.prices, toolkit: listing.toolkit }; } });
+    pin = mcpPinOf(granted, { server: (name) => { const listing = listings.get(name); return listing && { url: listing.url, tools: listing.tools.map(boundTool), prices: listing.prices, toolkit: listing.toolkit }; } }, deps.leaveOut);
   } catch {
     return undefined;
   }

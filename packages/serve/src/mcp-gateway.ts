@@ -185,14 +185,26 @@ export function mcpUngrantable(url: string, tool: McpTool & { readonly grantable
   return declared ? `it declares a header it cannot send: ${declared}` : undefined;
 }
 
+/** A server carried from an earlier pin (`kept`), its tools as that pin holds them, a meta tool marked (`grantable: false`)
+ *  at the URL it was pinned on or at the server's URL now (`now`): a server moved to a meta host since keeps no meta tool,
+ *  though it could not be listed. What a save checks a carried server's grants on and pins a wildcard of it from. */
+export function carriedTools(kept: McpPin[string], now: string | undefined): (McpTool & { readonly grantable?: false; readonly reason?: string })[] {
+  return kept.tools.map((tool) => {
+    const meta = metaToolOf(kept.url, tool.name) ?? (now ? metaToolOf(now, tool.name) : undefined);
+    return meta ? { ...tool, grantable: false as const, reason: meta.reason } : tool;
+  });
+}
+
 /** The pin of a revision granted `names`: each MCP tool among them, as its server lists it (the save's listing), and for
  *  a server's wildcard (`mcp:<server>/*`) every tool it lists that a grant can carry (mcpUngrantable: a name outside the
  *  grammar, a meta tool, a header it cannot send, a malformed resource operation are left out), each tool once. Keyed by
  *  server name with no prototype,
  *  as every map of names here is: a server named `constructor` is a server like any other. A tool granted by name that
  *  cannot be pinned (its server not saved, a tool it does not list, one no grant carries), or a wildcard of a server not
- *  saved or listing nothing a grant carries, throws, naming it and why: the save is refused, never kept without it. */
-export function mcpPinOf(names: readonly string[], source: McpServerSource): McpPin {
+ *  saved or listing nothing a grant carries, throws, naming it and why: the save is refused, never kept without it.
+ *  `leaveOut`: what a wildcard leaves out besides, a tool whose input the revision's harness would drop or retype
+ *  (runnable.ts harnessDrops); a tool granted by name is never left out (the save refuses that grant). */
+export function mcpPinOf(names: readonly string[], source: McpServerSource, leaveOut?: (server: string, tool: McpTool) => boolean): McpPin {
   const pin: McpPin = Object.create(null);
   const add = (server: string, saved: NonNullable<ReturnType<McpServerSource["server"]>>, tool: McpTool) => {
     const meter = meterNamed(saved.url, saved.meter ?? saved.toolkit);
@@ -210,7 +222,7 @@ export function mcpPinOf(names: readonly string[], source: McpServerSource): Mcp
     const saved = source.server(parsed.server);
     if (parsed.kind === "mcp-server") {
       if (!saved) throw new Error(`The MCP tools ${name} cannot be pinned: no MCP server ${parsed.server} is saved.`);
-      const carried = saved.tools.filter((tool) => mcpUngrantable(saved.url, tool) === undefined);
+      const carried = saved.tools.filter((tool) => mcpUngrantable(saved.url, tool) === undefined && !leaveOut?.(parsed.server, tool));
       if (!carried.length) throw new Error(`The MCP tools ${name} cannot be pinned: the MCP server ${parsed.server} lists no tool a grant can carry.`);
       for (const tool of carried) add(parsed.server, saved, tool);
       continue;

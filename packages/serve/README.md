@@ -4129,9 +4129,11 @@ here yet; grant it to an agentic agent").
 A whole server is one grant: `mcp:<server>/*` (`"tools": ["mcp:github/*"]`, `features.mcp_client.server_grant`) grants
 every tool the saved server lists that a grant can carry. The save pins them all as it pins a tool granted by name, and
 leaves out a meta tool (one that runs other actions by name), a tool whose `x-mcp-header` cannot be sent and a malformed
-resource operation, rather than refusing the save. A server not saved, `hands`, a server that lists nothing a grant
-carries, or a tool among them the harness would drop or retype is `422`, as for a tool granted by name; a workflow's
-nodes take no wildcard. The definition keeps the one grant; the run offers the pinned tools, each called and gated as
+resource operation, rather than refusing the save. It leaves out too a tool whose input the agent's harness would drop
+or retype (the tool's `grant_problems` for that harness, `features.mcp_client.server_grant_leaves_out_retyped`): that
+tool could not run on that harness, and a grant of it by name is still refused. A run whose pin holds such a tool (pinned
+before its harness refused it) is refused at its start until the agent is saved again. A server not saved, `hands`, or a
+server that lists nothing a grant carries on the agent's harness is `422`; a workflow's nodes take no wildcard. The definition keeps the one grant; the run offers the pinned tools, each called and gated as
 `mcp:<server>/<tool>`, and an edit while the server can't be listed keeps its previous pin of the server.
 
 A known **meta tool**, one that runs other actions by name, is never granted: Composio's `COMPOSIO_MULTI_EXECUTE_TOOL`,
@@ -4190,7 +4192,11 @@ save's `422` says, under a harness id when that harness's own MCP client would d
   reads `input_required` with `pending.kind: "approval"`, the tool, its arguments and its price (or "not metered"),
   until the owner answers `POST /v2/runs/{id}/approvals/{approval_id}` from their password session. Allowed, the run
   sends the call once and resumes with its result; denied, it resumes with the refusal. A restart while a call is
-  parked loses nothing.
+  parked loses nothing. With accounts off (`AGENTRUN_ACCOUNTS=0`, the API-only profile, a hosted server) there is no
+  password session to answer, so an asked call is refused at once instead of parking. A save there warns, on each tool
+  the agent has whose calls would ask (`definition.tools[i]`, or `definition.tool_settings.<tool>` for a tool it gets
+  by default), naming the tool: set it to allow or deny. The agent still saves. Under `approvals: "never"` an ask runs
+  unattended, so nothing is warned.
 - **Pins.** An MCP tool's own key (`mcp:<server>/<tool>`, never the wildcard) may also carry `pin`, 1 to 8 of the
   tool's top-level arguments, each to the one JSON scalar its calls must carry (`null`: the argument left out), or a
   list of 1 to 16 of them, the argument one of the list, compared strictly:
