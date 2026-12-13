@@ -2,7 +2,7 @@ import { PHONE_IN_USE } from "./computer-capacity.js";
 import { attachRoute, paneAttach, proxyAgentAttach } from "./agent-attach.js";
 import { type AttachCli, CODEX_TUI_FLAG, paneHarnessOf, paneIssues, paneModelRevision } from "./attach-clis.js";
 import { prepareProjectSkillEdit } from "./source-sync/skill-edits.js";
-import { sourceSyncOf } from "./source-sync/types.js";
+import { sourceSyncRoutes } from "./routes/source-sync.js";
 import { sourceService, SOURCE_BODY_BYTES } from "./source-sync/service.js";
 import { destinationPreparation, bindSourceTool } from "./source-sync/destination.js";
 import { forgetSourceAuthority } from "./source-sync/store.js";
@@ -25,17 +25,16 @@ import { answerFileContent, type ContentOpener } from "./file-content.js";
 import { forgetSdkCopies, SDK_MAX_OPEN_MS, SdkRuns, sdkOf, sdkRunSecret } from "./sdk/runs.js";
 import { learningModelOf, servedLearningModel, serverLearningModelOf, type ServerLearningModel } from "./learning-model.js";
 import { answerSkill } from './skill-route.js';
-import { RemoteConnectors, verifyRemote, REMOTE_COMPLETION_BODY_BYTES } from './native/remote.js';
+import { RemoteConnectors, REMOTE_COMPLETION_BODY_BYTES } from './native/remote.js';
 import { REMOTE_HISTORY_BODY_BYTES } from './native/history.js';
 import { nativeOf, nativeModelOverrides, nativeExecutionOverrides, NATIVE_MODEL_SETTINGS_UNSUPPORTED, NATIVE_EXECUTION_SETTINGS_UNSUPPORTED, NATIVE_TOOL_BUDGET_UNSUPPORTED, NATIVE_CAP_UNSUPPORTED } from "./native/binding.js";
-import { discoverNative } from "./native/discovery.js";
-import { nativeEnvironment } from "./native/environment.js";
-import { isNativeRuntime, NATIVE_RUNTIME_FACTS } from "./native/runtimes.js";
-import { connectNative, launchNative, updateNative, verifyConnection } from "./native/connection.js";
+import { NATIVE_RUNTIME_FACTS } from "./native/runtimes.js";
+import { launchNative } from "./native/connection.js";
+import { nativeRoutes } from "./routes/native.js";
 // The /v2 API over the agent store in a data directory: the contract agentrun.v2/0, served on loopback with a bearer
 // token.
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
-import { chmod, mkdir, readFile, realpath, rename, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
 import type { AddressInfo } from "node:net";
@@ -46,15 +45,14 @@ import { scrubberCheckLine } from "./scrubber-check.js";
 import { triggersInWorkspace } from "./trigger-scope.js";
 import { FETCH_GROUP_HEADER, FETCH_GROUP_NAME, fetchGroupOf, fetchGroupRefusal } from "./fetch-group.js";
 import { BROWSER_SENDS_HEADER, BROWSER_SENDS_NAME, BROWSER_SENDS_NOTE_HEADER, BROWSER_SENDS_NOTE_NAME, type BrowserSendLimits, browserSendsOf, browserSendsRefusal } from "./browser-sends.js";
-import { inWorkspace, outOfScope, outsideWorkspace, scopedSettings, scopedSlot, slotPath, WORKSPACE, WORKSPACE_HEADER, WORKSPACE_NAME, WORKSPACE_NO_GITHUB, WORKSPACE_TOKENS_ENV, workspaceNow, workspaceTokensFrom } from "./workspace-scope.js";
+import { inWorkspace, outOfScope, outsideWorkspace, scopedSettings, slotPath, WORKSPACE, WORKSPACE_HEADER, WORKSPACE_NAME, WORKSPACE_NO_GITHUB, WORKSPACE_TOKENS_ENV, workspaceNow, workspaceTokensFrom } from "./workspace-scope.js";
 import { mcpRowKey, mcpRowWorkspace, mcpView, requestNames } from "./mcp-workspace.js";
 import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, RUN_KEYS_ENV } from "./env-switch.js";
 import { holdBrowserNoPerson } from "./browser-no-person.js";
-import { budgetProviders, pricesInForce, TOOL_PROVIDERS } from "./prices.js";
+import { budgetProviders, TOOL_PROVIDERS } from "./prices.js";
 import { composioOutsideNamespaceServers, holdApiOnlyMcpOrigins, offApiOnlyMcpOrigins, offApiOnlyMcpServers } from "./mcp-api-only-origins.js";
 import { keysOwed, keysOwedRefusal, runKeysTriggerSkipped, withCarried } from "./run-keys.js";
 import { runLaunchSecrets } from "./routes/run-launch-secrets.js";
-import { capacityOverStore, capacityWindowOf } from "./capacity.js";
 import { carriedFields } from "./answer-json.js";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -64,20 +62,17 @@ import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { homedir, hostname, tmpdir } from "node:os";
-import type { Revision, RunOrigin } from "./agent-rows.js";
+import type { Revision } from "./agent-rows.js";
 import { pinFirst as pinFirstOf } from "./mcp-pin-first.js";
 import { uuidv7 } from "./ids.js";
 import { type AgentEntry, type AgentLearningView, type InTurn, agentRevision, agentRevisions, agentView, commitAgent, createAgent, definitionOf, editOn, etagOf, getAgent, listAgents, makeRevision, ownedElsewhere, pastVersion, refuseExternal, revisionView, type SaveCheck, type SavePrepare, type SaveStamp, setAgentArchived, setCurrentRevision } from "./agents-store.js";
 import { WORKFLOW_ADAPTERS } from "./runner/workflow-adapters.js";
 import type { ListedModels, PricedModels } from "@parcha/agentrun-decisions";
 import { DECISION_ADAPTER, type DecisionOffer, decisionsOf, pageGuardStatus, FAUX_JEV_ENV, FAUX_OPENROUTER_ENV, FAUX_PARALLEL_ENV, fauxFetch } from "./decisions.js";
-import { FAUX_EXA_ENV, FAUX_FIRECRAWL_ENV, FAUX_FIRECRAWL_KEYED_ENV, FAUX_WEB_ENV, fetchOptions, withHeld } from "./web-run.js";
+import { FAUX_EXA_ENV, FAUX_FIRECRAWL_ENV, FAUX_FIRECRAWL_KEYED_ENV, FAUX_WEB_ENV, withHeld } from "./web-run.js";
 import { FAUX_MONID_ENV, MONID_KEY_ENV, monidReads, pinMonid, PRICED_BY_USAGE } from "./monid.js";
 import { FAUX_BROWSER_ENV, grantedTools, NODE_TOOLS, shellTools, toolOf, toolsView } from "./tools.js";
 import { ApiError, type InputIssue, invalid, sentence, unsupported } from "./errors.js";
-import { falModelOptions } from "./fal-catalog.js";
-import { falEstimating, publicMedia } from "./fal-price.js";
-import { FAL_QUOTE_OPERATOR_ONLY, quoteFalJob } from "./fal-quote.js";
 import { ANSWER_BODY_MAX, answerScript, SCRIPT_BACKEND_ONLY, startScript, stopScript } from "./remote-script.js";
 import { opensFiles, unreadFilesWarning } from "./run-manifest.js";
 import { deref, explain } from "./explain.js";
@@ -126,7 +121,7 @@ import { API_KEYS_LIMIT, ApiKeys } from "./api-keys.js";
 import { acceptedTokens, type ApiToken, bearerCheck, tokenProblem } from "./api-token.js";
 import { asCaller, CALLER, CALLER_HEADER, CALLER_NAME, callerNow, keyCaller, tokenCaller } from "./run-caller.js";
 import { answerPage, byConsoleSession, byOwnerSession, ConsoleSessions, consoleEntry, heldSessions, isJson, overHttps, ownerCookie, ownerCookieName, ownOrigin, sessionsAtEveryPort, sendHostRefused, sendMoved, sendMovedPage, signedIn } from "./page.js";
-import { hostFix, hostName, isLoopbackName, loopbackNames, movedFix } from "./host-check.js";
+import { hostFix, hostName, loopbackNames, movedFix } from "./host-check.js";
 import { movedAddress, publicAddressChanged, readPublicAddress } from "./public-address.js";
 import { computerViewerLink, familyReaches, type LiveFamily, type LiveHandover, liveViewerById, liveViewerFor, liveViewerLink, OpenViewers, proxyLiveUpgrade, serveViewerFile, viewerAnswers } from "./browser-live.js";
 import { browserHandBack, handBackTarget } from "./browser-commands.js";
@@ -145,6 +140,7 @@ import { agentReadRoutes } from "./routes/agents.js";
 import { learningReadRoutes } from "./routes/learning-reads.js";
 import { workflowValidation } from "./routes/workflow-validation.js";
 import { runCommandRoutes } from "./routes/run-commands.js";
+import { serverReadRoutes } from "./routes/server-reads.js";
 import { runListRoutes } from "./routes/run-list.js";
 import { type ReadSources, runReadRoutes } from "./routes/run-read.js";
 import { templateCatalogRoutes } from "./routes/template-catalog.js";
@@ -153,7 +149,7 @@ import { uploadRoutes } from "./routes/uploads.js";
 import { usageRoute } from "./routes/usage.js";
 import { harnessBehind, keepPresence, messageFieldsKnown, offersRunnersRun, type Presence, refusedEnd, refuseRunToolDeniesWhileEarlierRunner, runnersRefused, runToolDeniesKnown } from "./runner/presence.js";
 import { openRoundsOf } from "./learning-rounds.js";
-import { approve, archiveRun, cancel, idempotencyMismatch, message, MESSAGE_MODES, type MessageMode, modeNotExpected, modeOf, takesAs, prepareLaunch, raiseBudgets, raiseCap, RUN_ID_RESERVATION_STALE_MS, runExists, type StartDeps, type StartedRun, type StartOptions, startRun } from "./runs-over-store.js";
+import { approve, archiveRun, cancel, idempotencyMismatch, message, MESSAGE_MODES, type MessageMode, modeNotExpected, modeOf, takesAs, prepareLaunch, raiseBudgets, raiseCap, runExists, type StartDeps, type StartedRun, type StartOptions, startRun } from "./runs-over-store.js";
 import { capOfBody, ceilingIssues, type KnownProviders, limitsBody, limitsIssues } from "./run-limits.js";
 import { warnSchemaUnread } from "./store-schema-warning.js";
 import { factsOverStore, lookingBackEnd, momentOverStore, summaryOverStore, timelineOverStore, type ViewDeps, viewOverStore, withheldOverStore } from "./store-view.js";
@@ -168,6 +164,7 @@ import { type ServedTimelineDeps, servedTimelineRows } from "./run-timeline-serv
 import { servedRunTrace } from "./run-trace.js";
 import { keptRunUsage, purgedRunUsage, servedRunUsage } from "./run-usage.js";
 import { KeptAnswers } from "./kept-answers.js";
+import { createIdempotency, type Kept, replayed } from "./idempotency.js";
 import { servedRunDiff, servedRunLearning } from "./run-learning-served.js";
 import { agentPointers, cutHanded, handedSecretValues, launchOf, launchValuesOf, WITHHELD_LEARNING, WITHHELD_MESSAGE } from "./handed-values.js";
 import { listRollouts, runRollouts } from "./rollouts.js";
@@ -188,8 +185,6 @@ import { runDeniedWords, runToolSettingsIssues } from "./run-tool-settings.js";
 import { listRuns as listRunsOverStore, readRun as readRunOverStore, runOfOrigin as runOfOriginOverStore } from "./store-reads/runs.js";
 import { runEntries } from "./store-reads/journal.js";
 import { metersOverStore, spendOverStore } from "./store-reads/cap.js";
-import { stats as statsOverStore } from "./store-reads/stats.js";
-import { analytics as analyticsOverStore } from "./store-reads/analytics.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { type AgenticBody, type AgentRow, LearningRecordRefused, type McpCredentialMark, type MonidPinBody, type NewRevision, openStore, type RevisionPlace, type RevisionRow, RUNNER_STALE_MS, type RunRow, type Store, StoreLaunchMissing, StoreOwned, storeTarget, type TemplatePackage, type WorkflowBody } from "./store/index.js";
 import { agentDeleting, answerOf, clientGone, logged, purgedAgent } from "./agents.js";
@@ -228,12 +223,10 @@ import { recordDataRoot } from "./runner/disk-free.js";
 import { recordRunEnv, runFacingNames, STORE_URL_ENV } from "./runner/runner-check.js";
 import { DRAIN_TIMEOUT } from "./runner/beside.js";
 import { runnerName } from "./runner/runner.js";
-import { analyticsFilter, analyticsView, statsView } from "./stats.js";
-import { loggedReads, within, WRAPPED_WAIT_MS, wrappedView } from "./wrapped.js";
-import { unifiedUsage } from "./unified-usage.js";
+import { loggedReads } from "./wrapped.js";
 import { agentLoopOverStore } from "./store-reads/loop.js";
 import { printable } from "./learn/index.js";
-import { agentCostOverStore, learningCountsOverStore, runLearningEnd } from "./store-reads/learning.js";
+import { agentCostOverStore, runLearningEnd } from "./store-reads/learning.js";
 import { RUN_PATHS } from "./learning-cost.js";
 import { keyOf, SEAL_KEY_ENV, TOOL_FIELDS } from "./tool-keys.js";
 import { toolKeysOverStore } from "./tool-keys-store.js";
@@ -281,7 +274,7 @@ import { LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_URL_ENV, type LaunchHook } from "./
 import { emailHookTools } from "./email-hook.js";
 import { PAYLOAD_KEPT_BYTES } from "./trigger-adapter.js";
 import { NOT_GRANTED, checkWorkflowPackage, choiceUnrunnable, COMPOSIO_TRIGGER_FIX, composioTriggerSkipped, feedTriggerEmpty, githubTriggerUnconnected, githubTriggerWords, type Package, packageDetail, packageModel, packageTiers, pickComputer, readPackages, notSetUpYet, type ShellHere, TEMPLATES_DIR, TemplateRegistry, type TemplatesDeps } from "./templates.js";
-import { type ReconcileTriggers, templatePreparation } from "./template-prepare.js";
+import { templatePreparation } from "./template-prepare.js";
 import { applyImported, deleteTemplate, dropRemovedUploads, importTemplate, loadImported, type TemplateImportDeps, UPLOAD_PREFIX } from "./template-import.js";
 import { Marketplace, marketplaceUrlOf } from "./marketplace.js";
 import { GITHUB_HOSTS, IMPORT_LIMITS } from "./template-source.js";
@@ -801,13 +794,6 @@ async function tokenIn(file: string): Promise<{ token: string; made: boolean }> 
 }
 
 
-const sha256Hex = (text: string) => createHash("sha256").update(text).digest("hex");
-/** The header that makes a run create a read of what its Idempotency-Key holds (replayonly/1), as its words name it, and
- *  lower case, as Node keeps request headers. */
-const REPLAY_ONLY_NAME = "AgentRun-Replay-Only";
-const REPLAY_ONLY_HEADER = "agentrun-replay-only";
-/** The settings rows that mark a run create at work under a key (keyAtWork): `<prefix><origin>.<request>`. */
-const KEY_AT_WORK = "idempotency.at_work.";
 const SESSION_S = SESSION_MS / 1000;
 
 /** A route: `name` is its operationId in the OpenAPI document (openapi.ts); `capability`, when this server turns it off;
@@ -3293,26 +3279,20 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // engine), and says how many alone.
   const fingerprintKey = createHmac("sha256", sealKey).update("agentrun-serve idempotency fingerprint").digest();
   const fingerprintOf = (text: string) => createHmac("sha256", fingerprintKey).update(text).digest("hex");
-  type Kept = { fingerprint: string; at: number; answer?: { status: number; body: unknown; headers: Record<string, string> } };
-  /** A kept answer as its replay sends it, by the route its key was used on: a trigger create's (POST /triggers) with its
-   *  source as a read answers it now (shownTrigger); every other route's as it was, a run's input above all. */
-  const replayed = (path: string, body: unknown): unknown => (path === "/triggers" ? shownTrigger(body) : body);
   const keptFile = join(data, IDEMPOTENCY_FILE);
   const kept = JSON.parse(await readFile(keptFile, "utf8").catch(() => "null")) as { entries?: [string, Kept][] } | null;
   const idempotency = new Map<string, Kept>((kept?.entries ?? []).filter(([, v]) => v?.answer && Date.now() - v.at <= IDEMPOTENCY_TTL_S * 1000));
   /** How many entries the file held that the start did not keep (expired, or never answered): the file is written again
    *  without them at the start, so no body an older server kept stays on disk past it. */
   const keptDropped = (kept?.entries?.length ?? 0) - idempotency.size;
-  // A failed save rejects only its own caller: the next save starts from a settled chain and writes every kept key.
-  let saving: Promise<void> = Promise.resolve();
-  const keep = () =>
-    (saving = saving
-      .catch(() => undefined)
-      .then(async () => {
-        const entries = [...idempotency].filter(([, v]) => v.answer);
-        await writeFile(`${keptFile}.partial`, JSON.stringify({ version: 1, entries }), { mode: 0o600 });
-        await rename(`${keptFile}.partial`, keptFile);
-      }));
+  const { keep, forgetKept, idempotent, keyedCreate } = createIdempotency({
+    idempotency, keptFile, fingerprintOf, settings: store.settings,
+    beforeKeep: (path, answer) => options.beforeKeep?.(path, answer),
+    keyAtWorkAt: (step, mark) => options.keyAtWorkAt?.(step, mark),
+    linkOrigin: (req) => linkOrigin(req),
+    runOfOrigin: (origin) => agents.request(() => agents.store.runOfOrigin(origin)),
+    readRun: (runId, req) => viewOverStore(store, runId, viewDepsFor(linkOrigin(req))),
+  });
   const host = options.host ?? DEFAULT_HOST;
   // Open setup (no code) only where no one else reaches the port: a loopback listener (boundLoopback: a name only when
   // every address it resolves to is loopback). Bound to any other address (0.0.0.0 in the image, a LAN address, a name
@@ -3916,30 +3896,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       .then((done) => (done ? log?.(logLine("agent_computer", { agent: agentId, ...("deleted" in done ? { deleted: done.deleted } : { failed: done.failed, level: "error" }) })) : undefined))
       .catch((error: unknown) => log?.(logLine("agent_computer", { agent: agentId, failed: error instanceof Error ? error.message : String(error), level: "error" })));
   };
-  /** The runs and agents a delete forgot the kept answers of (forgetKept), as "run:<id>" or "agent:<id>", with when: kept
-   *  as long as a request under a key could still be at work (IDEMPOTENCY_TTL_S). */
-  const forgotten = new Map<string, number>();
-  /** Whether a kept answer, by its request's path and its body, names run or agent `id`. */
-  const namesForgotten = (kind: "run" | "agent", id: string, path: string, body: unknown): boolean =>
-    path.startsWith(`/${kind}s/${id}/`) || (isObject(body) && body[kind === "run" ? "run_id" : "agent_id"] === id);
-  /** Whether an answer, by its request's path and its body, names a run or an agent a delete forgot. */
-  const keptForgotten = (path: string, body: unknown): boolean => {
-    const named = /^\/(runs|agents)\/([^/]+)\//.exec(path);
-    if (named && forgotten.has(`${named[1] === "runs" ? "run" : "agent"}:${named[2]}`)) return true;
-    if (!isObject(body)) return false;
-    return (typeof body.run_id === "string" && forgotten.has(`run:${body.run_id}`)) || (typeof body.agent_id === "string" && forgotten.has(`agent:${body.agent_id}`));
-  };
-  /** The answers kept under idempotency keys (the in-memory map and its file) that name run or agent `id`, by the request's
-   *  path and the answer's body, dropped and the file written again: a deleted agent's and its runs' (agent-delete.ts). The
-   *  file is written every time, dropped or not: a save that failed before left the file holding answers memory no longer has,
-   *  so a retry that found nothing to drop still writes it (a restart in between reads them from the file again). A
-   *  failed write throws, and the delete stops before the rows that name them go. The run or agent is noted as forgotten
-   *  first (`forgotten`): a request under a key still at work when this passed keeps no answer naming it (idempotent). */
-  const forgetKept = async (kind: "run" | "agent", id: string): Promise<void> => {
-    forgotten.set(`${kind}:${id}`, Date.now());
-    for (const [slot, one] of idempotency) if (namesForgotten(kind, id, slotPath(slot), one.answer?.body)) idempotency.delete(slot);
-    await keep();
-  };
   const deleteInTurn = oneAtATime(options.deleteTurnQueued);
   /** `work`, a write to agent `id`'s home or learning (files a delete removes with the agent's folders, settings it leaves
    *  to deleteLearning, answers kept under its path), done in the agent's delete turn, the agent read there: a write sent
@@ -4138,148 +4094,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   };
 
   const mismatch = idempotencyMismatch;
-  /** Replays the first answer to a create with the same key and body; another body is a mismatch. `work` gets the key's
-   *  origin (its slot and the body, hashed) for a create the agent store records with the run it starts. */
-  /** A kept answer, replayed to `req`: its console page (a run's or an agent's console_url) at the address this request
-   *  reached (linkOrigin), not the first request's. */
-  const pageFor = (req: IncomingMessage, body: unknown): unknown => {
-    if (!isObject(body) || typeof body.console_url !== "string") return body;
-    const at = body.console_url.indexOf("/#/");
-    return at < 0 ? body : { ...body, console_url: `${linkOrigin(req)}${body.console_url.slice(at)}` };
-  };
-  /** The kept answers and forgotten names older than IDEMPOTENCY_TTL_S, dropped. */
-  const sweepKept = (now: number): void => {
-    for (const [k, v] of idempotency) if (now - v.at > IDEMPOTENCY_TTL_S * 1000) idempotency.delete(k);
-    for (const [k, at] of forgotten) if (now - at > IDEMPOTENCY_TTL_S * 1000) forgotten.delete(k);
-  };
-  /** A request's Idempotency-Key, undefined when it sends none; one that is not 1 to 255 characters is 400. */
-  const keyOf = (req: IncomingMessage): string | undefined => {
-    const key = req.headers["idempotency-key"];
-    if (key === undefined) return undefined;
-    if (typeof key !== "string" || key.length < 1 || key.length > 255) throw new ApiError("bad_request", "Idempotency-Key is 1 to 255 characters");
-    return key;
-  };
-  async function idempotent(req: IncomingMessage, path: string, body: Json, work: (origin?: RunOrigin) => Promise<{ status: number; body: unknown; headers?: Record<string, string> }>) {
-    const key = keyOf(req);
-    if (key === undefined) return work();
-    // A scoped request's keys are its workspace's alone (workspace-scope.ts): another's key never replays here.
-    const slot = scopedSlot(`${path}\n${key}`);
-    const text = stable(body);
-    const fingerprint = fingerprintOf(text);
-    const now = Date.now();
-    sweepKept(now);
-    const known = idempotency.get(slot);
-    if (known) {
-      if (known.fingerprint !== fingerprint) throw mismatch();
-      if (!known.answer) throw new ApiError("idempotency_in_progress", "the first request with this Idempotency-Key is still in flight", { retry_after_ms: 500 });
-      return { ...known.answer, body: pageFor(req, known.answer.body), headers: { ...known.answer.headers, "idempotent-replayed": "true" } };
-    }
-    idempotency.set(slot, { fingerprint, at: now });
-    let answer: { status: number; body: unknown; headers?: Record<string, string> };
-    try {
-      // The run's origin keeps the SHA-256 it always has: a run the store made under a key before this start compares to it.
-      answer = await work({ key: originOf(slot), fingerprint: sha256Hex(text) });
-    } catch (error) {
-      idempotency.delete(slot);
-      throw error;
-    }
-    await options.beforeKeep?.(path, answer.body);
-    // A DELETE /agents/{id} that forgot the run or agent this answer names while the work was in flight (forgetKept): the
-    // key keeps no answer, so it never replays a deleted run, even after a restart. The request's own answer is given.
-    // Read and dropped with no wait in between, so no sweep comes between them.
-    if (keptForgotten(path, answer.body)) {
-      idempotency.delete(slot);
-      return answer;
-    }
-    // The work happened, so the key keeps its answer in memory even when the file write fails: a retry replays it
-    // instead of doing the work twice. Only a restart before the next good save loses it, and a run's create not even
-    // then: the store keeps its run under the key's origin.
-    idempotency.set(slot, { fingerprint, at: now, answer: { status: answer.status, body: replayed(path, answer.body), headers: answer.headers ?? {} } });
-    await keep().catch((error: Error) => void process.stderr.write(`agentrun-serve: idempotency save: ${error.message}\n`));
-    return answer;
-  }
-
-  /** A run create's key as the store records it with the run it starts (its origin): the key's slot, hashed. */
-  const originOf = (slot: string): string => `idk_${sha256Hex(slot).slice(0, 32)}`;
-  /** `work`, a run create (POST /runs, POST /agents/{agent_id}/runs) sent under an Idempotency-Key, marked as at work in the
-   *  store from before its body is read until it answers: one settings row per request, under its key's origin. A
-   *  replay-only read (replayOnly) on any server on the store answers 409 idempotency_in_progress while one is there,
-   *  through the version's save and the run's insert, which a create does before the key's kept answer exists. A request
-   *  with no key, or a key idempotent() refuses, is not marked.
-   *  The mark never decides the create: a write the store refuses is logged and the create goes on unmarked, started once
-   *  as it would be marked (a read on another server finds no mark then, and answers 404 until the run is in the store);
-   *  a removal the store refuses is logged and the create answers as it would have. The removal is tried on every exit,
-   *  a create that throws included; a mark it could not remove is stale RUN_ID_RESERVATION_STALE_MS after it was written,
-   *  so a read answers 409 for it no longer than that, and none at all once the key's run is in the store. */
-  async function keyAtWork<T>(req: IncomingMessage, path: string, work: () => Promise<T>): Promise<T> {
-    let key: string | undefined;
-    try {
-      key = keyOf(req);
-    } catch {
-      return work();
-    }
-    if (key === undefined) return work();
-    const mark = `${KEY_AT_WORK}${originOf(scopedSlot(`${path}\n${key}`))}.${randomUUID()}`;
-    const at = { at: Date.now() };
-    const said = (step: string) => (error: unknown) => void process.stderr.write(`agentrun-serve: idempotency at-work ${step}: ${error instanceof Error ? error.message : String(error)}\n`);
-    await (async () => {
-      await options.keyAtWorkAt?.("mark", mark);
-      await store.settings.put(mark, at);
-    })().catch(said("mark"));
-    try {
-      await options.keyAtWorkAt?.("work", mark);
-      return await work();
-    } finally {
-      // Tried even when the write failed: a write the store made before it failed to answer is removed all the same.
-      await (async () => {
-        await options.keyAtWorkAt?.("unmark", mark);
-        await store.settings.removeIf(mark, at);
-      })().catch(said("unmark"));
-    }
-  }
-  /** A run create sent with `AgentRun-Replay-Only: true` (replayonly/1): the answer its Idempotency-Key holds at `path`,
-   *  read, never made. Its body is not read, and nothing is checked, saved, held or started: no agent, revision, run,
-   *  computer or folder. It answers what a retry under the key with the first body would get, as the key holds it now:
-   *   - the kept answer, marked replayed, with `input` null (the read holds no body to give it back to, inputAsSent);
-   *   - else the run the store started under the key (its origin), as it reads now, 202 and marked replayed, `input` null:
-   *     a key starts one run at most, so a create still at work under it can only answer that run;
-   *   - else, while a create under the key is at work on any server on the store (keyAtWork) or in this one's map,
-   *     409 idempotency_in_progress, retryable;
-   *   - else 404 not_found: no run was started under the key.
-   *  The body is the run's read (GET /runs/{run_id}): it holds none of the launch secrets its create was handed (mcp_auth,
-   *  model_key, keys: sealed with its launch, handedLaunchSecrets), and its words are cut of their values.
-   *  The key's slot is the create's own (the route's path, the request's workspace), and so is its origin, the slot hashed:
-   *  a key sent in another workspace or to the other create route holds no kept answer and no run here. A mark older than RUN_ID_RESERVATION_STALE_MS is one a server left
-   *  when it went down mid-create: it holds nothing, and the read removes it. */
-  async function replayOnly(req: IncomingMessage, path: string): Promise<{ status: number; body: unknown; headers: Record<string, string> }> {
-    if (req.headers[REPLAY_ONLY_HEADER] !== "true") throw new ApiError("bad_request", `${REPLAY_ONLY_NAME} is "true" or absent`);
-    const key = keyOf(req);
-    if (key === undefined) throw new ApiError("bad_request", `${REPLAY_ONLY_NAME} reads the answer kept under an Idempotency-Key: send the create's key`);
-    const slot = scopedSlot(`${path}\n${key}`);
-    const now = Date.now();
-    sweepKept(now);
-    const known = idempotency.get(slot);
-    const read = (body: unknown): unknown => (isObject(body) ? { ...body, input: null } : body);
-    if (known?.answer) return { status: known.answer.status, body: read(pageFor(req, known.answer.body)), headers: { ...known.answer.headers, "idempotent-replayed": "true" } };
-    const origin = originOf(slot);
-    // Read before the run: a create that ends between the two reads has its run in the store by then.
-    const marks = await store.settings.all({ prefix: `${KEY_AT_WORK}${origin}.` });
-    const stale = marks.filter((row) => !(isObject(row.value) && typeof row.value.at === "number" && now - row.value.at <= RUN_ID_RESERVATION_STALE_MS));
-    await Promise.all(stale.map((row) => store.settings.removeIf(row.key, row.value).catch(() => false)));
-    const first = await agents.request(() => agents.store.runOfOrigin(origin));
-    const view = first && (await viewOverStore(store, first.runId, viewDepsFor(linkOrigin(req))));
-    if (first && view) return { status: 202, body: read(view), headers: { location: `/v2/runs/${first.runId}`, "idempotent-replayed": "true" } };
-    if (known || marks.length > stale.length) throw new ApiError("idempotency_in_progress", "the first request with this Idempotency-Key is still in flight", { retry_after_ms: 500 });
-    throw new ApiError("not_found", "no run was started under this Idempotency-Key");
-  }
-
-  /** POST /agents/{agent_id}/runs and POST /runs: with `AgentRun-Replay-Only` a read of what its Idempotency-Key holds
-   *  (replayOnly), else the run's start, marked at work under its key while it runs (keyAtWork). */
-  async function keyedCreate<T>(req: IncomingMessage, path: string, start: () => Promise<T>) {
-    if (req.headers[REPLAY_ONLY_HEADER] !== undefined) return replayOnly(req, path);
-    return keyAtWork(req, path, start);
-  }
-
   // ---- runs -----------------------------------------------------------------------------------------------------------
 
   /** Why a run of the agent's current revision started now with no overrides would be refused (409 agent_not_runnable),
@@ -4753,62 +4567,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     unpinned.map(({ tool, parameters: named }) => ({ field: `pins.${tool}`, reason: NOT_SET_UP, message: `${tool}'s arguments are fixed by ${named.map((one) => `the ${one} parameter`).join(" and ")}, which was not given, so the agent was made with ${tool} set to deny: it can't call it at all. Apply again with ${named.join(" and ")} set to let it.` }));
   const twinsOf = async (onto: unknown, pkgId: string, digest: string): Promise<string[]> =>
     onto ? [] : (await agents.list()).filter((one) => one.template?.id === pkgId && one.template.parameters_digest === digest).map((one) => one.agent.id);
-  const reconcileTriggers: ReconcileTriggers = ({ pkg, made, had, emptyFeeds, hostless, unmade }) => {
-    // The package's triggers by name, as this apply makes them (a feed it left empty is not made, so not listed either,
-    // except one an API-only server does not make, which leaves each the agent has: hostless above).
-    const listed = new Set(made.triggers.flatMap((trigger, i) => (emptyFeeds.has(i) && !hostless.has(i) ? [] : [String(trigger.name).trim()])));
-    // The triggers to remove: each of the agent's that an apply of this package marked as its own (TriggerRow.templateId)
-    // and whose name the package no longer lists. A trigger the owner made, one a PATCH moved here from another agent (or
-    // away and back), and one made before the mark was kept carry none, and are left. One whose removal fails keeps its
-    // mark, so the next update removes it.
-    const removing = had.filter((row) => row.templateId === pkg.id && !listed.has(row.name));
-    const hadByName = new Map(had.map((row) => [row.name, row]));
-    const priorTrigger = (i: number, trigger: Json) => unmade(i) ? undefined : hadByName.get(String(trigger.name).trim());
-    // A Composio trigger the update keeps by name whose fixed part is unchanged (its server, event and config, each sealed
-    // value the package sends again, filled in from a parameter in the clear, the same as the one sealed:
-    // ComposioTriggers.resent) is changed in place, its sealed values left out of the PATCH so it keeps them sealed. One
-    // whose fixed part changed (another key too) is made again, as one of another kind is (below): its instance on
-    // Composio was made from that part. Read before the revision is written; neither holds a sealed value.
-    const resent = new Map<number, Source>();
-    const remade = new Set<number>();
-    // Whether a webhook source's secret is its sender's to give (Stream's), never made here.
-    const givesSecret = (source: unknown) => Boolean(givenSecret(source));
-    for (const [i, trigger] of made.triggers.entries()) {
-      const was = priorTrigger(i, trigger);
-      // A webhook whose secret moves between one made here and one its sender gives (standard or github to stream, or
-      // back): no PATCH moves it (triggers.ts), so it is made again, as a trigger of another kind is.
-      if (was && isObject(trigger.source) && trigger.source.kind === "webhook" && isObject(was.source) && was.source.kind === "webhook") {
-        if (givesSecret(trigger.source) !== givesSecret(was.source)) remade.add(i);
-        continue;
-      }
-      if (!was || !isObject(trigger.source) || trigger.source.kind !== "composio" || !isObject(was.source) || was.source.kind !== "composio") continue;
-      try {
-        resent.set(i, composioTriggers.resent(was.source as Source, was.id, trigger.source as Source));
-      } catch (error) {
-        if (!(error instanceof ApiError && error.code === "input_invalid")) throw error;
-        remade.add(i);
-      }
-    }
-    // A trigger the agent has by a package trigger's name is the package's to keep by its mark (TriggerRow.templateId).
-    // Marked with this package, it is changed in place, or made again when its kind or its Composio fixed part changed.
-    // Unmarked (the owner's, or made by an apply before the mark was kept: the two can't be told apart), it is adopted only
-    // by a change in place, and marked then. Marked with another package, it is not this one's. One this package would
-    // have to make again without being its own, or another package's, refuses the apply with nothing written (409 under
-    // triggers.<i>): the owner renames or deletes it, then applies again.
-    const notOurs: InputIssue[] = made.triggers.flatMap((trigger, i) => {
-      const was = priorTrigger(i, trigger);
-      if (!was || was.templateId === pkg.id) return [];
-      const kind = isObject(trigger.source) ? String(trigger.source.kind) : "";
-      const wasKind = isObject(was.source) ? String(was.source.kind) : "";
-      if (was.templateId === null && kind === wasKind && !remade.has(i)) return [];
-      const why = was.templateId !== null
-        ? `is another template package's (${was.templateId}), not the ${pkg.name} template's`
-        : `is not the ${pkg.name} template's, and keeping it would mean removing it and making it again: ${kind === wasKind ? (kind === "webhook" ? "its secret would move between one this server makes and one its sender gives" : "its Composio server, event or config differs from the package's") : `it is a ${wasKind} trigger, and the package's is a ${kind} one`}`;
-      return [{ field: `triggers.${i}.name`, reason: "not_allowed", message: `The agent's trigger ${was.name} ${why}. Nothing was changed: rename or delete that trigger, then apply the template again.` }];
-    });
-    if (notOurs.length) throw new ApiError("name_taken", notOurs.length === 1 ? notOurs[0]!.message : `${notOurs.length} of the agent's triggers have the names of the ${pkg.name} template's and are not its own. Nothing was changed: rename or delete each, then apply the template again.`, { fields: notOurs });
-    return { removing, hadByName, resent, remade };
-  };
   const prepareApply = templatePreparation({
     needAgent, triggersOf: (id) => store.triggers.list(id), agentWorkspace: (id) => store.agents.workspace(id),
     loginNow, refuseHarness, packageHarness, hasKey: (name) => Boolean(secret(name, storedKeys)),
@@ -4825,7 +4583,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       get triggerClock() { return options.triggerClock; },
     },
     hasLaunchHook: () => options.launchHook !== undefined,
-    runKeysTriggerSkipped, MAX_BODY, reconcileTriggers,
+    runKeysTriggerSkipped, MAX_BODY,
+    // A webhook's secret may be its sender's to give (Stream's), never made here.
+    givesSecret: (source) => Boolean(givenSecret(source)),
+    resentSource: (was, id, given) => composioTriggers.resent(was, id, given),
     digestOf: (parameters) => parametersDigest(sealKey, stable(parameters)),
   });
 
@@ -5118,6 +4879,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     readView: (req, id) => viewOverStore(store, id, runReadDepsFor(linkOrigin(req))),
   });
 
+  const nativeOwner = nativeRoutes({
+    store, bodyOf, send, needAgent, linkOrigin, agentExtra, servesOthers: () => servesOthers,
+    mayCapture: () => localSources.mayCapture(), grantLocal: (id, consent) => localSources.grant(id, consent),
+    grantSync: (id) => sources.sync.grant(id), revokeLocal: (id) => localSources.revoke(id), sweepLocalSources,
+  });
   const files = fileRoutes({
     data, store, runReadsDeps, homeWrites, ownedReadAt, needRun, needAgent, agentWrite, bytesOf, send,
   });
@@ -5131,8 +4897,22 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     updateDefinition, editToolsUnnamed, becameAgentic, agentWorkspace: (id) => store.agents.workspace(id),
     saveWarnings, triggerUnavailable, twinsOf, unpinnedWarnings, linkOrigin, send,
   });
+  const serverReads = serverReadRoutes({
+    store, send, bodyOf, byHost, readWrapped, wrappedWaitMs: () => options.wrappedWaitMs,
+    ownershipIssues: () => whyNotOwnersServer(options, data, options.apiOnly === true || options.harnessSignIn === true ? 0 : apiKeys.count),
+    runningViews: () => {
+      const vd = viewDepsFor(ownOriginOf());
+      return (id) => viewOverStore(store, id, vd);
+    },
+  });
   const usage = usageRoute({ store, ctx, agents });
   const uploadFiles = uploadRoutes({ uploadsHere, bodyOf, idempotent, send, log, limitOf, cursorOf, nextCursor });
+  const sourceRoutes = sourceSyncRoutes({
+    sources, bodyOf, needAgent, agentWrite, agentExtra, linkOrigin, send,
+    reconcileProjectCheckpoints: (id) => reconcileProjectCheckpoints(store, id),
+    acknowledgeProjects: (id, receipts) => acknowledgeProjects(store, id, receipts),
+    bindSourceTool: (id, requirement, server) => bindSourceTool(store, id, requirement, server),
+  });
 
   // ---- the owner ------------------------------------------------------------------------------------------------------
 
@@ -5782,85 +5562,35 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         if (!Number.isInteger(days) || days < 1 || days > 31) throw new ApiError("input_invalid", "Choose an observation window from 1 to 31 days.");
         return send(res, 200, await new Observations(store, Date.now, new ObservationLearning(store, new CliLearningConnections(store, sdkSecret), learning !== "off")).snapshot(days, url.searchParams.get("session_id") ?? undefined));
       }
-      case "getSourceSync": return send(res, 200, await sources.status(id));
-      case "reviewSourceProject": {
-        const body = await bodyOf(req), entry = await needAgent(id);
-        if (!sourceSyncOf(entry.revision?.body)) throw new ApiError("input_invalid", "This agent has no moved project to review.");
-        if (Object.keys(body).length !== 1 || !Object.hasOwn(body, "receipts")) throw new ApiError("input_invalid", "Choose the unresolved run receipts you reviewed.");
-        await reconcileProjectCheckpoints(store, id);
-        await acknowledgeProjects(store, id, body.receipts);
-        return send(res, 200, await sources.status(id));
-      }
-      case "setSourceSync": {
-        const body = await bodyOf(req);
-        if (Object.keys(body).length !== 1 || typeof body.enabled !== "boolean") throw new ApiError("input_invalid", "Set enabled to true or false.");
-        await sources.sync.setEnabled(id, body.enabled);
-        return send(res, 200, await sources.status(id));
-      }
-      case "moveSourceAgent": {
-        const body = await bodyOf(req);
-        if (Object.keys(body).length) throw new ApiError("input_invalid", "Move takes an empty object and uses the latest complete synchronized setup.");
-        try {
-          const entry = await agentWrite(id, () => sources.sync.move(id));
-          return send(res, 200, { agent: agentView(entry, linkOrigin(req), await agentExtra(entry)), source: await sources.status(id) });
-        } catch (error) {
-          if (error instanceof SourcePreparationError || error instanceof SnapshotError) throw new ApiError("agent_not_runnable", error.message);
-          throw error;
-        }
-      }
-      case "resolveSourceSync": {
-        const body = await bodyOf(req);
-        if (Object.keys(body).some(key => !(BODY_FIELDS.resolveSourceSync as readonly string[]).includes(key)) || typeof body.revision !== "string" || typeof body.snapshot !== "string") throw new ApiError("input_invalid", "Choose the source snapshot and current agent revision you reviewed.");
-        try {
-          const entry = await agentWrite(id, () => sources.sync.useSource(id, { revision: body.revision as string, snapshot: body.snapshot as string }));
-          return send(res, 200, { agent: agentView(entry, linkOrigin(req), await agentExtra(entry)), source: await sources.status(id) });
-        } catch (error) {
-          if (error instanceof SourcePreparationError || error instanceof SnapshotError) throw new ApiError("agent_not_runnable", error.message);
-          throw error;
-        }
-      }
-      case "bindSourceTool": {
-        const body = await bodyOf(req), record = await sources.sync.get(id);
-        if (Object.keys(body).some(key => !["tool", "server"].includes(key)) || typeof body.tool !== "string" || typeof body.server !== "string") throw new ApiError("input_invalid", "Choose a source tool and its destination connection.");
-        if (!record?.snapshot) throw new ApiError("agent_not_runnable", "Sync the complete setup before choosing its tool connections.");
-        const snapshot = await sources.sync.options.read(id, record.snapshot), requirement = snapshot.configuration.tools.find(tool => tool.name === body.tool);
-        if (!requirement) throw new ApiError("input_invalid", "Choose a tool required by this source setup.");
-        await bindSourceTool(store, id, requirement, body.server);
-        return send(res, 200, await sources.status(id));
-      }
+      case "getSourceSync":
+        return await sourceRoutes.getSourceSync(res, id);
+      case "reviewSourceProject":
+        return await sourceRoutes.reviewSourceProject(req, res, id);
+      case "setSourceSync":
+        return await sourceRoutes.setSourceSync(req, res, id);
+      case "moveSourceAgent":
+        return await sourceRoutes.moveSourceAgent(req, res, id);
+      case "resolveSourceSync":
+        return await sourceRoutes.resolveSourceSync(req, res, id);
+      case "bindSourceTool":
+        return await sourceRoutes.bindTool(req, res, id);
       case "listRemoteConnectors": return send(res, 200, await new RemoteConnectors(store).list());
       case "enrollRemoteConnector": return send(res, 200, await new RemoteConnectors(store).enroll(await bodyOf(req)));
       case "revokeRemoteConnector": return send(res, 200, await new RemoteConnectors(store).revoke(id));
       case "discoverNative": {
-        const body=await bodyOf(req);
-        if(typeof body.project!=="string" || (body.runtime!==undefined && !isNativeRuntime(body.runtime))) throw new ApiError("input_invalid","Choose the project directory on this source machine and a supported CLI runtime.");
-        return send(res,200,await discoverNative({project:body.project,...(body.runtime?{runtime:body.runtime}:{}),env:nativeEnvironment()}));
+        return await nativeOwner.discover(req, res);
       }
       case "connectNative": {
-        const { source_sync, ...body } = await bodyOf(req);
-        if (source_sync !== undefined) await localSources.mayCapture();
-        const entry=await connectNative(store,body);
-        if (source_sync !== undefined) { await localSources.grant(entry.agent.id, source_sync); await sources.sync.grant(entry.agent.id); void sweepLocalSources(); }
-        return send(res,200,{agent:agentView(entry,linkOrigin(req),await agentExtra(entry)),native:nativeOf(entry.revision?.body)});
+        return await nativeOwner.connect(req, res);
       }
       case "getNative": {
-        const entry=await needAgent(id);
-        const native=nativeOf(entry.revision?.body);
-        return send(res,200,{native:native?.remote?await new RemoteConnectors(store).status(native):native??null});
+        return await nativeOwner.get(res, id);
       }
       case "verifyNative": {
-        const before=await needAgent(id);
-        if(!nativeOf(before.revision?.body)?.remote && servesOthers)throw new ApiError("forbidden","Local native verification must run on the source machine.");
-        const entry=nativeOf(before.revision?.body)?.remote?await verifyRemote(store,before):await verifyConnection(store,before);
-        return send(res,200,{native:nativeOf(entry.revision?.body)});
+        return await nativeOwner.verify(res, id);
       }
       case "disconnectNative": {
-        const entry=await needAgent(id); const native=nativeOf(entry.revision?.body);
-        if(!native)throw new ApiError("not_found","This agent has no native connection.");
-        await localSources.revoke(id);
-        const changed=await updateNative(store,entry,{...native,connected:false});
-        if(native.remote)await new RemoteConnectors(store).disconnectTarget(native);
-        return send(res,200,{native:nativeOf(changed.revision?.body)});
+        return await nativeOwner.disconnect(res, id);
       }
       case "createAgent": {
         return await agentWrites.createAgent(req, res);
@@ -6492,28 +6222,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "getUsage":
         return send(res, 200, await usage(url));
       case "getCapacity":
-        return send(res, 200, await capacityOverStore(store.runners, capacityWindowOf(url)));
+        return await serverReads.getCapacity(res, url);
       case "getWrapped": {
-        // The session files of the machine this server runs on, read for whoever holds a token: only one owner's server on
-        // their own machine answers (whyNotOwnersServer: loopback, no public URL, an owner, one API token and no live API key
-        // made in the console, its own SQLite store). Keys are counted at each ask: they are made and revoked while it runs.
-        // Dormant keys (API-only, --harness-sign-in) open nothing, so they are not callers here. A name an operator allowed (--allow-host) passes the server's Host check for its other routes, but a page
-        // that rebound one to this address must not read the machine's files: here the Host is a loopback name or address.
-        const notOwn = whyNotOwnersServer(options, data, options.apiOnly === true || options.harnessSignIn === true ? 0 : apiKeys.count);
-        if (!isLoopbackName(hostName(req.headers.host))) notOwn.push("was reached at a name that is not this machine's own");
-        if (notOwn.length) throw new ApiError("forbidden", `wrapped reads this machine's own session files, so only one owner's server on their own machine, reached by a loopback name, answers it. This one ${notOwn.join("; ")}.`);
-        const given = url.searchParams.get("year");
-        const year = given === null ? new Date().getFullYear() : Number(given);
-        if (given !== null && !/^[1-9]\d{3}$/.test(given)) throw new ApiError("bad_request", "year is a four-digit year");
-        if (year > new Date().getFullYear()) throw new ApiError("bad_request", "year is this year or an earlier one");
-        // A long home is read on, shared, past the wait: the answer says when to ask again rather than hold the request.
-        // A failed read is kept for its minute (keptReads): each ask in it is this 500, the reason in the server's log.
-        const read = await within(readWrapped(year), options.wrappedWaitMs ?? WRAPPED_WAIT_MS).catch(() => {
-          throw new ApiError("internal", `This machine's session history for ${year} could not be read: the server's log says why. Ask again in a minute to read it again.`);
-        });
-        if (!read) throw new ApiError("unavailable", `This machine's session history for ${year} is still being read: ask again in a few seconds.`, { retry_after_ms: 5_000 });
-        const analytics = await analyticsOverStore(store, { from: new Date(year, 0, 1).toISOString(), to: new Date(year + 1, 0, 1).toISOString() });
-        return send(res, 200, wrappedView(read.wrapped, analytics.bySource.filter((g) => g.source !== "live").map((g) => ({ source: g.source, runs: g.runs })), read.unread, analytics.cache, analytics.secrets));
+        return await serverReads.getWrapped(req, res, url);
       }
       case "getCaller": {
         // caller/1: who opened this request, from the credential the gate above took, on every request and kept nowhere.
@@ -6545,40 +6256,15 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         return void res.writeHead(204, { "cache-control": "no-store" }).end();
       }
       case "getStats": {
-        const filter = analyticsFilter(url);
-        // The store's counts and cost sums (store-reads/stats), the runs' metrics summed (store-reads/analytics), and the
-        // runs over the store for the learning counts. No in-process pending set and no held Runs: the runner writes a
-        // run's end to the store before it lets it go.
-        const [s, a, tokens] = await Promise.all([statsOverStore(store), analyticsOverStore(store, { ...filter }), unifiedUsage(store, filter)]);
-        // Each running row's status over the store (viewOverStore), for the active/needs_input/unknown buckets.
-        const vd = viewDepsFor(ownOriginOf());
-        const runningStatus = new Map<string, Status>();
-        await Promise.all(s.running.map(async (id) => { const v = await viewOverStore(store, id, vd); if (v?.status) runningStatus.set(id, v.status as Status); }));
-        // How the runs that tried to learn fared, over the store (learning-1's learningCountsOverStore): the same figures the
-        // ledger gave, run for run; no held run's learning from memory.
-        const learning = await learningCountsOverStore(store, filter);
-        return send(res, 200, { ...statsView(s, (id) => runningStatus.get(id)), analytics: { ...analyticsView(a, filter), usage: tokens }, learning });
+        return await serverReads.getStats(res, url);
       }
       case "getPrices":
-        // Read at each request from this process's settings, where the runner beside it reads them too.
-        return send(res, 200, pricesInForce(process.env));
+        return serverReads.getPrices(res);
       case "listFalModels": {
-        // The priced models alone (fal-catalog.ts), read at each request from this process's settings: the operator's
-        // price list on the gateway, or fal's public catalog (no key read or sent) on the server's own fal key. Stores nothing.
-        const controller = new AbortController();
-        req.once("close", () => controller.abort());
-        return send(res, 200, await falModelOptions(url.searchParams, process.env, { signal: controller.signal }), { "cache-control": "no-store" });
+        return await serverReads.listFalModels(req, res, url);
       }
       case "quoteFalJob": {
-        // The operator's alone (fal-quote.ts): its own token, for no person. A workspace's request never reaches here
-        // (WORKSPACE_ROUTES leaves it out: 403 not_scoped). Pure: no fal key read or sent, nothing stored.
-        if (!byHost(req)) throw new ApiError("forbidden", FAL_QUOTE_OPERATOR_ONLY);
-        const body = await bodyOf(req);
-        const done = new AbortController();
-        res.once("close", () => done.abort());
-        // Media fal bills a job by the length of is read on fal's own media alone, through web_save's public-host guard.
-        const media = publicMedia(() => fetchOptions(process.env, FAUX_ENV));
-        return send(res, 200, await quoteFalJob(body, { media, signal: done.signal, estimate: falEstimating(process.env) }), { "cache-control": "no-store" });
+        return await serverReads.quote(req, res);
       }
       case "startScript":
       case "answerScript":

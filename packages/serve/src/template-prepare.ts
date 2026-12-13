@@ -24,7 +24,7 @@ import { isObject, type Json } from "./validate.js";
 import { workspaceNow } from "./workspace-scope.js";
 
 /** Compare the package's triggers with the agent's before any write. */
-export type ReconcileTriggers = (input: {
+type ReconcileTriggers = (input: {
   pkg: Pick<Package, "id" | "name">;
   made: Pick<ReturnType<typeof compiled>, "triggers">;
   had: TriggerRow[];
@@ -65,7 +65,8 @@ interface PrepareDeps {
   hasLaunchHook(): boolean;
   readonly runKeysTriggerSkipped: typeof runKeysTriggerSkipped;
   readonly MAX_BODY: number;
-  readonly reconcileTriggers: ReconcileTriggers;
+  givesSecret(source: unknown): boolean;
+  resentSource(was: Source, id: string, given: Source): Source;
   digestOf(parameters: Json): string;
 }
 
@@ -73,8 +74,63 @@ interface PrepareDeps {
 export function templatePreparation({
   needAgent, triggersOf, agentWorkspace, loginNow, refuseHarness, packageHarness, hasKey, savedSources,
   shellHere, checkChoice, pickModel, pickTiers, fallbackPlace, defaultToolsAt, settings, hasApprovers,
-  templateDeps, options, hasLaunchHook, runKeysTriggerSkipped, MAX_BODY, reconcileTriggers, digestOf,
+  templateDeps, options, hasLaunchHook, runKeysTriggerSkipped, MAX_BODY, givesSecret, resentSource, digestOf,
 }: PrepareDeps) {
+  const reconcileTriggers: ReconcileTriggers = ({ pkg, made, had, emptyFeeds, hostless, unmade }) => {
+    // The package's triggers by name, as this apply makes them (a feed it left empty is not made, so not listed either,
+    // except one an API-only server does not make, which leaves each the agent has: hostless above).
+    const listed = new Set(made.triggers.flatMap((trigger, i) => (emptyFeeds.has(i) && !hostless.has(i) ? [] : [String(trigger.name).trim()])));
+    // The triggers to remove: each of the agent's that an apply of this package marked as its own (TriggerRow.templateId)
+    // and whose name the package no longer lists. A trigger the owner made, one a PATCH moved here from another agent (or
+    // away and back), and one made before the mark was kept carry none, and are left. One whose removal fails keeps its
+    // mark, so the next update removes it.
+    const removing = had.filter((row) => row.templateId === pkg.id && !listed.has(row.name));
+    const hadByName = new Map(had.map((row) => [row.name, row]));
+    const priorTrigger = (i: number, trigger: Json) => unmade(i) ? undefined : hadByName.get(String(trigger.name).trim());
+    // A Composio trigger the update keeps by name whose fixed part is unchanged (its server, event and config, each sealed
+    // value the package sends again, filled in from a parameter in the clear, the same as the one sealed:
+    // ComposioTriggers.resent) is changed in place, its sealed values left out of the PATCH so it keeps them sealed. One
+    // whose fixed part changed (another key too) is made again, as one of another kind is (below): its instance on
+    // Composio was made from that part. Read before the revision is written; neither holds a sealed value.
+    const resent = new Map<number, Source>();
+    const remade = new Set<number>();
+    for (const [i, trigger] of made.triggers.entries()) {
+      const was = priorTrigger(i, trigger);
+      // A webhook whose secret moves between one made here and one its sender gives (standard or github to stream, or
+      // back): no PATCH moves it (triggers.ts), so it is made again, as a trigger of another kind is.
+      if (was && isObject(trigger.source) && trigger.source.kind === "webhook" && isObject(was.source) && was.source.kind === "webhook") {
+        if (givesSecret(trigger.source) !== givesSecret(was.source)) remade.add(i);
+        continue;
+      }
+      if (!was || !isObject(trigger.source) || trigger.source.kind !== "composio" || !isObject(was.source) || was.source.kind !== "composio") continue;
+      try {
+        resent.set(i, resentSource(was.source as Source, was.id, trigger.source as Source));
+      } catch (error) {
+        if (!(error instanceof ApiError && error.code === "input_invalid")) throw error;
+        remade.add(i);
+      }
+    }
+    // A trigger the agent has by a package trigger's name is the package's to keep by its mark (TriggerRow.templateId).
+    // Marked with this package, it is changed in place, or made again when its kind or its Composio fixed part changed.
+    // Unmarked (the owner's, or made by an apply before the mark was kept: the two can't be told apart), it is adopted only
+    // by a change in place, and marked then. Marked with another package, it is not this one's. One this package would
+    // have to make again without being its own, or another package's, refuses the apply with nothing written (409 under
+    // triggers.<i>): the owner renames or deletes it, then applies again.
+    const notOurs: InputIssue[] = made.triggers.flatMap((trigger, i) => {
+      const was = priorTrigger(i, trigger);
+      if (!was || was.templateId === pkg.id) return [];
+      const kind = isObject(trigger.source) ? String(trigger.source.kind) : "";
+      const wasKind = isObject(was.source) ? String(was.source.kind) : "";
+      if (was.templateId === null && kind === wasKind && !remade.has(i)) return [];
+      const why = was.templateId !== null
+        ? `is another template package's (${was.templateId}), not the ${pkg.name} template's`
+        : `is not the ${pkg.name} template's, and keeping it would mean removing it and making it again: ${kind === wasKind ? (kind === "webhook" ? "its secret would move between one this server makes and one its sender gives" : "its Composio server, event or config differs from the package's") : `it is a ${wasKind} trigger, and the package's is a ${kind} one`}`;
+      return [{ field: `triggers.${i}.name`, reason: "not_allowed", message: `The agent's trigger ${was.name} ${why}. Nothing was changed: rename or delete that trigger, then apply the template again.` }];
+    });
+    if (notOurs.length) throw new ApiError("name_taken", notOurs.length === 1 ? notOurs[0]!.message : `${notOurs.length} of the agent's triggers have the names of the ${pkg.name} template's and are not its own. Nothing was changed: rename or delete each, then apply the template again.`, { fields: notOurs });
+    return { removing, hadByName, resent, remade };
+  };
+
   /** The agent an apply with agent_id writes onto: one the template `pkg` made (the package id its revisions keep), live.
    *  None by that id is 404; one made otherwise, or from another template, is 422 under agent_id, in words that say which;
    *  an archived one is 409 agent_archived. */
