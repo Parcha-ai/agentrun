@@ -217,12 +217,13 @@ type TerminalComputer = { readonly runId: string; readonly epoch: number; readon
  *  releaseBoundMs). A run that ended later may still be in that release, so its computer is left to it. */
 const releasedBy = (at: number): number => at - releaseBoundMs();
 
-/** Re-read the store's claim and run immediately before the vendor delete. */
+/** Re-read the store's claim and run immediately before the vendor delete. A terminal run with no end time has no
+ *  release the grace could wait for (releasedBy) and no end a lookback could place: it is recovered, never left for good. */
 async function stillTerminal(store: JanitorDeps["store"], { runId, epoch, startedAt, endedBefore, endedAfter }: TerminalComputer): Promise<boolean> {
   if ((await store.runs.heldAt(runId)) !== undefined) return false;
   const run = await store.runs.get(runId);
   return run !== undefined && run.startedAt === startedAt && terminalRun(run) && Number.isSafeInteger(run.epoch) && epoch <= run.epoch &&
-    run.endedAt !== null && run.endedAt <= endedBefore && (endedAfter === undefined || run.endedAt >= endedAfter);
+    (run.endedAt === null || (run.endedAt <= endedBefore && (endedAfter === undefined || run.endedAt >= endedAfter)));
 }
 
 type ScopedCursor = { state: number; before: Partial<Record<RunState, { startedAt: number; id: string }>> };
@@ -242,8 +243,9 @@ async function scopedRuns(store: JanitorDeps["store"], cursor: ScopedCursor, end
     for (const row of rows) {
       examined++;
       cursor.before[state] = { startedAt: row.startedAt, id: row.id };
-      if (row.endedAt === null || !Number.isFinite(row.endedAt)) continue;
-      if (row.endedAt < endedAfter) {
+      // A row with no end time is a candidate whatever the horizon (stillTerminal); one with an end no number reads is not.
+      if (row.endedAt !== null && !Number.isFinite(row.endedAt)) continue;
+      if (row.endedAt !== null && row.endedAt < endedAfter) {
         passedHorizon = true;
         continue;
       }

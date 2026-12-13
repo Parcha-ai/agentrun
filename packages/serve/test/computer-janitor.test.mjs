@@ -1128,3 +1128,16 @@ for (const listing of ["bulk", "scoped"]) test(`the ${listing} vendor sweep leav
   await sweepServerComputers(deps, undefined, { state: 0, before: {} });
   assert.deepEqual(account.released, [["releasing", "delete"]], "past the release's bound the sweep recovers it");
 });
+
+// A terminal run with no end time has no release the grace could wait for: its computer is recovered as any terminal
+// run's, on either listing, never left for good.
+for (const listing of ["bulk", "scoped"]) test(`the ${listing} vendor sweep recovers a terminal run's computer when the run has no end time`, async () => {
+  const run = { ...RUNS["run-mine"], endedAt: null };
+  const account = provider("daytona", [{ name: "unended", labels: stamped("run-mine", 1, HERE) }], { lifetime: "vendor", listing });
+  if (listing === "scoped") account.made.listForRecovery = account.made.list;
+  const db = store({ "run-mine": run });
+  db.runs.list = async ({ state } = {}) => (state && state !== run.state ? [] : [run]);
+  const deps = { store: { ...db, settings: settingsFor(HERE) }, computers: computers([account], { DAYTONA_KEY: "k" }), now: () => NOW };
+  await sweepServerComputers(deps, undefined, { state: 0, before: {} });
+  assert.deepEqual(account.released, [["unended", "delete"]], "recovered: no end time is no release under way");
+});
