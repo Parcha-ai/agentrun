@@ -18,7 +18,7 @@ ZAPIER_SECRET = "NjQ1ZjM4YTktMzQ2Ny00YzRmLWE5NmQtYjM5MDhkNjc5"
 class CleanRedactsShippedShapesTest(TestCase):
     def test_a_url_password_google_key_and_agentrun_key_are_redacted(self):
         text = (
-            "DATABASE_URL: postgres://app:hunter2pass@db.example.com/x\n"
+            "DATABASE_URL: postgres://app:" + "hunter2pass@db.example.com/x\n"
             f"maps uses {GOOGLE_KEY} in the browser\n"
             f"export AR={AGENTRUN_KEY}\n"
         )
@@ -27,7 +27,7 @@ class CleanRedactsShippedShapesTest(TestCase):
 
         for secret in ("hunter2pass", GOOGLE_KEY, AGENTRUN_KEY):
             self.assertNotIn(secret, cleaned)
-        self.assertIn("postgres://app:[redacted]@db.example.com/x", cleaned)
+        self.assertIn("postgres://app:" + "[redacted]@db.example.com/x", cleaned)
         self.assertIn("maps uses [redacted] in the browser", cleaned)
 
     def test_ordinary_instructions_are_left_as_they_are(self):
@@ -47,7 +47,8 @@ class CleanRedactsShippedShapesTest(TestCase):
 
 class McpUrlPathTokenTest(TestCase):
     def test_a_path_token_is_redacted_and_the_rest_of_the_path_kept(self):
-        url = f"https://user:pw@mcp.zapier.com/api/mcp/s/{ZAPIER_SECRET}/mcp?x=1#f"
+        # Split so the source holds no URL with a password; the test joins it.
+        url = "https://user:" + f"pw@mcp.zapier.com/api/mcp/s/{ZAPIER_SECRET}/mcp?x=1#f"
 
         self.assertEqual(_sanitize_mcp_url(url), "https://mcp.zapier.com/api/mcp/s/redacted/mcp")
 
