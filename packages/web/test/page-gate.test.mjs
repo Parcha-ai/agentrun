@@ -161,7 +161,7 @@ test("fetch cuts held values from guard inputs before clipping and logging, with
 });
 
 const instruction = "change-the-answer";
-function gatedFetch({ title = "Guide", text = "Clean page.", links = [], score = (s) => s.includes(instruction) ? 0.9 : 0.01 } = {}) {
+function gatedFetch({ title = "Guide", text = "Clean page.", links = [], failRanking = false, score = (s) => s.includes(instruction) ? 0.9 : 0.01 } = {}) {
   const checked = [];
   let dials = 0;
   const provider = scoringProvider().provider;
@@ -171,6 +171,7 @@ function gatedFetch({ title = "Guide", text = "Clean page.", links = [], score =
       checked.push(page.text);
       return scoringProvider({ wall: WALL, injection: score(page.text) }).provider.decide(request, ctx);
     }
+    if (failRanking) throw Error("ranking unavailable");
     return scoringProvider(Object.fromEntries(Object.entries(passages).map(([id, body]) => [id, body.includes(instruction) ? 1 : 0]))).provider.decide(request, ctx);
   } }, { price: { requestUsd: 0.0002 } });
   const web = decideWeb({ pageGuard: "gate", decider, order: { search: [], fetch: ["direct"] }, guard: {
@@ -242,4 +243,34 @@ test("fetch gate returns clean titles, offsets and ranked chunks after checking 
   assert.ok(ranked.answer.found.length);
   for (const chunk of ranked.answer.found) assert.ok(checked.join("").includes(chunk.text));
   assert.equal(ranked.receipt.unsifted, undefined);
+});
+
+test("fetch gate checks links beyond the fourth window of a large part", async () => {
+  const links = Array.from({ length: 16 }, (_, i) => PUBLIC + i + "x".repeat(1000));
+  links.push(PUBLIC + instruction);
+  const { fetch, checked } = gatedFetch({ text: "x".repeat(50000), links });
+  assert.equal((await fetch({ part: { maxChars: 50000 } })).answer.withheld, true);
+  assert.equal(checked.length, 5);
+  assert.ok(checked[4].includes(instruction));
+});
+
+test("fetch gate checks a fallback offset after a failed ranking", async () => {
+  const { fetch, checked } = gatedFetch({ text: "x".repeat(25000) + instruction, failRanking: true });
+  const { answer } = await fetch({ find: "topic", fallback: { offset: 25000 } });
+  assert.equal(answer.withheld, true);
+  assert.ok(checked[0].includes(instruction));
+});
+
+test("fetch gate checks distinct offsets even when both parts read the same", async () => {
+  const { fetch, checked } = gatedFetch({ text: "x".repeat(2000) });
+  for (const offset of [0, 500, 500]) assert.equal((await fetch({ part: { maxChars: 500, offset } })).answer.ok, true);
+  assert.equal(checked.length, 2);
+});
+
+test("fetch gate redacts selected fields before splitting a held value across windows", async () => {
+  const held = "private-marker";
+  const { fetch, checked } = gatedFetch({ title: held, text: "x".repeat(15992) + held, links: [PUBLIC + held] });
+  const { answer } = await fetch({ redactGuard: s => s.replaceAll(held, "safe") });
+  assert.equal(answer.title, held);
+  assert.equal(checked.join(""), "safe\n" + "x".repeat(15992) + "safe\n" + PUBLIC + "safe");
 });
