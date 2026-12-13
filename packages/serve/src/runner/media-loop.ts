@@ -1,0 +1,211 @@
+// A media run owns a normal claim and tool session. It never starts a model session.
+// Pending jobs return the claim to the runner's ordinary wake_at queue.
+import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
+import { createModels } from "@earendil-works/pi-ai/models";
+import { createRegistry, Harness, ROOT_CONVERSATION_ID as root, type StorageWrite } from "@earendil-works/pi-durable";
+import { ratedRecords, sessionSpendOf, type RunSessions } from "@parcha/agentrun-kernel";
+import { overCapEnd, runCap, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
+import type { AgenticBody } from "../agent-rows.js";
+import { loadArchilSettings } from "../archil-settings.js";
+import { runRevision } from "../default-tools.js";
+import { falRouteOf } from "../fal-gateway.js";
+import { falModelsOf, falOperatorPrices } from "../fal-gateway-models.js";
+import { fetchOptions } from "../web-run.js";
+import { FAUX_ENV } from "../model.js";
+import { recoverMediaTurn, type MediaJobState } from "./media-job.js";
+import { FAL_LENGTH_RULES } from "../fal-length-rule.js";
+import { falEstimating } from "../fal-price.js";
+import { servedProviderOfHost } from "../model-charger.js";
+import { absorbedProviders } from "../prices.js";
+import type { RunLaunch } from "../run-launch.js";
+import { rateOfLimits } from "../run-limits.js";
+import { inLogOrder } from "../store-reads/journal.js";
+import type { RunPatch } from "../store/store.js";
+import { runGate } from "../tool-gate.js";
+import { archilWhereHeld, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
+import { openRunWorkspace, mountRefused } from "../workspace/run-workspace.js";
+import { withoutAbsorbed } from "./adapter-loop.js";
+import { runAndRevision, storeSettings, type AdapterSpecDeps } from "./adapter-run-spec.js";
+import { claimModelKey, holdRunKey, layGatewayRunKey } from "./claim-secrets.js";
+import { KINDS, type EndData } from "./journal-kinds.js";
+import { journalEntries } from "./journal-reader.js";
+import { LoopStop } from "./loop/loop-stop.js";
+import { type Claim, type Journal, type LoopDeps, type LoopEnd, type LoopFactory, stopEnd } from "./loop-contract.js";
+import { mediaEffects, type MediaEntry, type MediaHost } from "./media-effects.js";
+import { MEDIA_BINDING_VERSION, type MediaProgram } from "./media-program.js";
+import { endCostOf, runCostOf } from "./metrics.js";
+import { mustHold } from "./redact.js";
+import { journalSessions } from "./sessions.js";
+import { SpecHolds } from "./spec-holds.js";
+
+const MEDIA = "agentrun.media";
+
+async function append(journal: Journal, kind: string, data: unknown, run?: RunPatch, command?: number) {
+  const writes: StorageWrite[] = [];
+  if (!await journal.conversation(root, ctx)) writes.push({ type: "conversation", value: { id: root } } as StorageWrite);
+  const id = await journal.mintId();
+  writes.push({ type: "entry", value: { id, conversationId: root, kind, data } } as StorageWrite);
+  if (run) journal.stage({ effect: id, run, ...(command === undefined ? {} : { take: [{ command, effect: id }] }) });
+  const result = await journal.commit([writes], () => {}, ctx);
+  if (result.kind === "refused" && !result.stored) throw result.refused;
+}
+
+async function mediaWorkspace(host: AdapterSpecDeps, deps: LoopDeps, claim: Claim, launch: RunLaunch, agentId: string, holds: SpecHolds, signal: AbortSignal) {
+  const { runId, epoch } = claim;
+  const log = host.log ?? (() => {});
+  const settings = await loadArchilSettings(host.store, host.env);
+  const archil = settings && await archilWhereHeld({
+    settings, keys: host.store.sealedKeys, sealKey: host.sealKey, signal, env: host.env,
+    mount: { runId, epoch, ttlMs: MOUNT_TTL_MS },
+    ...(host.mountControl ? { control: host.mountControl } : {}),
+    run: { agentId, ...(launch.archilDisk ? { launch: launch.archilDisk } : {}), store: host.store },
+    ...(host.makeArchilDisk ? { makeDisk: host.makeArchilDisk } : {}),
+  });
+  if (archil) holds.hold({ archil, keys: archil });
+  const ws = archil
+    ? await openRunWorkspace({ mode: 2, agentId, runId, archil, redact: mustHold(deps.redact, "Media"), log })
+    : await openRunWorkspace({ mode: 1, agentId, runId, data: host.data, log });
+  holds.hold({ ws });
+  return mountRefused(ws.workspace);
+}
+
+async function mediaHost(host: AdapterSpecDeps, deps: LoopDeps, claim: Claim, launch: RunLaunch, holds: SpecHolds, signal: AbortSignal, harness: Harness, journal: Journal, cancelled: () => boolean, pending?: MediaJobState): Promise<MediaHost> {
+  const { runId } = claim;
+  const { run, revision } = await runAndRevision(host, runId);
+  if (!run || revision?.kind !== "agentic" || launch.native || launch.sdk || launch.hold || launch.pane ||
+      launch.toolQuotas?.length || launch.replay || launch.audit || launch.trigger) throw new Error("Unsupported media launch.");
+  const body = runRevision(revision, launch).body as AgenticBody;
+  if (!body.tools?.includes("fal")) throw new Error("Media needs the built-in fal tool.");
+  const env = { ...(host.env ?? process.env) };
+  const modelKey = await claimModelKey({ store: host.store, env, sealKey: host.sealKey }, runId);
+  if (!modelKey?.key()) throw new Error("Media needs a run key.");
+  holdRunKey(mustHold(deps.redact, "Media"), modelKey);
+  const route = falRouteOf(layGatewayRunKey(env, modelKey));
+  if (route?.route !== "gateway" || !route.base || !route.key?.()) throw new Error("Media needs a model gateway.");
+  const settings = body.toolSettings?.fal as { models?: unknown; only_listed?: boolean } | undefined;
+  const work = await mediaWorkspace(host, deps, claim, launch, run.agentId, holds, signal);
+  const sessions = journalSessions(harness, ctx, { flush: () => deps.flush(), claim: { runId, runner: claim.runner } });
+  const rateOf = rateOfLimits(launch.limits);
+  const allowances = launch.limits?.allowances;
+  const absorbed = absorbedProviders(env);
+  const cap = runCap({
+    sessions: sessions as unknown as RunSessions, capUsd: () => launch.maxCostUsd, modelOf: () => undefined,
+    stopped: signal, ...(rateOf ? { rateOf } : {}), servedBy: servedProviderOfHost,
+    ...(allowances?.length ? { allowances: () => allowances } : {}), absorbs: (provider) => absorbed.has(provider),
+  });
+  const gateway: MediaHost["gateway"] = {
+    ...route, work, models: falModelsOf(settings?.models), prices: falOperatorPrices(env), estimate: falEstimating(env),
+    inputs: FAL_LENGTH_RULES.inputFor!, guard: await fetchOptions(env, FAUX_ENV),
+    ...(host.saveSlots ? { slots: host.saveSlots } : {}),
+    // Only a model matched by the host's authenticated exact lookup can be submitted.
+    ...(settings?.only_listed ? {} : { find: async () => ({ found: true as const }) }),
+  };
+  const writer = await sessions.open(TOOL_SESSION);
+  const recovered = pending && await recoverMediaTurn(writer, { gateway, signal }, pending);
+  // Both normal and recovered settlements go through the same rated cap check. This
+  // loop owns only the tool session. Even after an overrun, collect its accepted job.
+  async function overrun() {
+    if (launch.maxCostUsd === undefined) throw new Error("Missing media cap.");
+    const records = await writer.read();
+    const rated = rateOf ? ratedRecords(records, rateOf, servedProviderOfHost) : records;
+    const charged = sessionSpendOf(withoutAbsorbed(rated, absorbed)).chargedUsd;
+    return charged !== null && !!overCapEnd(charged, launch.maxCostUsd);
+  }
+  const paid = await cap.tools(writer, { flush: () => deps.flush() });
+  return {
+    runId, signal, paid, gateway, cancelled, overrun, ...(recovered ? { recovered } : {}),
+    async allow(call) {
+      const current = await storeSettings(host.store);
+      const gate = runGate({ root: "/workspace", work: "/workspace", facts: undefined }, runId,
+        { kind: "agentic", body }, () => current, false);
+      if (await gate.decide("fal", call.args) !== "allow") throw new Error("The run cannot use fal.");
+    },
+    async persist(entry) {
+      await append(journal, MEDIA, entry);
+      await deps.flush();
+    },
+  };
+}
+
+export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { version: number }, host: AdapterSpecDeps): LoopFactory {
+  return (deps) => {
+    const stop = new LoopStop("escalate");
+    const abort = new AbortController();
+    const signal = AbortSignal.any([abort.signal, deps.signal]);
+    async function start(claim: Claim): Promise<LoopEnd> {
+      const holds = new SpecHolds();
+      const journal = deps.journal(claim);
+      let harness: Harness | undefined;
+      let end: EndData;
+      let cancelled: boolean | undefined;
+      try {
+        await deps.delivered;
+        signal.throwIfAborted();
+        if (program.version !== MEDIA_BINDING_VERSION) throw new Error("Unsupported media bindings.");
+        const entries = await journalEntries(journal, ctx);
+        const history = entries.filter((entry) => entry.kind === MEDIA && entry.conversationId === root)
+          .map((entry) => entry.data as MediaEntry);
+        harness = await Harness.open(journal, { models: createModels(), registry: createRegistry(), onReport: () => {} }, ctx);
+        cancelled = history.findLast((entry) => entry.type === "cancel")?.cancel;
+        const last = history.findLast((entry) => entry.type === "answer" || entry.type === "job");
+        const actions = await mediaHost(host, deps, claim, launch, holds, signal, harness, journal,
+          () => cancelled !== undefined || stop.snapshot.reason?.kind === "command", last?.type === "job" ? last.job : undefined);
+        if (actions.recovered && last?.type === "job" && !("request_id" in last.job)) {
+          const entry = { type: "job", job: { ...actions.recovered, polls: 0, wakeAt: Date.now() } } as const;
+          await actions.persist(entry);
+          history.push(entry);
+        }
+        const outcome = await mediaEffects(program, actions, history);
+        signal.throwIfAborted();
+        if (outcome.state === "parked") {
+          const summary = "Waiting for a media job.";
+          const reason = stop.snapshot.reason;
+          if (reason?.kind === "command") {
+            await append(journal, MEDIA, { type: "cancel", cancel: !!reason.cancel }, { summary }, reason.commandId);
+          }
+          // Release changes state and wake time atomically. Until then a lost lease is reclaimable.
+          await append(journal, "agentrun.media.wait", { wakeAt: outcome.wakeAt }, { summary });
+          return { ...outcome, again: true };
+        }
+        end = { state: "ended", summary: "Media program completed.", output: outcome.output };
+      } catch (error) {
+        // Never copy vendor text, code, source references or signed URLs to the run's public summary.
+        const message = error instanceof Error ? error.message : "";
+        const summary = message === "Media cap exceeded." ? message
+          : message.startsWith("Media submission refused") ? "Media submission refused. No job was made for that step."
+          : message.startsWith("Media submit outcome unknown.")
+          ? "Media submit outcome unknown. No job was sent again."
+          : "The media program could not complete. Check its calls, file permissions and budget.";
+        end = { state: "failed", summary };
+      } finally {
+        await harness?.close(ctx).catch(() => {});
+        await holds.release();
+      }
+      const reason = stop.snapshot.reason;
+      if (signal.aborted) return { state: "interrupted" };
+      if (reason?.kind === "command") end = stopEnd(reason.cancel);
+      else if (cancelled !== undefined) end = stopEnd(cancelled);
+      else if (reason || signal.aborted) return { state: "interrupted" };
+      // Closing the harness closes its journal. Finalize under a new handle to this same claim.
+      const final = deps.journal(claim);
+      const cost = endCostOf(runCostOf(inLogOrder(await journalEntries(final, ctx))));
+      const { state, summary, outcome } = end;
+      await append(final, KINDS.end, { ...end, ...cost }, { state, summary, ...(outcome ? { outcome } : {}), ...cost },
+        reason?.kind === "command" ? reason.commandId : undefined);
+      return state === "failed" ? { state, error: { code: "media_failed", message: summary ?? "Media program failed." } } : { state };
+    }
+    return {
+      start(claim) {
+        const settled = start(claim);
+        stop.move({ type: "attach", settled });
+        return settled;
+      },
+      async command() { return { refused: "A media program accepts cancellation only." }; },
+      async stop(reason) {
+        stop.move({ type: "stop", reason });
+        if (reason.kind !== "command") abort.abort();
+        await stop.snapshot.settled;
+      },
+    };
+  };
+}

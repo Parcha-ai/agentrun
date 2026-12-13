@@ -265,6 +265,13 @@ export async function refuseRunToolDeniesWhileEarlierRunner(runners: Pick<Runner
   await refuseWhileEarlierRunner(runners, build, knowsRunToolDenies, "tool_settings", RUN_TOOL_DENIES_FLOOR, "it could claim this run and run the tools its start denies");
 }
 
+export async function mediaRunnersReady(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<boolean> {
+  // A pre-program runner would execute the ordinary input as a message. During the pilot
+  // require at least one working runner and the same build across the entire pool.
+  const live = await runners.live(RUNNER_STALE_MS);
+  return live.some((row) => row.refused === null) && live.every((row) => row.version === build);
+}
+
 /** features.run_tool_denies (GET /capabilities) on a server of build `build`: true while every runner seen within
  *  RUNNER_STALE_MS knows a run's `tool_settings` (knowsRunToolDenies), or while none is there, by messageFieldsKnown's
  *  rule: the runner that claims the run reads them, never the server. */
