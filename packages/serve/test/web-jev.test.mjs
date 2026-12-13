@@ -327,6 +327,15 @@ test("capabilities' why says what Jev does with web_search: on with TypeSafe's k
   assert.ok(!JSON.stringify(explainsView({ TYPESAFE_API_KEY: JEV_KEY }, {})).includes(JEV_KEY), "the key is in no why");
 });
 
+test("capabilities disclose separate browser and fetch page guard limits", () => {
+  const env = { KERNEL_API_KEY: "fake-test-key", TYPESAFE_API_KEY: JEV_KEY };
+  const { browser, web_fetch } = explainsView(env, {});
+  assert.match(browser.why.pi, /URL.*up to four windows of 16,000 characters.*64,000.*redacted.*TypeSafe.*operator/);
+  assert.match(web_fetch.why.pi, /first 16,000 characters/);
+  assert.doesNotMatch(web_fetch.why.pi, /four windows|64,000/);
+  assert.doesNotMatch(explainsView({ ...env, AGENTRUN_PAGE_GUARD: "off" }, {}).browser.why.pi, /TypeSafe/);
+});
+
 test("capabilities' why for web_fetch says what goes to TypeSafe where Jev picks its chunks: the page's text and the objective; off, or with no TypeSafe key, it claims none", () => {
   const why = (env, settings = {}) => explainsView(env, settings).web_fetch.why;
   const harnesses = Object.keys(why({}));
