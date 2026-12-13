@@ -10,6 +10,7 @@
 // The figures are written out here, not read from serve, so a catalog that drifts fails. No network.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { calculateCost } from "@earendil-works/pi-ai";
 import { catalogPrice, catalogPrices, MODEL_PROVIDER, runModels, unpricedModels } from "../dist/model.js";
 
 const ON_GATEWAY = { AGENT_MODEL_BASE_URL: "http://127.0.0.1:9/v1" };
@@ -47,9 +48,16 @@ test("the rates are per million tokens on one flat price: no long-context tier, 
   for (const [id, price] of Object.entries(PRICES)) {
     const listed = catalogPrice(catalog, id, undefined);
     assert.equal(listed.tiers, undefined, `${id} has no price tier`);
-    // A million tokens of each kind costs the four rates added, in dollars: the rates are per million tokens.
-    const million = (listed.input + listed.output + listed.cacheRead + listed.cacheWrite) * 1e6 / 1e6;
-    assert.equal(million, price.input + price.output + price.cacheRead + price.cacheWrite, id);
+  }
+  // A request of a million tokens of each kind, priced as a run prices its replies (pi-ai's calculateCost on the run's
+  // model), costs each rate in dollars: the rates are per million tokens, and no long-context tier applies at that size.
+  const usage = { input: 1e6, output: 1e6, cacheRead: 1e6, cacheWrite: 1e6, totalTokens: 4e6, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+  for (const [id, price] of Object.entries(PRICES)) {
+    const { models, model } = await runModels(ON_GATEWAY, `${MODEL_PROVIDER}/${id}`);
+    const billed = calculateCost(models.getModel(model.provider, model.modelId), structuredClone(usage));
+    const close = (actual, expected, what) => assert.ok(Math.abs(actual - expected) < 1e-9, `${id}: ${what} ${actual} != ${expected}`);
+    for (const rate of ["input", "output", "cacheRead", "cacheWrite"]) close(billed[rate], price[rate], rate);
+    close(billed.total, price.input + price.output + price.cacheRead + price.cacheWrite, "total");
   }
   // Fireworks bills a token written to the cache as input; Google's implicit cache and Z.AI's bill no write.
   assert.equal(PRICES["fireworks/qwen4-max"].cacheWrite, PRICES["fireworks/qwen4-max"].input);
