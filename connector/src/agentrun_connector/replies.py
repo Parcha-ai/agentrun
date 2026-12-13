@@ -1,6 +1,7 @@
 """Execute interactive console replies and new turns on local CLI harnesses."""
 
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -60,20 +61,36 @@ def _validate_native_id(native_id):
     return native_id
 
 
-def _build_command(harness, binary, prompt, *, native_id=None, usage_path=None):
-    """Build (argv, stdin_text) for resuming or starting a session in the given harness."""
+# What a remote turn may do when nobody is watching it, unless the user connected with --remote-tools own-config:
+# Claude plans and reads (plan mode), Codex runs in its read-only sandbox, Goose chats with no tools.
+CLAUDE_UNATTENDED = ("--permission-mode", "plan")
+CODEX_UNATTENDED = ("-c", 'sandbox_mode="read-only"')
+GOOSE_UNATTENDED = {"GOOSE_MODE": "chat"}
+
+
+def unattended_env(harness, *, own_permissions=False):
+    """Environment additions that pin a harness's unattended mode, for those set by environment (Goose)."""
+    return {} if own_permissions or harness != "goose" else dict(GOOSE_UNATTENDED)
+
+
+def _build_command(harness, binary, prompt, *, native_id=None, usage_path=None, own_permissions=False):
+    """Build (argv, stdin_text) for resuming or starting a session in the given harness. Claude and Codex run in their
+    safest unattended mode unless ``own_permissions`` (the user's own CLI settings) was chosen at connect."""
     if not isinstance(prompt, str) or "\x00" in prompt:
         raise ValueError("invalid_prompt")
     native_id = _validate_native_id(native_id)
     if harness == "claude":
         cmd = [binary, "--print", "--output-format", "stream-json", "--verbose"]
+        if not own_permissions:
+            cmd.extend(CLAUDE_UNATTENDED)
         if native_id:
             cmd.extend(["--resume", native_id])
         return cmd, prompt
     if harness == "codex":
+        sandbox = [] if own_permissions else list(CODEX_UNATTENDED)
         if native_id:
-            return [binary, "exec", "resume", "--json", "--skip-git-repo-check", native_id, "-"], prompt
-        return [binary, "exec", "--json", "--skip-git-repo-check", "--color", "never", "-"], prompt
+            return [binary, "exec", "resume", *sandbox, "--json", "--skip-git-repo-check", native_id, "-"], prompt
+        return [binary, "exec", *sandbox, "--json", "--skip-git-repo-check", "--color", "never", "-"], prompt
     if harness == "pi":
         cmd = [binary, "-p", "--mode", "json"]
         session_ref = None
@@ -218,8 +235,19 @@ def _parse_stream_output(harness, stdout_text):
         "reply_text": reply_text,
         "native_session_id": session_id,
         "model": model,
-        "usage": usage,
+        "usage": _with_valid_cost(usage),
     }
+
+
+def _with_valid_cost(usage):
+    """``usage`` without a ``cost_usd`` that is not a finite, non-negative number (NaN, infinity, a negative or a
+    boolean the CLI printed), so only a real cost is forwarded."""
+    if not isinstance(usage, dict) or "cost_usd" not in usage:
+        return usage
+    cost = usage["cost_usd"]
+    if isinstance(cost, bool) or not isinstance(cost, (int, float)) or not math.isfinite(cost) or cost < 0:
+        return {key: value for key, value in usage.items() if key != "cost_usd"}
+    return usage
 
 
 def _drain_stream(stream, chunks):
@@ -293,8 +321,10 @@ def execute_reply(
     timeout=None,
     stopping=None,
     on_tick=None,
+    own_permissions=False,
 ):
-    """Run one reply or new prompt on the local CLI harness and return a redacted result dict."""
+    """Run one reply or new prompt on the local CLI harness and return a redacted result dict. Its tools run unattended,
+    in the harness's safest mode unless ``own_permissions``."""
     canonical = normalize_harness(harness)
     if canonical not in ALL_HARNESSES:
         return {"status": "failed", "error": f"Unsupported harness: {harness}"}
@@ -305,7 +335,9 @@ def execute_reply(
         return {"status": "failed", "error": "Working directory is not available on this machine."}
     cwd = project_path
     try:
-        argv, stdin_text = _build_command(canonical, binary, prompt, native_id=native_id, usage_path=usage_path)
+        argv, stdin_text = _build_command(
+            canonical, binary, prompt, native_id=native_id, usage_path=usage_path, own_permissions=own_permissions
+        )
     except ValueError as exc:
         return {"status": "failed", "error": str(exc)}
 
@@ -329,6 +361,7 @@ def execute_reply(
             encoding="utf-8",
             errors="replace",
             start_new_session=True,
+            env={**os.environ, **unattended_env(canonical, own_permissions=own_permissions)},
         )
         out_thread = threading.Thread(target=_drain_stream, args=(process.stdout, out_chunks), daemon=True)
         err_thread = threading.Thread(target=_drain_stream, args=(process.stderr, err_chunks), daemon=True)
