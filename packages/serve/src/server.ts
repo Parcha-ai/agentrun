@@ -3,17 +3,15 @@ import { attachRoute, paneAttach, proxyAgentAttach } from "./agent-attach.js";
 import { type AttachCli, CODEX_TUI_FLAG, paneHarnessOf, paneIssues, paneModelRevision } from "./attach-clis.js";
 import { prepareProjectSkillEdit } from "./source-sync/skill-edits.js";
 import { sourceSyncRoutes } from "./routes/source-sync.js";
-import { sourceService, SOURCE_BODY_BYTES } from "./source-sync/service.js";
+import { sourceService } from "./source-sync/service.js";
 import { destinationPreparation, bindSourceTool } from "./source-sync/destination.js";
 import { forgetSourceAuthority } from "./source-sync/store.js";
-import { prepareSource, SourcePreparationError } from "./source-sync/prepare.js";
-import { SnapshotError, validateSourceSnapshot } from "./source-sync/snapshots.js";
-import { cliAdoptionResolver } from "./source-sync/adoption.js";
+import { prepareSource } from "./source-sync/prepare.js";
+import { SnapshotError } from "./source-sync/snapshots.js";
 import { projectPlacement } from "./source-sync/projects.js";
 import { auxiliaryAdmitter } from "./source-sync/auxiliary.js";
 import { openRunPlacement, sourceSnapshotReader } from "./source-sync/workspace.js";
-import { SOURCE_FAILURES, configurationDigest, type SourceFailureCode } from "./source-sync/registry.js";
-import type { SourceSnapshot } from "./native/source-snapshot-types.js";
+import { configurationDigest } from "./source-sync/registry.js";
 import { sdkRoutes } from "./routes/sdk.js";
 import { CliLearningConnections } from "./cli-learning/connections.js";
 import { ObservationLearning } from "./observation/learning.js";
@@ -25,8 +23,7 @@ import { answerFileContent, type ContentOpener } from "./file-content.js";
 import { forgetSdkCopies, SDK_MAX_OPEN_MS, SdkRuns, sdkOf, sdkRunSecret } from "./sdk/runs.js";
 import { learningModelOf, servedLearningModel, serverLearningModelOf, type ServerLearningModel } from "./learning-model.js";
 import { answerSkill } from './skill-route.js';
-import { RemoteConnectors, REMOTE_COMPLETION_BODY_BYTES } from './native/remote.js';
-import { REMOTE_HISTORY_BODY_BYTES } from './native/history.js';
+import { RemoteConnectors } from './native/remote.js';
 import { nativeOf, nativeModelOverrides, nativeExecutionOverrides, NATIVE_MODEL_SETTINGS_UNSUPPORTED, NATIVE_EXECUTION_SETTINGS_UNSUPPORTED, NATIVE_TOOL_BUDGET_UNSUPPORTED, NATIVE_CAP_UNSUPPORTED } from "./native/binding.js";
 import { launchNative } from "./native/connection.js";
 import { nativeRoutes } from "./routes/native.js";
@@ -38,14 +35,14 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { Duplex } from "node:stream";
 import type { AddressInfo } from "node:net";
 import proxyaddr from "proxy-addr";
-import { API_ONLY_ROUTES, WORKSPACE_ROUTES, apiOnlyMcpPreview, apiOnlyMcpSave, apiOnlyRefusal, apiOnlyTriggerEdit, apiOnlyTriggerMade, apiOnlyTurnsOn, servedApiOnly, servedScoped, servesConnectedLearning } from "./api-only.js";
+import { API_ONLY_ROUTES, WORKSPACE_ROUTES, apiOnlyRefusal, apiOnlyTriggerEdit, apiOnlyTriggerMade, apiOnlyTurnsOn, servedApiOnly, servedScoped, servesConnectedLearning } from "./api-only.js";
 import { launchHookOffLine } from "./launch-hook-off.js";
 import { scrubberCheckLine } from "./scrubber-check.js";
 import { triggersInWorkspace } from "./trigger-scope.js";
 import { FETCH_GROUP_HEADER, FETCH_GROUP_NAME, fetchGroupOf, fetchGroupRefusal } from "./fetch-group.js";
 import { BROWSER_SENDS_HEADER, BROWSER_SENDS_NAME, BROWSER_SENDS_NOTE_HEADER, BROWSER_SENDS_NOTE_NAME, type BrowserSendLimits, browserSendsOf, browserSendsRefusal } from "./browser-sends.js";
 import { inWorkspace, outOfScope, outsideWorkspace, slotPath, WORKSPACE, WORKSPACE_HEADER, WORKSPACE_NAME, WORKSPACE_TOKENS_ENV, workspaceNow, workspaceTokensFrom } from "./workspace-scope.js";
-import { mcpRowKey, mcpRowWorkspace, mcpView, requestNames } from "./mcp-workspace.js";
+import { mcpView, requestNames } from "./mcp-workspace.js";
 import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, RUN_KEYS_ENV } from "./env-switch.js";
 import { holdBrowserNoPerson } from "./browser-no-person.js";
 import { budgetProviders, TOOL_PROVIDERS } from "./prices.js";
@@ -207,7 +204,7 @@ import { dockerComputerRefusal, type DockerPaths, dockerPathsOf, FAUX_MOUNTINFO_
 import { dockerDaemonCheck, type DockerDaemon } from "./docker-daemon.js";
 import { type HostRead, hostAddressesOnce, noHostAddresses, retryHostAddresses, unionOf, type Wait } from "./docker-host-addresses.js";
 import { DOCUMENTS_ENV } from "./pdf-pages.js";
-import { type Blocker, blockersOf, deniedComputer, issueOf, NOT_SET_UP, type RevisionShape } from "./runnable.js";
+import { type Blocker, blockersOf, deniedComputer, harnessDrops, issueOf, NOT_SET_UP, type RevisionShape } from "./runnable.js";
 import { computerDeniedWords, learningOffWords } from "./refusal-words.js";
 import { hostSecrets, SECRET_NAMES, secret, type StoredKeys, withSecrets } from "./secrets.js";
 import { isSecretWriteOperation, type SecretRequest, secretPageFor, secretRefusalWords, secretsWritableFields, secretWriteRefusal, secretWriterFacts, writesSecretFor, writesSecretsAllowed } from "./secret-writes.js";
@@ -235,18 +232,19 @@ import { HarnessKeysOverStore, harnessKeysSavedHere } from "./harness-keys.js";
 import { SIGN_INS_DIR, vendorsOver } from "./sign-ins.js";
 import { signInsOverStore } from "./sign-ins-store.js";
 import { mcpWriteRoutes } from "./routes/mcp-writes.js";
-import { boundTool, MCP_AUTH_TYPES, marked, type McpTool } from "./mcp-probe.js";
+import { boundTool, MCP_AUTH_TYPES } from "./mcp-probe.js";
 import { COMPOSIO_KEY_ENVS, type ComposioKeyEnv, composioEnvKey } from "./composio-made.js";
-import { COMPOSIO_MAX_TOOLS, type ComposioControl, composioServerId, composioToolkits, composioTools } from "./composio-preset.js";
+import { COMPOSIO_MAX_TOOLS, type ComposioControl } from "./composio-preset.js";
 import { ComposioTriggers } from "./composio-triggers.js";
 import { loopbackWords, mcpServersOverStore } from "./mcp-servers-store.js";
 import { MCP_ALLOW_LOOPBACK_ENV, startSwitches, WEBHOOK_PRIVATE_TARGETS_ENV } from "./start-switches.js";
-import type { SourceRecord } from "./mcp-sources.js";
-import { getMcpServer, listMcpServers } from "./mcp-store.js";
+import { mcpCatalog } from "./mcp-catalog.js";
+import { mcpReadRoutes } from "./routes/mcp-reads.js";
+import { getMcpServer } from "./mcp-store.js";
 import { privateHostsRoute, saveServerOwn } from "./mcp-private-hosts.js";
 import { secretGrantsRoute } from "./onepassword/grants.js";
 import { metaToolOf } from "./mcp-meta.js";
-import { expandMcpGrants, type McpPin, mcpPinOf } from "./mcp-gateway.js";
+import { carriedTools, expandMcpGrants, type McpPin, mcpPinOf } from "./mcp-gateway.js";
 import { LOOPBACK, MCP_SETTINGS_PAGE, signInCookie, startedHere } from "./mcp-oauth.js";
 import { type EnvWebhook, WEBHOOK_EVENTS, WEBHOOK_FILE, Webhooks } from "./webhooks.js";
 import { SLACK_EVENTS, SlackPosts } from "./slack.js";
@@ -256,7 +254,7 @@ import { type SealedSettingsOverStore } from "./sealed-settings-store.js";
 import { type ServerSecrets } from "./server-secrets.js";
 import { openServerSecretsOverStore } from "./server-secrets-store.js";
 import { HOOK_TOLERANCE_S } from "./standard-webhooks.js";
-import { GitHubConnect, GitHubConnection, INSTALLED_PATH, startedHere as gitHubStartedHere, stateCookie } from "./github-connection.js";
+import { GitHubConnect, GitHubConnection } from "./github-connection.js";
 import { githubSuggestionRoutes } from "./routes/github-suggestions.js";
 import type { UsageEventName } from "./telemetry.js";
 import { FAUX_GITHUB, FAUX_GITHUB_FILE, startFauxGitHub } from "./github-faux.js";
@@ -1381,8 +1379,10 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
        *  each run's own Composio account (mcp_auth's ComposioRunBinding, composioperrun/1), said here so a backend in
        *  front learns it from this answer, which an API-only server serves, not from the API document, which it refuses.
        *  `composio_max_tools`: the most actions one Composio save takes, so a backend never sends more than this server does.
-       *  `server_grant`: definition.tools takes a whole server as `mcp:<server>/*` (runnable.ts serverGrant, mcpPinOf). */
-      mcp_client: { transports: ["streamable-http"], auth: [...MCP_AUTH_TYPES], at_rest: "sealed", harnesses: [...harnessIds(env)], composio_per_run: true, composio_key_envs: [...COMPOSIO_KEY_ENVS], composio_max_tools: COMPOSIO_MAX_TOOLS, server_grant: true },
+       *  `server_grant`: definition.tools takes a whole server as `mcp:<server>/*` (runnable.ts serverGrant, mcpPinOf).
+       *  `server_grant_leaves_out_retyped`: that wildcard leaves out a tool the agent's harness would drop or retype, where
+       *  an earlier server refused the whole wildcard over it (runnable.ts harnessDrops). */
+      mcp_client: { transports: ["streamable-http"], auth: [...MCP_AUTH_TYPES], at_rest: "sealed", harnesses: [...harnessIds(env)], composio_per_run: true, composio_key_envs: [...COMPOSIO_KEY_ENVS], composio_max_tools: COMPOSIO_MAX_TOOLS, server_grant: true, server_grant_leaves_out_retyped: true },
       /** This server's learning switch (`--learning`): on, a run learns when its agent says `learning: true`; off, none does. */
       learning,
       /** POST /agents/{agent_id}/runs takes `learning: { settings? }`: the run learns for its agent with those loop numbers
@@ -1932,58 +1932,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   if (options.composioMcpOrigin) mcpServers.composioOrigin = options.composioMcpOrigin;
   if (options.composioControl) mcpServers.composioControl = options.composioControl;
   mcpServers.standIns = options.mcpStandIns === true;
-  // The saved MCP servers' metadata (their addresses and the tools they list), a snapshot the checks read in step (which
-  // servers are saved, a workflow's grants, the template apply): the server is the one writer of these rows (a save,
-  // refresh, sign-in or delete), so the snapshot is refreshed after each of those and reads what is saved now. An agent's
-  // save lists its granted servers live and pins their tools on its revision (saveable, mcpListingOf); the runner reads
-  // that pin and the credentials from the store at a run's claim (runner/mcp-claim.ts); this server hands a run no MCP
-  // source. Each with what it is (its source and toolkit, mcp-sources.ts), which a template's apply maps its MCP needs on,
-  // and the variable a Composio server saved with api_key_env reads its key from (`keyEnv`), which a run's start checks.
-  // Every row, by its row key (a workspace's server's "<workspace>/<name>", mcp-workspace.ts), each read in its own
-  // workspace; a reader takes them by name through metaOf and metaSeen.
-  type McpMeta = { url: string; auth: string; tools: readonly McpTool[]; source: SourceRecord; keyEnv?: string };
-  let mcpMeta = new Map<string, McpMeta>();
-  const refreshMcpMeta = async (): Promise<void> => {
-    mcpMeta = new Map(await Promise.all((await listMcpServers(store)).map(async (row) => {
-      const workspace = mcpRowWorkspace(row.name);
-      const read = async () => {
-        const shown = workspace === undefined ? row : { ...row, name: row.name.slice(workspace.length + 1), sealedAs: row.name };
-        const keyEnv = await mcpServers.keyEnvOf(shown);
-        return { url: row.url, auth: row.auth, tools: (row.tools as McpTool[]) ?? [], source: await mcpServers.sourceOf(shown), ...(keyEnv ? { keyEnv } : {}) };
-      };
-      return [row.name, await (workspace === undefined ? outsideWorkspace(read) : inWorkspace(workspace, read))] as const;
-    })));
-  };
+  const { refreshMcpMeta, metaOf, metaSeen, metaPackaged, pinListingOf, mcpTools } = mcpCatalog({ mcp: store.mcp }, mcpServers);
   await refreshMcpMeta();
-  /** The saved server a request in `workspace` (or an agent's run there) means by `server`: the workspace's own, else the
-   *  shared one of that name. */
-  const metaOf = (server: string, workspace: string | null | undefined = workspaceNow()): McpMeta | undefined =>
-    (workspace !== null && workspace !== undefined ? mcpMeta.get(mcpRowKey(server, workspace)) : undefined) ?? mcpMeta.get(server);
-  /** Every saved server `workspace` reaches, by name: the shared ones, each under a name the workspace saved one of its own
-   *  under taken by its own. Never another workspace's. */
-  const metaSeen = (workspace: string | null | undefined = workspaceNow()): Map<string, McpMeta> => {
-    const seen = new Map<string, McpMeta>();
-    for (const [key, meta] of mcpMeta) if (mcpRowWorkspace(key) === undefined) seen.set(key, meta);
-    if (workspace !== null && workspace !== undefined) for (const [key, meta] of mcpMeta) if (mcpRowWorkspace(key) === workspace) seen.set(key.slice(workspace.length + 1), meta);
-    return new Map([...seen].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
-  };
-  /** The saved servers an agent's package reads: the operator's, the shared ones; a workspace's, its own alone (a shared
-   *  server is not the workspace's to read, so its package names it as one saved nowhere and carries nothing of it). */
-  const metaPackaged = (workspace: string | null | undefined = workspaceNow()): Map<string, McpMeta> =>
-    workspace === null || workspace === undefined ? metaSeen(workspace) : new Map([...metaSeen(workspace)].filter(([name]) => mcpMeta.has(mcpRowKey(name, workspace))));
-  /** A server's listing to pin, from the row `server` means in `workspace` (the request's, unless an agent's is named):
-   *  its workspace's own when it saved one, read there, else the shared one (read as the server's own work, which reaches
-   *  the shared rows). */
-  const pinListingOf = (server: string, signal: AbortSignal, workspace: string | null) => {
-    const own = workspace !== null && mcpMeta.has(mcpRowKey(server, workspace));
-    return own ? inWorkspace(workspace, () => mcpServers.pinListing(server, signal)) : outsideWorkspace(() => mcpServers.pinListing(server, signal));
-  };
-  // Each saved server's tools in the harnesses' shape (the registry keeps input_schema; a bound tool takes inputSchema),
-  // with whether each can be granted: a known meta tool can't (mcp-meta.ts).
-  const mcpTools = (server: string) => {
-    const saved = metaOf(server);
-    return saved && marked(saved.url, { tools: saved.tools.map(boundTool) }).tools;
-  };
   // The server's tool settings, in the store: capabilities say what they resolve to, again after a PUT. load() reads them
   // once here.
   const settings = toolSettingsOverStore(store);
@@ -3958,7 +3908,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // paneModelRevision): its model is checked, and priced under a cap, as the one its launch pins.
     const paneRevision = pane === undefined ? revision : paneModelRevision(revision, pane);
     const modelHarness = paneRevision !== revision && paneRevision.kind === "agentic" ? paneRevision.body.harness : undefined;
-    const blockers = await blockersOf(withCarried(envAtPlace(env, shape.place), carried), shape, settings.get(), { capped, boxes: boxOffers, computerReady: (setting) => computerReady(setting, { noFolder }), shellOf, noExec: await noExecNow(), offers, mcp: revision.kind === "agentic" ? pinnedTools : mcpTools, monid, decisionPrice: price, ...(modelHarness ? { modelHarness } : {}) });
+    const blockers = await blockersOf(withCarried(envAtPlace(env, shape.place), carried), shape, settings.get(), { capped, boxes: boxOffers, computerReady: (setting) => computerReady(setting, { noFolder }), shellOf, noExec: await noExecNow(), offers, mcp: revision.kind === "agentic" ? pinnedTools : mcpTools, ...(revision.kind === "agentic" ? { mcpUrl: (server: string) => (Object.hasOwn(pin, server) ? pin[server]!.url : undefined), mcpPinned: true } : {}), monid, decisionPrice: price, ...(modelHarness ? { modelHarness } : {}) });
     if (!blockers.length) return;
     // An agent refused for its model in a box while its harness runs on the login at the runner, on a model the login
     // runs: the words say so, and how to run it there (details.login_on_runner, the console's offer to move it). Its
@@ -3996,6 +3946,13 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  shell tools are refused there, runnerShellNow). */
   const fallbackPlace = async (kind: "agentic" | "workflow", tools: readonly unknown[]): Promise<Place> => defaultPlaceOf(kind, tools, boxOffers, toolOf, await runnerShellNow());
 
+  /** What a wildcard of `revision` leaves out besides (mcpPinOf's leaveOut): a tool whose input its harness would drop or
+   *  retype (runnable.ts harnessDrops), as its save's check leaves it out. None for a workflow, whose nodes bind none. */
+  const retypedBy = (revision: { readonly kind: string; readonly body: unknown }): Parameters<typeof mcpPinOf>[2] => {
+    if (revision.kind !== "agentic") return undefined;
+    const drops = harnessDrops(env, harnessOfBody(revision.body as { harness?: string }));
+    return (server, tool) => drops(server, tool).length > 0;
+  };
   /** What a save of `revision` pins of the MCP tools it grants (an agentic revision's: a workflow's nodes bind none): each
    *  granted server listed once, now, with its saved credential (McpServersOverStore.pinListing), as `tools` each server's
    *  listing in the harnesses' shape for the save's checks (blockersOf's `mcp`), and `pin` making the pin from them. A server
@@ -4003,7 +3960,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  there (an edit that grants nothing new from it, its instructions say); else the save is refused (422) in words naming
    *  it: nothing is saved, and saving again once it answers pins it. Each server is the one `workspace` (the revision's
    *  agent's, whoever asks) means by its name (metaOf). */
-  async function mcpListingOf(revision: NewRevision, previous: unknown, workspace: string | null): Promise<{ tools: (server: string) => ReturnType<typeof mcpTools>; pin: () => McpPin | undefined }> {
+  async function mcpListingOf(revision: NewRevision, previous: unknown, workspace: string | null): Promise<{ tools: (server: string) => ReturnType<typeof mcpTools>; url: (server: string) => string | undefined; pin: () => McpPin | undefined }> {
     const tools = revision.kind === "agentic" ? ((revision.body as { tools?: readonly string[] }).tools ?? []) : [];
     // Each MCP grant: one tool's (mcp:<server>/<tool>) or a server's wildcard (mcp:<server>/*), whose server is listed too.
     const granted = tools.filter((tool) => mcpServerOf(tool) !== undefined);
@@ -4034,16 +3991,20 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const bound = (server: string) => {
       const kept = carried.get(server);
       // A carried server's tools are checked as pinned, a meta tool marked at its URL then or now (as runnable does).
-      if (kept) return kept.tools.map((tool) => { const now = metaOf(server, workspace); const meta = metaToolOf(kept.url, tool.name) ?? (now ? metaToolOf(now.url, tool.name) : undefined); return meta ? { ...tool, grantable: false as const, reason: meta.reason } : tool; });
+      if (kept) return carriedTools(kept, metaOf(server, workspace)?.url);
       return listings.get(server)?.tools.map((tool) => ({ ...boundTool(tool), ...(tool.grantable === false ? { grantable: false as const, reason: tool.reason! } : {}) }));
     };
     return {
       // A workflow's grants are checked on the registry's listing, as before: its nodes bind no MCP tool, so the save refuses them.
       tools: revision.kind === "agentic" ? bound : mcpTools,
+      // The address each server's tools are judged at (a meta tool of its host): the pin's carried, else the listing's.
+      url: (server) => carried.get(server)?.url ?? listings.get(server)?.url,
       pin: () => {
         if (!granted.length) return undefined;
         try {
-          return mcpPinOf(granted, { server: (name) => { const kept = carried.get(name); if (kept) return kept; const listing = listings.get(name); return listing && { url: listing.url, tools: listing.tools.map(boundTool), prices: listing.prices, toolkit: listing.toolkit }; } });
+          // A wildcard leaves out a tool the revision's harness would drop or retype, as the save's check does (runnable.ts).
+          // A carried server's wildcard pins from its tools as the check read them: a meta tool of its host now is left out.
+          return mcpPinOf(granted, { server: (name) => { const kept = carried.get(name); if (kept) return { ...kept, tools: carriedTools(kept, metaOf(name, workspace)?.url) }; const listing = listings.get(name); return listing && { url: listing.url, tools: listing.tools.map(boundTool), prices: listing.prices, toolkit: listing.toolkit }; } }, retypedBy(revision));
         } catch (error) {
           throw invalid([{ field: "definition.tools", reason: "not_an_option", message: (error as Error).message }]);
         }
@@ -4058,7 +4019,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   async function pinFirst(revision: Revision, agent: string): Promise<Revision> {
     if (((revision as { mcpPin?: unknown }).mcpPin ?? null) !== null) return revision;
     const workspace = (await store.agents.workspace(agent)) ?? null;
-    const pin = await pinFirstOf(revision, { saved: (server) => metaOf(server, workspace) !== undefined, pinListing: (server) => pinListingOf(server, stopping.signal, workspace), pinOnce: (id, made) => store.agents.pinOnce(id, made) });
+    const pin = await pinFirstOf(revision, { saved: (server) => metaOf(server, workspace) !== undefined, pinListing: (server) => pinListingOf(server, stopping.signal, workspace), pinOnce: (id, made) => store.agents.pinOnce(id, made), leaveOut: retypedBy(revision) });
     return pin ? ({ ...revision, mcpPin: pin } as unknown as Revision) : revision;
   }
 
@@ -4167,15 +4128,16 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const shape = named.place ? named : { ...named, place: await fallbackPlace(named.kind, named.tools ?? []), unnamed: true as const };
     const listing = await mcpListingOf(revision, previous?.mcpPin, workspace);
     const mcp = listing.tools;
+    const mcpUrl = listing.url;
     const { monid, warnings: usage = [] } = (await monidPinOf(revision, previous)) ?? {};
-    const blockers = await blockersOf(envAtPlace(env, shape.place), shape, settings.get(), { boxes: boxOffers, computerReady, shellOf, noExec: await noExecNow(), asker, offers, mcp, monid });
+    const blockers = await blockersOf(envAtPlace(env, shape.place), shape, settings.get(), { boxes: boxOffers, computerReady, shellOf, noExec: await noExecNow(), asker, offers, mcp, mcpUrl, monid });
     // An agent's default cap caps each run started without one of its own, and a web tool resolves by the cap: what a cap
     // alone keeps from running under the definition's own picks, whatever this host's settings, would keep every such run
     // from running, so the save is refused, not each run (claude-agent's or codex's own search, picked, under a cap).
     if ((body.maxCostUsd ?? 0) > 0) {
       const key = (b: Blocker) => `${b.field}\n${b.message}`;
-      const plain = new Set((await blockersOf(env, shape, {}, { boxes: boxOffers, computerReady, shellOf, noExec: await noExecNow(), asker, offers, mcp, monid })).map(key));
-      const capped = await blockersOf(env, shape, {}, { capped: true, capUsd: body.maxCostUsd, boxes: boxOffers, computerReady, shellOf, noExec: await noExecNow(), asker, offers, mcp, monid, decisionPrice });
+      const plain = new Set((await blockersOf(env, shape, {}, { boxes: boxOffers, computerReady, shellOf, noExec: await noExecNow(), asker, offers, mcp, mcpUrl, monid })).map(key));
+      const capped = await blockersOf(env, shape, {}, { capped: true, capUsd: body.maxCostUsd, boxes: boxOffers, computerReady, shellOf, noExec: await noExecNow(), asker, offers, mcp, mcpUrl, monid, decisionPrice });
       // A model with no price (`unpriced`) is a setting this host fixes (AGENT_MODEL_PRICE): a warning, as it is; the
       // agent saves and updates, and only a run under the cap is refused (409). So is a cap below what the model needs for
       // one more step and an answer (`short`): the agent saves, and its runs wrap up at their first tool call. A tool's
@@ -4606,8 +4568,14 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   });
   const nativeOwner = nativeRoutes({
     store, bodyOf, send, needAgent, linkOrigin, agentExtra, servesOthers: () => servesOthers,
+    MAX_BODY, tokens, sdkSecret, sources, agentWrite,
     mayCapture: () => localSources.mayCapture(), grantLocal: (id, consent) => localSources.grant(id, consent),
     grantSync: (id) => sources.sync.grant(id), revokeLocal: (id) => localSources.revoke(id), sweepLocalSources,
+  });
+  const mcpReads = mcpReadRoutes({
+    mcpStore: { mcp: mcpStore.mcp }, mcpServers, composioTriggers, stopping, apiOnlyMcpOrigins, workspaceMcpPublicHttps,
+    apiOnly: () => options.apiOnly, control: () => options.composioControl ?? {},
+    scopedOffApiOnlyOrigins, mayHoldSecrets, bodyOf, send,
   });
   const files = fileRoutes({
     data, store, runReadsDeps, homeWrites, ownedReadAt, needRun, needAgent, agentWrite, bytesOf, send,
@@ -4995,27 +4963,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       return void res.writeHead(302, { location, "cache-control": "no-store", "set-cookie": signInCookie(req.socket.localPort, state!, overHttps(req), 0) }).end();
     }
     if (found.name === "mcpOAuthClient") return send(res, 200, mcpServers.clientDocument(), { "cache-control": "public, max-age=3600" });
-    // Connect GitHub's two steps back from GitHub: the owner's browser, which carries no token. The callback's state is
-    // its check, with the cookie its start set in that browser; an installation is kept only as GitHub, asked with the
-    // App's own JWT, says it is the App's.
-    // Both answer the browser with where to go, never an error body: on to install the App, or to the console's GitHub
-    // settings, connected or with why not.
-    if (found.name === "gitHubCallback") {
-      const state = url.searchParams.get("state") ?? "";
-      // Another browser's (no cookie for this state) leaves the state as it is, for the browser that started it.
-      if (!state || !gitHubStartedHere(req.headers.cookie, req.socket.localPort, state)) return void res.writeHead(302, { location: githubConnect.failed("state_invalid", "the browser brought no cookie for this state"), "cache-control": "no-store" }).end();
-      const { location, installState } = await githubConnect.callback(url.searchParams.get("code"), state, stopping.signal);
-      // Its state's cookie goes; the install state's is set, for the installed redirect GitHub sends this browser to.
-      const cookies = [stateCookie(req.socket.localPort, state, overHttps(req), 0), ...(installState ? [stateCookie(req.socket.localPort, installState, overHttps(req), undefined, INSTALLED_PATH)] : [])];
-      return void res.writeHead(302, { location, "cache-control": "no-store", "set-cookie": cookies }).end();
-    }
-    if (found.name === "gitHubInstalled") {
-      // Bound only by the install state the callback sent GitHub and the cookie it set in this browser.
-      const state = url.searchParams.get("state");
-      const bound = state && gitHubStartedHere(req.headers.cookie, req.socket.localPort, state) ? state : null;
-      const location = await githubConnect.installed(url.searchParams.get("installation_id"), bound, stopping.signal);
-      return void res.writeHead(302, { location, "cache-control": "no-store", ...(bound ? { "set-cookie": stateCookie(req.socket.localPort, bound, overHttps(req), 0, INSTALLED_PATH) } : {}) }).end();
-    }
+    if (found.name === "gitHubCallback") return await githubRoutes.gitHubCallback(req, res, url);
+    if (found.name === "gitHubInstalled") return await githubRoutes.gitHubInstalled(req, res, url);
     if (found.name === "getHealth") {
       // The store this server opened (SQLite or Postgres), never a second open of the data directory's file.
       // Degraded (every runner here refused to claim) is 200: a platform's health check never restarts it over a setting.
@@ -5110,67 +5059,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     }
     // Connector credentials have no authority over the ordinary API. Enrollment is a one-use owner grant;
     // subsequent calls are restricted to one connector and its explicitly imported target allowlist.
-    if (found.name === "registerRemoteConnector") {
-      const credential = String(req.headers.authorization ?? "").replace(/^Bearer /, "");
-      return send(res, 200, await new RemoteConnectors(store).register(credential, await bodyOf(req)));
-    }
-    if (found.name === "revokeRemoteConnector" && String(req.headers.authorization ?? "").startsWith("Bearer ar_connector_")) {
-      const connectorId = decodeURIComponent(found.pattern.exec(path)![1]!);
-      const broker = new RemoteConnectors(store);
-      await broker.authenticate(connectorId, String(req.headers.authorization).slice(7));
-      return send(res, 200, await broker.revoke(connectorId));
-    }
+    if (found.name === "registerRemoteConnector") return await nativeOwner.registerRemoteConnector(req, res);
+    if (found.name === "revokeRemoteConnector" && String(req.headers.authorization ?? "").startsWith("Bearer ar_connector_")) return await nativeOwner.revokeRemoteConnector(req, res, found, path);
     if (["importRemoteTarget", "importRemoteHistory", "pollRemoteConnector", "remoteCommandEvents", "completeRemoteCommand", "grantSourceSync", "publishSourceSync", "sourceSyncFailure"].includes(found.name)) {
-      const parts = found.pattern.exec(path)!;
-      const connectorId = decodeURIComponent(parts[1]!);
-      const broker = new RemoteConnectors(store);
-      await broker.authenticate(connectorId, String(req.headers.authorization ?? "").replace(/^Bearer /, ""));
-      // History pages and command completions have separate bounded contracts; other JSON keeps MAX_BODY.
-      const limit = found.name === "importRemoteHistory" ? REMOTE_HISTORY_BODY_BYTES
-        : found.name === "completeRemoteCommand" ? REMOTE_COMPLETION_BODY_BYTES : found.name === "publishSourceSync" ? SOURCE_BODY_BYTES : MAX_BODY;
-      const body = await bodyOf(req, limit);
-      if (found.name === "importRemoteTarget") return send(res, 200, await broker.importTarget(connectorId, body, cliAdoptionResolver(store, new CliLearningConnections(store, sdkSecret))));
-      if (found.name === "importRemoteHistory") return send(res, 200, await broker.importHistory(connectorId, decodeURIComponent(parts[2]!), body, [...tokens.map((entry) => entry.token),String(req.headers.authorization??"").replace(/^Bearer /,"")]));
-      if (["grantSourceSync", "publishSourceSync", "sourceSyncFailure"].includes(found.name)) {
-        const targetId = decodeURIComponent(parts[2]!), target = await broker.syncAuthority(connectorId, targetId);
-        const scoped = sources.forConnector(broker, connectorId, targetId);
-        if (found.name === "grantSourceSync") {
-          if (Object.keys(body).length) throw new ApiError("input_invalid", "A sync grant takes an empty object; export authority comes from connector enrollment.");
-          const granted = await agentWrite(target.agentId, async () => {
-            const record = await scoped.grant(target.agentId);
-            // Account/environment prerequisites can recover while source bytes stay unchanged.
-            try { await scoped.reconcile(target.agentId); }
-            catch (error) { if (!(error instanceof SourcePreparationError) && !(error instanceof ApiError && error.status < 500)) throw error; }
-            return record;
-          });
-          return send(res, 200, granted);
-        }
-        const allowed = found.name === "publishSourceSync" ? ["generation", "sequence", "snapshot"] : ["generation", "sequence", "code"];
-        if (Object.keys(body).some(key => !allowed.includes(key)) || typeof body.generation !== "string" || !Number.isSafeInteger(body.sequence) || Number(body.sequence) < 0) throw new ApiError("input_invalid", "Supply the current sync generation and a non-negative sequence.");
-        if (found.name === "sourceSyncFailure") {
-          if (typeof body.code !== "string" || !Object.hasOwn(SOURCE_FAILURES, body.code)) throw new ApiError("input_invalid", "Choose a supported source failure code.");
-          return send(res, 200, await agentWrite(target.agentId, () => scoped.failed(target.agentId, { generation: body.generation as string, sequence: Number(body.sequence), code: body.code as SourceFailureCode })));
-        }
-        if (!isObject(body.snapshot)) throw new ApiError("input_invalid", "Supply a complete source snapshot envelope.");
-        try {
-          // Even an idempotent replay must carry a valid bounded envelope; a matching digest is not validation.
-          validateSourceSnapshot(body.snapshot as unknown as SourceSnapshot);
-          const saved = await agentWrite(target.agentId, async () => {
-            const published = await scoped.publish(target.agentId, { generation: body.generation as string, sequence: Number(body.sequence), snapshot: body.snapshot as unknown as SourceSnapshot });
-            // Publication is durable even when a new setup cannot yet be applied; the owner sees its readiness reason.
-            try { await scoped.reconcile(target.agentId); }
-            catch (error) { if (!(error instanceof SourcePreparationError) && !(error instanceof ApiError && error.status < 500)) throw error; }
-            return published;
-          });
-          return send(res, 200, saved);
-        } catch (error) {
-          if (error instanceof SnapshotError) throw new ApiError("input_invalid", error.message);
-          throw error;
-        }
-      }
-      if (found.name === "pollRemoteConnector") return send(res, 200, await broker.poll(connectorId, body));
-      const commandId = decodeURIComponent(parts[2]!);
-      return send(res, 200, found.name === "remoteCommandEvents" ? await broker.events(connectorId, commandId, body) : await broker.complete(connectorId, commandId, body));
+      return await nativeOwner.connectorRequest(req, res, found, path);
     }
     if (found.name === "startCliLearningRun") return await sdkOwner.startCliLearningRun(req, res, found, path);
     if (["getCliLearningRun","cliLearningEvents","completeCliLearningRun"].includes(found.name)) return await sdkOwner.cliLearningRun(req, res, found, path);
@@ -5929,71 +5821,29 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         return send(res, 200, await localModelView(localModelDeps()), { "cache-control": "no-store" });
       case "pullLocalModel":
         return send(res, 202, await pullLocalModel(localModelDeps(), await bodyOf(req)), { "cache-control": "no-store" });
-      // Never through `idempotent`: its record keeps the body, and a body may hold a credential.
       case "listMcpServers":
-        return send(res, 200, await mcpServers.list());
-      // Names only: what the API-only profile serves in place of the list.
-      case "listMcpServerNames": {
-        // A scoped request's: its workspace's servers and the shared ones (the ones its agents may grant), by name.
-        const names = new Set((await outsideWorkspace(() => listMcpServers(mcpStore))).map((row) => row.name));
-        if (workspaceNow() !== undefined) for (const row of await listMcpServers(mcpStore)) names.add(row.name);
-        return send(res, 200, { names: [...names].sort() });
-      }
-      case "getMcpServerComposioId": {
-        // A workspace's own server takes precedence over a shared server of the same name, as it does for runs.
-        const own = await getMcpServer(mcpStore, id);
-        const found = own
-          ? { saved: own, source: (await mcpServers.sourceOf(own)).source }
-          : await outsideWorkspace(async () => {
-              const saved = await getMcpServer(mcpStore, id);
-              return saved ? { saved, source: (await mcpServers.sourceOf(saved)).source } : null;
-            });
-        if (!found) throw new ApiError("not_found", `No MCP server named ${id} is saved here.`);
-        const { saved, source } = found;
-        return send(res, 200, {
-          name: saved.name,
-          composio_server_id: source === "composio" ? composioServerId(saved.url) ?? null : null,
-        }, { "cache-control": "no-store" });
-      }
+        return await mcpReads.listMcpServers(res);
+      case "listMcpServerNames":
+        return await mcpReads.listMcpServerNames(res);
+      case "getMcpServerComposioId":
+        return await mcpReads.getMcpServerComposioId(res, id);
       case "getMcpServer":
-        return send(res, 200, await mcpServers.get(id));
-      case "previewMcpServer": {
-        // The API token's preview, as the gate reads a token's save: a server it saved is previewed at its shown address.
-        // API-only: in a workspace, its own server by name or an address at the operator's MCP origins alone (api-only.ts
-        // apiOnlyMcpPreview); outside one, where this route is served only with those origins or a model gateway, the body the save there
-        // takes alone (apiOnlyMcpSave). Anything else is the refused route's 404, before anything reaches the address.
-        const body = await bodyOf(req);
-        const scoped = workspaceNow() !== undefined;
-        // Its own server by name, at an origin taken off the list since its save: refused as a new save there is.
-        if (options.apiOnly && scoped && (!apiOnlyMcpPreview(body, apiOnlyMcpOrigins, workspaceMcpPublicHttps) || (isObject(body) && (await scopedOffApiOnlyOrigins(body.name))))) throw new ApiError("not_found", apiOnlyRefusal(`/v2${path}`));
-        if (options.apiOnly && !scoped && !apiOnlyMcpSave(body, false, apiOnlyMcpOrigins)) throw new ApiError("not_found", apiOnlyRefusal(`/v2${path}`));
-        return send(res, 200, await mcpServers.preview(body, stopping.signal, req.headers.authorization !== undefined && !mayHoldSecrets(req)));
-      }
+        return await mcpReads.getMcpServer(res, id);
+      case "previewMcpServer":
+        return await mcpReads.previewMcpServer(req, res, path);
       case "saveMcpServer":
         return await mcpWrites.saveMcpServer(req, res, id, path, secretSeen as McpCredentialMark | undefined, byToken);
       // Composio makes the managed MCP server; what is kept is the ordinary MCP save, so the key is a sealed header.
-      // A listing stops at Composio when the console stops asking (Cancel, a key edit: the response closes), or the server
-      // stops.
-      case "listComposioTools": {
-        const done = new AbortController();
-        res.once("close", () => done.abort());
-        return send(res, 200, await composioTools(await bodyOf(req), options.composioControl ?? {}, AbortSignal.any([stopping.signal, done.signal])), { "cache-control": "no-store" });
-      }
-      case "listComposioToolkits": {
-        const done = new AbortController();
-        res.once("close", () => done.abort());
-        // The project's connected accounts go only to the console's page (the owner's session, or the accounts-off console
-        // session), never to an API token (one an API-only server lets list the toolkits), as every account of the
-        // project may be someone else's.
-        const asOwner = byOwnerSession(req) || byConsoleSession(req);
-        return send(res, 200, await composioToolkits(await bodyOf(req), options.composioControl ?? {}, AbortSignal.any([stopping.signal, done.signal]), asOwner), { "cache-control": "no-store" });
-      }
+      case "listComposioTools":
+        return await mcpReads.listComposioTools(req, res);
+      case "listComposioToolkits":
+        return await mcpReads.listComposioToolkits(req, res);
       case "saveComposioServer":
         return await mcpWrites.saveComposioServer(req, res, id, secretSeen as McpCredentialMark | undefined, byToken);
       case "listComposioEvents":
-        return send(res, 200, await composioTriggers.events(id), { "cache-control": "no-store" });
+        return await mcpReads.listComposioEvents(res, id);
       case "listComposioTriggers":
-        return send(res, 200, await composioTriggers.triggersOf(id), { "cache-control": "no-store" });
+        return await mcpReads.listComposioTriggers(res, id);
       case "rotateComposioSecret":
         return send(res, 200, await composioTriggers.rotate(id), { "cache-control": "no-store" });
       case "deleteComposioSubscription":
