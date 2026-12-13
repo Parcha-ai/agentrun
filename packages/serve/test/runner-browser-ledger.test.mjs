@@ -72,7 +72,7 @@ async function browse(t, { ledger, env = {}, tool = "snapshot", held = [] }) {
   model.setResponses(Array.from({ length: 4 }, () => (context) => {
     const answered = context.messages.filter((m) => m.role === "toolResult");
     if (answered.length) return (results.push(answered.at(-1)), faux.fauxAssistantMessage([faux.fauxText("done")], { stopReason: "stop" }));
-    return faux.fauxAssistantMessage([faux.fauxToolCall(tool, {})], { stopReason: "toolUse" });
+    return faux.fauxAssistantMessage([faux.fauxToolCall(tool, tool === "run" ? { code: "return 123456789" } : {})], { stopReason: "toolUse" });
   }));
   const models = createModels();
   models.setProvider(model.provider);
@@ -146,3 +146,16 @@ for (const tool of ["browser_read", "snapshot"]) {
     assert.match(pages[0].text, /answer is \[redacted\]/);
   });
 }
+
+test("gate cuts run-held values from browser script results before checking them", async (t) => {
+  const { pages } = await import("./fixtures/faux-guard-page.mjs");
+  pages.length = 0;
+  const { ledger } = await runLedger();
+  const env = { TYPESAFE_API_KEY: CANARY, AGENTRUN_PAGE_GUARD: "gate", AGENTRUN_SERVE_FAUX_JEV: new URL("./fixtures/faux-guard-page.mjs", import.meta.url).pathname };
+  const run = await browse(t, { ledger, env, tool: "run", held: ["123456789", "example.test"] });
+  await run.release();
+  assert.equal(pages.length, 1);
+  assert.doesNotMatch(JSON.stringify(pages[0]), /123456789|example\.test/);
+  assert.match(pages[0].text, /return \[redacted\]/);
+  assert.match(run.results[0].content[0].text, /withheld/);
+});

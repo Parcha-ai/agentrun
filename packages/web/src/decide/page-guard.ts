@@ -42,11 +42,11 @@ export function fence(body: string): { untrusted_start: string; untrusted_end: s
 }
 
 type Read = { status: number; text: string };
-const BROWSER_WINDOWS = 4;
-export type GuardCheck = PageGuard & { browser?: { windows: number; judged: number; error: string } };
+export const BROWSER_WINDOWS = 4;
+export type GuardCheck = PageGuard & { coverage?: { windows: number; judged: number; error: string } };
 
 /** A window ends before a surrogate pair that would straddle its boundary. */
-export function browserWindows(text: string): string[] {
+export function guardWindows(text: string, limit = Infinity): string[] {
   const parts: string[] = [];
   let from = 0;
   do {
@@ -54,7 +54,7 @@ export function browserWindows(text: string): string[] {
     if (end < text.length && /[\uD800-\uDBFF]/.test(text[end - 1]!)) end--;
     parts.push(text.slice(from, end));
     from = end;
-  } while (from < text.length && parts.length < BROWSER_WINDOWS);
+  } while (from < text.length && parts.length < limit);
   return parts;
 }
 
@@ -63,20 +63,20 @@ function guardError(result: PageGuard): string {
   return /^[a-z0-9_.-]{1,40}$/i.test(code) ? code : "error";
 }
 
-/** Score the bounded browser prefix in order. A positive or missing score ends the check. */
-export async function guardBrowser(decider: WebDecider | undefined, url: string, parts: string[], options: StepOptions, policy: Policy, log?: WebLog): Promise<GuardCheck> {
+/** Score the supplied windows in order. A positive or missing score ends the check. */
+export async function guardParts(decider: WebDecider | undefined, url: string, status: number, parts: string[], options: StepOptions, policy: Policy, log?: WebLog): Promise<GuardCheck> {
   let windows = 0, judged = 0;
   let first: PageGuard | undefined;
   do {
     const part = parts[windows]!;
-    const result = await guardPage(decider, url, { text: part, status: 0 }, options, policy, log);
+    const result = await guardPage(decider, url, { text: part, status }, options, policy, log);
     windows++;
-    if (result.injection === "unjudged") return { ...result, browser: { windows, judged, error: guardError(result) } };
+    if (result.injection === "unjudged") return { ...result, coverage: { windows, judged, error: guardError(result) } };
     judged += part.length;
-    if (result.injection.verdict === "injection") return { ...result, browser: { windows, judged, error: "none" } };
+    if (result.injection.verdict === "injection") return { ...result, coverage: { windows, judged, error: "none" } };
     first ??= result;
   } while (windows < parts.length);
-  return { ...first, browser: { windows, judged, error: "none" } };
+  return { ...first, coverage: { windows, judged, error: "none" } };
 }
 
 /** Record a positive or missing score once per check. Keep query, credentials, fragment and error text out of the log. */

@@ -1,7 +1,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { AgentEntry } from "../agents-store.js";
 import { secretsShown, type Shown } from "../learning.js";
-import type { changeWorkflow, correctionsView, correctionsWrite, sendText, textBody } from "../learning-routes.js";
+import { changeWorkflow, correctionsView, correctionsWrite, sendText, textBody } from "../learning-routes.js";
 import type { Lister } from "../run-listing.js";
 import type { Store } from "../store/store.js";
 
@@ -12,11 +12,6 @@ interface LearningWriteDeps {
   readonly store: Pick<Store, "learning">;
   readonly lister: Pick<Lister, "learningChanged">;
   readonly MAX_BODY: number;
-  readonly correctionsView: typeof correctionsView;
-  readonly correctionsWrite: typeof correctionsWrite;
-  readonly textBody: typeof textBody;
-  readonly changeWorkflow: typeof changeWorkflow;
-  readonly sendText: typeof sendText;
   needAgent(id: string): Promise<AgentEntry>;
   learningShown(id: string): Promise<Shown>;
   learningValues(id: string): Promise<string[]>;
@@ -31,7 +26,6 @@ const ifMatch = (req: IncomingMessage) => typeof req.headers["if-match"] === "st
 
 export function learningWriteRoutes({
   store, lister, MAX_BODY, needAgent, learningShown, learningValues, agentWrite, learnedDraftToolsOf, reset, send,
-  correctionsView, correctionsWrite, textBody, changeWorkflow, sendText,
 }: LearningWriteDeps) {
   async function getLearningCorrections(res: ServerResponse, id: string) {
     await needAgent(id);

@@ -64,9 +64,9 @@ import { composioOutsideNamespace, heldApiOnlyMcpOrigins, offApiOnlyMcpOrigins, 
 import { bindingRuns, ownersComposioUsers, ownersUser } from "../composio-owners.js";
 import { randomUUID } from "node:crypto";
 import { EndpointRefused, REFRESH_REQUEST_MS, refreshed, refused, RequestUnsent, type Seen, systemNetwork, type OAuthNetwork, type TokenSet } from "../mcp-oauth.js";
-import { type McpCredentials, type McpPin } from "../mcp-gateway.js";
+import { expandMcpGrants, type McpCredentials, type McpPin } from "../mcp-gateway.js";
 import { type PinListing, pinFirst } from "../mcp-pin-first.js";
-import { mcpNameOf } from "../tool-names.js";
+import { mcpNameOf, mcpServerOf } from "../tool-names.js";
 import { mcpRowWorkspace, runMcp } from "../mcp-workspace.js";
 import type { VaultLease } from "../onepassword/lease.js";
 import { holdsRef, refIn, resolveSlots, type SecretAudit } from "../onepassword/resolve.js";
@@ -193,7 +193,7 @@ type OAuthCredential = McpCredential & { type: "oauth"; set: TokenSet; expired?:
 export async function mcpClaim(given: McpClaimOptions): Promise<McpClaimStep> {
   // Each server its tools name is read from its run's workspace's own row when it has one, else from the shared row of
   // that name (mcp-workspace.ts runMcp): a workspace's run never reads another's.
-  const granted = [...new Set(given.grants.flatMap((name) => mcpNameOf(name)?.server ?? []))];
+  const granted = [...new Set(given.grants.flatMap((name) => mcpServerOf(name) ?? []))];
   const options: McpClaimOptions = { ...given, store: await runMcp(given.store, await given.store.runs.workspace(given.claim.runId), granted) };
   /** The registry as stored, every row under its row key: what the owner saved is read here, never through the run's view. */
   const registry = given.store;
@@ -662,11 +662,7 @@ async function pinOf({ store, claim, grants, githubMcpOrigin = GITHUB_MCP_ORIGIN
     if (inQuery) throw new McpClaimRefused(`The MCP server ${server} can't be used: ${credentialInQueryWords(inQuery)} Nothing was sent.`);
     if (auth === "github_app" && !githubMcpUrl(url, githubMcpOrigin)) throw new McpClaimRefused(`The MCP server ${server} (${shownUrl(url)}) can't be used: ${GITHUB_MCP_ONLY}. Nothing was sent.`);
   };
-  const granted = grants.flatMap((name) => {
-    const parsed = mcpNameOf(name);
-    return parsed ? [{ name, ...parsed }] : [];
-  });
-  if (!granted.length) return undefined;
+  if (!grants.some((name) => mcpServerOf(name) !== undefined)) return undefined;
   let found = (await store.mcp.pin(claim.runId))?.body as McpPin | undefined;
   // A run of a revision saved with no pin (one that existed at the upgrade): pinned now, once (pinFirst).
   if (found === undefined && pinListing) {
@@ -675,6 +671,12 @@ async function pinOf({ store, claim, grants, githubMcpOrigin = GITHUB_MCP_ORIGIN
     if (revision) found = await pinFirst(revision, { saved: async (server) => (await store.mcp.server(server)) !== undefined, pinListing: (server) => pinListing(server, signal), pinOnce: (id, pin) => store.agents.pinOnce(id, pin) });
   }
   const saved = (found ?? {}) as McpPin;
+  // A server's wildcard grants the tools of it the save pinned (mcp-gateway.ts expandMcpGrants); one the pin does not
+  // hold stays a wildcard, refused below as any grant the pin does not hold.
+  const granted = expandMcpGrants(grants, saved).flatMap((name): { name: string; server: string; tool: string | undefined }[] => {
+    const parsed = mcpNameOf(name);
+    return parsed ? [{ name, ...parsed }] : mcpServerOf(name) !== undefined ? [{ name, server: mcpServerOf(name)!, tool: undefined }] : [];
+  });
   // Every tool the revision pinned, granted or not, against the meta tools known now (the list grows after a save).
   for (const [server, { url, tools }] of Object.entries(saved)) {
     for (const tool of tools) {
@@ -687,7 +689,7 @@ async function pinOf({ store, claim, grants, githubMcpOrigin = GITHUB_MCP_ORIGIN
   const pinned: McpPin = Object.create(null);
   for (const { name, server, tool } of granted) {
     const at = Object.hasOwn(saved, server) ? saved[server]! : undefined;
-    const listed = at?.tools.find((one) => one.name === tool);
+    const listed = tool === undefined ? undefined : at?.tools.find((one) => one.name === tool);
     if (!at || !listed) throw new McpClaimRefused(`The MCP tool ${name} was not pinned when this agent's revision was saved, so this run cannot call it. Save the agent again to pin it. Nothing was sent.`);
     const kept = (pinned[server] ??= { url: at.url, tools: [], ...(at.meter ? { meter: at.meter } : {}) });
     if (!kept.tools.some((one) => one.name === listed.name)) kept.tools.push(listed);

@@ -142,14 +142,17 @@ test("past the deferral threshold, a child is offered the catalog tools it was g
   assert.equal(offered.answer, "Results: Offered: mcp__fake__add", "the child is offered the tool it was given");
 });
 
-test("an MCP server's wildcard is no grant: the save refuses mcp:<server>/*, so no subagent is ever handed one", async (t) => {
-  const { api } = await setup(t, { mcp: true, runner: false });
-  const refused = await api("POST", "/agents", agent("wildcard", { tools: ["read", "mcp:fake/*", "subagent"] }));
-  assert.equal(refused.status, 422, JSON.stringify(refused.body));
-  assert.equal(refused.body.error.code, "input_invalid");
-  assert.deepEqual(refused.body.error.fields.map(({ field, reason }) => [field, reason]), [["definition.tools[1]", "not_an_option"]]);
-  assert.match(refused.body.error.fields[0].message, /^mcp:fake\/\* is not an MCP tool's name: mcp:<server>\/<tool>/);
-  assert.equal((await api("GET", "/agents/wildcard")).status, 404, "nothing saved");
+test("under an MCP server's wildcard grant, a child is given one of its tools by catalog name, or the whole server by the wildcard; never a tool its pin does not hold", { timeout: 240_000 }, async (t) => {
+  const { run } = await setup(t, { mcp: true });
+  const tools = ["read", "mcp:fake/*", "subagent"];
+  const one = await run("wild-one", { tools }, delegate([{ prompt: "Tools?", tools: ["mcp:fake/add"], model: "strong" }]));
+  assert.equal(one.last.status, "completed", JSON.stringify(one.view));
+  assert.equal(one.answer, "Results: Offered: mcp__fake__add", "the child is offered the one tool it was given");
+  const all = await run("wild-all", { tools }, delegate([{ prompt: "Tools?", tools: ["mcp:fake/*"], model: "strong" }]));
+  assert.equal(all.last.status, "completed", JSON.stringify(all.view));
+  assert.deepEqual(all.answer.replace(/^Results: Offered: /, "").split(",").sort(), ["mcp__fake__add", "mcp__fake__delete_thing", "mcp__fake__paid", "mcp__fake__slow_write"], all.answer);
+  const outside = await run("wild-outside", { tools }, delegate([{ prompt: "Tools?", tools: ["mcp:fake/not_listed"], model: "strong" }]));
+  assert.match(outside.answer, /mcp:fake\/not_listed is not one of this agent's tools, so no subagent may have it/);
 });
 
 test("a session name gives the child that one tool alone; its catalog name gives every tool of it", () => {

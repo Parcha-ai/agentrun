@@ -107,7 +107,7 @@ test("run file lists, cut names, streams, range errors and recordings keep their
     assert.equal(text, method === "HEAD" ? "" : "ne ");
     assert.equal(headers["content-range"], "bytes 1-3/8");
     assert.equal(headers["content-length"], "3");
-    assert.equal(headers["content-disposition"], 'attachment; filename="notes.txt"');
+    assert.equal(headers["content-disposition"], "attachment; filename=\"notes.txt\"; filename*=UTF-8''notes.txt");
     assert.equal(headers["content-type"], plain);
     assert.equal(headers["cache-control"], "no-store");
     assert.equal(headers["x-content-type-options"], "nosniff");
