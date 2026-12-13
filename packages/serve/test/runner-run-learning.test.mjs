@@ -187,10 +187,12 @@ test("a run that asked to learn with audit_every 1, on a revision with no learni
   assert.ok(typeof cap === "number" && micro(cap) <= micro(BOUND - served.costUsd), `the shadow capped at what the run's learning bound left: ${cap}`);
   const done = await w.ended(shadow.id);
   const requests = w.gw.requests.filter((request) => request.method === "POST");
-  for (const served of [true, false]) {
-    const system = requests.find(({ body }) => offers(body, "submit") === served)?.body.system;
-    assert.ok((Array.isArray(system) ? system[0]?.text : system)?.startsWith(section), served ? "served workflow" : "audit shadow");
-  }
+  const firstSystem = (workflow) => {
+    const system = requests.find(({ body }) => offers(body, "submit") === workflow)?.body.system;
+    return Array.isArray(system) ? system[0]?.text : system;
+  };
+  assert.ok(firstSystem(true)?.startsWith(`${section}\n\n`), "served workflow");
+  assert.ok(firstSystem(false)?.startsWith(`<instructions>\n${section}\n\n`), "audit shadow");
   assert.ok(micro(served.costUsd) + micro(done.costUsd ?? 0) <= micro(BOUND), `the run and its shadow book at most its learning bound: ${served.costUsd} + ${done.costUsd}`);
   assert.ok(micro(served.costUsd) <= micro(CAP), `the job alone books at most its cap: ${served.costUsd}`);
 });
