@@ -392,6 +392,8 @@ export type RunViewMeta = {
 
 /** The run fields the status, pending and moment views read, built from the run's row and journal. */
 export interface RunView {
+  /** A media program takes no user or model turns, including while waiting on a receipt. */
+  mediaProgram?: boolean;
   id: string;
   agentId: string;
   /** The harness its revision names, for whether a message steers it mid-turn (momentOf). */
@@ -578,6 +580,7 @@ export const computerPending = (ask: ComputerAsk | undefined, redact: (text: str
 export function statusOf(run: RunView, facts: RunFacts): { status: Status; state: State } {
   if (run.outcome) return { status: run.outcome, state: "idle" };
   if (run.finishing) return { status: run.finishing, state: "idle" };
+  if (run.mediaProgram) return { status: run.working ? "working" : "queued", state: "working" };
   // A pane's status is its session's: live, it works while a turn of its session does and is between turns (working, idle:
   // its person's next message is a follow-up in their TUI) once it ends; parked, it waits for them to attach; before a
   // runner's claim, queued.

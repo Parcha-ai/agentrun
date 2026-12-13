@@ -2,11 +2,11 @@
 // Even if we die immediately after that write we can only ask the gateway for a receipt.
 import { createHash } from "node:crypto";
 import { modelPortFor, RUNNER_RECORDS, sessionSpendOf, type SessionWriter } from "@parcha/agentrun-kernel";
-import { falJob, FAL_REQUESTS_PATH, type FalAnswer, type FalJobDeps } from "../fal-gateway.js";
+import { falJob, isQueueApp, FAL_REQUESTS_PATH, type FalAnswer, type FalJobDeps } from "../fal-gateway.js";
 import { bookedIn, type PaidBooking } from "../paid-calls.js";
 
 type Intent = { step: string; index: number; digest: string; model: string; failures?: number };
-export type MediaReceipt = Intent & { request_id: string; usd: number };
+export type MediaReceipt = Intent & { request_id: string; usd: number; app?: string };
 export type MediaJobState = Intent | (MediaReceipt & { wakeAt: number; polls: number });
 type Collected = Extract<FalAnswer, { ok: true }>;
 type JobResult = { state: "parked"; wakeAt: number } | { state: "complete"; receipt: MediaReceipt; answer: Collected };
@@ -33,7 +33,8 @@ function receiptOf(intent: Intent, value: unknown): MediaReceipt {
   if (!read || read.model !== intent.model || read.step !== intent.step ||
       typeof read.request_id !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9-]{7,63}$/.test(read.request_id) ||
       typeof read.usd !== "number" || !Number.isFinite(read.usd) || read.usd < 0) throw new Error(UNKNOWN);
-  return { ...intent, request_id: read.request_id, usd: read.usd };
+  if (read.app !== undefined && !isQueueApp(read.app)) throw new Error(UNKNOWN);
+  return { ...intent, request_id: read.request_id, usd: read.usd, ...(read.app ? { app: read.app } : {}) };
 }
 
 // Receipt reads have no model or input to submit. A missing receipt, including on an older
@@ -70,7 +71,7 @@ async function reconcile(job: Pick<MediaJob, "gateway" | "signal">, intent: Inte
 
 /** Before opening the cap (which books cut requests), finish an interrupted submit on
  *  its original tool turn. An already answered turn can never be settled a second time. */
-export async function recoverMediaTurn(writer: SessionWriter, job: Pick<MediaJob, "gateway" | "signal">, state: MediaJobState): Promise<void> {
+export async function recoverMediaTurn(writer: SessionWriter, job: Pick<MediaJob, "gateway" | "signal">, state: MediaJobState): Promise<MediaReceipt | undefined> {
   const records = await writer.read();
   const { answered } = sessionSpendOf(records);
   const request = records.find((row) => row.kind === RUNNER_RECORDS.request &&
@@ -81,6 +82,7 @@ export async function recoverMediaTurn(writer: SessionWriter, job: Pick<MediaJob
   const booking = await modelPortFor(writer, { key: writer.key, label: writer.key, records });
   await booking.models.afterRequest({ input: 0, output: 0, cacheRead: 0, usd: receipt.usd }, { turn });
   await writer.sync();
+  return receipt;
 }
 
 export async function driveMediaJob(job: MediaJob): Promise<JobResult> {
@@ -102,7 +104,7 @@ export async function driveMediaJob(job: MediaJob): Promise<JobResult> {
   if (prior && "request_id" in prior) {
     const receipt = receiptOf(intent, prior);
     if (prior.wakeAt > now()) return { state: "parked", wakeAt: prior.wakeAt };
-    const answer = await falJob({ model, request_id: receipt.request_id }, { ...gateway, signal, deadlineMs: 0 });
+    const answer = await falJob({ model, request_id: receipt.request_id }, { ...gateway, signal, deadlineMs: 0, ...(receipt.app ? { receiptApp: receipt.app } : {}) });
     signal.throwIfAborted();
     if (answer.ok) return { state: "complete", receipt, answer };
     if ("pending" in answer) return park(receipt, prior.polls + 1);

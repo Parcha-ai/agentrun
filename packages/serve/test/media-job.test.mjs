@@ -60,6 +60,33 @@ function fixture() {
   };
 }
 
+test("an endpoint can return a different queue app for live and recovered receipts", async () => {
+  for (const lost of [false, true]) {
+    const f = fixture();
+    const requests = [];
+    f.job.gateway.fetch = async (url, init) => {
+      const path = new URL(url).pathname;
+      requests.push(path);
+      if (init.method === "POST") {
+        if (lost) throw new Error("lost");
+        return Response.json({ request_id, status_url: `https://queue.fal.run/demo/art/v2/requests/${request_id}/status` },
+          { headers: { "x-litellm-response-cost": "0.125" } });
+      }
+      if (path.includes("/media-receipts/")) {
+        return Response.json({ model, request_id, usd: 0.125, app: "demo/art/v2", step: f.prior().step });
+      }
+      return Response.json(path.endsWith("/status") ? { status: "COMPLETED" } : { seed: 17 });
+    };
+    const first = await f.claim();
+    assert.equal((await f.claim(first.wakeAt)).state, "complete");
+    assert.equal(requests[0], "/fal-submit/fal-ai/flux/schnell");
+    const result = "/fal-requests/demo/art/v2/requests/" + request_id;
+    assert.deepEqual(requests.slice(-2), [result + "/status", result]);
+    assert.equal(JSON.stringify(f.prior()).includes("https:"), false);
+  }
+});
+
+
 test("one admission and receipt, then each wake uses only the recorded request", async () => {
   const f = fixture();
   const first = await f.claim();
@@ -152,7 +179,7 @@ test("a missing or wrong receipt never permits another submit, including on a le
     const requests = [];
     f.job.gateway.fetch = async (_, init) => {
       requests.push(init.method);
-      return init.method === "POST" ? new Response(null, { status: 404 }) : answer.clone();
+      return init.method === "POST" ? new Response(null, { status: 503 }) : answer.clone();
     };
     await assert.rejects(f.claim(), /outcome unknown/);
     await assert.rejects(f.claim(), /outcome unknown/);

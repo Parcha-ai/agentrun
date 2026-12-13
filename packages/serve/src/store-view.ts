@@ -341,7 +341,7 @@ interface StoreRun {
   /** Whether the run ran unattended, as its revision kept it (approvals "never"), else the default (ask): the run read's
    *  `approvals` field, as runs.ts serves it. Named to stand apart from the approval-request map on the view. */
   readonly approvalsMode: Approvals;
-  /** A completed workflow run's output, as its end kept it (EndData.output); null when it kept none. */
+  /** Output recorded on the end of a workflow or media program, or null when absent. */
   readonly output: unknown;
   /** An escalated workflow run's review, as its end kept it (EndData.review); undefined when it kept none. */
   readonly review?: EndData["review"];
@@ -582,7 +582,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   const harness = launch?.harness ?? harnessOfBody((revision?.body ?? {}) as { harness?: string });
   // Whether the run ran unattended, from the revision it is pinned to (approvals "never"), else the default (ask).
   const approvalsMode = approvalsOf((revision?.body as { approvals?: unknown } | undefined)?.approvals);
-  const outputSchema = row.kind === "agentic" ? (revision?.body as { outputSchema?: unknown } | undefined)?.outputSchema : undefined;
+  const outputSchema = row.kind === "agentic" && !launch?.mediaProgram ? (revision?.body as { outputSchema?: unknown } | undefined)?.outputSchema : undefined;
   const selects = row.kind === "workflow" ? (revision?.body as { workflow?: { output?: { path?: unknown } } } | undefined)?.workflow?.output?.path : undefined;
   const outputSelects = typeof selects === "string" ? selects : undefined;
   const terminal = row.state !== "running";
@@ -663,7 +663,10 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   turns.noteRequests(sessionEntriesOf(records.entries), skip);
   // Working: a runner holds it and a turn is open. A workflow run takes no turns (its nodes are its work), so a runner
   // holding it is its work going: it reads working, never queued, until it pauses or ends (statusOf reads those first).
-  const working = !lookingBack && live && (row.kind === "workflow" || turns.open > 0);
+  // The program stays active between claims. A queued launch has no start entry yet.
+  const working = launch?.mediaProgram
+    ? !terminal && records.entries.some((entry) => entry.kind === "agentrun.media")
+    : !lookingBack && live && (row.kind === "workflow" || turns.open > 0);
   const progress = terminal || row.kind === "workflow" ? undefined : turns.progressAt();
   const lastProgressAt = progress === undefined ? null : iso(progress);
 
@@ -737,6 +740,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   // row (not refused) is the request, so a poll never reads working or completed between the request and the end.
   const cancelling = !terminal && (await commandsNow()).some((command) => command.kind === "cancel" && command.refused === null);
   const view: RunView = {
+    ...(launch?.mediaProgram ? { mediaProgram: true } : {}),
     id: row.id,
     agentId: row.agent,
     harness,
@@ -762,8 +766,8 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
     ...(launch?.pane && live && (records.entries.findLast((entry) => entry.kind === PANE_TURN)?.data as { busy?: unknown } | undefined)?.busy === true ? { paneBusy: true } : {}),
     meta,
   };
-  // A completed workflow run's output, from its end (the workflow loop keeps it there, as main kept it on the run).
-  const end = row.kind === "workflow" ? records.entries.findLast((entry) => entry.kind === KINDS.end) : undefined;
+  // Workflows and media programs record their structured output on the end entry.
+  const end = row.kind === "workflow" || launch?.mediaProgram ? records.entries.findLast((entry) => entry.kind === KINDS.end) : undefined;
   const output = (end?.data as EndData | undefined)?.output ?? null;
   // An escalated workflow run's review, as its end kept it (the escalate node's kind, label and summary).
   const review = (end?.data as EndData | undefined)?.review;
@@ -1094,12 +1098,12 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
   const servedAnswer = (text: string | null): string | null => (text ? servedOnce(store, runId, text, values, run.since) : text);
 
   const finalAnswer = row.kind === "workflow" || unshown ? null : answerOf(run.rows) ?? row.summary ?? null;
-  // A workflow run's output, as its end kept it; an agentic run's, its final answer's structured part when its agent has
+  // A workflow or media program's output, as its end kept it; an agentic run's, its final answer's structured part when its agent has
   // an output schema and the answer's json block (answer-json.ts jsonBlockOf) meets it (storeRunOf's `structured`), else none. Served as
   // runs.ts serves it (servedOutput): read whole first, so a held value split across two of its fields withholds it as
   // "[redacted]" (redactedOutputWhole), else each string in it cut of the values the run holds, its shape kept; none
   // while the run's sign-in can't be read back.
-  const ownOutput = row.kind === "workflow" ? output : status === "completed" && structured && "value" in structured ? structured.value : null;
+  const ownOutput = row.kind === "workflow" || launch?.mediaProgram ? output : status === "completed" && structured && "value" in structured ? structured.value : null;
   const served = part === "view";
   const servedOutput = served && !unshown && ownOutput !== null && ownOutput !== undefined ? outputOnce(store, runId, ownOutput, values, run.since) : null;
   // A run its cap ended once its cost passed it (spend_cap_reached) keeps the answer it paid for, as main kept it: the
