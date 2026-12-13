@@ -47,6 +47,14 @@ export function closeRace(closing: Promise<unknown>) {
 
 /** How long a person's stop waits for the turn to settle, by default. */
 export const STOP_SETTLE_MS = 30_000;
+
+/** Bound the stop or question cut already underway. Its caller clears the timer as soon as the race settles. */
+export function settleRace(settling: Promise<boolean>, settleMs: number) {
+  let timer!: NodeJS.Timeout;
+  const race = Promise.race([settling, new Promise<false>((resolve) => (timer = setTimeout(() => resolve(false), settleMs)))]);
+  return { race, timer };
+}
+
 /** How long a park waits, by default, for the calls already running beside the parked one to end before it seals: as long
  *  as a stop gives a turn to settle, the loop's one bound for calls already under way. Past it, what still runs is cut. */
 export const PARK_SIBLINGS_MS = 30_000;
