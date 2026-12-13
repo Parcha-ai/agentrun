@@ -2295,16 +2295,25 @@ const sidecarOf = (decided: { answers: Record<string, SystemOneAnswer>; evidence
 /** The workflow a judge with `choicesFrom` is asked through, for this invocation alone: its `out` schema replaced by the
  *  questions its state holds now (runtimeQuestionProperties), checked against the host's question limit and decision
  *  providers. The workflow itself is never changed: invocations running at once may each hold other questions. */
+/** The question map a judge refused, on its invalid_runtime_choice error: a non-enumerable symbol key, never serialized
+ *  with the error, read only by the dry run to tell a map the caller gave from one synthetic values made. */
+export const REFUSED_QUESTION_MAP = Symbol("workflow.refusedQuestionMap");
+
 function bindRuntimeQuestions(node: JudgeNode & { choicesFrom: string }, state: Record<string, unknown>, workflow: Workflow, deps: WorkflowDeps): Workflow {
   const questions = interpolateValue(node.choicesFrom, state, node.label);
   const declared = workflow.schemas[node.out] as Record<string, unknown>;
   const bound = runtimeQuestionProperties(questions, isRecord(declared.properties) ? declared.properties : undefined);
   const path = node.choicesFrom.slice(1, -1);
-  if (bound.ok === false) throw new WorkflowStateError(`judge node "${node.label}": ${path} does not hold a question map: ${bound.problem}`, node.label, path, "invalid_runtime_choice");
+  const refuse = (summary: string): never => {
+    const error = new WorkflowStateError(summary, node.label, path, "invalid_runtime_choice");
+    Object.defineProperty(error, REFUSED_QUESTION_MAP, { value: questions });
+    throw error;
+  };
+  if (bound.ok === false) return refuse(`judge node "${node.label}": ${path} does not hold a question map: ${bound.problem}`);
   const properties = { ...bound.properties };
   const schema = { ...(declared.definitions !== undefined ? { definitions: declared.definitions } : {}), type: "object", properties, required: Object.keys(properties), additionalProperties: false };
   const asked: Workflow = { ...workflow, schemas: { ...workflow.schemas, [node.out]: schema } };
-  for (const token of unusedImageTokens(node.images, [node.state, schema])) throw new WorkflowStateError(`judge node "${node.label}": images token ${JSON.stringify(token)} appears in neither the node's state nor its questions; write it where the image belongs`, node.label, path, "invalid_runtime_choice");
+  for (const token of unusedImageTokens(node.images, [node.state, schema])) refuse(`judge node "${node.label}": images token ${JSON.stringify(token)} appears in neither the node's state nor its questions; write it where the image belongs`);
   assertQuestionCount(deps, Object.keys(properties).length, node.label);
   checkDecisionProviders(node, deps, asked);
   return asked;

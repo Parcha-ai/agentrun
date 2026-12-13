@@ -344,4 +344,18 @@ test('a dry run given input whose question map is bad fails as the run would', a
   assert.equal(given.ok, false, JSON.stringify(given));
   assert.equal(given.status, 'failed');
   assert.match(given.problems.join(' '), /a choice takes 2 to 240 options/);
+  const pictured = await dryRunWorkflow(flow(judge({ images: { '<receipt>': '{photo}' } })), { input: { ...input({ invoice: choiceQ }), photo: 'receipts/march.png' } });
+  assert.equal(pictured.status, 'failed', JSON.stringify(pictured));
+  assert.match(pictured.problems.join(' '), /images token "<receipt>"/);
+});
+
+test('a dry run whose input map is replaced by a synthetic one before the judge ends not run, not failed', async () => {
+  const doc = flow({ node: 'chain', steps: [
+    { node: 'extract', label: 'refresh', state: { note: '{note}' }, instructions: 'List the invoices the note could mean, as one choice question.', out: 'Plan', as: 'plan' },
+    judge(),
+  ] }, { Plan: { type: 'object', required: ['questions'], properties: { questions: { type: 'object' } } } });
+  const result = await dryRunWorkflow(doc, { input: input({ invoice: choiceQ }) });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.status, 'not_run');
+  assert.match(result.skipped.join(' '), /choicesFrom/);
 });
