@@ -2000,6 +2000,40 @@ test("a synced folder's final sync on a claim another runner took mid-run is ref
   assert.equal(one.disk.files.has(`${RUN_ROOT}/a-late.txt`), false);
 });
 
+test("a park after a final sync that never answered keeps nothing and does not wait on it: its keep's sync would queue behind the hung one, so the computer goes as at the run's end", async () => {
+  const one = await syncedServer();
+  const a = await one.claim(3);
+  one.account.computer.plant.file("/workspace/stuck.log", "x");
+  one.disk.putObject = () => new Promise(() => {});
+  void a.finalSync.sync();
+  // The final sync's hook gave up at its deadline (runner/final-sync.ts); the run parks.
+  const parked = await Promise.race([a.park("approval"), new Promise((resolve) => setTimeout(() => resolve("waited"), 3_000))]);
+  assert.equal(parked, false, "kept nothing, without waiting on the hung sync");
+  assert.equal(await readKept(one.store.settings, "run-1"), undefined, "no row");
+  assert.deepEqual(deletes(one.account), ["c1"], "the computer went");
+});
+
+test("a park after a final sync that failed keeps nothing: the folder it would keep did not land", async () => {
+  const one = await syncedServer();
+  const a = await one.claim(3);
+  one.account.computer.plant.file("/workspace/late.log", "x");
+  const put = one.disk.putObject;
+  one.disk.putObject = async () => { throw new FakeDiskError(503, "ServiceUnavailable", "the disk is away"); };
+  assert.equal((await a.finalSync.sync()).ok, false);
+  one.disk.putObject = put;
+  assert.equal(await a.park("approval"), false);
+  assert.equal(await readKept(one.store.settings, "run-1"), undefined);
+});
+
+test("a park after a final sync that landed keeps the computer as before", async () => {
+  const one = await syncedServer();
+  const a = await one.claim(3);
+  one.account.computer.plant.file("/workspace/kept.log", "x");
+  assert.equal((await a.finalSync.sync()).ok, true);
+  assert.equal(await a.park("approval"), true, "kept");
+  assert.equal((await readKept(one.store.settings, "run-1")).folder, "sync");
+});
+
 test("a claim whose computer holds no synced folder has no final sync", async () => {
   const plain = await server();
   assert.equal((await plain.claim(3)).finalSync, undefined, "a desktop with no synced folder");

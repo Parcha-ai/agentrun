@@ -2347,6 +2347,8 @@ export async function computerForClaim(
   // a caller arriving after a leave or park has published its close joins that
   // same promise, including a failure.
   const closing = new ClaimRelease();
+  /** The final sync made before the run's end or park (finalSync), once asked: whether it has answered, and how. */
+  let finalTaken: FinalTaken | undefined;
   const release = (why: ViewEnd = "released"): Promise<void> =>
     closing.release(async () => {
       // A row written for a park that never followed (the run's timeline refused its keep line: a lost claim) is taken
@@ -2385,6 +2387,10 @@ export async function computerForClaim(
     closing.reserve(async () => {
       const keeps = closing.available(keepsNow());
       if (!keeps || !settings) return undefined;
+      // A final sync made before this park (finalSync, the spec's beforeRelease) that failed, or that has not answered
+      // (its hook gave up at its deadline): the folder it would keep did not land, and a sync now would queue behind the
+      // hung one (syncOf), so the park keeps nothing and lets the computer go, never waiting on it.
+      if (finalTaken && finalTaken.answered !== "ok") return undefined;
       if (started.sync && !(await started.sync()).ok) return undefined;
       try {
         const at = await storeClock();
@@ -2415,7 +2421,7 @@ export async function computerForClaim(
     // provider's tunnel to its port. A browser, a paired computer and --faux's open none.
     ...(lazy || keepable ? { port: (port: number, signal?: AbortSignal): Promise<Result<PortOpen>> => portOf(keepable, outcome.reach, port, signal) } : {}),
     release,
-    ...(started.final && resolved.provider ? { finalSync: finalSyncOf(started.final, resolved.provider, closing) } : {}),
+    ...(started.final && resolved.provider ? { finalSync: finalSyncOf(started.final, resolved.provider, closing, (taken) => void (finalTaken = taken)) } : {}),
     async syncProject(signal) {
       const cancellation = signal && deps.signal ? AbortSignal.any([signal, deps.signal]) : signal ?? deps.signal;
       cancellation?.throwIfAborted();
@@ -2521,8 +2527,23 @@ export async function computerForClaim(
   };
 }
 
+/** A final sync made before the run's end or park, as a park reads it: "pending" until it answers. */
+type FinalTaken = { answered: "pending" | "ok" | "failed" };
+
 /** A claim's final sync of its synced folder (ClaimComputer.finalSync): made unless its release began already (its
- *  computer let go, or going: nothing to sync). */
-function finalSyncOf(final: () => Promise<Result<void>>, provider: string, closing: ClaimRelease): NonNullable<ClaimComputer["finalSync"]> {
-  return { provider, sync: async () => (closing.available(final) ? final() : undefined) };
+ *  computer let go, or going: nothing to sync). `taken`: told once it is made, its answer filled in when it comes. */
+function finalSyncOf(final: () => Promise<Result<void>>, provider: string, closing: ClaimRelease, taken: (made: FinalTaken) => void): NonNullable<ClaimComputer["finalSync"]> {
+  let made: FinalTaken | undefined;
+  return {
+    provider,
+    async sync() {
+      if (!closing.available(final)) return undefined;
+      if (!made) {
+        const state: FinalTaken = (made = { answered: "pending" });
+        taken(state);
+        void final().then((synced) => void (state.answered = synced.ok ? "ok" : "failed"), () => void (state.answered = "failed"));
+      }
+      return final();
+    },
+  };
 }
