@@ -3,17 +3,15 @@ import { attachRoute, paneAttach, proxyAgentAttach } from "./agent-attach.js";
 import { type AttachCli, CODEX_TUI_FLAG, paneHarnessOf, paneIssues, paneModelRevision } from "./attach-clis.js";
 import { prepareProjectSkillEdit } from "./source-sync/skill-edits.js";
 import { sourceSyncRoutes } from "./routes/source-sync.js";
-import { sourceService, SOURCE_BODY_BYTES } from "./source-sync/service.js";
+import { sourceService } from "./source-sync/service.js";
 import { destinationPreparation, bindSourceTool } from "./source-sync/destination.js";
 import { forgetSourceAuthority } from "./source-sync/store.js";
-import { prepareSource, SourcePreparationError } from "./source-sync/prepare.js";
-import { SnapshotError, validateSourceSnapshot } from "./source-sync/snapshots.js";
-import { cliAdoptionResolver } from "./source-sync/adoption.js";
+import { prepareSource } from "./source-sync/prepare.js";
+import { SnapshotError } from "./source-sync/snapshots.js";
 import { projectPlacement } from "./source-sync/projects.js";
 import { auxiliaryAdmitter } from "./source-sync/auxiliary.js";
 import { openRunPlacement, sourceSnapshotReader } from "./source-sync/workspace.js";
-import { SOURCE_FAILURES, configurationDigest, type SourceFailureCode } from "./source-sync/registry.js";
-import type { SourceSnapshot } from "./native/source-snapshot-types.js";
+import { configurationDigest } from "./source-sync/registry.js";
 import { sdkRoutes } from "./routes/sdk.js";
 import { CliLearningConnections } from "./cli-learning/connections.js";
 import { ObservationLearning } from "./observation/learning.js";
@@ -25,8 +23,7 @@ import { answerFileContent, type ContentOpener } from "./file-content.js";
 import { forgetSdkCopies, SDK_MAX_OPEN_MS, SdkRuns, sdkOf, sdkRunSecret } from "./sdk/runs.js";
 import { learningModelOf, servedLearningModel, serverLearningModelOf, type ServerLearningModel } from "./learning-model.js";
 import { answerSkill } from './skill-route.js';
-import { RemoteConnectors, REMOTE_COMPLETION_BODY_BYTES } from './native/remote.js';
-import { REMOTE_HISTORY_BODY_BYTES } from './native/history.js';
+import { RemoteConnectors } from './native/remote.js';
 import { nativeOf, nativeModelOverrides, nativeExecutionOverrides, NATIVE_MODEL_SETTINGS_UNSUPPORTED, NATIVE_EXECUTION_SETTINGS_UNSUPPORTED, NATIVE_TOOL_BUDGET_UNSUPPORTED, NATIVE_CAP_UNSUPPORTED } from "./native/binding.js";
 import { launchNative } from "./native/connection.js";
 import { nativeRoutes } from "./routes/native.js";
@@ -256,7 +253,7 @@ import { type SealedSettingsOverStore } from "./sealed-settings-store.js";
 import { type ServerSecrets } from "./server-secrets.js";
 import { openServerSecretsOverStore } from "./server-secrets-store.js";
 import { HOOK_TOLERANCE_S } from "./standard-webhooks.js";
-import { GitHubConnect, GitHubConnection, INSTALLED_PATH, startedHere as gitHubStartedHere, stateCookie } from "./github-connection.js";
+import { GitHubConnect, GitHubConnection } from "./github-connection.js";
 import { githubSuggestionRoutes } from "./routes/github-suggestions.js";
 import type { UsageEventName } from "./telemetry.js";
 import { FAUX_GITHUB, FAUX_GITHUB_FILE, startFauxGitHub } from "./github-faux.js";
@@ -4596,6 +4593,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   });
   const nativeOwner = nativeRoutes({
     store, bodyOf, send, needAgent, linkOrigin, agentExtra, servesOthers: () => servesOthers,
+    MAX_BODY, tokens, sdkSecret, sources, agentWrite,
     mayCapture: () => localSources.mayCapture(), grantLocal: (id, consent) => localSources.grant(id, consent),
     grantSync: (id) => sources.sync.grant(id), revokeLocal: (id) => localSources.revoke(id), sweepLocalSources,
   });
@@ -4985,27 +4983,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       return void res.writeHead(302, { location, "cache-control": "no-store", "set-cookie": signInCookie(req.socket.localPort, state!, overHttps(req), 0) }).end();
     }
     if (found.name === "mcpOAuthClient") return send(res, 200, mcpServers.clientDocument(), { "cache-control": "public, max-age=3600" });
-    // Connect GitHub's two steps back from GitHub: the owner's browser, which carries no token. The callback's state is
-    // its check, with the cookie its start set in that browser; an installation is kept only as GitHub, asked with the
-    // App's own JWT, says it is the App's.
-    // Both answer the browser with where to go, never an error body: on to install the App, or to the console's GitHub
-    // settings, connected or with why not.
-    if (found.name === "gitHubCallback") {
-      const state = url.searchParams.get("state") ?? "";
-      // Another browser's (no cookie for this state) leaves the state as it is, for the browser that started it.
-      if (!state || !gitHubStartedHere(req.headers.cookie, req.socket.localPort, state)) return void res.writeHead(302, { location: githubConnect.failed("state_invalid", "the browser brought no cookie for this state"), "cache-control": "no-store" }).end();
-      const { location, installState } = await githubConnect.callback(url.searchParams.get("code"), state, stopping.signal);
-      // Its state's cookie goes; the install state's is set, for the installed redirect GitHub sends this browser to.
-      const cookies = [stateCookie(req.socket.localPort, state, overHttps(req), 0), ...(installState ? [stateCookie(req.socket.localPort, installState, overHttps(req), undefined, INSTALLED_PATH)] : [])];
-      return void res.writeHead(302, { location, "cache-control": "no-store", "set-cookie": cookies }).end();
-    }
-    if (found.name === "gitHubInstalled") {
-      // Bound only by the install state the callback sent GitHub and the cookie it set in this browser.
-      const state = url.searchParams.get("state");
-      const bound = state && gitHubStartedHere(req.headers.cookie, req.socket.localPort, state) ? state : null;
-      const location = await githubConnect.installed(url.searchParams.get("installation_id"), bound, stopping.signal);
-      return void res.writeHead(302, { location, "cache-control": "no-store", ...(bound ? { "set-cookie": stateCookie(req.socket.localPort, bound, overHttps(req), 0, INSTALLED_PATH) } : {}) }).end();
-    }
+    if (found.name === "gitHubCallback") return await githubRoutes.gitHubCallback(req, res, url);
+    if (found.name === "gitHubInstalled") return await githubRoutes.gitHubInstalled(req, res, url);
     if (found.name === "getHealth") {
       // The store this server opened (SQLite or Postgres), never a second open of the data directory's file.
       // Degraded (every runner here refused to claim) is 200: a platform's health check never restarts it over a setting.
@@ -5100,67 +5079,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     }
     // Connector credentials have no authority over the ordinary API. Enrollment is a one-use owner grant;
     // subsequent calls are restricted to one connector and its explicitly imported target allowlist.
-    if (found.name === "registerRemoteConnector") {
-      const credential = String(req.headers.authorization ?? "").replace(/^Bearer /, "");
-      return send(res, 200, await new RemoteConnectors(store).register(credential, await bodyOf(req)));
-    }
-    if (found.name === "revokeRemoteConnector" && String(req.headers.authorization ?? "").startsWith("Bearer ar_connector_")) {
-      const connectorId = decodeURIComponent(found.pattern.exec(path)![1]!);
-      const broker = new RemoteConnectors(store);
-      await broker.authenticate(connectorId, String(req.headers.authorization).slice(7));
-      return send(res, 200, await broker.revoke(connectorId));
-    }
+    if (found.name === "registerRemoteConnector") return await nativeOwner.registerRemoteConnector(req, res);
+    if (found.name === "revokeRemoteConnector" && String(req.headers.authorization ?? "").startsWith("Bearer ar_connector_")) return await nativeOwner.revokeRemoteConnector(req, res, found, path);
     if (["importRemoteTarget", "importRemoteHistory", "pollRemoteConnector", "remoteCommandEvents", "completeRemoteCommand", "grantSourceSync", "publishSourceSync", "sourceSyncFailure"].includes(found.name)) {
-      const parts = found.pattern.exec(path)!;
-      const connectorId = decodeURIComponent(parts[1]!);
-      const broker = new RemoteConnectors(store);
-      await broker.authenticate(connectorId, String(req.headers.authorization ?? "").replace(/^Bearer /, ""));
-      // History pages and command completions have separate bounded contracts; other JSON keeps MAX_BODY.
-      const limit = found.name === "importRemoteHistory" ? REMOTE_HISTORY_BODY_BYTES
-        : found.name === "completeRemoteCommand" ? REMOTE_COMPLETION_BODY_BYTES : found.name === "publishSourceSync" ? SOURCE_BODY_BYTES : MAX_BODY;
-      const body = await bodyOf(req, limit);
-      if (found.name === "importRemoteTarget") return send(res, 200, await broker.importTarget(connectorId, body, cliAdoptionResolver(store, new CliLearningConnections(store, sdkSecret))));
-      if (found.name === "importRemoteHistory") return send(res, 200, await broker.importHistory(connectorId, decodeURIComponent(parts[2]!), body, [...tokens.map((entry) => entry.token),String(req.headers.authorization??"").replace(/^Bearer /,"")]));
-      if (["grantSourceSync", "publishSourceSync", "sourceSyncFailure"].includes(found.name)) {
-        const targetId = decodeURIComponent(parts[2]!), target = await broker.syncAuthority(connectorId, targetId);
-        const scoped = sources.forConnector(broker, connectorId, targetId);
-        if (found.name === "grantSourceSync") {
-          if (Object.keys(body).length) throw new ApiError("input_invalid", "A sync grant takes an empty object; export authority comes from connector enrollment.");
-          const granted = await agentWrite(target.agentId, async () => {
-            const record = await scoped.grant(target.agentId);
-            // Account/environment prerequisites can recover while source bytes stay unchanged.
-            try { await scoped.reconcile(target.agentId); }
-            catch (error) { if (!(error instanceof SourcePreparationError) && !(error instanceof ApiError && error.status < 500)) throw error; }
-            return record;
-          });
-          return send(res, 200, granted);
-        }
-        const allowed = found.name === "publishSourceSync" ? ["generation", "sequence", "snapshot"] : ["generation", "sequence", "code"];
-        if (Object.keys(body).some(key => !allowed.includes(key)) || typeof body.generation !== "string" || !Number.isSafeInteger(body.sequence) || Number(body.sequence) < 0) throw new ApiError("input_invalid", "Supply the current sync generation and a non-negative sequence.");
-        if (found.name === "sourceSyncFailure") {
-          if (typeof body.code !== "string" || !Object.hasOwn(SOURCE_FAILURES, body.code)) throw new ApiError("input_invalid", "Choose a supported source failure code.");
-          return send(res, 200, await agentWrite(target.agentId, () => scoped.failed(target.agentId, { generation: body.generation as string, sequence: Number(body.sequence), code: body.code as SourceFailureCode })));
-        }
-        if (!isObject(body.snapshot)) throw new ApiError("input_invalid", "Supply a complete source snapshot envelope.");
-        try {
-          // Even an idempotent replay must carry a valid bounded envelope; a matching digest is not validation.
-          validateSourceSnapshot(body.snapshot as unknown as SourceSnapshot);
-          const saved = await agentWrite(target.agentId, async () => {
-            const published = await scoped.publish(target.agentId, { generation: body.generation as string, sequence: Number(body.sequence), snapshot: body.snapshot as unknown as SourceSnapshot });
-            // Publication is durable even when a new setup cannot yet be applied; the owner sees its readiness reason.
-            try { await scoped.reconcile(target.agentId); }
-            catch (error) { if (!(error instanceof SourcePreparationError) && !(error instanceof ApiError && error.status < 500)) throw error; }
-            return published;
-          });
-          return send(res, 200, saved);
-        } catch (error) {
-          if (error instanceof SnapshotError) throw new ApiError("input_invalid", error.message);
-          throw error;
-        }
-      }
-      if (found.name === "pollRemoteConnector") return send(res, 200, await broker.poll(connectorId, body));
-      const commandId = decodeURIComponent(parts[2]!);
-      return send(res, 200, found.name === "remoteCommandEvents" ? await broker.events(connectorId, commandId, body) : await broker.complete(connectorId, commandId, body));
+      return await nativeOwner.connectorRequest(req, res, found, path);
     }
     if (found.name === "startCliLearningRun") return await sdkOwner.startCliLearningRun(req, res, found, path);
     if (["getCliLearningRun","cliLearningEvents","completeCliLearningRun"].includes(found.name)) return await sdkOwner.cliLearningRun(req, res, found, path);

@@ -1,7 +1,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { AgentEntry } from "../agents-store.js";
 import { ApiError } from "../errors.js";
-import { type GitHubConnect, type GitHubConnection, stateCookie } from "../github-connection.js";
+import { type GitHubConnect, type GitHubConnection, INSTALLED_PATH, startedHere as gitHubStartedHere, stateCookie } from "../github-connection.js";
 import { overHttps, ownOrigin } from "../page.js";
 import { logLine } from "../print.js";
 import { SCOUT_TEMPLATE, Suggestions, type SuggestionsDeps } from "../suggestions.js";
@@ -11,7 +11,7 @@ import { scopedSettings, WORKSPACE_NO_GITHUB, workspaceNow } from "../workspace-
 
 interface GitHubRouteDeps extends Pick<SuggestionsDeps, "settings" | "startScan" | "cancelScan" | "makeAgent" | "publicUrl" | "used"> {
   readonly github: Pick<GitHubConnection, "view" | "settingsUrl" | "remove">;
-  readonly githubConnect: Pick<GitHubConnect, "api" | "repoInstallation" | "tokenWith" | "revokeToken" | "start" | "reconcile" | "repositories">;
+  readonly githubConnect: Pick<GitHubConnect, "api" | "repoInstallation" | "tokenWith" | "revokeToken" | "start" | "callback" | "installed" | "failed" | "reconcile" | "repositories">;
   readonly registry: Pick<TemplateRegistry, "get">;
   readonly stopping: Pick<AbortController, "signal">;
   readonly log: ((line: string) => void) | undefined;
@@ -95,6 +95,29 @@ export function githubSuggestionRoutes({
 
   const reconcile = () => githubConnect.reconcile((detail) => turnOff(detail));
 
+  // Connect GitHub's two steps back from GitHub: the owner's browser, which carries no token. The callback's state is
+  // its check, with the cookie its start set in that browser; an installation is kept only as GitHub, asked with the
+  // App's own JWT, says it is the App's.
+  // Both answer the browser with where to go, never an error body: on to install the App, or to the console's GitHub
+  // settings, connected or with why not.
+  async function gitHubCallback(req: IncomingMessage, res: ServerResponse, url: URL) {
+    const state = url.searchParams.get("state") ?? "";
+    // Another browser's (no cookie for this state) leaves the state as it is, for the browser that started it.
+    if (!state || !gitHubStartedHere(req.headers.cookie, req.socket.localPort, state)) return void res.writeHead(302, { location: githubConnect.failed("state_invalid", "the browser brought no cookie for this state"), "cache-control": "no-store" }).end();
+    const { location, installState } = await githubConnect.callback(url.searchParams.get("code"), state, stopping.signal);
+    // Its state's cookie goes; the install state's is set, for the installed redirect GitHub sends this browser to.
+    const cookies = [stateCookie(req.socket.localPort, state, overHttps(req), 0), ...(installState ? [stateCookie(req.socket.localPort, installState, overHttps(req), undefined, INSTALLED_PATH)] : [])];
+    return void res.writeHead(302, { location, "cache-control": "no-store", "set-cookie": cookies }).end();
+  }
+
+  async function gitHubInstalled(req: IncomingMessage, res: ServerResponse, url: URL) {
+    // Bound only by the install state the callback sent GitHub and the cookie it set in this browser.
+    const state = url.searchParams.get("state");
+    const bound = state && gitHubStartedHere(req.headers.cookie, req.socket.localPort, state) ? state : null;
+    const location = await githubConnect.installed(url.searchParams.get("installation_id"), bound, stopping.signal);
+    return void res.writeHead(302, { location, "cache-control": "no-store", ...(bound ? { "set-cookie": stateCookie(req.socket.localPort, bound, overHttps(req), 0, INSTALLED_PATH) } : {}) }).end();
+  }
+
   async function connectGitHub(req: IncomingMessage, res: ServerResponse) {
     const started = githubConnect.start(await bodyOf(req), ownOrigin(req));
     // The callback finishes only in this browser: the cookie it brings back names this state.
@@ -164,7 +187,7 @@ export function githubSuggestionRoutes({
   }
 
   return {
-    connectGitHub, getGitHubConnection, listGitHubRepositories, listSuggestions, scanForSuggestions,
+    gitHubCallback, gitHubInstalled, connectGitHub, getGitHubConnection, listGitHubRepositories, listSuggestions, scanForSuggestions,
     getSuggestion, discardSuggestion, restoreSuggestion, createSuggestedAgent, disconnectGitHub,
   };
 }
