@@ -235,18 +235,19 @@ import { KEY_REFUSALS_KEY, keyRefusalsOf } from "./key-refusals.js";
 import { HarnessKeysOverStore, harnessKeysSavedHere } from "./harness-keys.js";
 import { SIGN_INS_DIR, vendorsOver } from "./sign-ins.js";
 import { signInsOverStore } from "./sign-ins-store.js";
-import { boundTool, MCP_AUTH_TYPES, marked, type McpTool, nameOf as mcpNameOf } from "./mcp-probe.js";
-import { COMPOSIO_KEY_ENVS, type ComposioKeyEnv, isComposioKeyEnv, composioEnvKey } from "./composio-made.js";
-import { COMPOSIO_MAX_TOOLS, COMPOSIO_PER_RUN, type ComposioControl, composioForget, composioNote, composioSave, composioServerId, composioTokenUser, composioToolkits, composioTools } from "./composio-preset.js";
+import { mcpWriteRoutes } from "./routes/mcp-writes.js";
+import { boundTool, MCP_AUTH_TYPES, marked, type McpTool } from "./mcp-probe.js";
+import { COMPOSIO_KEY_ENVS, type ComposioKeyEnv, composioEnvKey } from "./composio-made.js";
+import { COMPOSIO_MAX_TOOLS, type ComposioControl, composioServerId, composioToolkits, composioTools } from "./composio-preset.js";
 import { ComposioTriggers } from "./composio-triggers.js";
-import { type ComposioDropped, loopbackWords, mcpServersOverStore, type SaveGuard } from "./mcp-servers-store.js";
+import { loopbackWords, mcpServersOverStore } from "./mcp-servers-store.js";
 import { MCP_ALLOW_LOOPBACK_ENV, startSwitches, WEBHOOK_PRIVATE_TARGETS_ENV } from "./start-switches.js";
 import type { SourceRecord } from "./mcp-sources.js";
 import { getMcpServer, listMcpServers } from "./mcp-store.js";
 import { privateHostsRoute, saveServerOwn } from "./mcp-private-hosts.js";
 import { secretGrantsRoute } from "./onepassword/grants.js";
 import { metaToolOf } from "./mcp-meta.js";
-import { type McpPin, mcpPinOf } from "./mcp-gateway.js";
+import { expandMcpGrants, type McpPin, mcpPinOf } from "./mcp-gateway.js";
 import { LOOPBACK, MCP_SETTINGS_PAGE, signInCookie, startedHere } from "./mcp-oauth.js";
 import { type EnvWebhook, type RunNotice, WEBHOOK_EVENTS, WEBHOOK_FILE, Webhooks } from "./webhooks.js";
 import { SLACK_EVENTS, SlackPosts } from "./slack.js";
@@ -269,7 +270,7 @@ import { SEALED_FIELD, SEALED_MASK } from "./trigger-composio.js";
 import { webhook } from "./trigger-webhook.js";
 import { SCHEME_NAMES } from "./trigger-signatures.js";
 import { permissionFrom } from "./tool-gate.js";
-import { mcpNameOf as mcpToolOf, mcpToolName } from "./tool-names.js";
+import { mcpNameOf as mcpToolOf, mcpServerOf, mcpToolName } from "./tool-names.js";
 import { CATCHUP_WINDOW_S, FAILURES_TO_PAUSE, HISTORY_KEPT, MIN_EVERY_S, RELEASE_WORDS_MAX, SOURCE_KINDS, TARGET_KINDS, type TriggerClock, Triggers } from "./triggers.js";
 import { LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_URL_ENV, type LaunchHook } from "./trigger-launch-hook.js";
 import { emailHookTools } from "./email-hook.js";
@@ -1392,8 +1393,9 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
        *  grant (runnable.ts takes one on any), a module's among them. `composio_per_run`: a per-run Composio server takes
        *  each run's own Composio account (mcp_auth's ComposioRunBinding, composioperrun/1), said here so a backend in
        *  front learns it from this answer, which an API-only server serves, not from the API document, which it refuses.
-       *  `composio_max_tools`: the most actions one Composio save takes, so a backend never sends more than this server does. */
-      mcp_client: { transports: ["streamable-http"], auth: [...MCP_AUTH_TYPES], at_rest: "sealed", harnesses: [...harnessIds(env)], composio_per_run: true, composio_key_envs: [...COMPOSIO_KEY_ENVS], composio_max_tools: COMPOSIO_MAX_TOOLS },
+       *  `composio_max_tools`: the most actions one Composio save takes, so a backend never sends more than this server does.
+       *  `server_grant`: definition.tools takes a whole server as `mcp:<server>/*` (runnable.ts serverGrant, mcpPinOf). */
+      mcp_client: { transports: ["streamable-http"], auth: [...MCP_AUTH_TYPES], at_rest: "sealed", harnesses: [...harnessIds(env)], composio_per_run: true, composio_key_envs: [...COMPOSIO_KEY_ENVS], composio_max_tools: COMPOSIO_MAX_TOOLS, server_grant: true },
       /** This server's learning switch (`--learning`): on, a run learns when its agent says `learning: true`; off, none does. */
       learning,
       /** POST /agents/{agent_id}/runs takes `learning: { settings? }`: the run learns for its agent with those loop numbers
@@ -3617,22 +3619,13 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       else process.stderr.write(`agentrun-serve: ${line}\n`);
     }
   }
-  /** What a save refused while Composio triggers use the server says to do once they are gone (composio-triggers.ts inUse). */
-  const SAVE_AFTER_TRIGGERS = "then save the server again";
-  /** What a save over a preset server left at Composio (ComposioDropped), removed there with the key it was made with, in
-   *  words; when that key doesn't open here, all of it said to remove by hand. */
-  const composioLeft = async (name: string, dropped: ComposioDropped) =>
-    "unusable" in dropped && (dropped.mcp || dropped.cleanup.remove.length) ? composioNote(name, dropped.cleanup, dropped.mcp ?? false, true)
-      : await composioForget(options.composioControl ?? {}, "key" in dropped ? dropped.key : "", dropped.mcp, name, stopping.signal, dropped.cleanup);
-  // The Composio preset's saves, the saves of the servers it made, and the MCP servers' deletes, one at a time, Composio's
-  // calls included: a delete never removes there an auth config or account that a save still at Composio reuses (it would
-  // find no record of it yet), and a save never reuses one a delete is removing. A failure of one never stops the next.
-  let composioLast: Promise<unknown> = Promise.resolve();
-  const inComposioTurn = <T>(work: () => Promise<T>): Promise<T> => {
-    const turn = composioLast.then(work, work);
-    composioLast = turn.catch(() => undefined);
-    return turn;
-  };
+  const mcpWrites = mcpWriteRoutes({
+    mcpServers, composioTriggers, mcp: store.mcp, stopping,
+    apiOnlyMcpOrigins, workspaceMcpPublicHttps,
+    apiOnly: () => options.apiOnly,
+    control: () => options.composioControl ?? {},
+    refreshMcpMeta, bodyOf, send,
+  });
   // A repair of the GitHub installations (below) stops before the triggers close, in a start that fails as in close.
   stops.push(() => githubConnect.close());
   stops.push(async () => triggers.close());
@@ -3840,7 +3833,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const body = revision.body as { tools?: string[]; toolSettings?: unknown; approvals?: string };
     const gate = (name: string) => permissionFrom(name, server as never, (body.toolSettings ?? {}) as never, body.approvals === "never" ? "never" : "ask");
     // `deniedBy`: where each deny was set (the agent's tool settings, the server's), which a refused draft's words name.
-    const { tools, gated, deniedBy } = learnedDraftTools(body.tools ?? [], (name) => gate(name).permission, undefined, (name) => gate(name).from, { mcp: true, approvers: await readApprovers(store.settings) });
+    // A server's wildcard offers its pinned tools by name, as its run is granted them (expandMcpGrants).
+    const { tools, gated, deniedBy } = learnedDraftTools(expandMcpGrants(body.tools ?? [], (revision as { mcpPin?: McpPin | null }).mcpPin ?? undefined), (name) => gate(name).permission, undefined, (name) => gate(name).from, { mcp: true, approvers: await readApprovers(store.settings) });
     // A draft's decision nodes (LS-07), as a run's learning end checks them: on this server's decision providers (its
     // keys, saved ones among them: env), each held to the gate by its bare id; deny alone refuses one.
     const [{ decisionProvidersIn }, { DECISION_PROVIDER_KEYS }] = await Promise.all([import("./decisions.js"), import("./tool-plane.js")]);
@@ -4108,7 +4102,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const body = revision.body as AgenticBody & Partial<WorkflowBody>;
     if (nativeOf(body) || sdkOf(body)) return null;
     const tools = revision.kind === "agentic" ? (body.tools ?? []) : [];
-    if (!(revision as { mcpPin?: unknown }).mcpPin && tools.some((tool) => mcpToolOf(tool))) return null;
+    if (!(revision as { mcpPin?: unknown }).mcpPin && tools.some((tool) => mcpServerOf(tool) !== undefined)) return null;
     try {
       await runnable(revision, resolvePlace(body.place as Place | undefined, await fallbackPlace(revision.kind, tools)), { capped: body.maxCostUsd !== undefined, price: readDecisionPrice, agent: entry.agent.id });
       return null;
@@ -4162,9 +4156,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const workspace = agent === undefined ? undefined : await store.agents.workspace(agent);
     if (revision.kind === "agentic") {
       const unpinned = ((revision.body as { tools?: readonly string[] }).tools ?? []).flatMap((tool, index) => {
-        const named = mcpToolOf(tool);
+        // A server's wildcard is pinned as the server's tools its save pinned (mcpPinOf): pinned when the pin holds it.
+        const named = mcpToolOf(tool) ?? (mcpServerOf(tool) !== undefined ? { server: mcpServerOf(tool)!, tool: undefined } : undefined);
         if (!named || !metaOf(named.server, workspace)) return [];
-        const pinned = Object.hasOwn(pin, named.server) && pin[named.server]!.tools.some((one) => one.name === named.tool);
+        const pinned = Object.hasOwn(pin, named.server) && (named.tool === undefined || pin[named.server]!.tools.some((one) => one.name === named.tool));
         if (pinned) return [];
         // Its first run could not pin it (mcp-pin-first.ts) because this server refuses its server's address: a loopback
         // one on a server whose operator never said it is a local install. Saving again is refused the same way, so the
@@ -4178,10 +4173,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // unset, or whose address is off Composio's origin: refused by its name before the run starts, never launched
       // without the server's tools, and nothing sent (composioEnvKey).
       const unset = ((revision.body as { tools?: readonly string[] }).tools ?? []).flatMap((tool, index) => {
-        const named = mcpToolOf(tool);
-        const saved = named ? metaOf(named.server, workspace) : undefined;
+        const server = mcpServerOf(tool);
+        const saved = server !== undefined ? metaOf(server, workspace) : undefined;
         const keyEnv = saved?.keyEnv as ComposioKeyEnv | undefined;
-        const got = named && saved && keyEnv ? composioEnvKey(named.server, saved.url, keyEnv, mcpServers.composioOrigin) : undefined;
+        const got = server !== undefined && saved && keyEnv ? composioEnvKey(server, saved.url, keyEnv, mcpServers.composioOrigin) : undefined;
         return got && "refused" in got ? [{ field: `definition.tools[${index}]`, reason: got.reason, message: got.refused, tool, keyEnv: keyEnv!, unset: got.reason === "missing" }] : [];
       });
       if (unset.length) throw new ApiError("agent_not_runnable", [...new Set(unset.map((one) => one.message))].join(" "), { fields: unset.map(({ tool: _tool, keyEnv: _keyEnv, unset: _unset, ...issue }) => issue), details: { unbound: [], missing: Object.fromEntries(unset.filter((one) => one.unset).map((one) => [one.tool, [one.keyEnv]])) } });
@@ -4252,19 +4247,21 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  agent's, whoever asks) means by its name (metaOf). */
   async function mcpListingOf(revision: NewRevision, previous: unknown, workspace: string | null): Promise<{ tools: (server: string) => ReturnType<typeof mcpTools>; pin: () => McpPin | undefined }> {
     const tools = revision.kind === "agentic" ? ((revision.body as { tools?: readonly string[] }).tools ?? []) : [];
-    const granted = tools.filter((tool) => mcpToolOf(tool) !== undefined);
+    // Each MCP grant: one tool's (mcp:<server>/<tool>) or a server's wildcard (mcp:<server>/*), whose server is listed too.
+    const granted = tools.filter((tool) => mcpServerOf(tool) !== undefined);
     const listings = new Map<string, NonNullable<Awaited<ReturnType<typeof mcpServers.pinListing>>>>();
     // A server carried from the previous pin, as that pin holds it (its tools already in the harnesses' shape).
     const carried = new Map<string, McpPin[string]>();
     const before = (previous && typeof previous === "object" ? previous : {}) as McpPin;
     const carry = (server: string) => {
       const kept = Object.hasOwn(before, server) ? before[server] : undefined;
-      const all = kept && granted.every((tool) => { const named = mcpToolOf(tool)!; return named.server !== server || kept.tools.some((one) => one.name === named.tool); });
+      // A wildcard of it is carried as the server's tools the previous save pinned, its listing then.
+      const all = kept && granted.every((tool) => { const named = mcpToolOf(tool); return mcpServerOf(tool) !== server || named === undefined || kept.tools.some((one) => one.name === named.tool); });
       if (all) carried.set(server, kept);
       return all;
     };
     const refused: InputIssue[] = [];
-    await Promise.all([...new Set(granted.map((tool) => mcpToolOf(tool)!.server))].map(async (server) => {
+    await Promise.all([...new Set(granted.map((tool) => mcpServerOf(tool)!))].map(async (server) => {
       try {
         const listing = await pinListingOf(server, stopping.signal, workspace);
         if (listing) listings.set(server, listing);
@@ -4272,7 +4269,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         if (!(error instanceof ApiError)) throw error;
         if (carry(server)) return;
         const why = (error.extra.fields as InputIssue[] | undefined)?.[0]?.message ?? error.message;
-        refused.push({ field: `definition.tools[${tools.findIndex((tool) => mcpToolOf(tool)?.server === server)}]`, reason: "unavailable", message: `${sentence(`The MCP server ${server} could not be listed to pin its tools: ${why}`)} Nothing was saved: save again once it answers.` });
+        refused.push({ field: `definition.tools[${tools.findIndex((tool) => mcpServerOf(tool) === server)}]`, reason: "unavailable", message: `${sentence(`The MCP server ${server} could not be listed to pin its tools: ${why}`)} Nothing was saved: save again once it answers.` });
       }
     }));
     if (refused.length) throw invalid(refused.sort((a, b) => a.field.localeCompare(b.field)));
@@ -5528,9 +5525,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         return await sourceRoutes.resolveSourceSync(req, res, id);
       case "bindSourceTool":
         return await sourceRoutes.bindTool(req, res, id);
-      case "listRemoteConnectors": return send(res, 200, await new RemoteConnectors(store).list());
-      case "enrollRemoteConnector": return send(res, 200, await new RemoteConnectors(store).enroll(await bodyOf(req)));
-      case "revokeRemoteConnector": return send(res, 200, await new RemoteConnectors(store).revoke(id));
+      case "listRemoteConnectors": return await nativeOwner.listConnectors(res);
+      case "enrollRemoteConnector": return await nativeOwner.enroll(req, res);
+      case "revokeRemoteConnector": return await nativeOwner.revoke(res, id);
       case "discoverNative": {
         return await nativeOwner.discover(req, res);
       }
@@ -6311,38 +6308,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         if (options.apiOnly && !scoped && !apiOnlyMcpSave(body, false, apiOnlyMcpOrigins)) throw new ApiError("not_found", apiOnlyRefusal(`/v2${path}`));
         return send(res, 200, await mcpServers.preview(body, stopping.signal, req.headers.authorization !== undefined && !mayHoldSecrets(req)));
       }
-      case "saveMcpServer": {
-        const body = await bodyOf(req);
-        const preset = await mcpServers.composioPreset(id);
-        // API-only, where this route is served only with the operator's MCP origins or a model gateway: a per_run server
-        // at one of them alone, under a name no Composio preset has (api-only.ts apiOnlyMcpSave); in a workspace, also one
-        // with headers or a bearer token, sealed in its own row; a server on the model gateway, which keeps no credential. Anything else is the refused route's own 404, before anything reaches the
-        // address. The secret-write gate has already refused a credential outside a workspace, and a save over a server
-        // the token did not save or (outside a workspace) one that seals a credential (403).
-        if (options.apiOnly && !apiOnlyMcpSave(body, preset, apiOnlyMcpOrigins, workspaceNow() !== undefined, workspaceMcpPublicHttps)) throw new ApiError("not_found", apiOnlyRefusal(`/v2${path}`));
-        // A server that isn't a Composio preset's is saved at once, as ever: no save waits on another's listing.
-        if (!preset) {
-          const saved = await mcpServers.save(id, body, stopping.signal, secretSeen as McpCredentialMark | undefined, undefined, undefined, undefined, undefined, byToken);
-          await refreshMcpMeta();
-          return send(res, 200, saved);
-        }
-        // A preset server's: listed as any save is, at once; then its write and cleanup in the Composio turn and its
-        // project's. A save that moves it off Composio is refused while Composio triggers use it, in the delete's words;
-        // else it removes there what its save made (the MCP server, then what no other saved server uses), as a delete
-        // does, with the key it was saved with, and says so.
-        const over: { dropped?: ComposioDropped; note?: Awaited<ReturnType<typeof composioLeft>> } = {};
-        const guard: SaveGuard = {
-          turn: (work) => inComposioTurn(async () => {
-            const done = await composioTriggers.inTurnOf(id, work);
-            if (over.dropped) over.note = await composioLeft(id, over.dropped);
-            return done;
-          }),
-          inUse: () => composioTriggers.inUse(id, SAVE_AFTER_TRIGGERS),
-        };
-        const saved = await mcpServers.save(id, body, stopping.signal, secretSeen as McpCredentialMark | undefined, undefined, undefined, (left) => (over.dropped = left), guard, byToken);
-        await refreshMcpMeta();
-        return send(res, 200, over.note ? { ...saved, composio: over.note } : saved);
-      }
+      case "saveMcpServer":
+        return await mcpWrites.saveMcpServer(req, res, id, path, secretSeen as McpCredentialMark | undefined, byToken);
       // Composio makes the managed MCP server; what is kept is the ordinary MCP save, so the key is a sealed header.
       // A listing stops at Composio when the console stops asking (Cancel, a key edit: the response closes), or the server
       // stops.
@@ -6360,43 +6327,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const asOwner = byOwnerSession(req) || byConsoleSession(req);
         return send(res, 200, await composioToolkits(await bodyOf(req), options.composioControl ?? {}, AbortSignal.any([stopping.signal, done.signal]), asOwner), { "cache-control": "no-store" });
       }
-      case "saveComposioServer": {
-        // The name is checked before Composio is called: a refused name leaves nothing made there.
-        mcpNameOf(id);
-        const body = await bodyOf(req);
-        // A workspace's Composio server is per_run on the toolkit's own auth config: each run names its user and account,
-        // checked as the run's binding. A Composio user or auth config of the save's own is the shared project's, which
-        // another workspace's save could name too, so its account would be theirs: 422 before anything is sent.
-        if (workspaceNow() !== undefined && isObject(body)) {
-          const issues: InputIssue[] = [];
-          if (body.user_id !== COMPOSIO_PER_RUN) issues.push({ field: "user_id", reason: "not_allowed", message: `A save in a workspace is per-run: send user_id "${COMPOSIO_PER_RUN}", and each run names its Composio user and account in mcp_auth.` });
-          if (body.auth_config_id !== undefined) issues.push({ field: "auth_config_id", reason: "not_allowed", message: "A save in a workspace stands on the toolkit's own auth config: send no auth_config_id." });
-          if (issues.length) throw invalid(issues);
-        }
-        // In the Composio turn. A save over a preset server removes there, once it is saved, the MCP server the save before
-        // made and what that save made that this one no longer stands on (an account of another user, an auth config of
-        // another toolkit), with the key it was made with, and says so as a delete does; what another saved server uses is
-        // that one's now, and said too. A save as another user or auth config is refused while Composio triggers use the
-        // server, in the delete's words, checked in its project's turn before the row is written. An API-only server's token
-        // saves one that names its key by api_key_env (the secret-write gate), and over a saved server only one it saved
-        // (mcp-secret-writes.ts tokenWriteOverRefused), landing only while the row still has the credential the gate read
-        // (secretSeen) and the token's mark. The token's save stands on no auth config or ACTIVE account that no server it
-        // saved holds (tokenStandsOn, tokenAccountOn), as a Composio user in its own namespace (composioTokenUser). The body
-        // names no address or headers (composioSave refuses them).
-        const answer = await inComposioTurn(async () => {
-          const existing = await store.mcp.server(id);
-          const keyEnv = existing ? await mcpServers.keyEnvOf(existing) : undefined;
-          if (keyEnv && isObject(body) && isComposioKeyEnv(body.api_key_env) && body.api_key_env !== keyEnv) {
-            throw invalid([{ field: "api_key_env", reason: "not_allowed", message: `The saved server ${id} uses ${keyEnv}. Save another Composio project under a different server name.` }]);
-          }
-          const over: { dropped?: ComposioDropped } = {};
-          const guard: SaveGuard = { turn: (work) => composioTriggers.inTurnOf(id, work), inUse: () => composioTriggers.inUse(id, SAVE_AFTER_TRIGGERS) };
-          const saved = await composioSave(body, options.composioControl ?? {}, (mcp, made, stands) => mcpServers.save(id, mcp, stopping.signal, secretSeen as McpCredentialMark | undefined, made, stands, (left) => (over.dropped = left), guard, byToken), id, stopping.signal, async () => (await mcpServers.get(id)).url, byToken ? (config) => mcpServers.tokenStandsOn(config) : undefined, byToken ? (user, account) => mcpServers.tokenAccountOn(user, account) : undefined, byToken ? composioTokenUser : undefined);
-          await refreshMcpMeta();
-          return over.dropped ? { ...saved, composio: await composioLeft(id, over.dropped) } : saved;
-        });
-        return send(res, 200, answer, { "cache-control": "no-store" });
-      }
+      case "saveComposioServer":
+        return await mcpWrites.saveComposioServer(req, res, id, secretSeen as McpCredentialMark | undefined, byToken);
       case "listComposioEvents":
         return send(res, 200, await composioTriggers.events(id), { "cache-control": "no-store" });
       case "listComposioTriggers":
@@ -6484,22 +6416,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         return send(res, 200, await privateHostsRoute(mcpServers, { method: "GET" }), { "cache-control": "no-store" });
       case "putMcpPrivateHosts":
         return send(res, 200, await privateHostsRoute(mcpServers, { method: "PUT", body: () => bodyOf(req) }), { "cache-control": "no-store" });
-      case "deleteMcpServer": {
-        // Our row goes first, by the checked removal (a 412 sends Composio nothing), and answers what it removed: a Composio
-        // preset server's MCP server on Composio is deleted next, as the row removed named it and with its saved key, then
-        // what its save made for it there that no other saved server uses (its connect link's account, its auth config).
-        // Composio refusing or not answering, or a key that does not open, never keeps our row. A preset's answer says in
-        // words what went there, what stays and why, and what to remove by hand. One that Composio triggers still use is kept: refused, naming them, checked and deleted in
-        // its Composio project's turn, so a trigger still being made on it is counted (composio-triggers.ts deleting). All of
-        // it in the Composio turn, so a Composio save still at work finishes first and its record is counted.
-        const forgotten = await inComposioTurn(async () => {
-          const { composio: made } = await composioTriggers.deleting(id, () => mcpServers.remove(id, secretSeen as McpCredentialMark | undefined, byToken));
-          await refreshMcpMeta();
-          return !made ? undefined : "unusable" in made ? composioNote(id, made.cleanup) : await composioForget(options.composioControl ?? {}, made.key, made.id, id, stopping.signal, made.cleanup);
-        });
-        if (forgotten) return send(res, 200, { deleted: true, composio: forgotten }, { "cache-control": "no-store" });
-        return void res.writeHead(204, { "cache-control": "no-store" }).end();
-      }
+      case "deleteMcpServer":
+        return await mcpWrites.deleteMcpServer(res, id, secretSeen as McpCredentialMark | undefined, byToken);
       case "getToolSettings":
         return send(res, 200, withDefaults(settings.get()));
       case "putToolSettings": {

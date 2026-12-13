@@ -38,7 +38,7 @@ export type EffectRequest = {
 export type EffectVerdict = { irreversible: number; telemetry: number; queryOnly: number };
 
 export type Decisions = {
-  /** The host's delivery policy for redacted browser reads and snapshots. Withhold before filing any body, or wrap
+  /** The host's delivery policy for redacted browser reads, snapshots and script results. Withhold before filing any body, or wrap
    *  the rendered text after inline clipping. A limit bounds the title and body together, before filing. */
   guardRead?(page: { url: string; text: string; callId: string; form?: string }, signal?: AbortSignal): Promise<{ withheld: string; retryable?: true } | { limit?: number; show(body: string): string }>;
   /** `signal`, when given, is aborted when the answer is no longer wanted (a search's snippet screen ran out of time or the run was

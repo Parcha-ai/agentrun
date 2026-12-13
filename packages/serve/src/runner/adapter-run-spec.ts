@@ -34,7 +34,8 @@ import { launchAllowancesOf } from "../run-limits.js";
 import { offKeyProviders } from "../prices.js";
 import type { RevisionRow, RunRow, Store } from "../store/store.js";
 import { isWebHostTool } from "../tool-list.js";
-import { type ArgumentsOf, deniedText, noApproverText, type Permission, type RunFiles, runGate, type SettingFrom, type ToolEffect } from "../tool-gate.js";
+import { type ArgumentsOf, deniedText, noApproverText, type Permission, permissionKeys, type RunFiles, runGate, type SettingFrom, type ToolEffect } from "../tool-gate.js";
+import { mcpNameOf } from "../tool-names.js";
 import { type HostVerdict, runToolCheck, type ServedCheck, servedCheckOf, type ToolCheck, toolCheckOf } from "../learning-judge.js";
 import { checkedArguments, checkRefusedText, checkTooLargeText, checkUnjudgedText, MAX_CHECKED_ARGUMENT_BYTES, quotaBecause, quotaCovers, quotaKeysOf, quotaNodeText, quotaSpentText, type ToolQuota, quotaUncountedText } from "../tool-quotas.js";
 import { DECISION_PROVIDER_KEYS, loadToolSettings, recheckPlane, TOOL_PLANE_ENV } from "../tool-plane.js";
@@ -1295,8 +1296,14 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // agent's own or one of the tiers resolved above.
   if (revision.kind === "agentic" && granted.includes(SUBAGENT_TOOL)) {
     const browserNames = native.filter((extension) => extension.name !== "ask_person").flatMap((extension) => (extension.tools ?? []).map((tool) => tool.name));
+    // A server's wildcard (mcp:<server>/*) grants the tools its pin holds (the claim's catalog): a child may be given
+    // each by its own catalog name too, as one granted by name is.
+    const underWildcard = (catalog?.tools ?? []).flatMap((tool) => {
+      const name = catalog!.catalogOf(tool.name);
+      return name !== undefined && mcpNameOf(name) && !granted.includes(name) && permissionKeys(name).slice(1).some((key) => granted.includes(key)) ? [name] : [];
+    });
     piTools.push(subagentTool({
-      granted,
+      granted: underWildcard.length ? [...granted, ...underWildcard] : granted,
       sessionNames: (grant) => (grant === BROWSER_TOOL ? browserNames : catalogSessionNames(catalog, grant)),
       tier: (tier) => {
         const why = tierWhy.get(tier);

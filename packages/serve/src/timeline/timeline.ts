@@ -140,6 +140,11 @@ export const REQUEST_COST = "agentrun.request_cost";
 /** A request the host refused before it left (the run was cancelled): pi answers it with an error entry, which is not a
  *  request and not a failure to show, so the timeline skips the error entry that answers each refusal. */
 export const REQUEST_REFUSED = "agentrun.request_refused";
+/** A model request of a pane's CLI that the session's model proxy refused before it was sent (its policy's refusal,
+ *  ModelProxyOptions.onRefused): `{ status, message, at }`, the status and words its client was answered. It reached no
+ *  provider, so nothing bills it. The CLI writes its own error for it in its transcript; the first error after this mark
+ *  that carries its words is that refusal's row: not sent, costing nothing, no request. Another error keeps its own note. */
+export const MODEL_REQUEST_UNSENT = "agentrun.model_request_unsent";
 /** The key a host sets in a tool result's `details` (which only a reader of the result sees, never the model) when the
  *  call was refused before it ran (a gate's deny, a person's): `{ [CALL_REFUSED]: true }`. Its rows read as refused, the
  *  call in plain words ("Refused: write deny.md"), never as a call that ran and failed ("Wrote deny.md failed"). */
@@ -443,6 +448,10 @@ function createMeter() {
   let capRefusals = 0;
   // Whether the cap refused one: a run with no request but that refusal says so on its usage line.
   let refusedAny = false;
+  // Requests the session's model proxy refused unsent (MODEL_REQUEST_UNSENT), each with its status and words, still to
+  // be answered by the CLI's error that carries them; and the one the latest such error answered.
+  const proxyUnsent: { status: number | undefined; words: string }[] = [];
+  let lastProxyUnsent: { status: number | undefined; words: string } | undefined;
   // What the cap limited the latest generation request's output to, when it did (its start mark's `clamp`).
   let lastClamp: Clamp | undefined;
   // Continuations of an answer still to come (REQUEST_CONTINUED): each next pi.assistant shows and is not counted.
@@ -497,6 +506,11 @@ function createMeter() {
       if (entry.recordedCall || data?.mirrors !== undefined) return { kind: "recorded_call" };
       const error = message.stopReason === "error";
       if (error && refused > 0) return { kind: "refusal_answer", category: "unsent" };
+      if (error && proxyUnsent.length > 0) {
+        const said = str(message.errorMessage) ?? "";
+        const at = proxyUnsent.findIndex((one) => one.words !== "" && said.includes(one.words));
+        if (at >= 0) return { kind: "proxy_unsent_answer", at };
+      }
       if (continued > 0) return { kind: "continued" };
       if (error && capRefusals > 0) return { kind: "refusal_answer", category: "cap" };
       if (error) {
@@ -517,6 +531,10 @@ function createMeter() {
     }
     switch (entry.kind) {
       case REQUEST_REFUSED: return { kind: "refusal_mark", category: "unsent" };
+      case MODEL_REQUEST_UNSENT: {
+        const status = typeof data?.status === "number" && Number.isInteger(data.status) ? data.status : undefined;
+        return { kind: "proxy_unsent_mark", status, words: (str(data?.message) ?? "").trim() };
+      }
       case REQUEST_CONTINUED: return { kind: "continuation_mark" };
       case "pi.compaction": return { kind: "compaction" };
       case REQUEST_STARTED:
@@ -557,6 +575,14 @@ function createMeter() {
           }
         }
         break;
+      case "proxy_unsent_mark":
+        proxyUnsent.push({ status: event.status, words: event.words });
+        break;
+      case "proxy_unsent_answer":
+        // Never sent: no request, no cost; the run's usage line says $0 when it holds nothing else.
+        lastProxyUnsent = proxyUnsent.splice(event.at, 1)[0];
+        refusedAny = true;
+        return "unsent";
       case "continuation_mark":
         continued += 1;
         break;
@@ -740,7 +766,7 @@ function createMeter() {
     return { ...tokens, requests: all, unmetered: Math.min(all, unmetered + cut), models: kept, ...(model !== undefined ? { model } : {}) };
   }
 
-  return { push, decide, usage, clamp: () => lastClamp, settled };
+  return { push, decide, usage, clamp: () => lastClamp, unsent: () => lastProxyUnsent, settled };
 }
 
 type OpenCall = { conv: number; name: string; args: Obj; round?: number; use: TimelineEvent; done: boolean };
@@ -1165,6 +1191,14 @@ function createProjector(options: TimelineOptions) {
       // (computer_unavailable: ...): the row says the words, its text keeps the code.
       const words = why.replace(/^spend_cap_reached(?: \([^)]*\))?: /, "").replace(/^computer_unavailable: /, "");
       add(make("error", conv, base, { summary: firstLine(words.startsWith("Not sent:") ? words : `Not sent: ${words}`), text: why }));
+    } else if (metered === "unsent" && message) {
+      // A request the session's model proxy refused before it went out: the CLI's error for it is that refusal, said as
+      // one, never a failure a provider may still bill.
+      const refusal = meter.unsent();
+      const words = redactedWhy(refusal?.words || (str(message.errorMessage) ?? ""));
+      const head = "Not sent: the runner refused this model request before it went out, so it costs nothing";
+      const said = refusal?.status === undefined ? words : `${refusal.status}: ${words}`;
+      add(make("error", conv, base, { summary: `${head} (${cut(firstLine(said), Math.max(0, caps.summary - head.length - 3))})`, text: redactedWhy(str(message.errorMessage) ?? words) }));
     } else if (metered === "charge") {
       // A paid tool's charge: counted in the cost, and shown on a line of its own, or a browser's on its call's row.
       const data = obj(entry.data);

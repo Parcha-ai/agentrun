@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import { inspect } from "node:util";
 import type { Context } from "@earendil-works/chord/context";
 import type { EntryLike, SideSpend, TimelineEvent, TimelineOptions } from "../timeline/index.js";
-import { CALL_ENDED_WITH_RUN, CALL_REFUSED, CAPS, endedOnTurnEndingTool, FEEDBACK_SUFFIX, isFeedbackRow, isMessageRow, timelineOfYielding, TOOL_COST, toolCallWords, usageWords } from "../timeline/index.js";
+import { CALL_ENDED_WITH_RUN, CALL_REFUSED, CAPS, endedOnTurnEndingTool, FEEDBACK_SUFFIX, isFeedbackRow, isMessageRow, MODEL_REQUEST_UNSENT, timelineOfYielding, TOOL_COST, toolCallWords, usageWords } from "../timeline/index.js";
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { wireName } from "../catalog.js";
 import { TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
@@ -434,9 +434,10 @@ function bookedUsage(rows: readonly TimelineEvent[], entries: readonly EntryLike
   const kept = rows.filter((row) => row.kind !== "usage");
   const unbooked = !model.requests && isCliRecord(entries) && cliModelWorked(entries);
   if (!model.requests && !paid.requests && !unbooked) {
-    // A run whose cap refused its first request (its park at the cap, an agentrun.budget entry) says it sent none, as a
-    // pi run's usage line does: never a request it did not make, and never silence about why nothing ran.
-    if (!entries.some((entry) => entry.kind === KINDS.budget) || kept.length === 0) return kept;
+    // A run whose cap refused its first request (its park at the cap, an agentrun.budget entry), or whose model proxy
+    // refused a request unsent (MODEL_REQUEST_UNSENT), says it sent none, as a pi run's usage line does: never a request
+    // it did not make, and never silence about why nothing ran.
+    if (!entries.some((entry) => entry.kind === KINDS.budget || entry.kind === MODEL_REQUEST_UNSENT) || kept.length === 0) return kept;
     const last = kept[kept.length - 1]!;
     return [...kept, { ...last, id: `${last.conversation_id ?? 0}:usage`, kind: "usage", summary: "no model request sent", agent_label: null, text: null, tool_name: null, tool_use_id: null, tool_status: null, tool_input_preview: null, tool_result_preview: null, tool_result_size_bytes: null, usage: { usd: 0, requests: 0 } }];
   }

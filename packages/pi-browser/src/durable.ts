@@ -876,7 +876,7 @@ function toolsFor<D extends PageDriver>(c: Custody<D>, impls: Partial<Record<str
         try {
           const workspace = c.options.workspace?.(api.conversationId);
           const page = c.options.redact?.page;
-          const redact = page && (contract.name === "browser_read" || contract.name === "snapshot") ? (text: string) => c.redact(page(text)) : c.redact;
+          const redact = page && (contract.name === "browser_read" || contract.name === "snapshot" || contract.name === "run") ? (text: string) => c.redact(page(text)) : c.redact;
           const call = { callId: api.callId, conversationId: api.conversationId, signal: context.abortSignal, label: config?.label ?? "", redact, evidence: c.options.evidence, classifyPage: c.options.decisions?.classifyPage, guardRead: c.options.decisions?.guardRead, workspace, files: c.options.files, ...(c.options.driver.actionsOnly ? { actionsOnly: true as const } : {}) };
           // Inside an async function, so a host tool that throws before it returns a promise is caught too.
           const out = await (async () => impls[contract.name]!(args, portFor(c, api, context), call))().catch((error): ToolOutput => {

@@ -21,9 +21,9 @@ import { approvalsOf } from "./approvals.js";
 import { PARALLEL_KEY_ENV } from "./decisions.js";
 import { FIRECRAWL_KEY_ENV, keyNeeded } from "./key-words.js";
 import { MONID_KEY_ENV } from "./monid.js";
-import { mcpHeaderProblem } from "./mcp-gateway.js";
+import { mcpHeaderProblem, mcpUngrantable } from "./mcp-gateway.js";
 import { META_TOOLS } from "./meta-tool-names.js";
-import { droppedWords, isCatalogName, isMonidName, MCP_HANDS_WORDS, mcpNameOf, MONID_NAME_WORDS, parseToolName, sameWireWords } from "./tool-names.js";
+import { droppedWords, isCatalogName, isMonidName, MCP_HANDS_WORDS, mcpNameOf, mcpServerOf, MONID_NAME_WORDS, parseToolName, sameWireWords } from "./tool-names.js";
 import { wireName } from "./catalog.js";
 import type { MonidPinBody } from "./store/agent-body.js";
 import type { McpTool } from "@parcha/agentrun-kernel";
@@ -182,13 +182,45 @@ export async function blockersOf(env: NodeJS.ProcessEnv, revision: RevisionShape
   // Each MCP grant by the wire name the harnesses call it (catalog.ts wireName, hashed when long), the first to take it:
   // a later grant called by the same name could not be told apart from it, so it is refused by name.
   const mcpWires = new Map<string, string>();
-  for (const tool of revision.tools ?? []) if (mcpNameOf(tool) && !mcpWires.has(wireName(tool))) mcpWires.set(wireName(tool), tool);
+  /** The tools a server's wildcard (`mcp:<server>/*`) grants here: each its server lists that a grant carries
+   *  (mcp-gateway.ts mcpUngrantable), as `mcp:<server>/<tool>`, its pin's tools (mcpPinOf); none for a server not listed. */
+  const wildcardTools = (server: string) => (mcp?.(server) ?? []).filter((tool) => mcpUngrantable("", tool) === undefined);
+  for (const grant of revision.tools ?? []) {
+    const server = parseToolName(grant)?.kind === "mcp-server" ? mcpServerOf(grant) : undefined;
+    const all = server !== undefined ? wildcardTools(server).map((tool) => `mcp:${server}/${tool.name}`) : [grant];
+    for (const tool of all) if (mcpNameOf(tool) && !mcpWires.has(wireName(tool))) mcpWires.set(wireName(tool), tool);
+  }
+  /** What keeps the grant of `server`'s wildcard (`tool`, `mcp:<server>/*`) from running here, at `field`: every tool it
+   *  grants (wildcardTools) checked as each is granted by name, a tool no grant carries left out rather than refused (the
+   *  pin leaves it out too); undefined when nothing does. */
+  const serverGrant = (field: string, tool: string, server: string): Blocker | undefined => {
+    const refused = (message: string): Blocker => ({ field, reason: "not_an_option", message, host: false, tool });
+    if (server === "hands") return refused(`${tool} ${MCP_HANDS_WORDS}`);
+    if (revision.kind === "workflow") return refused(`${tool}: a workflow's nodes don't bind MCP tools here yet; grant it to an agentic agent.`);
+    const listed = mcp?.(server);
+    if (!listed) return refused(`No MCP server ${server} is saved on this server: add it in Settings → MCP servers first.`);
+    const carried = wildcardTools(server);
+    if (!carried.length) return refused(`The MCP server ${server} lists no tool a grant can carry; its tools are ${listed.map((t) => t.name).join(", ") || "none"}.`);
+    const dropped = carried.flatMap((one) => {
+      const name = `mcp:${server}/${one.name}`;
+      const problems = one.inputSchema ? (schemaProblems?.(wireName(name), one.inputSchema) ?? []) : [];
+      return problems.length ? [droppedWords(name, harness, problems)] : [];
+    });
+    if (dropped.length) return refused([...dropped.slice(0, 5), ...(dropped.length > 5 ? [`${dropped.length - 5} more of its tools are refused too; grant the others by name.`] : [])].join(" "));
+    for (const one of carried) {
+      const name = `mcp:${server}/${one.name}`;
+      const first = mcpWires.get(wireName(name));
+      if (first !== undefined && first !== name) return refused(sameWireWords(name, first, wireName(name)));
+    }
+    return undefined;
+  };
   /** What keeps the grant of `tool`, an `mcp:` or `monid:` name, from running here (the first thing), at `field`; undefined
    *  when nothing does. The one check of a catalog grant, for an agentic revision's tools and a workflow's (grantedTools). */
   const catalogGrant = (field: string, tool: string): Blocker | undefined => {
     const refused = (message: string): Blocker => ({ field, reason: "not_an_option", message, host: false, tool });
     const isMonid = isMonidName(tool);
     const named = mcpNameOf(tool);
+    if (!isMonid && parseToolName(tool)?.kind === "mcp-server") return serverGrant(field, tool, mcpServerOf(tool)!);
     if (isMonid ? !parseToolName(tool) : !named) return refused(isMonid ? MONID_NAME_WORDS(tool) : `${tool} is not an MCP tool's name: mcp:<server>/<tool>, the server's name in lowercase letters, digits and -, the tool's in letters, digits, _ and -, at most 64.`);
     // claude-agent's own tools are its MCP server `hands`: a remote server of that name could never be called there.
     if (named?.server === "hands") return refused(`${tool} ${MCP_HANDS_WORDS}`);

@@ -55,7 +55,7 @@
 // - rename changes a node's label. When that label is the key the node writes (an agent, decide, extract or code node
 //   with no `as`; a code node writes there when its code returns something other than a record), every reference in
 //   scope follows it: the `{placeholders}` in state maps, call args, input, env and
-//   produces, a child workflow's input, `escalate.summary`, and pick and sift `describe` (all but its own `item`),
+//   produces, a child workflow's input, `escalate.summary`, a judge's `choicesFrom`, and pick and sift `describe` (all but its own `item`),
 //   plus the state paths in itemsPath, valuePath, resultPath, requires and predicates (`path`, `key`, quote_missing's
 //   `pages`, under `not` too), and the workflow's `output.path`.
 //   - In scope means the nodes that run after the write and see it: later steps of the enclosing chains, and the
@@ -669,7 +669,7 @@ function renameReads(node: Json, mode: ReadMode, rename: Rename): Json {
     return renamed === child.output.path ? child : { ...child, output: { ...child.output, path: renamed } };
   });
   else {
-    for (const name of ["state", "images", "args", "env", "produces", "summary"]) field(name, (value, at) => renamePlaceholders(value, rename, at));
+    for (const name of ["state", "images", "args", "env", "produces", "summary", "choicesFrom"]) field(name, (value, at) => renamePlaceholders(value, rename, at));
     // A pick's or sift's describe reads the state, and its own candidate as `item` and `item_index`, which are no state's.
     field("describe", (value, at) => renamePlaceholders(value, (head, inner) => OWN_ITEM.has(head) ? head : rename(head, inner), at));
     if (node.node === "workflow" || node.node === "call") field("input", (value, at) => renamePlaceholders(value, rename, at));
