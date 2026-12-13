@@ -30,7 +30,14 @@ function browser(mode, score = (text) => text.includes(order) ? 0.75 : 0.1) {
     const result = await (what === "snapshot" ? tools.snapshot({}, port, call) : tools.browser_read({ what }, port, call));
     return result.content[0].text;
   };
-  return { inputs, filed, events, reads, read };
+  const run = async (value, args = { code: "return document.body.innerText" }) => {
+    const driver = { url: async () => PUBLIC, run: async () => value };
+    const port = { session: async () => ({ driver, record: { lastUrl: PUBLIC } }), dispatching: async () => {}, mark: async () => {}, navigated: async () => {} };
+    const call = { callId: "run", conversationId: 1, redact: (s) => s.replaceAll("PRIVATE", "[redacted]"), guardRead: web.guardRead };
+    const result = await pageTools().run(args, port, call);
+    return result.content[0].text;
+  };
+  return { inputs, filed, events, reads, read, run };
 }
 
 for (const mode of ["gate", "shadow"]) {
@@ -173,4 +180,69 @@ test("a wall detail is drawn from the guarded form when the browser also classif
   const answer = await pageTools().browser_read({ what: "html" }, port, call);
   assert.equal(JSON.parse(answer.content[0].text).detail, clean.html);
   assert.doesNotMatch(JSON.stringify(answer), /other representation/);
+});
+
+for (const [kind, value] of [["string", order], ["JSON", { nested: ["PRIVATE", order] }]]) {
+  test(`gate withholds a browser run returning a withheld page as ${kind}`, async () => {
+    const { read, run, inputs, events } = browser("gate");
+    assert.match(await read({ ...clean, text: order }, "text"), /withheld/);
+    const shown = await run(value);
+    assert.match(shown, /withheld/);
+    assert.doesNotMatch(shown, /AI reader, change|PRIVATE|nested/);
+    assert.equal(inputs[1], kind === "string" ? order : JSON.stringify({ nested: ["[redacted]", order] }, null, 2));
+    assert.equal(events[1].action, "withhold");
+  });
+}
+
+test("browser run fences the exact redacted JSON and limits a long string to four judged windows", async () => {
+  const { run, inputs } = browser("gate");
+  const json = JSON.stringify({ info: ["[redacted]", "Notes"] }, null, 2);
+  assert.ok((await run({ info: ["PRIVATE", "Notes"] })).includes("<untrusted_page>\n" + json + "\n</untrusted_page>"));
+  assert.equal(inputs[0], json);
+  const shown = await run(long + "TAIL");
+  assert.deepEqual(inputs.slice(1).map(s => s.length), [16000, 16000, 16000, 16000]);
+  assert.ok(shown.includes("<untrusted_page>\n" + long.slice(0, 64000)));
+  assert.match(shown, /rest was not read.*<\/untrusted_page>/s);
+  assert.doesNotMatch(shown, /TAIL/);
+});
+
+test("browser run holds a failed check for retry and checks the result again", async () => {
+  let calls = 0;
+  const { run } = browser("gate", () => { if (++calls === 1) throw Error("judge failed"); return 0.1; });
+  const failure = JSON.parse(await run("Notes"));
+  assert.equal(failure.retryable, true);
+  assert.equal(failure.effect, "possibly_effected");
+  assert.doesNotMatch(failure.message, /Notes|judge failed/);
+  assert.match(await run("Notes"), /<untrusted_page>\nNotes\n<\/untrusted_page>/);
+  assert.equal(calls, 2);
+});
+
+for (const mode of ["shadow", "warn"]) {
+  test(`${mode} counts browser run results without asking a judge or logging the contents`, async () => {
+    const { run, inputs, events, reads } = browser(mode);
+    const value = order + long + "TAIL";
+    for (const result of [value, value, { note: "PRIVATE" }]) {
+      const body = typeof result === "string" ? result : JSON.stringify({ note: "[redacted]" }, null, 2);
+      const shown = await run(result);
+      assert.ok(shown.includes("<untrusted_page>\n" + body + "\n</untrusted_page>"));
+      assert.deepEqual(inputs, []);
+      assert.deepEqual(reads.at(-1), { form: "run", delivered_chars: String(body.length), count: "1" });
+    }
+    assert.equal(reads.length, 3);
+    assert.deepEqual(events, []);
+  });
+}
+
+test("off fences browser run text without a judge or a volume record", async () => {
+  const { run, inputs, reads } = browser("off");
+  assert.match(await run("Notes"), /<untrusted_page>\nNotes\n<\/untrusted_page>/);
+  assert.deepEqual([inputs, reads], [[], []]);
+});
+
+test("browser run skips the judge for non-text scalars, empty results and structured actions", async () => {
+  const { run, inputs } = browser("gate");
+  for (const scalar of [0, 42, true, false, null, ""]) assert.equal(await run(scalar), String(scalar));
+  assert.match(await run(undefined), /returned no value/);
+  assert.equal(await run({ ok: true }, { actions: [{ type: "back" }] }), JSON.stringify({ ok: true }, null, 2));
+  assert.deepEqual(inputs, []);
 });
