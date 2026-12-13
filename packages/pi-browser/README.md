@@ -235,7 +235,8 @@ Every failure is one envelope: `ok: false`, a `code`, `retryable`, `effect` (`no
 | `rate_limited` | The site or the provider answered 429. |
 | `waiting_for_human` | A person has the browser. |
 
-**Read policy.** A host can pass `decisions.guardRead({ url, text, form, callId }, signal)` for `browser_read`
+**Read policy.** A host can supply `redact.page` to apply its own redactor to page text and URLs before
+the browser checks, clips or files them. A host can pass `decisions.guardRead({ url, text, form, callId }, signal)` for `browser_read`
 and `snapshot`. It receives the redacted title and requested body together, or the redacted snapshot.
 Return `{ withheld: line }` to withhold before filing, adding `retryable: true` for a failed check. The reply
 keeps notices about refused sends and interrupted actions. Return `{ show: text => ... }` to wrap the final

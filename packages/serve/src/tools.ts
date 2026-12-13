@@ -224,7 +224,7 @@ function installTool(host: Pick<ToolHost, "install">, name: string, tool: ToolRe
  *  the work directory as the run's Workspace, which a tool that reads or writes the run's files goes through (on Archil,
  *  the run's folder on its disk, with no folder of this machine's at `work`); absent, the folder on this machine at
  *  `work`. */
-export type EffectRun = { signal: AbortSignal; env: NodeJS.ProcessEnv; work: string; workspace?: Workspace; complete?: Complete; ledger?: Ledger; search?: SearchOn };
+export type EffectRun = { signal: AbortSignal; redact: Redact; env: NodeJS.ProcessEnv; work: string; workspace?: Workspace; complete?: Complete; ledger?: Ledger; search?: SearchOn };
 
 /** What a tool's own ask (ToolEntry.asks) reads: the run's host, and how many calls of a tool the run has run to a good
  *  end, from the run's record (its journal), so a pause and a new host count them all; `made`, the arguments of those
@@ -300,7 +300,7 @@ const webFetchEntry = (name: string): ToolEntry => ({
   nodes: true,
   bind: async (host) => {
     const web = host.web;
-    const tool = booking(webFetchTool(host.env, name, web && ((url, part) => fakeFetch(web, url, part)), host.saves)) as unknown as ToolRegistration;
+    const tool = booking(webFetchTool(host.env, name, web && ((url, part) => fakeFetch(web, url, part)), host.saves, host.redact)) as unknown as ToolRegistration;
     const extension = defineExtension({ name: name.replaceAll("_", "-"), tools: [tool] });
     host.install(extension);
     return { tools: [tool], extensions: [extension] };
@@ -308,7 +308,7 @@ const webFetchEntry = (name: string): ToolEntry => ({
   // A call node's Page is the workflow's, not a model's context: it reads the most of a part by default, from the page
   // the run read (its Web's pages) where it holds the URL. Its request to Parallel, when it makes one, is booked under the call
   // (paid-calls.ts); a part from what the run read makes none and books nothing.
-  effect: async (args, run) => bookedIn(run.ledger, async () => fetchFor(run.env, args.url, { ...(await fetchOptions(run.env, FAUX_ENV)), ...fetchAskOf({ offset: args.offset as number | undefined, maxChars: (args.max_chars as number | undefined) ?? TEXT_CAP, objective: args.objective }), signal: run.signal })),
+  effect: async (args, run) => bookedIn(run.ledger, async () => fetchFor(run.env, args.url, { ...(await fetchOptions(run.env, FAUX_ENV)), redactGuard: run.redact, ...fetchAskOf({ offset: args.offset as number | undefined, maxChars: (args.max_chars as number | undefined) ?? TEXT_CAP, objective: args.objective }), signal: run.signal })),
 });
 
 /** A file or shell tool: listed here for its words and its rules, bound by the run's workspace registry
@@ -792,7 +792,7 @@ const browserTool: ToolEntry = {
     });
     const browser = createBrowserExtension({ provider, decisions: {
       guardRead: (page, signal) => webOf(host.env).guardRead(page, signal),
-    }, driver: parts.driver as never, evidence: evidenceIn(work) as never, ...files, gates, handoff: hands.handoff, onSession: onSessions as never, signIns: kept !== undefined, beforeCreate: spend.opening, redact: { values: heldHere }, prices: { sessionUsdPerHour: price.usdPerHour, sessionMinimumS: price.minimumS }, onCharge: spend.onCharge, onRaceReleased: raceReleased, sends: sends.meter });
+    }, driver: parts.driver as never, evidence: evidenceIn(work) as never, ...files, gates, handoff: hands.handoff, onSession: onSessions as never, signIns: kept !== undefined, beforeCreate: spend.opening, redact: { values: heldHere, page: host.redact }, prices: { sessionUsdPerHour: price.usdPerHour, sessionMinimumS: price.minimumS }, onCharge: spend.onCharge, onRaceReleased: raceReleased, sends: sends.meter });
     // On the runner, every answer the browser's tools give passes the run's one redactor inside the call, so what pi stores
     // (its result record) and what the model reads hold no value the runner or the claim holds.
     const tools = (browser.tools as unknown as ToolRegistration[]).map(spend.capped).map((tool) => answersCutInside(tool, host.redact));

@@ -98,8 +98,9 @@ export type SearchOptions = { n?: number; signal?: AbortSignal; breakers?: (name
 export type FetchAsk = { part?: Part; find?: never; fallback?: never } | { find: string; fallback?: Part; part?: never };
 /** A fetch's ask (FetchAsk), and how it is made. `lookup` and `fetchImpl`: the resolver and transport this call's guard
  *  dials through. `session`: this call's session, told to a provider that takes one in place of WebConfig.client's, as
- *  SearchOptions.session (a page the run already read is not read again). */
-export type FetchOptions = FetchAsk & GuardOptions & { session?: string };
+ *  SearchOptions.session (a page the run already read is not read again). `redactGuard` cuts the URL and page text
+ *  before the page check and its log, leaving the fetch, ranking and cached page intact. */
+export type FetchOptions = FetchAsk & GuardOptions & { session?: string; redactGuard?: ((text: string) => string) | undefined };
 /** A provider a Web's tool asks: its id, how it is reached (`keyed`, on the run's key; `unkeyed`, a keyed provider the
  *  run holds no key for, so never sent; `keyless`, a service's free use; `none`, neither: the model provider's own search
  *  or the guarded direct fetch), and what holds it now (the tool's breaker, else its key's), if anything. */
@@ -282,7 +283,7 @@ export function createWeb(config: WebConfig): Web {
    *  and a page read again is asked about again, as is one whose guard failed. */
   const pageVerdicts = new WeakMap<object, SharedGuard>();
   const browserPages = new Map<string, object>();
-  const guardOf = (decider: WebDecider | undefined, url: string, read: { text: string; status: number; browser?: string[] }, page: object, step: StepOptions): Promise<GuardCheck> => {
+  const guardOf = (decider: WebDecider | undefined, url: string, read: { text: string; status: number; browser?: string[] }, page: object, step: StepOptions, redact?: (text: string) => string): Promise<GuardCheck> => {
     // The identity is shared across URL fragments for fetches and unchanged text for browser reads.
     const known = pageVerdicts.get(page);
     // A check every waiter stopped is not joined, though it is the page's until its verdict settles: ask anew.
@@ -292,7 +293,7 @@ export function createWeb(config: WebConfig): Web {
     // The check is the page's, not the caller's: no caller's stop ends it while another call waits on it (sharedGuard).
     const shared = sharedGuard((signal) => read.browser
       ? guardBrowser(decider, url, read.browser, { ...step, signal }, policy, config.log)
-      : guardPage(decider, url, read, { ...step, signal }, policy, config.log));
+      : guardPage(decider, redact ? redact(url) : url, redact ? { status: read.status, text: redact(read.text) } : read, { ...step, signal }, policy, config.log));
     pageVerdicts.set(page, shared);
     void shared.verdict.then((verdict) => (verdict.wall.error || verdict.injection === "unjudged") && pageVerdicts.get(page) === shared && pageVerdicts.delete(page));
     return shared.wait(step.signal);
@@ -487,7 +488,7 @@ export function createWeb(config: WebConfig): Web {
       const provider = part.ok && part.via !== "stopped" && part.via !== "none" ? part.via : null;
       const decider = deciderNow();
       const guard = policy.mode !== "off" && whole.ok && shared.ok ? async (step: StepOptions) => {
-        const verdict = await guardOf(decider, asked, whole, shared, step);
+        const verdict = await guardOf(decider, asked, whole, shared, step, options.redactGuard);
         return policy.mode === "gate" && verdict.injection === "unjudged" ? { ...verdict, withheld: true as const } : verdict;
       } : undefined;
       // Found chunks are the whole page's: the sift line names the part's bounds a find left aside.

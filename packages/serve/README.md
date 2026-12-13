@@ -3091,8 +3091,9 @@ it is Parallel on the server's key, else keyless Firecrawl, or the provider pick
 unavailable for a workflow.
 
 **Page guard.** Set `AGENTRUN_PAGE_GUARD` on the server and on any separate runners. The default `shadow`
-and `warn` both warn the model and log what `gate` would withhold. Each new `web_fetch` page sends its URL and
-first 16,000 characters to TypeSafe when the direct route is available. For `browser_read`, the judge sees the
+and `warn` both warn the model and log what `gate` would withhold. The run redacts the URL and page content
+before a guard request or its log. Each new `web_fetch` page sends its redacted URL and first 16,000
+characters to TypeSafe when the direct route is available. For `browser_read`, the judge sees the
 redacted title and requested representation, including comments in raw HTML. For `snapshot`, it sees the
 redacted snapshot. Each browser check sends up to four successive windows of at most 16,000 characters each.
 A positive or missing score ends the check. The run shares the verdict for the same URL and checked prefix.
