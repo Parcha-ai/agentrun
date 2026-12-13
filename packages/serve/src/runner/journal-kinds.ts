@@ -492,6 +492,7 @@ export function withdrawnAnswers(entries: readonly { readonly kind: string; read
 }
 
 export interface EndData {
+  readonly mediaFailure?: import("./media-failure.js").MediaFailure;
   /** Immutable moved-project candidate or explicit uncertainty, committed atomically with this run end. */
   readonly projectCheckpoint?: import("../source-sync/checkpoints.js").ProjectCheckpoint;
   readonly state: FinalRunState;

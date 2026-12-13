@@ -2973,7 +2973,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     harnessBehind: (harness: string) => harnessBehind(store.runners, harness),
     // A start with its own denies while a runner that would read its launch without them is there (runner/presence.ts).
     refuseRunToolDenies: () => refuseRunToolDeniesWhileEarlierRunner(store.runners),
-    mediaReady: () => mediaRunnersReady(store.runners).catch(() => false),
+    mediaReady: () => mediaRunnersReady(store.runners, store.settings).catch(() => false),
     runBodyIssues,
     boundRepos: async (agentId, own) => bindingOf(await store.triggers.list(agentId), agentId, own),
     pinnedOf,
@@ -5137,7 +5137,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // features.run_tool_denies: whether every live runner's build knows a run's own tool_settings (runner/presence.ts
       // runToolDeniesKnown), since the runner that claims the run reads them, not this server; false on a read that failed.
       const runToolDenies = await runToolDeniesKnown(store.runners).catch(() => false);
-      const mediaReady = await mediaRunnersReady(store.runners).catch(() => false);
+      const mediaReady = await mediaRunnersReady(store.runners, store.settings).catch(() => false);
       // harnesses[].available: false, with why, for one a live runner of an earlier build does not run (runner/presence.ts
       // harnessBehind), as a start of it is refused then: such a runner would claim the run and fail it for good.
       const harnesses = await offersRunnersRun(store.runners, answer.harnesses);

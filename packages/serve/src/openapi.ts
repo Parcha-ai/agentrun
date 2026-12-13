@@ -37,6 +37,7 @@ import { FINAL_RUN_STATES } from "./store/run-states.js";
 import { RUNNER_STALE_MS } from "./store/store.js";
 import { HARNESS_NOT_ALLOWED } from "./harness-allow.js";
 import { CODE_NODE_FAILED_CODE, CODE_NODES_OFF_CODE } from "./runner/code-nodes-off.js";
+import { MEDIA_FAILED } from "./runner/media-failure.js";
 import { TAKE_OVER_MINUTES } from "./computer-routes.js";
 import { VIEWER_CREDENTIAL_MS } from "./viewer-credential.js";
 import { HELD_KINDS, HOLD_MAX_MINUTES, HOLD_MINUTES } from "./computer-held.js";
@@ -6868,13 +6869,12 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   // its claim starts new ones (computer-lost.ts), a run still queued while every runner here refused to claim
   // (runner/presence.ts), a run whose runner refused its claim for a harness it does not offer (harness-allow.ts), a
   // workflow run that reached a code node on a runner that ran none (older runs), and one whose code node stopped short of
-  // an outcome in its engine (runner/code-nodes-off.ts).
+  // an outcome in its engine (runner/code-nodes-off.ts), or a media step refused before submission.
   const runErrorCode = schemas.RunErrorCode as Json & { enum?: string[] };
-  const runOwn = [COMPUTER_UNAVAILABLE_CODE, RUNNER_REFUSED_CODE, HARNESS_NOT_ALLOWED, CODE_NODES_OFF_CODE, CODE_NODE_FAILED_CODE].filter((code) => Array.isArray(runErrorCode.enum) && !runErrorCode.enum.includes(code));
+  const runOwn = [COMPUTER_UNAVAILABLE_CODE, RUNNER_REFUSED_CODE, HARNESS_NOT_ALLOWED, CODE_NODES_OFF_CODE, CODE_NODE_FAILED_CODE, MEDIA_FAILED].filter((code) => Array.isArray(runErrorCode.enum) && !runErrorCode.enum.includes(code));
   if (runOwn.length) {
     runErrorCode.enum = [...runErrorCode.enum!, ...runOwn];
-    // The newest addition that widened it: a client that validates against runners/1 refuses harness_not_allowed.
-    runErrorCode["x-agentrun-serve"] = "harnesses/1";
+    runErrorCode["x-agentrun-serve"] = "mediaprogram/1";
     fields.push(...runOwn.map((code) => `RunErrorCode.${code}`));
   }
   const details = ((schemas.ErrorBody as Json).properties as Record<string, Json>).details!;

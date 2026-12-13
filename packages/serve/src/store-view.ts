@@ -15,6 +15,7 @@ import { currentLearning, holdsForOk, type ItemStatus, type Learning, learningVi
 import { said } from "./learning-words.js";
 import { COMPUTER_UNAVAILABLE_CODE } from "./computer-lost.js";
 import { errorOfRow } from "./run-failure.js";
+import { mediaRunError } from "./runner/media-failure.js";
 import { cutAnswerEnd, cutNote, isNoAnswerEnd, OUTPUT_LIMIT } from "./runner/loop-contract.js";
 import { launchOf } from "./handed-values.js";
 import { limitsBody, limitsNowOf } from "./run-limits.js";
@@ -349,6 +350,7 @@ interface StoreRun {
   readonly stop?: StopEvidence;
   /** A failed run's class, as the end it is served by kept it (EndData.cause): undefined when it kept none. */
   readonly failureCause?: FailureCause;
+  readonly mediaFailure?: EndData["mediaFailure"];
   readonly cutTokens?: number;
   /** An ended agentic run's structured answer against its revision's output schema (definition.output_schema), read off
    *  its final answer as the journal keeps it, whole and uncut (answer-json.ts structuredAnswer), or why it has none (a
@@ -804,7 +806,8 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
     github: unshown ? null : factoryGithub(launch, (text) => withoutLoopback(redacted(text, values))),
     children: terminal || FINAL_STATES.includes(runRow.state) || unshown ? [] : await factoryChildren(store, runId, records, (text) => withoutLoopback(redacted(text, values))),
   } : undefined;
-  return { ...(factory ? { factory } : {}), ...(cli_learning ? {cli_learning}:{}), ...(sdk ? {sdk}:{}), ...(native ? {native}:{}), row, runRow, launch, rows, version, harness, learningEnd: shownEnd, shownEnd, view, unshown, ...(refusedMessages ? { refusedMessages } : {}), values, live, updatedAtMs, lastProgressAt, budget, pause, browserAsk, computerAsk, approvalsMode, output, ...(review ? { review } : {}), ...(stop ? { stop } : {}), ...(failureCause ? { failureCause } : {}), ...(cutTokens !== undefined ? { cutTokens } : {}), structured, outputSchema, outputSelects, decisions, model, windDown, paidCallsRefused, ...(endCost ? { endCost, endSaidCost } : {}), ...(endUnread ? { endUnread } : {}), ...(endCuts ? { endCuts } : {}),...(heal ? { heal } : {}), ...(lookingBack ? { lookingBack: true } : {}), ownLearning, ...(absorbedAtWork === undefined ? {} : { absorbedAtWork }) };
+  const mediaFailure = launch?.mediaProgram && !lookingBack ? (end?.data as EndData | undefined)?.mediaFailure : undefined;
+  return { ...(factory ? { factory } : {}), ...(cli_learning ? {cli_learning}:{}), ...(sdk ? {sdk}:{}), ...(native ? {native}:{}), row, runRow, launch, rows, version, harness, learningEnd: shownEnd, shownEnd, view, unshown, ...(refusedMessages ? { refusedMessages } : {}), values, live, updatedAtMs, lastProgressAt, budget, pause, browserAsk, computerAsk, approvalsMode, output, ...(review ? { review } : {}), ...(stop ? { stop } : {}), ...(mediaFailure ? { mediaFailure } : {}), ...(failureCause ? { failureCause } : {}), ...(cutTokens !== undefined ? { cutTokens } : {}), structured, outputSchema, outputSelects, decisions, model, windDown, paidCallsRefused, ...(endCost ? { endCost, endSaidCost } : {}), ...(endUnread ? { endUnread } : {}), ...(endCuts ? { endCuts } : {}),...(heal ? { heal } : {}), ...(lookingBack ? { lookingBack: true } : {}), ownLearning, ...(absorbedAtWork === undefined ? {} : { absorbedAtWork }) };
 }
 
 /** Run read `read` (a run still going, as the store holds it) as the end `ended` keeps (its state, summary and end time:
@@ -1148,7 +1151,7 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
   const errorWords = status === "failed" && !unshown ? await runErrorWordsOf({ ...deps, keyEnv: deps.keyEnv ?? (() => process.env) }, store, runId, { workflow: row.kind === "workflow" }).catch(withheldWhenNotRead) : undefined;
   const withheld = unshown || errorWords === "unreadable";
   if (read) read.withheld = withheld;
-  const rowError = errorOfRow(failedReason, run.stop?.reason);
+  const rowError = mediaRunError(run.mediaFailure) ?? errorOfRow(failedReason, run.stop?.reason);
   const ownError = withFailureReason(rowError, row.kind === "workflow", errorRow, run, failedReason);
   const error = status === "failed" ? (withheld ? { code: "run_failed", message: WITHHELD_SIGN_IN, retryable: false } : servedRunErrorWith(errorWords ?? shownWords, ownError)) : null;
   // Check the served failure after the specific decoders and the sign-in cut.

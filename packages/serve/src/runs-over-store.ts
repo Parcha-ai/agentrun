@@ -1228,7 +1228,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     if (!ownModelKey || cap === undefined) {
       throw invalid([{ field: "media_program", reason: "not_allowed", message: "A media program requires a run key and a spending cap." }]);
     }
-    if (!await deps.mediaReady?.()) throw new ApiError("unavailable", "A media program requires live runners on this build.");
+    if (!await deps.mediaReady?.()) throw new ApiError("unavailable", "Media programs require live runners on this build with a working script jail.");
   }
   const limits = runLimitsOf(body.limits);
   // The run's tool quotas (tool-quotas.ts), checked with the body's fields (runBodyIssues): kept in its launch for its gate.
