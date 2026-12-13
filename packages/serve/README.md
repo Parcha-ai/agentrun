@@ -3091,16 +3091,27 @@ it is Parallel on the server's key, else keyless Firecrawl, or the provider pick
 unavailable for a workflow.
 
 **Page guard.** Set `AGENTRUN_PAGE_GUARD` on the server and on any separate runners. The default `shadow`
-and `warn` both warn the model and log what `gate` would withhold. The run redacts the URL and page content
-before a guard request or its log. Each new `web_fetch` page sends its redacted URL and first 16,000
-characters to TypeSafe when the direct route is available. For `browser_read`, the judge sees the
-redacted title and requested representation, including comments in raw HTML. For `snapshot`, it sees the
-redacted snapshot. Each browser check sends up to four successive windows of at most 16,000 characters each.
-A positive or missing score ends the check. The run shares the verdict for the same URL and checked prefix.
+and `warn` log positive checks and warn the model on fetches, browser reads and snapshots.
+The run redacts the URL and page content before a guard request or its log. In `shadow` and `warn`,
+`web_fetch` sends the URL and first 16,000 characters of body text to TypeSafe when the direct route is
+available. In `gate`, it checks the title even for an empty body, plus the returned text and links or ranked
+chunks, in successive windows of up to 16,000 characters. A clean verdict covers only the checked selection.
+A new offset or selection gets its own check. A positive score withholds the entire cached page.
+
+For `browser_read`, the judge sees the redacted title and requested representation, including
+comments in raw HTML. For `snapshot`, it sees the redacted snapshot. Each browser check sends up to four
+successive windows of at most 16,000 characters each. A positive or missing score ends the check. The run
+shares the verdict for the same URL and checked prefix.
+
+For `run` with `code`, only `gate` sends the redacted result string or serialized JSON to the judge.
+In `shadow` and `warn`, each such result adds one `page_guard_read` record with only `form=run`,
+`delivered_chars` and `count=1`. The full result stays inside the untrusted content fence. Numbers,
+booleans, null, empty strings, absent results and structured actions skip both the check and the record.
+The check happens after the script runs. Check its effects before repeating any action.
 
 In `gate`, an allowed browser read longer than the checked prefix files and shows only that prefix with a
 truncation notice. The inline result can be shorter than the file. In `shadow` and `warn`, the full body stays
-available. Every shadow browser read logs `page_guard_read` with the form, window count, characters scored
+available. In shadow, each `browser_read` or `snapshot` logs `page_guard_read` with the form, window count, characters scored
 and delivered before inline clipping, whether gate would truncate, cache status, failure code and latency.
 A cache hit reports the shared verdict's coverage and this read's wait time.
 
@@ -4103,6 +4114,14 @@ tools has the Claude CLI's own tool search on: the server's tools reach the mode
 and the run's other tools load as they always do. A workflow's nodes bind no MCP
 tool yet: a workflow that grants one, in its `tools` or on a node, is `422` ("a workflow's nodes don't bind MCP tools
 here yet; grant it to an agentic agent").
+
+A whole server is one grant: `mcp:<server>/*` (`"tools": ["mcp:github/*"]`, `features.mcp_client.server_grant`) grants
+every tool the saved server lists that a grant can carry. The save pins them all as it pins a tool granted by name, and
+leaves out a meta tool (one that runs other actions by name), a tool whose `x-mcp-header` cannot be sent and a malformed
+resource operation, rather than refusing the save. A server not saved, `hands`, a server that lists nothing a grant
+carries, or a tool among them the harness would drop or retype is `422`, as for a tool granted by name; a workflow's
+nodes take no wildcard. The definition keeps the one grant; the run offers the pinned tools, each called and gated as
+`mcp:<server>/<tool>`, and an edit while the server can't be listed keeps its previous pin of the server.
 
 A known **meta tool**, one that runs other actions by name, is never granted: Composio's `COMPOSIO_MULTI_EXECUTE_TOOL`,
 `COMPOSIO_REMOTE_WORKBENCH`, `COMPOSIO_REMOTE_BASH_TOOL` and `COMPOSIO_PROXY_EXECUTE`, Klavis Strata's `execute_action`

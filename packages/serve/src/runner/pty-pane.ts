@@ -60,6 +60,10 @@ export type PtyPaneCommon = {
   /** The run's model route: what its proxy forwards to (its provider's wire is the CLI's policy's to know). */
   readonly route: Pick<ModelRoute, "model" | "price" | "fetch"> & { readonly provider: Omit<ModelRoute["provider"], "api"> };
   readonly hooks: ModelProxyHooks;
+  /** Told when the session's model proxy refuses a request of the CLI's before it is sent (its policy's refusal:
+   *  ModelProxyOptions.onRefused), with the status and words the CLI is answered: the loop journals it, so the CLI's
+   *  error for it reads as not sent and costing nothing (timeline MODEL_REQUEST_UNSENT). */
+  readonly refused?: (refusal: { readonly status: number; readonly message: string }) => void;
   readonly live?: { readonly host: string; readonly bind: string };
   readonly hand: { put(handover: AttachHandover): Promise<boolean>; drop(): Promise<void> };
   /** The session's activity clock, shared with the caller's own uses (its model requests): a tool in the sandbox is
@@ -254,6 +258,7 @@ export async function startPtyPane(opts: PtyPaneOptions): Promise<PtyPane> {
       {
         policy: await opts.policy(files.tools),
         hooks: opts.hooks,
+        ...(opts.refused ? { onRefused: ({ status, message }: { status: number; message: string }) => opts.refused!({ status, message }) } : {}),
         model: opts.route.model,
         origin: opts.route.provider.origin,
         credential: async () => (await opts.route.provider.credential()) ?? "",

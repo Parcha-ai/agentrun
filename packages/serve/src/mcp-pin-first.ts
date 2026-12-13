@@ -15,7 +15,7 @@ import { boundTool } from "./mcp-probe.js";
 import { type McpServersOverStore, mcpServersOverStore } from "./mcp-servers-store.js";
 import { FAKE_ENV, TOKEN_ENV } from "./onepassword/vault.js";
 import { SEAL_KEY_ENV } from "./tool-keys.js";
-import { mcpNameOf } from "./tool-names.js";
+import { mcpServerOf } from "./tool-names.js";
 import { type GithubAppAccess, GITHUB_UNUSABLE } from "./runner/mcp-github.js";
 import { serveFile } from "./serve-file.js";
 
@@ -45,15 +45,15 @@ export async function pinFirst(revision: { readonly id: string; readonly kind: s
   if (revision.kind !== "agentic") return undefined;
   const granted: string[] = [];
   for (const tool of (revision.body as { tools?: readonly string[] }).tools ?? []) {
-    const named = mcpNameOf(tool);
-    if (!named) continue;
-    if (!(await deps.saved(named.server))) return undefined;
+    const server = mcpServerOf(tool);
+    if (server === undefined) continue;
+    if (!(await deps.saved(server))) return undefined;
     granted.push(tool);
   }
   if (!granted.length) return undefined;
   const listings = new Map<string, NonNullable<PinListing>>();
   try {
-    await Promise.all([...new Set(granted.map((tool) => mcpNameOf(tool)!.server))].map(async (server) => {
+    await Promise.all([...new Set(granted.map((tool) => mcpServerOf(tool)!))].map(async (server) => {
       const listing = await deps.pinListing(server);
       if (!listing) throw new Error(`${server} is no longer saved`);
       listings.set(server, listing);

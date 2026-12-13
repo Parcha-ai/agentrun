@@ -15,3 +15,14 @@ export const INLINE_TYPES: ReadonlySet<string> = new Set([...TYPES.values()].fil
 export const typeOf = (path: string): string | undefined => TYPES.get(extname(path).slice(1).toLowerCase());
 /** The usual extension of a file of `type` (the first the table lists for it, so jpg for image/jpeg); undefined for one it does not serve. */
 export const extensionOf = (type: string): string | undefined => [...TYPES].find(([, served]) => served === type)?.[0];
+/** The content-disposition of a download named `name` (RFC 6266): an ASCII stand-in for old clients (each character past
+ *  printable ASCII, a quote or a backslash as _), and the name itself as filename*, so a header never carries a raw byte
+ *  past Latin-1 and a name past ASCII still reaches the person whole. */
+export const attachment = (name: string): string => {
+  // Control and format characters (bidi overrides and marks among them, which can make a dialog show another name) and
+  // lone surrogates (which encodeURIComponent throws on) become _ in both forms.
+  const shown = name.replace(/[\p{Cc}\p{Cf}\p{Cs}]/gu, "_");
+  const ascii = shown.replace(/[^\x20-\x7e]|["\\]/g, "_");
+  const encoded = encodeURIComponent(shown).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+  return `attachment; filename="${ascii}"; filename*=UTF-8''${encoded}`;
+};
