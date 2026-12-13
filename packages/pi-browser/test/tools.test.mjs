@@ -1943,3 +1943,29 @@ for (const tool of ["snapshot", "browser_read"]) {
     assert.doesNotMatch(JSON.stringify(out), /Acme|Filing|7741234/);
   });
 }
+
+for (const retryable of [false, true]) {
+  test(`a withheld run retains host notices and request details (retryable ${retryable})`, async () => {
+    const interrupted = { callId: "earlier", url: START };
+    const marks = [];
+    let runs = 0, lost;
+    const driver = { url: async () => START, run: async () => { runs++; lost({ method: "POST", origin: START, path: "/post" }); return ARTICLE.text; } };
+    const effects = { record: (_, onLost) => { lost = onLost; }, flush: async () => {} };
+    const notices = ["An earlier send was refused.", "A new send was refused."];
+    const sends = { told: () => [notices.shift()], settled: async () => {} };
+    const port = { session: async () => ({ driver, record: { lastUrl: START }, sends, effects, interrupted }), dispatching: async () => {}, mark: async (...args) => marks.push(args) };
+    const call = { callId: "script", conversationId: 1, redact: (s) => s, guardRead: async () => ({ withheld: "Page withheld.", retryable }) };
+    const out = await pageTools().run({ code: "return document.body.innerText" }, port, call);
+    const shown = out.content[0].text;
+    assert.match(shown, /Page withheld/);
+    assert.match(shown, /earlier send was refused/);
+    assert.match(shown, /was interrupted and may have taken effect/);
+    assert.match(shown, /lost a request/);
+    assert.match(shown, /new send was refused/);
+    assert.equal(out.details.lost.length, 1);
+    assert.equal(Boolean(out.isError), retryable);
+    assert.doesNotMatch(JSON.stringify(out), /Acme|Filing|7741234/);
+    assert.equal(runs, 1);
+    assert.deepEqual(marks, [["told", "earlier", "script"], ["finished", "script"]]);
+  });
+}
