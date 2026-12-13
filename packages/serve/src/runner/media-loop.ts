@@ -33,7 +33,7 @@ import { LoopStop } from "./loop/loop-stop.js";
 import { type Claim, type Journal, type LoopDeps, type LoopEnd, type LoopFactory, stopEnd } from "./loop-contract.js";
 import { mediaEffects, type MediaEntry, type MediaHost } from "./media-effects.js";
 import { MEDIA_BINDING_VERSION, type MediaProgram } from "./media-program.js";
-import { MediaProblem } from "./media-failure.js";
+import { MEDIA_FAILED, MediaProblem } from "./media-failure.js";
 import { endCostOf, runCostOf } from "./metrics.js";
 import { mustHold } from "./redact.js";
 import { journalSessions } from "./sessions.js";
@@ -199,7 +199,7 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
       const { state, summary, outcome } = end;
       await append(final, KINDS.end, { ...end, ...cost }, { state, summary, ...(outcome ? { outcome } : {}), ...cost },
         reason?.kind === "command" ? reason.commandId : undefined);
-      return state === "failed" ? { state, error: { code: "media_failed", message: summary ?? "Media program failed.", ...(end.cause ? { cause: end.cause } : {}) } } : { state };
+      return state === "failed" ? { state, error: { code: MEDIA_FAILED, message: summary ?? "Media program failed.", ...(end.cause ? { cause: end.cause } : {}) } } : { state };
     }
     return {
       start(claim) {

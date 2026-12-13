@@ -62,8 +62,8 @@ for (const max of [0.5, 1]) {
       {}, { price: 1.2, status: "failed", max });
     assert.deepEqual(calls, ["/fal-models"]);
     assert.equal(run.cost.usd, 0);
-    assert.equal(run.error.code, "spend_cap_reached");
-    assert.equal(run.error.limit, "usd");
+    assert.equal(run.error.code, "media_failed");
+    assert.equal(run.error.limit, undefined);
     assert.equal(run.error.message, `Media submission refused. This step needs a $1.20 hold and has $${max.toFixed(2)} available. No job was submitted for this step.`);
   });
 }

@@ -1,5 +1,6 @@
 // Only host-defined reasons and ledger figures cross the public run boundary. Rebuild
 // the message on read, even if a stored end also carries a summary.
+export const MEDIA_FAILED = "media_failed";
 export type MediaFailure =
   | { kind: "jail" | "save_path" | "save_extension" | "save_exists" }
   | { kind: "budget"; hold: number; available: number };
@@ -12,7 +13,8 @@ export function mediaRunError(reason: MediaFailure | undefined) {
       const { hold, available } = reason;
       if (!Number.isFinite(hold) || hold < 0 || !Number.isFinite(available) || available < 0) return undefined;
       return {
-        code: "spend_cap_reached", limit: "usd" as const, retryable: false,
+        // An unsent step is a media failure. It must not signal a run-level cap stop.
+        code: MEDIA_FAILED, retryable: false,
         message: `Media submission refused. This step needs a ${dollars.format(hold)} hold and has ${dollars.format(available)} available. No job was submitted for this step.`,
       };
     }
