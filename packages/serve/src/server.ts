@@ -116,7 +116,7 @@ import { Owner, passwordProblem, SESSION_MS } from "./owner.js";
 import { API_KEYS_LIMIT, ApiKeys } from "./api-keys.js";
 import { acceptedTokens, type ApiToken, bearerCheck, tokenProblem } from "./api-token.js";
 import { asCaller, CALLER, CALLER_HEADER, CALLER_NAME, callerNow, keyCaller, tokenCaller } from "./run-caller.js";
-import { answerPage, byConsoleSession, byOwnerSession, ConsoleSessions, consoleEntry, heldSessions, isJson, overHttps, ownerCookie, ownerCookieName, ownOrigin, sessionsAtEveryPort, sendHostRefused, sendMoved, sendMovedPage, signedIn } from "./page.js";
+import { answerPage, byConsoleSession, byOwnerSession, ConsoleSessions, consoleEntry, heldSessions, isJson, ownerCookie, ownerCookieName, ownOrigin, sessionsAtEveryPort, sendHostRefused, sendMoved, sendMovedPage, signedIn } from "./page.js";
 import { hostFix, hostName, loopbackNames, movedFix } from "./host-check.js";
 import { movedAddress, publicAddressChanged, readPublicAddress } from "./public-address.js";
 import { computerViewerLink, familyReaches, type LiveFamily, type LiveHandover, liveViewerById, liveViewerFor, liveViewerLink, OpenViewers, proxyLiveUpgrade, serveViewerFile, viewerAnswers } from "./browser-live.js";
@@ -241,11 +241,11 @@ import { MCP_ALLOW_LOOPBACK_ENV, startSwitches, WEBHOOK_PRIVATE_TARGETS_ENV } fr
 import { mcpCatalog } from "./mcp-catalog.js";
 import { mcpReadRoutes } from "./routes/mcp-reads.js";
 import { getMcpServer } from "./mcp-store.js";
-import { privateHostsRoute, saveServerOwn } from "./mcp-private-hosts.js";
+import { saveServerOwn } from "./mcp-private-hosts.js";
 import { secretGrantsRoute } from "./onepassword/grants.js";
 import { metaToolOf } from "./mcp-meta.js";
 import { carriedTools, expandMcpGrants, type McpPin, mcpPinOf } from "./mcp-gateway.js";
-import { LOOPBACK, MCP_SETTINGS_PAGE, signInCookie, startedHere } from "./mcp-oauth.js";
+import { LOOPBACK } from "./mcp-oauth.js";
 import { type EnvWebhook, WEBHOOK_EVENTS, WEBHOOK_FILE, Webhooks } from "./webhooks.js";
 import { SLACK_EVENTS, SlackPosts } from "./slack.js";
 import { templateApply } from "./template-apply.js";
@@ -3442,7 +3442,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     apiOnlyMcpOrigins, workspaceMcpPublicHttps,
     apiOnly: () => options.apiOnly,
     control: () => options.composioControl ?? {},
-    refreshMcpMeta, bodyOf, send,
+    scopedOffApiOnlyOrigins, refreshMcpMeta, bodyOf, send,
   });
   // A repair of the GitHub installations (below) stops before the triggers close, in a start that fails as in close.
   stops.push(() => githubConnect.close());
@@ -4940,19 +4940,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       res.writeHead(200, { "content-type": "application/octet-stream", "content-length": String(bytes.length), "cache-control": "no-store", "x-content-type-options": "nosniff" });
       return void res.end(req.method === "HEAD" ? undefined : bytes);
     }
-    // An MCP server's OAuth sign-in: the browser coming back from its authorization server carries no token (the state
-    // it brings is the check, mcp-oauth.ts), and the client metadata document is for that server to fetch.
-    if (found.name === "mcpOAuthCallback") {
-      // Its state's start set a cookie in the browser that started it: no other browser finishes that sign-in.
-      const state = url.searchParams.get("state");
-      if (!startedHere(req.headers.cookie, req.socket.localPort, state)) throw new ApiError("forbidden", "This sign-in was started in another browser, or its 10 minutes are over: start it again in Settings → MCP servers, in this browser.");
-      const location = await mcpServers.oauthCallback(url.searchParams, stopping.signal);
-      // A sign-in that finished kept the server's tools again: the grant-check snapshot reads them.
-      await refreshMcpMeta();
-      // Its sign-in is over: its cookie goes.
-      return void res.writeHead(302, { location, "cache-control": "no-store", "set-cookie": signInCookie(req.socket.localPort, state!, overHttps(req), 0) }).end();
-    }
-    if (found.name === "mcpOAuthClient") return send(res, 200, mcpServers.clientDocument(), { "cache-control": "public, max-age=3600" });
+    if (found.name === "mcpOAuthCallback") return await mcpWrites.mcpOAuthCallback(req, res, url);
+    if (found.name === "mcpOAuthClient") return mcpWrites.mcpOAuthClient(res);
     if (found.name === "gitHubCallback") return await githubRoutes.gitHubCallback(req, res, url);
     if (found.name === "gitHubInstalled") return await githubRoutes.gitHubInstalled(req, res, url);
     if (found.name === "getHealth") {
@@ -5835,26 +5824,13 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "listComposioTriggers":
         return await mcpReads.listComposioTriggers(res, id);
       case "rotateComposioSecret":
-        return send(res, 200, await composioTriggers.rotate(id), { "cache-control": "no-store" });
+        return await mcpWrites.rotateComposioSecret(res, id);
       case "deleteComposioSubscription":
-        return send(res, 200, await composioTriggers.forget(id), { "cache-control": "no-store" });
-      case "refreshMcpServer": {
-        // A workspace's own server at an origin taken off the operator's MCP origins: refused before it is listed again.
-        if (await scopedOffApiOnlyOrigins(id)) throw new ApiError("not_found", apiOnlyRefusal(`/v2${path}`));
-        const refreshed = await mcpServers.refresh(id, stopping.signal);
-        await refreshMcpMeta();
-        return send(res, 200, refreshed);
-      }
-      case "startMcpOAuth": {
-        // The cookie is set on the address the request came to, and the authorization server sends the browser back
-        // to the callback's: they must be the one origin, or the callback never sees the cookie. The redirect URI
-        // stays that one address (a registered client names it), and a start from another answers where to go.
-        const origin = mcpServers.callbackOrigin;
-        if (ownOrigin(req) !== origin) throw new ApiError("wrong_origin", `This server's sign-in comes back to ${origin}, and finishes only in a browser that started it there: open the console at ${origin}${MCP_SETTINGS_PAGE} and sign in from it.`, { details: { open: `${origin}${MCP_SETTINGS_PAGE}` } });
-        const started = await mcpServers.oauthStart(id, await bodyOf(req));
-        const state = new URL(started.authorization_url).searchParams.get("state") ?? "";
-        return send(res, 200, started, { "set-cookie": signInCookie(req.socket.localPort, state, overHttps(req)) });
-      }
+        return await mcpWrites.deleteComposioSubscription(res, id);
+      case "refreshMcpServer":
+        return await mcpWrites.refreshMcpServer(res, id, path);
+      case "startMcpOAuth":
+        return await mcpWrites.startMcpOAuth(req, res, id);
       case "connectGitHub":
         return await githubRoutes.connectGitHub(req, res);
       case "getGitHubConnection":
@@ -5880,9 +5856,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "putSecretGrants":
         return send(res, 200, await secretGrantsRoute(store.settings, { method: "PUT", body: () => bodyOf(req) }), { "cache-control": "no-store" });
       case "getMcpPrivateHosts":
-        return send(res, 200, await privateHostsRoute(mcpServers, { method: "GET" }), { "cache-control": "no-store" });
+        return await mcpWrites.getMcpPrivateHosts(res);
       case "putMcpPrivateHosts":
-        return send(res, 200, await privateHostsRoute(mcpServers, { method: "PUT", body: () => bodyOf(req) }), { "cache-control": "no-store" });
+        return await mcpWrites.putMcpPrivateHosts(req, res);
       case "deleteMcpServer":
         return await mcpWrites.deleteMcpServer(res, id, secretSeen as McpCredentialMark | undefined, byToken);
       case "getToolSettings":
