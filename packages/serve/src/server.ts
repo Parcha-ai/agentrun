@@ -286,6 +286,7 @@ import { BROWSER_VENDOR_IDS, browserKeyRow, webKeyRow, DEFAULT_BROWSER_VENDOR, i
 import { wakeAnsweredBySetting } from "./settings-wake.js";
 import { toolSettingsOverStore } from "./tool-settings-store.js";
 import { readApprovers, writeApprovers } from "./server-approvers.js";
+import { noApproverWarnings } from "./no-approver-warnings.js";
 import { besideLearningJudge, learningKeptOf, startLearningRelay, writeLearningJudge } from "./learning-judge.js";
 import { MAX_FILES_PER_RUN, MAX_UPLOAD_BYTES, Uploads, UPLOADS_DIR, type UploadStore } from "./uploads.js";
 import { archilUploads, runKeepsUploads, UPLOAD_RETENTION_ENV, UPLOAD_SWEEP_EVERY_MS, uploadRetentionMs } from "./uploads-archil.js";
@@ -4097,7 +4098,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const body = revision.body as { tools?: string[]; workflow?: unknown; toolSettings?: unknown };
     const granted = await grantedTools({ kind: revision.kind, tools: body.tools ?? [], workflow: body.workflow });
     const fal = falSaveWarnings(body.toolSettings, envAtPlace(env, shape.place), granted);
-    return { warnings: [...workflowWarnings, ...blockers.map(issueOf), ...off, ...unlearned, ...(metadata ? [metadata] : []), ...usage, ...fal], checked };
+    // Where no one can answer an ask (accounts off), each tool whose calls would ask is refused at every call: said here.
+    // The approvers row is read only for a definition with a tool that would ask.
+    const asking = revision.kind === "agentic" ? noApproverWarnings(revision.body as AgenticBody, settings.get()) : [];
+    const unapproved = asking.length && !(await readApprovers(store.settings)) ? asking : [];
+    return { warnings: [...workflowWarnings, ...blockers.map(issueOf), ...off, ...unlearned, ...(metadata ? [metadata] : []), ...usage, ...fal, ...unapproved], checked };
   }
 
   /** What refuses a definition being saved (422 by field) because it can never run here, thrown in the save's words: the

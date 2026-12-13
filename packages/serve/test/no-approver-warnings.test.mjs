@@ -1,0 +1,60 @@
+// On a server where no one can answer an ask (accounts off: hosted, the API-only profile), the runner's gate refuses
+// every call that asks, at once (tool-gate.ts noApproverText). An agent saved there with a tool whose calls would ask is
+// told so at its save, a warning naming the tool, on create and on revise alike; it still saves. A server with accounts
+// on, where the owner answers in the console, says nothing of it.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { agent, serve } from "./support.mjs";
+
+const { noApproverWarnings, noApproverWords } = await import("../dist/no-approver-warnings.js");
+
+const ASK = { permission: "ask" };
+const NAMED = /asks for the owner's approval at each call, and this server has no owner sign-in/;
+const ours = (warnings) => (warnings ?? []).filter((one) => NAMED.test(one.message));
+
+test("each tool whose calls would ask is named, on its own field; none that allows or denies", () => {
+  const body = { tools: ["read", "write", "email_send", "mcp:docs/search"], toolSettings: { write: ASK, "mcp:docs/search": { permission: "allow" } } };
+  assert.deepEqual(noApproverWarnings(body, {}), [
+    { field: "definition.tools[1]", reason: "not_set_up_here", message: noApproverWords("write") },
+    { field: "definition.tools[2]", reason: "not_set_up_here", message: noApproverWords("email_send") },
+  ]);
+  assert.match(noApproverWords("write"), /^write asks for the owner's approval at each call, .* Set write to allow or deny in the agent's Tools\.$/);
+  // An MCP tool asks by default; the server's allow, or the agent's deny, means no ask.
+  assert.deepEqual(noApproverWarnings({ tools: ["mcp:docs/search"] }, {}).map((one) => one.field), ["definition.tools[0]"]);
+  assert.deepEqual(noApproverWarnings({ tools: ["mcp:docs/search"] }, { "mcp:docs/*": { permission: "allow" } }), []);
+  assert.deepEqual(noApproverWarnings({ tools: ["mcp:docs/search"], toolSettings: { "mcp:docs/search": { permission: "deny" } } }, {}), []);
+});
+
+test("approvals never lets every ask run, as at the gate, so nothing is named; reads the server lifts are not named", () => {
+  assert.deepEqual(noApproverWarnings({ tools: ["email_send", "mcp:docs/search"], approvals: "never" }, {}), []);
+  assert.deepEqual(noApproverWarnings({ tools: ["write"], toolSettings: { write: ASK }, approvals: "never" }, {}), [], "an agent's own ask runs unattended under never too (tool-gate.ts permissionFrom)");
+  // allow_reads on the server's wildcard: which calls read is known only at the call, so the save says nothing.
+  assert.deepEqual(noApproverWarnings({ tools: ["mcp:docs/search"] }, { "mcp:docs/*": { allow_reads: true } }), []);
+  // The agent's own ask is never lifted by the server's allow_reads.
+  assert.equal(noApproverWarnings({ tools: ["mcp:docs/search"], toolSettings: { "mcp:docs/search": ASK } }, { "mcp:docs/*": { allow_reads: true } }).length, 1);
+});
+
+test("a tool the agent gets by default, set to ask, is named on its tool setting", () => {
+  assert.deepEqual(noApproverWarnings({ tools: ["read"], toolSettings: { browser: ASK } }, {}), [{ field: "definition.tool_settings.browser", reason: "not_set_up_here", message: noApproverWords("browser") }]);
+  assert.deepEqual(noApproverWarnings({ tools: ["read"] }, {}), [], "a default tool allows unless set to ask");
+});
+
+test("through the API with accounts off: create and revise warn, naming the tool, and the agent saves", { timeout: 60_000 }, async (t) => {
+  const { api } = await serve(t);
+  const made = await api("POST", "/agents", agent("asker", { tools: ["read", "write"], tool_settings: { write: ASK } }));
+  assert.equal(made.status, 201, JSON.stringify(made.body));
+  assert.deepEqual(ours(made.body.warnings), [{ field: "definition.tools[1]", reason: "not_set_up_here", message: noApproverWords("write") }]);
+  const revised = await api("PUT", "/agents/asker/definition", { definition: { ...agent("asker").definition, version: 2, tools: ["read", "edit"], tool_settings: { edit: ASK } } });
+  assert.equal(revised.status, 200, JSON.stringify(revised.body));
+  assert.deepEqual(ours(revised.body.warnings).map((one) => one.message), [noApproverWords("edit")]);
+  const quiet = await api("POST", "/agents", agent("allows", { tools: ["read", "write"] }));
+  assert.equal(quiet.status, 201);
+  assert.deepEqual(ours(quiet.body.warnings), [], "built-in tools allow by default: nothing to say");
+});
+
+test("through the API with accounts on: the owner answers asks in the console, so the save says nothing of them", { timeout: 60_000 }, async (t) => {
+  const { api } = await serve(t, { accounts: true, openSetup: true });
+  const made = await api("POST", "/agents", agent("asker", { tools: ["read", "write"], tool_settings: { write: ASK } }));
+  assert.equal(made.status, 201, JSON.stringify(made.body));
+  assert.deepEqual(ours(made.body.warnings), []);
+});
