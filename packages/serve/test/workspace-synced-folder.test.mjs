@@ -191,6 +191,32 @@ test("release: a final delta lands what a background program wrote since the las
   assert.deepEqual(second.side.released, [other.id]);
 });
 
+test("release: a failed final sync is said on one alertable log line naming the run and the computer's provider, never the provider's words", async () => {
+  const disk = new FakeArchilDisk();
+  const computer = loopback(scratch());
+  const side = claim(() => computer);
+  const resolved = await resolveComputer(DAYTONA, 2, KINDS, side);
+  const workspace = archilWorkspace(disk, ROOT);
+  const lines = [];
+  const run = await resolved.start({ ...startOf(workspace), tell: { runId: "run-final", log: (line) => lines.push(line) } });
+  computer.plant.file("/workspace/late.log", "x");
+  disk.putObject = async () => { throw new FakeDiskError(503, "ServiceUnavailable", "the disk is away"); };
+  lines.length = 0;
+  await assert.rejects(run.release(), /the final sync failed/);
+  const said = lines.filter((line) => line.includes("event=final_sync_failed"));
+  assert.equal(said.length, 1, lines.join("\n"));
+  assert.match(said[0], / run=run-final provider=daytona level=error /);
+  assert.doesNotMatch(said[0], /the disk is away|late\.log/, "ids and a code only");
+  assert.deepEqual(side.released, [computer.id], "the computer still goes");
+
+  const clean = loopback(scratch());
+  const cleanSide = claim(() => clean);
+  const quiet = [];
+  const ok = await (await resolveComputer(DAYTONA, 2, KINDS, cleanSide)).start({ ...startOf(archilWorkspace(new FakeArchilDisk(), ROOT)), tell: { runId: "run-ok", log: (line) => quiet.push(line) } });
+  await ok.release();
+  assert.deepEqual(quiet.filter((line) => line.includes("final_sync_failed")), [], "a final sync that landed says nothing");
+});
+
 // An Archil mount's park and release record its modes and links in sync.json (recordMeta). Archil's account limit on
 // that write (402, 429) is a failed save, in serve's words, so the park keeps nothing that claims the folder was saved;
 // only a folder over a synced folder's own cap records nothing and is no failure.
