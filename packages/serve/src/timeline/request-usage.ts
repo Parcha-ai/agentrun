@@ -25,6 +25,8 @@ export type RequestCostEvent =
   | { kind: "side_end"; unsent: boolean }
   | { kind: "refusal_mark"; category: "cap" | "unsent" }
   | { kind: "refusal_answer"; category: "cap" | "unsent" | "proxy_cap" }
+  | { kind: "proxy_unsent_mark"; status: number | undefined; words: string }
+  | { kind: "proxy_unsent_answer"; at: number }
   | { kind: "model_start"; clamp: Clamp | undefined }
   | { kind: "model_end"; unsent: boolean; price: RequestPrice }
   | { kind: "assistant_answer"; aborted: boolean; usd: number | undefined; tokens: Tokens | undefined; model: string | undefined };
