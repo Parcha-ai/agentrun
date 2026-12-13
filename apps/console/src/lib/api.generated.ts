@@ -727,6 +727,7 @@ export interface components {
     tool_quotas?: boolean;
     run_tool_denies?: boolean;
     tool_quota_check?: boolean;
+    media_program?: boolean;
     caller_run_id?: boolean;
     run_learning?: boolean;
     browser_live?: {
@@ -1400,6 +1401,11 @@ export interface components {
     effort?: components["Effort"];
     max_cost_usd?: number;
     quote_id?: string;
+    media_program?: {
+      version: 1;
+      language: "javascript" | "python";
+      code: string;
+    };
     revision?: string;
     limits?: {
       time_usd: number;
@@ -1473,6 +1479,11 @@ export interface components {
     effort?: components["Effort"];
     max_cost_usd?: number;
     quote_id?: string;
+    media_program?: {
+      version: 1;
+      language: "javascript" | "python";
+      code: string;
+    };
     limits?: {
       time_usd: number;
       other_usd: number;
