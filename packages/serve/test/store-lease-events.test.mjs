@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
-import { decideLease } from "../dist/store/lease-events.js";
+import { decideLease, mountResource } from "../dist/store/lease-events.js";
 import { storeOn } from "./store-helpers.mjs";
 import { raw } from "./store-target.mjs";
 
 const serverId = "0a0b0c0d0e0f";
 const key = (subject, resourceId) => ({ serverId, subject, ownerId: "work", resourceId });
-const run = key("run", "start:provider:one"), agent = key("agent", ""), disk = key("mount", "disk");
+const diskFor = claim => key("mount", mountResource({ start: claim.start, disk: "disk" }));
+const run = key("run", "start:provider:one"), agent = key("agent", ""), disk = diskFor({ start: 10 });
 const owner = { role: "claim", id: "a", run: "work", start: 10, epoch: 1 };
 const later = { ...owner, id: "b", epoch: 2 };
 const cleaner = { role: "janitor", id: "sweep" };
@@ -18,9 +19,9 @@ const take = { type: "take", pin, local: true };
 const end = { type: "end", cause: "due", generation: "one", eligible: true, until: 70_000 };
 const acquire = { type: "acquire", available: true };
 const remove = { type: "delete", ref: "box", wanted: false, checked: true };
-const owe = { type: "owe", epoch: 1 };
+const owe = { type: "owe", start: owner.start, disk: "disk", epoch: 1 };
 const revoke = { type: "revoke", until: 100, checked: true };
-const expire = { type: "expire", epoch: 1, proven: false };
+const expire = { ...owe, type: "expire", proven: false };
 const ack = (key, revision, result = "ok") => ({ type: "ack", key, revision, result });
 
 // No store call on a refusal or a replay. Read the bytes back on every step, including no-ops.
@@ -189,12 +190,28 @@ test("after restart a delayed provider reply loses to a newer debt even if it wa
   const { store: restarted } = await storeOn(t, { file });
   const db = await raw(file);
   t.after(() => db.close());
-  const [saved] = await db.all("SELECT * FROM computer_leases");
-  const observed = { key: disk, revision: saved.revision, state: saved.state, deadlineMs: saved.deadline_ms, record: JSON.parse(saved.record) };
+  async function read(key) {
+    const [r] = await db.all("SELECT * FROM computer_leases WHERE resource_id = ?", key.resourceId);
+    return r ? { key, revision: r.revision, state: r.state, deadlineMs: r.deadline_ms, record: JSON.parse(r.record) } : { key, revision: null };
+  }
+  const observed = await read(disk);
   const old = decideLease(observed, cleaner, ack(disk, 2), 2).next;
   const newer = decideLease(observed, later, { ...owe, epoch: 2 }, 3).next;
   assert.deepEqual(await restarted.moveComputerLease(serverId, observed, newer), { kind: "written", revision: 3 });
   assert.deepEqual(await restarted.moveComputerLease(serverId, observed, old), { kind: "conflict" });
-  const [last] = await db.all("SELECT * FROM computer_leases");
-  assert.deepEqual([last.state, last.revision, last.record], ["owed", 3, '{"epoch":2,"leftAt":3}']);
+  const due = await read(disk);
+  assert.deepEqual([due.state, due.revision, due.record], ["owed", 3, { epoch: 2, leftAt: 3 }]);
+  const retired = decideLease(due, cleaner, { ...expire, epoch: 2, proven: true }, 4).next;
+  await restarted.moveComputerLease(serverId, due, retired);
+  // Cleanup survives purge. The same run id on the same disk starts again at epoch one.
+  const reused = { ...owner, start: 11 };
+  const fresh = await read(diskFor(reused));
+  const decision = decideLease(fresh, reused, { ...owe, start: reused.start }, 5);
+  assert.equal(decision.kind, "write");
+  assert.deepEqual(await restarted.moveComputerLease(serverId, fresh, decision.next), { kind: "written", revision: 1 });
+  assert.equal((await read(disk)).state, "retired");
+  const pending = await read(fresh.key);
+  assert.deepEqual([pending.state, pending.record], ["owed", { epoch: 1, leftAt: 5 }]);
+  assert.equal(decideLease(pending, cleaner, { ...expire, proven: true }, 6).kind, "wrong_key");
+  assert.equal(decideLease(pending, owner, { ...owe, start: 11 }, 6).kind, "wrong_generation");
 });

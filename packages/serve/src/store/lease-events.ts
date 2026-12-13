@@ -15,6 +15,10 @@ type Facts = {
 };
 type Lease = { state: State; record: Facts; deadlineMs: number | null };
 type Observation = Match & ((Lease & { revision: number }) | { revision: null });
+// Run ids can be reused after purge. Epochs only order debt within one incarnation.
+type Mount = { start: number; disk: string };
+export const mountResource = ({ start, disk }: Mount): string => JSON.stringify([start, disk]);
+
 type Event =
   | { type: "register"; generation: string; confirmed: boolean; fresh?: boolean; disk?: string }
   | { type: "park"; eligible: boolean; pin?: Pin; until: number }
@@ -25,9 +29,9 @@ type Event =
   | { type: "confirm"; ref: string }
   | { type: "release" }
   | { type: "delete"; ref: string; wanted: boolean; checked: boolean }
-  | { type: "owe"; epoch: number }
+  | (Mount & { type: "owe"; epoch: number })
   | { type: "revoke"; until: number; checked: boolean }
-  | { type: "expire"; epoch: number; proven: boolean }
+  | (Mount & { type: "expire"; epoch: number; proven: boolean })
   | ({ type: "ack"; key: Match["key"] } & Receipt);
 
 type Refusal = "wrong_actor" | "invalid_transition" | "stale_claim" | "wrong_generation" | "affinity_mismatch"
@@ -160,7 +164,9 @@ export function decideLease(row: Observation, actor: Actor, event: Event, now: n
   }
 
   function mount(): Decision {
+    if ((event.type === "owe" || event.type === "expire") && key.resourceId !== mountResource(event)) return refuse("wrong_key");
     if (event.type === "owe") {
+      if (actor.role === "claim" && actor.start !== event.start) return refuse("wrong_generation");
       if (actor.role === "purge" || (actor.role === "claim" && actor.epoch !== event.epoch)) return refuse("wrong_actor");
       if (data.epoch !== undefined && event.epoch <= data.epoch) return refuse("unchanged");
       return write("owed", { epoch: event.epoch, leftAt: now });
