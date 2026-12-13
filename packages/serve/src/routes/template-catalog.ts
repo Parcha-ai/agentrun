@@ -3,7 +3,7 @@ import { type AgentEntry, type editOn, makeRevision } from "../agents-store.js";
 import { composioNoPublicUrl } from "../composio-triggers.js";
 import { templateInstallLink, templateLink, templatesLink } from "../console-links.js";
 import { ApiError, type InputIssue } from "../errors.js";
-import { typeOf } from "../file-types.js";
+import { attachment, typeOf } from "../file-types.js";
 import { hereOf, type Marketplace } from "../marketplace.js";
 import { MONID_KEY_ENV, pinMonid } from "../monid.js";
 import { NOT_SET_UP } from "../runnable.js";
@@ -216,9 +216,8 @@ export function templateCatalogRoutes({
     const path = `samples/${(() => { try { return decodeURIComponent(second!); } catch { return second!; } })()}`;
     if (!pkg?.readSample || !pkg.samples?.some((sample) => sample.files.some((file) => file.path === path))) throw new ApiError("not_found", `no sample file ${path} in template ${id}: GET /v2/templates/{template} lists its samples`);
     const bytes = pkg.readSample(path);
-    // An ASCII stand-in for old clients, and the real name as filename* (RFC 6266), so a header never carries a raw non-Latin-1 byte.
     const name = path.slice("samples/".length);
-    res.writeHead(200, { "content-type": typeOf(path) ?? "application/octet-stream", "content-length": String(bytes.length), "cache-control": "no-store", "x-content-type-options": "nosniff", "content-disposition": `attachment; filename="${name.replace(/[^\x20-\x7e]|["\\]/g, "_")}"; filename*=UTF-8''${encodeURIComponent(name).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)}` });
+    res.writeHead(200, { "content-type": typeOf(path) ?? "application/octet-stream", "content-length": String(bytes.length), "cache-control": "no-store", "x-content-type-options": "nosniff", "content-disposition": attachment(name) });
     return void res.end(bytes);
   }
 
