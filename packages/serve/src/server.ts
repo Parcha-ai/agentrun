@@ -58,7 +58,6 @@ import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { Worker } from "node:worker_threads";
-import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { homedir, hostname, tmpdir } from "node:os";
@@ -95,9 +94,10 @@ import { LoadShed, type ShedLane, type ShedSettings, shedSettingsOf, WAITING_REA
 import { startHeapWatch } from "./heap-watch.js";
 import { STALL_PROFILE_ENV, startStallProfile } from "./stall-profile.js";
 import { DEFAULT_HOST, elsewhereOf, listenOn, minFreeMibOf, requestIdOf, takeOver, urlOf } from "./listen-first.js";
-import { IMPORT_ASKED, IMPORT_HEAP_MB, type ImportCandidate, MAX_CANDIDATES } from "./import.js";
-import type { ImportAnswer, ImportTask } from "./import-worker.js";
-import { answerStoreCall, type StoreCall } from "./import-proxy.js";
+import { IMPORT_HEAP_MB, MAX_CANDIDATES } from "./import.js";
+import type { ImportTask } from "./import-worker.js";
+import { answerStoreCall } from "./import-proxy.js";
+import { setupImport } from "./jobs/setup-import.js";
 import { inLearningQueue, SAID_MAX, secretsShown, type LearningMode, learningOf, learnsOf, RUN_LEARNING_USE, seedOf } from "./learning.js";
 import type { ReplayAsk } from "./runner/promotion.js";
 import { changeWorkflow, correctionsView, correctionsWrite, pendingCount, sendText, statusesOf, textBody } from "./learning-routes.js";
@@ -224,7 +224,6 @@ import { recordDataRoot } from "./runner/disk-free.js";
 import { recordRunEnv, runFacingNames, STORE_URL_ENV } from "./runner/runner-check.js";
 import { DRAIN_TIMEOUT } from "./runner/beside.js";
 import { runnerName } from "./runner/runner.js";
-import { loggedReads } from "./wrapped.js";
 import { agentLoopOverStore } from "./store-reads/loop.js";
 import { printable } from "./learn/index.js";
 import { agentCostOverStore, runLearningEnd } from "./store-reads/learning.js";
@@ -235,11 +234,12 @@ import { KEY_REFUSALS_KEY, keyRefusalsOf } from "./key-refusals.js";
 import { HarnessKeysOverStore, harnessKeysSavedHere } from "./harness-keys.js";
 import { SIGN_INS_DIR, vendorsOver } from "./sign-ins.js";
 import { signInsOverStore } from "./sign-ins-store.js";
-import { boundTool, MCP_AUTH_TYPES, marked, type McpTool, nameOf as mcpNameOf } from "./mcp-probe.js";
-import { COMPOSIO_KEY_ENVS, type ComposioKeyEnv, isComposioKeyEnv, composioEnvKey } from "./composio-made.js";
-import { COMPOSIO_MAX_TOOLS, COMPOSIO_PER_RUN, type ComposioControl, composioForget, composioNote, composioSave, composioServerId, composioTokenUser, composioToolkits, composioTools } from "./composio-preset.js";
+import { mcpWriteRoutes } from "./routes/mcp-writes.js";
+import { boundTool, MCP_AUTH_TYPES, marked, type McpTool } from "./mcp-probe.js";
+import { COMPOSIO_KEY_ENVS, type ComposioKeyEnv, composioEnvKey } from "./composio-made.js";
+import { COMPOSIO_MAX_TOOLS, type ComposioControl, composioServerId, composioToolkits, composioTools } from "./composio-preset.js";
 import { ComposioTriggers } from "./composio-triggers.js";
-import { type ComposioDropped, loopbackWords, mcpServersOverStore, type SaveGuard } from "./mcp-servers-store.js";
+import { loopbackWords, mcpServersOverStore } from "./mcp-servers-store.js";
 import { MCP_ALLOW_LOOPBACK_ENV, startSwitches, WEBHOOK_PRIVATE_TARGETS_ENV } from "./start-switches.js";
 import type { SourceRecord } from "./mcp-sources.js";
 import { getMcpServer, listMcpServers } from "./mcp-store.js";
@@ -343,9 +343,6 @@ const MAX_BODY = 1 << 20;
 /** POST /v2/templates/import's body: an upload's files at the import's own limit, base64 (4/3) with room for the JSON
  *  around them. */
 const TEMPLATE_UPLOAD_BODY = Math.ceil((IMPORT_LIMITS.packageBytes * 4) / 3) + MAX_BODY;
-/** The starts that may begin setup's import without ending it (a worker that failed, a process that ended) before the
- *  owner's yes is dropped: an import that fails the same way each time is not taken up at every start for good. */
-const IMPORT_STARTS = 3;
 const MAX_MESSAGE = 20_000;
 /** Why MessageCreate's `trigger_firing` is refused from any caller but the launch hook's host (403 forbidden). */
 export const HOST_FIRING_ONLY = "trigger_firing is taken only from the launch hook's host: a request a server token (AGENTRUN_TOKENS) opened, naming no person (no AgentRun-Caller). A key made in the console, a console or owner session, or a server token sent for a person can't deliver a trigger's message.";
@@ -3620,22 +3617,13 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       else process.stderr.write(`agentrun-serve: ${line}\n`);
     }
   }
-  /** What a save refused while Composio triggers use the server says to do once they are gone (composio-triggers.ts inUse). */
-  const SAVE_AFTER_TRIGGERS = "then save the server again";
-  /** What a save over a preset server left at Composio (ComposioDropped), removed there with the key it was made with, in
-   *  words; when that key doesn't open here, all of it said to remove by hand. */
-  const composioLeft = async (name: string, dropped: ComposioDropped) =>
-    "unusable" in dropped && (dropped.mcp || dropped.cleanup.remove.length) ? composioNote(name, dropped.cleanup, dropped.mcp ?? false, true)
-      : await composioForget(options.composioControl ?? {}, "key" in dropped ? dropped.key : "", dropped.mcp, name, stopping.signal, dropped.cleanup);
-  // The Composio preset's saves, the saves of the servers it made, and the MCP servers' deletes, one at a time, Composio's
-  // calls included: a delete never removes there an auth config or account that a save still at Composio reuses (it would
-  // find no record of it yet), and a save never reuses one a delete is removing. A failure of one never stops the next.
-  let composioLast: Promise<unknown> = Promise.resolve();
-  const inComposioTurn = <T>(work: () => Promise<T>): Promise<T> => {
-    const turn = composioLast.then(work, work);
-    composioLast = turn.catch(() => undefined);
-    return turn;
-  };
+  const mcpWrites = mcpWriteRoutes({
+    mcpServers, composioTriggers, mcp: store.mcp, stopping,
+    apiOnlyMcpOrigins, workspaceMcpPublicHttps,
+    apiOnly: () => options.apiOnly,
+    control: () => options.composioControl ?? {},
+    refreshMcpMeta, bodyOf, send,
+  });
   // A repair of the GitHub installations (below) stops before the triggers close, in a start that fails as in close.
   stops.push(() => githubConnect.close());
   stops.push(async () => triggers.close());
@@ -3655,11 +3643,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // a busy store's wait and the sessions' parsing never hold up a request.
   const offersImport = openSetup && options.publicUrl === undefined;
   let closing = false;
-  const workers = new Map<Worker, { task: ImportTask["task"]; exit: Promise<unknown> }>();
-  // Once the server closes, no worker starts: a setup still being answered then leaves its yes for the next start.
-  const onWorker = (task: ImportTask["task"], projects?: readonly string[], year?: number): Promise<ImportAnswer> =>
-    closing ? Promise.resolve({ stopped: true }) : new Promise((answered, failed) => {
-      const worker = new Worker(serveFile("dist/import-worker.js"), {
+  const setup = setupImport({
+    data,
+    closing: () => closing,
+    answerCall: (message) => answerStoreCall(store, ctx, message),
+    launch: (task, projects, year) =>
+      new Worker(serveFile("dist/import-worker.js"), {
         // The secrets this process holds (secrets.ts keeps them out of every environment, so the worker's has none), in the
         // worker's memory alone: what the import cuts out of everything it writes. The keys saved on the Tool keys page are
         // not passed; the worker reads them from the store over the port (sealed rows it opens with the seal key among these
@@ -3682,119 +3671,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // import's JSON scanner's stack and tables, and room for the longest line it scanned; it scans no line that
         // would take it past that.
         resourceLimits: { maxOldGenerationSizeMb: IMPORT_HEAP_MB },
-      });
-      workers.set(worker, { task, exit: once(worker, "exit").catch(() => undefined) });
-      let answer: ImportAnswer | undefined;
-      // The import worker opens no store of its own: a message carrying `req` is one of its calls to this server's open
-      // store, answered against it and posted back; anything else is its one final answer.
-      worker.on("message", (message: StoreCall | ImportAnswer) => {
-        if (typeof message === "object" && message !== null && "req" in message) void answerStoreCall(store, ctx, message).then((reply) => worker.postMessage(reply));
-        else answer = message as ImportAnswer;
-      });
-      worker.once("error", failed);
-      worker.once("exit", (code) => {
-        workers.delete(worker);
-        if (answer) answered(answer);
-        // A count the close ended: stopped, not failed (the next start counts again).
-        else if (closing && task !== "import") answered({ stopped: true });
-        else failed(new Error(`the import's worker ended (${code}) with no answer`));
-      });
-    });
-  // GET /v2/wrapped's reads of this machine's home (wrapped.ts), each year's on the import worker, so its parsing never holds
-  // up a request; shared and kept as keptReads says. A read the close ended answers `stopped`, a failure like any other. A
-  // failure is logged here, once per read: the ask that started it may have had its 503 long before.
-  const readWrapped = loggedReads(
-    (year) => onWorker("wrapped", undefined, year).then((answer) => ("wrapped" in answer ? answer : Promise.reject(new Error("the server stopped before this machine's session history was read")))),
-    (year, error) => void (closing || process.stderr.write(`agentrun-serve: the read of this machine's session history for ${year} failed: ${error.message}\n`)),
-  );
-  // The count of what setup would import: started once (at start, or by the page's first read), read as it stands. One
-  // stopped (by close, or by setup) starts again on the next read; one that failed stays failed.
-  let count: { state: "counting" } | { state: "counted"; projects: number; sessions: number; candidates: ImportCandidate[] } | { state: "failed" } | undefined;
-  const countSessions = () => {
-    if (count) return;
-    count = { state: "counting" };
-    onWorker("plan").then(
-      (answer) => void (count = "sessions" in answer ? { state: "counted", projects: answer.projects, sessions: answer.sessions, candidates: answer.candidates } : undefined),
-      (error: unknown) => {
-        count = { state: "failed" };
-        process.stderr.write(`agentrun-serve: the count of this machine's sessions failed: ${(error as Error).message}\n`);
-      },
-    );
-  };
-  const stopCount = () => { for (const [worker, { task }] of workers) if (task === "plan") worker.postMessage("stop"); };
-  // The owner's yes, kept until the import ends: a server stopped (or killed) mid-import goes on with it at its next start.
-  // With it: the projects chosen (none named: every project), what earlier starts took, and how many starts began the
-  // import and neither ended it nor were stopped (`starts`).
-  const importAsked = join(data, IMPORT_ASKED);
-  type Asked = { projects?: string[]; agents: string[]; runs: number; starts: number };
-  /** The yes as kept, or undefined when it cannot be read as one (a file that will not open, text that is no JSON
-   *  object, `projects` that is no list of ids): never taken for "every project", which only an empty file or one that
-   *  names no projects means. */
-  const askedOf = async (): Promise<Asked | undefined> => {
-    const text = await readFile(importAsked, "utf8").catch(() => undefined);
-    if (text === undefined) return undefined;
-    // The yes as an earlier version's setup wrote it is empty: every project, and no earlier start took anything.
-    if (!text.trim()) return { agents: [], runs: 0, starts: 0 };
-    let kept: { projects?: unknown; agents?: unknown; runs?: unknown; starts?: unknown };
-    try { kept = JSON.parse(text); } catch { return undefined; }
-    if (typeof kept !== "object" || kept === null || Array.isArray(kept)) return undefined;
-    const ids = (value: unknown) => (Array.isArray(value) && value.every((id) => typeof id === "string") ? (value as string[]) : undefined);
-    const projects = ids(kept.projects);
-    if (kept.projects !== undefined && !projects) return undefined;
-    return { ...(projects ? { projects } : {}), agents: ids(kept.agents) ?? [], runs: typeof kept.runs === "number" ? kept.runs : 0, starts: typeof kept.starts === "number" ? kept.starts : 0 };
-  };
-  let importing: Promise<void> | undefined;
-  /** The import at setup as the owner's console reads it: running, done with what it took, stopped (the next start
-   *  goes on with it), or failed (IMPORT_STARTS starts did not end it: given up, never tried again on its own). */
-  let importState: { state: "running" } | { state: "done"; agents: number; runs: number; skipped: number } | { state: "stopped" } | { state: "failed" } | undefined;
-  /** Never rejects: whatever stops it (the store held past its wait, a file) is said on stderr, and the server goes on. */
-  const importAtSetup = () =>
-    (importing ??= (async () => {
-      importState = { state: "running" };
-      // An import that fails, or ends the process, the same way at every start would be taken up at every start for good:
-      // after IMPORT_STARTS such starts the yes is dropped, and said.
-      const giveUp = async (why: string) => {
-        await rm(importAsked, { force: true }).catch(() => undefined);
-        importState = { state: "failed" };
-        process.stderr.write(`agentrun-serve: the import at setup was given up (${why}): run the import command where the sessions are to try again\n`);
-      };
-      let asked: Asked | undefined;
-      try {
-        asked = await askedOf();
-        // A choice that cannot be read is never widened to every project: nothing is imported.
-        if (!asked) return await giveUp("the record of which projects to import could not be read");
-        if (asked.starts >= IMPORT_STARTS) return await giveUp(`${IMPORT_STARTS} starts did not end it: the server ended during each`);
-        // This start counted before its worker runs, so one the process does not outlive is counted too.
-        await writeDurable(importAsked, JSON.stringify({ ...asked, starts: asked.starts + 1 }));
-        const answer = await onWorker("import", asked.projects);
-        // Stopped by the server's close, before it took anything or between two sessions: not a start that failed.
-        if (!("took" in answer)) {
-          await writeDurable(importAsked, JSON.stringify(asked));
-          return void (importState = { state: "stopped" });
-        }
-        // The whole import, every start's part of it: what earlier starts took is kept with the owner's yes.
-        const agents = [...new Set([...asked.agents, ...answer.took.agents])];
-        const runs = asked.runs + answer.took.runs;
-        if (answer.stopped) {
-          await writeDurable(importAsked, JSON.stringify({ ...asked, agents, runs }));
-          return void (importState = { state: "stopped" });
-        }
-        await rm(importAsked, { force: true });
-        const took = { agents: agents.length, runs, skipped: answer.took.skipped };
-        importState = { state: "done", ...took };
-        process.stdout.write(`${logLine("import", took)}\n`);
-      } catch (error) {
-        // A worker the close ended is no failed start; another failure is, and the last one allowed gives the import up.
-        if (closing) {
-          importState = { state: "stopped" };
-          if (asked) await writeDurable(importAsked, JSON.stringify(asked)).catch(() => undefined);
-        } else if (asked && asked.starts + 1 >= IMPORT_STARTS) await giveUp(`${IMPORT_STARTS} starts did not end it: ${(error as Error).message}`);
-        else {
-          importState = { state: "stopped" };
-          process.stderr.write(`agentrun-serve: the import at setup stopped (the next start goes on with it): ${(error as Error).message}\n`);
-        }
-      }
-    })());
+      }),
+  });
 
   // ---- helpers --------------------------------------------------------------------------------------------------------
 
@@ -4869,7 +4747,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     saveWarnings, triggerUnavailable, twinsOf, unpinnedWarnings, linkOrigin, send,
   });
   const serverReads = serverReadRoutes({
-    store, send, bodyOf, byHost, readWrapped, wrappedWaitMs: () => options.wrappedWaitMs,
+    store, send, bodyOf, byHost, readWrapped: setup.readWrapped, wrappedWaitMs: () => options.wrappedWaitMs,
     ownershipIssues: () => whyNotOwnersServer(options, data, options.apiOnly === true || options.harnessSignIn === true ? 0 : apiKeys.count),
     runningViews: () => {
       const vd = viewDepsFor(ownOriginOf());
@@ -4932,7 +4810,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         if (takes && !offersImport) throw invalid([{ field: "import", reason: "not_allowed", message: "Only a server on this machine (no public address, on loopback) imports its sessions at setup: run the import command where they are." }]);
         // The owner's yes, on the box ticked, is kept with the owner: written durably before the password, so a setup that
         // cannot keep it sets no owner and can be tried again, and taken back if the password is not written.
-        const along = takes ? { keep: () => writeDurable(importAsked, chosen ? JSON.stringify({ projects: chosen }) : ""), drop: () => rm(importAsked, { force: true }) } : undefined;
+        const along = takes ? setup.choice(chosen) : undefined;
         // The server's API token stands in for the code in the code field too (on Render it is in the Environment tab, the
         // code only in the log), compared as the header is, in constant time; a wrong one counts as a wrong code.
         const tokenAsCode = typeof body.code === "string" && body.code !== "" && startToken(`Bearer ${body.code}`, req);
@@ -4944,9 +4822,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // A new password ends every session from before (a reset in another process cleared the old one).
         viewers.recheck();
         // The count is for the offer, now answered: it stops.
-        stopCount();
+        setup.stopCount();
         // Only on a choice made: the owner, now set, asked for it. It runs after the answer; agents arrive as it goes.
-        if (takes) void importAtSetup();
+        if (takes) void setup.importAtSetup();
         return send(res, 201, { signed_in: true, ...(takes ? { importing: true } : {}) }, { "set-cookie": ownerCookie(req, me.session(), SESSION_S) });
       }
       // A setup code to use, asked for with no credential (the person at the Setup code field, or whoever started the
@@ -4970,14 +4848,15 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         if (!me.hasPassword()) {
           pageRead(req);
           if (!offersImport) return send(res, 200, { offer: false });
-          countSessions();
+          setup.countSessions();
+          const { count } = setup;
           if (count?.state === "counted") return send(res, 200, { projects: count.projects, sessions: count.sessions, candidates: count.candidates });
           if (count?.state === "failed") return send(res, 200, { projects: null, sessions: null });
           return send(res, 202, { counting: true });
         }
         // After, to the signed-in owner: the import asked for at setup, running, done or stopped, or none asked.
         if (!signedIn(req, me)) throw new ApiError("not_found", "no route /v2/setup/import");
-        return send(res, 200, importState ?? { offer: false });
+        return send(res, 200, setup.state ?? { offer: false });
       }
       case "/auth/sign-in": {
         fromPage(req);
@@ -5546,9 +5425,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         return await sourceRoutes.resolveSourceSync(req, res, id);
       case "bindSourceTool":
         return await sourceRoutes.bindTool(req, res, id);
-      case "listRemoteConnectors": return send(res, 200, await new RemoteConnectors(store).list());
-      case "enrollRemoteConnector": return send(res, 200, await new RemoteConnectors(store).enroll(await bodyOf(req)));
-      case "revokeRemoteConnector": return send(res, 200, await new RemoteConnectors(store).revoke(id));
+      case "listRemoteConnectors": return await nativeOwner.listConnectors(res);
+      case "enrollRemoteConnector": return await nativeOwner.enroll(req, res);
+      case "revokeRemoteConnector": return await nativeOwner.revoke(res, id);
       case "discoverNative": {
         return await nativeOwner.discover(req, res);
       }
@@ -6329,38 +6208,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         if (options.apiOnly && !scoped && !apiOnlyMcpSave(body, false, apiOnlyMcpOrigins)) throw new ApiError("not_found", apiOnlyRefusal(`/v2${path}`));
         return send(res, 200, await mcpServers.preview(body, stopping.signal, req.headers.authorization !== undefined && !mayHoldSecrets(req)));
       }
-      case "saveMcpServer": {
-        const body = await bodyOf(req);
-        const preset = await mcpServers.composioPreset(id);
-        // API-only, where this route is served only with the operator's MCP origins or a model gateway: a per_run server
-        // at one of them alone, under a name no Composio preset has (api-only.ts apiOnlyMcpSave); in a workspace, also one
-        // with headers or a bearer token, sealed in its own row; a server on the model gateway, which keeps no credential. Anything else is the refused route's own 404, before anything reaches the
-        // address. The secret-write gate has already refused a credential outside a workspace, and a save over a server
-        // the token did not save or (outside a workspace) one that seals a credential (403).
-        if (options.apiOnly && !apiOnlyMcpSave(body, preset, apiOnlyMcpOrigins, workspaceNow() !== undefined, workspaceMcpPublicHttps)) throw new ApiError("not_found", apiOnlyRefusal(`/v2${path}`));
-        // A server that isn't a Composio preset's is saved at once, as ever: no save waits on another's listing.
-        if (!preset) {
-          const saved = await mcpServers.save(id, body, stopping.signal, secretSeen as McpCredentialMark | undefined, undefined, undefined, undefined, undefined, byToken);
-          await refreshMcpMeta();
-          return send(res, 200, saved);
-        }
-        // A preset server's: listed as any save is, at once; then its write and cleanup in the Composio turn and its
-        // project's. A save that moves it off Composio is refused while Composio triggers use it, in the delete's words;
-        // else it removes there what its save made (the MCP server, then what no other saved server uses), as a delete
-        // does, with the key it was saved with, and says so.
-        const over: { dropped?: ComposioDropped; note?: Awaited<ReturnType<typeof composioLeft>> } = {};
-        const guard: SaveGuard = {
-          turn: (work) => inComposioTurn(async () => {
-            const done = await composioTriggers.inTurnOf(id, work);
-            if (over.dropped) over.note = await composioLeft(id, over.dropped);
-            return done;
-          }),
-          inUse: () => composioTriggers.inUse(id, SAVE_AFTER_TRIGGERS),
-        };
-        const saved = await mcpServers.save(id, body, stopping.signal, secretSeen as McpCredentialMark | undefined, undefined, undefined, (left) => (over.dropped = left), guard, byToken);
-        await refreshMcpMeta();
-        return send(res, 200, over.note ? { ...saved, composio: over.note } : saved);
-      }
+      case "saveMcpServer":
+        return await mcpWrites.saveMcpServer(req, res, id, path, secretSeen as McpCredentialMark | undefined, byToken);
       // Composio makes the managed MCP server; what is kept is the ordinary MCP save, so the key is a sealed header.
       // A listing stops at Composio when the console stops asking (Cancel, a key edit: the response closes), or the server
       // stops.
@@ -6378,43 +6227,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const asOwner = byOwnerSession(req) || byConsoleSession(req);
         return send(res, 200, await composioToolkits(await bodyOf(req), options.composioControl ?? {}, AbortSignal.any([stopping.signal, done.signal]), asOwner), { "cache-control": "no-store" });
       }
-      case "saveComposioServer": {
-        // The name is checked before Composio is called: a refused name leaves nothing made there.
-        mcpNameOf(id);
-        const body = await bodyOf(req);
-        // A workspace's Composio server is per_run on the toolkit's own auth config: each run names its user and account,
-        // checked as the run's binding. A Composio user or auth config of the save's own is the shared project's, which
-        // another workspace's save could name too, so its account would be theirs: 422 before anything is sent.
-        if (workspaceNow() !== undefined && isObject(body)) {
-          const issues: InputIssue[] = [];
-          if (body.user_id !== COMPOSIO_PER_RUN) issues.push({ field: "user_id", reason: "not_allowed", message: `A save in a workspace is per-run: send user_id "${COMPOSIO_PER_RUN}", and each run names its Composio user and account in mcp_auth.` });
-          if (body.auth_config_id !== undefined) issues.push({ field: "auth_config_id", reason: "not_allowed", message: "A save in a workspace stands on the toolkit's own auth config: send no auth_config_id." });
-          if (issues.length) throw invalid(issues);
-        }
-        // In the Composio turn. A save over a preset server removes there, once it is saved, the MCP server the save before
-        // made and what that save made that this one no longer stands on (an account of another user, an auth config of
-        // another toolkit), with the key it was made with, and says so as a delete does; what another saved server uses is
-        // that one's now, and said too. A save as another user or auth config is refused while Composio triggers use the
-        // server, in the delete's words, checked in its project's turn before the row is written. An API-only server's token
-        // saves one that names its key by api_key_env (the secret-write gate), and over a saved server only one it saved
-        // (mcp-secret-writes.ts tokenWriteOverRefused), landing only while the row still has the credential the gate read
-        // (secretSeen) and the token's mark. The token's save stands on no auth config or ACTIVE account that no server it
-        // saved holds (tokenStandsOn, tokenAccountOn), as a Composio user in its own namespace (composioTokenUser). The body
-        // names no address or headers (composioSave refuses them).
-        const answer = await inComposioTurn(async () => {
-          const existing = await store.mcp.server(id);
-          const keyEnv = existing ? await mcpServers.keyEnvOf(existing) : undefined;
-          if (keyEnv && isObject(body) && isComposioKeyEnv(body.api_key_env) && body.api_key_env !== keyEnv) {
-            throw invalid([{ field: "api_key_env", reason: "not_allowed", message: `The saved server ${id} uses ${keyEnv}. Save another Composio project under a different server name.` }]);
-          }
-          const over: { dropped?: ComposioDropped } = {};
-          const guard: SaveGuard = { turn: (work) => composioTriggers.inTurnOf(id, work), inUse: () => composioTriggers.inUse(id, SAVE_AFTER_TRIGGERS) };
-          const saved = await composioSave(body, options.composioControl ?? {}, (mcp, made, stands) => mcpServers.save(id, mcp, stopping.signal, secretSeen as McpCredentialMark | undefined, made, stands, (left) => (over.dropped = left), guard, byToken), id, stopping.signal, async () => (await mcpServers.get(id)).url, byToken ? (config) => mcpServers.tokenStandsOn(config) : undefined, byToken ? (user, account) => mcpServers.tokenAccountOn(user, account) : undefined, byToken ? composioTokenUser : undefined);
-          await refreshMcpMeta();
-          return over.dropped ? { ...saved, composio: await composioLeft(id, over.dropped) } : saved;
-        });
-        return send(res, 200, answer, { "cache-control": "no-store" });
-      }
+      case "saveComposioServer":
+        return await mcpWrites.saveComposioServer(req, res, id, secretSeen as McpCredentialMark | undefined, byToken);
       case "listComposioEvents":
         return send(res, 200, await composioTriggers.events(id), { "cache-control": "no-store" });
       case "listComposioTriggers":
@@ -6502,22 +6316,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         return send(res, 200, await privateHostsRoute(mcpServers, { method: "GET" }), { "cache-control": "no-store" });
       case "putMcpPrivateHosts":
         return send(res, 200, await privateHostsRoute(mcpServers, { method: "PUT", body: () => bodyOf(req) }), { "cache-control": "no-store" });
-      case "deleteMcpServer": {
-        // Our row goes first, by the checked removal (a 412 sends Composio nothing), and answers what it removed: a Composio
-        // preset server's MCP server on Composio is deleted next, as the row removed named it and with its saved key, then
-        // what its save made for it there that no other saved server uses (its connect link's account, its auth config).
-        // Composio refusing or not answering, or a key that does not open, never keeps our row. A preset's answer says in
-        // words what went there, what stays and why, and what to remove by hand. One that Composio triggers still use is kept: refused, naming them, checked and deleted in
-        // its Composio project's turn, so a trigger still being made on it is counted (composio-triggers.ts deleting). All of
-        // it in the Composio turn, so a Composio save still at work finishes first and its record is counted.
-        const forgotten = await inComposioTurn(async () => {
-          const { composio: made } = await composioTriggers.deleting(id, () => mcpServers.remove(id, secretSeen as McpCredentialMark | undefined, byToken));
-          await refreshMcpMeta();
-          return !made ? undefined : "unusable" in made ? composioNote(id, made.cleanup) : await composioForget(options.composioControl ?? {}, made.key, made.id, id, stopping.signal, made.cleanup);
-        });
-        if (forgotten) return send(res, 200, { deleted: true, composio: forgotten }, { "cache-control": "no-store" });
-        return void res.writeHead(204, { "cache-control": "no-store" }).end();
-      }
+      case "deleteMcpServer":
+        return await mcpWrites.deleteMcpServer(res, id, secretSeen as McpCredentialMark | undefined, byToken);
       case "getToolSettings":
         return send(res, 200, withDefaults(settings.get()));
       case "putToolSettings": {
@@ -7226,8 +7026,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   void toolKeys.checkServer(startFetch, stopping.signal, () => recompose()).catch(() => undefined);
   // Only a server that started takes up the import its owner asked for, or counts for setup's offer: one that failed to
   // listen hands back no close to stop them.
-  if (offersImport && existsSync(importAsked)) void importAtSetup();
-  else if (offersImport && options.countSessions && owner && !owner.hasPassword()) countSessions();
+  if (offersImport && setup.hasReceipt()) void setup.importAtSetup();
+  else if (offersImport && options.countSessions && owner && !owner.hasPassword()) setup.countSessions();
   if (boundLoopback) names = loopbackNames(host, options.allowHosts, options.publicUrl);
   // An address of every interface is reached on this machine at its loopback one.
   const url = urlOf(server, host);
@@ -7523,13 +7323,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // triggers close, so it never turns one off into a closed file.
     const githubStopped = githubConnect.close();
     triggers.close();
-    // A count and a Wrapped read write nothing: ended outright. An import stops between two files and keeps what it wrote.
-    for (const [worker, { task }] of workers) {
-      if (task === "import") worker.postMessage("stop");
-      else void worker.terminate();
-    }
-    await Promise.all([...workers.values()].map((w) => w.exit));
-    await importing;
+    const workerExits = setup.stopWorkers();
+    await Promise.all(workerExits);
+    await setup.importing;
     await schemaSealed;
     await installStopped;
     await signInStopped;

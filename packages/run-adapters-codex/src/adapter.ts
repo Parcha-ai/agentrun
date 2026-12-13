@@ -12,12 +12,12 @@
 import { existsSync } from "node:fs";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { join } from "node:path";
-import { HOST_RESULT_MAX_CHARS, READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, toolArgumentProblems, toolSchemaProblems, withdrawnSince, type HostSkill } from "@parcha/agentrun-kernel";
+import { HOST_RESULT_MAX_CHARS, READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, toolArgumentProblems, withdrawnSince, type HostSkill } from "@parcha/agentrun-kernel";
 import type { AdapterEvent, AdapterSession, AgentAdapter, CapCut, GateCall, HostTool, SessionIO, SessionSpec, TurnStatus } from "@parcha/agentrun-kernel";
 import { abortedOutcome, createSessionController, openDrive, Restart, SessionHalt, type Drive } from "@parcha/agentrun-kernel/kernel";
 import { pendingSubmissions } from "@parcha/agentrun-kernel/kernel";
 import { bridgeTool, NativeJournal, recoveryNote, settleTurn, transcriptOf, windowBudget } from "@parcha/agentrun-kernel/process";
-import { codexOffered, codexSchemaProblems, describedDescription, needsArgumentCheck } from "./schema.js";
+import { codexOffered, codexToolSchemaProblems, describedDescription, needsArgumentCheck } from "./schema.js";
 import { markParked } from "./scripts.js";
 import { withCheckedBinary } from "./host/sandbox.js";
 import { verifyCodex } from "./verify.js";
@@ -262,17 +262,11 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         else if (twin !== undefined) problems.push(`the tools ${twin} and ${tool.name} both reach Codex as ${given}`);
         if (skills.length && given === READ_SKILL_FILE) problems.push(`the tool name ${READ_SKILL_FILE} is the adapter's own when it has skills`);
         if (twin === undefined) seen.set(given, tool.name);
-        // What no harness takes (an object root, valid 2020-12, no remote $ref), then what Codex would drop or retype in
-        // the tool's schema: refused here, by name, not found out mid-turn. A place the first already refused is not
-        // refused again by the second.
+        // What no harness takes, then what Codex would drop or retype in the tool's schema (codexToolSchemaProblems, which
+        // the facts say too, so a save refuses it first): refused here, by name, not found out mid-turn.
         // Nothing in it may throw: a tool whose schema cannot be checked is a problem at "/", naming the tool.
         try {
-          const shared = toolSchemaProblems(tool.name, tool.inputSchema);
-          // A schema the shared check refuses as a whole (its root, or that it is not JSON: a cycle only code can build)
-          // is not walked again: Codex's rules would never reach the end of a cycle.
-          const wholly = shared.some((problem) => problem.startsWith(`${tool.name}: /:`));
-          const refusedAt = new Set(shared.map((problem) => /^[^:]*: (\S+):/.exec(problem)?.[1]));
-          problems.push(...shared, ...(wholly ? [] : codexSchemaProblems(tool.name, tool.inputSchema).filter((problem) => !refusedAt.has(/^[^:]*: (\S+):/.exec(problem)?.[1]))));
+          problems.push(...codexToolSchemaProblems(tool.name, tool.inputSchema));
         } catch (error) {
           problems.push(`${tool.name}: /: the tool's schema could not be checked (${String((error as Error)?.message ?? error).slice(0, 120)})`);
         }

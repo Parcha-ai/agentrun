@@ -21,7 +21,7 @@
 import { auditData } from "../onepassword/audit.js";
 import { leaseFor } from "../onepassword/lease.js";
 import { paneSecrets } from "../onepassword/pane-secrets.js";
-import { HOST_PHASE, SECRET_AUDIT } from "../timeline/index.js";
+import { HOST_PHASE, MODEL_REQUEST_UNSENT, SECRET_AUDIT } from "../timeline/index.js";
 import { constants } from "node:fs";
 import { lstat, mkdir, open, readdir, readlink, realpath, rm, writeFile } from "node:fs/promises";
 import { dirname, join, relative, sep } from "node:path";
@@ -904,6 +904,10 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               makeBox,
               dir: join(home, "private"),
               hooks,
+              // A request its proxy refused unsent, journaled as such: the CLI's error for it is no request and no cost.
+              refused: ({ status, message }: { readonly status: number; readonly message: string }) => {
+                append(MODEL_REQUEST_UNSENT, { status, message: redact(message), at: Date.now() }).catch((error: unknown) => paneLog(`a refused request could not be journaled: ${(error as Error)?.message ?? error}`));
+              },
               ...(launch.effort !== undefined ? { effort: launch.effort } : {}),
               ...(live ? { live: { host: live.host, bind: live.bind } } : {}),
               hand,

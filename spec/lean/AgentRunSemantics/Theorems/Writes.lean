@@ -269,7 +269,7 @@ def mayWrite : Node → String → Bool
   | .parallel _ bs, k => mayWriteList bs k
   | .loop _ body _ _, k => mayWrite body k
   | .escalate .., _ => false
-  | .judge _ _ _ as _, k => as == k || (as ++ "$answers") == k
+  | .judge _ _ _ as _ _, k => as == k || (as ++ "$answers") == k
   | .pick _ _ _ _ _ as _, k => as == k || (as ++ "$answers") == k
   | .sift _ _ _ _ _ _ as _, k => as == k
   | .routeValue _ _ bs _ as _, k =>
@@ -416,7 +416,7 @@ theorem frame (O : Oracle) (k : String) (hA : O.afterNode = none ∨ k = hostKey
     · split at h
       · simp at h
       · simp only [Prod.mk.injEq, Outcome.ok.injEq] at h; obtain ⟨rfl, -⟩ := h; rfl
-  | .judge label st out as requires, path, addr, lp, s, s', ev, hw, h => by
+  | .judge label st out as requires cf, path, addr, lp, s, s', ev, hw, h => by
     simp only [eval] at h
     obtain ⟨s0, ev0, hr, hget, _⟩ := stepWrap_ok _ _ _ _ _ _ h
     rw [hget k hA]

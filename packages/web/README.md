@@ -213,18 +213,25 @@ console.log(page.answer.found); // [{ offset, relevance, text }, ...], up to 8 c
   warning for a wall or instructions aimed at an AI reader. With `"gate"`, instructions at or above the threshold
   withhold the page even if the wall question is unanswered. A wall alone remains a warning. Use
   `pageGuard: { mode: "gate", threshold: 0.9 }` to override the default threshold of 0.75.
-  Each fetch check sends the page URL, status and first 16,000 characters. Pass `redactGuard` in the fetch
-  options to redact the URL and page text before clipping, judging and logging. Cached parts share the check.
+  In shadow and warn, cached fetches share a check of the URL, status and first 16,000 characters of body text.
+  Gate sends the URL and status with each successive window of up to 16,000 characters of the selected answer.
+  The check includes the title even for an empty body, then the requested part and its links or the ranked chunks.
+  A failed ranking falls back to a checked part. Repeating the same selection can reuse its verdict. A different
+  offset or selection needs its own check. A positive score withholds the entire cached page. A ranked answer in
+  gate mode omits the unchecked `unsifted` copy from its receipt. Pass `redactGuard` in the fetch options to
+  redact the URL and page content before clipping, judging and logging.
   `log` receives a `page_guard` event for a positive score at the threshold or above, with host, path, score and
   character count. A failed check logs an error code. In gate mode the page is withheld with `retryable: true`.
   In shadow and warn modes the page stays readable. The next read can check the cached page again.
 
 For browser text, call `await web.guardRead({ url, text, form }, signal)` before filing a page. Pass the
-redacted title and requested content together as `text`. Optional `form` names the representation for logging.
+redacted title and requested content together as `text`, or the redacted snapshot or script result.
+Use `form: "run"` for text or serialized JSON returned by browser code. Only gate checks script results.
+Shadow and warn fence the full result and log only its form, character count and `count=1`.
 The check reads up to four windows of 16,000 characters each. Return `withheld` if present. A failed browser
 check in gate mode sets `retryable: true` and withholds the page. Otherwise, when `limit` is present, keep
 only that many characters of `text` for display and filing. Use `show(rendered)` on the final inline text to
-add the warning and fence. Shadow logs sizes, latency and failures as `page_guard_read` on every read.
+add the warning and fence. For other forms, shadow logs sizes, latency and failures as `page_guard_read`.
 The run keeps up to eight browser fingerprints, keyed by URL and checked prefix, separately from fetched pages.
 
 A fetch takes `find` or `part`, never both. If Jev fails or runs out of time, the results come back unsifted, the

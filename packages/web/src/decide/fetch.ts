@@ -66,18 +66,23 @@ export async function findInPage(decider: WebDecider, url: string, read: WebRead
 export type FetchAnswer = (((WebPage | Page) & Sift) | FoundPage) & Warned;
 /** How a fetch is decided: `find`, the call's objective (none: it asked for a part), and `ignored`, the bounds of the
  *  part it gave beside one ("offset", "max_chars"), which found chunks do not keep to; `chunks`, how many a find shows;
- *  the step's bounds, `pay` and the call's `fees` (FeeLedger); and `guard`, the run's page guard for this read (absent
- *  when it is off). */
-export type FetchStep = Pick<StepOptions, "signal" | "ms"> & { find?: string | undefined; ignored: readonly string[]; chunks?: number | undefined; pay: Pay; fees: FeeLedger; guard?: ((options: StepOptions) => Promise<PageGuard>) | undefined };
+ *  the step's bounds, `pay` and the call's `fees` (FeeLedger). A warning checks the page while ranking runs.
+ *  A gate checks the selected answer, including any fallback part. */
+export type FetchStep = Pick<StepOptions, "signal" | "ms"> & {
+  find?: string | undefined; ignored: readonly string[]; chunks?: number | undefined; pay: Pay; fees: FeeLedger;
+  guard?: ((options: StepOptions) => Promise<PageGuard>) | undefined;
+  gate?: ((answer: FetchAnswer, options: StepOptions) => Promise<PageGuard>) | undefined;
+};
 
 /** A fetch decided: with `find` and a decider, what findInPage finds in the whole page, its sift line naming the part's
  *  bounds it left aside (or the part, saying the objective was not applied, where the step fails); else the part, as
- *  read. The page guard runs alongside either and can add a warning or replace the answer with a refusal.
+ *  read. The page guard can add a warning or replace the answer with a refusal.
  *  Its fees follow the step's. With no decider the part's sift line explains any skipped objective. */
 export async function decideFetch(decider: WebDecider | undefined, url: string, whole: WebRead | WebUnread, part: WebPage, options: FetchStep): Promise<{ answer: FetchAnswer; classifier: DecisionRecord | "off"; guard?: PageGuard }> {
   const step: StepOptions = { signal: options.signal, ms: options.ms, pay: decisionPay(options.pay, options.fees) };
   const guardFees = new FeeLedger();
-  const guarding = whole.ok && whole.text ? options.guard?.({ ...step, pay: decisionPay(options.pay, guardFees) }) : undefined;
+  const check = { ...step, pay: decisionPay(options.pay, guardFees) };
+  const guarding = whole.ok && whole.text ? options.guard?.(check) : undefined;
   const need = options.find ? clip(options.find.trim(), QUERY_MAX) : "";
   const notApplied = (why: string) => ({ ...part, sift: `objective not applied (${why}); this part is in page order` });
   let answer: FetchAnswer = part;
@@ -91,7 +96,7 @@ export async function decideFetch(decider: WebDecider | undefined, url: string, 
     classifier = found.classifier;
   } else if (decider) classifier = skipped(decider, "fetch", part.ok && part.text ? "no task" : "no page", part.ok && part.text ? passagesOf(part.text).length : 0);
   else if (need && whole.ok && whole.text) answer = notApplied("no classifier in this run");
-  const guard = await guarding;
+  const guard = await (options.gate ? options.gate(answer, check) : guarding);
   options.fees.add(guardFees.lines());
   if (guard?.withheld) {
     const retryable = guard.injection === "unjudged";
