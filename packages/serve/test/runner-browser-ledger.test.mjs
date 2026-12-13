@@ -54,7 +54,7 @@ async function runLedger(capUsd = 1) {
 
 /** The browser bound as the runner binds it, with the run's `ledger` on its ToolHost, on a Harness; one turn that opens a
  *  session. */
-async function browse(t, { ledger, env = {}, tool = "snapshot" }) {
+async function browse(t, { ledger, env = {}, tool = "snapshot", held = [] }) {
   const dir = await scratch(t);
   const log = join(dir, "browser.jsonl");
   writeFileSync(log, "");
@@ -65,7 +65,7 @@ async function browse(t, { ledger, env = {}, tool = "snapshot" }) {
   const registry = createRegistry();
   const hostEnv = { [FAUX_ENV]: "faux", [FAUX_BROWSER_ENV]: FAUX_BROWSER, [TOOL_PLANE_ENV]: JSON.stringify({ browser: "browserbase" }), ...env };
   // The runner's one redactor, as the run's spec hands its ToolHost (run.redact): held, over the env's secrets.
-  const host = { where: { root, work: join(root, "work"), ref: { id: "run-1" } }, env: hostEnv, redact: heldRedactor(secretRedactor(runnerSecrets(hostEnv))), install: (extension) => registry.install(extension), ...lifecycle.register, ledger };
+  const host = { where: { root, work: join(root, "work"), ref: { id: "run-1" } }, env: hostEnv, redact: heldRedactor(secretRedactor(runnerSecrets(hostEnv, held))), install: (extension) => registry.install(extension), ...lifecycle.register, ledger };
   const binding = await TOOLS.browser.bind(host);
   const model = faux.fauxProvider({ models: [{ id: "faux-1" }] });
   const results = [];
@@ -130,5 +130,19 @@ for (const tool of ["browser_read", "snapshot"]) {
     await run.release();
     assert.equal(run.results[0].content[0].text, "this page was withheld: it holds instructions addressed to an AI reader https://example.test/");
     assert.equal(booking.seen.filter((step) => step.op === "admit" && step.name.includes("page guard")).length, 0);
+  });
+}
+
+for (const tool of ["browser_read", "snapshot"]) {
+  test(`shadow cuts run-held values from the ${tool} body and URL before the guard request`, async (t) => {
+    const { pages } = await import("./fixtures/faux-guard-page.mjs");
+    pages.length = 0;
+    const { ledger } = await runLedger();
+    const env = { TYPESAFE_API_KEY: CANARY, AGENTRUN_SERVE_FAUX_JEV: new URL("./fixtures/faux-guard-page.mjs", import.meta.url).pathname };
+    const run = await browse(t, { ledger, env, tool, held: ["forty-two", "example.test"] });
+    await run.release();
+    assert.equal(pages.length, 1);
+    assert.doesNotMatch(JSON.stringify(pages[0]), /forty-two|example\.test/);
+    assert.match(pages[0].text, /answer is \[redacted\]/);
   });
 }

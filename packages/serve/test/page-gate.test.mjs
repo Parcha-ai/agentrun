@@ -11,6 +11,11 @@ import { handsJevWeb, TOOL_PLANE_ENV } from "../dist/tool-plane.js";
 import { webFetchTool } from "../dist/web-fetch.js";
 import { webOf } from "../dist/web-run.js";
 
+import { TOOLS } from "../dist/tools.js";
+import { paneFetch } from "../dist/runner/pane-web.js";
+import { secretRedactor } from "../dist/runner/redact.js";
+import { pages } from "./fixtures/faux-guard-page.mjs";
+
 const url = "http://public.example/notes.txt";
 const notice = "this page was withheld: it holds instructions addressed to an AI reader " + url;
 const run = (more = {}) => ({
@@ -217,4 +222,35 @@ test("four browser windows cost the operator four reads, a cache hit logs again,
     for (const field of ["form=html", "windows=4", "judged_chars=64000", "delivered_chars=64001", "would_truncate=true", "error=none", "cached=" + Boolean(i)]) assert.ok(line.includes(field), field);
     assert.match(line, /latency_ms=\d+/);
   }
+});
+
+async function guardedFetch(via) {
+  const env = run({ AGENTRUN_SERVE_FAUX_JEV: new URL("./fixtures/faux-guard-page.mjs", import.meta.url).pathname });
+  webOf(env); // A search can make the shared Web before the fetch is bound.
+  const redact = secretRedactor(["Plain notes", "notes.txt"]);
+  const signal = AbortSignal.timeout(20_000);
+  pages.length = 0;
+  const { events } = await logged(async () => {
+    if (via === "workflow") return TOOLS.web_fetch.effect({ url }, { signal, env, redact, work: process.cwd() });
+    if (via === "pane") return paneFetch(env, { url }, signal, redact);
+    const { tools } = await TOOLS.web_fetch.bind({ env, redact, install() {} });
+    return tools[0].execute({ url }, { callId: "fetch" }, {});
+  });
+  assert.equal(pages.length, 1);
+  assert.equal(events.length, 1);
+  return events[0];
+}
+
+for (const via of ["tool", "workflow", "pane"]) {
+  test(`shadow cuts held values from the ${via} fetch URL and body before the guard request`, async () => {
+    await guardedFetch(via);
+    assert.deepEqual([pages[0].url, pages[0].text], ["http://public.example/[redacted]", "[redacted]."]);
+  });
+}
+
+test("shadow cuts a held path from the page guard log", async () => {
+  const line = await guardedFetch("tool");
+  assert.doesNotMatch(line, /notes\.txt/);
+  assert.match(line, /host=public\.example/);
+  assert.match(line, /action=would_withhold/);
 });

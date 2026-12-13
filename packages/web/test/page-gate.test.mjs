@@ -145,3 +145,17 @@ for (const fault of ["error", "missing score"]) {
     assert.equal(calls, 2);
   });
 }
+
+test("fetch cuts held values from guard inputs before clipping and logging, without changing the fetched page", async () => {
+  const held = "private-marker";
+  const body = "x".repeat(15996) + held + " end";
+  const { web, calls, events } = run("shadow", 0.9, body);
+  const redactGuard = (s) => s.replaceAll(held, "safe");
+  const address = new URL("/docs/" + held + "?q=" + held, PUBLIC).href;
+  const { answer } = await web.fetch(address, { redactGuard });
+  assert.equal(answer.text, body);
+  const page = calls()[0].request.state.page;
+  assert.equal(page.url, new URL("/docs/safe?q=safe", PUBLIC).href);
+  assert.equal(page.text, "x".repeat(15996) + "safe");
+  assert.equal(events[0].path, "/docs/safe");
+});
