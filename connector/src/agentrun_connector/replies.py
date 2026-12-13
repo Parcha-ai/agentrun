@@ -175,7 +175,7 @@ def _parse_stream_output(harness, stdout_text):
                 final_result = obj["text"]
             if isinstance(obj.get("usage"), dict):
                 usage = dict(obj["usage"])
-            if isinstance(obj.get("total_cost_usd"), (int, float)):
+            if isinstance(obj.get("total_cost_usd"), (int, float)) and not isinstance(obj["total_cost_usd"], bool):
                 usage = dict(usage or {})
                 usage["cost_usd"] = round(float(obj["total_cost_usd"]), 8)
         elif etype in ("assistant", "message_end") and isinstance(obj.get("message"), dict):
@@ -218,7 +218,7 @@ def _parse_stream_output(harness, stdout_text):
             part = obj["part"]
             if isinstance(part.get("tokens"), dict):
                 usage = dict(part["tokens"])
-            if isinstance(part.get("cost"), (int, float)):
+            if isinstance(part.get("cost"), (int, float)) and not isinstance(part["cost"], bool):
                 usage = dict(usage or {})
                 usage["cost_usd"] = round(float(part["cost"]), 8)
 

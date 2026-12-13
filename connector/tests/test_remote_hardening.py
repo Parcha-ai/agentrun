@@ -30,6 +30,13 @@ class CleanRedactsShippedShapesTest(TestCase):
         self.assertIn("postgres://app:" + "[redacted]@db.example.com/x", cleaned)
         self.assertIn("maps uses [redacted] in the browser", cleaned)
 
+    def test_a_token_after_an_escaped_newline_in_serialized_tool_arguments_is_redacted(self):
+        token = "hf_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6"
+        for separator in ("\n", "\t", "\r"):
+            serialized = json.dumps({"command": f"export X=1{separator}{token}"})
+            self.assertIn("\\", serialized)
+            self.assertNotIn(token, clean(serialized, ()), repr(separator))
+
     def test_ordinary_instructions_are_left_as_they_are(self):
         text = "Run `npm test` before committing. See https://example.com/docs/setup?page=2 and AIzaShort."
 
@@ -89,6 +96,11 @@ class ReplyCostTest(TestCase):
             stdout = '{"type": "result", "result": "ok", "usage": {"input_tokens": 3}, "total_cost_usd": %s}' % cost
             usage = _parse_stream_output("claude", stdout)["usage"]
             self.assertEqual(usage, {"input_tokens": 3}, cost)
+
+        boolean = _parse_stream_output("claude", '{"type": "result", "result": "ok", "total_cost_usd": true}')["usage"]
+        self.assertIsNone(boolean)
+        step = _parse_stream_output("opencode", '{"type": "step_finish", "part": {"tokens": {"input": 2}, "cost": true}}')
+        self.assertEqual(step["usage"], {"input": 2})
 
         kept = _parse_stream_output("claude", '{"type": "result", "result": "ok", "total_cost_usd": 0.25}')["usage"]
         self.assertEqual(kept, {"cost_usd": 0.25})

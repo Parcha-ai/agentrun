@@ -14,7 +14,9 @@ REDACTED = "[redacted]"
 
 _FIXED = {"upper-digit": "[A-Z0-9]", "part": "[A-Za-z0-9_-]"}
 _RUN = {"alnum": "[A-Za-z0-9]", "word": "[A-Za-z0-9_]", "part": "[A-Za-z0-9_-]", "alnum-dash": "[A-Za-z0-9-]"}
-_NOT_ALNUM_BEFORE = "(?<![A-Za-z0-9])"
+# A secret starts where no letter or digit precedes it, or right after an escaped newline, tab or return, as a
+# tool argument serialized with json.dumps holds it ("\\nhf_..."), the boundary session_labels also takes.
+_NOT_ALNUM_BEFORE = r"(?:(?<![A-Za-z0-9])|(?<=\\[nrt]))"
 _CREDENTIAL_NAMES = (
     "api[_-]?key|access[_-]?token|auth[_-]?token|id[_-]?token|refresh[_-]?token|client[_-]?secret|"
     "x-amz-signature|x-amz-security-token|x-goog-signature|token|secret|password|passwd|signature|sig"
