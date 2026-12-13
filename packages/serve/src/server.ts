@@ -2174,6 +2174,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const keyOwner = keyRoutes({
     toolKeys, harnessKeys, bodyOf, send, getOffers: () => offers, checkFetch, signal: stopping.signal,
     readSetting: (name) => store.settings.get(name), keysChanged, relist: () => lister.keysChanged(), probe,
+    apiKeys, apiKeysRefused, keyIdFor: (req) => keyUsed.get(req), tokenIdFor: (req) => tokenUsed.get(req),
   });
   /** After the model gateway is saved or removed in the console: the saved gateway read again, then env, as a key's save. */
   const gatewayChanged = async () => {
@@ -5673,35 +5674,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "getWrapped": {
         return await serverReads.getWrapped(req, res, url);
       }
-      case "getCaller": {
-        // caller/1: who opened this request, from the credential the gate above took, on every request and kept nowhere.
-        // A page session first (page.ts put the server's token on its request); then a key made in the console; then a
-        // server token, by the id its configuration gave it (AGENTRUN_TOKENS, else `default`), never anything of its
-        // bytes. The workspace is the one the request acts in, which the gate took from its header (workspace-scope.ts):
-        // never the raw header, which the gate refused already when it is no workspace's.
-        const scoped = workspaceNow();
-        const workspace = scoped === undefined ? null : { id: scoped, name: scoped };
-        const fresh = { "cache-control": "no-store" };
-        if (byOwnerSession(req) || byConsoleSession(req)) return send(res, 200, { kind: "session", key: null, workspace }, fresh);
-        const keyId = keyUsed.get(req);
-        if (keyId !== undefined) {
-          const name = apiKeys.list().keys.find((held) => held.id === keyId)?.name;
-          return send(res, 200, { kind: "workspace_key", key: name === undefined ? null : { id: keyId, name }, workspace }, fresh);
-        }
-        const tokenId = tokenUsed.get(req);
-        return send(res, 200, { kind: "server_token", key: tokenId === undefined ? null : { id: tokenId, name: tokenId }, workspace }, fresh);
-      }
-      case "revokeCaller": {
-        // caller/1's revoke: the credential this request carries opens nothing from now on, as its owner's revoke in the
-        // console (revokeApiKey) makes it; the next request with it is 401. Only a key made in the console is revoked so:
-        // a page session ends when its person signs out, and a server token is set where the server is started. Either
-        // is refused in words, nothing changed.
-        if (byOwnerSession(req) || byConsoleSession(req)) throw new ApiError("forbidden", "A signed-in session is not revoked here: sign out to end it. DELETE /caller revokes an API key, sent as the request's bearer.");
-        const keyId = keyUsed.get(req);
-        if (keyId === undefined) throw new ApiError("key_set_by_server", "This request carries the server's own token (AGENTRUN_TOKEN or AGENTRUN_TOKENS), which is not revoked here: change it where the server is started.");
-        await apiKeys.revoke(keyId);
-        return void res.writeHead(204, { "cache-control": "no-store" }).end();
-      }
+      case "getCaller":
+        return keyOwner.getCaller(req, res);
+      case "revokeCaller":
+        return await keyOwner.revokeCaller(req, res);
       case "getStats": {
         return await serverReads.getStats(res, url);
       }
@@ -5915,16 +5891,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         return await learningReads.getRunLearningDiff(res, id);
       }
       case "listApiKeys":
-        return send(res, 200, apiKeys.list(await apiKeysRefused()));
-      case "createApiKey": {
-        // A secret write: the dispatch's one check let only the owner's session this far (api-keys.ts). Never through
-        // `idempotent`, whose record would keep the answer, and the answer holds the key. Refused, in words, where the
-        // server is one person's (apiKeysRefused), asked in the create's own turn.
-        return send(res, 201, await apiKeys.create(await bodyOf(req), apiKeysRefused));
-      }
+        return await keyOwner.listApiKeys(res);
+      case "createApiKey":
+        return await keyOwner.createApiKey(req, res);
       case "revokeApiKey":
-        await apiKeys.revoke(id);
-        return void res.writeHead(204, { "cache-control": "no-store" }).end();
+        return await keyOwner.revokeApiKey(res, id);
       case "getWebhook":
         return send(res, 200, webhooks.view());
       case "saveWebhook": {
