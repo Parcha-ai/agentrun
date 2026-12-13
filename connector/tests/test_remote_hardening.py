@@ -3,6 +3,7 @@ path, and remote turns that run their tools in the harness's safest unattended m
 
 import json
 import tempfile
+import time
 from importlib.resources import files
 from unittest import TestCase
 from unittest.mock import patch
@@ -42,6 +43,23 @@ class CleanRedactsShippedShapesTest(TestCase):
             cleaned = clean(f"DATABASE_URL={url} and more", ())
             self.assertNotIn(tail, cleaned)
             self.assertIn("DATABASE_URL=postgres://app:" + "[redacted]@db/x and more", cleaned)
+
+    def test_a_long_text_of_url_schemes_with_no_space_is_cleaned_in_linear_time(self):
+        # An unbounded user or password part rescans the rest of the text from every "://": 80 KB took about 10 s.
+        for text in ("a://" * 20_000, ("a://u:" + "p@") * 10_000 + "host"):
+            started = time.perf_counter()
+            clean(text, ())
+            self.assertLess(time.perf_counter() - started, 1.0, text[:12])
+
+    def test_chained_urls_with_passwords_are_each_redacted_to_their_host(self):
+        chained = " ".join("postgres://app:" + f"pw{n}Secret" + f"@db{n}/x" for n in range(3))
+        glued = "redis://u:" + "aSecret" + "@a://v:" + "bSecret" + "@host"
+
+        cleaned = clean(chained, ())
+        for n in range(3):
+            self.assertNotIn(f"pw{n}Secret", cleaned)
+            self.assertIn("postgres://app:" + f"[redacted]@db{n}/x", cleaned)
+        self.assertNotIn("Secret", clean(glued, ()))
 
     def test_a_token_after_an_escaped_newline_in_serialized_tool_arguments_is_redacted(self):
         token = "hf_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6"
