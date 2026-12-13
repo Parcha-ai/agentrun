@@ -71,6 +71,7 @@ class Queue:
           CREATE TABLE IF NOT EXISTS claude_offsets (path TEXT PRIMARY KEY, session TEXT NOT NULL, device INTEGER NOT NULL, inode INTEGER NOT NULL, offset INTEGER NOT NULL, skipping INTEGER NOT NULL);
           CREATE TABLE IF NOT EXISTS claude_requests (request TEXT PRIMARY KEY, session TEXT NOT NULL, counts TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS harness_requests (request TEXT PRIMARY KEY, session TEXT NOT NULL, counts TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS handled_commands (command_id TEXT PRIMARY KEY, status TEXT NOT NULL, handled_at REAL NOT NULL, payload TEXT);
           CREATE TABLE IF NOT EXISTS usage_checkpoints (session TEXT PRIMARY KEY, source TEXT NOT NULL, state TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS detail_checkpoints (session TEXT PRIMARY KEY, source TEXT NOT NULL, state TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS metadata_labels (session TEXT PRIMARY KEY, labels TEXT NOT NULL);
@@ -79,6 +80,8 @@ class Queue:
         """)
         if "observed_at" not in {row[1] for row in self.db.execute("PRAGMA table_info(observations)")}:
             self.db.execute("ALTER TABLE observations ADD COLUMN observed_at REAL NOT NULL DEFAULT 0")
+        if "payload" not in {row[1] for row in self.db.execute("PRAGMA table_info(handled_commands)")}:
+            self.db.execute("ALTER TABLE handled_commands ADD COLUMN payload TEXT")
         try:
             with self.db:
                 # Take the SQLite writer lock before reading either watermark. Seed from
@@ -92,7 +95,7 @@ class Queue:
                     if previous is None or previous[0] != binding:
                         self.db.execute("DELETE FROM events")
                         self.db.execute("DELETE FROM observations")
-                        for table in ('usage_sources', 'usage_checkpoints', 'claude_offsets', 'claude_requests', 'harness_requests', 'detail_checkpoints'):
+                        for table in ('usage_sources', 'usage_checkpoints', 'claude_offsets', 'claude_requests', 'harness_requests', 'detail_checkpoints', 'handled_commands'):
                             self.db.execute('DELETE FROM ' + table)
                         self.db.execute("DELETE FROM metadata_labels")
                         self.db.execute("UPDATE counters SET value=0 WHERE name='dropped'")
@@ -275,6 +278,41 @@ class Queue:
         with self.db:
             self.db.execute("DELETE FROM events")
             self.db.execute("UPDATE observations SET observed_at=0")
+    def mark_command_started(self, command_id):
+        """Record command dispatch atomically before invoking a local harness; returns False if already started."""
+        with self.db:
+            cur = self.db.execute(
+                "INSERT OR IGNORE INTO handled_commands (command_id, status, handled_at, payload) VALUES (?, 'started', ?, NULL)",
+                (command_id, time.time()),
+            )
+            return cur.rowcount == 1
+
+    def get_command_result(self, command_id):
+        """Return persisted command status and cached completion payload (if finished), or None."""
+        row = self.db.execute(
+            "SELECT status, payload FROM handled_commands WHERE command_id=?",
+            (command_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        payload = None
+        if isinstance(row[1], str) and row[1]:
+            try:
+                parsed = json.loads(row[1])
+                if isinstance(parsed, dict):
+                    payload = parsed
+            except ValueError:
+                payload = None
+        return {"status": row[0], "payload": payload}
+
+    def mark_command_finished(self, command_id, status, payload=None):
+        encoded = json.dumps(payload, separators=(",", ":")) if isinstance(payload, dict) else None
+        with self.db:
+            self.db.execute(
+                "INSERT OR REPLACE INTO handled_commands (command_id, status, handled_at, payload) VALUES (?, ?, ?, ?)",
+                (command_id, status, time.time(), encoded),
+            )
+
     def count(self):
         return self.db.execute("SELECT count(*) FROM events").fetchone()[0]
 
