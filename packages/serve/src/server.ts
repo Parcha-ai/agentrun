@@ -196,8 +196,9 @@ import { forgetRunCopies, type Grade, GRADE_SOURCES, GRADES_KEPT, type GradeSour
 import { deleteLearning } from "./learn/delete.js";
 import { forgetLegacyRunLearning, legacyLearningRemovals } from "./learn/legacy/scrub.js";
 import { runModelRef } from "./model.js";
-import { fullTag, type LocalModelDeps, localModelView, localPulls, type Machine, pullLocalModel, pullThrough, readMachine } from "./local-model.js";
-import { ollamaForget, ollamaHostOf, ollamaHostRefused, ollamaListing, ollamaModels, ollamaReading } from "./ollama-provider.js";
+import { localModelRoutes, savedSettingsRoutes } from "./routes/settings.js";
+import type { Machine } from "./local-model.js";
+import { ollamaHostOf, ollamaHostRefused, ollamaListing, ollamaModels, ollamaReading } from "./ollama-provider.js";
 import { REDACTED } from "./secret-cut.js";
 import { type BoxOffer, boxesByDefault, boxesLog, type ContainerFacts, DOCKER_NO_SOCKET, enabledBoxes, LOCAL_BOXES, placeOffers, withNetworks } from "./place-offers.js";
 import { dockerComputerRefusal, type DockerPaths, dockerPathsOf, FAUX_MOUNTINFO_ENV, remoteDockerOnce } from "./box-paths.js";
@@ -252,7 +253,7 @@ import { templateApply } from "./template-apply.js";
 import { scopedShown, templateApplied, triggerMade, triggerRotated, webhookRotated, webhookSaved, withTriggerSecret } from "./trigger-secrets-shown.js";
 import { type SealedSettingsOverStore } from "./sealed-settings-store.js";
 import { type ServerSecrets } from "./server-secrets.js";
-import { openServerSecretsOverStore } from "./server-secrets-store.js";
+import { openServerSecretsOverStore, retainedAccountSecrets } from "./server-secrets-store.js";
 import { HOOK_TOLERANCE_S } from "./standard-webhooks.js";
 import { GitHubConnect, GitHubConnection } from "./github-connection.js";
 import { githubSuggestionRoutes } from "./routes/github-suggestions.js";
@@ -306,7 +307,6 @@ import { freeModelRequestsOf } from "@parcha/agentrun-kernel/kernel/cap";
 import { type ArchilRoutesOptions, createArchilRoutes, liveRunsOnDisk } from "./archil-routes.js";
 import { noAccount, openAccount } from "./email/account.js";
 import { emailRoute } from "./email/routes.js";
-import { addressForms, openCalendar } from "./calendar/address.js";
 import { calendarRoute } from "./calendar/routes.js";
 import { settingOptions } from "./computer-keys.js";
 import { agentDiskOf, agentsOnDisk, ARCHIL_DISK_ID, archilProviderSettings, archilSettingsFromEnv, forgetRunDisk, inArchilMode, loadArchilSettings, NO_SHELL_WORDS, noExecRegionOf, runDiskKept } from "./archil-settings.js";
@@ -2167,27 +2167,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     await needsNow();
     await offersNow();
   };
-  /** How many times a pull's end reads the Ollama listing for its tag before it fails (ollamaPulled). */
-  const PULL_LISTED_TRIES = 6;
-  /** After a pull of `tag` here ends (local-model.ts): the kept listing dropped and read again at once until it lists
-   *  `tag` (a listing whose ask of one model failed lists it not), and the reading made again where it differs, so the
-   *  model is in the picker and is the default with no wait for OLLAMA_TTL_MS before the pull says done. Never listed
-   *  after PULL_LISTED_TRIES reads, the pull fails in words, so the card never runs a template on another model. */
-  const ollamaPulled = async (tag: string) => {
-    for (let tries = 1; ; tries++) {
-      ollamaForget(env);
-      const listed = await ollamaModels(env);
-      if (listed.some((model) => model.name === fullTag(tag))) break;
-      if (tries >= PULL_LISTED_TRIES) throw new Error(`Ollama finished pulling ${tag} but does not list it yet. Press Pull again.`);
-      await new Promise((resolve) => setTimeout(resolve, 250 * tries));
-    }
-    await ollamaNow();
-  };
-  /** This machine, read once (local-model.ts readMachine), or a test's. */
-  let machineRead: Promise<Machine> | undefined;
-  const machineOf = () => (machineRead ??= (options.machine ?? readMachine)());
-  const pulls = localPulls({ pull: pullThrough(() => env, options.pullStallMs), finished: ollamaPulled, ...(log ? { log } : {}), signal: stopping.signal });
-  const localModelDeps = (): LocalModelDeps => ({ env, notOwn, machine: machineOf, pulls });
+  const localModels = localModelRoutes({
+    env: () => env, notOwn, machine: () => options.machine, pullStallMs: options.pullStallMs,
+    log, stopping, ollamaNow, bodyOf, send,
+  });
   const keyOwner = keyRoutes({
     toolKeys, harnessKeys, bodyOf, send, getOffers: () => offers, checkFetch, signal: stopping.signal,
     readSetting: (name) => store.settings.get(name), keysChanged, relist: () => lister.keysChanged(), probe,
@@ -2569,24 +2552,18 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // Each harness key saved, and each replaced or removed one still kept sealed (harness-keys.ts RETIRED_KEPT): a timeline
   // written while one was live stays cut after it changes.
   secretStores.add("harness-keys", () => harnessKeys.values());
-  // The email account's password (email/account.ts), and each one saved since this server started: cut from everything
-  // it shows, so a tool's error or a model's text that ever echoed it shows it nowhere.
-  const emailPasswords = new Set<string>();
-  const heldEmailPassword = async () => {
-    const password = (await openAccount(store, sealKey).catch(() => undefined))?.password;
-    if (password) emailPasswords.add(password);
-  };
+  const { heldEmailPassword, heldCalendar, emailValues, calendarValues } = retainedAccountSecrets(store, sealKey);
   await heldEmailPassword();
-  secretStores.add("email", () => [...emailPasswords]);
-  // The calendar's iCal address (calendar/address.ts), in each of its forms, and each one saved since this server started:
-  // the address reads the calendar, so it is cut from everything the server shows, as a password is.
-  const calendarAddresses = new Set<string>();
-  const heldCalendar = async () => {
-    const url = (await openCalendar(store, sealKey).catch(() => undefined))?.url;
-    if (url) for (const form of addressForms(url)) calendarAddresses.add(form);
-  };
+  secretStores.add("email", emailValues);
   await heldCalendar();
-  secretStores.add("calendar", () => [...calendarAddresses]);
+  secretStores.add("calendar", calendarValues);
+  const savedSettings = savedSettingsRoutes({
+    bodyOf, send, stopping, mcpServers, heldEmailPassword, heldCalendar,
+    email: (name, body) => emailRoute({ store, sealKey }, name, body),
+    calendar: (name, body, access) => calendarRoute({ store, sealKey, ...access }, name, body),
+    gateway: (name, body) => modelGatewayRoute({ store, sealKey: seal.key, env: own(withSecrets(base, "own")), changed: gatewayChanged }, name,
+      { ...(body !== undefined ? { body } : {}), signal: stopping.signal }),
+  });
   // Each agent's saved sign-ins, over the one store (module A, sign-ins-store): the vendor's calls on the server's keys
   // (under faux, the vendor's fake alone), under this server's seal key. The store holds whether a sign-in is still held
   // (a live run's sign_in_handed) and who was handed it, so this takes no `holds`/`handedTo` callback — one store, one lock.
@@ -5761,33 +5738,16 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         return await keyOwner.saveHarnessKey(req, res, id, second!);
       case "deleteHarnessKey":
         return await keyOwner.deleteHarnessKey(res, id, second!);
-      // Never through `idempotent`: its record keeps the body, and the body holds the password.
       case "getEmailAccount":
       case "saveEmailAccount":
       case "deleteEmailAccount":
-      case "testEmailAccount": {
-        const body = found.name === "saveEmailAccount" || found.name === "testEmailAccount" ? await bodyOf(req) : undefined;
-        if (found.name === "saveEmailAccount" && stopping.signal.aborted) throw new ApiError("unavailable", "The server is shutting down: the account was not saved.");
-        const answer = await emailRoute({ store, sealKey }, found.name, body);
-        if (found.name === "saveEmailAccount") await heldEmailPassword();
-        if (answer === undefined) return void res.writeHead(204, { "cache-control": "no-store" }).end();
-        return send(res, 200, answer, { "cache-control": "no-store" });
-      }
-      // Never through `idempotent` either: its record keeps the body, and the body holds the calendar's address. A read
-      // reaches loopback only on a local install (its fakes), and a private host only where the owner allows it.
+      case "testEmailAccount":
+        return await savedSettings.emailAccount(found.name, req, res);
       case "getCalendar":
       case "saveCalendar":
       case "deleteCalendar":
-      case "testCalendar": {
-        const body = found.name === "saveCalendar" || found.name === "testCalendar" ? await bodyOf(req) : undefined;
-        if (found.name === "saveCalendar" && stopping.signal.aborted) throw new ApiError("unavailable", "The server is shutting down: the calendar was not saved.");
-        // The MCP servers' network and reach (mcp-oauth.ts calendarAt is mcpServerAt's rule), and their stop with the server's.
-        const outbound = await mcpServers.outboundReach();
-        const answer = await calendarRoute({ store, sealKey, reach: async () => outbound.reach, network: outbound.network, signal: AbortSignal.any([outbound.signal, stopping.signal]) }, found.name, body);
-        if (found.name === "saveCalendar") await heldCalendar();
-        if (answer === undefined) return void res.writeHead(204, { "cache-control": "no-store" }).end();
-        return send(res, 200, answer, { "cache-control": "no-store" });
-      }
+      case "testCalendar":
+        return await savedSettings.calendarAccount(found.name, req, res);
       case "getChatGPTSignIn":
         return await login.getChatGPTSignIn(res);
       case "startChatGPTSignIn":
@@ -5803,24 +5763,15 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "turnOffClaudeLogin":
       case "startClaudeLogin":
         return await login.claudeLogin(found.name, req, res);
-      // The model gateway saved in the console (model-gateway.ts): never through `idempotent`, as its body may hold the
-      // key; a save or removal makes the reading again (gatewayChanged), so capabilities and the next run see it at once.
       case "getModelGateway":
       case "saveModelGateway":
       case "deleteModelGateway":
-      case "testModelGateway": {
-        // The test's body is optional (none: the gateway in force is asked); a save's is not.
-        const sent = Number(req.headers["content-length"] ?? 0) > 0 || req.headers["transfer-encoding"] !== undefined;
-        const body = found.name === "saveModelGateway" || (found.name === "testModelGateway" && sent) ? await bodyOf(req) : undefined;
-        if ((found.name === "saveModelGateway" || found.name === "deleteModelGateway") && stopping.signal.aborted) throw new ApiError("unavailable", "The server is shutting down: the model gateway was not changed.");
-        const answer = await modelGatewayRoute({ store, sealKey: seal.key, env: own(withSecrets(base, "own")), changed: gatewayChanged }, found.name, { ...(body !== undefined ? { body } : {}), signal: stopping.signal });
-        return send(res, 200, answer, { "cache-control": "no-store" });
-      }
-      // A free local model (local-model.ts): never through `idempotent`, as a pull is one at a time and says so itself.
+      case "testModelGateway":
+        return await savedSettings.modelGateway(found.name, req, res);
       case "getLocalModel":
-        return send(res, 200, await localModelView(localModelDeps()), { "cache-control": "no-store" });
+        return await localModels.getLocalModel(res);
       case "pullLocalModel":
-        return send(res, 202, await pullLocalModel(localModelDeps(), await bodyOf(req)), { "cache-control": "no-store" });
+        return await localModels.pull(req, res);
       case "listMcpServers":
         return await mcpReads.listMcpServers(res);
       case "listMcpServerNames":
