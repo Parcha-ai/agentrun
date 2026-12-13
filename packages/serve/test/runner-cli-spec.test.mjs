@@ -1112,3 +1112,9 @@ test("a moved claim without its private completion receipt refuses before writin
   await assert.rejects(specOn(t, "codex", { body: { sourceSync: binding }, prepare: async dir => { data = dir; await linkHarnesses(dir); } }), /project.*placement|completion.*receipt/i);
   assert.equal(existsSync(join(runFolder(data, "agent-1", RUN), "inputs", "message.md")), false);
 });
+
+test("a CLI run receives the launch's operator section before its environment and definition", async (t) => {
+  const { environmentLine } = await import("../dist/environment.js");
+  const { spec } = await specOn(t, "codex", { prepare: (data) => linkHarnesses(data), launch: { operatorSystem: "Use headings." } });
+  assert.deepEqual(spec.session.system.slice(0, 3), ["Use headings.", environmentLine(), "Answer."]);
+});

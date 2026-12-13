@@ -50,6 +50,8 @@ export interface RunLaunch {
   readonly native?: NativeBinding;
   /** The start request's body, as the person or trigger gave it, or an object a built-in run names. */
   readonly input: unknown;
+  /** First system section for this run, supplied by the server operator. */
+  readonly operatorSystem?: string;
   /** Its title: the starter's, else made of its input, on one line, cut at RUN_TITLE_CHARS (runs-over-store.ts). */
   readonly title: string;
   /** The GitHub repository (owner/name) a person's run reaches, from the start body's `repo` or its agent's one bound
@@ -320,6 +322,7 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.followUp ? { follow_up: true } : {}),
     ...(launch.archilDisk ? { archil_disk: { disk_id: launch.archilDisk.diskId, kind: launch.archilDisk.kind } } : {}),
     ...(launch.hold ? { hold: { minutes: launch.hold.minutes, ...(launch.hold.refused ? { refused: launch.hold.refused } : {}), ...(launch.hold.agent === false ? { agent: false } : {}), ...(launch.hold.cap ? { cap: { at: launch.hold.cap.at, seconds: launch.hold.cap.seconds } } : {}) } } : {}),
+    ...(launch.operatorSystem ? { operator_system: launch.operatorSystem } : {}),
     ...(launch.toolQuotas?.length ? { tool_quotas: launch.toolQuotas.map((quota) => ({ ...quota, tools: [...quota.tools] })) as unknown as Json } : {}),
     ...(launch.toolSettings && Object.keys(launch.toolSettings).length ? { tool_settings: Object.fromEntries(Object.keys(launch.toolSettings).map((key) => [key, { permission: "deny" }])) } : {}),
     ...(browserSendsBody(launch.browserSends) ? { browser_sends: browserSendsBody(launch.browserSends)! } : {}),
@@ -420,6 +423,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(stored.follow_up === true ? { followUp: true } : {}),
     ...(archilDisk ? { archilDisk } : {}),
     ...(hold ? { hold } : {}),
+    ...(typeof stored.operator_system === "string" ? { operatorSystem: stored.operator_system } : {}),
     ...(toolQuotas?.length ? { toolQuotas } : {}),
     ...(toolSettings ? { toolSettings } : {}),
     ...(browserSends ? { browserSends } : {}),

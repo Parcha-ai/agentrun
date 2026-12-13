@@ -333,6 +333,20 @@ export async function runToolDeniesKnown(runners: Pick<Runners, "live">, build: 
   return (await runners.live(RUNNER_STALE_MS)).every((row) => knowsRunToolDenies(row.version, build));
 }
 
+export const OPERATOR_SYSTEM_FLOOR = "0.1.0-beta.735";
+
+export function knowsOperatorSystem(version: string | null, server: string = RUNNER_VERSION): boolean {
+  return knowsSince(OPERATOR_SYSTEM_FLOOR, version, server);
+}
+
+export async function refuseOperatorSystemWhileEarlierRunner(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<void> {
+  await refuseWhileEarlierRunner(runners, build, knowsOperatorSystem, "operator_system", OPERATOR_SYSTEM_FLOOR, "it could claim this run without applying the operator instructions");
+}
+
+export async function operatorSystemKnown(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<boolean> {
+  return (await runners.live(RUNNER_STALE_MS)).every((row) => knowsOperatorSystem(row.version, build));
+}
+
 /** knowsLearn's rule for any field's `floor`: a release of `floor` or later, or a canary that is the server's own build. */
 function knowsSince(floor: string, version: string | null, server: string): boolean {
   if (version === null) return false;

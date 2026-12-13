@@ -9605,6 +9605,7 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     effort: Effort
     max_cost_usd: float
     quote_id: str
+    operator_system: str
     media_program: RunCreateInlineMediaProgram
     limits: RunCreateInlineLimits
     cap_pricing: Literal["expected"]
@@ -10257,6 +10258,7 @@ class RunCreate(_RunCreateRequired, total=False):
     effort: Effort
     max_cost_usd: float
     quote_id: str
+    operator_system: str
     media_program: RunCreateMediaProgram
     revision: str
     limits: RunCreateLimits
@@ -10953,6 +10955,7 @@ class Features(_FeaturesRequired, total=False):
     tool_quotas: bool
     run_tool_denies: bool
     tool_quota_check: bool
+    operator_system: bool
     media_program: bool
     caller_run_id: bool
     run_learning: bool
