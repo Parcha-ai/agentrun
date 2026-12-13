@@ -14,7 +14,7 @@ import { auxiliaryAdmitter } from "./source-sync/auxiliary.js";
 import { openRunPlacement, sourceSnapshotReader } from "./source-sync/workspace.js";
 import { SOURCE_FAILURES, configurationDigest, type SourceFailureCode } from "./source-sync/registry.js";
 import type { SourceSnapshot } from "./native/source-snapshot-types.js";
-import type {RunLaunch} from "./run-launch.js";
+import { sdkRoutes } from "./routes/sdk.js";
 import { CliLearningConnections } from "./cli-learning/connections.js";
 import { ObservationLearning } from "./observation/learning.js";
 import { cliLearningOf, learningSettingForBody } from "./store/agent-body.js";
@@ -28,12 +28,11 @@ import { answerSkill } from './skill-route.js';
 import { RemoteConnectors, REMOTE_COMPLETION_BODY_BYTES } from './native/remote.js';
 import { REMOTE_HISTORY_BODY_BYTES } from './native/history.js';
 import { nativeOf, nativeModelOverrides, nativeExecutionOverrides, NATIVE_MODEL_SETTINGS_UNSUPPORTED, NATIVE_EXECUTION_SETTINGS_UNSUPPORTED, NATIVE_TOOL_BUDGET_UNSUPPORTED, NATIVE_CAP_UNSUPPORTED } from "./native/binding.js";
-import { NATIVE_RUNTIME_FACTS } from "./native/runtimes.js";
 import { launchNative } from "./native/connection.js";
 import { nativeRoutes } from "./routes/native.js";
 // The /v2 API over the agent store in a data directory: the contract agentrun.v2/0, served on loopback with a bearer
 // token.
-import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
+import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import { chmod, mkdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
@@ -82,7 +81,7 @@ import { asksOllama, catalogMissWarning, chooseModel, EFFORTS, FAUX_ENV, hostMod
 import { DEFAULT_HARNESS, HARNESSES, type HarnessCapability, harnessOfBody, harnessOffers } from "./harness.js";
 import { allowedOnly, type HarnessAllow, harnessAllow, HARNESS_NOT_ALLOWED, harnessRefusal, listedHarnesses, SERVE_HARNESSES_ENV } from "./harness-allow.js";
 import { readsRemedies, withoutRemedies, withoutServerNames } from "./capability-words.js";
-import { type Lookup, loopbackAddress, loopbackBind, loopbackBound, servesOthers as servesOthersOf, type ServesOthersFacts, systemLookup } from "./serves-others.js";
+import { type Lookup, loopbackBind, loopbackBound, servesOthers as servesOthersOf, type ServesOthersFacts, systemLookup } from "./serves-others.js";
 import { HARNESS_MODULES_ENV, HARNESS_MODULES_SETTING, HARNESS_RECIPES_ENV, HARNESS_RECIPES_SETTING, HARNESS_TABLE_ENV, harnessIds, harnessModulesEnv, harnessOf, harnessRecipesEnv, harnessTable, planRecipesOf, recipeHarness, tableIds } from "./harness-table.js";
 import { claudeCliOf, HarnessInstall, type HarnessInstaller, installDirOf, NPM_STOP_GRACE_MS, npmInstall } from "./harness-install.js";
 import { DEFAULT_PORT, type Health, healthOf, hostMemory, maxRunsOf, runsThatFit } from "./host.js";
@@ -232,7 +231,7 @@ import { agentCostOverStore, runLearningEnd } from "./store-reads/learning.js";
 import { RUN_PATHS } from "./learning-cost.js";
 import { keyOf, SEAL_KEY_ENV, TOOL_FIELDS } from "./tool-keys.js";
 import { toolKeysOverStore } from "./tool-keys-store.js";
-import { KEY_REFUSALS_KEY, keyRefusalsOf } from "./key-refusals.js";
+import { keyRoutes } from "./routes/keys.js";
 import { HarnessKeysOverStore, harnessKeysSavedHere } from "./harness-keys.js";
 import { SIGN_INS_DIR, vendorsOver } from "./sign-ins.js";
 import { signInsOverStore } from "./sign-ins-store.js";
@@ -2239,12 +2238,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const machineOf = () => (machineRead ??= (options.machine ?? readMachine)());
   const pulls = localPulls({ pull: pullThrough(() => env, options.pullStallMs), finished: ollamaPulled, ...(log ? { log } : {}), signal: stopping.signal });
   const localModelDeps = (): LocalModelDeps => ({ env, notOwn, machine: machineOf, pulls });
-  /** After a harness key is saved or removed (harness-keys.ts): the listings built again, cut of it, and the offers probed
-   *  again, as a recipe is offered once every key it runs on is saved here (harnessKeysSavedHere). No environment changes. */
-  const harnessKeysChanged = async () => {
-    await lister.keysChanged();
-    await probe("harness-key");
-  };
+  const keyOwner = keyRoutes({
+    toolKeys, harnessKeys, bodyOf, send, getOffers: () => offers, checkFetch, signal: stopping.signal,
+    readSetting: (name) => store.settings.get(name), keysChanged, relist: () => lister.keysChanged(), probe,
+  });
   /** After the model gateway is saved or removed in the console: the saved gateway read again, then env, as a key's save. */
   const gatewayChanged = async () => {
     savedGateway = await readSavedGateway(store, seal.key);
@@ -4547,7 +4544,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     replayKeyRefusal: () => noServerKeyFor(env, "An owner's replay"),
     getEnv: () => env, fallbackPlace, auditsOfAgent, auditLoopOf, auditsOffWords, auditWriterOf, servingLinesOf,
     needRun,
-    readRunLearning: (runId) => servedRunLearning({ serverSecrets, signIns, sealKey, statuses }, store, runId),
+    readRunLearning,
     readRunDiff: (runId) => servedRunDiff({ serverSecrets, signIns, sealKey }, store, data, runId),
   });
   const { runRead, getRun, getRunGraph } = runReadRoutes({
@@ -4586,6 +4583,22 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     readView: (req, id) => viewOverStore(store, id, runReadDepsFor(linkOrigin(req))),
   });
 
+  function readRunLearning(runId: string) {
+    return servedRunLearning({ serverSecrets, signIns, sealKey, statuses }, store, runId);
+  }
+  const connections = () => new CliLearningConnections(store, sdkSecret);
+  const observations = () => new Observations(store, Date.now, new ObservationLearning(store, connections(), learning !== "off"));
+  const sdkOwner = sdkRoutes({
+    bodyOf, send, needAgent, linkOrigin, servesOthers: () => servesOthers, learning, pinnedOf, idempotent,
+    learningModel: () => learningModelOf.bind(undefined, env), readLaunch: (id) => store.runs.launch(id),
+    connections, observations, readRunLearning, sweepLocalSources,
+    cliAuth: () => new SdkRuns(store, data, sdkSecret, serverSecrets, [], "cli"),
+    cliRuns: (connection, broker) => new SdkRuns(store, data, sdkSecret, () => [...serverSecrets(), (broker ?? connections()).token(connection)], [], "cli"),
+    sdkRuns: () => new SdkRuns(store, data, sdkSecret, serverSecrets, tokens.map((entry) => entry.token)),
+    start: (sdk, entry, body, origin, compile, url, ...cli) => sdk.start(entry, body, startDeps, origin, compile, url, ...cli),
+    mayCapture: () => localSources.mayCapture(), grantLocal: (id, consent) => localSources.grant(id, consent),
+    grantSync: (id) => sources.sync.grant(id),
+  });
   const nativeOwner = nativeRoutes({
     store, bodyOf, send, needAgent, linkOrigin, agentExtra, servesOthers: () => servesOthers,
     mayCapture: () => localSources.mayCapture(), grantLocal: (id, consent) => localSources.grant(id, consent),
@@ -5154,46 +5167,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       const commandId = decodeURIComponent(parts[2]!);
       return send(res, 200, found.name === "remoteCommandEvents" ? await broker.events(connectorId, commandId, body) : await broker.complete(connectorId, commandId, body));
     }
-    if (found.name === "startCliLearningRun") {
-      if (servesOthers || !loopbackAddress(req.socket.remoteAddress ?? "")) throw new ApiError("forbidden", "CLI learning runs require the enrolled local source server.");
-      const connectionId=decodeURIComponent(found.pattern.exec(path)![1]!);
-      const broker=new CliLearningConnections(store,sdkSecret);
-      const connection=await broker.authenticate(connectionId,String(req.headers.authorization??"").replace(/^Bearer /,""));
-      if(!req.headers["idempotency-key"])throw new ApiError("bad_request","A CLI prompt window requires Idempotency-Key.");
-      const body=await bodyOf(req);
-      if(Object.keys(body).some(key=>!["session_id","turn_id","input","instructions","policy_complete","model"].includes(key)) || typeof body.session_id!=="string" || !body.session_id || body.session_id.length>256 || typeof body.turn_id!=="string" || !body.turn_id || body.turn_id.length>256 || typeof body.policy_complete!=="boolean")throw new ApiError("input_invalid","Supply session_id, turn_id, input, instructions, and explicit policy_complete.");
-      const entry=await needAgent(connection.agent_id);
-      const runtime = NATIVE_RUNTIME_FACTS[connection.runtime].captureRuntime;
-      const sdk=new SdkRuns(store,data,sdkSecret,()=>[...serverSecrets(),broker.token(connection)],[],"cli");
-      const input={runtime,input:body.input,instructions:body.instructions,...(body.model!==undefined?{model:body.model}:{})};
-      const key=`cli-window:${connectionId}:${connection.generation}:${createHash("sha256").update(`${body.session_id}\0${body.turn_id}`).digest("hex")}`;
-      const fingerprint=createHash("sha256").update(stable(body)).digest("hex");
-      const answer=await idempotent(req,`${path}:${connection.generation}`,body,async()=>({status:201,body:await sdk.start(entry,input,startDeps, {key,fingerprint},{check:async()=>{}},linkOrigin(req),{runtime,connection_id:connectionId,connection_generation:connection.generation,session_id:body.session_id as string,turn_id:body.turn_id as string,instructions:String(body.instructions??""),policy_complete:body.policy_complete as boolean})}));
-      const receipt=await sdk.receipt((answer.body as {run_id:string}).run_id,linkOrigin(req));
-      await broker.recordWindow(connectionId,connection.generation,receipt.run_id,body.session_id as string);
-      return send(res,answer.status,receipt,answer.headers);
-    }
-    if (["getCliLearningRun","cliLearningEvents","completeCliLearningRun"].includes(found.name)) {
-      const runId=decodeURIComponent(found.pattern.exec(path)![1]!);
-      const authentication=new SdkRuns(store,data,sdkSecret,serverSecrets,[],"cli");
-      await authentication.authenticate(runId,String(req.headers.authorization??"").replace(/^Bearer /,""));
-      const launch=(await store.runs.launch(runId)).body as unknown as RunLaunch;
-      if(!launch.cli_learning)throw new ApiError("not_found","This is not a CLI learning prompt window.");
-      const connection=await new CliLearningConnections(store,sdkSecret).get(launch.cli_learning.connection_id);
-      if(!connection.active || connection.generation !== launch.cli_learning.connection_generation)throw new ApiError("unauthenticated","The CLI learning connection was disconnected.");
-      const sdk=new SdkRuns(store,data,sdkSecret,()=>[...serverSecrets(),new CliLearningConnections(store,sdkSecret).token(connection)],[],"cli");
-      if(found.name==="cliLearningEvents")return send(res,200,await sdk.events(runId,await bodyOf(req)));
-      if(found.name==="completeCliLearningRun"){const result=await sdk.complete(runId,await bodyOf(req));await new CliLearningConnections(store,sdkSecret).recordWindow(connection.connection_id,connection.generation,runId,launch.cli_learning.session_id);return send(res,200,result);}
-      return send(res,200,{...await sdk.status(runId),learning:await servedRunLearning({serverSecrets,signIns,sealKey,statuses},store,runId)});
-    }
-    if (["getSdkRun","sdkRunEvents","completeSdkRun"].includes(found.name)) {
-      const runId=decodeURIComponent(found.pattern.exec(path)![1]!);
-      const sdk=new SdkRuns(store,data,sdkSecret,serverSecrets,tokens.map((entry) => entry.token));
-      await sdk.authenticate(runId,String(req.headers.authorization??"").replace(/^Bearer /,""));
-      if(found.name==="sdkRunEvents")return send(res,200,await sdk.events(runId,await bodyOf(req)));
-      if(found.name==="completeSdkRun")return send(res,200,await sdk.complete(runId,await bodyOf(req)));
-      return send(res,200,{...await sdk.status(runId),learning:await servedRunLearning({serverSecrets,signIns,sealKey,statuses},store,runId)});
-    }
+    if (found.name === "startCliLearningRun") return await sdkOwner.startCliLearningRun(req, res, found, path);
+    if (["getCliLearningRun","cliLearningEvents","completeCliLearningRun"].includes(found.name)) return await sdkOwner.cliLearningRun(req, res, found, path);
+    if (["getSdkRun","sdkRunEvents","completeSdkRun"].includes(found.name)) return await sdkOwner.sdkRun(req, res, found, path);
     if (!bearer(req.headers.authorization, req)) {
       authFailed(`/v2${path}`, req.headers.authorization === undefined ? "no_credential" : "wrong_token");
       throw new ApiError("unauthenticated", "this route needs Authorization: Bearer <the token in the data directory>", {}, { "www-authenticate": "Bearer" });
@@ -5235,47 +5211,14 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       }
     }
     switch (found.name) {
-      case "enrollCliLearning": {
-        if(!loopbackAddress(req.socket.remoteAddress ?? ""))throw new ApiError("forbidden","CLI learning enrollment must come from the local source machine.");
-        const { source_sync, ...body } = await bodyOf(req);
-        // Asked for source sync, the server's refusal of it comes before anything is saved (LocalSources.mayCapture).
-        if (source_sync !== undefined) await localSources.mayCapture();
-        const connection = await new CliLearningConnections(store,sdkSecret).enroll(body);
-        if (source_sync !== undefined) {
-          await localSources.grant(connection.agent_id, source_sync); await sources.sync.grant(connection.agent_id);
-          void sweepLocalSources();
-        }
-        return send(res,201,connection);
-      }
-      case "listCliLearning": return send(res,200,await new CliLearningConnections(store,sdkSecret).list());
-      case "revokeCliLearning": return send(res,200,await new CliLearningConnections(store,sdkSecret).revoke(id));
-      case "startSdkRun": {
-        if(!req.headers["idempotency-key"])throw new ApiError("bad_request","An SDK run requires Idempotency-Key so a retried start never duplicates execution.");
-        const body=await bodyOf(req),entry=await needAgent(id);
-        // A learning SDK run's compile turn is asked on its agent's own model: checked reachable before the run starts.
-        let compileModel: string | undefined;
-        if(sdkOf(entry.revision?.body) && learnsOf((entry.revision!.body as AgenticBody).learning) && learning!=="off"){
-          const configured = await learningModelOf(env, (await pinnedOf(entry, {}))!.revision);
-          compileModel = configured.model ?? undefined;
-        }
-        const sdk=new SdkRuns(store,data,sdkSecret,serverSecrets,tokens.map((entry) => entry.token));
-        const compile={...(compileModel?{model:compileModel}:{}),check:async()=>{
-          // SdkRuns checks this only after its durable origin lookup, so a successful admission remains recoverable
-          // when the owner has since changed its model or removed its key.
-          const configured = await learningModelOf(env, entry.revision, { checkCredential: true });
-          if (!configured.ready) throw new ApiError("agent_not_runnable", configured.reason ?? "Configure a server learning model in Settings → API Keys.");
-        }};
-        const answer=await idempotent(req,path,body,async origin=>({status:201,body:await sdk.start(entry,body,startDeps,origin,compile,linkOrigin(req))}));
-        // Re-read the pinned receipt even on an in-memory replay: credentials saved since
-        // the first response must still be withheld without reselecting a different seed.
-        const receipt=await sdk.receipt((answer.body as {run_id:string}).run_id,linkOrigin(req));
-        return send(res,answer.status,receipt,answer.headers);
-      }
-      case "getObservations": {
-        const days = Number(url.searchParams.get("days") ?? 30);
-        if (!Number.isInteger(days) || days < 1 || days > 31) throw new ApiError("input_invalid", "Choose an observation window from 1 to 31 days.");
-        return send(res, 200, await new Observations(store, Date.now, new ObservationLearning(store, new CliLearningConnections(store, sdkSecret), learning !== "off")).snapshot(days, url.searchParams.get("session_id") ?? undefined));
-      }
+      case "enrollCliLearning":
+        return await sdkOwner.enrollCliLearning(req, res);
+      case "listCliLearning": return await sdkOwner.listCliLearning(res);
+      case "revokeCliLearning": return await sdkOwner.revokeCliLearning(res, id);
+      case "startSdkRun":
+        return await sdkOwner.startSdkRun(req, res, id, path);
+      case "getObservations":
+        return await sdkOwner.getObservations(res, url);
       case "getSourceSync":
         return await sourceRoutes.getSourceSync(res, id);
       case "reviewSourceProject":
@@ -5910,44 +5853,17 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         return void res.writeHead(204, { "cache-control": "no-store" }).end();
       }
       case "listToolKeys":
-        // The offers the server holds, not capabilities': a model key's row names the harnesses its key would run too.
-        // With what runs last heard each model key's provider say of it (key-refusals.ts), from its one store row.
-        return send(res, 200, toolKeys.view(offers, keyRefusalsOf(await store.settings.get(KEY_REFUSALS_KEY))));
-      case "saveToolKey": {
-        // Never through `idempotent`: its record keeps the body, and this body is the values. Checked against its
-        // provider before it is kept: a key the provider refuses is 422, and nothing is kept.
-        const body = await bodyOf(req);
-        const check = await toolKeys.check(id, body, checkFetch, stopping.signal);
-        // A server that began to close stores nothing: it may have released its lock, and another server may hold this
-        // directory and its keys by now.
-        if (stopping.signal.aborted) throw new ApiError("unavailable", "The server is shutting down: the key was not saved.");
-        await toolKeys.save(id, body, check);
-        await keysChanged();
-        return void res.writeHead(204, { "cache-control": "no-store" }).end();
-      }
+        return await keyOwner.listToolKeys(res);
+      case "saveToolKey":
+        return await keyOwner.saveToolKey(req, res, id);
       case "deleteToolKey":
-        await toolKeys.remove(id);
-        await keysChanged();
-        return void res.writeHead(204, { "cache-control": "no-store" }).end();
+        return await keyOwner.deleteToolKey(res, id);
       case "listHarnessKeys":
-        return send(res, 200, harnessKeys.list());
-      // Never through `idempotent`: its record keeps the body, and this body is the value. The owner's session alone (the
-      // dispatch's secret-write check, harness-keys.ts registerSecretWrite), for a recipe this server names and a key it
-      // runs on; the next claim of a run on that harness opens it, with no restart. Then the listings are built again, cut
-      // of it, and the harness offers probed again: whether the recipe is offered turns on its keys being saved.
-      case "saveHarnessKey": {
-        const recipe = harnessKeys.recipe(id);
-        const body = await bodyOf(req);
-        if (stopping.signal.aborted) throw new ApiError("unavailable", "The server is shutting down: the key was not saved.");
-        await harnessKeys.save(recipe, decodeURIComponent(second!), body);
-        await harnessKeysChanged();
-        return void res.writeHead(204, { "cache-control": "no-store" }).end();
-      }
-      // A recipe this server names, or an id whose recipe it no longer names that still has keys kept: removed all the same.
+        return keyOwner.listHarnessKeys(res);
+      case "saveHarnessKey":
+        return await keyOwner.saveHarnessKey(req, res, id, second!);
       case "deleteHarnessKey":
-        await harnessKeys.remove(harnessKeys.held(id), decodeURIComponent(second!));
-        await harnessKeysChanged();
-        return void res.writeHead(204, { "cache-control": "no-store" }).end();
+        return await keyOwner.deleteHarnessKey(res, id, second!);
       // Never through `idempotent`: its record keeps the body, and the body holds the password.
       case "getEmailAccount":
       case "saveEmailAccount":
@@ -6695,7 +6611,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     if (pre === "llms") return void answerLlms(req, res).catch(fail);
     if (pre === "skill") return void answerSkill(req, res).catch(fail);
     if (answerPage(req, res, raw, { token, authFailed, console: options.console, takesBytes, ...(owner ? { owner } : {}), ...(consoleSessions ? { sessions: consoleSessions } : {}), ...(options.publicUrl ? { publicUrl: options.publicUrl } : {}) })) return;
-    if (pre === "observations") return void observationHttp(req, res, url, new Observations(store, Date.now, new ObservationLearning(store, new CliLearningConnections(store, sdkSecret), learning !== "off")), (header) => bearer(header, req)).catch(fail);
+    if (pre === "observations") return void observationHttp(req, res, url, observations(), (header) => bearer(header, req)).catch(fail);
     if (!raw.startsWith("/v2/")) return fail(new ApiError("not_found", `no route ${raw}; the API is under /v2`));
     if (pre === "fileContent") return void fileContent(req, res, raw).catch(fail);
     // A run's id needs no decoding: one that is not an id as sent (a stray or malformed escape) is no run's, and is never
