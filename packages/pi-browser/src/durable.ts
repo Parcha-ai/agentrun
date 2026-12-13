@@ -78,8 +78,9 @@ export type BrowserExtensionOptions<D extends PageDriver = PageDriver> = VaultOp
    *  release. `madeAt`: when the provider made each of them (an ISO time, by id), where its tag lookup said
    *  (LeaseRef.madeAt), kept on the row with the id, so a later process hands it on too; absent when it said for none. */
   onRaceReleased?: (released: { conversationId: number; tag: string; ids: string[]; madeAt?: Record<string, string> }) => void | Promise<void>;
-  /** Exact strings to scrub from every output besides the built-in shapes, read at each use. */
-  redact?: { values: () => readonly string[] };
+  /** Exact strings to scrub from every output besides the built-in shapes, read at each use. The host's page
+   *  redactor also runs on page reads and snapshots before their content is checked, clipped or filed. */
+  redact?: { values: () => readonly string[]; page?: Redact };
   section?: { addendum?: string };
   decisions?: Decisions;
   /** How long a create may still land at the provider after its caller stopped waiting; default 60 s. */
@@ -874,7 +875,9 @@ function toolsFor<D extends PageDriver>(c: Custody<D>, impls: Partial<Record<str
         c.idle.activity(api.conversationId, +1, (config?.policy.idleReleaseS ?? 0) * 1000);
         try {
           const workspace = c.options.workspace?.(api.conversationId);
-          const call = { callId: api.callId, conversationId: api.conversationId, signal: context.abortSignal, label: config?.label ?? "", redact: c.redact, evidence: c.options.evidence, classifyPage: c.options.decisions?.classifyPage, workspace, files: c.options.files, ...(c.options.driver.actionsOnly ? { actionsOnly: true as const } : {}) };
+          const page = c.options.redact?.page;
+          const redact = page && (contract.name === "browser_read" || contract.name === "snapshot") ? (text: string) => c.redact(page(text)) : c.redact;
+          const call = { callId: api.callId, conversationId: api.conversationId, signal: context.abortSignal, label: config?.label ?? "", redact, evidence: c.options.evidence, classifyPage: c.options.decisions?.classifyPage, guardRead: c.options.decisions?.guardRead, workspace, files: c.options.files, ...(c.options.driver.actionsOnly ? { actionsOnly: true as const } : {}) };
           // Inside an async function, so a host tool that throws before it returns a promise is caught too.
           const out = await (async () => impls[contract.name]!(args, portFor(c, api, context), call))().catch((error): ToolOutput => {
             // A throw would reach pi's diagnostic unscrubbed: every failure comes back as the typed envelope, redacted.

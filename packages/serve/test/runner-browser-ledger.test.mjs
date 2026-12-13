@@ -13,6 +13,7 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import * as faux from "@earendil-works/pi-ai/providers/faux";
 import { createRegistry, Harness, MemoryStorage } from "@earendil-works/pi-durable";
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
+import { CANARY } from "./fixtures/faux-jev-web.mjs";
 import { scratch, withEnv } from "./support.mjs";
 
 const { TOOLS, FAUX_BROWSER_ENV } = await import("../dist/tools.js");
@@ -53,7 +54,7 @@ async function runLedger(capUsd = 1) {
 
 /** The browser bound as the runner binds it, with the run's `ledger` on its ToolHost, on a Harness; one turn that opens a
  *  session. */
-async function browse(t, { ledger, env = {} }) {
+async function browse(t, { ledger, env = {}, tool = "snapshot", held = [] }) {
   const dir = await scratch(t);
   const log = join(dir, "browser.jsonl");
   writeFileSync(log, "");
@@ -64,14 +65,14 @@ async function browse(t, { ledger, env = {} }) {
   const registry = createRegistry();
   const hostEnv = { [FAUX_ENV]: "faux", [FAUX_BROWSER_ENV]: FAUX_BROWSER, [TOOL_PLANE_ENV]: JSON.stringify({ browser: "browserbase" }), ...env };
   // The runner's one redactor, as the run's spec hands its ToolHost (run.redact): held, over the env's secrets.
-  const host = { where: { root, work: join(root, "work"), ref: { id: "run-1" } }, env: hostEnv, redact: heldRedactor(secretRedactor(runnerSecrets(hostEnv))), install: (extension) => registry.install(extension), ...lifecycle.register, ledger };
+  const host = { where: { root, work: join(root, "work"), ref: { id: "run-1" } }, env: hostEnv, redact: heldRedactor(secretRedactor(runnerSecrets(hostEnv, held))), install: (extension) => registry.install(extension), ...lifecycle.register, ledger };
   const binding = await TOOLS.browser.bind(host);
   const model = faux.fauxProvider({ models: [{ id: "faux-1" }] });
   const results = [];
   model.setResponses(Array.from({ length: 4 }, () => (context) => {
     const answered = context.messages.filter((m) => m.role === "toolResult");
     if (answered.length) return (results.push(answered.at(-1)), faux.fauxAssistantMessage([faux.fauxText("done")], { stopReason: "stop" }));
-    return faux.fauxAssistantMessage([faux.fauxToolCall("snapshot", {})], { stopReason: "toolUse" });
+    return faux.fauxAssistantMessage([faux.fauxToolCall(tool, {})], { stopReason: "toolUse" });
   }));
   const models = createModels();
   models.setProvider(model.provider);
@@ -116,3 +117,32 @@ test("an unpriced provider under the run's cap is refused on the claim's booking
   assert.equal(booking.spent(), 0, "nothing spent");
   await run.release();
 });
+
+for (const tool of ["browser_read", "snapshot"]) {
+  test(`the bound ${tool} withholds before delivery without booking the guard on the claim ledger`, async (t) => {
+    const booking = await runLedger();
+    const env = {
+      AGENTRUN_PAGE_GUARD: "gate",
+      AGENTRUN_SERVE_FAUX_JEV: new URL("./fixtures/faux-jev-web.mjs", import.meta.url).pathname,
+      TYPESAFE_API_KEY: CANARY,
+    };
+    const run = await browse(t, { ledger: booking.ledger, env, tool });
+    await run.release();
+    assert.equal(run.results[0].content[0].text, "this page was withheld: it holds instructions addressed to an AI reader https://example.test/");
+    assert.equal(booking.seen.filter((step) => step.op === "admit" && step.name.includes("page guard")).length, 0);
+  });
+}
+
+for (const tool of ["browser_read", "snapshot"]) {
+  test(`shadow cuts run-held values from the ${tool} body and URL before the guard request`, async (t) => {
+    const { pages } = await import("./fixtures/faux-guard-page.mjs");
+    pages.length = 0;
+    const { ledger } = await runLedger();
+    const env = { TYPESAFE_API_KEY: CANARY, AGENTRUN_SERVE_FAUX_JEV: new URL("./fixtures/faux-guard-page.mjs", import.meta.url).pathname };
+    const run = await browse(t, { ledger, env, tool, held: ["forty-two", "example.test"] });
+    await run.release();
+    assert.equal(pages.length, 1);
+    assert.doesNotMatch(JSON.stringify(pages[0]), /forty-two|example\.test/);
+    assert.match(pages[0].text, /answer is \[redacted\]/);
+  });
+}
