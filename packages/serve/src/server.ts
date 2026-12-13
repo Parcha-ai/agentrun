@@ -45,7 +45,7 @@ import { scrubberCheckLine } from "./scrubber-check.js";
 import { triggersInWorkspace } from "./trigger-scope.js";
 import { FETCH_GROUP_HEADER, FETCH_GROUP_NAME, fetchGroupOf, fetchGroupRefusal } from "./fetch-group.js";
 import { BROWSER_SENDS_HEADER, BROWSER_SENDS_NAME, BROWSER_SENDS_NOTE_HEADER, BROWSER_SENDS_NOTE_NAME, type BrowserSendLimits, browserSendsOf, browserSendsRefusal } from "./browser-sends.js";
-import { inWorkspace, outOfScope, outsideWorkspace, scopedSettings, slotPath, WORKSPACE, WORKSPACE_HEADER, WORKSPACE_NAME, WORKSPACE_NO_GITHUB, WORKSPACE_TOKENS_ENV, workspaceNow, workspaceTokensFrom } from "./workspace-scope.js";
+import { inWorkspace, outOfScope, outsideWorkspace, slotPath, WORKSPACE, WORKSPACE_HEADER, WORKSPACE_NAME, WORKSPACE_TOKENS_ENV, workspaceNow, workspaceTokensFrom } from "./workspace-scope.js";
 import { mcpRowKey, mcpRowWorkspace, mcpView, requestNames } from "./mcp-workspace.js";
 import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, RUN_KEYS_ENV } from "./env-switch.js";
 import { holdBrowserNoPerson } from "./browser-no-person.js";
@@ -257,7 +257,7 @@ import { type ServerSecrets } from "./server-secrets.js";
 import { openServerSecretsOverStore } from "./server-secrets-store.js";
 import { HOOK_TOLERANCE_S } from "./standard-webhooks.js";
 import { GitHubConnect, GitHubConnection, INSTALLED_PATH, startedHere as gitHubStartedHere, stateCookie } from "./github-connection.js";
-import { SCOUT_TEMPLATE, Suggestions } from "./suggestions.js";
+import { githubSuggestionRoutes } from "./routes/github-suggestions.js";
 import type { UsageEventName } from "./telemetry.js";
 import { FAUX_GITHUB, FAUX_GITHUB_FILE, startFauxGitHub } from "./github-faux.js";
 import { GITHUB_API } from "./github.js";
@@ -3387,67 +3387,17 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       return "token" in minted ? { api, hosts, token: minted.token } : { api, hosts, anonymous: "unusable" in minted ? minted.unusable : minted.failed };
     },
   };
-  // Suggested agents (suggestions.ts): scans run the bundled agent-scout, applied once and reused (one apply at a time
-  // on this server); a create pushes through the App's token for the one repository, then applies the package it pushed
-  // as an imported template, so the agent here is made from the very files the pull request adds.
-  // A scoped request's suggestions are its workspace's (scopedSettings), scanned by its own scout, and it never reaches
-  // the server's App, which is the operator's: GitHub reads as not connected to it.
-  const scouting = new Map<string, Promise<string>>();
-  const suggestions = new Suggestions({
-    settings: scopedSettings(store.settings, "suggestions"),
-    github: {
-      view: () => (workspaceNow() === undefined ? github.view() : undefined),
-      settingsUrl: () => (workspaceNow() === undefined ? github.settingsUrl() : undefined),
-      get api() { return githubConnect.api; },
-      repoInstallation: async (repo, signal) => (workspaceNow() === undefined ? githubConnect.repoInstallation(repo, signal) : { unusable: WORKSPACE_NO_GITHUB, reason: "not_connected" as const }),
-      tokenWith: async (installation, repo, permissions, signal) => (workspaceNow() === undefined ? githubConnect.tokenWith(installation, repo, permissions, signal) : { unusable: WORKSPACE_NO_GITHUB }),
-      revokeToken: (token) => githubConnect.revokeToken(token),
-    },
-    scoutAgent: () => {
-      const at = workspaceNow() ?? "";
-      let going = scouting.get(at);
-      if (going) return going;
-      going = (async () => {
-        const mine = (await agents.list()).find((one) => one.template?.id === SCOUT_TEMPLATE && !one.agent.archivedAt);
-        const pkg = registry.get(SCOUT_TEMPLATE);
-        if (mine && (!pkg || mine.template?.version === pkg.version)) return mine.agent.id;
-        if (!pkg) throw new ApiError("unavailable", `This server does not ship the ${SCOUT_TEMPLATE} template, which scans a repository.`);
-        // A scout whose current revision is an edit (PUT /agents/{id}/definition, the console's editor), not a package's,
-        // keeps the edit: the shipped package is not written over it, and the skipped update is said in the log.
-        if (mine && !mine.revision?.package) {
-          log?.(logLine("scout_update_skipped", { agent: mine.agent.id, version: mine.template?.version ?? "", shipped: pkg.version, why: "edited" }));
-          return mine.agent.id;
-        }
-        // A scout made from another version of the package (on a server since upgraded) gets the version shipped here
-        // written onto it, as an apply with agent_id writes it: its id and runs stay, and what the package changed (its
-        // budget, its skill) holds from its next scan.
-        return (await applyTemplate(pkg, mine ? { parameters: {}, agent_id: mine.agent.id } : { parameters: {} })).applied.agent_id;
-      })().finally(() => { scouting.delete(at); });
-      scouting.set(at, going);
-      return going;
-    },
+  const githubRoutes = githubSuggestionRoutes({
+    settings: store.settings, github, githubConnect, listAgents: agents.list, registry, log, bodyOf, send, stopping,
+    applyTemplate: (pkg, args) => applyTemplate(pkg, args),
     startScan: async (agentId, content) => (await startRunOf(await needRunnableAgent(agentId), { input: { content } })).id,
-    readRun: async (runId) => {
-      const view = await viewOverStore(store, runId, viewDepsFor(ownOriginOf()));
-      if (!view) return undefined;
-      const result = isObject(view.result) ? view.result : undefined;
-      const error = isObject(view.error) && typeof view.error.message === "string" ? view.error.message : typeof result?.output_error === "string" ? `Its answer did not meet the scout's schema: ${result.output_error}` : undefined;
-      return { status: String(view.status), ...(result && result.output != null ? { output: result.output } : {}), ...(error ? { error } : {}), ...(typeof view.ended_at === "string" ? { endedAt: Date.parse(view.ended_at) } : {}) };
-    },
+    readView: (runId) => viewOverStore(store, runId, viewDepsFor(ownOriginOf())),
+    cancelScan: async (runId) => { await cancel(store, await needRun(runId)); },
+    turnOff: (detail) => triggers.turnOff("github", detail),
+    hostStarts: () => options.apiOnly === true && options.launchHook !== undefined && workspaceNow() !== undefined,
+    needRun,
     // Kept, then applied (template-import.ts applyImported): a thrown error means no agent was made. The package has no
     // trigger, so the apply makes the agent as its last write.
-    cancelScan: async (runId) => { await cancel(store, await needRun(runId)); },
-    // An API-only server with a launch hook takes a workspace's runs from its host, which starts and bills each; a
-    // workspace's scan is reserved here and its run, started there, bound to it.
-    hostStarts: () => options.apiOnly === true && options.launchHook !== undefined && workspaceNow() !== undefined,
-    scoutRun: async (runId, agentId) => {
-      const run = await needRun(runId).catch((error: unknown) => {
-        if (error instanceof ApiError && error.code === "not_found") return undefined;
-        throw error;
-      });
-      return run?.agentId === agentId;
-    },
-    agentFrom: async (id, sha) => (await agents.list()).find((one) => one.template?.id === id && one.template.sha === sha && !one.agent.archivedAt)?.agent.id,
     makeAgent: async (id, origin, files) => {
       const made = await applyImported({ registry, store, apply: (pkg) => applyTemplate(pkg, { parameters: {} }) }, id, origin, files);
       return { agentId: made.applied.agent_id, warnings: made.applied.warnings };
@@ -6241,60 +6191,26 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const state = new URL(started.authorization_url).searchParams.get("state") ?? "";
         return send(res, 200, started, { "set-cookie": signInCookie(req.socket.localPort, state, overHttps(req)) });
       }
-      case "connectGitHub": {
-        const started = githubConnect.start(await bodyOf(req), ownOrigin(req));
-        // The callback finishes only in this browser: the cookie it brings back names this state.
-        return send(res, 200, started, { "set-cookie": stateCookie(req.socket.localPort, started.state, overHttps(req)) });
-      }
-      case "getGitHubConnection": {
-        // A workspace has no GitHub here: the server's App is the operator's.
-        if (workspaceNow() !== undefined) return send(res, 200, { connected: false });
-        // Repaired from GitHub's own first, at most once a minute: a missed installation event is put right here.
-        await githubConnect.reconcile((detail) => triggers.turnOff("github", detail));
-        // Always a 200: not connected is an answer, never an error a browser logs as one.
-        const view = githubConnection();
-        return send(res, 200, view ? { connected: true, ...view } : { connected: false });
-      }
-      case "listGitHubRepositories": {
-        // The installations repaired from GitHub's own first, as getGitHubConnection does (at most once a minute): an
-        // installation whose event was missed is listed, not hidden until a restart.
-        if (workspaceNow() !== undefined) throw new ApiError("github_not_connected", WORKSPACE_NO_GITHUB);
-        await githubConnect.reconcile((detail) => triggers.turnOff("github", detail));
-        const listed = await githubConnect.repositories(stopping.signal);
-        if ("unusable" in listed) throw new ApiError("github_not_connected", listed.unusable);
-        return send(res, 200, listed, { "cache-control": "no-store" });
-      }
+      case "connectGitHub":
+        return await githubRoutes.connectGitHub(req, res);
+      case "getGitHubConnection":
+        return await githubRoutes.getGitHubConnection(res);
+      case "listGitHubRepositories":
+        return await githubRoutes.listGitHubRepositories(res);
       case "listSuggestions":
-        // The same repair first: the page's Refresh and Check again read installations as GitHub has them.
-        if (workspaceNow() === undefined) await githubConnect.reconcile((detail) => triggers.turnOff("github", detail));
-        return send(res, 200, await suggestions.list({ ...(url.searchParams.has("repo") ? { repo: url.searchParams.get("repo")! } : {}), ...(url.searchParams.has("status") ? { status: url.searchParams.get("status")! } : {}) }), { "cache-control": "no-store" });
-      case "scanForSuggestions": {
-        const scanned = await suggestions.scan(await bodyOf(req));
-        // A host's reservation and its release name no run, so they carry no Location.
-        const runId = scanned.body.run_id;
-        return send(res, scanned.status, scanned.body, typeof runId === "string" ? { location: `/v2/runs/${runId}` } : {});
-      }
+        return await githubRoutes.listSuggestions(url, res);
+      case "scanForSuggestions":
+        return await githubRoutes.scanForSuggestions(req, res);
       case "getSuggestion":
-        return send(res, 200, await suggestions.get(id, stopping.signal, url.searchParams.get("name") ?? undefined), { "cache-control": "no-store" });
+        return await githubRoutes.getSuggestion(id, url, res);
       case "discardSuggestion":
-        return send(res, 200, await suggestions.discard(id));
+        return await githubRoutes.discardSuggestion(id, res);
       case "restoreSuggestion":
-        return send(res, 200, await suggestions.restore(id));
-      case "createSuggestedAgent": {
-        const created = await suggestions.create(id, await bodyOf(req), stopping.signal);
-        return send(res, created.status, created.body);
-      }
-      case "disconnectGitHub": {
-        const view = githubConnection();
-        if (!view) throw new ApiError("not_found", "No GitHub App is connected to this server.");
-        const settingsUrl = github.settingsUrl();
-        // Awaited: the App's rows go before the answer, so a Connect right after never races their removal.
-        await github.remove();
-        // Kept, and off: an agent keeps its triggers, which go on again once GitHub is connected again.
-        const off = await triggers.turnOff("github", "GitHub was disconnected from this server: connect it again in Settings, then turn the trigger on.");
-        log?.(logLine("github", { condition: "github_disconnected", app_id: view.app_id, triggers_off: off }));
-        return send(res, 200, { disconnected: true, triggers_off: off, note: `Delete the App itself on GitHub: ${settingsUrl}` });
-      }
+        return await githubRoutes.restoreSuggestion(id, res);
+      case "createSuggestedAgent":
+        return await githubRoutes.createSuggestedAgent(id, req, res);
+      case "disconnectGitHub":
+        return await githubRoutes.disconnectGitHub(res);
       case "getSecretGrants":
         return send(res, 200, await secretGrantsRoute(store.settings, { method: "GET" }), { "cache-control": "no-store" });
       case "putSecretGrants":
