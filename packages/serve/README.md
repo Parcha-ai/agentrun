@@ -4104,6 +4104,14 @@ and the run's other tools load as they always do. A workflow's nodes bind no MCP
 tool yet: a workflow that grants one, in its `tools` or on a node, is `422` ("a workflow's nodes don't bind MCP tools
 here yet; grant it to an agentic agent").
 
+A whole server is one grant: `mcp:<server>/*` (`"tools": ["mcp:github/*"]`, `features.mcp_client.server_grant`) grants
+every tool the saved server lists that a grant can carry. The save pins them all as it pins a tool granted by name, and
+leaves out a meta tool (one that runs other actions by name), a tool whose `x-mcp-header` cannot be sent and a malformed
+resource operation, rather than refusing the save. A server not saved, `hands`, a server that lists nothing a grant
+carries, or a tool among them the harness would drop or retype is `422`, as for a tool granted by name; a workflow's
+nodes take no wildcard. The definition keeps the one grant; the run offers the pinned tools, each called and gated as
+`mcp:<server>/<tool>`, and an edit while the server can't be listed keeps its previous pin of the server.
+
 A known **meta tool**, one that runs other actions by name, is never granted: Composio's `COMPOSIO_MULTI_EXECUTE_TOOL`,
 `COMPOSIO_REMOTE_WORKBENCH`, `COMPOSIO_REMOTE_BASH_TOOL` and `COMPOSIO_PROXY_EXECUTE`, Klavis Strata's `execute_action`
 (on `klavis.ai`), Zapier's `execute_zapier_read_action`, `execute_zapier_write_action` and `write_code_action` (on

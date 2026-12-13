@@ -761,6 +761,7 @@ export interface components {
       composio_key_envs?: string[];
       composio_max_tools?: number;
       composio_per_run: boolean;
+      server_grant?: boolean;
     };
     tool_permissions?: boolean;
     webhooks?: {
