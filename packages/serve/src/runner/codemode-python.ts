@@ -72,7 +72,7 @@ const MISSING = `Python is opt-in, and this install lacks ${MONTY_PACKAGE} or it
 
 /** A Python script's output as both paths keep it: print()'s text and image()'s images in order, print() capped at
  *  HOST_RESULT_MAX_CHARS (past which `kill` ends the script), and the failure answers that show it. */
-function pythonOutput(ms: number, kill: () => void) {
+function pythonOutput(ms: number, kill: () => void, jsonResult = false) {
   const output: CodemodeOutputItem[] = [];
   const told: { name: string; result: NestedResult }[] = [];
   // The files it wrote on a computer the run's folder is not mounted in, told once it ends (ownDiskLine).
@@ -109,7 +109,7 @@ function pythonOutput(ms: number, kill: () => void) {
     const shown = shownOf(output, value);
     // The files it wrote on a computer's own disk, then what it showed.
     const text = withOwnDisk(shown.text, ownDisk);
-    return { text: text || "(the script returned nothing and showed nothing)", ...(shown.images.length ? { images: shown.images } : {}), ...(value !== undefined ? { structured: withoutImageData(value) as JsonValue } : {}) };
+    return { text: text || "(the script returned nothing and showed nothing)", ...(shown.images.length ? { images: shown.images } : {}), ...(value !== undefined ? { structured: (jsonResult ? value : withoutImageData(value)) as JsonValue } : {}) };
   };
   return { output, told, ownDisk, state, print, flush, failed, overPrint, pastDeadline, finish };
 }
@@ -122,7 +122,7 @@ export async function runPython(script: string, tools: readonly HostTool[], nest
   // AGENTRUN_SCRIPT_JAIL=required: Monty's WebAssembly build runs in a jailed child (script-jail.ts), or nothing runs.
   const jail = scriptJailOf();
   if (jail.mode === "misset") return { text: missetWords(CODEMODE, jail.value), isError: true };
-  if (jail.mode === "required") return runPythonJailed(script, tools, nested, signal, jail.binary, ms, until, computer, binding.name);
+  if (jail.mode === "required") return runPythonJailed(script, tools, nested, signal, jail.binary, ms, until, computer, binding.name, binding.jsonResult);
   const module = binding.name;
   let lib: Monty;
   try {
@@ -146,7 +146,7 @@ export async function runPython(script: string, tools: readonly HostTool[], nest
   const stop = AbortSignal.any([signal, deadline]);
   let session: MontySession | undefined;
   let kill = () => {};
-  const { output, told, ownDisk, state, print, flush, failed, overPrint, pastDeadline, finish } = pythonOutput(ms, () => kill());
+  const { output, told, ownDisk, state, print, flush, failed, overPrint, pastDeadline, finish } = pythonOutput(ms, () => kill(), binding.jsonResult);
   try {
     const { start, rerun, kept: offered } = await scriptStart(tools, nested);
     const byName = new Map(offered.map((tool) => [pythonName(tool.jsName), tool]));
@@ -268,7 +268,7 @@ function imagesOf(value: unknown): { data: string; mimeType: string }[] | undefi
 /** runPython's script, run in a jailed child (script-host.js python, Monty's WebAssembly build) by the same rules: the
  *  child runs the interpreter and says each print, image and call; every decision stays here (which tool a call
  *  names, the gate, the journal, the call bound, the print bound, the deadline and the kill). */
-async function runPythonJailed(script: string, tools: readonly HostTool[], nested: NestedCalls, signal: AbortSignal, binary: string, ms: number, until: number | undefined, computer: ScriptComputer | undefined, module: string): Promise<ScriptAnswer> {
+async function runPythonJailed(script: string, tools: readonly HostTool[], nested: NestedCalls, signal: AbortSignal, binary: string, ms: number, until: number | undefined, computer: ScriptComputer | undefined, module: string, jsonResult = false): Promise<ScriptAnswer> {
   let child: ScriptChild;
   try {
     child = await scriptChild(binary, "python", CODEMODE_CPU_SECONDS, signal, readyWithin(ms, until));
@@ -287,7 +287,7 @@ async function runPythonJailed(script: string, tools: readonly HostTool[], neste
   const deadline = AbortSignal.timeout(budget);
   const stop = AbortSignal.any([signal, deadline]);
   const kill = () => child.kill("its script was stopped");
-  const { output, told, ownDisk, state, print, flush, failed, overPrint, pastDeadline, finish } = pythonOutput(ms, kill);
+  const { output, told, ownDisk, state, print, flush, failed, overPrint, pastDeadline, finish } = pythonOutput(ms, kill, jsonResult);
   // The child's lines, one at a time in the order it sent them; its end once it is gone.
   const lines: Line[] = [];
   let gone: string | undefined;
