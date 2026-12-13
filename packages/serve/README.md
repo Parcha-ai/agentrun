@@ -1883,34 +1883,20 @@ included, keeps the folder rule, which Settings → Computers' `ready` describes
 
 #### Operator accounts for workspace computers
 
-A workspace token can use only a cloud provider and kind on the server's held list. Each operator supplies the
-provider's keys on the server and runner. A workspace cannot save, test or choose its own keys through these routes.
+The operator sets `AGENTRUN_WORKSPACE_HELD_PROVIDERS` on the API server. The list is read once at startup.
+With the setting absent or empty, workspace requests have no cloud providers. For example, replace the placeholders
+in `sandbox:provider-a,provider-b;desktop:provider-b` with registered provider IDs. Use one group per kind with no
+spaces. Unknown providers, local machines, unsupported kinds and duplicate entries prevent startup. Enabling
+a provider for one kind grants no access to another kind. Unscoped requests keep their usual choices.
+
+Supply the operator's credentials on the server and runner. Workspace callers cannot save or test their own keys.
 Check `GET /v2/computers/providers` for the current offers and the effects of size, image, GPU and isolation requests.
-A provider name on a start goes through the same workspace readiness check. Local Docker and paired machines stay
-outside this list. An unscoped owner can still use the local setup.
+A provider named explicitly on a start goes through the same workspace readiness check. Each account needs a
+dedicated project where applicable, and its templates and snapshots must match the advertised resources.
 
-| Provider | Kinds | Scope of an operator's configuration |
-|---|---|---|
-| Fly Machines | sandbox, desktop | One dedicated app. Both kinds publish five shared CPU sizes. |
-| E2B | sandbox, desktop | The selected template fixes resources. Check the template size and current connection's image, build and port capabilities. |
-| Morph | sandbox | The selected snapshot fixes resources. |
-| boxd | sandbox, desktop | The account, region and VM size belong to the operator. |
-| Vercel | sandbox | Dedicated team and project with named CPU and memory sizes. |
-| Freestyle | sandbox | A prepared snapshot fixes resources. |
-| Smol Cloud | sandbox | Bounded CPU and memory range. |
-| Sprites | sandbox | Elastic resources. A billing service needs a verified bound before offering this provider. |
-| InstaBox | sandbox | Select a named size. |
-| Maritime | sandbox | Bounded CPU and memory range with a prepared snapshot. |
-| Northflank | sandbox | Dedicated computer project and scoped token. |
-| Cloudflare | sandbox, desktop | The operator's Worker and relay must match the advertised standard plans. |
-| Archil | sandbox | Use the account key's region on the server and runner. |
-| Modal, Agent37, Daytona, Groundbox | sandbox, desktop | Check each kind's live catalog and connection. |
-| Render | sandbox | Named instances. |
-| Orgo | desktop | Named Linux sizes. |
-
-For Archil without disk mode, set `AGENTRUN_COMPUTER_ARCHIL_REGION` on the server and runner to the account key's
-region, for example `aws-us-east-1`. Omit it to leave this provider unavailable in local folder mode. A configured
-Archil disk region takes precedence. A region without serverless exec offers no sandbox.
+For a region-specific account without disk mode, set `AGENTRUN_COMPUTER_ARCHIL_REGION` on the server and runner to
+the account key's region, for example `aws-us-east-1`. A configured disk region takes precedence. A region without
+serverless exec offers no sandbox.
 
 The stored run owns the computer. Each workspace's requests see only its own holds, calls, port opens and named
 volumes. The runner attaches the workspace's opaque tag as `agentrun.workspace` alongside the run, server, start

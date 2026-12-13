@@ -15,12 +15,14 @@ const cloud = {
   northflank: ["sandbox"], cloudflare: ["sandbox", "desktop"], archil: ["sandbox"],
 };
 const pairs = Object.entries(cloud).flatMap(([provider, kinds]) => kinds.map((kind) => ({ provider, kind })));
+const approved = ["sandbox", "desktop"].map((kind) =>
+  kind + ":" + pairs.filter((pair) => pair.kind === kind).map((pair) => pair.provider).join(",")).join(";");
 const standalone = { AGENTRUN_COMPUTER_ARCHIL_REGION: "aws-us-east-1" };
 const env = Object.fromEntries(PROVIDERS.flatMap(({ id, keys }) => keys.map(({ name, required }) =>
   [name, Object.hasOwn(cloud, id) && required ? "fake-operator-value" : undefined])));
 
 async function scoped(t, vars) {
-  withEnv(t, { ...Object.fromEntries(Object.entries(env).filter(([, value]) => value)), ...vars }, [...Object.keys(env), "AGENTRUN_ARCHIL_REGION"]);
+  withEnv(t, { ...Object.fromEntries(Object.entries(env).filter(([, value]) => value)), AGENTRUN_WORKSPACE_HELD_PROVIDERS: approved, ...vars }, [...Object.keys(env), "AGENTRUN_ARCHIL_REGION"]);
   const seam = claimSeam(await scratch(t));
   const token = randomBytes(24).toString("hex");
   const server = await serve(t, { apiOnly: true, faux: undefined, harnesses: false, tokens: [{ id: "scoped", token }], workspaceTokens: ["scoped"], mcpRouteTable: [], computerForClaim: seam.computerForClaim });
@@ -31,6 +33,28 @@ async function scoped(t, vars) {
   };
   return { a: request("one"), b: request("two"), seam };
 }
+
+test("no workspace provider is implied by operator credentials or the cloud registry", async (t) => {
+  const { a, seam } = await scoped(t, { AGENTRUN_WORKSPACE_HELD_PROVIDERS: "" });
+  const listing = await a("GET", "providers");
+  assert.equal(listing.status, 200);
+  assert.deepEqual(listing.body.kinds.flatMap((one) => one.picks), []);
+  assert.equal((await a("POST", "held", { kind: "sandbox", provider: "fly", wait: false })).status, 422);
+  assert.deepEqual(seam.opened, {});
+});
+
+test("the workspace provider list is parsed once, by kind, and refuses unknown, local or mismatched entries", async () => {
+  const { workspaceHeldProviders } = await import("../dist/workspace-held-providers.js");
+  for (const bad of ["sandbox:fly,fly", "sandbox:fly;sandbox:e2b", "sandbox:docker", "bogus:fly", "sandbox:unregistered",
+    "desktop:morph", "sandbox:fly;", "sandbox:fly,", "sandbox:fly:more", "sandbox:fly; desktop:fly", "phone:phone-harness"]) {
+    assert.throws(() => workspaceHeldProviders(bad), /AGENTRUN_WORKSPACE_HELD_PROVIDERS/, bad);
+  }
+  const allowed = workspaceHeldProviders("sandbox:fly,e2b;desktop:e2b");
+  assert.equal(allowed("sandbox", "fly"), true);
+  assert.equal(allowed("desktop", "fly"), false);
+  assert.equal(allowed("desktop", "e2b"), true);
+  assert.equal(workspaceHeldProviders(undefined)("sandbox", "fly"), false);
+});
 
 test("a workspace discovers only operator-configured cloud computers and cannot name a local computer", async (t) => {
   const { a, seam } = await scoped(t, standalone);
