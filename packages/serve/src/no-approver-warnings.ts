@@ -4,7 +4,7 @@
 // so, naming each such tool, as a warning: the agent saves as before, and its owner sets the tool to allow or deny.
 import type { InputIssue } from "./errors.js";
 import { NOT_SET_UP } from "./runnable.js";
-import { defaultPermission, permissionFrom, permissionKeys, type ShellWhere } from "./tool-gate.js";
+import { defaultPermission, permissionFrom, type ShellWhere, type ToolEffect, toolEffect } from "./tool-gate.js";
 import { mcpToolName, parseToolName } from "./tool-names.js";
 import type { ToolSettingsMap } from "./tool-plane.js";
 
@@ -12,13 +12,14 @@ import type { ToolSettingsMap } from "./tool-plane.js";
 export const noApproverWords = (tool: string): string =>
   `${tool} asks for the owner's approval at each call, and this server has no owner sign-in, so no one can give it: each call is refused and not run. Set ${tool} to allow or deny in the agent's Tools.`;
 
-/** Whether the server's own settings lift the ask of MCP tool `tool` for the calls its server marks read-only
- *  (`allow_reads` on its wildcard, tool-gate.ts readsLift): which calls those are is only known at the call, so the save
- *  says nothing of such a tool. The agent's own setting of the tool or its wildcard is never lifted, as at the gate. */
-function readsMayLift(tool: string, server: ToolSettingsMap, agent: ToolSettingsMap): boolean {
-  const [own, wildcard] = permissionKeys(tool);
-  if (wildcard === undefined || server[wildcard]?.allow_reads !== true || server[own!]?.permission !== undefined) return false;
-  return agent[own!]?.permission === undefined && agent[wildcard]?.permission === undefined;
+/** MCP tool `name`'s (`mcp:<server>/<tool>`) effect by the save's listing of its server (`tools`), as the run's pin will
+ *  hold it (tool-gate.ts pinnedEffect, toolEffect of its annotations): what lets the server's `allow_reads` lift its ask.
+ *  Undefined for a tool the listing does not hold, or a server it could not list: nothing is lifted then, as at the gate. */
+export function listedEffect(name: string, tools: (server: string) => readonly { readonly name: string; readonly annotations?: unknown }[] | undefined): ToolEffect | undefined {
+  const parsed = parseToolName(name);
+  if (parsed?.kind !== "mcp") return undefined;
+  const listed = tools(parsed.server)?.find((tool) => tool.name === parsed.tool);
+  return listed === undefined ? undefined : toolEffect(listed.annotations);
 }
 
 /** Whether `tool`'s permission depends on where the run's shell is (tool-gate.ts defaultPermission): bash asks first on a
@@ -54,12 +55,14 @@ export function wildcardListed(grant: string, tools: (server: string) => readonl
  * defaultTools' granted, so a default its run would not get is never warned of). A tool set to deny is no ask, and
  * `approvals: "never"` lets each ask run unattended, as at the gate (tool-gate.ts permissionFrom). `server`: this
  * server's tool settings. `where`: where the run's shell is (a run with no computer: bash asks first), as its gate reads it.
- * `listed`: the tools the save lists under a wildcard grant (coveredBySettings).
+ * `listed`: the tools the save lists under a wildcard grant (coveredBySettings). `effectOf`: an MCP tool's effect by the
+ * save's listing (listedEffect): the server's `allow_reads` lifts the ask of a read alone, as at the gate; a write, or a
+ * tool the listing does not annotate as a read, is warned of.
  */
-export function noApproverWarnings(body: { readonly tools?: readonly string[]; readonly toolSettings?: unknown; readonly approvals?: string }, server: ToolSettingsMap, { defaults = [], where = {}, listed = () => undefined }: { readonly defaults?: readonly string[]; readonly where?: ShellWhere; readonly listed?: (grant: string) => readonly string[] | undefined } = {}): InputIssue[] {
+export function noApproverWarnings(body: { readonly tools?: readonly string[]; readonly toolSettings?: unknown; readonly approvals?: string }, server: ToolSettingsMap, { defaults = [], where = {}, listed = () => undefined, effectOf = () => undefined }: { readonly defaults?: readonly string[]; readonly where?: ShellWhere; readonly listed?: (grant: string) => readonly string[] | undefined; readonly effectOf?: (tool: string) => ToolEffect | undefined } = {}): InputIssue[] {
   const agent = (body.toolSettings ?? {}) as ToolSettingsMap;
   const approvals = body.approvals === "never" ? "never" : "ask";
-  const asks = (tool: string) => permissionFrom(tool, server, agent, approvals, where).permission === "ask" && !readsMayLift(tool, server, agent);
+  const asks = (tool: string) => permissionFrom(tool, server, agent, approvals, where, effectOf(tool)).permission === "ask";
   const named = body.tools ?? [];
   const out: InputIssue[] = [];
   named.forEach((tool, index) => {
