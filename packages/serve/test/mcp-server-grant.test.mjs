@@ -91,6 +91,13 @@ test("mcpPinOf: a wildcard pins every tool a grant can carry, skipping a meta to
   assert.deepEqual(mcpPinOf(["mcp:s/add", "mcp:s/*"], source([ADD, HEADER])).s.tools.map((tool) => tool.name), ["add"]);
 });
 
+test("mcpPinOf: a wildcard leaves out a tool whose name no grant can name (outside mcp:<server>/<tool>), as a run could never call it by that name", () => {
+  const dotted = { ...ADD, name: "files.read" };
+  const long = { ...ADD, name: "x".repeat(65) };
+  assert.deepEqual(mcpPinOf(["mcp:s/*"], source([ADD, dotted, long])).s.tools.map((tool) => tool.name), ["add"]);
+  assert.deepEqual(expandMcpGrants(["mcp:s/*"], mcpPinOf(["mcp:s/*"], source([ADD, dotted, long]))), ["mcp:s/add"]);
+});
+
 test("mcpPinOf: a wildcard of a server not saved, or of one listing nothing a grant carries, is refused", () => {
   assert.throws(() => mcpPinOf(["mcp:t/*"], source([ADD])), /no MCP server t is saved/);
   assert.throws(() => mcpPinOf(["mcp:s/*"], source([HEADER, META])), /lists no tool a grant can carry/);

@@ -44,7 +44,7 @@ import { SIGN_IN_AGAIN } from "./mcp-oauth.js";
 import { MIN_SECRET, secretShapes, valueLeft } from "./redact/secrets.js";
 import { capped, mcpClient, scrub } from "./mcp-wire.js";
 import { resourceResult, resourceToolOperation, resourceToolProblem } from "./mcp-resources.js";
-import { formatToolName, mcpToolName, parseToolName } from "./tool-names.js";
+import { formatToolName, MCP_TOOL_NAME, mcpToolName, parseToolName } from "./tool-names.js";
 import { type Workspace, workspaceAt, workspaceErrorWords } from "./workspace/index.js";
 
 /** The longest answer the model reads whole; past it, the rest is filed in the run's work/ as lines read pages through
@@ -169,11 +169,14 @@ export function mcpHeaderProblem(inputSchema: unknown): string | undefined {
   return undefined;
 }
 
-/** Why no grant can carry `tool` of a server at `url`, in words after "can't be granted: " (a malformed resource
- *  operation, a meta tool, a header declaration it cannot send); undefined when one can. A tool its reader already
- *  marked (`grantable: false`, a meta tool at the URL it was pinned on or the server's now) is one too, for its reason. */
+/** Why no grant can carry `tool` of a server at `url`, in words after "can't be granted: " (a name outside
+ *  mcp:<server>/<tool>'s grammar, a malformed resource operation, a meta tool, a header declaration it cannot send);
+ *  undefined when one can. A tool its reader already marked (`grantable: false`, a meta tool at the URL it was pinned on
+ *  or the server's now) is one too, for its reason. */
 export function mcpUngrantable(url: string, tool: McpTool & { readonly grantable?: boolean; readonly reason?: string }): string | undefined {
   if (tool.grantable === false) return tool.reason ?? META_REASON;
+  // A name outside mcp:<server>/<tool>'s grammar can't be granted, called or gated by its catalog name.
+  if (!MCP_TOOL_NAME.test(tool.name)) return "its name is not one a grant can name (letters, digits, _ and -, at most 64)";
   const resourceProblem = resourceToolProblem(tool);
   if (resourceProblem) return resourceProblem;
   const meta = metaToolOf(url, tool.name);
@@ -183,8 +186,9 @@ export function mcpUngrantable(url: string, tool: McpTool & { readonly grantable
 }
 
 /** The pin of a revision granted `names`: each MCP tool among them, as its server lists it (the save's listing), and for
- *  a server's wildcard (`mcp:<server>/*`) every tool it lists that a grant can carry (ungrantable: a meta tool, a header
- *  it cannot send, a malformed resource operation are left out), each tool once. Keyed by server name with no prototype,
+ *  a server's wildcard (`mcp:<server>/*`) every tool it lists that a grant can carry (mcpUngrantable: a name outside the
+ *  grammar, a meta tool, a header it cannot send, a malformed resource operation are left out), each tool once. Keyed by
+ *  server name with no prototype,
  *  as every map of names here is: a server named `constructor` is a server like any other. A tool granted by name that
  *  cannot be pinned (its server not saved, a tool it does not list, one no grant carries), or a wildcard of a server not
  *  saved or listing nothing a grant carries, throws, naming it and why: the save is refused, never kept without it. */
