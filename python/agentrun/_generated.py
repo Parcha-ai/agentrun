@@ -11090,6 +11090,7 @@ class _FeaturesMcpClientRequired(TypedDict):
 class FeaturesMcpClient(_FeaturesMcpClientRequired, total=False):
     composio_key_envs: list[str]
     composio_max_tools: int
+    server_grant: bool
 
 
 class _FeaturesWebhooksRequired(TypedDict):
