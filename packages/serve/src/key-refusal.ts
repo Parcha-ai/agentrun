@@ -8,7 +8,7 @@ import { harnessOf } from "./harness-table.js";
 import { cutSecrets, endsInScheme, foldsHeld, heldNeedles, MIN_SECRET, redactSecrets, secretShapes, valueLeft, valueMatcher } from "./redact/secrets.js";
 import { hostModel, MODEL_KEYS, MODEL_PROVIDER } from "./model.js";
 import { modelWire, openRouterOnly, WIRES } from "./provider.js";
-import { holds, holdsPropertyName, type Marks, marksOf, privateKeyEnd, propertyNames, scanned, shortRun, shownIn, squeeze, type Span } from "./redact/match.js";
+import { holds, holdsPropertyName, type Marks, marksOf, privateKeyEnd, scanned, shortRun, shownIn, squeeze, type Span } from "./redact/match.js";
 import { savedGatewayIn } from "./model-gateway.js";
 
 /** The key a run's model requests carry, and who reads it: a provider's (saved in Settings → Model keys, or set where
@@ -219,18 +219,11 @@ type Read = { text: string; cuts: readonly Span[]; from?: number; hidden?: Span 
 function inPieces(text: string, secrets: readonly string[], enough = Number.POSITIVE_INFINITY, show: (piece: string) => string = (piece) => piece): { out: string; seen: Seen; short: boolean; readTo: number; sourceCuts: Span[] } {
   const hold = widestForm(secrets);
   const fold = foldsHeld(secrets);
-  const heldForms = heldNeedles(secrets).forms.map(squeeze).filter(Boolean);
-  const showsHeldNameHead = (piece: string): boolean =>
-    propertyNames(piece).some((name) => {
-      const head = squeeze(name);
-      return [...head].length >= MIN_SECRET && heldForms.some((form) => form.startsWith(head));
-    });
   const out: string[] = [];
   const shapes: string[] = [];
   const reads: Read[] = [];
   let shown = 0;
   let unread = false;
-  let heldNameHead = false;
   // The run runCut is cutting: where it starts in `text`, and its first piece's index in `out`.
   let run: { from: number; at: number } | undefined;
   let from = 0;
@@ -265,10 +258,6 @@ function inPieces(text: string, secrets: readonly string[], enough = Number.POSI
       shown += "[redacted]".length;
       run = undefined;
     } else {
-      // A long value can separate the place this piece stops from a later property name that completes a held value.
-      // The whole-text matcher sees the property names joined, so a piece already showing the beginning of one must not
-      // be returned when the text goes on.
-      if (to < text.length && showsHeldNameHead(raw)) heldNameHead = true;
       const cut = cutSecrets(raw, secrets, Buffer.byteLength(raw));
       const part = cut === "whole" ? "[redacted]" : cut.out;
       reads.push({ text: raw, cuts: cut === "whole" ? [[0, raw.length]] : cut.spans, from });
@@ -283,7 +272,6 @@ function inPieces(text: string, secrets: readonly string[], enough = Number.POSI
     from = to;
   }
   if (from < text.length) {
-    if (heldNameHead) unread = true;
     // Stopped inside a run runCut cut: the rest of it, to its next whitespace (at most a piece), goes to the pass too.
     const space = run ? text.slice(from, from + ANSWER_PIECE).search(/\s/) : 0;
     scanned.chars += space < 0 ? Math.min(ANSWER_PIECE, text.length - from) : space + 1;
