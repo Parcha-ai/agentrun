@@ -207,7 +207,7 @@ import { dockerComputerRefusal, type DockerPaths, dockerPathsOf, FAUX_MOUNTINFO_
 import { dockerDaemonCheck, type DockerDaemon } from "./docker-daemon.js";
 import { type HostRead, hostAddressesOnce, noHostAddresses, retryHostAddresses, unionOf, type Wait } from "./docker-host-addresses.js";
 import { DOCUMENTS_ENV } from "./pdf-pages.js";
-import { type Blocker, blockersOf, deniedComputer, issueOf, NOT_SET_UP, type RevisionShape } from "./runnable.js";
+import { type Blocker, blockersOf, deniedComputer, harnessDrops, issueOf, NOT_SET_UP, type RevisionShape } from "./runnable.js";
 import { computerDeniedWords, learningOffWords } from "./refusal-words.js";
 import { hostSecrets, SECRET_NAMES, secret, type StoredKeys, withSecrets } from "./secrets.js";
 import { isSecretWriteOperation, type SecretRequest, secretPageFor, secretRefusalWords, secretsWritableFields, secretWriteRefusal, secretWriterFacts, writesSecretFor, writesSecretsAllowed } from "./secret-writes.js";
@@ -247,7 +247,7 @@ import { getMcpServer } from "./mcp-store.js";
 import { privateHostsRoute, saveServerOwn } from "./mcp-private-hosts.js";
 import { secretGrantsRoute } from "./onepassword/grants.js";
 import { metaToolOf } from "./mcp-meta.js";
-import { expandMcpGrants, type McpPin, mcpPinOf } from "./mcp-gateway.js";
+import { carriedTools, expandMcpGrants, type McpPin, mcpPinOf } from "./mcp-gateway.js";
 import { LOOPBACK, MCP_SETTINGS_PAGE, signInCookie, startedHere } from "./mcp-oauth.js";
 import { type EnvWebhook, WEBHOOK_EVENTS, WEBHOOK_FILE, Webhooks } from "./webhooks.js";
 import { SLACK_EVENTS, SlackPosts } from "./slack.js";
@@ -1381,8 +1381,10 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
        *  each run's own Composio account (mcp_auth's ComposioRunBinding, composioperrun/1), said here so a backend in
        *  front learns it from this answer, which an API-only server serves, not from the API document, which it refuses.
        *  `composio_max_tools`: the most actions one Composio save takes, so a backend never sends more than this server does.
-       *  `server_grant`: definition.tools takes a whole server as `mcp:<server>/*` (runnable.ts serverGrant, mcpPinOf). */
-      mcp_client: { transports: ["streamable-http"], auth: [...MCP_AUTH_TYPES], at_rest: "sealed", harnesses: [...harnessIds(env)], composio_per_run: true, composio_key_envs: [...COMPOSIO_KEY_ENVS], composio_max_tools: COMPOSIO_MAX_TOOLS, server_grant: true },
+       *  `server_grant`: definition.tools takes a whole server as `mcp:<server>/*` (runnable.ts serverGrant, mcpPinOf).
+       *  `server_grant_leaves_out_retyped`: that wildcard leaves out a tool the agent's harness would drop or retype, where
+       *  an earlier server refused the whole wildcard over it (runnable.ts harnessDrops). */
+      mcp_client: { transports: ["streamable-http"], auth: [...MCP_AUTH_TYPES], at_rest: "sealed", harnesses: [...harnessIds(env)], composio_per_run: true, composio_key_envs: [...COMPOSIO_KEY_ENVS], composio_max_tools: COMPOSIO_MAX_TOOLS, server_grant: true, server_grant_leaves_out_retyped: true },
       /** This server's learning switch (`--learning`): on, a run learns when its agent says `learning: true`; off, none does. */
       learning,
       /** POST /agents/{agent_id}/runs takes `learning: { settings? }`: the run learns for its agent with those loop numbers
@@ -3908,7 +3910,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // paneModelRevision): its model is checked, and priced under a cap, as the one its launch pins.
     const paneRevision = pane === undefined ? revision : paneModelRevision(revision, pane);
     const modelHarness = paneRevision !== revision && paneRevision.kind === "agentic" ? paneRevision.body.harness : undefined;
-    const blockers = await blockersOf(withCarried(envAtPlace(env, shape.place), carried), shape, settings.get(), { capped, boxes: boxOffers, computerReady: (setting) => computerReady(setting, { noFolder }), shellOf, noExec: await noExecNow(), offers, mcp: revision.kind === "agentic" ? pinnedTools : mcpTools, monid, decisionPrice: price, ...(modelHarness ? { modelHarness } : {}) });
+    const blockers = await blockersOf(withCarried(envAtPlace(env, shape.place), carried), shape, settings.get(), { capped, boxes: boxOffers, computerReady: (setting) => computerReady(setting, { noFolder }), shellOf, noExec: await noExecNow(), offers, mcp: revision.kind === "agentic" ? pinnedTools : mcpTools, ...(revision.kind === "agentic" ? { mcpUrl: (server: string) => (Object.hasOwn(pin, server) ? pin[server]!.url : undefined), mcpPinned: true } : {}), monid, decisionPrice: price, ...(modelHarness ? { modelHarness } : {}) });
     if (!blockers.length) return;
     // An agent refused for its model in a box while its harness runs on the login at the runner, on a model the login
     // runs: the words say so, and how to run it there (details.login_on_runner, the console's offer to move it). Its
@@ -3946,6 +3948,13 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  shell tools are refused there, runnerShellNow). */
   const fallbackPlace = async (kind: "agentic" | "workflow", tools: readonly unknown[]): Promise<Place> => defaultPlaceOf(kind, tools, boxOffers, toolOf, await runnerShellNow());
 
+  /** What a wildcard of `revision` leaves out besides (mcpPinOf's leaveOut): a tool whose input its harness would drop or
+   *  retype (runnable.ts harnessDrops), as its save's check leaves it out. None for a workflow, whose nodes bind none. */
+  const retypedBy = (revision: { readonly kind: string; readonly body: unknown }): Parameters<typeof mcpPinOf>[2] => {
+    if (revision.kind !== "agentic") return undefined;
+    const drops = harnessDrops(env, harnessOfBody(revision.body as { harness?: string }));
+    return (server, tool) => drops(server, tool).length > 0;
+  };
   /** What a save of `revision` pins of the MCP tools it grants (an agentic revision's: a workflow's nodes bind none): each
    *  granted server listed once, now, with its saved credential (McpServersOverStore.pinListing), as `tools` each server's
    *  listing in the harnesses' shape for the save's checks (blockersOf's `mcp`), and `pin` making the pin from them. A server
@@ -3953,7 +3962,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  there (an edit that grants nothing new from it, its instructions say); else the save is refused (422) in words naming
    *  it: nothing is saved, and saving again once it answers pins it. Each server is the one `workspace` (the revision's
    *  agent's, whoever asks) means by its name (metaOf). */
-  async function mcpListingOf(revision: NewRevision, previous: unknown, workspace: string | null): Promise<{ tools: (server: string) => ReturnType<typeof mcpTools>; pin: () => McpPin | undefined }> {
+  async function mcpListingOf(revision: NewRevision, previous: unknown, workspace: string | null): Promise<{ tools: (server: string) => ReturnType<typeof mcpTools>; url: (server: string) => string | undefined; pin: () => McpPin | undefined }> {
     const tools = revision.kind === "agentic" ? ((revision.body as { tools?: readonly string[] }).tools ?? []) : [];
     // Each MCP grant: one tool's (mcp:<server>/<tool>) or a server's wildcard (mcp:<server>/*), whose server is listed too.
     const granted = tools.filter((tool) => mcpServerOf(tool) !== undefined);
@@ -3984,16 +3993,20 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const bound = (server: string) => {
       const kept = carried.get(server);
       // A carried server's tools are checked as pinned, a meta tool marked at its URL then or now (as runnable does).
-      if (kept) return kept.tools.map((tool) => { const now = metaOf(server, workspace); const meta = metaToolOf(kept.url, tool.name) ?? (now ? metaToolOf(now.url, tool.name) : undefined); return meta ? { ...tool, grantable: false as const, reason: meta.reason } : tool; });
+      if (kept) return carriedTools(kept, metaOf(server, workspace)?.url);
       return listings.get(server)?.tools.map((tool) => ({ ...boundTool(tool), ...(tool.grantable === false ? { grantable: false as const, reason: tool.reason! } : {}) }));
     };
     return {
       // A workflow's grants are checked on the registry's listing, as before: its nodes bind no MCP tool, so the save refuses them.
       tools: revision.kind === "agentic" ? bound : mcpTools,
+      // The address each server's tools are judged at (a meta tool of its host): the pin's carried, else the listing's.
+      url: (server) => carried.get(server)?.url ?? listings.get(server)?.url,
       pin: () => {
         if (!granted.length) return undefined;
         try {
-          return mcpPinOf(granted, { server: (name) => { const kept = carried.get(name); if (kept) return kept; const listing = listings.get(name); return listing && { url: listing.url, tools: listing.tools.map(boundTool), prices: listing.prices, toolkit: listing.toolkit }; } });
+          // A wildcard leaves out a tool the revision's harness would drop or retype, as the save's check does (runnable.ts).
+          // A carried server's wildcard pins from its tools as the check read them: a meta tool of its host now is left out.
+          return mcpPinOf(granted, { server: (name) => { const kept = carried.get(name); if (kept) return { ...kept, tools: carriedTools(kept, metaOf(name, workspace)?.url) }; const listing = listings.get(name); return listing && { url: listing.url, tools: listing.tools.map(boundTool), prices: listing.prices, toolkit: listing.toolkit }; } }, retypedBy(revision));
         } catch (error) {
           throw invalid([{ field: "definition.tools", reason: "not_an_option", message: (error as Error).message }]);
         }
@@ -4008,7 +4021,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   async function pinFirst(revision: Revision, agent: string): Promise<Revision> {
     if (((revision as { mcpPin?: unknown }).mcpPin ?? null) !== null) return revision;
     const workspace = (await store.agents.workspace(agent)) ?? null;
-    const pin = await pinFirstOf(revision, { saved: (server) => metaOf(server, workspace) !== undefined, pinListing: (server) => pinListingOf(server, stopping.signal, workspace), pinOnce: (id, made) => store.agents.pinOnce(id, made) });
+    const pin = await pinFirstOf(revision, { saved: (server) => metaOf(server, workspace) !== undefined, pinListing: (server) => pinListingOf(server, stopping.signal, workspace), pinOnce: (id, made) => store.agents.pinOnce(id, made), leaveOut: retypedBy(revision) });
     return pin ? ({ ...revision, mcpPin: pin } as unknown as Revision) : revision;
   }
 
@@ -4108,15 +4121,16 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const shape = named.place ? named : { ...named, place: await fallbackPlace(named.kind, named.tools ?? []), unnamed: true as const };
     const listing = await mcpListingOf(revision, previous?.mcpPin, workspace);
     const mcp = listing.tools;
+    const mcpUrl = listing.url;
     const { monid, warnings: usage = [] } = (await monidPinOf(revision, previous)) ?? {};
-    const blockers = await blockersOf(envAtPlace(env, shape.place), shape, settings.get(), { boxes: boxOffers, computerReady, shellOf, noExec: await noExecNow(), asker, offers, mcp, monid });
+    const blockers = await blockersOf(envAtPlace(env, shape.place), shape, settings.get(), { boxes: boxOffers, computerReady, shellOf, noExec: await noExecNow(), asker, offers, mcp, mcpUrl, monid });
     // An agent's default cap caps each run started without one of its own, and a web tool resolves by the cap: what a cap
     // alone keeps from running under the definition's own picks, whatever this host's settings, would keep every such run
     // from running, so the save is refused, not each run (claude-agent's or codex's own search, picked, under a cap).
     if ((body.maxCostUsd ?? 0) > 0) {
       const key = (b: Blocker) => `${b.field}\n${b.message}`;
-      const plain = new Set((await blockersOf(env, shape, {}, { boxes: boxOffers, computerReady, shellOf, noExec: await noExecNow(), asker, offers, mcp, monid })).map(key));
-      const capped = await blockersOf(env, shape, {}, { capped: true, capUsd: body.maxCostUsd, boxes: boxOffers, computerReady, shellOf, noExec: await noExecNow(), asker, offers, mcp, monid, decisionPrice });
+      const plain = new Set((await blockersOf(env, shape, {}, { boxes: boxOffers, computerReady, shellOf, noExec: await noExecNow(), asker, offers, mcp, mcpUrl, monid })).map(key));
+      const capped = await blockersOf(env, shape, {}, { capped: true, capUsd: body.maxCostUsd, boxes: boxOffers, computerReady, shellOf, noExec: await noExecNow(), asker, offers, mcp, mcpUrl, monid, decisionPrice });
       // A model with no price (`unpriced`) is a setting this host fixes (AGENT_MODEL_PRICE): a warning, as it is; the
       // agent saves and updates, and only a run under the cap is refused (409). So is a cap below what the model needs for
       // one more step and an answer (`short`): the agent saves, and its runs wrap up at their first tool call. A tool's

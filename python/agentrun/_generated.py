@@ -11091,6 +11091,7 @@ class FeaturesMcpClient(_FeaturesMcpClientRequired, total=False):
     composio_key_envs: list[str]
     composio_max_tools: int
     server_grant: bool
+    server_grant_leaves_out_retyped: bool
 
 
 class _FeaturesWebhooksRequired(TypedDict):
