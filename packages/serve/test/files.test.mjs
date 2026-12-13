@@ -80,3 +80,13 @@ test("a run file whose extension names an object's own property (.constructor, .
     assert.equal(await res.text(), `bytes of ${name}`);
   }
 });
+
+test("a download's name keeps no control or format character, a bidi override among them, and no lone surrogate", async () => {
+  const { attachment } = await import("../dist/file-types.js");
+  // "invoice<RLO>fdp.exe" would show as "invoiceexe.pdf" in a download dialog that decodes filename*.
+  assert.equal(attachment("invoice‮fdp.exe"), "attachment; filename=\"invoice_fdp.exe\"; filename*=UTF-8''invoice_fdp.exe");
+  for (const mark of ["\u0007", "‎", "‏", "‪", "‫", "‬", "‭", "⁦", "⁧", "⁨", "⁩", "\ud800", "\udc00"]) {
+    assert.equal(attachment(`a${mark}b.txt`), "attachment; filename=\"a_b.txt\"; filename*=UTF-8''a_b.txt", `U+${mark.charCodeAt(0).toString(16)}`);
+  }
+  assert.equal(attachment("résumé.txt"), "attachment; filename=\"r_sum_.txt\"; filename*=UTF-8''r%C3%A9sum%C3%A9.txt", "a letter past ASCII is kept");
+});
