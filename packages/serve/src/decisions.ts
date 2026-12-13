@@ -231,7 +231,9 @@ export function jevWebWhy(env: NodeJS.ProcessEnv, tool: "web_search" | "web_fetc
   if (tool === "browser") {
     return guards ? `Each browser read or snapshot can send its URL and up to four windows of 16,000 characters each (64,000 total) of redacted content to TypeSafe for Jev (${JEV_MODEL}) at the operator's expense. The same check applies to text and JSON results from run scripts only in gate mode.` : undefined;
   }
-  const guard = `Jev (${JEV_MODEL}) checks the URL and first 16,000 characters of each page read with TypeSafe at the operator's expense`;
+  const guard = status.mode === "gate"
+    ? `Jev (${JEV_MODEL}) checks the URL, title and returned text and links or selected chunks in windows of up to 16,000 characters with TypeSafe at the operator's expense`
+    : `Jev (${JEV_MODEL}) checks the URL and first 16,000 characters of each page read with TypeSafe at the operator's expense`;
   const plain = guards ? guard : "a fetch without an objective sends TypeSafe nothing";
   if (route === "typesafe") {
     return tool === "web_search"
