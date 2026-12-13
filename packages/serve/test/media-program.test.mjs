@@ -188,6 +188,22 @@ test("the bounds apply to a replayed prefix, new calls and returned JSON", async
   await assert.rejects(runMediaProgram({ code: 'let a = []; for(let i=0; i<40; i++) a = [a]; return a;' }, [], signal), /nesting limit/);
 });
 
+test("a script host that disappears after admission has a specific error without the launcher path", async () => {
+  const previous = process.env[SCRIPT_JAIL_PATH_ENV];
+  process.env[SCRIPT_JAIL_PATH_ENV] = join(dir, "absent-launcher");
+  try {
+    for (const language of ["javascript", "python"]) {
+      await assert.rejects(runMediaProgram({ code: "return 1", language }, [], signal), error => {
+        assert.equal(error.reason.kind, "jail");
+        assert.doesNotMatch(error.message, /absent-launcher/);
+        return true;
+      });
+    }
+  } finally {
+    process.env[SCRIPT_JAIL_PATH_ENV] = previous;
+  }
+});
+
 test("cancellation, invalid language, exhausted time and unavailable jail fail closed", async () => {
   const program = { code: "return await media.list()" };
   await assert.rejects(runMediaProgram(program, [], AbortSignal.abort(Error("cancelled"))), /cancelled/);

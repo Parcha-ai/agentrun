@@ -9,6 +9,7 @@ import { Compile } from "typebox/compile";
 import { canonicalArgs } from "../approval-card.js";
 import { runPython } from "./codemode-python.js";
 import { runScript } from "./meta-tools.js";
+import { MediaProblem } from "./media-failure.js";
 import { scriptJailOf, type ScriptLanguage } from "./script-jail.js";
 
 export const MEDIA_BINDING_VERSION = 1;
@@ -63,7 +64,7 @@ const calls = {
     outputSchema: object({ files: Type.Array(asset), data: Type.Unsafe<JsonValue>({}) }),
   },
   save: {
-    description: "Save an asset at a relative path in the run.",
+    description: "Save an asset to a new filename or a path under media/, such as media/clips/output.mp4.",
     inputSchema: object({ file: asset, path }),
     outputSchema: object({ run_id: word, path, mime: word, bytes }),
   },
@@ -185,7 +186,7 @@ export async function runMediaProgram(program: MediaProgram, records: readonly M
   if (language !== "javascript" && language !== "python") throw new Error("Unsupported media program language.");
   if (!Number.isSafeInteger(ms) || ms < 1) throw new Error("Media program time exhausted.");
   if (records.length > MEDIA_MAX_CALLS) throw new Error("Media program exceeds the call limit.");
-  if (scriptJailOf().mode !== "required") throw new Error("Media programs require the script jail.");
+  if (scriptJailOf().mode !== "required") throw new MediaProblem({ kind: "jail" });
   const budget = Math.min(PASS_MS, ms);
   const options = { binding, ms: budget, until: Date.now() + budget };
   let index = 0;
@@ -218,6 +219,7 @@ export async function runMediaProgram(program: MediaProgram, records: readonly M
       : await runScript(javascript(code), tools, nested, signal, options);
     signal.throwIfAborted();
     // Script output, traceback and child diagnostics may include caller data. Do not send them to the journal.
+    if (answer.jailUnavailable) throw new MediaProblem({ kind: "jail" });
     if (answer.isError) throw new Error("Media program failed. Check the script, sequential awaits and runner availability.");
     if (index !== records.length) throw new Error("Media replay mismatch. The script ended before the recorded calls.");
     const value = answer.structured ?? null;
