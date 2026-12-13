@@ -7,7 +7,7 @@ import { agentlessCall } from "../in-process.js";
 import { RUN_LEARNING_NEEDS_CAP, RUN_LEARNING_OFF, triggerLearningIssue } from "../learning-setting.js";
 import { type LearningMode, RUN_LEARNING_USE } from "../learning.js";
 import { capOfBody } from "../run-limits.js";
-import { type StartDeps, type StartedRun, startInline, type StartOptions } from "../runs-over-store.js";
+import { idempotencyMismatch as mismatch, type StartDeps, type StartedRun, startInline, type StartOptions } from "../runs-over-store.js";
 import { stepMarks, stepNow } from "../step-marks.js";
 import type { runOfOrigin } from "../store-reads/runs.js";
 import { type ViewDeps, viewOverStore } from "../store-view.js";
@@ -32,7 +32,6 @@ interface RunCreateDeps<Handed> {
   readonly targets: Pick<TriggerTargets, "start">;
   needRunnableAgent(id: string): Promise<AgentEntry>;
   startRunOf(entry: AgentEntry, body: Json, options?: StartOptions): Promise<StartedRun>;
-  mismatch(): ApiError;
   readonly store: Store;
   readonly agents: {
     request<T>(read: () => Promise<T>): Promise<T>;
@@ -62,7 +61,7 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
   store, agents, harnesses, log, bodyOf, handedBy, handedLaunchSecrets, startSeal, carriedOf,
   runBodyIssues, saveable, idempotent, refuseTakenRunId, startDepsFor, fetchGroupStart, scopeOf,
   linkOrigin, viewDepsFor, withFileWarning, inputAsSent,
-  learning, needRunnableAgent, triggers, targets, startRunOf, mismatch,
+  learning, needRunnableAgent, triggers, targets, startRunOf,
 }: RunCreateDeps<Handed>) {
   function checkFingerprint(first: RecoveredRun, origin: RunOrigin) {
     if (first.existing?.fingerprint !== origin.fingerprint) throw mismatch();

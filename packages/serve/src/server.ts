@@ -51,7 +51,7 @@ import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, RUN_KEYS
 import { holdBrowserNoPerson } from "./browser-no-person.js";
 import { budgetProviders, TOOL_PROVIDERS } from "./prices.js";
 import { composioOutsideNamespaceServers, holdApiOnlyMcpOrigins, offApiOnlyMcpOrigins, offApiOnlyMcpServers } from "./mcp-api-only-origins.js";
-import { keysOwed, keysOwedRefusal, runKeysTriggerSkipped, withCarried } from "./run-keys.js";
+import { keysOwed, keysOwedRefusal, withCarried } from "./run-keys.js";
 import { runLaunchSecrets } from "./routes/run-launch-secrets.js";
 import { carriedFields } from "./answer-json.js";
 import { dirname, join, resolve } from "node:path";
@@ -65,7 +65,7 @@ import { homedir, hostname, tmpdir } from "node:os";
 import type { Revision } from "./agent-rows.js";
 import { pinFirst as pinFirstOf } from "./mcp-pin-first.js";
 import { uuidv7 } from "./ids.js";
-import { type AgentEntry, type AgentLearningView, type InTurn, agentRevision, agentRevisions, agentView, commitAgent, createAgent, definitionOf, editOn, etagOf, getAgent, listAgents, makeRevision, ownedElsewhere, pastVersion, refuseExternal, revisionView, type SaveCheck, type SavePrepare, type SaveStamp, setAgentArchived, setCurrentRevision } from "./agents-store.js";
+import { type AgentEntry, type AgentLearningView, type InTurn, agentRevision, agentView, commitAgent, createAgent, etagOf, getAgent, listAgents, makeRevision, ownedElsewhere, type SaveCheck, type SavePrepare, type SaveStamp, setAgentArchived } from "./agents-store.js";
 import { WORKFLOW_ADAPTERS } from "./runner/workflow-adapters.js";
 import type { ListedModels, PricedModels } from "@parcha/agentrun-decisions";
 import { DECISION_ADAPTER, type DecisionOffer, decisionsOf, FAUX_JEV_ENV, FAUX_OPENROUTER_ENV, FAUX_PARALLEL_ENV, fauxFetch } from "./decisions.js";
@@ -100,7 +100,7 @@ import type { ImportAnswer, ImportTask } from "./import-worker.js";
 import { answerStoreCall, type StoreCall } from "./import-proxy.js";
 import { inLearningQueue, SAID_MAX, secretsShown, type LearningMode, learningOf, learnsOf, RUN_LEARNING_USE, seedOf } from "./learning.js";
 import type { ReplayAsk } from "./runner/promotion.js";
-import { changeWorkflow, correctionsView, correctionsWrite, pendingCount, sendText, statusesOf, textBody } from "./learning-routes.js";
+import { pendingCount, statusesOf } from "./learning-routes.js";
 import type { DraftDecisions } from "./learn/workflow-draft.js";
 import { purgedRun } from "./purged-workflow.js";
 import { removeWorkflowTemp } from "./runner/workflow-temp.js";
@@ -134,7 +134,6 @@ import { stepMarks, stepNow } from "./step-marks.js";
 import { type RunMoment, type State, type Status } from "./run-view.js";
 import { learningWriteRoutes } from "./routes/learning-writes.js";
 import { agentWriteRoutes } from "./routes/agent-writes.js";
-import { cursorOf, limitOf, nextCursor } from "./routes/pagination.js";
 import { fileRoutes } from "./routes/files.js";
 import { agentReadRoutes } from "./routes/agents.js";
 import { learningReadRoutes } from "./routes/learning-reads.js";
@@ -150,7 +149,7 @@ import { uploadRoutes } from "./routes/uploads.js";
 import { usageRoute } from "./routes/usage.js";
 import { harnessBehind, keepPresence, messageFieldsKnown, offersRunnersRun, type Presence, refusedEnd, refuseRunToolDeniesWhileEarlierRunner, runnersRefused, runToolDeniesKnown } from "./runner/presence.js";
 import { openRoundsOf } from "./learning-rounds.js";
-import { approve, archiveRun, cancel, idempotencyMismatch, message, MESSAGE_MODES, type MessageMode, modeNotExpected, modeOf, takesAs, prepareLaunch, raiseBudgets, raiseCap, runExists, type StartDeps, type StartedRun, type StartOptions, startRun } from "./runs-over-store.js";
+import { approve, archiveRun, cancel, message, MESSAGE_MODES, type MessageMode, modeNotExpected, modeOf, takesAs, prepareLaunch, raiseBudgets, raiseCap, runExists, type StartDeps, type StartedRun, type StartOptions, startRun } from "./runs-over-store.js";
 import { capOfBody, ceilingIssues, type KnownProviders, limitsBody, limitsIssues } from "./run-limits.js";
 import { warnSchemaUnread } from "./store-schema-warning.js";
 import { factsOverStore, lookingBackEnd, momentOverStore, summaryOverStore, timelineOverStore, type ViewDeps, viewOverStore, withheldOverStore } from "./store-view.js";
@@ -172,7 +171,7 @@ import { listRollouts, runRollouts } from "./rollouts.js";
 import { runCutValues } from "./run-cut.js";
 import { type HeldRefusal, readLaunchBody } from "./run-launch.js";
 import { runRevision, runTools } from "./default-tools.js";
-import { noServerKeyFor, serverKeyMissing } from "./run-model-key.js";
+import { serverKeyMissing } from "./run-model-key.js";
 import { exportReadsOverStore } from "./run-export-store.js";
 import { runGraphView, type RunReadsDeps } from "./run-reads-over-store.js";
 import { type CutScrub, ExportFailed, restoreIdsOf, runExport } from "./run-export.js";
@@ -192,8 +191,8 @@ import { agentDeleting, answerOf, clientGone, logged, purgedAgent } from "./agen
 import { captureFault, routeTag } from "./sentry.js";
 import { keepGrade } from "./runner/feedback-round.js";
 import { gradeRow } from "./runner/audit.js";
-import { auditsOffWords, auditWriterOf, isShadowRun, readAudits, servingLinesOf, shadowRunId } from "./learn/audit.js";
-import { auditLoopOf, COMPILE_AFTER_MAX, holdsReservedKey, RESERVED_SEGMENT, runLearningIssues } from "./learning-setting.js";
+import { isShadowRun, readAudits, shadowRunId } from "./learn/audit.js";
+import { holdsReservedKey, RESERVED_SEGMENT, runLearningIssues } from "./learning-setting.js";
 import { askedLearningOf, forgetRunLearning, learningOfAgentNow } from "./agent-run-learning.js";
 import { FINAL_STATES, RUN_CHANGES_PAGE, type RunChange, type RunChangeCursor } from "./store/store.js";
 import { isStopCandidate } from "./store/run-life.js";
@@ -227,7 +226,7 @@ import { runnerName } from "./runner/runner.js";
 import { loggedReads } from "./wrapped.js";
 import { agentLoopOverStore } from "./store-reads/loop.js";
 import { printable } from "./learn/index.js";
-import { agentCostOverStore, runLearningEnd } from "./store-reads/learning.js";
+import { runLearningEnd } from "./store-reads/learning.js";
 import { RUN_PATHS } from "./learning-cost.js";
 import { keyOf, SEAL_KEY_ENV, TOOL_FIELDS } from "./tool-keys.js";
 import { toolKeysOverStore } from "./tool-keys-store.js";
@@ -269,14 +268,14 @@ import { SEALED_FIELD, SEALED_MASK } from "./trigger-composio.js";
 import { webhook } from "./trigger-webhook.js";
 import { SCHEME_NAMES } from "./trigger-signatures.js";
 import { permissionFrom } from "./tool-gate.js";
-import { mcpNameOf as mcpToolOf, mcpToolName } from "./tool-names.js";
+import { mcpNameOf as mcpToolOf } from "./tool-names.js";
 import { CATCHUP_WINDOW_S, FAILURES_TO_PAUSE, HISTORY_KEPT, MIN_EVERY_S, RELEASE_WORDS_MAX, SOURCE_KINDS, TARGET_KINDS, type TriggerClock, Triggers } from "./triggers.js";
 import { LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_URL_ENV, type LaunchHook } from "./trigger-launch-hook.js";
 import { emailHookTools } from "./email-hook.js";
 import { PAYLOAD_KEPT_BYTES } from "./trigger-adapter.js";
-import { NOT_GRANTED, checkWorkflowPackage, choiceUnrunnable, COMPOSIO_TRIGGER_FIX, composioTriggerSkipped, feedTriggerEmpty, githubTriggerUnconnected, githubTriggerWords, type Package, packageDetail, packageModel, packageTiers, pickComputer, readPackages, notSetUpYet, type ShellHere, TEMPLATES_DIR, TemplateRegistry, type TemplatesDeps } from "./templates.js";
+import { checkWorkflowPackage, choiceUnrunnable, type Package, packageModel, packageTiers, pickComputer, readPackages, type ShellHere, TEMPLATES_DIR, TemplateRegistry, type TemplatesDeps } from "./templates.js";
 import { templatePreparation } from "./template-prepare.js";
-import { applyImported, deleteTemplate, dropRemovedUploads, importTemplate, loadImported, type TemplateImportDeps, UPLOAD_PREFIX } from "./template-import.js";
+import { applyImported, deleteTemplate, dropRemovedUploads, importTemplate, loadImported, type TemplateImportDeps } from "./template-import.js";
 import { Marketplace, marketplaceUrlOf } from "./marketplace.js";
 import { GITHUB_HOSTS, IMPORT_LIMITS } from "./template-source.js";
 import { inputIssuesOf, runRevisionSelector, workflowInputIssues } from "./routes/run-input.js";
@@ -4088,7 +4087,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     return { status: (v?.status as Status) ?? "queued", state: (v?.state as State) ?? "idle" };
   };
 
-  const mismatch = idempotencyMismatch;
   // ---- runs -----------------------------------------------------------------------------------------------------------
 
   /** Why a run of the agent's current revision started now with no overrides would be refused (409 agent_not_runnable),
@@ -4578,7 +4576,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       get triggerClock() { return options.triggerClock; },
     },
     hasLaunchHook: () => options.launchHook !== undefined,
-    runKeysTriggerSkipped, MAX_BODY,
+    MAX_BODY,
     // A webhook's secret may be its sender's to give (Stream's), never made here.
     givesSecret: (source) => Boolean(givenSecret(source)),
     resentSource: (was, id, given) => composioTriggers.resent(was, id, given),
@@ -4590,7 +4588,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     told: (error) => told(error), log, unpinnedWarnings, givenSecret, withSecretOf,
     onGitHubApp: (server, workspace) => metaOf(server, workspace)?.auth === "github_app",
     installationPermissions: () => githubConnect.installationPermissions(stopping.signal),
-    COMPOSIO_TRIGGER_FIX, composioTriggerSkipped, githubTriggerUnconnected, githubTriggerWords, feedTriggerEmpty, notSetUpYet,
   });
 
   /** A run create's issues told from the input this server checks (explain.ts): an agentic run's input schema in force
@@ -4641,7 +4638,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     store, agents, harnesses, log, bodyOf, handedBy, handedLaunchSecrets, startSeal, carriedOf,
     runBodyIssues, saveable, idempotent, refuseTakenRunId, startDepsFor, fetchGroupStart, scopeOf,
     linkOrigin, viewDepsFor, withFileWarning, inputAsSent,
-    learning, needRunnableAgent, triggers, targets, startRunOf, mismatch,
+    learning, needRunnableAgent, triggers, targets, startRunOf,
   });
 
   /** A run create's answer goes back to the caller who sent its body, and an Idempotency-Key replay of it only to a caller
@@ -4747,10 +4744,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   }
 
   const agentReads = agentReadRoutes({
-    store, list: agents.list, agentRevisions, revisionView, settings,
+    store, list: agents.list, settings,
     getEnv: () => env, getCaps: () => caps, needAgent, linkOrigin,
     agentExtra, metaSeen, shellOfRevision, runBlockersOf, send,
-    triggers, registry, definitionOf, metaPackaged,
+    triggers, registry, metaPackaged,
     packageNow: () => options.triggerClock?.now() ?? Date.now(),
   });
   async function getLearningLoop(res: ServerResponse, id: string) {
@@ -4774,10 +4771,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   }
 
   const learningReads = learningReadRoutes({
-    store, agentCostOverStore, COMPILE_AFTER_MAX, needAgent, needRunnableAgent, bodyOf,
+    store, needAgent, needRunnableAgent, bodyOf,
     agentWrite, learningShown, replayAskOf, send,
-    replayKeyRefusal: () => noServerKeyFor(env, "An owner's replay"),
-    getEnv: () => env, fallbackPlace, auditsOfAgent, auditLoopOf, auditsOffWords, auditWriterOf, servingLinesOf,
+    getEnv: () => env, fallbackPlace, auditsOfAgent,
     needRun,
     readRunLearning: (runId) => servedRunLearning({ serverSecrets, signIns, sealKey, statuses }, store, runId),
     readRunDiff: (runId) => servedRunDiff({ serverSecrets, signIns, sealKey }, store, data, runId),
@@ -4795,7 +4791,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     blockersOf: (env, shape, settings) => blockersOf(env, shape, settings, { offers, mcp: mcpTools }),
   });
   const agentWrites = agentWriteRoutes({
-    store, triggers, pastVersion, refuseExternal, setCurrentRevision, revisionOf: agents.revision,
+    store, triggers, revisionOf: agents.revision,
     restoreTriggers: () => Boolean(options.apiOnly && options.launchHook),
     needAgent, agentWrite, createAgentOf, reviseAgentOf, reconcileComputer, refuseHarness,
     bodyOf, linkOrigin, agentExtra, idempotent, send,
@@ -4810,7 +4806,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   });
   const learningWrites = learningWriteRoutes({
     store, lister, MAX_BODY, needAgent, learningShown, learningValues, agentWrite, learnedDraftToolsOf, send,
-    correctionsView, correctionsWrite, textBody, changeWorkflow, sendText,
     reset: (id) => resetLearning(learningResetHost, id),
   });
   const runCommands = runCommandRoutes({
@@ -4833,10 +4828,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   });
 
   const { needTemplate, planTemplate, listTemplates, listMarketplaceTemplates, getTemplate, getTemplateSample, importRoute, deleteRoute } = templateCatalogRoutes({
-    packageDetail, UPLOAD_PREFIX, uploadBody: (req) => bodyOf(req, TEMPLATE_UPLOAD_BODY),
+    uploadBody: (req) => bodyOf(req, TEMPLATE_UPLOAD_BODY),
     importPackage: (body, signal) => importTemplate(importDeps, body, signal),
     deletePackage: (id, sha) => deleteTemplate(importDeps, id, sha),
-    registry, marketplace, harnesses, editOn, computerHere, tiersHere, prepareApply,
+    registry, marketplace, harnesses, computerHere, tiersHere, prepareApply,
     hasMonidKey: () => Boolean(env[MONID_KEY_ENV]?.trim()), hasPublicUrl: () => Boolean(options.publicUrl),
     updateDefinition, editToolsUnnamed, becameAgentic, agentWorkspace: (id) => store.agents.workspace(id),
     saveWarnings, triggerUnavailable, twinsOf, unpinnedWarnings, linkOrigin, send,
@@ -4850,7 +4845,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     },
   });
   const usage = usageRoute({ store, ctx, agents });
-  const uploadFiles = uploadRoutes({ uploadsHere, bodyOf, idempotent, send, log, limitOf, cursorOf, nextCursor });
+  const uploadFiles = uploadRoutes({ uploadsHere, bodyOf, idempotent, send, log });
   const sourceRoutes = sourceSyncRoutes({
     sources, bodyOf, needAgent, agentWrite, agentExtra, linkOrigin, send,
     reconcileProjectCheckpoints: (id) => reconcileProjectCheckpoints(store, id),
