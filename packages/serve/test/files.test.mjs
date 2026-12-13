@@ -15,11 +15,12 @@ test("the files a run wrote are listed and served raw; dot segments, .. and syml
   await writeFile(join(work, "page.html"), "<script>alert(1)</script>");
   await mkdir(join(work, "sub"));
   await writeFile(join(work, "sub", "a b.txt"), "spaced");
+  await writeFile(join(work, "résumé final.txt"), "named");
   await writeFile(join(data, "outside.txt"), "secret");
   await symlink(join(data, "outside.txt"), join(work, "link.txt"));
   const list = await api("GET", `/runs/${run_id}/files`);
   assert.equal(list.status, 200);
-  assert.deepEqual(list.body.files.map((f) => f.path), ["inputs/message.md", "page.html", "report.md", "sub/a b.txt"], "the run's message, and no dotfile, no .agents/skills, no symlink");
+  assert.deepEqual(list.body.files.map((f) => f.path), ["inputs/message.md", "page.html", "report.md", "résumé final.txt", "sub/a b.txt"], "the run's message, and no dotfile, no .agents/skills, no symlink");
   assert.deepEqual([list.body.complete, list.body.truncated], [true, false]);
   const report = await fetch(`${baseUrl}/runs/${run_id}/files/report.md`, { headers: { authorization: `Bearer ${token}` } });
   assert.equal(await report.text(), "# Report\n\nThe answer is 42.\n");
@@ -34,7 +35,10 @@ test("the files a run wrote are listed and served raw; dot segments, .. and syml
   assert.equal(page.headers.get("content-disposition"), null, "inline, not a download");
   assert.equal(page.headers.get("content-type"), "text/html; charset=utf-8");
   const spaced = await fetch(`${baseUrl}/runs/${run_id}/files/sub/a%20b.txt?download=1`, { headers: { authorization: `Bearer ${token}` } });
-  assert.deepEqual([await spaced.text(), spaced.headers.get("content-disposition")], ["spaced", 'attachment; filename="a_b.txt"']);
+  assert.deepEqual([await spaced.text(), spaced.headers.get("content-disposition")], ["spaced", "attachment; filename=\"a b.txt\"; filename*=UTF-8''a%20b.txt"]);
+  // A name past ASCII: an ASCII stand-in for old clients, and the name itself as filename* (RFC 6266).
+  const named = await fetch(`${baseUrl}/runs/${run_id}/files/r%C3%A9sum%C3%A9%20final.txt?download=1`, { headers: { authorization: `Bearer ${token}` } });
+  assert.deepEqual([await named.text(), named.headers.get("content-disposition")], ["named", "attachment; filename=\"r_sum_ final.txt\"; filename*=UTF-8''r%C3%A9sum%C3%A9%20final.txt"]);
   const { request } = await import("node:http");
   // Sent as written: fetch would fold `..` and `%2E%2E` segments before they reach the server.
   const code = (path) =>
@@ -72,7 +76,7 @@ test("a run file whose extension names an object's own property (.constructor, .
     const res = await fetch(`${baseUrl}/runs/${run_id}/files/${name}`, { headers: { authorization: `Bearer ${token}` } });
     assert.equal(res.status, 200, `${name}: ${res.status}`);
     assert.equal(res.headers.get("content-type"), "application/octet-stream", name);
-    assert.equal(res.headers.get("content-disposition"), `attachment; filename="${name}"`, "a download, as any type not shown inline");
+    assert.equal(res.headers.get("content-disposition"), `attachment; filename="${name}"; filename*=UTF-8''${name}`, "a download, as any type not shown inline");
     assert.equal(await res.text(), `bytes of ${name}`);
   }
 });
