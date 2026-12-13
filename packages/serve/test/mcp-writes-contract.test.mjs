@@ -37,7 +37,7 @@ function context(t) {
     clean(log.text() + messages.join("\n"));
   });
   return async function setup({ scoped = false } = {}) {
-    const apiKey = "fake-write-" + randomBytes(12).toString("hex");
+    const apiKey = randomBytes(24).toString("hex");
     const service = await startFakeComposio({ apiKey, toolkits: { hackernews: { no_auth: true, tools } } });
     const plain = await startFakeMcp();
     t.after(() => Promise.all([service.close(), plain.close()]));
