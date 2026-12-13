@@ -9,7 +9,7 @@ import { FAL_LENGTH_RULES } from "../dist/fal-length-rule.js";
 import { prepareLaunch } from "../dist/runs-over-store.js";
 import { launchBody, readLaunchBody } from "../dist/run-launch.js";
 import { sealRunLaunch } from "../dist/store/index.js";
-import { mediaRunnersReady } from "../dist/runner/presence.js";
+import { keepPresence, mediaRunnersReady } from "../dist/runner/presence.js";
 import { createMediaLoop } from "../dist/runner/media-loop.js";
 import { journalEntries } from "../dist/runner/journal-reader.js";
 import { heldRedactor, keepText } from "../dist/runner/redact.js";
@@ -206,10 +206,40 @@ test("the VM budget survives a lost claim and a paid wait does not consume anoth
 });
 
 
+test("a transient readiness write recovers on renewal and closing removes the marker", async t => {
+  const { store } = await storeOn(t);
+  const { settings, runners } = store;
+  let attempts = 0;
+  const published = Promise.withResolvers();
+  const writes = {
+    ...settings,
+    async put(key, value) {
+      if (++attempts === 1) throw new Error("store restarting");
+      await settings.put(key, value);
+      published.resolve(key);
+    },
+  };
+  const presence = keepPresence(runners, "worker", null, { settings: writes, renewMs: 50 });
+  try {
+    const key = await Promise.race([published.promise, new Promise((_, reject) => {
+      setTimeout(() => reject(new Error("marker not published")), 20_000).unref();
+    })]);
+    assert.equal(await mediaRunnersReady(runners, settings), true);
+    await presence.close();
+    assert.equal(await settings.get(key), undefined);
+  } finally {
+    await presence.close();
+  }
+});
+
 test("a media start requires a live runner and matching builds across the pool", async () => {
-  const ready = (...rows) => mediaRunnersReady({ live: async () => rows }, "current");
-  const current = { version: "current", refused: null };
+  const settings = { all: async ({ prefix }) => [{ key: prefix + "process", value: "first" }] };
+  const ready = (...rows) => mediaRunnersReady({ live: async () => rows }, settings, "current");
+  const current = { version: "current", refused: null, runner: "first", incarnation: "process" };
   assert.equal(await ready(current), true);
+  assert.equal(await ready({ ...current, incarnation: "replacement" }), false);
+  assert.equal(await ready(current, { ...current, runner: "other" }), false);
+  assert.equal(await ready(current, { ...current, runner: "other", refused: "offline" }), true);
   assert.equal(await ready(), false);
   assert.equal(await ready({ ...current, refused: "busy" }), false);
   assert.equal(await ready(current, { ...current, version: "earlier" }), false);
@@ -294,6 +324,21 @@ async function durable(t, maxCostUsd = 1, { charge = 0.125, lose = false, refuse
     row: () => store.runs.get(id), entries: () => journalEntries(store.readJournal(id), BACKGROUND_CONTEXT) };
 }
 
+test("a runner losing script support after admission explains the failure without sending a job", async (t) => {
+  const f = await durable(t);
+  const previous = process.env[SCRIPT_JAIL_ENV];
+  try {
+    delete process.env[SCRIPT_JAIL_ENV];
+    const result = await f.start();
+    assert.equal(result.state, "failed");
+    assert.match(result.error.message, /script jail/);
+    assert.equal(result.error.cause, "setup");
+    assert.equal(f.steps.length, 0);
+  } finally {
+    process.env[SCRIPT_JAIL_ENV] = previous;
+  }
+});
+
 test("losing a claim before parked release preserves its wake, receipt and cumulative cost", async (t) => {
   const f = await durable(t);
   const first = await f.start();
@@ -313,7 +358,10 @@ test("losing a claim before parked release preserves its wake, receipt and cumul
 test("a new claim cannot spend past the first job's remaining budget", async (t) => {
   const f = await durable(t, 0.15);
   await f.release(await f.start());
-  assert.equal((await f.start()).state, "failed");
+  const result = await f.start();
+  assert.equal(result.state, "failed");
+  assert.equal(result.error.cause, "limit");
+  assert.match(result.error.message, /\$0\.125 hold and has \$0\.025 available/);
   assert.equal(f.steps.length, 1);
   assert.equal((await f.row()).costUsd, 0.125);
 });

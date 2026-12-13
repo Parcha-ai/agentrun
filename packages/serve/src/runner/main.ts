@@ -380,7 +380,7 @@ export async function startRunnerProcess(options: RunnerProcessOptions): Promise
     // The presence first, then the relay says where it answers on the presence's row.
     // Its row says this build's version and the most runs it holds (its loops), for the server's capacity read.
     const incarnation = randomUUID();
-    presence = keepPresence(store.runners, name, null, { warn, incarnation, slots: options.loops ?? RUNNER_LOOPS });
+    presence = keepPresence(store.runners, name, null, { warn, incarnation, slots: options.loops ?? RUNNER_LOOPS, settings: store.settings, env });
     // Its relay (dial-relay.ts), where its environment names the server's public address: a machine that dials the
     // server lands in this runner's hub, through the server. Its log lines are the runner's warnings.
     relay = await startRunnerRelay({ store, sealKey: seal.key, runner: name, presence, env, log: warn });

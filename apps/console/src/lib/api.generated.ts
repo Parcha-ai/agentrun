@@ -731,6 +731,7 @@ export interface components {
     tool_quotas?: boolean;
     run_tool_denies?: boolean;
     tool_quota_check?: boolean;
+    operator_system?: boolean;
     media_program?: boolean;
     caller_run_id?: boolean;
     run_learning?: boolean;
@@ -1405,6 +1406,7 @@ export interface components {
     effort?: components["Effort"];
     max_cost_usd?: number;
     quote_id?: string;
+    operator_system?: string;
     media_program?: {
       version: 1;
       language: "javascript" | "python";
@@ -1483,6 +1485,7 @@ export interface components {
     effort?: components["Effort"];
     max_cost_usd?: number;
     quote_id?: string;
+    operator_system?: string;
     media_program?: {
       version: 1;
       language: "javascript" | "python";
@@ -1541,7 +1544,7 @@ export interface components {
     };
     limit?: "usd" | "requests";
   };
-  RunErrorCode: "run_failed" | "moderated" | "agent_not_runnable" | "needs_connection" | "needs_reconnect" | "connection_revoked" | "output_invalid" | "spend_cap_reached" | "wall_clock_timeout" | "input_expired" | "internal" | "computer_unavailable" | "runner_refused" | "harness_not_allowed" | "code_nodes_off" | "code_node_failed";
+  RunErrorCode: "run_failed" | "moderated" | "agent_not_runnable" | "needs_connection" | "needs_reconnect" | "connection_revoked" | "output_invalid" | "spend_cap_reached" | "wall_clock_timeout" | "input_expired" | "internal" | "computer_unavailable" | "runner_refused" | "harness_not_allowed" | "code_nodes_off" | "code_node_failed" | "media_failed";
   RunFile: {
     path: string;
     size_bytes: number;

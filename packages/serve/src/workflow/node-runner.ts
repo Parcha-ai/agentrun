@@ -57,6 +57,7 @@ export type NodeRecord = Pick<RecordContract, "contracts" | "checks"> & {
 };
 
 export type NodeHost = {
+  readonly operatorSystem?: string | undefined;
   /** The agent a node's conversation runs with: its model, thinking level, working directory and the host's own
    *  extensions and tools. The runner adds its extension and `submit` where the host did not place them. The node's
    *  own thinking level outranks the host's; when neither names one, the node thinks at medium (never at the level its
@@ -205,7 +206,7 @@ export function nodeRunner(host: NodeHost, options: { name?: string } = {}): {
         const label = record.label ?? `the ${node.label} record`;
         const offered = (listed<ToolRegistration>(agent.tools) ? agent.tools : listed<Extension>(agent.extensions) ? agent.extensions.flatMap((selected) => selected.tools ?? []) : [])
           .map((offer) => offer.name).filter((name) => name !== SUBMIT_TOOL);
-        const system = [...node.system, host.stance?.(node, { tools: offered })].filter(Boolean).join("\n\n");
+        const system = [host.operatorSystem, ...node.system, host.stance?.(node, { tools: offered })].filter(Boolean).join("\n\n");
         const input = inputOf(node.user);
         const reviewers: Reviewer[] = [
           ...(host.verify ? [(candidate: unknown, at: { round: boolean }) => host.verify!(candidate, node, at)] : []),

@@ -48,7 +48,7 @@ export const CODEMODE_CPU_SECONDS = Math.ceil(CODEMODE_MS / 1000) + 60;
 export const CODEMODE_LANGUAGES = ["javascript", "python"] as const;
 
 /** What a script's call answers. */
-export type ScriptAnswer = { text: string; isError?: boolean; images?: readonly ToolImage[]; structured?: JsonValue; refused?: true };
+export type ScriptAnswer = { text: string; isError?: boolean; images?: readonly ToolImage[]; structured?: JsonValue; refused?: true; jailUnavailable?: true };
 
 export type SearchDocument = { readonly name: string; readonly text: string };
 /** pi-durable's BM25 ranking (its tool_search's and code mode's searchTools') and the words it reads a text as (stop
@@ -354,7 +354,7 @@ export async function runScript(script: string, tools: readonly HostTool[], nest
     } catch (error) {
       if (signal.aborted) throw signal.reason ?? new Error(`${CODEMODE} was stopped`);
       if (timeLeft(ms, until) === 0) return { text: coldWords(ms), isError: true };
-      return { text: unjailedWords(CODEMODE, error instanceof Error ? error.message : String(error)), isError: true };
+      return { text: unjailedWords(CODEMODE, error instanceof Error ? error.message : String(error)), isError: true, jailUnavailable: true };
     }
   }
   const { start, rerun, kept } = await scriptStart(tools, nested).catch((error: unknown) => {

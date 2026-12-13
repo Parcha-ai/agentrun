@@ -988,6 +988,8 @@ test("a Render sandbox over dial, as serve builds it: the sandbox boots from its
 	const made = provider(render, { dial, daemonPath, timeouts: { pollMs: 1, listedStableMs: 0 } });
 	const created = await made.create({ image: BUILD, lifetimeMs: 600_000, network: "none" }, { requestId: "render-over-dial" });
 	assert.equal(created.ok, true, created.ok ? "" : `${created.error.code}: ${created.error.message}`);
+	// The size Render runs it at, read from its plan: what serve's meter prices its time by (compute-cost.ts pricedOf).
+	assert.deepEqual(created.value.resources, { cpus: 2, memoryMb: 4096 }, "the create answers the plan's size");
 	assert.equal(booted.dialed, true, "the sandbox's daemon is the server's: it dialed");
 	const connection = await made.connect(created.value);
 	assert.equal(connection.ok, true, connection.ok ? "" : `${connection.error.code}: ${connection.error.message}`);

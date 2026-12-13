@@ -959,6 +959,9 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
         // or its revision's own (the revision it runs, as its gate reads it: runRevision); one whose launch or revision
         // can't be read holds none.
         const heldLaunch = readLaunchBody((await store.runs.launch(error.runId).catch(() => undefined))?.body);
+        if (launch.operatorSystem && launch.operatorSystem !== heldLaunch?.operatorSystem) {
+          throw new ApiError("agent_not_runnable", "The live pane has different operator instructions. End it before starting a pane with this section.");
+        }
         const heldRevision = heldLaunch ? await store.agents.revision(live.revisionId).catch(() => undefined) : undefined;
         const missing = deniesNotHeld(launch.toolSettings, heldRevision ? (runRevision(heldRevision, heldLaunch).body as { toolSettings?: unknown }).toolSettings : undefined);
         if (missing.length) throw new ApiError("agent_not_runnable", paneDeniesRefusal(error.runId, missing));
@@ -1228,7 +1231,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     if (!ownModelKey || cap === undefined) {
       throw invalid([{ field: "media_program", reason: "not_allowed", message: "A media program requires a run key and a spending cap." }]);
     }
-    if (!await deps.mediaReady?.()) throw new ApiError("unavailable", "A media program requires live runners on this build.");
+    if (!await deps.mediaReady?.()) throw new ApiError("unavailable", "Media programs require live runners on this build with a working script jail.");
   }
   const limits = runLimitsOf(body.limits);
   // The run's tool quotas (tool-quotas.ts), checked with the body's fields (runBodyIssues): kept in its launch for its gate.
@@ -1374,6 +1377,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     // With no agent, refused in NO_AGENT's words whatever its model would say: its agent never starts (computer-held.ts).
     ...(hold ? { hold: agentless ? { ...hold, agent: false as const, refused: NO_AGENT, ...(agentless.cap ? { cap: agentless.cap } : {}) } : modelRefused ? { ...hold, refused: modelRefused } : hold } : {}),
     ...(toolQuotas ? { toolQuotas } : {}),
+    ...(typeof body.operator_system === "string" ? { operatorSystem: body.operator_system } : {}),
     ...(runSettings ? { toolSettings: runSettings } : {}),
     ...(pane ? { pane } : {}),
   };

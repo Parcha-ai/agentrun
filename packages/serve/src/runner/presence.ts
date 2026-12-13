@@ -13,7 +13,7 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { ApiError } from "../errors.js";
-import { RUNNER_STALE_MS, type RunnerRow, type Runners } from "../store/store.js";
+import { RUNNER_STALE_MS, type RunnerRow, type Runners, type Settings } from "../store/store.js";
 import { serveFile } from "../serve-file.js";
 
 /** How often a runner says again that it is there. */
@@ -65,7 +65,9 @@ export interface Presence {
  *  live; its relay's place is written on its own row only. A write that
  *  fails is tried again at the next renewal: it never stops the runner, and `warn` hears it once. `incarnation` is the
  *  runner process's one (runner/main.ts hands its relay the same), a new one by default. */
-export function keepPresence(runners: Runners, runner: string, refused: string | null, { renewMs = PRESENCE_RENEW_MS, warn = (_line: string) => {}, incarnation = randomUUID(), slots = null }: { renewMs?: number; warn?: (line: string) => void; incarnation?: string; slots?: number | null } = {}): Presence {
+export function keepPresence(runners: Runners, runner: string, refused: string | null, {
+  renewMs = PRESENCE_RENEW_MS, warn = (_line: string) => {}, incarnation = randomUUID(), slots = null, settings, env = process.env,
+}: { renewMs?: number; warn?: (line: string) => void; incarnation?: string; slots?: number | null; settings?: Settings | undefined; env?: NodeJS.ProcessEnv } = {}): Presence {
   let warned = false;
   const failed = (error: unknown) => {
     if (warned) return;
@@ -79,7 +81,9 @@ export function keepPresence(runners: Runners, runner: string, refused: string |
   // one Runners.renew, with the place it holds now) touches its own row only, or puts one where no other process of the
   // name is live (Runners.put unlessLiveMs): an older process overlapping a restart never takes the later one's row back,
   // nor clears its relay.
-  const again = () => runners.put(row(), { unlessLiveMs: RUNNER_STALE_MS });
+  const again = async () => {
+    if (await runners.put(row(), { unlessLiveMs: RUNNER_STALE_MS })) announce(true);
+  };
   // A refusal changed (refuse) and not yet on the row: a renewal only marks the row seen, so until a put of the row lands
   // each renewal is that put. A put that fails leaves it unsaid, for the next renewal.
   let unsaid = false;
@@ -91,8 +95,28 @@ export function keepPresence(runners: Runners, runner: string, refused: string |
   const renew = async () => {
     if (unsaid) return void (await sayRefusal());
     if (!(await runners.renew(runner, incarnation, at))) await again();
+    else announce(false);
   };
-  let writing: Promise<unknown> = runners.put(row()).catch(failed);
+  // The probe must never delay claims, the relay, or renewal of an ordinary runner.
+  const media = new AbortController();
+  let probe: Promise<boolean> | undefined;
+  let announcing: Promise<void> | undefined;
+  let published = false;
+  const announce = (replaced: boolean) => {
+    if (!settings || said !== null || media.signal.aborted || announcing || (published && !replaced)) return;
+    if (env.AGENTRUN_SCRIPT_JAIL?.trim() !== "required") return;
+    // Probe once per process. Retry a failed store write at the next renewal.
+    probe ??= checkMediaHost(env, media.signal).catch(() => {
+      if (!media.signal.aborted) warn("Media programs unavailable because the script jail could not start.");
+      return false;
+    });
+    published = false;
+    announcing = probe.then(async ready => {
+      if (ready && !media.signal.aborted) await announceMedia(runners, settings, runner, incarnation);
+      published = true;
+    }).catch(failed).finally(() => { announcing = undefined; });
+  };
+  let writing: Promise<unknown> = runners.put(row()).then(written => { if (written) announce(true); }).catch(failed);
   const timer = setInterval(() => {
     writing = writing.then(renew).catch(failed);
   }, renewMs);
@@ -123,11 +147,17 @@ export function keepPresence(runners: Runners, runner: string, refused: string |
       if (stopped) return;
       stopped = true;
       clearInterval(timer);
+      media.abort();
       await writing;
       await runners.remove(runner, incarnation).catch(() => undefined);
+      if (probe && settings) {
+        await announcing;
+        await settings.removeIf(MEDIA_PREFIX + incarnation, runner).catch(() => undefined);
+      }
     },
     stop() {
       stopped = true;
+      media.abort();
       clearInterval(timer);
     },
   };
@@ -265,11 +295,35 @@ export async function refuseRunToolDeniesWhileEarlierRunner(runners: Pick<Runner
   await refuseWhileEarlierRunner(runners, build, knowsRunToolDenies, "tool_settings", RUN_TOOL_DENIES_FLOOR, "it could claim this run and run the tools its start denies");
 }
 
-export async function mediaRunnersReady(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<boolean> {
-  // A pre-program runner would execute the ordinary input as a message. During the pilot
-  // require at least one working runner and the same build across the entire pool.
+// One private setting per process. A restart under the same runner name must prove readiness again.
+const MEDIA_PREFIX = "runner.media.v1.";
+
+async function checkMediaHost(env: NodeJS.ProcessEnv, signal: AbortSignal) {
+  const { scriptChild, scriptJailOf } = await import("./script-jail.js");
+  const jail = scriptJailOf(env);
+  if (jail.mode !== "required") return false;
+  // Wait for the host's ready message without submitting a script or touching a model.
+  const host = await scriptChild(jail.binary, "javascript", 10, signal);
+  host.kill("media readiness checked");
+  return true;
+}
+
+async function announceMedia(runners: Runners, settings: Settings, runner: string, incarnation: string) {
+  await settings.put(MEDIA_PREFIX + incarnation, runner);
+  // Reap markers left by crashes. Read markers first so a concurrent join cannot be
+  // mistaken for a dead process. Keep even stale rows until the store prunes them.
+  const marks = await settings.all({ prefix: MEDIA_PREFIX });
+  const known = new Set((await runners.list()).map(row => MEDIA_PREFIX + row.incarnation));
+  for (const mark of marks) {
+    if (!known.has(mark.key)) await settings.removeIf(mark.key, mark.value);
+  }
+}
+
+export async function mediaRunnersReady(runners: Pick<Runners, "live">, settings: Pick<Settings, "all">, build: string = RUNNER_VERSION): Promise<boolean> {
   const live = await runners.live(RUNNER_STALE_MS);
-  return live.some((row) => row.refused === null) && live.every((row) => row.version === build);
+  if (!live.some(row => row.refused === null) || live.some(row => row.version !== build)) return false;
+  const marks = new Map((await settings.all({ prefix: MEDIA_PREFIX })).map(row => [row.key, row.value]));
+  return live.every(row => row.refused !== null || marks.get(MEDIA_PREFIX + row.incarnation) === row.runner);
 }
 
 /** features.run_tool_denies (GET /capabilities) on a server of build `build`: true while every runner seen within
@@ -277,6 +331,20 @@ export async function mediaRunnersReady(runners: Pick<Runners, "live">, build: s
  *  rule: the runner that claims the run reads them, never the server. */
 export async function runToolDeniesKnown(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<boolean> {
   return (await runners.live(RUNNER_STALE_MS)).every((row) => knowsRunToolDenies(row.version, build));
+}
+
+export const OPERATOR_SYSTEM_FLOOR = "0.1.0-beta.735";
+
+export function knowsOperatorSystem(version: string | null, server: string = RUNNER_VERSION): boolean {
+  return knowsSince(OPERATOR_SYSTEM_FLOOR, version, server);
+}
+
+export async function refuseOperatorSystemWhileEarlierRunner(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<void> {
+  await refuseWhileEarlierRunner(runners, build, knowsOperatorSystem, "operator_system", OPERATOR_SYSTEM_FLOOR, "it could claim this run without applying the operator instructions");
+}
+
+export async function operatorSystemKnown(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<boolean> {
+  return (await runners.live(RUNNER_STALE_MS)).every((row) => knowsOperatorSystem(row.version, build));
 }
 
 /** knowsLearn's rule for any field's `floor`: a release of `floor` or later, or a canary that is the server's own build. */
