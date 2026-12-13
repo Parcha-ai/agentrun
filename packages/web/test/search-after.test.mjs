@@ -147,6 +147,23 @@ test("a provider whose every result is earlier than after answers none, so the c
   assert.deepEqual(answer.results.map((hit) => hit.url), ["https://new.example/1"]);
 });
 
+test("a provider's short answer goes with the results it was written from: dropped when the filter drops any, kept when it drops none", async () => {
+  const old = { url: "https://old.example/1", title: "", snippet: "", published: "2024-01-01" };
+  const fresh = { url: "https://new.example/1", title: "", snippet: "", published: "2026-12-12" };
+  const nativeWith = (results) => async (query) => ({ answer: { provider: "native", objective: query, queries: [query], results, text: "A summary citing what it found." } });
+  const parallelSend = async () => Response.json({ results: [{ url: "https://parallel.example/1", title: "P", publish_date: "2026-12-12", excerpts: ["e"] }], usage: [{ name: "sku_search", count: 1 }] });
+  const allOld = web.createWeb({ order: { search: ["native", "parallel"], fetch: [] }, native: nativeWith([old]), keys: { parallel: "parallel-after-canary" }, send: { parallel: parallelSend } });
+  const { answer, receipt } = await allOld.search({ objective: "news", after: "2026-12-11" });
+  assert.deepEqual(receipt.tries.map((one) => [one.provider, one.outcome]), [["native", "empty"], ["parallel", "ok"]], "a summary of only earlier results is no answer: the call goes on");
+  assert.equal(answer.provider, "parallel");
+  const someOld = web.createWeb({ order: { search: ["native"], fetch: [] }, native: nativeWith([old, fresh]) });
+  const { answer: partial } = await someOld.search({ objective: "news", after: "2026-12-11" });
+  assert.deepEqual([partial.results.map((hit) => hit.url), "text" in partial], [["https://new.example/1"], false], "a dropped result takes the summary with it");
+  const noneOld = web.createWeb({ order: { search: ["native"], fetch: [] }, native: nativeWith([fresh]) });
+  const { answer: whole } = await noneOld.search({ objective: "news", after: "2026-12-11" });
+  assert.equal(whole.text, "A summary citing what it found.", "nothing dropped: the summary stands");
+});
+
 test("an after searchArgs drops reaches no provider and leaves the answer as it was", async () => {
   const sent = [];
   const send = async (url, init) => (sent.push(JSON.parse(init.body)), Response.json({ results: [], usage: [{ name: "sku_search", count: 1 }] }));

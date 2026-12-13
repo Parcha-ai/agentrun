@@ -285,11 +285,14 @@ export function publishedDay(published: string | undefined): string | undefined 
 }
 
 /** `answer` kept to `after`, the one filter every provider's results pass: a result whose publish day is known and
- *  earlier is dropped, an undated one kept, and the answer says the date it kept to. No after, or an error: as it is. */
+ *  earlier is dropped, an undated one kept, and the answer says the date it kept to. The provider's short answer
+ *  (`text`) was written from every result it found, so it goes when any is dropped: an answer of earlier results alone
+ *  then holds nothing, and the call goes on. No after, or an error: as it is. */
 export function resultsAfter(answer: Search, after: string | undefined): Search {
   if (!after || "error" in answer) return answer;
-  const { provider, objective, queries, results, after: _asked, ...rest } = answer;
-  return { provider, objective, queries, after, results: results.filter((hit) => (publishedDay(hit.published) ?? after) >= after), ...rest };
+  const { provider, objective, queries, results, after: _asked, text, ...rest } = answer;
+  const kept = results.filter((hit) => (publishedDay(hit.published) ?? after) >= after);
+  return { provider, objective, queries, after, results: kept, ...(text !== undefined && kept.length === results.length ? { text } : {}), ...rest };
 }
 
 /** A backend a call of web_search asks: its name (its breaker's), and its one search, ended by `deadline`: the call's
