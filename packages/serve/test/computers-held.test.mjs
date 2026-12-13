@@ -1499,6 +1499,20 @@ test("a start without an image reports the image its claim prepared, including o
   assert.equal(routes.bodies.length, 1);
 });
 
+test("computers_list names the image each computer started from, as its start and its read do: a size's pinned snapshot, the image its claim prepared where none was asked, null where none is known", async () => {
+  const now = Date.parse("2026-12-13T12:00:00Z");
+  const runOf = (runId, computer) => ({ run_id: runId, status: "running", created_at: new Date(now - 60_000).toISOString(), labels: { "agentrun.mcp": "computer" }, computer: { kind: "sandbox", held: { state: "waiting", minutes: 10, agent: false }, ...computer } });
+  const runs = { sized: runOf("sized", { provider: "daytona", image: "daytona-medium" }), prepared: runOf("prepared", { provider: "modal" }), unknown: runOf("unknown", { provider: "modal" }) };
+  const reply = (body) => ({ status: 200, headers: {}, bytes: Buffer.from(JSON.stringify(body)), tooBig: false });
+  const call = async ({ method, path }) => reply(method === "GET" && path === "/runs" ? { runs: Object.values(runs), next_cursor: null } : runs[path.split("/").at(-1)]);
+  const walks = memoryWalks();
+  await keepStartedImage({ put: (key, value) => walks.putIfAbsent(key, value) }, "prepared", "im-prepared");
+  const deps = { providers: async () => [], ready: async () => ({ ok: true }), table: [], now: () => new Date(now), walks, runnerEnds: async () => ({}), intervals: async () => [] };
+  const listed = (await heldComputersRoute("listHeldComputers", call, deps, { query: new URLSearchParams() })).body.computers;
+  assert.deepEqual(listed.map((one) => [one.id, one.image]), [["sized", { ref: "daytona-medium", id: "daytona-medium" }], ["prepared", { ref: "im-prepared", id: "im-prepared" }], ["unknown", null]], JSON.stringify(listed));
+  for (const one of listed) assert.deepEqual(one.image, (await heldComputersRoute("getHeldComputer", call, deps, { id: one.id })).body.image, `${one.id}: the list and the read agree`);
+});
+
 test("needs.image as a spec: routed to a provider that builds one, its run's setting naming the spec and its walk label the spec's built name; the 202 and every read say {ref, id}, id null until the claim pins its build, then the pinned id; a bad spec or a spec for a desktop is a 422 by field, no run made", async () => {
   const spec = { from: "python:3.12-slim", build: ["pip install requests"], env: { APP_MODE: "eval" } };
   const routes = fakeRoutes({ script: { modal: [STARTING, UP] }, kind: "sandbox", ready: ["modal"], providers: async () => PROVIDERS, table: [] });
