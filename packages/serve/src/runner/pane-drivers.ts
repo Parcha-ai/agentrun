@@ -72,6 +72,8 @@ export type PaneCommon = {
   /** A private folder of this claim's (token files), removed with the claim's folder. */
   readonly dir: string;
   readonly hooks: ModelProxyHooks;
+  /** A request of the CLI's the session's model proxy refused before it was sent (PtyPaneCommon.refused). */
+  readonly refused?: (refusal: { readonly status: number; readonly message: string }) => void;
   readonly effort?: string;
   readonly live?: { readonly host: string; readonly bind: string };
   readonly hand: { put(handover: AttachHandover): Promise<boolean>; drop(): Promise<void> };

@@ -146,9 +146,10 @@ export function observerCommand(argv, env) {
 
 export async function runConnect(argv, env = process.env) {
   if (argv.length === 1 && ["--help", "-h"].includes(argv[0])) {
-    console.log("Usage: agentrun connect [--origin URL] [--workspace-id ID] [--select ID | --subscribe-project ID | --subscribe-harness claude|codex]\n" +
+    console.log("Usage: agentrun connect [--origin URL] [--workspace-id ID] [--select ID | --subscribe-project ID | --subscribe-harness claude|codex|pi|opencode|goose|cursor|antigravity|copilot]\n" +
       "Choose sessions interactively or subscribe to future sessions in a project or harness.\n" +
       "  --share-session-details also shares the selected sessions' conversation, tool arguments and results with this workspace.\n" +
+      "  --allow-remote-commands also allows this workspace to run remote replies and setup capture on selected harnesses.\n" +
       "  agentrun connect discover | status | disconnect\n" +
       "  agentrun connect daemon start | stop\n" +
       "  --state-dir DIR selects a private connection directory. --credential-file FILE supplies an origin-bound key.");
