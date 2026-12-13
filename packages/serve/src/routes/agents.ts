@@ -1,7 +1,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { agentPackage, type ExportInput } from "../agent-package.js";
 import type { Revision } from "../agent-rows.js";
-import { type AgentEntry, type AgentsStore, type agentRevisions, agentView, type definitionOf, etagOf, ownedElsewhere, type revisionView } from "../agents-store.js";
+import { type AgentEntry, type AgentsStore, agentRevisions, agentView, definitionOf, etagOf, ownedElsewhere, revisionView } from "../agents-store.js";
 import { ApiError, type InputIssue } from "../errors.js";
 import type { McpPin } from "../mcp-gateway.js";
 import type { McpTool } from "../mcp-probe.js";
@@ -24,12 +24,9 @@ interface AgentReadDeps {
   };
   readonly triggers: Pick<Triggers, "list">;
   readonly registry: Pick<TemplateRegistry, "get">;
-  readonly definitionOf: typeof definitionOf;
   metaPackaged(): ExportInput["servers"];
   packageNow(): number;
   list(options: { archived: boolean }): Promise<AgentEntry[]>;
-  readonly agentRevisions: typeof agentRevisions;
-  readonly revisionView: typeof revisionView;
   readonly settings: { get(): ToolSettingsMap };
   getEnv(): NodeJS.ProcessEnv;
   getCaps(): { readonly tools: readonly { name: string }[] };
@@ -49,9 +46,9 @@ function pageOf(url: URL) {
 }
 
 export function agentReadRoutes({
-  store, list, agentRevisions, revisionView, settings, getEnv, getCaps, needAgent,
+  store, list, settings, getEnv, getCaps, needAgent,
   linkOrigin, agentExtra, metaSeen, shellOfRevision, runBlockersOf, send,
-  triggers, registry, definitionOf, metaPackaged, packageNow,
+  triggers, registry, metaPackaged, packageNow,
 }: AgentReadDeps) {
   async function listAgents(req: IncomingMessage, res: ServerResponse, url: URL) {
     const { limit, offset } = pageOf(url);
