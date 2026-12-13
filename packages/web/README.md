@@ -220,7 +220,9 @@ console.log(page.answer.found); // [{ offset, relevance, text }, ...], up to 8 c
   In shadow and warn modes the page stays readable. The next read can check the cached page again.
 
 For browser text, call `await web.guardRead({ url, text, form }, signal)` before filing a page. Pass the
-redacted title and requested content together as `text`. Optional `form` names the representation for logging.
+redacted title and requested content together as `text`, or the redacted snapshot or script result.
+Use `form: "run"` for text or serialized JSON returned by browser code. Shadow and warn log positive
+script results and fence the full result. Gate checks script results under the same limit as other reads.
 The check reads up to four windows of 16,000 characters each. Return `withheld` if present. A failed browser
 check in gate mode sets `retryable: true` and withholds the page. Otherwise, when `limit` is present, keep
 only that many characters of `text` for display and filing. Use `show(rendered)` on the final inline text to

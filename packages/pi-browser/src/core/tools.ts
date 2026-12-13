@@ -129,10 +129,12 @@ const text = (value: unknown, isError = false): ToolOutput =>
   ({ content: [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value) }], ...(isError ? { isError: true } : {}) });
 const withNews = (news: string, body: string) => (news ? `${news}\n\n${body}` : body);
 const cutNotice = "\n\n(The page reached the browser read limit. The rest was not read.)";
-const withheldRead = (news: string, delivery: { withheld: string; retryable?: true }) => {
-  const message = withNews(news, delivery.withheld);
-  return delivery.retryable ? text(browserFailure("blocked", message, { retryable: true }), true) : text(message);
+const withheldRead = (news: string, delivery: { withheld: string; retryable?: true }, ran = false) => {
+  const message = withNews(news, delivery.withheld) + (ran ? "\nThe code already ran. Check its effects before repeating it." : "");
+  return delivery.retryable ? text(browserFailure("blocked", message, { retryable: true, effect: ran ? "possibly_effected" : "none" }), true) : text(message);
 };
+const showRead = (body: string, delivery: { limit?: number; show(text: string): string }) =>
+  delivery.show(delivery.limit === undefined ? body : body.slice(0, delivery.limit) + cutNotice);
 type Lost = { method: string; url: string };
 const LOST = Symbol("lost requests");
 /** An action's error carries the requests its call lost (`lost` is filled by the flush in the `finally` that follows the
@@ -512,8 +514,7 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
       const body = call.redact(snapshot);
       const delivery = await call.guardRead({ callId: call.callId, url: pageUrl(call, await s.driver.url()), form: "snapshot", text: body }, call.signal);
       if ("withheld" in delivery) return withheldRead(news, delivery);
-      const shown = delivery.limit === undefined ? body : body.slice(0, delivery.limit) + cutNotice;
-      return text(withNews(news, delivery.show(shown)));
+      return text(withNews(news, showRead(body, delivery)));
     }),
 
     run: async (args, port, call) => {
@@ -546,9 +547,19 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
         // Compared as custody keeps it, so a page with a query value never looks new on every run.
         if (url && scrubPageUrl(url, call.redact) !== s.record.lastUrl) { guardOf(call).moved(); await port.navigated(url); }
         const reported = args.actions !== undefined && value && typeof value === "object" && typeof (value as { url?: unknown }).url === "string" ? { ...(value as object), url: pageUrl(call, (value as { url: string }).url) } : value;
-        const shown = typeof reported === "string" ? reported : reported === undefined ? "(run completed; the code returned no value: end it with `return <value>` to get one back)" : JSON.stringify(reported, null, 2) ?? String(reported);
-        const told = [shown, ...(lost.length ? [lostRequests(lost)] : []), ...refusedSends].join("\n\n");
-        return { ...text(withNews(news, told)), ...(sent.length || lost.length ? { details: { ...(sent.length ? { sent } : {}), ...(lost.length ? { lost } : {}) } } : {}) };
+        let shown = typeof reported === "string" ? reported : reported === undefined ? "(run completed; the code returned no value: end it with `return <value>` to get one back)" : JSON.stringify(reported, null, 2) ?? String(reported);
+        const notices = [...(lost.length ? [lostRequests(lost)] : []), ...refusedSends];
+        const details = sent.length || lost.length ? { details: { ...(sent.length ? { sent } : {}), ...(lost.length ? { lost } : {}) } } : {};
+        if (args.code !== undefined && call.guardRead && shown && (typeof reported === "string" || (reported !== null && typeof reported === "object"))) {
+          const body = call.redact(shown);
+          const delivery = await call.guardRead({ callId: call.callId, url: url ? pageUrl(call, url) : "", form: "run", text: body }, call.signal);
+          if ("withheld" in delivery) {
+            const notice = [news, ...notices].filter(Boolean).join("\n\n");
+            return { ...withheldRead(notice, delivery, true), ...details };
+          }
+          shown = showRead(body, delivery);
+        }
+        return { ...text(withNews(news, [shown, ...notices].join("\n\n"))), ...details };
       });
     },
 

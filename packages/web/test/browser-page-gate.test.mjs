@@ -221,7 +221,9 @@ for (const mode of ["shadow", "warn"]) {
   test(`${mode} logs a positive browser run without holding or clipping its result`, async () => {
     const { run, events, reads } = browser(mode);
     const value = order + long + "TAIL";
-    assert.ok((await run(value)).includes("<untrusted_page>\n" + value + "\n</untrusted_page>"));
+    const shown = await run(value);
+    assert.ok(shown.includes("<untrusted_page>\n" + value + "\n</untrusted_page>"));
+    assert.doesNotMatch(shown, /this page holds text addressed/);
     assert.equal(events[0].action, "would_withhold");
     if (mode === "shadow") {
       assert.equal(reads[0].form, "run");

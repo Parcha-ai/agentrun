@@ -237,7 +237,10 @@ Every failure is one envelope: `ok: false`, a `code`, `retryable`, `effect` (`no
 
 **Read policy.** A host can supply `redact.page` to apply its own redactor to page text and URLs before
 the browser checks, clips or files them. A host can pass `decisions.guardRead({ url, text, form, callId }, signal)` for `browser_read`
-and `snapshot`. It receives the redacted title and requested body together, or the redacted snapshot.
+and `snapshot`, and for `run` with `code`. It receives the redacted title and requested body together, the
+redacted snapshot, or the script's redacted string or serialized JSON result. Numbers, booleans, empty
+strings, null, absent results and structured actions skip the check. A retryable failure of the check
+leaves the script's effects in place. Check those effects before repeating the script.
 Return `{ withheld: line }` to withhold before filing, adding `retryable: true` for a failed check. The reply
 keeps notices about refused sends and interrupted actions. Return `{ show: text => ... }` to wrap the final
 inline rendering. An optional `limit` on that result caps the combined text before filing and adds a cut notice.
