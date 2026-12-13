@@ -33,6 +33,7 @@ import { LoopStop } from "./loop/loop-stop.js";
 import { type Claim, type Journal, type LoopDeps, type LoopEnd, type LoopFactory, stopEnd } from "./loop-contract.js";
 import { mediaEffects, type MediaEntry, type MediaHost } from "./media-effects.js";
 import { MEDIA_BINDING_VERSION, type MediaProgram } from "./media-program.js";
+import { MediaProblem } from "./media-failure.js";
 import { endCostOf, runCostOf } from "./metrics.js";
 import { mustHold } from "./redact.js";
 import { journalSessions } from "./sessions.js";
@@ -114,6 +115,7 @@ async function mediaHost(host: AdapterSpecDeps, deps: LoopDeps, claim: Claim, la
   const paid = await cap.tools(writer, { flush: () => deps.flush() });
   return {
     runId, signal, paid, gateway, cancelled, overrun, ...(recovered ? { recovered } : {}),
+    ...(launch.maxCostUsd !== undefined ? { capUsd: launch.maxCostUsd } : {}),
     async allow(call) {
       const current = await storeSettings(host.store);
       const gate = runGate({ root: "/workspace", work: "/workspace", facts: undefined }, runId,
@@ -171,12 +173,17 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
       } catch (error) {
         // Never copy vendor text, code, source references or signed URLs to the run's public summary.
         const message = error instanceof Error ? error.message : "";
-        const summary = message === "Media cap exceeded." ? message
+        const summary = error instanceof MediaProblem ? error.message
+          : message === "Media cap exceeded." ? message
           : message.startsWith("Media submission refused") ? "Media submission refused. No job was made for that step."
           : message.startsWith("Media submit outcome unknown.")
           ? "Media submit outcome unknown. No job was sent again."
           : "The media program could not complete. Check its calls, file permissions and budget.";
-        end = { state: "failed", summary };
+        const problem = error instanceof MediaProblem ? error.reason : undefined;
+        const cause = problem?.kind === "jail" ? "setup"
+          : problem?.kind === "budget" || message === "Media cap exceeded." ? "limit"
+          : problem || message.startsWith("Media submission refused") ? "refused" : "internal";
+        end = { state: "failed", summary, cause, ...(problem ? { mediaFailure: problem } : {}) };
       } finally {
         await harness?.close(ctx).catch(() => {});
         await holds.release();
@@ -192,7 +199,7 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
       const { state, summary, outcome } = end;
       await append(final, KINDS.end, { ...end, ...cost }, { state, summary, ...(outcome ? { outcome } : {}), ...cost },
         reason?.kind === "command" ? reason.commandId : undefined);
-      return state === "failed" ? { state, error: { code: "media_failed", message: summary ?? "Media program failed." } } : { state };
+      return state === "failed" ? { state, error: { code: "media_failed", message: summary ?? "Media program failed.", ...(end.cause ? { cause: end.cause } : {}) } } : { state };
     }
     return {
       start(claim) {

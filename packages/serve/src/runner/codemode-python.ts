@@ -276,7 +276,7 @@ async function runPythonJailed(script: string, tools: readonly HostTool[], neste
     if (signal.aborted) throw signal.reason ?? new Error(`${CODEMODE} was stopped`);
     if (error instanceof EngineMissing) return { text: optInWords(MISSING), isError: true };
     if (timeLeft(ms, until) === 0) return { text: coldWords(ms), isError: true };
-    return { text: unjailedWords(CODEMODE, error instanceof Error ? error.message : String(error)), isError: true };
+    return { text: unjailedWords(CODEMODE, error instanceof Error ? error.message : String(error)), isError: true, jailUnavailable: true };
   }
   // The script's own time: what its child's start left of it (ScriptOptions' until).
   const budget = timeLeft(ms, until);
