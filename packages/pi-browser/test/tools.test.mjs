@@ -1925,3 +1925,18 @@ test("the host can withhold a browser read before filing its body, and fence an 
   for (const shown of allowed.texts) assert.match(shown, /^<page>.*(Acme Corp|Filing).*<\/page>$/s);
   assert.equal(allowed.filed[2].record.body, ARTICLE.text);
 });
+
+for (const tool of ["snapshot", "browser_read"]) {
+  test(`a withheld ${tool} still reports the refused send and interrupted action`, async () => {
+    const interrupted = { callId: "earlier", url: START };
+    const driver = { url: async () => START, page: async () => ARTICLE, snapshot: async () => ARTICLE.text };
+    const marks = [];
+    const sends = { told: () => ["The send was refused."] };
+    const port = { session: async () => ({ driver, record: {}, sends, interrupted }), mark: async (...args) => marks.push(args) };
+    const call = { callId: "look", conversationId: 1, redact: (s) => s, guardRead: async () => ({ withheld: "Page withheld." }) };
+    const out = await pageTools()[tool]({}, port, call);
+    assert.deepEqual(marks, [["told", "earlier", "look"]]);
+    assert.match(out.content[0].text, /^The send was refused\. Your run call earlier .*was interrupted and may have taken effect.*\n\nPage withheld\.$/);
+    assert.doesNotMatch(JSON.stringify(out), /Acme|Filing|7741234/);
+  });
+}

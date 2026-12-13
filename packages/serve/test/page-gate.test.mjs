@@ -95,17 +95,19 @@ test("invalid operator modes and probabilities fail configuration without echoin
   }
 });
 
-test("an unavailable judge leaves both tools fenced and logs the failure", async () => {
+test("an unavailable judge allows a fenced fetch but holds a browser gate for retry", async () => {
   const env = run({ TYPESAFE_API_KEY: undefined, AGENTRUN_PAGE_GUARD: "gate" });
   const { answer, events } = await logged(async () => {
     const result = await webFetchTool(env).execute({ url }, {}, {});
     const delivery = await webOf(env).guardRead({ url, text: "Article" });
-    return [result.output[0].text, delivery.show("Article")];
+    return [result.output[0].text, delivery];
   });
   assert.match(answer[0], /untrusted_start.*Plain notes/);
-  assert.match(answer[1], /<untrusted_page>\nArticle\n<\/untrusted_page>/);
+  assert.equal(answer[1].retryable, true);
+  assert.match(answer[1].withheld, /page guard.*unavailable/);
   assert.equal(events.length, 2);
-  for (const event of events) assert.match(event, /action=allow error=unavailable/);
+  assert.match(events[0], /action=allow error=unavailable/);
+  assert.match(events[1], /action=withhold error=unavailable/);
 });
 
 const urls = [url, "http://public.example/long.txt", "http://public.example/"];
