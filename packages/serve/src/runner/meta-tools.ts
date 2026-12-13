@@ -286,7 +286,7 @@ function withImageData(value: unknown, images: readonly ToolImage[]): unknown {
 
 /** The name a script calls its tools under, whose they are, and what they are called, for the words of a name it lacks:
  *  a run's `tools` (RUN_BINDING), or the MCP endpoint's `computers` (mcp-code.ts). Python imports it as a module. */
-export type ScriptBinding = { readonly name: string; readonly owner: string; readonly members: string };
+export type ScriptBinding = { readonly name: string; readonly owner: string; readonly members: string; readonly jsonResult?: true };
 export const RUN_BINDING: ScriptBinding = { name: "tools", owner: "this run", members: "tools" };
 
 /**
@@ -452,7 +452,7 @@ export async function runScript(script: string, tools: readonly HostTool[], nest
       const why = result.error.kind === "timeout" ? `the script ran past ${ms} ms: ${result.error.message}` : result.error.message;
       return { text: [text, `The script failed: ${why}`].filter(Boolean).join("\n"), isError: true, ...(shown.images.length ? { images: shown.images } : {}) };
     }
-    return { text: text || "(the script returned nothing and showed nothing)", ...(shown.images.length ? { images: shown.images } : {}), ...(result.value !== undefined ? { structured: withoutImageData(result.value) as JsonValue } : {}) };
+    return { text: text || "(the script returned nothing and showed nothing)", ...(shown.images.length ? { images: shown.images } : {}), ...(result.value !== undefined ? { structured: (binding.jsonResult ? result.value : withoutImageData(result.value)) as JsonValue } : {}) };
   } finally {
     await sandbox.close();
     if (child && jail.mode === "required") scriptChildDone(child, jail.binary, CODEMODE_CPU_SECONDS);
