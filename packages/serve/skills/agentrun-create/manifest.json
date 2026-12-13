@@ -1,10 +1,10 @@
 {
   "name": "agentrun-create",
   "version": "2.4.1",
-  "sha256": "8ed4894a103e0dc4bc97394fb41807ddfef879774b81dac80b90d34aea2390fe",
+  "sha256": "9e16799a2d28ea456a81b9a5ee66f4428ad812279cb24f5791770b11bbc6ea43",
   "files": {
     "SKILL.md": "3be303d24ca8bc1f53caee2c0dd6c65995c7efadb0312161541825c09ae10fb3",
-    "references/build-host.md": "e95546f78195fbbdf91a79ef43a0de7d07bbe1d62061441455198eaf6e5a522d",
+    "references/build-host.md": "9874a320b3b8bb3196d0f9e15e2fea6dbdb75968ef966c1e539467aa43ca53eb",
     "references/coding-agent.md": "65d01669d801e64701abdc6adc737162d62c4981dd001fef1a815419b6756678",
     "references/local-server.md": "f0f959f34b4bf9140864049ae8fab830a8c0ada87a06b77c5c85c4fc7e55100b",
     "use-cases/agentrun-create-coding/SKILL.md": "0885b4eadc2e797d31b429785d5b0a4f5b9c9f5946a25aef1e9671afb34be11b",
