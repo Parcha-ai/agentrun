@@ -241,3 +241,40 @@ test("cost repair keeps a NULL outcome and skips a person's stop and imported tu
   assert.deepEqual(await store.runs.costUnknown({ limit: 10 }), ["cancel", "legacy"]);
   assert.deepEqual(await store.runs.costUnknown({ after: "cancel", limit: 1 }), ["legacy"]);
 });
+
+test("a cancel ends a person's stop that still stands, records the change in the feed, and no other run", async (t) => {
+  const { store, file } = await storeOn(t);
+  await agentWithRevision(store, "agent", "agentic");
+  const db = await raw(file);
+  try {
+    for (const [id, state, outcome, origin] of [
+      ["turn", "stopped", "stopped", null],
+      ["import", "stopped", "stopped", JSON.stringify({ source: "claude-code", session: "past" })],
+      ["cancelled", "stopped", "cancelled", null],
+      ["ended", "ended", "completed", null],
+      ["queued", "queued", null, null],
+    ]) {
+      await db.run(`INSERT INTO runs (id, agent_id, revision_id, state, outcome, imported_from, started_at, ended_at)
+        VALUES (?, 'agent', 'agentic', ?, ?, ?, ?, ?)`, id, state, outcome, origin, T0, state === "queued" ? null : T0);
+    }
+  } finally {
+    await db.close();
+  }
+  const before = new Map();
+  for (const id of ["import", "cancelled", "ended", "queued"]) before.set(id, await store.runs.get(id));
+  const head = await store.runs.changesHead();
+
+  assert.equal(await store.runs.cancelStopped("turn"), true);
+  const turn = await store.runs.get("turn");
+  assert.deepEqual([turn.state, turn.outcome, turn.summary, turn.endedAt], ["stopped", "cancelled", "cancelled", T0], "cancelled as a cancel that wins a stop is, its end the stop's");
+  assert.deepEqual((await store.runs.list({ scope: "active" })).map((row) => row.id), ["queued"]);
+  // The state stays stopped, so the change is the write's own: the follower reads the run again and tells its end.
+  assert.deepEqual((await store.runs.changedSince(head)).changes.map(({ id, state, endedAt }) => [id, state, endedAt]), [["turn", "stopped", T0]]);
+  await assert.rejects(store.runs.reopen("turn", { kind: "steer" }), RunFinal, "a cancelled run takes no message");
+
+  // Once ended, and any run that is not a person's stop standing: nothing written.
+  const next = await store.runs.changesHead();
+  for (const id of ["turn", "import", "cancelled", "ended", "queued", "missing"]) assert.equal(await store.runs.cancelStopped(id), false, id);
+  for (const [id, row] of before) assert.deepEqual(await store.runs.get(id), row, id);
+  assert.deepEqual((await store.runs.changedSince(next)).changes, []);
+});
