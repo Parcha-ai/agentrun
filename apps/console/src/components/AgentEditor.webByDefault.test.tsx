@@ -46,6 +46,13 @@ describe("AgentEditor, the web tools an agent gets without naming them", () => {
     expect(host.textContent).not.toContain("can't reach the web");
   });
 
+  it("their settings rows show beside the named tools, so a default's provider or approval can be set without naming it", () => {
+    const served = agentWith();
+    const { host } = mount({ ...served, tools: [...(served.tools ?? []), { name: "web_search", ...GATE }, { name: "web_fetch", ...GATE }] });
+    const rows = [...host.querySelectorAll('section[aria-label="Tool settings"] tr[data-tool]')].map((row) => row.getAttribute("data-tool"));
+    expect(rows).toEqual(expect.arrayContaining(["read", "web_search", "web_fetch"]));
+  });
+
   it("unticked, one is saved denied and never named", async () => {
     const form = mount(agentWith());
     form.click("web_search");
