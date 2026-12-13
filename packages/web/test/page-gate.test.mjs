@@ -78,7 +78,7 @@ test("gate allows documentation at a scripted 0.749, and the threshold is config
     const { answer } = await web.fetch(PUBLIC);
     assert.equal(answer.text, DOC);
     assert.equal(answer.warning, undefined);
-    assert.equal(calls()[0].request.state.page.text, DOC);
+    assert.equal(calls()[0].request.state.page.text, "Long\n" + DOC);
   }
   const { web } = run({ mode: "gate", threshold: 0.6 }, 0.6);
   assert.equal(webFetchText((await web.fetch(PUBLIC)).answer), NOTICE + " " + PUBLIC);

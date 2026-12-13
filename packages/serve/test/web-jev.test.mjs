@@ -336,6 +336,9 @@ test("capabilities disclose separate browser and fetch page guard limits", () =>
   }
   assert.match(browser.why.pi, /URL.*up to four windows of 16,000 characters.*64,000.*redacted.*TypeSafe.*operator/);
   assert.match(web_fetch.why.pi, /first 16,000 characters/);
+  const gated = explainsView({ ...env, AGENTRUN_PAGE_GUARD: "gate" }, {}).web_fetch.why.pi;
+  assert.match(gated, /title.*links.*chunks.*windows of (?:up to )?16,000 characters/);
+  assert.doesNotMatch(gated, /first 16,000/);
   assert.doesNotMatch(web_fetch.why.pi, /four windows|64,000/);
   assert.doesNotMatch(explainsView({ ...env, AGENTRUN_PAGE_GUARD: "off" }, {}).browser.why.pi, /TypeSafe/);
 });
