@@ -29,6 +29,18 @@ export function nativeRoutes({
   store, bodyOf, send, needAgent, linkOrigin, agentExtra, servesOthers,
   mayCapture, grantLocal, grantSync, revokeLocal, sweepLocalSources,
 }: NativeDeps) {
+  async function listConnectors(res: ServerResponse) {
+    return send(res, 200, await new RemoteConnectors(store).list());
+  }
+
+  async function enroll(req: IncomingMessage, res: ServerResponse) {
+    return send(res, 200, await new RemoteConnectors(store).enroll(await bodyOf(req)));
+  }
+
+  async function revoke(res: ServerResponse, id: string) {
+    return send(res, 200, await new RemoteConnectors(store).revoke(id));
+  }
+
   async function discover(req: IncomingMessage, res: ServerResponse) {
     const body=await bodyOf(req);
     if(typeof body.project!=="string" || (body.runtime!==undefined && !isNativeRuntime(body.runtime))) throw new ApiError("input_invalid","Choose the project directory on this source machine and a supported CLI runtime.");
@@ -65,5 +77,5 @@ export function nativeRoutes({
     return send(res,200,{native:nativeOf(changed.revision?.body)});
   }
 
-  return { discover, connect, get, verify, disconnect };
+  return { listConnectors, enroll, revoke, discover, connect, get, verify, disconnect };
 }
