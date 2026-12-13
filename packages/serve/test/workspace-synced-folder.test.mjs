@@ -209,6 +209,18 @@ test("release: a failed final sync is said on one alertable log line naming the 
   assert.doesNotMatch(said[0], /the disk is away|late\.log/, "ids and a code only");
   assert.deepEqual(side.released, [computer.id], "the computer still goes");
 
+  // A delete the provider refuses too: the alert is said before it, so it still stands.
+  const refused = loopback(scratch());
+  const refusing = claim(() => refused);
+  const launch = refusing.launch;
+  refusing.launch = async (...args) => ({ ...(await launch(...args)), release: async () => { throw new Error("the provider refused the delete"); } });
+  const both = [];
+  const doomed = await (await resolveComputer(DAYTONA, 2, KINDS, refusing)).start({ ...startOf(workspace), tell: { runId: "run-both", log: (line) => both.push(line) } });
+  refused.plant.file("/workspace/late.log", "x");
+  both.length = 0;
+  await assert.rejects(doomed.release(), /refused the delete/);
+  assert.equal(both.filter((line) => line.includes("event=final_sync_failed") && line.includes(" run=run-both ")).length, 1, "said though the delete failed");
+
   const clean = loopback(scratch());
   const cleanSide = claim(() => clean);
   const quiet = [];

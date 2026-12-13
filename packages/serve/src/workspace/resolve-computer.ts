@@ -867,12 +867,12 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         sync: final,
         async release() {
           const synced = await final();
+          // Said on the runner's log as an alert before the computer goes, so a delete that fails too still leaves it: the
+          // run's end is written before this release, so the run reads as ended while writes since its last sync may be
+          // lost. Ids and a code alone.
+          if (!synced.ok) told.log(logLine("final_sync_failed", { run: told.runId, provider: entry.id, level: "error", code: synced.error.code }));
           await launched.release();
-          if (synced.ok) return;
-          // Said on the runner's log as an alert, beside the release's own failure: the run's end is written before this
-          // release, so the run reads as ended while writes since its last sync may be lost. Ids and a code alone.
-          told.log(logLine("final_sync_failed", { run: told.runId, provider: entry.id, level: "error", code: synced.error.code }));
-          throw new Error(finalSyncWords(synced.error.message));
+          if (!synced.ok) throw new Error(finalSyncWords(synced.error.message));
         },
       };
     },
