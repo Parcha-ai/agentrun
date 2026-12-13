@@ -82,6 +82,7 @@ import { registerNotSecretWrite } from "./secret-writes.js";
 import { FINAL_STATES, type Runs, type Settings } from "./store/index.js";
 import { isObject, type Json } from "./validate.js";
 import { MAX_ASKED_NAME, ownerTag, providerVolumeName, type VolumeOwner } from "./volume-owner.js";
+import { unavailableHere } from "./workspace-held-providers.js";
 import { workspaceNow } from "./workspace-scope.js";
 
 // Under /computers, beside the provider keys' secret writes: none of these takes or drops a key.
@@ -779,7 +780,7 @@ async function routeOf(call: Dispatch, deps: ComputersDeps, kinds: readonly stri
     const reasons = new Map(await Promise.all(providers.map(async (one): Promise<[string, string | undefined]> => {
       const shown = listed.get(one.id);
       if (!shown) return [one.id, `this server does not offer it for a ${kind} computer`];
-      if (shown.runs_refused) return [one.id, shown.runs_refused];
+      if (shown.runs_refused) return [one.id, workspaceNow() === undefined ? shown.runs_refused : unavailableHere(kind)];
       const said = await deps.ready({ kind, provider: one.id });
       return [one.id, "refused" in said ? said.refused : undefined];
     })));
@@ -1425,16 +1426,17 @@ async function startAnswer(call: Dispatch, deps: ComputersDeps, body: Json, key:
     // Volumes are made on the provider that first mounts them: one pick alone, so no fallback makes them on another.
     candidates = picks.slice(0, ask.needs.volumes === undefined ? MAX_TRIES : 1).map((one) => ({ provider: String(one.provider), why: one }));
   } else {
-    // Named: check the offer and a known session limit here. Other refusals are the run's to give. In a workspace
+    // Named: check the offer, a known session limit and the same workspace readiness as discovery. In a workspace
     // (a backend's tenant), only a provider of the server's held list: never an operator's paired computer (cmp-...) or
     // any other name its run would resolve on the server's own, refused before anything is made.
     const entry = (await deps.providers()).find((one) => one.id === named);
     if (!entry && workspaceNow() !== undefined) throw invalid([issue("provider", "not_an_option", `${named} is not one of this server's providers for a held computer: in a workspace one starts on a provider GET /v2/computers/providers lists alone, or on auto`)]);
     const offered = entry && attemptOf(entry, ask.kind as ComputerSettingKind, ask.needs);
     if (offered && "reason" in offered) throw new ApiError("computer_unavailable", `${named} can't give a ${ask.kind} computer${needsWords(ask.needs)}: ${offered.reason}`, { details: { provider: named, reason: offered.reason } });
-    if (entry?.ledger?.sessionLimitEnv) {
+    if (workspaceNow() !== undefined || entry?.ledger?.sessionLimitEnv) {
       const ready = await deps.ready({ kind: ask.kind, provider: named });
       if ("refused" in ready && ready.refused === PHONE_IN_USE) throw new ApiError("computer_unavailable", ready.refused, { details: { provider: named, reason: "capacity" } });
+      if ("refused" in ready && workspaceNow() !== undefined) throw invalid([issue("provider", "not_an_option", ready.refused)]);
     }
     candidates = [{ provider: named, why: home === undefined ? "named" : "volumes" }];
   }

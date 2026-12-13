@@ -107,6 +107,7 @@ import { removeWorkflowTemp } from "./runner/workflow-temp.js";
 import { answerLlms, mcpEndpoint } from "./mcp.js";
 import type { McpTiming } from "./mcp-tool.js";
 import { callComputer } from "./computer-channel.js";
+import { unavailableHere, workspaceHeldProvider } from "./workspace-held-providers.js";
 import { COMPUTER_LABEL, computerEnd, type ComputersDeps, execStarted, heldComputersRoute, heldMaxSeconds, heldRunOf, refusePastCap, runOverIn, sizedOf, sizeEnv, startedProcesses, waitForExit } from "./computers-held.js";
 import { MAX_PUSH_BYTES, pushAnswer } from "./computers-push.js";
 import { execRoute, sizedCall, valueOf } from "./computer-exec.js";
@@ -6782,7 +6783,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const settings = archilProviderSettings(await loadArchilSettings(store, process.env).catch(() => undefined));
     return (await registryHere({ PROVIDERS: options.faux ? fauxOf().kinds.PROVIDERS : COMPUTER_PROVIDERS }, runnerKeys(), (provider) => settingOptions(provider, settings))).PROVIDERS;
   }, ready: async (setting) => {
+    if (!options.faux && workspaceNow() !== undefined && !workspaceHeldProvider(setting.kind, setting.provider)) return { refused: unavailableHere(setting.kind) };
     const ready = await computerReady(setting, { noFolder: true });
+    if (workspaceNow() !== undefined && "refused" in ready) return { refused: unavailableHere(setting.kind) };
     if ("refused" in ready || setting.kind !== "phone") return ready;
     // Only a known one-device plan is full after one session. The provider decides races and sessions elsewhere.
     const limit = COMPUTER_PROVIDERS.find((one) => one.id === setting.provider)?.ledger?.sessionLimitEnv;
