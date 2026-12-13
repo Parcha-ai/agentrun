@@ -243,7 +243,8 @@ results only in `gate`. In `shadow` and `warn` it logs only form, size and count
 strings, null, absent results and structured actions skip the check. A retryable failure of the check
 leaves the script's effects in place. Check those effects before repeating the script.
 Return `{ withheld: line }` to withhold before filing, adding `retryable: true` for a failed check. The reply
-keeps notices about refused sends and interrupted actions. Return `{ show: text => ... }` to wrap the final
+keeps notices about refused sends and interrupted actions. A withheld snapshot or read leaves the hold on
+repeating an interrupted action in place until a visible look. Return `{ show: text => ... }` to wrap the final
 inline rendering. An optional `limit` on that result caps the combined text before filing and adds a cut notice.
 
 **Walls.** Naming a wall takes a judge. A host passes `decisions.classifyPage`, which gets the page's URL, status, content type and text, and answers one of eight classes: `captcha_or_bot_check`, `login_wall`, `paywall`, `region_or_geo_block`, `consent_interstitial`, `error_or_not_found`, `loading_or_js_required` or `empty_or_template`. A bot check or a region block files as `blocked`, and the others as `not_content`, each with a next step. With no judge, no page is classified. A fetch the site refuses with 401, 403, 451 or 999 still answers `blocked`.

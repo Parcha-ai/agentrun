@@ -131,7 +131,8 @@ const withNews = (news: string, body: string) => (news ? `${news}\n\n${body}` : 
 const cutNotice = "\n\n(The page reached the browser read limit. The rest was not read.)";
 const withheldRead = (news: string, delivery: { withheld: string; retryable?: true }, ran = false) => {
   const message = withNews(news, delivery.withheld) + (ran ? "\nThe code already ran. Check its effects before repeating it." : "");
-  return delivery.retryable ? text(browserFailure("blocked", message, { retryable: true, effect: ran ? "possibly_effected" : "none" }), true) : text(message);
+  const out = delivery.retryable ? text(browserFailure("blocked", message, { retryable: true, effect: ran ? "possibly_effected" : "none" }), true) : text(message);
+  return ran ? out : { ...out, details: { withheld: true } };
 };
 const showRead = (body: string, delivery: { limit?: number; show(text: string): string }) =>
   delivery.show(delivery.limit === undefined ? body : body.slice(0, delivery.limit) + cutNotice);
@@ -430,7 +431,7 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
     // A look after a refusal settles every refused cut in the chain whose warning a saved answer had already told; one this call is
     // telling stays until a later look, so a process that dies before this answer is saved tells it again.
     const looked = async (out: ToolOutput) => {
-      if (kind === "look") { guard.looked(); for (const each of cuts) if (each.refused && each.told) await port.settle(each.callId); }
+      if (kind === "look" && !out.details?.withheld) { guard.looked(); for (const each of cuts) if (each.refused && each.told) await port.settle(each.callId); }
       return done(out);
     };
     try {
