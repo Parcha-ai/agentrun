@@ -23,7 +23,11 @@ _CREDENTIAL_NAMES = (
 )
 # A row whose secret is part of a longer match: the pattern's groups keep what is not secret.
 _KEEP = {
-    "url-password": (re.compile(r"""\b([A-Za-z][A-Za-z0-9+.-]*://[^\s"'`<>/:@]*:)[^\s"'`<>/@]+(@)"""), r"\1" + REDACTED + r"\2"),
+    # The password runs to the last "@" before the host: a password may itself hold "@" or "/" unencoded.
+    "url-password": (
+        re.compile(r"""\b([A-Za-z][A-Za-z0-9+.-]*://[^\s"'`<>/:@]*:)(?:[^\s"'`<>@]*@)+(?=[A-Za-z0-9\[])"""),
+        r"\1" + REDACTED + "@",
+    ),
     "url-credential": (
         re.compile(r"""([?&](?:""" + _CREDENTIAL_NAMES + r""")=)[^\s&#"'`<>\\\[\]]{16,}""", re.IGNORECASE),
         r"\1" + REDACTED,

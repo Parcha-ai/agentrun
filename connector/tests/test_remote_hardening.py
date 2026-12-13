@@ -2,10 +2,13 @@
 path, and remote turns that run their tools in the harness's safest unattended mode unless the user chose their own."""
 
 import json
+import tempfile
 from importlib.resources import files
 from unittest import TestCase
+from unittest.mock import patch
 
 from agentrun_connector import secret_redact
+from agentrun_connector import replies
 from agentrun_connector.replies import _build_command, _parse_stream_output, unattended_env
 from agentrun_connector.session_details import clean
 from agentrun_connector.setup_capture import _sanitize_mcp_url
@@ -29,6 +32,16 @@ class CleanRedactsShippedShapesTest(TestCase):
             self.assertNotIn(secret, cleaned)
         self.assertIn("postgres://app:" + "[redacted]@db.example.com/x", cleaned)
         self.assertIn("maps uses [redacted] in the browser", cleaned)
+
+    def test_a_url_password_holding_an_at_sign_or_a_slash_is_redacted_to_the_host(self):
+        # Literals split so the published source holds no URL with a password in it.
+        with_at = "postgres://app:" + "p@ssw0rd99" + "@db/x"
+        with_slash = "postgres://app:" + "ab/cdEF12gh" + "@db/x"
+
+        for url, tail in ((with_at, "ssw0rd99"), (with_slash, "cdEF12gh")):
+            cleaned = clean(f"DATABASE_URL={url} and more", ())
+            self.assertNotIn(tail, cleaned)
+            self.assertIn("DATABASE_URL=postgres://app:" + "[redacted]@db/x and more", cleaned)
 
     def test_a_token_after_an_escaped_newline_in_serialized_tool_arguments_is_redacted(self):
         token = "hf_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6"
@@ -73,8 +86,9 @@ class UnattendedModeTest(TestCase):
         codex, _ = _build_command("codex", "codex", "hi")
         codex_resumed, _ = _build_command("codex", "codex", "hi", native_id="s1")
 
-        for argv in (claude, resumed):
-            self.assertEqual(argv[argv.index("--permission-mode") + 1], "plan")
+        unattended = ["--permission-mode", "plan", "--disallowedTools", "Bash,Edit,Write,MultiEdit,NotebookEdit"]
+        self.assertEqual(claude, ["claude", "--print", "--output-format", "stream-json", "--verbose", *unattended])
+        self.assertEqual(resumed, ["claude", "--print", "--output-format", "stream-json", "--verbose", *unattended, "--resume", "s1"])
         for argv in (codex, codex_resumed):
             self.assertEqual(argv[argv.index("-c") + 1], 'sandbox_mode="read-only"')
         self.assertEqual(codex_resumed[:3], ["codex", "exec", "resume"])
@@ -85,9 +99,27 @@ class UnattendedModeTest(TestCase):
         codex, _ = _build_command("codex", "codex", "hi", own_permissions=True)
 
         self.assertNotIn("--permission-mode", claude)
+        self.assertNotIn("--disallowedTools", claude)
         self.assertNotIn("-c", codex)
         self.assertEqual(unattended_env("goose", own_permissions=True), {})
         self.assertEqual(unattended_env("claude"), {})
+
+
+class UnpinnedHarnessTest(TestCase):
+    def test_a_remote_turn_on_a_harness_with_no_read_only_pin_is_refused_and_names_the_flag(self):
+        with tempfile.TemporaryDirectory() as project, patch.object(replies.subprocess, "Popen") as popen, \
+                patch.object(replies, "resolve_binary", side_effect=lambda harness: harness):
+            for harness in ("pi", "opencode", "cursor", "antigravity", "copilot"):
+                result = replies.execute_reply(harness, "hi", project_path=project)
+                self.assertEqual(result["status"], "failed", harness)
+                self.assertIn("--remote-tools own-config", result["error"])
+            popen.assert_not_called()
+
+    def test_own_config_lets_an_unpinned_harness_run(self):
+        with tempfile.TemporaryDirectory() as project, patch.object(replies, "resolve_binary", return_value=None):
+            result = replies.execute_reply("pi", "hi", project_path=project, own_permissions=True)
+
+        self.assertEqual(result, {"status": "failed", "error": "Harness CLI not installed on this machine: pi"})
 
 
 class ReplyCostTest(TestCase):

@@ -150,8 +150,9 @@ export async function runConnect(argv, env = process.env) {
       "Choose sessions interactively or subscribe to future sessions in a project or harness.\n" +
       "  --share-session-details also shares the selected sessions' conversation, tool arguments and results with this workspace.\n" +
       "  --allow-remote-commands also allows this workspace to run remote replies and setup capture on selected harnesses.\n" +
-      "    Remote turns run their tools unattended: read-only by default (Claude plan mode, Codex read-only sandbox, Goose with no tools).\n" +
-      "  --remote-tools own-config runs remote turns with your own CLI permission settings instead.\n" +
+      "    Remote turns run their tools unattended, read-only by default: Claude in plan mode without shell or file-writing tools,\n" +
+      "    Codex in its read-only sandbox, Goose with no tools. Remote turns on any other harness are refused.\n" +
+      "  --remote-tools own-config runs remote turns on every harness with your own CLI permission settings instead.\n" +
       "  agentrun connect discover | status | disconnect\n" +
       "  agentrun connect daemon start | stop\n" +
       "  --state-dir DIR selects a private connection directory. --credential-file FILE supplies an origin-bound key.");

@@ -62,10 +62,17 @@ def _validate_native_id(native_id):
 
 
 # What a remote turn may do when nobody is watching it, unless the user connected with --remote-tools own-config:
-# Claude plans and reads (plan mode), Codex runs in its read-only sandbox, Goose chats with no tools.
-CLAUDE_UNATTENDED = ("--permission-mode", "plan")
+# Claude plans and reads (plan mode, with its shell and file-writing tools refused outright), Codex runs in its read-only
+# sandbox, Goose chats with no tools. Every other harness has no such pin, so its remote turns are refused unless the
+# user chose own-config.
+CLAUDE_UNATTENDED = ("--permission-mode", "plan", "--disallowedTools", "Bash,Edit,Write,MultiEdit,NotebookEdit")
 CODEX_UNATTENDED = ("-c", 'sandbox_mode="read-only"')
 GOOSE_UNATTENDED = {"GOOSE_MODE": "chat"}
+UNATTENDED_PINNED = frozenset({"claude", "codex", "goose"})
+UNPINNED_REFUSAL = (
+    "Remote turns on {harness} would run its tools with its own settings, unattended, and AgentRun has no read-only "
+    "mode to pin for it. To allow that, reconnect with: agentrun connect --allow-remote-commands --remote-tools own-config"
+)
 
 
 def unattended_env(harness, *, own_permissions=False):
@@ -328,6 +335,8 @@ def execute_reply(
     canonical = normalize_harness(harness)
     if canonical not in ALL_HARNESSES:
         return {"status": "failed", "error": f"Unsupported harness: {harness}"}
+    if not own_permissions and canonical not in UNATTENDED_PINNED:
+        return {"status": "failed", "error": UNPINNED_REFUSAL.format(harness=canonical)}
     binary = resolve_binary(canonical)
     if not binary:
         return {"status": "failed", "error": f"Harness CLI not installed on this machine: {canonical}"}
