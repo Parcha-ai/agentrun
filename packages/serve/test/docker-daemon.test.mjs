@@ -13,7 +13,7 @@ const NO_DOCKER_SANDBOX = "No Docker on this server: Render and most hosted serv
 /** Mode 2 (run folders on Archil): a vendor sandbox mounts them. */
 const NO_DOCKER_SANDBOX_ARCHIL = "No Docker on this server: Render and most hosted services run none. Use a vendor computer, e.g. Modal, E2B, Agent37 or Archil for a sandbox.";
 /** Either mode, a computer held with no agent (noFolder): it holds no run folder, so any vendor's sandbox serves, Mode 1 too. */
-const NO_DOCKER_HELD_SANDBOX = "No Docker on this server: Render and most hosted services run none. Use a vendor computer, e.g. Daytona, Modal, E2B, Agent37, Morph, Cloudflare, Fly Machines, Render, boxd, smol cloud, Groundbox, Vercel Sandbox, Fly Sprites, InstaBox, Northflank, Maritime, Freestyle or Archil for a sandbox.";
+const NO_DOCKER_HELD_SANDBOX = "No Docker on this server: Render and most hosted services run none. Use a vendor computer, e.g. Daytona, Modal, E2B, Agent37, Morph, Cloudflare, Fly Machines, Render, boxd, smol cloud, Groundbox, Vercel Sandbox, Fly Sprites, InstaBox, Northflank, Maritime, Freestyle, Archil or Tensorlake for a sandbox.";
 /** Either mode: a desktop holds no run folder, so any vendor's works. */
 const NO_DOCKER_DESKTOP = "No Docker on this server: Render and most hosted services run none. Use a vendor computer, e.g. Daytona, Modal, E2B, Agent37, Cloudflare, Fly Machines, Orgo, boxd or Groundbox for a desktop.";
 
