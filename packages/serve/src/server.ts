@@ -286,7 +286,7 @@ import { BROWSER_VENDOR_IDS, browserKeyRow, webKeyRow, DEFAULT_BROWSER_VENDOR, i
 import { wakeAnsweredBySetting } from "./settings-wake.js";
 import { toolSettingsOverStore } from "./tool-settings-store.js";
 import { readApprovers, writeApprovers } from "./server-approvers.js";
-import { noApproverWarnings, shellDecides, wildcardListed } from "./no-approver-warnings.js";
+import { listedEffect, noApproverWarnings, shellDecides, wildcardListed } from "./no-approver-warnings.js";
 import { besideLearningJudge, learningKeptOf, startLearningRelay, writeLearningJudge } from "./learning-judge.js";
 import { MAX_FILES_PER_RUN, MAX_UPLOAD_BYTES, Uploads, UPLOADS_DIR, type UploadStore } from "./uploads.js";
 import { archilUploads, runKeepsUploads, UPLOAD_RETENTION_ENV, UPLOAD_SWEEP_EVERY_MS, uploadRetentionMs } from "./uploads-archil.js";
@@ -4105,7 +4105,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const agentic = revision.body as AgenticBody;
     const where = revision.kind === "agentic" && (agentic.tools ?? []).some(shellDecides) ? { computer: (await shellOf(settingOfDefinition(shape)?.computer ?? { kind: "none" })) === "computer" } : {};
     const defaults = revision.kind === "agentic" ? defaultTools(envAtPlace(env, shape.place), { kind: "agentic", body: agentic }, shape.place, settings.get()).granted : [];
-    const asking = revision.kind === "agentic" ? noApproverWarnings(agentic, settings.get(), { defaults, where, listed: (grant) => wildcardListed(grant, listing.tools, monid) }) : [];
+    const asking = revision.kind === "agentic" ? noApproverWarnings(agentic, settings.get(), { defaults, where, listed: (grant) => wildcardListed(grant, listing.tools, monid), effectOf: (tool) => listedEffect(tool, listing.tools) }) : [];
     const unapproved = asking.length && !(await readApprovers(store.settings)) ? asking : [];
     return { warnings: [...workflowWarnings, ...blockers.map(issueOf), ...off, ...unlearned, ...(metadata ? [metadata] : []), ...usage, ...fal, ...unapproved], checked };
   }

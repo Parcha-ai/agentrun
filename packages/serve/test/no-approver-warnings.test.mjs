@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { agent, serve } from "./support.mjs";
 
-const { noApproverWarnings, noApproverWords, shellDecides, wildcardListed } = await import("../dist/no-approver-warnings.js");
+const { listedEffect, noApproverWarnings, noApproverWords, shellDecides, wildcardListed } = await import("../dist/no-approver-warnings.js");
 
 const ASK = { permission: "ask" };
 const NAMED = /asks for the owner's approval at each call, and this server has no owner sign-in/;
@@ -25,13 +25,26 @@ test("each tool whose calls would ask is named, on its own field; none that allo
   assert.deepEqual(noApproverWarnings({ tools: ["mcp:docs/search"], toolSettings: { "mcp:docs/search": { permission: "deny" } } }, {}), []);
 });
 
-test("approvals never lets every ask run, as at the gate, so nothing is named; reads the server lifts are not named", () => {
+test("approvals never lets every ask run, as at the gate, so nothing is named", () => {
   assert.deepEqual(noApproverWarnings({ tools: ["email_send", "mcp:docs/search"], approvals: "never" }, {}), []);
   assert.deepEqual(noApproverWarnings({ tools: ["write"], toolSettings: { write: ASK }, approvals: "never" }, {}), [], "an agent's own ask runs unattended under never too (tool-gate.ts permissionFrom)");
-  // allow_reads on the server's wildcard: which calls read is known only at the call, so the save says nothing.
-  assert.deepEqual(noApproverWarnings({ tools: ["mcp:docs/search"] }, { "mcp:docs/*": { allow_reads: true } }), []);
-  // The agent's own ask is never lifted by the server's allow_reads.
-  assert.equal(noApproverWarnings({ tools: ["mcp:docs/search"], toolSettings: { "mcp:docs/search": ASK } }, { "mcp:docs/*": { allow_reads: true } }).length, 1);
+});
+
+test("allow_reads on the server's wildcard lifts a read tool's ask alone, by the save's listing, as at the gate", () => {
+  const tools = (server) => (server === "docs" ? [{ name: "search", annotations: { readOnlyHint: true } }, { name: "delete", annotations: { destructiveHint: true } }, { name: "post" }] : undefined);
+  const effectOf = (tool) => listedEffect(tool, tools);
+  const server = { "mcp:docs/*": { allow_reads: true } };
+  const named = (tool, more = {}) => noApproverWarnings({ tools: [tool], ...more }, server, { effectOf }).map((one) => one.message);
+  assert.deepEqual(named("mcp:docs/search"), [], "a read: every call runs");
+  assert.deepEqual(named("mcp:docs/delete"), [noApproverWords("mcp:docs/delete")], "a destructive tool still asks");
+  assert.deepEqual(named("mcp:docs/post"), [noApproverWords("mcp:docs/post")], "a tool the server does not annotate is a write, as the gate reads it");
+  assert.deepEqual(named("mcp:gone/x"), [noApproverWords("mcp:gone/x")], "a tool the save could not list: nothing lifts it");
+  // The agent's own ask is never lifted by the server's allow_reads, read or not.
+  assert.deepEqual(named("mcp:docs/search", { toolSettings: { "mcp:docs/search": ASK } }), [noApproverWords("mcp:docs/search")]);
+  assert.equal(listedEffect("mcp:docs/search", tools), "read");
+  assert.equal(listedEffect("mcp:docs/post", tools), "write");
+  assert.equal(listedEffect("mcp:gone/x", tools), undefined);
+  assert.equal(listedEffect("read", tools), undefined);
 });
 
 test("a tool the agent's run gets by default, set to ask, is named on its tool setting; one its run would not get is not", () => {
