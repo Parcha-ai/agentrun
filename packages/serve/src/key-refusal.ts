@@ -207,19 +207,20 @@ export function withheldWhole(text: string, secrets: readonly string[], held: re
  *  side of a cut in another piece). A value is also looked for in the pieces as they came, joined by controls, each
  *  piece's own cuts covering it (valueLeft): a piece's cut can take part of a value split across pieces (a credential
  *  parameter's value cut in place at the end of a piece, the rest of the held value in the next), and the rest then no
- *  longer reads as the value. A piece withheld whole covers all of itself, so a value split inside one piece is that
- *  piece's own redaction's, and only a value no cut covers across pieces (or in the text read past where they stopped)
- *  withholds the text. Each unread run's head and tail are covered (it shows as "[redacted]") and read: its head for
- *  the rest of a value split before it, its tail for the head of a value whose rest comes after it. A shape is looked
- *  for in the pieces each redacted (a shape whole in one is no shape a cut split). A peek too long to read or too
- *  costly (`unread`) withholds the text too. */
+ *  longer reads as the value. The same pieces are read once more with each inserted control acting as a line break, so
+ *  neither reading can expose what the other hides. A piece withheld whole covers all of itself, so a value split
+ *  inside one piece is that piece's own redaction's, and only a value no cut covers across pieces (or in the text read
+ *  past where they stopped) withholds the text. Each unread run's head and tail are covered (it shows as "[redacted]")
+ *  and read: its head for the rest of a value split before it, its tail for the head of a value whose rest comes after
+ *  it. A shape is looked for in the pieces each redacted (a shape whole in one is no shape a cut split). A peek too
+ *  long to read or too costly (`unread`) withholds the text too. */
 function heldIn(seen: Seen, secrets: readonly string[], shown: string): boolean {
   if (seen.unread || valueMatcher(secrets)(shown) || secretShapes(seen.shapes).length > 0) return true;
   if (valueLeft(seen.raw, secrets, seen.cuts, seen.boundaries)) return true;
   // A boundary can also stand where a line break would have let a quoted literal end. Read that possible parse too,
   // replacing only the controls this caller inserted: a NUL the text brought remains the character it was.
   if (seen.boundaries.size === 0) return false;
-  const broken = [...seen.raw];
+  const broken = seen.raw.split("");
   for (const boundary of seen.boundaries) broken[boundary] = "\n";
   return valueLeft(broken.join(""), secrets, seen.cuts);
 }

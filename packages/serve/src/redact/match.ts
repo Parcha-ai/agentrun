@@ -135,6 +135,52 @@ function togetherOf(needles: readonly string[]): Together {
 /** Each large set of needles made ready, by its array, which nothing changes once it is made (Needles). */
 const TOGETHER = new WeakMap<readonly string[], Together>();
 
+/** A small set of needles read together in one pass (Aho-Corasick): each state's next characters, failure link, and
+ *  the needles that end there. Cached by the immutable array a caller derives once (Needles). */
+type Searched = { readonly next: readonly Map<number, number>[]; readonly fail: readonly number[]; readonly out: readonly (readonly number[])[]; readonly lengths: readonly number[] };
+const SEARCHED = new WeakMap<readonly string[], Searched>();
+
+function searchedOf(needles: readonly string[]): Searched {
+  let searched = SEARCHED.get(needles);
+  if (searched) return searched;
+  const next: Map<number, number>[] = [new Map()];
+  const fail: number[] = [0];
+  const out: number[][] = [[]];
+  const lengths = needles.map((needle) => needle.length);
+  for (const [index, needle] of needles.entries()) {
+    if (!needle) continue;
+    let state = 0;
+    for (let at = 0; at < needle.length; at++) {
+      const code = needle.charCodeAt(at);
+      let child = next[state]!.get(code);
+      if (child === undefined) {
+        child = next.length;
+        next[state]!.set(code, child);
+        next.push(new Map());
+        fail.push(0);
+        out.push([]);
+      }
+      state = child;
+    }
+    out[state]!.push(index);
+  }
+  const queue: number[] = [];
+  for (const child of next[0]!.values()) queue.push(child);
+  for (let q = 0; q < queue.length; q++) {
+    const state = queue[q]!;
+    for (const [code, child] of next[state]!) {
+      let fallback = fail[state]!;
+      while (fallback > 0 && !next[fallback]!.has(code)) fallback = fail[fallback]!;
+      fail[child] = next[fallback]!.get(code) ?? 0;
+      out[child]!.push(...out[fail[child]!]!);
+      queue.push(child);
+    }
+  }
+  searched = { next, fail, out, lengths };
+  SEARCHED.set(needles, searched);
+  return searched;
+}
+
 /** Those of `needles` that may stand in `hay`, in their order: every one that does, so a search for each of these finds
  *  all that a search for each of `needles` does. A few are all handed back unread; many are looked for together, in one
  *  read of the text. Where the needles compared in place come to more than the text itself (a text made of their first
@@ -2493,6 +2539,24 @@ function coveringFrom(covered: readonly Span[], from: number, start: number): nu
 
 /** Whether `view` holds one of `needles` outside its covered stretches (with no `covered`, anywhere). */
 function holdsIn(view: string, covered: readonly Span[] | undefined, needles: readonly string[]): boolean {
+  if (needles.length > 1 && needles.length < TOGETHER_LEAST) {
+    const { next, fail, out, lengths } = searchedOf(needles);
+    const stretches = covered ? new Int32Array(needles.length).fill(-1) : undefined;
+    scanned.chars += view.length;
+    let state = 0;
+    for (let at = 0; at < view.length; at++) {
+      const code = view.charCodeAt(at);
+      while (state > 0 && !next[state]!.has(code)) state = fail[state]!;
+      state = next[state]!.get(code) ?? 0;
+      for (const index of out[state]!) {
+        if (!covered) return true;
+        const stretch = coveringFrom(covered, stretches![index]!, at - lengths[index]! + 1);
+        stretches![index] = stretch;
+        if (stretch < 0 || covered[stretch]![1] < at + 1) return true;
+      }
+    }
+    return false;
+  }
   for (const needle of maybeIn(view, needles)) {
     if (!needle) continue;
     if (!covered) {

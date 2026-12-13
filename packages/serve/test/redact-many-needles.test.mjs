@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { redactSecrets } from "../dist/redact/secrets.js";
-import { maybeIn, scanned } from "../dist/redact/match.js";
+import { holds, maybeIn, scanned } from "../dist/redact/match.js";
 
 const RUNS = Number(process.env.MANY_RUNS ?? 4_000);
 const FIRST_SEED = Number(process.env.MANY_SEED ?? 0x3a57);
@@ -23,6 +23,16 @@ function rngOf(seed) {
 }
 const ALPHABETS = ["ab", "abcd", "0123456789abcdef", "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/", "aé漢\u{1f600}￿"];
 const wordOf = (rng, alphabet, length) => Array.from({ length }, () => alphabet[rng(alphabet.length)]).join("");
+
+test("a few needles are read together: overlapping prefixes, failure jumps and each cut's coverage", () => {
+  const needles = { forms: [], hexes: [], folds: [], plain: ["she", "he", "hers", "his", "other"] };
+  for (const text of ["sheshe", "ushers", "hishers"]) assert.equal(holds(text, needles, { fold: false }), true, text);
+  assert.equal(holds("usher", needles, { fold: false, cuts: [[0, 6]] }), false);
+  assert.equal(holds("usher", needles, { fold: false, cuts: [[0, 3]] }), true);
+  assert.equal(holds("sheshe", needles, { fold: false, cuts: [[0, 3]] }), true);
+  assert.equal(holds("sheshe", needles, { fold: false, cuts: [[0, 6]] }), false);
+  assert.equal(holds("nothing", needles, { fold: false }), false);
+});
 
 test("every needle that stands in a text is among those that may stand in it, in the set's order", () => {
   let stood = 0;

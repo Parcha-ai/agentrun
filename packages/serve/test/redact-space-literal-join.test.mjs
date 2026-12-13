@@ -4,7 +4,9 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { redactedAnswer, redactedCall, withheldWhole } from "../dist/key-refusal.js";
 
-const HELD = "HEADREST";
+const HEAD = "HEAD";
+const REST = "REST";
+const HELD = `${HEAD}${REST}`;
 const LONG = "a".repeat(9000);
 const FORMS = [
   ["Python's joined literals", (long) => `x = (${long},'HEAD'+' '+'REST more')`],
@@ -44,6 +46,15 @@ test("a piece boundary between a property name and its colon does not expose the
 test("a piece boundary between a property name and its colon does not expose the rest of a longer held value in a call result", () => {
   const text = `{"pad":"${"a".repeat(8169)}","abcdefgh":0,"ijklmnop":0}`;
   assert.equal(redactedCall(text, ["abcdefghijklmnop", "abcdefgh"], 100_000), "[redacted]");
+});
+
+test("a non-BMP character before a piece boundary does not shift the newline fallback's UTF-16 indexes", () => {
+  let body = "";
+  while (body.length < 8092) body += "word ";
+  const padding = String.raw`\u001b]\x07'`.repeat(300) + " ";
+  const text = `😀{'a': '${body}see ${HEAD} ${padding}${REST} more'}`;
+  assert.equal(redactedAnswer(text, [HELD]), "[redacted]");
+  assert.equal(redactedCall(text, [HELD], 100_000), "[redacted]");
 });
 
 const CONTROL_JOINS = [
