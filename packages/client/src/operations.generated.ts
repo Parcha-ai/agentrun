@@ -709,7 +709,7 @@ export type RunError = {
   limit?: "usd" | "requests";
 };
 
-export type RunErrorCode = "run_failed" | "moderated" | "agent_not_runnable" | "needs_connection" | "needs_reconnect" | "connection_revoked" | "output_invalid" | "spend_cap_reached" | "wall_clock_timeout" | "input_expired" | "internal" | "computer_unavailable" | "runner_refused" | "harness_not_allowed" | "code_nodes_off" | "code_node_failed";
+export type RunErrorCode = "run_failed" | "moderated" | "agent_not_runnable" | "needs_connection" | "needs_reconnect" | "connection_revoked" | "output_invalid" | "spend_cap_reached" | "wall_clock_timeout" | "input_expired" | "internal" | "computer_unavailable" | "runner_refused" | "harness_not_allowed" | "code_nodes_off" | "code_node_failed" | "media_failed";
 
 export type NextAction = RequestAction | PersonAction;
 
@@ -1193,6 +1193,12 @@ export type RunCreateInline = {
   effort?: Effort;
   max_cost_usd?: number;
   quote_id?: string;
+  operator_system?: string;
+  media_program?: {
+    version: 1;
+    language: "javascript" | "python";
+    code: string;
+  };
   limits?: {
     time_usd: number;
     other_usd: number;
@@ -1294,6 +1300,12 @@ export type RunCreate = {
   effort?: Effort;
   max_cost_usd?: number;
   quote_id?: string;
+  operator_system?: string;
+  media_program?: {
+    version: 1;
+    language: "javascript" | "python";
+    code: string;
+  };
   revision?: string;
   limits?: {
     time_usd: number;
@@ -1492,6 +1504,10 @@ export type Capabilities = {
   features: Features;
   regions: Array<Region>;
   limits: Limits;
+  page_guard: {
+    mode: "off" | "warn" | "shadow" | "gate";
+    route: "direct" | "unavailable";
+  };
   hosted?: boolean;
   deployments?: boolean;
   sign_in?: {
@@ -1744,6 +1760,8 @@ export type Features = {
   tool_quotas?: boolean;
   run_tool_denies?: boolean;
   tool_quota_check?: boolean;
+  operator_system?: boolean;
+  media_program?: boolean;
   caller_run_id?: boolean;
   run_learning?: boolean;
   browser_live?: {

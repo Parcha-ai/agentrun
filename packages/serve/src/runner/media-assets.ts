@@ -1,0 +1,351 @@
+// Files for one media program. Only immutable handles cross the VM boundary. Persist paths and
+// digests under the run claim. The URL cache belongs to this attempt alone.
+import { createHash, randomUUID } from "node:crypto";
+import type { JsonValue } from "@parcha/agentrun-kernel";
+import { canonicalArgs } from "../approval-card.js";
+import { FAL_REQUEST_MS, type FalAnswer, type FalJobDeps } from "../fal-gateway.js";
+import { onFalMedia } from "../fal-price.js";
+import { FETCH_USER_AGENT } from "../fetch-user-agent.js";
+import { extensionOf } from "../file-types.js";
+import { gatewayBase } from "../provider.js";
+import { saveOnce } from "../save-once.js";
+import { SAVE_MAX_BYTES, SAVE_TIMEOUT_MS, SERVER_SLOTS, savePath, typeFor } from "../web-save.js";
+import { relativePath } from "../workspace/paths.js";
+import type { MediaAsset, MediaSource } from "./media-program.js";
+import { MediaProblem } from "./media-failure.js";
+
+export type MediaResolver = (source: Exclude<MediaSource, string>, maxBytes: number, signal: AbortSignal) =>
+  Promise<{ bytes: Uint8Array; mime: string }>;
+export type MediaPin = MediaAsset & { path: string; sha256: string; sourceHash?: string; source?: Exclude<MediaSource, string> };
+type Dependencies = Pick<FalJobDeps, "work" | "key" | "base" | "guard" | "fetch" | "slots" | "route"> & {
+  runId: string;
+  signal: AbortSignal;
+  resolve?: MediaResolver;
+  pins: readonly MediaPin[];
+  checkpoint: (pins: MediaPin[]) => Promise<void>;
+  /** A save that may already have copied its file before an interrupted claim. */
+  recoveringSave?: { path: string; ref: string };
+  beforeSave?: (intent: { path: string; ref: string }) => Promise<void>;
+};
+
+const INPUT_MAX = 50 * 1024 * 1024;
+const REPLY_MAX = 16 * 1024;
+const hash = (data: Uint8Array | string) => createHash("sha256").update(data).digest("hex");
+const handle = ({ ref, bytes, mime }: MediaPin): MediaAsset => ({ ref, bytes, mime });
+const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+const word = (v: unknown): v is string => typeof v === "string" && v.length <= 1024 && /\S/.test(v);
+const pathOk = (v: unknown): v is string => word(v) && !/^[a-z]:|[\\\x00-\x1f]|(?:^|\/)\.{1,2}(?:\/|$)/i.test(v)
+  && !v.startsWith("/") && !v.endsWith("/") && !v.includes("//") && relativePath(v) === v;
+
+function https(value: string): boolean {
+  const url = URL.parse(value);
+  return value.length <= 8192 && /^https:\/\//.test(value) && !/[\s\\]/.test(value)
+    && url?.protocol === "https:" && !url.username && !url.password && !url.port;
+}
+
+// Inline arguments have not gone through the upload binding's shape check.
+function source(v: unknown): MediaSource {
+  if (typeof v === "string" && https(v)) return v;
+  if (object(v)) {
+    const keys = Object.keys(v);
+    if (keys.length === 1) {
+      if (keys[0] === "attachment_id" && word(v.attachment_id)) return { attachment_id: v.attachment_id };
+      if (keys[0] === "file_id" && word(v.file_id)) return { file_id: v.file_id };
+      if (keys[0] === "disk_path" && pathOk(v.disk_path)) return { disk_path: v.disk_path };
+      if (keys[0] === "context_path" && pathOk(v.context_path)) return { context_path: v.context_path };
+    }
+    if (keys.length === 2 && Object.hasOwn(v, "run_id") && Object.hasOwn(v, "path") && word(v.run_id) && pathOk(v.path)) {
+      return { run_id: v.run_id, path: v.path };
+    }
+  }
+  throw new Error("Expected one file reference or public HTTPS URL.");
+}
+
+// Reuse web_save's signature and alias checks, including for octet-stream downloads.
+function mediaType(bytes: Uint8Array, declared: string): string {
+  const audio = /^audio\//i.test(declared) || Buffer.from(bytes.subarray(8, 11)).toString("latin1").match(/^M4[AB]$/);
+  for (const ext of ["png", "jpg", "webp", "gif", audio ? "m4a" : "mp4", "wav", "mp3", "ogg", "webm", "glb"]) {
+    const checked = typeFor(bytes, declared, "file." + ext);
+    if ("type" in checked) return checked.type;
+  }
+  throw new Error("Unrecognized media or mismatched content type.");
+}
+
+async function transfer(deps: Dependencies, pin: MediaPin, bytes: Uint8Array): Promise<string> {
+  const key = deps.key?.();
+  if (!key || !deps.base || deps.route === "direct") throw new Error("Media upload requires a model gateway and run key.");
+  const body = new FormData();
+  body.append("file", new Blob([Uint8Array.from(bytes)], { type: pin.mime }), "file." + extensionOf(pin.mime));
+  const signal = AbortSignal.any([deps.signal, AbortSignal.timeout(FAL_REQUEST_MS)]);
+  try {
+    const response = await (deps.fetch ?? fetch)(gatewayBase("model gateway", deps.base) + "/grep/fal/upload", {
+      method: "POST", body, headers: { authorization: "Bearer " + key }, redirect: "error", signal,
+    });
+    if (!response.ok || response.redirected || !response.body || Number(response.headers.get("content-length")) > REPLY_MAX) {
+      await response.body?.cancel();
+      throw new Error();
+    }
+    const reader = response.body.getReader();
+    const chunks = [];
+    let size = 0;
+    for (;;) {
+      const part = await reader.read();
+      if (part.done) break;
+      size += part.value.byteLength;
+      if (size > REPLY_MAX) {
+        await reader.cancel();
+        throw new Error();
+      }
+      chunks.push(part.value);
+    }
+    const reply = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    const url = onFalMedia(reply.url);
+    if (url && https(url) && reply.size_bytes === pin.bytes && reply.content_type === pin.mime) return url;
+  } catch {
+    deps.signal.throwIfAborted();
+  }
+  throw new Error("Media upload failed or returned an invalid receipt.");
+}
+
+const link = /\/\/|(?:https?|data|blob|file):|fal\.media\b/i;
+const reserved = ["attachment_id", "file_id", "context_path", "disk_path", "run_id", "ref"];
+const unsafeKey = (key: string) => ["__proto__", "prototype", "constructor"].includes(key) || link.test(key);
+
+// Keep data even for text-only models. Drop links in keys and free text as well as file objects.
+function dataOf(result: unknown, key?: string): JsonValue {
+  let nodes = 4096;
+  const privateText = (text: string) => link.test(text) || !!key && text.includes(key);
+  function clean(v: unknown, depth: number): JsonValue {
+    if (--nodes < 0 || depth > 24) throw new RangeError();
+    if (typeof v === "string") return privateText(v) ? null : v;
+    if (typeof v === "boolean" || typeof v === "number" && Number.isFinite(v)) return v;
+    if (Array.isArray(v)) return v.map((item) => clean(item, depth + 1));
+    if (!object(v)) return null;
+    return Object.fromEntries(Object.entries(v)
+      .filter(([name]) => !privateText(name) && !unsafeKey(name) && !reserved.includes(name) && !/(?:^|_)urls?$/i.test(name))
+      .map(([key, value]) => [key, clean(value, depth + 1)]));
+  }
+  try {
+    const data = clean(result, 0);
+    return Buffer.byteLength(JSON.stringify(data)) <= 128 * 1024 ? data : null;
+  } catch {
+    return null;
+  }
+}
+
+// Walk the scoped OpenAPI input schema alongside a private copy of the call. Validate all file
+// positions before the first transfer. Full endpoint validation still runs on the substituted input.
+type Schema = Record<string, unknown>;
+function plan(input: Record<string, JsonValue>, root: unknown, asset: (file: unknown) => MediaPin) {
+  const pending: { file: MediaSource | MediaPin; replace: (url: string) => void }[] = [];
+  function expand(raw: unknown[]): Schema[] {
+    const seen = new Set<Schema>();
+    function visit(node: unknown): void {
+      if (!object(node) || seen.has(node)) return;
+      if (seen.size === 64) throw new Error("Media input schema is too complex.");
+      seen.add(node);
+      if (typeof node.$ref === "string" && node.$ref.startsWith("#/")) {
+        let target = root;
+        for (const part of node.$ref.slice(2).split("/")) {
+          const key = part.replaceAll("~1", "/").replaceAll("~0", "~");
+          target = object(target) && Object.hasOwn(target, key) ? target[key] : undefined;
+        }
+        visit(target);
+      }
+      for (const union of [node.anyOf, node.oneOf, node.allOf]) if (Array.isArray(union)) union.forEach(visit);
+    }
+    raw.forEach(visit);
+    return [...seen];
+  }
+
+  function walk(v: JsonValue, schemas: Schema[], name: string, replace: (url: string) => void): void {
+    const named = /(?:^|_)(?:image|audio|video|mask|file|voice|music|sound|frame|mesh|model|texture|media|depth|reference|control|source|input|style|pose|end|start|first|last)\d*_urls?$/i.test(name)
+      || /^urls?$/i.test(name);
+    const media = named || schemas.some((s) => typeof s.contentMediaType === "string" && /^(image|video|audio|model)\//.test(s.contentMediaType));
+    const file = media && schemas.some((s) => s.type === "string" || Array.isArray(s.type) && s.type.includes("string")
+      || s.format === "uri" || s.format === "url");
+    if (v === null) return;
+    if (Array.isArray(v)) {
+      const items = expand(schemas.map((s) => s.items));
+      if (media && !items.length) throw new Error("Expected a declared array of media references.");
+      v.forEach((item, i) => walk(item, items, name, (url) => { v[i] = url; }));
+      return;
+    }
+    if (file) {
+      if (pending.length === 20) throw new Error("At most 20 input files per media call.");
+      pending.push({ file: object(v) && Object.hasOwn(v, "ref") ? asset(v) : source(v), replace });
+      return;
+    }
+    if (media) throw new Error("Expected a declared media field.");
+    if (object(v)) {
+      for (const [key, item] of Object.entries(v)) {
+        if (reserved.includes(key) || unsafeKey(key) || /(?:^|_)(?:bytes|base64)$/i.test(key)) {
+          throw new Error("Unexpected reference or field in media input.");
+        }
+        const children = schemas.map((s) => object(s.properties) && Object.hasOwn(s.properties, key) ? s.properties[key] : undefined);
+        walk(item, expand(children), key, (url) => { v[key] = url; });
+      }
+    } else if (typeof v === "string" && (link.test(v) || /^(?:[A-Za-z0-9+/]{4}){256,}={0,2}$/.test(v))) {
+      throw new Error("Use a file reference in a declared media field.");
+    }
+  }
+  walk(input, expand([root]), "", () => {});
+  return pending;
+}
+
+export function mediaAssets(deps: Dependencies) {
+  const { work, signal } = deps;
+  const urls = new Map<string, string>();
+  let pins = [...deps.pins];
+  const checked = new Set<string>();
+  async function recheck(pin: MediaPin) {
+    if (!pin.source || checked.has(pin.ref)) return;
+    const current = await resolve(pin.source);
+    if (hash(current.bytes) !== pin.sha256) throw new Error("Media source changed.");
+    checked.add(pin.ref);
+  }
+
+  async function limited<T>(action: () => Promise<T>): Promise<T> {
+    signal.throwIfAborted();
+    const release = await (deps.slots ?? SERVER_SLOTS).take(signal);
+    try {
+      signal.throwIfAborted();
+      return await action();
+    } finally {
+      release();
+    }
+  }
+
+  async function register(pin: MediaPin): Promise<MediaPin> {
+    signal.throwIfAborted();
+    const next = [...pins, pin];
+    await deps.checkpoint(next);
+    pins = next;
+    return pin;
+  }
+
+  function asset(file: unknown): MediaPin {
+    if (object(file) && Object.keys(file).length === 3) {
+      const pin = pins.find((p) => p.ref === file.ref);
+      if (pin && pin.bytes === file.bytes && pin.mime === file.mime) return pin;
+    }
+    throw new Error("Unknown or modified media asset.");
+  }
+
+  async function read(path: string, size: number, sha256?: string) {
+    if (!Number.isSafeInteger(size) || size <= 0 || size > SAVE_MAX_BYTES) throw new Error("Invalid media file size.");
+    const stat = await work.stat(path);
+    if (stat?.kind !== "file" || stat.size !== size) throw new Error("Missing or changed media file.");
+    const bytes = await work.read(path, { length: size });
+    if (bytes.byteLength !== size || sha256 && hash(bytes) !== sha256) throw new Error("Media file changed.");
+    return bytes;
+  }
+
+  async function resolve(ref: MediaSource) {
+    if (typeof ref !== "string" && !deps.resolve) throw new Error("File references are unavailable.");
+    try {
+      if (typeof ref !== "string") return await deps.resolve!(ref, INPUT_MAX, signal);
+      const { publicDownload } = await import("@parcha/pi-browser");
+      const file = await publicDownload(ref, {
+        ...deps.guard, maxBytes: INPUT_MAX, httpsOnly: true, maxRedirects: 0, userAgent: FETCH_USER_AGENT,
+        signal: AbortSignal.any([signal, AbortSignal.timeout(SAVE_TIMEOUT_MS)]),
+      });
+      if (file.bytes) return { bytes: file.bytes, mime: file.contentType };
+    } catch {
+      signal.throwIfAborted();
+    }
+    throw new Error("Cannot read this media source. Check access and the 50 MiB file limit.");
+  }
+
+  async function snapshot(ref: MediaSource): Promise<MediaPin> {
+    const sourceHash = hash(canonicalArgs(ref));
+    const existing = pins.find((pin) => pin.sourceHash === sourceHash);
+    if (existing) return existing;
+    const { bytes, mime: declared } = await resolve(ref);
+    signal.throwIfAborted();
+    if (bytes.byteLength > INPUT_MAX) throw new Error("Media inputs must fit in 50 MiB.");
+    const mime = mediaType(bytes, declared);
+    const sha256 = hash(bytes);
+    const path = "media/inputs/" + sha256 + "." + extensionOf(mime);
+    const saved = await saveOnce(work, path, bytes);
+    if ("held" in saved) await read(path, bytes.byteLength, sha256);
+    const pin = await register({ ref: randomUUID(), path, sha256, sourceHash, bytes: bytes.byteLength, mime,
+      ...(typeof ref === "string" ? {} : { source: ref }) });
+    checked.add(pin.ref);
+    return pin;
+  }
+
+  async function prepare(file: MediaSource | MediaPin) {
+    return limited(async () => {
+      const pin = typeof file !== "string" && "ref" in file ? file : await snapshot(file);
+      await recheck(pin);
+      if (pin.bytes > INPUT_MAX) throw new Error("Media inputs must fit in 50 MiB.");
+      let url = urls.get(pin.sha256);
+      if (!url) {
+        const bytes = await read(pin.path, pin.bytes, pin.sha256);
+        signal.throwIfAborted();
+        url = await transfer(deps, pin, bytes);
+        urls.set(pin.sha256, url);
+      }
+      return { pin, url };
+    });
+  }
+
+  return {
+    async upload(ref: MediaSource) {
+      return handle((await prepare(source(ref))).pin);
+    },
+
+    async stage(input: Record<string, JsonValue>, inputSchema: unknown) {
+      signal.throwIfAborted();
+      const copy = structuredClone(input);
+      for (const { file, replace } of plan(copy, inputSchema, asset)) replace((await prepare(file)).url);
+      return copy;
+    },
+
+    async collect(answer: Extract<FalAnswer, { ok: true }>) {
+      signal.throwIfAborted();
+      if (answer.unsaved?.length) throw new Error("Some media outputs could not be saved.");
+      const files: MediaAsset[] = [];
+      for (const file of answer.files) {
+        const pin = await limited(async () => {
+          if (!pathOk(file.path) || !file.path.startsWith("media/")) throw new Error("Invalid media output path.");
+          const existing = pins.find((p) => p.path === file.path);
+          const bytes = await read(file.path, file.bytes, existing?.sha256);
+          const type = typeFor(bytes, file.content_type, file.path);
+          if ("refused" in type || !/^(image|video|audio|model)\//.test(type.type)) throw new Error("Invalid media output.");
+          return existing ?? register({ ref: randomUUID(), path: file.path, sha256: hash(bytes), bytes: file.bytes, mime: type.type });
+        });
+        files.push(handle(pin));
+      }
+      return { files, data: dataOf(answer.result, deps.key?.()) };
+    },
+
+    async save({ file, path }: { file: MediaAsset; path: string }) {
+      return limited(async () => {
+        const pin = asset(file);
+        if (!pathOk(path) || link.test(path)) throw new Error("Expected a relative media path.");
+        await recheck(pin);
+        const at = savePath(path);
+        if (at.length > 1024 || !at.startsWith("media/") || /^media\/(?:inputs\/|fal-)/i.test(at)) {
+          throw new MediaProblem({ kind: "save_path" });
+        }
+        const bytes = await read(pin.path, pin.bytes, pin.sha256);
+        const checked = typeFor(bytes, pin.mime, at);
+        if ("refused" in checked || checked.type !== pin.mime) throw new MediaProblem({ kind: "save_extension" });
+        signal.throwIfAborted();
+        const recovering = deps.recoveringSave?.path === at && deps.recoveringSave.ref === file.ref;
+        if (!recovering) {
+          if (await work.stat(at)) throw new MediaProblem({ kind: "save_exists" });
+          await deps.beforeSave?.({ path: at, ref: file.ref });
+        }
+        signal.throwIfAborted();
+        if ("held" in await saveOnce(work, at, bytes)) {
+          if (!recovering) throw new MediaProblem({ kind: "save_exists" });
+          await read(at, pin.bytes, pin.sha256);
+        }
+        return { run_id: deps.runId, path: at, mime: pin.mime, bytes: pin.bytes };
+      });
+    },
+  };
+}

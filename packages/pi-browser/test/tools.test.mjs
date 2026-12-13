@@ -1910,3 +1910,36 @@ test("screenshot save_as with a backslash is refused before any browser call, so
   assert.deepEqual(tree(workspace), [], "nothing reached stripe/pages/ or anywhere in the workspace");
   assert.deepEqual(tree(around), ["work"]);
 });
+
+test("the host can withhold a browser read before filing its body, and fence an allowed read after clipping", async (t) => {
+  const calls = [["browser_read"], ["browser_read", { what: "html" }], ["browser_read", { what: "text" }], ["browser_read", { what: "title" }], ["snapshot"]];
+  const inputs = [];
+  const withheld = "page withheld " + START;
+  const decisions = { guardRead: async (page) => { inputs.push(page); return { withheld }; } };
+  const blocked = await session(t, calls, { decisions });
+  assert.deepEqual(blocked.texts, calls.map(() => withheld));
+  assert.equal(inputs.length, calls.length);
+  assert.ok(inputs.every(({ url }) => url === START));
+  assert.match(inputs[0].text, /^title: Filing\n---\n.*Acme Corp/s);
+  assert.deepEqual(inputs.slice(1, 4).map(({ text }) => text), [ARTICLE.html, ARTICLE.text, ARTICLE.title].map(body => "title: Filing\n---\n" + body));
+  assert.match(inputs[4].text, /Acme Corp/);
+  assert.doesNotMatch(JSON.stringify([blocked.seen, blocked.filed]), /7741234|Acme Corp|Filing/);
+  const allowed = await session(t, calls, { decisions: { guardRead: async () => ({ show: (body) => "<page>" + body + "</page>" }) } });
+  for (const shown of allowed.texts) assert.match(shown, /^<page>.*(Acme Corp|Filing).*<\/page>$/s);
+  assert.equal(allowed.filed[2].record.body, ARTICLE.text);
+});
+
+for (const tool of ["snapshot", "browser_read"]) {
+  test(`a withheld ${tool} still reports the refused send and interrupted action`, async () => {
+    const interrupted = { callId: "earlier", url: START };
+    const driver = { url: async () => START, page: async () => ARTICLE, snapshot: async () => ARTICLE.text };
+    const marks = [];
+    const sends = { told: () => ["The send was refused."] };
+    const port = { session: async () => ({ driver, record: {}, sends, interrupted }), mark: async (...args) => marks.push(args) };
+    const call = { callId: "look", conversationId: 1, redact: (s) => s, guardRead: async () => ({ withheld: "Page withheld." }) };
+    const out = await pageTools()[tool]({}, port, call);
+    assert.deepEqual(marks, [["told", "earlier", "look"]]);
+    assert.match(out.content[0].text, /^The send was refused\. Your run call earlier .*was interrupted and may have taken effect.*\n\nPage withheld\.$/);
+    assert.doesNotMatch(JSON.stringify(out), /Acme|Filing|7741234/);
+  });
+}

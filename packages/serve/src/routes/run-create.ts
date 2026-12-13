@@ -7,6 +7,7 @@ import { agentlessCall } from "../in-process.js";
 import { RUN_LEARNING_NEEDS_CAP, RUN_LEARNING_OFF, triggerLearningIssue } from "../learning-setting.js";
 import { type LearningMode, RUN_LEARNING_USE } from "../learning.js";
 import { capOfBody } from "../run-limits.js";
+import { refuseOperatorSystemWhileEarlierRunner } from "../runner/presence.js";
 import { idempotencyMismatch as mismatch, type StartDeps, type StartedRun, startInline, type StartOptions } from "../runs-over-store.js";
 import { stepMarks, stepNow } from "../step-marks.js";
 import type { runOfOrigin } from "../store-reads/runs.js";
@@ -40,6 +41,7 @@ interface RunCreateDeps<Handed> {
   readonly harnesses: readonly string[];
   readonly log?: (line: string) => void;
   bodyOf(req: IncomingMessage): Promise<Json>;
+  byServerToken(req: IncomingMessage): boolean;
   handedBy(req: IncomingMessage): "token" | "owner";
   handedLaunchSecrets(body: Json, by: "token" | "owner"): { body: Json; handed(workspace?: string | null): Promise<Handed> };
   startSeal(handed: Handed): StartOptions["sealed"];
@@ -58,6 +60,7 @@ interface RunCreateDeps<Handed> {
 }
 
 export function runCreateRoutes<Handed extends Parameters<typeof handedSecretValues>[0]>({
+  byServerToken,
   store, agents, harnesses, log, bodyOf, handedBy, handedLaunchSecrets, startSeal, carriedOf,
   runBodyIssues, saveable, idempotent, refuseTakenRunId, startDepsFor, fetchGroupStart, scopeOf,
   linkOrigin, viewDepsFor, withFileWarning, inputAsSent,
@@ -71,9 +74,21 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
     return { location: `/v2/runs/${first.runId}`, "idempotent-replayed": "true" };
   }
 
+  async function runBody(req: IncomingMessage): Promise<Json> {
+    const body = await bodyOf(req);
+    if (isObject(body) && body.operator_system !== undefined) {
+      if (!byServerToken(req)) throw new ApiError("forbidden", "Only a server token can set operator_system.");
+      if (typeof body.operator_system !== "string" || !body.operator_system.length) {
+        throw invalid([{ field: "operator_system", reason: "wrong_type", message: "operator_system must be nonempty text." }]);
+      }
+      await refuseOperatorSystemWhileEarlierRunner(store.runners);
+    }
+    return body;
+  }
+
   async function startCreatedRun(req: IncomingMessage, agentId: string) {
     const entry = await needRunnableAgent(agentId);
-    const raw = await bodyOf(req);
+    const raw = await runBody(req);
     // A run that asks to learn with its own settings spends its own key, all its learning work with it, bounded by its own
     // cap and learning's runaway bound past it (learning-work.ts learningCeilingOf):
     // asked with no model_key or no max_cost_usd of its own, nothing starts and nothing is stored. On a server whose
@@ -134,7 +149,7 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
    *  Its first run makes the agent, a version's first run its revision; a later run of the version reuses both
    *  (runs-over-store startInline). The answer is POST /agents/{agent_id}/runs' own: 202 and the run. */
   async function startInlineRun(req: IncomingMessage) {
-    const { body, handed } = handedLaunchSecrets(await bodyOf(req), handedBy(req));
+    const { body, handed } = handedLaunchSecrets(await runBody(req), handedBy(req));
     // Its create's step mark (step-marks.ts) holds the body's checks, the inline agent and revision work and the start, as
     // startRunOf's holds a stored agent's.
     const at = stepNow();

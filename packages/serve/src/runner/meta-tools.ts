@@ -48,7 +48,7 @@ export const CODEMODE_CPU_SECONDS = Math.ceil(CODEMODE_MS / 1000) + 60;
 export const CODEMODE_LANGUAGES = ["javascript", "python"] as const;
 
 /** What a script's call answers. */
-export type ScriptAnswer = { text: string; isError?: boolean; images?: readonly ToolImage[]; structured?: JsonValue; refused?: true };
+export type ScriptAnswer = { text: string; isError?: boolean; images?: readonly ToolImage[]; structured?: JsonValue; refused?: true; jailUnavailable?: true };
 
 export type SearchDocument = { readonly name: string; readonly text: string };
 /** pi-durable's BM25 ranking (its tool_search's and code mode's searchTools') and the words it reads a text as (stop
@@ -286,7 +286,7 @@ function withImageData(value: unknown, images: readonly ToolImage[]): unknown {
 
 /** The name a script calls its tools under, whose they are, and what they are called, for the words of a name it lacks:
  *  a run's `tools` (RUN_BINDING), or the MCP endpoint's `computers` (mcp-code.ts). Python imports it as a module. */
-export type ScriptBinding = { readonly name: string; readonly owner: string; readonly members: string };
+export type ScriptBinding = { readonly name: string; readonly owner: string; readonly members: string; readonly jsonResult?: true };
 export const RUN_BINDING: ScriptBinding = { name: "tools", owner: "this run", members: "tools" };
 
 /**
@@ -354,7 +354,7 @@ export async function runScript(script: string, tools: readonly HostTool[], nest
     } catch (error) {
       if (signal.aborted) throw signal.reason ?? new Error(`${CODEMODE} was stopped`);
       if (timeLeft(ms, until) === 0) return { text: coldWords(ms), isError: true };
-      return { text: unjailedWords(CODEMODE, error instanceof Error ? error.message : String(error)), isError: true };
+      return { text: unjailedWords(CODEMODE, error instanceof Error ? error.message : String(error)), isError: true, jailUnavailable: true };
     }
   }
   const { start, rerun, kept } = await scriptStart(tools, nested).catch((error: unknown) => {
@@ -452,7 +452,7 @@ export async function runScript(script: string, tools: readonly HostTool[], nest
       const why = result.error.kind === "timeout" ? `the script ran past ${ms} ms: ${result.error.message}` : result.error.message;
       return { text: [text, `The script failed: ${why}`].filter(Boolean).join("\n"), isError: true, ...(shown.images.length ? { images: shown.images } : {}) };
     }
-    return { text: text || "(the script returned nothing and showed nothing)", ...(shown.images.length ? { images: shown.images } : {}), ...(result.value !== undefined ? { structured: withoutImageData(result.value) as JsonValue } : {}) };
+    return { text: text || "(the script returned nothing and showed nothing)", ...(shown.images.length ? { images: shown.images } : {}), ...(result.value !== undefined ? { structured: (binding.jsonResult ? result.value : withoutImageData(result.value)) as JsonValue } : {}) };
   } finally {
     await sandbox.close();
     if (child && jail.mode === "required") scriptChildDone(child, jail.binary, CODEMODE_CPU_SECONDS);

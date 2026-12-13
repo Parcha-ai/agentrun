@@ -115,6 +115,7 @@ export const FAL_FILES_MAX = 16;
 const SAVED_EXTENSIONS: ReadonlySet<string> = new Set(["png", "jpg", "jpeg", "gif", "webp", "wav", "mp3", "ogg", "mp4", "m4a", "webm", "glb"]);
 /** fal's request ids (UUIDs): nothing that could turn a path. */
 const REQUEST_ID = /^[A-Za-z0-9][A-Za-z0-9-]{7,63}$/;
+const temporaryRead = (status: number): boolean => status === 408 || status === 429 || status >= 500;
 /** The most of one gateway answer the tool reads, in bytes: a submit's, a status's or a result's. A result names its
  *  outputs by URL, so one past it is not read into memory shared with other runs: the answer says so, with the job's id. */
 export const FAL_ANSWER_MAX_BYTES = 4 * 1024 * 1024;
@@ -133,9 +134,9 @@ const TYPE_SHOWN_MAX = 100;
 export type FalSaved = { path: string; bytes: number; content_type: string; duration_s?: number; url: string; kept?: true };
 export type FalAnswer =
   | { ok: true; model: string; request_id: string; billable_units: number | null; usd?: number; files: FalSaved[]; unsaved?: { url: string; refused?: string; error?: string }[]; result: unknown; sized?: string }
-  | { ok: false; model: string; request_id?: string; pending: true; status: string; words: string }
+  | { ok: false; model: string; request_id?: string; pending: true; app?: string; status: string; words: string; usd?: number }
   | { ok: false; model: string; request_id?: string; refused: string }
-  | { ok: false; model: string; request_id?: string; billable_units?: number | null; error: string };
+  | { ok: false; model: string; request_id?: string; billable_units?: number | null; error: string; retryable?: boolean };
 
 /** How a server reaches fal (falRouteOf): through its model gateway on each run's own model key, or, with no gateway,
  *  straight to fal's queue on the server's own fal key. */
@@ -159,6 +160,11 @@ export type FalJobDeps = {
   signal?: AbortSignal;
   wait?: (ms: number, signal?: AbortSignal) => Promise<void>;
   deadlineMs?: number;
+  /** Durable gateway callers return after a single submit. The step identifies a receipt on this run's key.
+   *  It is never part of the model input, and is not a promise that a repeated POST would be safe. */
+  submitOnly?: { step: string };
+  /** Validated queue app of this durable receipt, if the submit returned a different one. */
+  receiptApp?: string;
   now?: () => number;
   /** (tests) fal's OpenAPI readings a job's length rule, an unsized job's default image size and a job's worst case are
    *  read from; FAL_LENGTH_RULES by default. */
@@ -347,6 +353,20 @@ function answerLost(submitted: { status: number; text: string; over?: true }): b
 
 /** fal's app for `model`: its first two segments, under which fal's queue serves a request's status and result. */
 const appOf = (model: string): string => model.split("/").slice(0, 2).join("/");
+
+export function isQueueApp(value: unknown): value is string {
+  return typeof value === "string" && value.length <= 300 && value.includes("/") &&
+    value.split("/").every((part) => part !== "requests" && /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(part));
+}
+
+function queuedApp(body: string, id: string) {
+  const status = JSON.parse(body)?.status_url;
+  const prefix = "https://queue.fal.run/";
+  const suffix = `/requests/${id}/status`;
+  if (typeof status !== "string" || !status.startsWith(prefix) || !status.endsWith(suffix)) return {};
+  const app = status.slice(prefix.length, -suffix.length);
+  return isQueueApp(app) ? { app } : {};
+}
 
 /** Every output file `result` names (an object with an http(s) `url`), in order, each once, at most FAL_FILES_MAX: fal's
  *  `images`, `video`, `audio`, `audio_file` and the like. */
@@ -660,6 +680,10 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
   const key = deps.key?.();
   if (typeof key !== "string" || key.trim() === "") return { ok: false, model, refused: deps.route === "direct" ? falNoServerKey : falNoRunKey };
   const requestId = given.request_id;
+  const step = deps.submitOnly?.step;
+  if (step !== undefined && (deps.route === "direct" || !/^[a-f0-9]{64}$/.test(step) || requestId !== undefined)) {
+    return { ok: false, model, refused: "A durable submit needs a gateway and a new step." };
+  }
   if (requestId !== undefined) {
     if (typeof requestId !== "string" || !REQUEST_ID.test(requestId)) return { ok: false, model, refused: "refused: request_id is the id fal's answer gave a job of this run (letters, digits and dashes). Nothing was sent." };
     return collect(deps, key, model, requestId, undefined);
@@ -738,8 +762,9 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
       // A gateway whose submit route answers 404 has none (one before it): the job is sent once more to its queue route.
       // A 404 makes no job and charges nothing, so the one paid step covers both.
       async () => {
-        const answer = await ask(deps, key, "POST", `${submitOf(deps, "current")}/${model}`, sent, FAL_SUBMIT_MS);
-        if (deps.route === "direct" || answer.status !== 404) return { ...answer, routes: "current" as const };
+        const suffix = step === undefined ? "" : `?media_step=${step}`;
+        const answer = await ask(deps, key, "POST", `${submitOf(deps, "current")}/${model}${suffix}`, sent, FAL_SUBMIT_MS);
+        if (step !== undefined || deps.route === "direct" || answer.status !== 404) return { ...answer, routes: "current" as const };
         return { ...(await ask(deps, key, "POST", `${submitOf(deps, "legacy")}/${model}`, sent, FAL_SUBMIT_MS)), routes: "legacy" as const };
       },
       // Taken: what the gateway says it charged the key (FAL_COST_HEADER), else its price (direct: fal states none).
@@ -760,6 +785,10 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
     return { ok: false, model, error: scrub(`the submit's answer was lost (${String((error as Error)?.message ?? error)}): the job may have been made, and ${booked}; it is not sent again. Call fal again only to make a new job.`, key) };
   }
   if (deps.route !== "direct" && budgetSpent(submitted.status, submitted.text)) return { ok: false, model, refused: `refused: the model gateway refused this run's model key, whose budget is spent: no job was made and nothing was charged. No other key is tried.` };
+  if (step !== undefined && ((submitted.status >= 400 && submitted.status < 500 && submitted.status !== 408) ||
+      (submitted.status >= 500 && refusedUnsent(submitted.text)))) {
+    return { ok: false, model, refused: "The gateway refused the media submission. No job was made." };
+  }
   if (submitted.status < 200 || submitted.status >= 300) return { ok: false, model, error: scrub(notTaken(deps, key, model, submitted), key) };
   // The gateway sent the job and fal's answer was lost: settled above as taken (the gateway's stated charge, else the
   // hold), and never sent again. No request id came back, so there is nothing to collect.
@@ -772,6 +801,7 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
     id = undefined;
   }
   if (typeof id !== "string" || !REQUEST_ID.test(id)) return { ok: false, model, error: `${peer(deps)} took the job (it is charged) but its answer named no request id to collect it by.` };
+  if (step !== undefined) return { ok: false, pending: true, ...queuedApp(submitted.text, id), model, request_id: id, usd: takenAt(submitted), status: "SUBMITTED", words: "Collect this job by request_id." };
   const done = await collect(deps, key, model, id, takenAt(submitted), submitted.routes);
   return sized && done.ok ? { ...done, sized } : done;
 }
@@ -819,7 +849,8 @@ async function sizedByDefault(deps: FalJobDeps, model: string, input: Record<str
  *  before, whose first status read goes to the request routes and, answered 404 there, to the queue route (legacy). */
 async function collect(deps: FalJobDeps, key: string, model: string, id: string, usd: number | undefined, routes?: GatewayRoutes): Promise<FalAnswer> {
   let known = routes !== undefined || deps.route === "direct";
-  let at = `${requestsOf(deps, routes ?? "current")}/${appOf(model)}/requests/${id}`;
+  const app = isQueueApp(deps.receiptApp) ? deps.receiptApp : appOf(model);
+  let at = `${requestsOf(deps, routes ?? "current")}/${app}/requests/${id}`;
   const now = deps.now ?? Date.now;
   const wait = deps.wait ?? ((ms: number, signal?: AbortSignal) => sleep(ms, undefined, signal ? { signal } : {}));
   const deadline = now() + (deps.deadlineMs ?? FAL_DEADLINE_MS);
@@ -829,16 +860,16 @@ async function collect(deps: FalJobDeps, key: string, model: string, id: string,
     try {
       status = await ask(deps, key, "GET", `${at}/status`);
     } catch (error) {
-      return { ok: false, model, request_id: id, error: scrub(`its status could not be read (${String((error as Error)?.message ?? error)}): call fal again with { model, request_id: "${id}" } to collect it, at no new charge.${charged}`, key) };
+      return { ok: false, model, request_id: id, ...(deps.deadlineMs === 0 ? { retryable: true } : {}), error: scrub(`its status could not be read (${String((error as Error)?.message ?? error)}): call fal again with { model, request_id: "${id}" } to collect it, at no new charge.${charged}`, key) };
     }
     if (!known && status.status === 404) {
       // A gateway with no request routes: the job is read on its queue route (legacy), once.
       known = true;
-      at = `${requestsOf(deps, "legacy")}/${appOf(model)}/requests/${id}`;
+      at = `${requestsOf(deps, "legacy")}/${app}/requests/${id}`;
       continue;
     }
     known = true;
-    if (status.status < 200 || status.status >= 300 || status.over) return { ok: false, model, request_id: id, error: scrub(`its status read ${status.status}: ${status.over ? `an answer ${overWords}` : detailOf(status.text)}.${charged}`, key) };
+    if (status.status < 200 || status.status >= 300 || status.over) return { ok: false, model, request_id: id, ...(deps.deadlineMs === 0 && temporaryRead(status.status) ? { retryable: true } : {}), error: scrub(`its status read ${status.status}: ${status.over ? `an answer ${overWords}` : detailOf(status.text)}.${charged}`, key) };
     let state = "";
     try {
       state = String((JSON.parse(status.text) as { status?: unknown }).status ?? "");
@@ -859,11 +890,11 @@ async function collect(deps: FalJobDeps, key: string, model: string, id: string,
   } catch (error) {
     // A result whose head arrived and whose body was cut still says fal's units for the job; one with no answer says none.
     const billable_units = error instanceof AnswerCut ? error.billableUnits : null;
-    return { ok: false, model, request_id: id, billable_units, error: scrub(`its result could not be read (${String((error as Error)?.message ?? error)}): call fal again with { model, request_id: "${id}" } to collect it, at no new charge.${charged}`, key) };
+    return { ok: false, model, request_id: id, ...(deps.deadlineMs === 0 ? { retryable: true } : {}), billable_units, error: scrub(`its result could not be read (${String((error as Error)?.message ?? error)}): call fal again with { model, request_id: "${id}" } to collect it, at no new charge.${charged}`, key) };
   }
   // fal's units for the job, as its result's answer states them: on the answer whether it reads or not.
   const billable_units = answered.billableUnits;
-  if (answered.status < 200 || answered.status >= 300) return { ok: false, model, request_id: id, billable_units, error: scrub(`fal answered ${answered.status} for its result: ${answered.over ? `an answer ${overWords}` : detailOf(answered.text)}.${charged}`, key) };
+  if (answered.status < 200 || answered.status >= 300) return { ok: false, model, request_id: id, ...(deps.deadlineMs === 0 && temporaryRead(answered.status) ? { retryable: true } : {}), billable_units, error: scrub(`fal answered ${answered.status} for its result: ${answered.over ? `an answer ${overWords}` : detailOf(answered.text)}.${charged}`, key) };
   if (answered.over) return { ok: false, model, request_id: id, billable_units, error: `its result is ${overWords}: the job is made and its outputs stay at fal, but this tool cannot read which they are.${charged}` };
   let result: unknown;
   try {

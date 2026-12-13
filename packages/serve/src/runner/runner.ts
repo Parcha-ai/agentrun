@@ -2390,7 +2390,7 @@ export function startRunner(options: RunnerOptions): Runner {
 
   // Its word in the store that a runner that claims is here (presence.ts), for as long as it runs: a server reads a
   // refusal left by an earlier runner as over once this is there. One its caller keeps is its caller's to close.
-  const presence = options.presence ? undefined : store.runners ? keepPresence(store.runners, name, null, { warn: (line) => emit({ type: "error", step: "presence", message: line }), slots: loops, ...(options.incarnation ? { incarnation: options.incarnation } : {}) }) : undefined;
+  const presence = options.presence ? undefined : store.runners ? keepPresence(store.runners, name, null, { warn: (line) => emit({ type: "error", step: "presence", message: line }), slots: loops, settings: store.settings, ...(options.incarnation ? { incarnation: options.incarnation } : {}) }) : undefined;
   // Its incarnation, read once here before the first poll: each claim's computer and the stop's kept-row check use it.
   const incarnation = (options.presence ?? presence)?.incarnation;
   poll();

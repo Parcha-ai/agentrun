@@ -32,11 +32,12 @@ import { COMPUTER_UNAVAILABLE_CODE } from "./computer-lost.js";
 import { CAP_LIMITS } from "./cap.js";
 import { FAILURE_CAUSES } from "./runner/failure-cause.js";
 import { MAX_NEEDS, NEED_NAME } from "./computer-needs.js";
-import { EXPECT_MODE_FLOOR, LEARN_FLOOR, RUN_TOOL_DENIES_FLOOR, RUNNER_REFUSED_CODE, SAID_FLOOR } from "./runner/presence.js";
+import { EXPECT_MODE_FLOOR, LEARN_FLOOR, OPERATOR_SYSTEM_FLOOR, RUN_TOOL_DENIES_FLOOR, RUNNER_REFUSED_CODE, SAID_FLOOR } from "./runner/presence.js";
 import { FINAL_RUN_STATES } from "./store/run-states.js";
 import { RUNNER_STALE_MS } from "./store/store.js";
 import { HARNESS_NOT_ALLOWED } from "./harness-allow.js";
 import { CODE_NODE_FAILED_CODE, CODE_NODES_OFF_CODE } from "./runner/code-nodes-off.js";
+import { MEDIA_FAILED } from "./runner/media-failure.js";
 import { TAKE_OVER_MINUTES } from "./computer-routes.js";
 import { VIEWER_CREDENTIAL_MS } from "./viewer-credential.js";
 import { HELD_KINDS, HOLD_MAX_MINUTES, HOLD_MINUTES } from "./computer-held.js";
@@ -5061,7 +5062,7 @@ const CONSOLE_URL = (what: string): Json => ({ type: "string", format: "uri", de
 /** The RUN_FIELDS every run's view and summary hold (runs.ts): required, beside the contract's. */
 export const RUN_FIELDS_SENT = ["revision", "kind", "archived_at"];
 /** The capabilities every answer carries beside the contract's required ones (server.ts capabilitiesWith). */
-export const CAPABILITIES_SENT = ["learning_model", "models", "places", "tools", "learning", "switches", "harnesses", "budgets"];
+export const CAPABILITIES_SENT = ["learning_model", "models", "places", "tools", "learning", "switches", "harnesses", "budgets", "page_guard"];
 /** This server's own agent fields every agent answer carries (agents-store.ts agentView): required, beside the contract's. */
 export const AGENT_FIELDS_SENT = ["kind", "revision", "revisions", "archived_at"];
 /** The field every saved sign-in is sent with beside the contract's, required: `secret`, its one secret's metadata
@@ -5391,6 +5392,16 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     },
   },
   RunCreate: {
+    operator_system: { type: "string", minLength: 1, description: "First system section for this agent run, ahead of the environment and definition. Only a server token may supply it, including when naming a caller. A console key or session receives 403. Check features.operator_system before sending it.", "x-agentrun-serve": "operatorsystem/1" },
+    media_program: {
+      type: "object", required: ["version", "language", "code"], additionalProperties: false,
+      properties: {
+        version: { const: 1 }, language: { enum: ["javascript", "python"] },
+        code: { type: "string", minLength: 1, maxLength: 65536 },
+      },
+      description: "Run a jailed media program up to 64 KiB on an agent with fal and a gateway run key. Await media.list, search, upload, run and save sequentially. Selected files go to fal.",
+      "x-agentrun-serve": "mediaprogram/1",
+    },
     revision: { type: "string", description: "The agent's revision the run starts on: one of its revisions' ids (GET /agents/{agent_id}/revisions `revisions[].revision`), an older one or the current. Default the agent's current revision (GET /agents/{agent_id} `revision`). An id that is not one of the agent's revisions is 422 not_an_option under `revision`, nothing started.", "x-agentrun-serve": "runrevision/1" },
     limits: RUN_LIMITS,
     cap_pricing: { enum: ["expected"], description: "How the run's cap prices its model requests. `expected`: the input a request's provider is expected to read from its cache (the session's last billed request on the same model, which the request carries whole, answered under 4 minutes before) is priced at the model's cache-read rate, and only the rest uncached, so the run's last steps fit what they will cost and it stops for its cap only when what is left is less than one more step at that price. A request whose cache is missed costs more than it was admitted at, so the run's booked spend can pass `max_cost_usd` by what the steps in flight at the cap missed; its host bills no more than the cap and absorbs the rest. A model request that finds the run's booked spend past its cap is refused for room and parks the run for a raise (`spend_cap_reached`, `pending.kind` budget), as any request the cap refuses for room, and a turn that ended with its answer past the cap ends as it ended. Applies to an agent's run (pi and the CLI harnesses); a workflow's steps keep the worst case. Absent: every model request is priced at its worst case, its whole input uncached, and no run books past its cap, as before. Served on the run read. A server whose `capabilities.budgets.cap_pricing` is not true refuses the field (422).", "x-agentrun-serve": "cappricing/1" },
@@ -5901,6 +5912,11 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     warnings: { type: "array", items: ref("schemas/InputIssue"), description: "What this host still lacks for the agent to run, and a workflow agent's own warnings as POST /workflows/validate gives them for its tools (each at its pointer under `definition.workflow`, with its `code`), as a create (POST /agents) or a commit (PUT .../definition) answers them, the same shape apply's warnings take. Absent from every other answer (GET and list never send it).", "x-agentrun-serve": "warnings/1" },
   },
   Capabilities: {
+    page_guard: {
+      ...closed({ mode: { enum: ["off", "warn", "shadow", "gate"] }, route: { enum: ["direct", "unavailable"] } }),
+      description: "Configured page guard mode and operator route. Direct means a TypeSafe key is configured and web Jev is enabled. No probe is sent.",
+      "x-agentrun-serve": "pageguard/1",
+    },
     // hostedcaps/1: what a hosted backend's answer carries beside the contract's fields, declared here so a client
     // generated from this document reads it and the answer meets its schema. This server sends none of them.
     hosted: { type: "boolean", description: "True on AgentRun cloud, the hosted API. This server sends none.", "x-agentrun-serve": "hostedcaps/1" },
@@ -6132,6 +6148,8 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     tool_quotas: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs and POST /runs take `tool_quotas` (RunCreate `tool_quotas`): an operator's limits on some of the run's tools, kept by its gate, served with `used` on the run read. Absent on an earlier server, which refuses the field (422).", "x-agentrun-serve": "toolquotas/1" },
     run_tool_denies: { type: "boolean", description: `Whether POST /agents/{agent_id}/runs and POST /runs take \`tool_settings\` (RunCreate \`tool_settings\`): a deny per settings key for that run alone, read as if its definition denied each, the stored definition unchanged. The runner that claims a run reads them, not the server: true only while every runner seen in the last ${RUNNER_STALE_MS / 1000} seconds runs a release of ${RUN_TOOL_DENIES_FLOOR} or later or a canary of this server's own build, or while none is. While an earlier one is there, a start that denies anything is 503 \`unavailable\`, nothing written. Absent on an earlier server, which refuses the field (422).`, "x-agentrun-serve": "runtooldenies/1" },
     tool_quota_check: { type: "boolean", description: "Whether a tool quota takes `check: true` (RunCreate `tool_quotas[i].check`): each call it covers put to the launch hook's host before it runs. True only on a server with a launch hook. Absent on an earlier server, which refuses the field (422).", "x-agentrun-serve": "toolquotacheck/1" },
+    operator_system: { type: "boolean", description: `Whether POST /agents/{agent_id}/runs and POST /runs take operator_system from a server token. The runner that claims the run applies the instructions. True when every runner seen in the last ${RUNNER_STALE_MS / 1000} seconds runs release ${OPERATOR_SYSTEM_FLOOR} or later or a canary of this server's own build, or when none is present. While an earlier runner is present, a start with operator_system returns 503 unavailable and writes nothing. Earlier servers omit this feature and refuse the field (422).`, "x-agentrun-serve": "operatorsystem/1" },
+    media_program: { type: "boolean", description: "Whether run creation accepts a versioned media_program.", "x-agentrun-serve": "mediaprogram/1" },
     caller_run_id: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs and POST /runs take `run_id` (RunCreate `run_id`): the run is made under the caller's UUIDv7, so a host that queues runs names the id before the launch. Absent on an earlier server, which refuses the field (422).", "x-agentrun-serve": "runid/1" },
     run_learning: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs takes `learning: {settings?}`: the run learns for its agent with those loop numbers whatever its revision says, all its learning work on its own `model_key`, bounded by its own `max_cost_usd` and learning's safety bound past it (else `400 learning_needs_cap`). True only while this server's learning is on; off, the object is `400 learning_off`.", "x-agentrun-serve": "runlearning/1" },
     browser_live: {
@@ -6858,13 +6876,12 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   // its claim starts new ones (computer-lost.ts), a run still queued while every runner here refused to claim
   // (runner/presence.ts), a run whose runner refused its claim for a harness it does not offer (harness-allow.ts), a
   // workflow run that reached a code node on a runner that ran none (older runs), and one whose code node stopped short of
-  // an outcome in its engine (runner/code-nodes-off.ts).
+  // an outcome in its engine (runner/code-nodes-off.ts), or a media step refused before submission.
   const runErrorCode = schemas.RunErrorCode as Json & { enum?: string[] };
-  const runOwn = [COMPUTER_UNAVAILABLE_CODE, RUNNER_REFUSED_CODE, HARNESS_NOT_ALLOWED, CODE_NODES_OFF_CODE, CODE_NODE_FAILED_CODE].filter((code) => Array.isArray(runErrorCode.enum) && !runErrorCode.enum.includes(code));
+  const runOwn = [COMPUTER_UNAVAILABLE_CODE, RUNNER_REFUSED_CODE, HARNESS_NOT_ALLOWED, CODE_NODES_OFF_CODE, CODE_NODE_FAILED_CODE, MEDIA_FAILED].filter((code) => Array.isArray(runErrorCode.enum) && !runErrorCode.enum.includes(code));
   if (runOwn.length) {
     runErrorCode.enum = [...runErrorCode.enum!, ...runOwn];
-    // The newest addition that widened it: a client that validates against runners/1 refuses harness_not_allowed.
-    runErrorCode["x-agentrun-serve"] = "harnesses/1";
+    runErrorCode["x-agentrun-serve"] = "mediaprogram/1";
     fields.push(...runOwn.map((code) => `RunErrorCode.${code}`));
   }
   const details = ((schemas.ErrorBody as Json).properties as Record<string, Json>).details!;

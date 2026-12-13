@@ -42,7 +42,7 @@ export function routedSubagentTiers(body: { readonly modelTiers?: unknown }, env
 export const SUBAGENT_PARALLEL = 4;
 /** Tools no child is given: a subagent of its own (depth 1), and the person, whom only the run's own conversation asks. */
 const NEVER_GIVEN: readonly string[] = [SUBAGENT_TOOL, ASK_TOOL];
-/** A child's instructions: the call's prompt is its whole task. Nothing of the parent's prompt is carried over. */
+/** A child's instructions: the call's prompt is its whole task. The host supplies the operator section and environment separately. */
 export const SUBAGENT_INSTRUCTIONS = "You are a subagent. The message you are given is your whole task: do it with the tools you have, then answer. Your last message is returned, as it is, to the agent that called you.";
 
 /** The thinking levels a call may give its child (`effort`); absent, the child thinks at the agent's own level. */
@@ -58,7 +58,7 @@ export type SubagentOptions = {
   readonly sessionNames: (catalog: string) => readonly string[];
   /** The tier's model, resolved at the claim. */
   readonly tier: (tier: SubagentTier) => TierModel;
-  /** Words before a child's own instructions (the environment line), when the host has any. */
+  /** Words before a child's own instructions (operator section and environment line), when the host has any. */
   readonly preamble?: string;
 };
 

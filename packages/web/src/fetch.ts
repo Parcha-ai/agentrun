@@ -1,4 +1,5 @@
 // web_fetch's core: a page read once a run, by the providers in order and then the guarded direct fetch, given in parts.
+import { fence, withheldLine } from "./decide/page-guard.js";
 import type { FoundPage } from "./decide/fetch.js";
 import { unmetered } from "./fees.js";
 import type { Guard, GuardOptions } from "./guard.js";
@@ -386,7 +387,10 @@ function cameBy(page: { ok: boolean; via?: unknown }): string {
 /** A page as the tool `name` answers the model: its JSON, a line per provider ahead that gave none, and where this
  *  part sits in the page. */
 export function webFetchText(page: WebPage | Page | FoundPage, name: string = "web_fetch", save?: string): string {
-  const lines = [JSON.stringify(page)];
+  if ("withheld" in page && page.withheld === true) return withheldLine(page.url, page.retryable);
+  const json = JSON.stringify(page);
+  const { untrusted_start, untrusted_end } = fence(json);
+  const lines = [page.ok ? JSON.stringify({ untrusted_start, ...page, untrusted_end }) : json];
   const came = cameBy(page as { ok: boolean; via?: unknown });
   for (const [id, why] of Object.entries(missesOf(page))) {
     if (why) lines.push(`${providerName(id)} gave no page (${why}); ${came}.`);

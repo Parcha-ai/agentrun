@@ -27,7 +27,7 @@ import { META_TOOLS } from "./meta-tool-names.js";
 import { blurbOf, isAskable, isTableTool, tableTools } from "./tool-list.js";
 import { PROVIDERS as COMPUTER_PROVIDERS } from "@parcha/agentrun-computer";
 import { decisionKeysOf, jevWebWhy, PARALLEL_KEY_ENV } from "./decisions.js";
-import { webJevOff } from "./env-switch.js";
+import { pageGuardFrom, webJevOff } from "./env-switch.js";
 import { FIRECRAWL_KEY_ENV, keyNeeded } from "./key-words.js";
 import type { InputIssue } from "./errors.js";
 import type { Settings } from "./store/index.js";
@@ -206,6 +206,7 @@ export type ResolveInput = {
   /** The same for web_fetch (jevWebWhy's "web_fetch"): what a fetch the run's own Web serves sends TypeSafe, said after
    *  its why. None: no Jev key, nothing to say. */
   jevFetchWhy?: string;
+  jevBrowserWhy?: string;
 };
 
 /** Whether a harness's own search, `native` in its facts (the provider's search tool, through its proxy), has per-use fees
@@ -313,6 +314,7 @@ const ceilingOver = (capability: Pickable, pick: string | undefined, choice: str
 export function explainCapability(capability: Pickable, input: ResolveInput): { resolves: Resolution; why: string } {
   const said = ceilinged(capability, input);
   if (capability === "web_search" && input.jevWhy && searchesOwn(said.resolves, input.facts)) return { ...said, why: `${said.why}; ${input.jevWhy}` };
+  if (capability === "browser" && input.jevBrowserWhy && isVendor(said.resolves)) return { ...said, why: `${said.why}; ${input.jevBrowserWhy}` };
   if (capability === "web_fetch" && input.jevFetchWhy && WEB_RUNS.web_fetch.includes(said.resolves)) return { ...said, why: `${said.why}; ${input.jevFetchWhy}` };
   return said;
 }
@@ -467,7 +469,8 @@ const served = (env: NodeJS.ProcessEnv) => {
   const firecrawlKey = Boolean(env[FIRECRAWL_KEY_ENV]?.trim());
   const jevWhy = jevWebWhy(env, "web_search");
   const jevFetchWhy = jevWebWhy(env, "web_fetch");
-  return { gateway: Boolean(env.AGENT_MODEL_BASE_URL), parallelKey, browserKeys: browserKeysOf(env), ...(parallelKey ? { parallelKeyFrom: savedIn(env).has(PARALLEL_KEY_ENV) ? ("saved" as const) : ("server" as const) } : {}), ...(firecrawlKey ? { firecrawlKey, firecrawlKeyFrom: savedIn(env).has(FIRECRAWL_KEY_ENV) ? ("saved" as const) : ("server" as const) } : {}), ...(jevWhy ? { jevWhy } : {}), ...(jevFetchWhy ? { jevFetchWhy } : {}) };
+  const jevBrowserWhy = jevWebWhy(env, "browser");
+  return { gateway: Boolean(env.AGENT_MODEL_BASE_URL), parallelKey, browserKeys: browserKeysOf(env), ...(parallelKey ? { parallelKeyFrom: savedIn(env).has(PARALLEL_KEY_ENV) ? ("saved" as const) : ("server" as const) } : {}), ...(firecrawlKey ? { firecrawlKey, firecrawlKeyFrom: savedIn(env).has(FIRECRAWL_KEY_ENV) ? ("saved" as const) : ("server" as const) } : {}), ...(jevWhy ? { jevWhy } : {}), ...(jevFetchWhy ? { jevFetchWhy } : {}), ...(jevBrowserWhy ? { jevBrowserWhy } : {}) };
 };
 
 /** Each pickable capability on each harness under the server's `settings` and an agent's `overrides`, on `model`
@@ -500,7 +503,7 @@ const picked = (name: Pickable, settings: ToolSettingsMap, overrides: ToolSettin
 export type Plane = Partial<Record<Pickable, Resolution>> & { model?: string; jev?: "off" };
 /** The facts of a pinned revision its run's tools resolve from. */
 /** `approvals`: the revision's, kept only when "never" (the agent runs unattended: an ask is an allow, never over a deny). */
-export type Tooling = { harness?: string; tools: readonly string[]; model?: string; overrides?: ToolSettingsMap; workflow?: true; approvals?: "never" };
+export type Tooling = { browserComputer?: true; harness?: string; tools: readonly string[]; model?: string; overrides?: ToolSettingsMap; workflow?: true; approvals?: "never" };
 
 /** The run's process's description of its tools' providers: JSON of its Plane. */
 export const TOOL_PLANE_ENV = "AGENTRUN_SERVE_TOOL_PLANE";
@@ -525,15 +528,18 @@ export function planeFor(env: NodeJS.ProcessEnv, tooling: Tooling, settings: Too
   // The model a search through its provider's hosted search asks (hosted-search.ts): pi's own web_search, and on
   // another harness, whose agent searches with its own tool, a learned workflow's call node (learned-workflow.ts).
   if (plane.web_search === "native" && model) plane.model = model;
-  // The agent's own Jev off (agentJevOff) holds on a plane with a web tool, as the server's switch does.
-  return withJevSwitch(plane, env, agentJevOff(tooling.overrides) && (plane.web_search !== undefined || plane.web_fetch !== undefined));
+  // Browser computers supply reads even on a plane with no explicit browser tool.
+  const off = agentJevOff(tooling.overrides) || webJevOff(env);
+  return withJevSwitch(plane, env, off && (tooling.browserComputer === true || hasPageTools(plane)));
 }
+
+const hasPageTools = (plane: Plane) => plane.web_search !== undefined || plane.web_fetch !== undefined || plane.browser !== undefined;
 
 /** `plane` with Jev's switch: `jev: "off"` where `keptOff` (the plane was made with it off) or where `env` has the switch
  *  on (AGENTRUN_WEB_JEV_OFF) and the plane has a web tool; else no `jev` field. */
 function withJevSwitch(plane: Plane, env: NodeJS.ProcessEnv, keptOff = false): Plane {
   const { jev: _was, ...rest } = plane;
-  return keptOff || (webJevOff(env) && (rest.web_search !== undefined || rest.web_fetch !== undefined)) ? { ...rest, jev: "off" } : rest;
+  return keptOff || (webJevOff(env) && hasPageTools(rest)) ? { ...rest, jev: "off" } : rest;
 }
 
 /** A run's kept Plane at a later launch: as it was (its Jev off kept, and added where `env` has the switch), but Parallel, or the browser's vendor, where the server no longer
@@ -657,9 +663,11 @@ const WEB_RUNS: Readonly<Record<"web_search" | "web_fetch", readonly string[]>> 
  *  launch, planeFor) nor in `env` (AGENTRUN_WEB_JEV_OFF: a runner's own switch adds "off", never removes it).
  *  web_fetch always is where it runs; web_search is where it resolves to Parallel or a keyless provider, or to native
  *  where that is the model provider's hosted search (pi's), never a harness's own search inside its CLI (codex's,
- *  claude-agent's: its facts' webSearch), where no Jev call can happen. */
-export const handsJevWeb = (plane: Plane, env: NodeJS.ProcessEnv, harness: string | undefined): boolean =>
-  plane.jev !== "off" && !webJevOff(env) && (searchesOwn(plane.web_search ?? "", tableFactsOf(env, harness)) || WEB_RUNS.web_fetch.includes(plane.web_fetch ?? ""));
+ *  claude-agent's: its facts' webSearch), where no Jev call can happen. Browser tools and browser computers also
+ *  use the run's Web when the page guard is enabled. */
+export const handsJevWeb = (plane: Plane, env: NodeJS.ProcessEnv, harness: string | undefined, browserComputer = false): boolean =>
+  plane.jev !== "off" && !webJevOff(env) && (searchesOwn(plane.web_search ?? "", tableFactsOf(env, harness)) || WEB_RUNS.web_fetch.includes(plane.web_fetch ?? "")
+    || ((browserComputer || isVendor(plane.browser)) && pageGuardFrom(env).mode !== "off"));
 
 /** The issues of `value` as a settings map, its fields under `at` (none: a body's own): each settings key (a tool of the
  *  table, a catalog tool, an MCP server's wildcard) to `{provider?, permission?}`, a provider only for a capability that

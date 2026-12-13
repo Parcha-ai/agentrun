@@ -175,6 +175,10 @@ async function loopOn(deps: AdapterSpecDeps, harness: string, launch: RunLaunch,
   const { revision } = await runAndRevision(deps, runId);
   // The plane this claim hands every reader (the secrets, the tools, the run's process), read once here, before any binds.
   if (revision) launch = await underServerCeilings(deps, launch, runRevision(revision, launch) as unknown as Revision);
+  if (launch.mediaProgram) {
+    const { createMediaLoop } = await import("./media-loop.js");
+    return createMediaLoop(launch, launch.mediaProgram, deps);
+  }
   if (revision && isWorkflowRevision(revision)) {
     // A workflow run on the workflow loop: its claim-time spec (workflow-spec.ts) resolves each tier's model the one way
     // the runner resolves any (routeProviderOf over the route, the default when no providerOf is given).

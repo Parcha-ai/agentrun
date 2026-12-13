@@ -1,0 +1,426 @@
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, mkdtempSync, symlinkSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test } from "node:test";
+import { randomBytes } from "node:crypto";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { FAL_LENGTH_RULES } from "../dist/fal-length-rule.js";
+import { prepareLaunch } from "../dist/runs-over-store.js";
+import { launchBody, readLaunchBody } from "../dist/run-launch.js";
+import { sealRunLaunch } from "../dist/store/index.js";
+import { keepPresence, mediaRunnersReady } from "../dist/runner/presence.js";
+import { createMediaLoop } from "../dist/runner/media-loop.js";
+import { journalEntries } from "../dist/runner/journal-reader.js";
+import { heldRedactor, keepText } from "../dist/runner/redact.js";
+import { storeOn } from "./store-helpers.mjs";
+import { mediaEffects } from "../dist/runner/media-effects.js";
+import { keepWarmChild, SCRIPT_JAIL_ENV, SCRIPT_JAIL_PATH_ENV } from "../dist/runner/script-jail.js";
+import { localWorkspace } from "../dist/workspace/index.js";
+import web, { PNG } from "./fixtures/faux-web-files.mjs";
+
+// As in media-program, substitute only the launcher when no jail binary was supplied.
+const dir = mkdtempSync(join(tmpdir(), "media-chain-"));
+const launcher = join(dir, "launch");
+writeFileSync(launcher, '#!/bin/sh\nwhile [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n', { mode: 0o700 });
+const saved = [SCRIPT_JAIL_ENV, SCRIPT_JAIL_PATH_ENV].map((key) => [key, process.env[key]]);
+process.env[SCRIPT_JAIL_PATH_ENV] ||= launcher;
+process.env[SCRIPT_JAIL_ENV] = "required";
+after(() => {
+  keepWarmChild(false);
+  for (const [key, value] of saved) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  rmSync(dir, { recursive: true, force: true });
+});
+
+const model = { id: "demo/edit", name: "Edit", category: "image-to-image" };
+const upscale = { ...model, id: "demo/upscale/v2", name: "Upscale" };
+const input_schema = { properties: { frame: { type: "string", contentMediaType: "image/png" } } };
+const mime = "image/png";
+const original = PNG.slice(0, 100);
+const chain = `
+  const page = await media.list({})
+  const found = await media.search({q: page.models[0].name, cursor: page.next_cursor})
+  const edit = await media.search({id: found.models[0].id})
+  const photo = await media.upload({file_id: "photo"})
+  const first = await media.run({model: edit.id, input: {frame: photo}})
+  const last = await media.run({model: "demo/upscale/v2", input: {frame: first.files[0]}})
+  return await media.save({file: last.files[0], path: "final.png"})
+`;
+
+function fixture(language = "javascript") {
+  let now = 100;
+  const root = mkdtempSync(join(dir, "files-"));
+  const work = localWorkspace(root);
+  const history = [], queries = [], uploads = [], submits = [], polls = [], bookings = [];
+  const host = {
+    runId: "example", signal: new AbortController().signal, cancelled: () => false,
+    overrun: async () => false,
+    allow: async () => {},
+    persist: async (entry) => { history.push(structuredClone(entry)); },
+    paid: {
+      admit: async ({ id }) => { bookings.push(["admit", id]); return {}; },
+      settle: async (id, usd) => { bookings.push(["settle", id, usd]); },
+    },
+    gateway: {
+      work, guard: web(), route: "gateway", base: "https://gateway.example", key: () => "run-key",
+      now: () => now, models: [model.id, upscale.id], prices: { prices: new Map([[model.id, 0.25], [upscale.id, 0.25]]) },
+      fetch: async (url, init) => {
+        assert.equal(init.headers.authorization, "Bearer run-key");
+        const { pathname, searchParams } = new URL(url);
+        if (pathname === "/fal-models") {
+          queries.push(Object.fromEntries(searchParams));
+          if (searchParams.has("id")) {
+            const selected = searchParams.get("id") === upscale.id ? upscale : model;
+            return Response.json({ models: [{ ...selected, input_schema }] });
+          }
+          return Response.json({ models: [model], loading: false, next_cursor: "more", note: "Partial results" });
+        }
+        if (pathname === "/grep/fal/upload") {
+          if (typeof init.body === "string") {
+            assert.deepEqual(JSON.parse(init.body), { source: { file_id: "photo" } });
+            return new Response(original, { headers: { "content-type": mime } });
+          }
+          const bytes = new Uint8Array(await init.body.get("file").arrayBuffer());
+          uploads.push(bytes);
+          return Response.json({ url: `https://cdn.fal.media/${uploads.length}.png`, content_type: mime, size_bytes: bytes.length });
+        }
+        if (pathname === "/fal-submit/" + (submits.length ? upscale.id : model.id)) {
+          submits.push(JSON.parse(init.body));
+          return Response.json({ request_id: "request-" + submits.length }, { headers: { "x-litellm-response-cost": "0.125" } });
+        }
+        const app = submits.length === 1 ? "demo/edit" : "demo/upscale";
+        const result = "/fal-requests/" + app + "/requests/request-" + submits.length;
+        if (pathname === result + "/status") {
+          polls.push(pathname);
+          return Response.json({ status: "COMPLETED" });
+        }
+        assert.equal(pathname, result);
+        return Response.json({ images: [{ url: "https://cdn.example/files/cat.png", content_type: mime }] });
+      },
+    },
+  };
+  const claim = (code, at = now) => {
+    now = at;
+    return mediaEffects({ code, language }, host, JSON.parse(JSON.stringify(history)));
+  };
+  return { root, host, claim, history, work, queries, uploads, submits, polls, bookings };
+}
+
+test("each paid call parks once and the next call stages the collected output using the exact schema", async () => {
+  const f = fixture();
+  const first = await f.claim(chain);
+  assert.equal(first.state, "parked");
+  assert.equal(f.submits.length, 1);
+  const second = await f.claim(chain, first.wakeAt);
+  assert.equal(second.state, "parked");
+  assert.equal(f.submits.length, 2);
+  assert.deepEqual(await f.claim(chain, second.wakeAt), {
+    state: "ended", output: { run_id: "example", path: "media/final.png", mime, bytes: PNG.length },
+  });
+  assert.deepEqual(new Uint8Array(await f.work.read("media/final.png")), PNG);
+  assert.deepEqual(f.queries, [{}, { q: "Edit", cursor: "more" }, { id: model.id }, { id: model.id }, { id: upscale.id }]);
+  assert.deepEqual(f.uploads, [original, PNG]);
+  assert.deepEqual(f.submits, [{ frame: "https://cdn.fal.media/1.png" }, { frame: "https://cdn.fal.media/2.png" }]);
+  assert.deepEqual(f.bookings.map(([action]) => action), ["admit", "settle", "admit", "settle"]);
+  assert.deepEqual(f.history.filter((e) => e.receipt).map((e) => e.receipt.request_id), ["request-1", "request-2"]);
+  const answers = f.history.filter((e) => e.type === "answer").map((e) => e.record.result);
+  assert.deepEqual(answers[2], { ...model, input_schema });
+  assert.doesNotMatch(JSON.stringify(answers), /https:/);
+});
+
+test("Python hands the collected file to a second model across separate claims", async () => {
+  const f = fixture("python");
+  const code = `photo = await media.upload(file_id="photo")
+first = await media.run(model="demo/edit", input={"frame":photo})
+last = await media.run(model="demo/upscale/v2", input={"frame":first["files"][0]})
+return await media.save(file=last["files"][0], path="python.png")`;
+  const first = await f.claim(code);
+  const second = await f.claim(code, first.wakeAt);
+  assert.equal((await f.claim(code, second.wakeAt)).output.path, "media/python.png");
+  assert.deepEqual(f.uploads, [original, PNG]);
+  assert.equal(f.submits.length, 2);
+});
+
+
+test("paged search preserves the broker note alongside matches and the cursor", async () => {
+  const f = fixture();
+  assert.deepEqual(await f.claim('return await media.search({q:"Edit"})'), {
+    state: "ended", output: { models: [model], next_cursor: "more", loading: false, note: "Partial results" },
+  });
+});
+
+test("changing the outstanding input on restart cannot poll or resubmit the original request", async () => {
+  const f = fixture();
+  const code = 'return await media.run({model:"demo/edit",input:{prompt:"first"}})';
+  const parked = await f.claim(code);
+  assert.equal(parked.state, "parked");
+  await assert.rejects(f.claim(code.replace("first", "changed"), parked.wakeAt), /diverged/);
+  assert.deepEqual(f.polls, []);
+  assert.deepEqual(f.submits, [{ prompt: "first" }]);
+  assert.equal(f.bookings.length, 2);
+});
+
+test("revoking access while staging stops the job before admission", async () => {
+  const f = fixture();
+  f.host.allow = async () => { if (f.uploads.length) throw new Error("access revoked"); };
+  await assert.rejects(f.claim('return await media.run({model:"demo/edit",input:{frame:{file_id:"photo"}}})'), /access revoked/);
+  assert.deepEqual(f.uploads, [original]);
+  assert.deepEqual(f.bookings, []);
+  assert.deepEqual(f.submits, []);
+});
+
+test("a message cannot request a media launch and admission requires the run's own key and cap", async () => {
+  const program = { version: 1, code: "return 1", language: "javascript" };
+  const input = { content: "Hello", media_program: program };
+  const body = { input, title: "ordinary", place: { mode: "runner" } };
+  assert.equal(readLaunchBody(launchBody(body)).mediaProgram, undefined);
+  const revision = { id: "rev", kind: "agentic", body: { tools: ["fal"], instructions: "Edit." } };
+  const entry = { agent: { id: "agent", name: "Edit" }, revision, version: 1 };
+  const deps = {
+    runBodyIssues: () => [], pinnedOf: async () => ({ revision, version: 1 }),
+    inputIssuesOf: async () => [], explainRun: async issues => issues,
+    told: error => error, readyFiles: async () => {}, mediaReady: async () => false,
+  };
+  const launch = { media_program: program, input: { content: "Media program" } };
+  const capped = { ...launch, max_cost_usd: 1 };
+  await assert.rejects(prepareLaunch(deps, entry, capped), /run key and a spending cap/);
+  await assert.rejects(prepareLaunch(deps, entry, launch, { ownModelKey: true }), /run key and a spending cap/);
+  await assert.rejects(prepareLaunch(deps, entry, capped, { ownModelKey: true }), /live runners/);
+});
+
+test("the VM budget survives a lost claim and a paid wait does not consume another pass", async () => {
+  const f = fixture();
+  const first = await f.claim(chain);
+  const passes = () => f.history.filter(e => e.type === "script").length;
+  assert.ok(passes() > 0);
+  f.history.push({ type: "script", remaining: 0 });
+  const consumed = passes();
+  const waiting = await f.claim(chain, first.wakeAt - 1);
+  assert.equal(waiting.state, "parked");
+  assert.equal(passes(), consumed);
+  await assert.rejects(f.claim(chain, first.wakeAt), /time exhausted/);
+  assert.equal(f.submits.length, 1);
+});
+
+
+test("a transient readiness write recovers on renewal and closing removes the marker", async t => {
+  const { store } = await storeOn(t);
+  const { settings, runners } = store;
+  let attempts = 0;
+  const published = Promise.withResolvers();
+  const writes = {
+    ...settings,
+    async put(key, value) {
+      if (++attempts === 1) throw new Error("store restarting");
+      await settings.put(key, value);
+      published.resolve(key);
+    },
+  };
+  const presence = keepPresence(runners, "worker", null, { settings: writes, renewMs: 50 });
+  try {
+    const key = await Promise.race([published.promise, new Promise((_, reject) => {
+      setTimeout(() => reject(new Error("marker not published")), 20_000).unref();
+    })]);
+    assert.equal(await mediaRunnersReady(runners, settings), true);
+    await presence.close();
+    assert.equal(await settings.get(key), undefined);
+  } finally {
+    await presence.close();
+  }
+});
+
+test("a media start requires a live runner and matching builds across the pool", async () => {
+  const settings = { all: async ({ prefix }) => [{ key: prefix + "process", value: "first" }] };
+  const ready = (...rows) => mediaRunnersReady({ live: async () => rows }, settings, "current");
+  const current = { version: "current", refused: null, runner: "first", incarnation: "process" };
+  assert.equal(await ready(current), true);
+  assert.equal(await ready({ ...current, incarnation: "replacement" }), false);
+  assert.equal(await ready(current, { ...current, runner: "other" }), false);
+  assert.equal(await ready(current, { ...current, runner: "other", refused: "offline" }), true);
+  assert.equal(await ready(), false);
+  assert.equal(await ready({ ...current, refused: "busy" }), false);
+  assert.equal(await ready(current, { ...current, version: "earlier" }), false);
+});
+
+const twice = `
+  const first = await media.run({model:"demo/edit",input:{prompt:"one"}})
+  return await media.run({model:"demo/edit",input:{prompt:first.data.text}})
+`;
+
+async function durable(t, maxCostUsd = 1, { charge = 0.125, lose = false, refuse = false } = {}) {
+  const { store, dir, clock } = await storeOn(t);
+  const id = "run-1", agentId = "agent-1", revisionId = "rev-1";
+  const sealKey = randomBytes(32);
+  const origin = "https://gateway.example";
+  const env = { AGENT_MODEL_BASE_URL: origin, AGENT_FAL_PRICES: JSON.stringify({ [model.id]: 0.125 }) };
+  const body = launchBody({
+    title: "Media", place: { mode: "runner" }, input: { content: "Media program" }, maxCostUsd,
+    mediaProgram: { version: 1, language: "javascript", code: twice },
+  });
+  const launch = readLaunchBody(body);
+  assert.equal(body.place, undefined, "legacy launch readers require place and cannot dispatch this input");
+  assert.deepEqual(body.media_place, { mode: "runner" });
+  assert.equal(readLaunchBody({ ...body, place: body.media_place }), undefined);
+  assert.equal(readLaunchBody({ ...body, media_program: undefined }), undefined);
+  assert.equal(launch.mediaProgram.code, twice);
+  assert.equal(readLaunchBody({ ...body, media_program: { ...body.media_program, version: 0 } }), undefined);
+  await store.agents.create({ id: agentId, name: "Edit" }, { id: revisionId, kind: "agentic", body: {
+    instructions: "Edit.", tools: ["fal"], toolSettings: { fal: { models: [model.id] } },
+  } });
+  await store.runs.create({ id, agentId, revisionId }, {
+    body, sealed: sealRunLaunch(sealKey, id, { model: { origin, key: "example-run-key" } }),
+  });
+  t.mock.method(Date, "now", () => clock.now);
+  t.mock.method(FAL_LENGTH_RULES, "inputFor", async () => ({ fields: [{ name: "prompt", required: true }], open: false }));
+  const steps = [], calls = [];
+  let controller;
+  let queued = false;
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    const { pathname, searchParams } = new URL(url);
+    calls.push(init.method + " " + pathname);
+    assert.equal(init.headers.authorization, "Bearer example-run-key");
+    if (pathname === "/fal-models") return Response.json({ models: [model] });
+    if (pathname === "/fal-submit/demo/edit") {
+      steps.push(searchParams.get("media_step"));
+      if (refuse) return new Response("invalid request", { status: 422 });
+      if (lose) {
+        controller.abort();
+        throw new Error("lost connection after acceptance");
+      }
+      assert.equal(JSON.parse(init.body).prompt, steps.length === 1 ? "one" : "two");
+      return Response.json({ request_id: "request-" + steps.length }, { headers: { "x-litellm-response-cost": String(charge) } });
+    }
+    if (pathname === "/fal-requests/media-receipts/" + steps[0]) {
+      return Response.json({ model: model.id, step: steps[0], request_id: "request-1", usd: charge });
+    }
+    if (init.method === "PUT") return new Response(null, { status: 202 });
+    if (pathname.endsWith("/status")) return Response.json({ status: queued ? "IN_QUEUE" : "COMPLETED" });
+    return Response.json({ text: "two" });
+  });
+  let claim;
+  async function start(cancel = false) {
+    const command = cancel ? await store.command(id, { kind: "cancel" }) : undefined;
+    claim = await store.claim(id, "runner-" + clock.now, { leaseMs: 60_000 });
+    assert.ok(claim, "a fresh runner claimed the run");
+    controller = new AbortController();
+    const loop = createMediaLoop(launch, launch.mediaProgram, { store, data: dir, sealKey, env })({
+      redact: heldRedactor(keepText), journal: (claim) => store.journal(claim), flush: () => store.flush(),
+      delivered: Promise.resolve(), signal: controller.signal,
+    });
+    const answer = loop.start(claim);
+    if (command) await loop.stop({ kind: "command", commandId: command.id, cancel: true });
+    return answer;
+  }
+  async function release(end) {
+    assert.equal(end.state, "parked", JSON.stringify({ end, calls }));
+    assert.equal(end.again, true);
+    await store.release(claim, { state: "parked", wakeAt: end.wakeAt });
+    clock.now = end.wakeAt + 1;
+  }
+  return { start, release, calls, steps, clock, queue: () => { queued = true; }, complete: () => { queued = false; },
+    row: () => store.runs.get(id), entries: () => journalEntries(store.readJournal(id), BACKGROUND_CONTEXT) };
+}
+
+test("a runner losing script support after admission explains the failure without sending a job", async (t) => {
+  const f = await durable(t);
+  const previous = process.env[SCRIPT_JAIL_ENV];
+  try {
+    delete process.env[SCRIPT_JAIL_ENV];
+    const result = await f.start();
+    assert.equal(result.state, "failed");
+    assert.match(result.error.message, /script jail/);
+    assert.equal(result.error.cause, "setup");
+    assert.equal(f.steps.length, 0);
+  } finally {
+    process.env[SCRIPT_JAIL_ENV] = previous;
+  }
+});
+
+test("losing a claim before parked release preserves its wake, receipt and cumulative cost", async (t) => {
+  const f = await durable(t);
+  const first = await f.start();
+  assert.equal(first.state, "parked", JSON.stringify({ first, calls: f.calls }));
+  assert.equal(first.again, true);
+  assert.equal((await f.row()).state, "running");
+  f.clock.now += 61_000;
+  await f.release(await f.start());
+  assert.equal((await f.start()).state, "ended");
+  assert.equal((await f.row()).costUsd, 0.25);
+  assert.equal(f.steps.length, 2);
+  assert.equal(new Set(f.steps).size, 2);
+  const receipts = (await f.entries()).filter(e => e.kind === "agentrun.media" && e.data.receipt);
+  assert.deepEqual(receipts.map(e => e.data.receipt.step), f.steps);
+});
+
+test("a new claim cannot spend past the first job's remaining budget", async (t) => {
+  const f = await durable(t, 0.15);
+  await f.release(await f.start());
+  const result = await f.start();
+  assert.equal(result.state, "failed");
+  assert.equal(result.error.cause, "limit");
+  assert.match(result.error.message, /\$0\.125 hold and has \$0\.025 available/);
+  assert.equal(f.steps.length, 1);
+  assert.equal((await f.row()).costUsd, 0.125);
+});
+
+test("cancel an accepted job once, collect its result on wake and block the next job", async (t) => {
+  const f = await durable(t);
+  await f.release(await f.start());
+  f.queue();
+  await f.release(await f.start(true));
+  f.complete();
+  assert.equal((await f.start()).state, "stopped");
+  assert.equal(f.steps.length, 1);
+  assert.equal((await f.row()).costUsd, 0.125);
+  assert.deepEqual(f.calls.filter(s => s.startsWith("PUT")), ["PUT /fal-requests/demo/edit/requests/request-1/cancel"]);
+  assert.equal(f.calls.at(-1), "GET /fal-requests/demo/edit/requests/request-1");
+});
+
+for (const lose of [false, true]) {
+  test("an above-hold " + (lose ? "recovered" : "live") + " settlement stops the script even without another admission", async (t) => {
+    const f = await durable(t, 0.15, { charge: 0.25, lose });
+    if (lose) {
+      assert.equal((await f.start()).state, "interrupted");
+      f.clock.now += 61_000;
+    } else {
+      await f.release(await f.start());
+    }
+    assert.equal((await f.start()).state, "failed");
+    const row = await f.row();
+    assert.equal(row.summary, "Media cap exceeded.");
+    assert.equal(row.costUsd, 0.25);
+    assert.equal(f.steps.length, 1);
+    assert.equal(f.calls.filter(s => s.includes("/media-receipts/")).length, Number(lose));
+    assert.equal(f.calls.at(-1), "GET /fal-requests/demo/edit/requests/request-1");
+  });
+}
+
+test("a definite submit refusal books zero and does not look up an ambiguous receipt", async (t) => {
+  const f = await durable(t, 1, { refuse: true });
+  assert.equal((await f.start()).state, "failed");
+  assert.match((await f.row()).summary, /submission refused/);
+  assert.equal((await f.row()).costUsd, 0);
+  assert.equal(f.calls.some(s => s.includes("/media-receipts/")), false);
+});
+
+test("a wake after the original program deadline cannot reset the budget", async () => {
+  const f = fixture();
+  const parked = await f.claim(chain);
+  await assert.rejects(f.claim(chain, parked.wakeAt + 86_400_000), /time exhausted|expired/);
+  assert.equal(f.submits.length, 1);
+});
+
+test("save cannot traverse a symlink inside the output folder", async () => {
+  const f = fixture();
+  const outside = mkdtempSync(join(dir, "outside-"));
+  mkdirSync(join(f.root, "media"));
+  symlinkSync(outside, join(f.root, "media", "alias"));
+  const code = chain.replace("final.png", "alias/final.png");
+  const a = await f.claim(code);
+  const b = await f.claim(code, a.wakeAt);
+  await assert.rejects(f.claim(code, b.wakeAt));
+  assert.equal(existsSync(join(outside, "final.png")), false);
+});

@@ -235,6 +235,13 @@ Every failure is one envelope: `ok: false`, a `code`, `retryable`, `effect` (`no
 | `rate_limited` | The site or the provider answered 429. |
 | `waiting_for_human` | A person has the browser. |
 
+**Read policy.** A host can supply `redact.page` to apply its own redactor to page text and URLs before
+the browser checks, clips or files them. A host can pass `decisions.guardRead({ url, text, form, callId }, signal)` for `browser_read`
+and `snapshot`. It receives the redacted title and requested body together, or the redacted snapshot.
+Return `{ withheld: line }` to withhold before filing, adding `retryable: true` for a failed check. The reply
+keeps notices about refused sends and interrupted actions. Return `{ show: text => ... }` to wrap the final
+inline rendering. An optional `limit` on that result caps the combined text before filing and adds a cut notice.
+
 **Walls.** Naming a wall takes a judge. A host passes `decisions.classifyPage`, which gets the page's URL, status, content type and text, and answers one of eight classes: `captcha_or_bot_check`, `login_wall`, `paywall`, `region_or_geo_block`, `consent_interstitial`, `error_or_not_found`, `loading_or_js_required` or `empty_or_template`. A bot check or a region block files as `blocked`, and the others as `not_content`, each with a next step. With no judge, no page is classified. A fetch the site refuses with 401, 403, 451 or 999 still answers `blocked`.
 
 A host with a typed-question judge (Jev's `createJevRunner`, or the DSL's `runJudge`) builds the method with `createPageClassifier({ judge, budget?, maxPages?, redact? })`. `judge` is read on each page and must return a `PageJudge`; the page takes one request, which asks for its wall and for the probability that it carries instructions addressed to an AI reader. Its `injection` decision is marked at `INJECTION_THRESHOLD`. A side counts at `PAGE_WALL_THRESHOLD` (0.6). The run's page budget (`pageBudget`, `PAGE_GUARD_MAX_PAGES` pages by default) bounds how many pages are judged. An aborted page, a spent budget, and a judge that throws or answers in the wrong shape (a probability outside 0 to 1 included) each leave the page `unjudged` with no score. An answer where neither side reaches 0.6 leaves it `unjudged` and keeps its injection score: a page at or over `INJECTION_THRESHOLD` is withheld from a search's snippets and marked as an injection on a read, whatever its wall. Each records the reason in its `guard` record. The method never rejects.
