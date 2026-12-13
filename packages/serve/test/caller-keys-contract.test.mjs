@@ -69,10 +69,10 @@ async function fixture(t, options = { accounts: true, openSetup: true }) {
     clean(JSON.stringify(reply.headers));
     const view = {
       id, name, created_at, last_used_at: null,
-      secret: { name: "api-key:" + id, set: true, source: "console", changed_at: created_at },
+      secret: { name: `api-key:${id}`, set: true, source: "console", changed_at: created_at },
     };
-    const normalized = reply.text.replaceAll(api_key, "[shown once]");
-    assert.equal(normalized, JSON.stringify({ ...view, api_key: "[shown once]" }));
+    const normalized = reply.text.replaceAll(api_key, "not-a-secret");
+    assert.equal(normalized, JSON.stringify({ ...view, api_key: "not-a-secret" }));
     const kept = await readFile(join(server.data, ".idempotency.json"), "utf8").catch((error) => {
       if (error.code !== "ENOENT") throw error;
       return "";
