@@ -2778,7 +2778,7 @@ agent_not_runnable`, with `details.unbound` and `details.missing`).
 | `bash_list` | List the run's background processes: id, state or exit code, output size, start time and command | an agentic definition whose place is a sandbox | no, no |
 | `ask_person` | Ask the person who started the run; the turn ends until a message answers | nothing | no, no |
 | `web_fetch` | The built-in web fetch: one web page from a public host. Its engine is Firecrawl's scrape where the server holds a Firecrawl key (the default, `auto`), else Parallel's extract where it holds a Parallel key, else keyless Firecrawl, with the guarded direct fetch behind each, or the guarded direct fetch alone where `kernel` is picked ([search and fetch](#search-and-fetch)), a part at a time: `{url, offset?, max_chars?, objective?}` in (`objective`, what the page is read for, is passed to the run's Web; with no classifier in the run it changes nothing), a Page out, `{ok, url, status, title, text, chars, truncated?, original_chars?, beyond_read?, offset?, next_offset?, html_chars?, cut_bytes?, converted?, links, links_omitted?, links_truncated?, via, parallel?, refused?, error?}` | nothing (`PARALLEL_API_KEY` for Parallel, one billed extract a page a run) | yes, yes |
-| `web_search` | The built-in web search. Its engine is Firecrawl where the server holds its key (the default, `auto`), else Parallel where it holds that key, else keyless through Firecrawl (keyless Exa behind it), or through the provider picked ([search and fetch](#search-and-fetch)): `{objective, queries?, n?}` in (`query` is deprecated: a model's call must give `objective`, which the schema requires; a workflow call node's `{query}` alone is still searched as the objective and its one query), `{provider, objective, queries, results: [{url, title, snippet, published?}], text?}` or `{error}` out | nothing (`FIRECRAWL_API_KEY` for Firecrawl, `PARALLEL_API_KEY` for Parallel) | yes, yes |
+| `web_search` | The built-in web search. Its engine is Firecrawl where the server holds its key (the default, `auto`), else Parallel where it holds that key, else keyless through Firecrawl (keyless Exa behind it), or through the provider picked ([search and fetch](#search-and-fetch)): `{objective, queries?, n?, after?}` in (`query` is deprecated: a model's call must give `objective`, which the schema requires; a workflow call node's `{query}` alone is still searched as the objective and its one query; `after`, `YYYY-MM-DD` in UTC, keeps only results published on or after that day, a result with no known date kept), `{provider, objective, queries, after?, results: [{url, title, snippet, published?}], text?}` or `{error}` out | nothing (`FIRECRAWL_API_KEY` for Firecrawl, `PARALLEL_API_KEY` for Parallel) | yes, yes |
 | `web_save` | Download one file from a public URL into the run's `work/` and keep it there, for a link that expires (a generated image, audio or video): `{url, path}` in, `path` relative to `work/` and a bare name under `media/`; `{ok: true, path, bytes, content_type, duration_s?, url}` or `{ok: false, url, refused \| error}` out, `duration_s` its length in seconds when it is audio or video whose bytes give it (below). Never overwrites | nothing | no, no |
 | `fal` | Make one fal job (an image, a video, audio) through the model gateway at `AGENT_MODEL_BASE_URL` on the run's own model key, or, on a server that names no gateway, on fal with the server's own `FAL_KEY`, on one of the agent's models (`tool_settings.fal.models`, ids alone), at the operator's price for it on the gateway (`AGENT_FAL_PRICES`) or fal's list price for its input on `FAL_KEY`: `{model, input}` or `{model, request_id}` in; `{ok: true, request_id, usd, files: [{path, bytes, content_type, duration_s?, url}], result}` (`usd`: the price this server booked for the job, the gateway's stated charge or else the price it held it at, 0 for a job whose price could not be worked out and whose charge the gateway did not state; the run's bill for it can be higher where a margin is added), `{ok: false, pending: true, request_id}` or `{ok: false, refused \| error}` out, each output saved under `media/` as `web_save` saves ([fal on the model gateway](#fal-on-the-model-gateway)) | `AGENT_MODEL_BASE_URL` or `FAL_KEY` | no, no |
 | `browser` | A hosted browser, Browserbase's or Kernel's, on pi-browser's durable adapter: `snapshot`, `run`, `screenshot`, `browser_read`, `browser_release`, `browser_relaunch`, `browser_downloads` and `browser_upload` (into and from the run's `work/`); Kernel keeps no downloads, so a run on Kernel has no `browser_downloads` | `BROWSERBASE_API_KEY` and `BROWSERBASE_PROJECT_ID`, or `KERNEL_API_KEY` | yes, no |
@@ -3090,19 +3090,48 @@ A workflow's model nodes may each run on another tier's model, so a workflow's `
 it is Parallel on the server's key, else keyless Firecrawl, or the provider picked, and a pick of `native` alone is
 unavailable for a workflow.
 
+**Page guard.** Set `AGENTRUN_PAGE_GUARD` on the server and on any separate runners. The default `shadow`
+and `warn` both warn the model and log what `gate` would withhold. The run redacts the URL and page content
+before a guard request or its log. Each new `web_fetch` page sends its redacted URL and first 16,000
+characters to TypeSafe when the direct route is available. For `browser_read`, the judge sees the
+redacted title and requested representation, including comments in raw HTML. For `snapshot`, it sees the
+redacted snapshot. Each browser check sends up to four successive windows of at most 16,000 characters each.
+A positive or missing score ends the check. The run shares the verdict for the same URL and checked prefix.
+
+In `gate`, an allowed browser read longer than the checked prefix files and shows only that prefix with a
+truncation notice. The inline result can be shorter than the file. In `shadow` and `warn`, the full body stays
+available. Every shadow browser read logs `page_guard_read` with the form, window count, characters scored
+and delivered before inline clipping, whether gate would truncate, cache status, failure code and latency.
+A cache hit reports the shared verdict's coverage and this read's wait time.
+
+The operator pays for page checks on the server's TypeSafe key (`TYPESAFE_API_KEY`, set or saved).
+Page checks never use a run's gateway key or enter its ledger. The startup log `page_guard_config` and
+`GET /capabilities` field `page_guard` report the mode and configured route. The route is `direct` with the
+key and web Jev enabled, otherwise `unavailable`. This reports configuration without probing TypeSafe.
+Each guard request writes a `page_guard_usage` server log record with the operator's usage and cost when known.
+A gateway-only server logs each unavailable decision.
+
+In `gate`, a score at or above `AGENTRUN_PAGE_GUARD_THRESHOLD` (default 0.75, range 0 through 1) withholds
+the page. A fetch or browser check with no judge, a failure, timeout or missing score also withholds in
+`gate` and returns a retryable failure. The next read checks the page again. A withheld read files no body and keeps browser notices about prior actions.
+The `page_guard` log records `would_withhold` or `withhold` with the host, path, score and character count
+for a positive verdict. Failed checks log their reason. In `shadow` or `warn`, fetches and browser reads
+log `allow` on failure and keep the page readable. Choose `off` to skip page checks.
+All modes delimit the model's page text as untrusted content, including when Jev is disabled.
+
 Where the server holds a TypeSafe key (`TYPESAFE_API_KEY`, set or saved), Jev runs on the web tools by default, and
 run content goes to TypeSafe. Each `web_search` sends TypeSafe its objective and each result's URL, title, snippet and
 published date (when the provider gives one).
 Each `web_fetch` given an objective sends TypeSafe the page's text (up to 1,000,000 characters, in chunks) and the
-objective; a fetch with no objective sends nothing. TypeSafe bills every request to the server's TypeSafe key. To
+objective. The page guard also runs on reads without an objective. TypeSafe bills every request to the server's TypeSafe key. To
 keep the old behaviour on a server that holds the key, set `AGENTRUN_WEB_JEV_OFF=1`. Jev (`jev-1.14.0`) scores each
 search's results against its objective and reorders them by that score, keeping every one,
 each with its `relevance` (0 to 1), and a `sift` line saying how they were ranked, or why not (a Jev failure leaves them
 as the provider gave them). It applies wherever the run's own `web_search` runs (Parallel, keyless Firecrawl or Exa,
-pi's hosted search), never to a harness's own search inside its CLI. Each Jev request is held on the run's spend cap at
+pi's hosted search), never to a harness's own search inside its CLI. Each Jev ranking request is held on the run's spend cap at
 Jev's published price and booked at the cost Jev reported, never above that hold. A `web_fetch` given an objective has
 Jev pick the chunks of the page most likely to hold it, in page order (`found`, each with its `relevance`), its requests
-held and booked the same way; a fetch with no objective asks Jev nothing and its page is whole. A server with only an
+held and booked the same way. A fetch with no objective keeps the requested part unless the page guard withholds it. A server with only an
 OpenRouter key runs no ranking; `AGENTRUN_WEB_JEV_OFF=1` on the server turns Jev off for every run created while it is
 set, on whatever runner host claims it (the run's plane carries the switch, and keeps it at every later launch); a
 runner's own switch can add off for the runs that host claims, never turn it back on. `GET /capabilities`' `why` for

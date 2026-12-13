@@ -82,6 +82,7 @@ __all__ = [
     "CapabilitiesLearningModelKindsManaged",
     "CapabilitiesLinks",
     "CapabilitiesModels",
+    "CapabilitiesPageGuard",
     "CapabilitiesPlaces",
     "CapabilitiesPlacesBoxesItem",
     "CapabilitiesPlacesDefaultPlace1",
@@ -867,6 +868,7 @@ __all__ = [
     "ListHarnessKeysResponseHarnessesItemReenterItem",
     "ListHeldComputersResponse",
     "ListHeldComputersResponseComputersItem",
+    "ListHeldComputersResponseComputersItemImage",
     "ListHeldComputersResponseComputersItemLimits",
     "ListHeldComputersResponseComputersItemSize",
     "ListHomeFilesResponse",
@@ -4900,12 +4902,18 @@ class ListHeldComputersResponseComputersItem(TypedDict):
     state: Literal["starting", "waiting", "ended"]
     ended_by: Literal["release", "cancel", "expired", "idle", "lost"] | None
     until: str | None
+    image: ListHeldComputersResponseComputersItemImage | None
     size: ListHeldComputersResponseComputersItemSize | None
     name: str | None
     limits: ListHeldComputersResponseComputersItemLimits | None
     expires_at: str | None
     age_s: int | None
     gpu_seconds: int
+
+
+class ListHeldComputersResponseComputersItemImage(TypedDict):
+    ref: str
+    id: str | None
 
 
 class _ListHeldComputersResponseComputersItemSizeRequired(TypedDict):
@@ -9374,7 +9382,7 @@ class _GetObservationsResponseSessionsItemRequired(TypedDict):
     connector_id: str
     source_id: str
     external_session_id: str
-    harness: Literal["claude", "codex"]
+    harness: Literal["claude", "codex", "pi", "opencode", "goose", "cursor", "antigravity", "copilot"]
     activity: Literal["unknown", "working", "idle", "waiting_input", "finished", "failed", "stopped"]
     reported_activity: Literal["unknown", "working", "idle", "waiting_input", "finished", "failed", "stopped"]
     connection_state: Literal["online", "offline", "disconnected"]
@@ -9395,7 +9403,7 @@ class GetObservationsResponseSessionsItem(_GetObservationsResponseSessionsItemRe
     project_name: str
 
 
-class GetObservationsResponseSessionsItemUsage(TypedDict):
+class _GetObservationsResponseSessionsItemUsageRequired(TypedDict):
     input_tokens: int
     output_tokens: int
     cache_read_tokens: int | None
@@ -9404,6 +9412,10 @@ class GetObservationsResponseSessionsItemUsage(TypedDict):
     cache_hit_rate: float | None
     overflow: bool
     status: Literal["reported", "unavailable"]
+
+
+class GetObservationsResponseSessionsItemUsage(_GetObservationsResponseSessionsItemUsageRequired, total=False):
+    cost_usd: float
 
 
 class _GetObservationsResponseSessionsItemLearningRequired(TypedDict):
@@ -9417,7 +9429,7 @@ class GetObservationsResponseSessionsItemLearning(_GetObservationsResponseSessio
     mode: Literal["off", "notes", "corrections", "workflows"]
 
 
-class GetObservationsResponseUsage(TypedDict):
+class _GetObservationsResponseUsageRequired(TypedDict):
     input_tokens: int | None
     output_tokens: int | None
     cache_read_tokens: int | None
@@ -9430,7 +9442,11 @@ class GetObservationsResponseUsage(TypedDict):
     daily: list[GetObservationsResponseUsageDailyItem]
 
 
-class GetObservationsResponseUsageModelsItem(TypedDict):
+class GetObservationsResponseUsage(_GetObservationsResponseUsageRequired, total=False):
+    cost_usd: float
+
+
+class _GetObservationsResponseUsageModelsItemRequired(TypedDict):
     input_tokens: int | None
     output_tokens: int | None
     cache_read_tokens: int | None
@@ -9439,6 +9455,10 @@ class GetObservationsResponseUsageModelsItem(TypedDict):
     cache_hit_rate: float | None
     overflow: bool
     model: str
+
+
+class GetObservationsResponseUsageModelsItem(_GetObservationsResponseUsageModelsItemRequired, total=False):
+    cost_usd: float
 
 
 class GetObservationsResponseUsageDailyItem(TypedDict):
@@ -9597,6 +9617,7 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     effort: Effort
     max_cost_usd: float
     quote_id: str
+    operator_system: str
     media_program: RunCreateInlineMediaProgram
     limits: RunCreateInlineLimits
     cap_pricing: Literal["expected"]
@@ -10249,6 +10270,7 @@ class RunCreate(_RunCreateRequired, total=False):
     effort: Effort
     max_cost_usd: float
     quote_id: str
+    operator_system: str
     media_program: RunCreateMediaProgram
     revision: str
     limits: RunCreateLimits
@@ -10873,6 +10895,7 @@ class _CapabilitiesRequired(TypedDict):
     features: Features
     regions: list[Region]
     limits: Limits
+    page_guard: CapabilitiesPageGuard
     budgets: CapabilitiesBudgets
     learning_model: CapabilitiesLearningModel
     learning: CapabilitiesLearning
@@ -10944,6 +10967,7 @@ class Features(_FeaturesRequired, total=False):
     tool_quotas: bool
     run_tool_denies: bool
     tool_quota_check: bool
+    operator_system: bool
     media_program: bool
     caller_run_id: bool
     run_learning: bool
@@ -11173,6 +11197,11 @@ class LimitsMaxCostUsd(TypedDict):
 
 
 Usd: TypeAlias = "float"
+
+
+class CapabilitiesPageGuard(TypedDict):
+    mode: Literal["off", "warn", "shadow", "gate"]
+    route: Literal["direct", "unavailable"]
 
 
 class CapabilitiesSignIn(TypedDict):

@@ -15,6 +15,7 @@ from . import __version__
 from .adapters import discover
 from .daemon import run, start, status, stop
 from .device_auth import authenticate as device_authenticate
+from .harnesses import ALL_HARNESSES, normalize_harness
 from .network import MAX_SELECTIONS, APIError, origin, read_credential, request
 from .picker import choose_sessions
 from .picker import supported as interactive_picker_supported
@@ -47,9 +48,9 @@ ERROR_MESSAGES = {
     "explicit_selection_and_workspace_required": "Noninteractive connect requires an explicit workspace and session or subscription selection.",
     "workspace_not_authorized": "Choose a workspace returned by the authenticated identity.",
     "invalid_selection": "Choose one or more discovered sessions or explicit subscriptions, up to 1,000 selections per connector.",
-    "no_supported_sessions": "No supported local sessions were found. Start a session or choose --subscribe-harness claude or codex to include future sessions.",
+    "no_supported_sessions": "No supported local sessions were found. Start a session or choose --subscribe-harness (claude, codex, pi, opencode, goose, cursor, antigravity, copilot) to include future sessions.",
     "invalid_project": "Choose a project ID from local discovery.",
-    "unsupported_harness": "Choose an available Claude Code or Codex source.",
+    "unsupported_harness": "Choose a supported harness: claude, codex, pi, opencode, goose, cursor, antigravity, or copilot.",
     "unsafe_state": "Use a private state directory owned by you without symlinks.",
     "candidate_limit": "This installation reached its local discovery limit. Use a separate state directory for additional sources.",
     "startup_unsupported": "Automatic login startup is supported only with Linux systemd user services.",
@@ -141,7 +142,7 @@ def _disconnect(args, state):
         queue.clear_pending()
     finally:
         queue.close()
-    state.data.update(revocation_pending=False, disconnected=True)
+    state.data.update(revocation_pending=False, disconnected=True, allow_remote_commands=False)
     state.data.pop("credential", None)
     if state.data.get("ingestion_mode") == "otlp":
         (state.directory / "telemetry" / "collector.env").unlink(missing_ok=True)
@@ -176,8 +177,21 @@ def _connect(args, state):
             raise ValueError("disconnect_before_destination_change")
     mode = "otlp" if args.telemetry else "polling"
     share_details = getattr(args, "share_session_details", False)
-    if share_details and (mode != "polling" or request(api_origin, None, "GET", "/connectors/capabilities?usage_ids=true").get("session_details") is not True):
-        raise ValueError("session_details_unavailable")
+    allow_remote_commands = getattr(args, "allow_remote_commands", False)
+    capabilities = None
+    if share_details:
+        if mode != "polling":
+            raise ValueError("session_details_unavailable")
+        capabilities = request(api_origin, None, "GET", "/connectors/capabilities?usage_ids=true")
+        if capabilities.get("session_details") is not True:
+            raise ValueError("session_details_unavailable")
+    if allow_remote_commands:
+        if mode != "polling":
+            raise ValueError("remote_commands_unavailable")
+        if capabilities is None:
+            capabilities = request(api_origin, None, "GET", "/connectors/capabilities?usage_ids=true")
+        if capabilities.get("commands") is not True and capabilities.get("session_replies") is not True:
+            raise ValueError("remote_commands_unavailable")
     if state.data.get("connector_id") and not state.data.get("disconnected") and state.data.get("ingestion_mode", "polling") != mode:
         raise ValueError("ingestion_mode_change_requires_disconnect")
     if args.telemetry:
@@ -245,9 +259,14 @@ def _connect(args, state):
                 raise ValueError("invalid_project")
             selections.append({"source_id": project_id, "harness": project.harness, "mode": "project",
                                "external_session_id": None, "include_future_sessions": True})
-        for harness in set(args.subscribe_harness):
-            if harness not in {"claude", "codex"}:
+        seen_harnesses = set()
+        for raw_harness in args.subscribe_harness:
+            harness = normalize_harness(raw_harness)
+            if harness not in ALL_HARNESSES:
                 raise ValueError("unsupported_harness")
+            if harness in seen_harnesses:
+                continue
+            seen_harnesses.add(harness)
             source_id = state.data.setdefault("subscriptions", {}).setdefault(harness, str(uuid4()))
             selections.append({"source_id": source_id, "harness": harness, "mode": "harness",
                                "external_session_id": None, "include_future_sessions": True})
@@ -260,23 +279,48 @@ def _connect(args, state):
         if used_picker:
             print(f"Destination: {api_origin}\nWorkspace: {workspace}")
             print(f"Connect {len(selected)} existing sessions; future subscriptions: "
-                  f"{len(set(args.subscribe_project))} projects, {len(set(args.subscribe_harness))} harnesses.")
+                  f"{len(set(args.subscribe_project))} projects, {len(seen_harnesses)} harnesses.")
         else:
             print(json.dumps({"destination": api_origin, "workspace_id": workspace, "selections": selections}))
         print("Share selected session identity, harness, activity and timestamps. Compatible destinations also receive reported model names and token counts." +
               " Project/harness subscriptions include future sessions.")
         if share_details:
             print("Also share existing and future conversation text, tool arguments and tool results for these sessions with this workspace.")
-        prompt = "Confirm workspace and session content sharing?" if share_details else "Confirm workspace and metadata selection?"
+        if allow_remote_commands:
+            print("Also allow this workspace to execute remote replies, new turns, and setup capture on the selected harnesses on this machine.")
+        if share_details and allow_remote_commands:
+            prompt = "Confirm workspace, session content sharing, and remote command execution?"
+        elif allow_remote_commands:
+            prompt = "Confirm workspace and remote command execution?"
+        elif share_details:
+            prompt = "Confirm workspace and session content sharing?"
+        else:
+            prompt = "Confirm workspace and metadata selection?"
         if input(prompt + " [y/N] ").strip().lower() not in {"y", "yes"}:
             return {"status": "cancelled"}
     stop(state)
     pending = state.data.get("pending_registration", {})
+    if mode == "polling":
+        try:
+            capabilities = request(api_origin, token, "GET", "/connectors/capabilities?usage_ids=true")
+        except (APIError, OSError):
+            pass
+    advertised = capabilities.get("supported_harnesses") if isinstance(capabilities, dict) else None
+    if isinstance(advertised, list) and advertised:
+        supported = [h for h in ALL_HARNESSES if h in advertised]
+        if any(source["harness"] not in supported for source in selections):
+            raise ValueError("unsupported_harness")
+        registered_harnesses = supported
+    else:
+        registered_harnesses = ["claude", "codex"]
+        for source in selections:
+            if source["harness"] not in registered_harnesses and source["harness"] in ALL_HARNESSES:
+                registered_harnesses.append(source["harness"])
     body = {"workspace_id": workspace, "installation_id": state.data["installation_id"],
             "display_name": args.name, "cli_version": __version__,
             "ingestion_mode": mode,
             "adapters": [{"harness": harness, "adapter_version": "1", "activity": "lifecycle"}
-                         for harness in ["claude", "codex"]], "selections": selections}
+                         for harness in registered_harnesses], "selections": selections}
     fingerprint = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
     unchanged = pending.get("origin") == api_origin and pending.get("fingerprint") == fingerprint
     body["operation_id"] = pending["operation_id"] if unchanged else str(uuid4())
@@ -332,11 +376,13 @@ def _connect(args, state):
             queue.close()
     # Only exact sessions are allowed to reopen a historical file that was idle
     # at enrollment. Future project and harness subscriptions use normal discovery.
-    approved_files = {candidate.id: {"native_id": candidate.native_id, "project_path": candidate.project_path,
+    approved_files = {candidate.id: {"harness": candidate.harness, "project_id": candidate.project_id,
+                                     "native_id": candidate.native_id, "project_path": candidate.project_path,
                                      "usage_path": candidate.usage_path} for candidate in selected
-                      if candidate.native_id and candidate.project_path and candidate.usage_path} if share_details else {}
+                      if candidate.native_id and candidate.project_path and candidate.usage_path} if (share_details or allow_remote_commands) else {}
     state.complete_connection({"origin": api_origin, "workspace_id": workspace, "connector_id": connector["id"],
                        "detail_files": approved_files,
+                       "allow_remote_commands": bool(allow_remote_commands),
                        "credential": registered["credential"], "credential_expires_at": registered["credential_expires_at"],
                        "selections": selections, "approved_selections": selections,
                        "selections_revision": connector["selections_revision"],
@@ -377,6 +423,7 @@ def main(argv=None):
     credentials.add_argument("--device-auth", action="store_true", help="Sign in on another device for connect/disconnect")
     parser.add_argument("--telemetry", action="store_true", help="Configure native OTLP collection for explicit future harness subscriptions")
     parser.add_argument("--share-session-details", action="store_true", help="Share selected sessions' conversation text, tool arguments and results with this workspace")
+    parser.add_argument("--allow-remote-commands", action="store_true", help="Allow this workspace to run interactive replies, new turns, and setup capture on selected harnesses")
     parser.add_argument("--target", choices=["auto", "existing-sessions", "deployment"], default="auto", help="Setup recommendation target")
     parser.add_argument("--hook-endpoint", default="http://127.0.0.1:4318/v1/logs", help="Loopback Collector endpoint for the Claude lifecycle hook")
     parser.add_argument("--select", action="append", default=[])

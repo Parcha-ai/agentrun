@@ -379,6 +379,7 @@ test("through the API: a pane start with its own denies joins the live pane only
   // The live panes: one started without denies, one with denies that cover what the start below asks for.
   const open = await pane("open-pane");
   assert.equal(open.status, 202, JSON.stringify(open.body));
+  assert.equal((await pane("open-pane", { operator_system: "Use headings." })).status, 409, "a live pane cannot take a new operator section");
   const denied = await pane("denied-pane", { tool_settings: { browser: { permission: "deny" }, "mcp:fake/*": { permission: "deny" } } });
   assert.equal(denied.status, 202, JSON.stringify(denied.body));
   const asks = { tool_settings: { browser: { permission: "deny" }, "mcp:fake/note": { permission: "deny" } } };

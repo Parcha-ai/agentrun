@@ -23,7 +23,7 @@ import type { DecisionModelPrice } from "@parcha/agentrun-decisions";
 import { type BeforeRequest, modelPortFor, type Refusal, type RunSessions, type SessionWriter, type Wire } from "@parcha/agentrun-kernel";
 import { LOCAL_MODEL_STALL_MS, type ModelProxy, type ProviderPolicy, type ProxyUsage, startModelProxy } from "@parcha/agentrun-kernel/host";
 import { type CapModel, CapRefused, checkRaise, DecisionPriceUnreadable, DECISION_SESSION, type DecisionCapRequest, followUpOf, freeRequestLimitOf, maxRequestsOf, parkOf, type RaiseState, runCap, type RunDecisions } from "@parcha/agentrun-kernel/kernel/cap";
-import { completer, MAX_TOKENS as LLM_MAX_TOKENS } from "../llm.js";
+import { completer, llmSystemPrompt, MAX_TOKENS as LLM_MAX_TOKENS } from "../llm.js";
 import { absorbedProviders } from "../prices.js";
 import { codeRunner } from "./code-wasm.js";
 // The decision providers' list prices, the catalog's read and the replay check (decision-cap.ts), with holdOf, which the
@@ -498,7 +498,8 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: WorkflowClaim, r
 
     // The run's completer for a call node's `llm` tool: one completion on the run's models, its tier's model (the proxy
     // books it under the cap like a model node's).
-    const complete = completer(models as never, (tier) => modelOf(tier as string | undefined), undefined as never);
+    const operatorSystem = read.launch?.operatorSystem;
+    const complete = completer(models as never, (tier) => modelOf(tier as string | undefined), undefined as never, operatorSystem);
 
     let booking: Awaited<ReturnType<typeof modelPortFor>> | undefined;
 
@@ -516,6 +517,7 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: WorkflowClaim, r
       build: (loopHooks: WorkflowHostHooks) => {
         hooks.setPark(loopHooks);
         const hostDeps: WorkflowHostDeps = {
+          operatorSystem,
           modelOf,
           // Each model node's execution, kept on the node log (KINDS.nodeModel) before it runs: its path, the tier it asked
           // for and the model id that tier's route sends it to, so the run's graph says what each execution ran on, and a
@@ -547,7 +549,7 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: WorkflowClaim, r
           // run its host never raises, a paid tool's call fails in words that name no raise instead (claimed.raises).
           cap: pauseAtEffects(holdAtEffects(failingEffects(decisions ? decisionWorkflowCap(() => decisionCap, decisions, { park: parkAt }, pause) : identityWorkflowCap()), {
             paid: () => paidTools,
-            holdOf: (tool, input) => callHoldOf(tool, input, callEnv, tierModel),
+            holdOf: (tool, input) => callHoldOf(tool, input, callEnv, tierModel, operatorSystem),
             park: parkAt,
             flush: () => deps.store.flush(),
             ...(claimed.raises ? { raises: claimed.raises } : {}),
@@ -893,7 +895,7 @@ export const LLM_FRAMING_BYTES = 2_048;
 export const LLM_DEFAULT_OUTPUT = 32_000;
 const NO_HOLD = (tool: string): CallHold => ({ usd: 0, name: tool, basis: "nothing paid" });
 
-export function callHoldOf(tool: string, input: Record<string, unknown>, env: NodeJS.ProcessEnv, modelOfTier: (tier: string | undefined) => CapModel | undefined): CallHold {
+export function callHoldOf(tool: string, input: Record<string, unknown>, env: NodeJS.ProcessEnv, modelOfTier: (tier: string | undefined) => CapModel | undefined, operatorSystem?: string): CallHold {
   if (tool === "web_search" || tool === "web_fetch") {
     if (planeOf(env)[tool] !== "parallel") return NO_HOLD(tool);
     const fee = tool === "web_search" ? parallelSearchFee(searchArgs(input).n) : parallelExtractFee(1);
@@ -904,7 +906,7 @@ export function callHoldOf(tool: string, input: Record<string, unknown>, env: No
     const model = modelOfTier(typeof input.tier === "string" ? input.tier : undefined);
     if (!model?.price) return NO_HOLD(tool);
     const bytes = (text: unknown) => (typeof text === "string" ? Buffer.byteLength(text, "utf8") : 0);
-    const bound = bytes(input.prompt) + bytes(input.system) + LLM_FRAMING_BYTES;
+    const bound = bytes(input.prompt) + bytes(llmSystemPrompt(operatorSystem, input.system)) + LLM_FRAMING_BYTES;
     // Particle's raised window is for turns. A single llm call with no explicit
     // limit holds and sends at most the tool's own maximum, even on a small run.
     const ceiling = model.outputCeiling ?? 0;
@@ -1133,7 +1135,7 @@ const toolFailed = (output: unknown): boolean => output !== null && typeof outpu
 
 /** A call node with `via: "tool"` takes its effect from the node-tool table and uses the run's context. Paid model
  *  requests book under the run's cap. The loop reads the effect's CAP_HELD or TOOL_FAILED outcome. */
-function runEffectOf(claimed: Claimed, complete: ReturnType<typeof completer>, env: NodeJS.ProcessEnv, policy: CallPolicy, paidTools: () => RunTools | undefined, log: (line: NodeLine) => Promise<void>, tracing?: CallTracing): EffectRun extends never ? never : WorkflowHostDeps["runEffect"] {
+function runEffectOf(claimed: Claimed, complete: ReturnType<typeof completer>, env: NodeJS.ProcessEnv, policy: CallPolicy, paidTools: () => RunTools | undefined, log: (line: NodeLine) => Promise<void>, tracing: CallTracing): EffectRun extends never ? never : WorkflowHostDeps["runEffect"] {
   // An `llm` call gives its call's hold back as its own model request is judged (the cap holds that request itself).
   const completeHeld: typeof complete = async (args, signal) => {
     const maxTokens = reservations.getStore()?.hold.llm?.defaultMaxTokens;
@@ -1165,7 +1167,7 @@ function runEffectOf(claimed: Claimed, complete: ReturnType<typeof completer>, e
         if (permission === "deny") throw new Error(deniedText(node.tool!, undefined, denyFrom));
         if (quota) throw new Error(quotaNodeText(node.tool!, quota));
         if (permission === "ask") throw new Error(callNodeAskText(node.tool!));
-        const output = await effect(input, { signal, env, work: claimed.workRoot, workspace: claimed.work, complete: completeHeld, ...(ledger ? { ledger } : {}) });
+        const output = await effect(input, { signal, env, redact: tracing.redact, work: claimed.workRoot, workspace: claimed.work, complete: completeHeld, ...(ledger ? { ledger } : {}) });
         await logged({ t: "effect.end", ...at, status: "done", output, at: new Date().toISOString() });
         return output;
       } catch (error) {
@@ -1192,10 +1194,10 @@ function runEffectOf(claimed: Claimed, complete: ReturnType<typeof completer>, e
     };
     // Its execute_tool span, from its start to its end (loop-trace.ts tracedCall): named by its tool, its id its execution's
     // path, each cut by the runner's redactor; an error when it fails. Its input and output are on no span.
-    const on = tracing?.trace();
+    const on = tracing.trace();
     if (!on) return call();
     const callId = `${executionPath ?? node.label}${item ? `#${item.index}` : ""}`;
-    return tracedCall(on, { callId, shownId: written(callId, tracing!.redact), name: written(node.tool!, tracing!.redact) }, call, toolFailed, tracing!.claim);
+    return tracedCall(on, { callId, shownId: written(callId, tracing.redact), name: written(node.tool!, tracing.redact) }, call, toolFailed, tracing.claim);
   }) as never;
 }
 

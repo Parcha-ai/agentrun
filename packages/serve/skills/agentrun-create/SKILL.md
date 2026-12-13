@@ -2,7 +2,7 @@
 name: agentrun-create
 description: Guide a person through choosing or describing an AgentRun agent, reviewing its configuration and creating it on a local, self-hosted or hosted server. Load at the create-agent stage; partner claims apply only on a supported hosted server.
 metadata:
-  version: "2.4.0"
+  version: "2.4.1"
 ---
 
 # Guided agent creation
@@ -48,7 +48,7 @@ Prepare the selected goal, instructions, template or custom configuration, harne
 
 An agent that a trigger or schedule runs has no person to answer it mid-run. When it has an output schema, its instructions say how every run ends: with the schema's JSON block, also when a tool failed or nothing new turned up (empty lists, carried fields passed on), reporting only what the run's tool results show and never an item, a send or an identifier they do not. They also tell it not to stop to announce a plan or ask a question, because a turn that ends without a tool call is read as its answer.
 
-Show the exact configuration in plain language: the title and description, what it will do, its inputs and outputs, harness, model and compute, access and action limits, any triggers and any missing setup. Include relevant offers only on the supported hosted path. Ask for an explicit choice through the host's supported confirmation surface. For a new agent the choice is **Confirm and build** or **Change the plan**: one answer confirms the exact reviewed configuration (and returned revision for hosted plans) and starts creating the agent from it, on every host. For a credit-only handoff it is **Confirm this plan** or **Change the plan**, and nothing is built. Choosing a category, selecting an example or asking for credits is not this confirmation.
+Show the exact configuration in plain language: the title and description, what it will do, its inputs and outputs, harness, model and compute, access and action limits, any triggers and any missing setup. Include relevant offers only on the supported hosted path. Ask for an explicit choice through the host's supported confirmation surface. For a new agent, a host that asks in words offers **Confirm and build** or **Change the plan**. A hosted plan card names its own action, which reads differently when the person must claim credits or verify first, or when the plan edits an existing agent: name it as the plan's `review.label`, never from memory. One answer confirms the exact reviewed configuration (and returned revision for hosted plans) and starts creating the agent from it, on every host. For a credit-only handoff it is **Confirm this plan** or **Change the plan**, and nothing is built. Choosing a category, selecting an example or asking for credits is not this confirmation.
 
 Wait while an answer is pending. Never confirm on the person's behalf or interpret silence as acceptance. A material change needs a new review and confirmation. Reread stale revisions before continuing; after an ambiguous write, use the adapter's read and idempotency support instead of blindly repeating it.
 
@@ -58,6 +58,6 @@ Skip this section entirely for local and self-hosted servers. On a supported hos
 
 ## Create and report
 
-After **Confirm and build**, use the adapter to save the exact reviewed configuration at once; do not ask the person to continue again. A hosted plan confirmed earlier without a build is continued only when the person chooses **Continue building**. Hosted Build uses the confirmed plan ID and revision; local and self-hosted creation uses the reviewed native template or definition. Preserve instructions, harness, model, computer and tools, and honor ordinary connection and permission checks. Creating an agent, activating a trigger and starting a run are distinct decisions; do not create a template's enabled triggers without including that effect in the user's explicit confirmation.
+After the person confirms the plan for creation (the plan card's action on a hosted server, or their explicit answer elsewhere), use the adapter to save the exact reviewed configuration at once; do not ask the person to continue again. A hosted plan confirmed earlier without a build is continued only when the person chooses the card's continue action. Hosted Build uses the confirmed plan ID and revision; local and self-hosted creation uses the reviewed native template or definition. Preserve instructions, harness, model, computer and tools, and honor ordinary connection and permission checks. Creating an agent, activating a trigger and starting a run are distinct decisions; do not create a template's enabled triggers without including that effect in the user's explicit confirmation.
 
 Read the saved agent and report its actual title, description, harness, model, compute, real console link and draft/activation state, with unresolved setup. Distinguish a reviewed configuration, confirmed plan or pending build from a created and runnable agent. Keep the same workflow pin through these steps; begin a new task explicitly before adopting a newer release.

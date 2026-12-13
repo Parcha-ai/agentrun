@@ -76,11 +76,11 @@ export const CLAUDE_PANE_OUTPUT_TOKENS = 32_000;
  *  Anthropic's own), beside the person's words and what the pane appends to Claude Code's system prompt (claudeTold): its
  *  own system prompt, its built-in tools (CLAUDE_PANE_BUILTINS), the tools of the pane's two MCP servers that every pane
  *  has (the session's file server's read, write and edit; the run's web_search and web_fetch), the context it wraps the
- *  words in, and the provider's tool prompt. Measured on the pinned CLI (2.1.286) as 44,740 for a working directory of
+ *  words in, and the provider's tool prompt. Measured on the pinned CLI (2.1.286) as 45,340 for a working directory of
  *  50 characters, a pane's being longer, and kept about 1% under that (the date and the system it names differ by
  *  machine): a floor of what the cap measures (cap-short.ts shareShortOf; a test on the pinned CLI holds it under the
  *  measure). */
-export const CLAUDE_PANE_BASE_INPUT_BYTES = 44_300;
+export const CLAUDE_PANE_BASE_INPUT_BYTES = 44_900;
 
 /** The title request Claude Code sends beside a first prompt, on the session's model (its small fast model is the
  *  route's): the input the cap bounds it at beside the person's words (measured on the pinned CLI as 4,022, kept a

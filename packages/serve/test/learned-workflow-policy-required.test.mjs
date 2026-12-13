@@ -24,3 +24,21 @@ test("with its policy given, a tool set to deny is refused in the gate's words",
   assert.equal(out.isError, true);
   assert.match(out.text, /web_fetch, which is set to deny for this agent/);
 });
+
+test("a learned fetch uses the run redactor before the shadow page guard", async () => {
+  const { pages } = await import("./fixtures/faux-guard-page.mjs");
+  const { CANARY } = await import("./fixtures/faux-jev-web.mjs");
+  const { TOOL_PLANE_ENV } = await import("../dist/tool-plane.js");
+  const { secretRedactor } = await import("../dist/runner/redact.js");
+  const env = {
+    AGENTRUN_SERVE_FAUX: "1",
+    AGENTRUN_SERVE_FAUX_JEV: new URL("./fixtures/faux-guard-page.mjs", import.meta.url).pathname,
+    AGENTRUN_SERVE_FAUX_WEB: new URL("./fixtures/faux-web.mjs", import.meta.url).pathname,
+    TYPESAFE_API_KEY: CANARY,
+    [TOOL_PLANE_ENV]: JSON.stringify({ web_fetch: "kernel" }),
+  };
+  const redact = secretRedactor(["Plain notes", "notes.txt"]);
+  const out = await runLearned({ ...run, env, redact, policy: () => "allow", denyFrom: () => "default" }, flow, { url: "http://public.example/notes.txt" });
+  assert.equal(out.isError, false);
+  assert.deepEqual(pages.map(p => [p.url, p.text]), [["http://public.example/[redacted]", "[redacted]."]]);
+});

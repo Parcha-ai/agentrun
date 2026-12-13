@@ -48,10 +48,10 @@ async function setup(t, { mcp = false, sandbox, runner = true, strong = "faux-st
     }
   };
   /** A new agent `id` (its definition's `extra` beside the suite's) started on `content`: its run's id. */
-  const start = async (id, extra, content, { max_cost_usd } = {}) => {
+  const start = async (id, extra, content, { max_cost_usd, operator_system } = {}) => {
     const made = await server.api("POST", "/agents", agent(id, { approvals: "never", ...extra }));
     assert.equal(made.status, 201, JSON.stringify(made.body));
-    const started = await server.api("POST", `/agents/${id}/runs`, { input: { content }, ...(max_cost_usd ? { max_cost_usd } : {}) });
+    const started = await server.api("POST", `/agents/${id}/runs`, { input: { content }, operator_system, ...(max_cost_usd ? { max_cost_usd } : {}) });
     assert.equal(started.status, 202, JSON.stringify(started.body));
     return started.body.run_id;
   };
@@ -77,6 +77,16 @@ const rowsNow = async (api, runId) => (await api("GET", `/runs/${runId}/timeline
 
 const delegate = (calls) => `Delegate ${JSON.stringify(calls)}`;
 const resultsOf = (rows) => rows.filter((row) => row.kind === "tool_result" && row.tool_name === "subagent");
+
+test("operator instructions precede the environment for children on both the default and named model", async (t) => {
+  const { start, ended, lines, data } = await setup(t, { runner: false });
+  const id = await start("children", { tools: ["subagent", "read"] }, delegate([{ prompt: "Say one" }, { prompt: "Say two", model: "strong", tools: ["read"] }]), { operator_system: "Use headings." });
+  t.after(await startInProcessRunner(data, { faux: FAUX_SUBAGENT }));
+  assert.equal((await ended(id)).last.status, "completed");
+  const children = lines().filter((line) => line.child);
+  assert.deepEqual(children.map((line) => line.model).sort(), ["faux-1", "faux-strong"]);
+  for (const child of children) assert.match(child.system.trimStart(), /^<instructions>\nUse headings\.\n\nToday is /);
+});
 
 test("subagent is refused unless granted: an agent without it never starts a child, and a deny on it refuses the call", { timeout: 240_000 }, async (t) => {
   const { run, lines } = await setup(t);

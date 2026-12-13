@@ -36,12 +36,10 @@ const KNOWN = migrationsIn().at(-1).version;
  *  LAST_UNMARKED and before. */
 const floorAt = (version) => Math.max(...migrationsIn().filter((m) => m.version <= version && (m.breaking || m.version <= LAST_UNMARKED)).map((m) => m.version));
 
-/** The later release's migration, one past this build's last: additive unless `breaking`. */
-function later(breaking, version = KNOWN + 1) {
-  const sql = breaking
-    ? `-- A later release's cleanup.\n-- runners: breaking\nCREATE TABLE skew_later_${version} (id TEXT COLLATE "C" PRIMARY KEY);\nUPDATE store_meta SET schema_version = ${version} WHERE singleton = 1;\n`
-    : `-- A later release's additive step.\nALTER TABLE runs ADD COLUMN IF NOT EXISTS skew_note_${version} TEXT COLLATE "C";\nUPDATE store_meta SET schema_version = ${version} WHERE singleton = 1;\n`;
-  return { version, name: breaking ? "later_breaking" : "later_additive", sql, sha256: createHash("sha256").update(sql).digest("hex"), breaking };
+/** A later release adds a nullable column. */
+function later(version = KNOWN + 1) {
+  const sql = `ALTER TABLE runs ADD COLUMN IF NOT EXISTS skew_note_${version} TEXT COLLATE "C";\nUPDATE store_meta SET schema_version = ${version} WHERE singleton = 1;\n`;
+  return { version, name: "later_additive", sql, sha256: createHash("sha256").update(sql).digest("hex") };
 }
 
 /** The version of the learning rows' migration (0032_learning_rows.sql), and the version before it: what a runner of the
@@ -62,7 +60,11 @@ async function schemaFor(t) {
 }
 
 /** The later release's server migrates `schema` to this build's migrations and `more`. */
-const migrateTo = (sql, schema, more) => migrate(sql, schema, Date.now(), [...migrationsIn(), ...more]);
+async function migrateTo(sql, schema, more, floor) {
+  await migrate(sql, schema, Date.now(), [...migrationsIn(), ...more]);
+  // This build refuses a new breaking migration. Simulate the ledger a later build left for a runner below its floor.
+  if (floor) await sql.query(`UPDATE ${schema}.schema_migrations SET runners_breaking = true WHERE version = $1`, [floor]);
+}
 
 /** agent-1 and `runs` queued, made by this build's server, which then closes. */
 async function setUp(schema, runs) {
@@ -93,9 +95,9 @@ test("the server records which migrations break runners: the floor is the newest
   assert.deepEqual(await runnerFloorOf(sql, schema), { version: null, runnerFloor: null }, "nothing set up");
   await migrateTo(sql, schema, []);
   assert.deepEqual(await runnerFloorOf(sql, schema), { version: KNOWN, runnerFloor: floorAt(KNOWN) });
-  await migrateTo(sql, schema, [later(false)]);
+  await migrateTo(sql, schema, [later()]);
   assert.deepEqual(await runnerFloorOf(sql, schema), { version: KNOWN + 1, runnerFloor: floorAt(KNOWN) }, "an additive migration leaves the floor");
-  await migrateTo(sql, schema, [later(false), later(true, KNOWN + 2), later(false, KNOWN + 3)]);
+  await migrateTo(sql, schema, [later(), later(KNOWN + 2), later(KNOWN + 3)], KNOWN + 2);
   assert.deepEqual(await runnerFloorOf(sql, schema), { version: KNOWN + 3, runnerFloor: KNOWN + 2 }, "a breaking one raises it to its version, and the next additive one leaves it there");
   const marks = (await sql.query(`SELECT version, runners_breaking FROM ${schema}.schema_migrations WHERE version > $1 ORDER BY version`, [KNOWN])).rows;
   assert.deepEqual(marks.map((m) => [Number(m.version), m.runners_breaking]), [[KNOWN + 1, false], [KNOWN + 2, true], [KNOWN + 3, false]]);
@@ -115,7 +117,7 @@ test("a ledger an earlier server kept, with no breaking marks, has its version a
 test("after additive migrations, a runner of the earlier build opens the schema ahead of it, names every migration it does not know, and runs a run to its end", ONLY, async (t) => {
   const { schema, sql } = await schemaFor(t);
   await setUp(schema, ["run-1"]);
-  await migrateTo(sql, schema, [later(false), later(false, KNOWN + 2)]);
+  await migrateTo(sql, schema, [later(), later(KNOWN + 2)]);
   const said = [];
   const started = await runner(t, schema, { name: "runner-old", createLoop: fauxLoops({ turns: 2, turnMs: 10 }).createLoop, warn: (line) => said.push(line) });
   let closed = false;
@@ -138,7 +140,7 @@ test("an additive migration under a running runner of the earlier build: it fini
   let outdated;
   void started.outdated.then((why) => (outdated = why));
   await until(async () => (await row(sql, schema, "run-1")).runner === "runner-old", "it holds the run");
-  await migrateTo(sql, schema, [later(false)]);
+  await migrateTo(sql, schema, [later()]);
   // The later server queues one more run on the schema it migrated: the runner, its floor unmoved, claims it (the control
   // for the breaking case below, which queues the same way and is never claimed).
   await queueRaw(sql, schema, "run-2");
@@ -157,7 +159,7 @@ test("a breaking migration under a running runner of the earlier build: it claim
   let closed = false;
   t.after(() => (closed ? undefined : started.close()));
   await until(async () => (await row(sql, schema, "run-1")).runner === "runner-old", "it holds the run");
-  await migrateTo(sql, schema, [later(true)]);
+  await migrateTo(sql, schema, [later()], KNOWN + 1);
   const why = await Promise.race([started.outdated, new Promise((resolve) => setTimeout(() => resolve("never"), 10_000))]);
   assert.equal(why, `the store is at schema version ${KNOWN + 1}, and its runner floor rose to ${KNOWN + 1}, above the version this runner (agentrun ${serveVersion()}) knows (${KNOWN}): a later server changed the schema in a way this runner cannot run beside`);
   // The later server queues a run now. The runner has a free loop (2, holding 1) and polls every second: it claims nothing.
@@ -197,7 +199,7 @@ test("an idle runner of the earlier build, holding no run, reads the floor too: 
   const started = await runner(t, schema, { name: "runner-idle", createLoop: fauxLoops().createLoop, floorEveryMs: 50 });
   t.after(() => started.close());
   assert.deepEqual(started.runner.held(), [], "it holds nothing");
-  await migrateTo(sql, schema, [later(true)]);
+  await migrateTo(sql, schema, [later()], KNOWN + 1);
   const why = await Promise.race([started.outdated, new Promise((resolve) => setTimeout(() => resolve("never"), 10_000))]);
   assert.match(why, new RegExp(`runner floor rose to ${KNOWN + 1}, above the version this runner \\(agentrun ${serveVersion().replace(/\./g, "\\.")}\\) knows \\(${KNOWN}\\)`));
 });
@@ -241,9 +243,9 @@ test("store-schema reads the live schema and floor beside this build's version, 
   await migrateTo(sql, schema, []);
   assert.deepEqual(await read(), { store: "postgres", where, schema: KNOWN, runnerFloor: floorAt(KNOWN), build: KNOWN, server: "opens", runner: "opens" });
   assert.equal(await off(), "opens");
-  await migrateTo(sql, schema, [later(false)]);
+  await migrateTo(sql, schema, [later()]);
   assert.deepEqual(await read(), { store: "postgres", where, schema: KNOWN + 1, runnerFloor: floorAt(KNOWN), build: KNOWN, server: "opens", runner: "opens" }, "a rollback across an additive migration: this build's server and runner open it");
-  await migrateTo(sql, schema, [later(false), later(true, KNOWN + 2)]);
+  await migrateTo(sql, schema, [later(), later(KNOWN + 2)], KNOWN + 2);
   assert.deepEqual(await read(), { store: "postgres", where, schema: KNOWN + 2, runnerFloor: KNOWN + 2, build: KNOWN, server: "refuses", runner: "refused" });
   const ledger = (await sql.query(`SELECT * FROM ${schema}.schema_migrations ORDER BY version`)).rows;
   await read();

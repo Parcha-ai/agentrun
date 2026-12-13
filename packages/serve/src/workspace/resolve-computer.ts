@@ -48,6 +48,7 @@ import { stderrLog } from "./computer-intervals.js";
 import { isOwnWords, providerFailed, type ProviderTell } from "./provider-error-words.js";
 import { openStep } from "../open-steps.js";
 import { stepMarks, stepNow } from "../step-marks.js";
+import { logLine } from "../print.js";
 
 /** The setting kind (what an agent is given, not a computer's capabilities().kind), a machine's kind and groups, and one
  *  provider of the kind registry: the computer module's own types. Where a run's shell is: the kernel registry's. */
@@ -876,6 +877,10 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         async release() {
           if (made) return launched.release();
           const synced = await final();
+          // Said on the runner's log as an alert before the computer goes, so a delete that fails too still leaves it: the
+          // run's end is written before this release, so the run reads as ended while writes since its last sync may be
+          // lost. Ids and a code alone.
+          if (!synced.ok) told.log(logLine("final_sync_failed", { run: told.runId, provider: entry.id, level: "error", code: synced.error.code }));
           await launched.release();
           if (!synced.ok) throw new Error(finalSyncWords(synced.error.message));
         },

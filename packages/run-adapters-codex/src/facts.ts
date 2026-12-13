@@ -3,7 +3,7 @@
 import type { AdapterFacts } from "@parcha/agentrun-kernel";
 import { codexRunsCodeMode } from "./catalog.js";
 import { codexPolicy } from "./host/policy.js";
-import { codexSchemaProblems } from "./schema.js";
+import { codexToolSchemaProblems } from "./schema.js";
 import { CODEX_BASE_INPUT_TOKENS, CODEX_INSTALL, CODEX_VERSION } from "./versions.js";
 
 /** The Codex version this adapter pins: what a host names its state seed's folder by, read without loading the adapter. */
@@ -40,9 +40,10 @@ export const facts: AdapterFacts = Object.freeze<AdapterFacts>({
   toolsFixedAtStart: true,
   normalizeModel: (model: { provider: string; modelId: string }) => model,
   install: Object.freeze({ npmLine: CODEX_INSTALL, spec: `@openai/codex@${CODEX_VERSION}`, codes: Object.freeze({ install: "CODEX_NOT_INSTALLED", pins: "CODEX_PIN_MISMATCH" }) }),
-  // The shapes Codex drops or retypes in a host tool's schema (a run's MCP tool's among them), measured on the pinned
-  // binary (schema.ts).
-  schemaProblems: codexSchemaProblems,
+  // What its session check refuses in a host tool's schema (a run's MCP tool's among them): what no harness takes, then
+  // the shapes Codex drops or retypes, measured on the pinned binary (schema.ts). The same check the adapter's check()
+  // makes, so a save refuses what a run's start would.
+  schemaProblems: codexToolSchemaProblems,
   // Codex's own tools, each the host's table tool it is.
   nativeTools: Object.freeze({ web_search: "web_search", shell: "bash" }),
   // A run's MCP tool reaches Codex as `mcp_<server>__<tool>` (adapter.ts codexToolName): the host's is `mcp__<server>__<tool>`.

@@ -151,6 +151,10 @@ export interface components {
     features: components["Features"];
     regions: components["Region"][];
     limits: components["Limits"];
+    page_guard: {
+      mode: "off" | "warn" | "shadow" | "gate";
+      route: "direct" | "unavailable";
+    };
     hosted?: boolean;
     deployments?: boolean;
     sign_in?: {
@@ -727,6 +731,7 @@ export interface components {
     tool_quotas?: boolean;
     run_tool_denies?: boolean;
     tool_quota_check?: boolean;
+    operator_system?: boolean;
     media_program?: boolean;
     caller_run_id?: boolean;
     run_learning?: boolean;
@@ -1401,6 +1406,7 @@ export interface components {
     effort?: components["Effort"];
     max_cost_usd?: number;
     quote_id?: string;
+    operator_system?: string;
     media_program?: {
       version: 1;
       language: "javascript" | "python";
@@ -1479,6 +1485,7 @@ export interface components {
     effort?: components["Effort"];
     max_cost_usd?: number;
     quote_id?: string;
+    operator_system?: string;
     media_program?: {
       version: 1;
       language: "javascript" | "python";
@@ -3993,7 +4000,7 @@ export interface operations {
         connector_id: string;
         source_id: string;
         external_session_id: string;
-        harness: "claude" | "codex";
+        harness: "claude" | "codex" | "pi" | "opencode" | "goose" | "cursor" | "antigravity" | "copilot";
         activity: "unknown" | "working" | "idle" | "waiting_input" | "finished" | "failed" | "stopped";
         reported_activity: "unknown" | "working" | "idle" | "waiting_input" | "finished" | "failed" | "stopped";
         connection_state: "online" | "offline" | "disconnected";
@@ -4014,6 +4021,7 @@ export interface operations {
           total_tokens: number;
           cache_hit_rate: number | null;
           overflow: boolean;
+          cost_usd?: number;
           status: "reported" | "unavailable";
         };
         observation_only: true;
@@ -4033,6 +4041,7 @@ export interface operations {
         total_tokens: number | null;
         cache_hit_rate: number | null;
         overflow: boolean;
+        cost_usd?: number;
         status: "partial" | "unavailable";
         models: {
           input_tokens: number | null;
@@ -4042,6 +4051,7 @@ export interface operations {
           total_tokens: number | null;
           cache_hit_rate: number | null;
           overflow: boolean;
+          cost_usd?: number;
           model: string;
         }[];
         daily: {
@@ -6031,6 +6041,10 @@ export interface operations {
         state: "starting" | "waiting" | "ended";
         ended_by: "release" | "cancel" | "expired" | "idle" | "lost" | null;
         until: string | null;
+        image: {
+          ref: string;
+          id: string | null;
+        } | null;
         size: {
           via: "range" | "type" | "configuration" | "default";
           name?: string;
