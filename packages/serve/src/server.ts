@@ -38,14 +38,14 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { Duplex } from "node:stream";
 import type { AddressInfo } from "node:net";
 import proxyaddr from "proxy-addr";
-import { API_ONLY_ROUTES, WORKSPACE_ROUTES, apiOnlyMcpPreview, apiOnlyMcpSave, apiOnlyRefusal, apiOnlyTriggerEdit, apiOnlyTriggerMade, apiOnlyTurnsOn, servedApiOnly, servedScoped, servesConnectedLearning } from "./api-only.js";
+import { API_ONLY_ROUTES, WORKSPACE_ROUTES, apiOnlyRefusal, apiOnlyTriggerEdit, apiOnlyTriggerMade, apiOnlyTurnsOn, servedApiOnly, servedScoped, servesConnectedLearning } from "./api-only.js";
 import { launchHookOffLine } from "./launch-hook-off.js";
 import { scrubberCheckLine } from "./scrubber-check.js";
 import { triggersInWorkspace } from "./trigger-scope.js";
 import { FETCH_GROUP_HEADER, FETCH_GROUP_NAME, fetchGroupOf, fetchGroupRefusal } from "./fetch-group.js";
 import { BROWSER_SENDS_HEADER, BROWSER_SENDS_NAME, BROWSER_SENDS_NOTE_HEADER, BROWSER_SENDS_NOTE_NAME, type BrowserSendLimits, browserSendsOf, browserSendsRefusal } from "./browser-sends.js";
 import { inWorkspace, outOfScope, outsideWorkspace, slotPath, WORKSPACE, WORKSPACE_HEADER, WORKSPACE_NAME, WORKSPACE_TOKENS_ENV, workspaceNow, workspaceTokensFrom } from "./workspace-scope.js";
-import { mcpRowKey, mcpRowWorkspace, mcpView, requestNames } from "./mcp-workspace.js";
+import { mcpView, requestNames } from "./mcp-workspace.js";
 import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, RUN_KEYS_ENV } from "./env-switch.js";
 import { holdBrowserNoPerson } from "./browser-no-person.js";
 import { budgetProviders, TOOL_PROVIDERS } from "./prices.js";
@@ -235,14 +235,15 @@ import { HarnessKeysOverStore, harnessKeysSavedHere } from "./harness-keys.js";
 import { SIGN_INS_DIR, vendorsOver } from "./sign-ins.js";
 import { signInsOverStore } from "./sign-ins-store.js";
 import { mcpWriteRoutes } from "./routes/mcp-writes.js";
-import { boundTool, MCP_AUTH_TYPES, marked, type McpTool } from "./mcp-probe.js";
+import { boundTool, MCP_AUTH_TYPES } from "./mcp-probe.js";
 import { COMPOSIO_KEY_ENVS, type ComposioKeyEnv, composioEnvKey } from "./composio-made.js";
-import { COMPOSIO_MAX_TOOLS, type ComposioControl, composioServerId, composioToolkits, composioTools } from "./composio-preset.js";
+import { COMPOSIO_MAX_TOOLS, type ComposioControl } from "./composio-preset.js";
 import { ComposioTriggers } from "./composio-triggers.js";
 import { loopbackWords, mcpServersOverStore } from "./mcp-servers-store.js";
 import { MCP_ALLOW_LOOPBACK_ENV, startSwitches, WEBHOOK_PRIVATE_TARGETS_ENV } from "./start-switches.js";
-import type { SourceRecord } from "./mcp-sources.js";
-import { getMcpServer, listMcpServers } from "./mcp-store.js";
+import { mcpCatalog } from "./mcp-catalog.js";
+import { mcpReadRoutes } from "./routes/mcp-reads.js";
+import { getMcpServer } from "./mcp-store.js";
 import { privateHostsRoute, saveServerOwn } from "./mcp-private-hosts.js";
 import { secretGrantsRoute } from "./onepassword/grants.js";
 import { metaToolOf } from "./mcp-meta.js";
@@ -1931,58 +1932,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   if (options.composioMcpOrigin) mcpServers.composioOrigin = options.composioMcpOrigin;
   if (options.composioControl) mcpServers.composioControl = options.composioControl;
   mcpServers.standIns = options.mcpStandIns === true;
-  // The saved MCP servers' metadata (their addresses and the tools they list), a snapshot the checks read in step (which
-  // servers are saved, a workflow's grants, the template apply): the server is the one writer of these rows (a save,
-  // refresh, sign-in or delete), so the snapshot is refreshed after each of those and reads what is saved now. An agent's
-  // save lists its granted servers live and pins their tools on its revision (saveable, mcpListingOf); the runner reads
-  // that pin and the credentials from the store at a run's claim (runner/mcp-claim.ts); this server hands a run no MCP
-  // source. Each with what it is (its source and toolkit, mcp-sources.ts), which a template's apply maps its MCP needs on,
-  // and the variable a Composio server saved with api_key_env reads its key from (`keyEnv`), which a run's start checks.
-  // Every row, by its row key (a workspace's server's "<workspace>/<name>", mcp-workspace.ts), each read in its own
-  // workspace; a reader takes them by name through metaOf and metaSeen.
-  type McpMeta = { url: string; auth: string; tools: readonly McpTool[]; source: SourceRecord; keyEnv?: string };
-  let mcpMeta = new Map<string, McpMeta>();
-  const refreshMcpMeta = async (): Promise<void> => {
-    mcpMeta = new Map(await Promise.all((await listMcpServers(store)).map(async (row) => {
-      const workspace = mcpRowWorkspace(row.name);
-      const read = async () => {
-        const shown = workspace === undefined ? row : { ...row, name: row.name.slice(workspace.length + 1), sealedAs: row.name };
-        const keyEnv = await mcpServers.keyEnvOf(shown);
-        return { url: row.url, auth: row.auth, tools: (row.tools as McpTool[]) ?? [], source: await mcpServers.sourceOf(shown), ...(keyEnv ? { keyEnv } : {}) };
-      };
-      return [row.name, await (workspace === undefined ? outsideWorkspace(read) : inWorkspace(workspace, read))] as const;
-    })));
-  };
+  const { refreshMcpMeta, metaOf, metaSeen, metaPackaged, pinListingOf, mcpTools } = mcpCatalog({ mcp: store.mcp }, mcpServers);
   await refreshMcpMeta();
-  /** The saved server a request in `workspace` (or an agent's run there) means by `server`: the workspace's own, else the
-   *  shared one of that name. */
-  const metaOf = (server: string, workspace: string | null | undefined = workspaceNow()): McpMeta | undefined =>
-    (workspace !== null && workspace !== undefined ? mcpMeta.get(mcpRowKey(server, workspace)) : undefined) ?? mcpMeta.get(server);
-  /** Every saved server `workspace` reaches, by name: the shared ones, each under a name the workspace saved one of its own
-   *  under taken by its own. Never another workspace's. */
-  const metaSeen = (workspace: string | null | undefined = workspaceNow()): Map<string, McpMeta> => {
-    const seen = new Map<string, McpMeta>();
-    for (const [key, meta] of mcpMeta) if (mcpRowWorkspace(key) === undefined) seen.set(key, meta);
-    if (workspace !== null && workspace !== undefined) for (const [key, meta] of mcpMeta) if (mcpRowWorkspace(key) === workspace) seen.set(key.slice(workspace.length + 1), meta);
-    return new Map([...seen].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
-  };
-  /** The saved servers an agent's package reads: the operator's, the shared ones; a workspace's, its own alone (a shared
-   *  server is not the workspace's to read, so its package names it as one saved nowhere and carries nothing of it). */
-  const metaPackaged = (workspace: string | null | undefined = workspaceNow()): Map<string, McpMeta> =>
-    workspace === null || workspace === undefined ? metaSeen(workspace) : new Map([...metaSeen(workspace)].filter(([name]) => mcpMeta.has(mcpRowKey(name, workspace))));
-  /** A server's listing to pin, from the row `server` means in `workspace` (the request's, unless an agent's is named):
-   *  its workspace's own when it saved one, read there, else the shared one (read as the server's own work, which reaches
-   *  the shared rows). */
-  const pinListingOf = (server: string, signal: AbortSignal, workspace: string | null) => {
-    const own = workspace !== null && mcpMeta.has(mcpRowKey(server, workspace));
-    return own ? inWorkspace(workspace, () => mcpServers.pinListing(server, signal)) : outsideWorkspace(() => mcpServers.pinListing(server, signal));
-  };
-  // Each saved server's tools in the harnesses' shape (the registry keeps input_schema; a bound tool takes inputSchema),
-  // with whether each can be granted: a known meta tool can't (mcp-meta.ts).
-  const mcpTools = (server: string) => {
-    const saved = metaOf(server);
-    return saved && marked(saved.url, { tools: saved.tools.map(boundTool) }).tools;
-  };
   // The server's tool settings, in the store: capabilities say what they resolve to, again after a PUT. load() reads them
   // once here.
   const settings = toolSettingsOverStore(store);
@@ -4599,6 +4550,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     mayCapture: () => localSources.mayCapture(), grantLocal: (id, consent) => localSources.grant(id, consent),
     grantSync: (id) => sources.sync.grant(id), revokeLocal: (id) => localSources.revoke(id), sweepLocalSources,
   });
+  const mcpReads = mcpReadRoutes({
+    mcpStore: { mcp: mcpStore.mcp }, mcpServers, composioTriggers, stopping, apiOnlyMcpOrigins, workspaceMcpPublicHttps,
+    apiOnly: () => options.apiOnly, control: () => options.composioControl ?? {},
+    scopedOffApiOnlyOrigins, mayHoldSecrets, bodyOf, send,
+  });
   const files = fileRoutes({
     data, store, runReadsDeps, homeWrites, ownedReadAt, needRun, needAgent, agentWrite, bytesOf, send,
   });
@@ -5919,71 +5875,29 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         return send(res, 200, await localModelView(localModelDeps()), { "cache-control": "no-store" });
       case "pullLocalModel":
         return send(res, 202, await pullLocalModel(localModelDeps(), await bodyOf(req)), { "cache-control": "no-store" });
-      // Never through `idempotent`: its record keeps the body, and a body may hold a credential.
       case "listMcpServers":
-        return send(res, 200, await mcpServers.list());
-      // Names only: what the API-only profile serves in place of the list.
-      case "listMcpServerNames": {
-        // A scoped request's: its workspace's servers and the shared ones (the ones its agents may grant), by name.
-        const names = new Set((await outsideWorkspace(() => listMcpServers(mcpStore))).map((row) => row.name));
-        if (workspaceNow() !== undefined) for (const row of await listMcpServers(mcpStore)) names.add(row.name);
-        return send(res, 200, { names: [...names].sort() });
-      }
-      case "getMcpServerComposioId": {
-        // A workspace's own server takes precedence over a shared server of the same name, as it does for runs.
-        const own = await getMcpServer(mcpStore, id);
-        const found = own
-          ? { saved: own, source: (await mcpServers.sourceOf(own)).source }
-          : await outsideWorkspace(async () => {
-              const saved = await getMcpServer(mcpStore, id);
-              return saved ? { saved, source: (await mcpServers.sourceOf(saved)).source } : null;
-            });
-        if (!found) throw new ApiError("not_found", `No MCP server named ${id} is saved here.`);
-        const { saved, source } = found;
-        return send(res, 200, {
-          name: saved.name,
-          composio_server_id: source === "composio" ? composioServerId(saved.url) ?? null : null,
-        }, { "cache-control": "no-store" });
-      }
+        return await mcpReads.listMcpServers(res);
+      case "listMcpServerNames":
+        return await mcpReads.listMcpServerNames(res);
+      case "getMcpServerComposioId":
+        return await mcpReads.getMcpServerComposioId(res, id);
       case "getMcpServer":
-        return send(res, 200, await mcpServers.get(id));
-      case "previewMcpServer": {
-        // The API token's preview, as the gate reads a token's save: a server it saved is previewed at its shown address.
-        // API-only: in a workspace, its own server by name or an address at the operator's MCP origins alone (api-only.ts
-        // apiOnlyMcpPreview); outside one, where this route is served only with those origins or a model gateway, the body the save there
-        // takes alone (apiOnlyMcpSave). Anything else is the refused route's 404, before anything reaches the address.
-        const body = await bodyOf(req);
-        const scoped = workspaceNow() !== undefined;
-        // Its own server by name, at an origin taken off the list since its save: refused as a new save there is.
-        if (options.apiOnly && scoped && (!apiOnlyMcpPreview(body, apiOnlyMcpOrigins, workspaceMcpPublicHttps) || (isObject(body) && (await scopedOffApiOnlyOrigins(body.name))))) throw new ApiError("not_found", apiOnlyRefusal(`/v2${path}`));
-        if (options.apiOnly && !scoped && !apiOnlyMcpSave(body, false, apiOnlyMcpOrigins)) throw new ApiError("not_found", apiOnlyRefusal(`/v2${path}`));
-        return send(res, 200, await mcpServers.preview(body, stopping.signal, req.headers.authorization !== undefined && !mayHoldSecrets(req)));
-      }
+        return await mcpReads.getMcpServer(res, id);
+      case "previewMcpServer":
+        return await mcpReads.previewMcpServer(req, res, path);
       case "saveMcpServer":
         return await mcpWrites.saveMcpServer(req, res, id, path, secretSeen as McpCredentialMark | undefined, byToken);
       // Composio makes the managed MCP server; what is kept is the ordinary MCP save, so the key is a sealed header.
-      // A listing stops at Composio when the console stops asking (Cancel, a key edit: the response closes), or the server
-      // stops.
-      case "listComposioTools": {
-        const done = new AbortController();
-        res.once("close", () => done.abort());
-        return send(res, 200, await composioTools(await bodyOf(req), options.composioControl ?? {}, AbortSignal.any([stopping.signal, done.signal])), { "cache-control": "no-store" });
-      }
-      case "listComposioToolkits": {
-        const done = new AbortController();
-        res.once("close", () => done.abort());
-        // The project's connected accounts go only to the console's page (the owner's session, or the accounts-off console
-        // session), never to an API token (one an API-only server lets list the toolkits), as every account of the
-        // project may be someone else's.
-        const asOwner = byOwnerSession(req) || byConsoleSession(req);
-        return send(res, 200, await composioToolkits(await bodyOf(req), options.composioControl ?? {}, AbortSignal.any([stopping.signal, done.signal]), asOwner), { "cache-control": "no-store" });
-      }
+      case "listComposioTools":
+        return await mcpReads.listComposioTools(req, res);
+      case "listComposioToolkits":
+        return await mcpReads.listComposioToolkits(req, res);
       case "saveComposioServer":
         return await mcpWrites.saveComposioServer(req, res, id, secretSeen as McpCredentialMark | undefined, byToken);
       case "listComposioEvents":
-        return send(res, 200, await composioTriggers.events(id), { "cache-control": "no-store" });
+        return await mcpReads.listComposioEvents(res, id);
       case "listComposioTriggers":
-        return send(res, 200, await composioTriggers.triggersOf(id), { "cache-control": "no-store" });
+        return await mcpReads.listComposioTriggers(res, id);
       case "rotateComposioSecret":
         return send(res, 200, await composioTriggers.rotate(id), { "cache-control": "no-store" });
       case "deleteComposioSubscription":
