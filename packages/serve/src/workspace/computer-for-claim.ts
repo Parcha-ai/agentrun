@@ -352,6 +352,11 @@ export interface ClaimComputer {
   settle?(): Promise<void>;
   /** Strict durable folder sync for project checkpoints; distinct from metering settlement. */
   syncProject?(signal?: AbortSignal): Promise<void>;
+  /** A synced folder's final sync (`provider`: the computer's), made once before the run's end or park is written (the
+   *  spec's beforeRelease, runner/final-sync.ts), under the live claim: what it wrote after that claim was lost is refused
+   *  by the fence, as any write. Its answer; undefined when the claim's computer was let go already (nothing to sync).
+   *  The release after it makes none. Absent: the claim's computer holds no synced folder. */
+  readonly finalSync?: { readonly provider: string; sync(): Promise<Result<void> | undefined> };
   /** Opens `port` of the claim's computer through its provider's own tunnel (ComputerProvider.port): its URL and how the
    *  provider guards it. Only a desktop, a phone or a sandbox this claim made or took back through its provider opens one;
    *  a sandbox not made yet, or one whose provider opens no port, is refused unsupported in words. Absent: the claim's
@@ -2410,6 +2415,7 @@ export async function computerForClaim(
     // provider's tunnel to its port. A browser, a paired computer and --faux's open none.
     ...(lazy || keepable ? { port: (port: number, signal?: AbortSignal): Promise<Result<PortOpen>> => portOf(keepable, outcome.reach, port, signal) } : {}),
     release,
+    ...(started.final && resolved.provider ? { finalSync: finalSyncOf(started.final, resolved.provider, closing) } : {}),
     async syncProject(signal) {
       const cancellation = signal && deps.signal ? AbortSignal.any([signal, deps.signal]) : signal ?? deps.signal;
       cancellation?.throwIfAborted();
@@ -2513,4 +2519,10 @@ export async function computerForClaim(
       return true;
     },
   };
+}
+
+/** A claim's final sync of its synced folder (ClaimComputer.finalSync): made unless its release began already (its
+ *  computer let go, or going: nothing to sync). */
+function finalSyncOf(final: () => Promise<Result<void>>, provider: string, closing: ClaimRelease): NonNullable<ClaimComputer["finalSync"]> {
+  return { provider, sync: async () => (closing.available(final) ? final() : undefined) };
 }

@@ -1944,6 +1944,67 @@ test("a claim's own end or park lets its final writes through: the epoch one pas
   assert.equal(text(one.disk.files.get(`${RUN_ROOT}/last.txt`)), "written after the end commit\n");
 });
 
+test("a synced folder's final sync is made before the run's end is written, under the live claim: it lands what was written since the last call, and the release after the end makes no second one", async () => {
+  const one = await syncedServer();
+  const writes = () => one.disk.calls.filter(({ op }) => op === "putObject" || op === "deleteObject" || op === "appendObject").length;
+  const a = await one.claim(4);
+  assert.equal(a.finalSync?.provider, "daytona", "a synced folder's claim has a final sync, naming its provider");
+  one.account.computer.plant.file("/workspace/last.txt", "written before the end\n");
+  assert.deepEqual(await a.finalSync.sync(), { ok: true, value: undefined });
+  assert.equal(text(one.disk.files.get(`${RUN_ROOT}/last.txt`)), "written before the end\n", "landed under the claim, before the end");
+  one.store.runs.end("run-1");
+  const before = writes();
+  await a.release();
+  assert.equal(writes(), before, "the release made no second final sync");
+  assert.deepEqual(deletes(one.account), ["c1"], "the computer still goes");
+});
+
+test("a synced folder's final sync that fails is answered to its caller, and the release after it makes no second one and still lets the computer go, throwing nothing", async () => {
+  const one = await syncedServer();
+  const a = await one.claim(4);
+  one.account.computer.plant.file("/workspace/late.log", "x");
+  one.disk.putObject = async () => { throw new FakeDiskError(503, "ServiceUnavailable", "the disk is away"); };
+  const synced = await a.finalSync.sync();
+  assert.equal(synced.ok, false);
+  const puts = one.disk.calls.length;
+  one.store.runs.end("run-1");
+  await a.release();
+  assert.equal(one.disk.calls.length, puts, "no second sync at the release");
+  assert.deepEqual(deletes(one.account), ["c1"]);
+  assert.equal(one.mounts.revoked, 1);
+});
+
+test("a synced folder's final sync after its computer was let go already syncs nothing and answers nothing", async () => {
+  const one = await syncedServer();
+  const a = await one.claim(4);
+  await a.release();
+  const calls = one.disk.calls.length;
+  one.account.computer.plant.file("/workspace/gone.txt", "after the release\n");
+  assert.equal(await a.finalSync.sync(), undefined, "nothing to sync: its computer is gone");
+  assert.equal(one.disk.calls.length, calls, "nothing reached the disk");
+});
+
+test("a synced folder's final sync on a claim another runner took mid-run is refused by the claim's fence, and its release after makes no second try: nothing of it reaches the disk", async () => {
+  const one = await syncedServer();
+  const writes = () => one.disk.calls.filter(({ op }) => op === "putObject" || op === "deleteObject" || op === "appendObject").length;
+  const a = await one.claim(1);
+  await one.claim(2);
+  const before = writes();
+  one.account.computer.plant.file("/workspace/a-late.txt", "A, after B's claim\n");
+  const synced = await a.finalSync.sync();
+  assert.equal(synced.ok, false, "refused");
+  assert.match(synced.error.message, /this runner no longer holds the run's claim/);
+  // Its computer, which B's claim let go, is gone already: the release's delete answers so, and nothing of a sync.
+  await assert.rejects(a.release(), /no computer c1/);
+  assert.equal(writes(), before, "nothing A sent reached the disk, at its final sync or its release");
+  assert.equal(one.disk.files.has(`${RUN_ROOT}/a-late.txt`), false);
+});
+
+test("a claim whose computer holds no synced folder has no final sync", async () => {
+  const plain = await server();
+  assert.equal((await plain.claim(3)).finalSync, undefined, "a desktop with no synced folder");
+});
+
 test("a kept computer holding the run's folder another way is not taken back: as any kind or provider mismatch, the claim's launch deletes it as an older claim's and makes a new one, its row and mount token left to its keep's end", async () => {
   const one = await syncedServer();
   const made = await one.account.provider.create({ labels: { "agentrun.run": "run-1", "agentrun.epoch": "3", "agentrun.run.server": one.whose.server, "agentrun.run.start": String(one.whose.startedAt) }, mount: { kind: "archil", disk: "dsk-1", region: "aws-us-east-1", folder: "acme/r1/work" } });

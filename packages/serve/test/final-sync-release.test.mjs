@@ -1,0 +1,149 @@
+// A synced folder's final sync, made before the run's end or park is written (the spec's beforeRelease, under the live
+// claim): runner/final-sync.ts. What it answered is said on the run's root when it failed or ran out of time, and on
+// the runner's log as one alertable line; the run goes on to its end whatever it answered.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
+import * as durable from "@earendil-works/pi-durable";
+import { createModels } from "@earendil-works/pi-ai/models";
+import { FINAL_SYNC_MS, finalSyncRelease, registerComputerRelease } from "../dist/runner/final-sync.js";
+import { createReleaseWindow } from "../dist/runner/loop/release.js";
+import { KINDS } from "../dist/runner/journal-kinds.js";
+import { FOLDER_SYNC_FAILED, timelineOf } from "../dist/timeline/index.js";
+
+/** A run's root over an in-memory journal, its entries read back in order. */
+async function runRoot(t) {
+  const harness = await durable.Harness.open(new durable.MemoryStorage(), { models: createModels(), registry: durable.createRegistry(), onReport: () => {} }, ctx);
+  t.after(() => harness.close(ctx));
+  await harness.root(ctx, { agent: { model: { provider: "faux", modelId: "faux-1" } } });
+  const entries = async () => (await (await harness.conversation(durable.ROOT_CONVERSATION_ID, ctx)).entries({ order: "ascending" }, 500, undefined, ctx)).items;
+  const said = async () => (await entries()).filter((entry) => entry.kind === FOLDER_SYNC_FAILED);
+  return { harness, entries, said };
+}
+
+/** A synced folder's final sync answering `answer` (a function: called once per sync). */
+const computer = (answer) => {
+  const calls = [];
+  return { calls, finalSync: { provider: "daytona", sync: async () => (calls.push("sync"), answer()) } };
+};
+const PROVIDER_WORDS = "put \"late.log\": Archil answered with an error (HTTP 503)";
+const told = (lines) => ({ runId: "run-final", log: (line) => void lines.push(line) });
+
+test("a final sync that lands says nothing: no entry on the run's root and no log line", async (t) => {
+  const root = await runRoot(t);
+  const lines = [];
+  const one = computer(() => ({ ok: true, value: undefined }));
+  await finalSyncRelease(one.finalSync, told(lines))(root.harness);
+  assert.deepEqual(one.calls, ["sync"]);
+  assert.deepEqual(await root.said(), []);
+  assert.deepEqual(lines, []);
+});
+
+test("a final sync that fails is said once on the run's root, under the claim, and on one alertable log line: the run's id, the provider and the code, never the provider's words", async (t) => {
+  const root = await runRoot(t);
+  const lines = [];
+  const one = computer(() => ({ ok: false, error: { code: "unavailable", message: PROVIDER_WORDS } }));
+  await finalSyncRelease(one.finalSync, told(lines))(root.harness);
+  const said = await root.said();
+  assert.equal(said.length, 1, "said once");
+  assert.equal(said[0].data.code, "unavailable");
+  assert.equal(said[0].data.timed_out, false);
+  assert.match(said[0].data.words, /final sync failed.*may be missing/);
+  assert.doesNotMatch(JSON.stringify(said[0].data), /Archil|late\.log/, "no provider words on the run's root");
+  const alerts = lines.filter((line) => line.includes("event=final_sync_failed"));
+  assert.equal(alerts.length, 1);
+  assert.match(alerts[0], / run=run-final provider=daytona level=error code=unavailable /);
+  assert.doesNotMatch(alerts[0], /Archil|late\.log/);
+  // The run's timeline shows it as the server's row, in its words.
+  const rows = timelineOf(await root.entries(), { settled: true }).filter((row) => row.origin === "server");
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].text, said[0].data.words);
+});
+
+test("a final sync that throws is said as a failure, never thrown on to the run's release", async (t) => {
+  const root = await runRoot(t);
+  const lines = [];
+  const one = computer(() => { throw new Error(PROVIDER_WORDS); });
+  await finalSyncRelease(one.finalSync, told(lines))(root.harness);
+  const said = await root.said();
+  assert.equal(said.length, 1);
+  assert.equal(said[0].data.code, "failed");
+  assert.doesNotMatch(JSON.stringify(said[0].data), /Archil/);
+});
+
+test("a final sync that does not answer within its deadline is cut there: said on the run's root as timed out, and the hook returns, so it never holds the claim", async (t) => {
+  const root = await runRoot(t);
+  const lines = [];
+  const one = computer(() => new Promise(() => {}));
+  const began = Date.now();
+  await finalSyncRelease(one.finalSync, { ...told(lines), deadlineMs: 100 })(root.harness);
+  assert.ok(Date.now() - began < 2_000, "returned at its deadline");
+  const said = await root.said();
+  assert.equal(said.length, 1);
+  assert.equal(said[0].data.timed_out, true);
+  assert.equal(said[0].data.code, "timeout");
+  assert.equal(said[0].data.deadline_ms, 100);
+  assert.match(lines.find((line) => line.includes("event=final_sync_failed")), / code=timeout /);
+  assert.ok(FINAL_SYNC_MS > 0 && FINAL_SYNC_MS < 30_000, "the default deadline leaves the release's bound room for its other hooks");
+});
+
+test("a final sync whose computer is gone already (its release came first) syncs nothing and says nothing", async (t) => {
+  const root = await runRoot(t);
+  const lines = [];
+  const one = computer(() => undefined);
+  await finalSyncRelease(one.finalSync, told(lines))(root.harness);
+  assert.deepEqual(await root.said(), []);
+  assert.deepEqual(lines, []);
+});
+
+test("a final sync on a claim lost mid-sync: its failure is refused by the fence like any write, nothing is written, the alert line still stands, and nothing tries again", async (t) => {
+  const root = await runRoot(t);
+  const lines = [];
+  let commits = 0;
+  // A fenced journal: the claim was taken while the sync ran, so the run's commit is refused.
+  const fenced = { commit: async () => { commits += 1; throw new Error("the run's claim is no longer this runner's (fenced)"); } };
+  const one = computer(() => ({ ok: false, error: { code: "fenced", message: "this runner no longer holds the run's claim" } }));
+  await assert.rejects(finalSyncRelease(one.finalSync, told(lines))(fenced), /fenced/);
+  assert.equal(commits, 1, "one try at the commit, never a second");
+  assert.deepEqual(one.calls, ["sync"], "one sync");
+  assert.deepEqual(await root.said(), [], "nothing on the run's root");
+  assert.equal(lines.filter((line) => line.includes("event=final_sync_failed")).length, 1);
+});
+
+test("a hung final sync does not hold the run's release: the hooks after it run, the release returns at the sync's deadline, and no cut of the release is written", async (t) => {
+  const root = await runRoot(t);
+  const lines = [];
+  const ran = [];
+  const one = computer(() => new Promise(() => {}));
+  const life = { beforeRelease: [] };
+  registerComputerRelease((hook) => void life.beforeRelease.push(hook), { finalSync: one.finalSync, settle: async () => void ran.push("settle") }, { ...told(lines), deadlineMs: 100 });
+  const window = createReleaseWindow({ releaseBoundMs: 5_000 }, { gate: undefined, settled: undefined, specNow: { lifecycle: life }, parked: undefined, clearParked() {}, hostReleased: false });
+  const began = Date.now();
+  await window.hooksFor(root.harness)();
+  assert.ok(Date.now() - began < 2_000, "the release went on at the sync's deadline");
+  assert.deepEqual(ran, ["settle"], "the computer's time is still booked after it");
+  const entries = await root.entries();
+  assert.equal(entries.filter((entry) => entry.kind === KINDS.releaseCut).length, 0, "within the release's bound");
+  assert.equal(entries.filter((entry) => entry.kind === FOLDER_SYNC_FAILED).length, 1);
+});
+
+test("the final sync runs before the computer's time is booked, so the booking holds the sync's time", async () => {
+  const order = [];
+  const hooks = [];
+  registerComputerRelease((hook) => void hooks.push(hook), { finalSync: { provider: "daytona", sync: async () => (order.push("sync"), { ok: true, value: undefined }) }, settle: async () => void order.push("settle") }, told([]));
+  for (const hook of hooks) await hook({ commit: async () => assert.fail("nothing to say") });
+  assert.deepEqual(order, ["sync", "settle"]);
+});
+
+test("parity: a computer with no synced folder registers what it did before the final sync moved, its booking alone, and one with nothing to book registers nothing", async () => {
+  const booked = [];
+  const hooks = [];
+  const settle = async () => void booked.push("settle");
+  registerComputerRelease((hook) => void hooks.push(hook), { settle }, told([]));
+  assert.equal(hooks.length, 1, "the booking alone");
+  await hooks[0]({ commit: async () => assert.fail("nothing is written") });
+  assert.deepEqual(booked, ["settle"]);
+  const none = [];
+  registerComputerRelease((hook) => void none.push(hook), {}, told([]));
+  assert.deepEqual(none, [], "nothing at all");
+});

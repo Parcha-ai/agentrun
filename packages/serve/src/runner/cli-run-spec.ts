@@ -108,6 +108,7 @@ import { bashPolicyOf } from "../bash-read-only.js";
 import { besideBuiltInWeb, builtInWebOn, monidSchemaOf, monidWhereHeld, withMonid } from "./monid-run.js";
 import { verifyPlacedProject, movedSkills } from "../source-sync/claim.js";
 import { projectCheckpointForRun } from "./project-checkpoint.js";
+import { registerComputerRelease } from "./final-sync.js";
 import { sourceAuxiliaryAdmitter } from "../source-sync/auxiliary.js";
 import { agentOfRun, routeTrace } from "../otel/genai.js";
 
@@ -1028,12 +1029,12 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   /** The browser's prompt text for the session's tool names (browserHostTools `section`): none without the browser. */
   let browserText: (tools: readonly string[]) => string | undefined = () => undefined;
   let life: ReturnType<typeof hostLifecycle> | undefined;
-  // The claim's computers' time booked up to now before the run's end or park is written (compute-cost.ts), so the end's
-  // cost holds it: the release that deletes them comes after the end.
-  const settleComputers = computer.settle;
-  if (settleComputers) {
+  // The claim's synced folder's final sync, then its computers' time booked up to now, before the run's end or park is
+  // written (final-sync.ts, compute-cost.ts): under the live claim, so a failed sync is said on the run, and the end's cost
+  // holds the time. The release that deletes them comes after the end.
+  if (computer.finalSync || computer.settle) {
     life = hostLifecycle();
-    life.register.beforeRelease(() => settleComputers());
+    registerComputerRelease(life.register.beforeRelease, computer, { runId: claim.runId, log });
   }
   // Each fal job a submit left running that no answer since said had ended booked at its hold, before the end or park is
   // written, so the end's cost holds it (mcp-gateway.ts settleOpen); an answer in a later claim finds nothing open.

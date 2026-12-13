@@ -212,6 +212,11 @@ export const COMPUTER_NOTE = "agentrun.computer_note";
  *  browser-cost.ts unheld): `words` say how many and which, and any it could not release. A row of its own, the server's,
  *  as the wrap-up's; no request, no cost (each one's time is its BROWSER_CHARGED). */
 export const BROWSERS_UNHELD = "agentrun.browsers_unheld";
+/** The run's synced folder's final sync, made before its end or park was written (serve's runner/final-sync.ts), failed or
+ *  did not finish within its deadline: `words` say writes since the last sync may be missing, `code` why (`timeout`
+ *  past its deadline, `deadline_ms`), `timed_out`. Never the provider's words. A row of its own, the server's, as the
+ *  wrap-up's; no request, no cost. */
+export const FOLDER_SYNC_FAILED = "agentrun.folder_sync_failed";
 /** A tool call with no price, run outside the run's cost and its cap (an MCP tool its owner set no price for): `tool`,
  *  `charged_by` and `call` name it. It shows as a row of its own, "not metered", and the usage row counts it
  *  (`not_metered`); it is no charge and never makes the cost unknown. */
@@ -1138,7 +1143,7 @@ function createProjector(options: TimelineOptions) {
     if (entry.kind === CAP_REFUSED) return out;
     // A paid call the run went on without, kept for the run's view: its result row is the call's own.
     if (entry.kind === PAID_CALL_REFUSED) return out;
-    if (entry.kind === CAP_WRAPUP || entry.kind === COMPUTER_NOTE || entry.kind === BROWSERS_UNHELD) {
+    if (entry.kind === CAP_WRAPUP || entry.kind === COMPUTER_NOTE || entry.kind === BROWSERS_UNHELD || entry.kind === FOLDER_SYNC_FAILED) {
       // What the run's model was told near its cap, or after its computer was replaced: the server's row (`origin:
       // "server"`, in the words of its other rows), no request, no cost, and no message any turn took (its id ends in
       // NOTE_SUFFIX, which isMessageRow passes over). A dollar cap's note (it names `capUsd`) with no cost words says
