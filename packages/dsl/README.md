@@ -1,6 +1,6 @@
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/readme/dsl-machine-dark.svg" />
-  <img width="100%" alt="AgentRun Workflow DSL. A call feeds a map, three judges answer in parallel, code filters the results and pick selects one." src="../../docs/assets/readme/dsl-machine-light.svg" />
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Parcha-ai/agentrun/main/docs/assets/readme/dsl-machine-dark.svg" />
+  <img width="100%" alt="AgentRun Workflow DSL. A call feeds a map, three judges answer in parallel, code filters the results and pick selects one." src="https://raw.githubusercontent.com/Parcha-ai/agentrun/main/docs/assets/readme/dsl-machine-light.svg" />
 </picture>
 
 **A model writes the plan once. AgentRun runs it step by step. Jev makes the judgment calls.**
@@ -73,7 +73,7 @@ Below 0.7 confidence in the category, `check-confidence` stops the run for a per
 > “Could you add more fonts?”<br>
 > “Undo crop crashes the editor on a second click.”
 
-Two bugs, one feature request. Which bug can you reproduce? Follow the [workflow in the illustration](docs/feedback.json). Its `chain` runs `call` → `map` → `code` → `pick`. The `judge` runs **inside** the map.
+Two bugs, one feature request. Which bug can you reproduce? Follow the [workflow in the illustration](https://github.com/Parcha-ai/agentrun/blob/main/packages/dsl/docs/feedback.json). Its `chain` runs `call` → `map` → `code` → `pick`. The `judge` runs **inside** the map.
 
 ### 1. `call` reads the reports
 
@@ -103,7 +103,7 @@ Up to three reports can be in flight at once. Each copy of the body sees its own
 
 ### 3. `judge` asks one typed question
 
-Here’s that body up close. The `Question` schema declares a boolean called `bug`. Its description asks “Does the report describe a bug?” With the [Jev adapter](../jev/README.md), Jev returns a probability. AgentRun turns a value of 0.5 or higher into `true`.
+Here’s that body up close. The `Question` schema declares a boolean called `bug`. Its description asks “Does the report describe a bug?” With the [Jev adapter](https://github.com/Parcha-ai/agentrun/blob/main/packages/jev/README.md), Jev returns a probability. AgentRun turns a value of 0.5 or higher into `true`.
 
 ```json
 {
@@ -143,7 +143,7 @@ The judge chooses between the two remaining items. AgentRun looks up the selecte
 <details>
 <summary><strong>Run these five nodes offline with a local tool and scripted decisions</strong></summary>
 
-Save [the workflow JSON](docs/feedback.json) as `feedback.json` beside `demo.mjs`. Review the JavaScript in the `code` node before running it. Save this as `feedback.mjs`.
+Save [the workflow JSON](https://github.com/Parcha-ai/agentrun/blob/main/packages/dsl/docs/feedback.json) as `feedback.json` beside `demo.mjs`. Review the JavaScript in the `code` node before running it. Save this as `feedback.mjs`.
 
 ```js
 import { runWorkflow } from '@parcha/agentrun-dsl'
@@ -188,7 +188,7 @@ The example assumes at least one report survives. For a batch that might have no
 
 ## All 17 node kinds
 
-These names come from [`WORKFLOW_NODE_KINDS`](src/vocabulary.ts) in `@parcha/agentrun-dsl/vocabulary`. See the [language reference](skills/author/references/language.md) for each field and [Jev decisions](skills/author/references/jev-decisions.md) for question design.
+These names come from [`WORKFLOW_NODE_KINDS`](https://github.com/Parcha-ai/agentrun/blob/main/packages/dsl/src/vocabulary.ts) in `@parcha/agentrun-dsl/vocabulary`. See the [language reference](https://github.com/Parcha-ai/agentrun/blob/main/packages/dsl/skills/author/references/language.md) for each field and [Jev decisions](https://github.com/Parcha-ai/agentrun/blob/main/packages/dsl/skills/author/references/jev-decisions.md) for question design.
 
 | Node | What it does |
 | --- | --- |
@@ -212,10 +212,10 @@ These names come from [`WORKFLOW_NODE_KINDS`](src/vocabulary.ts) in `@parcha/age
 
 ## Draft, check, dry-run, run
 
-1. **Draft.** `authorWorkflow` gives your model the [author contract](../../docs/authoring.md#one-author-contract) and keeps the proposed workflow and feedback. It leaves execution to you.
+1. **Draft.** `authorWorkflow` gives your model the [author contract](https://github.com/Parcha-ai/agentrun/blob/main/docs/authoring.md#one-author-contract) and keeps the proposed workflow and feedback. It leaves execution to you.
 2. **Check.** `inspectWorkflow` shows the tree and required adapters without executing code. `validateWorkflow` checks structure, schemas, paths and predicates. Each issue has a JSON Pointer `path` and a rule `code` so the author can fix the offending node.
 3. **Dry-run.** `dryRunWorkflow` uses synthetic answers without contacting a model or tool. Look for `passed`. A `failed` result lists `problems`. With `not_run`, read `skipped` to see what went untested.
-4. **Run.** `runWorkflow(workflow, input, deps)` uses [your adapters](../../docs/host-integration.md) and returns a schema-checked output or an escalation. Execution and verification errors throw.
+4. **Run.** `runWorkflow(workflow, input, deps)` uses [your adapters](https://github.com/Parcha-ai/agentrun/blob/main/docs/host-integration.md) and returns a schema-checked output or an escalation. Execution and verification errors throw.
 5. **Follow the run.** Have your host persist events from `deps.onEvent` to keep a trace. In `@parcha/agentrun-dsl/graph`, `workflowGraph(workflow)` builds the graph from JSON and `nodeStatus` shows progress from durable run data.
 
 **Review the code before using `--trusted`.** Workflow JavaScript can run during validation, dry runs and execution. The CLI runs it in your process without a sandbox.
@@ -307,7 +307,7 @@ For the packaged examples, use `runWorkflow` in JavaScript. `review-release-note
 
 </details>
 
-[Build a workflow](../../docs/authoring.md) · [Connect your application](../../docs/host-integration.md) · [Browse examples](../../docs/examples.md) · [Open the Playground](https://console.agentrun.ai/#/playground)
+[Build a workflow](https://github.com/Parcha-ai/agentrun/blob/main/docs/authoring.md) · [Connect your application](https://github.com/Parcha-ai/agentrun/blob/main/docs/host-integration.md) · [Browse examples](https://github.com/Parcha-ai/agentrun/blob/main/docs/examples.md) · [Open the Playground](https://console.agentrun.ai/#/playground)
 
 ## Connect your own tools and models
 
@@ -362,7 +362,7 @@ Return `{}` from the first step and the run throws `submission does not satisfy 
 
 ### A judge on any model
 
-Use [`@parcha/agentrun-jev`](../jev/README.md) for live judgments through TypeSafe’s Jev service. To use another model, implement `runJudge` or adapt a [decision provider](../../docs/host-integration.md) with `judgeFromProvider`.
+Use [`@parcha/agentrun-jev`](https://github.com/Parcha-ai/agentrun/blob/main/packages/jev/README.md) for live judgments through TypeSafe’s Jev service. To use another model, implement `runJudge` or adapt a [decision provider](https://github.com/Parcha-ai/agentrun/blob/main/docs/host-integration.md) with `judgeFromProvider`.
 
 <details>
 <summary><strong>Test a confidence gate with a fixed probability</strong></summary>
@@ -447,13 +447,13 @@ complete model steps run this time: 1
 complete model steps run this time: 0
 ```
 
-The journal rejects a change to the workflow or input. To rerun the workflow on fresh input, use a new key. Your host chooses where to store the journal and when to resume. See [Recovery and versions](../../docs/host-integration.md#recovery-and-versions).
+The journal rejects a change to the workflow or input. To rerun the workflow on fresh input, use a new key. Your host chooses where to store the journal and when to resume. See [Recovery and versions](https://github.com/Parcha-ai/agentrun/blob/main/docs/host-integration.md#recovery-and-versions).
 
 </details>
 
 ## Public API
 
-Import the core from `@parcha/agentrun-dsl`. The [package entry point](src/index.ts) lists every export. Choose a group to see the functions and types.
+Import the core from `@parcha/agentrun-dsl`. The [package entry point](https://github.com/Parcha-ai/agentrun/blob/main/packages/dsl/src/index.ts) lists every export. Choose a group to see the functions and types.
 
 <details>
 <summary><strong>Typed authoring</strong></summary>
@@ -507,7 +507,7 @@ Import the core from `@parcha/agentrun-dsl`. The [package entry point](src/index
 <details>
 <summary><strong>Author workflows</strong></summary>
 
-`authorContract`, `renderAuthorContract` (text and sha256), `renderAuthorHostAddendum`, `authorWorkflow`, `applyHostOutputTypes`, `authorSkillDirectory`, `loadAuthorReference`, `loadAuthorSkillBundle`. `AuthorHostAddendum`, `AuthorWorkflowOptions`, `AuthoredWorkflow`, `CandidatePolicyOptions`. The package ships one author contract and the `skills/author` skill. A host adds only an addendum. See [the author contract](../../docs/authoring.md#one-author-contract).
+`authorContract`, `renderAuthorContract` (text and sha256), `renderAuthorHostAddendum`, `authorWorkflow`, `applyHostOutputTypes`, `authorSkillDirectory`, `loadAuthorReference`, `loadAuthorSkillBundle`. `AuthorHostAddendum`, `AuthorWorkflowOptions`, `AuthoredWorkflow`, `CandidatePolicyOptions`. The package ships one author contract and the `skills/author` skill. A host adds only an addendum. See [the author contract](https://github.com/Parcha-ai/agentrun/blob/main/docs/authoring.md#one-author-contract).
 
 </details>
 
@@ -662,4 +662,4 @@ Choice and score confidence normally comes from the adapter. If probabilities ar
 
 ## License
 
-[Apache-2.0](LICENSE) · [NOTICE](NOTICE)
+[Apache-2.0](https://github.com/Parcha-ai/agentrun/blob/main/packages/dsl/LICENSE) · [NOTICE](https://github.com/Parcha-ai/agentrun/blob/main/packages/dsl/NOTICE)
