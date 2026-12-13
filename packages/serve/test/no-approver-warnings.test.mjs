@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { agent, serve } from "./support.mjs";
 
-const { noApproverWarnings, noApproverWords, shellDecides } = await import("../dist/no-approver-warnings.js");
+const { noApproverWarnings, noApproverWords, shellDecides, wildcardListed } = await import("../dist/no-approver-warnings.js");
 
 const ASK = { permission: "ask" };
 const NAMED = /asks for the owner's approval at each call, and this server has no owner sign-in/;
@@ -51,6 +51,18 @@ test("a server or provider wildcard grant names each tool under it a setting mak
   assert.deepEqual(noApproverWarnings({ tools: ["mcp:docs/*"], toolSettings: { "mcp:docs/search": { permission: "deny" } } }, server), []);
   // A wildcard that asks is named itself, once.
   assert.deepEqual(noApproverWarnings({ tools: ["monid:exa/*"] }, {}).map((one) => one.message), [noApproverWords("monid:exa/*")]);
+});
+
+test("a setting of a tool the save no longer lists under the wildcard names nothing; with no listing, every setting counts", () => {
+  const server = { "mcp:docs/*": { permission: "allow" }, "mcp:docs/search": ASK, "mcp:docs/removed": ASK };
+  const tools = (name) => (name === "docs" ? [{ name: "search" }, { name: "read" }] : undefined);
+  const listed = (grant) => wildcardListed(grant, tools, undefined);
+  assert.deepEqual(noApproverWarnings({ tools: ["mcp:docs/*"] }, server, { listed }).map((one) => one.message), [noApproverWords("mcp:docs/search")]);
+  assert.deepEqual(noApproverWarnings({ tools: ["mcp:docs/*"] }, server).map((one) => one.message), [noApproverWords("mcp:docs/removed"), noApproverWords("mcp:docs/search")]);
+  assert.deepEqual(wildcardListed("mcp:docs/*", tools, undefined), ["mcp:docs/search", "mcp:docs/read"]);
+  assert.equal(wildcardListed("mcp:gone/*", tools, undefined), undefined, "a server the save could not list");
+  assert.deepEqual(wildcardListed("monid:exa/*", tools, { "monid:exa/search": {}, "monid:apollo/people": {} }), ["monid:exa/search"]);
+  assert.equal(wildcardListed("read", tools, undefined), undefined);
 });
 
 test("bash asks first on a run with no computer (Mode 2's exec): named only where the run's shell is not on a computer", () => {

@@ -5,7 +5,7 @@
 import type { InputIssue } from "./errors.js";
 import { NOT_SET_UP } from "./runnable.js";
 import { defaultPermission, permissionFrom, permissionKeys, type ShellWhere } from "./tool-gate.js";
-import { parseToolName } from "./tool-names.js";
+import { mcpToolName, parseToolName } from "./tool-names.js";
 import type { ToolSettingsMap } from "./tool-plane.js";
 
 /** The warning's words for `tool`. */
@@ -26,12 +26,24 @@ function readsMayLift(tool: string, server: ToolSettingsMap, agent: ToolSettings
 export const shellDecides = (tool: string): boolean => defaultPermission(tool, { computer: false }) !== defaultPermission(tool);
 
 /** The tools a grant of a whole MCP server or Monid provider (`mcp:<server>/*`, `monid:<provider>/*`) covers that a
- *  setting names on its own, in the agent's settings or the server's: only those can ask where the wildcard does not. */
-function coveredBySettings(grant: string, ...layers: readonly ToolSettingsMap[]): string[] {
+ *  setting names on its own, in the agent's settings or the server's: only those can ask where the wildcard does not.
+ *  `listed`: the tools the save lists for the grant (its MCP listing, its Monid pin), when it has them: a setting of a
+ *  tool the server no longer lists names no tool of the agent's, so it is left out. */
+function coveredBySettings(grant: string, listed: readonly string[] | undefined, ...layers: readonly ToolSettingsMap[]): string[] {
   const parsed = parseToolName(grant);
   if (parsed?.kind !== "mcp-server" && parsed?.kind !== "monid-provider") return [];
   const prefix = grant.slice(0, -1);
-  return [...new Set(layers.flatMap((layer) => Object.keys(layer)))].filter((key) => key !== grant && key.startsWith(prefix)).sort();
+  const set = [...new Set(layers.flatMap((layer) => Object.keys(layer)))].filter((key) => key !== grant && key.startsWith(prefix));
+  return (listed === undefined ? set : set.filter((key) => listed.includes(key))).sort();
+}
+
+/** The tools the save lists under wildcard `grant`, as full names: an MCP server's from its listing (`tools`, undefined
+ *  for a server it could not list), a Monid provider's from the pin; undefined for any other grant or no listing. */
+export function wildcardListed(grant: string, tools: (server: string) => readonly { readonly name: string }[] | undefined, pin: Readonly<Record<string, unknown>> | undefined): readonly string[] | undefined {
+  const parsed = parseToolName(grant);
+  if (parsed?.kind === "mcp-server") return tools(parsed.server)?.map((tool) => mcpToolName(parsed.server, tool.name));
+  if (parsed?.kind === "monid-provider" && pin !== undefined) return Object.keys(pin).filter((name) => name.startsWith(grant.slice(0, -1)));
+  return undefined;
 }
 
 /**
@@ -42,15 +54,16 @@ function coveredBySettings(grant: string, ...layers: readonly ToolSettingsMap[])
  * defaultTools' granted, so a default its run would not get is never warned of). A tool set to deny is no ask, and
  * `approvals: "never"` lets each ask run unattended, as at the gate (tool-gate.ts permissionFrom). `server`: this
  * server's tool settings. `where`: where the run's shell is (a run with no computer: bash asks first), as its gate reads it.
+ * `listed`: the tools the save lists under a wildcard grant (coveredBySettings).
  */
-export function noApproverWarnings(body: { readonly tools?: readonly string[]; readonly toolSettings?: unknown; readonly approvals?: string }, server: ToolSettingsMap, { defaults = [], where = {} }: { readonly defaults?: readonly string[]; readonly where?: ShellWhere } = {}): InputIssue[] {
+export function noApproverWarnings(body: { readonly tools?: readonly string[]; readonly toolSettings?: unknown; readonly approvals?: string }, server: ToolSettingsMap, { defaults = [], where = {}, listed = () => undefined }: { readonly defaults?: readonly string[]; readonly where?: ShellWhere; readonly listed?: (grant: string) => readonly string[] | undefined } = {}): InputIssue[] {
   const agent = (body.toolSettings ?? {}) as ToolSettingsMap;
   const approvals = body.approvals === "never" ? "never" : "ask";
   const asks = (tool: string) => permissionFrom(tool, server, agent, approvals, where).permission === "ask" && !readsMayLift(tool, server, agent);
   const named = body.tools ?? [];
   const out: InputIssue[] = [];
   named.forEach((tool, index) => {
-    for (const one of [tool, ...coveredBySettings(tool, agent, server)]) {
+    for (const one of [tool, ...coveredBySettings(tool, listed(tool), agent, server)]) {
       if (asks(one)) out.push({ field: `definition.tools[${index}]`, reason: NOT_SET_UP, message: noApproverWords(one) });
     }
   });
