@@ -5,7 +5,7 @@ import { logLine } from "../print.js";
 import type { UploadedFile, UploadStore } from "../uploads.js";
 import type { Json } from "../validate.js";
 import { outsideWorkspace, workspaceNow } from "../workspace-scope.js";
-import type { cursorOf, limitOf, nextCursor } from "./pagination.js";
+import { cursorOf, limitOf, nextCursor } from "./pagination.js";
 
 /** The file records a scoped file list reads at once while it fills a page from every workspace's newest-first ids. */
 const FILE_LIST_BATCH = 64;
@@ -18,12 +18,9 @@ interface UploadRouteDeps {
   idempotent(req: IncomingMessage, path: string, body: Json, work: () => Promise<Answer>): Promise<Answer>;
   send(res: ServerResponse, status: number, body: unknown, headers?: Record<string, string>): void;
   readonly log: ((line: string) => void) | undefined;
-  readonly limitOf: typeof limitOf;
-  readonly cursorOf: typeof cursorOf;
-  readonly nextCursor: typeof nextCursor;
 }
 
-export function uploadRoutes({ uploadsHere, bodyOf, idempotent, send, log, limitOf, cursorOf, nextCursor }: UploadRouteDeps) {
+export function uploadRoutes({ uploadsHere, bodyOf, idempotent, send, log }: UploadRouteDeps) {
   /** The uploads index's first pass while it runs (UploadStore.index): one at a time. */
   let uploadsIndexing: Promise<void> | undefined;
 

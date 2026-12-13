@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { type AgentEntry, type editOn, makeRevision } from "../agents-store.js";
+import { type AgentEntry, editOn, makeRevision } from "../agents-store.js";
 import { composioNoPublicUrl } from "../composio-triggers.js";
 import { templateInstallLink, templateLink, templatesLink } from "../console-links.js";
 import { ApiError, type InputIssue } from "../errors.js";
@@ -7,9 +7,9 @@ import { attachment, typeOf } from "../file-types.js";
 import { hereOf, type Marketplace } from "../marketplace.js";
 import { MONID_KEY_ENV, pinMonid } from "../monid.js";
 import { NOT_SET_UP } from "../runnable.js";
-import type { AgenticBody, NewRevision, RevisionRow, TriggerRow } from "../store/index.js";
-import type { importTemplate, UPLOAD_PREFIX } from "../template-import.js";
-import { type compiled, feedTriggerEmpty, type McpNeed, notSetUpYet, type Package, type packageDetail, packageView, type pickComputer, type TemplateRegistry } from "../templates.js";
+import { type AgenticBody, type NewRevision, type RevisionRow, type TriggerRow, UPLOAD_PREFIX } from "../store/index.js";
+import type { importTemplate } from "../template-import.js";
+import { type compiled, feedTriggerEmpty, type McpNeed, notSetUpYet, type Package, packageDetail, packageView, type pickComputer, type TemplateRegistry } from "../templates.js";
 import { checkDefinitionBody, isObject, type Json } from "../validate.js";
 import { workspaceNow } from "../workspace-scope.js";
 
@@ -33,15 +33,12 @@ interface PreparedPlan {
 }
 
 interface TemplateCatalogDeps {
-  readonly packageDetail: typeof packageDetail;
-  readonly UPLOAD_PREFIX: typeof UPLOAD_PREFIX;
   uploadBody(req: IncomingMessage): Promise<Json>;
   importPackage(body: Json, signal: AbortSignal): ReturnType<typeof importTemplate>;
   deletePackage(id: string, sha?: string): Promise<void>;
   readonly registry: Pick<TemplateRegistry, "get" | "list">;
   readonly marketplace: Pick<Marketplace, "list">;
   readonly harnesses: readonly string[];
-  readonly editOn: typeof editOn;
   computerHere(packages: readonly Package[]): Promise<(pkg: Package) => unknown>;
   tiersHere(packages: readonly Package[]): Promise<(pkg: Package) => unknown>;
   prepareApply(template: Package, body: Json, options: { plan: true }): Promise<PreparedPlan>;
@@ -60,8 +57,8 @@ interface TemplateCatalogDeps {
 }
 
 export function templateCatalogRoutes({
-  packageDetail, UPLOAD_PREFIX, uploadBody, importPackage, deletePackage,
-  registry, marketplace, harnesses, editOn, computerHere, tiersHere, prepareApply, hasMonidKey, hasPublicUrl,
+  uploadBody, importPackage, deletePackage,
+  registry, marketplace, harnesses, computerHere, tiersHere, prepareApply, hasMonidKey, hasPublicUrl,
   updateDefinition, editToolsUnnamed, becameAgentic, agentWorkspace, saveWarnings, triggerUnavailable,
   twinsOf, unpinnedWarnings, linkOrigin, send,
 }: TemplateCatalogDeps) {

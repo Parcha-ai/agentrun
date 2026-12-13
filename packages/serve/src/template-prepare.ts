@@ -5,7 +5,7 @@ import { ApiError, type InputIssue, invalid } from "./errors.js";
 import { DEFAULT_HARNESS } from "./harness.js";
 import { MONID_KEY_ENV } from "./monid.js";
 import { NEW_AGENT_TOOLS } from "./place.js";
-import type { runKeysTriggerSkipped } from "./run-keys.js";
+import { runKeysTriggerSkipped } from "./run-keys.js";
 import { NOT_SET_UP } from "./runnable.js";
 import type { TemplatePackage, TriggerRow } from "./store/index.js";
 import {
@@ -63,7 +63,6 @@ interface PrepareDeps {
     readonly triggerClock?: Pick<TriggerClock, "now">;
   };
   hasLaunchHook(): boolean;
-  readonly runKeysTriggerSkipped: typeof runKeysTriggerSkipped;
   readonly MAX_BODY: number;
   givesSecret(source: unknown): boolean;
   resentSource(was: Source, id: string, given: Source): Source;
@@ -74,7 +73,7 @@ interface PrepareDeps {
 export function templatePreparation({
   needAgent, triggersOf, agentWorkspace, loginNow, refuseHarness, packageHarness, hasKey, savedSources,
   shellHere, checkChoice, pickModel, pickTiers, fallbackPlace, defaultToolsAt, settings, hasApprovers,
-  templateDeps, options, hasLaunchHook, runKeysTriggerSkipped, MAX_BODY, givesSecret, resentSource, digestOf,
+  templateDeps, options, hasLaunchHook, MAX_BODY, givesSecret, resentSource, digestOf,
 }: PrepareDeps) {
   const reconcileTriggers: ReconcileTriggers = ({ pkg, made, had, emptyFeeds, hostless, unmade }) => {
     // The package's triggers by name, as this apply makes them (a feed it left empty is not made, so not listed either,
