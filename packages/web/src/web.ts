@@ -15,7 +15,7 @@ import { holdingWords, type NativeSearch, type ProviderRun, readerOf, type WebCl
 import type { Words } from "./providers/mcp.js";
 import { kindOf } from "./providers/keyed.js";
 import { type FetchProvider, type KeyedProvider, type ProviderId, providerOf, type ProviderSettings, type SearchProvider, settingsProblemsOf } from "./providers/registry.js";
-import { type Breaker, breakers, fitSearch, type Holding, type Limit, withKeyBreaker, type Search, type SearchBounds, searchArgs, searchInTurn, searchText, type Try } from "./search.js";
+import { type Breaker, breakers, fitSearch, type Holding, type Limit, resultsAfter, withKeyBreaker, type Search, type SearchBounds, type Searched, searchArgs, searchInTurn, searchText, type Try } from "./search.js";
 
 /** What an answer took and cost. `asked`: a search's objective, a fetch's URL as its page names it (no user name or
  *  password); `queries`, a search's keyword queries.
@@ -111,8 +111,10 @@ export type Hold = { provider: ProviderId; tool: "search" | "fetch" | "key"; kin
 /** Each tool's providers, in the order it asks them. */
 export type Destinations = { search: Destination[]; fetch: Destination[] };
 /** What a search asks: its `objective` (what the caller wants found out, in a sentence; a blank one asks nothing), a few
- *  short keyword `queries` for it (none: the objective is searched as it is), and `n` results (searchArgs bounds each). */
-export type SearchInput = { objective: string; queries?: readonly string[]; n?: number };
+ *  short keyword `queries` for it (none: the objective is searched as it is), `n` results, and `after`, the earliest
+ *  publish date it keeps, YYYY-MM-DD in UTC (searchArgs bounds each, and drops an after that is no date or in the
+ *  future). */
+export type SearchInput = { objective: string; queries?: readonly string[]; n?: number; after?: string };
 /** `search`'s answer carries `sift` only when a decider is given: what it did, for the model to read. `destinations`:
  *  where each tool goes now (Destinations), for a run's start line; never a key. */
 export type Web = {
@@ -202,6 +204,13 @@ function judgeOf(config: WebConfig): JudgeConfig | undefined {
   const chunks = judge.find?.chunks;
   if (judge.find !== undefined && !wholeFrom(chunks, 1)) throw new TypeError(`judge.find.chunks must be a whole number of 1 or more (it was ${kindOf(chunks)})`);
   return judge;
+}
+
+/** A provider's search kept to `after` (search.ts resultsAfter): the one filter every provider's results pass, before
+ *  the call reads whether they are empty, so a provider left with none passes the call on. */
+async function keptAfter(searched: Promise<Searched>, after: string | undefined): Promise<Searched> {
+  const got = await searched;
+  return after ? { ...got, answer: resultsAfter(got.answer, after) } : got;
 }
 
 /** A search's ask (SearchInput) as given. A JavaScript caller's old shape, which the type refuses, throws, naming the
@@ -428,15 +437,15 @@ export function createWeb(config: WebConfig): Web {
       };
       const fees = new FeeLedger();
       const tries: Try[] = [];
-      // An old shape throws (searchInputOf); only the objective, the queries and n are read.
+      // An old shape throws (searchInputOf); only the objective, the queries, n and after are read.
       const asked = searchInputOf(input);
-      const ask = searchArgs({ objective: asked.objective, queries: asked.queries, n: asked.n ?? n });
+      const ask = searchArgs({ objective: asked.objective, queries: asked.queries, n: asked.n ?? n, after: asked.after }, now());
       const order = config.order.search;
       const searchMs = bounds?.searchMs ?? config.bounds?.searchMs;
       // No provider is asked an empty objective.
       const found: Search = !ask.objective ? { error: "web_search needs an objective" }
         : !order.length ? { error: "web_search has no provider to ask" }
-        : await searchInTurn(order.map((id) => ({ name: id, ask: (deadline: AbortSignal) => runOf(id).search!({ ask, deadline, ...(signal ? { signal } : {}), ...(bounds ? { bounds } : {}), ...(session ? { client: { session } } : {}), fees }) })), breakerOf, signal, searchMs, tries);
+        : await searchInTurn(order.map((id) => ({ name: id, ask: (deadline: AbortSignal) => keptAfter(runOf(id).search!({ ask, deadline, ...(signal ? { signal } : {}), ...(bounds ? { bounds } : {}), ...(session ? { client: { session } } : {}), fees }), ask.after) })), breakerOf, signal, searchMs, tries);
       // Sifted before it is fitted, so the fit sees only the kept results; fitSearch keeps every other field.
       const held = deciderNow();
       const sifted = held && judge ? await siftSearch(held, found, { task, signal, ms: config.bounds?.decideMs, pay: decisionPay(pay, fees), ...(judge.drop ? { drop: true as const } : judge.rank ? { rank: judge.rank } : {}) }) : { answer: found, classifier: "off" as const };

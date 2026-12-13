@@ -14,13 +14,16 @@ from websockets.sync.client import unix_connect
 from websockets.exceptions import WebSocketException
 
 from . import __version__
+from .harnesses import ALL_HARNESSES, EXTRA_HARNESSES, HARNESS_NAMES, discover_extra_rows
 from .session_labels import native_labels
 from .native_usage import native_rows
 from .learning_association import session_role
 
+HarnessLiteral = Literal["claude", "codex", "pi", "opencode", "goose", "cursor", "antigravity", "copilot"]
+
 class Candidate(BaseModel):
     id: str
-    harness: Literal["claude", "codex"]
+    harness: HarnessLiteral
     project_id: str
     project_label: str = "Project"
     label: str
@@ -247,7 +250,7 @@ def candidates(state, harness, rows, *, selections=None, diagnostic=None):
                 lifecycle = lifecycle if isinstance(lifecycle, str) else None
                 activity = {"working": "working", "blocked": "waiting_input", "done": "finished", "failed": "failed",
                             "stopped": "stopped"}.get(lifecycle, "unknown")
-        else:
+        elif harness == "codex":
             status = row.get("status")
             status = status if isinstance(status, dict) else {}
             kind = status.get("type")
@@ -259,14 +262,18 @@ def candidates(state, harness, rows, *, selections=None, diagnostic=None):
                     activity = "unknown"
                 elif any(flag in {"waitingOnApproval", "waitingOnUserInput"} for flag in flags):
                     activity = "waiting_input"
+        else:
+            raw_act = row.get("activity")
+            activity = raw_act if raw_act in {"unknown", "working", "idle", "waiting_input", "finished", "failed", "stopped"} else "idle"
         display_name, project_name = native_labels(row, harness, identity, cwd)
+        title_prefix = HARNESS_NAMES.get(harness, harness.title())
         candidates.append(Candidate(id=identity, harness=harness, project_id=project,
                                     project_label=re.sub(r"[^\w .-]", "", Path(cwd).name)[:80] or "Project",
-                                    label=harness.title() + " " + re.sub(r"[^A-Za-z0-9_-]", "", native)[:8],
+                                    label=title_prefix + " " + re.sub(r"[^A-Za-z0-9_-]", "", native)[:8],
                                     native_id=native, activity=activity, display_name=display_name, project_name=project_name,
                                     project_path=cwd, session_role=session_role(harness, row),
                                     usage_path=row.get("path") if isinstance(row.get("path"), str) else None,
-                                    model=row.get("model") if harness == "codex" and isinstance(row.get("model"), str) else None))
+                                    model=row.get("model") if isinstance(row.get("model"), str) else None))
     return candidates
 
 
@@ -289,6 +296,17 @@ def discover(state):
     codex_diagnostic["sessions"] = len(codex)
     diagnostics.append(codex_diagnostic)
     rows.extend(codex)
+    for extra in EXTRA_HARNESSES:
+        extra_rows = discover_extra_rows(extra, since)
+        extra_diag = {
+            "harness": extra,
+            "status": "available" if extra_rows else "unavailable",
+            "reason": None if extra_rows else "interface_unavailable",
+        }
+        extra_candidates = candidates(state, extra, extra_rows, diagnostic=extra_diag)
+        extra_diag["sessions"] = len(extra_candidates)
+        diagnostics.append(extra_diag)
+        rows.extend(extra_candidates)
     state.data["discovery_diagnostics"] = diagnostics
     state.save()
     return rows
@@ -328,6 +346,22 @@ def observe(state, stopping=None, *, usage_since=None):
             native = native_rows('codex', usage_since['codex'], native)
         observed = candidates(state, "codex", native, selections=selections, diagnostic=diagnostic)
         state.data['codex_poll'] = poll_state
+        diagnostic["sessions"] = len(observed)
+        diagnostics.append(diagnostic)
+        rows.extend(observed)
+    for extra in EXTRA_HARNESSES:
+        if stopping is not None and stopping():
+            return rows
+        if not any(source["harness"] == extra for source in selections):
+            continue
+        discovery_since = time.time() - 30 * 86400
+        extra_rows = discover_extra_rows(extra, discovery_since)
+        diagnostic = {
+            "harness": extra,
+            "status": "available" if extra_rows else "unavailable",
+            "reason": None if extra_rows else "interface_unavailable",
+        }
+        observed = candidates(state, extra, extra_rows, selections=selections, diagnostic=diagnostic)
         diagnostic["sessions"] = len(observed)
         diagnostics.append(diagnostic)
         rows.extend(observed)

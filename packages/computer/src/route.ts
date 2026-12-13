@@ -71,7 +71,7 @@ export interface RouteRow {
 	readonly measuredFrom: string;
 	readonly measuredAt: string;
 	readonly bootMs: number;
-	/** Absent where the bench measured the vendor alone, with no call into the computer (Fly's vendor-only row). */
+	/** Absent where the sweep measured no round trip: Fly's vendor-only row, and rows timed by TTI alone (Daytona's sizes). */
 	readonly rttMs?: number;
 	readonly usdPerHour?: number;
 	readonly conformancePassedAt?: string;
