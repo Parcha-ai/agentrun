@@ -77,7 +77,7 @@ test("every stage builds on one digest-pinned debian trixie base, its Node the v
   const runtime = dockerfile.slice(dockerfile.lastIndexOf("\nFROM "));
   const install = /apt-get install [^\n]*/.exec(runtime)?.[0] ?? "";
   assert.match(install, /--no-install-recommends/, "without recommends");
-  for (const pkg of ["tini", "git"]) assert.match(install, new RegExp(`\\s${pkg}(\\s|$)`), `the runtime installs ${pkg}`);
+  for (const pkg of ["tini", "git", "openssh-client"]) assert.match(install, new RegExp(`\\s${pkg}(\\s|$)`), `the runtime installs ${pkg}`);
   // Node 26 links libatomic: the runtime installs Debian's libatomic1 (a dpkg record, so an image scanner reports it),
   // copies no libatomic.so.1 from another stage, and fails the build unless the library Node loads is that package's.
   assert.match(install, /\slibatomic1(\s|$)/, "the runtime installs libatomic1");
