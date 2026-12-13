@@ -137,8 +137,10 @@ export type LoopEnd =
    *  stopDeath), which the runner counts as its close's, not the run's, while it closes (runner.ts closesUnder).
    *  `unstarted`: handed back before the run's harness started, for its runner's own cause (run-child-host.ts: no free
    *  slot, a slot whose reap did not hold): released cut drain, never counted as a Session that closed itself (runner.ts
-   *  selfClosed). */
-  | { readonly state: "interrupted"; readonly died?: AttemptDeath; readonly byStop?: boolean; readonly unstarted?: true }
+   *  selfClosed). `computerRefused`: handed back because its computer could not be started on a claim that resumes a
+   *  cut turn (adapter-loop.ts, run-failure.ts computerStartRefused), in the run's end's words were it ended so: the
+   *  runner hands it back under the turn's budget, or ends it in those words past it (runner.ts computerRefusedBack). */
+  | { readonly state: "interrupted"; readonly died?: AttemptDeath; readonly byStop?: boolean; readonly unstarted?: true; readonly computerRefused?: string }
   /** `cause`: the failure's class (failure-cause.ts), when the loop knows it. */
   | { readonly state: "failed"; readonly error: { readonly code: string; readonly message: string; readonly cause?: FailureCause }; readonly endRepair?: EndRepair }
   /** Parked on a person (an approval, a raise): the runner flushes and releases; a command row (or `wakeAt`, ms since

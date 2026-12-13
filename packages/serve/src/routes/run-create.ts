@@ -1,0 +1,216 @@
+import type { IncomingMessage } from "node:http";
+import type { RunOrigin } from "../agent-rows.js";
+import { type AgentEntry, externalKey, makeRevision, type SaveStamp } from "../agents-store.js";
+import { ApiError, type InputIssue, invalid } from "../errors.js";
+import { cutHanded, handedSecretValues } from "../handed-values.js";
+import { agentlessCall } from "../in-process.js";
+import { RUN_LEARNING_NEEDS_CAP, RUN_LEARNING_OFF, triggerLearningIssue } from "../learning-setting.js";
+import { type LearningMode, RUN_LEARNING_USE } from "../learning.js";
+import { capOfBody } from "../run-limits.js";
+import { type StartDeps, type StartedRun, startInline, type StartOptions } from "../runs-over-store.js";
+import { stepMarks, stepNow } from "../step-marks.js";
+import type { runOfOrigin } from "../store-reads/runs.js";
+import { type ViewDeps, viewOverStore } from "../store-view.js";
+import type { NewRevision, RevisionRow, Store } from "../store/index.js";
+import type { TriggerTargets } from "../trigger-targets.js";
+import type { Triggers } from "../triggers.js";
+import { checkDefinitionBody, definitionBodyIssues, isObject, type Json } from "../validate.js";
+import { externalIssues } from "./run-input.js";
+
+type Answer = { status: number; body: unknown; headers?: Record<string, string> };
+type View = Awaited<ReturnType<typeof viewOverStore>>;
+
+type RecoveredRun = NonNullable<Awaited<ReturnType<typeof runOfOrigin>>>;
+
+/** A run body's fields that a launch hook's host can't set on a firing's run (RunCreate `trigger_firing`): its trigger's
+ *  target fixes them, and the server makes the run's id (a trigger keeps its last run by the newest id). */
+const HANDED_FIXED = ["revision", "hold", "hold_minutes", "run_id", "pane"] as const;
+
+interface RunCreateDeps<Handed> {
+  readonly learning: LearningMode;
+  readonly triggers: Pick<Triggers, "handedStart">;
+  readonly targets: Pick<TriggerTargets, "start">;
+  needRunnableAgent(id: string): Promise<AgentEntry>;
+  startRunOf(entry: AgentEntry, body: Json, options?: StartOptions): Promise<StartedRun>;
+  mismatch(): ApiError;
+  readonly store: Store;
+  readonly agents: {
+    request<T>(read: () => Promise<T>): Promise<T>;
+    readonly store: { runOfOrigin(key: string): ReturnType<typeof runOfOrigin> };
+  };
+  readonly harnesses: readonly string[];
+  readonly log?: (line: string) => void;
+  bodyOf(req: IncomingMessage): Promise<Json>;
+  byServerToken(req: IncomingMessage): boolean;
+  operatorSystemAvailable(): Promise<boolean>;
+  handedBy(req: IncomingMessage): "token" | "owner";
+  handedLaunchSecrets(body: Json, by: "token" | "owner"): { body: Json; handed(workspace?: string | null): Promise<Handed> };
+  startSeal(handed: Handed): StartOptions["sealed"];
+  carriedOf(handed: Handed): Pick<StartOptions, "keys" | "ownModelKey">;
+  runBodyIssues(body: Json): InputIssue[];
+  saveable(revision: NewRevision, previous: RevisionRow | undefined, options: { workspace: string | null }): Promise<{ stamp: SaveStamp }>;
+  idempotent(req: IncomingMessage, path: string, body: Json, work: (origin?: RunOrigin) => Promise<Answer>): Promise<Answer>;
+  refuseTakenRunId(body: Json): Promise<void>;
+  startDepsFor(body: Json): StartDeps;
+  fetchGroupStart(req: IncomingMessage): Pick<StartOptions, "fetchGroup" | "browserSends">;
+  scopeOf(): { workspace?: string };
+  linkOrigin(req: IncomingMessage): string;
+  viewDepsFor(origin: string): ViewDeps;
+  withFileWarning(view: View, runId: string, fileIds: unknown): Promise<View>;
+  inputAsSent(view: View, runId: string, sent: unknown): Promise<View>;
+}
+
+export function runCreateRoutes<Handed extends Parameters<typeof handedSecretValues>[0]>({
+  byServerToken, operatorSystemAvailable,
+  store, agents, harnesses, log, bodyOf, handedBy, handedLaunchSecrets, startSeal, carriedOf,
+  runBodyIssues, saveable, idempotent, refuseTakenRunId, startDepsFor, fetchGroupStart, scopeOf,
+  linkOrigin, viewDepsFor, withFileWarning, inputAsSent,
+  learning, needRunnableAgent, triggers, targets, startRunOf, mismatch,
+}: RunCreateDeps<Handed>) {
+  function checkFingerprint(first: RecoveredRun, origin: RunOrigin) {
+    if (first.existing?.fingerprint !== origin.fingerprint) throw mismatch();
+  }
+
+  function replayHeaders(first: RecoveredRun): Record<string, string> {
+    return { location: `/v2/runs/${first.runId}`, "idempotent-replayed": "true" };
+  }
+
+  async function runBody(req: IncomingMessage): Promise<Json> {
+    const body = await bodyOf(req);
+    if (isObject(body) && body.operator_system !== undefined) {
+      if (!byServerToken(req)) throw new ApiError("forbidden", "Only a server token can set operator_system.");
+      if (typeof body.operator_system !== "string" || !body.operator_system.length) {
+        throw invalid([{ field: "operator_system", reason: "wrong_type", message: "operator_system must be nonempty text." }]);
+      }
+      if (!await operatorSystemAvailable()) throw new ApiError("unavailable", "The runners must match the server build to accept operator_system.");
+    }
+    return body;
+  }
+
+  async function startCreatedRun(req: IncomingMessage, agentId: string) {
+    const entry = await needRunnableAgent(agentId);
+    const raw = await runBody(req);
+    // A run that asks to learn with its own settings spends its own key, all its learning work with it, bounded by its own
+    // cap and learning's runaway bound past it (learning-work.ts learningCeilingOf):
+    // asked with no model_key or no max_cost_usd of its own, nothing starts and nothing is stored. On a server whose
+    // learning is off it could learn nothing: refused in words, never started given nothing.
+    if (isObject(raw) && isObject(raw.learning) && learning === "off") throw new ApiError("learning_off", RUN_LEARNING_OFF);
+    if (isObject(raw) && isObject(raw.learning) && (raw.model_key === undefined || capOfBody(raw) === undefined)) throw new ApiError("learning_needs_cap", RUN_LEARNING_NEEDS_CAP);
+    const { body, handed } = handedLaunchSecrets(raw, handedBy(req));
+    // Its mcp_auth checked against the servers its agent's runs call: the agent's workspace's, whoever starts it.
+    const runIn = (await store.agents.workspace(agentId)) ?? null;
+    // The host's run for a firing the launch hook handed it: the firing's own run, under the firing's key (a second start
+    // answers that run), started by the trigger's target policy as a firing here starts one (its cap, which the host's may
+    // lower, its effort when it sets one, its previous result, its trigger, origin and title), with the host's body and
+    // launch secrets over it. The firing is its key, so it takes no Idempotency-Key, whose check across a restart is the run's origin.
+    if (body.trigger_firing !== undefined) {
+      if (req.headers["idempotency-key"] !== undefined) throw invalid([{ field: "trigger_firing", reason: "not_allowed", message: "A run for a trigger firing is keyed by the firing, and a second start answers its run: send it without Idempotency-Key." }]);
+      // It starts on its trigger's target as a firing here would: on the agent's current revision, holding no computer.
+      const fixed = HANDED_FIXED.filter((field) => body[field] !== undefined);
+      if (fixed.length) throw invalid(fixed.map((field) => ({ field, reason: "not_allowed", message: `A run for a trigger firing starts on its trigger's target, on the agent's current revision, holding no computer and under a run id the server makes: send it without ${field}.` })));
+      // It learns as its trigger's run does (its revision's learning): refused before its firing's room is held, nothing
+      // stored (prepareLaunch refuses it for every trigger start too).
+      if (isObject(body.learning)) throw invalid([triggerLearningIssue()]);
+      const { trigger_firing: given, ...rest } = body;
+      // The firing's room is checked and held as drive's is while its run is written; the firing is started with the run.
+      const run = await triggers.handedStart(given, agentId, async (firing) => {
+        const secrets = await handed(runIn);
+        const seal = startSeal(secrets);
+        // What the server writes of the start (its input, which the run's title is read from) is cut of what it hands.
+        const cut = cutHanded(rest, handedSecretValues(secrets));
+        return targets.start(firing.target, cut.input, firing.trigger, firing.from, firing.title, firing.previous, { body: cut, admittedAt: firing.admittedAt, ...(firing.told !== undefined ? { told: firing.told } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...fetchGroupStart(req) });
+      });
+      return { status: 202, body: await viewOverStore(store, run.run_id, viewDepsFor(linkOrigin(req))), headers: { location: `/v2/runs/${run.run_id}`, ...(run.replayed ? { "idempotent-replayed": "true" } : {}) } };
+    }
+    return idempotent(req, `/agents/${agentId}/runs`, body, async (origin) => {
+      // A run the store started under this key, though no answer was kept (its server went down first): that run, as it is now.
+      const first = origin && (await agents.request(() => agents.store.runOfOrigin(origin.key)));
+      if (first) {
+        checkFingerprint(first, origin);
+        const headers = replayHeaders(first);
+        return { status: 202, body: await inputAsSent(await withFileWarning(await viewOverStore(store, first.runId, viewDepsFor(linkOrigin(req))), first.runId, body.file_ids), first.runId, body.input), headers };
+      }
+      await refuseTakenRunId(body);
+      const secrets = await handed(runIn);
+      const seal = startSeal(secrets);
+      // What the server writes of the start (its input, which the run's title is read from) is cut of what it hands; the
+      // idempotency fingerprint stays the body's as sent.
+      const run = await startRunOf(entry, cutHanded(body, handedSecretValues(secrets)), { ...(origin ? { origin } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...fetchGroupStart(req) });
+      // EXPERIMENTAL: a pane start that found its agent's live pane (an agent has one) answers it, as it is: 200, its view
+      // and `existing`. Nothing was started, so nothing of this request's input is in it.
+      if (run.existing) return { status: 200, body: { ...(await viewOverStore(store, run.id, viewDepsFor(linkOrigin(req)))), existing: true }, headers: { location: `/v2/runs/${run.id}` } };
+      // Its view from the store: the run and its launch were inserted in one transaction, so the view reads it whole.
+      return { status: 202, body: await inputAsSent(await withFileWarning(await viewOverStore(store, run.id, viewDepsFor(linkOrigin(req))), run.id, body.file_ids), run.id, body.input), headers: { location: `/v2/runs/${run.id}` } };
+    });
+  }
+
+  /** POST /runs: a run of an agent another system owns, given inline. The body is POST /agents/{agent_id}/runs' own, but
+   *  `revision` (the run's revision is its external version's), with the agent's reference in its source (`external`) and
+   *  the agent as POST /agents takes one (`definition`, `skills`, `note`), checked as that route checks it, in its words.
+   *  Its first run makes the agent, a version's first run its revision; a later run of the version reuses both
+   *  (runs-over-store startInline). The answer is POST /agents/{agent_id}/runs' own: 202 and the run. */
+  async function startInlineRun(req: IncomingMessage) {
+    const { body, handed } = handedLaunchSecrets(await runBody(req), handedBy(req));
+    // Its create's step mark (step-marks.ts) holds the body's checks, the inline agent and revision work and the start, as
+    // startRunOf's holds a stored agent's.
+    const at = stepNow();
+    if (isObject(body.definition) && body.definition.cli_learning !== undefined) throw new ApiError("input_invalid", "CLI learning references are registered only through /cli-learning/connections on the source machine.");
+    if (isObject(body.definition) && body.definition.native !== undefined) throw new ApiError("input_invalid", "Native references are registered only through /native/connect on the source machine; an inline definition cannot create one.");
+    const { external, definition, skills, note, revision: pinned, ...run } = body;
+    const given = { definition, ...(skills !== undefined ? { skills } : {}), ...(note !== undefined ? { note } : {}) };
+    const issues: InputIssue[] = [
+      ...externalIssues(external),
+      ...(pinned !== undefined ? [{ field: "revision", reason: "not_allowed", message: "An inline run pins no revision: it runs the revision of its external version.", fix: "Remove revision." }] : []),
+      // An inline run's learning is "use" or absent: only a run of a stored agent asks to learn with its own settings.
+      ...(isObject(run.learning) ? [{ field: "learning", reason: "not_an_option", message: `An inline run's learning is "${RUN_LEARNING_USE}" or absent: only a run of a stored agent (POST /agents/{agent_id}/runs) asks to learn with its own settings.`, fix: `Send learning "${RUN_LEARNING_USE}", or none.` }, ...runBodyIssues({ ...run, learning: RUN_LEARNING_USE })] : runBodyIssues(run)),
+      ...definitionBodyIssues(given, { harnesses }),
+      // The agent's id is this server's, one per external reference, and its version is the reference's.
+      ...(["id", "version"] as const).flatMap((key) => (isObject(definition) && definition[key] !== undefined ? [{ field: `definition.${key}`, reason: "not_allowed", message: `An inline agent's ${key} is its external reference's: the definition names none.`, fix: `Remove definition.${key}.` }] : [])),
+    ];
+    if (issues.length) throw invalid(issues);
+    const checked = checkDefinitionBody(given, { harnesses });
+    const made = makeRevision(checked.definition, checked.skills ?? {}, checked.note);
+    // A version's first run is its save: refused where POST /agents refuses the definition (one this host can never run),
+    // its MCP tools pinned as a save pins them (a server down keeps the agent's current pin when this version grants nothing
+    // new from it). A version already stored is a run of its revision, as a run of a stored agent is: no save, nothing
+    // listed here, its pin as stored (one stored with no pin is pinned at this run, StartDeps.pinFirst). What this host
+    // still lacks for either is the run's own refusal (prepareLaunch's runnable).
+    const ref = external as { source: string; kind: string; id: string; version: string | number };
+    const mapped = await store.agents.byExternal(externalKey(ref));
+    const stored = mapped ? await store.agents.externalRevision(mapped.id, String(ref.version)) : undefined;
+    const current = !stored && mapped?.currentRevision ? await store.agents.revision(mapped.currentRevision) : undefined;
+    const revision = stored ? made : { ...made, ...(await saveable(made, current, { workspace: mapped ? (await store.agents.workspace(mapped.id)) ?? null : null })).stamp };
+    const inline = {
+      external: { source: ref.source, kind: ref.kind, id: ref.id, version: String(ref.version) },
+      name: checked.definition.name as string,
+      description: typeof checked.definition.description === "string" ? checked.definition.description : null,
+      revision,
+      ...(stored ? { stored } : {}),
+    };
+    return idempotent(req, "/runs", body, async (origin) => {
+      // A run the store started under this key, though no answer was kept (its server went down first): that run, as it is now.
+      const first = origin && (await agents.request(() => agents.store.runOfOrigin(origin.key)));
+      if (first) {
+        checkFingerprint(first, origin);
+        const headers = replayHeaders(first);
+        return { status: 202, body: await inputAsSent(await withFileWarning(await viewOverStore(store, first.runId, viewDepsFor(linkOrigin(req))), first.runId, run.file_ids), first.runId, run.input), headers };
+      }
+      await refuseTakenRunId(run);
+      // An inline agent already stored is in its own workspace: its runs call that workspace's servers.
+      const secrets = await handed(mapped ? ((await store.agents.workspace(mapped.id)) ?? null) : undefined);
+      const seal = startSeal(secrets);
+      // What the server writes of the start (its input, which the run's title is read from) is cut of what it hands.
+      // A computer held with no agent: only the held computers' own start says so, on its in-process call (AGENTLESS). Made
+      // in a workspace, the run is that workspace's own (StartOptions.workspace): its agent is in none.
+      const started = await startInline(store, startDepsFor(run), inline, cutHanded(run, handedSecretValues(secrets)), { ...(origin ? { origin } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...fetchGroupStart(req), ...(agentlessCall(req) ? { agentless: agentlessCall(req), ...scopeOf() } : {}) });
+      if (started.state === "queued") {
+        const mark = stepMarks(started.id, log);
+        mark("run.create", at);
+        mark("run.queued", stepNow());
+      }
+      return { status: 202, body: await inputAsSent(await withFileWarning(await viewOverStore(store, started.id, viewDepsFor(linkOrigin(req))), started.id, run.file_ids), started.id, run.input), headers: { location: `/v2/runs/${started.id}` } };
+    });
+  }
+
+  return { startCreatedRun, startInlineRun };
+}

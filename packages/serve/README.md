@@ -7246,6 +7246,16 @@ closed on a store fault was handed back for ever, fatal faults too. A hand-back 
 died, `died` is set and `fault` is not. Postgres gets the column from migration `0042_run_attempts_fault.sql`, additive
 in the same way as 0041; a SQLite store gets it at the server's open, and a runner waits for that server.
 
+A claim that resumes a cut turn (a takeover from a lost runner, or a hand-back) of a run that had a sandbox starts the
+sandbox at the claim, not at the run's first tool call that uses it, after letting the earlier claims' machines go. When
+the provider refuses that start, the run is handed back as a `retry` cut with nothing of the turn written on the claim.
+A refusal here means the provider was at capacity, could not be reached past the launch's tries, kept rate-limiting it,
+or refused it for any other reason, its image included. The run is claimable again 30 s later, then 60 s, then 120 s.
+The fourth refused start in a turn ends the run failed, `computer_unavailable` in the server's words, as a first claim's
+refused start ends it. These hand-backs count with a turn's self-closed Sessions, in the store's count of `retry` cuts
+with neither `died` nor `fault`, so no new column is needed. A computer this server can't offer, or one lost past its
+recreates, still ends the run at once. A runner's `computerBackoffMs` option sets the first wait.
+
 A turn is the work one claim starts afresh: the run's first, a follow-up's, or a resume after a park. A claim is a redo
 only of the claim it takes over, and only when that claim wrote its row. A runner of an earlier build, running beside
 this server through an upgrade, writes none. When the claim after it takes over, it starts a new turn, so no earlier
