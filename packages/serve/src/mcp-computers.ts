@@ -784,7 +784,7 @@ function routeTools(download: Download): Tool[] {
     {
       name: "computers_port", title: "Open a port of a computer", annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
       outputSchema: COMPUTER_OUTPUT.port,
-      description: "Opens a port a program on a held computer listens on (a model server on 8000) to the internet through its provider's own tunnel; nothing passes through this server. Answers {url, auth}: send auth.header: auth.value on every request (401 without). The value is a credential. Closes on release.",
+      description: "Start the server first. Opens a listening TCP port on the held computer to the internet through the provider's tunnel. Returns {url, auth}. Send auth.header with auth.value on each request (401 without it). Keep the value secret. The tunnel closes on release.",
       inputSchema: {
         type: "object", required: ["id", "port"],
         properties: {

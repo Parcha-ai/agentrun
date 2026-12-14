@@ -15,6 +15,7 @@ import { commandMove, remoteCommandOf } from "../../native/remote-command-state.
 import { backfillNativeCommandOwners, nativeCommandOwner, NATIVE_COMMAND_PREFIX, validConnectorId } from '../native-command-owner.js';
 import { channelsOver } from "../channel-outbox.js";
 import { watchCommandsAt, wakeCommands } from "../command-wake.js";
+import { commitReceipt, messageScope, type MutationKey, readReceipt, reserveReceipt } from "../mutation-receipt.js";
 import { claimFence, storeNow, type StoreNow } from "../fence.js";
 import { JOURNAL_FIRST_ID, type JournalLanding, newLanding, RunStorage } from "../journal/storage.js";
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
@@ -1024,6 +1025,7 @@ async function dropLedger(tx: SqliteExecutor, runId: string, { purge = false }: 
 async function dropRunContent(tx: Tx, runId: string, at: number): Promise<void> {
   for (const table of PI_TABLES) await tx.run(`DELETE FROM ${table} WHERE run_id = ?`, runId);
   await tx.run("DELETE FROM commands WHERE run_id = ?", runId);
+  await tx.run("DELETE FROM idempotency WHERE scope = ?", messageScope(runId));
   await tx.run("DELETE FROM run_origins WHERE run_id = ?", runId);
   await tx.run("DELETE FROM run_launch WHERE run_id = ?", runId);
   await tx.run("DELETE FROM run_live WHERE run_id = ?", runId);
@@ -3874,9 +3876,29 @@ class SqliteStore implements Store, LeaseStore {
     this.#keepLanding(key);
   }
 
-  async command(runId: string, { kind, body = null }: { kind: string; body?: unknown }, { launchSealed, after }: CommandWrite = {}): Promise<Command> {
+  // A host resolving a lost send on an ended turn must never send to the next turn. Serialize
+  // absence with admission itself. A delayed writer will see the refusal and roll back.
+  async fenceMessage(runId: string, key: MutationKey) {
+    return this.#db.transaction(async (tx) => {
+      await lockCommandsOf(tx, runId);
+      const saved = await readReceipt(tx, key, this.#now);
+      if (saved) return saved;
+      if (await tx.get(`SELECT id FROM runs WHERE id = ? AND purged_at IS NULL${tx.dialect.shareLock}`, runId)) {
+        await reserveReceipt(tx, key, this.#now);
+        await commitReceipt(tx, { ...key, answer: { status: 412, body: null } }, null, this.#now);
+      }
+      return undefined;
+    }, { full: true });
+  }
+
+  mutationReceipt(key: MutationKey) {
+    return readReceipt(this.#db, key, this.#now);
+  }
+
+  async command(runId: string, { kind, body = null }: { kind: string; body?: unknown }, { launchSealed, after, receipt }: CommandWrite = {}): Promise<Command> {
     const result = await this.#db.transaction(async (tx) => {
       await lockCommandsOf(tx, runId);
+      if (receipt) await reserveReceipt(tx, receipt, this.#now);
       // Under the run's commands lock, so no other command of the run lands between this read and the insert.
       if (after) {
         // Number: Postgres answers a bigint as text.
@@ -3886,14 +3908,15 @@ class SqliteStore implements Store, LeaseStore {
       const inserted = await tx.step({
         // The run row read under the share lock: a command never lands while the run's end is in flight, to be left untaken
         // by an end that refused the run's leftover rows before it (the end waits for it, or it waits for the end).
-        sql: `INSERT INTO commands (run_id, kind, body, created_at) SELECT id, ?, ?, ? FROM runs WHERE id = ? AND state NOT IN (${FINAL_SQL})${tx.dialect.shareLock} RETURNING ${COMMAND_COLUMNS}`,
+        sql: `INSERT INTO commands (run_id, kind, body, created_at) SELECT id, ?, ?, ? FROM runs WHERE id = ? AND purged_at IS NULL AND state NOT IN (${FINAL_SQL})${receipt ? " AND state <> 'parked'" : ""}${tx.dialect.shareLock} RETURNING ${COMMAND_COLUMNS}`,
         params: [kind, json(body), this.#now(), runId],
         expect: { kind: "final", runId },
       });
       // The message's launch secrets, in the command's own write: written only when the command is (a final run refuses both).
       if (launchSealed) await writeLaunchSealed(tx, runId, launchSealed);
+      if (receipt) await commitReceipt(tx, receipt, Number((inserted.rows[0] as CommandRecord).id), this.#now);
       return inserted;
-    });
+    }, receipt ? { full: true } : {});
     wakeCommands(this.where, { runId, what: "written" });
     return commandOf(result.rows[0] as CommandRecord);
   }
