@@ -848,7 +848,7 @@ test("a runner sets nothing up: its open of a schema not set up leaves no schema
   assert.deepEqual(await sql(undefined, "SELECT nspname FROM pg_namespace WHERE nspname = $1", schema), [], "no schema made");
 });
 
-test("the server applies each migration once, in one transaction, recording its version, name and file hash", ONLY, async (t) => {
+test("the server applies each migration once, in its own transaction, recording its version, name and file hash", ONLY, async (t) => {
   const schema = await schemaFor(t);
   const migrations = migrationsIn();
   // Numbered 1, 2, 3 … from the initial schema, each file once.
@@ -871,7 +871,8 @@ test("a migration that fails leaves nothing of it: the schema's version is uncha
   const shipped = migrationsIn();
   const broken = [...shipped, { version: shipped.length + 1, name: "broken", sql: "CREATE TABLE half_made (id BIGINT); SELECT no_such_function()", sha256: "y" }];
   await assert.rejects(connection.withClient((c) => migrate(c, schema, 0, broken)));
-  assert.deepEqual(await sql(undefined, "SELECT nspname FROM pg_namespace WHERE nspname = $1", schema), [], "the first open's transaction rolled back whole, its schema too");
+  assert.equal(Number((await sql(schema, "SELECT max(version) AS v FROM schema_migrations"))[0].v), shipped.length, "the earlier files committed");
+  assert.deepEqual(await sql(schema, "SELECT to_regclass('half_made') AS t"), [{ t: null }], "the failed file rolled back");
   await connection.withClient((c) => migrate(c, schema, 0));
   await assert.rejects(connection.withClient((c) => migrate(c, schema, 0, broken)));
   const rows = await sql(schema, "SELECT version FROM schema_migrations ORDER BY version");

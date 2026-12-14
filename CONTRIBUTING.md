@@ -88,7 +88,7 @@ Follow these steps for a CHECK or foreign key on an existing table.
 
 1. Check that the previous release's writes already satisfy it. `NOT VALID` skips the scan of old rows, but the constraint binds new writes as soon as the migration commits. Explain the check in the pull request so the reviewer can confirm it.
 2. Use the unqualified table name and add a named constraint with `NOT VALID`. Guard the addition by checking both the table and the constraint name in `pg_constraint`, as in `0041_run_attempts_died.sql`. This makes replay safe if the ledger loses the file's entry. The policy checks constraint operations in a `DO` block's `ALTER TABLE` statements. Review the guards, other procedural statements and dynamically constructed SQL by hand.
-3. Register the table and constraint name in `VALIDATED_AT_OPEN` in `migrate.ts`. The server or `agentrun-serve migrate` validates existing rows after commit. Keep `VALIDATE CONSTRAINT` out of migration files because even a later pending file shares the transaction.
+3. Register the table and constraint name in `VALIDATED_AT_OPEN` in `migrate.ts`. The server or `agentrun-serve migrate` validates existing rows after commit. Keep `VALIDATE CONSTRAINT` out of migration files so validation can retry independently. Each migration commits separately with its ledger row. Every intermediate schema must work with the rollback targets.
 
 Defer existing-table UNIQUE additions and attachments and new indexes until concurrent index execution is supported. Prefer nullable columns or literal defaults. The policy refuses defaults it cannot establish as safe, including volatile functions, and additions of identity, serial or stored generated columns. Declare scalar text columns as `TEXT COLLATE "C"`.
 

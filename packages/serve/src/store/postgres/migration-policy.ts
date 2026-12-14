@@ -10,6 +10,7 @@ const remedy = {
   UNBOUNDED_UPDATE: "Use a resumable backfill at server open like backfillNativeCommandOwners, or a marked single batch of at most 1000 primary keys.",
   UNSAFE_DEFAULT: "Add a nullable column or use a constant default. A volatile default, identity or stored expression can rewrite the table.",
   BLOCKING_INDEX: "Use a concurrent index build outside the migration transaction. Defer the index until that mode is available.",
+  TRANSACTION_CONTROL: "Leave transaction boundaries to the migration runner. Each file commits with its ledger row.",
   CONCURRENT_INDEX: "CONCURRENTLY requires a separate execution mode outside the migration transaction.",
 };
 const additive = "Make the change additive. The previous release keeps running on this schema, so split the change across releases (CONTRIBUTING.md).";
@@ -237,6 +238,8 @@ function bodyRules(bodies: string[], checks: readonly Check[], rules: Set<Rule>,
 function policy(statement: Statement, checks: readonly Check[], retired: Set<string> | undefined) {
   const words = lower(statement.words);
   const rules = new Set<Rule>();
+  if (["begin", "commit", "end", "rollback", "abort"].includes(words[0]) ||
+      (["start", "prepare"].includes(words[0]) && words[1] === "transaction")) rules.add("TRANSACTION_CONTROL");
   if (words[0] === "alter" && words[1] === "table") alterRules(words, checks, rules);
   const routine = words[1] === "or" && words[2] === "replace" ? words[3] : words[1];
   if (words[0] === "do" || (words[0] === "create" && ["function", "procedure"].includes(routine))) {
