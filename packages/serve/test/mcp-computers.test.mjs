@@ -179,7 +179,7 @@ test("the computer tools are listed with their hints, and computers_providers ra
   const init = await mcp.request("initialize", INIT);
   assert.match(init.result.instructions, /computers_start.*computers_release/s);
   const { tools } = (await mcp.request("tools/list")).result;
-  assert.deepEqual(tools.map((one) => one.name).slice(10), COMPUTER_TOOLS);
+  assert.deepEqual(tools.map((one) => one.name).filter((name) => name.startsWith("computers_")), COMPUTER_TOOLS);
   const hints = Object.fromEntries(tools.slice(10).map((one) => [one.name, one.annotations]));
   assert.equal(hints.computers_providers.readOnlyHint, true);
   assert.equal(hints.computers_list.readOnlyHint, true);

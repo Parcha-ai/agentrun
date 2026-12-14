@@ -38,3 +38,23 @@ test("a run's process told a garbled servesOwner counts its server as serving ot
     assert.equal(await servesOthers(depsOf({ ...init, servesOwner: garbled }).serverFacts()), true, `servesOwner ${JSON.stringify(garbled)}: serving others`);
   }
 });
+
+// A harness's lines in a run's own process (its model proxy's: a stop's count, a refusal) go to its runner's log, as the
+// process's own lines do: the process runs as a user of its own, and no log collects its stderr.
+test("a run's process sends every harness's log line to its runner's log, one line each, without its line feed", async (t) => {
+  const { harnessLog } = await import("../dist/adapters.js");
+  const { harnessLogTo } = await import("../dist/harness-log-sink.js");
+  t.after(() => harnessLogTo(undefined));
+  const posted = [];
+  childDeps(init, {}, {}, {}, { post: (to, method, args) => posted.push({ to, method, args }), call: async () => undefined });
+  harnessLog("agy", {})("model proxy (agy-gemini): a stopped request's input, counted by its provider through the gateway", { tokens: 12_500 });
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].to, "runner");
+  assert.equal(posted[0].method, "log");
+  const line = posted[0].args[0];
+  assert.ok(!line.endsWith("\n"), JSON.stringify(line));
+  const parsed = JSON.parse(line);
+  assert.equal(parsed.event, "harness");
+  assert.equal(parsed.harness, "agy");
+  assert.equal(parsed.tokens, 12_500);
+});

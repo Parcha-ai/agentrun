@@ -103,6 +103,7 @@ import { removeWorkflowTemp } from "./runner/workflow-temp.js";
 import { answerLlms, mcpEndpoint } from "./mcp.js";
 import type { McpTiming } from "./mcp-tool.js";
 import { callComputer } from "./computer-channel.js";
+import { unavailableHere, workspaceHeldProviders } from "./workspace-held-providers.js";
 import { COMPUTER_LABEL, computerEnd, type ComputersDeps, execStarted, heldComputersRoute, heldMaxSeconds, heldRunOf, refusePastCap, runOverIn, sizedOf, sizeEnv, startedProcesses, waitForExit } from "./computers-held.js";
 import { MAX_PUSH_BYTES, pushAnswer } from "./computers-push.js";
 import { execRoute, sizedCall, valueOf } from "./computer-exec.js";
@@ -1783,6 +1784,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const token = tokens[0]!.token;
   // Checked as AGENTRUN_WORKSPACE_TOKENS is (workspace-scope.ts): an API-only server's, naming tokens it takes.
   workspaceTokensFrom((options.workspaceTokens ?? []).join(","), tokens.map((entry) => entry.id), options.apiOnly === true);
+  const workspaceHeldProvider = workspaceHeldProviders(process.env.AGENTRUN_WORKSPACE_HELD_PROVIDERS);
   // Given a token (AGENTRUN_TOKEN or AGENTRUN_TOKENS), a .token an earlier start made holds one this server refuses: it goes, so nothing
   // (a person told the token is there, a CLI that reads it) takes a dead token from it. A later start without one makes a
   // new file and token.
@@ -3897,7 +3899,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // paneModelRevision): its model is checked, and priced under a cap, as the one its launch pins.
     const paneRevision = pane === undefined ? revision : paneModelRevision(revision, pane);
     const modelHarness = paneRevision !== revision && paneRevision.kind === "agentic" ? paneRevision.body.harness : undefined;
-    const blockers = await blockersOf(withCarried(envAtPlace(env, shape.place), carried), shape, settings.get(), { capped, boxes: boxOffers, computerReady: (setting) => computerReady(setting, { noFolder }), shellOf, noExec: await noExecNow(), offers, mcp: revision.kind === "agentic" ? pinnedTools : mcpTools, ...(revision.kind === "agentic" ? { mcpUrl: (server: string) => (Object.hasOwn(pin, server) ? pin[server]!.url : undefined), mcpPinned: true } : {}), monid, decisionPrice: price, ...(modelHarness ? { modelHarness } : {}) });
+    const blockers = await blockersOf(withCarried(envAtPlace(env, shape.place), carried), shape, settings.get(), { capped, boxes: boxOffers, computerReady: (setting) => computerReady(setting, { noFolder }), shellOf, noExec: await noExecNow(), offers, mcp: revision.kind === "agentic" ? pinnedTools : mcpTools, ...(revision.kind === "agentic" ? { mcpUrl: (server: string) => (Object.hasOwn(pin, server) ? pin[server]!.url : undefined), mcpPinned: true } : {}), monid, decisionPrice: price, ...(modelHarness ? { modelHarness } : {}), ...(pane !== undefined ? { pane: true } : {}) });
     if (!blockers.length) return;
     // An agent refused for its model in a box while its harness runs on the login at the runner, on a model the login
     // runs: the words say so, and how to run it there (details.login_on_runner, the console's offer to move it). Its
@@ -4122,7 +4124,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const blockers = await blockersOf(envAtPlace(env, shape.place), shape, settings.get(), { boxes: boxOffers, computerReady, shellOf, noExec: await noExecNow(), asker, offers, mcp, mcpUrl, monid });
     // An agent's default cap caps each run started without one of its own, and a web tool resolves by the cap: what a cap
     // alone keeps from running under the definition's own picks, whatever this host's settings, would keep every such run
-    // from running, so the save is refused, not each run (claude-agent's or codex's own search, picked, under a cap).
+    // from running, so the save is refused, not each run. A named web_search the cap alone keeps out is no such tool: its
+    // run starts without it and says why (default-tools.ts capLeftOut), so the save takes it.
     if ((body.maxCostUsd ?? 0) > 0) {
       const key = (b: Blocker) => `${b.field}\n${b.message}`;
       const plain = new Set((await blockersOf(env, shape, {}, { boxes: boxOffers, computerReady, shellOf, noExec: await noExecNow(), asker, offers, mcp, mcpUrl, monid })).map(key));
@@ -6058,7 +6061,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const settings = archilProviderSettings(await loadArchilSettings(store, process.env).catch(() => undefined));
     return (await registryHere({ PROVIDERS: options.faux ? fauxOf().kinds.PROVIDERS : COMPUTER_PROVIDERS }, runnerKeys(), (provider) => settingOptions(provider, settings))).PROVIDERS;
   }, ready: async (setting) => {
+    if (!options.faux && workspaceNow() !== undefined && !workspaceHeldProvider(setting.kind, setting.provider)) return { refused: unavailableHere(setting.kind) };
     const ready = await computerReady(setting, { noFolder: true });
+    if (workspaceNow() !== undefined && "refused" in ready) return { refused: unavailableHere(setting.kind) };
     if ("refused" in ready || setting.kind !== "phone") return ready;
     // Only a known one-device plan is full after one session. The provider decides races and sessions elsewhere.
     const limit = COMPUTER_PROVIDERS.find((one) => one.id === setting.provider)?.ledger?.sessionLimitEnv;

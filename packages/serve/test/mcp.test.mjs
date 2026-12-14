@@ -1,4 +1,4 @@
-// The MCP endpoint (POST /v2/mcp), as a coding agent's MCP client meets it on the faux model: initialize, the fifteen
+// The MCP endpoint (POST /v2/mcp), as a coding agent's MCP client meets it on the faux model: initialize, all
 // tools, an agent made and run to its answer, its file and its events; the Bearer token taken and nothing else (no cookie,
 // no credential, no foreign Origin, no GET); each tool answering as its /v2 routes do; the computer tools listed on every
 // server, a keyless one saying why it has none to give; the 2026-07-28 revision with no handshake beside the older ones;
@@ -12,11 +12,12 @@ import { PROVIDERS } from "@parcha/agentrun-computer";
 import { call, cookieOf, scratch, serve, withEnv } from "./support.mjs";
 
 const COMPUTER_TOOLS = ["computers_providers", "computers_start", "computers_call", "computers_exec", "computers_push", "computers_volumes", "computers_volume_delete", "computers_port", "computers_list", "computers_release", "computers_search", "computers_code"];
-const TOOLS = ["whoami", "agents_list", "agents_create", "agents_revise", "runs_start", "runs_get", "runs_events", "runs_files", "runs_respond", "runs_cancel", ...COMPUTER_TOOLS];
+const DISK_TOOLS = ["disks_list", "disks_files", "disks_read", "disks_write", "disks_delete", "disks_search", "disks_code"];
+const TOOLS = ["whoami", "agents_list", "agents_create", "agents_revise", "runs_start", "runs_get", "runs_events", "runs_files", "runs_respond", "runs_cancel", ...COMPUTER_TOOLS, ...DISK_TOOLS];
 /** The protocol versions the endpoint speaks, newest first. */
 const PROTOCOL_VERSIONS = ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 /** The tools that declare the shape of their structured content. */
-const OUTPUT_SCHEMAS = ["whoami", "runs_files", ...COMPUTER_TOOLS];
+const OUTPUT_SCHEMAS = ["whoami", "runs_files", ...COMPUTER_TOOLS, ...DISK_TOOLS];
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const INIT = { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "test", version: "1" } };
 /** A password for a test's owner, plainly no secret (as owner-auth.test.mjs makes them). */
@@ -62,7 +63,7 @@ function mcpClient(server, { token = server.token, headers = {} } = {}) {
 const v2 = (server, method, path, body) =>
   fetch(`${server.baseUrl}${path}`, { method, headers: { authorization: `Bearer ${server.token}`, ...(body ? { "content-type": "application/json" } : {}) }, body: body && JSON.stringify(body) }).then(async (res) => ({ status: res.status, body: await res.json() }));
 
-test("demo: an MCP client sets up and drives an agent: initialize, the fifteen tools, agents_create, runs_start, runs_get until done, runs_files read, runs_events paged; then the token alone is taken: no cookie, no credential, no foreign Origin, no GET", async (t) => {
+test("demo: an MCP client sets up and drives an agent: initialize, all tools, agents_create, runs_start, runs_get until done, runs_files read, runs_events paged; then the token alone is taken: no cookie, no credential, no foreign Origin, no GET", async (t) => {
   const server = await serve(t, { accounts: true, openSetup: true });
   const mcp = mcpClient(server);
   const init = await mcp.request("initialize", INIT);
@@ -74,7 +75,7 @@ test("demo: an MCP client sets up and drives an agent: initialize, the fifteen t
   assert.deepEqual([initialized.status, initialized.text], [202, ""], "a notification is taken, with no body");
 
   const { tools } = (await mcp.request("tools/list")).result;
-  assert.deepEqual(tools.map((tool) => tool.name), TOOLS, "exactly fifteen, the computer tools with no setting");
+  assert.deepEqual(tools.map((tool) => tool.name), TOOLS, "all tools, even with no computer provider or disk");
   for (const tool of tools) {
     assert.equal(tool.inputSchema.type, "object", tool.name);
     assert.ok(tool.description.length > 40, tool.name);
@@ -444,7 +445,7 @@ test("an older client is served as before: initialize agrees a 2025-era version,
   assert.deepEqual((await mcp.request("ping")).result, {});
 });
 
-test("the MCP SDK's 2026-07-28 client connects with no handshake, pinned and by its own negotiation, lists the fifteen tools and calls them, checking each output schema", async (t) => {
+test("the MCP SDK's 2026-07-28 client connects with no handshake, pinned and by its own negotiation, lists all tools and calls them, checking each output schema", async (t) => {
   const { Client, StreamableHTTPClientTransport } = await import("@modelcontextprotocol/client");
   const server = await serve(t);
   for (const mode of [{ pin: MODERN }, "auto"]) {
@@ -474,7 +475,7 @@ test("GET /llms.txt: public, the repository's text, naming the MCP endpoint and 
   assert.equal((await fetch(`${server.url}/llms.txt`, { method: "POST" })).status, 405);
 });
 
-test("the MCP SDK's own client connects, lists the fifteen tools and calls one", async (t) => {
+test("the MCP SDK's own client connects, lists all tools and calls one", async (t) => {
   let sdk;
   try {
     sdk = await Promise.all([import("@modelcontextprotocol/sdk/client/index.js"), import("@modelcontextprotocol/sdk/client/streamableHttp.js")]);
@@ -533,7 +534,7 @@ test("runs_start takes a spend cap: its schema lists max_cost_usd (a number abov
 
 /** The tool names a doc gives as a list: `a`, `b` and `c` (backticked) or a, b and c (plain). */
 const listed = (list) => list.split(/,\s*(?:and\s+)?|\s+and\s+/).map((name) => name.trim().replace(/^`|`$/g, "")).filter(Boolean);
-const NUMBERS = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "twenty", "twenty-one", "twenty-two"];
+const NUMBERS = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "twenty", "twenty-one", "twenty-two", "twenty-three", "twenty-four", "twenty-five", "twenty-six", "twenty-seven", "twenty-eight", "twenty-nine"];
 /** Every backticked tool name in a Markdown table's first column, between `start` and the next heading. */
 function tableTools(markdown, start) {
   const from = markdown.indexOf(start);

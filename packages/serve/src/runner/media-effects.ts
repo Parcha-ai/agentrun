@@ -8,6 +8,7 @@ import { falHidden } from "../fal-price.js";
 import type { PaidBooking } from "../paid-calls.js";
 import { mediaAssets, type MediaPin, type MediaResolver } from "./media-assets.js";
 import { driveMediaJob, type MediaJobState, type MediaReceipt } from "./media-job.js";
+import { MediaProblem } from "./media-failure.js";
 import { runMediaProgram, type MediaCall, type MediaProgram, type MediaRecord, type MediaStep } from "./media-program.js";
 
 export type MediaEntry =
@@ -79,11 +80,15 @@ async function catalog(host: MediaHost, args: Record<string, string>): Promise<C
     ...(typeof page.note === "string" ? { note: page.note } : {}) };
 }
 
+// A model the caller named that the catalog, as this agent may read it, has not (or has retired) is the caller's input.
+// A catalog still loading may yet hold it: that is no answer about the model.
 async function exact(host: MediaHost, id: string): Promise<Record<string, JsonValue>> {
-  if (falModelIdIssue(id) || falHidden(id)) throw new Error("Unsupported media model.");
-  const match = (await catalog(host, { id })).models.find((row) => row.id === id);
+  if (falModelIdIssue(id) || falHidden(id)) throw new MediaProblem({ kind: "model_unknown" });
+  const page = await catalog(host, { id });
+  const match = page.models.find((row) => row.id === id);
+  if (!match && page.loading) throw new Error("Media model unavailable.");
   if (!match || (typeof match.retires_at === "string" && Date.parse(match.retires_at) <= (host.gateway.now ?? Date.now)())) {
-    throw new Error("Media model unavailable.");
+    throw new MediaProblem({ kind: "model_unknown" });
   }
   return match;
 }
@@ -163,7 +168,7 @@ export async function mediaEffects(program: MediaProgram, host: MediaHost, histo
     }
   }
   const resolve: MediaResolver = async (source, maxBytes) => {
-    if ("disk_path" in source) throw new Error("Workspace disk unavailable. Use a ready file_id.");
+    if ("disk_path" in source) throw new MediaProblem({ kind: "disk_path" });
     return broker(host, "/grep/fal/upload", Math.min(INPUT_BYTES, maxBytes), { source });
   };
   const assets = mediaAssets({

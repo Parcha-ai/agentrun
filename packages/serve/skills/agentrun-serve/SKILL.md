@@ -373,6 +373,13 @@ levels, default model and console address. The other tools:
 | `computers_release` | Lets a computer go. It is billed while held: release each one you start. |
 | `computers_search` | The typed `computers` API a `computers_code` script calls, with each computer tool's full docs. |
 | `computers_code` | Runs a script over the computer tools in one call (`computers.start`, `computers.call`, `computers.release`...): start, fan commands out with `Promise.all`, release, return a summary. Only its output comes back. |
+| `disks_list` | Shows the workspace's disk and each agent's folder. Make the disk with `agentrun fs setup` or `POST /v2/workspace/disk`. |
+| `disks_files` | Lists `desk/` and `agents/`, or one folder given as `under` (such as `wt/<pane>`). Check `truncated`. |
+| `disks_read` | Reads a `path` from the disk's root. For text over 64 KiB or a binary file, download the whole file at `url` with the token. |
+| `disks_write` | Creates or replaces a file at `path` under `desk/` or `agents/<agent>/` with the UTF-8 text in `content`. The whole MCP request must fit in 1 MiB. |
+| `disks_delete` | Deletes one file at `path` under `desk/` or `agents/<agent>/`. |
+| `disks_search` | The typed `disks` API a `disks_code` script calls, with each disk tool's full docs. |
+| `disks_code` | Runs a script over the disk tools in one call (`disks.files`, `disks.read`, `disks.write`...): read or write many files with `Promise.all`, return a summary. |
 
 A refusal comes back as a tool error holding the server's `error`: `code`, `message`, and for a `422` each field to fix.
 
