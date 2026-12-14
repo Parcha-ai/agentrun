@@ -292,8 +292,11 @@ export function offByOwnPick(tool: ToolOffer, choices: readonly ToolChoice[], se
 /** The tools an agent's Tools list shows ticked: the ones it names, then each tool on by default (`by_default`: web_search,
  *  web_fetch and the browser) that its harness runs here (runsHere: on the agent's own provider pick too) and its
  *  settings don't deny, since every run gets those unnamed. Ticked, it can be unticked to save a deny.
- *  A default whose work a named Monid grant does (monidWebToolsOf) is no tool of its runs (default-tools.ts): not ticked. */
-export function shownTools(named: readonly string[], settings: ToolSettings, offers: ToolOffer[], harness: string, choices: readonly ToolChoice[] = []): string[] {
+ *  A default whose work a named Monid grant does (monidWebToolsOf) is no tool of its runs (default-tools.ts): not ticked.
+ *  An agent moved from a source (`moved`: its read's `source_sync`) gets no default (default-tools.ts movedWhy): only the
+ *  tools it names are ticked, and ticking a default names it (namedTools), so its runs get it. */
+export function shownTools(named: readonly string[], settings: ToolSettings, offers: ToolOffer[], harness: string, choices: readonly ToolChoice[] = [], { moved = false }: { moved?: boolean } = {}): string[] {
+  if (moved) return [...named];
   const displaced = new Set<string>(named.flatMap((grant) => monidWebToolsOf(grant)));
   const implicit = toolsFor(harness, offers).filter((t) => t.by_default && runsHere(t, choices, settings) && !named.includes(t.name) && !displaced.has(t.name) && settings[t.name]?.permission !== "deny");
   return [...named, ...implicit.map((t) => t.name)];

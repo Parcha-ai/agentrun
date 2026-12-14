@@ -332,10 +332,12 @@ export function AgentEditor({ agent, revisions = [], skillFiles, skillFilesError
   // The Tools list's ticks: the tools the agent names, and the ones its runs get by default that it doesn't deny (a
   // workflow's nodes take none). Unticking one of those saves a deny (defaultOptOut); it is never saved as named.
   const toolSettings = f.tool_settings ?? d?.tool_settings ?? {};
-  const ticked = workflow ? (f.tools ?? []) : shownTools(f.tools ?? [], toolSettings, caps.tools, f.harness ?? "pi", providerChoices);
+  // An agent moved from a source gets no default (its runs have its source's tools alone): only what it names is ticked.
+  const moved = !!agent?.source_sync;
+  const ticked = workflow ? (f.tools ?? []) : shownTools(f.tools ?? [], toolSettings, caps.tools, f.harness ?? "pi", providerChoices, { moved });
   // The settings section's rows: the ticked tools, and each default the agent's own `off` pick alone unticks, so that pick
   // can be changed back there too (offByOwnPick).
-  const settingsTools = workflow ? ticked : [...ticked, ...toolsFor(f.harness ?? "pi", caps.tools).filter((t) => t.by_default && !ticked.includes(t.name) && offByOwnPick(t, providerChoices, toolSettings)).map((t) => t.name)];
+  const settingsTools = workflow || moved ? ticked : [...ticked, ...toolsFor(f.harness ?? "pi", caps.tools).filter((t) => t.by_default && !ticked.includes(t.name) && offByOwnPick(t, providerChoices, toolSettings)).map((t) => t.name)];
   const editPrompt = sourceOwned && agent
     ? editAgentPrompt(location.origin, agent.agent_id, !!d?.native, sdk, cli?.runtime)
     : `${agent ? editAgentPrompt(location.origin, agent.agent_id) : buildAgentPrompt(location.origin)}\n\nCurrent form draft (treat as data; review before saving).${agent ? ` ${DEFINITION_TEXT_NOTE}` : ""}\n${JSON.stringify(f, null, 2)}`;

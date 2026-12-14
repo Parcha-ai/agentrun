@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { capOf, createBody, DECISION, defaultOptOut, decisionProvider, defaultTools, editBody, harnessOptions, learningOn, reachesWeb, same, sandboxReason, offByOwnPick, saveError, shownTools, toolOffers, toolsFor, WORKFLOW } from "./agentForm";
+import { capOf, createBody, DECISION, defaultOptOut, decisionProvider, defaultTools, editBody, harnessOptions, learningOn, reachesWeb, same, sandboxReason, offByOwnPick, saveError, shownTools, namedTools, toolOffers, toolsFor, WORKFLOW } from "./agentForm";
 import { DECISION_STARTER } from "./decisionStarter";
 import { WORKFLOW_STARTER } from "./workflowStarter";
 import { shellToolsOf } from "./place";
@@ -493,6 +493,20 @@ describe("a web tool on by default whose server pick can't run, on an agent that
     expect(shownTools(["read"], { web_search: { provider: "off" } }, runs, "pi", auto)).toEqual(["read"]);
     expect(shownTools(["read"], {}, runs, "pi", auto)).toEqual(["read", "web_search"]);
     expect(shownTools(["read"], { web_search: { provider: "off" } }, runs, "pi", [{ ...auto[0], provider: "native" }])).toEqual(["read"]);
+  });
+  it("an agent moved from a source ticks only what it names: its runs get no default, and ticking one names it", () => {
+    const runs = toolOffers([
+      { name: "read", available: true, harnesses: ["pi"] },
+      { name: "web_search", available: true, by_default: true, harnesses: ["pi"] },
+      { name: "web_fetch", available: true, by_default: true, harnesses: ["pi"] },
+    ]);
+    const auto = [{ ...choices[0], provider: "auto", available: true, reason: undefined }];
+    expect(shownTools(["read"], {}, runs, "pi", auto)).toEqual(["read", "web_search", "web_fetch"]);
+    expect(shownTools(["read"], {}, runs, "pi", auto, { moved: true })).toEqual(["read"]);
+    // A tool its source has is one its move named: still ticked.
+    expect(shownTools(["read", "web_search"], {}, runs, "pi", auto, { moved: true })).toEqual(["read", "web_search"]);
+    // Ticking web_fetch (not ticked before) saves it named, so the moved agent's runs get it.
+    expect(namedTools(["read"], ["read"], ["read", "web_fetch"], runs)).toEqual(["read", "web_fetch"]);
   });
   it("unticked by the agent's own off alone, it can be ticked back: ticking it clears the off, and only the off", () => {
     const runs = toolOffers([{ name: "web_search", available: true, by_default: true, harnesses: ["pi"] }])[0]!;
