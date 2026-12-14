@@ -616,7 +616,8 @@ test(`a claim renewed while its batch was read starts its loop on the renewed le
   const slow = (store) => wrap(read(lease.watch(store)));
   const { server, loops, events, runners, short } = await lostOneAfterAnother(t, ["runner-a", "runner-b", "runner-c"], {}, lease.options, slow, 1);
   await batch.during(() => lease.advance(6));
-  await until(() => loops.claims.length === 3, "runner-c resumed the turn");
+  // The booking commit holds the run row on Postgres. Start ticking only once it has released it.
+  await until(() => loops.state.booked === 3, "runner-c booked its requests");
   // A runner that would take the run over the moment runner-c's claim was lost: it never gets the chance.
   runnerOn(t, runners[3], loops, "runner-e", short);
   await lease.advance(20);

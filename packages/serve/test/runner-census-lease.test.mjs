@@ -18,7 +18,7 @@ const failingLoop = () => ({
   stop: async () => {},
 });
 
-/** Hold the census for three leases, then hold release while the server reads the final row and more renew
+/** Hold the census for three leases, then pause cleanup and release while the server reads the final row and more renew
  *  ticks fire. A stop sent before the runner starts takes the path that only ends the run (endRetried). */
 async function slowCensusEnd(t, { stopFirst = false, createLoop = failingLoop } = {}) {
   const lease = leaseTicks(t, "run-1");
@@ -27,6 +27,13 @@ async function slowCensusEnd(t, { stopFirst = false, createLoop = failingLoop } 
   if (stopFirst) await sendCommand(opened.server, "run-1", { kind: "stop" });
   const store = lease.watch(opened.runners[0]);
   const census = pauseAt(t, "the end started its census");
+  // End cleanup reads the browser wait state after the final write, before flush and release.
+  const cleanup = pauseAt(t, "the runner started end cleanup");
+  const browserWaitText = store.settings.browserWaitText.bind(store.settings);
+  store.settings.browserWaitText = async (runId) => {
+    await cleanup.wait();
+    return browserWaitText(runId);
+  };
   const releasing = pauseAt(t, "the runner reached release");
   const release = store.release.bind(store);
   store.release = async (claim, options) => {
@@ -40,11 +47,12 @@ async function slowCensusEnd(t, { stopFirst = false, createLoop = failingLoop } 
   });
   t.after(() => runner.close());
   await census.during(() => lease.advance(12));
-  await releasing.during(async () => {
+  await cleanup.during(async () => {
     const run = await opened.server.runs.get("run-1");
     assert.ok(["failed", "stopped", "ended"].includes(run?.state), "the run's end landed");
-    await lease.advance(6, { afterEnd: true });
+    await lease.advance(3, { afterEnd: true });
   });
+  await releasing.during(() => lease.advance(3, { afterEnd: true }));
   await until(() => events.some((event) => event.runId === "run-1" && event.type === "released"), "the run was released");
   return { opened, events, lease };
 }
