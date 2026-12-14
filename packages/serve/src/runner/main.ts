@@ -32,7 +32,7 @@ import { claimInstallsStopped } from "../harness-install.js";
 import { HARNESS_MODULES_ENV, HARNESS_MODULES_SETTING, HARNESS_RECIPES_ENV, HARNESS_RECIPES_SETTING, HARNESS_TABLE_ENV, harnessModulesEnv, harnessModulesOf, harnessRecipesEnv, harnessRecipesOf, harnessTable } from "../harness-table.js";
 import { DEFAULT_PORT, maxRunsOf } from "../host.js";
 import { FAUX_ENV, FAUX_PREFIX, withoutFaux } from "../model.js";
-import { errLine, flushLines, LINES_FLUSH_MS, outLine } from "../line-out.js";
+import { errLine, flushLines, LINES_FLUSH_MS, outLine, shipLine } from "../line-out.js";
 import { type KeeperLine, RENEW_KEEPER_ENV, type RenewKeeper, startRenewKeeper } from "./renew-keeper.js";
 import { captureCrash } from "../sentry.js";
 import { durationMs, logLine, runLine } from "../print.js";
@@ -907,8 +907,10 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
   const gauge = startRunnerGauge({ runner: started.runner.name, held: () => started.runner.held().length, slots: holds.loops, write: (line) => outLine(line, null), memory: () => containerMemory(), memoryEnds: ender.ends });
   // Its stall profile (stall-profile.ts), as the server's: a `runner_stall_profile` line naming the code that held its loop
   // (a held loop delays every run's step and the claim renewals of all of them), with the steps its runs had open and its
-  // memory before and after the hold. AGENTRUN_STALL_PROFILE=0 turns it off.
-  const stallProfile = process.env[STALL_PROFILE_ENV]?.trim() !== "0" ? startStallProfile({ write: (line) => outLine(line, "warn"), event: "runner_stall_profile", fields: { runner: started.runner.name }, snapshot: heldSnapshot }) : undefined;
+  // memory before and after the hold. A hold still under way when its profile ends is said by the watch's worker itself,
+  // straight to stdout (heldFd), before a supervisor that reads the stale heartbeat kills the process. AGENTRUN_STALL_PROFILE=0
+  // turns it off.
+  const stallProfile = process.env[STALL_PROFILE_ENV]?.trim() !== "0" ? startStallProfile({ write: (line) => outLine(line, "warn"), event: "runner_stall_profile", fields: { runner: started.runner.name }, snapshot: heldSnapshot, heldFd: 1, shipped: (line) => shipLine(line, "warn") }) : undefined;
   // Whether each run could have a cgroup of its own where it runs (cgroup-report.ts), said once, read only: on the
   // stream the ready line is written to, so it is before it wherever stdout is (a file's lines from outLine are queued).
   console.log(logLine("runner_cgroup", { runner: started.runner.name, ...cgroupFields(cgroupReport()) }));
