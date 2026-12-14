@@ -7,6 +7,8 @@ import { refusedEndMessage, RUNNER_REFUSED_CODE } from "./runner/presence.js";
 import { HARNESS_NOT_ALLOWED, notAllowedEndMessage } from "./harness-allow.js";
 import { codeNodeEndOf } from "./runner/code-nodes-off.js";
 import { fallbackFailure } from "./end-evidence.js";
+import { lostTooOftenEnd } from "./runner/lost-too-often.js";
+import { runnerEndClass } from "./runner/run-death.js";
 import { type EndData } from "./runner/journal-kinds.js";
 import { freeCeilingMessage, overCapMessage, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
 
@@ -64,5 +66,11 @@ export const errorOfRow = (summary: string | null, stop?: EndData["stop"]): { co
   const codeEnd = codeNodeEndOf(summary);
   if (codeEnd !== undefined) return { code: codeEnd.code, message: codeEnd.message, retryable: false };
   if (summary !== null && contentFiltered(summary)) return { code: MODERATED, message: CONTENT_FILTER_WORDS, retryable: false };
+  // A run the runner ended in its own words, each with the class it gives that end: its turn lost its runner too many
+  // times (runner/lost-too-often.ts, platform), or a store fault, a Session that closed itself or a process death past
+  // the turn's budget (runner/run-death.ts runnerEndClass). Read from the words, so a row whose journal refused its end
+  // (which kept the class) still serves it, as its run_ended line said it.
+  const runnerClass = lostTooOftenEnd(summary) ? "platform" : runnerEndClass(summary);
+  if (runnerClass !== undefined) return { code: "run_failed", message: summary!, retryable: false, details: { reason: runnerClass } };
   return fallbackFailure(summary, stop);
 };
