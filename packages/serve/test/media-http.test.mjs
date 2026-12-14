@@ -6,6 +6,9 @@ import { setTimeout as wait } from "node:timers/promises";
 import { FAL_LENGTH_RULES } from "../dist/fal-length-rule.js";
 import { PNG } from "./fixtures/faux-web-files.mjs";
 import { keepWarmChild, SCRIPT_JAIL_ENV, SCRIPT_JAIL_PATH_ENV } from "../dist/runner/script-jail.js";
+import { KINDS } from "../dist/runner/journal-kinds.js";
+import { runEntries } from "../dist/store-reads/journal.js";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { agent, answered, follow, scratch, serve, withEnv } from "./support.mjs";
 
 async function start(t, code, options = {}, { price = 0.125, status = "completed", max = 1 } = {}) {
@@ -38,7 +41,8 @@ async function start(t, code, options = {}, { price = 0.125, status = "completed
   const { body: run } = await answered(api("GET", `/runs/${body.run_id}`), 200);
   assert.equal(run.status, status, JSON.stringify(run.error));
   assert.equal(run.cost.cap_usd, max);
-  return { run, pages };
+  const end = (await runEntries(store, body.run_id, BACKGROUND_CONTEXT)).findLast((entry) => entry.kind === KINDS.end)?.data;
+  return { run, pages, end };
 }
 
 test("a capped media program returns its result through the run API without a model call", async (t) => {
@@ -119,4 +123,89 @@ test("the runner wakes for each receipt after the HTTP start returns", async (t)
   assert.equal(new Set(steps).size, 2);
   assert.equal(run.cost.usd, 0.25);
   assert.equal(run.result.output, "result-2");
+});
+
+// The caller's own program or input ends the run as theirs: the host's sentence for its kind (media_failed), the end's
+// class `refused`, and none of the program, its input, a file reference or fal's words. What the run spent is what it
+// spent before these were named: nothing where no job was made, the submitted job's charge where fal refused its input.
+const fal422 = (pathname) => {
+  if (pathname === "/fal-models") return Response.json({ models: [{ id: "demo/edit" }] });
+  if (pathname === "/fal-submit/demo/edit") return Response.json({ request_id: "request-1" }, { headers: { "x-litellm-response-cost": "0.125" } });
+  if (pathname.endsWith("/status")) return Response.json({ status: "COMPLETED" });
+  if (pathname === "/fal-requests/demo/edit/requests/request-1") {
+    return Response.json({ detail: [{ loc: ["body", "voice"], msg: "field required", input: { text: "private" } }] }, { status: 422 });
+  }
+};
+// A refused media call ends the run before its answer reaches the program: a try/catch around it never runs its catch,
+// and the call-level sentence says so (`ends`).
+const REFUSALS = [
+  {
+    name: "an unknown fal model", kind: "fal's catalog has no such model", usd: 0, private: "nope-private", ends: true,
+    code: 'return await media.run({model:"demo/nope-private",input:{prompt:"private"}})',
+    fal: (pathname) => pathname === "/fal-models" ? Response.json({ models: [], loading: false }) : undefined,
+  },
+  {
+    name: "fal's 422 for the model's input", kind: "fal rejected this model's input (422)", usd: 0.125, private: "private", ends: true,
+    code: 'return await media.run({model:"demo/edit",input:{prompt:"private"}})', fal: fal422,
+  },
+  {
+    name: "fal's 422 inside a try/catch", kind: "fal rejected this model's input (422)", usd: 0.125, private: "private|caught", ends: true,
+    code: 'try { return await media.run({model:"demo/edit",input:{prompt:"private"}}) } catch (error) { return "caught" }', fal: fal422,
+  },
+  { name: "a syntax error", kind: "an error in its own code", usd: 0, private: "private", code: 'return (private' },
+  { name: "a thrown error", kind: "an error in its own code", usd: 0, private: "private", code: 'throw new Error("private")' },
+  {
+    name: "two media calls at once", kind: "Await each media call sequentially", usd: 0, private: "private",
+    code: 'const private_ = 1; return await Promise.all([media.list({}), media.list({})])',
+    // Either pass may refuse it: the first, before the host parks the first call, or the replay after it was answered.
+    fal: (pathname) => pathname === "/fal-models"
+      ? Response.json({ models: [{ id: "demo/edit", name: "Edit", category: "image-to-image" }], loading: false }) : undefined,
+  },
+  {
+    name: "an inline data URI", kind: "instead of inline data", usd: 0, private: "UHJpdmF0ZQ", ends: true,
+    code: 'return await media.run({model:"demo/edit",input:{image_url:"data:image/png;base64,UHJpdmF0ZQ=="}})',
+  },
+  {
+    name: "a workspace disk path", kind: "disk paths are unavailable", usd: 0, private: "private-clip", ends: true,
+    code: 'return await media.upload({disk_path:"clips/private-clip.mp4"})',
+  },
+];
+
+for (const { name, kind, usd, private: secret, code, fal, ends } of REFUSALS) {
+  test(`${name} fails as the caller's own, in the host's words, at the cost it had`, async (t) => {
+    const original = globalThis.fetch;
+    const asked = [];
+    t.mock.method(FAL_LENGTH_RULES, "inputFor", async () => ({ fields: [], open: true }));
+    t.mock.method(globalThis, "fetch", async (url, init) => {
+      if (!String(url).startsWith("http://127.0.0.1:9/")) return original(url, init);
+      const { pathname } = new URL(url);
+      asked.push(pathname);
+      return fal?.(pathname) ?? new Response(null, { status: 404 });
+    });
+    const { run, end } = await start(t, code, {}, { status: "failed" });
+    assert.equal(run.error.code, "media_failed", JSON.stringify(run.error));
+    assert.ok(run.error.message.includes(kind), run.error.message);
+    assert.equal(run.error.details, undefined);
+    assert.equal(run.error.message.includes("does not continue past a refused one"), !!ends, run.error.message);
+    assert.equal(run.result, null);
+    assert.doesNotMatch(JSON.stringify(run.error), new RegExp(`${secret}|on our side|data:|clips/|request-1|field required`));
+    assert.equal(end?.cause, "refused", JSON.stringify(end));
+    assert.ok(end?.mediaFailure?.kind, JSON.stringify(end));
+    assert.equal(run.cost.usd, usd, `${name}: ${JSON.stringify(run.cost)} after ${asked.join(", ")}`);
+  });
+}
+
+test("a fault of ours in a media run still fails as internal, never as the caller's program", async (t) => {
+  const original = globalThis.fetch;
+  t.mock.method(FAL_LENGTH_RULES, "inputFor", async () => ({ fields: [], open: true }));
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    if (!String(url).startsWith("http://127.0.0.1:9/")) return original(url, init);
+    return new Response("gateway down", { status: 502 });
+  });
+  const { run, end } = await start(t, 'return await media.run({model:"demo/edit",input:{prompt:"private"}})', {}, { status: "failed" });
+  assert.equal(run.error.code, "run_failed", JSON.stringify(run.error));
+  assert.equal(run.error.details?.reason, "internal", JSON.stringify(run.error));
+  assert.equal(end?.cause, "internal", JSON.stringify(end));
+  assert.equal(end?.mediaFailure, undefined);
+  assert.equal(run.cost.usd, 0);
 });

@@ -116,6 +116,8 @@ const SAVED_EXTENSIONS: ReadonlySet<string> = new Set(["png", "jpg", "jpeg", "gi
 /** fal's request ids (UUIDs): nothing that could turn a path. */
 const REQUEST_ID = /^[A-Za-z0-9][A-Za-z0-9-]{7,63}$/;
 const temporaryRead = (status: number): boolean => status === 408 || status === 429 || status >= 500;
+/** How a failed result read's words begin, before fal's status: this file writes them, so falResultStatus reads them. */
+const RESULT_ANSWERED = "fal answered ";
 /** The most of one gateway answer the tool reads, in bytes: a submit's, a status's or a result's. A result names its
  *  outputs by URL, so one past it is not read into memory shared with other runs: the answer says so, with the job's id. */
 export const FAL_ANSWER_MAX_BYTES = 4 * 1024 * 1024;
@@ -894,7 +896,7 @@ async function collect(deps: FalJobDeps, key: string, model: string, id: string,
   }
   // fal's units for the job, as its result's answer states them: on the answer whether it reads or not.
   const billable_units = answered.billableUnits;
-  if (answered.status < 200 || answered.status >= 300) return { ok: false, model, request_id: id, ...(deps.deadlineMs === 0 && temporaryRead(answered.status) ? { retryable: true } : {}), billable_units, error: scrub(`fal answered ${answered.status} for its result: ${answered.over ? `an answer ${overWords}` : detailOf(answered.text)}.${charged}`, key) };
+  if (answered.status < 200 || answered.status >= 300) return { ok: false, model, request_id: id, ...(deps.deadlineMs === 0 && temporaryRead(answered.status) ? { retryable: true } : {}), billable_units, error: scrub(`${RESULT_ANSWERED}${answered.status} for its result: ${answered.over ? `an answer ${overWords}` : detailOf(answered.text)}.${charged}`, key) };
   if (answered.over) return { ok: false, model, request_id: id, billable_units, error: `its result is ${overWords}: the job is made and its outputs stay at fal, but this tool cannot read which they are.${charged}` };
   let result: unknown;
   try {
@@ -933,6 +935,14 @@ async function collect(deps: FalJobDeps, key: string, model: string, id: string,
 
 /** An answer as the model reads it. */
 export const falText = (answer: FalAnswer): string => JSON.stringify(answer);
+
+/** The status fal answered a job's result read with, when that is why `answer` failed: read off the head of the words
+ *  this file wrote, never off fal's own text after it. */
+export function falResultStatus(answer: FalAnswer): number | undefined {
+  if (answer.ok || !("error" in answer) || !answer.error.startsWith(RESULT_ANSWERED)) return undefined;
+  const status = /^(\d{3}) for its result: /.exec(answer.error.slice(RESULT_ANSWERED.length))?.[1];
+  return status === undefined ? undefined : Number(status);
+}
 
 /** One page of the server's fal model listing for a query (falModelOptions on its own config): fal's catalog less every
  *  model serve can't price, each with the operator's price of one job where its list names one. */

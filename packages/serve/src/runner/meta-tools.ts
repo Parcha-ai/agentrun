@@ -325,7 +325,11 @@ export async function scriptStart(tools: readonly HostTool[], nested: NestedCall
  *  `until`: the script's deadline as a time (Date.now()), set before its engine started, `ms` before it: the engine's
  *  start counts in it (a jailed child's can take seconds cold), and the script gets what is left (timeLeft). Absent:
  *  `ms` from once the engine is up. */
-export type ScriptOptions = { readonly hostName?: (given: string) => string; readonly computer?: ScriptComputer; readonly ms?: number; readonly until?: number; readonly binding?: ScriptBinding; readonly concurrent?: true };
+export type ScriptOptions = { readonly hostName?: (given: string) => string; readonly computer?: ScriptComputer; readonly ms?: number; readonly until?: number; readonly binding?: ScriptBinding; readonly concurrent?: true; readonly onScriptError?: ScriptErrorSink };
+/** Told only when the script's own code threw or failed to parse: never for its time, its engine, its jail or a host
+ *  fault, so a caller can tell the caller's program failing from the runner failing. `name` is its error's class where
+ *  the engine gives one; `message` is the script's own words, which may quote caller data. */
+export type ScriptErrorSink = (error: { readonly name?: string; readonly message: string }) => void;
 
 /** What is left of a script's time now: `ms`, or with `until` what is left before it. */
 export const timeLeft = (ms: number, until: number | undefined): number => (until === undefined ? ms : Math.max(0, until - Date.now()));
@@ -343,7 +347,7 @@ export const MAX_IN_FLIGHT = 16;
  * first one that runs now ends the script with its outcome (Codex's rule), as does any refusal or interrupted call.
  * `concurrent` (ScriptOptions) answers each call as it ends instead, for a caller with nothing to replay.
  */
-export async function runScript(script: string, tools: readonly HostTool[], nested: NestedCalls, signal: AbortSignal, { hostName, computer, ms = CODEMODE_MS, until, binding = RUN_BINDING, concurrent }: ScriptOptions = {}): Promise<ScriptAnswer> {
+export async function runScript(script: string, tools: readonly HostTool[], nested: NestedCalls, signal: AbortSignal, { hostName, computer, ms = CODEMODE_MS, until, binding = RUN_BINDING, concurrent, onScriptError }: ScriptOptions = {}): Promise<ScriptAnswer> {
   // AGENTRUN_SCRIPT_JAIL=required: the VM runs in a jailed child (script-jail.ts), or the script doesn't run.
   const jail = scriptJailOf();
   if (jail.mode === "misset") return { text: missetWords(CODEMODE, jail.value), isError: true };
@@ -449,6 +453,7 @@ export async function runScript(script: string, tools: readonly HostTool[], nest
     // The files it wrote on a computer's own disk, then what it showed.
     const text = withOwnDisk(shown.text, ownDisk);
     if (!result.ok) {
+      if (result.error.kind === "script") onScriptError?.({ ...(result.error.name ? { name: result.error.name } : {}), message: result.error.message });
       const why = result.error.kind === "timeout" ? `the script ran past ${ms} ms: ${result.error.message}` : result.error.message;
       return { text: [text, `The script failed: ${why}`].filter(Boolean).join("\n"), isError: true, ...(shown.images.length ? { images: shown.images } : {}) };
     }

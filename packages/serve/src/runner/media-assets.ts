@@ -251,8 +251,10 @@ export function mediaAssets(deps: Dependencies) {
         signal: AbortSignal.any([signal, AbortSignal.timeout(SAVE_TIMEOUT_MS)]),
       });
       if (file.bytes) return { bytes: file.bytes, mime: file.contentType };
-    } catch {
+    } catch (error) {
       signal.throwIfAborted();
+      // A source the resolver named as the caller's (a disk path a media run cannot read) keeps its own reason.
+      if (error instanceof MediaProblem) throw error;
     }
     throw new Error("Cannot read this media source. Check access and the 50 MiB file limit.");
   }

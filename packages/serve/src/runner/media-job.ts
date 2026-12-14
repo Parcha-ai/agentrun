@@ -2,7 +2,7 @@
 // Even if we die immediately after that write we can only ask the gateway for a receipt.
 import { createHash } from "node:crypto";
 import { modelPortFor, RUNNER_RECORDS, sessionSpendOf, type SessionWriter } from "@parcha/agentrun-kernel";
-import { falJob, isQueueApp, FAL_REQUESTS_PATH, type FalAnswer, type FalJobDeps } from "../fal-gateway.js";
+import { falJob, falResultStatus, isQueueApp, FAL_REQUESTS_PATH, type FalAnswer, type FalJobDeps } from "../fal-gateway.js";
 import { roomLeftUsd } from "@parcha/agentrun-kernel/kernel/cap";
 import { bookedIn, type PaidBooking, roomOf } from "../paid-calls.js";
 import { MediaProblem } from "./media-failure.js";
@@ -114,7 +114,9 @@ export async function driveMediaJob(job: MediaJob): Promise<JobResult> {
     if ("retryable" in answer && answer.retryable && (prior.failures ?? 0) < 5) {
       return park({ ...receipt, failures: (prior.failures ?? 0) + 1 }, prior.polls + 1);
     }
-    // Never include provider bodies or asset URLs in task errors.
+    // Never include provider bodies or asset URLs in task errors. fal's 422 is its refusal of the caller's input: say so
+    // by its kind alone, as its body can quote that input.
+    if (falResultStatus(answer) === 422) throw new MediaProblem({ kind: "model_input" });
     throw new Error("Media collection failed. The submitted job has a receipt and was not sent again.");
   }
   if (prior) return park(await reconcile(job, intent), 0);
@@ -148,7 +150,7 @@ export async function driveMediaJob(job: MediaJob): Promise<JobResult> {
     falJob({ model, input }, { ...gateway, signal, submitOnly: { step } }));
   let receipt: MediaReceipt | undefined;
   try {
-    if (!answer.ok && "refused" in answer) throw budget ?? new Error("Media submission refused. No job was made for that step.");
+    if (!answer.ok && "refused" in answer) throw budget ?? new MediaProblem({ kind: "submission" });
     receipt = !answer.ok && "pending" in answer ? receiptOf(intent, { ...answer, step }) : await reconcile(job, intent);
   } finally {
     // Leave an interrupted claim's still-open turn for recovery on its successor.
