@@ -4,10 +4,12 @@ import { createHash } from "node:crypto";
 import type { JsonValue } from "@parcha/agentrun-kernel";
 import { FAL_REQUESTS_PATH, type FalJobDeps } from "../fal-gateway.js";
 import { falModelIdIssue } from "../fal-gateway-models.js";
+import { FAL_LENGTH_RULES } from "../fal-length-rule.js";
 import { falHidden } from "../fal-price.js";
 import type { PaidBooking } from "../paid-calls.js";
 import { mediaAssets, type MediaPin, type MediaResolver } from "./media-assets.js";
 import { driveMediaJob, type MediaJobState, type MediaReceipt } from "./media-job.js";
+import { MediaProblem } from "./media-failure.js";
 import { runMediaProgram, type MediaCall, type MediaProgram, type MediaRecord, type MediaStep } from "./media-program.js";
 
 export type MediaEntry =
@@ -79,13 +81,42 @@ async function catalog(host: MediaHost, args: Record<string, string>): Promise<C
     ...(typeof page.note === "string" ? { note: page.note } : {}) };
 }
 
+/** Whether the catalog's row for a model says fal retired it by now. */
+const retired = (host: MediaHost, row: Record<string, JsonValue>) =>
+  typeof row.retires_at === "string" && Date.parse(row.retires_at) <= (host.gateway.now ?? Date.now)();
+
+// A model the caller named that the catalog, as this agent may read it, has not (or has retired) is the caller's input.
+// A catalog still loading may yet hold it: that is no answer about the model.
 async function exact(host: MediaHost, id: string): Promise<Record<string, JsonValue>> {
-  if (falModelIdIssue(id) || falHidden(id)) throw new Error("Unsupported media model.");
-  const match = (await catalog(host, { id })).models.find((row) => row.id === id);
-  if (!match || (typeof match.retires_at === "string" && Date.parse(match.retires_at) <= (host.gateway.now ?? Date.now)())) {
-    throw new Error("Media model unavailable.");
-  }
+  if (falModelIdIssue(id) || falHidden(id)) throw new MediaProblem({ kind: "model_unknown" });
+  const page = await catalog(host, { id });
+  const match = page.models.find((row) => row.id === id);
+  if (!match && page.loading) throw new Error("Media model unavailable.");
+  if (!match || retired(host, match)) throw new MediaProblem({ kind: "model_unknown" });
   return match;
+}
+
+// The input schema a run of a named model is staged by: its catalog row's. A catalog answer with no row for the model
+// (none, a catalog still loading, or one a stale listing left out) says nothing about whether fal serves it, so the model
+// is sent all the same and priced as any job is (falJob's order). It is staged by the input schema fal's OpenAPI states
+// for it, else by none. Only a row that says fal retired it ends the run here; past that, fal's own answer to the submit
+// does (model_unserved). A catalog that does not answer at all (an error, an unreadable page) ends the run before any
+// hold, as catalog_unavailable: no hold may sit on a job whose gateway is failing.
+async function runSchema(host: MediaHost, id: string): Promise<unknown> {
+  if (falModelIdIssue(id) || falHidden(id)) throw new MediaProblem({ kind: "model_unknown" });
+  let page: Catalog;
+  try {
+    page = await catalog(host, { id });
+  } catch {
+    host.signal.throwIfAborted();
+    throw new MediaProblem({ kind: "catalog_unavailable" });
+  }
+  const match = page.models.find((row) => row.id === id);
+  if (match && retired(host, match)) throw new MediaProblem({ kind: "model_unknown" });
+  if (match?.input_schema !== undefined) return match.input_schema;
+  const read = await (host.gateway.lengths ?? FAL_LENGTH_RULES).schemaFor?.(id, host.signal);
+  host.signal.throwIfAborted();
+  return read && "schema" in read ? read.schema : undefined;
 }
 
 // A cancel acknowledgement for active work is not a refund. Continue reading its receipt
@@ -163,7 +194,7 @@ export async function mediaEffects(program: MediaProgram, host: MediaHost, histo
     }
   }
   const resolve: MediaResolver = async (source, maxBytes) => {
-    if ("disk_path" in source) throw new Error("Workspace disk unavailable. Use a ready file_id.");
+    if ("disk_path" in source) throw new MediaProblem({ kind: "disk_path" });
     return broker(host, "/grep/fal/upload", Math.min(INPUT_BYTES, maxBytes), { source });
   };
   const assets = mediaAssets({
@@ -223,8 +254,7 @@ export async function mediaEffects(program: MediaProgram, host: MediaHost, histo
             settle: (...args) => host.paid.settle(...args) }, ...(prior ? { prior } : {}),
           persist: (job) => host.persist({ type: "job", job }),
           input: async () => {
-            const details = await exact(host, model);
-            const staged = await assets.stage(input, details.input_schema);
+            const staged = await assets.stage(input, await runSchema(host, model));
             await admit();
             return staged;
           },

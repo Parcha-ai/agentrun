@@ -10,6 +10,7 @@ import { routeOf } from "./model-route.js";
 import type { Channel } from "./run-channel.js";
 import { remoteSaveSlots } from "./save-slots.js";
 import { runEnv } from "./run-env.js";
+import { harnessLogTo } from "../harness-log-sink.js";
 import { heldHands, type ComputerHold, type HoldAsk, type HoldEvent, type HoldState } from "../workspace/computer-hold.js";
 import type { ClaimComputer } from "../workspace/computer-for-claim.js";
 import type { AdapterSpecDeps, ClaimRead } from "./adapter-run-spec.js";
@@ -163,6 +164,9 @@ export function childDeps(init: ChildInit, store: Store, journal: Journal, held:
     };
     return await computerHere((await held.computer(ask)) as ClaimComputer);
   }) as unknown as AdapterSpecDeps["computerForClaim"];
+  // A harness's lines (its model proxy's) to the runner's log, as this process's own lines go: its stderr is collected
+  // by no log.
+  harnessLogTo((line) => channel.post("runner", "log", [line]));
   return {
     env: runEnv(process.env),
     data: init.data,

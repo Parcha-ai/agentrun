@@ -2,7 +2,7 @@
 // failed. scripts/ci-plan.mjs names the shards (`<pool>-<k>`, the pools in scripts/ci-shards.json) and assigns each suite's
 // files to them by time; every shard job plans every shard and fails unless they cover every test file once, so a new
 // package or test file is tested without editing this file. `node scripts/ci-shard.mjs --list` prints each shard's
-// commands.
+// commands. --matrix writes the test job's shard names and the any pool's plan to GITHUB_OUTPUT.
 //
 // A pull request's run sets CI_AFFECTED_BASE to a commit (ci.yml: HEAD^1, the merge commit's first parent). A pool
 // scripts/ci-shards.json marks `"affected": true` then runs only the tests the changes since it reach, shared out by time
@@ -20,9 +20,11 @@
 //   started, those after it are not run, and an ::error:: line names each. This catches a suite whose tests all end but
 //   whose process stays alive. The slowest shard takes 5 min; the steps before this one, up to 3.
 import { spawnArgv } from './npm-command.mjs';
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
+import { appendFileSync } from 'node:fs';
 import { constants } from 'node:os';
-import { commandsOf, readConfig, testShards, timingDrift } from './ci-plan.mjs';
+import { commandsOf, readConfig, testMatrix, testShards, timingDrift } from './ci-plan.mjs';
 
 const limit = (name, fallback) => {
   const value = process.env[name] ?? String(fallback);
@@ -36,19 +38,38 @@ const root = process.cwd();
 const [wanted] = process.argv.slice(2);
 let config, timings;
 try { ({ config, timings } = readConfig(root)); } catch (error) { console.error(`ci-shard: ${error.message}`); process.exit(1); }
-const base = process.env.CI_AFFECTED_BASE || undefined;
+const matrix = wanted === '--matrix';
+const expected = process.env.CI_ANY_PLAN;
+const base = expected === 'full' ? undefined : process.env.CI_AFFECTED_BASE || undefined;
 let affected;
 // Only a shard of an affected pool reads the changes (--list shows every shard): another runs every test of its own.
-if (base && (wanted === '--list' || config.pools?.[String(wanted).replace(/-\d+$/, '')]?.affected === true)) {
-  // Every shard job works the selection out on its own. One that fell back to every test would run its share of a
-  // different plan, and could leave unrun a test the others' plan gave it, so a failure here fails the shard.
+if (base && (matrix || wanted === '--list' || config.pools?.[String(wanted).replace(/-\d+$/, '')]?.affected === true)) {
+  // Only the plan job can fall back for every worker at once.
   try { affected = (await import('./ci-affected.mjs')).affectedSince(root, base); } catch (error) {
-    console.error(`ci-shard: the tests the changes since ${base} reach cannot be worked out: ${error.message}`);
-    process.exit(1);
+    const why = `the tests the changes since ${base} reach cannot be worked out: ${error.message}`;
+    if (!matrix) { console.error(`ci-shard: ${why}`); process.exit(1); }
+    affected = { full: why };
   }
 }
 let shards;
 try { shards = testShards(root, { config, timings, affected: affected?.full ? undefined : affected }); } catch (error) { console.error(`ci-shard: ${error.message}`); process.exit(1); }
+// A worker that reads a different diff (even one giving the same count) could silently miss another worker's
+// tests. Compare the ordered assignments, including shard boundaries, before starting any command.
+const any = Object.values(shards).filter((shard) => shard.pool === 'any');
+const fingerprint = any[0]?.affected
+  ? createHash('sha256').update(JSON.stringify(any.map((shard) => shard.units.map((unit) => unit.id)))).digest('hex')
+  : 'full';
+if (matrix) {
+  if (affected?.full) console.log(`ci-shard: every test runs: ${affected.full}`);
+  const output = `test_shards=${JSON.stringify(testMatrix(shards))}\nany_plan=${fingerprint}\n`;
+  if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, output);
+  process.stdout.write(output);
+  process.exit(0);
+}
+if (shards[wanted]?.pool === 'any' && expected !== undefined && expected !== fingerprint) {
+  console.error(`ci-shard: ${wanted} disagrees with the plan job's test assignments`);
+  process.exit(1);
+}
 const commands = (shard) => commandsOf(shard.suites, shard.units, { timeoutMs: TEST_TIMEOUT_MS }).map(({ command }) => command);
 // A command as the log shows it, one a shell runs as it is.
 const shown = (command) => command.map((arg) => (arg === process.execPath ? 'node' : /\s/.test(arg) ? JSON.stringify(arg) : arg)).join(' ');
@@ -58,7 +79,7 @@ if (wanted === '--list') {
   process.exit(0);
 }
 const shard = shards[wanted];
-if (!shard) { console.error(`usage: node scripts/ci-shard.mjs <${Object.keys(shards).join('|')}> | --list`); process.exit(2); }
+if (!shard) { console.error(`usage: node scripts/ci-shard.mjs <${Object.keys(shards).join('|')}> | --list | --matrix`); process.exit(2); }
 if (affected?.full) console.log(`ci-shard: every test runs: ${affected.full}`);
 else if (shard.affected) {
   const count = (n, one, many) => `${n} ${n === 1 ? one : many}`;

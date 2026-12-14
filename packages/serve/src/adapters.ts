@@ -4,6 +4,7 @@
 // Claude Agent SDK and codex's Codex are installed on first use into the data's harnesses directory and loaded from there
 // alone (harness-install.ts); opencode's pinned CLI that is missing says so with the one line that installs it: an npm
 // install beside serve, or, when serve runs from npx, the npx line that runs it with the missing package.
+import { writeHarnessLine } from "./harness-log-sink.js";
 import { accessSync, chmodSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 import { tmpdir } from "node:os";
@@ -225,17 +226,16 @@ export const OPENCODE_STANDIN_ENV = "AGENTRUN_SERVE_OPENCODE_STANDIN";
  *  its adapter then loads nothing installed, so a run of it needs no first-use install. */
 export const standsIn = (id: string, env: NodeJS.ProcessEnv): boolean => (id === codexFacts.id && Boolean(env[CODEX_STANDIN_ENV])) || (id === openCodeFacts.id && Boolean(env[OPENCODE_STANDIN_ENV]));
 
-/** The event of a harness's own lines in the run's log (its model proxy's refusals and failures): a failed run's message
- *  is never taken from one (runs.ts lastLogLine). */
+/** The event of a harness's own lines in its log (harnessLog): its model proxy's refusals, failures and stops' counts. */
 export const HARNESS_LOG_EVENT = "harness";
 
 /**
- * A harness's log, into the run's log: the run process's stderr, which serve opens on the run's process.log. One JSON
- * line per call (`{at, event, message, ...}`). A request's path loses its query string,
+ * A harness's log: one JSON line per call (`{at, event, message, ...}`), to its runner's log in a run's own process
+ * (harnessLogTo), else to this process's stderr. A request's path loses its query string,
  * and every value of the environment's key-shaped variables is cut out of the line, so a key a client sent in either
  * place, or one serve holds, never reaches the log.
  */
-export function harnessLog(harness: string, env: NodeJS.ProcessEnv, write: (line: string) => void = (line) => void process.stderr.write(line)) {
+export function harnessLog(harness: string, env: NodeJS.ProcessEnv, write: (line: string) => void = writeHarnessLine) {
   // Every own name, enumerable or not: an environment object may hold a key it does not list.
   const secrets = Object.getOwnPropertyNames(env)
     .map((name) => [name, env[name]] as const)

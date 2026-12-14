@@ -1546,6 +1546,13 @@ export interface Runs {
    *  again never opens the run twice. Its
    *  `conversation` no longer reaching the run is ConversationMoved, nothing written (MessageFiring). */
   reopen(runId: string, command: { kind: string; body?: unknown }, options?: LaunchSealedWrite & { readonly endedAt?: number; readonly firing?: MessageFiring }): Promise<Command>;
+  /** A cancel of a run a person stopped that still stands (an agentic run, not imported, not purged, its row stopped with
+   *  outcome 'stopped': it reads input_required and idle, and a message continues it). Its row is already final, so no
+   *  cancel command can be written for it (RunFinal); instead its outcome becomes 'cancelled' (summary 'cancelled', as a
+   *  cancel that wins a stop's end writes it, run-patch.ts refuseLeftovers) and its end time this write's, and it reads
+   *  cancelled from then on and takes no message. Its cost and journal stay the stop's. True when this call ended it;
+   *  false for any other run, nothing written. */
+  cancelStopped(runId: string): Promise<boolean>;
   /** Wakes a parked run: its wake_at set to now on the deadlines' clock, so a runner claims it at its next poll (the
    *  claimable rule's wake branch) and its loop reads what it waits on again. True when the run was parked; a run in any
    *  other state (or none) is left as it is, false. Its claim, if one holds it while it parks, is let go as before: the
@@ -1566,6 +1573,10 @@ export interface Runs {
    *  and fenced by), never a reader's; undefined when no claim holds it (none, released, or run out) or there is no
    *  such run. */
   heldAt(runId: string): Promise<number | undefined>;
+  /** Admit a short Codex bridge operation under the run's lock. Wait for start/write acknowledgements,
+   *  never for provisioning, command execution or a long poll. No retries, even on an uncertain commit.
+   *  A lost connection or deadline can release the lock without undoing a request already sent. */
+  withBridgeClaim<T>(claim: Claim, operation: () => Promise<T>): Promise<T>;
   /** The claims `runner` holds now (its name on the run's row, its lease not run out on the store's clock), each with the
    *  epoch it holds at: what a runner reads back when a claim or release commit was answered Unanswered, to learn
    *  whether it landed. `from` is "running" (the claim's own `from` is not kept). */

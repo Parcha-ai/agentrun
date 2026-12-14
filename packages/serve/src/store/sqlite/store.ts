@@ -59,7 +59,7 @@ import { upgradeLearningChecks } from "./learning-upgrade.js";
 import { Connection, DEFAULT_BUSY_TIMEOUT_MS, type SqliteExecutor, type SqliteValue, type Statement, type StoreConnection, type Tx } from "./connection.js";
 import { computerLeaseWriter, type LeaseStore } from "../computer-leases.js";
 import { createRunIn } from "../run-create.js";
-import { activeRun, costAgentic, costPersonStop, liveRun, NOT_A_LEARNING_RUN, NOT_A_SHADOW_RUN } from "../run-life-sql.js";
+import { activeRun, costAgentic, costPersonStop, idleStoppedTurn, liveRun, NOT_A_LEARNING_RUN, NOT_A_SHADOW_RUN } from "../run-life-sql.js";
 import { applyRunPatch, BY_HAND_BEFORE, EXACT_COST_USD, ledgerPasses, recordLedger, refuseLeftovers, REOPEN_SET, reopenableWhere, RUN_COLUMNS, runOf, SIGN_IN_HANDED_LOCK, type RunRecord } from "./run-patch.js";
 import { readableJson,readLaunch, readLearningStarts, readSeededBefore, readUsageMetadata, writeLaunch, writeLaunchLearning, writeRecensus, writeLaunchSealed } from "./run-launch.js";
 import { canonical } from "../agent-body.js";
@@ -2326,6 +2326,23 @@ class SqliteStore implements Store, LeaseStore {
         wakeCommands(this.where, { runId, what: "written" });
         return command;
       },
+      cancelStopped: async (runId) => {
+        return await db.transaction(async (tx) => {
+          // One conditional write: a message reopening the run (reopen) or another cancel that commits first leaves no row
+          // that matches, and this writes nothing.
+          // Its end is the cancel's, at this commit's time, as a message's reopen clears the stop's and the next end writes
+          // its own: the stop was a wait, not the end. The end's time is its notice's marker too (run.ended), so a stop
+          // cancelled long after it is still told.
+          const ended = await tx.runCounted(`UPDATE runs SET outcome = 'cancelled', summary = 'cancelled', ended_at = ? WHERE id = ? AND ${idleStoppedTurn}`, now(), runId);
+          if (ended === 0) return false;
+          // The run-change feed (runs_changed) records a move of the state or the runner, and the state stays stopped: the
+          // change is written here, so the follower reads the run again and tells its end (run.ended) as any cancel's.
+          // On Postgres under the lock that trigger takes, so the feed's seq still follows commit order.
+          if (d.name === "postgres") await tx.run("SELECT pg_advisory_xact_lock(hashtext(current_schema() || '.run_changes'))");
+          await tx.run("INSERT INTO run_changes (run_id, state, ended_at, epoch, runner) SELECT id, state, ended_at, epoch, runner FROM runs WHERE id = ?", runId);
+          return true;
+        });
+      },
       wake: async (runId) => {
         // On the deadlines' clock (the database's on Postgres), as the claimable rule reads wake_at.
         const n = clock();
@@ -2371,6 +2388,22 @@ class SqliteStore implements Store, LeaseStore {
         const row = await db.get<{ epoch: number | string }>(`SELECT epoch FROM runs WHERE id = ? AND runner IS NOT NULL AND claimed_until >= ${n.sql}`, runId, ...n.params);
         return row === undefined ? undefined : Number(row.epoch);
       },
+      withBridgeClaim: (claim, operation) => db.transaction(async (tx) => {
+        // As in underClaim, lock before reading the deadline. Release, termination and takeover
+        // require the conflicting update lock. SQLite's BEGIN IMMEDIATE holds every writer, so
+        // bound the whole wait well below the lease renewal deadline, including time in the queue.
+        await tx.run(`SELECT 1 FROM runs WHERE id = ?${d.shareLock}`, claim.runId);
+        const check = async () => {
+          const fence = claimFence(claim, clock());
+          const held = await tx.get(`SELECT 1 FROM runs WHERE ${fence.where} AND runner = ? AND state = 'running'`, ...fence.params, claim.runner);
+          if (!held) throw new Fenced(claim.runId, claim.epoch);
+        };
+        await check();
+        const result = await operation();
+        // The lock excludes reassignment but time still passes while awaiting the computer.
+        await check();
+        return result;
+      }, { deadlineMs: 3_000, fromCall: true }),
       claimsOf: async (runner) => {
         const n = clock();
         const rows = await db.all<{ id: string; epoch: number | string; claimed_until: number | string; started_at: number | string }>(`SELECT id, epoch, claimed_until, started_at FROM runs WHERE runner = ? AND claimed_until >= ${n.sql}`, runner, ...n.params);
