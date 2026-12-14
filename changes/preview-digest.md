@@ -2,4 +2,4 @@
 packages: @parcha/agentrun-serve
 kind: fix
 ---
-Reading a live run no longer hashes an entire tool result to reuse a short redacted preview.
+Reading a large tool result gives pending requests a turn before parsing and avoids hashing the entire result for a short preview.
