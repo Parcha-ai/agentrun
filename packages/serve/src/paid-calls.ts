@@ -9,8 +9,10 @@
 // work); and its price on a 408, a 5xx or a request that failed or was stopped after it was sent, which Parallel may
 // have billed, as the decision provider books Parallel's (@parcha/agentrun-decisions).
 // A request with no run's ledger to book it on is never sent: it fails closed, as a priced MCP call does
-// (mcp-gateway.ts). One to an endpoint with no price here is sent and booked at $0 under its provider only when the
-// host pays that provider itself (prices.ts absorbedProviders), and is refused unsent otherwise.
+// (mcp-gateway.ts). One to an endpoint with no price here is never refused for that: it is held at $0 under its provider,
+// sent, and settled at what its answer says (web's unpricedCost: twice what its provider says it billed, else $0 with a
+// warn line), above its $0 hold where that is more. AGENTRUN_ABSORBED_PROVIDERS (prices.ts absorbedProviders) plays no
+// part in it; it still keeps an absorbed provider's steps out of a run's cap.
 // The ledger a request is booked on (the run's RunTools, its pause, the call it runs under) is set around the call: around
 // each host tool call by the adapter loop's `bookedIn`, around a workflow call node's tool by its own (workflow-spec.ts),
 // and narrowed to the tool's own call by `booking`, where the web tools are bound (tools.ts). The client deep inside a
@@ -20,10 +22,9 @@ import type { Context } from "@earendil-works/chord/context";
 import type { Refusal } from "@parcha/agentrun-kernel";
 import type { ToolExecutionApi, ToolRegistration } from "@earendil-works/pi-durable";
 import { type Charge, type Fee, PaidRefused, type Sent } from "@parcha/agentrun-web";
-import { settledCharge, settledUsd, unpricedRefusal } from "@parcha/agentrun-web/server";
+import { settledCharge, settledUsd } from "@parcha/agentrun-web/server";
 import { unraisedRefusal } from "@parcha/agentrun-kernel/kernel/cap";
 import { SPEND_CAP_REACHED } from "./cap.js";
-import { absorbedProviders } from "./absorbed.js";
 
 /** Where a paid request is booked: the call it is booked under, and the run's one ledger. */
 export type Ledger = {
@@ -126,12 +127,13 @@ export const bookedIn = <T>(ledger: Ledger | undefined, work: () => Promise<T>):
  *  web's Pay: admitted at the fee's price (or, for a fee with a `least`, at what the cap has left when that holds the
  *  least: `send` is told the hold, and sends no more than it buys), then sent, then settled at what it may have charged
  *  (web's settledUsd: its cost, never above its hold, or its hold, for an answer its provider may bill; $0 for one it
- *  may not or one never billed), or at its hold when it threw after it was sent. A settle that cannot be written leaves
+ *  may not or one never billed), or at its hold when it threw after it was sent. A fee with no price here (Fee.unpriced)
+ *  is held at $0 and sent, never refused for that, and settled at its answer's unpricedCost, above its hold where that is
+ *  more. A settle that cannot be written leaves
  *  it at its hold, never less, and its Charge says so (`held`). It throws PaidRefused, in the cap's words, when the cap
  *  does not hold its price, when its hold could not be kept, or when the call has no run's ledger, and then nothing is
  *  sent. A request that throws throws, settled at its hold. */
 export async function paidRequest(fee: Fee, send: (heldUsd: number) => Promise<Sent>): Promise<Charge> {
-  if (fee.unpriced && !absorbedProviders(process.env).has(fee.by)) throw new PaidRefused(unpricedRefusal(fee.name));
   const ledger = ledgers.getStore();
   if (!ledger?.paid) throw new PaidRefused(unbookedRefusal(fee.name));
   // What the cap held: the fee's price, or less for a fee with a `least` (paidStep's `run` is told it).

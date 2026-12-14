@@ -4,7 +4,7 @@
 // answered 403 when asked for.
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { ApiError } from "./errors.js";
-import { INLINE_TYPES, typeOf } from "./file-types.js";
+import { attachment, INLINE_TYPES, typeOf } from "./file-types.js";
 import { type Entry, isWorkspaceError, type Workspace } from "./workspace/index.js";
 
 /** How many folders deep the list goes: a folder below it is not entered, and the list says it is not whole. */
@@ -322,7 +322,6 @@ export async function sendFile(req: IncomingMessage, res: ServerResponse, url: U
   });
   const type = typeOf(rel) ?? "application/octet-stream";
   const download = url.searchParams.get("download") === "1" || !INLINE_TYPES.has(type);
-  const name = rel.split("/").at(-1)!.replace(/[^\w.-]/g, "_");
   res.writeHead(range ? 206 : 200, {
     "content-type": type,
     "content-length": length,
@@ -331,7 +330,7 @@ export async function sendFile(req: IncomingMessage, res: ServerResponse, url: U
     "x-content-type-options": "nosniff",
     "cache-control": "no-store",
     ...(type.startsWith("text/html") ? { "content-security-policy": FILE_CSP } : {}),
-    ...(download ? { "content-disposition": `attachment; filename="${name}"` } : {}),
+    ...(download ? { "content-disposition": attachment(rel.split("/").at(-1)!) } : {}),
   });
   if (req.method === "HEAD") return void res.end();
   // The length said is the listing's: a file that changes while it is sent is cut there, or the answer ends short.

@@ -15,7 +15,7 @@ from agentrun_connector.adapters import discover
 from agentrun_connector.daemon import tick
 from agentrun_connector.harnesses import ALL_HARNESSES, HARNESS_NAMES, discover_extra_rows
 from agentrun_connector.queue import Queue
-from agentrun_connector.replies import execute_reply
+from agentrun_connector.replies import UNATTENDED_PINNED, execute_reply
 from agentrun_connector.session_details import read_page
 from agentrun_connector.session_labels import native_labels
 from agentrun_connector.setup_capture import capture_setup
@@ -1041,6 +1041,7 @@ class AllHarnessesE2ETest(TestCase):
         fake_bin = self.root / "fake-harness.sh"
         fake_bin.write_text(
             "#!/bin/sh\n"
+            "if [ \"$1\" = mcp ]; then echo '[]'; exit 0; fi\n"
             "args=\"$*\"\n"
             "printf '{\"type\":\"result\",\"result\":\"Replied ok: %s\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5},\"total_cost_usd\":0.001}\\n' \"$args\"\n"
         )
@@ -1048,7 +1049,9 @@ class AllHarnessesE2ETest(TestCase):
 
         for h in ALL_HARNESSES:
             with mock.patch.dict(os.environ, {f"AGENTRUN_HARNESS_BIN_{h.upper()}": str(fake_bin)}):
-                res = execute_reply(h, "Follow up question", native_id=f"{h}-sess-1", project_path=str(self.project))
+                # Remote turns on a harness with no read-only pin run only under the user's own settings.
+                res = execute_reply(h, "Follow up question", native_id=f"{h}-sess-1", project_path=str(self.project),
+                                    own_permissions=h not in UNATTENDED_PINNED)
             self.assertEqual(res["status"], "completed", f"{h} reply failed: {res}")
             self.assertIn("Replied ok:", res["reply_text"])
             self.assertIn(f"{h}-sess-1", res["reply_text"])
@@ -1098,6 +1101,7 @@ class AllHarnessesE2ETest(TestCase):
             "approved_selections": selections,
             "selections_revision": 1,
             "allow_remote_commands": True,
+            "remote_tools": "own-config",
             "observing": True,
             "ingestion_mode": "polling",
             "disconnected": False,
@@ -1487,6 +1491,7 @@ class AllHarnessesE2ETest(TestCase):
             "approved_selections": selections,
             "selections_revision": 1,
             "allow_remote_commands": True,
+            "remote_tools": "own-config",
             "observing": True,
             "ingestion_mode": "polling",
             "disconnected": False,
@@ -1567,6 +1572,7 @@ class AllHarnessesE2ETest(TestCase):
             res = execute_reply(
                 "pi",
                 "hello",
+                own_permissions=True,
                 native_id="pi-sess-1",
                 project_path=str(self.project),
                 timeout=30,
@@ -1591,6 +1597,7 @@ class AllHarnessesE2ETest(TestCase):
                 execute_reply(
                     "pi",
                     "hello",
+                    own_permissions=True,
                     native_id="pi-sess-1",
                     project_path=str(self.project),
                     timeout=30,
@@ -1626,6 +1633,7 @@ class AllHarnessesE2ETest(TestCase):
             "approved_selections": selections,
             "selections_revision": 1,
             "allow_remote_commands": True,
+            "remote_tools": "own-config",
             "observing": True,
             "ingestion_mode": "polling",
             "disconnected": False,
@@ -1680,11 +1688,11 @@ class AllHarnessesE2ETest(TestCase):
         # 1. Leading '-' in native_id is rejected across all harnesses.
         for h in ALL_HARNESSES:
             with self.assertRaises(ValueError):
-                _build_command(h, "/bin/true", "hello", native_id="--bad-flag")
+                _build_command(h, "/bin/true", "hello", native_id="--bad-flag", codex_mcp_servers=[])
 
         # 2. Prompt starting with '--dangerous-flag' is never passed as a bare CLI option.
         for h in ALL_HARNESSES:
-            argv, stdin_text = _build_command(h, "/bin/true", "--dangerous-flag", native_id="ok-id")
+            argv, stdin_text = _build_command(h, "/bin/true", "--dangerous-flag", native_id="ok-id", codex_mcp_servers=[])
             if stdin_text is not None:
                 self.assertEqual(stdin_text, "--dangerous-flag")
                 self.assertNotIn("--dangerous-flag", argv)
@@ -1707,7 +1715,7 @@ class AllHarnessesE2ETest(TestCase):
         )
         fail_bin.chmod(fail_bin.stat().st_mode | stat.S_IXUSR)
         with mock.patch.dict(os.environ, {"AGENTRUN_HARNESS_BIN_PI": str(fail_bin)}):
-            res = execute_reply("pi", "hi", native_id="pi-1", project_path=str(self.project), secrets=(secret_tok,))
+            res = execute_reply("pi", "hi", native_id="pi-1", project_path=str(self.project), secrets=(secret_tok,), own_permissions=True)
         self.assertEqual(res["status"], "failed")
         self.assertNotIn("redactboundary", res["error"])
         self.assertNotIn("sk-red", res["error"])
@@ -1723,7 +1731,7 @@ class AllHarnessesE2ETest(TestCase):
         )
         pi_bin.chmod(pi_bin.stat().st_mode | stat.S_IXUSR)
         with mock.patch.dict(os.environ, {"AGENTRUN_HARNESS_BIN_PI": str(pi_bin)}):
-            res = execute_reply("pi", "Say hi", native_id="pi-live-99", project_path=str(self.project))
+            res = execute_reply("pi", "Say hi", native_id="pi-live-99", project_path=str(self.project), own_permissions=True)
         self.assertEqual(res["status"], "completed")
         self.assertEqual(res["reply_text"], "Pi real JSON answer")
         self.assertEqual(res["model"], "anthropic/claude-sonnet-5-5")
@@ -1905,6 +1913,7 @@ class AllHarnessesE2ETest(TestCase):
             "approved_selections": selections,
             "selections_revision": 1,
             "allow_remote_commands": True,
+            "remote_tools": "own-config",
             "observing": True,
             "ingestion_mode": "polling",
             "disconnected": False,
@@ -1960,6 +1969,7 @@ class AllHarnessesE2ETest(TestCase):
             "approved_selections": [sel_a, sel_b],
             "selections_revision": 1,
             "allow_remote_commands": True,
+            "remote_tools": "own-config",
             "observing": True,
             "ingestion_mode": "polling",
             "disconnected": False,

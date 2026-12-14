@@ -4,10 +4,21 @@
 // trigger with no cap of its own needs the agent's.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { agent, answerFlow, flowAgent, follow, serve } from "./support.mjs";
+import { fileURLToPath } from "node:url";
+import { agent, answerFlow, flowAgent, follow, serve, withEnv } from "./support.mjs";
 import { fakeClock, firings, made, schedule } from "./trigger-support.mjs";
 
+const { runRevision } = await import("../dist/default-tools.js");
+const { readLaunchBody } = await import("../dist/run-launch.js");
+
 const fields = (answer) => answer.body.error.fields.map((f) => [f.field, f.reason]);
+// claude-agent and codex set up with dummy keys on a closed port, Codex's stand-in in place of its app server: a run
+// starts and is cancelled; no request leaves the test.
+const CODEX_STAND_IN = fileURLToPath(new URL("../../run-adapters-codex/test/fake-app-server.mjs", import.meta.url));
+const HARNESSES = { ANTHROPIC_API_KEY: "not-a-secret", ANTHROPIC_BASE_URL: "http://127.0.0.1:9", OPENAI_API_KEY: "not-a-secret", OPENAI_BASE_URL: "http://127.0.0.1:9", AGENTRUN_CODEX_STANDIN: "1", AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ command: process.execPath, args: [CODEX_STAND_IN] }) };
+// Codex's own search runs on gpt-5.5 (not on a model its catalog runs in code mode: codex-search-models.test.mjs).
+const onModel = (harness) => (harness === "codex" ? { model: "openai/gpt-5.5" } : {});
+const HARNESS_NAMES = [...Object.keys(HARNESSES), "FIRECRAWL_API_KEY", "PARALLEL_API_KEY", "OPENROUTER_API_KEY"];
 
 test("a definition's max_cost_usd is the agent's default cap: kept with its revision, read back, and used by a run started without one; a run's own wins", { timeout: 120_000 }, async (t) => {
   const { api } = await serve(t);
@@ -101,26 +112,48 @@ test("a trigger with no max_cost_usd of its own caps each run with the agent's d
   await follow(api, third.run_id, ["completed"]);
 });
 
-test("a definition whose default cap would keep every default run from running is refused at save, with the reason a run would get: claude-agent's or codex's own search, picked, under a cap", { timeout: 120_000 }, async (t) => {
-  const { api } = await serve(t);
+test("a named web_search that only a spend cap keeps out (claude-agent's or codex's own search, picked, or the server's native ceiling) saves, and each run under the cap starts without it, saying why in tools_left_out", { timeout: 120_000 }, async (t) => {
+  withEnv(t, HARNESSES, HARNESS_NAMES);
+  // No faux model: each run takes its harness's model, as a server with those keys does.
+  const { api, store } = await serve(t, { faux: undefined });
+  const leftOut = async (name, body = {}) => {
+    const started = await api("POST", `/agents/${name}/runs`, { input: { content: "Answer soon." }, ...body });
+    assert.equal(started.status, 202, `${name}: never refused for a tool only the cap keeps out: ${JSON.stringify(started.body)}`);
+    const { body: launch } = await store.runs.launch(started.body.run_id);
+    await api("POST", `/runs/${started.body.run_id}/cancel`, {});
+    return launch;
+  };
+  const searchOut = (launch) => (launch.tools_left_out ?? []).find((one) => one.tool === "web_search")?.why;
   for (const harness of ["claude-agent", "codex"]) {
-    const native = { harness, tools: ["web_search"], tool_settings: { web_search: { provider: "native" } } };
-    // Uncapped, its own search runs: saved.
+    const native = { harness, ...onModel(harness), tools: ["web_search"], tool_settings: { web_search: { provider: "native" } } };
+    // The agent's own native pick under its default cap: saved, no warning on web_search.
+    const capped = await api("POST", "/agents", agent(`capped-${harness}`, { ...native, max_cost_usd: 0.5 }));
+    assert.equal(capped.status, 201, `${harness}: ${JSON.stringify(capped.body)}`);
+    assert.ok(!(capped.body.warnings ?? []).some((w) => /web_search/.test(w.message ?? "")), `${harness}: ${JSON.stringify(capped.body.warnings)}`);
+    // Its run under that cap starts, without web_search, and the record says why: no priced search on this server.
+    const under = await leftOut(`capped-${harness}`);
+    assert.match(searchOut(under) ?? "", new RegExp(`^web_search is one of this agent's tools, and this run has none: no native search for ${harness} under a spend cap.*no priced search`), `${harness}: ${JSON.stringify(under.tools_left_out)}`);
+    // The run's tools, as its spec reads them (runRevision over the stored launch), are its definition's less web_search.
+    assert.deepEqual(runRevision({ body: { tools: ["web_search", "read"] } }, readLaunchBody(under)).body.tools, ["read"], `${harness}: not in the run's tools`);
+    // The same agent with no cap: its own search runs.
     const plain = await api("POST", "/agents", agent(`native-${harness}`, native));
     assert.equal(plain.status, 201, `${harness}: ${JSON.stringify(plain.body)}`);
-    // With a default cap, every run started without its own would be agent_not_runnable: refused, saying why.
-    const capped = await api("POST", "/agents", agent(`capped-${harness}`, { ...native, max_cost_usd: 0.5 }));
-    assert.deepEqual([capped.status, ...fields(capped)], [422, ["definition.tools[0]", "not_an_option"]], `${harness}: ${JSON.stringify(capped.body)}`);
-    assert.match(capped.body.error.fields[0].message, /under a spend cap/);
-    assert.match(capped.body.error.fields[0].fix, /max_cost_usd/);
-    // So is the edit that sets one, and an edit that picks it on an agent that keeps one (left out, it is kept).
+    const uncapped = await leftOut(`native-${harness}`);
+    assert.equal(searchOut(uncapped), undefined, `${harness}: uncapped, its own search runs`);
+    // The edit that sets a cap saves too.
     const { version: _, ...definition } = (await api("GET", `/agents/native-${harness}`)).body.definition;
-    const setting = await api("PUT", `/agents/native-${harness}/definition`, { definition: { ...definition, max_cost_usd: 0.5 } });
-    assert.deepEqual([setting.status, ...fields(setting)], [422, ["definition.tools[0]", "not_an_option"]], `${harness}: ${JSON.stringify(setting.body)}`);
-    assert.equal((await api("POST", "/agents", agent(`auto-${harness}`, { harness, tools: ["web_search"], max_cost_usd: 0.5 }))).status, 201, `${harness}: auto works under a cap`);
-    const { version: __, ...auto } = (await api("GET", `/agents/auto-${harness}`)).body.definition;
-    const picking = await api("PUT", `/agents/auto-${harness}/definition`, { definition: { ...auto, max_cost_usd: undefined, tool_settings: { web_search: { provider: "native" } } } });
-    assert.deepEqual([picking.status, ...fields(picking)], [422, ["definition.tools[0]", "not_an_option"]], `${harness}: ${JSON.stringify(picking.body)}`);
+    assert.equal((await api("PUT", `/agents/native-${harness}/definition`, { definition: { ...definition, max_cost_usd: 0.5 } })).status, 200, `${harness}: setting a cap`);
+    // A run's own cap leaves it out the same way.
+    assert.match(searchOut(await leftOut(`capped-${harness}`, { max_cost_usd: 1 })) ?? "", /under a spend cap/, `${harness}: a run's own cap`);
+  }
+  // The server's native, a ceiling: a capped run naming web_search on auto starts without it, whatever keys the server
+  // holds, and says the ceiling is why; uncapped, the native search runs.
+  assert.equal((await api("PUT", "/settings/tools", { web_search: { provider: "native" } })).status, 200);
+  for (const harness of ["claude-agent", "codex"]) {
+    assert.equal((await api("POST", "/agents", agent(`named-${harness}`, { harness, ...onModel(harness), tools: ["web_search"] }))).status, 201);
+    const ceiling = await leftOut(`named-${harness}`, { max_cost_usd: 0.5 });
+    assert.match(searchOut(ceiling) ?? "", /^web_search is one of this agent's tools, and this run has none: no native search for .* under a spend cap.*, and the server's setting, native, is a ceiling: no other search is used in its place/, `${harness}: ${JSON.stringify(ceiling.tools_left_out)}`);
+    assert.equal(searchOut(await leftOut(`named-${harness}`)), undefined, `${harness}: uncapped under the ceiling, the native search`);
   }
 });
 

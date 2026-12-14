@@ -16,6 +16,7 @@ import { RenderProvider } from "@parcha/agentrun-computer/render";
 import { openSqliteStore } from "../dist/store/index.js";
 import { SERVER_ID_KEY, serverIdOf } from "../dist/workspace/agent-computer.js";
 import { startJanitor, sweepServerComputers } from "../dist/workspace/computer-janitor.js";
+import { releaseBoundMs } from "../dist/runner/loop-contract.js";
 import { keptKeyOf, readKept } from "../dist/workspace/computer-kept.js";
 import { runEndComputers } from "../dist/workspace/run-end-computers.js";
 import { fauxLoops, until } from "./runner-support.mjs";
@@ -77,8 +78,11 @@ const hashOf = (run, server = SERVER, start = START) => runHashOf(run, server, S
 /** This server's runs: one ended (its computer left by a crashed runner); one held by a claim at epoch 3; one a crashed
  *  runner left parked under its name at epoch 2, its claim run out. `held` is what the store says of each claim now, by
  *  its own clock (runs.heldAt); the rows' claimedUntil, read on this process's clock, would say otherwise. */
+/** When run-mine ended: past its release's bound (releaseBoundMs, 35 s), so its release is over and the sweep may recover
+ *  its computers. */
+const ENDED = NOW - 10 * 60_000;
 const RUNS = {
-  "run-mine": { id: "run-mine", state: "ended", epoch: 1, endedAt: NOW, runner: null, claimedUntil: null, held: undefined, purgedAt: null, importedFrom: null, startedAt: START },
+  "run-mine": { id: "run-mine", state: "ended", epoch: 1, endedAt: ENDED, runner: null, claimedUntil: null, held: undefined, purgedAt: null, importedFrom: null, startedAt: START },
   "run-live": { id: "run-live", state: "running", epoch: 3, runner: "runner-b", claimedUntil: NOW - 60_000, held: 3, purgedAt: null, importedFrom: null, startedAt: START },
   "run-parked": { id: "run-parked", state: "parked", epoch: 2, runner: "runner-c", claimedUntil: NOW + 60_000, held: undefined, purgedAt: null, importedFrom: null, startedAt: START },
 };
@@ -414,7 +418,7 @@ test("scoped recovery wraps past the lifetime window and visits a newly ended ru
   const row = (id, startedAt, endedAt) => ({ ...RUNS["run-mine"], id, startedAt, endedAt });
   const older = Array.from({ length: 120 }, (_, i) => row(`old-${i}`, cutoff - i - 1, cutoff - i - 1));
   const boundary = row("on-boundary", cutoff, cutoff);
-  const rows = [row("recent", NOW - 1, NOW - 1), boundary, ...older];
+  const rows = [row("recent", ENDED, ENDED), boundary, ...older];
   const db = store();
   db.runs.get = async (id) => rows.find((run) => run.id === id);
   db.runs.list = async ({ state, before, limit }) => rows.filter((run) => run.state === state && (!before || run.startedAt < before.startedAt)).slice(0, limit);
@@ -428,8 +432,8 @@ test("scoped recovery wraps past the lifetime window and visits a newly ended ru
   const cursor = { state: 0, before: {} };
   await sweepServerComputers(deps, undefined, cursor);
   assert.deepEqual(visits, ["recent", "on-boundary"]);
-  rows.unshift(row("fresh", NOW, NOW));
-  account.computers.push({ name: "fresh-session", labels: stamped("fresh", 1, HERE, NOW) });
+  rows.unshift(row("fresh", ENDED + 1, ENDED + 1));
+  account.computers.push({ name: "fresh-session", labels: stamped("fresh", 1, HERE, ENDED + 1) });
   for (let pass = 0; pass < 3 && account.released.length === 0; pass++) await sweepServerComputers(deps, undefined, cursor);
   assert.deepEqual(account.released, [["fresh-session", "delete"]], "the fresh session is found within three passes");
   assert.deepEqual(visits.filter((id) => id.startsWith("old-")), [], "no old run reaches the vendor");
@@ -507,7 +511,7 @@ test("a Kernel sweep uses at most four list pages, one release and seven confirm
   const second = { ...first, id: "run-second", startedAt: 1 };
   const db = store({ [first.id]: first, [second.id]: second });
   db.runs.list = async ({ state }) => state === "ended" ? [first, second] : [];
-  const [result] = await sweepServerComputers({ store: { ...db, settings: settingsFor(HERE) }, computers: computers([{ made }], { KERNEL_KEY: "fake" }) });
+  const [result] = await sweepServerComputers({ store: { ...db, settings: settingsFor(HERE) }, computers: computers([{ made }], { KERNEL_KEY: "fake" }), now: () => NOW });
   assert.deepEqual(calls, [
     ["GET", first.id, "0"], ["GET", first.id, "100"], ["GET", second.id, "0"], ["GET", second.id, "100"],
     ["DELETE", "/browsers/run-mine"], ...Array.from({ length: 7 }, () => ["GET", "/browsers/run-mine"]),
@@ -550,7 +554,7 @@ test("a Browserbase sweep uses at most four status reads, one release and seven 
   const second = { ...first, id: "run-second", startedAt: 1 };
   const db = store({ [first.id]: first, [second.id]: second });
   db.runs.list = async ({ state }) => state === "ended" ? [first, second] : [];
-  const [result] = await sweepServerComputers({ store: { ...db, settings: settingsFor(HERE) }, computers: computers([{ made }], { BROWSERBASE_KEY: "fake" }) });
+  const [result] = await sweepServerComputers({ store: { ...db, settings: settingsFor(HERE) }, computers: computers([{ made }], { BROWSERBASE_KEY: "fake" }), now: () => NOW });
   assert.deepEqual(calls, [
     ["GET", first.id, "PENDING"], ["GET", first.id, "RUNNING"], ["GET", second.id, "PENDING"], ["GET", second.id, "RUNNING"],
     ["POST", "/v1/sessions/run-mine"], ...Array.from({ length: 7 }, () => ["GET", "/v1/sessions/run-mine"]),
@@ -1150,4 +1154,36 @@ test("Tensorlake: a sandbox another process made whose labels can't be read (sus
   const status = ({ id }) => rest.sandboxes.get(id).sandbox.status;
   assert.deepEqual(sweptAway.map(status), ["terminated", "terminated", "terminated"]);
   assert.deepEqual(left.map(status), left.map(() => "suspended"), "before its deadline, held, another server's, no run hash, or a hash that doesn't parse: left");
+});
+
+// A run's end is written before its release lets its computers go: the release then makes a synced folder's final sync
+// and deletes the computer. A terminal run that ended within the release's bound may still be in that release, so the
+// vendor sweep leaves its computer; once the bound has passed, the sweep recovers it as before.
+for (const listing of ["bulk", "scoped"]) test(`the ${listing} vendor sweep leaves a terminal run's computer while its release may still be under way`, async () => {
+  const ended = NOW - 1_000;
+  const run = { ...RUNS["run-mine"], endedAt: ended };
+  const account = provider("daytona", [{ name: "releasing", labels: stamped("run-mine", 1, HERE) }], { lifetime: "vendor", listing });
+  if (listing === "scoped") account.made.listForRecovery = account.made.list;
+  const db = store({ "run-mine": run });
+  db.runs.list = async ({ state } = {}) => (state && state !== run.state ? [] : [run]);
+  const at = { now: NOW };
+  const deps = { store: { ...db, settings: settingsFor(HERE) }, computers: computers([account], { DAYTONA_KEY: "k" }), now: () => at.now };
+  await sweepServerComputers(deps, undefined, { state: 0, before: {} });
+  assert.deepEqual(account.released, [], "a run that ended a second ago may still be syncing its folder: its computer is left");
+  at.now = ended + releaseBoundMs() + 1;
+  await sweepServerComputers(deps, undefined, { state: 0, before: {} });
+  assert.deepEqual(account.released, [["releasing", "delete"]], "past the release's bound the sweep recovers it");
+});
+
+// A terminal run with no end time has no release the grace could wait for: its computer is recovered as any terminal
+// run's, on either listing, never left for good.
+for (const listing of ["bulk", "scoped"]) test(`the ${listing} vendor sweep recovers a terminal run's computer when the run has no end time`, async () => {
+  const run = { ...RUNS["run-mine"], endedAt: null };
+  const account = provider("daytona", [{ name: "unended", labels: stamped("run-mine", 1, HERE) }], { lifetime: "vendor", listing });
+  if (listing === "scoped") account.made.listForRecovery = account.made.list;
+  const db = store({ "run-mine": run });
+  db.runs.list = async ({ state } = {}) => (state && state !== run.state ? [] : [run]);
+  const deps = { store: { ...db, settings: settingsFor(HERE) }, computers: computers([account], { DAYTONA_KEY: "k" }), now: () => NOW };
+  await sweepServerComputers(deps, undefined, { state: 0, before: {} });
+  assert.deepEqual(account.released, [["unended", "delete"]], "recovered: no end time is no release under way");
 });

@@ -254,3 +254,22 @@ test("shadow cuts a held path from the page guard log", async () => {
   assert.match(line, /host=public\.example/);
   assert.match(line, /action=would_withhold/);
 });
+
+for (const mode of ["shadow", "warn", "gate"]) {
+  test(`browser run in ${mode} sends a result to the operator judge only in gate mode`, async () => {
+    const web = webOf(run(mode === "shadow" ? {} : { AGENTRUN_PAGE_GUARD: mode }));
+    const { answer, reads, events, usage } = await logged(() => web.guardRead({ url, form: "run", text: "Plain notes." }));
+    if (mode === "gate") {
+      assert.equal(answer.withheld, notice);
+      assert.equal(usage.length, 1);
+      assert.equal(events.length, 1);
+      assert.equal(reads.length, 0);
+    } else {
+      assert.equal(usage.length, 0);
+      assert.equal(events.length, 0);
+      assert.equal(reads.length, 1);
+      for (const field of ["form=run", "delivered_chars=12", "count=1"]) assert.ok(reads[0].includes(field), field);
+      assert.doesNotMatch(reads[0], /Plain notes|public\.example/);
+    }
+  });
+}

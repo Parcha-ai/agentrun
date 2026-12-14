@@ -593,6 +593,7 @@ def process_commands(state, queue, epoch, stopping=None):
                     secrets=secrets,
                     stopping=stopping,
                     on_tick=renew_lease,
+                    own_permissions=state.data.get("remote_tools") == "own-config",
                 )
             finally:
                 active_ids.discard(cmd_id)

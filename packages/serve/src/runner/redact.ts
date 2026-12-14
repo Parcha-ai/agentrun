@@ -406,6 +406,8 @@ export interface HeldRedact extends Redact {
   /** Forget what run `runId` carried, once the runner lets its claim go: a later run's writes are never cut of it. The
    *  values stay held (`hold`). */
   dropCarried(runId: string): void;
+  /** How many values it holds (`hold`): a count, never a value, for the runner's stall line (runner/main.ts). */
+  heldCount(): number;
   /** What this redactor is made of, for a cut made in a worker (run-cut-pool.ts) that makes the same redactor again from
    *  them: its base's values (undefined when the base does not know them) and the values held since. Raw secrets, as
    *  heldValues: a function's answer, never a field, and the function is not enumerable. */
@@ -462,6 +464,7 @@ export function heldRedactor(base: Redact): HeldRedact {
     return run.cut;
   };
   cut.dropCarried = (runId) => void carried.delete(runId);
+  cut.heldCount = () => held.size;
   // Its values are the base's and every one held since; a base that does not know its own leaves them unknown.
   const known = base.heldValues;
   if (known) withHeldValues(cut, () => [...new Set([...known(), ...held])]);

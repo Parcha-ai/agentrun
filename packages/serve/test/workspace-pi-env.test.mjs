@@ -227,3 +227,26 @@ test("a file rewritten while it is read is read again fresh: the retry's stat an
   assert.match(read.text, /X/);
   assert.doesNotMatch(read.text, /three/);
 });
+
+test("read of a folder answers what is in it: the run's tools have no listing tool, and bash may be off", async () => {
+  const root = scratch();
+  seed(root);
+  mkdirSync(join(root, "empty"));
+  const tools = onWorkspace(root);
+  const top = await call(tools, "read", { path: "." });
+  assert.equal(top.isError, true, "still a refusal: read opens files");
+  assert.match(top.text, /^EISDIR: illegal operation on a directory, read '[^']*'\. It is a folder; read opens a file in it by its path\. Its 5 entries:\n/);
+  assert.deepEqual(top.text.split("\n").slice(1), ["a.txt", "big.txt", "empty/", "img.png", "sub/"]);
+  const sub = await call(tools, "read", { path: "sub" });
+  assert.deepEqual(sub.text.split("\n").slice(1), ["b.md"]);
+  assert.match((await call(tools, "read", { path: "empty" })).text, /\. It is a folder, and it is empty\.$/);
+});
+
+test("read of a folder lists at most FOLDER_ENTRIES names, and says how many more", async () => {
+  const root = scratch();
+  for (let i = 0; i < 205; i++) writeFileSync(join(root, `f${String(i).padStart(3, "0")}.txt`), "x");
+  const lines = (await call(onWorkspace(root), "read", { path: "." })).text.split("\n");
+  assert.match(lines[0], /Its 205 entries:$/);
+  assert.equal(lines.length, 1 + 200 + 1);
+  assert.equal(lines.at(-1), "…and 5 more");
+});

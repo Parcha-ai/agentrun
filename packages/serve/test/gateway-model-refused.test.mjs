@@ -7,6 +7,8 @@ import { createServer } from "node:http";
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
+import { scratchHold } from "../dist/store/scratch-hold.js";
+import { scratchFolder } from "../dist/workspace/paths.js";
 import { stranger } from "./fixtures/stranger.mjs";
 import { agent, follow, serve, serverLog, withEnv } from "./support.mjs";
 
@@ -15,14 +17,16 @@ const USER_ID = "user_fake0000";
 
 /** A gateway that refuses every model request as OpenRouter refuses a model it does not serve. */
 async function refusingGateway(t) {
-  const asked = [];
+  const asked = Promise.withResolvers();
+  const reply = Promise.withResolvers();
   const server = createServer((req, res) => {
     if (stranger(req, res)) return;
     const chunks = [];
     req.on("data", (chunk) => chunks.push(chunk));
-    req.on("end", () => {
+    req.on("end", async () => {
       const model = JSON.parse(Buffer.concat(chunks).toString("utf8") || "null")?.model;
-      asked.push(model);
+      asked.resolve();
+      await reply.promise;
       res.writeHead(400, { "content-type": "application/json" });
       res.end(JSON.stringify({ error: { message: `${model} is not a valid model ID`, code: 400 }, user_id: USER_ID }));
     });
@@ -30,14 +34,14 @@ async function refusingGateway(t) {
   server.on("connection", (socket) => t.after(() => socket.destroy()));
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() => new Promise((resolve) => server.close(resolve)));
-  return { url: `http://127.0.0.1:${server.address().port}/v1`, asked };
+  return { url: `http://127.0.0.1:${server.address().port}/v1`, asked: asked.promise, refuse: reply.resolve };
 }
 
 /** Every byte under `dir`, each file read as text. */
 async function everyFile(dir) {
   const out = [];
   for (const entry of await readdir(dir, { withFileTypes: true, recursive: true })) {
-    if (entry.isFile()) out.push(await readFile(join(entry.parentPath ?? entry.path, entry.name), "latin1").catch(() => ""));
+    if (entry.isFile()) out.push(await readFile(join(entry.parentPath ?? entry.path, entry.name), "latin1"));
   }
   return out.join("\n");
 }
@@ -46,13 +50,23 @@ test("a run whose model the gateway refuses fails in serve's words naming the mo
   const gw = await refusingGateway(t);
   withEnv(t, { AGENT_MODEL_BASE_URL: gw.url, AGENT_MODEL_API_KEY: "fake-test-key", AGENT_MODEL: SERVED, AGENT_MODEL_PRICE: "1,2" });
   const log = serverLog(t);
-  const { api, data } = await serve(t, { faux: undefined });
+  const ended = Promise.withResolvers();
+  const { api, data } = await serve(t, { faux: undefined, onEvent(event) {
+    if (event.type === "ended") ended.resolve(event);
+  } });
   const model = "agent-model/gpt-6.1-sol";
   assert.equal((await api("POST", "/agents", agent("sol", { model }))).status, 201);
   const started = await api("POST", "/agents/sol/runs", { input: { content: "What is six times seven?" } });
   assert.equal(started.status, 202, JSON.stringify(started.body));
-  const rows = await follow(api, started.body.run_id, ["completed", "failed"]);
-  assert.ok(gw.asked.length > 0, "the gateway was asked");
+  // The gateway request means the harness has opened its scratch. Hold it through the
+  // refusal so the runner cannot sweep it between listing the files and reading them.
+  const runId = started.body.run_id;
+  await gw.asked;
+  const { rows, scratch } = await scratchHold(data, runId)(async () => {
+    gw.refuse();
+    const rows = await follow(api, runId, ["completed", "failed"]);
+    return { rows, scratch: await everyFile(scratchFolder(data, "sol", runId)) };
+  });
 
   const { status, error } = (await api("GET", `/runs/${started.body.run_id}`)).body;
   assert.equal(status, "failed");
@@ -62,7 +76,12 @@ test("a run whose model the gateway refuses fails in serve's words naming the mo
   const timeline = JSON.stringify(rows);
   assert.match(timeline, /does not serve \S*gpt-6\.1-sol/, "the timeline's error row says it in the same words");
   assert.ok(!timeline.includes("agentrun_proxy") && !timeline.includes("model_refused"), `the timeline reads the words alone, not the proxy's answer around them: ${timeline.slice(0, 2000)}`);
-  for (const [where, text] of [["the run's error", JSON.stringify(error)], ["its timeline", timeline], ["the store and its files", await everyFile(data)], ["the server's log", log.text()]]) {
+  // The timeline can show the failure while the runner is still moving and removing scratch.
+  // Its end event follows release. Keep the server open so the scan includes the live store.
+  const event = await ended.promise;
+  assert.equal(event.runId, started.body.run_id);
+  assert.equal(event.status, "failed");
+  for (const [where, text] of [["the run's error", JSON.stringify(error)], ["its timeline", timeline], ["the harness scratch", scratch], ["the store and its files", await everyFile(data)], ["the server's log", log.text()]]) {
     assert.ok(!text.includes(USER_ID), `${where} carries no gateway user id`);
     assert.ok(!text.includes("is not a valid model ID"), `${where} carries none of the gateway's words`);
   }
