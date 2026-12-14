@@ -144,6 +144,34 @@ test("the command writes every job's output, and runs every job when the diff ca
   assert.equal(run(['--event', 'pull_request']).status, 2, 'no base and no paths is a usage error');
 });
 
+for (const [name, wording, expected] of [
+  ['obsolete address', 'AGENTRUN_URL', /packages\/serve\/src\/suggestions\.ts:\d+/],
+  ['unknown Settings label', 'Settings \u2192 Missing tab', /Settings \u2192 Missing tab/],
+]) {
+  test(`the command rejects an ${name} without publishing job outputs`, (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'ci-wording-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5 }));
+    const output = join(dir, 'output');
+    const path = 'packages/serve/src/suggestions.ts';
+    // Only the child sees the bad line. Other tests read the same checkout concurrently.
+    const inject = `
+      import fs from 'node:fs';
+      import { syncBuiltinESMExports } from 'node:module';
+      const read = fs.readFileSync;
+      fs.readFileSync = (file, ...args) => file === ${JSON.stringify(join(repo, path))}
+        ? read(file, ...args) + ${JSON.stringify('\n// ' + wording)}
+        : read(file, ...args);
+      syncBuiltinESMExports();
+    `;
+    const result = spawnSync(process.execPath, ['--import', `data:text/javascript,${encodeURIComponent(inject)}`, script, '--event', 'pull_request', path], {
+      cwd: repo, env: { ...process.env, GITHUB_OUTPUT: output }, encoding: 'utf8',
+    });
+    assert.equal(result.status, 2, result.stderr);
+    assert.match(result.stderr, expected);
+    assert.ok(!existsSync(output), 'no output may precede a failed wording check');
+  });
+}
+
 const bash = (script, env) => spawnSync('bash', ['-e', '-c', script], { env: { PATH: process.env.PATH, ...env }, encoding: 'utf8' }).status;
 
 test('ci.yml: each gated job waits for the changes job and starts on its own output; verify counts a skip only where the changes job said so', () => {
