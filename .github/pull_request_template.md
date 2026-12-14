@@ -18,7 +18,8 @@ For a new Postgres migration, follow the [migration policy](../docs/postgres-mig
 - [ ] Servers and runners from the previous published release and the build being replaced can read and write the upgraded store
 - [ ] The serve changelog fragment lists each numbered SQL file and its expand or contract step
 - [ ] For a contract, the reviewer checked the last use of each retired object against both rollback targets
-- [ ] No drop, rename, column type change, NOT NULL without a default, or rewrite of existing data
+- [ ] Each table or column drop or rename has a matching `-- contract: <object> unused since <release>` header
+- [ ] No blocking index build, volatile default, column type change, NOT NULL without a default, or rewrite of existing data
 - [ ] No `-- runners: breaking` header
 - [ ] Each new CHECK or foreign key on an existing table is named, added `NOT VALID` and registered in `VALIDATED_AT_OPEN`
 - [ ] The reviewer has confirmed the author's evidence that the previous release's writes already satisfy each new constraint
