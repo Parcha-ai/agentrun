@@ -13,8 +13,8 @@
 // A hold that outlasts the profile is said by the worker itself (`heldFd`, a runner's): the held thread can't write
 // the line, and a supervisor that kills a process whose loop stands still (its heartbeat stale) would kill it before the
 // hold ended and the line was said. The worker writes it to `heldFd` at once, with the hold's length so far and the last
-// snapshot taken before it (the steps the runs had open), and the thread says nothing more of that profile once its loop
-// comes back. A profile the held thread never answers (a long native call, a read of a mount that hangs: V8 starts its
+// snapshot taken before it (the steps the runs had open), and the thread, once its loop comes back, writes it to no
+// stream again: it only hands that same line to the log exporter (`shipped`), which a held thread can't reach either. A profile the held thread never answers (a long native call, a read of a mount that hangs: V8 starts its
 // profiler only between two steps of JavaScript) is said as `profile=unanswered` once STALL_UNANSWERED_MS has passed.
 //
 // A profile holds function names, files and line numbers, never a value. AGENTRUN_STALL_PROFILE=0 turns it off.
@@ -84,8 +84,19 @@ export function snapshotOf(shared: SharedArrayBuffer | undefined): Record<string
 export function heldLine(watch: Pick<StallProfileWatch, "event" | "fields" | "snapshot">, own: Record<string, string | number>, heldMs: number): string {
   const cut = Object.fromEntries(Object.entries(own).map(([name, value]) => [name, typeof value === "string" && value.length > HELD_PATH_MAX ? `${value.slice(0, HELD_PATH_MAX - 1)}…` : value]));
   const line = logLine(watch.event, { ...watch.fields, ...cut, still_held: 1, held_ms: Math.round(heldMs), ...snapshotOf(watch.snapshot), level: "warn" });
+  return bytesAtMost(line, HELD_LINE_MAX);
+}
+
+/** `line` when its UTF-8 is at most `max` bytes, else its head cut at a character with "… level=warn" after it, `max`
+ *  bytes at most: a function, file or runner name need not be ASCII. */
+export function bytesAtMost(line: string, max: number): string {
+  if (Buffer.byteLength(line) <= max) return line;
   const end = "… level=warn";
-  return line.length <= HELD_LINE_MAX ? line : `${line.slice(0, HELD_LINE_MAX - end.length)}${end}`;
+  let head = [...line];
+  const room = max - Buffer.byteLength(end);
+  let bytes = Buffer.byteLength(line);
+  while (bytes > room && head.length) bytes -= Buffer.byteLength(head.pop()!);
+  return `${head.join("")}${end}`;
 }
 
 /** The event a server's profile line has. */
@@ -146,7 +157,7 @@ const prefixed = (prefix: string, fields: Record<string, string | number>) => Ob
  *  and two of them: the last one before the hold (`before_`) and the first after it (`after_`), of the latest hold
  *  before the line. A snapshot can't be taken while the loop is held, nor by the worker, which sees none of this
  *  thread's state. `workerUrl` is a test's to set. */
-export function startStallProfile({ write, afterMs = STALL_PROFILE_AFTER_MS, forMs = STALL_PROFILE_FOR_MS, everyMs = STALL_PROFILE_EVERY_MS, workerUrl = serveFile("dist/stall-profile-worker.js"), event = SERVER_STALL_PROFILE, fields = {}, snapshot, heldFd }: { write: (line: string) => void; afterMs?: number; forMs?: number; everyMs?: number; workerUrl?: URL; event?: string; fields?: Readonly<Record<string, string>>; snapshot?: () => Record<string, string | number>; heldFd?: number }): { stop: () => Promise<void> } {
+export function startStallProfile({ write, afterMs = STALL_PROFILE_AFTER_MS, forMs = STALL_PROFILE_FOR_MS, everyMs = STALL_PROFILE_EVERY_MS, workerUrl = serveFile("dist/stall-profile-worker.js"), event = SERVER_STALL_PROFILE, fields = {}, snapshot, heldFd, shipped }: { write: (line: string) => void; afterMs?: number; forMs?: number; everyMs?: number; workerUrl?: URL; event?: string; fields?: Readonly<Record<string, string>>; snapshot?: () => Record<string, string | number>; heldFd?: number; shipped?: (line: string) => void }): { stop: () => Promise<void> } {
   const beat = new Int32Array(new SharedArrayBuffer(4));
   // The last snapshot, kept where the worker reads it: the held thread can't hand it over.
   const shared = snapshot && heldFd !== undefined ? new SharedArrayBuffer(4 + SNAPSHOT_BYTES) : undefined;
@@ -194,6 +205,16 @@ export function startStallProfile({ write, afterMs = STALL_PROFILE_AFTER_MS, for
     worker = new Worker(workerUrl, { execArgv: [], env: {}, workerData: { beat, afterMs, forMs, everyMs, event, fields: { ...fields }, ...(heldFd === undefined ? {} : { heldFd }), ...(shared ? { snapshot: shared } : {}) } satisfies StallProfileWatch, resourceLimits: { maxOldGenerationSizeMb: 64 } });
     worker.on("message", (own: Record<string, string | number>) => {
       look();
+      // A line the worker wrote itself while the loop was held: handed to the exporter alone, never written again.
+      if (typeof own.written === "string") {
+        try {
+          shipped?.(own.written);
+        } catch {
+          // The exporter's.
+        }
+        held = undefined;
+        return;
+      }
       said(logLine(event, { ...fields, ...own, ...held, level: "warn" }));
       held = undefined;
     });

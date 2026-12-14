@@ -201,6 +201,12 @@ export function outLine(line: string, level: LineLevel | null = "info", run?: st
   if (level) ship(line, level, run);
 }
 
+/** A log record of `line` at `level`, written to no stream: a line another thread already wrote to its stream (a held
+ *  loop's stall profile, stall-profile.ts heldFd), exported once this thread can. */
+export function shipLine(line: string, level: LineLevel): void {
+  ship(line, level);
+}
+
 /** A line of serve's on stderr, and a log record at `level` (null: none, the line is no log record), as outLine's. */
 export function errLine(line: string, level: LineLevel | null = "info", run?: string): void {
   const writer = writerFor(2);

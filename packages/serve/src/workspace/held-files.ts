@@ -161,7 +161,8 @@ export function heldCuts(redact: Redact) {
 }
 
 /** heldCuts' `data` and `holds`, made in the worker past HELD_INLINE_BYTES when `redact`'s layers are known, else here.
- *  A cut the worker does not make is refused (`data`: HELD_UNSERVED_WORDS) or counts as holding a value (`holds`). */
+ *  A check the worker does not make is refused in HELD_UNSERVED_WORDS (`data`), or answers "unserved" (`holds`): never
+ *  said as a value found, since none was. */
 function pooledCuts(redact: Redact, cuts: ReturnType<typeof heldCuts>, said?: (words: string) => void) {
   const big = (size: number): HeldCutSpec | undefined => (size > HELD_INLINE_BYTES && redact.heldValues?.().length !== 0 ? specOf(redact) : undefined);
   /** Said as the check starts, so a check that never ends is in the log too: its kind and size, never its path. */
@@ -191,16 +192,16 @@ function pooledCuts(redact: Redact, cuts: ReturnType<typeof heldCuts>, said?: (w
         throw error;
       }
     },
-    holds: async (bytes: Buffer): Promise<boolean> => {
+    holds: async (bytes: Buffer): Promise<boolean | "unserved"> => {
       const spec = big(bytes.length);
       if (!spec) return cuts.holds(bytes.toString("latin1"));
       heldCutsPooled.holds += 1;
       starts("streamed piece of a", bytes.length);
       try {
         const got = await poolOf().run({ kind: "holds", spec, bytes: ownBytes(bytes) }, heldCutTime.ms(bytes.length));
-        return "holds" in got ? got.holds : true;
+        return "holds" in got ? got.holds : "unserved";
       } catch (error) {
-        if (error instanceof HeldCutUnserved) return true;
+        if (error instanceof HeldCutUnserved) return "unserved";
         throw error;
       }
     },
@@ -344,25 +345,27 @@ export function heldFolderStore(store: FolderStore, redact: Redact, said?: (word
       : {
           putStream: async (path: string, size: number, chunks: AsyncIterable<Uint8Array>): Promise<Result<void>> => {
             if (cuts.path(path)) return refused();
-            let held = false;
+            /** Why the stream was refused: a value found in it, or a check of a piece not made in time. */
+            let held: string | undefined;
             async function* checked(): AsyncGenerator<Uint8Array> {
               let tail = Buffer.alloc(0);
               for await (const chunk of chunks) {
                 const joined = Buffer.concat([tail, Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength)]);
-                if (await pooled.holds(joined)) {
-                  held = true;
-                  throw new WorkspaceError("REFUSED", `${REFUSED_FILE} ${HELD_STREAM_WORDS}`, { words: HELD_STREAM_WORDS });
+                const found = await pooled.holds(joined);
+                if (found !== false) {
+                  held = found === "unserved" ? HELD_UNSERVED_WORDS : HELD_STREAM_WORDS;
+                  throw new WorkspaceError("REFUSED", `${REFUSED_FILE} ${held}`, { words: held });
                 }
                 tail = Buffer.from(joined.subarray(Math.max(0, joined.length - tailOf(redact))));
                 yield chunk;
               }
             }
-            const streamRefused = (): Result<void> => fail("refused", `${REFUSED_FILE} ${HELD_STREAM_WORDS}`);
+            const streamRefused = (words: string): Result<void> => fail("refused", `${REFUSED_FILE} ${words}`);
             try {
               const got = await putStream.call(store, path, size, checked());
-              return held ? streamRefused() : got;
+              return held ? streamRefused(held) : got;
             } catch (error) {
-              if (held) return streamRefused();
+              if (held) return streamRefused(held);
               throw error;
             }
           },

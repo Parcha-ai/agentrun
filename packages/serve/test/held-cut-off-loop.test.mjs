@@ -119,6 +119,27 @@ test("a value split across two pieces a sync streams is found, the pieces checke
   assert.equal(landed.length, 1, "the piece that completes the value never lands");
 });
 
+test("a streamed piece whose check misses its deadline refuses the stream as unchecked, never as a value found", { timeout: 120_000 }, async () => {
+  const store = {
+    put: async () => ({ ok: true }),
+    putStream: async (path, size, chunks) => {
+      for await (const chunk of chunks) void chunk;
+      return { ok: true };
+    },
+  };
+  const held = heldFolderStore(store, redactor());
+  heldCutTime.ms = () => 1;
+  try {
+    async function* pieces() {
+      yield binary(2 * MIB);
+    }
+    const got = await held.putStream("synced.bin", 2 * MIB, pieces());
+    assert.deepEqual(got, { ok: false, error: { code: "refused", message: `${REFUSED_FILE} ${HELD_UNSERVED_WORDS}` } });
+  } finally {
+    heldCutTime.ms = heldCutMs;
+  }
+});
+
 test("a check that misses its deadline refuses the write in words, and the runner goes on: the next write is checked and lands", { timeout: 120_000 }, async () => {
   const { dir, ws } = folder();
   const held = heldFilesWorkspace(ws, redactor());

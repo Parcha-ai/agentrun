@@ -14,16 +14,19 @@ const SAMPLE_US = 5_000;
 const watch = workerData as StallProfileWatch;
 const { beat, afterMs, forMs, everyMs, heldFd } = watch;
 
-/** The line of a hold still under way written to `heldFd` at once, whole: true when it was. */
+/** The line of a hold still under way written to `heldFd` at once, whole, then handed to the held thread for its log
+ *  exporter, which it reaches once its loop comes back: true when it was written. */
 function said(own: Record<string, string | number>, heldMs: number): boolean {
   if (heldFd === undefined) return false;
+  const line = heldLine(watch, own, heldMs);
   try {
-    writeSync(heldFd, `${heldLine(watch, own, heldMs)}\n`);
-    return true;
+    writeSync(heldFd, `${line}\n`);
   } catch {
     // A line it could not write never stops the watch.
     return false;
   }
+  parentPort!.postMessage({ written: line });
+  return true;
 }
 
 /** The server's thread profiled for `forMs`. V8 answers each of these on that thread, between two steps of its JavaScript. */
@@ -64,7 +67,7 @@ for (;;) {
   let written = late && stillHeld() && said({ started_after_ms: Math.round(now - turned), profile: "unanswered" }, performance.now() - turned);
   const own = stallProfileFields(await profile, now - turned);
   if (own && !written && stillHeld()) written = said(own, performance.now() - turned);
-  // A hold already said here is said once: the thread, its loop back, is handed nothing of it.
+  // A hold already said here is written once: the thread, its loop back, is handed only that line, for its exporter.
   if (own && !written) parentPort!.postMessage(own);
   await sleep(Math.max(0, everyMs - (performance.now() - now)));
   (count = Atomics.load(beat, 0)), (turned = looked = performance.now());
