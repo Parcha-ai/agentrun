@@ -46,6 +46,8 @@ async function claimed(t, { keeper, before = async () => {}, after = async () =>
   const renews = [];
   const base = observed(opened.runners[0], record);
   let committed;
+  let holding;
+  const commitAnswers = [];
   const store = {
     ...base,
     journal(claim) {
@@ -54,9 +56,18 @@ async function claimed(t, { keeper, before = async () => {}, after = async () =>
           const value = Reflect.get(target, property, target);
           if (property !== "commit") return value;
           return async (...args) => {
-            const result = await value.apply(target, args);
-            committed?.();
-            return result;
+            const hold = holding;
+            holding = undefined;
+            if (hold) await hold.pass();
+            try {
+              const result = await value.apply(target, args);
+              commitAnswers.push("stored");
+              committed?.();
+              return result;
+            } catch (error) {
+              commitAnswers.push(error?.name ?? "error");
+              throw error;
+            }
           };
         },
       });
@@ -90,7 +101,10 @@ async function claimed(t, { keeper, before = async () => {}, after = async () =>
         resolve();
       };
     });
-  return { clock, opened, record, events, renews, late, loops, afterCommit };
+  /** Holds the loop's next commit on its way to the store, past the runner's own checks: `entered` once it is held,
+   *  `open()` sends it on. */
+  const holdNextCommit = () => (holding = gate());
+  return { clock, opened, record, events, renews, late, loops, afterCommit, holdNextCommit, commitAnswers };
 }
 
 const lost = (events) => events.filter((event) => event.type === "claim-lost");
@@ -269,7 +283,7 @@ for (const leaseClock of [true, false]) {
       },
     });
     // The deadline fires between two of the loop's commits. A commit in flight when the clock jumps would be refused on
-    // the lease the jump ran out, wait for the revive, and be sent again after the takeover: not the path under test.
+    // the lease the jump ran out, wait for the revive, and be sent again after the takeover: the next test's path.
     await afterCommit(late);
     await held.entered;
     const granted = (await opened.server.runs.get("run-1")).claimedUntil;
@@ -291,6 +305,64 @@ for (const leaseClock of [true, false]) {
     assert.equal(record.commits.filter((commit) => commit.epoch === 1).length, landedBefore, "none of runner A's commits landed after the takeover");
     const run = await opened.server.runs.get("run-1");
     assert.equal(run.runner, "runner-b", "runner B's claim stands");
+    assert.equal(run.epoch, 2);
+    assert.equal(run.claimedUntil, takenUntil, "runner A renewed nothing of runner B's lease");
+  });
+}
+
+// A commit with the store when the clock jumps past the lease: refused on the lease that ran out, it waits for the revive and
+// is sent again under the claim the revive kept. Read after another runner claimed the run, that renewal keeps nothing: the
+// retry is refused too, and that refusal loses the claim at once, before the loop can end the run as failed.
+for (const leaseClock of [true, false]) {
+  test(`a commit refused on a lease that ran out and sent again after a late grant read after runner B's takeover loses the claim, and fails no run (${leaseClock ? "store lease clock" : "deadline from the send time"})`, async (t) => {
+    const held = gate();
+    const { clock, opened, record, events, late, loops, holdNextCommit, commitAnswers } = await claimed(t, {
+      runners: 2,
+      keeper: testKeeper(() => true),
+      leaseClock,
+      // The revive's renewal, once the store granted it, waits in the hold before the runner reads it.
+      after: async (options, result) => {
+        if (options?.revive && result.kind === "renewed") await held.pass();
+      },
+    });
+    // One of the loop's commits is on its way to the store when the deadline fires: it passed the runner's checks before the
+    // revive began.
+    const inFlight = holdNextCommit();
+    await inFlight.entered;
+    late();
+    await held.entered;
+    const granted = (await opened.server.runs.get("run-1")).claimedUntil;
+    clock.advance(granted - clock.now() + 1_000);
+    const taken = await opened.runners[1].claim("run-1", "runner-b", { leaseMs: LEASE_MS });
+    assert.equal(taken?.epoch, 2, "runner B holds the run at the next epoch");
+    const takenUntil = (await opened.server.runs.get("run-1")).claimedUntil;
+    const landedBefore = record.commits.filter((commit) => commit.epoch === 1).length;
+    // It reaches the store after the takeover and is refused while the revive is out: it waits for the revive's answer.
+    const answered = commitAnswers.length;
+    inFlight.open();
+    await until(() => commitAnswers.length > answered, "the commit on its way is answered", WAIT_MS);
+    assert.equal(commitAnswers[answered], "Fenced", "refused on the lease that ran out");
+    assert.deepEqual(lost(events), [], "the refusal waits for the revive's answer");
+    held.open();
+    // The clock stands still: no deadline or renew of runner A's fires, so only the refused retry can lose the claim. A runner
+    // that does not lose it on that refusal lets its loop end the run instead, and tries to end and release it.
+    const ends = () => events.filter((event) => event.type === "error" && /^(end|release)/.test(event.step ?? "")).map(({ step }) => step);
+    await until(() => lost(events).length > 0 || ends().length > 0, "runner A lets go of the run", WAIT_MS);
+    assert.deepEqual(ends(), [], "runner A tried no end or release of runner B's run");
+    const [loss] = lost(events);
+    assert.equal(loss.why, "fenced", "lost to the store's fence");
+    assert.equal(lost(events).length, 1, "lost once");
+    assert.equal(revived(events).length, 1, "runner A honored the renewal the store granted");
+    assert.deepEqual(commitAnswers.slice(answered), ["Fenced", "Fenced"], "the commit was refused, and refused again when sent under the revived claim");
+    assert.ok(loops[0].commitErrors.some(({ name }) => name === "Fenced"), "the loop heard the refusal");
+    assert.equal(record.commits.filter((commit) => commit.epoch === 1).length, landedBefore, "none of runner A's commits landed after the takeover");
+    await turns(20);
+    assert.ok(!record.ops.some((op) => op.endsWith(" run-1") && !op.startsWith("release")), `no end of runner A's landed for the run (${record.ops.join(", ")})`);
+    assert.ok(!events.some((event) => event.type === "released" && event.runId === "run-1" && event.end === "failed"), "runner A ended no run as failed");
+    assert.deepEqual(ends(), [], "nor later");
+    const run = await opened.server.runs.get("run-1");
+    assert.equal(run.state, "running", "the run goes on under runner B");
+    assert.equal(run.runner, "runner-b");
     assert.equal(run.epoch, 2);
     assert.equal(run.claimedUntil, takenUntil, "runner A renewed nothing of runner B's lease");
   });
