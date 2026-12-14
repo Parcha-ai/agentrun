@@ -123,6 +123,20 @@ test("an unknown unit count on a failed result implies neither zero units nor a 
   assert.doesNotMatch(answer.error, /\$|charged|refunded|zero billable units/i);
 });
 
+test("a cut 422 retains the zero count and collection advice without claiming a charge", async () => {
+  const answer = await gatewayJob({
+    ...onGateway(),
+    [`GET ${BASE}/fal-requests/fal-ai/flux/requests/${REQ}`]: () => new Response(
+      new ReadableStream({ start(controller) { controller.error(new Error("socket hang up")); } }),
+      { status: 422, headers: { [FAL_BILLABLE_UNITS_HEADER]: "0" } },
+    ),
+  });
+  assert.equal(answer.ok, false);
+  assert.deepEqual([answer.request_id, answer.billable_units], [REQ, 0]);
+  assert.match(answer.error, /socket hang up.*collect it.*zero billable units.*settled usage/);
+  assert.doesNotMatch(answer.error, /\$|charged|refunded/i);
+});
+
 test("gateway: a result whose body fails after its header keeps the units the header stated; one with no answer says null", async () => {
   // The head arrives with the units, then the connection drops mid-body.
   const cutBody = () => new Response(new ReadableStream({
