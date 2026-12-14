@@ -159,3 +159,34 @@ return { listed: listed.files.map((one) => one.path), texts: read.map((one) => o
   const python = await mcp.tool("disks_code", { language: "python", code: `r = await disks.read(path="desk/fan/c.txt")\nprint(r["text"])` });
   assert.match(textOf(python), /ccc/);
 });
+
+test("a path with a dot segment, an empty segment, a backslash or a leading / is refused by every disk tool, and never reaches another route: nothing is written, removed or read", async (t) => {
+  const { api, disk, call, make } = await setup(t);
+  await make();
+  await call("disks_write", { path: "agents/a1/keep.md", content: "kept" });
+  const agent = await api("POST", "/agents", { definition: { version: 1, name: "Keeper", instructions: "Answer.", skills: [], tools: [] } });
+  assert.equal(agent.status, 201, JSON.stringify(agent.body));
+  const before = new Map(disk.files);
+  const bad = [
+    "desk/../wt/x.md",
+    "../../agents/a1/keep.md",
+    // Through the routes' own `..`, a path that would land on the agent's disk route were it resolved as a URL.
+    `../../../agents/${agent.body.agent_id}/archil`,
+    "/etc/passwd",
+    "desk//x.md",
+    "desk/./x.md",
+    "desk\\x.md",
+  ];
+  for (const path of bad) {
+    await call("disks_write", { path, content: "x" }, "invalid_file_path");
+    await call("disks_delete", { path }, "invalid_file_path");
+    await call("disks_read", { path }, "invalid_file_path");
+  }
+  assert.deepEqual(new Map(disk.files), before, "the disk is as it was");
+  assert.equal((await api("GET", `/agents/${agent.body.agent_id}`)).status, 200, "the agent is untouched");
+  // A typed %2e%2e is a name of its own, encoded again on its way: written and read back as that literal name.
+  const literal = "desk/%2e%2e/x.md";
+  assert.equal((await call("disks_write", { path: literal, content: "literal" })).path, literal);
+  assert.equal((await call("disks_read", { path: literal })).text, "literal");
+  assert.equal(Buffer.from(disk.files.get(literal)).toString(), "literal");
+});
