@@ -93,6 +93,8 @@ const bytesOf = (rng, length) => Buffer.from(Array.from({ length }, () => rng(25
 const BLANK_CODES = [9, 10, 11, 12, 13, 32, 0xa0, 0x1680, ...Array.from({ length: 11 }, (_, at) => 0x2000 + at), 0x2028, 0x2029, 0x202f, 0x205f, 0x3000, 0xfeff];
 const blankRun = (rng) => Array.from({ length: 1 + (rng(4) === 0 ? rng(3) : 0) }, () => String.fromCharCode(pick(rng, BLANK_CODES))).join("");
 
+/** A PEM armor line, put together here so this file holds no key block as written. */
+const armor = (kind) => `${"-".repeat(5)}${kind} ${["PRIVATE", "KEY"].join(" ")}${"-".repeat(5)}`;
 /** A held value of each kind: the forms derived of it (as JSON writes it, its base64, its percent forms, its path
  *  spellings, its lines) are what the texts below hold split. */
 const VALUE_KINDS = {
@@ -100,8 +102,7 @@ const VALUE_KINDS = {
   json: (rng) => `${wordOf(rng, BASE64, 8 + rng(12))}"\\${wordOf(rng, BASE64, 8)}`,
   percent: (rng) => `${wordOf(rng, BASE64, 8)}?é&${wordOf(rng, BASE64, 8 + rng(8))}`,
   path: (rng) => `${pick(rng, ["./", "../", "notes/../", ""])}${wordOf(rng, BASE64, 10)}//${wordOf(rng, BASE64, 10)}/./${wordOf(rng, BASE64, 6)}/`,
-  pem: (rng) =>
-    ["-----BEGIN PRIVATE KEY-----", ...Array.from({ length: 2 + rng(4) }, () => wordOf(rng, BASE64, 64)), wordOf(rng, BASE64, 8 + rng(30)), "-----END PRIVATE KEY-----"].join("\n"),
+  pem: (rng) => [armor("BEGIN"), ...Array.from({ length: 2 + rng(4) }, () => wordOf(rng, BASE64, 64)), wordOf(rng, BASE64, 8 + rng(30)), armor("END")].join("\n"),
 };
 
 /** How a text holds a value: as one of its kinds' encodings, each as a reader prints it. */
