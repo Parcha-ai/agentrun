@@ -24,6 +24,9 @@ const refused = (message: string) => ({ code: MEDIA_FAILED, retryable: false, me
 // The host refuses a media call before its answer reaches the program, so the refusal ends the run there: a try/catch
 // around the call never sees it. Every call-level sentence says so, as the run declarations do (media-program.ts).
 const ENDS = " The run ended at this call: a try/catch around a media call does not continue past a refused one.";
+// A retryable end can follow paid calls the same program already made: they keep their charges, and a new run of the
+// program makes them again. Every "run again" sentence says so rather than calling the whole run free.
+const RERUN = " Media calls the program made before this one keep their charges, and running the program again makes them again.";
 
 const dollars = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 9 });
 
@@ -65,11 +68,11 @@ export function mediaRunError(reason: MediaFailure | undefined) {
     case "model_unserved":
       return refused("fal does not serve this model: it is not listed, or it is retired. Check the id, or search with media.search({ q }) for a current one. No job was made and nothing was charged." + ENDS);
     case "catalog_unavailable":
-      return { code: MEDIA_FAILED, retryable: true, message: "The model catalog did not answer, so nothing was sent or charged. Run again in a minute." + ENDS };
+      return { code: MEDIA_FAILED, retryable: true, message: "The model catalog did not answer, so nothing was sent or charged for this call. Run again in a minute." + RERUN + ENDS };
     case "catalog_loading":
-      return { code: MEDIA_FAILED, retryable: true, message: "The model catalog is still loading and has no entry for this model yet, so nothing was sent or charged. Run again in a minute." + ENDS };
+      return { code: MEDIA_FAILED, retryable: true, message: "The model catalog is still loading and has no entry for this model yet, so nothing was sent or charged for this call. Run again in a minute." + RERUN + ENDS };
     case "model_schema":
-      return { code: MEDIA_FAILED, retryable: true, message: "fal states no input schema for this model right now, so its file fields could not be staged. Run again in a minute, or check the id with media.search({ id }). Nothing was sent." + ENDS };
+      return { code: MEDIA_FAILED, retryable: true, message: "fal states no input schema for this model right now, so its file fields could not be staged and nothing was sent for this call. Run again in a minute, or check the id with media.search({ id })." + RERUN + ENDS };
     default:
       return undefined;
   }

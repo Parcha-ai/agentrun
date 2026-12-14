@@ -273,7 +273,8 @@ test("a media run whose gateway is down ends as catalog_unavailable, retryable, 
   const { run, end } = await start(t, 'return await media.run({model:"demo/edit",input:{prompt:"private"}})', {}, { status: "failed" });
   assert.equal(run.error.code, "media_failed", JSON.stringify(run.error));
   assert.equal(run.error.retryable, true, JSON.stringify(run.error));
-  assert.match(run.error.message, /The model catalog did not answer, so nothing was sent or charged/);
+  assert.match(run.error.message, /The model catalog did not answer, so nothing was sent or charged for this call/);
+  assert.match(run.error.message, /before this one keep their charges/);
   assert.doesNotMatch(JSON.stringify(run.error), /private|gateway down/);
   assert.notEqual(end?.cause, "internal", JSON.stringify(end));
   assert.equal(end?.mediaFailure?.kind, "catalog_unavailable", JSON.stringify(end));
@@ -307,6 +308,8 @@ for (const { name, code, answer, kind, says } of [
     assert.equal(run.error.code, "media_failed", JSON.stringify(run.error));
     assert.equal(run.error.retryable, true, JSON.stringify(run.error));
     assert.match(run.error.message, says);
+    // Retryable, but never as if the whole program were free: earlier media calls keep their charges.
+    assert.match(run.error.message, /for this call\. Run again in a minute\. Media calls the program made before this one keep their charges/);
     assert.doesNotMatch(JSON.stringify(run.error), /private|gateway down/);
     assert.notEqual(end?.cause, "internal", JSON.stringify(end));
     assert.equal(end?.mediaFailure?.kind, kind, JSON.stringify(end));
