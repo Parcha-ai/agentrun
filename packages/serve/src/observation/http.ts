@@ -75,7 +75,7 @@ export async function observationHttp(
     if (req.headers.origin)
       throw new ObservationError(403, "connector_browser_origin_denied");
     if (method === "GET" && path === "/connectors/capabilities")
-      return send(res, 200, observationCapabilities());
+      return send(res, 200, observationCapabilities(url.searchParams.get("usage_ids") === "true"));
     const scoped =
       /^\/connectors\/([A-Za-z0-9_-]+)\/(heartbeat|events|otel\/v1\/logs)$/.exec(
         path,

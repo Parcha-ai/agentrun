@@ -2,17 +2,21 @@
 // hears run.needs_input (the outbound webhook, Slack). A run its runner lets go of comes with a change of the run-change
 // feed; a run held in its claim (ask_person with its browser open, a browser hand-over) comes with none, so the follower
 // reads the held ones again now and then: every AGENTRUN_HELD_WAIT_REREAD_MS, and never while no one would hear.
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { type EntryId, type EntryRecord, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
+import { BROWSER_HAND_BACK } from "./browser-commands.js";
+import { answersQuestion, holdsQuestion, waitingHandoverId } from "./runner/wait-cause.js";
 import { LEARNING_LABEL } from "./learning.js";
-import { HELD_WAITS } from "./runner/journal-kinds.js";
-import type { RunRow } from "./store/index.js";
+import { HELD_WAITS, KINDS } from "./runner/journal-kinds.js";
+import type { RunRow, Store } from "./store/index.js";
 import { type RunNotice, waitMarkerOf } from "./webhooks.js";
 
-/** How often a held wait is read again when AGENTRUN_HELD_WAIT_REREAD_MS does not say, in ms. Each read renders the run's
- *  view and, while it waits, its timeline. */
+/** How often a held wait is read again when AGENTRUN_HELD_WAIT_REREAD_MS does not say, in ms. Only a candidate wait
+ *  renders the view and, while it waits, its timeline. */
 export const HELD_WAIT_REREAD_MS = 5_000;
 /** The least AGENTRUN_HELD_WAIT_REREAD_MS sets: the run-change feed's own poll (server.ts RUN_CHANGES_POLL_MS). */
 export const MIN_HELD_WAIT_REREAD_MS = 250;
-/** The most AGENTRUN_HELD_WAIT_REREAD_MS sets: a new ask in a held claim is told at most this late. */
+/** The most AGENTRUN_HELD_WAIT_REREAD_MS sets: a busy follower may need several polls to visit every run. */
 export const MAX_HELD_WAIT_REREAD_MS = 60_000;
 
 /** The held waits' reread interval from `env`: AGENTRUN_HELD_WAIT_REREAD_MS in ms, clamped to MIN_HELD_WAIT_REREAD_MS
@@ -35,6 +39,7 @@ export type WaitSubscriber = {
 };
 
 export type WaitsDeps = {
+  store: Pick<Store, "readJournal" | "commands">;
   /** The run's view as GET /v2/runs/{id} serves it (store-view.ts viewOverStore). */
   view: (runId: string) => Promise<Record<string, unknown> | undefined>;
   /** The run's timeline rows as served (store-view.ts timelineOverStore). */
@@ -59,13 +64,85 @@ export type WaitsDeps = {
 
 const WAIT_KINDS = new Set(["question", "approval", "budget", "browser", "computer", "stopped"]);
 
+// One root page per due claim per poll. Rotate even on a failed read or a long history,
+// so neither can use the whole budget or starve another claim.
+const RUNS_PER_POLL = 16;
+const ENTRIES_PER_PAGE = 128;
+
+type Held = {
+  epoch: number;
+  due: number;
+  summary?: string | null;
+  renderAt?: number;
+  from: number;
+  known: boolean;
+  question?: string;
+  browsers: Map<string, number>;
+};
+
+/** Keep only ids and expiry times. The view still decides what to show the person. */
+function note(held: Held, entry: EntryRecord): void {
+  const { kind } = entry;
+  const data = (entry.data ?? {}) as Record<string, unknown>;
+  if (kind === KINDS.end) {
+    held.browsers.clear();
+    delete held.question;
+  } else if (kind === "pi.user" || kind === KINDS.input || (kind === KINDS.message && data.role === "person")) {
+    delete held.question;
+  } else if (kind === KINDS.personAsked && typeof data.callId === "string") {
+    if (answersQuestion(data, data.callId)) {
+      if (held.question === data.callId) delete held.question;
+      held.known = true;
+    } else if (holdsQuestion(data, data.callId) && typeof data.at === "number") {
+      held.question = data.callId;
+      held.known = true;
+    }
+  } else if (kind === KINDS.handover && typeof data.id === "string") {
+    const id = waitingHandoverId(kind, data);
+    if (id !== undefined && typeof data.expires_at === "string" && Number.isFinite(Date.parse(data.expires_at))) {
+      held.browsers.set(id, Date.parse(data.expires_at));
+      held.known = true;
+    } else if (data.state === "done" || data.state === "cancelled" || data.state === "expired") {
+      held.browsers.delete(data.id);
+      held.known = true;
+    }
+  }
+}
+
+/** Do not publish a partial history. The next page may already contain the answer. */
+async function probe(store: WaitsDeps["store"], row: RunRow, held: Held, now: number): Promise<"more" | "open" | "resolved" | "legacy"> {
+  const journal = store.readJournal(row.id, { light: true, keep: 64 });
+  try {
+    if (held.from === 0 && !(await journal.conversation(ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT))) return "legacy";
+    const page = await journal.scanEntries({
+      conversationId: ROOT_CONVERSATION_ID, order: "ascending", minEntryId: held.from as EntryId,
+    }, ENTRIES_PER_PAGE, undefined, BACKGROUND_CONTEXT);
+    for (const entry of page.items) {
+      note(held, entry);
+      held.from = Number(entry.id) + 1;
+    }
+    if (page.next !== undefined) return "more";
+  } finally {
+    await journal.close(BACKGROUND_CONTEXT);
+  }
+  for (const [id, until] of held.browsers) if (until <= now) held.browsers.delete(id);
+  if (held.browsers.size) {
+    for (const command of await store.commands(row.id, 0)) {
+      if (command.kind !== BROWSER_HAND_BACK) continue;
+      const body = command.body as { ask?: unknown; outcome?: unknown } | null;
+      if (typeof body?.ask === "string" && (body.outcome === "done" || body.outcome === "cancelled")) held.browsers.delete(body.ask);
+    }
+  }
+  if (held.question !== undefined || held.browsers.size) return "open";
+  return held.known ? "resolved" : "legacy";
+}
+
 /** The waits the follower tells: one per ask, each to every subscriber. */
 export class Waits {
   /** Each waiting run's row as it was last read for its wait (its state, epoch, runner and summary): a row that has not
    *  moved since is not read again, and a new wait comes with a new claim, so a new epoch. */
   private readonly read = new Map<string, string>();
-  /** When each held wait was last read again. */
-  private readonly heldReadAt = new Map<string, number>();
+  private readonly held = new Map<string, Held>();
   private readonly now: () => number;
 
   constructor(private readonly deps: WaitsDeps) {
@@ -108,30 +185,60 @@ export class Waits {
     return true;
   }
 
-  /** The held waits among `running` (the runs the store holds as running, read only when someone would hear), the feed
-   *  having no change for them. A held run's next ask in the same claim reads the same row as its last (state, epoch,
-   *  runner, summary), and the answer between may come and go within one read: so each is read again every `rereadMs`,
-   *  and told once per ask all the same, each ask's notice keyed to the ask itself (webhooks.ts waitMarkerOf), never to
-   *  the row that shows last. With no one to hear, nothing is read: the store's running runs are not listed and no run
-   *  is rendered, and the first pass after someone is heard reads each held wait whose last read is `rereadMs` old.
-   *  Calls `left` with each run whose wait is not told yet. */
+  /** The discovery budget never delays a visible wait. While its scan is queued or
+   *  incomplete, check the full view on the original schedule. A completed scan can
+   *  rule out stale summaries. Failed reads leave the last good cursor due. */
   async readHeld(running: () => Promise<readonly RunRow[]>, closing: () => boolean, left: (runId: string) => void): Promise<void> {
     if (this.hearing().length === 0) return;
+    const live = new Map<string, RunRow>();
     for (const row of await running()) {
-      if (closing()) return;
-      if (!heldWait(row)) continue;
-      const now = this.now();
-      if (now - (this.heldReadAt.get(row.id) ?? Number.NEGATIVE_INFINITY) >= this.deps.rereadMs) {
-        this.heldReadAt.set(row.id, now);
-        this.read.delete(row.id);
+      if (row.state !== "running" || row.runner === null || this.deps.shadow(row.id)) continue;
+      live.set(row.id, row);
+      if (this.held.get(row.id)?.epoch !== row.epoch) {
+        this.held.set(row.id, { epoch: row.epoch, from: 0, due: -Infinity, known: false, browsers: new Map() });
       }
-      if (!(await this.tell(row).catch((error: Error) => (this.deps.unread(row.id, error.message), false)))) left(row.id);
+    }
+    for (const id of this.held.keys()) if (!live.has(id)) this.held.delete(id);
+    let remaining = RUNS_PER_POLL;
+    for (const [id, saved] of [...this.held]) {
+      if (closing() || !this.hearing().length) return;
+      const row = live.get(id)!;
+      const now = this.now();
+      const scan = remaining > 0 && now >= saved.due;
+      const visible = heldWait(row);
+      const render = now >= (saved.renderAt ?? -Infinity) || (visible && saved.summary !== row.summary);
+      if (!scan && !(visible && render)) continue;
+      try {
+        const next = { ...saved, browsers: new Map(saved.browsers) };
+        if (scan) {
+          remaining--;
+          this.held.delete(id);
+          this.held.set(id, saved);
+        }
+        const state = scan ? await probe(this.deps.store, row, next, now) : "queued";
+        if (state !== "queued" && state !== "more") next.due = now + this.deps.rereadMs;
+        if (render && (state === "open" || visible)) {
+          if (state !== "resolved") {
+            this.read.delete(id);
+            if (!(await this.tell(row))) {
+              left(id);
+              continue;
+            }
+          }
+          next.summary = row.summary;
+          next.renderAt = now + this.deps.rereadMs;
+        }
+        this.held.set(id, next);
+      } catch (error) {
+        this.deps.unread(id, (error as Error).message);
+        left(id);
+      }
     }
   }
 
   /** A run that ended: nothing of its waits is kept. */
   forget(runId: string): void {
     this.read.delete(runId);
-    this.heldReadAt.delete(runId);
+    this.held.delete(runId);
   }
 }

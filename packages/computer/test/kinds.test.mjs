@@ -125,7 +125,7 @@ test("PROVIDERS is one entry per descriptor, in the registry's order, with the d
 	// Daytona's image is the operator's snapshot when the server names one (an Archil mount needs box/Dockerfile's), and
 	// E2B's the operator's template; no other provider declares one.
 	assert.deepEqual(Object.entries(extra).filter(([, one]) => one.imageEnv !== undefined).map(([id, one]) => [id, one.imageEnv]), [["daytona", "AGENTRUN_DAYTONA_SNAPSHOT"], ["e2b", "AGENTRUN_E2B_TEMPLATE"]]);
-	assert.deepEqual(extra["phone-harness"].ledger, { option: "ledger" });
+	assert.deepEqual(extra["phone-harness"].ledger, { option: "ledger", sessionLimitEnv: "PHONE_HARNESS_SESSION_LIMIT" });
 	assert.deepEqual(extra.orgo.ledger, { option: "ledger" });
 	// Local Chrome reads where Chrome is from the server's own environment: the names its findChrome reads, then what
 	// Chrome itself reads (PATH first), which its supervisor and Chrome hold and nothing else.

@@ -171,6 +171,7 @@ export function skillText(commands) {
     '',
     'For an authorized live connection, open the connected agent, verify its native sign-in, and turn Self-improving On only when requested to use the existing checked learning pipeline. Native projects keep their original instructions, tools, hooks, permissions and login. AgentRun adds the owner\'s corrections (corrections.md) to the run\'s context without rewriting those files. Native dollar caps, interactive approvals, learned workflows and attachment to an already-running desktop conversation are unavailable; never bypass native permissions to make a run work. Off supplies and creates no AgentRun learning on subsequent runs. The end-of-run step makes additional model calls using native sign-in.',
     '',
+    'For workspace observation, run `agentrun connect` on the source machine. Use `--origin URL --workspace-id ID` to select a destination. It bundles the shared observer and starts polling for the selected Codex and Claude Code sessions, including input and output tokens on supported servers. Check delivery with `agentrun connect status`.',
     'The Python connector is the PyPI package `parcha-agentrun-connector` (`pipx install parcha-agentrun-connector` or `uv tool install parcha-agentrun-connector`); its command is `agentrun-connector` (or `python -m agentrun_connector`), separate from this CLI\'s `agentrun`. The PyPI package `agentrun-cli` is a different company\'s product, not this project. Until the connector is on PyPI, and always for remote execution, install it from the same reviewed checkout as the server after building its Node runtime (Python 3.12+ and Node 24.22.3+): `uv tool install ./connector`. A checkout build does not put `agentrun-serve` on PATH: pass `--bridge /absolute/path/to/checkout/packages/serve/dist/native/remote-worker-bridge.js` to discovery and connection. Keep its source worker online for live jobs. Inspect the corrections in Learning Dojo, then verify a fresh run uses them; imported history never supplies that learning automatically.',
     '',
     ...RECIPES(commands),
@@ -231,7 +232,7 @@ export function referenceText(commands) {
   return lines.join('\n');
 }
 
-const BUILT_IN = [{ command: ['help'], flags: [] }, { command: ['api'], flags: [{ name: '--body' }] }];
+const BUILT_IN = [{ command: ['connect'], flags: [{ name: '--origin' }, { name: '--workspace-id' }] }, { command: ['help'], flags: [] }, { command: ['api'], flags: [{ name: '--body' }] }];
 
 /** The commands and flags SKILL.md names, in its shell blocks and its inline code, that the CLI does not have. */
 export function recipeProblems(commands, text) {

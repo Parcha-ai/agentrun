@@ -11,7 +11,8 @@
 // - a ranged read takes the Range header itself ("bytes=a-b"): 206 with the slice, 416 past the end;
 // - an append takes at most 1 MiB a call (400 EntityTooLarge above it);
 // - a listing comes in pages of `pageSize` entries: one level under a "/" delimiter, or, recursive, every key flat,
-//   folders included as "<key>/" markers (as the live run showed: an exec's empty folders were listed);
+//   folders included as "<key>/" markers (as the live run showed: an exec's empty folders were listed); a first page
+//   with start-after holds the keys after it in byte order alone (S3's start-after);
 // - symbolic links (only an exec can make one), as the live run showed: a link lists as an object (a file), a GET of
 //   it answers 501 NotImplemented, a GET through a linked folder 404, a put or an append through one 409 ("an existing
 //   object blocks the path"), and nothing is listed under one; a DELETE of a link removes the link only;
@@ -158,6 +159,8 @@ export class FakeArchilDisk {
   links = new ListingMap(this.#listingChanged);
   calls = [];
   pageSize = 2;
+  /** When set, a listing's start-after is ignored (every page from the first key), as a disk that does not take it would. */
+  ignoresStartAfter = false;
   /** While set, a put or an append waits on it before it is committed. */
   hold = undefined;
   /** When set ({ region, words }), the disk is gone at Archil: every call fails with ArchilDiskMissing. */
@@ -430,10 +433,15 @@ export class FakeArchilDisk {
     return entries;
   }
 
-  async listPage(prefix, { recursive = false, token } = {}) {
-    this.#record({ op: "listPage", prefix, recursive, token });
+  async listPage(prefix, { recursive = false, token, startAfter } = {}) {
+    this.#record({ op: "listPage", prefix, recursive, token, ...(startAfter === undefined ? {} : { startAfter }) });
     const entries = this.#listingEntries(prefix, recursive);
-    const start = token === undefined ? 0 : Number(token);
+    // start-after (a first page's): the keys after it in byte order alone; a token is an index into the whole listing.
+    const past = (entry) => Buffer.compare(Buffer.from(entry.key ?? entry.prefix), Buffer.from(startAfter)) > 0;
+    const start = token !== undefined ? Number(token) : startAfter === undefined || this.ignoresStartAfter ? 0 : (() => {
+      const at = entries.findIndex(past);
+      return at === -1 ? entries.length : at;
+    })();
     const page = entries.slice(start, start + this.pageSize);
     const next = start + this.pageSize < entries.length ? String(start + this.pageSize) : undefined;
     return {

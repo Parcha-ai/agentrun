@@ -26,11 +26,11 @@ test("a CLI that reads /proc runs in the jail only under tier A; under tier B al
 });
 
 test("a CLI the jail can't hold at any tier (it listens on loopback) runs without it wherever the jail holds, saying why; the host's own none stands", () => {
-  const listens = { unjailed: "agy's language server listens on loopback, and the pane jail takes no listening socket" };
+  const listens = { unjailed: "agy's language server listens on loopback, and the pane jail at a tier takes no listening socket" };
   for (const tier of ["A", "B", "A+B"]) {
     const none = ptyIsolation({ tier }, listens);
     assert.equal(none.tier, "none");
-    assert.equal(none.why, `agy's language server listens on loopback, and the pane jail takes no listening socket; the jail here would give tier ${tier}`);
+    assert.equal(none.why, `agy's language server listens on loopback, and the pane jail at a tier takes no listening socket; the jail here would give tier ${tier}`);
   }
   const host = { tier: "none", why: "gate: no Landlock" };
   assert.deepEqual(ptyIsolation(host, listens), host);
@@ -76,6 +76,15 @@ test("a terminal's program in the network-only jail: --network-only, its ports, 
   assert.ok(!args.join(" ").includes(SECRET_MARK), "no value on the jail's command line");
   const open = ptyProgramIn(program, { tier: "none", why: "gate", network: { held: false, why: "no listener" } }, "/usr/local/bin/agentrun-jail", reach);
   assert.equal(open.file, "/opt/claude/claude", "its network open: as given");
+  assert.ok(!args.includes("--listen"), "a CLI that names no listening socket gets none");
+});
+
+test("a CLI that listens (agy's language server): the network-only jail makes its listening sockets; at a tier, none", () => {
+  const listening = { ...jailed, listens: 2 };
+  const held = ptyProgramIn(program, { tier: "none", why: "gate", network: { held: true } }, "/usr/local/bin/agentrun-jail", ptyReach(listening, { tier: "none", why: "gate" }, own));
+  assert.deepEqual(held.args.slice(0, 6), ["pane", "--network-only", "--parent", String(process.pid), "--listen", "2"]);
+  const tier = ptyProgramIn(program, { tier: "B" }, "/usr/local/bin/agentrun-jail", ptyReach(listening, { tier: "B" }, own));
+  assert.ok(!tier.args.includes("--listen") && !tier.args.includes("--network-only"));
 });
 
 /** What `chunks` draw through a jailHead, and the lines it said. */

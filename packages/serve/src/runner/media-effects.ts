@@ -1,0 +1,255 @@
+// Run-scoped media calls. Script values always come from the journal. Network IO takes place
+// after the VM has closed, with the same run key the fal tool uses.
+import { createHash } from "node:crypto";
+import type { JsonValue } from "@parcha/agentrun-kernel";
+import { FAL_REQUESTS_PATH, type FalJobDeps } from "../fal-gateway.js";
+import { falModelIdIssue } from "../fal-gateway-models.js";
+import { falHidden } from "../fal-price.js";
+import type { PaidBooking } from "../paid-calls.js";
+import { mediaAssets, type MediaPin, type MediaResolver } from "./media-assets.js";
+import { driveMediaJob, type MediaJobState, type MediaReceipt } from "./media-job.js";
+import { MediaProblem } from "./media-failure.js";
+import { runMediaProgram, type MediaCall, type MediaProgram, type MediaRecord, type MediaStep } from "./media-program.js";
+
+export type MediaEntry =
+  | { type: "start"; until: number; fingerprint: string }
+  | { type: "script"; remaining: number }
+  | { type: "overrun" }
+  | { type: "pins"; pins: MediaPin[] }
+  | { type: "save"; index: number; digest: string; path: string; ref: string }
+  | { type: "cancel"; cancel: boolean }
+  | { type: "requested"; step: string }
+  | { type: "job"; job: MediaJobState }
+  | { type: "answer"; record: MediaRecord; receipt?: MediaReceipt };
+
+export interface MediaHost {
+  runId: string;
+  signal: AbortSignal;
+  gateway: FalJobDeps;
+  paid: PaidBooking;
+  capUsd?: number;
+  cancelled(): boolean;
+  recovered?: MediaReceipt;
+  overrun(): Promise<boolean>;
+  allow(call: MediaCall): Promise<void>;
+  persist(entry: MediaEntry): Promise<void>;
+}
+
+type Catalog = { models: Array<Record<string, JsonValue>>; loading: boolean; next_cursor?: string; note?: string };
+const INPUT_BYTES = 50 * 1024 * 1024;
+
+async function broker(host: MediaHost, path: string, limit: number, body?: unknown) {
+  const { gateway, signal } = host;
+  const key = gateway.key?.();
+  if (!key || !gateway.base || gateway.route !== "gateway") throw new Error("Media needs a run key.");
+  const response = await (gateway.fetch ?? fetch)(gateway.base + path, {
+    method: body === undefined ? "GET" : "POST", redirect: "error",
+    headers: { authorization: `Bearer ${key}`, ...(body === undefined ? {} : { "content-type": "application/json" }) },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    signal: AbortSignal.any([signal, AbortSignal.timeout(60_000)]),
+  });
+  if (!response.ok || !response.body || Number(response.headers.get("content-length")) > limit) {
+    void response.body?.cancel().catch(() => {});
+    throw new Error("The media service could not read this model or file.");
+  }
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for await (const chunk of response.body) {
+    size += chunk.length;
+    if (size > limit) throw new Error("Media input too large.");
+    chunks.push(chunk);
+  }
+  const mime = response.headers.get("content-type")?.split(";")[0]?.trim() || "application/octet-stream";
+  return { bytes: Buffer.concat(chunks, size), mime };
+}
+
+async function catalog(host: MediaHost, args: Record<string, string>): Promise<Catalog> {
+  const query = new URLSearchParams(args);
+  const { bytes } = await broker(host, "/fal-models?" + query.toString(), 256 * 1024);
+  const page: Catalog = JSON.parse(bytes.toString("utf8"));
+  if (!Array.isArray(page.models)) throw new Error("Unreadable media catalog.");
+  const models = page.models.flatMap((row) => {
+    if (typeof row.id !== "string" || falModelIdIssue(row.id) || falHidden(row.id)) return [];
+    if (!host.gateway.find && !host.gateway.models?.includes(row.id)) return [];
+    const shown = Object.fromEntries(Object.entries(row).filter(([k]) => [
+      "id", "name", "category", "description", "retires_at", "replacement", "input_schema", "output_schema", "note",
+    ].includes(k)));
+    return [shown];
+  });
+  return { models, loading: page.loading === true, ...(page.next_cursor ? { next_cursor: page.next_cursor } : {}),
+    ...(typeof page.note === "string" ? { note: page.note } : {}) };
+}
+
+// A model the caller named that the catalog, as this agent may read it, has not (or has retired) is the caller's input.
+// A catalog still loading may yet hold it: that is no answer about the model.
+async function exact(host: MediaHost, id: string): Promise<Record<string, JsonValue>> {
+  if (falModelIdIssue(id) || falHidden(id)) throw new MediaProblem({ kind: "model_unknown" });
+  const page = await catalog(host, { id });
+  const match = page.models.find((row) => row.id === id);
+  if (!match && page.loading) throw new Error("Media model unavailable.");
+  if (!match || (typeof match.retires_at === "string" && Date.parse(match.retires_at) <= (host.gateway.now ?? Date.now)())) {
+    throw new MediaProblem({ kind: "model_unknown" });
+  }
+  return match;
+}
+
+// A cancel acknowledgement for active work is not a refund. Continue reading its receipt
+// through the normal result path. A lost cancel reply must not turn into another submit.
+async function cancelAccepted(host: MediaHost, receipt: MediaReceipt) {
+  const { gateway, signal } = host;
+  const key = gateway.key?.();
+  if (gateway.route !== "gateway" || !gateway.base || !key) throw new Error("Media needs a gateway.");
+  const app = receipt.app ?? receipt.model.split("/").slice(0, 2).join("/");
+  const path = `${FAL_REQUESTS_PATH}/${app}/requests/${receipt.request_id}/cancel`;
+  const response = await (gateway.fetch ?? fetch)(gateway.base + path, {
+    method: "PUT", redirect: "error", headers: { authorization: `Bearer ${key}` },
+    signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
+  }).catch(() => undefined);
+  void response?.body?.cancel().catch(() => {});
+  signal.throwIfAborted();
+  if (response?.status === 200) throw new Error("Media queue cancellation confirmed.");
+  if (response?.ok) await host.persist({ type: "requested", step: receipt.step });
+}
+
+export type MediaOutcome = { state: "parked"; wakeAt: number } | { state: "ended"; output: JsonValue };
+
+export async function mediaEffects(program: MediaProgram, host: MediaHost, history: readonly MediaEntry[]): Promise<MediaOutcome> {
+  const now = host.gateway.now ?? Date.now;
+  const start = history[0];
+  if (start && start.type !== "start") throw new Error("Invalid media history.");
+  const until = start?.until ?? now() + 24 * 60 * 60_000;
+  const fingerprint = createHash("sha256").update(JSON.stringify([program.language ?? "javascript", program.code])).digest("hex");
+  if (start && start.fingerprint !== fingerprint) throw new Error("Media program diverged.");
+  if (!start) await host.persist({ type: "start", until, fingerprint });
+  let remaining = history.findLast((entry) => entry.type === "script")?.remaining ?? 90_000;
+  // Debit a whole pass before entering the VM. A lost claim cannot reset the allowance.
+  // On a clean exit return the unused part. Network and queue time use the outer deadline.
+  async function execute(): Promise<MediaStep> {
+    const budget = Math.min(10_000, remaining, until - now());
+    if (budget < 1) throw new Error("Media program time exhausted.");
+    await host.persist({ type: "script", remaining: remaining - budget });
+    const before = performance.now();
+    const next = await runMediaProgram(program, records, host.signal, budget);
+    remaining -= Math.max(1, Math.ceil(performance.now() - before));
+    if (remaining < 0 || now() >= until) throw new Error("Media program time exhausted.");
+    await host.persist({ type: "script", remaining });
+    return next;
+  }
+  const records: MediaRecord[] = [];
+  let pins: MediaPin[] = [];
+  let prior: MediaJobState | undefined;
+  let saving: Extract<MediaEntry, { type: "save" }> | undefined;
+  let requested: string | undefined;
+  let current: MediaCall | undefined;
+  let exceeded = history.some((entry) => entry.type === "overrun");
+  const checkCap = async () => {
+    if (!exceeded && await host.overrun()) {
+      exceeded = true;
+      await host.persist({ type: "overrun" });
+    }
+  };
+  await checkCap();
+  for (const entry of history) {
+    if (entry.type === "pins") pins = entry.pins;
+    if (entry.type === "save") saving = entry;
+    if (entry.type === "requested") requested = entry.step;
+    if (entry.type === "job") {
+      if (entry.job.index !== records.length + 1) throw new Error("Invalid media job order.");
+      prior = entry.job;
+    }
+    if (entry.type === "answer") {
+      if (entry.record.index !== records.length + 1 || (entry.record.kind === "run" && (!entry.receipt || !prior ||
+          !("request_id" in prior) || entry.receipt.request_id !== prior.request_id || entry.record.digest !== prior.digest))) {
+        throw new Error("Invalid media answer order.");
+      }
+      records.push(entry.record);
+      saving = undefined;
+      prior = undefined;
+    }
+  }
+  const resolve: MediaResolver = async (source, maxBytes) => {
+    if ("disk_path" in source) throw new MediaProblem({ kind: "disk_path" });
+    return broker(host, "/grep/fal/upload", Math.min(INPUT_BYTES, maxBytes), { source });
+  };
+  const assets = mediaAssets({
+    ...host.gateway, runId: host.runId, signal: host.signal, pins, resolve,
+    ...(saving ? { recoveringSave: saving } : {}),
+    beforeSave: async (intent) => {
+      if (current?.kind !== "save") throw new Error("Unexpected media save.");
+      await host.persist({ type: "save", index: current.index, digest: current.digest, ...intent });
+    },
+    checkpoint: async (saved) => host.persist({ type: "pins", pins: saved }),
+  });
+  for (;;) {
+    host.signal.throwIfAborted();
+    if (!prior && host.cancelled()) throw new Error("Media program stopped.");
+    if (!prior && exceeded) throw new Error("Media cap exceeded.");
+    // A poll uses only the recorded identity. It cannot dispatch or stage input.
+    // The next pass checks the whole prefix including this call before any new effect.
+    const next: MediaStep = prior ? { status: "pending", call: {
+      index: prior.index, kind: "run", digest: prior.digest, args: { model: prior.model, input: {} },
+    } } : await execute();
+    if (now() >= until) throw new Error("Media program expired.");
+    if (next.status === "complete") return { state: "ended", output: next.value };
+    const { call } = next;
+    const { kind, index, digest } = call;
+    current = call;
+    if (saving && (kind !== "save" || index !== saving.index || digest !== saving.digest)) throw new Error("Media save diverged.");
+    if (now() >= until) throw new Error("Media program expired.");
+    const admit = async () => {
+      await host.allow(call);
+      host.signal.throwIfAborted();
+      if (host.cancelled() || now() >= until) throw new Error("Media program stopped.");
+    };
+    if (!prior) await admit();
+    host.signal.throwIfAborted();
+    let result: JsonValue;
+    let receipt: MediaReceipt | undefined;
+    switch (call.kind) {
+      case "list":
+      case "search":
+        result = "id" in call.args ? await exact(host, call.args.id) : await catalog(host, call.args);
+        break;
+      case "upload":
+        result = await assets.upload(call.args);
+        break;
+      case "save":
+        result = await assets.save(call.args);
+        break;
+      case "run": {
+        const { model, input } = call.args;
+        if (prior && "request_id" in prior && prior.step !== requested && host.cancelled()) {
+          await cancelAccepted(host, prior);
+        }
+        const job = await driveMediaJob({
+          ...(host.capUsd !== undefined ? { capUsd: host.capUsd } : {}),
+          runId: host.runId, index, digest, model, signal: host.signal, gateway: host.gateway,
+          paid: { ...host.paid, admit: async (...args) => { await admit(); return host.paid.admit(...args); },
+            settle: (...args) => host.paid.settle(...args) }, ...(prior ? { prior } : {}),
+          persist: (job) => host.persist({ type: "job", job }),
+          input: async () => {
+            const details = await exact(host, model);
+            const staged = await assets.stage(input, details.input_schema);
+            await admit();
+            return staged;
+          },
+        });
+        if (!prior) await checkCap();
+        if (job.state === "parked") return job;
+        receipt = job.receipt;
+        if (job.answer.unsaved?.length && prior && "request_id" in prior && (prior.failures ?? 0) < 3) {
+          const wakeAt = now() + 10_000;
+          await host.persist({ type: "job", job: { ...prior, wakeAt, failures: (prior.failures ?? 0) + 1 } });
+          return { state: "parked", wakeAt };
+        }
+        result = await assets.collect(job.answer);
+        break;
+      }
+    }
+    const record = { index, kind, digest, result };
+    await host.persist({ type: "answer", record, ...(receipt ? { receipt } : {}) });
+    records.push(record);
+    saving = undefined;
+    prior = undefined;
+  }
+}

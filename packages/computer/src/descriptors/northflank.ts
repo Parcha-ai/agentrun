@@ -8,6 +8,8 @@
 import { defineProvider } from "../descriptor.js";
 import { SANDBOX } from "./shared.js";
 
+const DEFAULT_PLAN = { name: "nf-compute-200", cpus: 2, memoryGb: 4 };
+
 export const NORTHFLANK = defineProvider({
 	id: "northflank",
 	label: "Northflank",
@@ -21,9 +23,10 @@ export const NORTHFLANK = defineProvider({
 	// Northflank's resource plans (cited at PLANS in src/northflank.ts).
 	sizes: {
 		sandbox: {
+			default: DEFAULT_PLAN,
 			types: [
 				{ name: "nf-compute-100-2", cpus: 1, memoryGb: 2 },
-				{ name: "nf-compute-200", cpus: 2, memoryGb: 4 },
+				DEFAULT_PLAN,
 				{ name: "nf-compute-400", cpus: 4, memoryGb: 8 },
 				{ name: "nf-compute-800-16", cpus: 8, memoryGb: 16 },
 			],

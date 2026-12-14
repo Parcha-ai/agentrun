@@ -30,7 +30,7 @@ from typing import Any, Dict
 from agentrun import computers
 
 HERE = Path(__file__).resolve().parent
-ARMS: Dict[str, float] = {"baseline": 600, "variant": 1800}
+ARMS: Dict[str, int] = {"baseline": 600, "variant": 1800}
 """Each arm's cap in GPU-seconds: the computer's whole lifetime."""
 STARTUP, DRAIN = 60, 17
 """Seconds of the cap kept for the computer to come up, and for the results to come back."""

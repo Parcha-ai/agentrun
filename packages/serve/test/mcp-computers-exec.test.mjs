@@ -11,10 +11,10 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import Ajv2020 from "ajv/dist/2020.js";
-import { claimSeam, heldServer } from "./computers-held-fixture.mjs";
-import { scratch } from "./support.mjs";
+import { claimSeam, heldServer, tableNow } from "./computers-held-fixture.mjs";
+import { scratch, serve } from "./support.mjs";
 
-const { computerTools, EXEC_TASKS } = await import("../dist/mcp-computers.js");
+const { computerTools, EXEC_TASKS, START_TASKS } = await import("../dist/mcp-computers.js");
 const { EXEC_TAIL, WAIT_MS } = await import("../dist/computer-exec.js");
 const { tasksExtension } = await import("../dist/mcp-tasks.js");
 const { MAX_TEXT } = await import("../dist/mcp-tool.js");
@@ -37,7 +37,7 @@ const acked = (result) => assert.deepEqual(Object.keys(result).filter((key) => k
 /** A 2026-07-28 caller of the endpoint with these client capabilities (the extension declared by default). */
 function caller(server, capabilities = DECLARES) {
   let id = 0;
-  const post = async (method, params = {}) => {
+  const post = async (method, params = {}, expectedStatus = 200) => {
     const named = method === "tools/call" ? params.name : method.startsWith("tasks/") ? params.taskId : undefined;
     const res = await fetch(`${server.baseUrl}/mcp`, {
       method: "POST",
@@ -48,7 +48,7 @@ function caller(server, capabilities = DECLARES) {
       body: JSON.stringify({ jsonrpc: "2.0", id: ++id, method, params: { ...params, _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": capabilities } } }),
     });
     const text = await res.text();
-    assert.equal(res.status, 200, `${method}: ${text}`);
+    assert.equal(res.status, expectedStatus, `${method}: ${text}`);
     return JSON.parse(text);
   };
   const result = async (method, params, shape) => {
@@ -68,6 +68,81 @@ function caller(server, capabilities = DECLARES) {
   };
   return { post, result, tool, until };
 }
+
+for (const fails of [false, true]) {
+  test(`served: a slow computers_start task follows its first run through ${fails ? "a refusal" : "a provider change"}`, { timeout: 120_000 }, async (t) => {
+    const seam = claimSeam(await scratch(t), { full: ["faux-dial"] });
+    const gate = Promise.withResolvers();
+    const server = await serve(t, {
+      mcpRouteTable: tableNow(), mcpTiming: { startMs: 1_000, stepMs: 200 },
+      computerForClaim: async (...args) => {
+        await gate.promise;
+        return seam.computerForClaim(...args);
+      },
+    });
+    const mcp = caller(server);
+    const args = { kind: "desktop", idempotency_key: "slow", ...(fails ? { provider: "faux-dial" } : {}) };
+    const { tools } = await mcp.result("tools/list");
+    const schemaOf = (name) => ajv.compile(tools.find((one) => one.name === name).outputSchema);
+    const valid = schemaOf("computers_start");
+    const start = await mcp.tool("computers_start", args);
+    const { taskId } = start;
+    try {
+      holds("CreateTaskResult", start);
+      assert.equal(start.status, "working");
+      const listed = (await mcp.tool("computers_list", {})).structuredContent;
+      assert.ok(schemaOf("computers_list")(listed), JSON.stringify(listed));
+      assert.equal(taskId, `start:${listed.computers[0].id}`);
+      const plain = await caller(server, {}).tool("computers_start", args);
+      assert.ok(valid(plain.structuredContent), JSON.stringify(valid.errors));
+      assert.deepEqual([plain.resultType, plain.structuredContent.state, plain.structuredContent.idempotency_key], ["complete", "starting", "slow"]);
+      acked(await mcp.result("tasks/update", { taskId, inputResponses: {} }, "UpdateTaskResult"));
+      const working = await mcp.result("tasks/get", { taskId }, "GetTaskResult");
+      assert.deepEqual([working.status, working.createdAt], ["working", start.createdAt]);
+      assert.equal((await caller(server, {}).post("tasks/get", { taskId }, 400)).error.code, -32021);
+    } finally {
+      gate.resolve();
+    }
+    const done = await mcp.until(taskId, ["completed"]);
+    assert.equal(done.createdAt, start.createdAt);
+    const value = done.result.structuredContent;
+    assert.ok(valid(value), JSON.stringify(valid.errors));
+    assert.deepEqual(JSON.parse(done.result.content[0].text), value);
+    if (fails) {
+      assert.equal(done.result.isError, true);
+      assert.equal(value.error.code, "computer_unavailable");
+      return;
+    }
+    assert.equal(done.result.isError, undefined);
+    assert.equal(value.provider, "faux-desktop");
+    assert.notEqual(taskId, `start:${value.id}`, "use the provider that came up");
+    acked(await mcp.result("tasks/cancel", { taskId }, "CancelTaskResult"));
+    const replay = await mcp.tool("computers_start", args);
+    assert.equal(replay.resultType, "complete", "an immediate answer stays inline");
+    assert.deepEqual({ ...value, age_s: replay.structuredContent.age_s }, replay.structuredContent);
+    assert.equal(seam.boxes.length, 1);
+    await mcp.tool("computers_release", { id: value.id });
+  });
+}
+
+test("cancelling a pending start releases its first run, and an unknown start is never released", async () => {
+  const first = "01234567-89ab-7cde-8fab-0123456789ab";
+  const taskId = `start:${first}`;
+  const calls = [];
+  const context = {
+    call: async ({ method, path }) => {
+      calls.push([method, path]);
+      const status = path.endsWith(first) ? (method === "GET" ? 202 : 200) : 404;
+      return { status, bytes: Buffer.from(JSON.stringify({ id: first, state: "starting", provider: "fake" })) };
+    },
+  };
+  const extension = tasksExtension(new Map([["start", START_TASKS]]));
+  assert.deepEqual(await extension.answer("tasks/cancel", { taskId }, context, DECLARES), { result: {} });
+  assert.deepEqual(calls, [["GET", `/computers/held/${first}`], ["DELETE", `/computers/held/${first}`]]);
+  const missing = await extension.answer("tasks/cancel", { taskId: taskId.slice(0, -1) + "c" }, context, DECLARES);
+  assert.equal(missing.error.code, -32602);
+  assert.equal(calls.at(-1)[0], "GET");
+});
 
 /** A fake process on `box`, as process.start, process.list, process.read and process.signal answer it: `state` is
  *  changed by the test, and a KILL ends it, killed. */
@@ -132,6 +207,8 @@ test("served: computers_exec answers a client without tasks the process's id and
   acked(await mcp.result("tasks/update", { taskId: exec.taskId, inputResponses: { any: { action: "accept" } } }, "UpdateTaskResult"));
   state.running = false;
   const ended = await mcp.until(exec.taskId, ["completed"]);
+  const valid = ajv.compile(computerTools().find((one) => one.name === "computers_exec").outputSchema);
+  assert.ok(valid(ended.result.structuredContent), JSON.stringify(valid.errors));
   assert.deepEqual(ended.result.structuredContent, { ok: true, value: { process: "p7", exitCode: 0, signal: null, ended_by: "itself", stdout: "line 1\nline 2\n", stderr: "warn\n", stdout_bytes: 14, stderr_bytes: 5, encoding: "utf8" } }, JSON.stringify(ended.result));
   // Its end is kept from that read on (as a GET's is), for a day: ttlMs is from the task's creation to then.
   const endedKept = await (await read("p7")).json();
@@ -153,7 +230,7 @@ test("served: computers_exec answers a client without tasks the process's id and
   // Let go: the release kept the end of each command computers_exec started, and says what became of each.
   const released = (await mcp.tool("computers_release", { id: got.id })).structuredContent;
   assert.equal(released.released, true);
-  assert.deepEqual(released.processes, [{ task_id: exec.taskId, process_id: "p7", exit_code: 0, signal: null, ended_by: "itself" }, { task_id: cancelled.taskId, process_id: "p9", exit_code: null, signal: "KILL", ended_by: "itself" }], JSON.stringify(released));
+  assert.deepEqual(released.processes, [{ task_id: exec.taskId, process_id: "p7", argv: ["make", "test"], started_at: state.startedAt, exit_code: 0, signal: null, ended_by: "itself" }, { task_id: cancelled.taskId, process_id: "p9", argv: ["make", "test"], started_at: state.startedAt, exit_code: null, signal: "KILL", ended_by: "itself" }], JSON.stringify(released));
   // The task reads its end after the release, as it read before; one the computer never ran here is over.
   const after = await mcp.result("tasks/get", { taskId: exec.taskId }, "GetTaskResult");
   assert.equal(after.status, "completed", JSON.stringify(after));
@@ -190,7 +267,7 @@ test("served: computers_exec answers a client without tasks the process's id and
   const letGo = (await mcp.tool("computers_release", { id: second.id })).structuredContent;
   assert.deepEqual([raced?.running, raced?.ended_by], [false, "release"], `a read while the release kills it keeps the release's end: ${JSON.stringify(raced)}`);
   assert.deepEqual(busySignals, [{ id: "p8", signal: "KILL" }], "the release killed the command before it let the computer go");
-  assert.deepEqual(letGo.processes, [{ task_id: job.taskId, process_id: "p8", exit_code: null, signal: "KILL", ended_by: "release" }], JSON.stringify(letGo));
+  assert.deepEqual(letGo.processes, [{ task_id: job.taskId, process_id: "p8", argv: raced.argv, started_at: raced.started_at, exit_code: null, signal: "KILL", ended_by: "release" }], JSON.stringify(letGo));
   const killedAtRelease = await mcp.result("tasks/get", { taskId: job.taskId }, "GetTaskResult");
   assert.deepEqual([killedAtRelease.status, killedAtRelease.result.structuredContent.value.signal, killedAtRelease.result.structuredContent.value.ended_by, killedAtRelease.result.structuredContent.value.stdout], ["completed", "KILL", "release", "training\n"], JSON.stringify(killedAtRelease));
   const releaseKept = await (await fetch(`${server.baseUrl}/computers/held/${second.id}/exec/p8`, { headers: { authorization: `Bearer ${server.token}` } })).json();
@@ -241,7 +318,7 @@ test("served: a command started while its computer's release reads the ones befo
   const lateAnswer = await late;
   assert.deepEqual([lateAnswer.status, lateAnswer.body.error?.code], [409, "computer_not_live"], `the exec that started once the release had begun is refused, never answered a process its release then loses: ${JSON.stringify(lateAnswer)}`);
   assert.ok(signals.some((one) => one.id === "p9" && one.signal === "KILL"), `its process was killed: ${JSON.stringify(signals)}`);
-  assert.deepEqual(released.processes, [{ task_id: first.taskId, process_id: "p8", exit_code: null, signal: "KILL", ended_by: "release" }], JSON.stringify(released));
+  assert.deepEqual(released.processes, [{ task_id: first.taskId, process_id: "p8", argv: ["sleep", "300"], started_at: procs.get("p8").startedAt, exit_code: null, signal: "KILL", ended_by: "release" }], JSON.stringify(released));
   const read = await fetch(`${server.baseUrl}/computers/held/${got.id}/exec/p9`, { headers: { authorization: `Bearer ${server.token}` } });
   assert.equal(read.status, 404, "nothing kept of a command refused");
 });
@@ -293,8 +370,8 @@ test("served: a server started with process.start through POST /computers/held/{
   const released = await server.api("DELETE", `/computers/held/${got.id}`);
   assert.equal(released.status, 200, JSON.stringify(released.body));
   assert.deepEqual(released.body.processes, [
-    { process_id: "p8", exit_code: null, signal: "KILL", ended_by: "release" },
-    { process_id: "p9", exit_code: 0, signal: null, ended_by: "itself" },
+    { process_id: "p8", argv: ["python3", "-m", "http.server", "8000"], started_at: procs.get("p8").startedAt, exit_code: null, signal: "KILL", ended_by: "release" },
+    { process_id: "p9", argv: ["sleep", "75"], started_at: procs.get("p9").startedAt, exit_code: 0, signal: null, ended_by: "itself" },
   ], JSON.stringify(released.body));
   assert.deepEqual(signals, [{ id: "p8", signal: "KILL" }], "the release killed the server before it let the computer go");
   const kept = await server.api("GET", `/computers/held/${got.id}/exec/p8`);
@@ -305,13 +382,13 @@ test("served: a process.start in a terminal (pty) through POST /computers/held/{
   const seam = claimSeam(await scratch(t));
   const { server } = await heldServer(t, { seam });
   const got = (await server.api("POST", "/computers/held", { kind: "desktop" })).body;
-  const { signals } = boxProcesses(seam.boxes[0]);
+  const { procs, signals } = boxProcesses(seam.boxes[0]);
   const shell = await server.api("POST", `/computers/held/${got.id}/call`, { method: "process.start", params: { argv: ["sh", "-i"], pty: { cols: 80, rows: 24 } } });
   assert.deepEqual([shell.status, shell.body.value?.id], [200, "p8"], JSON.stringify(shell.body));
 
   const released = await server.api("DELETE", `/computers/held/${got.id}`);
   assert.equal(released.status, 200, JSON.stringify(released.body));
-  assert.deepEqual(released.body.processes, [{ process_id: "p8", exit_code: null, signal: "KILL", ended_by: "release" }], JSON.stringify(released.body));
+  assert.deepEqual(released.body.processes, [{ process_id: "p8", argv: ["sh", "-i"], started_at: procs.get("p8").startedAt, exit_code: null, signal: "KILL", ended_by: "release" }], JSON.stringify(released.body));
   assert.deepEqual(signals, [{ id: "p8", signal: "KILL" }], "the release killed the shell before it let the computer go");
   const kept = await server.api("GET", `/computers/held/${got.id}/exec/p8`);
   assert.deepEqual([kept.status, kept.body.ended_by, kept.body.signal], [200, "release", "KILL"], JSON.stringify(kept.body));
@@ -323,7 +400,7 @@ test("served: a process.start through POST /computers/held/{id}/call that lands 
   const { server } = await heldServer(t, { seam });
   const got = (await server.api("POST", "/computers/held", { kind: "desktop" })).body;
   const box = seam.boxes[0];
-  const { signals, list } = boxProcesses(box);
+  const { procs, signals, list } = boxProcesses(box);
   const first = await server.api("POST", `/computers/held/${got.id}/call`, { method: "process.start", params: { argv: ["sleep", "300"] } });
   assert.equal(first.body.value?.id, "p8", JSON.stringify(first.body));
   // The release's first read of the processes started before it: another process.start lands on the computer then.
@@ -338,7 +415,7 @@ test("served: a process.start through POST /computers/held/{id}/call that lands 
   const lateAnswer = await late;
   assert.deepEqual([lateAnswer.status, lateAnswer.body.error?.code], [409, "computer_not_live"], JSON.stringify(lateAnswer.body));
   assert.ok(signals.some((one) => one.id === "p9" && one.signal === "KILL"), `its process was killed: ${JSON.stringify(signals)}`);
-  assert.deepEqual(released.body.processes, [{ process_id: "p8", exit_code: null, signal: "KILL", ended_by: "release" }], JSON.stringify(released.body));
+  assert.deepEqual(released.body.processes, [{ process_id: "p8", argv: ["sleep", "300"], started_at: procs.get("p8").startedAt, exit_code: null, signal: "KILL", ended_by: "release" }], JSON.stringify(released.body));
   assert.equal((await server.api("GET", `/computers/held/${got.id}/exec/p9`)).status, 404, "nothing kept of a process refused");
 });
 

@@ -146,18 +146,19 @@ export async function clearArchilSettings(store: { settings: Pick<Settings, "rem
  *  (resolve-computer.ts shellPlaceOf). Undefined in Mode 1 (`archil` undefined) and where the region has exec. */
 export const noExecRegionOf = (archil: { readonly region: string } | undefined): string | undefined => (archil !== undefined && !archilHasExec(archil.region) ? archil.region : undefined);
 
-/** The computer providers' settings (computer-keys.ts ProviderSettings) a Mode 2 server's Archil settings `archil` name:
- *  Archil's sandboxes in the account key's region, the one its disks mount in. None in Mode 1 (`archil` undefined), and
- *  none in a region with no serverless exec (noExecRegionOf: gcp-us-central1), so Archil's sandbox is not set up there:
- *  its sandboxes are proven live in aws-us-east-1 alone (12-03), and a region without Archil's exec is taken to have no
- *  sandboxes either until one is proven there. */
-export const archilProviderSettings = (archil: { readonly region: string } | undefined): Readonly<Record<string, string>> =>
-  archil === undefined || noExecRegionOf(archil) !== undefined ? {} : { archilRegion: archil.region };
+/** A stand-alone sandbox's region does not switch the server's folders to Archil. In disk mode the account key
+ *  belongs to the disk region, so that region always wins. Unknown or exec-less stand-alone regions offer nothing. */
+export const ARCHIL_COMPUTER_REGION_ENV = "AGENTRUN_COMPUTER_ARCHIL_REGION";
+export function archilProviderSettings(archil: { readonly region: string } | undefined, env: KeyEnv = process.env): Readonly<Record<string, string>> {
+  if (archil) return noExecRegionOf(archil) === undefined ? { archilRegion: archil.region } : {};
+  const region = envValue(env, ARCHIL_COMPUTER_REGION_ENV)?.trim();
+  return region && regionS3Url(region) && archilHasExec(region) ? { archilRegion: region } : {};
+}
 
 /** The server's provider settings `given` with Archil's region over them (archilProviderSettings): what every maker of
  *  a provider passes providerOptions, so a sandbox can be ended the way it was made. */
-export const withArchilRegion = (given: Readonly<Record<string, string | undefined>> | undefined, archil: { readonly region: string } | undefined): Readonly<Record<string, string | undefined>> =>
-  ({ ...given, ...archilProviderSettings(archil) });
+export const withArchilRegion = (given: Readonly<Record<string, string | undefined>> | undefined, archil: { readonly region: string } | undefined, env: KeyEnv = process.env): Readonly<Record<string, string | undefined>> =>
+  ({ ...given, ...archilProviderSettings(archil, env) });
 
 /** The server's provider settings `given` with Archil's region over them (withArchilRegion), read now from the
  *  store's row or the environment (loadArchilSettings): what every maker of a provider outside a claim (the janitor's
@@ -165,7 +166,7 @@ export const withArchilRegion = (given: Readonly<Record<string, string | undefin
  *  store with no settings, or one that can't be read, adds none. */
 export async function providerSettingsNow(given: Readonly<Record<string, string | undefined>> | undefined, store: { readonly settings?: Pick<Settings, "get"> | undefined }, env: KeyEnv = {}): Promise<Readonly<Record<string, string | undefined>>> {
   const archil = store.settings ? await loadArchilSettings({ settings: store.settings }, env).catch(() => undefined) : archilSettingsFromEnv(env);
-  return withArchilRegion(given, archil);
+  return withArchilRegion(given, archil, env);
 }
 
 /** Why a run with no computer has no shell on a Mode 2 server whose Archil region `region` has no serverless exec

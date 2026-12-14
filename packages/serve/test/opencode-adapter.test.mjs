@@ -14,6 +14,7 @@ import { createHarnessRunner } from "@parcha/agentrun-kernel";
 import { foldSession, openDrive, pendingSubmissions } from "@parcha/agentrun-kernel/kernel";
 import { transcriptOf } from "@parcha/agentrun-kernel/process";
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
+import { holdAppend, journal } from "../../run-adapters/test/session-state-support.mjs";
 import { OPENCODE_INSTALL, OPENCODE_VERSION, openCodeAdapter } from "../dist/harness-opencode/index.js";
 import { keyRefusal } from "../dist/key-refusal.js";
 
@@ -92,6 +93,256 @@ async function session(a, store, spec, writer) {
 }
 
 const spec = (tools, extra = {}) => ({ key: `s-${n}`, label: "task", system: ["You answer."], tools, context: "fresh", ...extra });
+
+// Observe this adapter through its real drive and the fake OpenCode process.
+// Hold the append just before a submission or placement becomes durable.
+const onPlacement = (row) => row.kind === "kernel.start" && row.data.placed.length > 0;
+const onSubmission = (row) => row.kind === "kernel.submission" && row.data.kind === "prompt";
+
+async function controlledSession(t, match, { tools = [], script = [], standInEnv } = {}) {
+  const { adapter: a, provider: p } = adapter(script, { standInEnv });
+  const store = memorySessionStore();
+  const sp = spec(tools);
+  const inner = await store.open(sp.key);
+  const prompts = new Map();
+  const trace = [];
+  const held = holdAppend(t, {
+    ...inner,
+    async append(rows) {
+      await inner.append(rows);
+      for (const row of rows) {
+        if (onSubmission(row)) {
+          prompts.set(row.data.id, row.data.text);
+          trace.push(["submit", row.data.text]);
+        }
+        if (onPlacement(row)) {
+          for (const id of row.data.placed) trace.push(["place", prompts.get(id)]);
+        }
+      }
+    },
+  }, match);
+  const { session: s, io, admitted, booked } = await session(a, store, sp, held.writer);
+  t.after(async () => {
+    held.release();
+    await s.close();
+  });
+  const publish = io.onEvent;
+  io.onEvent = (event) => {
+    if (event.type === "turn_end") trace.push(["end", event.status, s.state]);
+    publish(event);
+  };
+  const port = s.port("fixture");
+  assert.ok(port);
+  return {
+    s, trace, blocked: held.blocked, release: held.release,
+    reopen: () => session(a, store, sp),
+    sample: () => [s.state, s.port("fixture")?.url === port.url],
+    read: () => journal(inner),
+    requests: () => ({ admitted: admitted.length, sent: p.seen.length, booked: booked.map(({ ticket }) => ticket.turn) }),
+  };
+}
+
+test("OpenCode session: a second close returns at once while the first drains a placement", async (t) => {
+  const { s, blocked, release, sample, trace, requests } = await controlledSession(t, onPlacement);
+  await s.send("one");
+  const owed = s.turnEnd();
+  await blocked(owed);
+  assert.deepEqual(sample(), ["idle", true]);
+  const first = s.close();
+  const second = s.close();
+  assert.notEqual(second, first);
+  assert.equal(s.port("fixture"), undefined);
+  // Both handlers run at a microtask boundary. Only an already resolved
+  // close can beat its marker while the journal append is still held.
+  const settled = (promise) => Promise.race([promise.then(() => true), Promise.resolve().then(() => false)]);
+  assert.equal(await settled(second), true);
+  assert.equal(await settled(first), false);
+  const refused = assert.rejects(s.send("during close"), /opencode: the session is closed/);
+  release();
+  await Promise.all([first, refused]);
+  assert.deepEqual(await owed, { status: "interrupted" });
+  assert.deepEqual(await s.turnEnd(), { status: "interrupted" });
+  assert.deepEqual(sample(), ["open_turn", false]);
+  assert.equal(s.port("fixture"), undefined);
+  await assert.rejects(s.send("after close"), /opencode: the session is closed/);
+  assert.deepEqual(trace, [
+    ["submit", "one"], ["place", "one"], ["end", "interrupted", "open_turn"],
+  ]);
+  assert.deepEqual(requests(), { admitted: 0, sent: 0, booked: [] });
+});
+
+test("OpenCode session: idle during placement still serializes sends and retains the result", async (t) => {
+  const { s, blocked, release, trace, sample, read, requests } = await controlledSession(t, onPlacement);
+  const phases = [sample()];
+  await assert.rejects(s.turnEnd(), /opencode: no turn is in flight/);
+  await assert.rejects(s.recover(), /opencode: there is no turn to recover/);
+  await assert.rejects(s.settleOpenTurn(), /opencode: there is no turn to settle/);
+  await s.send("one");
+  const first = s.turnEnd();
+  await blocked(first);
+  phases.push(sample());
+  const again = s.turnEnd();
+  const second = s.send("two");
+  release();
+  await second;
+  for (const result of await Promise.all([first, again, s.turnEnd()])) {
+    assert.deepEqual(result, { status: "completed" });
+  }
+  assert.deepEqual(await s.turnEnd(), { status: "completed" });
+  phases.push(sample());
+  await s.close();
+  phases.push(sample());
+  assert.deepEqual(phases, [["new", true], ["idle", true], ["idle", true], ["idle", false]]);
+  assert.deepEqual(trace, [
+    ["submit", "one"], ["place", "one"], ["end", "completed", "idle"],
+    ["submit", "two"], ["place", "two"], ["end", "completed", "idle"],
+  ]);
+  assert.deepEqual(await read(), {
+    prompts: ["one", "two"], placed: ["one", "two"], pending: [], turns: ["completed", "completed"], recovery: false,
+  });
+  assert.deepEqual(requests(), { admitted: 2, sent: 2, booked: [1, 2] });
+});
+
+test("OpenCode session: a stop before placement leaves one pending prompt for recovery", async (t) => {
+  const { s, blocked, release, trace, sample, read, requests } = await controlledSession(t, onSubmission);
+  const sending = s.send("recover me");
+  await blocked(sending);
+  // No turn to abort through OpenCode yet. Halt the drive, then let the
+  // pending write reach the real journal before running the next drive.
+  await s.interrupt();
+  release();
+  await sending;
+  assert.deepEqual(await s.turnEnd(), { status: "interrupted" });
+  assert.deepEqual(sample(), ["open_turn", true]);
+  assert.deepEqual(await read(), {
+    prompts: ["recover me"], placed: [], pending: ["recover me"], turns: [], recovery: false,
+  });
+  assert.deepEqual(requests(), { admitted: 0, sent: 0, booked: [] });
+  await s.recover();
+  assert.deepEqual(await s.turnEnd(), { status: "completed" });
+  assert.deepEqual(await s.turnEnd(), { status: "completed" });
+  assert.deepEqual(sample(), ["idle", true]);
+  await assert.rejects(s.recover(), /no turn to recover/);
+  assert.deepEqual(trace, [
+    ["submit", "recover me"], ["end", "interrupted", "open_turn"],
+    ["place", "recover me"], ["end", "completed", "idle"],
+  ]);
+  assert.deepEqual(await read(), {
+    prompts: ["recover me"], placed: ["recover me"], pending: [], turns: ["completed"], recovery: false,
+  });
+  assert.deepEqual(requests(), { admitted: 1, sent: 1, booked: [1] });
+});
+
+// Let the stand-in reach a specific request without polling its trace.
+async function holdRequest(t, path) {
+  const reached = Promise.withResolvers();
+  let held = false;
+  const gate = createServer((req, res) => {
+    if (req.method !== "POST") return res.writeHead(404).end();
+    const reply = () => res.writeHead(204).end();
+    if (held || req.url !== path) return reply();
+    held = true;
+    reached.resolve(reply);
+  });
+  await new Promise((resolve) => gate.listen(0, "127.0.0.1", resolve));
+  t.after(() => {
+    gate.closeAllConnections();
+    return new Promise((resolve) => gate.close(resolve));
+  });
+  return { origin: `http://127.0.0.1:${gate.address().port}`, reached: reached.promise };
+}
+
+test("OpenCode session: close before server.connected leaves the prompt pending on reopen", async (t) => {
+  const gate = await holdRequest(t, "/connected");
+  const { s, trace, read, requests, reopen } = await controlledSession(t, () => false, {
+    standInEnv: {
+      FAKE_OPENCODE_TURN_GATE_ORIGIN: gate.origin,
+      FAKE_OPENCODE_GATE_STARTUP: "1",
+    },
+  });
+  await s.send("one");
+  const result = s.turnEnd();
+  const reply = await Promise.race([gate.reached, result]);
+  assert.equal(typeof reply, "function", "the stand-in reached the stream handshake");
+  const closing = s.close();
+  assert.equal(s.port("fixture"), undefined);
+  reply();
+  await closing;
+  assert.deepEqual(await result, { status: "interrupted" });
+  assert.equal(s.state, "open_turn");
+  assert.deepEqual(trace, [["submit", "one"], ["end", "interrupted", "open_turn"]]);
+  assert.deepEqual(requests(), { admitted: 0, sent: 0, booked: [] });
+  assert.deepEqual(await read(), {
+    prompts: ["one"], placed: [], pending: ["one"], turns: [], recovery: false,
+  });
+  await assert.rejects(s.recover(), /session is closed/);
+  await assert.rejects(s.settleOpenTurn(), /session is closed/);
+
+  // Only a new session can take over the durable obligation.
+  const resumed = await reopen();
+  t.after(() => resumed.session.close());
+  assert.equal(resumed.session.state, "open_turn");
+  await resumed.session.recover();
+  assert.deepEqual(await resumed.session.turnEnd(), { status: "completed" });
+  assert.equal(resumed.session.state, "idle");
+  assert.equal(resumed.admitted.length, 1);
+  assert.deepEqual(resumed.booked.map(({ ticket }) => ticket.turn), [1]);
+  assert.deepEqual(await read(), {
+    prompts: ["one"], placed: ["one"], pending: [], turns: ["completed"], recovery: false,
+  });
+  assert.equal(s.port("fixture"), undefined);
+});
+
+test("OpenCode session: interrupt requests abort before falling back to a halt, then settle sends nothing", async (t) => {
+  const gate = await holdRequest(t, "/abort");
+  const started = Promise.withResolvers();
+  const slow = {
+    name: "slow", description: "Waits.", inputSchema: { type: "object", properties: {} }, replay: "safe",
+    call: (_args, { signal }) => new Promise((resolve) => {
+      signal.addEventListener("abort", () => resolve({ text: "stopped", isError: true }), { once: true });
+      started.resolve();
+    }),
+  };
+  const { s, sample, read, trace, requests } = await controlledSession(t, () => false, {
+    tools: [slow],
+    script: [{ call: "hands_slow" }],
+    standInEnv: {
+      FAKE_OPENCODE_TURN_GATE_ORIGIN: gate.origin,
+      FAKE_OPENCODE_GATED_ABORT: "1",
+    },
+  });
+  const phases = [sample()];
+  await s.send("wait");
+  const result = s.turnEnd();
+  assert.equal(await Promise.race([started.promise, result]), undefined, "the tool started before the turn ended");
+  phases.push(sample());
+  const stopping = s.interrupt();
+  const acknowledge = await Promise.race([gate.reached, result, stopping]);
+  assert.equal(typeof acknowledge, "function", "the stand-in must receive the abort before the turn finishes");
+  phases.push(sample());
+  acknowledge();
+  await stopping;
+  assert.deepEqual(await result, { status: "interrupted" });
+  phases.push(sample());
+  assert.deepEqual(await read(), {
+    prompts: ["wait"], placed: ["wait"], pending: [], turns: [], recovery: true,
+  });
+  await s.settleOpenTurn();
+  phases.push(sample());
+  await assert.rejects(s.settleOpenTurn(), /no turn to settle/);
+  assert.deepEqual(await s.turnEnd(), { status: "interrupted" });
+  await s.close();
+  phases.push(sample());
+  assert.deepEqual(phases, [
+    ["new", true], ["idle", true], ["idle", true],
+    ["open_turn", true], ["idle", true], ["idle", false],
+  ]);
+  assert.deepEqual(trace, [["submit", "wait"], ["place", "wait"], ["end", "interrupted", "open_turn"]]);
+  assert.deepEqual(await read(), {
+    prompts: ["wait"], placed: ["wait"], pending: [], turns: ["interrupted"], recovery: false,
+  });
+  assert.deepEqual(requests(), { admitted: 1, sent: 1, booked: [1] });
+});
 
 test("the adapter says which OpenCode it runs and how to install it", () => {
   const { adapter: a } = adapter([]);

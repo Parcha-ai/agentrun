@@ -1910,3 +1910,139 @@ test("screenshot save_as with a backslash is refused before any browser call, so
   assert.deepEqual(tree(workspace), [], "nothing reached stripe/pages/ or anywhere in the workspace");
   assert.deepEqual(tree(around), ["work"]);
 });
+
+test("the host can withhold a browser read before filing its body, and fence an allowed read after clipping", async (t) => {
+  const calls = [["browser_read"], ["browser_read", { what: "html" }], ["browser_read", { what: "text" }], ["browser_read", { what: "title" }], ["snapshot"]];
+  const inputs = [];
+  const withheld = "page withheld " + START;
+  const decisions = { guardRead: async (page) => { inputs.push(page); return { withheld }; } };
+  const blocked = await session(t, calls, { decisions });
+  assert.deepEqual(blocked.texts, calls.map(() => withheld));
+  assert.equal(inputs.length, calls.length);
+  assert.ok(inputs.every(({ url }) => url === START));
+  assert.match(inputs[0].text, /^title: Filing\n---\n.*Acme Corp/s);
+  assert.deepEqual(inputs.slice(1, 4).map(({ text }) => text), [ARTICLE.html, ARTICLE.text, ARTICLE.title].map(body => "title: Filing\n---\n" + body));
+  assert.match(inputs[4].text, /Acme Corp/);
+  assert.doesNotMatch(JSON.stringify([blocked.seen, blocked.filed]), /7741234|Acme Corp|Filing/);
+  const allowed = await session(t, calls, { decisions: { guardRead: async () => ({ show: (body) => "<page>" + body + "</page>" }) } });
+  for (const shown of allowed.texts) assert.match(shown, /^<page>.*(Acme Corp|Filing).*<\/page>$/s);
+  assert.equal(allowed.filed[2].record.body, ARTICLE.text);
+});
+
+for (const tool of ["snapshot", "browser_read"]) {
+  test(`a withheld ${tool} still reports the refused send and interrupted action`, async () => {
+    const interrupted = { callId: "earlier", url: START };
+    const driver = { url: async () => START, page: async () => ARTICLE, snapshot: async () => ARTICLE.text };
+    const marks = [];
+    const sends = { told: () => ["The send was refused."] };
+    const port = { session: async () => ({ driver, record: {}, sends, interrupted }), mark: async (...args) => marks.push(args) };
+    const call = { callId: "look", conversationId: 1, redact: (s) => s, guardRead: async () => ({ withheld: "Page withheld." }) };
+    const out = await pageTools()[tool]({}, port, call);
+    assert.deepEqual(marks, [["told", "earlier", "look"]]);
+    assert.match(out.content[0].text, /^The send was refused\. Your run call earlier .*was interrupted and may have taken effect.*\n\nPage withheld\.$/);
+    assert.doesNotMatch(JSON.stringify(out), /Acme|Filing|7741234/);
+  });
+}
+
+for (const retryable of [false, true]) {
+  test(`a withheld run retains host notices and request details (retryable ${retryable})`, async () => {
+    const interrupted = { callId: "earlier", url: START };
+    const marks = [];
+    let runs = 0, lost;
+    const driver = { url: async () => START, run: async () => { runs++; lost({ method: "POST", origin: START, path: "/post" }); return ARTICLE.text; } };
+    const effects = { record: (_, onLost) => { lost = onLost; }, flush: async () => {} };
+    const notices = ["An earlier send was refused.", "A new send was refused."];
+    const sends = { told: () => [notices.shift()], settled: async () => {} };
+    const port = { session: async () => ({ driver, record: { lastUrl: START }, sends, effects, interrupted }), dispatching: async () => {}, mark: async (...args) => marks.push(args) };
+    const call = { callId: "script", conversationId: 1, redact: (s) => s, guardRead: async () => ({ withheld: "Page withheld.", retryable }) };
+    const out = await pageTools().run({ code: "return document.body.innerText" }, port, call);
+    const shown = out.content[0].text;
+    assert.match(shown, /Page withheld/);
+    assert.match(shown, /earlier send was refused/);
+    assert.match(shown, /was interrupted and may have taken effect/);
+    assert.match(shown, /lost a request/);
+    assert.match(shown, /new send was refused/);
+    assert.equal(out.details.lost.length, 1);
+    assert.equal(Boolean(out.isError), retryable);
+    assert.doesNotMatch(JSON.stringify(out), /Acme|Filing|7741234/);
+    assert.equal(runs, 1);
+    assert.deepEqual(marks, [["told", "earlier", "script"], ["finished", "script"]]);
+  });
+}
+
+for (const outcome of ["rejection", "abort", "allow"]) {
+  test(`run result check preserves requests and notices on ${outcome}`, async () => {
+    const controller = new AbortController();
+    const origin = new URL(START).origin;
+    let sent, lost, checkedSignal, runs = 0;
+    const effects = { record(onSent, onLost) { sent = onSent; lost = onLost; }, flush: async () => {} };
+    const driver = { url: async () => START, async run() {
+      runs++;
+      await sent({ method: "POST", origin, path: "/sent", held: null });
+      lost({ method: "PUT", origin, path: "/lost" });
+      return ARTICLE.text;
+    } };
+    const notices = ["Earlier send refused.", "New send refused."];
+    const sends = { told: () => [notices.shift()], settled: async () => {} };
+    const port = {
+      session: async () => ({ driver, record: { lastUrl: START }, sends, effects }),
+      dispatching: async () => {}, journal: async () => {}, mark: async () => {}, ended: async () => false,
+    };
+    const call = { callId: "script", conversationId: 1, redact: s => s, signal: controller.signal, async guardRead(page, signal) {
+      checkedSignal = signal;
+      if (outcome === "rejection") throw new Error("private guard error " + page.text);
+      if (outcome === "abort") controller.abort(new DOMException("private guard abort " + page.text, "AbortError"));
+      signal.throwIfAborted();
+      return { show: body => "<page>" + body + "</page>" };
+    } };
+    const out = await pageTools().run({ code: "return document.body.innerText" }, port, call);
+    assert.equal(runs, 1);
+    assert.equal(checkedSignal, controller.signal);
+    const shown = out.content[0].text;
+    if (outcome === "allow") {
+      assert.ok(!out.isError);
+      assert.ok(shown.includes("<page>" + ARTICLE.text + "</page>"));
+      assert.doesNotMatch(shown, /withheld|already ran/);
+    } else {
+      assert.equal(out.isError, true);
+      const failure = JSON.parse(shown);
+      assert.equal(failure.code, "blocked");
+      assert.equal(failure.retryable, true);
+      assert.equal(failure.effect, "possibly_effected");
+      assert.match(failure.message, /page guard is unavailable/i);
+      assert.ok(failure.message.includes("The code already ran. Check its effects before repeating it."));
+      assert.doesNotMatch(JSON.stringify(out), /private guard|Acme|7741234/);
+    }
+    assert.match(shown, /Earlier send refused/);
+    assert.match(shown, /New send refused/);
+    assert.match(shown, /lost a request.*PUT https:\/\/example\.test\/lost/);
+    assert.deepEqual(out.details.sent, [{ method: "POST", url: origin + "/sent", held: null }]);
+    assert.deepEqual(out.details.lost, [{ method: "PUT", url: origin + "/lost" }]);
+  });
+}
+
+for (const tool of ["snapshot", "browser_read"]) {
+  for (const retryable of [false, true]) {
+    test(`a withheld ${tool} keeps the repeat hold and refused cut until a visible look (retryable ${retryable})`, async () => {
+      const { createRepeatGuard } = await import("../dist/core/guard.js");
+      const guard = createRepeatGuard();
+      const code = "return 1";
+      const key = sha(JSON.stringify(code));
+      guard.hold("run", key);
+      const tools = pageTools({ guards: new Map([[1, guard]]) });
+      const cut = { callId: "prior", url: START, refused: true, told: true, codeSha: key };
+      const settled = [];
+      const driver = { url: async () => START, page: async () => ARTICLE, snapshot: async () => ARTICLE.text };
+      const port = { session: async () => ({ driver, record: {}, cuts: [cut] }), settle: async id => settled.push(id) };
+      const call = { callId: "look", conversationId: 1, redact: (s) => s, evidence: { file: async () => null } };
+      const hidden = await tools[tool]({}, port, { ...call, guardRead: async () => ({ withheld: "Page withheld.", retryable }) });
+      assert.match(hidden.content[0].text, /Page withheld/);
+      assert.equal(guard.held("run", key), true);
+      assert.deepEqual(settled, []);
+      const visible = await tools[tool]({}, port, { ...call, guardRead: async () => ({ show: body => body }) });
+      assert.match(visible.content[0].text, /Acme/);
+      assert.equal(guard.held("run", key), false);
+      assert.deepEqual(settled, ["prior"]);
+    });
+  }
+}

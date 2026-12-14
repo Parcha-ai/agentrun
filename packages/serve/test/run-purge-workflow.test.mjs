@@ -8,14 +8,18 @@ import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { test } from "node:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { addAuditLines } from "../dist/learn/audit.js";
 import { learningCommit } from "../dist/learn/commit.js";
 import { learningOf } from "../dist/learn/rows.js";
+import { settleAudits } from "../dist/runner/audit.js";
 import { launchBody } from "../dist/run-launch.js";
 import { ended, learningAt, learningText, putLearning, started } from "./learn-support.mjs";
 import { putPromotions } from "./learned-workflow-seed-support.mjs";
+import { until } from "./runner-support.mjs";
 import { storeOn } from "./store-helpers.mjs";
-import { raw } from "./store-target.mjs";
-import { agent, answerFlow, serve, startRun } from "./support.mjs";
+import { atTestEnd, dropSchema, freshSchema, PG_URL, raw } from "./store-target.mjs";
+import { agent, answerFlow, serve, startRun, withEnv } from "./support.mjs";
 
 /** Who each run here was started for (run-caller.ts): one caller, so each run learns from the others. */
 const CALLER = "token:default";
@@ -180,7 +184,7 @@ test("a purge takes the purged run's workflow out of the learning: both its file
 test("a purge leaves the version another run wrote before the purged run's held revision: the learning holds it as that run wrote it, the view lists it, a run that fits it is served it, its champion is still read, no compile ask holds the purged text; a repeat DELETE changes nothing", { timeout: 300_000 }, async (t) => {
   const mark = `PURGED-HELD-${randomBytes(6).toString("hex")}`;
   const { api, data, store } = await serve(t, { learning: "on" });
-  const first = (await startRun(api, "holder", "What is two?", { learning: true, instructions: "Answer the question." })).run_id;
+  const first = (await startRun(api, "holder", "What is two?", { learning: { audit_every: 1 }, instructions: "Answer the question." })).run_id;
   await ended(api, first);
   const gone = await started(api, "holder", "What is three?");
   await ended(api, gone);
@@ -215,8 +219,14 @@ test("a purge leaves the version another run wrote before the purged run's held 
     const file = await api("GET", `/agents/holder/learning/files/${encodeURIComponent(path)}`);
     const run = await api("POST", "/agents/holder/runs", { input: { content: question, question } });
     assert.equal(run.status, 202, JSON.stringify(run.body));
-    await ended(api, run.body.run_id);
-    return { description: view?.description ?? null, file: file.status === 200 ? JSON.stringify(file.body) : file.status, served: (await store.runs.get(run.body.run_id)).metrics?.workflow_digest ?? null };
+    const runId = run.body.run_id;
+    await ended(api, runId);
+    // The shadow writes separately after this run ends. Include its result in both snapshots.
+    await until(async () => {
+      const audits = await store.learning.records("holder", "audit");
+      return audits.some((row) => row.runId === runId && row.data?.source === "shadow");
+    }, `the shadow audit for ${runId}`, 60_000);
+    return { description: view?.description ?? null, file: file.status === 200 ? JSON.stringify(file.body) : file.status, served: (await store.runs.get(runId)).metrics?.workflow_digest ?? null };
   };
   assert.deepEqual(await asked(), { revise: "answer", holds: true, replay: true, champion }, "before the purge, Q's ask and the replayed one revise answer from the purged run's text");
   assert.equal((await api("DELETE", `/runs/${gone}`)).status, 204);
@@ -233,6 +243,100 @@ test("a purge leaves the version another run wrote before the purged run's held 
   assert.equal((await api("DELETE", `/runs/${gone}`)).status, 204);
   assert.deepEqual(await heldOf(store, "holder"), before, "a repeat DELETE changes nothing");
   assert.equal((await reads("What is seven times six?")).served, digestOf(v1[path]), "v1 still serves after the repeat DELETE");
+});
+
+// The served run and the run that wrote the workflow have separate lifetimes.
+// Hold settlement outside its transaction so DELETE can commit in either order.
+async function pendingAudit(t) {
+  if (PG_URL) {
+    const schema = await freshSchema();
+    withEnv(t, { AGENTRUN_STORE_URL: PG_URL, AGENTRUN_STORE_SCHEMA: schema });
+    atTestEnd(() => dropSchema(schema));
+  }
+  const { api, store } = await serve(t, { runner: false });
+  const agentId = "audited";
+  await endedRuns(api, store, agentId, ["writer", "gone", "served", "audit.served", "neighbor"]);
+  const commit = await learned(store, agentId, (learning) => learningCommit(learning, { runId: "writer", reason: "Learn answer.", files: filesOf("in whole numbers") }));
+  const digest = digestOf(answerAt("in whole numbers")["workflows/answer/workflow.json"]);
+  const promotion = recordOf("answer", digest, "promote", commit);
+  await putPromotions(store, agentId, [promotion]);
+  const common = { workflow: "answer", digest, promoted_at: promotion.at, at: promotion.at };
+  await addAuditLines(store.learning, agentId, [
+    { ...common, run: "neighbor", source: "shadow", shadow_run: "audit.neighbor", agreed: null, served_cost: 0.1, shadow_cost: 0.1 },
+    { ...common, run: "served", source: "started", shadow_run: "audit.served" },
+  ]);
+  const rows = () => store.learning.records(agentId, "audit");
+  const purge = async (id) => {
+    assert.equal((await api("DELETE", `/runs/${id}`)).status, 204);
+    assert.equal((await api("GET", `/runs/${id}`)).status, 410);
+  };
+
+  const entered = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  const write = store.learning.changeRecords.bind(store.learning);
+  t.mock.method(store.learning, "changeRecords", async (id, kind, ...args) => {
+    if (id === agentId && kind === "audit") {
+      entered.resolve(true);
+      await resume.promise;
+    }
+    return write(id, kind, ...args);
+  });
+  const revisionId = (await store.agents.get(agentId)).currentRevision;
+  const settle = async () => {
+    const logs = [];
+    await settleAudits({
+      store, agentId, revisionId, context: BACKGROUND_CONTEXT,
+      shown: async () => ({ text: (text) => text }),
+      log: (message) => logs.push(message),
+    });
+    assert.doesNotMatch(logs.join("\n"), /audits were not settled/);
+  };
+  const pending = settle();
+  assert.equal(await Promise.race([entered.promise, pending]), true, "settlement reached the audit write");
+  const finish = () => {
+    resume.resolve();
+    return pending;
+  };
+  return { rows, purge, finish, settle, held: () => heldOf(store, agentId) };
+}
+
+test("a late audit of a purged run cannot restore a row or disturb a neighbor", { timeout: 60_000 }, async (t) => {
+  const { rows, purge, finish, settle, held } = await pendingAudit(t);
+  const [neighbor, open] = await rows();
+  assert.equal(neighbor.runId, "neighbor");
+  assert.equal(open.runId, "served");
+  assert.equal(open.data.source, "started");
+  let before;
+  try {
+    await purge("served");
+    assert.deepEqual(await rows(), [neighbor]);
+    before = await held();
+  } finally {
+    await finish();
+  }
+  assert.deepEqual(await rows(), [neighbor], "a late shadow cannot outlive its purged run");
+  await settle();
+  assert.deepEqual(await held(), before, "another settlement cannot restore the audit");
+});
+
+test("purge removes an already settled audit only for the run being deleted", { timeout: 60_000 }, async (t) => {
+  const { rows, purge, finish, held } = await pendingAudit(t);
+  try {
+    await purge("gone");
+  } finally {
+    await finish();
+  }
+  const settled = await rows();
+  assert.deepEqual(settled.map(({ runId, data }) => [runId, data.source]), [
+    ["neighbor", "shadow"],
+    ["served", "started"],
+    ["served", "shadow"],
+  ]);
+  const before = await held();
+  await purge("gone");
+  assert.deepEqual(await held(), before, "a repeat DELETE leaves the served run's audit alone");
+  await purge("served");
+  assert.deepEqual(await rows(), [settled[0]]);
 });
 
 // A purged run that revised a workflow and put its earlier bytes back in a later round: both its versions go, so the

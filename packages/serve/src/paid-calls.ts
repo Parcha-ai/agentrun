@@ -54,7 +54,7 @@ export type PaidCallRefused = { readonly call: string; readonly provider: string
 export type LedgerRefusal = Refusal;
 /** `error`, a refusal of the run's one ledger, as its pause takes it: the cap's refusal for room (a raise would send
  *  the step) with its figures; undefined for anything else (a refusal for good, a hold that could not be kept). */
-const roomOf = (error: unknown): LedgerRefusal | undefined => {
+export const roomOf = (error: unknown): LedgerRefusal | undefined => {
   const given = error as { code?: unknown; message?: unknown; forGood?: unknown; figures?: LedgerRefusal["figures"] } | undefined;
   if (given?.code !== "spend_cap_reached" || given.forGood !== false || !given.figures) return undefined;
   // Its code rides with it: the model request the pause refuses next is the cap's refusal (Refusal.code), never a failure.

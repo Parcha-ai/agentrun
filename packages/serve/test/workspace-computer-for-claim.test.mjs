@@ -702,6 +702,25 @@ test("a sandbox's GPUs go into the spec its provider makes the computer with; GP
   assert.match(await refusal({ kind: "sandbox", provider: "docker", gpu: { type: "T4", count: 1 } }), /^A Docker sandbox can't have this agent's GPUs: this provider offers no GPU/);
 });
 
+test("a GPU sandbox that names no image is made from its provider's GPU image where the operator's is not one its GPUs start from: Daytona's GPU snapshot, never the box snapshot the operator names", async () => {
+  // Daytona's GPU computers with an Archil mount, so Mode 2 holds the run's folder on this machine's workspace.
+  const archilGpu = ({ unmounted: _unmounted, ...gpu }) => ({ ...gpu, mounts: ["archil"] });
+  const kinds = { ...KINDS, PROVIDERS: KINDS.PROVIDERS.map((one) => (one.id === "daytona" ? { ...one, capabilities: one.capabilities.map((c) => (c.gpu ? { ...c, gpu: archilGpu(c.gpu) } : c)) } : one)) };
+  const keys = { DAYTONA_API_KEY: "dk", DAYTONA_ARCHIL_EGRESS: "192.0.2.40:18100:42050", AGENTRUN_DAYTONA_SNAPSHOT: "agentrun-box-0123456789ab" };
+  const spec = computerSpecOf({ AGENTRUN_DAYTONA_SNAPSHOT: "agentrun-box-0123456789ab" });
+  const gpu = { type: "H100", count: 1 };
+  const { record, run } = await claim({ kind: "sandbox", provider: "daytona", gpu }, { mode: 2, keys, kinds, spec });
+  const answer = await run();
+  assert.equal(record.created[0].image, "daytona-gpu");
+  assert.deepEqual(record.created[0].gpu, gpu);
+  await answer.release();
+  // Without GPUs it is the operator's box snapshot, as before.
+  const plain = await claim({ kind: "sandbox", provider: "daytona" }, { mode: 2, keys, kinds, spec });
+  const without = await plain.run();
+  assert.equal(plain.record.created[0].image, "agentrun-box-0123456789ab");
+  await without.release();
+});
+
 // The network each computer is made with is the server's own spec builder's (computerSpecOf, under the default list),
 // and where it reaches is the claim's (ClaimComputer.reach), which the run's model is told (computerReachNote): a
 // desktop whose provider makes no network but none (its programs held to loopback) is made with none and reaches

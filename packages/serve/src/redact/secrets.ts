@@ -91,6 +91,11 @@ function redactWith(text: string, values: readonly string[], max: number, shapes
  *  An array whose values changed since is derived again, never served a stale set: what a caller adds is always cut. */
 const DERIVED = new WeakMap<readonly string[], { readonly values: readonly string[]; readonly derived: Needles }>();
 
+/** How many times derivedOf derived a set of values rather than serving the one it kept: each costs a pass over every
+ *  value's forms (seconds for a private key's PEM among many), so a caller that hands it a new array per text pays it per
+ *  text. Read by the tests. */
+export const derivations = { count: 0 };
+
 /** What the matcher looks for of a set of values, whatever the text: each value, each string of a held JSON value
  *  that may be printed alone (heldFields) and their path spellings, their forms found as they stand (as written, as
  *  JSON writes it, their plain needles and percent forms), their hex and folded needles, the needles the whole-text
@@ -99,6 +104,7 @@ const DERIVED = new WeakMap<readonly string[], { readonly values: readonly strin
 function derivedOf(values: readonly string[]): Needles {
   const kept = DERIVED.get(values);
   if (kept && kept.values.length === values.length && kept.values.every((value, at) => value === values[at])) return kept.derived;
+  derivations.count++;
   const held = values.filter((v) => v.length > 0);
   const fields = held.map(heldFields);
   const strings = fields.flatMap((of) => of ?? []);

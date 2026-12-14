@@ -148,7 +148,9 @@ export interface ArchilDisk {
   deleteObject(key: string): Promise<void>;
   /** The keys that were not deleted, with why. */
   deleteObjects(keys: readonly string[]): Promise<readonly { readonly key: string; readonly code?: string; readonly message?: string }[]>;
-  listPage(prefix: string, options: { readonly recursive: boolean; readonly token?: string }): Promise<ArchilListPage>;
+  /** One page of the listing of `prefix`: `token` the page after a page's `next`; `startAfter` (a first page's only) the
+   *  keys after that one alone, in the disk's key order (S3's start-after). */
+  listPage(prefix: string, options: { readonly recursive: boolean; readonly token?: string; readonly startAfter?: string }): Promise<ArchilListPage>;
   grep(request: ArchilGrepRequest): Promise<ArchilGrepAnswer>;
   exec(request: ArchilExecRequest): Promise<ArchilExecAnswer>;
 }
@@ -615,9 +617,10 @@ class SdkArchilDisk implements ArchilDisk {
     return (await this.#call(({ disk }) => disk.deleteObjects([...keys], { quiet: true }))).errors;
   }
 
-  async listPage(prefix: string, options: { readonly recursive: boolean; readonly token?: string }): Promise<ArchilListPage> {
+  async listPage(prefix: string, options: { readonly recursive: boolean; readonly token?: string; readonly startAfter?: string }): Promise<ArchilListPage> {
     const page = await this.#call(({ disk }) => disk.listObjects(prefix, {
       recursive: options.recursive, singlePage: true, ...(options.token === undefined ? {} : { continuationToken: options.token }),
+      ...(options.startAfter === undefined ? {} : { startAfter: options.startAfter }),
     }));
     const next = page.isTruncated ? page.nextContinuationToken : undefined;
     return {

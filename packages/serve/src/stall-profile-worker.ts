@@ -1,16 +1,33 @@
 // The thread that watches the server's event loop for stall-profile.ts, and profiles the server's thread while its loop is
 // held. It reads the count the server's thread keeps; a count that stands still is a held loop.
+import { writeSync } from "node:fs";
 import { Session } from "node:inspector/promises";
 import { performance } from "node:perf_hooks";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parentPort, workerData } from "node:worker_threads";
-import { stallProfileFields, type StallProfileWatch } from "./stall-profile.js";
+import { heldLine, STALL_UNANSWERED_MS, stallProfileFields, type StallProfileWatch } from "./stall-profile.js";
 
 const LOOK_MS = 100;
 /** How often V8 samples the thread (µs): a hold of a second is 200 samples. */
 const SAMPLE_US = 5_000;
 
-const { beat, afterMs, forMs, everyMs } = workerData as StallProfileWatch;
+const watch = workerData as StallProfileWatch;
+const { beat, afterMs, forMs, everyMs, heldFd } = watch;
+
+/** The line of a hold still under way written to `heldFd` at once, whole, then handed to the held thread for its log
+ *  exporter, which it reaches once its loop comes back: true when it was written. */
+function said(own: Record<string, string | number>, heldMs: number): boolean {
+  if (heldFd === undefined) return false;
+  const line = heldLine(watch, own, heldMs);
+  try {
+    writeSync(heldFd, `${line}\n`);
+  } catch {
+    // A line it could not write never stops the watch.
+    return false;
+  }
+  parentPort!.postMessage({ written: line });
+  return true;
+}
 
 /** The server's thread profiled for `forMs`. V8 answers each of these on that thread, between two steps of its JavaScript. */
 async function profiled() {
@@ -41,8 +58,17 @@ for (;;) {
   looked = now;
   if (now - turned < afterMs) continue;
   // The line's fields are made here, so the thread that was held is handed a few words and not the profile.
-  const own = stallProfileFields(await profiled(), now - turned);
-  if (own) parentPort!.postMessage(own);
+  const held = count;
+  const stillHeld = () => Atomics.load(beat, 0) === held;
+  const profile = profiled();
+  // A profile the held thread has not answered well past its end: it holds the thread in a native call, out of V8's
+  // reach. Said while the hold is under way, as the hold may end only with the process.
+  const late = await Promise.race([profile.then(() => false, () => false), sleep(forMs + STALL_UNANSWERED_MS).then(() => true)]);
+  let written = late && stillHeld() && said({ started_after_ms: Math.round(now - turned), profile: "unanswered" }, performance.now() - turned);
+  const own = stallProfileFields(await profile, now - turned);
+  if (own && !written && stillHeld()) written = said(own, performance.now() - turned);
+  // A hold already said here is written once: the thread, its loop back, is handed only that line, for its exporter.
+  if (own && !written) parentPort!.postMessage(own);
   await sleep(Math.max(0, everyMs - (performance.now() - now)));
   (count = Atomics.load(beat, 0)), (turned = looked = performance.now());
 }

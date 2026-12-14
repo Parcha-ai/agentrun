@@ -37,6 +37,8 @@ jobs:
       # The commit and the tag (Git Data API), and the release run.
       contents: write
       actions: write
+      # release-cut.mjs --wait-for-release reads the npm-release deployments of release runs' upload jobs not started.
+      deployments: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:

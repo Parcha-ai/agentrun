@@ -50,8 +50,8 @@ export function tableNow() {
 /** The runner's claim-time computer: a capacity refusal for each provider in `full` (nothing made), else a fake desktop
  *  over a scratch folder, counted, its release seen. `opened` counts the computers made, by provider. `port`, when
  *  given, is the claim's port (ClaimComputer.port: its provider's tunnel), as a provider's computer has it. */
-export function claimSeam(root, { full = [], port } = {}) {
-  const seam = { opened: {}, released: [], boxes: [] };
+export function claimSeam(root, { full = [], port, hold } = {}) {
+  const seam = { opened: {}, released: [], boxes: [], holds: [] };
   seam.computerForClaim = async (launch, store) => {
     const revision = await store.agents.revision(launch.revisionId);
     const setting = launch.computer ?? revision?.body?.computer;
@@ -59,7 +59,10 @@ export function claimSeam(root, { full = [], port } = {}) {
     const box = fakeComputer(root, { exec: ({ argv }) => ({ exitCode: 0, stdout: Buffer.from(`ran ${argv.join(" ")}\n`), stderr: new Uint8Array(0), timedOut: false, truncated: false }) });
     seam.boxes.push(box);
     seam.opened[setting.provider] = (seam.opened[setting.provider] ?? 0) + 1;
-    return { computer: { kind: setting.kind, computer: box, hello: DESKTOP_HELLO }, ...(port ? { port } : {}), release: async () => void seam.released.push(launch.runId) };
+    // `hold`: makes each desktop or phone a hold the test drives as the person (seam.holds, in claim order).
+    const held = hold && (setting.kind === "desktop" || setting.kind === "phone") ? { kind: setting.kind, hold: hold() } : undefined;
+    if (held) seam.holds.push(held.hold);
+    return { computer: { kind: setting.kind, computer: box, hello: DESKTOP_HELLO }, ...(held ? { held } : {}), ...(port ? { port } : {}), release: async () => void seam.released.push(launch.runId) };
   };
   return seam;
 }

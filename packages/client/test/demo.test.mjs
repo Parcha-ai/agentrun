@@ -24,14 +24,12 @@ test("demo: create an agent, start a capped run and wait, list runs, answer a qu
 
   // A capped run, waited for. Capped at $5: under three held requests' worth, the server's wrap-up note comes before the
   // first request, which this faux model would read as its person's message.
-  const started = await client.runs.start("notes", { input: { content: "Write notes.md with three facts about the Moon." }, max_cost_usd: 5 });
+  const prompt = "Write notes.md with three facts about the Moon.";
+  const started = await client.runs.start("notes", { input: { content: prompt }, max_cost_usd: 5 });
   assert.equal(started.agent_id, "notes");
-  // The server's first run starts its first Docker computer (the agent writes a file), and on a fresh machine the server
-  // first builds that computer's image from its recipe (apt installs git, node, npm and rg): about 6 minutes cold on a
-  // loaded build box, under one on a CI runner. The server bounds that build at 10 minutes (IMAGE_TIMEOUT_MS), so the
-  // run gets that bound plus a minute for its own turn.
   const done = await client.runs.wait(started.run_id, { timeoutMs: 660_000 });
   assert.deepEqual([done.run_id, done.status, done.cost.cap_usd], [started.run_id, "completed", 5]);
+  assert.equal(text(await client.runs.readFile(started.run_id, "notes.md")), `# ${prompt}\n`);
   const listed = await client.runs.list({ limit: 10 });
   assert.ok(listed.runs.some((run) => run.run_id === started.run_id), "the run is listed");
   assert.ok((await client.agents.runs("notes")).runs.some((run) => run.run_id === started.run_id), "and in the agent's runs");
@@ -68,6 +66,7 @@ test("demo: create an agent, start a capped run and wait, list runs, answer a qu
 
   // Following a run live gives every row the timeline holds once it ended, each once.
   const followed = await client.runs.start("notes", { input: { content: "Write sun.md with three facts about the Sun." }, max_cost_usd: 5 });
+  for (const run of [started, asking, capped, followed]) assert.deepEqual(run.place, { mode: "runner" });
   const rows = new Map();
   const pages = [];
   for await (const page of client.runs.follow(followed.run_id)) {

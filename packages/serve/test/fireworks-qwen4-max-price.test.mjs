@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { priceOf } from "../dist/adapters.js";
 import { GATEWAY_PRICE_IDS } from "../dist/local-models.js";
-import { catalogPrice, catalogPrices, MODEL_PROVIDER, runModels, unpricedModels } from "../dist/model.js";
+import { catalogPrice, catalogPrices, catalogWindow, MODEL_PROVIDER, runModels, unpricedModels } from "../dist/model.js";
 
 /** Fireworks' figures, written out here, not read from serve, so a catalog that drifts fails. */
 const FIREWORKS_QWEN4_MAX = { input: 1.5, output: 4.5, cacheRead: 0.075, cacheWrite: 1.5 };
@@ -47,4 +47,15 @@ test("no Fireworks id but GATEWAY_PRICE_IDS' gets a bare-id price, and a bare qw
   assert.deepEqual(fireworksElsewhere.sort(), [...aliased].sort());
   // No vendor named: the highest paid entry under the bare id, as before (opencode-go's, the first of equals).
   assert.deepEqual(catalogPrice(catalog, "qwen4-max", undefined), { input: 1.5, output: 4.5, cacheRead: 0.075, cacheWrite: 1.875 });
+});
+
+test("the gateway's fireworks/qwen4-max takes Fireworks' 262,144-token window, so pi compacts before Fireworks refuses the prompt", async () => {
+  const catalog = await catalogPrices();
+  for (const [id, named] of [[`${MODEL_PROVIDER}/fireworks/qwen4-max`, MODEL_PROVIDER], ["fireworks/qwen4-max", undefined], ["qwen4-max", "fireworks"]]) {
+    assert.equal(catalogWindow(catalog, id, named), 262_144, `${id} (${named ?? "no provider named"})`);
+  }
+  const { models, model } = await runModels(ON_GATEWAY, `${MODEL_PROVIDER}/fireworks/qwen4-max`);
+  assert.equal(models.getModel(model.provider, model.modelId)?.contextWindow, 262_144, "the run's model");
+  // Another vendor's qwen4-max keeps the gateway's stand-in window: only Fireworks' is raised.
+  assert.equal(catalogWindow(catalog, "qwen/qwen4-max", undefined), undefined);
 });

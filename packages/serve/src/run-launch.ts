@@ -33,12 +33,25 @@ import { relativeSegments } from "./workspace/paths.js";
 /** The most characters a run's title keeps: one past it is cut, an ellipsis in its last place. */
 export const RUN_TITLE_CHARS = 80;
 
+export type MediaLaunch = { version: 1; language: "javascript" | "python"; code: string };
+
+/** A separate launch field keeps ordinary messages and trigger content out of the interpreter. */
+export function mediaLaunch(value: unknown): MediaLaunch | undefined {
+  if (!isObject(value) || Object.keys(value).length !== 3 || value.version !== 1 ||
+      (value.language !== "javascript" && value.language !== "python") ||
+      typeof value.code !== "string" || !value.code.trim() || Buffer.byteLength(value.code) > 65536) return undefined;
+  return { version: 1, language: value.language, code: value.code };
+}
+
 export interface RunLaunch {
+  readonly mediaProgram?: MediaLaunch;
   readonly sdk?: SdkBinding & {instructions: string; model?: string; workflow_tools?: SdkWorkflowTool[]; workflow_adapters?: SdkWorkflowAdapter[]};
   readonly cli_learning?: {runtime: "codex-cli" | "claude-code-cli"; connection_id: string; connection_generation: string; session_id: string; turn_id: string; instructions: string; policy_complete: boolean; model?: string};
   readonly native?: NativeBinding;
   /** The start request's body, as the person or trigger gave it, or an object a built-in run names. */
   readonly input: unknown;
+  /** First system section for this run, supplied by the server operator. */
+  readonly operatorSystem?: string;
   /** Its title: the starter's, else made of its input, on one line, cut at RUN_TITLE_CHARS (runs-over-store.ts). */
   readonly title: string;
   /** The GitHub repository (owner/name) a person's run reaches, from the start body's `repo` or its agent's one bound
@@ -272,12 +285,15 @@ export function keepInputOrigin(stored: unknown, trigger: RunTrigger | null): Me
 export function launchBody(launch: RunLaunch): Json {
   return {
     input: launch.input,
+    ...(launch.mediaProgram ? { media_program: launch.mediaProgram } : {}),
     ...(launch.sdk ? {sdk:launch.sdk as unknown as Json}:{}),
     ...(launch.cli_learning ? {cli_learning:launch.cli_learning as unknown as Json}:{}),
     ...(launch.native ? {native:launch.native}:{}),
     title: launch.title,
     ...(launch.repo !== undefined ? { repo: launch.repo } : {}),
-    place: launch.place,
+    // An older runner ignores unknown fields but refuses a launch without a readable place.
+    // Keep the media placement separate so even a late joiner cannot run the input as a message.
+    ...(launch.mediaProgram ? { media_place: launch.place } : { place: launch.place }),
     ...(launch.harness !== undefined ? { harness: launch.harness } : {}),
     ...(launch.model ? { model: launch.model } : {}),
     ...(launch.effort !== undefined ? { effort: launch.effort } : {}),
@@ -306,6 +322,7 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.followUp ? { follow_up: true } : {}),
     ...(launch.archilDisk ? { archil_disk: { disk_id: launch.archilDisk.diskId, kind: launch.archilDisk.kind } } : {}),
     ...(launch.hold ? { hold: { minutes: launch.hold.minutes, ...(launch.hold.refused ? { refused: launch.hold.refused } : {}), ...(launch.hold.agent === false ? { agent: false } : {}), ...(launch.hold.cap ? { cap: { at: launch.hold.cap.at, seconds: launch.hold.cap.seconds } } : {}) } } : {}),
+    ...(launch.operatorSystem ? { operator_system: launch.operatorSystem } : {}),
     ...(launch.toolQuotas?.length ? { tool_quotas: launch.toolQuotas.map((quota) => ({ ...quota, tools: [...quota.tools] })) as unknown as Json } : {}),
     ...(launch.toolSettings && Object.keys(launch.toolSettings).length ? { tool_settings: Object.fromEntries(Object.keys(launch.toolSettings).map((key) => [key, { permission: "deny" }])) } : {}),
     ...(browserSendsBody(launch.browserSends) ? { browser_sends: browserSendsBody(launch.browserSends)! } : {}),
@@ -348,9 +365,12 @@ export const personStarted = (launch: Pick<RunLaunch, "trigger" | "audit" | "rep
  *  undefined when the body is not one (not an object, or it names no place: a damaged or hand-edited body). */
 export function readLaunchBody(stored: unknown): RunLaunch | undefined {
   if (!isObject(stored)) return undefined;
+  const mediaProgram = mediaLaunch(stored.media_program);
+  if (stored.media_program !== undefined && !mediaProgram) return undefined;
   const sourceProject = sourceProjectOf(stored.source_project);
   if (stored.source_project !== undefined && !sourceProject) return undefined;
-  const place = readPlace(stored.place);
+  if (mediaProgram ? stored.place !== undefined : stored.media_place !== undefined) return undefined;
+  const place = readPlace(mediaProgram ? stored.media_place : stored.place);
   if (!place) return undefined;
   const trigger = readTrigger(stored.trigger);
   const inputOrigin = keepInputOrigin(stored.input_origin, trigger);
@@ -368,6 +388,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
   const pane = ATTACH_CLIS.find((cli) => cli === stored.pane);
   return {
     input: stored.input,
+    ...(mediaProgram ? { mediaProgram } : {}),
     ...(isObject(stored.sdk) && sdkBindingOf(stored.sdk) && typeof stored.sdk.instructions === "string" ? {sdk: stored.sdk as unknown as NonNullable<RunLaunch["sdk"]>} : {}),
     ...(nativeOf(stored) ? {native:nativeOf(stored)}:{}),
     ...(isObject(stored.cli_learning) && ["codex-cli", "claude-code-cli"].includes(String(stored.cli_learning.runtime)) && typeof stored.cli_learning.instructions === "string" ? {cli_learning:stored.cli_learning as unknown as NonNullable<RunLaunch["cli_learning"]>} : {}),
@@ -402,6 +423,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(stored.follow_up === true ? { followUp: true } : {}),
     ...(archilDisk ? { archilDisk } : {}),
     ...(hold ? { hold } : {}),
+    ...(typeof stored.operator_system === "string" ? { operatorSystem: stored.operator_system } : {}),
     ...(toolQuotas?.length ? { toolQuotas } : {}),
     ...(toolSettings ? { toolSettings } : {}),
     ...(browserSends ? { browserSends } : {}),

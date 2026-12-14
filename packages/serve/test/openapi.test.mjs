@@ -253,14 +253,18 @@ test("the contract's operations are as vendored; this server's own are added and
     }
     if (op.operationId === "listRuns") {
       // factory/1 and runlabels/1: an agent's runs take GET /runs' `scope` and `label` filters too: the contract's
-      // parameters, then this server's two, and the rest as vendored.
-      assert.deepEqual(changes, { scope: "factory/1", label: "runlabels/1" });
+      // parameters, then this server's two. runorder/1: GET /runs' word on a page's order against `created_at`, which the
+      // contract's operation has no description for. The rest as vendored.
+      assert.deepEqual(changes, { scope: "factory/1", label: "runlabels/1", description: "runorder/1" });
+      assert.equal(original.description, undefined);
+      assert.equal(op.description, doc.paths["/runs"].get.description);
+      assert.match(op.description, /dedupe by `run_id`/);
       assert.deepEqual(op.parameters.slice(0, -2), original.parameters);
       assert.deepEqual(op.parameters.slice(-2).map((p) => [p.name, p.in, p.required]), [["scope", "query", false], ["label", "query", false]]);
       assert.deepEqual(op.parameters.at(-2).schema, { enum: ["active", "review"] });
-      const { parameters: _a, ...same } = rest;
+      const { parameters: _a, description: _c, ...same } = rest;
       const { parameters: _b, ...vendoredSame } = original;
-      assert.ok(isDeepStrictEqual(same, vendoredSame), "listRuns is the contract's but for its scope and label");
+      assert.ok(isDeepStrictEqual(same, vendoredSame), "listRuns is the contract's but for its scope, label and description");
       continue;
     }
     if (op.operationId === "listRunFiles" || op.operationId === "readRunFile") {

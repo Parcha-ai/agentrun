@@ -92,6 +92,8 @@ async function searchTyped(ask: SearchAsk, { send, signal, pause = sleep, words 
   const deadline = AbortSignal.any([AbortSignal.timeout(TIMEOUT_MS), ...(signal ? [signal] : [])]);
   const own = send ? undefined : ipv4Fetch();
   const dial = send ?? own!.send;
+  // Exa's keyless tool takes a query and a count alone: a search's after is kept by the Web's one filter (search.ts
+  // resultsAfter), on the publish date Exa gives each result.
   const once = async () => searchOf(await callTool(EXA_MCP_URL, dial, deadline, EXA_SEARCH_TOOL, { query: ask.objective, numResults: Math.min(ask.n, RESULTS_MAX) }), ask, words.rateLimited ?? RATE_LIMITED);
   try {
     const first = await once();

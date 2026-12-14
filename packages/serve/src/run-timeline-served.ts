@@ -17,7 +17,7 @@ import { currentLearning, holdsForOk, type ItemStatus, type Learning, secretsSho
 import { withDroppedWork, withLearning } from "./learning-run.js";
 import { droppedWorkOf, learningChildrenOf } from "./learning-work.js";
 import { runLearningEnd } from "./store-reads/learning.js";
-import { heldNumber, redactedCall } from "./key-refusal.js";
+import { redactedCall } from "./key-refusal.js";
 import { widestForm } from "./held-form.js";
 import { runCutValues, runErrorWordsOf, underCut } from "./run-cut.js";
 import { answersOf, asksOf, type SignInReader, shownOf, stopAsked, withApprovalRows, withAsks, withBudgetRows, withOverCap } from "./run-view.js";
@@ -60,7 +60,7 @@ export async function servedTimelineRows(deps: ServedTimelineDeps, store: Store,
     if (cut === "unreadable") return undefined;
     const { values } = cut;
     // Each text cut once per held value set (rowCutsOnce): a reader that follows the run cuts only what an earlier read had not.
-    const { redact, holds } = rowCutsOnce(store, runId, cut, since);
+    const { redact, holds, held } = rowCutsOnce(store, runId, cut, since);
     return { values, redact, ...(await outsideSnapshot(store, (snapshot) => timelineReadsAhead(snapshot, runId, context), async (snapshot) => {
       // The rows a person reads: each call that waited for approval in order (held, your approval, what came of it), its
       // arguments and the person's notes through the cut (run-view.ts withApprovalRows), as main's served Timeline read them.
@@ -85,7 +85,7 @@ export async function servedTimelineRows(deps: ServedTimelineDeps, store: Store,
       // A call's arguments, or a web call's output, split across two strings are withheld whole in every read, with calls
       // or without (TimelineOptions.holds).
       const costWords = deps.costWords !== false;
-      const options = { redact, holds, settled: ended, ended: view ? view.state !== "running" : false, ...(costWords ? {} : { costWords }), ...(calls ? { calls: { result: CALL_RESULT_CHARS, redact: (text: string) => redactedCall(text, values, CALL_RESULT_CHARS, scrubUrls), input: (text: string, shown: number) => redactedCall(text, values, shown), held: (value: number | bigint) => heldNumber(value, values) } } : {}) };
+      const options = { redact, holds, held, settled: ended, ended: view ? view.state !== "running" : false, ...(costWords ? {} : { costWords }), ...(calls ? { calls: { result: CALL_RESULT_CHARS, redact: (text: string) => redactedCall(text, values, CALL_RESULT_CHARS, scrubUrls), input: (text: string, shown: number) => redactedCall(text, values, shown), held } } : {}) };
       const timeline = await wholeAnswers(snapshot, runId, context, await runTimeline(snapshot, runId, context, options), options, wholeAnswerFor(values), since);
       // A run whose booked spend passed its cap says so, by how much, after its usage row (run-view.ts withOverCap, as main's
       // served Timeline did): at the cap as it stands (a raise taken counts, capNowOf).

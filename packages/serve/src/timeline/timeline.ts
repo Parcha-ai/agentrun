@@ -1,5 +1,5 @@
 import { legacyCapRefusal, proxyAnswerOf, requestOutcomeOf } from "./legacy-cap-refusal.js";
-import { BROWSER_OPENERS, BROWSER_STEPS, callFailed, endsTurn, failedWith, inputPreview, labelOf, outcomeOf, refusedLabel, savedPaths, saysFailure, type LabelFn, type ToolResultView } from "./labels.js";
+import { BROWSER_OPENERS, BROWSER_STEPS, callFailed, endsTurn, failedWith, inputPreview, isCatalogTool, labelOf, outcomeOf, refusedLabel, savedPaths, saysFailure, type LabelFn, type ToolResultView } from "./labels.js";
 import { cut, firstLine, firstSentence, json, obj, saidSummary, scrubbedCut, scrubUrls, str, utf8Bytes, type Obj } from "./util.js";
 import { BESIDE_SUFFIX, NOTE_SUFFIX, originMatcher, TRIGGER_LABELS, type TriggerSource } from "./origin.js";
 import type { ComputerCallRow } from "./computer.js";
@@ -140,6 +140,11 @@ export const REQUEST_COST = "agentrun.request_cost";
 /** A request the host refused before it left (the run was cancelled): pi answers it with an error entry, which is not a
  *  request and not a failure to show, so the timeline skips the error entry that answers each refusal. */
 export const REQUEST_REFUSED = "agentrun.request_refused";
+/** A model request of a pane's CLI that the session's model proxy refused before it was sent (its policy's refusal,
+ *  ModelProxyOptions.onRefused): `{ status, message, at }`, the status and words its client was answered. It reached no
+ *  provider, so nothing bills it. The CLI writes its own error for it in its transcript; the first error after this mark
+ *  that carries its words is that refusal's row: not sent, costing nothing, no request. Another error keeps its own note. */
+export const MODEL_REQUEST_UNSENT = "agentrun.model_request_unsent";
 /** The key a host sets in a tool result's `details` (which only a reader of the result sees, never the model) when the
  *  call was refused before it ran (a gate's deny, a person's): `{ [CALL_REFUSED]: true }`. Its rows read as refused, the
  *  call in plain words ("Refused: write deny.md"), never as a call that ran and failed ("Wrote deny.md failed"). */
@@ -330,6 +335,10 @@ export type TimelineOptions = {
    *  withholds them whole: the call's rows read it as one with no arguments, or its output's preview, summary and a
    *  `calls` read's text read "[redacted]". Default: none withheld. */
   holds?: (text: string) => boolean;
+  /** Whether a number in a call's arguments shows a held value (a key that is all digits): where a row shows the arguments
+   *  as they are (a catalog tool's input preview, a `calls` read's `tool_input` when `calls.held` is not given), such a
+   *  number reads "[redacted]". Default: none held. */
+  held?: (value: number | bigint) => boolean;
   /** For a reader that grades the run (a template eval): each `tool_use` row carries its call's arguments whole
    *  (`tool_input`), and each `tool_result` row the head of its output to `result` characters (`tool_result_text`; a
    *  web call's every url, each of its strings redacted on its own), made safe by `redact`, a redactor that reads that
@@ -434,6 +443,10 @@ function createMeter() {
   let capRefusals = 0;
   // Whether the cap refused one: a run with no request but that refusal says so on its usage line.
   let refusedAny = false;
+  // Requests the session's model proxy refused unsent (MODEL_REQUEST_UNSENT), each with its status and words, still to
+  // be answered by the CLI's error that carries them; and the one the latest such error answered.
+  const proxyUnsent: { status: number | undefined; words: string }[] = [];
+  let lastProxyUnsent: { status: number | undefined; words: string } | undefined;
   // What the cap limited the latest generation request's output to, when it did (its start mark's `clamp`).
   let lastClamp: Clamp | undefined;
   // Continuations of an answer still to come (REQUEST_CONTINUED): each next pi.assistant shows and is not counted.
@@ -488,6 +501,11 @@ function createMeter() {
       if (entry.recordedCall || data?.mirrors !== undefined) return { kind: "recorded_call" };
       const error = message.stopReason === "error";
       if (error && refused > 0) return { kind: "refusal_answer", category: "unsent" };
+      if (error && proxyUnsent.length > 0) {
+        const said = str(message.errorMessage) ?? "";
+        const at = proxyUnsent.findIndex((one) => one.words !== "" && said.includes(one.words));
+        if (at >= 0) return { kind: "proxy_unsent_answer", at };
+      }
       if (continued > 0) return { kind: "continued" };
       if (error && capRefusals > 0) return { kind: "refusal_answer", category: "cap" };
       if (error) {
@@ -508,6 +526,10 @@ function createMeter() {
     }
     switch (entry.kind) {
       case REQUEST_REFUSED: return { kind: "refusal_mark", category: "unsent" };
+      case MODEL_REQUEST_UNSENT: {
+        const status = typeof data?.status === "number" && Number.isInteger(data.status) ? data.status : undefined;
+        return { kind: "proxy_unsent_mark", status, words: (str(data?.message) ?? "").trim() };
+      }
       case REQUEST_CONTINUED: return { kind: "continuation_mark" };
       case "pi.compaction": return { kind: "compaction" };
       case REQUEST_STARTED:
@@ -548,6 +570,14 @@ function createMeter() {
           }
         }
         break;
+      case "proxy_unsent_mark":
+        proxyUnsent.push({ status: event.status, words: event.words });
+        break;
+      case "proxy_unsent_answer":
+        // Never sent: no request, no cost; the run's usage line says $0 when it holds nothing else.
+        lastProxyUnsent = proxyUnsent.splice(event.at, 1)[0];
+        refusedAny = true;
+        return "unsent";
       case "continuation_mark":
         continued += 1;
         break;
@@ -731,7 +761,7 @@ function createMeter() {
     return { ...tokens, requests: all, unmetered: Math.min(all, unmetered + cut), models: kept, ...(model !== undefined ? { model } : {}) };
   }
 
-  return { push, decide, usage, clamp: () => lastClamp, settled };
+  return { push, decide, usage, clamp: () => lastClamp, unsent: () => lastProxyUnsent, settled };
 }
 
 type OpenCall = { conv: number; name: string; args: Obj; round?: number; use: TimelineEvent; done: boolean };
@@ -1008,15 +1038,27 @@ function createProjector(options: TimelineOptions) {
   };
   /** The `tool_use` row of a call: its summary and preview from `args`, as its rows show them (argsOf), and a `calls`
    *  read's `tool_input` from `raw`, the arguments as the call came; `fields` is what differs between a stored call and
-   *  a nested one. Arguments argsOf withholds whole preview as "[redacted]". */
+   *  a nested one. */
   const useRow = (conv: number, rowId: string, callId: string, name: string, args: Obj, raw: Obj, fields: Partial<TimelineEvent>) =>
-    make("tool_use", conv, rowId, { summary: label(name, args), tool_name: name, tool_use_id: callId, tool_input_preview: withheldArgs.has(args) ? "[redacted]" : inputPreview(args, caps.preview), ...inputOf(args, raw), ...fields });
+    make("tool_use", conv, rowId, { summary: label(name, args), tool_name: name, tool_use_id: callId, tool_input_preview: previewOf(name, args), ...inputOf(args, raw), ...fields });
+  /** A call's input preview from `args`, as its rows show them (argsOf): "[redacted]" for arguments argsOf withholds whole;
+   *  else the value of the first key a preview reads (inputPreview); else, for a catalog tool's call (an MCP server's,
+   *  monid's), whose arguments are its own, the arguments as compact JSON, `{}` for none, read as a `calls` read's
+   *  `tool_input` reads them (inputShown: each name through `redact`, a number `held` names as "[redacted]") to the
+   *  preview's bound, which make() cuts it at. A built-in tool's call with none of those keys has none: what a computer
+   *  act types is never shown. */
+  const previewOf = (name: string, args: Obj): string | null => {
+    if (withheldArgs.has(args)) return "[redacted]";
+    const known = inputPreview(args, caps.preview);
+    if (known !== null || !isCatalogTool(labelled(name))) return known;
+    return JSON.stringify(inputShown(args, caps.preview, (text) => text, redactText, options.held ?? options.calls?.held));
+  };
   /** A `calls` read's `tool_input` (inputShown), at most `calls.result` characters of names and values a row: the raw arguments
    *  through `calls.input`, else the arguments as the rows show them. None when the arguments themselves are withheld:
    *  argsOf reads `raw` whole through `holds`, so a value split across two of the raw strings withholds both. */
   const inputOf = (args: Obj, raw: Obj): { tool_input?: Obj } => {
     if (!options.calls || withheldArgs.has(args)) return {};
-    const { result, input, held } = options.calls;
+    const { result, input, held = options.held } = options.calls;
     const shown = obj(input ? inputShown(raw, result, input, options.redact, held) : inputShown(args, result, (text) => text, options.redact, held));
     return shown ? { tool_input: shown } : {};
   };
@@ -1144,6 +1186,14 @@ function createProjector(options: TimelineOptions) {
       // (computer_unavailable: ...): the row says the words, its text keeps the code.
       const words = why.replace(/^spend_cap_reached(?: \([^)]*\))?: /, "").replace(/^computer_unavailable: /, "");
       add(make("error", conv, base, { summary: firstLine(words.startsWith("Not sent:") ? words : `Not sent: ${words}`), text: why }));
+    } else if (metered === "unsent" && message) {
+      // A request the session's model proxy refused before it went out: the CLI's error for it is that refusal, said as
+      // one, never a failure a provider may still bill.
+      const refusal = meter.unsent();
+      const words = redactedWhy(refusal?.words || (str(message.errorMessage) ?? ""));
+      const head = "Not sent: the runner refused this model request before it went out, so it costs nothing";
+      const said = refusal?.status === undefined ? words : `${refusal.status}: ${words}`;
+      add(make("error", conv, base, { summary: `${head} (${cut(firstLine(said), Math.max(0, caps.summary - head.length - 3))})`, text: redactedWhy(str(message.errorMessage) ?? words) }));
     } else if (metered === "charge") {
       // A paid tool's charge: counted in the cost, and shown on a line of its own, or a browser's on its call's row.
       const data = obj(entry.data);
@@ -1342,6 +1392,13 @@ function createProjector(options: TimelineOptions) {
         add(make("phase", conv, `${base}${BESIDE_SUFFIX}`, { summary: `AgentRun: ${firstLine(text)}`, text, origin: "server" }));
         add(make("user_message", conv, base, { summary: `You: ${firstLine(said)}`, text: shownMessage(said, caps.text) }));
       } else add(make("phase", conv, base, { summary: `AgentRun: ${firstLine(text)}`, text, origin: "server" }));
+      // A CLI may have recovered several times internally. Once its last
+      // fragment moves into a continuation, earlier texts are provisional.
+      const earlier = provisional.get(conv);
+      if (earlier && origin.kind === "server" && origin.reason === "output_continue") {
+        earlier.kind = "text_block";
+        touch(earlier);
+      }
       provisional.delete(conv);
     } else if (message?.role === "user" && (entry.kind === "pi.user" || !entry.kind.startsWith("pi."))) {
       const author = str(obj(entry.data)?.author);

@@ -42,6 +42,9 @@ export interface CapModel {
    *  allowances (RunCapOptions.allowances). Absent: a model no provider bills the run for (a plan's, a local one, the faux
    *  model), or one whose vendor is not known: it draws the run's pool alone. */
   readonly chargedBy?: string;
+  /** Maximum output booked when usage is missing. Admission still holds the full
+   *  request and any reduction for spend still marks the answer as cap-limited. */
+  readonly baseCeiling?: number;
 }
 
 /** A model request about to be sent, from any harness (pi in process, a CLI's through the model proxy). */

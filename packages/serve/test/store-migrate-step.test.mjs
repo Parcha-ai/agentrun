@@ -218,9 +218,25 @@ test("a server and a runner refuse a schema whose file k is not this build's tex
   await assert.rejects(openPostgresStore({ url: PG_URL, schema, role: "runner" }), changed);
 });
 
+test("after 0044 neither a supplied breaking flag nor a header can raise the floor, even when they disagree", ONLY, async (t) => {
+  const { schema, sql } = await schemaFor(t);
+  await migrate(sql, schema, at, SHIPPED);
+  for (const breaking of [false, true]) {
+    const header = breaking ? "" : "-- runners: breaking\n";
+    const candidate = { ...migration(KNOWN + 1, "conflict", header + "SELECT 1"), breaking };
+    const files = [...SHIPPED, candidate];
+    const plan = await planMigrations(sql, schema, files);
+    assert.match(plan.refusals[0]?.refusal ?? "", /RUNNERS_MARKER/);
+    await assert.rejects(migrate(sql, schema, at, files), /RUNNERS_MARKER/);
+  }
+  assert.equal((await sql.query(`SELECT max(version) AS v FROM ${schema}.schema_migrations`)).rows[0].v, KNOWN);
+});
+
 test("a server refuses a schema a later release took past its runner floor (a breaking migration), as a runner does", ONLY, async (t) => {
   const { schema, sql } = await schemaFor(t);
-  await migrate(sql, schema, at, [...SHIPPED, migration(KNOWN + 1, "later_breaking", `-- runners: breaking\nCREATE TABLE later_breaking (id TEXT COLLATE "C" PRIMARY KEY);\n`)]);
+  await migrate(sql, schema, at, [...SHIPPED, later()]);
+  // This build refuses new breaking migrations. Give it a ledger where another build already raised the floor.
+  await sql.query(`UPDATE ${schema}.schema_migrations SET runners_breaking = true WHERE version = $1`, [KNOWN + 1]);
   for (const env of [{}, { AGENTRUN_MIGRATE: "off" }]) {
     const said = [];
     await assert.rejects(openPostgresStore({ url: PG_URL, schema, env, warn: (words) => said.push(words) }), (error) => error instanceof SchemaVersionUnknown && error.found === KNOWN + 1 && error.known === KNOWN);
@@ -286,18 +302,22 @@ test("migrate --plan writes nothing: one READ ONLY transaction, no schema, ledge
 
 test("agentrun-serve migrate --plan through its command: exit 0 with the pending files listed and the schema left as it was, then nothing pending once migrate applied them", ONLY, async (t) => {
   const { schema, sql } = await schemaFor(t);
-  await migrate(sql, schema, at, SHIPPED.slice(0, -1));
-  const before = await snapshot(sql, schema);
-  const plan = await main(t, schema, ["--plan"]);
-  assert.equal(plan.code, 0, plan.err);
-  assert.equal(plan.out, [
-    `the Postgres schema ${schema} is at migration ${KNOWN - 1}; this build knows ${KNOWN}.`,
-    "Pending (1):",
-    `  ${fileOf(SHIPPED.at(-1))}`,
-    `Written before migrations worked with the release before them: ${fileOf(SHIPPED.at(-1))}. Stop that release's servers and runners before agentrun-serve migrate applies them.`,
-    "No refusal: agentrun-serve migrate applies these.",
-  ].join("\n"));
-  assert.deepEqual(await snapshot(sql, schema), before);
+  // Only migrations through 0044 require stopping the previous release. Check both sides of that boundary.
+  for (const version of [43, 44]) {
+    await migrate(sql, schema, at, SHIPPED.slice(0, version));
+    const before = await snapshot(sql, schema);
+    const plan = await main(t, schema, ["--plan"]);
+    assert.equal(plan.code, 0, plan.err);
+    const pending = SHIPPED.slice(version).map(fileOf);
+    assert.equal(plan.out, [
+      `the Postgres schema ${schema} is at migration ${version}; this build knows ${KNOWN}.`,
+      `Pending (${pending.length}):`,
+      ...pending.map((file) => `  ${file}`),
+      ...(version === 43 ? ["Written before migrations worked with the release before them: 0044_computer_owed.sql. Stop that release's servers and runners before agentrun-serve migrate applies them."] : []),
+      "No refusal: agentrun-serve migrate applies these.",
+    ].join("\n"));
+    assert.deepEqual(await snapshot(sql, schema), before);
+  }
   const applied = await main(t, schema, []);
   assert.equal(applied.code, 0, applied.err);
   const done = await main(t, schema, ["--plan"]);

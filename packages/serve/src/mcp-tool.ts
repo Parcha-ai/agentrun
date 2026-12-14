@@ -1,4 +1,4 @@
-// What the MCP endpoint's tools are made of (mcp.ts, mcp-computers.ts): a tool's shape, the route call it makes in process
+// What the MCP endpoint's tools are made of (mcp.ts, mcp-computers.ts, mcp-disks.ts): a tool's shape, the route call it makes in process
 // with the caller's token, a route's answer as a tool's result, and the checks of a tool's arguments.
 import { randomUUID } from "node:crypto";
 import type { Agentless } from "./computer-held.js";
@@ -6,7 +6,7 @@ import { isObject, type Json } from "./validate.js";
 
 /** The most a route's answer may hold here; a file is read up to MAX_TEXT. */
 export const MAX_ANSWER = 4 << 20;
-/** The most of a file `runs_files` returns as text: a client's tool output is short (Claude Code's is about 25k tokens). */
+/** The most of a file `runs_files` or `disks_read` returns as text: a client's tool output is short (Claude Code's is about 25k tokens). */
 export const MAX_TEXT = 64 << 10;
 
 /** One route call in process. `raw`: a body of bytes in place of `body`'s JSON (a push's tar). `agentless`: a POST
@@ -35,6 +35,10 @@ export type Context = { call: (call: Call, limit?: number) => Promise<Answered>;
  *  time; a write tool has it. `docs`: what a model needs only once it uses the tool, kept out of tools/list and answered
  *  by computers_search (mcp-code.ts) with the tool's declaration. */
 export type Tool = { name: string; title: string; description: string; inputSchema: Json; outputSchema?: Json; annotations: Json; run: (args: Json, context: Context) => Promise<Json>; keyed?: string; late?: (args: Json) => string; docs?: string };
+
+/** Tools can return the route's error envelope on any call. Some clients validate refusals too. */
+const REFUSAL = { type: "object", required: ["error"], properties: { error: { type: "object", required: ["code", "message"], properties: { code: { type: "string" }, message: { type: "string" } } } } };
+export const output = (...shapes: Json[]): Json => ({ type: "object", anyOf: [...shapes, REFUSAL] });
 
 /** The most characters of an Idempotency-Key the routes take (server.ts keyOf). */
 const MAX_KEY = 255;
@@ -111,6 +115,28 @@ export const ownResult = (body: Json, refused = false): Json => ({ content: [{ t
 export const json = (answer: Answered): Json => JSON.parse(answer.bytes.toString("utf8")) as Json;
 /** A tool that is one route: its answer is the tool's. */
 export const routed = (build: (args: Json) => Call) => async (args: Json, context: Context) => resultOf(await context.call(build(args)));
+
+/** One file as runs_files and disks_read answer it. A run's file carries its run_id too. */
+export function fileSchema(extra: Json = {}): Json {
+  const properties = {
+    ...extra, path: { type: "string" }, content_type: { type: "string" }, size_bytes: { type: "integer", minimum: 0 }, url: { type: "string" },
+    truncated: { type: "boolean", description: "The text was cut; read the rest at url." }, text: { type: ["string", "null"], description: "The file's text; null for a binary file." },
+  };
+  return { type: "object", required: Object.keys(properties), properties };
+}
+
+/** Read the route up to MAX_TEXT, with the URL for the whole file even when its text fits. */
+export async function fileResult(context: Context, route: string, path: string, extra: Json = {}): Promise<Json> {
+  const answer = await context.call({ method: "GET", path: route }, MAX_TEXT);
+  if (answer.status >= 400) return resultOf(answer);
+  const type = (answer.headers["content-type"] ?? "application/octet-stream").split(";")[0]!.trim();
+  const size = Number(answer.headers["content-length"] ?? answer.bytes.length);
+  const url = `${context.origin}/v2${route}`;
+  const textual = type.startsWith("text/") || type === "application/json" || type === "application/x-ndjson";
+  const file = { ...extra, path, content_type: type, size_bytes: size, url, truncated: textual && answer.tooBig, text: textual ? answer.bytes.toString("utf8") : null };
+  const shown = textual ? `${file.text}${file.truncated ? `\n\n[cut at ${MAX_TEXT >> 10} KiB of ${size} bytes: read the rest at ${url}]` : ""}` : `A ${type} file of ${size} bytes: download it from ${url} with the token.`;
+  return { content: [{ type: "text", text: shown }], structuredContent: file };
+}
 
 export const READ = { readOnlyHint: true, openWorldHint: false };
 export const WRITE = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false };

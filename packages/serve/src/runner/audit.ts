@@ -259,6 +259,7 @@ export async function startAudit(deps: AuditDeps & { readonly runId: string; rea
     const at = (deps.now ?? Date.now)();
     const shadow: RunLaunch = {
       input: launch.input,
+      ...(launch.operatorSystem ? { operatorSystem: launch.operatorSystem } : {}),
       title: `Audit of ${launch.title}`.slice(0, 200),
       place: launch.place,
       ...(launch.repo !== undefined ? { repo: launch.repo } : {}),

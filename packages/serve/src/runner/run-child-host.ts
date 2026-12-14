@@ -137,6 +137,7 @@ import { heardOf, keyRefusalsWriter, runnerWords } from "../key-refusals.js";
 import { servesOthers } from "../serves-others.js";
 import { KNOWS_NOTHING } from "../claude-skill-args.js";
 import { serveFile, servePath } from "../serve-file.js";
+import { BROWSER_NO_PERSON_KEY } from "../browser-no-person.js";
 
 /** The image's helper that starts a run's process as its slot's uid (packages/serve/runas). */
 export const RUNAS_HELPER = "/usr/local/bin/agentrun-runas";
@@ -559,8 +560,9 @@ export function servedAskOf(asked: unknown, run: { readonly agentId: string; rea
 }
 
 /** The settings a run's process may read, the server's own configuration its loop and tools read: its tool settings,
- *  its Archil settings (no credential), its MCP hosts and server names, its Claude-login mode and its approvers. */
-const SHARED_SETTINGS: ReadonlySet<string> = new Set(["tool-settings", "archil", "mcp.private_oauth_hosts", "mcp.server_own", "claude_login", "approvers"]);
+ *  its Archil settings (no credential), its MCP hosts and server names, its Claude-login mode, its approvers, and
+ *  whether a person can answer the agent's browser hand-over here (browser-no-person.ts). */
+const SHARED_SETTINGS: ReadonlySet<string> = new Set(["tool-settings", "archil", "mcp.private_oauth_hosts", "mcp.server_own", "claude_login", "approvers", BROWSER_NO_PERSON_KEY]);
 
 /** The settings of the claim's own run and agent a run's process may read: its run's Archil disk, SDK record, kept
  *  computer, browser wait and browser take, and its agent's Archil disk. Every other row (another run's or agent's)
@@ -918,7 +920,7 @@ async function namesBrowserResource(store: Store, claim: Claim, tag: string, res
 /** Held (held.ts) for one claim, on the runner: each answer the claim's own, read with the runner's seal key from the
  *  runner's own reads of the claim; every argument from the run's process is checked or ignored. `bigs`: the run's pieced
  *  writes (big-writes.ts), let go at the claim's release and, by the caller, when the run's channel ends. */
-export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, reads: ClaimReads, cut: RunnerCut, log: (line: string) => void, bigs: RunBigWrites = runBigWrites()): { held: Held; ledger: RunnerLedger; inputs(): Promise<void>; release(): Promise<void>; projectEnd?(): Promise<void> } {
+export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, reads: ClaimReads, cut: RunnerCut, log: (line: string) => void, bigs: RunBigWrites = runBigWrites()): { held: Held; ledger: RunnerLedger; inputs(): Promise<InputsPlaced>; release(): Promise<void>; projectEnd?(): Promise<void> } {
   const { claim, run, launch, revision, claimed } = reads;
   // The runner's own ledger of the paid steps it makes for the claim (runner-ledger.ts): every booking the run's process
   // hands (with a channel call, with its computer's ask) is used only behind it.
@@ -1505,7 +1507,8 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       // start sweep) comes before the run's process can write there.
       const workspace = await runWorkspace();
       // A computer held with no agent has none: nothing is written in its Workspace.
-      if (!agentless) await placeRunInputs(deps.data, claim.runId, workspace, filesToCopy(launch), messageText(launch.input), rootMade);
+      const copied = agentless ? 0 : await placeRunInputs(deps.data, claim.runId, workspace, filesToCopy(launch), messageText(launch.input), rootMade);
+      return inputsPlaced(launch.input, copied);
     }),
     release: () => projectRelease ??= (async () => {
       projectReleased = true; projectGate?.close();
@@ -1521,6 +1524,12 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     } } : {}),
   };
 }
+
+/** What a run's inputs step placed, for its step mark (step-marks.ts: counts alone): `bytes`, its input's size as JSON in
+ *  UTF-8 bytes, and `files`, how many of its uploads this step copied into its Workspace (none on a resumed claim, which
+ *  finds them there: uploads.ts copyRunFiles). */
+export type InputsPlaced = { readonly bytes: number; readonly files: number };
+export const inputsPlaced = (input: unknown, files: number): InputsPlaced => ({ bytes: Buffer.byteLength(JSON.stringify(input ?? null) ?? "null"), files });
 
 /** `env`'s string values. */
 const stringsOf = (env: NodeJS.ProcessEnv): Record<string, string> => Object.fromEntries(Object.getOwnPropertyNames(env).flatMap((name) => (typeof env[name] === "string" ? [[name, env[name]!]] : [])));
@@ -2188,9 +2197,9 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           at = stepNow();
           const tracing = await (options.tracing ?? genAiTracing()).catch(() => undefined);
           content = tracing?.content === true;
-          // Its agent is the one this runner reads from the store, never one the process posts; a read that fails is the
-          // agent's id alone (agentOfRun).
-          traced = tracing ? tracePosts(tracing, claim.runId, cut, await agentOfRun(deps.store.agents, runRow.agentId)) : undefined;
+          // Its agent is the one this runner reads from the store, and its caller its launch's as this runner read it, never
+          // one the process posts; an agent read that fails is the agent's id alone (agentOfRun).
+          traced = tracing ? tracePosts(tracing, claim.runId, cut, await agentOfRun(deps.store.agents, runRow.agentId), launch.caller) : undefined;
           mark("runner.tracing", at);
           let extra: Record<string, string> = {};
           let argv = [...(options.argv ?? childArgv())];
@@ -2210,8 +2219,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           // server's alone), then given to the slot with its folders. Its Archil claim and workspace open are steps of their
           // own inside it (heldFor: claim.archil, workspace.open).
           at = stepNow();
-          await heldSide.inputs();
-          mark("runner.inputs", at);
+          const placed = await heldSide.inputs();
+          mark("runner.inputs", at, placed);
           if (isolation.kind === "uid" && slot !== undefined) {
             at = stepNow();
             await layRunFolders(isolation, deps.data, runRow.agentId, claim.runId, slot);

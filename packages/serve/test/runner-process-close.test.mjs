@@ -1,0 +1,187 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { setImmediate as turn } from "node:timers/promises";
+import { startRunner } from "../dist/runner/runner.js";
+import { observed, queue, recorder, stores } from "./runner-support.mjs";
+
+const start = 1_000_000;
+const id = "run-1";
+const options = { timeout: 20_000 };
+
+// Separate the interval from store I/O. A tick observes the runner's current lease
+// without racing a real renewal against the end of the test.
+async function fixture(t, { blockClaim = false } = {}) {
+  const { server, runners: [raw] } = await stores({ time: () => start });
+  await queue(server, id);
+  const trace = [];
+  const note = (what) => trace.push([Date.now() - start, what]);
+  const claiming = Promise.withResolvers();
+  const answer = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const end = Promise.withResolvers();
+  const writes = [];
+  const base = observed(raw, recorder());
+  let rows = [];
+  let wake;
+  const store = {
+    ...base,
+    runs: {
+      ...base.runs,
+      async claimMany(...args) {
+        note("claim");
+        claiming.resolve();
+        if (blockClaim) await answer.promise;
+        return base.runs.claimMany(...args);
+      },
+      update(...args) {
+        const write = base.runs.update(...args);
+        writes.push(write);
+        return write;
+      },
+    },
+    runners: {
+      async put() {},
+      async renew() { return true; },
+      async remove() { note("remove presence"); },
+    },
+    runAttempts: { ...raw.runAttempts, async lapsed() { note("lapse"); } },
+    watchCommands(listener) { wake = listener; return () => note("unwatch"); },
+    commands: async () => rows,
+    commandsOf: async () => new Map(),
+    async renewMany(claims) {
+      note("renew");
+      return claims.map((claim) => ({ ...claim, kind: "renewed", until: Date.now() + 4_000 }));
+    },
+    async flush() { note("flush"); await base.flush(); },
+    async release(claim, patch) {
+      note(`release ${patch?.cut ?? patch?.state ?? "give back"}`);
+      await base.release(claim, patch);
+    },
+  };
+  t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: start });
+  const runner = startRunner({
+    store, name: "runner-a", loops: 2, live: false, random: () => 0,
+    clock: { now: () => Date.now(), setTimeout, clearTimeout },
+    pollMs: 20_000, commandPollMs: 20_000, leaseMs: 4_000, stopMarginMs: 1_000,
+    renewEveryMs: 1_000, drainMs: 2_000, cleanupMs: 6_500, releaseMarginMs: 500,
+    createLoop(deps) {
+      deps.signal.addEventListener("abort", () => note("abort"));
+      return {
+        start() { note("start"); started.resolve(deps); return end.promise; },
+        keepsComputer: (reason) => reason.kind === "command",
+        async stop(reason) { note(`stop ${reason.kind}`); },
+        async command(row) { note(`owner ${row.id}`); return { later: true }; },
+        killNow() { note("kill loop"); },
+      };
+    },
+    onEvent(event) {
+      if (event.type === "drained") note(`drained ${event.held}/${event.left}`);
+      if (event.type === "released") note(`released ${event.end}`);
+      if (event.type === "handed-back") note(`back ${event.cause}`);
+      if (event.type === "claim-lost" || event.type === "error") note(event.type);
+    },
+  });
+  t.after(() => runner.kill());
+  await claiming.promise;
+  const deps = blockClaim ? undefined : await started.promise;
+  await deps?.delivered;
+  await turn();
+  const close = () => runner.close((by) => note(`stop by ${by - start}`)).then(() => note("closed"));
+  const tick = async (ms) => { t.mock.timers.tick(ms); await turn(); };
+  const attempts = async () => (await server.runAttempts.forRun(id)).map((a) => [a.epoch, a.cut]);
+  const send = (...kinds) => {
+    rows = kinds.map((kind, i) => ({ kind, id: i + 1, takenAt: null }));
+    wake({ runId: id, what: "written" });
+  };
+  return { server, runner, trace, deps, tick, close, end, answer, wake, attempts, send, writes };
+}
+
+test("intake closes before drain, owner commands continue and a repeat close returns immediately", options, async (t) => {
+  const { server, runner, trace, close, tick, wake, send, end, attempts } = await fixture(t);
+  const closing = close();
+  await runner.close(() => assert.fail("second caller told"));
+  await queue(server, "run-2");
+  wake({ runId: "run-2", what: "queued" });
+  send("stop", "steer");
+  await turn();
+  await tick(500);
+  assert.deepEqual(trace, [[0, "claim"], [0, "start"], [0, "stop command"], [0, "owner 2"]]);
+  end.resolve({ state: "parked", again: true });
+  await closing;
+  assert.deepEqual(trace.slice(4), [
+    [500, "flush"], [500, "release parked"], [500, "released parked"],
+    [500, "drained 1/0"], [500, "stop by 3500"], [500, "unwatch"], [500, "remove presence"], [500, "closed"],
+  ]);
+  assert.deepEqual(await attempts(), [[1, null]]);
+  assert.equal((await server.runs.get("run-2")).epoch, 0);
+});
+
+test("a claim already in flight is given back once before close returns", options, async (t) => {
+  const { close, answer, trace, server, attempts } = await fixture(t, { blockClaim: true });
+  const closing = close();
+  await turn();
+  assert.deepEqual(trace, [[0, "claim"], [0, "stop by 3000"]]);
+  answer.resolve();
+  await closing;
+  assert.deepEqual(trace.slice(2), [[0, "release give back"], [0, "back give_back"], [0, "unwatch"], [0, "remove presence"], [0, "closed"]]);
+  assert.equal((await server.runs.get(id)).runner, null);
+  assert.deepEqual(await attempts(), [[1, null]]);
+});
+
+test("a turn still running after the drain books one shutdown cut and releases once", options, async (t) => {
+  const { close, tick, trace, attempts, send, end } = await fixture(t);
+  const closing = close();
+  await tick(1_000);
+  await tick(1_000);
+  send("steer");
+  await turn();
+  end.resolve({ state: "interrupted" });
+  await closing;
+  assert.deepEqual(trace, [
+    [0, "claim"], [0, "start"], [1_000, "renew"], [2_000, "renew"],
+    [2_000, "drained 1/1"], [2_000, "stop shutdown"], [2_000, "abort"], [2_000, "stop by 5000"],
+    [2_000, "flush"], [2_000, "release drain"], [2_000, "released interrupted"], [2_000, "back drain"],
+    [2_000, "unwatch"], [2_000, "remove presence"], [2_000, "closed"],
+  ]);
+  assert.deepEqual(await attempts(), [[1, "drain"]]);
+});
+
+test("a slow release keeps renewing until the original close bound and invalidates silently", options, async (t) => {
+  const { close, tick, deps, trace, attempts, end } = await fixture(t);
+  const closing = close();
+  await tick(1_000);
+  await tick(1_000);
+  // The cleanup and its margin run from close, with one more second reserved for booking the cut.
+  assert.equal(deps.releaseBy(), start + 7_000);
+  for (let i = 0; i < 5; i++) await tick(1_000);
+  await tick(999);
+  assert.equal(deps.stillHolds(), true);
+  await tick(1);
+  await closing;
+  assert.equal(deps.stillHolds(), false);
+  assert.equal(deps.claimLost(), false);
+  end.resolve({ state: "interrupted" });
+  await turn();
+  assert.deepEqual(trace, [
+    [0, "claim"], [0, "start"], [1_000, "renew"], [2_000, "renew"],
+    [2_000, "drained 1/1"], [2_000, "stop shutdown"], [2_000, "abort"], [2_000, "stop by 5000"],
+    [3_000, "renew"], [4_000, "renew"], [5_000, "renew"], [6_000, "renew"], [7_000, "renew"],
+    [8_000, "renew"], [8_000, "kill loop"], [8_000, "unwatch"], [8_000, "remove presence"], [8_000, "closed"],
+  ]);
+  assert.deepEqual(await attempts(), [[1, null]]);
+});
+
+test("kill stops timers without a graceful write even if the loop answers later", options, async (t) => {
+  const { runner, server, trace, attempts, tick, end, writes, deps } = await fixture(t);
+  const before = await server.runs.get(id);
+  runner.kill();
+  assert.equal(deps.stillHolds(), false);
+  end.resolve({ state: "interrupted" });
+  await tick(25_000);
+  await runner.close();
+  await Promise.all(writes);
+  assert.deepEqual(await server.runs.get(id), before);
+  assert.equal(writes.length, 0);
+  assert.deepEqual(await attempts(), [[1, null]]);
+  assert.deepEqual(trace, [[0, "claim"], [0, "start"], [0, "unwatch"]]);
+});

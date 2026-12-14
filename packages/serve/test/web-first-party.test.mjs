@@ -96,7 +96,7 @@ test("the web section names the tools that are on and says to use them for every
   assert.match(webSection(["web_fetch"]), /web_fetch is this platform's own web page reader/);
   assert.doesNotMatch(webSection(["web_fetch"]), /web_search/);
   const system = systemPrompt({ environment: "env", instructions: "Do the task.", web: ["web_search"] });
-  assert.equal(system.length, 3, JSON.stringify(system));
+  assert.equal(system.length, 4, `the environment, the instructions, # Web and # Running code: ${JSON.stringify(system)}`);
   assert.ok(system.indexOf(webSection(["web_search"])) > system.indexOf("Do the task."), "after the agent's own instructions");
 });
 
@@ -161,3 +161,16 @@ test("Codex with its own search (web_search native on its plane): no monid searc
   assert.match(system, /web_fetch is this platform's own web page reader/);
   assert.doesNotMatch(system, /web_search/, "the harness searches with its own tool, which is not called web_search here");
 });
+
+// A run whose only web is the harness's own search (native on its plane) names no web tool in its prompt, yet reaches the
+// web: it is still told its code and data never go to a website to be run.
+for (const [name, given] of [["Codex", CODEX], ["Claude Agents", CLAUDE]]) {
+  test(`${name} with its own search alone (web_search native on its plane): the run is told its code runs only in its own tools`, { timeout: 120_000 }, async (t) => {
+    const { CODE_STAYS } = await import("../dist/runner/system-prompt.js");
+    const { spec } = await specFor(t, { ...given, body: { ...given.body, tools: ["read", "web_search"] }, launch: { ...given.launch, plane: { web_search: "native" } }, monidPin: PIN });
+    t.after(() => spec.release?.());
+    const system = [spec.session.system].flat();
+    assert.equal(system.filter((line) => line === CODE_STAYS).length, 1, JSON.stringify(system));
+    assert.doesNotMatch(system.join("\n"), /# Web\n/, "no web tool of the host's to name");
+  });
+}

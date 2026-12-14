@@ -2523,6 +2523,11 @@ kind `linux`, on type `vm` (a VM with its own kernel, the default) or `default` 
 `kind: "desktop"` it is a Linux desktop on `agentrun-box-<recipe hash>`, our public box image registered as a template
 of the key's workspace on its first run ([below](#the-desktop-agentrun-box)).
 
+Each named size carries its list price while it runs, which the router reports as `usd_per_hour`. The price comes from
+Agent37's published monthly rates: $0.80 per vCPU, $0.70 per GB of memory and $0.08 per GB of disk, divided by 730
+hours. The default `cpu-2x4` (2 CPUs, 4 GB, 4 GB disk) is $0.006466 per hour and `cpu-4x32` is $0.037699 per hour. A
+sleeping or stopped instance is billed for its disk alone.
+
 ### The API key, and the SSH key
 
 `create(options)` takes the workspace's API key as `options.apiKey`, the one key it needs: the provider reads no file

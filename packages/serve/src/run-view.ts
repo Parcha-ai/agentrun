@@ -7,7 +7,7 @@
 // far when the total is unknown) and the served row transforms a view applies to the timeline (the over-cap row, the
 // paused run's waiting row). All read the same rows the timeline renders.
 import { approvalCardDigest } from "./approval-card.js";
-import { type TimelineEvent, CAP_REFUSED, CAP_WRAPUP, PAID_CALL_REFUSED, chargedTool, isMessageRow, NOTE_SUFFIX, registerLabel, registerTurnEnding, scrubUrls } from "./timeline/index.js";
+import { type TimelineEvent, PAID_CALL_REFUSED, chargedTool, isMessageRow, NOTE_SUFFIX, registerLabel, registerTurnEnding, scrubUrls } from "./timeline/index.js";
 import type { RevisionKind } from "./agent-rows.js";
 import { CAP_TOLERANCE, FIT_TOLERANCE, money, roomRefusal, SPEND_CAP_REACHED } from "./cap.js";
 import type { Turns } from "./turns.js";
@@ -31,27 +31,7 @@ import { KINDS } from "./runner/journal-kinds.js";
 import { ENDED_WHILE_WAITING, STOPPED_WHILE_WAITING } from "./refusal-words.js";
 import { micro } from "./micro.js";
 
-/** How a run wound down for its spend cap (`max_cost_usd`), from its journal's root entries: the tool calls the cap's
- *  wrap-up refused (CAP_REFUSED, each call once however often it was refused: a replay is the same call), and whether it
- *  wound down under the cap it has now (`capUsd`, its newest raise's, else its start's): its model was told to wrap up
- *  under that cap (a CAP_WRAPUP naming it; the free-request limit's note names none, and is no dollar cap's; the note a
- *  low cap is told before anything is priced, `nonePriced`, tells its budget, and is no wind-down), or a call was
- *  refused under it. A cap raised past a wrap-up is a new cap the run has not wound down under. `skip`: entries not
- *  the job's (its end-of-run turn's), which count for neither. The view's `stopped_for` and `budget_refused_calls`. */
-export function windDownOf(entries: readonly { readonly kind?: string; readonly id?: unknown; readonly data?: unknown }[], capUsd: number | undefined, skip?: (id: number) => boolean): { readonly refusedCalls: number; readonly woundDown: boolean } {
-  const underCap = (cap: unknown): boolean => capUsd !== undefined && typeof cap === "number" && Math.abs(cap - capUsd) <= CAP_TOLERANCE;
-  const calls = new Set<string>();
-  let woundDown = false;
-  for (const entry of entries) {
-    if (entry.kind !== CAP_REFUSED && entry.kind !== CAP_WRAPUP) continue;
-    if (skip?.(Number(entry.id))) continue;
-    const data = (entry.data ?? {}) as { callId?: unknown; capUsd?: unknown; nonePriced?: unknown };
-    if (entry.kind === CAP_REFUSED && typeof data.callId === "string") calls.add(data.callId);
-    if (entry.kind === CAP_WRAPUP && data.nonePriced === true) continue;
-    if (underCap(data.capUsd)) woundDown = true;
-  }
-  return { refusedCalls: calls.size, woundDown };
-}
+export { windDownOf } from "./end-evidence.js";
 
 /** One provider's paid calls the run went on without (PAID_CALL_REFUSED), as the run's view serves them. */
 export type PaidCallsRefused = { readonly provider: string; readonly allowance: "none" | "short" | null; readonly calls: number };
@@ -412,6 +392,8 @@ export type RunViewMeta = {
 
 /** The run fields the status, pending and moment views read, built from the run's row and journal. */
 export interface RunView {
+  /** A media program takes no user or model turns, including while waiting on a receipt. */
+  mediaProgram?: boolean;
   id: string;
   agentId: string;
   /** The harness its revision names, for whether a message steers it mid-turn (momentOf). */
@@ -598,6 +580,7 @@ export const computerPending = (ask: ComputerAsk | undefined, redact: (text: str
 export function statusOf(run: RunView, facts: RunFacts): { status: Status; state: State } {
   if (run.outcome) return { status: run.outcome, state: "idle" };
   if (run.finishing) return { status: run.finishing, state: "idle" };
+  if (run.mediaProgram) return { status: run.working ? "working" : "queued", state: "working" };
   // A pane's status is its session's: live, it works while a turn of its session does and is between turns (working, idle:
   // its person's next message is a follow-up in their TUI) once it ends; parked, it waits for them to attach; before a
   // runner's claim, queued.

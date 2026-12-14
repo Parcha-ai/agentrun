@@ -8,9 +8,9 @@
 // folder), where its runner puts each finished file (recordings-disk.ts), read-only the same way. Mode 1 has none there:
 // its recordings are in the folder on this machine (run-recordings.ts recordingsWorkspace).
 //
-// Read-only: read, list, stat and grep work as the run's own Workspace answers them (a link is never followed). Every
-// call that would change the folder, run something in it, or put it in a computer is refused with REFUSED in plain words:
-// only the run's runner writes its folder.
+// Read-only: read, list (and listDeep), stat and grep work as the run's own Workspace answers them (a link is never
+// followed). Every call that would change the folder, run something in it, or put it in a computer is refused with
+// REFUSED in plain words: only the run's runner writes its folder.
 import { lstat } from "node:fs/promises";
 import { agentDiskOf, loadArchilSettings } from "../archil-settings.js";
 import { readLaunchBody } from "../run-launch.js";
@@ -51,11 +51,14 @@ const refuse = async (): Promise<never> => {
 };
 const refusedProcesses: Processes = { start: refuse, read: refuse, write: refuse, signal: refuse, wait: refuse, list: refuse };
 
-/** `workspace` with its reads only: read, list, stat and grep pass through; everything else is refused. */
-export function readOnlyWorkspace(workspace: Pick<Workspace, "read" | "list" | "stat" | "grep">): Workspace {
+/** `workspace` with its reads only: read, list, listDeep (where it has one), stat and grep pass through; everything else
+ *  is refused. */
+export function readOnlyWorkspace(workspace: Pick<Workspace, "read" | "list" | "stat" | "grep" | "listDeep">): Workspace {
+  const { listDeep } = workspace;
   return {
     read: (path, range) => workspace.read(path, range),
     list: (dir) => workspace.list(dir),
+    ...(listDeep === undefined ? {} : { listDeep: (dir: string, options?: { readonly after?: string }) => listDeep.call(workspace, dir, options) }),
     stat: (path) => workspace.stat(path),
     grep: (pattern, options) => workspace.grep(pattern, options),
     write: refuse,

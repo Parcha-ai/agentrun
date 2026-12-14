@@ -104,6 +104,11 @@ export function inputPreview(args: Obj, max: number): string | null {
   return null;
 }
 
+/** Whether `tool` is a third-party catalog's tool, an MCP server's or monid's: by its catalog name (`mcp:<server>/<tool>`,
+ *  `monid:<provider>/<endpoint>`) or by the wire name a harness calls it (serve's catalog.ts wireName: `mcp__<server>__…`,
+ *  `monid__…`, a long one's hashed name keeping that head). A harness's own tools (`mcp__hands__…`) are not. */
+export const isCatalogTool = (tool: string): boolean => /^(?:mcp|monid)(?::|__)/.test(tool) && !tool.startsWith("mcp__hands__");
+
 /** Files a finished call put in the workspace. */
 export function savedPaths(tool: string, args: Obj, result: ToolResultView): string[] {
   if (tool === "write" || tool === "edit") {

@@ -225,6 +225,7 @@ RUN --mount=type=cache,id=agentrun-npm-cache,target=/root/.npm,sharing=locked \
 # archives its verify job checked and the publish job uploads (--build-context packed=.release/packages), so a released
 # image runs the bytes npm serves.
 FROM build AS pack
+COPY connector connector
 COPY --from=computerd /src/packages/computer/dist/computerd-linux-amd64 /src/packages/computer/dist/computerd-linux-arm64 /src/packages/computer/dist/computerd.json packages/computer/dist/
 RUN node scripts/pack-packages.mjs /packed
 

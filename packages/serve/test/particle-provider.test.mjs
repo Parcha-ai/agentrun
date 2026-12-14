@@ -18,7 +18,7 @@ async function setup() {
 
 test("the direct catalog carries Particle's documented limits and price independently of the OpenRouter entry", async () => {
   const { models, model } = await setup();
-  assert.deepEqual([model.api, model.baseUrl, model.contextWindow, model.maxTokens, model.input, model.reasoning], ["openai-completions", "https://api.particle.ai/v1", 1_048_576, 131_072, ["text", "image"], true]);
+  assert.deepEqual([model.api, model.baseUrl, model.contextWindow, model.maxTokens, model.input, model.reasoning], ["openai-completions", "https://api.particle.ai/v1", 1_048_576, 1_048_576, ["text", "image"], true]);
   assert.equal(model.toolsAs, undefined, "native tools are the default");
   assert.equal(models.getModel("openrouter", "particle-ai/particle-1").toolsAs, "text", "the measured OpenRouter workaround stays scoped to OpenRouter");
   assert.deepEqual(catalogPrice(await catalogPrices(), "particle/particle-1", "particle"), { input: 0.25, output: 1, cacheRead: 0.03, cacheWrite: 0 });

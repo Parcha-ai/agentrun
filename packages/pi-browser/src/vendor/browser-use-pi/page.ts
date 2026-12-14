@@ -3,7 +3,8 @@
 // license's full text is in this package's NOTICE, and UPSTREAM.json beside this file records the source.
 // Changes: the Page class only (no Tabs, no snapshot of its own: ax.ts's is the driver's); goto refuses a scheme other
 // than http, https and about:blank; screenshot takes the driver's options (format, quality, clip, full page and scale),
-// sent as core/images.ts captureParams makes them; untyped CDP params and results.
+// sent as core/images.ts captureParams makes them; untyped CDP params and results; a goto Chrome answers as a download
+// throws NavigationDownloadError.
 import { setTimeout as delay } from "node:timers/promises";
 import { captureParams, type Layout, type ScreenshotOptions } from "../../core/images.js";
 import type { CDP } from "./cdp.js";
@@ -12,6 +13,16 @@ const contextLost = /Execution context was destroyed|Cannot find context|Cannot 
 
 /** The schemes a page is sent to: the web and the blank page, never a file of this machine or the browser's own pages. */
 export const NAVIGABLE = /^(https?:\/\/|about:blank$)/i;
+
+/** A goto Chrome answered as a download (Page.navigate's `isDownload`): the URL is a file the site serves (a PDF, a
+ *  spreadsheet, an archive), not a page, and the tab stays where it was. Headless Chrome downloads a PDF it would show
+ *  in its viewer elsewhere. Its name is the fact core/failures.ts reads. */
+export class NavigationDownloadError extends Error {
+  override readonly name = "NavigationDownloadError";
+  constructor(readonly url: string) {
+    super(`Navigation failed: ${url} is a download, not a page (net::ERR_ABORTED)`);
+  }
+}
 
 /** A tab with explicit CDP, page evaluation and observation. No selector/action layer. */
 export class Page {
@@ -41,7 +52,8 @@ export class Page {
 
   async goto(url: string) {
     if (!NAVIGABLE.test(url)) throw new Error(`goto takes an http or https URL (or about:blank), not ${JSON.stringify(url.slice(0, 100))}`);
-    const result = await this.cdp<{ errorText?: string }>("Page.navigate", { url });
+    const result = await this.cdp<{ errorText?: string; isDownload?: boolean }>("Page.navigate", { url });
+    if (result.isDownload === true) throw new NavigationDownloadError(url);
     if (result.errorText) throw new Error(`Navigation failed: ${result.errorText}`);
     await this.waitFor(() => document.readyState !== "loading");
     return this.info();

@@ -80,6 +80,7 @@ export interface PauseDriver {
 /** What one workflow run's host needs, the run infrastructure injected (the model proxy via `modelOf`, the node-tool
  *  table via `nodeTool`/`runEffect`, the decision providers, the cap). */
 export interface WorkflowHostDeps {
+  readonly operatorSystem?: string | undefined;
   /** Resolve the model for the node's tier. */
   readonly modelOf: (tier: NodeTier) => { readonly provider: string; readonly modelId: string };
   /** Told as each model node's execution starts, before it runs: its execution path and the tier it asked for (the graph
@@ -159,7 +160,7 @@ export function workflowHost(deps: WorkflowHostDeps): { readonly extensions: rea
       tools: bindings.flatMap((binding) => binding.tools),
     };
   };
-  const nodes = nodeRunner({ agent: (node) => nodeAgent(node) as never });
+  const nodes = nodeRunner({ operatorSystem: deps.operatorSystem, agent: (node) => nodeAgent(node) as never });
 
   /** Record node starts and ends from workflow events. */
   const onEvent = (event: { type: string; label?: string; detail?: unknown; executionPath?: string }) => {

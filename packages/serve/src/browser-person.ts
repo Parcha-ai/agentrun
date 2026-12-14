@@ -132,6 +132,10 @@ export function personHands(options: {
    *  entry whoever writes it (a person's hand-back row the runner applies, this process's give or expiry). Without it,
    *  the answer is written through `note` after a read. */
   answer?(id: string, data: Record<string, string>): Promise<Answer>;
+  /** Set where no person can answer a hand-over (an API-only server: browser-no-person.ts), in the words the agent is told
+   *  why: every ask is refused at once, nothing held. An ask an earlier process of the run made that has no answer yet is
+   *  answered expired in the journal with these words, so it neither waits nor stands as the run's pending ask. */
+  noPerson?: string;
 }) {
   const holdMs = options.holdMs ?? PERSON_HOLD_MS;
   const timers = options.timers ?? { set: (run: () => void, ms: number) => setTimeout(run, ms).unref(), clear: (handle: unknown) => clearTimeout(handle as NodeJS.Timeout) };
@@ -420,6 +424,14 @@ export function personHands(options: {
     const ask = adopt(id);
     if (ask && Date.now() >= ask.expiresAt) await answerInJournal(id, ask.tag, "expired", new Date(ask.expiresAt).toISOString());
   };
+  /** Where no person can answer (`noPerson`): ask `id`, if the journal holds it with no answer, answered expired now with
+   *  `words`, never taken up (no hold, no wait). The answer that stands, if the journal holds the ask. */
+  const unanswerable = async (id: string, words: string): Promise<Answer | undefined> => {
+    const ask = await recall(id);
+    if (!ask) return undefined;
+    if (!(await readJournal(id))) await answerInJournal(id, ask.tag, "expired", new Date(now()).toISOString(), words);
+    return readJournal(id);
+  };
   const watch = () => {
     poll ??= setInterval(() => { for (const id of [...open.keys()]) void refresh(id).then(() => settle(id), () => undefined); }, options.pollMs ?? 500);
     poll.unref();
@@ -479,6 +491,10 @@ export function personHands(options: {
       async request(ask: { requestId: string; sessionTag: string; instruction: string; completionCondition: string }): Promise<{ interactionId: string } | { refused: string }> {
         if (!TAG.test(ask.sessionTag)) return { refused: "the session's tag is not one this server takes" };
         const id = askIdOf(ask.sessionTag, ask.requestId);
+        if (options.noPerson !== undefined) {
+          await unanswerable(id, options.noPerson);
+          return { refused: options.noPerson };
+        }
         if (settled.has(id) || open.has(id)) return { interactionId: id };
         // An ask an earlier process of this run made (its waiting entry is in the journal): waited on again, its time no
         // longer held (that process is gone).
@@ -512,6 +528,10 @@ export function personHands(options: {
         // An id of no shape this build makes (an earlier build's, named by the request id alone) names no ask here: gone, so
         // the agent's wait ends (it may ask again), never polled forever or matched to another session's record.
         if (!ID.test(interactionId)) return "expired";
+        if (options.noPerson !== undefined) {
+          const written = await unanswerable(interactionId, options.noPerson);
+          return { outcome: written?.outcome ?? "expired", reason: written?.reason ?? options.noPerson };
+        }
         await recall(interactionId);
         await refresh(interactionId);
         const answered = settle(interactionId) || "pending";

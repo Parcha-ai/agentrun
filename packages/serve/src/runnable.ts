@@ -21,9 +21,9 @@ import { approvalsOf } from "./approvals.js";
 import { PARALLEL_KEY_ENV } from "./decisions.js";
 import { FIRECRAWL_KEY_ENV, keyNeeded } from "./key-words.js";
 import { MONID_KEY_ENV } from "./monid.js";
-import { mcpHeaderProblem } from "./mcp-gateway.js";
+import { mcpHeaderProblem, mcpUngrantable } from "./mcp-gateway.js";
 import { META_TOOLS } from "./meta-tool-names.js";
-import { droppedWords, isCatalogName, isMonidName, MCP_HANDS_WORDS, mcpNameOf, MONID_NAME_WORDS, parseToolName, sameWireWords } from "./tool-names.js";
+import { droppedWords, isCatalogName, isMonidName, MCP_HANDS_WORDS, mcpNameOf, mcpServerOf, mcpToolName, MONID_NAME_WORDS, parseToolName, sameWireWords } from "./tool-names.js";
 import { wireName } from "./catalog.js";
 import type { MonidPinBody } from "./store/agent-body.js";
 import type { McpTool } from "@parcha/agentrun-kernel";
@@ -102,6 +102,15 @@ export async function deniedComputer(revision: RevisionShape, settings: ToolSett
   return computerDenied({ kind: revision.kind, body: revision }, await shellOf(revision.computer), { settings, problems: [] });
 }
 
+/** What `harness`'s own MCP client would drop or retype of the input of `server`'s tool (its facts' schemaProblems,
+ *  measured on its pinned build), each shape in the words a save's refusal says; none on a harness that takes it whole,
+ *  for a tool with no schema, or with no harness (a workflow's). A server's wildcard leaves such a tool out, as it leaves
+ *  out a meta tool (mcpPinOf's leaveOut): it could not run on that harness. A grant of it by name is refused. */
+export function harnessDrops(env: NodeJS.ProcessEnv, harness: string | undefined): (server: string, tool: Pick<McpTool, "name" | "inputSchema">) => string[] {
+  const schemaProblems = harness === undefined ? undefined : harnessOf(env, harness)?.facts?.schemaProblems;
+  return (server, tool) => (schemaProblems && tool.inputSchema ? schemaProblems(wireName(mcpToolName(server, tool.name)), tool.inputSchema) : []);
+}
+
 /** What keeps `revision` from running in `env` under the server's tool `settings` (tool-plane.ts). `boxes`: what this
  *  server found at its start (place-offers.ts); none, every box is unavailable. `monid`: its pin. `offers`: the harnesses' offers
  *  the server already holds (its reading); none given, they are probed here. `computerReady`: whether an agent's computer
@@ -113,7 +122,7 @@ export async function deniedComputer(revision: RevisionShape, settings: ToolSett
  *  which can't mount Archil; `asker`, whose shape that refusal is in (a template package's apply names agent.md's
  *  `computer`). `capUsd`: a save's cap (with `capped`), whose shortfall for one more step and an answer is a warning of
  *  its own (`short`, cap-short.ts); a run's check never names one. */
-export async function blockersOf(env: NodeJS.ProcessEnv, revision: RevisionShape, settings: ToolSettingsMap = {}, { capped = false, capUsd, boxes = [], offers, mcp, monid, decisionPrice, computerReady, shellOf, noExec, asker = "definition", modelHarness }: { capped?: boolean; capUsd?: number; asker?: NoExecAsker; modelHarness?: string; boxes?: readonly BoxOffer[]; offers?: readonly HarnessCapability[]; mcp?: (server: string) => readonly (McpTool & { grantable?: false; reason?: string })[] | undefined; monid?: MonidPinBody; decisionPrice?: (model: string) => Promise<unknown>; computerReady?: (setting: RevisionComputer) => Promise<{ readonly ok: true } | { readonly refused: string; readonly box?: string }>; shellOf?: (setting: RevisionComputer) => Promise<ShellPlace>; noExec?: string } = {}): Promise<Blocker[]> {
+export async function blockersOf(env: NodeJS.ProcessEnv, revision: RevisionShape, settings: ToolSettingsMap = {}, { capped = false, capUsd, boxes = [], offers, mcp, mcpUrl, mcpPinned = false, monid, decisionPrice, computerReady, shellOf, noExec, asker = "definition", modelHarness }: { capped?: boolean; capUsd?: number; asker?: NoExecAsker; modelHarness?: string; boxes?: readonly BoxOffer[]; offers?: readonly HarnessCapability[]; mcp?: (server: string) => readonly (McpTool & { grantable?: false; reason?: string })[] | undefined; mcpUrl?: (server: string) => string | undefined; mcpPinned?: boolean; monid?: MonidPinBody; decisionPrice?: (model: string) => Promise<unknown>; computerReady?: (setting: RevisionComputer) => Promise<{ readonly ok: true } | { readonly refused: string; readonly box?: string }>; shellOf?: (setting: RevisionComputer) => Promise<ShellPlace>; noExec?: string } = {}): Promise<Blocker[]> {
   const out: Blocker[] = [];
   /** A web tool its run would resolve unavailable (tool-plane.ts): a warning at save, a 409 at a run, never another
    *  provider in its place. One set to deny is not: its run starts, and the gate refuses each call. */
@@ -182,13 +191,54 @@ export async function blockersOf(env: NodeJS.ProcessEnv, revision: RevisionShape
   // Each MCP grant by the wire name the harnesses call it (catalog.ts wireName, hashed when long), the first to take it:
   // a later grant called by the same name could not be told apart from it, so it is refused by name.
   const mcpWires = new Map<string, string>();
-  for (const tool of revision.tools ?? []) if (mcpNameOf(tool) && !mcpWires.has(wireName(tool))) mcpWires.set(wireName(tool), tool);
+  // What the harness would drop or retype of a server's tool's input (harnessDrops), each shape as the check says it.
+  const drops = harnessDrops(env, revision.kind === "agentic" ? harness : undefined);
+  /** The tools of `server` a grant can carry (mcp-gateway.ts mcpUngrantable), judged at its saved address (`mcpUrl`): a
+   *  meta tool of that host alone is one no grant carries there. */
+  const grantableOf = (server: string) => (mcp?.(server) ?? []).filter((tool) => mcpUngrantable(mcpUrl?.(server) ?? "", tool) === undefined);
+  /** The tools a server's wildcard (`mcp:<server>/*`) grants here: each it lists that a grant carries and the harness
+   *  would not drop or retype, as the save's pin holds them (mcpPinOf's leaveOut); none for a server not listed. A run's
+   *  (`mcpPinned`) are its pin's, every one: a tool there its harness refuses now refuses the start (serverGrant). */
+  const wildcardTools = (server: string) => grantableOf(server).filter((tool) => mcpPinned || !drops(server, tool).length);
+  for (const grant of revision.tools ?? []) {
+    const server = parseToolName(grant)?.kind === "mcp-server" ? mcpServerOf(grant) : undefined;
+    const all = server !== undefined ? wildcardTools(server).map((tool) => `mcp:${server}/${tool.name}`) : [grant];
+    for (const tool of all) if (mcpNameOf(tool) && !mcpWires.has(wireName(tool))) mcpWires.set(wireName(tool), tool);
+  }
+  /** What keeps the grant of `server`'s wildcard (`tool`, `mcp:<server>/*`) from running here, at `field`: every tool it
+   *  grants (wildcardTools) checked as each is granted by name, a tool no grant carries or the harness would drop or
+   *  retype left out rather than refused (the pin leaves it out too); undefined when nothing does. */
+  const serverGrant = (field: string, tool: string, server: string): Blocker | undefined => {
+    const refused = (message: string): Blocker => ({ field, reason: "not_an_option", message, host: false, tool });
+    if (server === "hands") return refused(`${tool} ${MCP_HANDS_WORDS}`);
+    if (revision.kind === "workflow") return refused(`${tool}: a workflow's nodes don't bind MCP tools here yet; grant it to an agentic agent.`);
+    const listed = mcp?.(server);
+    if (!listed) return refused(`No MCP server ${server} is saved on this server: add it in Settings → MCP servers first.`);
+    // Each tool it would grant that the harness would drop or retype: left out of a save's wildcard, as a meta tool is.
+    // One a run's pin holds (pinned before the harness refused it) refuses the start until a save pins again.
+    const dropped = grantableOf(server).flatMap((one) => {
+      const problems = drops(server, one);
+      return problems.length ? [droppedWords(`mcp:${server}/${one.name}`, harness, problems)] : [];
+    });
+    const said = (more: string) => [...dropped.slice(0, 5), ...(dropped.length > 5 ? [`${dropped.length - 5} more of its tools are ${more}.`] : [])].join(" ");
+    const them = dropped.length === 1 ? "it" : "them";
+    if (mcpPinned && dropped.length) return refused(`${said("refused too")} This agent's pin holds ${them} from before ${harness} refused ${them}: save the agent again, and its ${tool} leaves ${them} out.`);
+    const carried = wildcardTools(server);
+    if (!carried.length) return refused(dropped.length ? `The MCP server ${server} lists no tool a grant can carry on ${harness}. ${said("left out too")}` : `The MCP server ${server} lists no tool a grant can carry; its tools are ${listed.map((t) => t.name).join(", ") || "none"}.`);
+    for (const one of carried) {
+      const name = `mcp:${server}/${one.name}`;
+      const first = mcpWires.get(wireName(name));
+      if (first !== undefined && first !== name) return refused(sameWireWords(name, first, wireName(name)));
+    }
+    return undefined;
+  };
   /** What keeps the grant of `tool`, an `mcp:` or `monid:` name, from running here (the first thing), at `field`; undefined
    *  when nothing does. The one check of a catalog grant, for an agentic revision's tools and a workflow's (grantedTools). */
   const catalogGrant = (field: string, tool: string): Blocker | undefined => {
     const refused = (message: string): Blocker => ({ field, reason: "not_an_option", message, host: false, tool });
     const isMonid = isMonidName(tool);
     const named = mcpNameOf(tool);
+    if (!isMonid && parseToolName(tool)?.kind === "mcp-server") return serverGrant(field, tool, mcpServerOf(tool)!);
     if (isMonid ? !parseToolName(tool) : !named) return refused(isMonid ? MONID_NAME_WORDS(tool) : `${tool} is not an MCP tool's name: mcp:<server>/<tool>, the server's name in lowercase letters, digits and -, the tool's in letters, digits, _ and -, at most 64.`);
     // claude-agent's own tools are its MCP server `hands`: a remote server of that name could never be called there.
     if (named?.server === "hands") return refused(`${tool} ${MCP_HANDS_WORDS}`);

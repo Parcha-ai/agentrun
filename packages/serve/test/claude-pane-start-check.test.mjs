@@ -33,7 +33,8 @@ const skip = problem && !required ? problem : false;
 
 const scratch = (t, name) => {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), `${name}-`));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  // The pane's Claude Code may still be writing under it as the test ends: rm retries ENOTEMPTY, as run-child-e2e's does.
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5 }));
   return dir;
 };
 async function until(missing, evidence, ms = 60_000) {

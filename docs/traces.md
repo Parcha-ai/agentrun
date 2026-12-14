@@ -40,7 +40,9 @@ Then open **Explore → Agents** in Sentry ([Sentry: Agents][sentry-agents]):
 
 - **Agents**: every span carries `gen_ai.agent.name`, the agent's name as you gave it, and `gen_ai.agent.id`, its id
   ([GenAI agent spans][genai-agent]), so a run is listed under the agent that ran. The harness that ran it is
-  `agentrun.harness`.
+  `agentrun.harness`, and who it was started for is `agentrun.caller`: `token:<id>`, `token:<id>/<name>` (the person a
+  backend names in the `AgentRun-Caller` header), `key:<id>` or `trigger:<id>`, none for a run with no caller. Filter on
+  it to see one caller's runs when a backend starts every person's run on one server token.
 - **Traces**: one trace per run. Its root is `invoke_agent {agent name}`; under it, `chat {model}` for each model request
   and `execute_tool {tool}` for each tool call, in order, each with its duration and any error. A run that a runner
   took up again (a resume) has one `invoke_agent` span per claim, all in the same trace. A backend SDK run's and a native

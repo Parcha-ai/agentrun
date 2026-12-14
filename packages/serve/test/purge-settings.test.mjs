@@ -44,6 +44,8 @@ async function fixture(t, agentDeleteAt) {
   let store;
   const { api } = await serve(t, {
     runner: false,
+    // The startup lister can add settings after seed snapshots the whole table.
+    listerIdleMs: Infinity,
     agentDeleteAt,
     openStore: async (options) => {
       store = PG_URL

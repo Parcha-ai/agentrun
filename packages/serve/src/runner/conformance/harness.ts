@@ -1214,7 +1214,7 @@ const CASES: readonly Case[] = [
     async body(subject, t) {
       const w = await world(subject, t);
       const { tools } = suiteTools();
-      await w.start("runner-a", { script: [{ say: "The answer is", cut: true }], tools, hooks: quiet });
+      await w.start("runner-a", { script: ["The", " answer", " is"].map((say) => ({ say, cut: true })), tools, hooks: quiet });
       const row = await settledRun(w);
       assert.equal(row.state, "ended", `the run ends on its cut answer: ${JSON.stringify({ state: row.state, summary: row.summary })}`);
       assert.equal(row.summary ?? null, null, "with no failure's words");
@@ -1222,7 +1222,7 @@ const CASES: readonly Case[] = [
       const { entries } = await journalRecords(w.server.journal({ runId: RUN, runner: "conformance-reader", epoch: row.epoch, until: 0, from: row.state }), BACKGROUND_CONTEXT);
       assert.equal((entries.findLast((entry) => entry.kind === KINDS.end)?.data as EndData | undefined)?.stop, OUTPUT_LIMIT, "its end keeps the output limit as its stop");
       const { messages } = await w.read();
-      assert.deepEqual(messages.filter((message) => message.role === "model").map((message) => message.text), ["The answer is"], "its cut answer is kept as it came");
+      assert.deepEqual(messages.filter((message) => message.role === "model").map((message) => message.text), ["The", " answer", " is"], "each cut fragment is kept in the journal");
     },
   },
   {
@@ -1391,8 +1391,8 @@ export function factsRuleOut(facts: ConformanceSubject["facts"], ownCodemode?: b
 
 /** Why a harness that defers a run's MCP tools itself has no case of the host's tools_search or tools_call. */
 const OWN_TOOL_SEARCH = (id: string) => `${id} defers a run's MCP tools behind a tool search of its own (its adapter's facts: ownToolSearch), so the host offers no tools_search or tools_call beside it`;
-/** Why a harness that runs scripts itself has no case of the host's codemode. */
-const OWN_CODEMODE = (id: string) => `${id} runs the model's scripts in its own code mode on this model (its adapter's facts and ownCodemode), so the host offers no codemode beside it`;
+/** Why a harness that runs scripts itself has no case of the host's codemode (the cases' scripts are JavaScript). */
+const OWN_CODEMODE = (id: string) => `${id} runs the model's JavaScript in its own code mode on this model (its adapter's facts and ownCodemode), so the host's codemode beside it runs Python alone`;
 /** The cases of the host's tools over a session's tools (runner/meta-tools.ts), which only the adapter loop gives. */
 const META_CASES: ReadonlySet<ConformanceCase> = new Set(["meta-search", "meta-call-park", "meta-call-deny", "meta-codemode-park", "meta-codemode-stop", "meta-codemode-crash"]);
 

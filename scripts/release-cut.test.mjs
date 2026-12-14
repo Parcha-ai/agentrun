@@ -392,12 +392,28 @@ const releaseRuns = states => {
     const state = states[Math.min(poll, states.length - 1)];
     if (typeof state === 'number') return new Response(null, { status: state });
     if (typeof state === 'function') return state(new URL(url));
+    // A run's `deployed` ({ job name: the newest status of its npm-release deployment }, or a number, an HTTP error for every
+    // deployment read) answers the deployments of its head_sha; each job's id is jobId(run, its index), its deployment's that + 1e6.
+    const deploymentsOf = /\/repos\/[^/]+\/[^/]+\/deployments$/.exec(new URL(url).pathname);
+    const statusesOf = /\/deployments\/(\d+)\/statuses$/.exec(new URL(url).pathname);
+    if (deploymentsOf || statusesOf) {
+      const owner = deploymentsOf ? state.find(each => each.head_sha && each.head_sha === new URL(url).searchParams.get('sha')) : state.find(each => Object.keys(each.jobs ?? {}).some((name, at) => jobId(each, at) + 1e6 === Number(statusesOf[1])));
+      if (typeof owner?.deployed === 'number') return new Response(null, { status: owner.deployed });
+      if (owner?.deployed === 'throw') throw new TypeError('fetch failed');
+      const names = Object.keys(owner?.jobs ?? {});
+      if (deploymentsOf) return Response.json(Object.keys(owner?.deployed ?? {}).map(name => ({ id: jobId(owner, names.indexOf(name)) + 1e6, environment: 'npm-release' })));
+      const at = names.findIndex((name, index) => jobId(owner, index) + 1e6 === Number(statusesOf[1]));
+      const named = owner.deployed[names[at]];
+      const [stateNow, job] = Array.isArray(named) ? named : [named, jobId(owner, at)];
+      return Response.json([{ state: stateNow, log_url: `https://github.com/o/r/actions/runs/${owner.id}/job/${job}` }]);
+    }
     const jobsOf = /\/actions\/runs\/(\d+)\/jobs$/.exec(new URL(url).pathname);
     if (jobsOf) {
-      const jobs = state.find(each => each.id === Number(jobsOf[1]))?.jobs ?? {};
+      const owner = state.find(each => each.id === Number(jobsOf[1]));
+      const jobs = owner?.jobs ?? {};
       if (typeof jobs === 'number') return new Response(null, { status: jobs });
-      return Response.json({ total_count: Object.keys(jobs).length, jobs: Object.entries(jobs).map(([name, status]) => (typeof status === 'object'
-        ? { name, status: status.status, ...(status.conclusion ? { conclusion: status.conclusion } : {}), steps: Object.entries(status.steps ?? {}).map(([step, stepStatus]) => ({ name: step, ...(typeof stepStatus === 'object' ? stepStatus : { status: stepStatus }) })) } : { name, status })) });
+      return Response.json({ total_count: Object.keys(jobs).length, jobs: Object.entries(jobs).map(([name, status], at) => ({ id: jobId(owner, at), ...(typeof status === 'object'
+        ? { name, status: status.status, ...(status.conclusion ? { conclusion: status.conclusion } : {}), steps: Object.entries(status.steps ?? {}).map(([step, stepStatus]) => ({ name: step, ...(typeof stepStatus === 'object' ? stepStatus : { status: stepStatus }) })) } : { name, status }) })) });
     }
     const query = new URL(url).searchParams;
     const runs = state.filter(run => !query.get('status') || (run.filedAs === undefined ? run.status : run.filedAs) === query.get('status')).slice(0, Number(query.get('per_page') ?? 30));
@@ -408,6 +424,7 @@ const releaseRuns = states => {
   const wait = async ms => { waits.push(ms); clock += ms; poll += 1; };
   return { asked, fetchImpl, wait, now: () => clock, waits };
 };
+const jobId = (run, at) => run.id * 100 + at;
 const run = (id, tag, status, jobs) => ({ id, head_branch: tag, status, conclusion: status === 'completed' ? 'success' : null, ...(jobs ? { jobs } : {}) });
 const done = count => Array.from({ length: count }, (_, at) => run(100 + count - at, `v0.1.0-beta.${100 + count - at}`, 'completed'));
 // The upload jobs, each in `status`, with the jobs before them done; `overrides` sets single jobs.
@@ -617,6 +634,51 @@ test('only a job at the approval parks its group: a pypi or box job queued with 
     const runs = releaseRuns([[parkedAt556(), run(580, 'v0.1.0-beta.580', 'in_progress', uploads('waiting', { publish: 'queued' }))], [parkedAt556()]]);
     assert.equal(await waitFor({ repository: 'o/r', ...runs, log: () => {} }), 30_000, `${label}: publish queued`);
   }
+});
+
+// beta.618's run on 12-11: npm-release approved its box and pypi, but its publish job read "queued" with no runner for 90 minutes, while
+// its deployment had gone from waiting to queued and back to waiting at 22:18:43-44Z and was never approved again. beta.619's verify job
+// (2406 s) and beta.620's cut (40 minutes) waited for it, as for a job about to start.
+const SHA = '2a970da65c'.padEnd(40, '0');
+const lost618 = (deployed = { publish: 'waiting' }) => ({ ...run(618, 'v0.1.0-beta.618', 'in_progress', uploads('completed', { publish: 'queued' })), head_sha: SHA, deployed });
+test('a publish job the API calls queued whose npm-release deployment waits for a person holds none of the three waits', async () => {
+  for (const [label, waitFor] of [['cut', options => waitForRelease(options)], ['verify', options => waitForUploads({ ...options, runId: 619 })], ['launcher', options => waitForOlderLaunchers({ ...options, runId: 619 })]]) {
+    const runs = releaseRuns([[lost618(), ...done(1)]]);
+    const lines = [];
+    assert.equal(await waitFor({ repository: 'o/r', ...runs, log: line => lines.push(line) }), 0, label);
+    assert.deepEqual([runs.waits, lines], [[], []], label);
+    if (label !== 'launcher') assert.ok(runs.asked.some(each => each.url === `https://api.github.com/repos/o/r/deployments?environment=npm-release&sha=${SHA}&per_page=100`), label);
+  }
+  // pypi and box the same: queued, their deployments waiting.
+  for (const name of ['pypi', 'box']) {
+    const runs = releaseRuns([[{ ...run(618, 'v0.1.0-beta.618', 'in_progress', uploads('completed', { [name]: 'queued' })), head_sha: SHA, deployed: { [name]: 'waiting' } }]]);
+    assert.equal(await waitForUploads({ repository: 'o/r', runId: 619, ...runs, log: () => {} }), 0, name);
+  }
+});
+
+test('a queued upload job still holds the cut and the verify job when its deployment is approved, unread, or names another job', async () => {
+  const cases = [
+    ['approved, waiting for a runner', lost618({ publish: 'queued' })],
+    ['in progress', lost618({ publish: 'in_progress' })],
+    ['deployments unreadable', lost618(500)],
+    ['deployments read throws', lost618('throw')],
+    ['no deployment', lost618({})],
+    ['a waiting deployment of another job', lost618({ publish: ['waiting', 1] })],
+    ['no head sha', { ...lost618(), head_sha: undefined }],
+  ];
+  for (const [label, older] of cases) {
+    for (const [wait, waitFor] of [['cut', options => waitForRelease(options)], ['verify', options => waitForUploads({ ...options, runId: 619 })]]) {
+      const runs = releaseRuns([[older], [run(618, 'v0.1.0-beta.618', 'completed')]]);
+      const lines = [];
+      assert.equal(await waitFor({ repository: 'o/r', ...runs, log: line => lines.push(line) }), 30_000, `${wait}: ${label}`);
+      assert.match(lines[0], /publish queued/, `${wait}: ${label}`);
+      if (label === 'no head sha') assert.ok(!runs.asked.some(each => each.url.includes('/deployments')), 'no deployment read without the run\'s commit');
+    }
+  }
+  // Only jobs not started are asked about: a run whose uploads all started reads no deployment.
+  const started = releaseRuns([[{ ...run(618, 'v0.1.0-beta.618', 'in_progress', uploads('completed', { publish: publishing('in_progress', 'pending') })), head_sha: SHA, deployed: { publish: 'waiting' } }], [run(618, 'v0.1.0-beta.618', 'completed')]]);
+  assert.equal(await waitForUploads({ repository: 'o/r', runId: 619, ...started, log: () => {} }), 30_000);
+  assert.ok(!started.asked.some(each => each.url.includes('/deployments')), 'no deployment read for a started job');
 });
 
 test('the verify job still waits for an older publish job approved and uploading, beside a parked run', async () => {

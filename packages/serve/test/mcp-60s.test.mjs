@@ -12,7 +12,7 @@
 // held until the test lets it go, and the endpoint's times shortened (serve's mcpTiming), so nothing is rented.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { claimSeam, tableNow } from "./computers-held-fixture.mjs";
+import { claimSeam, memoryWalks, tableNow } from "./computers-held-fixture.mjs";
 import { agent, scratch, serve } from "./support.mjs";
 
 const { computerTools, EXEC_MS } = await import("../dist/mcp-computers.js");
@@ -78,15 +78,17 @@ test("computers_start not up within its answer time answers starting with the id
   assert.equal(first.isError, undefined, JSON.stringify(starting));
   assert.equal(starting.state, "starting", JSON.stringify(starting));
   assert.equal(typeof starting.id, "string");
+  assert.ok(Number.isFinite(Date.parse(starting.expires_at)));
   assert.match(starting.idempotency_key, MINTED, "a key it made, answered");
   for (const words of ["computers_start", starting.idempotency_key, "computers_list"]) assert.ok(starting.next.includes(words), `its next says ${words}: ${starting.next}`);
 
   const listed = (await tool("computers_list", {})).structuredContent;
-  assert.ok(listed.computers.some((one) => one.id === starting.id && one.state === "starting"), `listed starting: ${JSON.stringify(listed)}`);
+  assert.ok(listed.computers.some((one) => one.id === starting.id && one.state === "starting" && one.expires_at === starting.expires_at), `listed starting: ${JSON.stringify(listed)}`);
 
   open();
   const up = await untilUp(tool, { kind: "desktop", idempotency_key: starting.idempotency_key });
   assert.equal(up.id, starting.id, "the same computer");
+  assert.equal(up.expires_at, starting.expires_at);
   const again = await untilUp(tool, { kind: "desktop", idempotency_key: starting.idempotency_key });
   assert.equal(again.id, starting.id);
   assert.equal(opened(seam), 1, "one computer, however many retries");
@@ -317,7 +319,7 @@ const ago = (ms) => new Date(Date.now() - ms).toISOString();
 /** computers_list over scripted routes: `runs` its walks' runs, w-up.1 held; any step fails the test. */
 /** A start on its way as computers_list says it: its job's fields too (no limits asked, no GPU-seconds yet), and its age
  *  from its first attempt's create, `ago` ms back (to the second, give or take the test's own time). */
-const starting = (id, provider, ago) => ({ id, provider, state: "starting", name: null, limits: null, age_s: ago / 1000, gpu_seconds: 0 });
+const starting = (id, provider, ago) => ({ id, provider, state: "starting", name: null, limits: null, expires_at: null, age_s: ago / 1000, gpu_seconds: 0 });
 /** `computers` with each age_s within a second of what `want` says, read as it. */
 const aged = (computers, want) => computers.map((one, i) => (typeof one.age_s === "number" && typeof want[i]?.age_s === "number" && one.age_s >= want[i].age_s && one.age_s <= want[i].age_s + 1 ? { ...one, age_s: want[i].age_s } : one));
 const listOver = (runs) => scripted((request) => {
@@ -363,7 +365,7 @@ test("GET /computers/held lists a computer once when GET /runs's offset pages li
     if (method === "GET" && path === `/runs/${fresh.run_id}`) return reply(fresh);
     return assert.fail(`no step: ${method} ${path}`);
   };
-  const deps = { now: () => new Date(), runnerEnds: async () => ({}), intervals: async () => [] };
+  const deps = { now: () => new Date(), walks: memoryWalks(), runnerEnds: async () => ({}), intervals: async () => [] };
   const got = await heldComputersRoute("listHeldComputers", runs, deps, { query: new URLSearchParams() });
   assert.deepEqual(got.body.computers.map((one) => one.id), ["w-new", "w-up.1"]);
 });
