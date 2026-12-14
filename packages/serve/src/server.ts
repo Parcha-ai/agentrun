@@ -1331,7 +1331,7 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       archive: { agents: true, runs: true, list_param: "archived", routes: ["POST /agents/{id}/archive", "POST /agents/{id}/unarchive", "POST /runs/{id}/archive", "POST /runs/{id}/unarchive"] },
       home: { export: false, import: false, check: false },
       runs: { stop: true, cancel: true, kill: false, list: true, kinds: ["agentic", "workflow"], pause_workflow_runs: true, graph: true },
-      messages: { steer: true, answer: true, follow_up: true, steer_workflow_runs: false, said: true, learn: true, expect_mode: true },
+      messages: { steer: true, answer: true, follow_up: true, steer_workflow_runs: false, said: true, learn: true, expect_mode: true, durable_steer: true },
       timeline: { long_poll: true, sse: true, live_rows: true, live_workflow_rows: false },
       /** `content`: a ready upload's bytes are read at GET /v2/files/{file_id}/content with a server token (file-content.ts). */
       files: { upload: true, read: true, range: true, during_run: true, content: true },
@@ -3139,7 +3139,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   /** How many entries the file held that the start did not keep (expired, or never answered): the file is written again
    *  without them at the start, so no body an older server kept stays on disk past it. */
   const keptDropped = (kept?.entries?.length ?? 0) - idempotency.size;
-  const { keep, forgetKept, idempotent, keyedCreate } = createIdempotency({
+  const { keep, forgetKept, idempotent, keyedCreate, keyedMessage } = createIdempotency({
     idempotency, keptFile, fingerprintOf, settings: store.settings,
     beforeKeep: (path, answer) => options.beforeKeep?.(path, answer),
     keyAtWorkAt: (step, mark) => options.keyAtWorkAt?.(step, mark),
@@ -5201,7 +5201,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // need not own, so a key a person made, their session, or a token sent for a person never does.
         if (hostFiring && !byHost(req)) throw new ApiError("forbidden", HOST_FIRING_ONLY, { fields: [{ field: "trigger_firing", reason: "forbidden", message: HOST_FIRING_ONLY }] });
         if (hostFiring && req.headers["idempotency-key"] !== undefined) throw invalid([{ field: "trigger_firing", reason: "not_allowed", message: "A message for a trigger firing is keyed by the firing, and a second delivery answers its message: send it without Idempotency-Key." }]);
-        const answer = await idempotent(req, `/runs/${id}/messages`, body, async () => {
+        const answer = await keyedMessage(store, req, id, body, Boolean(options.apiOnly), async (key) => {
           // Checked against the servers the run calls: its workspace's (its own, else its agent's), whoever sends it.
           const secrets = await handed((await store.runs.workspace(run.id)) ?? null);
           const seal = await messageSeal(run, secrets);
@@ -5250,6 +5250,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
           // An answer to a named question reads the run again in that turn: an answer written before it (this route's,
           // or a console's) makes the run read going on, so the question is answered once and a late answer is refused
           // (412), never sent as a steer or a follow-up.
+          // A keyed steer never opens another turn. Record its acknowledgement with the
+          // command, before the runner can move on or the connection can lose the reply.
+          const snapshot = key && expected === "steer" ? await runStatusState(run.id) : undefined;
+          const acknowledge = (mode: MessageMode, messageId: string, view: { status: Status; state: State }) =>
+            ({ status: 202, body: { run_id: run.id, message_id: messageId, mode, ...view, poll_after_ms: 1000 } });
           const { mode, messageId } = await runWrite(run.agentId, run.id, async () => {
             const now = asked === undefined && expected === undefined ? run : await needRun(run.id);
             if (expected !== undefined && !takesAs(now, expected as MessageMode)) throw modeNotExpected(modeOf(now));
@@ -5259,11 +5264,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
             }
             const content = await cutHeld(run.id, given, handedSecretValues(secrets));
             const said = typeof words === "string" ? await cutHeld(run.id, words, handedSecretValues(secrets)) : undefined;
-            return message(store, now, content, { ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}), ...(seal ? { launchSealed: seal } : {}), ...(options.beforeSubmit ? { beforeSubmit: options.beforeSubmit } : {}), ...(expected === "steer" || expected === "answer" ? { steerOnly: true } : {}) });
+            return message(store, now, content, {
+              ...(key && snapshot ? { receipt: (mode: MessageMode, messageId: string) => ({ ...key, answer: acknowledge(mode, messageId, snapshot) }) } : {}),
+              ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}), ...(seal ? { launchSealed: seal } : {}), ...(options.beforeSubmit ? { beforeSubmit: options.beforeSubmit } : {}), ...(expected === "steer" || expected === "answer" ? { steerOnly: true } : {}) });
           });
-          // The run's state after the command row is written (the run view): the runner applies the steer; the client polls.
-          const { status, state } = await runStatusState(run.id);
-          return { status: 202, body: { run_id: run.id, message_id: messageId, mode, status, state, poll_after_ms: 1000 } };
+          return acknowledge(mode, messageId, snapshot ?? await runStatusState(run.id));
         });
         return send(res, answer.status, answer.body, answer.headers);
       }

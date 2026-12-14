@@ -5,7 +5,7 @@
 // restart too.
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdir, rm } from "node:fs/promises";
+import { mkdir, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { agent, client, scratch, serve } from "./support.mjs";
@@ -47,4 +47,51 @@ test("an Idempotency-Key whose answer was saved replays it after a restart, mark
   const again = await api("POST", "/agents", agent("kept"), key);
   assert.deepEqual([again.status, again.headers.get("idempotent-replayed"), again.body.agent_id], [201, "true", made.body.agent_id]);
   assert.equal((await api("POST", "/agents", agent("other"), key)).body.error?.code, "idempotency_mismatch");
+});
+
+test("a steer committed before a lost reply survives a restart without its local replay file", async (t) => {
+  const data = join(await scratch(t), "agents");
+  const first = await serve(t, { data, runner: false });
+  assert.equal((await first.api("POST", "/agents", agent("guide"))).status, 201);
+  const run = await first.api("POST", "/agents/guide/runs", { input: { content: "Read." } });
+  const id = run.body.run_id;
+  const path = `/runs/${id}/messages`;
+  const body = { content: "Use the latest quarter.", expect_mode: "steer" };
+  const key = { "idempotency-key": "steer-a" };
+  const sent = await first.api("POST", path, body, key);
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  await first.close();
+  if (existsSync(join(data, ".idempotency.json"))) assert.ok(!(await readFile(join(data, ".idempotency.json"), "utf8")).includes("steer-a"));
+  await rm(join(data, ".idempotency.json"), { force: true });
+  const second = await serve(t, { data, runner: false });
+  const again = await second.api("POST", path, body, key);
+  assert.deepEqual(again.body, sent.body);
+  assert.deepEqual((await second.api("POST", path, { ...body, resolve_only: true }, key)).body, sent.body);
+  assert.equal(again.headers.get("idempotent-replayed"), "true");
+  const mismatch = await second.api("POST", path, { ...body, content: "Other." }, key);
+  assert.equal(mismatch.body.error?.code, "idempotency_mismatch");
+  assert.deepEqual((await second.store.commands(id, 0)).map(c => c.body.message_id), [sent.body.message_id]);
+});
+
+test("settling a missing steer fences an earlier request still between validation and the command", { timeout: 25_000 }, async (t) => {
+  const writing = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  const { api, store } = await serve(t, { runner: false, beforeSubmit: async () => {
+    writing.resolve();
+    await resume.promise;
+  } });
+  assert.equal((await api("POST", "/agents", agent("guide"))).status, 201);
+  const run = await api("POST", "/agents/guide/runs", { input: { content: "Read." } });
+  const id = run.body.run_id;
+  const path = `/runs/${id}/messages`;
+  const body = { content: "Use the latest quarter.", expect_mode: "steer" };
+  const key = { "idempotency-key": "steer-fence" };
+  const sending = api("POST", path, body, key);
+  await writing.promise;
+  const settled = await api("POST", path, { ...body, resolve_only: true }, key);
+  resume.resolve();
+  assert.equal(settled.status, 412, JSON.stringify(settled.body));
+  assert.equal((await sending).status, 412);
+  assert.equal((await api("POST", path, body, key)).status, 412);
+  assert.deepEqual(await store.commands(id, 0), []);
 });

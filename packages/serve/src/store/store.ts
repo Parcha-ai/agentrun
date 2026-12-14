@@ -8,6 +8,7 @@
 // The claim is the one fence for a run: claim() moves the run's epoch up by one, and every write a runner makes for the
 // run (its row, its journal commits, a command taken) carries the epoch it holds. A write under a lower epoch than the
 // run's is refused (Fenced) and writes nothing.
+import type { CommandReceipt, MutationKey, MutationResult } from "./mutation-receipt.js";
 import type { CommandEvent, CommandReply } from "../native/remote-command-state.js";
 import type { Context } from "@earendil-works/chord/context";
 import type { Storage, StorageWrite } from "@earendil-works/pi-durable";
@@ -495,6 +496,7 @@ export interface LaunchSealedWrite {
 /** A command's write (Store.command). `after`: written only while the run's newest command of `kind` is the one of id
  *  `id` (0: the run has none), the one its writer read and built on; else CommandRaced, and nothing is written. */
 export interface CommandWrite extends LaunchSealedWrite {
+  readonly receipt?: CommandReceipt;
   readonly after?: { readonly kind: string; readonly id: number };
 }
 
@@ -2577,6 +2579,8 @@ export interface Store {
   /** Writes a command for the run. RunFinal when the run is final; unknown runs are refused the same way. CommandRaced when
    *  `after` names a command of its kind that is no longer the run's newest. */
   command(runId: string, command: { kind: string; body?: unknown }, options?: CommandWrite): Promise<Command>;
+  fenceMessage(runId: string, key: MutationKey): Promise<MutationResult | undefined>;
+  mutationReceipt(key: MutationKey): Promise<MutationResult | undefined>;
   /** The run's commands with an id above `after`, in id order. */
   commands(runId: string, after: number): Promise<Command[]>;
   /** The run's steer and deny commands that were refused (its end, a cancel that won them, a runner's refusal), in id
