@@ -927,6 +927,31 @@ export async function startRun(api, id, content, extra = {}, skills) {
   return run.body;
 }
 
+/** The words a run's launch gives for a web_search picked on Parallel with no Parallel key here, after its lead-in. */
+export const PARALLEL_KEYLESS = "parallel is picked, and it needs a Parallel key: save one in Settings → API Keys (or set PARALLEL_API_KEY where the server starts)";
+
+/** A run of agent `name` started though its tool `tool` cannot run here: 202, its launch's tools_left_out names `tool`
+ *  and says why (`why`, the words after the agent's lead-in: text, or a pattern), and `tool` is not among the run's tools.
+ *  The run is cancelled at once. Returns the start's answer. */
+export async function startedWithout(api, store, name, tool, why, body = { input: { content: "hi" } }) {
+  const { runRevision } = await import("../dist/default-tools.js");
+  const { readLaunchBody } = await import("../dist/run-launch.js");
+  const run = await api("POST", `/agents/${name}/runs`, body);
+  assert.equal(run.status, 202, `${name}: a run starts without ${tool}: ${JSON.stringify(run.body)}`);
+  const { body: launch } = await store.runs.launch(run.body.run_id);
+  await api("POST", `/runs/${run.body.run_id}/cancel`, {});
+  const out = (launch.tools_left_out ?? []).find((one) => one.tool === tool);
+  assert.ok(out, `${name}: the launch says ${tool} is left out: ${JSON.stringify(launch.tools_left_out)}`);
+  const lead = `${tool} is one of this agent's tools, and this run has none: `;
+  assert.ok(out.why.startsWith(lead), out.why);
+  if (typeof why === "string") assert.equal(out.why.slice(lead.length), why);
+  else assert.match(out.why.slice(lead.length), why);
+  const { definition } = (await api("GET", `/agents/${name}`)).body;
+  const tools = runRevision({ body: { tools: definition.tools } }, readLaunchBody(launch)).body.tools;
+  assert.ok(definition.tools.includes(tool) && !tools.includes(tool), `${name}: ${tool} is not among the run's tools: ${JSON.stringify(tools)}`);
+  return run.body;
+}
+
 /** `send`'s answer, sent again while the store answers 409 home_busy (retryable: another write holds it, such as a CLI's
  *  first-use install), after the retry_after_ms it names, as an API client does; at most 20 tries. The claude-agent MCP
  *  cases went red on the first busy answer to an agent's create or a run's start (any-4 on #2410 and #2383, any-6 on #2470). */

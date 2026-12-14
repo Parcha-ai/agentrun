@@ -15,6 +15,7 @@ import { journalEntries } from "../dist/runner/journal-reader.js";
 import { heldRedactor, keepText } from "../dist/runner/redact.js";
 import { storeOn } from "./store-helpers.mjs";
 import { mediaEffects } from "../dist/runner/media-effects.js";
+import { mediaRunError } from "../dist/runner/media-failure.js";
 import { keepWarmChild, SCRIPT_JAIL_ENV, SCRIPT_JAIL_PATH_ENV } from "../dist/runner/script-jail.js";
 import { localWorkspace } from "../dist/workspace/index.js";
 import web, { PNG } from "./fixtures/faux-web-files.mjs";
@@ -560,6 +561,64 @@ for (const [how, answer] of [["answers 503", () => new Response("catalog unavail
     });
     assert.deepEqual([f.reads, f.sent, f.held, f.settled], [[], [], [], []]);
   });
+}
+
+// A program's own catalog call (media.list, media.search) reads the catalog alone: every other path it would reach is a
+// vendor call or a charge, and none may happen.
+function looked(answer) {
+  const f = named();
+  const other = [];
+  const fetch = f.host.gateway.fetch;
+  f.host.gateway.fetch = async (url, init) => {
+    if (new URL(url).pathname === "/fal-models") return answer();
+    other.push(new URL(url).pathname);
+    return fetch(url, init);
+  };
+  return { ...f, other };
+}
+
+test("media.search({ id }) while the catalog is still loading with no row for it ends as catalog_loading, retryable, with nothing sent", async () => {
+  const f = looked(misses["is still loading"]);
+  await assert.rejects(f.claim('return await media.search({id: "demo/edit"})'), (error) => {
+    assert.equal(error.reason?.kind, "catalog_loading", error.message);
+    assert.equal(mediaRunError(error.reason)?.retryable, true);
+    assert.match(error.message, /still loading/);
+    return true;
+  });
+  assert.deepEqual([f.other, f.reads, f.sent, f.held, f.settled], [[], [], [], [], []]);
+});
+
+test("media.search({ id }) for a model a loaded catalog has no row for still ends as model_unknown", async () => {
+  for (const answer of [misses["holds no row for it"], misses["is stale and left it out"]]) {
+    const f = looked(answer);
+    await assert.rejects(f.claim('return await media.search({id: "demo/edit"})'), (error) => {
+      assert.equal(error.reason?.kind, "model_unknown", error.message);
+      return true;
+    });
+    assert.deepEqual([f.other, f.sent, f.held], [[], [], []]);
+  }
+});
+
+test("media.search({ id }) while the catalog is still loading returns the model's row where it has one", async () => {
+  const f = looked(() => Response.json({ models: [row], loading: true }));
+  const end = await f.claim('return await media.search({id: "demo/edit"})');
+  assert.equal(end.state, "ended");
+  assert.equal(end.output.id, "demo/edit");
+});
+
+// list, search({ q }) and search({ id }) against a catalog that does not answer end by name, never internal.
+for (const [how, answer] of [["answers 503", () => new Response("catalog unavailable", { status: 503 })], ["answers an unreadable page", () => new Response("<html>", { status: 200 })], ["fails to connect", () => { throw new TypeError("fetch failed"); }]]) {
+  for (const call of ['media.list({})', 'media.search({q: "edit"})', 'media.search({id: "demo/edit"})']) {
+    test(`${call} against a catalog that ${how} ends as catalog_unavailable, with nothing sent`, async () => {
+      const f = looked(answer);
+      await assert.rejects(f.claim(`return await ${call}`), (error) => {
+        assert.equal(error.reason?.kind, "catalog_unavailable", error.message);
+        assert.equal(mediaRunError(error.reason)?.retryable, true);
+        return true;
+      });
+      assert.deepEqual([f.other, f.sent, f.held], [[], [], []]);
+    });
+  }
 }
 
 // A 404 that does not say fal does not serve the model (a gateway without the submit route) is the server's, never the

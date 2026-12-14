@@ -322,8 +322,13 @@ test("a run that reads idle before its runner wrote it ended is waited for, then
 });
 
 test("a run that is live is 409 run_not_final, nothing purged; once cancelled, the DELETE purges it", { timeout: 120_000 }, async (t) => {
-  const { api, data } = await serve(t);
+  const { api, data, own } = await serve(t, { runner: false });
   const live = await startRun(api, "slow", "Take your time.");
+  // Admit to the queued run before the test runner registers its development version.
+  const steer = () => api("POST", `/runs/${live.run_id}/messages`, { content: "Use the latest quarter.", expect_mode: "steer" }, { "idempotency-key": "erase-this" });
+  const accepted = await steer();
+  assert.equal(accepted.status, 202, JSON.stringify(accepted.body));
+  t.after(await startInProcessRunner(data, { faux: FAUX, mcpOwn: own }));
   await follow(api, live.run_id, ["working"]);
   const before = mentions(data, live.run_id);
 
@@ -340,8 +345,10 @@ test("a run that is live is 409 run_not_final, nothing purged; once cancelled, t
 
   assert.equal((await api("POST", `/runs/${live.run_id}/cancel`)).status, 202);
   await follow(api, live.run_id, ["cancelled"]);
+  assert.deepEqual((await steer()).body, accepted.body, "a retry after cancellation preserves the original acknowledgement");
   assert.equal((await api("DELETE", `/runs/${live.run_id}`)).status, 204);
   purged(await api("GET", `/runs/${live.run_id}`), "the cancelled run");
+  purged(await steer(), "the purged run's old steering key");
   assert.deepEqual(mentions(data, live.run_id), ["runs.id"]);
 });
 

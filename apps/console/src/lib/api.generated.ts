@@ -690,6 +690,7 @@ export interface components {
       answer: boolean;
       follow_up: boolean;
       steer_workflow_runs: boolean;
+      durable_steer?: boolean;
       said?: boolean;
       learn?: boolean;
       expect_mode?: boolean;
@@ -932,6 +933,7 @@ export interface components {
   MessageCreate: {
     content: string;
     question_asked_at?: string;
+    resolve_only?: true;
     expect_mode?: "steer" | "answer" | "follow_up";
     said?: string;
     learn?: boolean;
