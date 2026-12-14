@@ -24,10 +24,12 @@ export function openStep(run: string, step: string): OpenStep & { close(): void 
 }
 
 /** This thread at one moment, for a runner's line: its open steps (the oldest STEPS_NAMED, each `run:step:bytes`), how
- *  many are open, and its memory (resident, the JavaScript heap's used, and outside the heap: buffers). */
-export function heldSnapshot(): Record<string, string | number> {
+ *  many are open, its memory (resident, the JavaScript heap's used, and outside the heap: buffers), and, given
+ *  `heldValues` (runner.ts Runner.heldValueCount), how many values its redactor holds: a count, never a value. Every held
+ *  text is searched for each of them, so a hold that grows with the count is told from one that grows with a text. */
+export function heldSnapshot(heldValues?: () => number): Record<string, string | number> {
   const steps: string[] = [];
   for (const { run, step, bytes } of openSteps) if (steps.push(`${run}:${step}:${bytes}`) >= STEPS_NAMED) break;
   const { rss, heapUsed, external } = process.memoryUsage();
-  return { steps: steps.join(",") || "none", open: openSteps.size, rss_mib: Math.round(rss / MIB), heap_mib: Math.round(heapUsed / MIB), external_mib: Math.round(external / MIB) };
+  return { steps: steps.join(",") || "none", open: openSteps.size, rss_mib: Math.round(rss / MIB), heap_mib: Math.round(heapUsed / MIB), external_mib: Math.round(external / MIB), ...(heldValues ? { held_values: heldValues() } : {}) };
 }

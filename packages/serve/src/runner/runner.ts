@@ -461,6 +461,9 @@ export interface Runner {
   readonly incarnation?: string;
   /** The claims this runner holds and has not lost. */
   held(): Claim[];
+  /** How many values its redactor holds (redact.ts heldRedactor): every key a claim opened, never dropped, so each held
+   *  text is searched for more of them as it serves runs. A count, never a value. */
+  heldValueCount(): number;
   /** The runs it holds that it may end for its machine's memory (memory-pressure.ts memoryEnder): each held run, not lost,
    *  stopping or ending, whose loop knows its own processes (Loop.processes). A run's `end` resolves once its end is done, its
    *  processes gone: true when it ended for the machine's cause, false when it ended on its own terms first. */
@@ -2461,6 +2464,7 @@ export function startRunner(options: RunnerOptions): Runner {
     name,
     ...(incarnation ? { incarnation } : {}),
     held: () => [...runs.values()].filter((held) => !held.fence.state.lost && !held.fence.state.ending).map((held) => held.claim),
+    heldValueCount: () => redact.heldCount(),
     endable: () =>
       [...runs.values()]
         .filter((held) => !held.fence.state.lost && !held.fence.state.ending && !held.fence.state.stopping && held.loop.processes && held.loop.endFor)
