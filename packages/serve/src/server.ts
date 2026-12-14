@@ -110,6 +110,7 @@ import { portRoute } from "./computer-ports.js";
 import { inProcess, routeCall } from "./in-process.js";
 import { openapiDocument, servedOpenapi, UNSUPPORTED } from "./openapi.js";
 import { boxAvailability, boxesLine, defaultPlaceOf, NEW_AGENT_TOOLS, newAgentPlace, noBoxReason, noBoxRefusal, type NoExecAsker, type Place, placesOf, resolvePlace, type RunnerShell } from "./place.js";
+import { networkPolicy, savedNetwork } from "./computer-network.js";
 import { boxAllowOf, boxAllowSetIn } from "./box-settings.js";
 import { dockerLimitsOf } from "./workspace/computer-deps.js";
 import { Owner, passwordProblem, SESSION_MS } from "./owner.js";
@@ -2817,7 +2818,15 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     await localSourceSweep;
   });
   const pinnedOf = runRevisionSelector(agents.revision);
+  const explicitNetwork = boxAllowSetIn(process.env);
   const startDeps: StartDeps = {
+    heldNetwork: (kind, provider) => {
+      const entry = claimRegistry().PROVIDERS.find(one => one.id === provider);
+      if (!entry) return undefined;
+      const policy = networkPolicy(kind, entry.network, boxAllow, explicitNetwork);
+      if (policy.mode === "unknown") return undefined;
+      return policy.managed_by === "vendor" ? "vendor" : policy.mode;
+    },
     project: { ...sourceProjects, place: async given => {
       try { return await sourceProjects.place(given); }
       catch (error) { if (error instanceof SnapshotError) throw new ApiError("agent_not_runnable", error.message); throw error; }
@@ -2899,7 +2908,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     ...(documents ? { documents: resolve(documents) } : {}),
     ...(boxAllow !== undefined ? { boxAllow } : {}),
     // Whether that is the operator's own setting, not the default: a browser is held to an operator's list alone.
-    ...(boxAllowSetIn(process.env) ? { boxAllowSet: true as const } : {}),
+    ...(explicitNetwork ? { boxAllowSet: true as const } : {}),
     modelOf,
     // The run's learning start: the server's learning switch, the agent's seed read now from its learning rows, and
     // the host's secrets as they are shown now to cut the corrections a run is given, a loopback address kept (local): the
@@ -6065,6 +6074,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     intervals: (runId) => store.computerIntervals.forRun(runId), deleteVolume: deleteComputerVolume,
     // A run's volumes are its workspace's (volume-owner.ts), as its claim names them at its provider.
     runOwner: (runId) => store.runs.workspace(runId),
+    boxAllow, explicitNetwork,
+    launchNetwork: async (runId) => {
+      const launch = await store.runs.launch(runId).then(row => readLaunchBody(row.body),
+        (error: unknown) => error instanceof StoreLaunchMissing ? undefined : Promise.reject(error));
+      return savedNetwork(launch?.heldNetwork, launch?.boxAllow);
+    },
     // Read with no caller's scope: the sweep judges every workspace's rows (computers-held.ts sweepWalks).
     runOver: runOverIn(store.runs) };
   // A process can end while the computer stays up and its owner never polls. Wait through the

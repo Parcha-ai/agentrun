@@ -58,9 +58,18 @@ test("computer output schemas validate tool results, including MCP additions and
     return result.structuredContent;
   };
   await check("computers_providers", {});
-  await check("computers_providers", { kind: "desktop" });
-  const { id } = await check("computers_start", { kind: "desktop" });
-  await check("computers_list", {});
+  const ranked = await check("computers_providers", { kind: "desktop" });
+  const { id, network } = await check("computers_start", { kind: "desktop" });
+  assert.equal(network.mode, "allow");
+  assert.ok(network.hosts.includes("pypi.org"));
+  assert.deepEqual(network, ranked.picks[0].network);
+  assert.deepEqual((await check("computers_list", {})).computers.find(one => one.id === id).network, network);
+  for (const name of ["computers_start", "computers_providers"]) {
+    const listing = tools.find(one => one.name === name);
+    assert.match(listing.description, /computers_providers before paying for a GPU/);
+    assert.equal(listing.inputSchema.properties.network, undefined);
+  }
+  assert.match(tools.find(one => one.name === "computers_call").description, /download\.blender\.org/);
   await check("computers_call", { id, method: "screen.shot" }, { ok: true, value: { size: 8, data: "iVBORw0KGgo=", eof: true } });
   await check("computers_call", { id, method: "process.wait", params: { timeoutMs: 90_000 } }, { ok: true, value: {} });
   const long = await check("computers_call", { id, method: "files.list" }, { ok: true, value: { path: "x".repeat(70_000) } });

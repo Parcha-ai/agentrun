@@ -82,6 +82,7 @@ import { registerNotSecretWrite } from "./secret-writes.js";
 import { FINAL_STATES, type Runs, type Settings } from "./store/index.js";
 import { isObject, type Json } from "./validate.js";
 import { MAX_ASKED_NAME, ownerTag, providerVolumeName, type VolumeOwner } from "./volume-owner.js";
+import { type NetworkPolicy, networkPolicy } from "./computer-network.js";
 import { workspaceNow } from "./workspace-scope.js";
 
 // Under /computers, beside the provider keys' secret writes: none of these takes or drops a key.
@@ -100,6 +101,9 @@ registerNotSecretWrite("pushHeldComputer", "A push writes files on the held comp
  *  `kind` on `provider` can be had here now as one held with no agent, which holds no run's folder (server.ts
  *  computerReady with noFolder: its keys, its daemon, its program on this machine, the network), or why not. */
 export interface ComputersDeps {
+  readonly boxAllow?: "none" | readonly string[];
+  readonly explicitNetwork?: boolean;
+  readonly launchNetwork?: (runId: string) => Promise<NetworkPolicy | undefined>;
   readonly providers: () => Promise<readonly ProviderEntry[]>;
   readonly ready: (setting: { readonly kind: string; readonly provider: string }) => Promise<{ readonly ok: true } | { readonly refused: string }>;
   readonly table: readonly RouteRow[];
@@ -787,7 +791,8 @@ async function routeOf(call: Dispatch, deps: ComputersDeps, kinds: readonly stri
     const routed = routeComputer({ kind: kind as ComputerSettingKind, prefer, ...(region === undefined ? {} : { region }), ...routeAsk(needs) }, { providers, ready }, deps.table, { maxAgeDays: MAX_AGE_DAYS });
     const offers = (pick: RoutePick): Json => {
       const entry = providers.find((one) => one.id === pick.provider);
-      return { ...offersOf(entry, kind as ComputerSettingKind, needs), size: sizeJson(entry ? gotOf(entry, kind as ComputerSettingKind, needs, pick.size, pick.setting?.type) : pick.size) };
+      const network = networkPolicy(kind, entry?.network, deps.boxAllow, deps.explicitNetwork === true);
+      return { ...offersOf(entry, kind as ComputerSettingKind, needs), network, size: sizeJson(entry ? gotOf(entry, kind as ComputerSettingKind, needs, pick.size, pick.setting?.type) : pick.size) };
     };
     return { kind, picks: routed.picks.map((pick) => pickOf(pick, offers(pick), now)), skipped: routed.skipped.map(({ provider, reason }) => ({ provider, reason })) };
   }));
@@ -1273,7 +1278,7 @@ async function moveOn(call: Dispatch, deps: ComputersDeps, walk: Walk, n: number
   const after = await recordOf(deps, first);
   if (after?.stopped) return endStep(call, deps, await walkOf(call, first), replay, "stopped");
   if (late(deps, walk)) return endStep(call, deps, await walkOf(call, first), replay, "late", after);
-  return { state: "starting", provider: next, tried: all };
+  return { state: "starting", provider: next, tried: all, runId: attemptId(first, n) };
 }
 
 /** A walk that ends with no computer up: let go by DELETE (its record stopped, which the sweep removes), or past its
@@ -1350,13 +1355,13 @@ const endedOf = async (deps: ComputersDeps, run: RunRead): Promise<Json> => ({ s
  *  null for none), its name, limits, age and GPU-seconds (jobOf), why it was picked, and what was tried. */
 const upAnswer = async (call: Dispatch, deps: ComputersDeps, at: Extract<Step, { state: "up" }>, kind: string, why: Json | string | null): Promise<Json> => {
   const had = at.run.computer;
-  return { id: at.run.run_id, provider: at.provider, kind, until: untilOf(at.run), image: await imageOf(deps, at.run), gpu: had?.gpu ?? null, size: sizedOf(at.run), size_file: await sizeFileOnce(call, deps, at.run), ...(await jobOf(deps, at.run)), why, tried: at.tried };
+  return { id: at.run.run_id, provider: at.provider, kind, network: await launchNetwork(deps, at.run.run_id), until: untilOf(at.run), image: await imageOf(deps, at.run), gpu: had?.gpu ?? null, size: sizedOf(at.run), size_file: await sizeFileOnce(call, deps, at.run), ...(await jobOf(deps, at.run)), why, tried: at.tried };
 };
 /** A walk still starting, as a 202 answers it: its id (the first attempt's run, read with GET /computers/held/{id}), the
  *  image it asked as imageOf says it (askedImage: a spec's id null until the try's claim has it; null for none), and its
  *  name, limits, age and GPU-seconds (jobOf, its first attempt's run's: a computer being made may be paid for), its age
  *  from the start to now, though that attempt failed and ended. */
-const startingAnswer = async (deps: ComputersDeps, first: RunRead, kind: string, needs: Needs, at: Extract<Step, { state: "starting" }>): Promise<Json> => ({ id: first.run_id, kind, state: "starting", provider: at.provider, image: await askedImage(deps, needs.image, at.runId), ...(await jobOf(deps, first, true)), tried: at.tried });
+const startingAnswer = async (deps: ComputersDeps, first: RunRead, kind: string, needs: Needs, at: Extract<Step, { state: "starting" }>): Promise<Json> => ({ id: first.run_id, kind, state: "starting", provider: at.provider, network: await launchNetwork(deps, at.runId), image: await askedImage(deps, needs.image, at.runId), ...(await jobOf(deps, first, true)), tried: at.tried });
 
 /** An image asked as imageOf answers it: a name, itself; a spec, its FROM ref and the image run `runId`'s claim started
  *  from (image-builds.ts startedImage), never the shared pin, which another account's build or a heal moves: null until
@@ -1486,7 +1491,7 @@ async function startAnswer(call: Dispatch, deps: ComputersDeps, body: Json, key:
  *  is the first to find the computer up (a start answered 202), never for one not up; its name, limits, age and
  *  GPU-seconds (jobOf); and once it was let go, state "ended", why and its commands' ends (endedOf). */
 const readOf = async (call: Dispatch, deps: ComputersDeps, run: RunRead): Promise<Json> => ({
-  id: run.run_id, provider: run.computer?.provider ?? null, kind: run.computer?.kind ?? null, state: run.computer?.held?.state ?? null, ended_by: null,
+  id: run.run_id, provider: run.computer?.provider ?? null, network: await launchNetwork(deps, run.run_id), kind: run.computer?.kind ?? null, state: run.computer?.held?.state ?? null, ended_by: null,
   until: untilOf(run), image: await imageOf(deps, run), gpu: run.computer?.gpu ?? null, size: sizedOf(run), size_file: await sizeFileOnce(call, deps, run, isUp(run)), ...(await jobOf(deps, run)), run_status: run.status,
   ...(isEnded(run) ? await endedOf(deps, run) : {}),
 });
@@ -1557,7 +1562,7 @@ async function listAnswer(call: Dispatch, deps: ComputersDeps, query: URLSearchP
       // Only a computer these routes hold (heldStart): an agent's held run carrying their label is not one.
       if (!run || !heldStart(run) || state === undefined || (isEnded(run) && !cameUpAndWent(run))) continue;
       held.push({
-        id: run.run_id, provider: run.computer?.provider ?? null, kind: run.computer?.kind ?? null, state, ended_by: null, until: untilOf(run), image: await imageOf(deps, run), size: sizedOf(run), ...(await jobOf(deps, run)),
+        id: run.run_id, provider: run.computer?.provider ?? null, network: await launchNetwork(deps, run.run_id), kind: run.computer?.kind ?? null, state, ended_by: null, until: untilOf(run), image: await imageOf(deps, run), size: sizedOf(run), ...(await jobOf(deps, run)),
         ...(isEnded(run) ? { state: "ended", ended_by: ENDED_BY[run.computer?.held?.why ?? ""] ?? null } : {}),
       });
     }
@@ -1643,6 +1648,12 @@ const ownerPrefix = (owner: VolumeOwner): string => `${VOLUME_PREFIX}${ownerTag(
 const volumeKey = (owner: VolumeOwner, name: string): string => `${ownerPrefix(owner)}${name}`;
 /** The owner of the request being served: its workspace, else the server's own (null). */
 const ownerNow = (): VolumeOwner => workspaceNow() ?? null;
+
+/** A walk can point at a later attempt. Scope the store lookup to its owner before reading any hosts. */
+async function launchNetwork(deps: ComputersDeps, id: string | undefined): Promise<NetworkPolicy> {
+  if (!id || !deps.launchNetwork || await deps.runOwner(id) !== ownerNow()) return { mode: "unknown" };
+  return await deps.launchNetwork(id) ?? { mode: "unknown" };
+}
 const volumeRowOf = (value: unknown): VolumeRow | undefined => {
   const row = value as Json;
   if (!isObject(row) || typeof row.name !== "string" || typeof row.provider !== "string" || typeof row.created_at !== "string") return undefined;
