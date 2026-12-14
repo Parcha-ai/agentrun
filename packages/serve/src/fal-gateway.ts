@@ -869,6 +869,12 @@ async function sizedByDefault(deps: FalJobDeps, model: string, input: Record<str
   return { input: { ...input, image_size: reading.size }, words: `image_size ${named}, the size fal makes ${model} at by default (its OpenAPI), named in the job since its input named none` };
 }
 
+// A host may credit the submit after a failed result, even if the client lost the body.
+function failedResultCharge(billableUnits: number | null): string {
+  const units = billableUnits === 0 ? " fal reported zero billable units." : "";
+  return `${units} Check the run's settled usage for the final charge.`;
+}
+
 /** Waits for job `id` of `model`, then saves its outputs: its answer. `usd`: what this call charged for it (none when it
  *  collects a job made before). `routes`: the gateway's routes its submit went by; none when it collects a job made
  *  before, whose first status read goes to the request routes and, answered 404 there, to the queue route (legacy). */
@@ -915,11 +921,20 @@ async function collect(deps: FalJobDeps, key: string, model: string, id: string,
   } catch (error) {
     // A result whose head arrived and whose body was cut still says fal's units for the job; one with no answer says none.
     const billable_units = error instanceof AnswerCut ? error.billableUnits : null;
-    return { ok: false, model, request_id: id, ...(deps.deadlineMs === 0 ? { retryable: true } : {}), billable_units, error: scrub(`its result could not be read (${String((error as Error)?.message ?? error)}): call fal again with { model, request_id: "${id}" } to collect it, at no new charge.${charged}`, key) };
+    const charge = error instanceof AnswerCut && (error.status < 200 || error.status >= 300)
+      ? failedResultCharge(billable_units) : charged;
+    return { ok: false, model, request_id: id, ...(deps.deadlineMs === 0 ? { retryable: true } : {}), billable_units, error: scrub(`its result could not be read (${String((error as Error)?.message ?? error)}): call fal again with { model, request_id: "${id}" } to collect it, at no new charge.${charge}`, key) };
   }
   // fal's units for the job, as its result's answer states them: on the answer whether it reads or not.
   const billable_units = answered.billableUnits;
-  if (answered.status < 200 || answered.status >= 300) return { ok: false, model, request_id: id, ...(deps.deadlineMs === 0 && temporaryRead(answered.status) ? { retryable: true } : {}), billable_units, error: scrub(`${RESULT_ANSWERED}${answered.status} for its result: ${answered.over ? `an answer ${overWords}` : detailOf(answered.text)}.${charged}`, key) };
+  if (answered.status < 200 || answered.status >= 300) {
+    const detail = answered.over ? `an answer ${overWords}` : detailOf(answered.text);
+    return {
+      ok: false, model, request_id: id, billable_units,
+      ...(deps.deadlineMs === 0 && temporaryRead(answered.status) ? { retryable: true } : {}),
+      error: scrub(`${RESULT_ANSWERED}${answered.status} for its result: ${detail}.${failedResultCharge(billable_units)}`, key),
+    };
+  }
   if (answered.over) return { ok: false, model, request_id: id, billable_units, error: `its result is ${overWords}: the job is made and its outputs stay at fal, but this tool cannot read which they are.${charged}` };
   let result: unknown;
   try {
