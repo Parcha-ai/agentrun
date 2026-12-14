@@ -63,9 +63,12 @@ identity or stored generated columns can rewrite an existing table and is refuse
 4. Run [the read-only plan](../deploy/README.md) and inspect pending SQL and checks. For a store with pending
    files through 0044, stop the previous servers and runners before applying them. Preserve the historical
    runner floor. A clean plan alone cannot prove what older code reads or writes.
-5. In a changed [changelog fragment](../changes/README.md) for `@parcha/agentrun-serve`, explain the change
+5. In a new [changelog fragment](../changes/README.md) for `@parcha/agentrun-serve`, explain the change
    and give each new migration from 0046 on a line of its own, as below. Use the actual filenames. Companion
    `.check.sql` files belong to their migration. The release folds these lines into the package changelog.
+   A previous release may have shipped a fragment still on main. Reusing that filename loses the new note.
+   When editing the release, keep each line in the entry with its fragment marker. CI counts entries in the
+   new serve version together with fragments added after the fold.
 
 ```text
 Migration `0046_extra.sql` (expand).
