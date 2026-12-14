@@ -314,6 +314,8 @@ export async function message(
   // message", as main's declineBy kept it. A person's answer to that call written first (not taken yet) stands, and the store refuses this deny (one answer per
   // approval): the message is then a message like any other, below.
   if (answers === true && moment.kind === "agentic" && moment.waitingApprovalId !== undefined) {
+    // A working run can already have an outstanding approval. A guarded steer cannot decline it.
+    if (receipt) throw modeNotExpected("answer");
     const messageId = newMessageId();
     // Its id kept on its row as a steer's is: a cancel that wins the run refuses the deny, and the run read lists it.
     const declined = await sendCommand(store, moment.id, { kind: "deny", body: { approval: moment.waitingApprovalId, note: content, by: "message", message_id: messageId, ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}) } }, launchSealed ? { launchSealed } : undefined).then(

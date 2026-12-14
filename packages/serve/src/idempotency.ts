@@ -223,6 +223,10 @@ export function createIdempotency({
     return keyAtWork(req, path, start);
   }
 
+  // While other message modes use the local file, reject conflicting bodies before either
+  // path can yield to the other. Identical steers and resolution still race in the store.
+  const activeMessages = new Map<string, { fingerprint: string; count: number }>();
+
   // Consult the durable record before asking how a new message would be handled today. Old
   // local records still replay through idempotent during the transition. A committed command
   // wins even if a concurrent sender finished between the lookup and the write.
@@ -232,11 +236,11 @@ export function createIdempotency({
   ) {
     const path = `/runs/${runId}/messages`;
     const key = keyOf(req);
-    if (!key) return write();
     const { resolve_only: resolveOnly, ...input } = body;
-    if (resolveOnly !== undefined && (resolveOnly !== true || body.expect_mode !== "steer")) {
+    if (resolveOnly !== undefined && (!key || resolveOnly !== true || body.expect_mode !== "steer")) {
       throw new ApiError("bad_request", "resolve_only requires a keyed steer and must be true when supplied");
     }
+    if (!key) return write();
     const identity: MutationKey = {
       scope: messageScope(runId),
       key: sha256Hex(scopedSlot(slotOf(path, key))),
@@ -255,25 +259,33 @@ export function createIdempotency({
       if (prior.fingerprint !== fingerprintOf(stable(input))) throw mismatch();
       return { ...prior.answer, headers: { ...prior.answer.headers, "idempotent-replayed": "true" } };
     }
-    if (resolveOnly === true) {
-      const settled = await store.fenceMessage(runId, identity);
-      if (!settled) throw refused();
-      return replay(settled);
-    }
-    const saved = await store.mutationReceipt(identity);
-    if (saved) return replay(saved);
+    const active = activeMessages.get(identity.key) ?? { fingerprint: identity.fingerprint, count: 0 };
+    if (active.fingerprint !== identity.fingerprint) throw mismatch();
+    active.count++;
+    activeMessages.set(identity.key, active);
     try {
-      // A guarded steer is entirely store-backed. The local file remains only for unconverted modes.
-      if (body.expect_mode === "steer") return await write(identity);
-      return await idempotent(req, path, body, () => write());
-    } catch (error) {
-      if (error instanceof AlreadyCommitted) return replay(error.result);
-      // The other request may have finished the turn before this one checked its mode.
-      const raced = body.expect_mode === "steer" && error instanceof ApiError && error.extra.details?.reason === "mode_not_expected"
-        ? await store.fenceMessage(runId, identity)
-        : await store.mutationReceipt(identity);
-      if (raced) return replay(raced);
-      throw error;
+      if (resolveOnly === true) {
+        const settled = await store.fenceMessage(runId, identity);
+        if (!settled) throw refused();
+        return replay(settled);
+      }
+      const saved = await store.mutationReceipt(identity);
+      if (saved) return replay(saved);
+      try {
+        // A guarded steer is entirely store-backed. The local file remains only for unconverted modes.
+        if (body.expect_mode === "steer") return await write(identity);
+        return await idempotent(req, path, body, () => write());
+      } catch (error) {
+        if (error instanceof AlreadyCommitted) return replay(error.result);
+        // The other request may have finished the turn before this one checked its mode.
+        const raced = body.expect_mode === "steer" && error instanceof ApiError && error.extra.details?.reason === "mode_not_expected"
+          ? await store.fenceMessage(runId, identity)
+          : await store.mutationReceipt(identity);
+        if (raced) return replay(raced);
+        throw error;
+      }
+    } finally {
+      if (--active.count === 0) activeMessages.delete(identity.key);
     }
   }
 

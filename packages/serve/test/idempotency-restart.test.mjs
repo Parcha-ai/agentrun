@@ -95,3 +95,26 @@ test("settling a missing steer fences an earlier request still between validatio
   assert.equal((await api("POST", path, body, key)).status, 412);
   assert.deepEqual(await store.commands(id, 0), []);
 });
+
+for (const guardedFirst of [true, false]) {
+  test(`a guarded steer and an ordinary message cannot share an in-flight key (guarded first: ${guardedFirst})`, { timeout: 25_000 }, async (t) => {
+    const writing = Promise.withResolvers();
+    const resume = Promise.withResolvers();
+    const { api, store } = await serve(t, { runner: false, beforeSubmit: async () => {
+      writing.resolve();
+      await resume.promise;
+    } });
+    assert.equal((await api("POST", "/agents", agent("guide"))).status, 201);
+    const id = (await api("POST", "/agents/guide/runs", { input: { content: "Read." } })).body.run_id;
+    const send = (guarded) => api("POST", `/runs/${id}/messages`, { content: "Use Q3.", ...(guarded ? { expect_mode: "steer" } : {}) }, { "idempotency-key": "shared" });
+    const first = send(guardedFirst);
+    await writing.promise;
+    try {
+      assert.equal((await send(!guardedFirst)).body.error?.code, "idempotency_mismatch");
+    } finally {
+      resume.resolve();
+    }
+    assert.equal((await first).status, 202);
+    assert.equal((await store.commands(id, 0)).length, 1);
+  });
+}
