@@ -25,6 +25,8 @@ export interface Ssh2Channel extends Ssh2Readable {
 	write(data: Uint8Array, callback?: (error?: Error | null) => void): boolean;
 	/** Sends end of file on stdin and keeps the channel open (Channel.js:200-205). */
 	eof(): void;
+	/** A transport without exit-signal can distinguish a requested kill from an ordinary command exit. */
+	killing?(): void;
 	close(): void;
 	/** exit-status, or exit-signal with a null code (client.js:666-678). */
 	on(event: "exit", listener: (code: number | null, signal?: string) => void): unknown;
@@ -520,6 +522,7 @@ export class SshExec {
 				// pid line within the grace (or the process ended meanwhile): closing the channel below is what is left.
 				const target = await pid(KILL_GRACE_MS);
 				if (target !== undefined && !closed) try {
+					channel.killing?.();
 					const killer = await this.#start(id, shellLine(pidKill(target)), { timeoutMs: KILL_GRACE_MS }, `the kill in ${id}`);
 					killer.channel.resume();
 					killer.channel.stderr.resume();

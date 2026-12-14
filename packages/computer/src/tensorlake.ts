@@ -30,7 +30,7 @@
 // deadline. A plan's longest session is a day with usage credits (D platform/billing), so a computer lives at most that.
 //
 import { createHash } from "node:crypto";
-import { TENSORLAKE, TENSORLAKE_IMAGE } from "./descriptors/tensorlake.js";
+import { TENSORLAKE, TENSORLAKE_IMAGE, TENSORLAKE_RANGE } from "./descriptors/tensorlake.js";
 import { COMPUTER_LABEL, DEADLINE_LABEL, show } from "./drift.js";
 import { BACKSTOP_MARGIN_MS, type HostCall, HostError, type HostFacts, type Machine, type MachineHost, type MachineProcess, type MachineRequest } from "./host.js";
 import { boundOf, eachAtMost, orThrow, pause, seconds } from "./hosted/process.js";
@@ -123,9 +123,9 @@ const SANDBOX_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 /** An image: one of Tensorlake's (tensorlake/ubuntu-minimal) or one registered in the project (D sandboxes/images). */
 const IMAGE = /^[a-z0-9][a-z0-9._-]{0,127}(?:\/[a-z0-9][a-z0-9._-]{0,127}){0,2}$/;
 /** A sandbox's size (D platform/billing): at most 16 vCPUs (Pro), 1 to 8 GB of memory a vCPU. */
-const MAX_CPUS = 16;
-const MIN_MB_PER_CPU = 1024;
-const MAX_MB_PER_CPU = 8192;
+const MAX_CPUS = TENSORLAKE_RANGE.cpus.most;
+const MIN_MB_PER_CPU = TENSORLAKE_RANGE.minMemoryGbPerCpu * 1024;
+const MAX_MB_PER_CPU = TENSORLAKE_RANGE.memoryGbPerCpu * 1024;
 /** A file read's exit when the file is not there. */
 const MISSING = 3;
 /** Where create leaves the computer's labels, root's alone (its directory 0700, umask 077). */
@@ -373,7 +373,7 @@ class TensorlakeHost implements MachineHost {
 		// The sshd this host enables, and the sandbox daemon the proxy reaches (O: the management port 9501).
 		vendorAgentPorts: [SSH_PORT, MANAGEMENT_PORT],
 		// A sandbox's name carries its run's hash and its epoch (sandboxName), so a listing by run reads only its own.
-		labels: { named: true },
+		labels: { named: true, runServerInName: true },
 	};
 	readonly #apiKey: string;
 	readonly #api: Rest;

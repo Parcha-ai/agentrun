@@ -8,6 +8,14 @@ import { SANDBOX } from "./shared.js";
 /** Tensorlake's default sandbox image (https://docs.tensorlake.ai/sandboxes/tensorlake-images.md). */
 export const TENSORLAKE_IMAGE = "tensorlake/ubuntu-minimal";
 
+// At least 1 GiB total and at most 8 per vCPU make 1/8 vCPU the smallest possible allocation.
+export const TENSORLAKE_RANGE = {
+	cpus: { least: 1 / 8, most: 16 },
+	memoryGb: { least: 1, most: 128 },
+	minMemoryGbPerCpu: 1,
+	memoryGbPerCpu: 8,
+} as const;
+
 export const TENSORLAKE = defineProvider({
 	id: "tensorlake",
 	label: "Tensorlake",
@@ -16,6 +24,7 @@ export const TENSORLAKE = defineProvider({
 	// Its create answers the size the vendor runs the computer at (resources), which its time is priced by: every read
 	// of a sandbox carries its cpus, memory_mb and disk_mb (O SandboxInfo.resources, required).
 	sized: true,
+	sizes: { sandbox: { range: TENSORLAKE_RANGE } },
 	mounts: [],
 	// All three are init's, through root in the microVM (tl-user's passwordless sudo).
 	network: ["none", "open", "allow"],

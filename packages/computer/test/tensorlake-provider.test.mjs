@@ -13,7 +13,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { releaseOlder, sweep } from "../dist/index.js";
+import { entryOf, releaseOlder, routeComputer, sweep } from "../dist/index.js";
 import * as registry from "../dist/providers.js";
 import { keyPair } from "./fake-agent37.mjs";
 import { fakeHost } from "./fake-host.mjs";
@@ -21,7 +21,7 @@ import { API_URL, fakeRest, fakeTensorlake, KEY, PROXY_DOMAIN } from "./fake-ten
 
 const { TensorlakeProvider, create, accountOf } = await import("../dist/tensorlake.js");
 const { TENSORLAKE, TENSORLAKE_IMAGE } = await import("../dist/descriptors/index.js");
-const { runHash, runHashOf } = await import("../dist/labels.js");
+const { runHash, runHashOf, runLabels } = await import("../dist/labels.js");
 const { checkExecStream, formatExecStream } = await import("../dist/conformance/exec-stream.js");
 const conformanceModule = await import("../dist/conformance/tensorlake.js");
 const { TENSORLAKE_ENV: ENV, settingsFromEnv, sweepScope } = conformanceModule;
@@ -136,7 +136,7 @@ test("the descriptor: a sandbox under TENSORLAKE_API_KEY, every network form thr
 	assert.deepEqual([TENSORLAKE.network, TENSORLAKE.mounts, TENSORLAKE.defaultImage, TENSORLAKE.prepareImage, TENSORLAKE.metered], [["none", "open", "allow"], [], { sandbox: IMAGE }, undefined, true]);
 	assert.equal(TENSORLAKE_IMAGE, IMAGE);
 	const { host, provider } = restOnly();
-	assert.deepEqual(host.facts, { daemon: "child", isolation: "microvm", lifetime: "janitor", maxLifetimeMs: DAY_MS - 300_000, arch: "amd64", vendorAgentPorts: [22, 9501], labels: { named: true } });
+	assert.deepEqual(host.facts, { daemon: "child", isolation: "microvm", lifetime: "janitor", maxLifetimeMs: DAY_MS - 300_000, arch: "amd64", vendorAgentPorts: [22, 9501], labels: { named: true, runServerInName: true } });
 	const caps = provider.capabilities();
 	assert.deepEqual([caps.kind, caps.daemon, caps.lifetime, caps.isolation], ["linux", "child", "janitor", "microvm"]);
 	assert.equal(typeof host.upload, "undefined", "no upload: the daemon goes through the exec's stdin");
@@ -692,47 +692,59 @@ test("an exec on a sandbox Tensorlake no longer has is not_found; on one suspend
 	assert.equal(enables(rest).length, 0);
 });
 
-test("kill ends the process and every process under it, and wait answers -1; a kill after the end is nothing", async (t) => {
-	const { host } = await setup(t);
-	const { id } = await host.create(request(), CTX);
-	const proc = await host.exec(id, ["sh", "-c", "sleep 300 & echo $!; sleep 301 & echo $!; wait"], CTX);
-	await proc.end();
-	let out = "";
-	const reading = (async () => {
-		for await (const chunk of proc.stdout) out += chunk;
-	})();
-	(async () => {
-		for await (const _ of proc.stderr);
-	})();
-	assert.ok(await until(() => out.trim().split("\n").filter(Boolean).length === 2), "the sleeps started");
-	const pids = out.trim().split("\n").map(Number);
-	assert.ok(pids.every(alive));
-	await proc.kill();
-	assert.equal(await proc.wait(), -1);
-	await reading;
-	assert.ok(await until(() => !pids.some(alive)), "every sleep is gone");
-	const done = await host.exec(id, ["true"], CTX);
-	await done.end();
-	(async () => {
-		for await (const _ of done.stdout);
-	})();
-	(async () => {
-		for await (const _ of done.stderr);
-	})();
-	assert.equal(await done.wait(), 0);
-	await done.kill();
-});
+for (const native of [false, true]) {
+	const transport = native ? "native certificate" : "injected transport";
+	test(`kill ends the process and every process under it, and wait answers -1; a kill after the end is nothing (${transport})`, async (t) => {
+		const { host } = await setup(t, { native });
+		const { id } = await host.create(request(), CTX);
+		const proc = await host.exec(id, ["sh", "-c", "sleep 300 & echo $!; sleep 301 & echo $!; wait"], CTX);
+		await proc.end();
+		let out = "";
+		const reading = (async () => {
+			for await (const chunk of proc.stdout) out += chunk;
+		})();
+		(async () => {
+			for await (const _ of proc.stderr);
+		})();
+		assert.ok(await until(() => out.trim().split("\n").filter(Boolean).length === 2), "the sleeps started");
+		const pids = out.trim().split("\n").map(Number);
+		assert.ok(pids.every(alive));
+		await proc.kill();
+		assert.equal(await proc.wait(), -1);
+		await reading;
+		assert.ok(await until(() => !pids.some(alive)), "every sleep is gone");
+		const done = await host.exec(id, ["true"], CTX);
+		await done.end();
+		(async () => {
+			for await (const _ of done.stdout);
+		})();
+		(async () => {
+			for await (const _ of done.stderr);
+		})();
+		assert.equal(await done.wait(), 0);
+		await done.kill();
+		assert.equal((await run(host, id, ["sh", "-c", "exit 255"])).code, 255);
+	});
 
-test("delete ends the sandbox's SSH connections and lets its enable go: a later exec finds it terminated (not_found)", async (t) => {
-	const { fake, rest, host } = await setup(t);
-	const { id } = await host.create(request(), CTX);
-	assert.equal((await run(host, id, ["true"])).code, 0);
-	assert.ok(fake.sshd.state.live > 0);
-	await host.delete(id, CTX);
-	assert.ok(await until(() => fake.sshd.state.live === 0), "the connection closed");
-	await assert.rejects(host.exec(id, ["true"], CTX), (error) => error.code === "not_found");
-	assert.equal(enables(rest).length, 1);
-});
+	test(`delete ends the sandbox's SSH connections and lets its enable go: a later exec finds it terminated (not_found) (${transport})`, async (t) => {
+		const { fake, rest, host } = await setup(t, { native });
+		const { id } = await host.create(request(), CTX);
+		assert.equal((await run(host, id, ["true"])).code, 0);
+		assert.ok(fake.sshd.state.live > 0);
+		await host.delete(id, CTX);
+		assert.ok(await until(() => fake.sshd.state.live === 0), "the connection closed");
+		await assert.rejects(host.exec(id, ["true"], CTX), (error) => error.code === "not_found");
+		assert.equal(enables(rest).length, 1);
+	});
+
+	test(`the exec passes every check of the exec pre-check, over real processes behind the tunnel (${transport})`, { timeout: 120_000 }, async (t) => {
+		if (!HAS_PROC) return t.skip("no /proc here");
+		const { host } = await setup(t, { native });
+		const { id } = await host.create(request(), CTX);
+		const report = await checkExecStream(host, id, { longMs: 2_000, stepMs: 10_000, largeBytes: 1024 * 1024, largeMs: 30_000, unreadMs: 1_000 });
+		assert.equal(report.pass, true, formatExecStream(report));
+	});
+}
 
 // --- check, the pre-check, conformance ---
 
@@ -749,14 +761,6 @@ test("check takes a Tensorlake image or a registered one by name, at most 16 vCP
 	assert.deepEqual(provider.check({ ...spec, image: IMAGE, memoryMb: 512 }).map((one) => one.field), ["memoryMb"]);
 	assert.match(provider.check({ ...spec, image: IMAGE, cpus: 4, memoryMb: 2048 })[0].message, /4096 to 32768 MB for 4 vCPUs/);
 	assert.equal(rest.calls.length, 0);
-});
-
-test("the exec passes every check of the exec pre-check, over real processes behind the tunnel", { timeout: 120_000 }, async (t) => {
-	if (!HAS_PROC) return t.skip("no /proc here");
-	const { host } = await setup(t);
-	const { id } = await host.create(request(), CTX);
-	const report = await checkExecStream(host, id, { longMs: 2_000, stepMs: 10_000, largeBytes: 1024 * 1024, largeMs: 30_000, unreadMs: 1_000 });
-	assert.equal(report.pass, true, formatExecStream(report));
 });
 
 test("the provider's Core conformance cases pass through the Tensorlake REST calls, the proxy's tunnel and its sshd, the daemon uploaded through stdin, and leave nothing behind", { timeout: 120_000 }, async (t) => {
@@ -785,6 +789,39 @@ test("a create answers the size Tensorlake says the sandbox runs at (its read's 
 	const released = await provider.release(made.value, "delete");
 	assert.equal(released.ok, true, JSON.stringify(released.error));
 	assert.equal(rest.live().length, 0);
+});
+
+test("a provider create carries the server and start in the name for scoped takeover and cleanup", { timeout: 60_000 }, async (t) => {
+	const machines = fakeHost();
+	const { rest, provider } = await setup(t, { backend: machines.host }, { daemonPath: DAEMON_PATH, timeouts: TIMEOUTS });
+	const run = "run-1", server = "server-a", start = 1_764_547_200_000;
+	const labels = runLabels(run, 2, server, start);
+	const made = await provider.create({ image: IMAGE, lifetimeMs: 600_000, network: "none", labels }, { requestId: "scoped-create" });
+	assert.equal(made.ok, true, made.ok ? "" : made.error.message);
+	const scope = { "agentrun.run.server": server, "agentrun.run.start": String(start) };
+	const listed = await provider.list({ "agentrun.run": run, ...scope });
+	assert.equal(listed.ok, true, listed.error?.message);
+	assert.deepEqual(listed.value.map(one => one.ref.id), [made.value.id]);
+	for (const other of [{ ...scope, "agentrun.run.server": "server-b" }, { ...scope, "agentrun.run.start": String(start + 1) }]) {
+		const foreign = await releaseOlder(provider, run, 3, { labels: other });
+		assert.deepEqual(foreign.value?.released, []);
+		assert.equal(rest.live().length, 1);
+	}
+	const result = await releaseOlder(provider, run, 3, { labels: scope });
+	assert.deepEqual(result.value?.released.map(one => one.id), [made.value.id]);
+	assert.equal(rest.live().length, 0);
+});
+
+test("the router sizes a Tensorlake sandbox within both memory limits per CPU", () => {
+	const providers = [entryOf(TENSORLAKE)];
+	const pick = (cpus, memoryGb) => routeComputer({ kind: "sandbox", prefer: "fast", cpus, memoryGb }, { providers, ready: () => undefined }, [], { maxAgeDays: 7 }).picks[0];
+	assert.equal(pick(2, 4)?.provider, "tensorlake");
+	assert.deepEqual(pick(2, 4).size, { via: "range", cpus: 2, memoryGb: 4 });
+	assert.deepEqual(pick(4, 2).size, { via: "range", cpus: 4, memoryGb: 4 });
+	assert.deepEqual(pick(1, 16).size, { via: "range", cpus: 2, memoryGb: 16 });
+	assert.equal(pick(16, 128)?.provider, "tensorlake");
+	assert.equal(pick(17, 128), undefined);
+	assert.equal(pick(16, 129), undefined);
 });
 
 // --- the registry and the conformance module ---

@@ -15,7 +15,7 @@ const BASE = ["-F", "/dev/null", "-T", "-S", "control", "-o", "BatchMode=yes", "
 const TARGET = "tl-user@sandbox";
 // Commands may contain environment assignments. Send them on stdin, never in the local process list.
 // The remote shell reads one encoded line and leaves the remaining input for the command.
-const COMMAND = 'IFS= read -r line || exit 1; exec sh -c "$(printf %s "$line" | base64 -d)"';
+const COMMAND = 'IFS= read -r line || exit 1; exec sh -c "exec $(printf %s "$line" | base64 -d)"';
 
 class CertificateClient extends EventEmitter {
 	#directory?: string;
@@ -92,17 +92,20 @@ class CertificateClient extends EventEmitter {
 		const child = this.#spawn(["-o", "ProxyCommand=false", TARGET, COMMAND]);
 		child.stdin.on("error", () => {});
 		child.stdin.write(Buffer.from(command).toString("base64") + "\n");
+		let killing = false;
 		const channel = Object.assign(new EventEmitter(), {
 			stderr: child.stderr,
 			pipe: (destination: NodeJS.WritableStream) => child.stdout.pipe(destination),
 			resume: () => child.stdout.resume(),
 			write: (bytes: Uint8Array, done?: (error?: Error | null) => void) => child.stdin.write(bytes, done),
 			eof: () => child.stdin.end(),
+			killing: () => { killing = true; },
 			close: () => child.kill(),
 		});
 		child.on("error", () => channel.emit("error", new Error("could not open the SSH command")));
 		child.on("close", (code) => {
-			channel.emit("exit", code);
+			// OpenSSH reports a signal as 255. A program may exit 255 itself, so only translate it on kill.
+			channel.emit("exit", killing && code === 255 ? null : code);
 			channel.emit("close");
 		});
 		callback(undefined, channel);
