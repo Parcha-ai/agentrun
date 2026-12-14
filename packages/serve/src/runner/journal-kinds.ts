@@ -19,7 +19,7 @@ export const PANE_TURN = "agentrun.pane.turn";
 /** The session (sessions.ts journalSessions) a workflow run's call nodes log their effects on (KINDS.nodeEffect). */
 export const NODE_LOG_SESSION = "node-log";
 
-/** The phase row before a message a CLI run sends again (adapter-loop.ts CliRecord.sending): its runner was lost after
+/** The phase row before a message a CLI run sends again (runner/loop/cli-record.ts CliRecord.sending): its runner was lost after
  *  sending it, before the message was recorded, so the model may read it twice, and the turn it starts is paid like any
  *  other. */
 export const MESSAGE_SENT_AGAIN = "Your message was sent again after the runner restarted: it may have reached the model before, and this turn is paid again.";
