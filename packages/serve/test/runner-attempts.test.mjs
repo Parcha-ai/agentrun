@@ -489,7 +489,8 @@ test("a turn whose lost runners a read could not say once is read again before a
     if (calls === 1) throw new Error("the database is busy");
     return target.forRuns(runIds);
   });
-  const { server, loops, events } = await lostOneAfterAnother(t, ["runner-a", "runner-b", "runner-c", "runner-d"], {}, {}, once);
+  // The last runner retries the read. A short lease can expire during that wait and count a fourth loss.
+  const { server, loops, events } = await lostOneAfterAnother(t, ["runner-a", "runner-b", "runner-c", "runner-d"], {}, STEADY_LEASE, once);
   const row = await failedRun(server);
   assert.equal(row.summary, lostTooOftenWords(3));
   assert.equal(loops.claims.length, 3, "runner-d started no loop");
