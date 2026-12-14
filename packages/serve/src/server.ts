@@ -284,7 +284,7 @@ import { GITHUB_HOSTS, IMPORT_LIMITS } from "./template-source.js";
 import { inputIssuesOf, runRevisionSelector, workflowInputIssues } from "./routes/run-input.js";
 import { runCreateRoutes } from "./routes/run-create.js";
 import { checkDefinitionBody, DEFAULT_INPUT_SCHEMA, type DefinitionBody, definitionBodyIssues, ID, IDEMPOTENCY_TTL_S, inputIssues, inputSchemaOf, isObject, type Json, runIdIssues, stable, unknownFields } from "./validate.js";
-import { BROWSER_VENDOR_IDS, browserKeyRow, webKeyRow, DEFAULT_BROWSER_VENDOR, isUnavailable, keptVendor, loadToolSettings, type Plane, recheckPlane, settingsIssues, type ToolSettingsMap, whyUnavailable, withDefaults } from "./tool-plane.js";
+import { BROWSER_VENDOR_IDS, browserKeyRow, webKeyRow, DEFAULT_BROWSER_VENDOR, isUnavailable, keptVendor, loadToolSettings, type Plane, recheckPlane, type ToolSettingsMap, whyUnavailable } from "./tool-plane.js";
 import { wakeAnsweredBySetting } from "./settings-wake.js";
 import { toolSettingsOverStore } from "./tool-settings-store.js";
 import { readApprovers, writeApprovers } from "./server-approvers.js";
@@ -2567,6 +2567,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   secretStores.add("calendar", calendarValues);
   const savedSettings = savedSettingsRoutes({
     bodyOf, send, stopping, mcpServers, heldEmailPassword, heldCalendar,
+    settings, recompose, log,
+    readTools: () => loadToolSettings(store),
+    wake: (read, before) => wakeAnsweredBySetting(store, read, before),
+    grants: (request) => secretGrantsRoute(store.settings, request),
     email: (name, body) => emailRoute({ store, sealKey }, name, body),
     calendar: (name, body, access) => calendarRoute({ store, sealKey, ...access }, name, body),
     gateway: (name, body) => modelGatewayRoute({ store, sealKey: seal.key, env: own(withSecrets(base, "own")), changed: gatewayChanged }, name,
@@ -4536,6 +4540,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     restoreTriggers: () => Boolean(options.apiOnly && options.launchHook),
     needAgent, agentWrite, createAgentOf, reviseAgentOf, reconcileComputer, refuseHarness,
     bodyOf, linkOrigin, agentExtra, idempotent, send,
+    signIns,
     deleteAgentInTurn: (id) => deleteInTurn(id, async () => {
       const { agent } = await needAgent(id);
       if (agent.purgedAt !== null) return;
@@ -5178,16 +5183,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "deleteAgentArchil": {
         return await workspaceDisks.agentDisk(req, res, found.name, id);
       }
-      case "forgetSignIn": {
-        await needAgent(id);
-        let key: string;
-        try {
-          key = decodeURIComponent(second!);
-        } catch {
-          throw new ApiError("bad_request", "the sign-in's key is not a valid path segment");
-        }
-        return send(res, 200, await signIns.forget(id, key));
-      }
+      case "forgetSignIn":
+        return await agentWrites.forgetSignIn(res, id, second);
       case "createRun": {
         const answer = await keyedCreate(req, `/agents/${id}/runs`, () => startCreatedRun(req, id));
         return send(res, answer.status, answer.body, answer.headers);
@@ -5752,9 +5749,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "disconnectGitHub":
         return await githubRoutes.disconnectGitHub(res);
       case "getSecretGrants":
-        return send(res, 200, await secretGrantsRoute(store.settings, { method: "GET" }), { "cache-control": "no-store" });
+        return await savedSettings.getSecretGrants(res);
       case "putSecretGrants":
-        return send(res, 200, await secretGrantsRoute(store.settings, { method: "PUT", body: () => bodyOf(req) }), { "cache-control": "no-store" });
+        return await savedSettings.putSecretGrants(req, res);
       case "getMcpPrivateHosts":
         return await mcpWrites.getMcpPrivateHosts(res);
       case "putMcpPrivateHosts":
@@ -5762,23 +5759,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "deleteMcpServer":
         return await mcpWrites.deleteMcpServer(res, id, secretSeen as McpCredentialMark | undefined, byToken);
       case "getToolSettings":
-        return send(res, 200, withDefaults(settings.get()));
-      case "putToolSettings": {
-        // Replaces the settings: a capability the body leaves out takes its default. Runs launched from now on resolve
-        // on them, and capabilities say so at once.
-        const body = await bodyOf(req);
-        const issues = settingsIssues(body);
-        if (issues.length) throw invalid(issues);
-        const before = settings.get();
-        await settings.put(body as ToolSettingsMap);
-        // A setting changes what the web tools resolve to, never env or what a harness offers: capabilities again.
-        recompose();
-        // A run parked on a call whose tool reads allow now, on its pinned revision: woken, so its next claim's gate answers
-        // the ask by the setting (settings-wake.ts), before this answer. The settings as the runner's gate reads them.
-        const woken = await wakeAnsweredBySetting(store, await loadToolSettings(store), before);
-        if (woken.length) log?.(logLine("tool_settings", { condition: "runs_woken", runs: woken.join(",") }));
-        return send(res, 200, withDefaults(settings.get()));
-      }
+        return savedSettings.getToolSettings(res);
+      case "putToolSettings":
+        return await savedSettings.putToolSettings(req, res);
       // A person's view and control of what an agent learned (learning-routes.ts). Every text cut of the host's secrets as
       // they are now and of the agent's own sign-in pointers, live and forgotten (agentPointers); a write as the
       // definition's: an archived agent's too.
