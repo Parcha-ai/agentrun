@@ -251,7 +251,8 @@ import { LOOPBACK } from "./mcp-oauth.js";
 import { type EnvWebhook, WEBHOOK_EVENTS, WEBHOOK_FILE, Webhooks } from "./webhooks.js";
 import { SLACK_EVENTS, SlackPosts } from "./slack.js";
 import { templateApply } from "./template-apply.js";
-import { scopedShown, templateApplied, triggerMade, triggerRotated, webhookRotated, webhookSaved, withTriggerSecret } from "./trigger-secrets-shown.js";
+import { scopedShown, templateApplied, triggerMade, triggerRotated, withTriggerSecret } from "./trigger-secrets-shown.js";
+import { outboundRoutes } from "./routes/outbound.js";
 import { type SealedSettingsOverStore } from "./sealed-settings-store.js";
 import { type ServerSecrets } from "./server-secrets.js";
 import { openServerSecretsOverStore, retainedAccountSecrets } from "./server-secrets-store.js";
@@ -4596,6 +4597,14 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       return (id) => viewOverStore(store, id, vd);
     },
   });
+  const outbound = outboundRoutes({
+    webhooks, slack, bodyOf, send, mayHoldSecrets,
+    watchRunning: () => {
+      // The setting is saved. A failed read must not cost the owner the one response carrying the secret.
+      void store.runs.list({ state: "running" }).then(watchStartedProcesses)
+        .catch((error: Error) => log?.(logLine("webhook", { condition: "process_list_unread", error: error.message })));
+    },
+  });
   const usage = usageRoute({ store, ctx, agents });
   const uploadFiles = uploadRoutes({ uploadsHere, bodyOf, idempotent, send, log });
   const sourceRoutes = sourceSyncRoutes({
@@ -5851,55 +5860,31 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "revokeApiKey":
         return await keyOwner.revokeApiKey(res, id);
       case "getWebhook":
-        return send(res, 200, webhooks.view());
-      case "saveWebhook": {
-        // Never through `idempotent`: its record would keep the answer, and the first one holds the secret.
-        // Its minted secret to the owner's session alone (trigger-secrets-shown.ts); the token gets its metadata and the words.
-        const body = await bodyOf(req);
-        const listening = webhooks.hears("computer.process_exited");
-        const saved = await webhooks.save(body);
-        if (!listening) {
-          // The setting is saved. A failed read must not cost the owner the one response carrying the secret.
-          void store.runs.list({ state: "running" }).then(watchStartedProcesses)
-            .catch((error: Error) => log?.(logLine("webhook", { condition: "process_list_unread", error: error.message })));
-        }
-        return send(res, saved.created ? 201 : 200, webhookSaved(saved.view, saved.secret, mayHoldSecrets(req)));
-      }
-      case "rotateWebhookSecret": {
-        // A secret write: the dispatch's one check let only the owner's session this far (trigger-secrets-shown.ts). Never
-        // through `idempotent`, whose record would keep the secret. It takes no body, as a trigger's rotation takes none.
-        if (req.headers["transfer-encoding"] !== undefined || Number(req.headers["content-length"] ?? 0) !== 0) {
-          throw invalid([{ field: "body", reason: "not_allowed", message: "Rotating the webhook's secret takes no body: send none, and the new secret is made here." }]);
-        }
-        const rotated = await webhooks.rotate();
-        return send(res, 200, webhookRotated(rotated.view, rotated.secret), { "cache-control": "no-store" });
-      }
+        return outbound.getWebhook(res);
+      case "saveWebhook":
+        return await outbound.saveWebhook(req, res);
+      case "rotateWebhookSecret":
+        return await outbound.rotateWebhookSecret(req, res);
       case "deleteWebhook":
-        await webhooks.remove();
-        return void res.writeHead(204, { "cache-control": "no-store" }).end();
+        return await outbound.webhook.remove(res);
       case "testWebhook":
-        return send(res, 200, await webhooks.test());
+        return await outbound.webhook.test(res);
       case "listWebhookDeliveries":
-        return send(res, 200, await webhooks.attemptsView());
+        return await outbound.webhook.list(res);
       case "redeliverWebhook":
-        return send(res, 200, await webhooks.redeliver(id));
+        return await outbound.webhook.redeliver(res, id);
       case "getSlack":
-        return send(res, 200, slack.slackView());
-      case "saveSlack": {
-        // A body with `url` is a secret write: the dispatch's one check let only the owner's session this far
-        // (slack.ts registers it). The URL is never in the answer.
-        const saved = await slack.saveSlack(await bodyOf(req));
-        return send(res, saved.created ? 201 : 200, saved.view);
-      }
+        return outbound.getSlack(res);
+      case "saveSlack":
+        return await outbound.saveSlack(req, res);
       case "deleteSlack":
-        await slack.remove();
-        return void res.writeHead(204, { "cache-control": "no-store" }).end();
+        return await outbound.slack.remove(res);
       case "testSlack":
-        return send(res, 200, await slack.test());
+        return await outbound.slack.test(res);
       case "listSlackDeliveries":
-        return send(res, 200, await slack.attemptsView());
+        return await outbound.slack.list(res);
       case "redeliverSlack":
-        return send(res, 200, await slack.redeliver(id));
+        return await outbound.slack.redeliver(res, id);
       case "listTriggers": {
         // A scoped request lists the triggers of its own workspace's agents alone (trigger-scope.ts).
         const workspace = workspaceNow();
