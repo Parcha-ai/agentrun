@@ -387,7 +387,7 @@ export function runTimelines(deps: TimelineDeps): { page(store: Store, runId: st
     const build: Build = {
       from: ++ticks,
       store,
-      rows: deps.timelineRows(store, runId, deps.context, calls).then(RowLog.prepare).finally(() => {
+      rows: deps.timelineRows(store, runId, deps.context, calls).then((rows) => RowLog.prepare(rows, !logs.has(key))).finally(() => {
         if (flight.current !== build) return;
         flight.current = undefined;
         if (!flight.next) builds.delete(key);
