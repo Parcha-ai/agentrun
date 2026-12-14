@@ -19,7 +19,7 @@ import { test } from "node:test";
 import { claudeAgentExecutable } from "@parcha/agentrun-harness-claude";
 import { scratch, serve } from "./support.mjs";
 
-const { HarnessInstall, installHoldOf, npmInstall, pidNamespace, processIdentity, releaseHold, takeHold } = await import("../dist/harness-install.js");
+const { cleanInstallLinks, HarnessInstall, installHoldOf, npmInstall, pidNamespace, processIdentity, releaseHold, takeHold } = await import("../dist/harness-install.js");
 
 const PACKAGE = "probe-harness";
 const VERSION = "1.0.0";
@@ -268,6 +268,64 @@ test("startup retries a busy hold and a failed unlink, then confirms only links 
   assert.deepEqual(lstatSync(real, { bigint: true }), before);
   assert.equal(readFileSync(join(real, "keep"), "utf8"), "installed");
   assert.ok(!lines.some((line) => line.includes("event=harness_links_") && line.includes(data)));
+});
+
+/** Fail only the operation on the published hold, never the installer's draft beside it. */
+function failRelease(t, hold, method, times = 1) {
+  const original = fs.promises[method];
+  let attempts = 0;
+  const spy = t.mock.method(fs.promises, method, async (path, ...args) => {
+    if (path === hold && ++attempts <= times) throw Object.assign(new Error("hold unavailable"), { code: "EIO" });
+    return original(path, ...args);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { spy.mock.restore(); syncBuiltinESMExports(); });
+  return () => attempts;
+}
+
+for (const method of ["readFile", "rm"]) {
+  test(`cleanup retries a failed hold ${method} before reporting clean or taking another hold`, async (t) => {
+    const dir = join(await scratch(t), "harnesses", "codex");
+    const hold = installHoldOf(dir);
+    failRelease(t, hold, method);
+    const reports = [];
+    const stop = new AbortController();
+    await cleanInstallLinks(dir, stop.signal, (reason) => {
+      reports.push([reason, existsSync(hold)]);
+      if (reports.length === 2) stop.abort();
+    });
+    assert.deepEqual(reports, [["EIO", true], [undefined, false]]);
+    const next = await takeHold(dir);
+    assert.ok(next, "another installer takes the hold");
+    await releaseHold(dir, next);
+  });
+}
+
+test("a hold replaced during a release retry belongs to the next installer", async (t) => {
+  const dir = join(await scratch(t), "harnesses", "codex");
+  const hold = installHoldOf(dir);
+  failRelease(t, hold, "rm");
+  const stop = new AbortController();
+  const reports = [];
+  await cleanInstallLinks(dir, stop.signal, (reason) => {
+    reports.push(reason);
+    if (reports.length === 1) writeFileSync(hold, JSON.stringify({ ...JSON.parse(readFileSync(hold, "utf8")), token: "other" }));
+    else stop.abort();
+  });
+  assert.deepEqual(reports, ["EIO", "busy"]);
+  assert.equal(JSON.parse(readFileSync(hold, "utf8")).token, "other");
+});
+
+test("shutdown makes one last release attempt even if the hold stays unreadable", { timeout: 5_000 }, async (t) => {
+  const dir = join(await scratch(t), "harnesses", "codex");
+  const hold = installHoldOf(dir);
+  const attempts = failRelease(t, hold, "readFile", Infinity);
+  const stop = new AbortController();
+  const reports = [];
+  await cleanInstallLinks(dir, stop.signal, (reason) => { reports.push(reason); stop.abort(); });
+  assert.deepEqual(reports, ["EIO"]);
+  assert.equal(attempts(), 2);
+  assert.ok(existsSync(hold));
 });
 
 test("a linked harnesses parent stays pending until shutdown, with no writes through it", async (t) => {

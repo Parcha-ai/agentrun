@@ -28,11 +28,12 @@ image install is missing or refused. Cleanup does not depend on a save, a run or
 1. Check the harnesses parent and take the install hold. Under the hold, check the parent again and list
    candidates. Remove only symbolic links at `<data>/harnesses/<id>` and `.<id>-link-<uuid>` beside it.
    This includes dangling links and old pins. Leave real directories and link targets untouched.
-2. Scan again under the same hold and release it in `finally`. Only confirmed absence earns
-   `harness_links_clean` for that harness.
+2. Scan again under the same hold and release it in `finally`. If reading or removing the hold fails,
+   retain its token and retry release before taking another hold. A missing or replaced hold is no longer
+   ours. Only confirmed absence of links and successful release earn `harness_links_clean` for that harness.
 3. A busy hold, unsafe parent, filesystem error or remaining link produces `harness_links_pending` with
    the harness and a reason code. Retries start after 250 ms and double up to 30 seconds. Shutdown
-   cancels the wait and drains the work. A later start checks again.
+   cancels the wait and makes one last attempt to release any outstanding hold. A later start checks again.
 
 Stop older servers and runners that can recreate links. Confirm cleanup for every harness with those writers
 gone. If this mount already damaged the image, one fresh container start then restores service. Restarting
@@ -72,7 +73,7 @@ its target at the target's entry. If another failure interrupts the walk, the re
   with no bake, planted data, changed files, internal links and writable counts.
 - [Codex first use](../test/codex-first-use.test.mjs) exercises an API-only inline save, the executable the
   claim runs, an older writer, a refused mount and recovery with the same data.
-- [Startup sweep](../test/harness-install-sweep.test.mjs) covers competing holds, failed unlink, a link
+- [Startup sweep](../test/harness-install-sweep.test.mjs) covers competing holds, release failures, failed unlink, a link
   appearing during cleanup, a linked parent and shutdown.
 - [Seal](../test/sealed-bake.test.mjs), [runner](../test/harness-look.test.mjs) and
   [claim](../test/harness-look-claim.test.mjs) check ownership, refusals and the path used by the adapter.

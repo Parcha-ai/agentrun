@@ -205,7 +205,7 @@ test("an API-only save and claim use the sealed binary directly, even after a re
   chmodSync(join(at, "package-lock.json"), 0o644);
   await sealBake(entry, at, pins);
   const exes = [];
-  const origin = await gateway(t, async () => void exes.push(...await running()));
+  const origin = await gateway(t, process.platform === "linux" ? async () => void exes.push(...await running()) : undefined);
   const asked = join(top, "asked");
   const npm = join(top, "npm-cli.js");
   writeFileSync(npm, `require("node:fs").writeFileSync(${JSON.stringify(asked)}, "asked"); process.exit(1)`);
@@ -223,21 +223,35 @@ test("an API-only save and claim use the sealed binary directly, even after a re
     assert.ok(last.final);
     return (await api("GET", `/runs/${started.body.run_id}`)).body;
   };
+  const ranFromImage = async (server) => {
+    exes.length = 0;
+    const completed = await run(server);
+    assert.equal(completed.status, "completed");
+    assert.equal(completed.result?.final_answer, "Codex answered.");
+    // Only Linux exposes the running executable through /proc. Compare canonical paths on every start.
+    if (process.platform === "linux") {
+      assert.ok(exes.includes(realpathSync(binary)));
+      assert.ok(!exes.includes(realpathSync(found.path)));
+    }
+    assert.ok(!existsSync(asked));
+  };
   const noLink = () => assert.equal(lstatSync(dir, { throwIfNoEntry: false }), undefined);
-  const healthy = await start();
-  const offer = (await healthy.api("GET", "/capabilities")).body.harnesses.find((h) => h.id === "codex");
-  assert.equal(offer.available, true, JSON.stringify(offer));
-  assert.equal(offer.installs, undefined);
-  assert.equal((await run(healthy)).status, "completed");
-  assert.ok(exes.includes(binary));
-  noLink();
-  assert.ok(!lines.some((line) => line.includes("harness_install_failed")));
+  const healthyStart = async () => {
+    lines.length = 0;
+    const server = await start();
+    const offer = (await server.api("GET", "/capabilities")).body.harnesses.find((h) => h.id === "codex");
+    assert.equal(offer.available, true, JSON.stringify(offer));
+    assert.equal(offer.installs, undefined);
+    await ranFromImage(server);
+    noLink();
+    assert.ok(!lines.some((line) => line.includes("harness_install_failed")));
+    return server;
+  };
+  const healthy = await healthyStart();
   // An older writer still serving this volume can recreate a link. The running server ignores it.
   mkdirSync(dirname(dir), { recursive: true });
   symlinkSync(at, dir);
-  exes.length = 0;
-  assert.equal((await run(healthy)).status, "completed");
-  assert.ok(exes.includes(binary));
+  await ranFromImage(healthy);
   await healthy.stop();
 
   const temporary = join(dirname(dir), `.codex-link-${randomUUID()}`);
@@ -273,11 +287,8 @@ test("an API-only save and claim use the sealed binary directly, even after a re
   cpSync(`${at}-damaged`, at, { recursive: true });
   chmodSync(at, 0o555);
   mount();
-  exes.length = 0;
-  const fresh = await start();
-  assert.equal((await run(fresh)).status, "completed");
+  const fresh = await healthyStart();
   await fresh.stop();
-  assert.ok(exes.includes(binary));
   noLink();
   assert.ok(!existsSync(asked));
 });

@@ -1201,11 +1201,20 @@ function* installLinks(dir: string): Generator<string> {
 /** Startup migration, independent of the image and its validation. Retry contention and filesystem failures
  *  until confirmed or stopped. Report only a reason code, never an OS message containing a path. */
 export async function cleanInstallLinks(dir: string, signal: AbortSignal, report: (pending?: string) => void): Promise<void> {
+  let token: string | undefined;
+  const release = async () => {
+    if (!token) return;
+    await releaseHold(dir, token);
+    token = undefined;
+  };
   for (let ms = 250; !signal.aborted; ms = Math.min(ms * 2, 30_000)) {
     let pending: string | undefined;
     try {
+      // A failed release leaves our own live hold in the way. Verify and release it before trying again.
+      if (token) await release();
+      if (signal.aborted) break;
       checkInstallParent(dirname(dir));
-      const token = await takeHold(dir);
+      token = await takeHold(dir);
       if (!token) pending = "busy";
       else {
         try {
@@ -1213,17 +1222,19 @@ export async function cleanInstallLinks(dir: string, signal: AbortSignal, report
           for (const link of installLinks(dir)) unlinkSync(link);
           if (!installLinks(dir).next().done) pending = "links_remain";
         } finally {
-          await releaseHold(dir, token);
+          await release();
         }
       }
     } catch (error) {
       pending = (error as NodeJS.ErrnoException).code ?? "unsafe_parent";
     }
-    if (signal.aborted) return;
+    if (signal.aborted) break;
     report(pending);
     if (!pending) return;
     await delay(ms, undefined, { signal, ref: false }).catch(() => undefined);
   }
+  // Shutdown cancels backoff. Give an outstanding release one last attempt without extending the retry loop.
+  if (token) await release().catch(() => undefined);
 }
 
 /** How long npm has to exit after a SIGTERM before it gets SIGKILL. Once npm writes (its reify), a SIGTERM only marks
@@ -1414,12 +1425,13 @@ function ownerProof(held: Partial<Hold> | undefined): boolean {
     && (held.identity === undefined || identityBoot(held.identity) !== undefined);
 }
 
-/** The hold at `at` as written, or undefined when it cannot be read (gone, cut short, not one). */
-async function readHold(at: string): Promise<Partial<Hold> | undefined> {
+/** A taker ages out unreadable holds. A releaser must distinguish a missing hold from a failed read. */
+async function readHold(at: string, releasing = false): Promise<Partial<Hold> | undefined> {
   try {
     const held = JSON.parse(await readFile(at, "utf8")) as unknown;
     return held !== null && typeof held === "object" ? (held as Partial<Hold>) : undefined;
-  } catch {
+  } catch (error) {
+    if (releasing && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     return undefined;
   }
 }
@@ -1509,7 +1521,7 @@ export async function takeHold(dir: string, { isAlive = alive, identity = proces
  *  its bound) stays. */
 export async function releaseHold(dir: string, token: string, { holdPath = installHoldOf(dir) }: { holdPath?: string } = {}): Promise<void> {
   const at = holdPath;
-  if ((await readHold(at))?.token === token) await rm(at, { force: true });
+  if ((await readHold(at, true))?.token === token) await rm(at, { force: true });
 }
 
 /** The server's one installer of a harness into `dir`: `ensure()` resolves once it is installed whole, installing it first
