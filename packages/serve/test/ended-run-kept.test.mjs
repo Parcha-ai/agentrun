@@ -4,87 +4,22 @@
 // - be served past an access check: a purged run, another workspace's run;
 // - grow past its bounds.
 import assert from "node:assert/strict";
-import { AsyncLocalStorage } from "node:async_hooks";
 import { randomBytes } from "node:crypto";
-import { createServer } from "node:http";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
+import { end, seedRun as endedRun, served, workOf } from "./read-work.mjs";
 import { storeOn } from "./store-helpers.mjs";
 import { follow, serve, startRun } from "./support.mjs";
 
-const { timelineRenders } = await import("../dist/store-reads/journal.js");
 const { KeptAnswers, keptBudget } = await import("../dist/kept-answers.js");
 const { forgetServed } = await import("../dist/store-view.js");
 
 const ROOT = 1;
-const AT = Date.UTC(2026, 0, 2);
 // Plain words no secret shape takes, so only a value the server holds cuts them: fake canaries, never a key.
 const FIRST = ["violet", "harbor", "teaspoon", "meadow"].join("-");
 const SECOND = ["copper", "lantern", "orchard", "pebble"].join("-");
 const READS = ["", "/timeline", "/timeline?calls=whole", "/usage"];
-
-/** Run `id` of agent `agentId`, ended, its journal `pairs` tool calls, the last with a result of `bigBytes`. */
-async function endedRun(store, id, { agentId = "kept-agent", pairs = 1, bigBytes = 0, answer = "Done.", costUsd = 0.01, ...more } = {}) {
-  if (!(await store.agents.get(agentId))) await store.agents.create({ id: agentId, name: agentId }, { id: `rev-${agentId}`, kind: "agentic", body: { instructions: "Answer." } });
-  await store.runs.create({ id, agentId, revisionId: `rev-${agentId}` }, { body: { input: { message: "Go." }, title: "Kept", place: { mode: "runner" } } });
-  return end(store, id, { pairs, bigBytes, answer, costUsd, ...more });
-}
-
-async function end(store, id, { pairs = 1, bigBytes = 0, answer = "Done.", costUsd = 0.01, ...more } = {}) {
-  const usage = "usage" in more ? more.usage : { cost: { total: 0.01 } };
-  const claim = await store.claim(id, "runner-a", { leaseMs: 600_000 });
-  const journal = store.journal(claim);
-  const entry = async (kind, message) => ({ type: "entry", value: { id: await journal.mintId(), conversationId: ROOT, kind, model: [{ ...message, timestamp: AT }] } });
-  let writes = [{ type: "conversation", value: { id: ROOT } }, await entry("pi.user", { role: "user", content: "Go." })];
-  for (let n = 1; n <= pairs; n++) {
-    writes.push(await entry("pi.assistant", { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: `c${n}`, name: "bash", arguments: { command: `cat ${n}` } }], usage: { cost: { total: 0 } } }));
-    writes.push(await entry("pi.tool-result", { role: "toolResult", toolCallId: `c${n}`, toolName: "bash", content: [{ type: "text", text: n === pairs && bigBytes ? "line of output\n".repeat(Math.ceil(bigBytes / 15)) : "ok" }], isError: false }));
-    if (writes.length >= 1_000) await commitWrites(journal, writes.splice(0), BACKGROUND_CONTEXT);
-  }
-  writes.push(await entry("pi.assistant", { role: "assistant", stopReason: "stop", content: [{ type: "text", text: answer }], ...(usage ? { usage } : {}) }));
-  await commitWrites(journal, writes, BACKGROUND_CONTEXT);
-  await store.runs.update(claim, { state: "ended", outcome: "completed", summary: answer, costUsd, endedAt: AT + 1_000 });
-  return id;
-}
-
-/** The requests a server served() answers, each in this context from its start to its end: what a request does, and only
- *  that. The server also reads an ended run on its own, in the background and at its own pace: its listing (run-listing.ts,
- *  built from its view once the end's write moved its mark, as late as the lister's next pass) and its end's notice
- *  (server.ts tellEnd). Those are no read of the run, so workOf counts none of them. */
-const requests = new AsyncLocalStorage();
-
-/** A test's server whose listener runs each request in `requests`. */
-async function served(t, options) {
-  const listener = createServer();
-  const emit = listener.emit;
-  listener.emit = function (event, ...args) {
-    return event === "request" ? requests.run(true, () => emit.call(this, event, ...args)) : emit.call(this, event, ...args);
-  };
-  await new Promise((resolve) => listener.listen(0, "127.0.0.1", resolve)); // key-gate: loopback-rule the test's own loopback listener
-  t.after(() => new Promise((resolve) => (listener.listening ? listener.close(() => resolve()) : resolve())));
-  return serve(t, { ...options, listener });
-}
-
-/** What `run`'s requests to a served() server read of any journal and rendered, of every store in this process. */
-async function workOf(store, run) {
-  const proto = Object.getPrototypeOf(store);
-  const readJournal = proto.readJournal;
-  assert.equal(typeof readJournal, "function", "the store's class reads journals");
-  const work = { journals: 0, renders: 0 };
-  proto.readJournal = function (...args) {
-    if (requests.getStore()) work.journals++;
-    return readJournal.apply(this, args);
-  };
-  timelineRenders.seen = () => requests.getStore() && work.renders++;
-  try {
-    await run(work);
-  } finally {
-    proto.readJournal = readJournal;
-    timelineRenders.seen = undefined;
-  }
-  return work;
-}
 
 const get = async (api, path) => {
   const answer = await api("GET", path);
@@ -123,6 +58,11 @@ test("a run still at work is read as before: every read reads its journal", asyn
   await store.runs.create({ id: "run-live", agentId: "kept-agent", revisionId: "rev-kept-agent" }, { body: { input: { message: "Go." }, title: "Live", place: { mode: "runner" } } });
   const journal = store.journal(await store.claim("run-live", "runner-a", { leaseMs: 600_000 }));
   await commitWrites(journal, [{ type: "conversation", value: { id: ROOT } }], BACKGROUND_CONTEXT);
+  const usage = await workOf(store, async () => {
+    assert.equal(JSON.parse(await get(api, "/runs/run-live/usage")).reason, "running");
+    for (const id of ["no-such-run", "invalid%20id"]) assert.equal((await api("GET", `/runs/${id}/usage`)).status, 404);
+  });
+  assert.deepEqual(usage, { journals: 0, renders: 0 });
   const { journals } = await workOf(store, async () => {
     for (let n = 0; n < 5; n++) await get(api, "/runs/run-live");
   });
@@ -212,6 +152,9 @@ test("a run kept for its workspace is a missing run to another", async (t) => {
   assert.equal(made.status, 201, JSON.stringify(made.body));
   const run = await send("org:one", "POST", `/agents/${made.body.agent_id}/runs`, { input: { content: "Hello." } });
   assert.equal(run.status, 202, JSON.stringify(run.body));
+  const path = `/runs/${run.body.run_id}/usage`;
+  assert.equal((await send("org:one", "GET", path)).body.reason, "running");
+  assert.equal((await send("org:two", "GET", path)).status, 404);
   const id = await end(server.store, run.body.run_id);
   for (const read of READS) {
     for (let n = 0; n < 3; n++) assert.equal((await send("org:one", "GET", `/runs/${id}${read}`)).status, 200, read);

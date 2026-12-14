@@ -380,14 +380,14 @@ export function runTimelines(deps: TimelineDeps): { page(store: Store, runId: st
   // long run's readers (a console following it, a caller that retries a read it gave up on) each building their own
   // held as many copies of it at once; now at most one is built and one waits per run.
   // A reader whose answer may be kept (kept-answers.ts) is told which build it took, and over which store (tookBuild).
-  type Build = { readonly from: number; readonly store: Store; readonly rows: Promise<TimelineEvent[]> };
+  type Build = { readonly from: number; readonly store: Store; readonly rows: ReturnType<typeof RowLog.prepare> };
   const builds = new Map<string, { current?: Build; next?: Promise<Build> }>();
   let ticks = 0;
   const begin = (key: string, flight: { current?: Build; next?: Promise<Build> }, store: Store, runId: string, calls: boolean): Build => {
     const build: Build = {
       from: ++ticks,
       store,
-      rows: deps.timelineRows(store, runId, deps.context, calls).finally(() => {
+      rows: deps.timelineRows(store, runId, deps.context, calls).then(RowLog.prepare).finally(() => {
         if (flight.current !== build) return;
         flight.current = undefined;
         if (!flight.next) builds.delete(key);
@@ -422,7 +422,7 @@ export function runTimelines(deps: TimelineDeps): { page(store: Store, runId: st
     if (!view) throw new ApiError("not_found", `There is no run ${runId}.`);
     const key = calls ? `${runId}\0calls` : runId;
     const build = await rowsOf(key, store, runId, calls, ++ticks);
-    const rows = await build.rows;
+    const { rows, apply } = await build.rows;
     await tookBuild(store, build.store);
     const status = String(view.status);
     const state = String(view.state);
@@ -439,7 +439,7 @@ export function runTimelines(deps: TimelineDeps): { page(store: Store, runId: st
     // go meanwhile (bound, for another run) would page a log no later read finds.
     const log = logOf(key);
     // The run's rows as they stand now, then its status and what it waits on: a change to any is one more change the page carries.
-    log.sync(rows);
+    apply(log);
     log.setState(`${status}:${state}${held}${waiting.key ? `:${waiting.key}` : ""}`);
     const page = log.page(after, limit);
     bound(key);
