@@ -38,7 +38,7 @@ const { viewOverStore } = await import("../dist/store-view.js");
 const { runTimeline } = await import("../dist/store-reads/journal.js");
 const { endRepairKey } = await import("../dist/runner/end-repair.js");
 const { RunFinal } = await import("../dist/store/store.js");
-const { CLOSE_MS, Gate, KernelFault } = await import("../dist/runner/loop.js");
+const { BOOKING_WRITE_MS, CLOSE_MS, Gate, KernelFault } = await import("../dist/runner/loop.js");
 const { ClaimRefused } = await import("../dist/runner/loop-contract.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
 after(closeOpenSessions);
@@ -457,7 +457,14 @@ test("an admission past the end's wait is withdrawn before a follow-up can charg
     cap: 5, storeOf: flush.storeOf, answer: never, waitForCompaction: false,
     over: (spec) => ({
       ...shortBound(spec),
-      bookingWriteMs: 300,
+      // Expire only the admission wait. The withdrawal that follows needs its full store write bound.
+      endWaitForAdmissions: () => {
+        const setTimer = globalThis.setTimeout;
+        t.mock.method(globalThis, "setTimeout", (callback, delay, ...args) => {
+          assert.equal(delay, BOOKING_WRITE_MS);
+          return setTimer(callback, 0, ...args);
+        }, { times: 1 });
+      },
       endCheckout: () => withinAdmissionTest(flush.flushing),
     }),
   }).finally(flush.release);
