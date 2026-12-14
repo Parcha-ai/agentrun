@@ -36,8 +36,10 @@ function gate() {
 const testKeeper = (renewedWithin) => ({ hold: () => {}, renewedWithin, close: async () => {} });
 
 /** Runner A holding run-1 at epoch 1 with `keeper`, its loop committing. Each renew its store sends is counted in `renews`
- *  by kind; `before` runs ahead of each (a gate, a failure). */
-async function claimed(t, { keeper, before = async () => {}, runners = 1 }) {
+ *  by kind; `before` runs ahead of each (a gate, a failure), `after` once the store answered it, before the runner reads
+ *  the answer. `leaseClock: false`: a store whose lease clock is not the runner's (Postgres), so a claim's deadline is
+ *  reckoned from when its renew was sent. */
+async function claimed(t, { keeper, before = async () => {}, after = async () => {}, leaseClock = true, runners = 1 }) {
   const clock = fakeClock();
   const opened = await stores({ runners, time: clock.now });
   const record = recorder();
@@ -45,11 +47,14 @@ async function claimed(t, { keeper, before = async () => {}, runners = 1 }) {
   const base = observed(opened.runners[0], record);
   const store = {
     ...base,
-    leaseClock: opened.runners[0].leaseClock,
+    ...(leaseClock ? { leaseClock: opened.runners[0].leaseClock } : {}),
     async renewMany(claims, options) {
       renews.push(options?.revive ? "revive" : "renew");
-      await before(options, renews.length);
-      return base.renewMany(claims, options);
+      const sent = renews.length;
+      await before(options, sent);
+      const answer = await base.renewMany(claims, options);
+      await after(options, sent);
+      return answer;
     },
   };
   await queue(opened.server, "run-1");
@@ -97,6 +102,40 @@ test("a late deadline's renew whose window runs out while the loop is held again
   assert.equal(run.runner, "runner-a");
   const committed = record.commits.length;
   await until(() => record.commits.length > committed && record.commits.at(-1).epoch === 1, "the loop commits on under its claim", WAIT_MS);
+});
+
+test("a late deadline's renew the store granted before the loop was held again, its answer read past the window, keeps the claim the keeper kept, and the loop's commits go on", async (t) => {
+  const held = gate();
+  const { clock, opened, record, events, renews, late } = await claimed(t, {
+    keeper: testKeeper(() => true),
+    // The deadline is reckoned from each renew's send time, as on Postgres.
+    leaseClock: false,
+    after: async (options, sent) => {
+      if (options?.revive && sent === 1) await held.pass();
+    },
+  });
+  late();
+  await held.entered;
+  const granted = (await opened.server.runs.get("run-1")).claimedUntil;
+  assert.equal(granted, clock.now() + LEASE_MS, "the store granted the renewal before the hold");
+  const committed = record.commits.length;
+  // The loop is held past the whole window with the store's answer waiting to be read.
+  clock.advance(WINDOW_MS + 1_000);
+  await turns();
+  assert.deepEqual(lost(events), [], "not lost on the first turn after the hold");
+  held.open();
+  await until(() => settled(events), "the revive is settled", WAIT_MS);
+  assert.deepEqual(revived(events).map(({ lateMs }) => lateMs), [LATE_MS], "kept on the store's one answer");
+  // Its deadline, reckoned from the renew's send time, is past by now: it fires late at once (the fake clock fires a timer
+  // already due on its next move), and one more revive asks the store, which still holds the lease it granted.
+  clock.advance(0);
+  await until(() => renews.length >= 2 && revived(events).length >= 2, "the deadline reckoned from the send time is renewed again", WAIT_MS);
+  assert.deepEqual(lost(events), [], "not lost");
+  assert.ok(renews.every((kind) => kind === "revive"), "only the late deadlines' renews");
+  const run = await opened.server.runs.get("run-1");
+  assert.equal(run.epoch, 1, "the same claim, at its own epoch");
+  assert.equal(run.runner, "runner-a");
+  await until(() => record.commits.length > committed && record.commits.at(-1).epoch === 1, "the loop's waiting commits go on under its claim", WAIT_MS);
 });
 
 test("a late deadline's renew that throws (its store bound ran out while the loop was held) is sent again, and keeps the claim the keeper kept", async (t) => {
