@@ -298,9 +298,13 @@ test("a lapse said while the claim taking the run over is between its read and i
  *  deadline while it is still up, and it would say the lapse itself (lease_lapse). The last runner's claim is left to the
  *  run on the short lease, holding it on `last` options (a long lease, say). Returns the loops and the last runner's
  *  events. */
-async function lostOneAfterAnother(t, names, extra = {}, lastOptions = {}, lastStore = (store) => store, spare = 0, step = { usd: [0.01], unfinished: true }) {
+async function lostOneAfterAnother(t, names, extra = {}, lastOptions = {}, lastStore = (store) => store, spare = 0, step = { usd: [0.01], unfinished: true }, harness = undefined) {
   const { server, runners, clock } = await stores({ runners: names.length + spare });
-  await queue(server, RUN);
+  // On another harness's agent when one is named (the default agent's revision names none: pi).
+  if (harness) {
+    await server.agents.create({ id: `agent-${harness}`, name: harness }, { id: `rev-${harness}`, kind: "agentic", body: { instructions: "Answer.", harness } });
+    await server.runs.create({ id: RUN, agentId: `agent-${harness}`, revisionId: `rev-${harness}` });
+  } else await queue(server, RUN);
   const loops = bookingLoops(names.map(() => step));
   const short = { leaseMs: 400, renewEveryMs: 100, stopMarginMs: 100, ...extra };
   const events = [];
@@ -383,18 +387,19 @@ const journalRefused = (store) => {
   return new Proxy(store, { get: (target, key) => (key === "journal" ? journal : bound(target, key)) });
 };
 
-test("a turn the guard ends whose journal refuses its end still ends failed on its row, said as the platform's; its served error has no class to name", async (t) => {
+for (const harness of [undefined, "codex"]) test(`a turn the guard ends whose journal refuses its end still ends failed on its row, said as the platform's; its served error names the class from the row's words (${harness ?? "pi"})`, async (t) => {
   const held = { leaseMs: 120_000, renewEveryMs: 30_000, stopMarginMs: 10_000 };
-  const { server, loops, events } = await lostOneAfterAnother(t, ["runner-a", "runner-b", "runner-c", "runner-d"], {}, held, journalRefused);
+  const { server, loops, events } = await lostOneAfterAnother(t, ["runner-a", "runner-b", "runner-c", "runner-d"], {}, held, journalRefused, 0, undefined, harness);
   const row = await failedRun(server);
   assert.equal(row.summary, lostTooOftenWords(3));
   assert.equal(loops.claims.length, 3, "runner-d started no loop");
   await until(() => events.some((event) => event.type === "ended"), "its end was said");
   assert.equal(events.find((event) => event.type === "ended").cause, "platform");
-  // No end entry in its journal to keep the class: the row alone, as a store fault that took no write.
+  // No end entry in its journal to keep the class: the row's words say it (run-failure.ts errorOfRow), platform, as the
+  // end line does.
   const { error } = await viewOverStore(server, RUN, { origin: "https://run.test", serverSecrets: () => [] });
   assert.equal(error.message, lostTooOftenWords(3));
-  assert.equal(error.details, undefined, JSON.stringify(error));
+  assert.deepEqual(error.details, { reason: "platform" }, JSON.stringify(error));
 });
 
 /** `store` whose write ending a run failed is refused, as a write the database does not take, its row's and its journal's

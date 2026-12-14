@@ -41,6 +41,7 @@ import { clearWaitEnded, waitForBrowserWait } from "../browser-wait-ended.js";
 import { clearBrowserHeld } from "../browser-hold.js";
 import { keptBy, readKept } from "../workspace/computer-kept.js";
 import { causeOfEnd, type FailureCause, isFailureCause } from "./failure-cause.js";
+import { lostTooOftenWords } from "./lost-too-often.js";
 import { hostedOutcomeFields, outcomeModelPhase, type ModelPhase, type OutcomeFields } from "./outcome-fields.js";
 import { failureOf } from "./failure-of.js";
 import { errorOfRow } from "../run-failure.js";
@@ -235,9 +236,7 @@ export function lostInARow(rows: readonly RunAttemptRow[], claim: Pick<Claim, "e
   return lost;
 }
 
-/** The failed run's summary when its turn lost its runner `lost` times in a row (lostInARow). */
-export const lostTooOftenWords = (lost: number): string =>
-  `This run's turn lost its runner ${lost} times in a row (each runner stopped, or could not renew its hold, while working it), so it was not resumed again: something in the turn may take a runner down, such as running out of memory. Start the run again to retry.`;
+export { lostTooOftenWords } from "./lost-too-often.js";
 
 export interface RunnerOptions {
   store: RunnerStore;
@@ -1273,7 +1272,9 @@ export function startRunner(options: RunnerOptions): Runner {
    */
   const endRun = async (claim: Claim, given: { state: "stopped" | "failed"; summary: string; outcome?: "stopped" | "cancelled"; cause?: FailureCause }, take: readonly number[], withdrawnAs: "withdrawn" | "canceled" = "withdrawn", landed: () => void = () => {}, cost?: EndCost) => {
     // Why the run ended, as its end and its row say it: cut of every secret the runner holds (an error's text may echo one).
-    const data = { ...given, summary: headCut(redact, given.summary, SHOWN_HEAD_CHARS) };
+    // A failed end always keeps a class: the one given, else internal, the class its run_ended line says for it
+    // (announceEnd), so its served error names one (details.reason) as that line does.
+    const data = { ...given, summary: headCut(redact, given.summary, SHOWN_HEAD_CHARS), ...(given.state === "failed" ? { cause: isFailureCause(given.cause) ? given.cause : ("internal" as const) } : {}) };
     // Unknown means it may withdraw: false only once the journal was read and no call of it waits.
     let mayWithdraw = data.state === "stopped";
     // A run whose journal holds no conversation never sent a request: its end carries a cost of $0, as a loop's end does.
@@ -1495,7 +1496,8 @@ export function startRunner(options: RunnerOptions): Runner {
       // Its end in its journal with its class (endRun: an agentrun.end entry and the failed row in one commit), so its
       // served error names it (details.reason platform), as a loop's end does. A final row ends the claim (its epoch
       // moves on), so the end can't be appended after the row: it goes in the row's own commit. A journal that refuses
-      // that commit costs it the class only: endRun writes the row alone then. A lost claim (Fenced) writes neither.
+      // that commit costs it the class on the row: endRun writes the row alone then, in words the served error reads its
+      // class from (run-failure.ts errorOfRow, lostTooOftenEndMessage). A lost claim (Fenced) writes neither.
       await endRun(claim, { state: "failed", summary: lostTooOftenWords(lost), cause: "platform" }, [], "withdrawn", () => void (only.landed = true), cost);
       await store.flush();
       await announceEnd(claim, "platform");

@@ -138,3 +138,14 @@ export const startRefusedEndMessage = (summary: string | null | undefined): stri
   const message = summary.slice(CAPACITY_END.length);
   return message.indexOf(START_LEAD) > 0 ? message : undefined;
 };
+
+/** A start-refused end as a server before startRefusedEnd's code wrote it, kept on its run's row: the same sentence with no
+ *  `computer_unavailable: ` before it (`<label> could not start a <kind> computer: <words>`, the label a built-in
+ *  provider's, DESCRIPTORS). Read only to serve a stored run's error (run-failure.ts errorOfRow), never by a runner
+ *  deciding a claim (computerStartRefused), which reads its own ends, all with the code. */
+const UNCODED_START_REFUSED = /^could not start a [a-z]+(?: [a-z]+)? computer: \S/;
+export const uncodedStartRefusedMessage = (summary: string | null | undefined): string | undefined => {
+  if (typeof summary !== "string" || summary.startsWith(CAPACITY_END)) return undefined;
+  const provider = DESCRIPTORS.find((descriptor) => summary.startsWith(`${descriptor.label} could not start a `));
+  return provider && UNCODED_START_REFUSED.test(summary.slice(provider.label.length + 1)) ? summary : undefined;
+};
