@@ -56,7 +56,10 @@ test("an agent naming a tool that does not run here (a keyless web pick, a brows
       assert.ok(out.why.startsWith(prefix), out.why);
       words(out.why.slice(prefix.length));
       assert.ok(warning.message.includes(out.why.slice(prefix.length).replace(/^it /, "")), `${id}: the save's warning says the same why: ${warning.message}`);
-      assert.deepEqual(runRevision({ body: { tools: definition.tools } }, readLaunchBody(launch)).body.tools, ["read"], `${id}: not among the run's tools`);
+      // The named pick is not among the run's tools (its reason is in tools_left_out, above). The rest of the list is not
+      // pinned: the default web tools a run gets beside it are default-tools.ts's.
+      const tools = runRevision({ body: { tools: definition.tools } }, readLaunchBody(launch)).body.tools;
+      assert.ok(!tools.includes(tool), `${id}: not among the run's tools: ${JSON.stringify(tools)}`);
       assert.equal(launch.plane?.[tool], undefined, `${id}: its plane resolves no ${tool}`);
     }
     // An edit that sets a default cap saves too.
