@@ -1810,7 +1810,7 @@ agentrun computers release "$ID"
   other one is skipped: a key not saved, a need it does not give, no conformance pass in 14 days. Say what the computer
   needs, never a vendor: `image`, `gpu_type` with `gpu_count`, and `isolation` (container < gvisor < microvm = vm <
   machine) pick only among the providers whose declared configuration gives them. With no keys saved there are no
-  picks, and each skipped provider says the key to save.
+  picks. An owner sees the missing key. A workspace caller sees which providers are available.
 - **Size.** A sandbox or a desktop takes a size: `size` (one of a provider's sizes by name) or `cpus` and `memory_gb`
   (at least that much, with `gpu_type` too). Each pick lists its catalog (`sizes`: the `range` it sizes each computer
   in, its named `types`, its `gpus` with what comes with one GPU, or why it takes no size) and the `size` it gives. A
@@ -1895,6 +1895,30 @@ and out through its calls alone, and `GET /v2/runs/{id}/files` lists none. So an
 (and daemon) are ready here serves one: a Modal, Daytona or E2B sandbox, GPUs too, on a server whose run folders are on
 its own disk, and on one with Archil without an Archil mount. An agent's run, `POST /v2/runs` with `hold: true`
 included, keeps the folder rule, which Settings → Computers' `ready` describes.
+
+#### Operator accounts for workspace computers
+
+The operator sets `AGENTRUN_WORKSPACE_HELD_PROVIDERS` on the API server. The list is read once at startup.
+With the setting absent or empty, workspace requests have no cloud providers. For example, replace the placeholders
+in `sandbox:provider-a,provider-b;desktop:provider-b` with registered provider IDs. Use one group per kind with no
+spaces. Unknown providers, local machines, unsupported kinds and duplicate entries prevent startup. Enabling
+a provider for one kind grants no access to another kind. Unscoped requests keep their usual choices.
+
+Supply the operator's credentials on the server and runner. Workspace callers cannot save or test their own keys.
+Check `GET /v2/computers/providers` for the current offers and the effects of size, image, GPU and isolation requests.
+A provider named explicitly on a start goes through the same workspace readiness check. Each account needs a
+dedicated project where applicable, and its templates and snapshots must match the advertised resources.
+
+For a region-specific account without disk mode, set `AGENTRUN_COMPUTER_ARCHIL_REGION` on the server and runner to
+the account key's region, for example `aws-us-east-1`. A configured disk region takes precedence. A region without
+serverless exec offers no sandbox.
+
+The stored run owns the computer. Each workspace's requests see only its own holds, calls, port opens and named
+volumes. The runner attaches the workspace's opaque tag as `agentrun.workspace` alongside the run, server, start
+and epoch labels at the provider boundary. Some providers retain only a hash or a subset of labels. Authorization
+always comes from the run row. A named volume also has that owner's tag in its provider name.
+The `region` query is a routing preference. Verify placement and usage units with each operator account before
+offering a placement guarantee or enabling paid access.
 
 #### A person's own computer
 
