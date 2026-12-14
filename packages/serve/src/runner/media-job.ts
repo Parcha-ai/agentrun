@@ -2,7 +2,7 @@
 // Even if we die immediately after that write we can only ask the gateway for a receipt.
 import { createHash } from "node:crypto";
 import { modelPortFor, RUNNER_RECORDS, sessionSpendOf, type SessionWriter } from "@parcha/agentrun-kernel";
-import { falJob, falResultStatus, isQueueApp, refusedForInput, FAL_REQUESTS_PATH, type FalAnswer, type FalJobDeps } from "../fal-gateway.js";
+import { falJob, falResultStatus, isQueueApp, refusedAsUnserved, refusedForInput, FAL_REQUESTS_PATH, type FalAnswer, type FalJobDeps } from "../fal-gateway.js";
 import { roomLeftUsd } from "@parcha/agentrun-kernel/kernel/cap";
 import { bookedIn, type PaidBooking, roomOf } from "../paid-calls.js";
 import { MediaProblem } from "./media-failure.js";
@@ -150,10 +150,12 @@ export async function driveMediaJob(job: MediaJob): Promise<JobResult> {
     falJob({ model, input }, { ...gateway, signal, submitOnly: { step } }));
   let receipt: MediaReceipt | undefined;
   try {
-    // Only a refusal of the call's own input is the program's; one of this server's or the gateway's (its prices, keys,
-    // caps) stays ours.
+    // Only a refusal of the call's own input, or the gateway's answer that fal does not serve the model, is the program's;
+    // one of this server's or the gateway's (its prices, keys, caps, a route it lacks) stays ours.
     if (!answer.ok && "refused" in answer) {
-      throw budget ?? (refusedForInput(answer) ? new MediaProblem({ kind: "submission" }) : new Error("Media submission refused. No job was made for that step."));
+      throw budget ?? (refusedForInput(answer) ? new MediaProblem({ kind: "submission" })
+        : refusedAsUnserved(answer) ? new MediaProblem({ kind: "model_unserved" })
+        : new Error("Media submission refused. No job was made for that step."));
     }
     receipt = !answer.ok && "pending" in answer ? receiptOf(intent, { ...answer, step }) : await reconcile(job, intent);
   } finally {

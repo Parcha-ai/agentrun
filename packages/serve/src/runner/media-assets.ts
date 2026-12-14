@@ -165,6 +165,12 @@ function plan(input: Record<string, JsonValue>, root: unknown, asset: (file: unk
     const file = media && schemas.some((s) => s.type === "string" || Array.isArray(s.type) && s.type.includes("string")
       || s.format === "uri" || s.format === "url");
     if (v === null) return;
+    // No schema at all (a model fal's catalog has no row for, whose OpenAPI did not read either): a file field can't be
+    // told from any other, so an input giving a file (a field named for one, an asset or a file reference, a link) stages
+    // and sends nothing.
+    if (root === undefined && (media || object(v) && Object.keys(v).some((key) => reserved.includes(key)) || typeof v === "string" && link.test(v))) {
+      throw new MediaProblem({ kind: "model_schema" });
+    }
     if (Array.isArray(v)) {
       const items = expand(schemas.map((s) => s.items));
       if (media && !items.length) throw new Error("Expected a declared array of media references.");
