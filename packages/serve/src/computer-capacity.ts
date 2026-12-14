@@ -138,3 +138,4 @@ export const startRefusedEndMessage = (summary: string | null | undefined): stri
   const message = summary.slice(CAPACITY_END.length);
   return message.indexOf(START_LEAD) > 0 ? message : undefined;
 };
+
