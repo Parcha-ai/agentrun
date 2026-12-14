@@ -904,7 +904,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               runId: claim.runId,
               claim: {
                 signal: AbortSignal.any([deps.signal, stopping.signal]),
-                current: async () => (await host.store.runs.heldAt(claim.runId)) === claim.epoch,
+                underClaim: <T>(operation: () => Promise<T>) => host.store.runs.withBridgeClaim(claim, operation),
               },
               ...(secrets ? { secrets } : {}),
               makeBox,

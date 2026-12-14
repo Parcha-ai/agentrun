@@ -472,7 +472,7 @@ test("the bridge: Codex's resume of an exec-server that went with its sandbox is
   let asked = 0;
   const box = { get: async () => (asked += 1, assert.fail("no sandbox for a resume")), drop: async () => {} };
   const ws = fakeSocket();
-  bridgeConnection(ws, box, new Set(), { current: async () => true, clock: activityClock() });
+  bridgeConnection(ws, box, new Set(), { underClaim: (operation) => operation(), clock: activityClock() });
   ws.emit("message", Buffer.from(JSON.stringify({ id: 1, method: "initialize", params: { clientName: "c", resumeSessionId: "s-1" } })));
   await new Promise((resolve) => setTimeout(resolve, 20));
   assert.equal(ws.readyState, 3, "closed");
@@ -491,7 +491,7 @@ test("the bridge rechecks a claim that expired while its sandbox was being made"
   const ws = fakeSocket();
   const closed = once(ws, "close");
   const clock = activityClock();
-  bridgeConnection(ws, box, new Set(), { clock, current: async () => held });
+  bridgeConnection(ws, box, new Set(), { clock, underClaim: async (operation) => { if (!held) throw new Error("expired"); await operation(); } });
   ws.emit("message", Buffer.from(JSON.stringify({ id: 1, method: "initialize" })));
   await closed;
   assert.equal(held, false);
@@ -520,7 +520,7 @@ test("the bridge sends the frames that came while a write was on its way in one 
   const box = { get: async () => ({ client, codex: "/opt/codex" }), drop: async () => {} };
   const clock = { work: { start: () => void (counts.busy += 1), end: () => void (counts.idle += 1) }, attach: { start() {}, end() {} } };
   const ws = fakeSocket();
-  bridgeConnection(ws, box, new Set(), { current: async () => true, clock });
+  bridgeConnection(ws, box, new Set(), { underClaim: (operation) => operation(), clock });
   for (const frame of ['{"id":1,"method":"initialize","params":{}}', "b2", "c3", "d4"]) ws.emit("message", Buffer.from(frame));
   await new Promise((resolve) => setTimeout(resolve, 450));
   assert.equal(writes.join(""), '{"id":1,"method":"initialize","params":{}}\nb2\nc3\nd4\n', "every frame, once, in order");
@@ -2310,7 +2310,7 @@ for (const reason of ["claim abort", "app-server exit", "session stop"]) {
     const drain = Promise.withResolvers();
     const session = await startCodexAttach({
       runId: RUN, home, dir: join(root, "private"), path: process.env.PATH,
-      claim: { signal: claim.signal, current: async () => true },
+      claim: { signal: claim.signal, underClaim: (operation) => operation() },
       binary: app?.file ?? APP_SERVER, boxBinary: "/fake/codex", jail: FAKE_JAIL,
       makeBox: async () => { throw new Error("no sandbox needed"); },
       model: { model: "gpt-5.4-mini", origin: "https://example.com", credential: () => "unused", fetch: async () => new Response(null, { status: 503 }) },
@@ -2370,19 +2370,19 @@ test("the Codex bridge admits only its own app-server under the current claim an
 
   // A socket that hasn't asked for a sandbox yet must still hold the claim at its first request.
   const waiting = await dial(token);
-  const heldAt = store.runs.heldAt;
+  const withClaim = store.runs.withBridgeClaim;
   try {
-    store.runs.heldAt = async () => undefined;
+    store.runs.withBridgeClaim = (claim, op) => withClaim({ ...claim, runner: "other" }, op);
     await assert.rejects(dial(token), /403/);
     const refused = once(waiting, "close");
     waiting.send(initialize);
     await refused;
-    store.runs.heldAt = async () => epoch + 1;
+    store.runs.withBridgeClaim = (claim, op) => withClaim({ ...claim, epoch: epoch + 1 }, op);
     await assert.rejects(dial(token), /403/);
-    store.runs.heldAt = async () => { throw new Error("store unavailable"); };
+    store.runs.withBridgeClaim = async () => { throw new Error("store unavailable"); };
     await assert.rejects(dial(token), /403/);
   } finally {
-    store.runs.heldAt = heldAt;
+    store.runs.withBridgeClaim = withClaim;
   }
   assert.equal(sandbox.made.count, 1, "no computer made after the claim was lost");
   assert.equal(sandbox.made.started.length, 2);
@@ -2675,4 +2675,38 @@ test("a pane whose earlier claim was lost mid-request books that request cut at 
   assert.equal(cut?.data.turn, 1, "the earlier request is booked cut");
   assert.equal(cut?.data.bookedUsd, 0.001, "at its hold");
   assert.equal(String(cut?.conversationId), String(ROOT_CONVERSATION_ID), "in the run's conversation, where its request is");
+});
+
+test("the Codex bridge does not install Codex on a computer delivered after a handoff", { timeout: 15_000 }, async (t) => {
+  const root = scratch(t, "codex-late-box");
+  const making = Promise.withResolvers();
+  const deliver = Promise.withResolvers();
+  const released = Promise.withResolvers();
+  const calls = [];
+  let held = true;
+  const session = await startCodexAttach({
+    runId: RUN, home: join(root, "home"), dir: join(root, "private"), path: process.env.PATH,
+    claim: { signal: new AbortController().signal, underClaim: async (operation) => {
+      if (!held) throw new Error("claim ended");
+      return operation();
+    } },
+    binary: APP_SERVER, jail: FAKE_JAIL,
+    makeBox: async () => {
+      making.resolve();
+      await deliver.promise;
+      return {
+        client: { call: async (method) => { calls.push(method); return { ok: false }; } },
+        release: async () => released.resolve(),
+      };
+    },
+    model: { model: "gpt-5.4-mini", origin: "https://example.com", credential: () => "unused", fetch: async () => new Response(null, { status: 503 }) },
+    hooks: { beforeRequest: async () => ({}), afterRequest: async () => {} },
+    hand: { put: async () => true, drop: async () => {} },
+  });
+  t.after(async () => { deliver.resolve(); await session.stop(); });
+  await making.promise;
+  held = false;
+  deliver.resolve();
+  await released.promise;
+  assert.deepEqual(calls, []);
 });

@@ -211,7 +211,7 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
   const lines = [];
   const session = await startCodexAttach({
     runId: "run-leak",
-    claim: { signal: new AbortController().signal, current: async () => true },
+    claim: { signal: new AbortController().signal, underClaim: (operation) => operation() },
     makeBox: async () => ({ client, release: async () => { for (const p of procs.values()) p.child.kill("SIGKILL"); } }),
     home: join(root, "home"),
     dir: join(root, "dir"),
