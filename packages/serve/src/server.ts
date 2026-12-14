@@ -1,5 +1,6 @@
 import { PHONE_IN_USE } from "./computer-capacity.js";
 import { attachRoute, paneAttach, proxyAgentAttach } from "./agent-attach.js";
+import { attachUpgradeRoutes } from "./routes/attach.js";
 import { type AttachCli, CODEX_TUI_FLAG, paneHarnessOf, paneIssues, paneModelRevision } from "./attach-clis.js";
 import { prepareProjectSkillEdit } from "./source-sync/skill-edits.js";
 import { sourceSyncRoutes } from "./routes/source-sync.js";
@@ -6349,7 +6350,16 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // keeps Node's 5-minute request timeout, which an upload of a large file needs; the token-less hook route has its own
   // 30 s for its body (push-handler.ts HOOK_BODY_MS), so dribbling senders hold no socket for long.
   server.headersTimeout = 10_000;
-  // The one upgrade this server takes: a run's live computer viewer's WebSocket (browser-live.ts). Every other is refused.
+  const upgrades = attachUpgradeRoutes({
+    attach, viewers, stopping, bearer, authFailed,
+    get closing() { return closing; },
+    workspaceRequired: (req) => workspaceTokens.size && workspaceTokens.has(bearerOf(req.headers.authorization) ?? ""),
+    pane: (runId, cli, signal) => paneAttach(store, sealKey, runId, cli, { signal }),
+    runOver: (runId) => runOver(store, runId),
+    proxy: (req, socket, head, handover, runId, piped) => proxyAgentAttach(req, socket, head, handover, reachForRun(reach, runId), piped),
+  });
+
+  // Pane sessions, computer drivers and live viewers each have their own upgrade checks.
   const onUpgrade = (req: IncomingMessage, socket: Duplex, head: Buffer) => {
     socket.on("error", () => socket.destroy());
     const raw = (req.url ?? "/").split("?")[0]!;
@@ -6366,26 +6376,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // handed the session over in the store, its token sealed. The socket ends with the session's claim.
     const agentAttach = attachRoute(raw);
     if (agentAttach && process.env[CODEX_TUI_FLAG] === "1") {
-      if (!ID.test(agentAttach[1]!)) return deny("404 Not Found");
-      if (!bearer(req.headers.authorization, req)) return (authFailed(raw, "agent_attach"), deny("401 Unauthorized"));
-      // Not served in a workspace (workspace-scope.ts): a request that names one, or whose token must, is refused before
-      // anything reads the run, so a tenant's token never reaches another tenant's pane.
-      if (req.headers[WORKSPACE_HEADER] !== undefined || (workspaceTokens.size && workspaceTokens.has(bearerOf(req.headers.authorization) ?? ""))) return deny("403 Forbidden");
-      const runId = agentAttach[1]!;
-      let piping = false;
-      void (async () => {
-        // A parked pane is woken, and its session waited for, while the socket stays open: not past the client's end (its
-        // FIN alone leaves the socket half open, never closed) or the server's stop.
-        const gone = new AbortController();
-        socket.once("close", () => gone.abort());
-        socket.once("end", () => gone.abort());
-        const handover = await paneAttach(store, sealKey, runId, agentAttach[2], { signal: AbortSignal.any([gone.signal, stopping.signal]) });
-        if (!handover) return deny("404 Not Found");
-        if (socket.destroyed || closing) return void socket.destroy();
-        viewers.watch(socket, async () => !(await runOver(store, runId)));
-        proxyAgentAttach(req, socket, head, handover, reachForRun(reach, runId), () => { piping = true; });
-      })().catch(() => (piping ? void socket.destroy() : deny("500 Internal Server Error")));
-      return;
+      return upgrades.paneUpgrade(req, socket, head, raw, agentAttach, deny);
     }
     // API-only: paired computers are the console's (Settings), and refused with it, whose tokens the attach socket takes as
     // unknown there (machinesOnly). A run's hosted machine that dials still reaches it, and a run's computer live view takes
@@ -6394,11 +6385,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // A paired computer's driver or a hosted machine dialing the attach socket (computer-attach.ts): its token, not the
     // owner's, lets it in.
     if (raw === ATTACH_PATH) {
-      return attach.upgrade(req, socket, head, (status, words = "", headers = {}) => {
-        if (status.startsWith("401")) authFailed(raw, "attach_token");
-        const lines = Object.entries({ ...headers, "content-type": "text/plain; charset=utf-8", "content-length": String(Buffer.byteLength(words)) }).map(([name, value]) => `${name}: ${value}\r\n`).join("");
-        socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\n${lines}\r\n${words}`);
-      });
+      return upgrades.machineUpgrade(req, socket, head, raw);
     }
     if (!viewing || !ID.test(viewing[1]!) || !/^\/v\/[A-Za-z0-9_-]{22}\/ws$/.test(viewing[3]!)) return deny("404 Not Found");
     // A browser always sends its page's origin on a WebSocket, which no other page's script can forge: this server's own
