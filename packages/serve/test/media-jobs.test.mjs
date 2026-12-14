@@ -281,5 +281,8 @@ test("the job's charge stays one row and one source of its span's cost: the coun
     ["media.run", mediaCallId(stepOf(1)), 0.1, "ok"],
     ["media.run", mediaCallId(stepOf(2)), 0.125, "ok"],
   ]);
+  // Each starts when its charge was admitted; the journal keeps no time of its end, so its end is unknown, never that
+  // instant (a job that parked for minutes never reads as one that finished at once).
+  assert.deepEqual(tools.map((span) => [span.started_at, span.ended_at]), [["2026-01-01T00:00:01.000Z", null], ["2026-01-01T00:00:02.000Z", null]]);
   assert.deepEqual(jobsOf(j.entries).map(({ meter, runner_metered_usd }) => [meter, runner_metered_usd]), [["metered", 0.1], ["unknown", undefined]]);
 });

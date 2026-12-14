@@ -194,6 +194,9 @@ test("a media program's jobs read as one call and one span each, with their char
     ["media.run", calls[0], 0.1, "ok"],
     ["media.run", calls[1], 0.125, "ok"],
   ]);
+  // Each span starts when its job's charge was admitted, in the order the jobs were sent; its end is unknown.
+  assert.ok(Date.parse(spans[0].started_at) <= Date.parse(spans[1].started_at), JSON.stringify(spans));
+  assert.deepEqual(spans.map((span) => span.ended_at), [null, null]);
   assert.doesNotMatch(JSON.stringify(trace), /private|request-\d|result-\d/);
 });
 

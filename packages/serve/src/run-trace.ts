@@ -317,7 +317,9 @@ export function traceSpans(rows: readonly TimelineEvent[], entries: readonly Ent
         : result.tool_status === "failed" ? ["failed", Date.parse(result.timestamp)]
         : result.tool_status === "success" ? ["ok", Date.parse(result.timestamp)]
         : ["interrupted", Date.parse(result.timestamp)];
-    const over = done !== undefined && Number.isFinite(done);
+    // A media program's job keeps no time of its own end: its result row is dated by when its charge was admitted
+    // (store-reads/media-jobs.ts), so its span's end is unknown, never that instant.
+    const over = use.media_job === undefined && done !== undefined && Number.isFinite(done);
     const model = use.round === undefined ? undefined : keyOf(conv, use.round);
     const asked = model !== undefined && modelEnds.has(model);
     // How long it ran is its result's to say, for a call that ran to a result of its own.
