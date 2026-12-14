@@ -11,12 +11,12 @@ the as-built contract, as [learn/SPEC.md](learn/SPEC.md) is for learning, or del
 
 ## Decisions at a glance
 
-| # | Question | Recommendation |
+| # | Question | Decision |
 | --- | --- | --- |
-| 1 | Keep a link to the image in the data? | No. Where the image holds a usable install at the pin, that install counts as installed, with nothing in the data. Every server, API-only or not. A start sweeps the links earlier versions left. |
-| 2 | Resolve links with lstat-only semantics everywhere? | For writes, yes: no chmod, chown or recursive remove of ours goes through a link. Reads keep resolving a link to check where it leads. |
-| 3 | How loud is a failed warm-up on an API-only server? | `warn`, once per process per harness and refusal. A run's claim still fails in the refusal's words, as today. |
-| 4 | Name the cause when an install's modes changed? | Yes. The refusal says the permissions changed after the image's build sealed it, apart from "a folder above it". |
+| 1 | Keep a link to the image in the data? | No. Every server uses a verified baked install at the pin directly. Startup removes stale links even if verification fails. |
+| 2 | May writes follow links? | No. Reads still resolve links to validate their targets. |
+| 3 | How loud is a failed warm-up? | In a separate change, warn once per process per harness and reason, only after confirming failed runs trigger alerts. |
+| 4 | How should a refusal describe changed permissions? | Distinguish the install from its ancestors. Count writable files and directories only. |
 
 ## The failure
 
@@ -37,11 +37,8 @@ A reproduction that needs no hosted deployment:
 5. For the container's whole life, every `installLacking` and `npmInstall` of that harness fails. Each agent save logs
    `harness_install_failed` at level `error`, and each run's claim fails.
 
-Observed: the link targets were 2775, while a baked install that no link named stayed 555. A restart with no rewrite
-restores the image's modes, because the image's root filesystem is fresh for each container.
-
-The link is the whole cause. Nothing on the server ever loads an install through it (the next section), so the fix is to
-stop making it.
+A baked install with no link from the volume keeps its original modes. A fresh container restores the image's
+modes, but the next mount can change them again while a link remains on the volume.
 
 ## What reads `<data>/harnesses/<id>` today
 
@@ -70,23 +67,21 @@ So the link is a marker that one function checks. Removing it changes what `inst
 - **B. No link on an API-only server only.** Fixes the observed case. Leaves two install shapes for the same image,
   chosen by a switch that has nothing to do with links, and the same hazard on any other server with a persistent
   volume.
-- **C. No link on any server whose image holds an install at the pin.** Recommended. `installRoot` already ignores
-  the link on every server, and "a server whose image holds one installs no other" already holds on every server. B is
-  the fallback if review wants the smaller change first.
+- **C. No link on any server with a verified baked install at the pin.** Chosen. `installRoot` already uses the
+  image's path directly. Whether a server may fetch from npm has no bearing on how it loads a baked install.
 
-### The rule, as `installLacking` states it
+### The rule for every server
 
-1. The image holds no install at the pin (`bakedLook` is undefined): `dir` is the data's install from npm, checked by
-   `entry.lacking(dir, pins)`. Unchanged.
-2. The image holds one that does not hold (`{ why }`): lacking, in the look's words. Unchanged.
-3. The image holds one that holds (`{ at }`): installed. `dir` is not looked at.
+1. **No image install at the pin.** When `bakedLook` returns `undefined`, keep checking the npm install with
+   `entry.lacking(dir, pins)`. If it is missing, keep the existing npm path where permitted. An API-only server
+   (`runtimeFetchRefused`) never fetches at runtime.
+2. **Refused image install.** When `bakedLook` returns `{ why }`, `installLacking` reports that reason.
+   Neither a data directory nor a fetch from npm can replace a refused install.
+3. **Verified image install.** When `bakedLook` returns `{ at }`, `installLacking` reports installed without
+   inspecting `dir`. `npmInstall` returns without linking or fetching. Remove `linkBaked` and its self-link guard.
 
-`npmInstall`, given a usable image install, returns at once: no link, no fetch. It removes a link it finds at `dir`
-(the sweep below). The guard against linking the image's install over itself goes, since nothing is linked.
-
-`HarnessInstall.settle` then finds the harness installed at its first `installLacking`, writes no install, and the
-warm-up `saveable` starts is a look and nothing more. Capabilities stop showing `installs: "on_first_use"` for a baked
-harness, which is correct: nothing will be installed.
+`HarnessInstall.settle` then finds the harness installed on its first check. The warm-up that `saveable` starts
+needs no install. The existing capabilities response stops showing `installs: "on_first_use"` for that harness.
 
 ### The security reasoning, kept in the code comments
 
@@ -105,27 +100,31 @@ It no longer expects the link to be put back.
 
 ### Migration: links left on existing volumes
 
-Volumes written by earlier versions hold `<data>/harnesses/<id>` as a link into the image, and may hold
-`.<id>-link-<uuid>` leftovers of a link cut short.
+Earlier versions may have left a link at `<data>/harnesses/<id>` or a temporary `.<id>-link-<uuid>` link beside it.
+The platform can follow either link before the server starts, so the first validation after an upgrade may already
+refuse the install. Keep that refusal in force for the damaged image.
 
-- **When:** at each start, in the look that `HarnessInstall.needed` already runs for every install (server.ts), under the
-  install's hold (`takeHold`), as `sweepLeftovers` is. Also in `npmInstall` before it returns for a usable image install.
-- **What:** `lstat(dir)`. If it is a symbolic link, `unlink` it. Never `realpath`, `stat` or a recursive remove: unlinking
-  a link never touches its target. Any link at `dir` goes, whatever it names (the image's root, an old pin, elsewhere):
-  no version of the server writes anything but a link to the image there, and the new rule reads nothing there.
-- **Not removed:** a real folder at `dir` (an install from npm made before the image held one). It is the server user's,
-  unused while the image holds an install. Leave it, so a later image that holds none can use it as today.
-- **Leftovers:** `sweepLeftovers` already removes `.<id>-link-<uuid>`. `removeLeftover` calls `writable`, which uses
-  `lstat` and skips links, and `rm`, which removes a link and not its target. No change.
+At every server start, schedule cleanup for **each harness regardless of validation**, including a refused or
+missing image install. Today `HarnessInstall.needed()` calls `swept()` only after `installLacking` reports success.
+That best-effort sweep can skip a busy hold and suppress errors. Neither it nor a successful `npmInstall` can be
+the migration's only trigger.
 
-Two limits to state in the changes fragment:
+1. Check the harnesses parent as in Decision 2. Acquire the install's hold with `takeHold(dir)` before inspecting
+   or removing links. Release it in `finally` with `releaseHold`.
+2. Under the hold, list the temporary link names and use `lstat` on each candidate and on `dir`. Use `unlink`
+   only for symbolic links, including dangling links and links to old pins. Never resolve or modify a target.
+   Leave real directories and their contents alone, including a previous npm install at `dir`.
+3. Confirm under the hold that no matching links remain. Absence is success. The existing `sweepLeftovers`
+   swallows errors, so its return alone cannot confirm cleanup.
+4. On a busy hold or a failed scan or unlink, report the harness and reason without paths, leave cleanup pending
+   and retry with bounded backoff until success or shutdown. Report completion once confirmed. A later start
+   checks again. Neither contention nor an error may hide the original refusal or cause a fetch.
 
-- The platform's walker runs at mount, before the server starts. The first start after the upgrade, on a volume that
-  still holds links, may already find the image's install rewritten, and refuses it (in Decision 4's words). The sweep
-  removes the links, so the next start is clean. One restart, at most once per volume.
-- An earlier server or runner on the same data re-makes the link on its first use. The new server ignores it and sweeps it
-  at its next start. Rolling back needs no step: the earlier version's `installLacking` finds no link and `npmInstall`
-  makes it.
+**Restart condition.** Stop all older servers and runners that can recreate links on the volume. Once cleanup
+is confirmed for every harness with those writers gone, one fresh container start suffices to recover from this
+mount rewrite. Restarting the process in the damaged container cannot restore the image. While cleanup is pending
+or old writers remain, another mount can repeat the failure. Rollback needs no manual step because an older
+version recreates its link on first use.
 
 ## Decision 2: links resolved with lstat-only semantics
 
@@ -147,7 +146,7 @@ thing to whatever a link names.
 
 - **A. lstat-only for every call.** Rejected: `aboveHeld` must check the real path's folders, and `heldWalk` must check
   where a link inside the install leads. Those reads are the security checks.
-- **B. lstat-only for every write.** Recommended. The rule: a chmod, chown, write or recursive remove of ours never goes
+- **B. lstat-only for every write.** Chosen. The rule: a chmod, chown, write or recursive remove of ours never goes
   through a symbolic link. Reads may resolve a link to check where it leads.
 - **C. A source test that fails any `chmod` after a `realpath`.** Rejected for now: it reads text, not meaning, and would
   need exceptions. Two call sites are fewer than a lint.
@@ -160,7 +159,10 @@ thing to whatever a link names.
   role, not its path; a folder is handled as today.
 - A comment at the top of the module states the rule, so new code follows it.
 
-## Decision 3: a failed warm-up on an API-only server
+## Decision 3: a failed warm-up (separate follow-up)
+
+First confirm that a run failed by an install refusal triggers an alert independently of the warm-up log.
+Until then, keep the current logging on every server.
 
 A save that starts a warm-up does not fail when the warm-up fails, and no run fails because of it. The run's claim makes
 its own look and fails in the refusal's words (`HarnessUnavailable`, `"install"`). Today each save logs the same refusal
@@ -173,25 +175,22 @@ at `error`, so one broken install floods the log and pages on every save.
 - **B. `warn` on every save.** Quieter, still one line per save.
 - **C. Once per process per harness and refusal, at `error`.** Stops the flood. Still pages for a condition that has not
   failed any run yet.
-- **D. Once per process per harness and refusal, at `warn`.** Recommended.
+- **D. Once per process per harness and refusal, at `warn`.** Chosen once failed-run alerts are confirmed.
 
 ### The rule under D
 
-- The server keeps, per process, the last refusal words it logged for each harness. A warm-up failure with the same words
-  logs nothing. New words log once at `warn`. A successful warm-up clears the entry, so a later failure logs again.
-- A failure while the server stops keeps no level, as today.
-- The run path is unchanged: every claim refused for this reason fails its run in the refusal's words, and whatever the
-  server logs for a failed run, at its level, stays.
-- The condition does not disappear from view: Decision 4 names it, and the run's failure carries it.
-
-This applies on every server, not only an API-only one. A non-API-only server's warm-up that fails at `npm ci` is the
-same kind of event (no run failed). If review wants it narrower, apply it only where `runtimeFetchRefused` is true.
+On every server, keep the set of refusal reasons logged for each harness in this process. Log a new reason once
+at `warn`, even if saves overlap. A repeated reason stays quiet even after a different refusal. A successful
+warm-up clears that harness's set. Shutdown stays quiet. Each refused claim still fails its run with the original
+reason and the same failed-run logging and alerts.
 
 ## Decision 4: say that the install's modes changed after its seal
 
-`sealBake` seals only an install that `heldTreeDigest` holds: no entry writable by group or other. So any group or other
-write bit on the install's folder or an entry in it was added after the image's build sealed it. The seal does not need
-to record modes for the server to say so.
+`sealBake` requires `heldTreeDigest` to accept the install. In `heldWalk`, the group or other write-bit check
+(`0o022`) applies to regular files and directories, including the install directory itself. A symbolic link such
+as an internal npm `.bin` link normally has mode `0777`. **Skip symlinks for both the mode check and the count.**
+Keep the existing owner checks, including those on links, and require each link to resolve inside the install.
+Check the target at its own entry. A dangling or escaping link still fails validation.
 
 ### The words
 
@@ -200,16 +199,17 @@ Split `bakedLook`'s refusal (and `bakedHolds`', which repeats the check for a ru
 | Check that fails | Words (no path, as today) |
 | --- | --- |
 | `heldAlone(root)` or `aboveHeld(at)` | `NOT_HELD_ABOVE`, unchanged: someone other than root or this server's user can write to a folder above it, or it is a link |
-| `heldAlone(at)` or a `heldWalk` entry, because of a group or other write bit, owner still root or this user | New: its permissions changed after the image's build sealed it (`<n>` entries are now writable by group or others). Something rewrote them after the image was built, such as a platform's permission rewrite of a mounted volume that followed a link into the image. A restart clears it. |
-| `heldAlone(at)` or a walk entry, because of the owner | New: its owner changed after the image's build sealed it |
+| A file or directory in the install, including `at`, has a group or other write bit and passes the owner check | Permissions changed after the image build sealed the install. The group or others can now write to `<n>` files or directories. A volume permission rewrite may have followed a link into the image. |
+| The install or an entry fails the owner check | Its owner changed after the image's build sealed it |
 | `at` is a link | `NOT_HELD_ABOVE`, unchanged |
 
-The count costs nothing: the walk already `lstat`s every entry. Counting needs the walk to go on past the first bad entry
-when the reason is a mode, which it does not do today. The walk still returns "not held".
+For a mode failure, continue the walk to count each affected entry once, even when both bits are set or the
+top directory itself fails `heldAlone(at)`. Never descend through a link to count its target. Keep the refusal
+even if another check stops the walk early, and omit the count if the walk was incomplete.
 
 ### A standing signal
 
-The refusal reaches whoever reads a failed run or the warm-up's `warn` line. A server whose image holds an install it
+The refusal reaches whoever reads a failed run or the warm-up log. A server whose image holds an install it
 refuses could also say so where an operator looks first: the harness's entry in `GET /v2/capabilities`, beside
 `installs`. That is a public API change, so it is a follow-up with its own changes fragment, not part of this fix.
 There is no `doctor` command in serve today, so none is proposed.
@@ -220,24 +220,34 @@ Each test fails before the change and asserts what a caller depends on. The suit
 belong in `runtime-harness-fetch.test.mjs` and `sealed-bake.test.mjs`, which already build sealed installs in a
 temporary root.
 
-1. **A link target chmodded g+w after the seal.** Seal an install in a temporary baked root. `chmod -R g+w` it and
-   `chmod g+s` its folders. Expect: `installLacking` and `installRoot` refuse in Decision 4's words, with the entry count,
-   not `NOT_HELD_ABOVE`. The words name no path. A second case makes only a folder above the root `g+w` and expects
-   `NOT_HELD_ABOVE`.
+1. **Count only changed files and directories.** Seal an install with a normal `0777` npm `.bin` symlink to an
+   internal executable. Verify the unchanged install passes both `bakedLook` (via `installLacking`) and
+   `bakedHolds`. Make just the executable group-writable. Expect a count of one. Also make the install directory
+   writable by both group and others. Expect exactly two. Check the path-free refusal through `installLacking`,
+   `installRoot` and the claim check. Separately verify that a writable ancestor still gives `NOT_HELD_ABOVE`,
+   an escaping link is refused and an invalid owner still fails the owner check.
 2. **An API-only save with no data link.** A server with `AGENTRUN_API_ONLY=1`, a sealed baked root and a fake npm that
    fails if started. Save a Codex agent and wait for the warm-up. Expect: `lstat(<data>/harnesses/codex)` is `ENOENT`,
    no `harness_install_failed` line, npm never started, capabilities without `installs: "on_first_use"` for Codex, and
    a faux run's claim loads the binary from the image's path.
-3. **A volume left with stale links.** Before the server starts, lay `<data>/harnesses/codex` as a link to the image's
-   install, a second harness's link to an old pin, and a `.codex-link-<uuid>` leftover. Record each image entry's stat
-   line. Start the server. Expect: no links and no leftover remain, every image entry's stat line is unchanged (no write
-   went through a link: a chmod would move its change time), and a real folder at a third harness's `dir` is left.
+3. **A stale link and an already refused image.** On a persistent test volume, link `<data>/harnesses/codex` to
+   the sealed install. Add a `.codex-link-<uuid>` link, a second harness's link to an old pin and a real npm directory
+   for a third harness. Simulate a mount that follows links and makes the first install group-writable **before**
+   startup. Record the targets' and real directory's contents, modes and change times after the rewrite.
+   - Start API-only. Verify the image is refused, the claim fails for that reason and npm never starts. Without
+     a successful install or warm-up, expect confirmed removal of all three links. Verify every recorded entry
+     is unchanged, including the refused target.
+   - Repeat with a competing hold, then with an unlink failure. Expect a visible pending reason and no premature
+     success. Release the hold or clear the failure and verify retry completes under the hold.
+   - With no older writers, remount the same volume against a fresh copy of the sealed image, running the same
+     permission rewrite. The first fresh start passes validation and a claim loads the baked executable without
+     a link or a fetch.
 4. **A folder planted in the link's place.** Rewrite the existing test ("a claim loads the image's install at the pin from
    its own path..."): a folder at `dir` while the image holds the install. Expect: installed, the claim loads the image's
    files, the folder is untouched and loads nothing, and no link is put back.
-5. **The warm-up's log.** An image install refused (Test 1's setup). Three saves on one server. Expect: one `warn` line
-   with the refusal's words; no `error` line; a run's claim still fails in those words. Then a fourth save after the
-   refusal's words change: one more `warn` line.
+5. **The warm-up log (follow-up only).** For one harness, repeat a refused save, change the reason, then repeat
+   the first reason. Expect one warning per distinct reason. Check a second harness logs independently and a
+   successful warm-up resets only its own warnings. A refused claim still fails its run and triggers the alert.
 6. **No write through a link.** `shareInstall` on a link to a folder of mode 0500: the target's stat line is unchanged.
    `reachableBySlots` on a link: refused, the target unchanged.
 7. **A link made mid-life by an earlier version.** With the server running, lay the link as an earlier server would.
@@ -253,15 +263,9 @@ The change touches no workflow semantics and no recovery hook, so no Lean or TLA
 
 ## Rollout
 
-- One pull request for Decisions 1, 2 and 4, with Tests 1-4 and 6-8. Decision 3 can ride along or follow, with Test 5.
-- A `changes/` fragment for `@parcha/agentrun-serve`, kind `fix`: a server whose image holds its harness installs keeps
-  no link to them in its data folder, removes the ones earlier versions left, and says when an install's permissions
-  changed after its seal. It states the one-restart limit and that rollback needs no step.
-- No store migration, no image rebuild, no change to the seal's format.
-
-## Open questions
-
-1. Option C of Decision 1 covers servers that are not API-only. Is there a deployment that reads the data's link from
-   outside the server (a script, a backup check)? None in this repository does.
-2. Decision 3 at `warn`, or at `error` once (Option C)? The recommendation assumes an operator watches failed runs. If the
-   warm-up line is the only alert some operators have, Option C is safer.
+- Implement Decisions 1, 2 and 4 together with Tests 1–4 and 6–8. Include a `fix` fragment for
+  `@parcha/agentrun-serve` describing direct use of verified baked installs, stale link removal, the new refusal
+  and rollback. State the one-restart limit only after confirmed cleanup with no older writers.
+- Keep Decision 3 and Test 5 in a separate change gated on failed-run alert coverage. Defer any extension to
+  `GET /v2/capabilities`.
+- No store migration, image rebuild or seal format change is required.
