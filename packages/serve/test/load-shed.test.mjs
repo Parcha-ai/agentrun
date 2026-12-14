@@ -86,6 +86,13 @@ test("a refused read is told with its lane's source, its bound and reads in flig
   assert.deepEqual(told, [{ reason: "server_busy", lane: caller("workspace b"), laneCap: 2, laneInFlight: 0, reads: 1, readsCap: 1 }]);
 });
 
+test("a refused read's verdict never depends on who is told: a teller that throws still leaves the read refused and counted", () => {
+  const shed = new LoadShed({ ...SETTINGS, callerReads: 1 }, () => loopAt(0), { onRefuse: () => { throw new Error("the sink is down"); } });
+  assert.ok("release" in shed.admit(caller("workspace a")));
+  assert.deepEqual(shed.admit(caller("workspace a")), { refused: "caller_busy", retryAfterMs: BUSY_RETRY_MS });
+  assert.deepEqual(shed.refused(), { loop_behind: 0, server_busy: 0, caller_busy: 1 });
+});
+
 test("the refusal line names the lane's source and a salted digest of it, never its key, at most once per lane every few seconds", () => {
   let now = 0;
   const log = shedRefusalLog({ now: () => now, salt: Buffer.from("salt") });
@@ -371,6 +378,31 @@ test("a read sent with a server token for no one is refused in the host lane at 
   assert.equal(DEFAULT_SHED.hostReads, 32);
   assert.match(shedLines[0], /reason=caller_busy lane=host lane_id=[0-9a-f]{8} lane_cap=32 lane_in_flight=32 /);
   assert.ok(!shedLines[0].includes(server.token), "no token");
+});
+
+test("a log that throws on the refusal line changes nothing in the answer: the same 503, body and Retry-After", { timeout: 60_000 }, async (t) => {
+  const refusedWith = async (log) => {
+    const { as, release } = await heldServer(t, { ...DEFAULT_SHED, callerReads: 1 }, { log });
+    const first = as("user:alice")("GET", "/runs/run-held");
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    const refused = await answer(await as("user:alice")("GET", "/runs/run-other"));
+    release();
+    await first;
+    // Each answer has its own request id; everything else in it is the same.
+    assert.match(refused.body.error.request_id, /^req_/);
+    delete refused.body.error.request_id;
+    return refused;
+  };
+  let thrown = 0;
+  const throwing = await refusedWith((line) => {
+    if (line.includes("event=read_shed")) throw new Error(`the sink is down (${++thrown})`);
+  });
+  const quiet = await refusedWith(() => undefined);
+  assert.equal(thrown, 1, "the sink was told, and threw");
+  assert.equal(throwing.status, 503);
+  assert.equal(throwing.retryAfter, "1");
+  assert.equal(throwing.body.error.details.reason, "caller_busy");
+  assert.deepEqual(throwing, quiet);
 });
 
 test("only the timeline's stream or long poll goes uncounted: another read that names a wait or a stream is counted as any read", { timeout: 60_000 }, async (t) => {
