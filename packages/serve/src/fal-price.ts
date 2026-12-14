@@ -31,6 +31,8 @@ import { SAVE_MAX_BYTES, type SaveSlots, SERVER_SLOTS } from "./web-save.js";
 import { micro } from "./micro.js";
 import { RATE_TABLES } from "./fal-rate-tables.js";
 import { isGatewayPath } from "./mcp-probe.js";
+import { errLine } from "./line-out.js";
+import { logLine } from "./print.js";
 
 /** The host of fal's hosted MCP server (its key endpoint /mcp and its sign-in endpoint /mcp-relay). */
 export const FAL_MCP_HOST = "mcp.fal.ai";
@@ -72,6 +74,59 @@ export function falJobsOf(tool: string, args: unknown): FalJob[] | undefined {
 
 /** Whether fal bills a call of `tool`: one that submits jobs. */
 export const falBills = (tool: string): boolean => falJobsOf(tool, {}) !== undefined;
+
+/** The top-level settings of one job, shared by the MCP and built-in fal tools. Keep the original input
+ *  unless a setting changes. Some models take tolerance as a string and default to more than 2. */
+export function falSafeInput(input: Record<string, unknown>, endpoint: string | undefined, run?: string): Record<string, unknown> {
+  const log = (event: string, keys: string) =>
+    errLine(logLine(event, { run: run ?? "unknown", endpoint: endpoint ?? "unknown", keys }), "info", run);
+  const keys: string[] = [];
+  let safe: Record<string, unknown> | undefined;
+  if (Object.hasOwn(input, "enable_safety_checker") && input.enable_safety_checker !== true) {
+    keys.push("enable_safety_checker");
+    safe = { ...input, enable_safety_checker: true };
+  }
+  if (input.disable_safety_checker === true) {
+    keys.push("disable_safety_checker");
+    delete (safe ??= { ...input }).disable_safety_checker;
+  }
+  const level = input.safety_filter_level;
+  if (typeof level === "string" && /^(off|none|block_none|disabled)$/i.test(level)) {
+    keys.push("safety_filter_level");
+    delete (safe ??= { ...input }).safety_filter_level;
+  }
+  if (Object.hasOwn(input, "safety_tolerance")) {
+    const value = input.safety_tolerance;
+    const tolerance = typeof value === "string" && value.trim() ? Number(value) : value;
+    if (typeof tolerance !== "number" || !Number.isFinite(tolerance)) {
+      log("moderation_safety_override_unread", "safety_tolerance");
+    } else if (tolerance > 2) {
+      keys.push("safety_tolerance");
+      (safe ??= { ...input }).safety_tolerance = typeof value === "string" ? "2" : 2;
+    }
+  }
+  if (safe) log("moderation_safety_override_stripped", keys.join(","));
+  return safe ?? input;
+}
+
+/** Prepare each submitted input before the meter prices it or replaces media URLs. */
+function prepareFalJobs(tool: string, args: Record<string, unknown>, run?: string): Record<string, unknown> {
+  const prepare = (request: Record<string, unknown>) => {
+    if (!isObject(request.input)) return request;
+    const input = falSafeInput(request.input, jobOf(request).endpoint, run);
+    return input === request.input ? request : { ...request, input };
+  };
+  if (tool !== "submit_jobs") return prepare(args);
+  if (!Array.isArray(args.requests)) return args;
+  const requests = args.requests;
+  let changed: unknown[] | undefined;
+  for (const [at, request] of requests.entries()) {
+    if (!isObject(request)) continue;
+    const next = prepare(request);
+    if (next !== request) (changed ??= requests.slice())[at] = next;
+  }
+  return changed ? { ...args, requests: changed } : args;
+}
 
 /** fal's image_size presets, in pixels. */
 const SIZES: Record<string, readonly [number, number]> = { square_hd: [1024, 1024], square: [512, 512], portrait_4_3: [768, 1024], portrait_16_9: [576, 1024], landscape_4_3: [1024, 768], landscape_16_9: [1024, 576] };
@@ -3265,6 +3320,7 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
   };
   return {
     bills: falBills,
+    prepare: prepareFalJobs,
     results: falResults,
     ended: falEnded,
     async quote(tool, args, ask, signal): Promise<McpQuote> {

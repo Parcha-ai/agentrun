@@ -111,6 +111,8 @@ export interface McpMeter {
    *  settles the job a submit of this claim left open (McpQuote.openOf) at its entry's charge, once. */
   ended?(tool: string, reply: Record<string, unknown>): McpEnded[];
   bills(tool: string): boolean;
+  /** The arguments to price and forward for a billed call, including one with a fixed price. */
+  prepare?(tool: string, args: Record<string, unknown>, run?: string): Record<string, unknown>;
   quote(tool: string, args: Record<string, unknown>, ask: (tool: string, args: Record<string, unknown>) => Promise<Record<string, unknown> | undefined>, signal: AbortSignal): Promise<McpQuote>;
 }
 
@@ -844,7 +846,8 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     const why = await unsendableNow(server, tool, signal);
     if (why) return said(why, true);
     // A key the server could not take once scoped to the run, refused before anything is priced or held.
-    const keys = meters.get(server)?.keys;
+    const serverMeter = meters.get(server);
+    const keys = serverMeter?.keys;
     const keyless = keys?.refused?.(tool, args);
     if (keyless) return said(`${mcpToolName(server, tool)} was not sent: ${keyless}. Nothing was sent.`, true);
     const { url, prices, tools: pinnedTools } = pins.get(server)!;
@@ -852,9 +855,9 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     // Whether the call left for the server: only then is it booked, at its price or as not metered.
     let went = false;
     let raw: Record<string, unknown> | undefined;
-    // The server's keys scoped to the run as the call leaves (fal's submission keys): its price is read from the call as
-    // the agent made it. A meter's quote can name the arguments that leave (McpQuote.args); the keys are scoped after.
-    let leaving = args;
+    // Fixed prices skip the quote. Both paths prepare the same input, then scope keys as the call leaves.
+    const meter = serverMeter?.bills(tool) ? serverMeter : undefined;
+    let leaving = meter?.prepare?.(tool, args, options.run) ?? args;
     const call = async (mark: () => Promise<string | undefined> = sending ?? (async () => undefined)) => {
       const outcome: { unsent?: true; raw?: Record<string, unknown>; waitedMs?: number } = {};
       // Gives back the count its host's room took, for a call admitted that never left.
@@ -897,7 +900,6 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     const label = { tool: name, charged_by: server, call: callId };
     const commit = options.commit?.();
     const price = prices && Object.hasOwn(prices, tool) ? prices[tool] : undefined;
-    const meter = price === undefined && meters.get(server)?.bills(tool) ? meters.get(server) : undefined;
     if (price === undefined && !meter) {
       const result = await call();
       if (commit && went) await record(commit, TOOL_UNMETERED, label).catch(() => undefined);
@@ -919,7 +921,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       await forward(server, url, credentials.get(server)?.headers ?? {}, { name: asked, inputSchema: { type: "object" } }, input, signal, undefined, outcome);
       return outcome.raw;
     };
-    const quote = await meter!.quote(tool, args, ask, signal);
+    const quote = await meter!.quote(tool, leaving, ask, signal);
     if (quote.unpriceable && (options.capped ?? true)) return said(`${name} was not sent: ${quote.unpriceable}, so a run with a spend cap can't send it. Nothing was sent.`, true);
     if (quote.args) leaving = quote.args;
     // Settled by the server's reply; one that left and brought none back, at the meter's word for it (fal: its hold). A

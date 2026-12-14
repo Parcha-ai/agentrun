@@ -147,7 +147,7 @@ export async function driveMediaJob(job: MediaJob): Promise<JobResult> {
     async settle(...args) { settlement = args; },
   };
   const answer = await bookedIn({ call: `media-${step}`, paid, raises: "never" }, () =>
-    falJob({ model, input }, { ...gateway, signal, submitOnly: { step } }));
+    falJob({ model, input }, { ...gateway, runId, signal, submitOnly: { step } }));
   let receipt: MediaReceipt | undefined;
   try {
     // Only a refusal of the call's own input is the program's; one of this server's or the gateway's (its prices, keys,

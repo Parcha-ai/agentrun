@@ -1165,3 +1165,19 @@ test("fal safety survives the meter replacing media URLs in a quote", async (t) 
   assert.deepEqual(run.asked.jobs[0].args.input, { audio_url: "https://v3.fal.media/files/up/1-input.wav" });
   assert.equal(run.admits[0].holdUsd, 0.03);
 });
+
+test("fal safety preserves object identity unless a job changes", async () => {
+  const { falMeter } = await import("../dist/fal-price.js");
+  const meter = falMeter();
+  assert.equal(meter.prepare("run_model", imageJob), imageJob);
+  const batch = { requests: [imageJob, { input: null }, null] };
+  assert.equal(meter.prepare("submit_jobs", batch), batch);
+  const missing = {};
+  assert.equal(meter.prepare("submit_jobs", missing), missing);
+  const changed = { ...imageJob, input: { ...imageJob.input, safety_tolerance: 4 } };
+  const mixed = { requests: [imageJob, changed] };
+  const sent = meter.prepare("submit_jobs", mixed);
+  assert.equal(sent.requests[0], imageJob);
+  assert.equal(sent.requests[1].input.safety_tolerance, 2);
+  assert.equal(changed.input.safety_tolerance, 4);
+});
