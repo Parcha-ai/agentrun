@@ -116,10 +116,11 @@ import { Owner, passwordProblem, SESSION_MS } from "./owner.js";
 import { API_KEYS_LIMIT, ApiKeys } from "./api-keys.js";
 import { acceptedTokens, type ApiToken, bearerCheck, tokenProblem } from "./api-token.js";
 import { asCaller, CALLER, CALLER_HEADER, CALLER_NAME, callerNow, keyCaller, tokenCaller } from "./run-caller.js";
-import { answerPage, byConsoleSession, byOwnerSession, ConsoleSessions, consoleEntry, heldSessions, isJson, ownerCookie, ownerCookieName, ownOrigin, sessionsAtEveryPort, sendHostRefused, sendMoved, sendMovedPage, signedIn } from "./page.js";
+import { answerPage, byConsoleSession, byOwnerSession, ConsoleSessions, consoleEntry, isJson, ownerCookie, ownerCookieName, ownOrigin, sessionsAtEveryPort, sendHostRefused, sendMoved, sendMovedPage, signedIn } from "./page.js";
 import { hostFix, hostName, loopbackNames, movedFix } from "./host-check.js";
 import { movedAddress, publicAddressChanged, readPublicAddress } from "./public-address.js";
-import { computerViewerLink, familyReaches, type LiveFamily, type LiveHandover, liveViewerById, liveViewerFor, liveViewerLink, OpenViewers, proxyLiveUpgrade, serveViewerFile, viewerAnswers } from "./browser-live.js";
+import { computerViewerLink, type LiveFamily, type LiveHandover, liveViewerById, liveViewerFor, liveViewerLink, OpenViewers, proxyLiveUpgrade, viewerAnswers } from "./browser-live.js";
+import { liveViewRoutes } from "./routes/live-view.js";
 import { browserHandBack, handBackTarget } from "./browser-commands.js";
 import { type ComputerOf, computerView, type JournalEntry, lapsedOf, offeredViewer, sessionIn } from "./computer-view.js";
 import { readKept } from "./workspace/computer-kept.js";
@@ -296,7 +297,7 @@ import { heldRoute, holdIssues, runComputerRead } from "./computer-held-routes.j
 import { COMPUTER_ROUTES, computerHoldOf, computerRoute, runComputerKind } from "./computer-routes.js";
 import { entriesOf, runOver } from "./computer-commands.js";
 import { heldIn } from "./computer-held.js";
-import { mintViewerCredential, VIEWER_PARAM, viewerCookie, viewerCredentialFor, viewerCredentialKey, viewerCredentialOf } from "./viewer-credential.js";
+import { mintViewerCredential, VIEWER_PARAM, viewerCredentialFor, viewerCredentialKey } from "./viewer-credential.js";
 import { ATTACH_PATH, AttachHub, type CallerImage, containerSigns, type HostedDial, PROVIDERS as COMPUTER_PROVIDERS, ROUTE_TABLE, type RouteRow, SETTING_KINDS, servingRefusals } from "@parcha/agentrun-computer";
 import { dockerDaemonOf } from "@parcha/agentrun-computer/docker";
 import { type AttachTiming, createAttachRoutes, liveRelays, pairedView } from "./computer-attach.js";
@@ -6114,55 +6115,21 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     res.end(json);
   }
 
-  /**
-   * Whether an API-only server lets this request into run `runId`'s live view, its page and files or (socket) its
-   * WebSocket: from the public address alone (a page navigation may send no Origin; a socket always sends one), with the
-   * viewer credential its backend minted for this run (viewer-credential.ts), not expired, its run not ended (read from
-   * the store each time: its revocation). The credential, or the refusal and its authFailed reason.
-   */
-  async function liveAdmits(req: IncomingMessage, runId: string, { socket }: { socket: boolean }): Promise<{ credential: string } | { reason: string; error: ApiError }> {
-    const sent = req.headers.origin?.toLowerCase();
-    if (sent === undefined ? socket : sent !== publicOrigin) {
-      return { reason: "live_view_origin", error: new ApiError("forbidden", "a run's live view here is opened on this server's public address (AGENTRUN_PUBLIC_URL) alone") };
-    }
-    const credential = viewerCredentialOf(req);
-    if (credential === undefined) return { reason: "no_credential", error: new ApiError("unauthenticated", "a run's live view here takes the viewer link its backend minted (POST /v2/runs/{run_id}/computer/viewer)") };
-    if (!viewerCredentialFor(viewerKey, runId, credential, Date.now()) || (await runOver(store, runId))) {
-      return { reason: "viewer_credential", error: new ApiError("forbidden", "this viewer link is expired, for another run, or its run has ended: ask for a new one") };
-    }
-    return { credential };
-  }
-
-  /** A run's live viewer's page and files (browser-live.ts, /v2/runs/{id}/computer/live/*): the owner's signed-in page
-   *  alone, GET or HEAD, for a viewer the run's live process has handed over. The bytes are this server's own copy of pi-browser's viewer, never the run's port's:
-   *  only the viewer's WebSocket reaches the run. */
-  async function liveRoute(req: IncomingMessage, res: ServerResponse, runId: string, family: LiveFamily, rest: string): Promise<void> {
-    if (req.method !== "GET" && req.method !== "HEAD") throw new ApiError("method_not_allowed", `${req.method} is not a method of a run's live view`, {}, { allow: "GET, HEAD" });
-    if (options.apiOnly) {
-      // API-only: no owner here (liveAdmits). The page's answer sets the credential as the cookie its files and socket carry.
-      const admitted = await liveAdmits(req, runId, { socket: false });
-      if ("error" in admitted) {
-        authFailed(`/v2/runs/${runId}/${family}/live`, admitted.reason);
-        throw admitted.error;
-      }
-      const handover = await liveViewerFor(store, sealKey, runId, rest);
-      if (handover === undefined) throw new ApiError("not_found", `this run's ${family} has no live view at that address`);
-      res.setHeader("set-cookie", viewerCookie(req, runId, admitted.credential));
-      return serveViewerFile(req, res, rest, (handover.kind ?? "browser") === "browser" ? "browser" : "computer");
-    }
-    if (!byOwnerSession(req)) {
-      authFailed(`/v2/runs/${runId}/${family}/live`, req.headers.authorization === undefined ? "no_credential" : `${family}_without_session`);
-      throw req.headers.authorization === undefined ? new ApiError("unauthenticated", `a run's live ${family} view takes the owner's password sign-in in the console`) : new ApiError("forbidden", `a run's live ${family} view takes the owner's password sign-in in the console, never a token`);
-    }
-    await needRun(runId);
-    // The run's live viewer from the store (the runner's browser/computer tool wrote it under its claim; liveViewerFor picks
-    // a named viewer's handover or the run's open one). None for a run no runner holds. A /computer/live path reaches a viewer of every kind (the link GET /computer gives, a browser's among
-    // them), a /browser/live path a browser's alone (familyReaches).
-    const handover = await liveViewerFor(store, sealKey, runId, rest);
-    if (handover === undefined || !familyReaches(family, handover)) throw new ApiError("not_found", `this run's ${family} has no live view at that address`);
-    // A desktop's or a phone's viewer gets the computer viewer's page (computer-viewer.ts), a browser's pi-browser's.
-    await serveViewerFile(req, res, rest, (handover.kind ?? "browser") === "browser" ? "browser" : "computer");
-  }
+  const { liveRoute, upgradeViewer } = liveViewRoutes({
+    authFailed, needRun, viewers,
+    get apiOnly() { return options.apiOnly; },
+    get closing() { return closing; },
+    get publicOrigin() { return publicOrigin; },
+    credentialFor: (id, credential, now) => viewerCredentialFor(viewerKey, id, credential, now),
+    ownerSignedIn: (req) => !!owner && signedIn(req, owner),
+    sessionValid: (value) => owner!.valid(value),
+    runOver: (id) => runOver(store, id),
+    moment: (id) => momentOverStore(store, id, viewDepsFor(ownOriginOf())),
+    viewerFor: (id, rest) => liveViewerFor(store, sealKey, id, rest),
+    viewerById: (id, viewer) => liveViewerById(store, sealKey, id, viewer),
+    proxy: (req, socket, head, handover, rest, piped, id) =>
+      proxyLiveUpgrade(req, socket, head, handover, rest, piped, reachForRun(reach, id)),
+  });
 
   /** The origin of the address people open (`publicUrl`, AGENTRUN_PUBLIC_URL), lowercased; none, undefined. */
   const publicOrigin = (() => {
@@ -6400,43 +6367,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\n${lines}\r\n${words}`);
       });
     }
-    if (!viewing || !ID.test(viewing[1]!) || !/^\/v\/[A-Za-z0-9_-]{22}\/ws$/.test(viewing[3]!)) return deny("404 Not Found");
-    // A browser always sends its page's origin on a WebSocket, which no other page's script can forge: this server's own
-    // (as this request reaches it, or its public address, which a TLS proxy that rewrites Host or drops
-    // X-Forwarded-Proto leaves as the only one the owner's page has), and the owner signed in, or nothing. API-only:
-    // liveAdmits, below.
-    if (!options.apiOnly) {
-      const sent = String(req.headers.origin ?? "").toLowerCase();
-      if (sent === "" || (sent !== ownOrigin(req) && sent !== publicOrigin)) return (authFailed(raw, "live_view_origin"), deny("403 Forbidden"));
-      if (!owner || !signedIn(req, owner)) return (authFailed(raw, "live_view_without_session"), deny("401 Unauthorized"));
-    }
-    // Once the run's WebSocket is piped to this socket, a failure here only ends it: an HTTP line would land mid-stream.
-    let piping = false;
-    void (async () => {
-      if (options.apiOnly) {
-        const admitted = await liveAdmits(req, viewing[1]!, { socket: true });
-        if ("error" in admitted) return (authFailed(raw, admitted.reason), deny(admitted.error.code === "unauthenticated" ? "401 Unauthorized" : "403 Forbidden"));
-      }
-      const run = ID.test(viewing[1]!) ? await momentOverStore(store, viewing[1]!, viewDepsFor(ownOriginOf())) : undefined;
-      // The run's live viewer from the store (the runner's browser/computer tool wrote it under its claim): none for a run no
-      // runner holds. A /computer/live socket reaches a viewer of every kind, a
-      // /browser/live socket a browser's alone (familyReaches), as the page does.
-      const viewerHandover = run ? await liveViewerById(store, sealKey, run.id, viewing[3]!.slice(3, -3)) : undefined;
-      const handover = viewerHandover !== undefined && familyReaches(viewing[2] as LiveFamily, viewerHandover) ? viewerHandover : undefined;
-      if (!handover) return deny("404 Not Found");
-      // Gone during the lookup, or the server is closing and has ended its viewers, or is about to.
-      if (socket.destroyed || closing) return void socket.destroy();
-      // Checked again after the lookup, then for as long as the socket is open: the sessions that let it in, and no other.
-      // API-only: the credential's run not ended, read from the store (its revocation); its expiry bounds the opening alone.
-      if (options.apiOnly) viewers.watch(socket, async () => !(await runOver(store, run!.id)));
-      else {
-        const held = heldSessions(req);
-        const admitted = () => held.some((value) => owner!.valid(value));
-        if (!admitted()) return deny("401 Unauthorized");
-        viewers.watch(socket, admitted);
-      }
-      proxyLiveUpgrade(req, socket, head, handover, viewing[3]!, () => { piping = true; }, reachForRun(reach, run!.id));
-    })().catch(() => (piping ? void socket.destroy() : deny("500 Internal Server Error")));
+    return upgradeViewer(req, socket, head, raw, viewing, deny);
   };
   // The CLI's early listener answers with this server's routes from here on, where a new one would start to listen.
   if (!options.loopWatch) loopWatch.start();
