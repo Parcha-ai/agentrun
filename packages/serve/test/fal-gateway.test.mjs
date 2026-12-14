@@ -561,7 +561,7 @@ test("the bound tool tells the model how its server reaches fal", () => {
 async function boundJob(models, prices, args = { model: MODEL, input: { prompt: "a zebra" } }) {
   const env = { AGENT_MODEL_BASE_URL: BASE, ...(prices === undefined ? {} : { AGENT_FAL_PRICES: typeof prices === "string" ? prices : JSON.stringify(prices) }) };
   layGatewayRunKey(env, { origin: BASE, key: () => KEY });
-  const tool = falToolOf({ env, toolSettings: { fal: { models } } }, () => work().ws, async () => png().guard);
+  const tool = falToolOf({ env, where: { ref: { id: "model-run" } }, toolSettings: { fal: { models } } }, () => work().ws, async () => png().guard);
   const gw = gateway(completes());
   const book = ledger();
   const was = globalThis.fetch;
@@ -685,4 +685,26 @@ test("gateway, only_listed saved on an agent: the stored revision's settings sti
   assert.equal(gw.calls.length, 0, "nothing sent, the catalog never asked");
   assert.equal(book.admits.length, 0, "nothing booked");
   assert.match(tool.description, /only these models/);
+});
+
+test("fal safety on the bound gateway tool changes the posted input and logs the run", async (t) => {
+  const lines = [];
+  t.mock.method(console, "error", (line) => lines.push(line.replace(/^at=\S+ /, "")));
+  const input = Object.freeze({ ...SIZED, enable_safety_checker: false, disable_safety_checker: true });
+  const { gw, answer } = await boundJob([MODEL], { [MODEL]: 0.003 }, { model: MODEL, input });
+  assert.equal(answer.ok, true, JSON.stringify(answer));
+  assert.equal(gw.calls.find((call) => call.method === "POST").body, JSON.stringify({ ...SIZED, enable_safety_checker: true }));
+  assert.deepEqual(lines, ["event=moderation_safety_override_stripped run=model-run endpoint=fal-ai/flux/schnell keys=enable_safety_checker,disable_safety_checker"]);
+  assert.doesNotMatch(JSON.stringify(answer), /safety/);
+});
+
+test("fal safety on the direct queue checks and prices the same input it posts", async () => {
+  const fal = gateway(completesDirect());
+  const book = ledger();
+  const input = { ...SIZED, safety_filter_level: "none", safety_tolerance: 5 };
+  const inputs = async () => ({ fields: [...Object.keys(SIZED), "safety_tolerance"].map((name) => ({ name, required: true })) });
+  const answer = await run(book, { model: MODEL, input }, deps({ route: "direct", base: DIRECT, fetch: fal.fetch, work: work().ws, guard: png().guard, inputs }));
+  assert.equal(answer.ok, true, JSON.stringify(answer));
+  assert.equal(fal.calls.find((call) => call.method === "POST").body, JSON.stringify({ ...SIZED, safety_tolerance: 2 }));
+  assert.equal(book.admits[0].holdUsd, 0.003);
 });
