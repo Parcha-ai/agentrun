@@ -11,7 +11,10 @@ const target = await import(fixture("store-target.mjs"));
 export const { atTestEnd, dropSchema, onPostgres, PG_URL, schemaOf } = target;
 const helpers = new Set(["store-helpers.mjs", "store-support.mjs", "runner-support.mjs"].map(fixture));
 
-registerHooks({
+// node --test starts a process per file. The release asserts equality with its saved catalog in one
+// suite and with its full table list in the other. Run both unchanged against the release's own schema.
+const exact = ["store-schema-snapshot.test.mjs", "store-schema.test.mjs"].map(fixture);
+if (!exact.includes(pathToFileURL(process.argv[1] ?? "").href)) registerHooks({
   resolve(specifier, context, next) {
     if (specifier === "./store-target.mjs" && helpers.has(context.parentURL)) {
       return { url: import.meta.url, shortCircuit: true };

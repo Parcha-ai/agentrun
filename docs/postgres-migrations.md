@@ -97,5 +97,6 @@ AGENTRUN_TEST_PREVIOUS_BIN="$previous/node_modules/.bin/agentrun-serve" node --t
 
 The [nightly suite](../.github/workflows/previous-store.yml) runs all four Postgres test shards from the published
 release tag. Its shared store, runner and journal fixtures use the current migrations before the release opens them.
-Tests arranging a particular ledger keep control of their own schema. Neither check exercises the actual outgoing
-deployment. Check that build separately when it differs from the published release.
+The two suites comparing the exact catalog and table list still run on the release's own schema so compatible
+additions do not fail those comparisons. Tests arranging a particular ledger also keep their own setup.
+Neither check exercises the actual outgoing deployment. Check that build separately when it differs from the published release.
