@@ -358,9 +358,22 @@ export function refusedForInput(answer: FalAnswer): boolean {
   return INPUT_REFUSALS.has(answer);
 }
 
-/** A durable submit's refusals that are fal's answer that it does not serve the model: a 404 (no such model) or a 410
- *  (one it retired). A media run names that end by its kind (refusedAsUnserved), as no catalog row may have said it. */
+/** A durable submit's refusals that are the gateway's answer that fal does not serve the model (not listed, or retired):
+ *  a 404 or 410 whose error type says so (GATEWAY_NOT_SERVED). A media run names that end by its kind (refusedAsUnserved),
+ *  as no catalog row may have said it. Any other 404 (a gateway without the submit route) stays this server's. */
 const UNSERVED_REFUSALS = new WeakSet<FalAnswer>();
+const GATEWAY_NOT_SERVED = "fal_not_served";
+
+/** Whether a gateway's answer `text` names its refusal of a model fal does not serve (GATEWAY_NOT_SERVED), read as
+ *  refusedUnsent reads its type. */
+function notServed(text: string): boolean {
+  try {
+    const body = JSON.parse(text) as { error?: { type?: unknown }; detail?: { type?: unknown } };
+    return (body.error?.type ?? body.detail?.type) === GATEWAY_NOT_SERVED;
+  } catch {
+    return false;
+  }
+}
 
 /** Whether `answer` is a durable submit's refusal for a model fal does not serve (UNSERVED_REFUSALS). */
 export function refusedAsUnserved(answer: FalAnswer): boolean {
@@ -822,7 +835,7 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
       (submitted.status >= 500 && refusedUnsent(submitted.text)))) {
     const refused: FalAnswer = { ok: false, model, refused: "The gateway refused the media submission. No job was made." };
     if (inputRejected(submitted.status, submitted.text)) return inputRefusal(refused);
-    if (submitted.status === 404 || submitted.status === 410) UNSERVED_REFUSALS.add(refused);
+    if ((submitted.status === 404 || submitted.status === 410) && notServed(submitted.text)) UNSERVED_REFUSALS.add(refused);
     return refused;
   }
   if (submitted.status < 200 || submitted.status >= 300) return { ok: false, model, error: scrub(notTaken(deps, key, model, submitted), key) };

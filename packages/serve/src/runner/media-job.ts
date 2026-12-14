@@ -150,8 +150,8 @@ export async function driveMediaJob(job: MediaJob): Promise<JobResult> {
     falJob({ model, input }, { ...gateway, signal, submitOnly: { step } }));
   let receipt: MediaReceipt | undefined;
   try {
-    // Only a refusal of the call's own input, or fal's answer that it does not serve the model, is the program's; one of
-    // this server's or the gateway's (its prices, keys, caps) stays ours.
+    // Only a refusal of the call's own input, or the gateway's answer that fal does not serve the model, is the program's;
+    // one of this server's or the gateway's (its prices, keys, caps, a route it lacks) stays ours.
     if (!answer.ok && "refused" in answer) {
       throw budget ?? (refusedForInput(answer) ? new MediaProblem({ kind: "submission" })
         : refusedAsUnserved(answer) ? new MediaProblem({ kind: "model_unserved" })

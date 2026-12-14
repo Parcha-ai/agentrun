@@ -100,10 +100,18 @@ async function exact(host: MediaHost, id: string): Promise<Record<string, JsonVa
 // (none, a catalog still loading, or one a stale listing left out) says nothing about whether fal serves it, so the model
 // is sent all the same and priced as any job is (falJob's order). It is staged by the input schema fal's OpenAPI states
 // for it, else by none. Only a row that says fal retired it ends the run here; past that, fal's own answer to the submit
-// does (model_unserved). A catalog that does not answer at all is the gateway's fault: nothing is held or sent.
+// does (model_unserved). A catalog that does not answer at all (an error, an unreadable page) ends the run before any
+// hold, as catalog_unavailable: no hold may sit on a job whose gateway is failing.
 async function runSchema(host: MediaHost, id: string): Promise<unknown> {
   if (falModelIdIssue(id) || falHidden(id)) throw new MediaProblem({ kind: "model_unknown" });
-  const match = (await catalog(host, { id })).models.find((row) => row.id === id);
+  let page: Catalog;
+  try {
+    page = await catalog(host, { id });
+  } catch {
+    host.signal.throwIfAborted();
+    throw new MediaProblem({ kind: "catalog_unavailable" });
+  }
+  const match = page.models.find((row) => row.id === id);
   if (match && retired(host, match)) throw new MediaProblem({ kind: "model_unknown" });
   if (match?.input_schema !== undefined) return match.input_schema;
   const read = await (host.gateway.lengths ?? FAL_LENGTH_RULES).schemaFor?.(id, host.signal);

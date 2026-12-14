@@ -141,10 +141,14 @@ const fal422 = (pathname) => {
 // and the call-level sentence says so (`ends`).
 const REFUSALS = [
   {
-    // Its catalog has no row for it, so it is sent all the same, and fal's answer (404) names it: no job, no charge.
+    // Its catalog has no row for it, so it is sent all the same, and the gateway's answer (404 fal_not_served) names it:
+    // no job, no charge.
     name: "an unknown fal model", kind: "fal does not serve this model", usd: 0, private: "nope-private", ends: true,
     code: 'return await media.run({model:"demo/nope-private",input:{prompt:"private"}})',
-    fal: (pathname) => pathname === "/fal-models" ? Response.json({ models: [], loading: false }) : undefined,
+    fal: (pathname) => pathname === "/fal-models" ? Response.json({ models: [], loading: false })
+      : pathname === "/fal-submit/demo/nope-private"
+        ? Response.json({ error: { message: "not served", type: "fal_not_served", param: null, code: "404" } }, { status: 404 })
+        : undefined,
   },
   {
     name: "fal's 422 for the model's input", kind: "fal rejected this model's input (422)", usd: 0.125, private: "private", ends: true,
@@ -256,7 +260,9 @@ for (const { name, status, body } of INPUT_REJECTED) {
   });
 }
 
-test("a fault of ours in a media run still fails as internal, never as the caller's program", async (t) => {
+// A gateway that answers nothing: the catalog's lookup fails first, so the run ends there, named and retryable, before any
+// hold. It is never the caller's program, and never a silent internal.
+test("a media run whose gateway is down ends as catalog_unavailable, retryable, with nothing held or sent", async (t) => {
   const original = globalThis.fetch;
   t.mock.method(FAL_LENGTH_RULES, "inputFor", async () => ({ fields: [], open: true }));
     t.mock.method(FAL_LENGTH_RULES, "schemaFor", async () => ({ why: "is not read in this test" }));
@@ -265,9 +271,11 @@ test("a fault of ours in a media run still fails as internal, never as the calle
     return new Response("gateway down", { status: 502 });
   });
   const { run, end } = await start(t, 'return await media.run({model:"demo/edit",input:{prompt:"private"}})', {}, { status: "failed" });
-  assert.equal(run.error.code, "run_failed", JSON.stringify(run.error));
-  assert.equal(run.error.details?.reason, "internal", JSON.stringify(run.error));
-  assert.equal(end?.cause, "internal", JSON.stringify(end));
-  assert.equal(end?.mediaFailure, undefined);
+  assert.equal(run.error.code, "media_failed", JSON.stringify(run.error));
+  assert.equal(run.error.retryable, true, JSON.stringify(run.error));
+  assert.match(run.error.message, /The model catalog did not answer, so nothing was sent or charged/);
+  assert.doesNotMatch(JSON.stringify(run.error), /private|gateway down/);
+  assert.notEqual(end?.cause, "internal", JSON.stringify(end));
+  assert.equal(end?.mediaFailure?.kind, "catalog_unavailable", JSON.stringify(end));
   assert.equal(run.cost.usd, 0);
 });

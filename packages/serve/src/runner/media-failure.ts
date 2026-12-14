@@ -7,12 +7,14 @@ export type MediaFailure =
   // The caller's own program or input, each named by its kind alone: no script text, file reference, inline data or fal
   // answer crosses into the sentence.
   | { kind: "program" | "sequential" | "inline_data" | "arguments" | "disk_path" | "model_unknown" | "model_input" | "submission" }
-  // fal's own answer about a named model the catalog had no row for: it does not serve the model (a 404, or a 410 for
-  // one it retired).
+  // The gateway's answer about a named model the catalog had no row for: fal does not serve it (not listed, or retired).
   | { kind: "model_unserved" }
   // A named model with no catalog row and no input schema fal states, whose input names a file field: which of its fields
   // take files can't be told, so nothing is staged or sent. Its schema may read again in a moment.
-  | { kind: "model_schema" };
+  | { kind: "model_schema" }
+  // The catalog did not answer a run's lookup of its named model at all (an error or an unreadable page): nothing is held
+  // or sent, and the same run may go through once it answers.
+  | { kind: "catalog_unavailable" };
 
 // A refusal of the caller's program or input: running it again as it is fails the same way.
 const refused = (message: string) => ({ code: MEDIA_FAILED, retryable: false, message });
@@ -58,7 +60,9 @@ export function mediaRunError(reason: MediaFailure | undefined) {
     case "submission":
       return refused("Media submission refused. No job was made for that step." + ENDS);
     case "model_unserved":
-      return refused("fal does not serve this model (it answered that the model is not found or retired). Check the id, or search with media.search({ q }) for a current one. No job was made and nothing was charged." + ENDS);
+      return refused("fal does not serve this model: it is not listed, or it is retired. Check the id, or search with media.search({ q }) for a current one. No job was made and nothing was charged." + ENDS);
+    case "catalog_unavailable":
+      return { code: MEDIA_FAILED, retryable: true, message: "The model catalog did not answer, so nothing was sent or charged. Run again in a minute." + ENDS };
     case "model_schema":
       return { code: MEDIA_FAILED, retryable: true, message: "fal states no input schema for this model right now, so its file fields could not be staged. Run again in a minute, or check the id with media.search({ id }). Nothing was sent." + ENDS };
     default:

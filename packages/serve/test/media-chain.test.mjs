@@ -531,10 +531,12 @@ for (const [stated, usd] of [["states its charge", 0.125], ["states none", 0]]) 
   });
 }
 
+// The gateway's refusal of a model fal does not serve, in LiteLLM's error shape.
+const notServed = (status) => () => Response.json({ error: { message: "fal does not serve it", type: "fal_not_served", param: null, code: String(status) } }, { status });
 for (const [why, catalog, submit, kind, sends] of [
   ["a row says fal retired it", () => Response.json({ models: [{ ...row, retires_at: "1970-01-01T00:00:00Z" }] }), undefined, "model_unknown", 0],
-  ["fal answers 404 to its submit", misses["holds no row for it"], () => new Response("not found", { status: 404 }), "model_unserved", 1],
-  ["fal answers 410 to its submit", misses["is still loading"], () => new Response("gone", { status: 410 }), "model_unserved", 1],
+  ["the gateway answers 404 fal_not_served to its submit", misses["holds no row for it"], notServed(404), "model_unserved", 1],
+  ["the gateway answers 410 fal_not_served to its submit", misses["is still loading"], notServed(410), "model_unserved", 1],
 ]) {
   test(`a named model ends by its name, never internal, where ${why}`, async () => {
     const f = named({ catalog, submit });
@@ -548,13 +550,28 @@ for (const [why, catalog, submit, kind, sends] of [
   });
 }
 
-test("a catalog that does not answer at all is the gateway's fault: nothing is read, held or sent", async () => {
-  const f = named({ catalog: () => new Response("catalog unavailable", { status: 503 }) });
+// No hold may sit on a job whose gateway is failing: a catalog that does not answer ends the run before any, by name.
+for (const [how, answer] of [["answers 503", () => new Response("catalog unavailable", { status: 503 })], ["answers an unreadable page", () => new Response("<html>", { status: 200 })], ["fails to connect", () => { throw new TypeError("fetch failed"); }]]) {
+  test(`a catalog that ${how} ends the run as catalog_unavailable, with nothing read, held or sent`, async () => {
+    const f = named({ catalog: answer });
+    await assert.rejects(f.claim(staged), (error) => {
+      assert.equal(error.reason?.kind, "catalog_unavailable", error.message);
+      return true;
+    });
+    assert.deepEqual([f.reads, f.sent, f.held, f.settled], [[], [], [], []]);
+  });
+}
+
+// A 404 that does not say fal does not serve the model (a gateway without the submit route) is the server's, never the
+// model's: it is not named as one the caller should change.
+test("a bare 404 to the submit stays the server's refusal, not the model's", async () => {
+  const f = named({ catalog: misses["holds no row for it"], submit: () => new Response("Not Found", { status: 404 }) });
   await assert.rejects(f.claim(staged), (error) => {
     assert.equal(error.reason, undefined, error.message);
+    assert.match(error.message, /^Media submission refused/);
     return true;
   });
-  assert.deepEqual([f.reads, f.sent, f.held], [[], [], []]);
+  assert.deepEqual([f.sent, f.settled], [["demo/edit"], [0]]);
 });
 
 test("with no catalog row and no OpenAPI schema, a prompt is sent and a file field ends by name with nothing sent", async () => {
@@ -563,11 +580,15 @@ test("with no catalog row and no OpenAPI schema, a prompt is sent and a file fie
   assert.deepEqual(prompt.sent, ["demo/edit"]);
   assert.deepEqual(prompt.submits, [{ prompt: "a cat" }]);
 
-  const file = named({ catalog: misses["holds no row for it"], schema: null });
-  await assert.rejects(file.claim(staged), (error) => {
-    assert.equal(error.reason?.kind, "model_schema", error.message);
-    return true;
-  });
-  assert.deepEqual(file.sent, []);
-  assert.deepEqual(file.held, []);
+  // A file given as an asset, as a file reference in a field no name marks, or as a link: none is staged or sent.
+  for (const code of [staged, 'return await media.run({model: "demo/edit", input: {frame: {file_id: "photo"}}})',
+    'return await media.run({model: "demo/edit", input: {frame: "https://example.com/cat.png"}})']) {
+    const file = named({ catalog: misses["holds no row for it"], schema: null });
+    await assert.rejects(file.claim(code), (error) => {
+      assert.equal(error.reason?.kind, "model_schema", error.message);
+      return true;
+    });
+    // Only the program's own media.upload reaches fal's storage; staging the run's input uploads nothing.
+    assert.deepEqual([file.sent, file.held, file.uploads.length], [[], [], code === staged ? 1 : 0], code);
+  }
 });
