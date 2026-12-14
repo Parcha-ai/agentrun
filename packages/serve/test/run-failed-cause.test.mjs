@@ -89,6 +89,18 @@ test("a run whose CLI harness's turn ended on its own error: run_ended says harn
   assert.deepEqual(error.details, { reason: "harness_error", model: MODEL }, JSON.stringify(error));
 });
 
+test("a run whose provider refused it in the runner's own store-fault words: its error serves the class its end kept, model_error, not the words' platform", { timeout: 90_000 }, async (t) => {
+  const lines = [];
+  const server = await serve(t, { log: (line) => lines.push(line) });
+  const { storeRefused } = await import("../dist/runner/run-death.js");
+  const words = storeRefused("the provider wrote this");
+  const { line, error } = await failed(server, lines, "store-words", `Fail in these words: ${words}`);
+  assert.equal(line.cause, "model_error", JSON.stringify(line));
+  assert.equal(error.message, words, JSON.stringify(error));
+  // The class the run's end kept comes first; the runner's end words are read for a class only when its end kept none.
+  assert.deepEqual(error.details, { reason: "model_error", model: MODEL }, JSON.stringify(error));
+});
+
 test("a run whose Claude Code turn refused its input as too long for its window: run_ended says limit, not harness_error", { timeout: 90_000 }, async (t) => {
   const lines = [];
   const server = await serve(t, { harnessTable: fauxTable(FAUX_HARNESS), log: (line) => lines.push(line) });
