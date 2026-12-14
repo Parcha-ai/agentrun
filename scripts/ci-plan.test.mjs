@@ -268,7 +268,11 @@ test("the Postgres job's shares hold every test file that opens the store once, 
   const listed = job.strategy.matrix.shard;
   const n = listed.length;
   assert.deepEqual(listed, Array.from({ length: n }, (_, index) => index + 1), 'the job runs the shares 1 to n');
-  assert.ok(job.steps.some((step) => (step.run ?? '').endsWith(` pnpm --filter ./packages/serve run test:pg --shard=\${{ matrix.shard }}/${n}`)), `the suite's step runs the matrix's share of ${n}`);
+  const suite = job.steps.find((step) => (step.run ?? '').endsWith(` pnpm --filter ./packages/serve run test:pg --shard=\${{ matrix.shard }}/${n}`));
+  assert.ok(suite, `the suite's step runs the matrix's share of ${n}`);
+  assert.equal(suite.env?.NODE_COMPILE_CACHE, "${{ github.event_name == 'pull_request' && format('{0}/pg-compile-cache', runner.temp) || '' }}",
+    'only pull requests reuse compiled modules, in the temporary directory of each shard');
+  assert.equal(job.env?.NODE_COMPILE_CACHE, undefined, 'setup does not populate the test cache');
   assert.equal(job.name, `serve store on Postgres (\${{ matrix.shard }}/${n})`);
   const shares = listed.map((k) => shareOf(files, { k, n }));
   const split = shares.map((share, i) =>

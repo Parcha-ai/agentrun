@@ -939,7 +939,14 @@ export function startRunner(options: RunnerOptions): Runner {
               }
               while (fence.state.reviving) await fence.state.reviving;
               if (fence.state.lost) throw new ClaimLost(`run ${runId}: this runner lost its claim; the commit is not written`);
-              return (await value.apply(target, sent)) as { stored?: number };
+              try {
+                return (await value.apply(target, sent)) as { stored?: number };
+              } catch (again) {
+                // Refused again under the claim the revive kept: its renewal was read after the lease it granted ran out,
+                // and another runner claimed the run meanwhile. This refusal proves the claim gone, as the first would have.
+                if (isFenced(again)) lost();
+                throw again;
+              }
             }
           }).then((result) => {
             // The store took the run's next step: a read's fault seen before it ended nothing.

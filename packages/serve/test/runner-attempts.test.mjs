@@ -14,7 +14,7 @@ import { runUsageOverStore } from "../dist/run-usage.js";
 import { viewOverStore } from "../dist/store-view.js";
 import { Fenced } from "../dist/store/store.js";
 import { leaseTicks, pauseAt } from "./runner-lease-ticks.mjs";
-import { queue, STEADY_LEASE, stores, until, within } from "./runner-support.mjs";
+import { fakeClock, queue, STEADY_LEASE, stores, until, within } from "./runner-support.mjs";
 import { PG_URL } from "./store-target.mjs";
 
 const ROOT = 1;
@@ -539,8 +539,9 @@ const deadlinesUnread = (store) => {
   return new Proxy(store, { get: (target, key) => (key === "runs" ? runs : bound(target, key)) });
 };
 
+// Only the first three claims should expire. A stall during the failed read must not cost runner-d its lease.
 test("a turn at its third lost runner whose learning deadlines cannot be read still ends failed: the claim is not given back to start a new turn", async (t) => {
-  const { server, loops, events } = await lostOneAfterAnother(t, ["runner-a", "runner-b", "runner-c", "runner-d"], {}, {}, deadlinesUnread);
+  const { server, loops, events } = await lostOneAfterAnother(t, ["runner-a", "runner-b", "runner-c", "runner-d"], {}, { clock: fakeClock() }, deadlinesUnread);
   const row = await failedRun(server);
   assert.equal(row.summary, lostTooOftenWords(3));
   assert.equal(loops.claims.length, 3, "runner-d started no loop");
@@ -572,7 +573,7 @@ const overdueCancelRefused = (store) => {
 };
 
 test("a turn at its third lost runner, past its learning deadline, whose cancel is not written still ends failed: the claim is not given back", async (t) => {
-  const { server, loops, events } = await lostOneAfterAnother(t, ["runner-a", "runner-b", "runner-c", "runner-d"], {}, {}, overdueCancelRefused);
+  const { server, loops, events } = await lostOneAfterAnother(t, ["runner-a", "runner-b", "runner-c", "runner-d"], {}, { clock: fakeClock() }, overdueCancelRefused);
   const row = await failedRun(server);
   assert.equal(row.summary, lostTooOftenWords(3));
   assert.equal(loops.claims.length, 3, "runner-d started no loop");

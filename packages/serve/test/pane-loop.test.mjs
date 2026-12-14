@@ -773,7 +773,8 @@ test("a pane's sandbox found lost is let go, so the session's next need makes a 
   const { server, sandbox, logged } = await paneRun(t);
   const said = () => logged.join("\n");
   assert.ok(await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${said()}`));
-  await until(() => sandbox.made.count === 1, `the session's sandbox made: ${said()}`);
+  await until(() => sandbox.made.started.length === 1, "the sandbox started its first process");
+  assert.equal(sandbox.made.count, 1);
   assert.equal(typeof sandbox.made.lost[0], "function", "the pane's claim is told of a loss");
   sandbox.made.lost[0]("the sandbox was lost");
   await until(() => sandbox.made.released === 1, `the lost sandbox let go: ${said()}`);
