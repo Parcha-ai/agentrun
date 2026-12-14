@@ -74,8 +74,9 @@ test("with only model keys: native search on claude-agent and codex, and auto's 
   assert.deepEqual(await resolves(api), { web_search: NATIVE, web_fetch: each("parallel") }, "native picked: each harness's own, Claude's among them; Parallel's key held for the fetch alone");
   assert.equal((await api("GET", "/capabilities")).body.features.tool_permissions, true);
 
-  // claude-agent and codex: each its own search, on the adapter it was opened with, and no web_search host tool.
-  for (const [harness, option, tools] of [["claude-agent", { webSearch: true, webSearchAllowance: 200_000 }, ["web_fetch", "write", "codemode"]], ["codex", { webSearch: "live" }, ["web_fetch", "write"]]]) {
+  // claude-agent and codex: each its own search, on the adapter it was opened with, and no web_search host tool. Both have
+  // codemode: Codex's (its code mode runs this model) takes Python alone beside its own exec.
+  for (const [harness, option, tools] of [["claude-agent", { webSearch: true, webSearchAllowance: 200_000 }, ["web_fetch", "write", "codemode"]], ["codex", { webSearch: "live" }, ["web_fetch", "write", "codemode"]]]) {
     const before = (await seen()).opened.length;
     const run = await research(api, `on-${harness}`, { harness, instructions: HARNESS_RESEARCH });
     const opened = (await seen()).opened.slice(before);
@@ -102,7 +103,7 @@ test("with only model keys: native search on claude-agent and codex, and auto's 
     const run = await research(api, `parallel-${harness}`, { harness, instructions: HARNESS_RESEARCH });
     const opened = (await seen()).opened.slice(before);
     assert.deepEqual(opened.filter((line) => line.harness), [{ harness, options: {} }], `${harness}: its own search off`);
-    assert.deepEqual(opened.filter((line) => line.tools).map((line) => line.tools), [["web_search", "web_fetch", "write", ...(harness === "codex" ? [] : ["codemode"])]], `${harness}: web_search a host tool`);
+    assert.deepEqual(opened.filter((line) => line.tools).map((line) => line.tools), [["web_search", "web_fetch", "write", "codemode"]], `${harness}: web_search a host tool`);
     assert.match(run.results.web_fetch, /"via":"parallel"/);
   }
   calls = await seen();

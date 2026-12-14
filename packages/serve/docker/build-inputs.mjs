@@ -11,7 +11,8 @@
 //   interpreter that line names (pnpm 12.22.0 links a bin of mode 0755, as a CI checkout holds it, and writes a shim
 //   for one of mode 0700; it links one that is not there, as a bin under dist/, built later). Nothing below the first
 //   line reaches what it lays, so an edit to a launcher there installs nothing again. A bin that does not open with
-//   `#!` is copied whole. The build stage copies packages/ over these, and the image takes none of them.
+//   `#!` is copied whole. The build stage copies packages/ over these, and the image takes none of them. With them, each
+//   patch file pnpm-workspace.yaml's `patchedDependencies` names: the install applies it to the package it patches.
 // <out>/console: apps/console's package.json, pnpm-lock.yaml and pnpm-workspace.yaml (the console has its own lockfile).
 // <out>/computer/package.json: the computer package's name and version alone. The daemon's and phoned's builds stamp the
 //   version and read nothing else of the manifest, so a change to its scripts or dependencies rebuilds neither.
@@ -69,6 +70,26 @@ function workspacePatterns(yaml) {
   return patterns;
 }
 
+/** The files a pnpm-workspace.yaml's top-level `patchedDependencies` names: the value of each `  'package@version': path`
+ *  line under it, to the next top-level key; none without the key. A line it cannot read stops it: an install without
+ *  that patch would lay the package unpatched, and the frozen lockfile's patch hash refuses that. */
+function patchFiles(yaml) {
+  const lines = yaml.split("\n");
+  const start = lines.findIndex((line) => /^patchedDependencies:\s*$/.test(line));
+  if (start < 0) return [];
+  const files = [];
+  for (const line of lines.slice(start + 1)) {
+    if (/^\s*(#.*)?$/.test(line)) continue;
+    if (/^\S/.test(line)) break;
+    const entry = /^\s+(['"]?)[^'"\s]+\1:\s+(['"]?)([\w.@+\/-]+)\2\s*(#.*)?$/.exec(line);
+    if (entry === null) fail(`pnpm-workspace.yaml's patchedDependencies holds a line this script does not read (${line.trim()}), so teach it the new form`);
+    const rel = normalize(entry[3]);
+    if (isAbsolute(rel) || rel.startsWith("..")) fail(`pnpm-workspace.yaml patches with ${entry[3]}, outside the checkout`);
+    files.push(rel);
+  }
+  return files;
+}
+
 /** The package folders one pattern names, relative to the checkout. */
 function packageDirs(pattern) {
   const folder = /^[\w.@-]+(?:\/[\w.@-]+)*$/;
@@ -84,6 +105,7 @@ function packageDirs(pattern) {
 }
 
 for (const rel of ["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml"]) copy("workspace", rel);
+for (const rel of patchFiles(readFileSync(join(checkout, "pnpm-workspace.yaml"), "utf8"))) copy("workspace", rel);
 for (const dir of workspacePatterns(readFileSync(join(checkout, "pnpm-workspace.yaml"), "utf8")).flatMap(packageDirs)) {
   copy("workspace", `${dir}/package.json`);
   const { bin, directories } = JSON.parse(readFileSync(join(checkout, dir, "package.json"), "utf8"));
