@@ -13,11 +13,11 @@ For a new or changed harness recipe ([how to write one](https://github.com/Parch
 
 ## Migration PRs
 
-For a new file in `packages/serve/src/store/postgres/migrations/`; other PRs can delete this section. The release
-before this one (its server and its runners) keeps running on the schema this file leaves, so rolling back the app
-needs no database restore.
+For a new Postgres migration, follow the [migration policy](../docs/postgres-migrations.md). Other PRs can delete this section.
 
-- [ ] Works with the previous release: its server and runners read and write the schema this file leaves
+- [ ] Servers and runners from the previous published release and the build being replaced can read and write the upgraded store
+- [ ] The serve changelog fragment lists each numbered SQL file and its expand or contract step
+- [ ] For a contract, the reviewer checked the last use of each retired object against both rollback targets
 - [ ] No drop, rename, column type change, NOT NULL without a default, or rewrite of existing data
 - [ ] No `-- runners: breaking` header
 - [ ] Each new CHECK or foreign key on an existing table is named, added `NOT VALID` and registered in `VALIDATED_AT_OPEN`
