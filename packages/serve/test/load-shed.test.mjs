@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { client, serve } from "./support.mjs";
 
-const { BUSY_RETRY_MS, COOL_MAX_MS, COOL_MS, DEFAULT_SHED, LoadShed, shedSettingsOf } = await import("../dist/load-shed.js");
+const { BUSY_RETRY_MS, COOL_MAX_MS, COOL_MS, DEFAULT_SHED, LoadShed, REFUSAL_LINE_EVERY_MS, REFUSAL_LINES_AT_MOST, shedRefusalLog, shedSettingsOf } = await import("../dist/load-shed.js");
 const { LoopWatch } = await import("../dist/liveness.js");
 const { openStore } = await import("../dist/store/open.js");
 const { serverGaugeLine } = await import("../dist/server-gauge.js");
@@ -60,6 +60,82 @@ test("a stream or a long poll is never in flight: only the loop's lag refuses it
   assert.equal(shed.inFlight(), 0);
   lag = 600;
   assert.equal(shed.admit(caller("a"), false).refused, "loop_behind");
+});
+
+test("a refused read is told with its lane's source, its bound and reads in flight, and the server's", () => {
+  const lanes = [
+    [{ kind: "caller", key: "workspace team:acme", source: "workspace" }, 2],
+    [{ kind: "caller", key: "person tok-1 user:alice", source: "person" }, 2],
+    [{ kind: "caller", key: "key k-1", source: "key" }, 2],
+    [{ kind: "host", key: "tok-1", source: "host" }, 3],
+    [{ kind: "host", key: "session", source: "session" }, 3],
+    [{ kind: "sweep", key: "tok-1", source: "sweep" }, 1],
+  ];
+  for (const [lane, cap] of lanes) {
+    const told = [];
+    const shed = new LoadShed({ ...SETTINGS, reads: 100 }, () => loopAt(0), { onRefuse: (refusal) => told.push(refusal) });
+    for (let i = 0; i < cap; i++) assert.ok("release" in shed.admit(lane));
+    assert.deepEqual(shed.admit(lane), { refused: "caller_busy", retryAfterMs: BUSY_RETRY_MS }, "the verdict is as before");
+    const server = lane.kind === "sweep" ? 0 : cap;
+    assert.deepEqual(told, [{ reason: "caller_busy", lane, laneCap: cap, laneInFlight: cap, reads: server, readsCap: 100 }], lane.source);
+  }
+  const told = [];
+  const full = new LoadShed({ ...SETTINGS, reads: 1 }, () => loopAt(0), { onRefuse: (refusal) => told.push(refusal) });
+  full.admit(caller("workspace a"));
+  full.admit(caller("workspace b"));
+  assert.deepEqual(told, [{ reason: "server_busy", lane: caller("workspace b"), laneCap: 2, laneInFlight: 0, reads: 1, readsCap: 1 }]);
+});
+
+test("the refusal line names the lane's source and a salted digest of it, never its key, at most once per lane every few seconds", () => {
+  let now = 0;
+  const log = shedRefusalLog({ now: () => now, salt: Buffer.from("salt") });
+  const refusal = (key, source = "workspace") => ({ reason: "caller_busy", lane: { kind: "caller", key, source }, laneCap: 4, laneInFlight: 4, reads: 9, readsCap: 64 });
+  const [first, ...more] = log(refusal("workspace team:acme"));
+  assert.deepEqual(more, []);
+  assert.match(first, /event=read_shed reason=caller_busy lane=workspace lane_id=[0-9a-f]{8} lane_cap=4 lane_in_flight=4 reads_in_flight=9 reads_cap=64 refused=1 level=warn$/);
+  assert.doesNotMatch(first, /acme/);
+  const id = first.match(/lane_id=([0-9a-f]{8})/)[1];
+  assert.deepEqual(log(refusal("workspace team:acme")), [], "once per lane in a while");
+  assert.deepEqual(log(refusal("workspace team:acme")), []);
+  const [other] = log(refusal("workspace team:other"));
+  assert.notEqual(other.match(/lane_id=([0-9a-f]{8})/)[1], id, "another lane is told at once, by another digest");
+  now += REFUSAL_LINE_EVERY_MS;
+  const [again] = log(refusal("workspace team:acme"));
+  assert.match(again, new RegExp(`lane_id=${id} .*refused=3 `), "the same digest, with the refusals since its last line");
+  const [otherSalt] = shedRefusalLog({ now: () => now, salt: Buffer.from("another") })(refusal("workspace team:acme"));
+  assert.notEqual(otherSalt.match(/lane_id=([0-9a-f]{8})/)[1], id, "a digest is salted per server: it never names a workspace across restarts");
+});
+
+test("many lanes refused at once are told in at most so many lines a window, and the next window says how many were held back", () => {
+  let now = 0;
+  const log = shedRefusalLog({ now: () => now });
+  const refusal = (n) => ({ reason: "caller_busy", lane: { kind: "caller", key: `workspace w${n}`, source: "workspace" }, laneCap: 4, laneInFlight: 4, reads: 64, readsCap: 64 });
+  const first = Array.from({ length: REFUSAL_LINES_AT_MOST + 10 }, (_, n) => log(refusal(n))).flat();
+  assert.equal(first.length, REFUSAL_LINES_AT_MOST);
+  assert.deepEqual(log(refusal(0)), [], "a lane told this window waits its turn");
+  now += REFUSAL_LINE_EVERY_MS;
+  const [held, line, ...rest] = log(refusal(REFUSAL_LINES_AT_MOST));
+  assert.match(held, /event=read_shed_suppressed suppressed=10 level=warn$/);
+  assert.match(line, /event=read_shed .*refused=2 /, "a lane held back says its refusals since, the held one included");
+  assert.deepEqual(rest, []);
+  assert.equal(log(refusal(REFUSAL_LINES_AT_MOST + 1)).length, 1, "said once");
+});
+
+test("lanes the global bound holds back never push out a lane told moments ago: it keeps its quiet spell and its count", () => {
+  let now = 0;
+  const log = shedRefusalLog({ now: () => now });
+  const refusal = (key) => ({ reason: "caller_busy", lane: { kind: "caller", key, source: "person" }, laneCap: 4, laneInFlight: 4, reads: 64, readsCap: 64 });
+  for (let n = 0; n < REFUSAL_LINES_AT_MOST - 1; n++) log(refusal(`person t p${n}`));
+  now = 4_900;
+  assert.equal(log(refusal("person t told")).length, 1, "told: the window's last line");
+  assert.deepEqual(log(refusal("person t told")), [], "counted, not told");
+  for (let n = 0; n < 1_100; n++) assert.deepEqual(log(refusal(`person t held${n}`)), [], "held back by the global bound");
+  now = 5_000;
+  const told = log(refusal("person t told"));
+  assert.deepEqual(told, [], "still within its own quiet spell");
+  now = 4_900 + REFUSAL_LINE_EVERY_MS;
+  const [line] = log(refusal("person t told")).filter((l) => l.includes("event=read_shed "));
+  assert.match(line, /refused=3 /, "its count since its last line, none lost");
 });
 
 test("while the loop is behind every read but the sweep's is refused; a lag that comes back soon after reads were let in keeps them out longer each time", () => {
@@ -213,7 +289,7 @@ test("the gauge line says the reads in flight and those refused, by why, as numb
 });
 
 /** A server whose store holds a read of run `run-held` until `release()`, on a loop watch the test ticks. */
-async function heldServer(t, shed) {
+async function heldServer(t, shed, more = {}) {
   let open;
   let gate = new Promise((resolve) => (open = resolve));
   const held = async (options) => {
@@ -228,7 +304,7 @@ async function heldServer(t, shed) {
   };
   let now = 0;
   const loopWatch = new LoopWatch({ now: () => now, tickMs: 250, windowMs: 5_000 });
-  const server = await serve(t, { runner: false, openStore: held, loopWatch, shed });
+  const server = await serve(t, { runner: false, openStore: held, loopWatch, shed, ...more });
   return {
     server,
     hold: (ms) => ((now += 250 + ms), loopWatch.tick()),
@@ -259,6 +335,42 @@ test("a read past its person's bound is 503 unavailable with Retry-After, nothin
   assert.equal((await first).status, 404);
   assert.equal((await as("user:alice")("GET", "/runs/run-other")).status, 404, "its place freed once the first was answered");
   assert.equal((await client(server.baseUrl, server.token)("GET", "/health")).status, 200);
+});
+
+test("a refused read's log line says its lane was a person's, with its bound, and neither the line nor the answer names the person or the token", { timeout: 60_000 }, async (t) => {
+  const lines = [];
+  const { server, as, release } = await heldServer(t, { ...DEFAULT_SHED, callerReads: 1 }, { log: (line) => lines.push(line) });
+  const first = as("user:alice")("GET", "/runs/run-held");
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  const refused = await as("user:alice")("GET", "/runs/run-other");
+  const body = await refused.text();
+  assert.equal(refused.status, 503);
+  release();
+  await first;
+  const shedLines = lines.filter((line) => line.includes("event=read_shed"));
+  assert.equal(shedLines.length, 1);
+  assert.match(shedLines[0], /reason=caller_busy lane=person lane_id=[0-9a-f]{8} lane_cap=1 lane_in_flight=1 /);
+  for (const said of [shedLines[0], body]) {
+    assert.doesNotMatch(said, /alice/);
+    assert.ok(!said.includes(server.token), "no token");
+  }
+});
+
+test("a read sent with a server token for no one is refused in the host lane at its own bound, and logged as the host's", { timeout: 60_000 }, async (t) => {
+  const lines = [];
+  const { server, as, release } = await heldServer(t, { ...DEFAULT_SHED }, { log: (line) => lines.push(line) });
+  const held = Array.from({ length: DEFAULT_SHED.hostReads }, () => as()("GET", "/runs/run-held"));
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const refused = await as()("GET", "/runs/run-other");
+  assert.equal(refused.status, 503);
+  assert.equal((await refused.json()).error.details.reason, "caller_busy");
+  release();
+  await Promise.all(held);
+  const shedLines = lines.filter((line) => line.includes("event=read_shed"));
+  assert.equal(shedLines.length, 1);
+  assert.equal(DEFAULT_SHED.hostReads, 32);
+  assert.match(shedLines[0], /reason=caller_busy lane=host lane_id=[0-9a-f]{8} lane_cap=32 lane_in_flight=32 /);
+  assert.ok(!shedLines[0].includes(server.token), "no token");
 });
 
 test("only the timeline's stream or long poll goes uncounted: another read that names a wait or a stream is counted as any read", { timeout: 60_000 }, async (t) => {

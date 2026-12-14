@@ -975,6 +975,17 @@ reads as its default; each is read at start. The `server_gauge` line, every minu
 reads were refused that minute for each reason (`shed_loop_behind`, `shed_server_busy`, `shed_caller_busy`), beside the
 loop's `loop_p99_ms`.
 
+Each refused read is also logged, as a `read_shed` warn line naming whose lane it was: `reason`, the lane's source
+(`lane`), `lane_id`, the lane's bound and reads in flight (`lane_cap`, `lane_in_flight`) and the server's
+(`reads_in_flight`, `reads_cap`). `lane` is `workspace`, `person` or `key` for a caller's lane
+(`AGENTRUN_SHED_CALLER_READS` each); `host` for the host lane, the reads a server token sends for no one, with no
+`AgentRun-Workspace` or `AgentRun-Caller` (`AGENTRUN_SHED_HOST_READS`); `session` for the console's session (its own lane,
+`AGENTRUN_SHED_HOST_READS` too); or `sweep`. So a `caller_busy` refusal says whether a caller's lane or the host lane filled.
+`lane_id` is 8 hex of an HMAC of the lane under a salt drawn at each start: one lane's lines share it, no line names a
+workspace, person, key or token, and after a restart the same lane has another. A lane gets at most one line every 5 s,
+and the server at most 50 lines in those 5 s whatever the lanes; `refused` counts a lane's refusals since its last line,
+this one included, and a `read_shed_suppressed` line says how many lines a window held back.
+
 Every read of a run (a request, the run lister, a webhook's follower) serves its words with held values cut out, and
 the server keeps what it cut so each text is cut once, not on every read. `AGENTRUN_CUT_CACHE_MB` (default 128, read at
 start) bounds what it keeps, in MiB: past it the runs read longest ago are cut again when next read. It is bounded by
