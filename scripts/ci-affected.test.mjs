@@ -167,5 +167,5 @@ test('the affected pool keeps only the picked units, shared out by time; another
   const shards = testShards(root, { affected });
   assert.deepEqual(ids(shards, 'any'), ['file:packages/a/test/one.test.mjs']);
   assert.deepEqual(ids(shards, 'fixed'), ['file:packages/b/test/b.test.mjs'], 'a pool not marked affected runs every test of its own');
-  assert.deepEqual(Object.fromEntries(Object.entries(shards).map(([name, shard]) => [name, [shard.affected, shard.units.length]])), { 'fixed-1': [false, 1], 'any-1': [true, 1], 'any-2': [true, 0] });
+  assert.deepEqual(Object.fromEntries(Object.entries(shards).map(([name, shard]) => [name, [shard.affected, shard.units.length]])), { 'fixed-1': [false, 1], 'any-1': [true, 1] });
 });

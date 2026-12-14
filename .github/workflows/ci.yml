@@ -118,14 +118,16 @@ jobs:
     # and the import scanner's rebuild. build, the checks, packages and source shards, the lean shards and the lean job
     # still run. A skipped job never counts as passing by itself: verify classifies the same diff again in its own job
     # before it accounts for one. The diff is a pull request's merge commit's from its first parent, or a merge-queue
-    # group's from its base. Reading every file takes the yaml package (the lockfile), so the
-    # install runs only when every changed path is one a release changes.
+    # group's from its base. Pull requests need TypeScript for the affected test selection. In the queue
+    # only a possible release needs an install, for the lockfile's YAML reader.
     name: plan
     # The build job's runner, which starts sooner and keeps pnpm's store between runs.
     runs-on: *own-runner
     timeout-minutes: 10
     outputs:
       release_only: ${{ steps.classify.outputs.release_only == 'true' && 'true' || 'false' }}
+      test_shards: ${{ steps.matrix.outputs.test_shards }}
+      any_plan: ${{ steps.matrix.outputs.any_plan }}
       test_exclude: ${{ steps.classify.outputs.test_exclude || '[]' }}
     steps:
       - uses: actions/checkout@v4
@@ -155,13 +157,13 @@ jobs:
           BASE: ${{ steps.base.outputs.sha }}
         run: node scripts/release-only.mjs --base "$BASE" --paths
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-        if: steps.paths.outputs.candidate == 'true'
+        if: github.event_name == 'pull_request' || steps.paths.outputs.candidate == 'true'
       - uses: actions/setup-node@v4
-        if: steps.paths.outputs.candidate == 'true'
+        if: github.event_name == 'pull_request' || steps.paths.outputs.candidate == 'true'
         with:
           node-version: '24.22.3'
           cache: pnpm
-      - if: steps.paths.outputs.candidate == 'true'
+      - if: github.event_name == 'pull_request' || steps.paths.outputs.candidate == 'true'
         run: pnpm install --frozen-lockfile --ignore-scripts
       - name: Is the change release-only, file by file?
         if: steps.paths.outputs.candidate == 'true'
@@ -169,6 +171,12 @@ jobs:
         env:
           BASE: ${{ steps.base.outputs.sha }}
         run: node scripts/release-only.mjs --base "$BASE"
+      - name: Size the test matrix from the affected tests
+        id: matrix
+        env:
+          # Release-only exclusions apply to the full matrix. The queue always plans every test.
+          CI_AFFECTED_BASE: ${{ github.event_name == 'pull_request' && steps.classify.outputs.release_only != 'true' && 'HEAD^1' || '' }}
+        run: node scripts/ci-shard.mjs --matrix
 
   changes:
     # Which side jobs a pull request reaches (scripts/ci-changes.mjs): each job below that names one of these outputs in its
@@ -215,8 +223,7 @@ jobs:
     # consumers, which took 2 and 2.5 min one after the other in `checks`. The rest are test shards
     # (scripts/ci-shard.mjs): each suite's files assigned by time to the shards of its pool (scripts/ci-shards.json), and
     # every shard job fails unless the shards cover every test file once, so a new package or test file is tested without
-    # an edit here. A shard's name is its pool and number; the pools' counts there and the lists here and in test-lean must
-    # agree (scripts/ci-plan.test.mjs). The lean pool's shards run in test-lean, on these same steps, so the lean job waits
+    # an edit here. The plan job names the shards. The lean pool runs in test-lean on these same steps, so lean waits
     # for them alone. On a pull request the any pool's shards run only the tests its changes reach
     # (scripts/ci-affected.mjs), or every test when it changes a shared root such as scripts/ or this file; the merge queue
     # runs every test, so a test that selection misses fails there.
@@ -236,7 +243,7 @@ jobs:
         # One Node: the supported floor (engines, .nvmrc) is the current pin, 24.22.3, the November 2026 security
         # release. An older 24 is not supported, so no leg tests one.
         node: ['24.22.3']
-        shard: [checks, packages, source, any-1, any-2, any-3, any-4, any-5, any-6, any-7, any-8, any-9, any-10, any-11, any-12, any-13, any-14, any-15, any-16, any-17, any-18, any-19, any-20]
+        shard: ${{ fromJSON(needs.plan.outputs.test_shards) }}
     steps: &test-steps
       - uses: actions/checkout@v4
         with:
@@ -346,8 +353,10 @@ jobs:
       - if: matrix.shard != 'checks' && matrix.shard != 'packages' && matrix.shard != 'source'
         run: |
           if [ -n "$LEAN_SWEEP_DIR" ]; then export NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }--import=$GITHUB_WORKSPACE/spec/lean/sweep/capture-register.mjs"; fi
-          node scripts/ci-shard.mjs ${{ matrix.shard }}
+          node scripts/ci-shard.mjs "$SHARD"
         env:
+          SHARD: ${{ matrix.shard }}
+          CI_ANY_PLAN: ${{ needs.plan.outputs.any_plan }}
           # The Claude Agent adapter's real-CLI test runs on the pinned CLI (the SDK's platform package, a dev dependency):
           # here a missing or different one fails, not skips.
           AGENTRUN_CLAUDE_AGENT_REQUIRE_BINARY: '1'

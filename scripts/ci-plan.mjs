@@ -248,9 +248,21 @@ export function pools(suites, config) {
   return Object.fromEntries(entries.map(([pool, { shards, suites: names }]) => [pool, { shards, suites: suites.filter((suite) => (names ? names.includes(suite.name) : !named.has(suite.name))) }]));
 }
 
+// Aim for a minute of tests per worker. A change within one package uses at most four workers, even when
+// imports reach other packages. A broader change can use the full pool. Keep one worker for an empty selection.
+function affectedCount(units, affected, limit) {
+  const packages = new Set();
+  for (const { path } of affected.paths ?? []) {
+    const pkg = /^packages\/([^/]+)\//.exec(path);
+    if (pkg) packages.add(pkg[1]);
+  }
+  const target = Math.ceil(modelSeconds(units) / 60);
+  return Math.min(packages.size === 1 ? Math.min(4, limit) : limit, Math.max(1, target));
+}
+
 /**
  * The test shards: `{ '<pool>-<k>': { pool, suites, units, seconds, affected } }`, every pool planned, the cover checked.
- * With `affected` (scripts/ci-affected.mjs: `{ files, suites }`, the test files a pull request reaches and the suites they
+ * With `affected` (scripts/ci-affected.mjs: `{ files, suites, paths }`, the test files a pull request reaches and the suites they
  * are in), a pool ci-shards.json marks `"affected": true` keeps only those units (a whole suite when it has a picked file)
  * before it is planned, so its shards share them by time; every other pool keeps all of its own.
  */
@@ -273,11 +285,18 @@ export function testShards(root, { config, timings, affected } = {}) {
   for (const [pool, { shards: n, suites }] of Object.entries(byPool)) {
     const only = Boolean(affected && config.pools[pool].affected);
     const units = unitsOf(suites, timings).filter((unit) => !only || (unit.kind === 'whole' ? affected.suites.has(unit.suite) : affected.files.has(unit.path)));
-    const planned = plan(units, n);
+    const assigned = plan(units, only ? affectedCount(units, affected, n) : n);
+    // Files that run concurrently can fit beside a long file without lengthening its shard.
+    const planned = only && units.length ? assigned.filter((shard) => shard.units.length) : assigned;
     checkCover(units, planned);
     planned.forEach((shard, index) => { shards[`${pool}-${index + 1}`] = { pool, suites, affected: only, ...shard }; });
   }
   return shards;
+}
+
+/** The test job's matrix before release-only exclusions. The lean pool runs in test-lean. */
+export function testMatrix(shards) {
+  return ['checks', 'packages', 'source', ...Object.keys(shards).filter((name) => shards[name].pool !== 'lean')];
 }
 
 /** The commands that run `units` of `suites`: one per suite, its files together, in suite order; type-checks first. */
