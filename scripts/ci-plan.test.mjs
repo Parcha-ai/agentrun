@@ -308,8 +308,7 @@ test('the affected matrix covers the selected files and whole suites once, leavi
   const timings = { files: Object.fromEntries(paths.map((path) => [path, 30])), parallelism: {}, walls: { b: 10 } };
   const matrix = (count, whole = false) => {
     const picked = paths.slice(0, count + 1);
-    const namesChanged = whole ? ['a', 'b'] : ['a'];
-    const affected = { files: new Set(picked), suites: new Set(namesChanged), paths: namesChanged.map((pkg) => ({ path: `packages/${pkg}/package.json` })) };
+    const affected = { files: new Set(picked), suites: new Set(whole ? ['a', 'b'] : ['a']) };
     const shards = testShards(root, { timings, affected });
     const names = testMatrix(shards).slice(3);
     assert.deepEqual(names.flatMap((name) => ids(shards[name])).sort(), [...picked.slice(1).map((path) => `file:${path}`), ...(whole ? ['suite:b'] : [])].sort());
@@ -318,9 +317,12 @@ test('the affected matrix covers the selected files and whole suites once, leavi
   };
   assert.equal(matrix(0), 1, 'one no-op shard when only lean has work');
   assert.equal(matrix(1), 1);
+  assert.equal(matrix(2), 1, 'a few seconds over a minute still round to one worker');
   assert.equal(matrix(3), 2);
   assert.equal(matrix(5), 3);
-  assert.equal(matrix(49), 4, 'one changed package');
+  assert.equal(matrix(7), 4);
+  assert.equal(matrix(15), 8, 'more work in the same package can use more workers');
+  assert.equal(matrix(49), 20, 'one package can fill the pool');
   assert.equal(matrix(49, true), 20, 'the configured maximum for a broad selection');
   timings.files[paths[1]] = 200;
   assert.equal(matrix(1), 1, 'one slow file still needs only one worker');

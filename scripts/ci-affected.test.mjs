@@ -9,7 +9,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { affectedSince, affectedTests } from './ci-affected.mjs';
-import { testShards } from './ci-plan.mjs';
+import { plan, readConfig, testShards } from './ci-plan.mjs';
 import * as testAffected from './test-affected.mjs';
 
 // Two split suites (@fx/a, @fx/b), a whole one (@fx/w, its runner listing its files with --list), the root's test:release
@@ -168,4 +168,26 @@ test('the affected pool keeps only the picked units, shared out by time; another
   assert.deepEqual(ids(shards, 'any'), ['file:packages/a/test/one.test.mjs']);
   assert.deepEqual(ids(shards, 'fixed'), ['file:packages/b/test/b.test.mjs'], 'a pool not marked affected runs every test of its own');
   assert.deepEqual(Object.fromEntries(Object.entries(shards).map(([name, shard]) => [name, [shard.affected, shard.units.length]])), { 'fixed-1': [false, 1], 'any-1': [true, 1] });
+});
+
+test('a package manifest and a widely imported source file both keep the full pool when their selections are heavy', (t) => {
+  const root = fixture(t);
+  const { config, timings } = readConfig(root);
+  config.pools.any.shards = 20;
+  for (let i = 0; i < 60; i++) {
+    const path = `packages/a/test/importer-${i}.test.mjs`;
+    writeFileSync(join(root, path), "import { one } from '../dist/index.js';\n");
+    timings.files[path] = 50;
+  }
+  const any = (shards) => Object.values(shards).filter((shard) => shard.pool === 'any');
+  const all = any(testShards(root, { config, timings })).flatMap((shard) => shard.units);
+  const assignments = (shards) => shards.map(({ units, seconds }) => [seconds, units.map((unit) => unit.id)]);
+  for (const path of ['packages/a/package.json', 'packages/a/src/one.ts']) {
+    const affected = run(root, [path]);
+    const picked = all.filter((unit) => affected.files.has(unit.path));
+    assert.equal(picked.length, path.endsWith('package.json') ? 62 : 61, path);
+    const actual = any(testShards(root, { config, timings, affected }));
+    assert.equal(actual.length, 20, path);
+    assert.deepEqual(assignments(actual), assignments(plan(picked, 20)), path);
+  }
 });

@@ -248,21 +248,15 @@ export function pools(suites, config) {
   return Object.fromEntries(entries.map(([pool, { shards, suites: names }]) => [pool, { shards, suites: suites.filter((suite) => (names ? names.includes(suite.name) : !named.has(suite.name))) }]));
 }
 
-// Aim for a minute of tests per worker. A change within one package uses at most four workers, even when
-// imports reach other packages. A broader change can use the full pool. Keep one worker for an empty selection.
-function affectedCount(units, affected, limit) {
-  const packages = new Set();
-  for (const { path } of affected.paths ?? []) {
-    const pkg = /^packages\/([^/]+)\//.exec(path);
-    if (pkg) packages.add(pkg[1]);
-  }
-  const target = Math.ceil(modelSeconds(units) / 60);
-  return Math.min(packages.size === 1 ? Math.min(4, limit) : limit, Math.max(1, target));
+// Round the selected work to the nearest minute, targeting a minute per worker. Even one changed file can
+// reach enough tests to fill the pool. Keep one worker for an empty selection.
+function affectedCount(units, limit) {
+  return Math.min(limit, Math.max(1, Math.round(modelSeconds(units) / 60)));
 }
 
 /**
  * The test shards: `{ '<pool>-<k>': { pool, suites, units, seconds, affected } }`, every pool planned, the cover checked.
- * With `affected` (scripts/ci-affected.mjs: `{ files, suites, paths }`, the test files a pull request reaches and the suites they
+ * With `affected` (scripts/ci-affected.mjs: `{ files, suites }`, the test files a pull request reaches and the suites they
  * are in), a pool ci-shards.json marks `"affected": true` keeps only those units (a whole suite when it has a picked file)
  * before it is planned, so its shards share them by time; every other pool keeps all of its own.
  */
@@ -285,7 +279,7 @@ export function testShards(root, { config, timings, affected } = {}) {
   for (const [pool, { shards: n, suites }] of Object.entries(byPool)) {
     const only = Boolean(affected && config.pools[pool].affected);
     const units = unitsOf(suites, timings).filter((unit) => !only || (unit.kind === 'whole' ? affected.suites.has(unit.suite) : affected.files.has(unit.path)));
-    const assigned = plan(units, only ? affectedCount(units, affected, n) : n);
+    const assigned = plan(units, only ? affectedCount(units, n) : n);
     // Files that run concurrently can fit beside a long file without lengthening its shard.
     const planned = only && units.length ? assigned.filter((shard) => shard.units.length) : assigned;
     checkCover(units, planned);
