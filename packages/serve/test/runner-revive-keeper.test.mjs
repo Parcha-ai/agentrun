@@ -53,7 +53,7 @@ async function claimed(t, { keeper, before = async () => {}, after = async () =>
       const sent = renews.length;
       await before(options, sent);
       const answer = await base.renewMany(claims, options);
-      await after(options, sent);
+      await after(options, answer[0]);
       return answer;
     },
   };
@@ -110,12 +110,16 @@ test("a late deadline's renew the store granted before the loop was held again, 
     keeper: testKeeper(() => true),
     // The deadline is reckoned from each renew's send time, as on Postgres.
     leaseClock: false,
-    after: async (options, sent) => {
-      if (options?.revive && sent === 1) await held.pass();
+    after: async (options, result) => {
+      if (!options?.revive) return;
+      // A waiting commit can hold the row when the next revive asks. Let the runner arm its busy
+      // backoff before advancing that timer. Only a granted renewal can enter the hold.
+      if (result.kind === "busy") setImmediate(() => clock.advance(250));
+      if (result.kind === "renewed") await held.pass();
     },
   });
   late();
-  await held.entered;
+  await within(held.entered, "the store granted the first revival", WAIT_MS);
   const granted = (await opened.server.runs.get("run-1")).claimedUntil;
   assert.equal(granted, clock.now() + LEASE_MS, "the store granted the renewal before the hold");
   const committed = record.commits.length;
