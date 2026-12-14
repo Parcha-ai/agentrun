@@ -6,7 +6,8 @@
 //   lease ran out (`lost_runner`, that runner): the run's earlier runner died or lost its claim.
 // - `runner_hand_back runner run epoch cause`, one per run the runner gave back still running (runner.ts HandBackCause:
 //   drain, interrupted, end_retry, give_back), and `cause=claim_lost` with `why` (fenced, not_renewed) for a claim it lost,
-//   with `late_ms` for not_renewed: how late its loss deadline fired (a held event loop fires it late).
+//   with `late_ms` for not_renewed: how late its loss deadline fired (a held event loop fires it late), and `revive`
+//   (window, threw, fenced) when the renew after that late deadline gave up (runner.ts revive).
 // - `runner_claim_revived runner run epoch late_ms`, one per claim whose loss deadline fired late and that the one renew
 //   after it kept (runner.ts revive).
 // - `runner_drained runner ms held left`, once per close that held a run: how long the drain took, how many runs it began
@@ -52,7 +53,7 @@ export function metricLine(runner: string, event: RunnerEvent): string | undefin
     case "handed-back":
       return logLine("runner_hand_back", { runner, run: event.runId, epoch: event.epoch, cause: event.cause });
     case "claim-lost":
-      return logLine("runner_hand_back", { runner, run: event.runId, epoch: event.epoch, cause: "claim_lost", why: event.why === "not-renewed" ? "not_renewed" : event.why, ...(event.lateMs === undefined ? {} : { late_ms: Math.round(event.lateMs) }) });
+      return logLine("runner_hand_back", { runner, run: event.runId, epoch: event.epoch, cause: "claim_lost", why: event.why === "not-renewed" ? "not_renewed" : event.why, ...(event.lateMs === undefined ? {} : { late_ms: Math.round(event.lateMs) }), ...(event.revive === undefined ? {} : { revive: event.revive }) });
     case "claim-revived":
       return logLine("runner_claim_revived", { runner, run: event.runId, epoch: event.epoch, late_ms: Math.round(event.lateMs) });
     case "drained":

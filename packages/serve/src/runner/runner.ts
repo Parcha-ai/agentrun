@@ -403,8 +403,9 @@ export type RunnerEvent =
   /** `cause` on a failed run's: the failure's class (failure-cause.ts). Never the run's words: the runner's cut is not
    *  the run's own (run-cut.ts), which its error is served under. */
   | { type: "ended"; runId: string; agent: string; status: RunState | "cancelled"; costUsd: number | null; costAtMostUsd?: number; cause?: FailureCause; hosted?: OutcomeFields; modelPhase?: ModelPhase; failureCode?: string }
-  /** `lateMs`: for a claim lost to its deadline (not-renewed), how late that deadline fired, in ms (0 on time). */
-  | { type: "claim-lost"; runId: string; epoch: number; why: "fenced" | "not-renewed"; lateMs?: number }
+  /** `lateMs`: for a claim lost to its deadline (not-renewed), how late that deadline fired, in ms (0 on time). `revive`:
+   *  for one whose late deadline's renew gave up (revive), why: its window ran out, its renew threw, or it was fenced. */
+  | { type: "claim-lost"; runId: string; epoch: number; why: "fenced" | "not-renewed"; lateMs?: number; revive?: ReviveGaveUp }
   /** A claim whose loss deadline fired `lateMs` late (this process was held), kept by the one renew that followed. */
   | { type: "claim-revived"; runId: string; epoch: number; lateMs: number }
   | { type: "released"; runId: string; epoch: number; end: LoopEnd["state"] }
@@ -452,6 +453,10 @@ export type RunnerEvent =
  *  Unanswered claim that had landed, or one made as the runner closed). A lost claim is no hand-back: it is said as
  *  `claim-lost`, and the store moves the run without the runner. */
 export type HandBackCause = "drain" | "interrupted" | "end_retry" | "give_back";
+
+/** Why the renew after a late loss deadline (runner.ts revive) gave the claim up: `window`, no renewal came within its
+ *  window; `threw`, its renew failed; `fenced`, the store refused it (another runner's claim, or the run moved on). */
+export type ReviveGaveUp = "window" | "threw" | "fenced";
 
 export interface Runner {
   readonly name: string;
@@ -998,45 +1003,66 @@ export function startRunner(options: RunnerOptions): Runner {
     void revive(held, lateMs);
   };
 
-  /** Another runner's claim in the gap wins because the revive fence requires this claim's epoch and runner.
-   *  For a lease on the database clock, the runner arms the deadline from the send time of the renew that landed.
-   *  Commits wait for a confirmed renewal. Busy retries within the same window. A refused, failed or expired revival
+  /** Another runner's claim in the gap wins because the revive fence requires this claim's epoch and runner: a fenced
+   *  answer loses the claim at once. For a lease on the database clock, the runner arms the deadline from the send time
+   *  of the renew that landed. Commits wait for a confirmed renewal. Busy retries within the same window. A renewal the
+   *  store granted stands however late this loop reads it: the revive fence already proved no one took the run.
+   *
+   *  A window that ran out, or a renew that failed, loses the claim, unless the keeper renewed it within the window
+   *  (renew-keeper.ts). Then the store's lease did not run out; this loop's own timers did, while it was held again
+   *  (a renew still waiting on the loop when the hold began runs past its store bound, and a window timer fires before a
+   *  held loop reads the answer that came meanwhile). The revive goes on in a new window, its renew still out waited
+   *  for, never sent twice at once. The keeper covers a held loop only up to KEEPER_MAX_HOLD_MS, so a longer hold still
    *  loses the claim. */
   const revive = async (held: Held, lateMs: number) => {
     let answered!: () => void;
     const pending = new Promise<void>((resolve) => (answered = resolve));
     advance(held.fence, { type: "revive", pending });
     const windowMs = leaseMs - stopMarginMs;
-    const reviveBy = clock.now() + windowMs;
     const inactive = () => held.fence.state.lost || held.fence.state.ending || shutdown.killed;
-    const renew = async () => {
+    const renew = async (reviveBy: number): Promise<{ claim: Claim; sentAt: number } | "fenced" | undefined> => {
       while (!inactive()) {
         const sentAt = clock.now();
         const deadlineMs = reviveBy - sentAt;
         if (deadlineMs <= 0) return;
         const [result] = await store.renewMany([held.claim], { leaseMs, revive: true, deadlineMs });
-        if (inactive() || clock.now() >= reviveBy || result === undefined) return;
+        if (inactive() || result === undefined) return;
         switch (result.kind) {
           case "renewed": return { claim: result, sentAt };
-          case "fenced": return;
+          case "fenced": return "fenced";
           case "busy":
+            if (clock.now() >= reviveBy) return;
             await new Promise<void>((resolve) => clock.setTimeout(resolve, Math.min(250, reviveBy - clock.now())));
             break;
           default: throw new TypeError(`Unknown lease renewal result ${result satisfies never}`);
         }
       }
     };
-    let bound: unknown;
-    let renewed: Awaited<ReturnType<typeof renew>>;
-    try {
-      renewed = await Promise.race([
-        renew(),
-        new Promise<undefined>((resolve) => (bound = clock.setTimeout(() => resolve(undefined), windowMs))),
-      ]);
-    } catch (error) {
-      emit({ type: "error", runId: held.claim.runId, step: "renew", message: message(error) });
-    } finally {
-      clock.clearTimeout(bound);
+    let renewed: { claim: Claim; sentAt: number } | undefined;
+    let gaveUp: ReviveGaveUp = "window";
+    let attempt: ReturnType<typeof renew> | undefined;
+    while (!inactive()) {
+      attempt ??= renew(clock.now() + windowMs);
+      let bound: unknown;
+      let outcome: Awaited<ReturnType<typeof renew>> | "window" | "threw";
+      try {
+        outcome = await Promise.race([attempt, new Promise<"window">((resolve) => (bound = clock.setTimeout(() => resolve("window"), windowMs)))]);
+      } catch (error) {
+        emit({ type: "error", runId: held.claim.runId, step: "renew", message: message(error) });
+        outcome = "threw";
+      } finally {
+        clock.clearTimeout(bound);
+      }
+      if (typeof outcome === "object") {
+        renewed = outcome;
+        break;
+      }
+      gaveUp = outcome ?? "window";
+      if (inactive() || gaveUp === "fenced" || !(keeper?.renewedWithin(windowMs) ?? false)) break;
+      if (outcome === "window") continue;
+      attempt = undefined;
+      // A renew that failed, or a window of busy answers, is not sent again at once.
+      await new Promise<void>((resolve) => clock.setTimeout(resolve, 250));
     }
     // The claim is settled before its waiting commits go on: written under the renewed claim, or refused as lost.
     if (!inactive()) {
@@ -1046,7 +1072,7 @@ export function startRunner(options: RunnerOptions): Runner {
         emit({ type: "claim-revived", runId: held.claim.runId, epoch: held.claim.epoch, lateMs });
       } else {
         advance(held.fence, { type: "revival-done" });
-        loseClaim(held, "not-renewed", lateMs);
+        loseClaim(held, "not-renewed", lateMs, gaveUp);
       }
     }
     advance(held.fence, { type: "revival-done" });
@@ -1054,8 +1080,8 @@ export function startRunner(options: RunnerOptions): Runner {
   };
 
   /** The claim is gone (fenced) or about to run out unrenewed: write nothing more, and stop the loop. `lateMs`: how late
-   *  its loss deadline fired (not-renewed). */
-  const loseClaim = (held: Held, why: "fenced" | "not-renewed", lateMs?: number) => {
+   *  its loss deadline fired (not-renewed). `revive`: why the renew after a late deadline gave up (revive). */
+  const loseClaim = (held: Held, why: "fenced" | "not-renewed", lateMs?: number, revive?: ReviveGaveUp) => {
     // A run that is ending gave its claim up itself (or is about to): a Fenced answer to a call that was in flight then
     // is no lost claim, and its loop has already stopped. A write refused while a late deadline's renew is on its way was
     // refused on the lease that ran out: that renew's answer says whether the claim is lost.
@@ -1063,7 +1089,7 @@ export function startRunner(options: RunnerOptions): Runner {
     if (!advance(held.fence, { type: "lose" })) return;
     clock.clearTimeout(held.deadline);
     keepClaims();
-    emit({ type: "claim-lost", runId: held.claim.runId, epoch: held.claim.epoch, why, ...(lateMs === undefined ? {} : { lateMs }) });
+    emit({ type: "claim-lost", runId: held.claim.runId, epoch: held.claim.epoch, why, ...(lateMs === undefined ? {} : { lateMs }), ...(revive === undefined ? {} : { revive }) });
     // Its attempt was cut by the lapse, said while this runner is still there (run_attempts); a store it cannot reach
     // leaves it unsaid, and the claim that takes the run over reads a crash.
     store.runAttempts?.lapsed(held.claim.runId, held.claim.epoch).catch(() => undefined);
