@@ -1391,8 +1391,8 @@ export function factsRuleOut(facts: ConformanceSubject["facts"], ownCodemode?: b
 
 /** Why a harness that defers a run's MCP tools itself has no case of the host's tools_search or tools_call. */
 const OWN_TOOL_SEARCH = (id: string) => `${id} defers a run's MCP tools behind a tool search of its own (its adapter's facts: ownToolSearch), so the host offers no tools_search or tools_call beside it`;
-/** Why a harness that runs scripts itself has no case of the host's codemode. */
-const OWN_CODEMODE = (id: string) => `${id} runs the model's scripts in its own code mode on this model (its adapter's facts and ownCodemode), so the host offers no codemode beside it`;
+/** Why a harness that runs scripts itself has no case of the host's codemode (the cases' scripts are JavaScript). */
+const OWN_CODEMODE = (id: string) => `${id} runs the model's JavaScript in its own code mode on this model (its adapter's facts and ownCodemode), so the host's codemode beside it runs Python alone`;
 /** The cases of the host's tools over a session's tools (runner/meta-tools.ts), which only the adapter loop gives. */
 const META_CASES: ReadonlySet<ConformanceCase> = new Set(["meta-search", "meta-call-park", "meta-call-deny", "meta-codemode-park", "meta-codemode-stop", "meta-codemode-crash"]);
 

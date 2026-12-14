@@ -1791,6 +1791,7 @@ export type Features = {
     composio_max_tools?: number;
     composio_per_run: boolean;
     server_grant?: boolean;
+    server_grant_leaves_out_retyped?: boolean;
   };
   tool_permissions?: boolean;
   webhooks?: {

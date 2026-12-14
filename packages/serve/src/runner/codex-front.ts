@@ -39,6 +39,17 @@ import type { RpcMessage, Upstream, UpstreamClient } from "./codex-upstream.js";
 export type FrontCommand = { readonly argv: readonly string[]; readonly cwd: string; readonly timeoutMs: number; readonly env?: Readonly<Record<string, string>>; readonly maxOutput?: number; readonly signal?: AbortSignal };
 export type FrontRun = (command: FrontCommand) => Promise<{ exitCode: number | null; stdout: string; stderr: string; timedOut: boolean }>;
 
+/** A dispatched command whose result could not be confirmed or returned to this session. */
+export class CommandOutcomeUnknown extends Error {
+  constructor() {
+    super("The command may have run in the box. Check its effects before retrying.");
+  }
+}
+
+const commandFailure = (error: unknown) => error instanceof CommandOutcomeUnknown
+  ? `agentrun: ${error.message}`
+  : `agentrun: the command did not run in the box: ${(error as Error).message}`;
+
 export type CodexFrontOptions = {
   /** app-server's one connection (codex-upstream.ts), which every TUI let in shares. */
   readonly upstream: Upstream;
@@ -119,9 +130,9 @@ export function quoted(word: string): string {
 const shown = (command: string) => `/bin/bash -lc ${quoted(command)}`;
 
 /** What the model is given after a person's command: Codex's own record of one. */
-export function userShellRecord(command: string, exitCode: number | null, ms: number, output: string): string {
+export function userShellRecord(command: string, exitCode: number | null | undefined, ms: number, output: string): string {
   const kept = output.length > RECORD_CHARS ? `${output.slice(0, RECORD_CHARS)}\n[... ${output.length - RECORD_CHARS} more characters not kept]` : output;
-  return `<user_shell_command>\n<command>\n${command}\n</command>\n<result>\nExit code: ${exitCode ?? "none (ended by a signal)"}\nDuration: ${(ms / 1000).toFixed(4)} seconds\nOutput:\n${kept}\n</result>\n</user_shell_command>`;
+  return `<user_shell_command>\n<command>\n${command}\n</command>\n<result>\nExit code: ${exitCode === undefined ? "unknown" : exitCode ?? "none (ended by a signal)"}\nDuration: ${(ms / 1000).toFixed(4)} seconds\nOutput:\n${kept}\n</result>\n</user_shell_command>`;
 }
 
 /** `command/exec`'s params, as the TUI sends them (app-server's CommandExecParams). */
@@ -302,7 +313,7 @@ export async function startCodexFront(opts: CodexFrontOptions): Promise<CodexFro
       opts.clock?.work.start();
       const stop = new AbortController();
       shells.set(turnId, stop);
-      let exitCode: number | null = null;
+      let exitCode: number | null | undefined;
       let output = "";
       try {
         const ran = await opts.run({ argv: ["bash", "-lc", command], cwd, timeoutMs, signal: stop.signal });
@@ -310,7 +321,7 @@ export async function startCodexFront(opts: CodexFrontOptions): Promise<CodexFro
         exitCode = ran.exitCode;
         output = ran.timedOut ? `${both}${both.endsWith("\n") || !both ? "" : "\n"}[timed out after ${Math.round(timeoutMs / 1000)} s]\n` : both;
       } catch (error) {
-        output = stop.signal.aborted ? "[interrupted: the command was stopped in the box]\n" : `agentrun: the command did not run in the box: ${(error as Error).message}\n`;
+        output = stop.signal.aborted ? "[interrupted: the command was stopped in the box]\n" : `${commandFailure(error)}\n`;
       } finally {
         shells.delete(turnId);
         opts.clock?.work.end(Date.now());
@@ -318,14 +329,15 @@ export async function startCodexFront(opts: CodexFrontOptions): Promise<CodexFro
       const status = stop.signal.aborted ? "interrupted" : "completed";
       const completedAt = Date.now();
       if (output) toClient({ method: "item/commandExecution/outputDelta", params: { threadId, turnId, itemId, delta: output }, emittedAtMs: Date.now() });
-      toClient({ method: "item/completed", params: { item: { ...item, status: exitCode === 0 ? "completed" : "failed", aggregatedOutput: output, exitCode, durationMs: completedAt - startedAt, startedAtMs: startedAt, completedAtMs: completedAt }, threadId, turnId, contentTokenCount: null, completedAtMs: completedAt }, emittedAtMs: Date.now() });
+      toClient({ method: "item/completed", params: { item: { ...item, status: exitCode === 0 ? "completed" : "failed", aggregatedOutput: output, exitCode: exitCode ?? null, durationMs: completedAt - startedAt, startedAtMs: startedAt, completedAtMs: completedAt }, threadId, turnId, contentTokenCount: null, completedAtMs: completedAt }, emittedAtMs: Date.now() });
       toClient({ method: "thread/status/changed", params: { threadId, status: { type: "idle" } }, emittedAtMs: Date.now() });
       toClient({ method: "turn/completed", params: { threadId, turn: turn(status, completedAt) }, emittedAtMs: Date.now() });
       if (upstream.open) {
         const text = userShellRecord(command, exitCode, completedAt - startedAt, output);
         upstream.send({ id: `${OWN}${++own}`, method: "thread/inject_items", params: { threadId, items: [{ type: "message", role: "user", content: [{ type: "input_text", text }] }] } });
       }
-      log?.(`codex-front: a person's command ran in the box (exit ${exitCode ?? "signal"}, ${completedAt - startedAt} ms)`);
+      if (exitCode === undefined) log?.("codex-front: no confirmed result for a person's command");
+      else log?.(`codex-front: a person's command ran in the box (exit ${exitCode ?? "signal"}, ${completedAt - startedAt} ms)`);
     }
 
     async function viewCommand(id: unknown, params: ExecParams): Promise<void> {
@@ -349,7 +361,7 @@ export async function startCodexFront(opts: CodexFrontOptions): Promise<CodexFro
         // A command its time cut ends as a shell says one a timeout killed (124); one a signal ended, as 128 + 9.
         toClient({ id, result: { exitCode: ran.timedOut ? 124 : (ran.exitCode ?? 137), stdout: ran.stdout, stderr: ran.stderr } });
       } catch (error) {
-        toClient({ id, error: { code: -32603, message: `agentrun: the command did not run in the box: ${(error as Error).message}` } });
+        toClient({ id, error: { code: -32603, message: commandFailure(error) } });
       } finally {
         opts.clock?.work.end(Date.now());
       }

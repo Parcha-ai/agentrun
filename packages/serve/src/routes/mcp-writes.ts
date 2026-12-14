@@ -4,6 +4,9 @@ import { isComposioKeyEnv } from "../composio-made.js";
 import { COMPOSIO_PER_RUN, type ComposioControl, composioForget, composioNote, composioSave, composioTokenUser } from "../composio-preset.js";
 import type { ComposioTriggers } from "../composio-triggers.js";
 import { ApiError, type InputIssue, invalid } from "../errors.js";
+import { MCP_SETTINGS_PAGE, signInCookie, startedHere } from "../mcp-oauth.js";
+import { privateHostsRoute } from "../mcp-private-hosts.js";
+import { ownOrigin, overHttps } from "../page.js";
 import { nameOf as mcpNameOf } from "../mcp-probe.js";
 import type { ComposioDropped, McpServersOverStore, SaveGuard } from "../mcp-servers-store.js";
 import type { McpCredentialMark, Store } from "../store/index.js";
@@ -11,14 +14,17 @@ import { isObject, type Json } from "../validate.js";
 import { workspaceNow } from "../workspace-scope.js";
 
 interface McpWriteDeps {
-  readonly mcpServers: Pick<McpServersOverStore, "composioPreset" | "save" | "keyEnvOf" | "get" | "tokenStandsOn" | "tokenAccountOn" | "remove">;
-  readonly composioTriggers: Pick<ComposioTriggers, "inTurnOf" | "inUse" | "deleting">;
+  readonly mcpServers: Pick<McpServersOverStore,
+    "composioPreset" | "save" | "keyEnvOf" | "get" | "tokenStandsOn" | "tokenAccountOn" | "remove"
+    | "callbackOrigin" | "oauthStart" | "oauthCallback" | "clientDocument" | "refresh" | "privateHosts" | "setPrivateHosts">;
+  readonly composioTriggers: Pick<ComposioTriggers, "inTurnOf" | "inUse" | "deleting" | "rotate" | "forget">;
   readonly mcp: Pick<Store["mcp"], "server">;
   readonly stopping: Pick<AbortController, "signal">;
   readonly apiOnlyMcpOrigins: readonly string[];
   readonly workspaceMcpPublicHttps: boolean;
   apiOnly(): boolean | undefined;
   control(): ComposioControl;
+  scopedOffApiOnlyOrigins(name: unknown): Promise<boolean>;
   refreshMcpMeta(): Promise<void>;
   bodyOf(req: IncomingMessage): Promise<Json>;
   send(res: ServerResponse, status: number, body: unknown, headers?: Record<string, string>): void;
@@ -26,7 +32,7 @@ interface McpWriteDeps {
 
 export function mcpWriteRoutes({
   mcpServers, composioTriggers, mcp, stopping, apiOnlyMcpOrigins, workspaceMcpPublicHttps,
-  apiOnly, control, refreshMcpMeta, bodyOf, send,
+  apiOnly, control, scopedOffApiOnlyOrigins, refreshMcpMeta, bodyOf, send,
 }: McpWriteDeps) {
   /** What a save refused while Composio triggers use the server says to do once they are gone (composio-triggers.ts inUse). */
   const SAVE_AFTER_TRIGGERS = "then save the server again";
@@ -135,5 +141,62 @@ export function mcpWriteRoutes({
     return void res.writeHead(204, { "cache-control": "no-store" }).end();
   }
 
-  return { saveMcpServer, saveComposioServer, deleteMcpServer };
+  // An MCP server's OAuth sign-in: the browser coming back from its authorization server carries no token (the state
+  // it brings is the check, mcp-oauth.ts), and the client metadata document is for that server to fetch.
+  async function mcpOAuthCallback(req: IncomingMessage, res: ServerResponse, url: URL) {
+    // Its state's start set a cookie in the browser that started it: no other browser finishes that sign-in.
+    const state = url.searchParams.get("state");
+    if (!startedHere(req.headers.cookie, req.socket.localPort, state)) throw new ApiError("forbidden", "This sign-in was started in another browser, or its 10 minutes are over: start it again in Settings → MCP servers, in this browser.");
+    const location = await mcpServers.oauthCallback(url.searchParams, stopping.signal);
+    // A sign-in that finished kept the server's tools again: the grant-check snapshot reads them.
+    await refreshMcpMeta();
+    // Its sign-in is over: its cookie goes.
+    return void res.writeHead(302, { location, "cache-control": "no-store", "set-cookie": signInCookie(req.socket.localPort, state!, overHttps(req), 0) }).end();
+  }
+
+  function mcpOAuthClient(res: ServerResponse) {
+    return send(res, 200, mcpServers.clientDocument(), { "cache-control": "public, max-age=3600" });
+  }
+
+  const noStore = () => ({ "cache-control": "no-store" });
+
+  async function rotateComposioSecret(res: ServerResponse, id: string) {
+    return send(res, 200, await composioTriggers.rotate(id), noStore());
+  }
+
+  async function deleteComposioSubscription(res: ServerResponse, id: string) {
+    return send(res, 200, await composioTriggers.forget(id), noStore());
+  }
+
+  async function refreshMcpServer(res: ServerResponse, id: string, path: string) {
+    // A workspace's own server at an origin taken off the operator's MCP origins: refused before it is listed again.
+    if (await scopedOffApiOnlyOrigins(id)) throw new ApiError("not_found", apiOnlyRefusal(`/v2${path}`));
+    const refreshed = await mcpServers.refresh(id, stopping.signal);
+    await refreshMcpMeta();
+    return send(res, 200, refreshed);
+  }
+
+  async function startMcpOAuth(req: IncomingMessage, res: ServerResponse, id: string) {
+    // The cookie is set on the address the request came to, and the authorization server sends the browser back
+    // to the callback's: they must be the one origin, or the callback never sees the cookie. The redirect URI
+    // stays that one address (a registered client names it), and a start from another answers where to go.
+    const origin = mcpServers.callbackOrigin;
+    if (ownOrigin(req) !== origin) throw new ApiError("wrong_origin", `This server's sign-in comes back to ${origin}, and finishes only in a browser that started it there: open the console at ${origin}${MCP_SETTINGS_PAGE} and sign in from it.`, { details: { open: `${origin}${MCP_SETTINGS_PAGE}` } });
+    const started = await mcpServers.oauthStart(id, await bodyOf(req));
+    const state = new URL(started.authorization_url).searchParams.get("state") ?? "";
+    return send(res, 200, started, { "set-cookie": signInCookie(req.socket.localPort, state, overHttps(req)) });
+  }
+
+  async function getMcpPrivateHosts(res: ServerResponse) {
+    return send(res, 200, await privateHostsRoute(mcpServers, { method: "GET" }), noStore());
+  }
+
+  async function putMcpPrivateHosts(req: IncomingMessage, res: ServerResponse) {
+    return send(res, 200, await privateHostsRoute(mcpServers, { method: "PUT", body: () => bodyOf(req) }), noStore());
+  }
+
+  return {
+    saveMcpServer, saveComposioServer, deleteMcpServer, mcpOAuthCallback, mcpOAuthClient,
+    rotateComposioSecret, deleteComposioSubscription, refreshMcpServer, startMcpOAuth, getMcpPrivateHosts, putMcpPrivateHosts,
+  };
 }

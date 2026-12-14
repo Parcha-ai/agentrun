@@ -1,4 +1,5 @@
 import { SettingsSection, settingsBodyClass, settingsIntroClass, settingsPageClass } from "@/components/Settings";
+import { KEY_GROUPS } from "./settingsPlaces";
 import { pasteFromClipboard } from "@/lib/paste";
 import { type FormEvent, type ReactNode, useEffect, useRef, useState } from "react";
 import { WhatRunsHere } from "@/components/ChatGPTSignIn";
@@ -18,6 +19,8 @@ import { keyHelp } from "@/lib/keyHelp";
 import type { HarnessInfo } from "@/lib/models";
 import { secretLabel, type SecretsWhyNot, WHY_NOT_WORDS } from "@/lib/secrets";
 import type { ApiError, SecretMeta, ToolKey, ToolKeyCheck, ToolKeyField, ToolKeys, ToolKeysReenter } from "@/lib/v2";
+
+export { KEY_GROUPS };
 
 const REASON: Record<ToolKeysReenter["reason"], string> = {
   seal_key_changed: "This server's seal key changed since these keys were saved, so they can't be opened.",
@@ -48,10 +51,6 @@ function refusalLine(label: string, refusal: ToolKey["run_refusal"] | undefined)
 
 /** A saved field that no longer opens, said at its row. */
 const UNREADABLE = "can't be opened: paste it again";
-
-/** The keys page's groups, in order: the model providers' keys, then the tools'. `label` is the heading here, and how
- *  words elsewhere name the group ("Settings → Model keys"). */
-export const KEY_GROUPS = [{ kind: "model", label: "Model keys" }, { kind: "tool", label: "Tool keys" }, { kind: "vault", label: "Vaults" }] as const;
 
 /** The word on a model key, said wherever the console asks for one: an OpenRouter key runs every model, Jev included. */
 export const KEY_ADVICE = "We recommend an OpenRouter key with a dollar cap and an expiration date. Do not share this key with anyone.";

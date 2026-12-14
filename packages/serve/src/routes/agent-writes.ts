@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { RunOrigin } from "../agent-rows.js";
-import { type AgentEntry, type AgentsStore, type agentRevision, agentView, etagOf, type pastVersion, type refuseExternal, type setCurrentRevision } from "../agents-store.js";
+import { type AgentEntry, type AgentsStore, type agentRevision, agentView, etagOf, pastVersion, refuseExternal, setCurrentRevision } from "../agents-store.js";
 import { apiOnlyTurnsOn } from "../api-only.js";
 import { BODY_FIELDS } from "../body-fields.js";
 import { ApiError, type InputIssue, invalid } from "../errors.js";
@@ -18,9 +18,6 @@ type Saved = { entry: AgentEntry; warnings: InputIssue[] };
 interface AgentWriteDeps {
   readonly store: AgentsStore;
   readonly triggers: Pick<Triggers, "agentArchived" | "agentUnarchived">;
-  readonly pastVersion: typeof pastVersion;
-  readonly refuseExternal: typeof refuseExternal;
-  readonly setCurrentRevision: typeof setCurrentRevision;
   revisionOf(id: string, revision: string): ReturnType<typeof agentRevision>;
   restoreTriggers(): boolean;
   needAgent(id: string): Promise<AgentEntry>;
@@ -39,7 +36,7 @@ interface AgentWriteDeps {
 }
 
 export function agentWriteRoutes({
-  store, triggers, pastVersion, refuseExternal, setCurrentRevision, revisionOf, restoreTriggers,
+  store, triggers, revisionOf, restoreTriggers,
   needAgent, agentWrite, deleteAgentInTurn, dropRemovedUploads, createAgentOf, reviseAgentOf,
   reconcileComputer, refuseHarness, bodyOf, linkOrigin, agentExtra, idempotent, send,
 }: AgentWriteDeps) {
