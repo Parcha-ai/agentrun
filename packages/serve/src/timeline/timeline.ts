@@ -90,6 +90,25 @@ export type TimelineEvent = {
    *  head past that), as `calls.redact` makes it, its URLs' query values elided as the preview's are; a web call's every
    *  url, its long texts cut to fit (CALL_RESULT_CHARS). */
   tool_result_text?: string | null;
+  /** On a media program's `media.run` call's `tool_use` row alone: the job it is, read from the run's journal
+   *  (store-reads/media-jobs.ts withMediaJobs). This projector writes none. */
+  media_job?: MediaJobRow;
+};
+
+/** A media program's paid job as its run's rows say it (store-reads/media-jobs.ts). `index`: its place among the program's
+ *  calls (1 for the first, whatever kind; a gap is a call that made no job). `status`: `running` while the run is live and
+ *  the job open; `completed`, its answer recorded; `refused`, no job was made (the cap's room, the gateway's refusal); `failed`,
+ *  fal refused its input; `stopped`, the run was stopped or cancelled while it was open; `unknown`, the run ended with no
+ *  record of how it went. `reason`: the host's named kind, only where a persisted entry names it. `outputs`: a completed
+ *  job's output files, counted. `meter` and `runner_metered_usd`: the runner's own accounting of its charge, never a bill. */
+export type MediaJobRow = {
+  index: number;
+  model: string;
+  status: "running" | "completed" | "refused" | "failed" | "stopped" | "unknown";
+  reason?: string;
+  outputs?: number;
+  meter: "metered" | "pending" | "unknown" | "none";
+  runner_metered_usd?: number;
 };
 
 /** A pi conversation entry as stored: `pi.assistant`, `pi.tool-result`, a host's own kind. */

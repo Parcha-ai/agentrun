@@ -36,17 +36,30 @@ async function start(t, code, options = {}, { price = 0.125, status = "completed
     model_key: "fake-run-key",
     max_cost_usd: max,
   }), 202);
-  const { pages } = await follow(api, body.run_id, ["completed", "failed"]);
+  const { pages, rows } = await follow(api, body.run_id, ["completed", "failed"]);
   assert.equal((await store.runs.launch(body.run_id)).body.learning, undefined);
   const { body: run } = await answered(api("GET", `/runs/${body.run_id}`), 200);
   assert.equal(run.status, status, JSON.stringify(run.error));
   assert.equal(run.cost.cap_usd, max);
   const end = (await runEntries(store, body.run_id, BACKGROUND_CONTEXT)).findLast((entry) => entry.kind === KINDS.end)?.data;
-  return { run, pages, end };
+  // The rows a client followed page by page while the run parked and woke are the rows one read of the ended run serves.
+  const { body: whole } = await answered(api("GET", `/runs/${body.run_id}/timeline`), 200);
+  assert.deepEqual(rows, whole.rows.sort((a, b) => a.seq - b.seq));
+  // No row says the program's input, fal's answer, a request id, a file's reference or URL.
+  assert.doesNotMatch(JSON.stringify(rows), /private|request-\d|result-\d|fal\.media|field required|data:/);
+  return { run, pages, end, rows, api, runId: body.run_id };
 }
 
+/** Each media job's row (its `tool_use`), as `media_job` says it. */
+const jobsOf = (rows) => rows.filter((row) => row.kind === "tool_use" && row.tool_name === "media.run").map((row) => {
+  assert.match(row.tool_use_id, /^media-[a-f0-9]{64}$/);
+  assert.equal(row.tool_input_preview, null);
+  return row.media_job;
+});
+
 test("a capped media program returns its result through the run API without a model call", async (t) => {
-  const { run } = await start(t, "return { frames: 24 * 3 }", { childRuns: {} });
+  const { run, rows } = await start(t, "return { frames: 24 * 3 }", { childRuns: {} });
+  assert.deepEqual(jobsOf(rows), []);
   assert.equal(run.cost.usd, 0);
   assert.equal(run.cost.tokens?.requests ?? 0, 0);
   assert.deepEqual(run.result.output, { frames: 72 });
@@ -62,8 +75,12 @@ for (const max of [0.5, 1]) {
       calls.push(new URL(url).pathname);
       return Response.json({ models: [{ id: "demo/edit" }] });
     });
-    const { run } = await start(t, 'return await media.run({model:"demo/edit",input:{prompt:"private",duration:"4s"}})',
+    const { run, rows } = await start(t, 'return await media.run({model:"demo/edit",input:{prompt:"private",duration:"4s"}})',
       {}, { price: 1.2, status: "failed", max });
+    // Its intent was journaled before the cap refused it: the call reads refused, by the end's kind, with no charge.
+    assert.deepEqual(jobsOf(rows), [{ index: 1, model: "demo/edit", status: "refused", reason: "budget", meter: "none" }]);
+    assert.equal(rows.find((row) => row.kind === "tool_result" && row.tool_name === "media.run")?.refused, true);
+    assert.doesNotMatch(JSON.stringify(rows.filter((row) => row.tool_name === "media.run")), /\$/);
     assert.deepEqual(calls, ["/fal-models"]);
     assert.equal(run.cost.usd, 0);
     assert.equal(run.error.code, "media_failed");
@@ -125,6 +142,59 @@ test("the runner wakes for each receipt after the HTTP start returns", async (t)
   assert.equal(run.result.output, "result-2");
 });
 
+// Each paid media.run is one call on the run's rows and one span in its trace, the same whether a client followed the run
+// page by page through its parks and wakes or read it once it ended (start). Its charge stays the one row and the one cost
+// source it was: the run's usage and each span's figure are its ledger's. The meter says a figure only where the ledger's
+// booking is one the gateway stated (here $0.10 against a $0.125 hold); a booking at its hold's figure can't be told from
+// the hold, so it reads unknown.
+test("a media program's jobs read as one call and one span each, with their charge rows and the run's cost as they were", async (t) => {
+  const original = globalThis.fetch;
+  const costs = ["0.1", "0.125"];
+  let made = 0;
+  t.mock.method(FAL_LENGTH_RULES, "inputFor", async () => ({ fields: [{ name: "prompt", required: true }], open: false }));
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    if (!String(url).startsWith("http://127.0.0.1:9/")) return original(url, init);
+    const { pathname } = new URL(url);
+    if (pathname === "/fal-models") return Response.json({ models: [{ id: "demo/edit", name: "Edit", category: "image-to-image" }], loading: false });
+    if (pathname === "/fal-submit/demo/edit") {
+      made += 1;
+      return Response.json({ request_id: "request-" + made }, { headers: { "x-litellm-response-cost": costs[made - 1] } });
+    }
+    if (pathname.endsWith("/status")) return Response.json({ status: "COMPLETED" });
+    if (pathname === "/fal-requests/demo/edit/requests/request-" + made) return Response.json({ text: "result-" + made });
+    return new Response(null, { status: 404 });
+  });
+  const { run, rows, api, runId } = await start(t, `
+    const found = await media.search({ q: "edit" });
+    const one = await media.run({model:"demo/edit",input:{prompt:"private first"}});
+    const two = await media.run({model:"demo/edit",input:{prompt:"private " + one.data.text}});
+    return two.data.text;
+  `);
+  assert.equal(run.cost.usd, 0.225);
+  assert.deepEqual(jobsOf(rows), [
+    { index: 2, model: "demo/edit", status: "completed", outputs: 0, meter: "metered", runner_metered_usd: 0.1 },
+    { index: 3, model: "demo/edit", status: "completed", outputs: 0, meter: "unknown" },
+  ]);
+  const calls = rows.filter((row) => row.kind === "tool_use" && row.tool_name === "media.run").map((row) => row.tool_use_id);
+  assert.equal(new Set(calls).size, 2);
+  assert.deepEqual(rows.filter((row) => row.kind === "tool_result" && row.tool_name === "media.run").map((row) => [row.tool_use_id, row.tool_status]), calls.map((call) => [call, "success"]));
+  // Each job's charge is its own row, under its call, once.
+  const charges = rows.filter((row) => row.kind === "phase" && row.usage);
+  assert.deepEqual(charges.map((row) => [row.tool_name, row.usage.usd]), [["fal", 0.1], ["fal", 0.125]]);
+  assert.deepEqual(charges.map((row) => row.tool_use_id), calls);
+  const usage = rows.filter((row) => row.kind === "usage");
+  assert.equal(usage.length, 1);
+  assert.match(usage[0].summary, /0 model requests and 2 metered tool calls$/);
+  assert.equal(usage[0].usage.usd, 0.225);
+  const { body: trace } = await answered(api("GET", `/runs/${runId}/trace`), 200);
+  const spans = trace.spans.filter((span) => span.kind === "tool");
+  assert.deepEqual(spans.map((span) => [span.name, span.tool_use_id, span.usd, span.status]), [
+    ["media.run", calls[0], 0.1, "ok"],
+    ["media.run", calls[1], 0.125, "ok"],
+  ]);
+  assert.doesNotMatch(JSON.stringify(trace), /private|request-\d|result-\d/);
+});
+
 // The caller's own program or input ends the run as theirs: the host's sentence for its kind (media_failed), the end's
 // class `refused`, and none of the program, its input, a file reference or fal's words. What the run spent is what it
 // spent before these were named: nothing where no job was made, the submitted job's charge where fal refused its input.
@@ -182,7 +252,10 @@ for (const { name, kind, usd, private: secret, code, fal, ends } of REFUSALS) {
       asked.push(pathname);
       return fal?.(pathname) ?? new Response(null, { status: 404 });
     });
-    const { run, end } = await start(t, code, {}, { status: "failed" });
+    const { run, end, rows } = await start(t, code, {}, { status: "failed" });
+    // fal's 422 refused a job it took: that job failed by its kind, its charge the one its hold priced (so unknown). Every
+    // other refusal here came before a job's intent: the run has no job.
+    assert.deepEqual(jobsOf(rows), fal === fal422 ? [{ index: 1, model: "demo/edit", status: "failed", reason: "model_input", meter: "unknown" }] : []);
     assert.equal(run.error.code, "media_failed", JSON.stringify(run.error));
     assert.ok(run.error.message.includes(kind), run.error.message);
     assert.equal(run.error.details, undefined);
@@ -216,7 +289,13 @@ for (const { name, prices, fal } of OURS) {
       if (!String(url).startsWith("http://127.0.0.1:9/")) return original(url, init);
       return fal(new URL(url).pathname) ?? new Response(null, { status: 404 });
     });
-    const { run, end } = await start(t, 'return await media.run({model:"demo/edit",input:{prompt:"private"}})', {}, { status: "failed", prices });
+    const { run, end, rows } = await start(t, 'return await media.run({model:"demo/edit",input:{prompt:"private"}})', {}, { status: "failed", prices });
+    // Refused after its intent, for a reason of ours the run's end names by no kind: refused, with no reason.
+    const [job, ...more] = jobsOf(rows);
+    assert.deepEqual(more, []);
+    // A submit the gateway answered with a refusal was admitted and booked at $0, as it made no job; a price list this server
+    // can't read refuses it before any admission.
+    assert.deepEqual(job, { index: 1, model: "demo/edit", status: "refused", ...(prices ? { meter: "none" } : { meter: "metered", runner_metered_usd: 0 }) });
     assert.deepEqual(run.error, {
       code: "run_failed",
       message: "Media submission refused. No job was made for that step.",
@@ -241,7 +320,10 @@ for (const { name, status, body } of INPUT_REJECTED) {
       if (!String(url).startsWith("http://127.0.0.1:9/")) return original(url, init);
       return submitAnswers(status, body)(new URL(url).pathname) ?? new Response(null, { status: 404 });
     });
-    const { run, end } = await start(t, 'return await media.run({model:"demo/edit",input:{prompt:"private"}})', {}, { status: "failed" });
+    const { run, end, rows } = await start(t, 'return await media.run({model:"demo/edit",input:{prompt:"private"}})', {}, { status: "failed" });
+    const [job, ...more] = jobsOf(rows);
+    assert.deepEqual(more, []);
+    assert.deepEqual(job, { index: 1, model: "demo/edit", status: "refused", reason: "submission", meter: "metered", runner_metered_usd: 0 });
     assert.equal(run.error.code, "media_failed", JSON.stringify(run.error));
     assert.ok(run.error.message.startsWith("Media submission refused."), run.error.message);
     assert.doesNotMatch(JSON.stringify(run.error), /private|field required|on our side/);
@@ -258,7 +340,9 @@ test("a fault of ours in a media run still fails as internal, never as the calle
     if (!String(url).startsWith("http://127.0.0.1:9/")) return original(url, init);
     return new Response("gateway down", { status: 502 });
   });
-  const { run, end } = await start(t, 'return await media.run({model:"demo/edit",input:{prompt:"private"}})', {}, { status: "failed" });
+  const { run, end, rows } = await start(t, 'return await media.run({model:"demo/edit",input:{prompt:"private"}})', {}, { status: "failed" });
+  // The catalog read failed before the job's intent: no job, no row.
+  assert.deepEqual(jobsOf(rows), []);
   assert.equal(run.error.code, "run_failed", JSON.stringify(run.error));
   assert.equal(run.error.details?.reason, "internal", JSON.stringify(run.error));
   assert.equal(end?.cause, "internal", JSON.stringify(end));

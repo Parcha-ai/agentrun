@@ -1,0 +1,5 @@
+---
+packages: @parcha/agentrun-serve
+kind: feature
+---
+A media program's run now shows each paid `media.run` job on its timeline and in its trace: one `media.run` call per job, in the order the program made them, its `tool_use` row carrying `media_job` (the job's index among the program's calls, its model, `status` `running`, `completed`, `refused`, `failed`, `stopped` or `unknown`, a named `reason` where the run's record names one, a completed job's output file count, and the runner's `meter` of its charge, `metered`, `pending`, `unknown` or `none`, with `runner_metered_usd` beside `metered`). Before, the run showed only its charge rows ("fal via fal") and an empty trace. The rows are read from what the runner already journals for its own recovery, so a job that parked, was polled or was reclaimed is still one call, and nothing is sent or replayed to show it. The job's charge row, the run's usage row and its cost are unchanged; the charge row now sits right after its job's result. No row carries the program's code, a job's input, fal's answer, a request id or a file's reference or URL.

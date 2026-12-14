@@ -28,6 +28,7 @@ import { Turns } from "../turns.js";
 import { ByteLru } from "../byte-lru.js";
 import { PANE_STATE, ROLLOUT } from "../runner/pane-rollout.js";
 import { forgetPaneTranscripts, withPaneTranscripts } from "./pane-transcript.js";
+import { mediaJobsOf, mediaShaped, withMediaJobs } from "./media-jobs.js";
 
 /** How a reader that never needs a call's input whole and cuts no held value from what it reads (a run's spend: it reads
  *  no input at all) reads a run's journal (Store.readJournal): light, each long string of a call's input read as its two
@@ -266,6 +267,8 @@ export async function runTimeline(store: Store, runId: string, context: Context,
   // message of the job's (feedbackMarked).
   // Rendered once per journal, cut and options (rendersKept): an unchanged run read again (a Timeline's one-second tick,
   // its view's) takes the rows it rendered last, never renders them again.
+  // A media program's jobs, each read as one call from what its run journals (media-jobs.ts): none on any other run.
+  const jobs = mediaJobsOf(shown);
   const render = async (catalog?: ReadonlyMap<string, string>) => {
     const asked = catalog ? { ...read, catalog } : read;
     // Rows rendered from a light read (a call's long input strings cut) are kept apart from a whole read's, and from one
@@ -275,7 +278,7 @@ export async function runTimeline(store: Store, runId: string, context: Context,
     const kept = slot && rendersKept.get(store.origin)?.get(slot.key);
     if (kept && kept.at === at) return [...kept.rows];
     timelineRenders.seen?.(runId);
-    const rows = feedbackMarked(await timelineOfYielding(withPaidCosts(withFeedback(joinedAnswers(piShaped(shown)))), asked), entries);
+    const rows = feedbackMarked(await timelineOfYielding(withPaidCosts(withFeedback(joinedAnswers(piShaped(mediaShaped(shown, jobs))))), asked), entries);
     if (slot && at !== undefined) keepRender(store, slot, at, rows);
     return rows;
   };
@@ -289,7 +292,7 @@ export async function runTimeline(store: Store, runId: string, context: Context,
   // An imported run's usage row says the cost its run reads (costOfRun), never a sum of its transcript's unpriced requests.
   const run = await store.runs.get(runId);
   const rows = run?.importedFrom ? importedUsage(priced, run, options) : priced;
-  return labelled(reflect, withComputerCalls(withLearnedNodes(await datedRows(store, runId, catalogNamed(rows, catalog)), entries, options.redact), entries, options.redact));
+  return labelled(reflect, withMediaJobs(withComputerCalls(withLearnedNodes(await datedRows(store, runId, catalogNamed(rows, catalog)), entries, options.redact), entries, options.redact), shown, jobs));
 }
 
 /** The CLI of run `runId`'s pane, as its launch names it; undefined for a run that is no pane, or whose launch is gone. */
