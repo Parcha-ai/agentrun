@@ -119,3 +119,21 @@ test("a full read's re-render of a big run with nothing changed since does no wr
   assert.deepEqual(log.rows(), served, "every row as it was");
   assert.equal(log.page(last, 10).unchanged, true, "a reader at the last change sees nothing new");
 });
+
+test("preparing a long diff yields before applying it and keeps cursor, drops and byte accounting intact", async () => {
+  const rows = Array.from({ length: 20_000 }, (_, n) => row(String(n)));
+  const log = new RowLog(new ChangeClock());
+  log.sync([row("gone"), row("0", "old")]);
+  const cursor = log.last;
+  let yielded = false;
+  setImmediate(() => { yielded = true; });
+  const prepared = await RowLog.prepare(rows);
+  assert.ok(yielded);
+  assert.equal(log.last, cursor);
+  assert.ok(prepared.apply(log));
+  assert.deepEqual(log.page(cursor, rows.length + 1).drop, ["gone"]);
+  const bytes = log.bytes;
+  assert.equal(log.sync(rows), false);
+  assert.equal(log.bytes, bytes);
+  assert.equal(prepared.apply(log), false);
+});

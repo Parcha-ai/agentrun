@@ -174,3 +174,23 @@ test("reads of one journal revision at once share one sum: a second reader waits
     spendsRead.seen = undefined;
   }
 });
+
+test("overlapping renders join only for the same cut and generation, and cannot refill a forgotten slot", async (t) => {
+  const { store, journal } = await runningRun(t);
+  const { rowCutsOnce, runTimeline, servedSince } = await import("../dist/store-reads/journal.js");
+  const { journalRecords } = await import("../dist/runner/journal-reader.js");
+  const records = await journalRecords(journal, context);
+  const read = (values) => runTimeline(store, "run-1", context, rowCutsOnce(store, "run-1", { values }, servedSince(store)), records);
+  const { renders, value } = await rendersOf(async () => {
+    const together = [read([]), read([]), read([VALUE])];
+    forgetServedAnswers(store, "run-1");
+    return Promise.all(together);
+  });
+  assert.equal(renders.length, 2);
+  assert.notEqual(value[0], value[1]);
+  assert.deepEqual(value[0], value[1]);
+  assert.ok(JSON.stringify(value[0]).includes(VALUE));
+  assert.ok(!JSON.stringify(value[2]).includes(VALUE));
+  assert.equal(rendersKeptOf(store).bytes, 0);
+  assert.equal((await rendersOf(() => read([]))).renders.length, 1);
+});
