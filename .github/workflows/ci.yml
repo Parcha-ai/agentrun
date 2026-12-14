@@ -698,7 +698,7 @@ jobs:
       - name: The image built
         run: docker build -f packages/serve/docker/Dockerfile -t agentrun-server:ci .
       - name: The image saved, with the tree it was built from
-        run: sh scripts/ci-server-image.sh save "$RUNNER_TEMP/server-image" agentrun-server:ci
+        run: scripts/ci-server-image.sh save "$RUNNER_TEMP/server-image" agentrun-server:ci
       - uses: actions/upload-artifact@v4
         with:
           name: server-image
@@ -733,7 +733,7 @@ jobs:
           path: ${{ runner.temp }}/server-image
       # The image both walks take, the server-image job's, built from this checkout.
       - name: The image this run built
-        run: sh scripts/ci-server-image.sh load "$RUNNER_TEMP/server-image" agentrun-walk:ci
+        run: scripts/ci-server-image.sh load "$RUNNER_TEMP/server-image" agentrun-walk:ci
       # Both walks at once on that image (scripts/ci-at-once.sh), each with a project, containers and a volume of its own
       # and nothing published but the Railway walk's loopback port: `smoke`, the stack's smoke (deploy/walk/smoke.sh);
       # `railway`, the Railway template's service (deploy/railway/template.json) run as Railway runs it, as root on a fresh
@@ -997,7 +997,7 @@ jobs:
           path: ${{ runner.temp }}/server-image
       - name: The image this run built
         id: image
-        run: sh scripts/ci-server-image.sh load "$RUNNER_TEMP/server-image" agentrun-custody:ci
+        run: scripts/ci-server-image.sh load "$RUNNER_TEMP/server-image" agentrun-custody:ci
       # The script jail in the image as built, as the server's user, under no_new_privs and Docker's default seccomp
       # profile: every layer holds and every reach of its probe is blocked, aimed at a process of the same uid.
       - name: The script jail holds in the image
