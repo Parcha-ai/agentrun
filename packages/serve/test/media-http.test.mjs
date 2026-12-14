@@ -265,7 +265,7 @@ for (const { name, status, body } of INPUT_REJECTED) {
 test("a media run whose gateway is down ends as catalog_unavailable, retryable, with nothing held or sent", async (t) => {
   const original = globalThis.fetch;
   t.mock.method(FAL_LENGTH_RULES, "inputFor", async () => ({ fields: [], open: true }));
-    t.mock.method(FAL_LENGTH_RULES, "schemaFor", async () => ({ why: "is not read in this test" }));
+  t.mock.method(FAL_LENGTH_RULES, "schemaFor", async () => ({ why: "is not read in this test" }));
   t.mock.method(globalThis, "fetch", async (url, init) => {
     if (!String(url).startsWith("http://127.0.0.1:9/")) return original(url, init);
     return new Response("gateway down", { status: 502 });
@@ -279,3 +279,38 @@ test("a media run whose gateway is down ends as catalog_unavailable, retryable, 
   assert.equal(end?.mediaFailure?.kind, "catalog_unavailable", JSON.stringify(end));
   assert.equal(run.cost.usd, 0);
 });
+
+// A program's own catalog call ends by name too: a lookup while the catalog is still loading (no answer about the model
+// yet) and a catalog that does not answer are both retryable, never internal, and nothing is sent or charged.
+for (const { name, code, answer, kind, says } of [
+  {
+    name: "media.search({ id }) while the catalog is still loading", kind: "catalog_loading", says: /still loading/,
+    code: 'return await media.search({id:"demo/private-model"})',
+    answer: () => Response.json({ models: [], loading: true }),
+  },
+  {
+    name: "media.list while the gateway is down", kind: "catalog_unavailable", says: /did not answer/,
+    code: 'const private_ = 1; return await media.list({})',
+    answer: () => new Response("gateway down", { status: 502 }),
+  },
+]) {
+  test(`${name} ends as ${kind}, retryable, with nothing sent`, async (t) => {
+    const original = globalThis.fetch;
+    const asked = [];
+    t.mock.method(globalThis, "fetch", async (url, init) => {
+      if (!String(url).startsWith("http://127.0.0.1:9/")) return original(url, init);
+      const { pathname } = new URL(url);
+      asked.push(pathname);
+      return pathname === "/fal-models" ? answer() : new Response("not here", { status: 500 });
+    });
+    const { run, end } = await start(t, code, {}, { status: "failed" });
+    assert.equal(run.error.code, "media_failed", JSON.stringify(run.error));
+    assert.equal(run.error.retryable, true, JSON.stringify(run.error));
+    assert.match(run.error.message, says);
+    assert.doesNotMatch(JSON.stringify(run.error), /private|gateway down/);
+    assert.notEqual(end?.cause, "internal", JSON.stringify(end));
+    assert.equal(end?.mediaFailure?.kind, kind, JSON.stringify(end));
+    assert.deepEqual(asked.filter((path) => path !== "/fal-models"), []);
+    assert.equal(run.cost.usd, 0);
+  });
+}
