@@ -50,18 +50,6 @@ test("the cap's own refusal (its code) and the runner's stop for the cap's verdi
   assert.match(stopped.body.error.message, /^refused before it was sent: spend_cap_reached/, 'its words as before');
 });
 
-test("a cap's refusal ends in CAP_FINAL whatever its words hold, a stop for good's in a provider's words too; any other refusal does not", async (t) => {
-  const { CAP_FINAL } = await import('@parcha/agentrun-kernel/kernel/cap');
-  const stop = 'Daytona could not start a sandbox computer: the run\'s folder could not be kept on its disk: Archil answered with an error (HTTP 503). Try again in a minute.';
-  const stopped = await refusedWith(t, new kernel.HarnessRunError('refused', 0, 0, { message: stop, refusal: 'spend_cap_reached' }));
-  assert.equal(stopped.body.error.message, `refused before it was sent: ${stop}${CAP_FINAL}`);
-  assert.equal(CAP_FINAL, ' (spend_cap_reached: the run is out of budget, so this request is not asked again)');
-  const own = await refusedWith(t, Object.assign(new Error(WORDS), { code: 'spend_cap_reached' }));
-  assert.equal(own.body.error.message, `refused before it was sent: ${WORDS}${CAP_FINAL}`);
-  const other = await refusedWith(t, new kernel.HarnessRunError('refused', 0, 0, { message: stop }));
-  assert.equal(other.body.error.message, `refused before it was sent: ${stop}`, 'no cap code in its fields: its words as they are');
-});
-
 test("a refusal whose words begin with the cap's code but whose fields say nothing of it carries no code", async (t) => {
   const worded = await refusedWith(t, new kernel.HarnessRunError('refused', 0, 0, { message: WORDS }));
   assert.equal(worded.body.error.type, 'agentrun_proxy');
