@@ -1074,15 +1074,19 @@ type Step = { state: "starting"; provider: string; tried: Json[]; runId?: string
  *  being let go); `stopped`, let go by DELETE, so nothing more is made. A walk has none until it first moves on to a
  *  next provider or is let go: its first attempt is on. Set and removed by compare-and-set alone, so two readers or
  *  servers agree on it. It goes once the start settles where the runs say the same without it: up, or over on its
- *  last provider or a refusal; the rest (a stop, a walk left starting) are swept once their start is past its deadline
- *  twice over (sweepWalks), when every read finds it over from the runs and the clock alone. */
-type WalkRecord = { at: number; stopped?: true };
+ *  last provider. When all remaining providers are skipped, the failed run alone cannot tell a later reader the walk
+ *  ended. Keep its tried list in `ended` for that refusal. These records, stops and walks left starting are swept
+ *  after twice the deadline (sweepWalks), when every read finds it over from the runs and the clock alone. */
+type WalkRecord = { at: number; stopped?: true; ended?: Json[] };
 const WALK_PREFIX = "computers.walk.";
 export const walkKey = (first: string): string => `${WALK_PREFIX}${first}`;
 
 async function recordOf(deps: ComputersDeps, first: string): Promise<WalkRecord | undefined> {
   const had = await deps.walks.get(walkKey(first));
-  return isObject(had) && Number.isSafeInteger(had.at) ? { at: had.at as number, ...(had.stopped === true ? { stopped: true } : {}) } : undefined;
+  if (!isObject(had) || !Number.isSafeInteger(had.at)) return undefined;
+  const at = had.at as number;
+  if (had.stopped === true) return { at, stopped: true };
+  return Array.isArray(had.ended) && had.ended.every(isObject) ? { at, ended: had.ended } : { at };
 }
 
 /** Walk `first`'s record set to `next` where it still reads `had` (none: undefined): the record after, this one or the
@@ -1201,13 +1205,14 @@ const letGoOf = (run: RunRead, provider: string, outcome: string, left: string):
  *  moves on, the attempt is let go and the next provider's made (none left: over); ended any other way while the record
  *  is on it (cancelled, or let go after it was up), the walk is over and nothing more is made. The record ahead of the
  *  attempts made (a step stopped after it moved on) goes on from there; stopped (DELETE), or past the walk's deadline
- *  with no computer up, every attempt not ended is let go and the walk is over. The record goes once the walk settles
- *  up or over. `replay`: the words of a retry under the start's key. */
+ *  with no computer up, every attempt not ended is let go and the walk is over. An exhausted plan replays its refusal.
+ *  `replay`: the words of a retry under the start's key. */
 async function stepOf(call: Dispatch, deps: ComputersDeps, first: string, replay: boolean): Promise<Step> {
   const walk = await walkOf(call, first);
   const startMs = startMsOf(deps, needsOf(walk.first));
   const record = await recordOf(deps, first);
   if (record?.stopped) return endStep(call, deps, walk, replay, "stopped");
+  if (record?.ended) return endStep(call, deps, walk, replay, "exhausted", record);
   const k = walk.attempts.length - 1;
   const ahead = record !== undefined && record.at > k;
   const run = walk.attempts[k]!;
@@ -1235,12 +1240,13 @@ async function stepOf(call: Dispatch, deps: ComputersDeps, first: string, replay
   // a reader after this one, here or on a server after this one stopped, makes the next attempt this step would have.
   const now = await recordSet(deps, first, record, { at: k + 1 });
   if (now?.stopped) return endStep(call, deps, walk, replay, "stopped");
+  if (now?.ended) return overWords(walk, replay).unavailable(now.ended);
   if (now === undefined || now.at <= k) return { state: "starting", provider, tried, runId: run.run_id };
   return moveOn(call, deps, walk, now.at, replay, now);
 }
 
 /** Walk `walk` on to attempt `n` (its record's, `record`): attempt n - 1 let go, then attempt n made on the plan's next
- *  provider (none left: over, the record gone). A DELETE that stopped the walk while it was made, or its deadline passed
+ *  provider (none left: over, keeping a refusal if the remaining picks were skipped). A DELETE that stopped the walk while it was made, or its deadline passed
  *  meanwhile, lets it go at once. */
 async function moveOn(call: Dispatch, deps: ComputersDeps, walk: Walk, n: number, replay: boolean, record: WalkRecord | undefined): Promise<Step> {
   const startMs = startMsOf(deps, needsOf(walk.first));
@@ -1273,6 +1279,10 @@ async function moveOn(call: Dispatch, deps: ComputersDeps, walk: Walk, n: number
       all.push({ provider: next, outcome: `not tried: ${ready.refused}`, left: "nothing" });
       continue;
     }
+    // Another reader may have finished the walk during readiness. Do not reopen its decision.
+    const before = await recordOf(deps, first);
+    if (before?.ended) return words.unavailable(before.ended);
+    if (before?.stopped) return endStep(call, deps, walk, replay, "stopped");
     if (late(deps, walk)) return endStep(call, deps, walk, replay, "late", record);
     const created = await call({ method: "POST", path: "/runs", body: attemptBody(walk.kind, next, attempt.setting, had.held?.minutes, attemptId(first, n), attemptLabels(walk.first.labels ?? {}, attempt.got)), agentless: agentlessOf(walk.first.labels ?? {}) });
     // Its refusal as the route gave it (the run's cap, the token): the attempts before it were let go, nothing left, and
@@ -1284,17 +1294,22 @@ async function moveOn(call: Dispatch, deps: ComputersDeps, walk: Walk, n: number
     // Let go, or past its deadline, while it was made: the DELETE may not have seen it, so it is let go here.
     const after = await recordOf(deps, first);
     if (after?.stopped) return endStep(call, deps, await walkOf(call, first), replay, "stopped");
+    if (after?.ended) return endStep(call, deps, await walkOf(call, first), replay, "exhausted", after);
     if (late(deps, walk)) return endStep(call, deps, await walkOf(call, first), replay, "late", after);
     return { state: "starting", provider: next, tried: all };
   }
-  await recordDrop(deps, first, record);
-  return words.unavailable(all);
+  // The failed run still carries the original plan. Publish the refusal before answering it, and respect
+  // the winner if a concurrent reader stopped, advanced or already exhausted this walk.
+  const saved = await recordSet(deps, first, record, { at: n, ended: all });
+  // Re-read for a create that landed during the checks. If it lands later, its own reader sees the marker.
+  if (saved?.ended) return endStep(call, deps, await walkOf(call, first), replay, "exhausted", saved);
+  return stepOf(call, deps, first, replay);
 }
 
 /** A walk that ends with no computer up: let go by DELETE (its record stopped, which the sweep removes), or past its
  *  deadline or its cap (its record removed here; ended_by expired for the cap). Each attempt not ended is let go (a DELETE's
- *  own work, again where it was cut short), and the walk is over. */
-async function endStep(call: Dispatch, deps: ComputersDeps, walk: Walk, replay: boolean, why: "stopped" | "late", record?: WalkRecord): Promise<Step> {
+ *  own work, again where it was cut short). An exhausted plan also drains a concurrent create before replaying its refusal. */
+async function endStep(call: Dispatch, deps: ComputersDeps, walk: Walk, replay: boolean, why: "stopped" | "late" | "exhausted", record?: WalkRecord): Promise<Step> {
   const startMs = startMsOf(deps, needsOf(walk.first));
   const pollMs = deps.timing?.pollMs ?? POLL_MS;
   const walkMs = walkMsOf(deps, needsOf(walk.first));
@@ -1304,10 +1319,11 @@ async function endStep(call: Dispatch, deps: ComputersDeps, walk: Walk, replay: 
   for (const [i, run] of walk.attempts.entries()) {
     const provider = walk.plan[i]!;
     const left = isTerminalStatus(run.status) ? "nothing" : await letGo(call, run.run_id, pollMs);
-    const outcome = why === "stopped" ? "let go" : seconds !== undefined ? `not up before its limits.max_seconds of ${seconds} s` : `not up within the start's ${walkMs / 1000} s`;
+    const outcome = why !== "late" ? "let go" : seconds !== undefined ? `not up before its limits.max_seconds of ${seconds} s` : `not up within the start's ${walkMs / 1000} s`;
     all.push(i < walk.attempts.length - 1 && left === "nothing" ? triedOf(run, provider, startMs) : letGoOf(run, provider, outcome, left));
     if (left !== "nothing") return words.unconfirmed(run, provider, left, all);
   }
+  if (record?.ended) return words.unavailable(record.ended);
   if (why === "stopped") return words.stopped(all);
   await recordDrop(deps, walk.first.run_id, record);
   return seconds !== undefined ? words.capped(all, seconds) : words.late(all, walkMs);

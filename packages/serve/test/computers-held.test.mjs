@@ -1067,6 +1067,63 @@ test("workspace fallback after restart refuses a saved plan with no remaining al
   assert.deepEqual(routes.bodies.map((body) => body.definition.computer.provider), [plan[0]]);
 }));
 
+for (const read of ["key retry", "GET"]) {
+  test(`workspace fallback stays unavailable on ${read} after every remaining provider was skipped and one becomes ready again`, () => inWorkspace("ws-a", async () => {
+    const key = "closed-walk";
+    let creates = 0;
+    const { routes, first, plan } = await threeWay([[FAILED], [UP], [UP]], undefined, (request) => {
+      if (isCreate(request)) creates++;
+    }, key);
+    const closed = restarted(routes, `sandbox:${plan[0]}`);
+    let refused;
+    await assert.rejects(closed("getHeldComputer", { id: first }), (error) => {
+      assert.equal(error.code, "computer_unavailable");
+      refused = error.extra.details.tried;
+      assert.deepEqual(refused.map((one) => one.provider), plan);
+      return true;
+    });
+
+    const reopened = restarted(routes, `sandbox:${plan[1]}`);
+    const get = () => reopened("getHeldComputer", { id: first });
+    const retry = () => reopened("startHeldComputer", { body: { kind: "sandbox", wait: false }, key });
+    for (const ask of read === "GET" ? [get, retry] : [retry, get]) {
+      await assert.rejects(ask(), (error) => {
+        assert.equal(error.code, "computer_unavailable");
+        assert.deepEqual(error.extra.details.tried, refused);
+        return true;
+      });
+    }
+    assert.equal(creates, 1, "no run create after the refusal, including a replay under the same key");
+    assert.deepEqual([...routes.runs.keys()], [first]);
+  }));
+}
+
+test("workspace fallback stays unavailable to a reader whose readiness check straddles another reader's refusal", () => inWorkspace("ws-a", async () => {
+  const { routes, first } = await threeWay([[FAILED], [UP], [UP]]);
+  const ready = async () => {
+    // While this server checks the next provider, the restarted server exhausts the plan.
+    await assert.rejects(restarted(routes, "")("getHeldComputer", { id: first }), refusedWith("computer_unavailable"));
+    return { ok: true };
+  };
+  const deps = { ...routes.deps({ startMs: 1_000 }), ready };
+  await assert.rejects(heldComputersRoute("getHeldComputer", routes.call, deps, { id: first, query: new URLSearchParams() }), refusedWith("computer_unavailable"));
+  assert.deepEqual([...routes.runs.keys()], [first]);
+}));
+
+test("workspace fallback drains an attempt already being made when another reader exhausts the plan", () => inWorkspace("ws-a", async () => {
+  const timing = { pollMs: 5, startMs: 1_000 };
+  const { routes, first } = await threeWay([[FAILED], [UP], [UP]], timing, async (request, runs, shared) => {
+    if (isCreate(request) && request.body.run_id !== request.body.labels[WALK.first]) {
+      const closed = restarted(shared, "");
+      await assert.rejects(closed("getHeldComputer", { id: request.body.labels[WALK.first] }), refusedWith("computer_unavailable"));
+    }
+  });
+  await assert.rejects(routes.route("getHeldComputer", { id: first }, timing), refusedWith("computer_unavailable"));
+  assert.ok(routes.runs.get(attemptId(first, 1)).cancelled);
+  await assert.rejects(routes.route("getHeldComputer", { id: first }, timing), refusedWith("computer_unavailable"));
+  assert.equal(routes.bodies.length, 2, "the third provider is never tried");
+}));
+
 test("workspace fallback after restart skips a removed provider on replay and keeps the new computer readable and releasable", () => inWorkspace("ws-a", async () => {
   const key = "workspace-start";
   const { routes, first, plan } = await threeWay([[FAILED], [UP], [UP]], undefined, undefined, key);
