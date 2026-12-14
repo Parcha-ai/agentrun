@@ -219,12 +219,13 @@ const cappedOwn = (id: string, label: string, mode: "native" | "live"): { id: st
 
 /** The providers a capped run's pick of native searches on instead (cappedSearch), in DEFAULT_WEB_ORDER's order: those
  *  on a key the server holds, each request at its list price, held and booked by the run's cap. Never a keyless one: a
- *  pick of native (or the server's native ceiling) never sends a query to a free third party. */
+ *  pick of native never sends a query to a free third party. Never under the server's native ceiling either: there, a
+ *  capped run's web_search is unavailable (ceilingKeepsNative). */
 const PRICED_SEARCH: readonly AutoWeb[] = ["firecrawl", "parallel"];
 
-/** A pick of native search on a run whose cap is all that keeps the native one off (noNative's `capped`): the first
- *  priced provider the server holds a key for (PRICED_SEARCH), so a capped run keeps web_search; with none, unavailable,
- *  saying so in words the run's tools_left_out carries. */
+/** An agent's own pick of native search, under no ceiling, on a run whose cap is all that keeps the native one off
+ *  (noNative's `capped`): the first priced provider the server holds a key for (PRICED_SEARCH), so a capped run keeps
+ *  web_search; with none, unavailable, saying so in words the run's tools_left_out carries. */
 function cappedSearch(input: ResolveInput, without: { id: string; why: string }): { resolves: Resolution; why: string } {
   const priced = PRICED_SEARCH.find((id) => keyedBy(id, input).held);
   if (priced === undefined) {
@@ -234,6 +235,13 @@ function cappedSearch(input: ResolveInput, without: { id: string; why: string })
   const words = keyedBy(priced, input).words;
   return { resolves: priced, why: `native picked; ${without.why}, so it searches with ${priced === "firecrawl" ? `Firecrawl's search on ${words}` : `Parallel's search on ${words}`}, each request at its list price, held by the cap` };
 }
+
+/** A capped run under the server's native ceiling whose native search the cap keeps off: unavailable, never a search
+ *  past the ceiling in its place, in words the run check's refusal and the run's tools_left_out carry. */
+const ceilingKeepsNative = (without: { id: string; why: string }): { resolves: Resolution; why: string } => ({
+  resolves: `unavailable: no native search for ${without.id}, and the server's setting, native, is a ceiling: no other search is used in its place`,
+  why: `${without.why}, and the server's setting, native, is a ceiling: no other search is used in its place`,
+});
 
 /** `harness`'s facts on `env`'s owner table, as a ResolveInput carries them (a stand-in keeps the facts of the harness it
  *  stands in for, harness-table.ts); undefined for one that has none. */
@@ -300,9 +308,10 @@ const searchesOwn = (resolves: string, facts: AdapterFacts | undefined): boolean
  *  on, still sees a kernel fetch's page or a native pi search's results: web-run.ts jevWebOf). Under one, an
  *  agent's pick that would send anywhere but the ceiling's own resolves as the server's setting does: a keyless third
  *  party (Firecrawl, Exa), Parallel even when the agent names it, and under `off` a native search even when the agent
- *  names it (ceilingOver). An operator who wants Parallel sets it server-wide; that is no ceiling. Where a spend cap is
- *  all that keeps the native search off, `native` searches on a provider the server holds a key for (cappedSearch),
- *  never a keyless one. */
+ *  names it (ceilingOver). An operator who wants Parallel sets it server-wide; that is no ceiling. A cap never routes a
+ *  query past the native ceiling: where the cap keeps the native search off, web_search is unavailable under it
+ *  (ceilingKeepsNative); only an agent's own pick of native, under no ceiling, searches on a priced provider instead
+ *  (cappedSearch). */
 const CEILINGS: Partial<Record<Pickable, readonly string[]>> = { web_fetch: [DIRECT_FETCH], web_search: ["native", "off"] };
 /** The ceiling a claim holds each capability to where the server's tool settings could not be read: the strictest that
  *  leaves the run a tool (claimPlane). */
@@ -373,7 +382,9 @@ function explained(capability: Pickable, input: ResolveInput): { resolves: Resol
   // wait for a person, so it is unavailable; pi's is a tool of the run's, which the gate holds.
   const without = noNative(input);
   if (chosen === "native") {
-    if (without?.capped) return cappedSearch(input, without);
+    // Under a cap: the server's native, a ceiling (CEILINGS), sends no query anywhere else, so it is unavailable and
+    // says why; an agent's own pick of native, under no ceiling, searches on a priced provider (cappedSearch).
+    if (without?.capped) return input.pick === "native" ? ceilingKeepsNative(without) : cappedSearch(input, without);
     if (without !== undefined) return { resolves: `unavailable: no native search for ${without.id}`, why: `no native search for ${without.id}${without.reason ? `: ${without.reason}` : ""}` };
     return input.permission === "ask" && input.facts !== undefined ? { resolves: NATIVE_ASKS, why: "native search cannot wait for an approval: it runs inside the harness's CLI" } : { resolves: "native", why: nativeWhy(input) };
   }

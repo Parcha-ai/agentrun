@@ -101,10 +101,12 @@ test("auto where the server holds Parallel's key: the pick, then Parallel, on ev
   assert.equal(search({ harness: "claude-agent", capped: true }), "parallel", "claude-agent under a spend cap: never Claude's own search");
   assert.equal(search({ harness: "pi", model: "google/gemini-2.5-pro", pick: "auto" }), "parallel", "auto, said");
   // A native search is never auto: the key is used on every harness. A native search is an explicit pick (native), which
-  // stays native, and under a cap searches on a priced provider the server holds a key for.
+  // stays native; under a cap, the agent's own pick searches on a priced provider the server holds a key for, and the
+  // server's native, a ceiling, leaves it none.
   assert.equal(search({ harness: "claude-agent" }), "parallel", "claude-agent on auto: the key");
   assert.equal(search({ harness: "claude-agent", pick: "native" }), "native");
-  assert.equal(search({ harness: "claude-agent", capped: true, pick: "native" }), "parallel", "native picked under a cap: Parallel on the server's key, held by the cap");
+  assert.equal(search({ harness: "claude-agent", capped: true, pick: "native" }), "unavailable: no native search for claude-agent under a spend cap: Claude's own search has per-use fees a spend cap cannot reserve yet, and the server's setting, native, is a ceiling: no other search is used in its place", "the server's native under a cap: a ceiling, never Parallel past it");
+  assert.equal(search({ harness: "claude-agent", capped: true, override: "native" }), "parallel", "the agent's own native under a cap, no ceiling: Parallel on the server's key, held by the cap");
   assert.equal(search({ harness: "codex" }), "parallel", "codex on auto: the key");
   assert.equal(search({ harness: "pi", model: "anthropic/claude-sonnet-5-5" }), "parallel", "pi on Anthropic, auto: the key");
   assert.equal(search({ harness: "pi", model: "openai/gpt-6.1-sol" }), "parallel", "pi on OpenAI, auto: the key");
@@ -142,29 +144,43 @@ test("the server's kernel for web_fetch and native for web_search are a ceiling 
   assert.equal(claimPlane(saved, env, tooling, {}), saved, "no ceiling: the kept plane itself");
 });
 
-test("under a spend cap, a pick of native (the agent's or the server's ceiling) whose native search the cap keeps off searches on a priced provider the server holds a key for, never a keyless one; with none, unavailable with a reason; off sends none; the plane and the claim agree", () => {
-  const claude = { ...base, facts: builtinFacts("claude-agent"), harness: "claude-agent", capped: true };
-  const ceiling = (override, extra = {}) => explainCapability("web_search", { ...claude, pick: "native", override, ...extra });
-  for (const override of ["firecrawl-keyless", "exa-keyless", "auto", "parallel", "native"]) {
-    assert.equal(ceiling(override, { firecrawlKey: true }).resolves, "firecrawl", `${override} under the native ceiling, Firecrawl's key held: its search`);
-    assert.equal(ceiling(override, { parallelKey: true }).resolves, "parallel", `${override} under the native ceiling, Parallel's key held: its search`);
-    const none = ceiling(override);
-    assert.match(none.resolves, /^unavailable: no native search for claude-agent under a spend cap: .*, and no priced search to use instead: it needs a Firecrawl key/, `${override} with no priced provider: unavailable, never keyless`);
-  }
-  const why = explainCapability("web_search", { ...claude, pick: "native", firecrawlKey: true }).why;
-  assert.match(why, /^native picked; under a spend cap Claude's own search is not offered, since a cap cannot reserve its per-use fees yet, so it searches with Firecrawl's search on your Firecrawl key \(server\), each request at its list price, held by the cap$/);
-  assert.equal(explainCapability("web_search", { ...claude, pick: "off", override: "native", firecrawlKey: true }).resolves, "unavailable: web_search is turned off in settings", "the off ceiling sends none");
-  assert.equal(explainCapability("web_search", { ...claude, capped: false, pick: "native", firecrawlKey: true }).resolves, "native", "uncapped: the native search itself");
+const KEPT_TO_NATIVE = "and the server's setting, native, is a ceiling: no other search is used in its place";
 
-  const env = { AGENT_MODEL: "anthropic/claude-sonnet-5-5", ANTHROPIC_API_KEY: "not-a-secret", FIRECRAWL_API_KEY: "not-a-secret" };
+test("under a spend cap, the server's native ceiling is never routed past: a run whose native search the cap keeps off has no web_search, saying why, whatever the agent picked and whatever keys the server holds; off sends none; the plane and the claim agree", () => {
+  const claude = { ...base, facts: builtinFacts("claude-agent"), harness: "claude-agent", capped: true, firecrawlKey: true, parallelKey: true };
+  const kept = `unavailable: no native search for claude-agent under a spend cap: Claude's own search has per-use fees a spend cap cannot reserve yet, ${KEPT_TO_NATIVE}`;
+  for (const override of [undefined, "firecrawl-keyless", "exa-keyless", "auto", "parallel", "firecrawl", "native"]) {
+    assert.equal(explainCapability("web_search", { ...claude, pick: "native", ...(override ? { override } : {}) }).resolves, kept, `${override ?? "no pick of its own"} under the native ceiling, both keys held: unavailable, never Firecrawl, Parallel or a keyless search`);
+  }
+  assert.match(explainCapability("web_search", { ...claude, pick: "native" }).why, /^under a spend cap Claude's own search is not offered, since a cap cannot reserve its per-use fees yet, and the server's setting, native, is a ceiling: no other search is used in its place$/);
+  assert.equal(explainCapability("web_search", { ...claude, pick: "off", override: "native" }).resolves, "unavailable: web_search is turned off in settings", "the off ceiling sends none");
+  assert.equal(explainCapability("web_search", { ...claude, capped: false, pick: "native" }).resolves, "native", "uncapped: the native search itself");
+
+  const env = { AGENT_MODEL: "anthropic/claude-sonnet-5-5", ANTHROPIC_API_KEY: "not-a-secret", FIRECRAWL_API_KEY: "not-a-secret", PARALLEL_API_KEY: "not-a-secret" };
   const ceilings = { web_search: { provider: "native" } };
   const tooling = { tools: ["web_search"], harness: "claude-agent", overrides: { web_search: { provider: "exa-keyless" } } };
-  assert.equal(planeFor(env, tooling, ceilings, { capped: true }).web_search, "firecrawl", "the run's plane: Firecrawl on its key");
+  assert.equal(planeFor(env, tooling, ceilings, { capped: true }).web_search, kept, "the run's plane: unavailable under the ceiling");
   assert.equal(planeFor(env, tooling, ceilings).web_search, "native", "uncapped: the native search");
-  assert.equal(claimPlane({ web_search: "firecrawl" }, env, tooling, ceilings, { capped: true }).web_search, "firecrawl", "its claim resolves the same");
-  assert.equal(claimPlane({ web_search: "exa-keyless" }, env, tooling, ceilings, { capped: true }).web_search, "firecrawl", "a run kept on keyless: its claim under the ceiling, on the priced one");
-  const { FIRECRAWL_API_KEY, ...keyless } = env;
-  assert.match(claimPlane({ web_search: "firecrawl" }, keyless, tooling, ceilings, { capped: true }).web_search, /^unavailable: no native search for claude-agent under a spend cap.*no priced search to use instead/, "the key gone since: unavailable, never keyless");
+  assert.equal(claimPlane({ web_search: "firecrawl" }, env, tooling, ceilings, { capped: true }).web_search, kept, "a run kept on Firecrawl before the ceiling was set: its claim under it sends nothing past it");
+  assert.equal(claimPlane({ web_search: "exa-keyless" }, env, tooling, ceilings, { capped: true }).web_search, kept, "a run kept on keyless: its claim under the ceiling");
+});
+
+test("under a spend cap, an agent's own pick of native, under no ceiling, whose native search the cap keeps off searches on a priced provider the server holds a key for (Firecrawl, then Parallel), never a keyless one; with none, unavailable with a reason; the plane and the claim agree", () => {
+  const claude = { ...base, facts: builtinFacts("claude-agent"), harness: "claude-agent", capped: true, override: "native" };
+  for (const pick of [undefined, "auto", "parallel", "firecrawl-keyless"]) {
+    const own = (extra) => explainCapability("web_search", { ...claude, ...(pick ? { pick } : {}), ...extra }).resolves;
+    assert.equal(own({ firecrawlKey: true }), "firecrawl", `the server's ${pick ?? "default"}, Firecrawl's key held: its search`);
+    assert.equal(own({ parallelKey: true }), "parallel", `the server's ${pick ?? "default"}, Parallel's key held: its search`);
+    assert.equal(own({ firecrawlKey: true, parallelKey: true }), "firecrawl", "DEFAULT_WEB_ORDER's order");
+    assert.match(own({}), /^unavailable: no native search for claude-agent under a spend cap: .*, and no priced search to use instead: it needs a Firecrawl key/, `the server's ${pick ?? "default"}, no priced provider: unavailable, never keyless`);
+  }
+  assert.match(explainCapability("web_search", { ...claude, firecrawlKey: true }).why, /^native picked; under a spend cap Claude's own search is not offered, since a cap cannot reserve its per-use fees yet, so it searches with Firecrawl's search on your Firecrawl key \(server\), each request at its list price, held by the cap$/);
+
+  const env = { AGENT_MODEL: "anthropic/claude-sonnet-5-5", ANTHROPIC_API_KEY: "not-a-secret", FIRECRAWL_API_KEY: "not-a-secret" };
+  const tooling = { tools: ["web_search"], harness: "claude-agent", overrides: { web_search: { provider: "native" } } };
+  assert.equal(planeFor(env, tooling, {}, { capped: true }).web_search, "firecrawl", "the run's plane: Firecrawl on its key");
+  assert.equal(planeFor(env, tooling, {}).web_search, "native", "uncapped: the native search");
+  assert.equal(claimPlane({ web_search: "firecrawl" }, env, tooling, {}, { capped: true }).web_search, "firecrawl", "no ceiling: its claim keeps it");
 });
 
 test("the server's ceiling covers Parallel by name: under kernel for web_fetch or native for web_search, an agent that names parallel gets the server's setting, in its why, its plane and its claim; the operator who wants Parallel sets it server-wide", () => {
@@ -559,6 +575,12 @@ test("the run check resolves search as the run does: a workflow picking native s
   const claude = { ...codex, harness: "claude-agent" };
   assert.doesNotMatch(said(await blockersOf(env, claude, {})), /web_search/, "uncapped: Claude's own search");
   assert.match(said(await blockersOf(env, claude, {}, { capped: true })), /The tool web_search does not run here on claude-agent: no native search for claude-agent under a spend cap: Claude's own search has per-use fees a spend cap cannot reserve yet, and no priced search/, "capped with no priced provider: refused, its fees never let past the cap");
+  // The server's native, a ceiling: a capped run naming web_search is refused at its start, as before, whatever keys the
+  // server holds; never a search past the ceiling.
+  const named = { ...claude, toolSettings: {} };
+  const keyed = { ...env, FIRECRAWL_API_KEY: "not-a-secret", PARALLEL_API_KEY: "not-a-secret" };
+  assert.match(said(await blockersOf(keyed, named, { web_search: { provider: "native" } }, { capped: true })), /The tool web_search does not run here on claude-agent: no native search for claude-agent under a spend cap: Claude's own search has per-use fees a spend cap cannot reserve yet, and the server's setting, native, is a ceiling: no other search is used in its place/, "capped under the native ceiling: refused, saying why");
+  assert.doesNotMatch(said(await blockersOf(keyed, named, { web_search: { provider: "native" } })), /web_search/, "uncapped under the ceiling: the native search");
   assert.doesNotMatch(said(await blockersOf(env, { ...claude, toolSettings: {} }, {}, { capped: true })), /web_search/, "capped on auto: keyless Exa, nothing to refuse");
 });
 
