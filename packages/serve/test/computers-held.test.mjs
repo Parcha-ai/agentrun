@@ -1110,6 +1110,45 @@ test("workspace fallback stays unavailable to a reader whose readiness check str
   assert.deepEqual([...routes.runs.keys()], [first]);
 }));
 
+for (const winner of ["ready", "exhaustion check"]) {
+  test(`workspace fallback keeps the ready computer when the ${winner} wins the record race`, () => inWorkspace("ws-a", async () => {
+    const key = "racing-readers";
+    const { routes, first, plan } = await threeWay([[FAILED], [UP], [UP]], undefined, undefined, key);
+    const open = restarted(routes, `sandbox:${plan[1]}`);
+    const closed = restarted(routes, "");
+    const get = () => open("getHeldComputer", { id: first });
+    const { replaceIf, removeIf } = routes.walks;
+    let reader;
+    let changed;
+    // The narrower server has seen the failure and exhausted the remaining picks. Just before it
+    // publishes that decision, the other server creates the fallback and reads it as up.
+    routes.walks.replaceIf = async (name, was, next) => {
+      if (name !== walkRows(routes)[0] || was.at !== 1 || reader) return replaceIf(name, was, next);
+      reader = true;
+      assert.equal((await get()).status, 202);
+      if (winner === "exhaustion check") {
+        routes.walks.removeIf = async (found, expected) => {
+          if (found === name && changed === undefined) {
+            changed = await replaceIf(name, was, next);
+            assert.ok(changed, "the record changed between seeing up and claiming it");
+          }
+          return removeIf(found, expected);
+        };
+      }
+      reader = await get();
+      return changed ?? replaceIf(name, was, next);
+    };
+    const other = await closed("getHeldComputer", { id: first });
+    const id = attemptId(first, 1);
+    assert.deepEqual([reader.status, reader.body.id, other.status, other.body.id], [200, id, 200, id]);
+    assert.equal(routes.runs.get(id).cancelled, false);
+    assert.equal(routes.calls.includes(`POST /runs/${id}/computer/release`), false);
+    assert.equal((await open("startHeldComputer", { body: { kind: "sandbox", wait: false }, key })).body.id, id);
+    assert.deepEqual(routes.bodies.map((one) => one.run_id), [first, id]);
+    assert.deepEqual(walkRows(routes), []);
+  }));
+}
+
 test("workspace fallback drains an attempt already being made when another reader exhausts the plan", () => inWorkspace("ws-a", async () => {
   const timing = { pollMs: 5, startMs: 1_000 };
   const { routes, first } = await threeWay([[FAILED], [UP], [UP]], timing, async (request, runs, shared) => {

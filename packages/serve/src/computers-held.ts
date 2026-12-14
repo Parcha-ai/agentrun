@@ -1075,9 +1075,10 @@ type Step = { state: "starting"; provider: string; tried: Json[]; runId?: string
  *  next provider or is let go: its first attempt is on. Set and removed by compare-and-set alone, so two readers or
  *  servers agree on it. It goes once the start settles where the runs say the same without it: up, or over on its
  *  last provider. When all remaining providers are skipped, the failed run alone cannot tell a later reader the walk
- *  ended. Keep its tried list in `ended` for that refusal. These records, stops and walks left starting are swept
+ *  ended. Save the tried list in `closing` while checking for a concurrent ready attempt, then in `ended` when
+ *  the refusal has won. Any reader can finish this check after a restart. These records, stops and walks are swept
  *  after twice the deadline (sweepWalks), when every read finds it over from the runs and the clock alone. */
-type WalkRecord = { at: number; stopped?: true; ended?: Json[] };
+type WalkRecord = { at: number; stopped?: true; closing?: Json[]; ended?: Json[] };
 const WALK_PREFIX = "computers.walk.";
 export const walkKey = (first: string): string => `${WALK_PREFIX}${first}`;
 
@@ -1086,6 +1087,7 @@ async function recordOf(deps: ComputersDeps, first: string): Promise<WalkRecord 
   if (!isObject(had) || !Number.isSafeInteger(had.at)) return undefined;
   const at = had.at as number;
   if (had.stopped === true) return { at, stopped: true };
+  if (Array.isArray(had.closing) && had.closing.every(isObject)) return { at, closing: had.closing };
   return Array.isArray(had.ended) && had.ended.every(isObject) ? { at, ended: had.ended } : { at };
 }
 
@@ -1098,8 +1100,8 @@ async function recordSet(deps: ComputersDeps, first: string, had: WalkRecord | u
 }
 
 /** Walk `first`'s record removed where it still reads `had`: its start settled. */
-async function recordDrop(deps: ComputersDeps, first: string, had: WalkRecord | undefined): Promise<void> {
-  if (had !== undefined) await deps.walks.removeIf(walkKey(first), had);
+async function recordDrop(deps: ComputersDeps, first: string, had: WalkRecord | undefined): Promise<boolean> {
+  return had === undefined || deps.walks.removeIf(walkKey(first), had);
 }
 
 /** ComputersDeps.runOver over the store's runs, read with no caller's scope: over in a final state (ended, stopped, as a
@@ -1208,9 +1210,12 @@ const letGoOf = (run: RunRead, provider: string, outcome: string, left: string):
  *  with no computer up, every attempt not ended is let go and the walk is over. An exhausted plan replays its refusal.
  *  `replay`: the words of a retry under the start's key. */
 async function stepOf(call: Dispatch, deps: ComputersDeps, first: string, replay: boolean): Promise<Step> {
-  const walk = await walkOf(call, first);
+  let walk = await walkOf(call, first);
   const startMs = startMsOf(deps, needsOf(walk.first));
   const record = await recordOf(deps, first);
+  // A different reader may have made a fallback while the last picks were being skipped. The check must
+  // use a snapshot taken after the closing record, even when this reader started before the other one.
+  if (record?.closing) walk = await walkOf(call, first);
   if (record?.stopped) return endStep(call, deps, walk, replay, "stopped");
   if (record?.ended) return endStep(call, deps, walk, replay, "exhausted", record);
   const k = walk.attempts.length - 1;
@@ -1220,8 +1225,15 @@ async function stepOf(call: Dispatch, deps: ComputersDeps, first: string, replay
   const tried = walk.attempts.slice(0, k).map((one, i) => triedOf(one, walk.plan[i]!, startMs));
   if (!ahead && isUp(run)) {
     // Up: the runs say so without the record (a later read finds the attempt up, or let go after it was).
-    await recordDrop(deps, first, record);
+    // Removing this exact record and committing exhaustion compete for the same decision. A loser must
+    // read the winner before returning a computer, since the winning reader may already be draining it.
+    if (!(await recordDrop(deps, first, record))) return stepOf(call, deps, first, replay);
     return { state: "up", run, provider, tried: [...tried, { provider, run_id: run.run_id, outcome: "up" }] };
+  }
+  if (record?.closing) {
+    const saved = await recordSet(deps, first, record, { at: record.at, ended: record.closing });
+    if (!saved?.ended) return stepOf(call, deps, first, replay);
+    return endStep(call, deps, await walkOf(call, first), replay, "exhausted", saved);
   }
   if (late(deps, walk)) return endStep(call, deps, walk, replay, "late", record);
   if (ahead) return moveOn(call, deps, walk, record!.at, replay, record);
@@ -1241,6 +1253,7 @@ async function stepOf(call: Dispatch, deps: ComputersDeps, first: string, replay
   const now = await recordSet(deps, first, record, { at: k + 1 });
   if (now?.stopped) return endStep(call, deps, walk, replay, "stopped");
   if (now?.ended) return overWords(walk, replay).unavailable(now.ended);
+  if (now?.closing) return stepOf(call, deps, first, replay);
   if (now === undefined || now.at <= k) return { state: "starting", provider, tried, runId: run.run_id };
   return moveOn(call, deps, walk, now.at, replay, now);
 }
@@ -1282,6 +1295,7 @@ async function moveOn(call: Dispatch, deps: ComputersDeps, walk: Walk, n: number
     // Another reader may have finished the walk during readiness. Do not reopen its decision.
     const before = await recordOf(deps, first);
     if (before?.ended) return words.unavailable(before.ended);
+    if (before?.closing) return stepOf(call, deps, first, replay);
     if (before?.stopped) return endStep(call, deps, walk, replay, "stopped");
     if (late(deps, walk)) return endStep(call, deps, walk, replay, "late", record);
     const created = await call({ method: "POST", path: "/runs", body: attemptBody(walk.kind, next, attempt.setting, had.held?.minutes, attemptId(first, n), attemptLabels(walk.first.labels ?? {}, attempt.got)), agentless: agentlessOf(walk.first.labels ?? {}) });
@@ -1295,14 +1309,13 @@ async function moveOn(call: Dispatch, deps: ComputersDeps, walk: Walk, n: number
     const after = await recordOf(deps, first);
     if (after?.stopped) return endStep(call, deps, await walkOf(call, first), replay, "stopped");
     if (after?.ended) return endStep(call, deps, await walkOf(call, first), replay, "exhausted", after);
+    if (after?.closing) return stepOf(call, deps, first, replay);
     if (late(deps, walk)) return endStep(call, deps, await walkOf(call, first), replay, "late", after);
     return { state: "starting", provider: next, tried: all };
   }
-  // The failed run still carries the original plan. Publish the refusal before answering it, and respect
-  // the winner if a concurrent reader stopped, advanced or already exhausted this walk.
-  const saved = await recordSet(deps, first, record, { at: n, ended: all });
-  // Re-read for a create that landed during the checks. If it lands later, its own reader sees the marker.
-  if (saved?.ended) return endStep(call, deps, await walkOf(call, first), replay, "exhausted", saved);
+  // Reserve the exhaustion check against the same record a ready reader removes. If that reader
+  // already won, re-read its computer. Otherwise a fresh step decides between up and ended.
+  await recordSet(deps, first, record, { at: n, closing: all });
   return stepOf(call, deps, first, replay);
 }
 
