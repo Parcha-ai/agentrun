@@ -41,8 +41,9 @@ import type { KeeperLine } from "./renew-keeper.js";
 /** How often a runner says its gauge line. */
 export const RUNNER_GAUGE_EVERY_MS = 60_000;
 
-/** The runner's gauge line, on stdout and no log record. */
-export const gaugeOut = (line: string): void => outLine(line, null);
+/** The runner's gauge line, on stdout and a log record at info: one a RUNNER_GAUGE_EVERY_MS per runner, so a held event
+ *  loop (`loop_delay_ms`) shows where the logs go. */
+export const gaugeOut = (line: string): void => outLine(line, "info");
 
 /** The keeper's lines (renew-keeper.ts): `runner_renew_keeper` with what it did, a warning when it renewed in the held
  *  loop's place (`kept`, with how long the loop had been held) or failed (`error`). */

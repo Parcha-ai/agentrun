@@ -396,7 +396,7 @@ test("a runner's gauge and its renew keeper's start are records under a deploy's
   ]);
   assert.deepEqual(
     [sent[0][3]["agentrun.runner"], sent[0][3]["agentrun.active"], sent[0][3]["agentrun.rss_mib"], sent[0][3]["agentrun.loop_delay_ms"]],
-    ["r1", "2", "300", "42"],
+    ["r1", "2", 300, 42],
     "the gauge's runner, runs held, memory and loop delay",
   );
 });
