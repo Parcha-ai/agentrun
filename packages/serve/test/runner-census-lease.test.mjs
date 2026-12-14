@@ -6,13 +6,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { sendCommand } from "../dist/runner/commands.js";
 import { startRunner } from "../dist/runner/runner.js";
-import { fauxLoops, queue, sleep, stores } from "./runner-support.mjs";
-
-// A lease of 400 ms renewed every 100 ms, lost 100 ms before it runs out; a census of 1,200 ms is three leases.
-const SHORT_LEASE = { leaseMs: 400, renewEveryMs: 100, stopMarginMs: 100, pollMs: 20, commandPollMs: 50 };
-const CENSUS_MS = 1_200;
-// How long the release after the end is held back, so a renew after the end landed would be seen.
-const RELEASE_HELD_MS = 600;
+import { leaseTicks, pauseAt } from "./runner-lease-ticks.mjs";
+import { fauxLoops, queue, stores, until } from "./runner-support.mjs";
 
 /** A loop that throws at its start: the runner ends the run failed itself (endRun), census first. */
 const failingLoop = () => ({
@@ -23,38 +18,35 @@ const failingLoop = () => ({
   stop: async () => {},
 });
 
-/** Runs `run-1` to its end under a census that takes CENSUS_MS (it counts nothing), with the runner's store's renewMany
- *  watched (when each renew of run-1 was asked) and its release held back RELEASE_HELD_MS. `landedAt` is the first time
- *  the server's store read the run final (polled every 10 ms, so at or after the end landed). With `stopFirst`, a stop is
- *  sent before the runner starts: its claim only ends the run (endRetried), stopped, with no loop. `createLoop` is the
- *  run's loop: by default one that throws at its start, so the runner ends the run itself. */
+/** Hold the census for three leases, then hold release while the server reads the final row and more renew
+ *  ticks fire. A stop sent before the runner starts takes the path that only ends the run (endRetried). */
 async function slowCensusEnd(t, { stopFirst = false, createLoop = failingLoop } = {}) {
-  const opened = await stores({ runners: 1 });
+  const lease = leaseTicks(t, "run-1");
+  const opened = await stores({ runners: 1, time: lease.options.clock.now });
   await queue(opened.server, "run-1");
   if (stopFirst) await sendCommand(opened.server, "run-1", { kind: "stop" });
-  const store = opened.runners[0];
-  const renews = [];
-  const renewMany = store.renewMany.bind(store);
-  store.renewMany = async (claims, options) => {
-    if (claims.some((claim) => claim.runId === "run-1")) renews.push(Date.now());
-    return renewMany(claims, options);
-  };
+  const store = lease.watch(opened.runners[0]);
+  const census = pauseAt(t, "the end started its census");
+  const releasing = pauseAt(t, "the runner reached release");
   const release = store.release.bind(store);
   store.release = async (claim, options) => {
-    await sleep(RELEASE_HELD_MS);
+    await releasing.wait();
     return release(claim, options);
   };
   const events = [];
-  const census = () => new Promise((resolve) => setTimeout(() => resolve(undefined), CENSUS_MS));
-  const runner = startRunner({ store, createLoop, name: "runner-a", census, censusMs: 5_000, onEvent: (event) => events.push({ ...event, at: Date.now() }), ...SHORT_LEASE });
+  const runner = startRunner({
+    store, createLoop, name: "runner-a", census: census.wait, censusMs: 5_000, onEvent: (event) => events.push(event),
+    ...lease.options, leaseMs: 400, stopMarginMs: 100, pollMs: 20, commandPollMs: 50,
+  });
   t.after(() => runner.close());
-  let landedAt;
-  const until = Date.now() + 10_000;
-  while (Date.now() < until && !events.some((event) => event.runId === "run-1" && (event.type === "released" || (event.type === "error" && /fenced/.test(event.step))))) {
-    if (landedAt === undefined && ["failed", "stopped", "ended"].includes((await opened.server.runs.get("run-1"))?.state)) landedAt = Date.now();
-    await sleep(10);
-  }
-  return { opened, events, renews, landedAt };
+  await census.during(() => lease.advance(12));
+  await releasing.during(async () => {
+    const run = await opened.server.runs.get("run-1");
+    assert.ok(["failed", "stopped", "ended"].includes(run?.state), "the run's end landed");
+    await lease.advance(6, { afterEnd: true });
+  });
+  await until(() => events.some((event) => event.runId === "run-1" && event.type === "released"), "the run was released");
+  return { opened, events, lease };
 }
 
 for (const [name, stopFirst, state] of [["a failed run's end", false, "failed"], ["the end of a run stopped before it started (a claim that only ends it)", true, "stopped"]]) {
@@ -76,12 +68,7 @@ const ENDS = [
 ];
 for (const [name, options] of ENDS) {
   test(`once ${name} lands, its claim is renewed no more`, { timeout: 20_000 }, async (t) => {
-    const { events, renews, landedAt } = await slowCensusEnd(t, { ...options, ...(options.createLoop ? { createLoop: options.createLoop() } : {}) });
-    assert.ok(landedAt !== undefined, "the run's end landed");
-    assert.ok(events.some((event) => event.runId === "run-1" && event.type === "released"), "and the run was released");
-    // Any renew timer still armed fires a few more times.
-    await sleep(SHORT_LEASE.renewEveryMs * 4);
-    assert.ok(renews.some((at) => at < landedAt), `renewed while its end waited (${renews.length} renews)`);
-    assert.deepEqual(renews.filter((at) => at > landedAt), [], "no renew of the run after its end landed");
+    const { lease } = await slowCensusEnd(t, { ...options, ...(options.createLoop ? { createLoop: options.createLoop() } : {}) });
+    await lease.advance(4, { afterEnd: true });
   });
 }
