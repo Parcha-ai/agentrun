@@ -26,7 +26,7 @@
 // Reads may resolve links to check their targets. Never chmod, write or recursively remove through a symbolic link.
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { type BigIntStats, createReadStream, existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync, unlinkSync } from "node:fs";
+import { type BigIntStats, type Stats, createReadStream, existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync, unlinkSync } from "node:fs";
 import { chmod, copyFile, link, lstat, mkdir, mkdtemp, open, readdir, readFile, readlink, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { hostname } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
@@ -1178,7 +1178,7 @@ export async function shareInstall(dir: string): Promise<void> {
 }
 
 /** A missing parent is fine. A link here would make even an unlink act in another tree. */
-export function checkInstallParent(parent: string) {
+export function checkInstallParent(parent: string): Stats | undefined {
   const st = lstatSync(parent, { throwIfNoEntry: false });
   if (st && !st.isDirectory()) throw new Error("the harnesses folder must be a directory, not a link");
   return st;
