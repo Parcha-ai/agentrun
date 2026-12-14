@@ -61,7 +61,7 @@ const clientFields = (client: WebClient): Record<string, string> => ({
  *  not read in `errors`, with no content), told the read's client (clientFields). */
 export function parallelExtract(apiKey: string, send: typeof fetch = fetch, pay: Pay = unmetered, settings: ParallelSettings = {}): Extract {
   // One keyed client for both tools (keyed.ts keyedClient): each request paid through `pay` at its endpoint's price
-  // (fees.ts; serve's paid-calls.ts holds it to the run's cap; one with no price here at $0 when the host pays Parallel itself), one the cap refuses not sent
+  // (fees.ts; serve's paid-calls.ts holds it to the run's cap; one with no price here sent at $0, then charged as unpricedCost says), one the cap refuses not sent
   // (PaidRefused), a stopped call sending nothing and one that never left not billed (paidSend). An extract is charged
   // the URLs Parallel's usage says it billed (parallelChargeOf): none for a URL it lists in errors.
   return extractOver(keyedClient({ who: "Parallel", base: PARALLEL_API_URL, headers: { "x-api-key": apiKey }, feeOf: (path, body) => parallelFeeOf(`${PARALLEL_API_URL}${path}`, body), chargeOf: parallelChargeOf, timeoutMs: PARALLEL_TIMEOUT_MS, refuseOn: [401, 403] }, send, pay), settings);
@@ -70,8 +70,9 @@ export function parallelExtract(apiKey: string, send: typeof fetch = fetch, pay:
 /** Parallel's extract and search over its keyed `client` (parallelExtract). */
 function extractOver(client: Keyed, settings: ParallelSettings): Extract {
   const post: Extract["post"] = async (url, body, signal) => {
-    // It carries the key: a URL not below Parallel's API is never sent, as a request with no price here.
-    if (!url.startsWith(`${PARALLEL_API_URL}/`)) throw new PaidRefused(`Parallel's ${URL.parse(url)?.pathname ?? url} was not sent: it has no price here`);
+    // It carries the key: a URL not below Parallel's API is never sent, so the key goes nowhere else. A path below it
+    // with no price here is sent (keyed.ts, unpricedCost).
+    if (!url.startsWith(`${PARALLEL_API_URL}/`)) throw new PaidRefused(`Parallel's ${URL.parse(url)?.pathname ?? url} was not sent: it is not on Parallel's API, and the request carries the key`);
     return client.post(url.slice(PARALLEL_API_URL.length), body, signal);
   };
   const extract = async (url: string, signal?: AbortSignal, client: WebClient = {}): Promise<Read | Failed> => {

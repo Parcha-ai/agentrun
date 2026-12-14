@@ -290,3 +290,16 @@ test("the runner beside a server (the CLI's start) pauses on its container's mem
   pct = 10;
   await until(async () => (await server.api("GET", `/runs/${first.body.run_id}`)).body.status !== "queued", "claimed below 80%", 30_000);
 });
+
+test("the runner beside a server (the CLI's start) says its gauge line as the runner subcommand does, a log record at info", { timeout: 60_000 }, async (t) => {
+  const { serve } = await import("./support.mjs");
+  const { runnerBeside } = await import("../dist/runner/beside.js");
+  const server = await serve(t, { runner: false });
+  const lines = [];
+  const runner = await runnerBeside(server.data, { env: process.env, gaugeEveryMs: 50, onLine: (line, level) => lines.push([line, level]) });
+  t.after(() => runner.close());
+  await until(async () => lines.some(([line]) => line.includes("event=runner_gauge ")), "a gauge line", 20_000);
+  const [line, level] = lines.find(([said]) => said.includes("event=runner_gauge "));
+  assert.equal(level, "info", "a log record at info, where logs are sent");
+  assert.ok("loop_delay_ms" in fieldsOf(line), line);
+});

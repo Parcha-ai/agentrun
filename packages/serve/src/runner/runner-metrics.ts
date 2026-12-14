@@ -31,13 +31,28 @@
 // - `runner_run_lost_too_often runner run epoch lost`, one per run ended failed at a claim because its turn had lost
 //   its runner `lost` times in a row (runner.ts lostInARow): a turn that takes runners down. Worth an alert too.
 import { monitorEventLoopDelay } from "node:perf_hooks";
+import { type LineLevel, outLine } from "../line-out.js";
 import { logLine } from "../print.js";
 import { stepLine } from "../step-marks.js";
 import { type ContainerMemory, memoryPct } from "./memory-pressure.js";
 import type { RunnerEvent } from "./runner.js";
+import type { KeeperLine } from "./renew-keeper.js";
 
 /** How often a runner says its gauge line. */
 export const RUNNER_GAUGE_EVERY_MS = 60_000;
+
+/** The writer of a runner's gauge lines, the runner subcommand's (main.ts) and a runner's beside a server (beside.ts): each
+ *  line on stdout, or through `onLine` when the runner beside is handed one, and a log record at info, one a
+ *  RUNNER_GAUGE_EVERY_MS per runner, so a held event loop (`loop_delay_ms`) shows where the logs go. */
+export const gaugeWriter = (onLine?: (line: string, level: LineLevel | null) => void) => (line: string): void => (onLine ? onLine(line, "info") : outLine(line, "info"));
+
+/** The keeper's lines (renew-keeper.ts): `runner_renew_keeper` with what it did, a warning when it renewed in the held
+ *  loop's place (`kept`, with how long the loop had been held) or failed (`error`). */
+export const keeperLine = (runner: string) => (line: KeeperLine): void => {
+  if (line.kind === "ready") return outLine(logLine("runner_renew_keeper", { runner, state: "ready" }), "info");
+  if (line.kind === "kept") return outLine(logLine("runner_renew_keeper", { runner, state: "kept", claims: line.claims, renewed: line.renewed, fenced: line.fenced, busy: line.busy, held_ms: line.heldMs }), "warn");
+  outLine(logLine("runner_renew_keeper", { runner, state: "error", error: line.message }), "warn");
+};
 
 const MIB = 1024 * 1024;
 

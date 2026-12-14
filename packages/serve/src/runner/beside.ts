@@ -48,8 +48,9 @@ export function besideStopping(server: { runs: number; boundMs: number }, held: 
  *  hold lasts and the server keeps the box in its hub. `dial`: the server's (Serve.dial), which
  *  a remote provider's create takes, so a machine that dials the server lands in this process's hub. Returns the runner
  *  and a close() that stops both and closes its store. `loopsTold`: `loops` was given (besideRunnerOptions), so on uid
- *  isolation a number past the helper's slots is refused rather than cut. */
-export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs, env, janitor, ownProcesses, hub, beside, dial, mcpLoopback, mcpOwn, serverFacts, ollamaHost, evalFakes, harnessInstall, onLine, onRunEnded, readMemory }: { loops?: number; loopsTold?: boolean; drainMs?: number; env?: NodeJS.ProcessEnv; ollamaHost?: string; janitor?: boolean; ownProcesses?: boolean; hub?: import("@parcha/agentrun-computer").AttachHub; beside?: { readonly runner: string; readonly incarnation: string }; dial?: import("@parcha/agentrun-computer").HostedDial; mcpLoopback?: boolean; mcpOwn?: readonly string[]; serverFacts?: () => import("../serves-others.js").ServesOthersFacts; evalFakes?: (agentId: string) => import("./adapter-run-spec.js").EvalFakes | undefined; harnessInstall?: import("../harness-install.js").HarnessInstaller; onLine?: (line: string, level: LineLevel | null, run?: string) => void; onRunEnded?: (status: string) => void; readMemory?: () => import("./memory-pressure.js").ContainerMemory | undefined } = {}): Promise<{ runner: Awaited<ReturnType<typeof import("./runner.js")["startRunner"]>>; close: () => Promise<void> }> {
+ *  isolation a number past the helper's slots is refused rather than cut. `gaugeEveryMs`: how often its gauge line is said
+ *  (a test's; RUNNER_GAUGE_EVERY_MS by default). */
+export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs, env, janitor, ownProcesses, hub, beside, dial, mcpLoopback, mcpOwn, serverFacts, ollamaHost, evalFakes, harnessInstall, onLine, onRunEnded, readMemory, gaugeEveryMs }: { loops?: number; loopsTold?: boolean; drainMs?: number; env?: NodeJS.ProcessEnv; ollamaHost?: string; janitor?: boolean; ownProcesses?: boolean; hub?: import("@parcha/agentrun-computer").AttachHub; beside?: { readonly runner: string; readonly incarnation: string }; dial?: import("@parcha/agentrun-computer").HostedDial; mcpLoopback?: boolean; mcpOwn?: readonly string[]; serverFacts?: () => import("../serves-others.js").ServesOthersFacts; evalFakes?: (agentId: string) => import("./adapter-run-spec.js").EvalFakes | undefined; harnessInstall?: import("../harness-install.js").HarnessInstaller; onLine?: (line: string, level: LineLevel | null, run?: string) => void; onRunEnded?: (status: string) => void; readMemory?: () => import("./memory-pressure.js").ContainerMemory | undefined; gaugeEveryMs?: number } = {}): Promise<{ runner: Awaited<ReturnType<typeof import("./runner.js")["startRunner"]>>; close: () => Promise<void> }> {
   // A paired box in the server's hub is held under a route naming this runner, which the server must know: never one
   // without the other.
   if (hub !== undefined && beside === undefined) throw new Error("a runner beside a server takes the server's hub with the name and incarnation the server gave it (Serve.beside)");
@@ -146,7 +147,7 @@ export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs,
   // are said in its name as the runner subcommand says them (main.ts troubleLine: a lost claim on stdout, an error on
   // stderr), so a lapse of its claims shows its cause.
   const { runLine } = await import("../print.js");
-  const { metricLine, startRunnerGauge } = await import("./runner-metrics.js");
+  const { gaugeWriter, metricLine, startRunnerGauge } = await import("./runner-metrics.js");
   const name = beside?.runner ?? runnerName();
   // Said on the data folder before it claims: whether its runs on Claude Code's login stay in this process, its CLI on
   // the login's folder (claude-login-token.ts sayLoginRunner), for a runner whose runs are users of their own to read.
@@ -199,7 +200,7 @@ export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs,
     ...(readMemory ? {} : { events: memoryEventFiles() }),
     onRead: oomKillTeller({ runner: name, read: memoryOf, write: (line) => (onLine ? onLine(line, "warn") : outLine(line, "warn")) }),
   });
-  const gauge = startRunnerGauge({ runner: name, held: () => runner.held().length, slots: held ?? RUNNER_LOOPS, write: (line) => (onLine ? onLine(line, null) : outLine(line, null)), memory: memoryOf, memoryEnds: ender.ends });
+  const gauge = startRunnerGauge({ runner: name, held: () => runner.held().length, slots: held ?? RUNNER_LOOPS, write: gaugeWriter(onLine), memory: memoryOf, memoryEnds: ender.ends, ...(gaugeEveryMs === undefined ? {} : { everyMs: gaugeEveryMs }) });
   // Its close stops the ChatGPT renewals its claims' readers make on its store once the close tells it
   // (RUNNER_RENEWALS_SERVED_MS in, or the drain's end if sooner: a run the drain lets finish may need one), and drains
   // the ones out, within the window the close hands, before the store closes: a refresh token OpenAI spent leaves its

@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { parse } from 'yaml';
+import { testMatrix, testShards } from './ci-plan.mjs';
 import { REQUIRED, SKIPPED, anyShards, classify, notReleasePath, releaseOnly, verifyVerdict } from './release-only.mjs';
 
 const repo = fileURLToPath(new URL('..', import.meta.url));
@@ -190,7 +191,9 @@ test("ci.yml: the plan leaves out the any pool's shards and the jobs that test c
   // The test job's matrix loses the any pool's shards, each of them one of its own.
   assert.equal(jobs.test.strategy.matrix.exclude, '${{ fromJSON(needs.plan.outputs.test_exclude) }}');
   assert.ok(jobs.test.needs.includes('plan'));
-  for (const { shard } of anyShards(repo)) assert.ok(jobs.test.strategy.matrix.shard.includes(shard), shard);
+  assert.equal(jobs.test.strategy.matrix.shard, '${{ fromJSON(needs.plan.outputs.test_shards) }}');
+  const excluded = anyShards(repo).map(({ shard }) => shard);
+  assert.deepEqual(testMatrix(testShards(repo)), ['checks', 'packages', 'source', ...excluded]);
   // serve-postgres and console are also left out of a pull request the changes job finds reaches neither (ci-changes.test.mjs).
   for (const job of SKIPPED) {
     assert.equal(jobs[job].if.split(' && ')[0], "needs.plan.outputs.release_only != 'true'", job);
