@@ -116,7 +116,7 @@ import { Owner, passwordProblem, SESSION_MS } from "./owner.js";
 import { API_KEYS_LIMIT, ApiKeys } from "./api-keys.js";
 import { acceptedTokens, type ApiToken, bearerCheck, tokenProblem } from "./api-token.js";
 import { asCaller, CALLER, CALLER_HEADER, CALLER_NAME, callerNow, keyCaller, tokenCaller } from "./run-caller.js";
-import { answerPage, byConsoleSession, byOwnerSession, ConsoleSessions, consoleEntry, heldSessions, isJson, overHttps, ownerCookie, ownerCookieName, ownOrigin, sessionsAtEveryPort, sendHostRefused, sendMoved, sendMovedPage, signedIn } from "./page.js";
+import { answerPage, byConsoleSession, byOwnerSession, ConsoleSessions, consoleEntry, heldSessions, isJson, ownerCookie, ownerCookieName, ownOrigin, sessionsAtEveryPort, sendHostRefused, sendMoved, sendMovedPage, signedIn } from "./page.js";
 import { hostFix, hostName, loopbackNames, movedFix } from "./host-check.js";
 import { movedAddress, publicAddressChanged, readPublicAddress } from "./public-address.js";
 import { computerViewerLink, familyReaches, type LiveFamily, type LiveHandover, liveViewerById, liveViewerFor, liveViewerLink, OpenViewers, proxyLiveUpgrade, serveViewerFile, viewerAnswers } from "./browser-live.js";
@@ -171,7 +171,7 @@ import { defaultTools, runRevision, runTools } from "./default-tools.js";
 import { serverKeyMissing } from "./run-model-key.js";
 import { exportReadsOverStore } from "./run-export-store.js";
 import { runGraphView, type RunReadsDeps } from "./run-reads-over-store.js";
-import { type CutScrub, ExportFailed, restoreIdsOf, runExport } from "./run-export.js";
+import { type CutScrub, runExport } from "./run-export.js";
 import { exportOffLoop } from "./export-pool.js";
 import { SHARE_HOST_ROUTES, shareHost } from "./share-host.js";
 import { fixedOperationsOf, requestSpans, type RequestSpans, templatesOf } from "./otel/request-spans.js";
@@ -196,8 +196,9 @@ import { forgetRunCopies, type Grade, GRADE_SOURCES, GRADES_KEPT, type GradeSour
 import { deleteLearning } from "./learn/delete.js";
 import { forgetLegacyRunLearning, legacyLearningRemovals } from "./learn/legacy/scrub.js";
 import { runModelRef } from "./model.js";
-import { fullTag, type LocalModelDeps, localModelView, localPulls, type Machine, pullLocalModel, pullThrough, readMachine } from "./local-model.js";
-import { ollamaForget, ollamaHostOf, ollamaHostRefused, ollamaListing, ollamaModels, ollamaReading } from "./ollama-provider.js";
+import { localModelRoutes, savedSettingsRoutes } from "./routes/settings.js";
+import type { Machine } from "./local-model.js";
+import { ollamaHostOf, ollamaHostRefused, ollamaListing, ollamaModels, ollamaReading } from "./ollama-provider.js";
 import { REDACTED } from "./secret-cut.js";
 import { type BoxOffer, boxesByDefault, boxesLog, type ContainerFacts, DOCKER_NO_SOCKET, enabledBoxes, LOCAL_BOXES, placeOffers, withNetworks } from "./place-offers.js";
 import { dockerComputerRefusal, type DockerPaths, dockerPathsOf, FAUX_MOUNTINFO_ENV, remoteDockerOnce } from "./box-paths.js";
@@ -241,18 +242,18 @@ import { MCP_ALLOW_LOOPBACK_ENV, startSwitches, WEBHOOK_PRIVATE_TARGETS_ENV } fr
 import { mcpCatalog } from "./mcp-catalog.js";
 import { mcpReadRoutes } from "./routes/mcp-reads.js";
 import { getMcpServer } from "./mcp-store.js";
-import { privateHostsRoute, saveServerOwn } from "./mcp-private-hosts.js";
+import { saveServerOwn } from "./mcp-private-hosts.js";
 import { secretGrantsRoute } from "./onepassword/grants.js";
 import { metaToolOf } from "./mcp-meta.js";
 import { carriedTools, expandMcpGrants, type McpPin, mcpPinOf } from "./mcp-gateway.js";
-import { LOOPBACK, MCP_SETTINGS_PAGE, signInCookie, startedHere } from "./mcp-oauth.js";
+import { LOOPBACK } from "./mcp-oauth.js";
 import { type EnvWebhook, WEBHOOK_EVENTS, WEBHOOK_FILE, Webhooks } from "./webhooks.js";
 import { SLACK_EVENTS, SlackPosts } from "./slack.js";
 import { templateApply } from "./template-apply.js";
 import { scopedShown, templateApplied, triggerMade, triggerRotated, webhookRotated, webhookSaved, withTriggerSecret } from "./trigger-secrets-shown.js";
 import { type SealedSettingsOverStore } from "./sealed-settings-store.js";
 import { type ServerSecrets } from "./server-secrets.js";
-import { openServerSecretsOverStore } from "./server-secrets-store.js";
+import { openServerSecretsOverStore, retainedAccountSecrets } from "./server-secrets-store.js";
 import { HOOK_TOLERANCE_S } from "./standard-webhooks.js";
 import { GitHubConnect, GitHubConnection } from "./github-connection.js";
 import { githubSuggestionRoutes } from "./routes/github-suggestions.js";
@@ -284,7 +285,7 @@ import { BROWSER_VENDOR_IDS, browserKeyRow, webKeyRow, DEFAULT_BROWSER_VENDOR, i
 import { wakeAnsweredBySetting } from "./settings-wake.js";
 import { toolSettingsOverStore } from "./tool-settings-store.js";
 import { readApprovers, writeApprovers } from "./server-approvers.js";
-import { noApproverWarnings, shellDecides, wildcardListed } from "./no-approver-warnings.js";
+import { listedEffect, noApproverWarnings, shellDecides, wildcardListed } from "./no-approver-warnings.js";
 import { besideLearningJudge, learningKeptOf, startLearningRelay, writeLearningJudge } from "./learning-judge.js";
 import { MAX_FILES_PER_RUN, MAX_UPLOAD_BYTES, Uploads, UPLOADS_DIR, type UploadStore } from "./uploads.js";
 import { archilUploads, runKeepsUploads, UPLOAD_RETENTION_ENV, UPLOAD_SWEEP_EVERY_MS, uploadRetentionMs } from "./uploads-archil.js";
@@ -306,7 +307,6 @@ import { freeModelRequestsOf } from "@parcha/agentrun-kernel/kernel/cap";
 import { type ArchilRoutesOptions, createArchilRoutes, liveRunsOnDisk } from "./archil-routes.js";
 import { noAccount, openAccount } from "./email/account.js";
 import { emailRoute } from "./email/routes.js";
-import { addressForms, openCalendar } from "./calendar/address.js";
 import { calendarRoute } from "./calendar/routes.js";
 import { settingOptions } from "./computer-keys.js";
 import { agentDiskOf, agentsOnDisk, ARCHIL_DISK_ID, archilProviderSettings, archilSettingsFromEnv, forgetRunDisk, inArchilMode, loadArchilSettings, NO_SHELL_WORDS, noExecRegionOf, runDiskKept } from "./archil-settings.js";
@@ -2167,30 +2167,14 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     await needsNow();
     await offersNow();
   };
-  /** How many times a pull's end reads the Ollama listing for its tag before it fails (ollamaPulled). */
-  const PULL_LISTED_TRIES = 6;
-  /** After a pull of `tag` here ends (local-model.ts): the kept listing dropped and read again at once until it lists
-   *  `tag` (a listing whose ask of one model failed lists it not), and the reading made again where it differs, so the
-   *  model is in the picker and is the default with no wait for OLLAMA_TTL_MS before the pull says done. Never listed
-   *  after PULL_LISTED_TRIES reads, the pull fails in words, so the card never runs a template on another model. */
-  const ollamaPulled = async (tag: string) => {
-    for (let tries = 1; ; tries++) {
-      ollamaForget(env);
-      const listed = await ollamaModels(env);
-      if (listed.some((model) => model.name === fullTag(tag))) break;
-      if (tries >= PULL_LISTED_TRIES) throw new Error(`Ollama finished pulling ${tag} but does not list it yet. Press Pull again.`);
-      await new Promise((resolve) => setTimeout(resolve, 250 * tries));
-    }
-    await ollamaNow();
-  };
-  /** This machine, read once (local-model.ts readMachine), or a test's. */
-  let machineRead: Promise<Machine> | undefined;
-  const machineOf = () => (machineRead ??= (options.machine ?? readMachine)());
-  const pulls = localPulls({ pull: pullThrough(() => env, options.pullStallMs), finished: ollamaPulled, ...(log ? { log } : {}), signal: stopping.signal });
-  const localModelDeps = (): LocalModelDeps => ({ env, notOwn, machine: machineOf, pulls });
+  const localModels = localModelRoutes({
+    env: () => env, notOwn, machine: () => options.machine, pullStallMs: options.pullStallMs,
+    log, stopping, ollamaNow, bodyOf, send,
+  });
   const keyOwner = keyRoutes({
     toolKeys, harnessKeys, bodyOf, send, getOffers: () => offers, checkFetch, signal: stopping.signal,
     readSetting: (name) => store.settings.get(name), keysChanged, relist: () => lister.keysChanged(), probe,
+    apiKeys, apiKeysRefused, keyIdFor: (req) => keyUsed.get(req), tokenIdFor: (req) => tokenUsed.get(req),
   });
   /** After the model gateway is saved or removed in the console: the saved gateway read again, then env, as a key's save. */
   const gatewayChanged = async () => {
@@ -2569,24 +2553,18 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // Each harness key saved, and each replaced or removed one still kept sealed (harness-keys.ts RETIRED_KEPT): a timeline
   // written while one was live stays cut after it changes.
   secretStores.add("harness-keys", () => harnessKeys.values());
-  // The email account's password (email/account.ts), and each one saved since this server started: cut from everything
-  // it shows, so a tool's error or a model's text that ever echoed it shows it nowhere.
-  const emailPasswords = new Set<string>();
-  const heldEmailPassword = async () => {
-    const password = (await openAccount(store, sealKey).catch(() => undefined))?.password;
-    if (password) emailPasswords.add(password);
-  };
+  const { heldEmailPassword, heldCalendar, emailValues, calendarValues } = retainedAccountSecrets(store, sealKey);
   await heldEmailPassword();
-  secretStores.add("email", () => [...emailPasswords]);
-  // The calendar's iCal address (calendar/address.ts), in each of its forms, and each one saved since this server started:
-  // the address reads the calendar, so it is cut from everything the server shows, as a password is.
-  const calendarAddresses = new Set<string>();
-  const heldCalendar = async () => {
-    const url = (await openCalendar(store, sealKey).catch(() => undefined))?.url;
-    if (url) for (const form of addressForms(url)) calendarAddresses.add(form);
-  };
+  secretStores.add("email", emailValues);
   await heldCalendar();
-  secretStores.add("calendar", () => [...calendarAddresses]);
+  secretStores.add("calendar", calendarValues);
+  const savedSettings = savedSettingsRoutes({
+    bodyOf, send, stopping, mcpServers, heldEmailPassword, heldCalendar,
+    email: (name, body) => emailRoute({ store, sealKey }, name, body),
+    calendar: (name, body, access) => calendarRoute({ store, sealKey, ...access }, name, body),
+    gateway: (name, body) => modelGatewayRoute({ store, sealKey: seal.key, env: own(withSecrets(base, "own")), changed: gatewayChanged }, name,
+      { ...(body !== undefined ? { body } : {}), signal: stopping.signal }),
+  });
   // Each agent's saved sign-ins, over the one store (module A, sign-ins-store): the vendor's calls on the server's keys
   // (under faux, the vendor's fake alone), under this server's seal key. The store holds whether a sign-in is still held
   // (a live run's sign_in_handed) and who was handed it, so this takes no `holds`/`handedTo` callback — one store, one lock.
@@ -3443,7 +3421,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     apiOnlyMcpOrigins, workspaceMcpPublicHttps,
     apiOnly: () => options.apiOnly,
     control: () => options.composioControl ?? {},
-    refreshMcpMeta, bodyOf, send,
+    scopedOffApiOnlyOrigins, refreshMcpMeta, bodyOf, send,
   });
   // A repair of the GitHub installations (below) stops before the triggers close, in a start that fails as in close.
   stops.push(() => githubConnect.close());
@@ -4066,7 +4044,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const agentic = revision.body as AgenticBody;
     const where = revision.kind === "agentic" && (agentic.tools ?? []).some(shellDecides) ? { computer: (await shellOf(settingOfDefinition(shape)?.computer ?? { kind: "none" })) === "computer" } : {};
     const defaults = revision.kind === "agentic" ? defaultTools(envAtPlace(env, shape.place), { kind: "agentic", body: agentic }, shape.place, settings.get()).granted : [];
-    const asking = revision.kind === "agentic" ? noApproverWarnings(agentic, settings.get(), { defaults, where, listed: (grant) => wildcardListed(grant, listing.tools, monid) }) : [];
+    const asking = revision.kind === "agentic" ? noApproverWarnings(agentic, settings.get(), { defaults, where, listed: (grant) => wildcardListed(grant, listing.tools, monid), effectOf: (tool) => listedEffect(tool, listing.tools) }) : [];
     const unapproved = asking.length && !(await readApprovers(store.settings)) ? asking : [];
     return { warnings: [...workflowWarnings, ...blockers.map(issueOf), ...off, ...unlearned, ...(metadata ? [metadata] : []), ...usage, ...fal, ...unapproved], checked };
   }
@@ -4515,10 +4493,19 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     readRunLearning,
     readRunDiff: (runId) => servedRunDiff({ serverSecrets, signIns, sealKey }, store, data, runId),
   });
-  const { runRead, getRun, getRunGraph } = runReadRoutes({
+  const { runRead, getRun, getRunGraph, getRunUsage, getRunExport, listRollouts: getRollouts, listRunRollouts, getRunTrace } = runReadRoutes({
     readSources, keptAnswers, ctx, learning, learningShown, runReadDepsFor, needRun,
     graphOf: (id) => runGraphView(store, id, runReadsDeps),
-    send, sendJson,
+    usageOf: (id, from = readSources) => servedRunUsage({ serverSecrets: from.serverSecrets, signIns: from.signIns, sealKey }, from.store, id),
+    exportView: () => ownOriginOf(),
+    exportBundle: (id, origin, restore) => {
+      const viewDeps = viewDepsFor(origin);
+      return runExport(id, exportReadsOverStore(store, id, { view: viewDeps, timeline: servedTimelineDeps, runReads: runReadsDeps, cut: { serverSecrets, signIns, sealKey } }, ctx), { restore, version: VERSION, make: exportOffLoop, ...(options.shareScrub ? { scrub: options.shareScrub } : {}) });
+    },
+    scopedRollouts: (url) => listRollouts(store, url, scopeOf()),
+    rolloutsOf: (id, url) => runRollouts(servedTimelineDeps, store, id, url, ctx),
+    traceOf: (id) => servedRunTrace(servedTimelineDeps, store, id, ctx),
+    log, send, sendJson,
   });
   const { listRuns, listAllRuns } = runListRoutes({
     store, ctx, lister, viewDepsFor, serverSecrets, scopeOf, needAgent, linkOrigin, send,
@@ -4950,19 +4937,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       res.writeHead(200, { "content-type": "application/octet-stream", "content-length": String(bytes.length), "cache-control": "no-store", "x-content-type-options": "nosniff" });
       return void res.end(req.method === "HEAD" ? undefined : bytes);
     }
-    // An MCP server's OAuth sign-in: the browser coming back from its authorization server carries no token (the state
-    // it brings is the check, mcp-oauth.ts), and the client metadata document is for that server to fetch.
-    if (found.name === "mcpOAuthCallback") {
-      // Its state's start set a cookie in the browser that started it: no other browser finishes that sign-in.
-      const state = url.searchParams.get("state");
-      if (!startedHere(req.headers.cookie, req.socket.localPort, state)) throw new ApiError("forbidden", "This sign-in was started in another browser, or its 10 minutes are over: start it again in Settings → MCP servers, in this browser.");
-      const location = await mcpServers.oauthCallback(url.searchParams, stopping.signal);
-      // A sign-in that finished kept the server's tools again: the grant-check snapshot reads them.
-      await refreshMcpMeta();
-      // Its sign-in is over: its cookie goes.
-      return void res.writeHead(302, { location, "cache-control": "no-store", "set-cookie": signInCookie(req.socket.localPort, state!, overHttps(req), 0) }).end();
-    }
-    if (found.name === "mcpOAuthClient") return send(res, 200, mcpServers.clientDocument(), { "cache-control": "public, max-age=3600" });
+    if (found.name === "mcpOAuthCallback") return await mcpWrites.mcpOAuthCallback(req, res, url);
+    if (found.name === "mcpOAuthClient") return mcpWrites.mcpOAuthClient(res);
     if (found.name === "gitHubCallback") return await githubRoutes.gitHubCallback(req, res, url);
     if (found.name === "gitHubInstalled") return await githubRoutes.gitHubInstalled(req, res, url);
     if (found.name === "getHealth") {
@@ -5625,52 +5601,15 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "getRunGraph":
         return getRunGraph(res, id);
       case "getRunUsage":
-        // The run's lines from its booking (run-usage.ts), the figures its cost.usd joins: none, with why, while it is at work
-        // or where its figure is not its booking's.
-        // Names through the run's cut, and a withheld run refused (403), as its trace is.
-        if (!ended) {
-          await needRun(id);
-          return send(res, 200, await servedRunUsage({ serverSecrets, signIns, sealKey }, store, id));
-        }
-        return sendJson(res, 200, await keptAnswers.read(id, "usage", async (from) => {
-          // Its view is read too, over the server's own store: a read of an ended run stores a cost its end could not (healStoredCost).
-          await needRun(id);
-          const usage = await servedRunUsage({ serverSecrets: from.serverSecrets, signIns: from.signIns, sealKey }, from.store, id);
-          // A computer still open is billed up to now: its usage moves with the clock.
-          return { body: usage, final: usage !== undefined && usage.reason !== "running" && (usage.computer_intervals ?? []).every((one) => one.ended_at !== null) };
-        }));
-      case "getRunExport": {
-        await needRun(id);
-        const restore = restoreIdsOf(url);
-        const viewDeps = viewDepsFor(ownOriginOf());
-        let bundle: { body: string };
-        // Its scrubs run in the export worker (export-pool.ts exportOffLoop), never on this loop: a large run's took 58 s.
-        try {
-          bundle = await runExport(id, exportReadsOverStore(store, id, { view: viewDeps, timeline: servedTimelineDeps, runReads: runReadsDeps, cut: { serverSecrets, signIns, sealKey } }, ctx), { restore, version: VERSION, make: exportOffLoop, ...(options.shareScrub ? { scrub: options.shareScrub } : {}) });
-        } catch (error) {
-          if (error instanceof ApiError) throw error;
-          // Fails closed: a scrub that failed, a read-back that found a value, or anything else that threw while the
-          // bundle was made. Not one byte of it: a 500 with an empty body. The log names why (what threw by its class),
-          // never a word of the run. A scrub past its budget is no failure here: 413 export_too_large, an ApiError.
-          log?.(logLine("export_failed", { run: id, why: error instanceof ExportFailed ? error.message : (error as Error)?.name ?? "error", level: "error" }));
-          res.writeHead(500, { "cache-control": "no-store", "content-length": "0" });
-          return void res.end();
-        }
-        res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store", "x-content-type-options": "nosniff", "content-length": String(Buffer.byteLength(bundle.body)) });
-        return void res.end(bundle.body);
-      }
+        return await getRunUsage(res, id, ended);
+      case "getRunExport":
+        return await getRunExport(res, id, url);
       case "listRollouts":
-        // EXPERIMENTAL (rollouts.ts): the pane runs the caller reads, scoped as GET /runs is.
-        return send(res, 200, await listRollouts(store, url, scopeOf()));
+        return await getRollouts(res, url);
       case "listRunRollouts":
-        await needRun(id);
-        // One pane run's pieces from its cursor, cut by the run's one cut, as its timeline is (rollouts.ts).
-        return send(res, 200, await runRollouts(servedTimelineDeps, store, id, url, ctx));
+        return await listRunRollouts(res, id, url);
       case "getRunTrace":
-        await needRun(id);
-        // The run's spans over its served Timeline rows and its journal (run-trace.ts): cut by the run's one cut, as its
-        // Timeline is; a run withheld is refused (403), as its graph is.
-        return send(res, 200, await servedRunTrace(servedTimelineDeps, store, id, ctx));
+        return await getRunTrace(res, id);
       case "pauseRun":
       case "resumeRun":
         return await runCommands.pauseOrResume(req, res, id, found.name);
@@ -5696,35 +5635,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "getWrapped": {
         return await serverReads.getWrapped(req, res, url);
       }
-      case "getCaller": {
-        // caller/1: who opened this request, from the credential the gate above took, on every request and kept nowhere.
-        // A page session first (page.ts put the server's token on its request); then a key made in the console; then a
-        // server token, by the id its configuration gave it (AGENTRUN_TOKENS, else `default`), never anything of its
-        // bytes. The workspace is the one the request acts in, which the gate took from its header (workspace-scope.ts):
-        // never the raw header, which the gate refused already when it is no workspace's.
-        const scoped = workspaceNow();
-        const workspace = scoped === undefined ? null : { id: scoped, name: scoped };
-        const fresh = { "cache-control": "no-store" };
-        if (byOwnerSession(req) || byConsoleSession(req)) return send(res, 200, { kind: "session", key: null, workspace }, fresh);
-        const keyId = keyUsed.get(req);
-        if (keyId !== undefined) {
-          const name = apiKeys.list().keys.find((held) => held.id === keyId)?.name;
-          return send(res, 200, { kind: "workspace_key", key: name === undefined ? null : { id: keyId, name }, workspace }, fresh);
-        }
-        const tokenId = tokenUsed.get(req);
-        return send(res, 200, { kind: "server_token", key: tokenId === undefined ? null : { id: tokenId, name: tokenId }, workspace }, fresh);
-      }
-      case "revokeCaller": {
-        // caller/1's revoke: the credential this request carries opens nothing from now on, as its owner's revoke in the
-        // console (revokeApiKey) makes it; the next request with it is 401. Only a key made in the console is revoked so:
-        // a page session ends when its person signs out, and a server token is set where the server is started. Either
-        // is refused in words, nothing changed.
-        if (byOwnerSession(req) || byConsoleSession(req)) throw new ApiError("forbidden", "A signed-in session is not revoked here: sign out to end it. DELETE /caller revokes an API key, sent as the request's bearer.");
-        const keyId = keyUsed.get(req);
-        if (keyId === undefined) throw new ApiError("key_set_by_server", "This request carries the server's own token (AGENTRUN_TOKEN or AGENTRUN_TOKENS), which is not revoked here: change it where the server is started.");
-        await apiKeys.revoke(keyId);
-        return void res.writeHead(204, { "cache-control": "no-store" }).end();
-      }
+      case "getCaller":
+        return keyOwner.getCaller(req, res);
+      case "revokeCaller":
+        return await keyOwner.revokeCaller(req, res);
       case "getStats": {
         return await serverReads.getStats(res, url);
       }
@@ -5761,33 +5675,16 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         return await keyOwner.saveHarnessKey(req, res, id, second!);
       case "deleteHarnessKey":
         return await keyOwner.deleteHarnessKey(res, id, second!);
-      // Never through `idempotent`: its record keeps the body, and the body holds the password.
       case "getEmailAccount":
       case "saveEmailAccount":
       case "deleteEmailAccount":
-      case "testEmailAccount": {
-        const body = found.name === "saveEmailAccount" || found.name === "testEmailAccount" ? await bodyOf(req) : undefined;
-        if (found.name === "saveEmailAccount" && stopping.signal.aborted) throw new ApiError("unavailable", "The server is shutting down: the account was not saved.");
-        const answer = await emailRoute({ store, sealKey }, found.name, body);
-        if (found.name === "saveEmailAccount") await heldEmailPassword();
-        if (answer === undefined) return void res.writeHead(204, { "cache-control": "no-store" }).end();
-        return send(res, 200, answer, { "cache-control": "no-store" });
-      }
-      // Never through `idempotent` either: its record keeps the body, and the body holds the calendar's address. A read
-      // reaches loopback only on a local install (its fakes), and a private host only where the owner allows it.
+      case "testEmailAccount":
+        return await savedSettings.emailAccount(found.name, req, res);
       case "getCalendar":
       case "saveCalendar":
       case "deleteCalendar":
-      case "testCalendar": {
-        const body = found.name === "saveCalendar" || found.name === "testCalendar" ? await bodyOf(req) : undefined;
-        if (found.name === "saveCalendar" && stopping.signal.aborted) throw new ApiError("unavailable", "The server is shutting down: the calendar was not saved.");
-        // The MCP servers' network and reach (mcp-oauth.ts calendarAt is mcpServerAt's rule), and their stop with the server's.
-        const outbound = await mcpServers.outboundReach();
-        const answer = await calendarRoute({ store, sealKey, reach: async () => outbound.reach, network: outbound.network, signal: AbortSignal.any([outbound.signal, stopping.signal]) }, found.name, body);
-        if (found.name === "saveCalendar") await heldCalendar();
-        if (answer === undefined) return void res.writeHead(204, { "cache-control": "no-store" }).end();
-        return send(res, 200, answer, { "cache-control": "no-store" });
-      }
+      case "testCalendar":
+        return await savedSettings.calendarAccount(found.name, req, res);
       case "getChatGPTSignIn":
         return await login.getChatGPTSignIn(res);
       case "startChatGPTSignIn":
@@ -5803,24 +5700,15 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "turnOffClaudeLogin":
       case "startClaudeLogin":
         return await login.claudeLogin(found.name, req, res);
-      // The model gateway saved in the console (model-gateway.ts): never through `idempotent`, as its body may hold the
-      // key; a save or removal makes the reading again (gatewayChanged), so capabilities and the next run see it at once.
       case "getModelGateway":
       case "saveModelGateway":
       case "deleteModelGateway":
-      case "testModelGateway": {
-        // The test's body is optional (none: the gateway in force is asked); a save's is not.
-        const sent = Number(req.headers["content-length"] ?? 0) > 0 || req.headers["transfer-encoding"] !== undefined;
-        const body = found.name === "saveModelGateway" || (found.name === "testModelGateway" && sent) ? await bodyOf(req) : undefined;
-        if ((found.name === "saveModelGateway" || found.name === "deleteModelGateway") && stopping.signal.aborted) throw new ApiError("unavailable", "The server is shutting down: the model gateway was not changed.");
-        const answer = await modelGatewayRoute({ store, sealKey: seal.key, env: own(withSecrets(base, "own")), changed: gatewayChanged }, found.name, { ...(body !== undefined ? { body } : {}), signal: stopping.signal });
-        return send(res, 200, answer, { "cache-control": "no-store" });
-      }
-      // A free local model (local-model.ts): never through `idempotent`, as a pull is one at a time and says so itself.
+      case "testModelGateway":
+        return await savedSettings.modelGateway(found.name, req, res);
       case "getLocalModel":
-        return send(res, 200, await localModelView(localModelDeps()), { "cache-control": "no-store" });
+        return await localModels.getLocalModel(res);
       case "pullLocalModel":
-        return send(res, 202, await pullLocalModel(localModelDeps(), await bodyOf(req)), { "cache-control": "no-store" });
+        return await localModels.pull(req, res);
       case "listMcpServers":
         return await mcpReads.listMcpServers(res);
       case "listMcpServerNames":
@@ -5845,26 +5733,13 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "listComposioTriggers":
         return await mcpReads.listComposioTriggers(res, id);
       case "rotateComposioSecret":
-        return send(res, 200, await composioTriggers.rotate(id), { "cache-control": "no-store" });
+        return await mcpWrites.rotateComposioSecret(res, id);
       case "deleteComposioSubscription":
-        return send(res, 200, await composioTriggers.forget(id), { "cache-control": "no-store" });
-      case "refreshMcpServer": {
-        // A workspace's own server at an origin taken off the operator's MCP origins: refused before it is listed again.
-        if (await scopedOffApiOnlyOrigins(id)) throw new ApiError("not_found", apiOnlyRefusal(`/v2${path}`));
-        const refreshed = await mcpServers.refresh(id, stopping.signal);
-        await refreshMcpMeta();
-        return send(res, 200, refreshed);
-      }
-      case "startMcpOAuth": {
-        // The cookie is set on the address the request came to, and the authorization server sends the browser back
-        // to the callback's: they must be the one origin, or the callback never sees the cookie. The redirect URI
-        // stays that one address (a registered client names it), and a start from another answers where to go.
-        const origin = mcpServers.callbackOrigin;
-        if (ownOrigin(req) !== origin) throw new ApiError("wrong_origin", `This server's sign-in comes back to ${origin}, and finishes only in a browser that started it there: open the console at ${origin}${MCP_SETTINGS_PAGE} and sign in from it.`, { details: { open: `${origin}${MCP_SETTINGS_PAGE}` } });
-        const started = await mcpServers.oauthStart(id, await bodyOf(req));
-        const state = new URL(started.authorization_url).searchParams.get("state") ?? "";
-        return send(res, 200, started, { "set-cookie": signInCookie(req.socket.localPort, state, overHttps(req)) });
-      }
+        return await mcpWrites.deleteComposioSubscription(res, id);
+      case "refreshMcpServer":
+        return await mcpWrites.refreshMcpServer(res, id, path);
+      case "startMcpOAuth":
+        return await mcpWrites.startMcpOAuth(req, res, id);
       case "connectGitHub":
         return await githubRoutes.connectGitHub(req, res);
       case "getGitHubConnection":
@@ -5890,9 +5765,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "putSecretGrants":
         return send(res, 200, await secretGrantsRoute(store.settings, { method: "PUT", body: () => bodyOf(req) }), { "cache-control": "no-store" });
       case "getMcpPrivateHosts":
-        return send(res, 200, await privateHostsRoute(mcpServers, { method: "GET" }), { "cache-control": "no-store" });
+        return await mcpWrites.getMcpPrivateHosts(res);
       case "putMcpPrivateHosts":
-        return send(res, 200, await privateHostsRoute(mcpServers, { method: "PUT", body: () => bodyOf(req) }), { "cache-control": "no-store" });
+        return await mcpWrites.putMcpPrivateHosts(req, res);
       case "deleteMcpServer":
         return await mcpWrites.deleteMcpServer(res, id, secretSeen as McpCredentialMark | undefined, byToken);
       case "getToolSettings":
@@ -5964,16 +5839,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         return await learningReads.getRunLearningDiff(res, id);
       }
       case "listApiKeys":
-        return send(res, 200, apiKeys.list(await apiKeysRefused()));
-      case "createApiKey": {
-        // A secret write: the dispatch's one check let only the owner's session this far (api-keys.ts). Never through
-        // `idempotent`, whose record would keep the answer, and the answer holds the key. Refused, in words, where the
-        // server is one person's (apiKeysRefused), asked in the create's own turn.
-        return send(res, 201, await apiKeys.create(await bodyOf(req), apiKeysRefused));
-      }
+        return await keyOwner.listApiKeys(res);
+      case "createApiKey":
+        return await keyOwner.createApiKey(req, res);
       case "revokeApiKey":
-        await apiKeys.revoke(id);
-        return void res.writeHead(204, { "cache-control": "no-store" }).end();
+        return await keyOwner.revokeApiKey(res, id);
       case "getWebhook":
         return send(res, 200, webhooks.view());
       case "saveWebhook": {
