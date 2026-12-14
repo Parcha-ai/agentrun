@@ -43,6 +43,7 @@ import { tunnelOf, type WebSocketClass } from "./hosted/ws-tunnel.js";
 import { EPOCH_LABEL, RUN_HASH_LABEL, RUN_LABEL, RUN_SERVER_LABEL, RUN_START_LABEL, runHashOf } from "./labels.js";
 import type { ComputerResources, ComputerSpec, Refusal } from "./provider.js";
 import { type ComputerErrorCode, ok } from "./result.js";
+import { rangeFit } from "./sizes.js";
 import { certificateSsh } from "./hosted/certificate-ssh.js";
 
 /** A sandbox as Tensorlake answers it (O SandboxInfo), as far as this host reads it. */
@@ -826,10 +827,11 @@ class TensorlakeHost implements MachineHost {
 		if (typeof image === "string" && !IMAGE.test(image)) refusals.push({ field: "image", message: `an image is one of Tensorlake's (${TENSORLAKE_IMAGE}) or a sandbox image registered in the key's project, by its name` });
 		if (cpus !== undefined && !(typeof cpus === "number" && cpus > 0 && cpus <= MAX_CPUS)) refusals.push({ field: "cpus", message: `a Tensorlake sandbox has more than 0 and at most ${MAX_CPUS} vCPUs` });
 		else if (memoryMb !== undefined) {
-			// With no size named, the memory alone is held to the range of some size: 1 vCPU's least to 16 vCPUs' most.
-			const least = Math.max(MIN_MB_PER_CPU, Math.ceil(MIN_MB_PER_CPU * (cpus ?? 1)));
-			const most = Math.floor(MAX_MB_PER_CPU * (cpus ?? MAX_CPUS));
-			if (!(isWhole(memoryMb) && memoryMb >= least && memoryMb <= most)) {
+			// A routed minimum can grow to fit. An exact create must already be that size.
+			const fit = isWhole(memoryMb) ? rangeFit({ memoryGb: memoryMb / 1024, ...(cpus === undefined ? {} : { cpus }) }, TENSORLAKE_RANGE) : undefined;
+			if (!fit || fit.memoryGb !== memoryMb / 1024 || (cpus !== undefined && fit.cpus !== cpus)) {
+				const least = Math.max(MIN_MB_PER_CPU, Math.ceil(MIN_MB_PER_CPU * (cpus ?? 1)));
+				const most = Math.floor(MAX_MB_PER_CPU * (cpus ?? MAX_CPUS));
 				refusals.push({ field: "memoryMb", message: `a Tensorlake sandbox has 1024 to 8192 MB of memory a vCPU, in whole MB: ${least} to ${most} MB${cpus === undefined ? "" : ` for ${cpus} vCPUs`}` });
 			}
 		}

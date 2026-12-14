@@ -20,6 +20,8 @@ export interface SizeBounds {
 	readonly least: number;
 	readonly most: number;
 	readonly whole?: boolean;
+	/** The smallest increment the adapter takes, in this bound's units (1/1024 GiB for whole MB). */
+	readonly step?: number;
 }
 
 /**
@@ -97,11 +99,26 @@ const catalogWords = (catalog: SizeCatalog): string =>
 		...catalog.types.map(sizeWords),
 	].join("; ");
 
-/** `value` raised to `bounds.least` and, where whole, to a whole number; undefined past `bounds.most`. */
+/** `value` raised to `bounds.least` and then to the next allowed increment; undefined past `bounds.most`. */
 function within(value: number, bounds: SizeBounds): number | undefined {
 	const raised = Math.max(value, bounds.least);
-	const taken = bounds.whole ? Math.ceil(raised) : raised;
+	const step = bounds.whole ? 1 : bounds.step;
+	const taken = step === undefined ? raised : Math.ceil(raised / step) * step;
 	return taken <= bounds.most ? taken : undefined;
+}
+
+/** Round memory to the unit that create will receive before sizing its CPUs. Apply the CPU floor to
+ *  memory in the same units. An adapter can check an exact allocation by comparing it with this fit. */
+export function rangeFit(ask: SizeAsk, range: NonNullable<ComputerSizes["range"]>): SizeFit | undefined {
+	const requested = ask.memoryGb === undefined ? undefined : within(ask.memoryGb, range.memoryGb);
+	if (ask.memoryGb !== undefined && requested === undefined) return undefined;
+	const least = requested !== undefined && range.memoryGbPerCpu !== undefined ? Math.max(ask.cpus ?? 0, requested / range.memoryGbPerCpu) : ask.cpus;
+	const cpus = least === undefined ? undefined : within(least, range.cpus);
+	if (least !== undefined && cpus === undefined) return undefined;
+	const floor = cpus !== undefined && range.minMemoryGbPerCpu !== undefined ? cpus * range.minMemoryGbPerCpu : undefined;
+	const memoryGb = floor === undefined ? requested : within(Math.max(requested ?? 0, floor), range.memoryGb);
+	if (floor !== undefined && memoryGb === undefined) return undefined;
+	return { via: "range", ...(cpus === undefined ? {} : { cpus }), ...(memoryGb === undefined ? {} : { memoryGb }) };
 }
 
 /**
@@ -119,14 +136,9 @@ export function sizeFit(ask: SizeAsk, catalog: SizeCatalog, label: string, unsiz
 		const { via, ...size } = named;
 		return { fit: { via, ...size } };
 	}
-	const { range } = catalog;
-	if (range !== undefined) {
-		const requested = ask.memoryGb === undefined ? undefined : within(ask.memoryGb, range.memoryGb);
-		const least = ask.memoryGb !== undefined && range.memoryGbPerCpu !== undefined ? Math.max(ask.cpus ?? 0, (requested ?? ask.memoryGb) / range.memoryGbPerCpu) : ask.cpus;
-		const cpus = least === undefined ? undefined : within(least, range.cpus);
-		const floor = cpus !== undefined && range.minMemoryGbPerCpu !== undefined ? cpus * range.minMemoryGbPerCpu : undefined;
-		const memoryGb = floor === undefined ? requested : within(Math.max(ask.memoryGb ?? 0, floor), range.memoryGb);
-		if (((ask.memoryGb === undefined && floor === undefined) || memoryGb !== undefined) && (least === undefined || cpus !== undefined)) return { fit: { via: "range", ...(cpus === undefined ? {} : { cpus }), ...(memoryGb === undefined ? {} : { memoryGb }) } };
+	if (catalog.range) {
+		const fit = rangeFit(ask, catalog.range);
+		if (fit) return { fit };
 	}
 	const holds = catalog.types
 		.filter((one) => (ask.cpus === undefined || one.cpus >= ask.cpus) && (ask.memoryGb === undefined || one.memoryGb >= ask.memoryGb))
@@ -162,11 +174,12 @@ export function sizesProblems(sizes: unknown, at = "sizes"): string[] {
 	if (extra.length) problems.push(`${at} keeps no ${extra.join(", ")}: range, types or default`);
 	const bounds = (value: unknown): boolean => {
 		const b = value as Record<string, unknown> | null;
-		return typeof b === "object" && b !== null && typeof b.least === "number" && typeof b.most === "number" && b.least > 0 && b.most >= b.least && Number.isFinite(b.most) && (b.whole === undefined || typeof b.whole === "boolean");
+		return typeof b === "object" && b !== null && typeof b.least === "number" && typeof b.most === "number" && b.least > 0 && b.most >= b.least && Number.isFinite(b.most) && (b.whole === undefined || typeof b.whole === "boolean")
+			&& (b.step === undefined || (!b.whole && typeof b.step === "number" && Number.isFinite(b.step) && b.step > 0));
 	};
 	if (s.range !== undefined) {
 		const r = s.range as Record<string, unknown> | null;
-		if (typeof r !== "object" || r === null || !bounds(r.cpus) || !bounds(r.memoryGb) || (r.memoryGbPerCpu !== undefined && !(typeof r.memoryGbPerCpu === "number" && r.memoryGbPerCpu > 0))) problems.push("sizes.range is {cpus, memoryGb}, each {least, most, whole?} with 0 < least <= most, and memoryGbPerCpu? above 0".replace("sizes.", `${at}.`));
+		if (typeof r !== "object" || r === null || !bounds(r.cpus) || !bounds(r.memoryGb) || (r.memoryGbPerCpu !== undefined && !(typeof r.memoryGbPerCpu === "number" && r.memoryGbPerCpu > 0))) problems.push("sizes.range is {cpus, memoryGb}, each {least, most, whole?, step?} with 0 < least <= most, and memoryGbPerCpu? above 0".replace("sizes.", `${at}.`));
 		else if (r.minMemoryGbPerCpu !== undefined && !(typeof r.minMemoryGbPerCpu === "number" && Number.isFinite(r.minMemoryGbPerCpu) && r.minMemoryGbPerCpu > 0 && (typeof r.memoryGbPerCpu !== "number" || r.minMemoryGbPerCpu <= r.memoryGbPerCpu))) problems.push(`${at}.range.minMemoryGbPerCpu must be positive and at most memoryGbPerCpu`);
 	}
 	const typeProblem = (one: unknown): boolean => {

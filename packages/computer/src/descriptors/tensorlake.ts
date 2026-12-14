@@ -11,7 +11,8 @@ export const TENSORLAKE_IMAGE = "tensorlake/ubuntu-minimal";
 // At least 1 GiB total and at most 8 per vCPU make 1/8 vCPU the smallest possible allocation.
 export const TENSORLAKE_RANGE = {
 	cpus: { least: 1 / 8, most: 16 },
-	memoryGb: { least: 1, most: 128 },
+	// Create takes whole MB. Fractional CPUs are allowed, so each additional MB needs 1/8192 vCPU.
+	memoryGb: { least: 1, most: 128, step: 1 / 1024 },
 	minMemoryGbPerCpu: 1,
 	memoryGbPerCpu: 8,
 } as const;

@@ -896,3 +896,38 @@ test("a refused SSH setup stays a refusal without a key-only fallback or an unpi
 	assert.equal(fake.ws.opened.length, 0);
 	assert.deepEqual(rest.calls.filter(c => c.path.includes("/ssh/")).map(c => c.path), ["/api/v1/ssh/setup"]);
 });
+
+function tensorlakeFit(memoryGb, cpus) {
+	const providers = [entryOf(TENSORLAKE)];
+	const ask = { kind: "sandbox", prefer: "fast", memoryGb, ...(cpus === undefined ? {} : { cpus }) };
+	const pick = routeComputer(ask, { providers, ready: () => undefined }, [], { maxAgeDays: 7 }).picks[0];
+	assert.equal(pick?.provider, "tensorlake", JSON.stringify(ask));
+	return pick.size;
+}
+
+test("a 3.2 GiB ask sizes the CPU for all 3277 MB that serve sends", () => {
+	const { provider } = restOnly();
+	const size = tensorlakeFit(3.2);
+	const memoryMb = Math.ceil(size.memoryGb * 1024);
+	assert.equal(memoryMb, 3277);
+	assert.deepEqual(provider.check({ image: IMAGE, lifetimeMs: 600_000, network: "none", cpus: size.cpus, memoryMb }), []);
+	assert.equal(size.memoryGb * 1024, memoryMb);
+	assert.equal(size.cpus, 3277 / 8192);
+	assert.equal(tensorlakeFit(3, 0.4).cpus, 0.4);
+	assert.deepEqual(provider.check({ image: IMAGE, lifetimeMs: 600_000, network: "none", cpus: 0.4, memoryMb }).map(one => one.field), ["memoryMb"]);
+});
+
+test("every fractional memory fit the router offers passes the adapter's exact create check", () => {
+	const { provider, rest } = restOnly();
+	for (const cpus of [undefined, 0.125, 0.4, 1, 1.3, 2, 4.125, 16]) {
+		for (let tenth = 5; tenth <= 160; tenth++) {
+			const ask = tenth / 10;
+			const size = tensorlakeFit(ask, cpus);
+			const memoryMb = Math.ceil(size.memoryGb * 1024);
+			assert.ok(size.cpus >= (cpus ?? 0) && size.memoryGb >= ask);
+			assert.deepEqual(provider.check({ image: IMAGE, lifetimeMs: 600_000, network: "none", cpus: size.cpus, memoryMb }), [], JSON.stringify({ ask, cpus, size }));
+			assert.equal(memoryMb, size.memoryGb * 1024);
+		}
+	}
+	assert.equal(rest.calls.length, 0);
+});
