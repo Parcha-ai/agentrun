@@ -3,6 +3,7 @@
 import json
 import math
 import os
+import re
 from pathlib import Path
 import shutil
 import signal
@@ -61,28 +62,96 @@ def _validate_native_id(native_id):
     return native_id
 
 
-# What a remote turn may do when nobody is watching it, unless the user connected with --remote-tools own-config:
-# Claude plans and reads (plan mode, with its shell and file-writing tools refused outright), Codex runs in its read-only
-# sandbox, Goose chats with no tools. Every other harness has no such pin, so its remote turns are refused unless the
-# user chose own-config.
-CLAUDE_UNATTENDED = ("--permission-mode", "plan", "--disallowedTools", "Bash,Edit,Write,MultiEdit,NotebookEdit")
-CODEX_UNATTENDED = ("-c", 'sandbox_mode="read-only"')
-GOOSE_UNATTENDED = {"GOOSE_MODE": "chat"}
-UNATTENDED_PINNED = frozenset({"claude", "codex", "goose"})
+# What a remote turn may do when nobody is watching it, unless the user connected with --remote-tools own-config. Each
+# pin names the tools the harness may offer at all, so a user's allow rule, saved approval or MCP server cannot add one:
+# - Claude: plan mode with only Read, Glob and Grep, and no MCP server. Web tools stay out too: a turn that can read
+#   files and reach the network can send what it read anywhere.
+# - Codex: its read-only sandbox, with every MCP server and ChatGPT app turned off. Codex runs MCP servers outside its
+#   sandbox, and a user's per-tool approval would let one write.
+# - pi: only its read, grep, find and ls tools, with no extension loaded (an extension runs code when it loads).
+# - Copilot: only its view, grep and glob tools, with its built-in MCP servers off and allow-all forced off.
+# - Goose: chat mode, with no tools.
+# opencode, Cursor and Antigravity have no read-only mode a user's own settings cannot widen, so their remote turns are
+# refused unless the user chose own-config.
+CLAUDE_UNATTENDED = (
+    "--permission-mode", "plan",
+    "--tools", "Read,Glob,Grep",
+    "--disallowedTools", "Bash,Edit,Write,MultiEdit,NotebookEdit,WebFetch,WebSearch",
+    "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
+)
+CODEX_UNATTENDED = ("-c", 'sandbox_mode="read-only"', "--disable", "apps")
+PI_UNATTENDED = ("--tools", "read,grep,find,ls", "--no-extensions")
+COPILOT_UNATTENDED = (
+    "--available-tools=view,grep,glob",
+    "--deny-tool=shell", "--deny-tool=write", "--deny-tool=memory", "--deny-tool=url",
+    "--disable-builtin-mcps",
+)
+UNATTENDED_ENV = {"goose": {"GOOSE_MODE": "chat"}, "copilot": {"COPILOT_ALLOW_ALL": "false"}}
+UNATTENDED_PINNED = frozenset({"claude", "codex", "pi", "copilot", "goose"})
 UNPINNED_REFUSAL = (
     "Remote turns on {harness} would run its tools with its own settings, unattended, and AgentRun has no read-only "
     "mode to pin for it. To allow that, reconnect with: agentrun connect --allow-remote-commands --remote-tools own-config"
 )
+CODEX_MCP_LIST_TIMEOUT = 15
+CODEX_MCP_REFUSAL = (
+    "Remote turns on codex run read-only with your MCP servers turned off, and AgentRun could not list them ({reason}), "
+    "so the turn did not run. To run it with your own settings, reconnect with: agentrun connect "
+    "--allow-remote-commands --remote-tools own-config"
+)
+_CODEX_SERVER_NAME = re.compile(r"[A-Za-z0-9_-]+")
 
 
 def unattended_env(harness, *, own_permissions=False):
-    """Environment additions that pin a harness's unattended mode, for those set by environment (Goose)."""
-    return {} if own_permissions or harness != "goose" else dict(GOOSE_UNATTENDED)
+    """Environment additions that pin a harness's unattended mode, for those set by environment (Goose, Copilot)."""
+    return {} if own_permissions else dict(UNATTENDED_ENV.get(harness, {}))
 
 
-def _build_command(harness, binary, prompt, *, native_id=None, usage_path=None, own_permissions=False):
-    """Build (argv, stdin_text) for resuming or starting a session in the given harness. Claude and Codex run in their
-    safest unattended mode unless ``own_permissions`` (the user's own CLI settings) was chosen at connect."""
+def codex_mcp_servers(binary, cwd, env, *, timeout=None):
+    """Names of the MCP servers Codex would start in ``cwd`` (the user's and a trusted project's), from Codex's own
+    listing. Raises ValueError with a short reason when the listing fails, times out, does not parse, or names a server
+    that cannot be passed back to Codex as a config key; the turn is then refused rather than run with a server on.
+    The listing holds each server's environment, so none of it is kept or reported."""
+    timeout = CODEX_MCP_LIST_TIMEOUT if timeout is None else timeout
+    try:
+        listed = subprocess.run(
+            [binary, "mcp", "list", "--json"],
+            cwd=cwd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            start_new_session=True,
+        )
+    except subprocess.TimeoutExpired:
+        raise ValueError(f"codex mcp list timed out after {timeout}s") from None
+    except OSError:
+        raise ValueError("codex mcp list could not start") from None
+    if listed.returncode != 0:
+        raise ValueError(f"codex mcp list exited with status {listed.returncode}")
+    try:
+        rows = json.loads(listed.stdout)
+    except ValueError:
+        raise ValueError("codex mcp list did not print JSON") from None
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise ValueError("codex mcp list printed something other than a list of servers")
+    names = []
+    for row in rows:
+        name = row.get("name")
+        if not isinstance(name, str) or not _CODEX_SERVER_NAME.fullmatch(name):
+            raise ValueError("codex mcp list named a server with characters AgentRun cannot pass back to Codex")
+        names.append(name)
+    return names
+
+
+def _build_command(
+    harness, binary, prompt, *, native_id=None, usage_path=None, own_permissions=False, codex_mcp_servers=None
+):
+    """Build (argv, stdin_text) for resuming or starting a session in the given harness. A pinned harness runs in its
+    read-only unattended mode unless ``own_permissions`` (the user's own CLI settings) was chosen at connect. A pinned
+    Codex turn needs ``codex_mcp_servers``, the names its listing gave, so each of those servers is turned off."""
     if not isinstance(prompt, str) or "\x00" in prompt:
         raise ValueError("invalid_prompt")
     native_id = _validate_native_id(native_id)
@@ -94,12 +163,24 @@ def _build_command(harness, binary, prompt, *, native_id=None, usage_path=None, 
             cmd.extend(["--resume", native_id])
         return cmd, prompt
     if harness == "codex":
-        sandbox = [] if own_permissions else list(CODEX_UNATTENDED)
+        if own_permissions:
+            sandbox = []
+        elif codex_mcp_servers is None:
+            raise ValueError("codex_mcp_servers_not_listed")
+        else:
+            sandbox = list(CODEX_UNATTENDED)
+            for name in codex_mcp_servers:
+                if not isinstance(name, str) or not _CODEX_SERVER_NAME.fullmatch(name):
+                    raise ValueError("invalid_codex_mcp_server")
+                sandbox.extend(["-c", f"mcp_servers.{name}.enabled=false"])
         if native_id:
             return [binary, "exec", "resume", *sandbox, "--json", "--skip-git-repo-check", native_id, "-"], prompt
         return [binary, "exec", *sandbox, "--json", "--skip-git-repo-check", "--color", "never", "-"], prompt
     if harness == "pi":
+        # The prompt goes on stdin: pi before 1.x rejects "--", and text there is never read as a flag.
         cmd = [binary, "-p", "--mode", "json"]
+        if not own_permissions:
+            cmd.extend(PI_UNATTENDED)
         session_ref = None
         if isinstance(usage_path, str) and usage_path and "\x00" not in usage_path:
             candidate_path = Path(usage_path)
@@ -109,8 +190,7 @@ def _build_command(harness, binary, prompt, *, native_id=None, usage_path=None, 
             session_ref = native_id
         if session_ref:
             cmd.extend(["--session", session_ref])
-        cmd.extend(["--", prompt])
-        return cmd, None
+        return cmd, prompt
     if harness == "opencode":
         cmd = [binary, "run", "--format", "json"]
         if native_id:
@@ -137,6 +217,8 @@ def _build_command(harness, binary, prompt, *, native_id=None, usage_path=None, 
         return cmd, None
     if harness == "copilot":
         cmd = [binary]
+        if not own_permissions:
+            cmd.extend(COPILOT_UNATTENDED)
         if native_id:
             cmd.extend(["--resume", native_id])
         cmd.append(f"--prompt={prompt}")
@@ -343,9 +425,17 @@ def execute_reply(
     if not project_path or not isinstance(project_path, str) or not Path(project_path).is_dir():
         return {"status": "failed", "error": "Working directory is not available on this machine."}
     cwd = project_path
+    env = {**os.environ, **unattended_env(canonical, own_permissions=own_permissions)}
+    mcp_servers = None
+    if canonical == "codex" and not own_permissions:
+        try:
+            mcp_servers = codex_mcp_servers(binary, cwd, env)
+        except ValueError as exc:
+            return {"status": "failed", "error": CODEX_MCP_REFUSAL.format(reason=exc)}
     try:
         argv, stdin_text = _build_command(
-            canonical, binary, prompt, native_id=native_id, usage_path=usage_path, own_permissions=own_permissions
+            canonical, binary, prompt, native_id=native_id, usage_path=usage_path, own_permissions=own_permissions,
+            codex_mcp_servers=mcp_servers,
         )
     except ValueError as exc:
         return {"status": "failed", "error": str(exc)}
@@ -370,7 +460,7 @@ def execute_reply(
             encoding="utf-8",
             errors="replace",
             start_new_session=True,
-            env={**os.environ, **unattended_env(canonical, own_permissions=own_permissions)},
+            env=env,
         )
         out_thread = threading.Thread(target=_drain_stream, args=(process.stdout, out_chunks), daemon=True)
         err_thread = threading.Thread(target=_drain_stream, args=(process.stderr, err_chunks), daemon=True)
