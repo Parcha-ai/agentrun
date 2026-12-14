@@ -624,14 +624,17 @@ for (const [how, answer] of [["answers 503", () => new Response("catalog unavail
 }
 
 // Each way the catalog can fail, by whether the same call may go through in a moment. One that does not answer for now
-// ends retryable as catalog_unavailable; one that refuses the call ends as catalog_refused, not retryable, with no
-// "run again" in its words. Either way nothing is held or sent.
+// ends retryable as catalog_unavailable; one that refuses the call ends as catalog_refused, and one that rejects the
+// call's query (a stale cursor, a search field it does not take) as catalog_query, neither retryable, with no "run
+// again" in its words. Only a refusal sends the reader to the operator; a rejected query is the program's to change.
+// Either way nothing is held or sent.
 const big = "x".repeat(300 * 1024);
 const failing = {
   catalog_unavailable: {
     "answers 500": () => new Response("down", { status: 500 }),
     "answers 503": () => new Response("down", { status: 503 }),
     "answers 429": () => new Response("slow down", { status: 429 }),
+    "answers 408": () => new Response("timed out", { status: 408 }),
     "answers an unreadable page": () => new Response("<html>", { status: 200 }),
     "answers a page with no models": () => Response.json({ loading: false }),
     "answers 200 with no body": () => new Response(null, { status: 200 }),
@@ -642,11 +645,15 @@ const failing = {
     "answers 401": () => new Response("no", { status: 401 }),
     "answers 403": () => new Response("no", { status: 403 }),
     "answers 404": () => new Response("no", { status: 404 }),
-    "answers 400": () => new Response("no", { status: 400 }),
     "states a page larger than a call takes": () => new Response(big, { status: 200, headers: { "content-length": String(big.length) } }),
     "sends a page larger than a call takes": () => new Response(big, { status: 200 }),
   },
+  catalog_query: {
+    "answers 400": () => new Response("bad cursor", { status: 400 }),
+    "answers 422": () => new Response("bad field", { status: 422 }),
+  },
 };
+const operator = { catalog_unavailable: false, catalog_refused: true, catalog_query: false };
 for (const [kind, ways] of Object.entries(failing)) {
   for (const [how, answer] of Object.entries(ways)) {
     for (const code of ['return await media.search({id: "demo/edit"})', 'return await media.list({})',
@@ -658,6 +665,8 @@ for (const [kind, ways] of Object.entries(failing)) {
           const said = mediaRunError(error.reason);
           assert.equal(said?.retryable, kind === "catalog_unavailable");
           assert.equal(/run again/i.test(said?.message ?? ""), kind === "catalog_unavailable", said?.message);
+          assert.equal(/operator/i.test(said?.message ?? ""), operator[kind], said?.message);
+          if (kind === "catalog_query") assert.match(said.message, /first page/);
           return true;
         });
         assert.deepEqual([f.other, f.reads, f.sent, f.held], [[], [], [], []]);
