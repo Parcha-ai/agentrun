@@ -4116,7 +4116,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const blockers = await blockersOf(envAtPlace(env, shape.place), shape, settings.get(), { boxes: boxOffers, computerReady, shellOf, noExec: await noExecNow(), asker, offers, mcp, mcpUrl, monid });
     // An agent's default cap caps each run started without one of its own, and a web tool resolves by the cap: what a cap
     // alone keeps from running under the definition's own picks, whatever this host's settings, would keep every such run
-    // from running, so the save is refused, not each run (claude-agent's or codex's own search, picked, under a cap).
+    // from running, so the save is refused, not each run. A named web_search the cap alone keeps out is no such tool: its
+    // run starts without it and says why (default-tools.ts capLeftOut), so the save takes it.
     if ((body.maxCostUsd ?? 0) > 0) {
       const key = (b: Blocker) => `${b.field}\n${b.message}`;
       const plain = new Set((await blockersOf(env, shape, {}, { boxes: boxOffers, computerReady, shellOf, noExec: await noExecNow(), asker, offers, mcp, mcpUrl, monid })).map(key));

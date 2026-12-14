@@ -561,7 +561,7 @@ test("a run keeps the tools its first launch resolved through a PUT that sets no
   assert.equal((await asked()).length, sent.length, "only the first run asked Parallel");
 });
 
-test("the run check resolves search as the run does: a workflow picking native search is refused before it starts, and so is a capped codex or claude-agent run picking it where the server holds no priced search", async () => {
+test("the run check resolves search as the run does: a workflow picking native search is refused before it starts; a capped codex or claude-agent run naming it, where only the cap keeps it out, starts and leaves it out", async () => {
   const env = { AGENT_MODEL: "anthropic/claude-sonnet-5-5", ANTHROPIC_API_KEY: "not-a-secret" };
   const said = (blockers) => blockers.map((blocker) => blocker.message).join(" ");
   const flow = answerFlow();
@@ -570,16 +570,20 @@ test("the run check resolves search as the run does: a workflow picking native s
   assert.match(said(await blockersOf(env, { kind: "workflow", workflow: flow, toolSettings: native }, {})), /The tool web_search does not run here on pi: no native search for a model with none named\./, "a workflow's nodes may run on another tier: never the default model's native search");
   const codex = { kind: "agentic", harness: "codex", instructions: "Search the web.", tools: ["web_search"], toolSettings: native };
   assert.doesNotMatch(said(await blockersOf(env, codex, {})), /web_search/, "uncapped: Codex's own search");
-  assert.match(said(await blockersOf(env, codex, {}, { capped: true })), /The tool web_search does not run here on codex: no native search for codex under a spend cap, and no priced search to use instead: it needs a Firecrawl key/, "capped with no priced provider: refused, never a search that cannot run");
+  assert.doesNotMatch(said(await blockersOf(env, codex, {}, { capped: true })), /web_search/, "capped with no priced provider: only the cap keeps it out, so the run starts and leaves it out");
   assert.doesNotMatch(said(await blockersOf({ ...env, FIRECRAWL_API_KEY: "not-a-secret" }, codex, {}, { capped: true })), /web_search/, "capped with Firecrawl's key: its search, held by the cap");
   const claude = { ...codex, harness: "claude-agent" };
   assert.doesNotMatch(said(await blockersOf(env, claude, {})), /web_search/, "uncapped: Claude's own search");
-  assert.match(said(await blockersOf(env, claude, {}, { capped: true })), /The tool web_search does not run here on claude-agent: no native search for claude-agent under a spend cap: Claude's own search has per-use fees a spend cap cannot reserve yet, and no priced search/, "capped with no priced provider: refused, its fees never let past the cap");
-  // The server's native, a ceiling: a capped run naming web_search is refused at its start, as before, whatever keys the
-  // server holds; never a search past the ceiling.
+  assert.doesNotMatch(said(await blockersOf(env, claude, {}, { capped: true })), /web_search/, "capped with no priced provider: only the cap keeps it out, so the run starts and leaves it out");
+  // The server's native, a ceiling: a capped run naming web_search is never given a search past the ceiling, whatever keys
+  // the server holds. Only the cap keeps it out, so the run starts without it (tools_left_out says why).
   const named = { ...claude, toolSettings: {} };
   const keyed = { ...env, FIRECRAWL_API_KEY: "not-a-secret", PARALLEL_API_KEY: "not-a-secret" };
-  assert.match(said(await blockersOf(keyed, named, { web_search: { provider: "native" } }, { capped: true })), /The tool web_search does not run here on claude-agent: no native search for claude-agent under a spend cap: Claude's own search has per-use fees a spend cap cannot reserve yet, and the server's setting, native, is a ceiling: no other search is used in its place/, "capped under the native ceiling: refused, saying why");
+  assert.doesNotMatch(said(await blockersOf(keyed, named, { web_search: { provider: "native" } }, { capped: true })), /web_search/, "capped under the native ceiling: left out, not refused");
+  assert.doesNotMatch(said(await blockersOf(env, { ...codex, toolSettings: {} }, { web_search: { provider: "native" } }, { capped: true })), /web_search/, "codex, capped under the native ceiling: left out, not refused");
+  // What keeps it out with no cap is still refused: a provider whose key the server lacks, capped or not.
+  const parallel = { ...codex, toolSettings: { web_search: { provider: "parallel" } } };
+  assert.match(said(await blockersOf(env, parallel, {}, { capped: true })), /The tool web_search does not run here on codex/, "a keyless pick: refused under a cap, as without one");
   assert.doesNotMatch(said(await blockersOf(keyed, named, { web_search: { provider: "native" } })), /web_search/, "uncapped under the ceiling: the native search");
   assert.doesNotMatch(said(await blockersOf(env, { ...claude, toolSettings: {} }, {}, { capped: true })), /web_search/, "capped on auto: keyless Exa, nothing to refuse");
 });
