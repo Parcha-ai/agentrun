@@ -3,7 +3,7 @@
 // OTEL_LOGS_EXPORTER=none, or with OTEL_SDK_DISABLED, and then no OpenTelemetry module loads. Each line the server or
 // the runner writes (line-out.ts outLine, errLine) is a record at the level its caller says, its fields
 // (print.ts logLine) the record's attributes and a run's line in the run's trace (traceIdOf); a line its caller says is
-// no log record (the runner's gauge) stays on its stream alone. A collector that fails or an endpoint the rule refuses
+// no log record (outLine's null) stays on its stream alone; the runner's gauge and its renew keeper's lines are records. A collector that fails or an endpoint the rule refuses
 // costs a line on stderr, never a line on stdout or the process. Each case is a child process (fixtures/otel-logs-child.mjs):
 // a process makes its logs exporter once.
 import assert from "node:assert/strict";
@@ -149,12 +149,12 @@ test("a line's own level field (logLine's level: warn or error) raises its recor
   assert.deepEqual(severity("Runner r1: renew run_9: level=error", "info"), [9, "INFO"], "a line in words has no fields");
 });
 
-test("on: each log line the process writes is a record at the logs endpoint, with the headers, the resource, its level and a run's trace id; a line that is no record (the gauge) and every header value stay off it", async (t) => {
+test("on: each log line the process writes is a record at the logs endpoint, with the headers, the resource, its level and a run's trace id; a line that is no record and every header value stay off it", async (t) => {
   const { requests, port } = await collector(t);
   const started = logLine("run_started", { run: "run_logs_1", agent: "agt_1", kind: "agent" });
   const swept = `agentrun-serve runner: ${logLine("scratch_swept", { count: 2 })}`;
   const failed = "Runner r1: renew run_logs_1: the store said no";
-  const gauge = logLine("runner_gauge", { runner: "r1", active: 0, slots: 4 });
+  const unshipped = logLine("stdout_only", { runner: "r1" });
   const leaky = logLine("request", { path: "/v2/runs", note: `${KEY} and ${EXTRA}` });
   const result = await child(
     {
@@ -168,14 +168,14 @@ test("on: each log line the process writes is a record at the logs endpoint, wit
       { to: "out", line: started },
       { to: "err", line: swept },
       { to: "err", line: failed, level: "error", run: "run_logs_1" },
-      { to: "out", line: gauge, level: null },
+      { to: "out", line: unshipped, level: null },
       { to: "out", line: leaky },
     ],
   );
   assert.equal(result.code, 0, result.err.join("\n"));
   assert.equal(result.report.flushed, true, "the flush ended in time");
   assert.ok(result.report.loaded.includes("@opentelemetry/exporter-logs-otlp-http"), JSON.stringify(result.report.loaded));
-  assert.deepEqual(result.out, [started, gauge, leaky], "every stdout line is still on stdout, as written");
+  assert.deepEqual(result.out, [started, unshipped, leaky], "every stdout line is still on stdout, as written");
   assert.ok(result.err.includes(swept) && result.err.includes(failed), "every stderr line is still on stderr");
   assert.ok(requests.length > 0, "the collector heard the records");
   for (const request of requests) {
@@ -185,7 +185,7 @@ test("on: each log line the process writes is a record at the logs endpoint, wit
     assert.equal(request.headers["x-extra"], EXTRA);
   }
   const sent = records(requests);
-  assert.deepEqual(sent.map((record) => record.body.stringValue).sort(), [started, swept, failed, leaky.replace(`${KEY} and ${EXTRA}`, "[redacted] and [redacted]")].sort(), "four records, the gauge not one, no header value in a body");
+  assert.deepEqual(sent.map((record) => record.body.stringValue).sort(), [started, swept, failed, leaky.replace(`${KEY} and ${EXTRA}`, "[redacted] and [redacted]")].sort(), "four records, the line that is none not one, no header value in a body");
   const [run, runner, error] = [started, swept, failed].map((line) => sent.find((record) => record.body.stringValue === line));
   for (const record of sent) {
     assert.equal(record.resource["service.name"], "agentrun-runner");
@@ -370,4 +370,33 @@ test("a second endpoint is off while the environment names an OTLP header (the e
     `[otel] logs are on: records export to http://127.0.0.1:${first.port}`,
   ]);
   assert.ok(posts(first.requests).length > before, "the first endpoint still heard the record");
+});
+
+test("a runner's gauge and its renew keeper's start are records under a deploy's log config: the gauge at INFO with its loop delay, the keeper's ready at INFO and its error at WARN", async (t) => {
+  const { requests, port } = await collector(t);
+  const { gaugeLine } = await import("../dist/runner/runner-metrics.js");
+  const gauge = gaugeLine("r1", 2, 4, 300 * 1024 * 1024, 41.6);
+  const result = await child(
+    // A deployed runner's: an OTLP endpoint and its service name, AGENTRUN_LOG and the keeper's switch unset.
+    { OTEL_EXPORTER_OTLP_ENDPOINT: `http://127.0.0.1:${port}`, OTEL_SERVICE_NAME: "agentrun-runner", AGENTRUN_LOG: "", AGENTRUN_RENEW_KEEPER: "" },
+    [
+      { via: "gauge", line: gauge },
+      { via: "keeper", runner: "r1", said: { kind: "ready" } },
+      { via: "keeper", runner: "r1", said: { kind: "error", message: "the renew keeper could not open the store: refused" } },
+    ],
+  );
+  assert.equal(result.code, 0, result.err.join("\n"));
+  assert.equal(result.report.flushed, true, "the flush ended in time");
+  assert.equal(result.out[0], gauge, "the gauge line is still on stdout, as written");
+  const sent = records(requests).map((record) => [record.eventName, attrs(record.attributes)["agentrun.state"], record.severityText, attrs(record.attributes)]);
+  assert.deepEqual(sent.map(([event, state, severity]) => [event, state, severity]), [
+    ["runner_gauge", undefined, "INFO"],
+    ["runner_renew_keeper", "ready", "INFO"],
+    ["runner_renew_keeper", "error", "WARN"],
+  ]);
+  assert.deepEqual(
+    [sent[0][3]["agentrun.runner"], sent[0][3]["agentrun.active"], sent[0][3]["agentrun.rss_mib"], sent[0][3]["agentrun.loop_delay_ms"]],
+    ["r1", "2", "300", "42"],
+    "the gauge's runner, runs held, memory and loop delay",
+  );
 });
