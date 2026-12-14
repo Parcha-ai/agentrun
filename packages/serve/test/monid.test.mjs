@@ -1040,16 +1040,20 @@ test("capabilities list no monid tool: an endpoint is granted by name, monid:<pr
   assert.deepEqual(tools.filter((name) => /monid/.test(name)), []);
 });
 
-test("a pinned endpoint's run is 409 on claude-agent while the saved monid key is gone, and runs on it once the key is back", { timeout: 60_000 }, async (t) => {
+test("a pinned endpoint's run on claude-agent starts without it while the saved monid key is gone, saying why, and runs on it once the key is back", { timeout: 60_000 }, async (t) => {
   withEnv(t, {}, ["MONID_API_KEY"]);
-  const { api } = await serve(t, { harnessTable: fauxTable(FAUX_HARNESS), fauxMonid: FAUX_MONID });
+  const { api, store } = await serve(t, { harnessTable: fauxTable(FAUX_HARNESS), fauxMonid: FAUX_MONID });
   assert.equal((await api("PUT", "/settings/tool-keys/monid", { values: { MONID_API_KEY: KEY } })).status, 204);
   const saved = await api("POST", "/agents", agent("finder-claude", { harness: "claude-agent", instructions: "Run monid's /person/enrich on Ada.", tools: ["read", ENRICH], tool_settings: allowed(ENRICH) }));
   assert.equal(saved.status, 201, JSON.stringify(saved.body));
   assert.deepEqual(saved.body.warnings, [], "the key, read at the save, pinned it");
   assert.equal((await api("DELETE", "/settings/tool-keys/monid")).status, 204);
-  const refused = await api("POST", "/agents/finder-claude/runs", { input: { content: "hi" } });
-  assert.deepEqual([refused.status, refused.body.error.details.unbound, refused.body.error.details.missing], [409, [], { [ENRICH]: ["MONID_API_KEY"] }]);
+  const without = await api("POST", "/agents/finder-claude/runs", { input: { content: "hi" } });
+  assert.equal(without.status, 202, JSON.stringify(without.body));
+  const { body: launch } = await store.runs.launch(without.body.run_id);
+  assert.deepEqual((launch.tools_left_out ?? []).filter((one) => one.tool !== "browser"), [{ tool: ENRICH, why: `${ENRICH} is one of this agent's tools, and this run has none: it needs a Monid key: save one in Settings → API Keys (or set MONID_API_KEY where the server starts)` }]);
+  const { rows: unkeyed } = await follow(api, without.body.run_id, ["completed", "failed"], { deadlineMs: 55_000 });
+  assert.deepEqual(unkeyed.filter((row) => row.tool_name === ENRICH).map((row) => row.summary), [], "the run has no endpoint of the pin to call: nothing is sent to monid");
   assert.equal((await api("PUT", "/settings/tool-keys/monid", { values: { MONID_API_KEY: KEY } })).status, 204);
   const ran = await api("POST", "/agents/finder-claude/runs", { input: { content: "hi" } });
   assert.equal(ran.status, 202, JSON.stringify(ran.body));

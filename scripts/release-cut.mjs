@@ -40,7 +40,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { fold, isVersionHeading, loadFragments, ownVersionPackages, PYTHON_PROJECTS, pythonVersionOf, releaseAtTag } from './changes.mjs';
+import { fold, isVersionHeading, loadFragments, ownVersionPackages, PYTHON_PROJECTS, pythonVersionOf, releaseAtTag, releaseTagUnder, shippedOffMain } from './changes.mjs';
 import { onMain, readCiVerdict } from './release-ci-gate.mjs';
 import { changelogGains, isVersionFile, moved } from './release-gated-cut.mjs';
 import { compareVersions } from './release-version.mjs';
@@ -195,33 +195,7 @@ export function withReleasedSections(text, tagged, path = 'CHANGELOG.md') {
   return lines.join('\n');
 }
 
-/**
- * The newest release tag (`v*`, in version order, a release after its betas) that `sha` carries: its commit is `sha` or under it, or
- * it is a tag main does not hold whose commit's first parent is (release-cut.yml tags a commit off main whose parent is the main commit
- * it cut). A tag main holds counts only by its own commit: a release pull request squash-merged on `sha` has `sha` as its parent, but
- * `sha` does not carry it. Main is `refs/heads/main` and `refs/remotes/origin/main`, whichever exist; with neither, it throws. Null when
- * no tag is carried.
- */
-export async function releaseTagUnder(root, sha) {
-  const git = gitIn(root);
-  const ancestor = async (commit, of) => { try { await git(['merge-base', '--is-ancestor', commit, of]); return true; } catch { return false; } };
-  const mains = [];
-  for (const ref of ['refs/heads/main', 'refs/remotes/origin/main']) {
-    try { mains.push((await git(['rev-parse', '--verify', '--quiet', ref])).trim()); } catch { /* absent */ }
-  }
-  if (!mains.length) throw new Error('this checkout has no main (refs/heads/main or refs/remotes/origin/main): fetch it, so a tag cut off main is told from a release on main');
-  const onMain = async commit => { for (const head of mains) if (await ancestor(commit, head)) return true; return false; };
-  const tags = (await git(['-c', 'versionsort.suffix=-', 'tag', '--list', 'v*', '--sort=-v:refname'])).split('\n').filter(Boolean);
-  for (const tag of tags) {
-    const commit = (await git(['rev-parse', `${tag}^{commit}`])).trim();
-    if (await ancestor(commit, sha)) return { tag, offMain: false };
-    if (await onMain(commit)) continue;
-    let parent;
-    try { parent = (await git(['rev-parse', '--verify', '--quiet', `${commit}^1`])).trim(); } catch { continue; }
-    if (await ancestor(parent, sha)) return { tag, offMain: true, parent };
-  }
-  return null;
-}
+export { releaseTagUnder };
 
 /**
  * Cuts `sha` again on the release a first cut of it was on, `previous`, though releases were tagged since: deletes, in this checkout
@@ -284,9 +258,7 @@ export async function cutFiles({ root = defaultRoot, sha, version, date }) {
     if (after !== text) files.set(path, after);
   }
 
-  // A tag cut off main shipped every fragment its parent had: those stay out of this fold, and are deleted with the rest.
-  const shipped = new Set();
-  if (under?.offMain) for (const path of (await git(['ls-tree', '--name-only', under.parent, 'changes/'])).split('\n')) shipped.add(path);
+  const shipped = await shippedOffMain(root, under);
   // The fold, on what it reads as `sha` has it, in a scratch folder (release-preflight's refold reads the same files).
   const scratch = await mkdtemp(join(tmpdir(), 'agentrun-release-cut-'));
   let folded = [];

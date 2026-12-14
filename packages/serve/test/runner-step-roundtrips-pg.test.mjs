@@ -17,7 +17,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { closeOpenSessions, scriptedOrigin } from "./conformance-pi-adapter.mjs";
-import { release, stores, until } from "./runner-support.mjs";
+import { release, stores, until, within } from "./runner-support.mjs";
 import { PG_URL, postgresOnly, raw } from "./store-target.mjs";
 
 const { RUNNER_LOOPS, startRunner } = await import("../dist/runner/runner.js");
@@ -142,9 +142,16 @@ async function countRun({ run, schema, server }, proxy, trace, id, calls, before
     const count = () => proxy.connections.filter(({ app }) => app === `agentrun-store:${schema}`).reduce((sum, connection) => sum + connection.trips, 0);
     const before = count();
     const tracedBefore = new Map([...trace].map(([connection, statements]) => [connection, statements.length]));
-    const runner = start(name, store, { ...QUIET, presence });
-    const row = await ended();
+    // The final commit clears the row's runner before its answer reaches the loop. Closing in that gap
+    // makes shutdown read commands for a still-active claim, adding a trip to just one of the two runs.
+    const released = Promise.withResolvers();
+    const runner = start(name, store, { ...QUIET, presence, onEvent(event) {
+      if (event.type === "released" && event.runId === id) released.resolve(event.end);
+    } });
+    const [row, end] = await Promise.all([ended(), within(released.promise, `runner released ${id}`, 60_000)]);
+    assert.equal(end, "ended");
     await beforeClose();
+    assert.equal(runner.held().length, 0, "no claim still active when the counting runner closes");
     await runner.close();
     const trips = count() - before;
     assert.equal(row.state, "ended", JSON.stringify({ state: row.state, summary: row.summary }));

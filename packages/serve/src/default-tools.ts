@@ -12,14 +12,15 @@ import { onAdapter } from "./harness-table.js";
 import { permissionOf } from "./tool-gate.js";
 import { type RunToolSettings, withRunToolSettings } from "./run-tool-settings.js";
 import { adapterBinds } from "./tool-list.js";
-import { isUnavailable, type Pickable, PICKABLE, planeFor, type ToolSettingsMap, whyUnavailable } from "./tool-plane.js";
+import { isUnavailable, type Pickable, PICKABLE, planeFor, type Tooling, type ToolSettingsMap, whyUnavailable } from "./tool-plane.js";
 import { placeRefusal, TOOLS } from "./tools.js";
 
 /** The tools an agentic run gets by default, in the catalog's order (ToolEntry.byDefault). */
 export const BY_DEFAULT: readonly string[] = Object.freeze(Object.keys(TOOLS).filter((name) => TOOLS[name]!.byDefault));
 
-/** A tool a run would have had by default and was not given, with why in words: the run's record says it (its launch,
- *  GET /runs/{id}/browser for the browser). */
+/** A tool a run would have had, by default or by its definition naming it, and was not given, with why in words: the
+ *  run's record says it (its launch's tools_left_out, GET /runs/{id}/browser for the browser). A named one is the run
+ *  check's (runnable.ts Blocker.leftOut): its start never fails over a tool it can run without. */
 export type LeftOut = { readonly tool: string; readonly why: string };
 
 /** What a run's start decided of the default tools: those it gets, and those it was not given, with why. */
@@ -27,6 +28,12 @@ export type DefaultTools = { readonly granted: readonly string[]; readonly leftO
 
 /** The revision as the decision reads it: its kind and the fields of its body that say whether it has a tool. */
 export type DefaultOf = { readonly kind: string; readonly body: { readonly tools?: readonly string[]; readonly toolSettings?: unknown; readonly computer?: unknown; readonly harness?: string; readonly model?: string; readonly approvals?: string } };
+
+/** `revision`'s tooling as a run of it resolves its tools' providers (tool-plane.ts planeFor), with `tool` among them. */
+const toolingWith = (revision: DefaultOf, tool: string): Tooling => {
+  const { body } = revision;
+  return { tools: [...new Set([...(body.tools ?? []), tool])], harness: body.harness ?? DEFAULT_HARNESS, ...(body.model ? { model: body.model } : {}), ...(body.toolSettings ? { overrides: body.toolSettings as ToolSettingsMap } : {}), ...(body.approvals === "never" ? { approvals: "never" as const } : {}) };
+};
 
 /** Why a run of `revision` in `place` does not get `tool` by default, or undefined when it does. The same checks an
  *  explicit grant is held to (runnable.ts blockersOf), in the same order: the place (placeRefusal, the one place rule),
@@ -37,8 +44,7 @@ function leftOutWhy(env: NodeJS.ProcessEnv, revision: DefaultOf, tool: string, p
   const harness = revision.body.harness ?? DEFAULT_HARNESS;
   if (onAdapter(env, harness) && !adapterBinds(tool)) return `${tool} runs on pi here; on ${harness} it is not bound yet`;
   if (!(PICKABLE as readonly string[]).includes(tool)) return undefined;
-  const { body } = revision;
-  const resolved = planeFor(env, { tools: [...(body.tools ?? []), tool], harness, ...(body.model ? { model: body.model } : {}), ...(body.toolSettings ? { overrides: body.toolSettings as ToolSettingsMap } : {}), ...(body.approvals === "never" ? { approvals: "never" as const } : {}) }, settings, { capped })[tool as Pickable];
+  const resolved = planeFor(env, toolingWith(revision, tool), settings, { capped })[tool as Pickable];
   if (isUnavailable(resolved)) return whyUnavailable(resolved);
   // Under a dollar cap, a browser whose session time has no price is refused at its first call, for good, which ends the
   // run (browser-cost.ts capped): a run that did not ask for it starts without it instead.
@@ -81,15 +87,22 @@ export function defaultTools(env: NodeJS.ProcessEnv, given: DefaultOf, place: { 
 }
 
 /** The tools a run is granted: its definition's `tools`, then those its start gave it by default (`launch.defaultTools`),
- *  each once. A launch's default is only ever a tool the catalog marks byDefault: any other name it holds grants nothing. */
-export const runTools = (tools: readonly string[] | undefined, launch: { readonly defaultTools?: readonly string[] } | undefined): string[] =>
-  [...new Set([...(tools ?? []), ...(launch?.defaultTools ?? []).filter((tool) => BY_DEFAULT.includes(tool))])];
+ *  each once, less those its start left out (`launch.toolsLeftOut`: a named one its run check left out). A
+ *  launch's default is only ever a tool the catalog marks byDefault: any other name it holds grants nothing. */
+export const runTools = (tools: readonly string[] | undefined, launch: { readonly defaultTools?: readonly string[]; readonly toolsLeftOut?: readonly LeftOut[] } | undefined): string[] => {
+  const out = new Set(launch?.toolsLeftOut?.map((one) => one.tool));
+  return [...new Set([...(tools ?? []), ...(launch?.defaultTools ?? []).filter((tool) => BY_DEFAULT.includes(tool))])].filter((tool) => !out.has(tool));
+};
 
 /** `revision` as its run runs it: its body's `tools` the run's (runTools), and its body's `toolSettings` with the run's
  *  own denies over them (`launch.toolSettings`, run-tool-settings.ts withRunToolSettings), as if its definition denied
- *  each. The same revision where its start gave it no default and denied nothing; applied twice, the same as once. */
-export function runRevision<R extends { readonly body?: unknown }>(revision: R, launch: { readonly defaultTools?: readonly string[]; readonly toolSettings?: RunToolSettings } | undefined): R {
-  const defaults = launch?.defaultTools?.some((tool) => BY_DEFAULT.includes(tool)) === true;
+ *  each. The same revision where its start gave it no default, left none out and denied nothing; applied twice, the same
+ *  as once. */
+export function runRevision<R extends { readonly body?: unknown }>(revision: R, launch: { readonly defaultTools?: readonly string[]; readonly toolsLeftOut?: readonly LeftOut[]; readonly toolSettings?: RunToolSettings } | undefined): R {
+  // A workflow gets no default, and a tool its start left out stays its model nodes': each call of it answers why it does
+  // not run here (runnable.ts nodeTool), so its tools are its own.
+  const workflow = (revision as { readonly kind?: unknown }).kind === "workflow";
+  const defaults = !workflow && (launch?.defaultTools?.some((tool) => BY_DEFAULT.includes(tool)) === true || (launch?.toolsLeftOut?.length ?? 0) > 0);
   const denies = launch?.toolSettings !== undefined && Object.keys(launch.toolSettings).length > 0;
   if (!defaults && !denies) return revision;
   const body = (revision.body ?? {}) as { tools?: readonly string[]; toolSettings?: unknown };

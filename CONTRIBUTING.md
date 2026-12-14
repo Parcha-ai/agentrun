@@ -78,9 +78,11 @@ If the model does not need to change, say why in the pull request. Never delete 
 
 ### Changing the store's Postgres schema
 
+Follow the [migration policy](docs/postgres-migrations.md) to plan expand and contract releases and record each new file's step in the serve changelog. Check both the previous published release and the build being replaced.
+
 Add a file in `packages/serve/src/store/postgres/migrations/` (`NNNN_name.sql`). Never edit an applied file. The server applies pending files at startup, or you can run `agentrun-serve migrate` before starting the server with `AGENTRUN_MIGRATE=off`.
 
-From 0045 on, the previous release's server and runners must still read and write the schema a migration leaves. That lets you roll back the app without restoring the database. Add tables, nullable columns, NOT NULL columns with a default, or constraints as described below. Avoid drops, renames, schema moves, type changes, new required values without defaults and rewrites of existing data. CI, startup, `migrate` and `migrate --plan` refuse the `-- runners: breaking` header and flag breaking statements even if marked.
+From 0045 on, the previous release's server and runners must still read and write the schema a migration leaves. That lets you roll back the app without restoring the database. Add tables, nullable columns, NOT NULL columns with a default, or constraints as described below. A table or column drop or rename needs a [reviewed contract](docs/postgres-migrations.md#retire-one-object). Avoid schema moves, type changes, new required values without defaults and rewrites of existing data. CI, startup, `migrate` and `migrate --plan` refuse the `-- runners: breaking` header and flag breaking statements even if marked.
 
 Follow these steps for a CHECK or foreign key on an existing table.
 
@@ -88,7 +90,7 @@ Follow these steps for a CHECK or foreign key on an existing table.
 2. Use the unqualified table name and add a named constraint with `NOT VALID`. Guard the addition by checking both the table and the constraint name in `pg_constraint`, as in `0041_run_attempts_died.sql`. This makes replay safe if the ledger loses the file's entry. The policy checks constraint operations in a `DO` block's `ALTER TABLE` statements. Review the guards, other procedural statements and dynamically constructed SQL by hand.
 3. Register the table and constraint name in `VALIDATED_AT_OPEN` in `migrate.ts`. The server or `agentrun-serve migrate` validates existing rows after commit. Keep `VALIDATE CONSTRAINT` out of migration files because even a later pending file shares the transaction.
 
-Defer existing-table UNIQUE additions and attachments, and indexes on `runs`, until concurrent index execution is supported. Declare scalar text columns as `TEXT COLLATE "C"`.
+Defer existing-table UNIQUE additions and attachments and new indexes until concurrent index execution is supported. Prefer nullable columns or literal defaults. The policy refuses defaults it cannot establish as safe, including volatile functions, and additions of identity, serial or stored generated columns. Declare scalar text columns as `TEXT COLLATE "C"`.
 
 **Historical files.** Stop the previous release's servers and runners before applying pending files through 0044. In 0023–0044, a breaking migration carried `-- runners: breaking` in its leading comment. Applying one raises the store's runner floor to its version. An earlier runner notices the raised floor within 10 seconds, stops claiming, hands its runs back and exits 3. The SQLite store has no migration files and a SQLite runner opens only its own schema version.
 

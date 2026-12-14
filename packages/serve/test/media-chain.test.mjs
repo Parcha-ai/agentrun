@@ -15,6 +15,7 @@ import { journalEntries } from "../dist/runner/journal-reader.js";
 import { heldRedactor, keepText } from "../dist/runner/redact.js";
 import { storeOn } from "./store-helpers.mjs";
 import { mediaEffects } from "../dist/runner/media-effects.js";
+import { mediaRunError } from "../dist/runner/media-failure.js";
 import { keepWarmChild, SCRIPT_JAIL_ENV, SCRIPT_JAIL_PATH_ENV } from "../dist/runner/script-jail.js";
 import { localWorkspace } from "../dist/workspace/index.js";
 import web, { PNG } from "./fixtures/faux-web-files.mjs";
@@ -423,4 +424,230 @@ test("save cannot traverse a symlink inside the output folder", async () => {
   const b = await f.claim(code, a.wakeAt);
   await assert.rejects(f.claim(code, b.wakeAt));
   assert.equal(existsSync(join(outside, "final.png")), false);
+});
+
+// A model the caller names that the catalog answers with no row for (none, a catalog still loading, or a stale one that
+// left it out) is still sent: staged by the input schema fal's OpenAPI states for it and priced as any job is. Only a row that says
+// fal retired it, or fal's own answer to the submit, ends the run on the model, each by its name.
+const unread = { why: "not read in this test" };
+const staged = 'const photo = await media.upload({file_id: "photo"})\nreturn await media.run({model: "demo/edit", input: {frame: photo}})';
+
+function named({ catalog, schema = input_schema, submit } = {}) {
+  const f = fixture();
+  const reads = [], sent = [], held = [], settled = [];
+  f.host.gateway.lengths = {
+    ruleFor: async () => unread, sizeFor: async () => unread, worstFor: async () => unread, inputFor: async () => unread,
+    schemaFor: async (endpoint) => { reads.push(endpoint); return schema ? { schema } : unread; },
+  };
+  f.host.paid = {
+    admit: async ({ holdUsd, least }) => { held.push(least ? { holdUsd, least: least.usd } : { holdUsd }); return {}; },
+    settle: async (_id, usd) => { settled.push(usd); },
+  };
+  const fetch = f.host.gateway.fetch;
+  f.host.gateway.fetch = async (url, init) => {
+    const { pathname, searchParams } = new URL(url);
+    if (pathname === "/fal-models" && searchParams.has("id") && catalog) return catalog();
+    if (pathname.startsWith("/fal-submit/")) {
+      sent.push(pathname.slice("/fal-submit/".length));
+      if (submit) return submit();
+    }
+    return fetch(url, init);
+  };
+  return { ...f, reads, sent, held, settled };
+}
+
+const row = { ...model, input_schema };
+const misses = {
+  "holds no row for it": () => Response.json({ models: [], loading: false }),
+  "is still loading": () => Response.json({ models: [], loading: true }),
+  "is stale and left it out": () => Response.json({ models: [], loading: false, note: "The catalog may be stale." }),
+};
+
+test("a priced model with its exact row is held and settled as before, reading no OpenAPI", async () => {
+  const f = named({ catalog: () => Response.json({ models: [row] }) });
+  assert.equal((await f.claim(staged)).state, "parked");
+  assert.deepEqual(f.sent, ["demo/edit"]);
+  assert.deepEqual(f.held, [{ holdUsd: 0.25 }]);
+  assert.deepEqual(f.settled, [0.125]);
+  assert.deepEqual(f.reads, []);
+});
+
+for (const [when, catalog] of Object.entries(misses)) {
+  test(`a named model whose catalog ${when} is staged by fal's OpenAPI and sent, billed as with its row`, async () => {
+    const f = named({ catalog });
+    assert.equal((await f.claim(staged)).state, "parked");
+    assert.deepEqual(f.reads, ["demo/edit"]);
+    assert.deepEqual(f.sent, ["demo/edit"]);
+    // Staged as the row's schema stages it: the file went to fal's storage and its URL was sent.
+    assert.equal(f.uploads.length, 1);
+    assert.match(f.submits[0].frame, /^https:\/\/cdn\.fal\.media\//);
+    assert.deepEqual(f.held, [{ holdUsd: 0.25 }]);
+    assert.deepEqual(f.settled, [0.125]);
+  });
+}
+
+test("a deprecated model fal still serves, with a row and no retirement date, is sent as any listed one", async () => {
+  const f = named({ catalog: () => Response.json({ models: [{ ...row, note: "deprecated" }] }) });
+  assert.equal((await f.claim(staged)).state, "parked");
+  assert.deepEqual(f.sent, ["demo/edit"]);
+  assert.deepEqual(f.held, [{ holdUsd: 0.25 }]);
+  assert.deepEqual(f.settled, [0.125]);
+});
+
+test("a named model with no catalog row and no operator price is held at fal's live price for its input", async () => {
+  const f = named({ catalog: misses["holds no row for it"] });
+  f.host.gateway.prices = undefined;
+  f.host.gateway.base = "https://gateway-live.example";
+  const fetch = f.host.gateway.fetch;
+  f.host.gateway.fetch = async (url, init) => new URL(url).pathname === "/fal-pricing"
+    ? Response.json({ prices: [{ endpoint_id: "demo/edit", unit_price: 0.003, unit: "megapixels", currency: "USD" }] })
+    : fetch(url, init);
+  const sized = 'return await media.run({model: "demo/edit", input: {prompt: "a zebra", image_size: "square_hd", num_images: 2}})';
+  assert.equal((await f.claim(sized)).state, "parked");
+  assert.deepEqual(f.sent, ["demo/edit"]);
+  // square_hd is one megapixel, two images at $0.003 each; settled at the gateway's stated charge.
+  assert.equal(f.held.length, 1);
+  assert.ok(Math.abs(f.held[0].holdUsd - 0.006) < 1e-9, JSON.stringify(f.held));
+  assert.deepEqual(f.settled, [0.125]);
+});
+
+// No operator price and no price fal's pricing gives: held at the unpriced hold, booked at the charge the model gateway
+// states for the job (what it bills the run's key), else absorbed at $0.
+for (const [stated, usd] of [["states its charge", 0.125], ["states none", 0]]) {
+  test(`an unpriced named model with no catalog row is sent and booked at the gateway's charge where it ${stated}`, async () => {
+    const f = named({
+      catalog: misses["holds no row for it"],
+      submit: () => Response.json({ request_id: "request-1" }, usd ? { headers: { "x-litellm-response-cost": String(usd) } } : {}),
+    });
+    f.host.gateway.prices = undefined;
+    f.host.gateway.estimate = true;
+    const fetch = f.host.gateway.fetch;
+    f.host.gateway.fetch = async (url, init) => new URL(url).pathname.includes("pric")
+      ? new Response("no price", { status: 500 }) : fetch(url, init);
+    assert.equal((await f.claim(staged)).state, "parked");
+    assert.deepEqual(f.sent, ["demo/edit"]);
+    assert.equal(f.held.length, 1);
+    assert.equal(f.held[0].holdUsd, 3);
+    assert.deepEqual(f.settled, [usd]);
+  });
+}
+
+// The gateway's refusal of a model fal does not serve, in LiteLLM's error shape.
+const notServed = (status) => () => Response.json({ error: { message: "fal does not serve it", type: "fal_not_served", param: null, code: String(status) } }, { status });
+for (const [why, catalog, submit, kind, sends] of [
+  ["a row says fal retired it", () => Response.json({ models: [{ ...row, retires_at: "1970-01-01T00:00:00Z" }] }), undefined, "model_unknown", 0],
+  ["the gateway answers 404 fal_not_served to its submit", misses["holds no row for it"], notServed(404), "model_unserved", 1],
+  ["the gateway answers 410 fal_not_served to its submit", misses["is still loading"], notServed(410), "model_unserved", 1],
+]) {
+  test(`a named model ends by its name, never internal, where ${why}`, async () => {
+    const f = named({ catalog, submit });
+    await assert.rejects(f.claim(staged), (error) => {
+      assert.equal(error.reason?.kind, kind, error.message);
+      return true;
+    });
+    assert.equal(f.sent.length, sends);
+    // A refused submit makes no job and books nothing.
+    assert.deepEqual(f.settled, sends ? [0] : []);
+  });
+}
+
+// No hold may sit on a job whose gateway is failing: a catalog that does not answer ends the run before any, by name.
+for (const [how, answer] of [["answers 503", () => new Response("catalog unavailable", { status: 503 })], ["answers an unreadable page", () => new Response("<html>", { status: 200 })], ["fails to connect", () => { throw new TypeError("fetch failed"); }]]) {
+  test(`a catalog that ${how} ends the run as catalog_unavailable, with nothing read, held or sent`, async () => {
+    const f = named({ catalog: answer });
+    await assert.rejects(f.claim(staged), (error) => {
+      assert.equal(error.reason?.kind, "catalog_unavailable", error.message);
+      return true;
+    });
+    assert.deepEqual([f.reads, f.sent, f.held, f.settled], [[], [], [], []]);
+  });
+}
+
+// A program's own catalog call (media.list, media.search) reads the catalog alone: every other path it would reach is a
+// vendor call or a charge, and none may happen.
+function looked(answer) {
+  const f = named();
+  const other = [];
+  const fetch = f.host.gateway.fetch;
+  f.host.gateway.fetch = async (url, init) => {
+    if (new URL(url).pathname === "/fal-models") return answer();
+    other.push(new URL(url).pathname);
+    return fetch(url, init);
+  };
+  return { ...f, other };
+}
+
+test("media.search({ id }) while the catalog is still loading with no row for it ends as catalog_loading, retryable, with nothing sent", async () => {
+  const f = looked(misses["is still loading"]);
+  await assert.rejects(f.claim('return await media.search({id: "demo/edit"})'), (error) => {
+    assert.equal(error.reason?.kind, "catalog_loading", error.message);
+    assert.equal(mediaRunError(error.reason)?.retryable, true);
+    assert.match(error.message, /still loading/);
+    return true;
+  });
+  assert.deepEqual([f.other, f.reads, f.sent, f.held, f.settled], [[], [], [], [], []]);
+});
+
+test("media.search({ id }) for a model a loaded catalog has no row for still ends as model_unknown", async () => {
+  for (const answer of [misses["holds no row for it"], misses["is stale and left it out"]]) {
+    const f = looked(answer);
+    await assert.rejects(f.claim('return await media.search({id: "demo/edit"})'), (error) => {
+      assert.equal(error.reason?.kind, "model_unknown", error.message);
+      return true;
+    });
+    assert.deepEqual([f.other, f.sent, f.held], [[], [], []]);
+  }
+});
+
+test("media.search({ id }) while the catalog is still loading returns the model's row where it has one", async () => {
+  const f = looked(() => Response.json({ models: [row], loading: true }));
+  const end = await f.claim('return await media.search({id: "demo/edit"})');
+  assert.equal(end.state, "ended");
+  assert.equal(end.output.id, "demo/edit");
+});
+
+// list, search({ q }) and search({ id }) against a catalog that does not answer end by name, never internal.
+for (const [how, answer] of [["answers 503", () => new Response("catalog unavailable", { status: 503 })], ["answers an unreadable page", () => new Response("<html>", { status: 200 })], ["fails to connect", () => { throw new TypeError("fetch failed"); }]]) {
+  for (const call of ['media.list({})', 'media.search({q: "edit"})', 'media.search({id: "demo/edit"})']) {
+    test(`${call} against a catalog that ${how} ends as catalog_unavailable, with nothing sent`, async () => {
+      const f = looked(answer);
+      await assert.rejects(f.claim(`return await ${call}`), (error) => {
+        assert.equal(error.reason?.kind, "catalog_unavailable", error.message);
+        assert.equal(mediaRunError(error.reason)?.retryable, true);
+        return true;
+      });
+      assert.deepEqual([f.other, f.sent, f.held], [[], [], []]);
+    });
+  }
+}
+
+// A 404 that does not say fal does not serve the model (a gateway without the submit route) is the server's, never the
+// model's: it is not named as one the caller should change.
+test("a bare 404 to the submit stays the server's refusal, not the model's", async () => {
+  const f = named({ catalog: misses["holds no row for it"], submit: () => new Response("Not Found", { status: 404 }) });
+  await assert.rejects(f.claim(staged), (error) => {
+    assert.equal(error.reason, undefined, error.message);
+    assert.match(error.message, /^Media submission refused/);
+    return true;
+  });
+  assert.deepEqual([f.sent, f.settled], [["demo/edit"], [0]]);
+});
+
+test("with no catalog row and no OpenAPI schema, a prompt is sent and a file field ends by name with nothing sent", async () => {
+  const prompt = named({ catalog: misses["holds no row for it"], schema: null });
+  assert.equal((await prompt.claim('return await media.run({model: "demo/edit", input: {prompt: "a cat"}})')).state, "parked");
+  assert.deepEqual(prompt.sent, ["demo/edit"]);
+  assert.deepEqual(prompt.submits, [{ prompt: "a cat" }]);
+
+  // A file given as an asset, as a file reference in a field no name marks, or as a link: none is staged or sent.
+  for (const code of [staged, 'return await media.run({model: "demo/edit", input: {frame: {file_id: "photo"}}})',
+    'return await media.run({model: "demo/edit", input: {frame: "https://example.com/cat.png"}})']) {
+    const file = named({ catalog: misses["holds no row for it"], schema: null });
+    await assert.rejects(file.claim(code), (error) => {
+      assert.equal(error.reason?.kind, "model_schema", error.message);
+      return true;
+    });
+    // Only the program's own media.upload reaches fal's storage; staging the run's input uploads nothing.
+    assert.deepEqual([file.sent, file.held, file.uploads.length], [[], [], code === staged ? 1 : 0], code);
+  }
 });

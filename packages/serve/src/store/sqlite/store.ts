@@ -15,6 +15,7 @@ import { commandMove, remoteCommandOf } from "../../native/remote-command-state.
 import { backfillNativeCommandOwners, nativeCommandOwner, NATIVE_COMMAND_PREFIX, validConnectorId } from '../native-command-owner.js';
 import { channelsOver } from "../channel-outbox.js";
 import { watchCommandsAt, wakeCommands } from "../command-wake.js";
+import { commitReceipt, messageScope, type MutationKey, readReceipt, reserveReceipt } from "../mutation-receipt.js";
 import { claimFence, storeNow, type StoreNow } from "../fence.js";
 import { JOURNAL_FIRST_ID, type JournalLanding, newLanding, RunStorage } from "../journal/storage.js";
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
@@ -59,7 +60,7 @@ import { upgradeLearningChecks } from "./learning-upgrade.js";
 import { Connection, DEFAULT_BUSY_TIMEOUT_MS, type SqliteExecutor, type SqliteValue, type Statement, type StoreConnection, type Tx } from "./connection.js";
 import { computerLeaseWriter, type LeaseStore } from "../computer-leases.js";
 import { createRunIn } from "../run-create.js";
-import { activeRun, costAgentic, costPersonStop, liveRun, NOT_A_LEARNING_RUN, NOT_A_SHADOW_RUN } from "../run-life-sql.js";
+import { activeRun, costAgentic, costPersonStop, idleStoppedTurn, liveRun, NOT_A_LEARNING_RUN, NOT_A_SHADOW_RUN } from "../run-life-sql.js";
 import { applyRunPatch, BY_HAND_BEFORE, EXACT_COST_USD, ledgerPasses, recordLedger, refuseLeftovers, REOPEN_SET, reopenableWhere, RUN_COLUMNS, runOf, SIGN_IN_HANDED_LOCK, type RunRecord } from "./run-patch.js";
 import { readableJson,readLaunch, readLearningStarts, readSeededBefore, readUsageMetadata, writeLaunch, writeLaunchLearning, writeRecensus, writeLaunchSealed } from "./run-launch.js";
 import { canonical } from "../agent-body.js";
@@ -1024,6 +1025,7 @@ async function dropLedger(tx: SqliteExecutor, runId: string, { purge = false }: 
 async function dropRunContent(tx: Tx, runId: string, at: number): Promise<void> {
   for (const table of PI_TABLES) await tx.run(`DELETE FROM ${table} WHERE run_id = ?`, runId);
   await tx.run("DELETE FROM commands WHERE run_id = ?", runId);
+  await tx.run("DELETE FROM idempotency WHERE scope = ?", messageScope(runId));
   await tx.run("DELETE FROM run_origins WHERE run_id = ?", runId);
   await tx.run("DELETE FROM run_launch WHERE run_id = ?", runId);
   await tx.run("DELETE FROM run_live WHERE run_id = ?", runId);
@@ -2326,6 +2328,23 @@ class SqliteStore implements Store, LeaseStore {
         wakeCommands(this.where, { runId, what: "written" });
         return command;
       },
+      cancelStopped: async (runId) => {
+        return await db.transaction(async (tx) => {
+          // One conditional write: a message reopening the run (reopen) or another cancel that commits first leaves no row
+          // that matches, and this writes nothing.
+          // Its end is the cancel's, at this commit's time, as a message's reopen clears the stop's and the next end writes
+          // its own: the stop was a wait, not the end. The end's time is its notice's marker too (run.ended), so a stop
+          // cancelled long after it is still told.
+          const ended = await tx.runCounted(`UPDATE runs SET outcome = 'cancelled', summary = 'cancelled', ended_at = ? WHERE id = ? AND ${idleStoppedTurn}`, now(), runId);
+          if (ended === 0) return false;
+          // The run-change feed (runs_changed) records a move of the state or the runner, and the state stays stopped: the
+          // change is written here, so the follower reads the run again and tells its end (run.ended) as any cancel's.
+          // On Postgres under the lock that trigger takes, so the feed's seq still follows commit order.
+          if (d.name === "postgres") await tx.run("SELECT pg_advisory_xact_lock(hashtext(current_schema() || '.run_changes'))");
+          await tx.run("INSERT INTO run_changes (run_id, state, ended_at, epoch, runner) SELECT id, state, ended_at, epoch, runner FROM runs WHERE id = ?", runId);
+          return true;
+        });
+      },
       wake: async (runId) => {
         // On the deadlines' clock (the database's on Postgres), as the claimable rule reads wake_at.
         const n = clock();
@@ -2371,6 +2390,22 @@ class SqliteStore implements Store, LeaseStore {
         const row = await db.get<{ epoch: number | string }>(`SELECT epoch FROM runs WHERE id = ? AND runner IS NOT NULL AND claimed_until >= ${n.sql}`, runId, ...n.params);
         return row === undefined ? undefined : Number(row.epoch);
       },
+      withBridgeClaim: (claim, operation) => db.transaction(async (tx) => {
+        // As in underClaim, lock before reading the deadline. Release, termination and takeover
+        // require the conflicting update lock. SQLite's BEGIN IMMEDIATE holds every writer, so
+        // bound the whole wait well below the lease renewal deadline, including time in the queue.
+        await tx.run(`SELECT 1 FROM runs WHERE id = ?${d.shareLock}`, claim.runId);
+        const check = async () => {
+          const fence = claimFence(claim, clock());
+          const held = await tx.get(`SELECT 1 FROM runs WHERE ${fence.where} AND runner = ? AND state = 'running'`, ...fence.params, claim.runner);
+          if (!held) throw new Fenced(claim.runId, claim.epoch);
+        };
+        await check();
+        const result = await operation();
+        // The lock excludes reassignment but time still passes while awaiting the computer.
+        await check();
+        return result;
+      }, { deadlineMs: 3_000, fromCall: true }),
       claimsOf: async (runner) => {
         const n = clock();
         const rows = await db.all<{ id: string; epoch: number | string; claimed_until: number | string; started_at: number | string }>(`SELECT id, epoch, claimed_until, started_at FROM runs WHERE runner = ? AND claimed_until >= ${n.sql}`, runner, ...n.params);
@@ -3841,9 +3876,29 @@ class SqliteStore implements Store, LeaseStore {
     this.#keepLanding(key);
   }
 
-  async command(runId: string, { kind, body = null }: { kind: string; body?: unknown }, { launchSealed, after }: CommandWrite = {}): Promise<Command> {
+  // A host resolving a lost send on an ended turn must never send to the next turn. Serialize
+  // absence with admission itself. A delayed writer will see the refusal and roll back.
+  async fenceMessage(runId: string, key: MutationKey) {
+    return this.#db.transaction(async (tx) => {
+      await lockCommandsOf(tx, runId);
+      const saved = await readReceipt(tx, key, this.#now);
+      if (saved) return saved;
+      if (await tx.get(`SELECT id FROM runs WHERE id = ? AND purged_at IS NULL${tx.dialect.shareLock}`, runId)) {
+        await reserveReceipt(tx, key, this.#now);
+        await commitReceipt(tx, { ...key, answer: { status: 412, body: null } }, null, this.#now);
+      }
+      return undefined;
+    }, { full: true });
+  }
+
+  mutationReceipt(key: MutationKey) {
+    return readReceipt(this.#db, key, this.#now);
+  }
+
+  async command(runId: string, { kind, body = null }: { kind: string; body?: unknown }, { launchSealed, after, receipt }: CommandWrite = {}): Promise<Command> {
     const result = await this.#db.transaction(async (tx) => {
       await lockCommandsOf(tx, runId);
+      if (receipt) await reserveReceipt(tx, receipt, this.#now);
       // Under the run's commands lock, so no other command of the run lands between this read and the insert.
       if (after) {
         // Number: Postgres answers a bigint as text.
@@ -3853,14 +3908,15 @@ class SqliteStore implements Store, LeaseStore {
       const inserted = await tx.step({
         // The run row read under the share lock: a command never lands while the run's end is in flight, to be left untaken
         // by an end that refused the run's leftover rows before it (the end waits for it, or it waits for the end).
-        sql: `INSERT INTO commands (run_id, kind, body, created_at) SELECT id, ?, ?, ? FROM runs WHERE id = ? AND state NOT IN (${FINAL_SQL})${tx.dialect.shareLock} RETURNING ${COMMAND_COLUMNS}`,
+        sql: `INSERT INTO commands (run_id, kind, body, created_at) SELECT id, ?, ?, ? FROM runs WHERE id = ? AND purged_at IS NULL AND state NOT IN (${FINAL_SQL})${receipt ? " AND state <> 'parked'" : ""}${tx.dialect.shareLock} RETURNING ${COMMAND_COLUMNS}`,
         params: [kind, json(body), this.#now(), runId],
         expect: { kind: "final", runId },
       });
       // The message's launch secrets, in the command's own write: written only when the command is (a final run refuses both).
       if (launchSealed) await writeLaunchSealed(tx, runId, launchSealed);
+      if (receipt) await commitReceipt(tx, receipt, Number((inserted.rows[0] as CommandRecord).id), this.#now);
       return inserted;
-    });
+    }, receipt ? { full: true } : {});
     wakeCommands(this.where, { runId, what: "written" });
     return commandOf(result.rows[0] as CommandRecord);
   }

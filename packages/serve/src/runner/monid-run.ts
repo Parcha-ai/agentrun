@@ -34,6 +34,7 @@ import type { Json } from "../validate.js";
 import type { Workspace } from "../workspace/index.js";
 import type { ClaimMcp } from "./mcp-run.js";
 import { held } from "./held.js";
+import { permissionKeys } from "../tool-gate.js";
 
 /** The run's monid endpoints, as the loop's catalog seam reads them. */
 export type ClaimMonid = Pick<ClaimMcp, "tools" | "catalogOf" | "priceOf" | "schemaOf" | "refusalOf">;
@@ -67,6 +68,15 @@ export function besideBuiltInWeb(pin: MonidPinBody | undefined, on: readonly str
     const row = at && monidWebOf(at.provider, at.endpoint);
     return !(row && on.includes(row.tool));
   });
+  return kept.length === Object.keys(pin).length ? pin : Object.fromEntries(kept);
+}
+
+/** `pin` less each endpoint a grant its run's start left out offers (`leftOut`, its launch's tools_left_out: a monid
+ *  grant with no key here, runnable.ts), so the run has none of them; the same pin where it left none out. */
+export function pinLessLeftOut(pin: MonidPinBody | undefined, leftOut: readonly { readonly tool: string }[] | undefined): MonidPinBody | undefined {
+  const out = new Set(leftOut?.map((one) => one.tool));
+  if (!pin || !out.size) return pin;
+  const kept = Object.entries(pin).filter(([endpoint]) => !permissionKeys(endpoint).some((key) => out.has(key)));
   return kept.length === Object.keys(pin).length ? pin : Object.fromEntries(kept);
 }
 

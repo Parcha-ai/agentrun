@@ -4,6 +4,7 @@ import { BODY_FIELDS, MESSAGE_FIELDS } from "../body-fields.js";
 import { ApiError, type InputIssue, invalid, unsupported } from "../errors.js";
 import { handedSecretValues } from "../handed-values.js";
 import { DEFAULT_HARNESS } from "../harness.js";
+import type { createIdempotency } from "../idempotency.js";
 import { SAID_MAX } from "../learning.js";
 import type { RunMoment, State, Status } from "../run-view.js";
 import { approve, archiveRun, message, MESSAGE_MODES, type MessageMode, modeNotExpected, modeOf, pause as pauseRunOverStore, resume as resumeRunOverStore, type RunsStore, stop as stopRunOverStore, takesAs } from "../runs-over-store.js";
@@ -19,7 +20,9 @@ const HOST_FIRING_ONLY = "trigger_firing is taken only from the launch hook's ho
 type Answer = { status: number; body: unknown; headers?: Record<string, string> };
 
 interface RunCommandDeps<Handed> {
-  readonly store: RunsStore & Pick<Store, "agents" | "runners">;
+  readonly store: RunsStore & Pick<Store, "agents" | "runners" | "mutationReceipt" | "fenceMessage">;
+  readonly keyedMessage: ReturnType<typeof createIdempotency>["keyedMessage"];
+  apiOnly(): boolean | undefined;
   readonly triggers: Pick<Triggers, "handedMessage">;
   readonly targets: Pick<TriggerTargets, "message">;
   bodyOf(req: IncomingMessage): Promise<Json>;
@@ -43,7 +46,7 @@ function messageBody(runId: string, messageId: string, mode: MessageMode, status
 }
 
 export function runCommandRoutes<Handed extends Parameters<typeof handedSecretValues>[0]>({
-  store, needRun, runStatusState, readView, idempotent, send,
+  store, needRun, runStatusState, readView, idempotent, keyedMessage, apiOnly, send,
   bodyOf, refuseHarness, handedBy, handedLaunchSecrets, byHost, messageSeal,
   triggers, targets, runWrite, cutHeld, beforeSubmit,
 }: RunCommandDeps<Handed>) {
@@ -92,38 +95,40 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     // need not own, so a key a person made, their session, or a token sent for a person never does.
     if (hostFiring && !byHost(req)) throw new ApiError("forbidden", HOST_FIRING_ONLY, { fields: [{ field: "trigger_firing", reason: "forbidden", message: HOST_FIRING_ONLY }] });
     if (hostFiring && req.headers["idempotency-key"] !== undefined) throw invalid([{ field: "trigger_firing", reason: "not_allowed", message: "A message for a trigger firing is keyed by the firing, and a second delivery answers its message: send it without Idempotency-Key." }]);
-    const answer = await idempotent(req, `/runs/${id}/messages`, body, async () => {
+    // Resolution may fence an absent key without entering the write callback. Check the
+    // message shape first, leaving turn eligibility and launch secrets to a fresh write.
+    const extra = [...unknownFields(body, [...MESSAGE_FIELDS, "trigger_firing"]), ...(hostFiring ? (["said", "learn"] as const).filter((field) => body[field] !== undefined).map((field) => ({ field, reason: "not_allowed", message: `A message for a trigger firing is the trigger's, and learning keeps it as the trigger's: send it without ${field}.` })) : [])];
+    if (extra.length) throw invalid(extra);
+    const given = body.content;
+    if (typeof given !== "string" || !/\S/.test(given)) throw invalid([{ field: "content", reason: given === undefined ? "missing" : "wrong_type", message: "content is a non-empty string" }]);
+    if (given.length > MAX_MESSAGE) throw invalid([{ field: "content", reason: "too_long", message: `content is at most ${MAX_MESSAGE} characters` }]);
+    // The person's own words, when `content` is a host's text around them: what the run's learning keeps of the
+    // message (runner/learning-end.ts ownerWords); the model gets `content`. It need not be inside `content`; text
+    // shaped like a secret is the learning checker's to refuse, as any correction's is.
+    const words = body.said;
+    if (words !== undefined && typeof words !== "string") throw invalid([{ field: "said", reason: "wrong_type", message: "said is a string when sent: the person's own words" }]);
+    if (typeof words === "string" && !words.trim()) throw invalid([{ field: "said", reason: "empty", message: "said is not empty when sent: the person's own words" }]);
+    // Counted in code points, as its schema's maxLength and a host's len() count it: an emoji is one, not two.
+    if (typeof words === "string" && [...words].length > SAID_MAX) throw invalid([{ field: "said", reason: "too_long", message: `said is at most ${SAID_MAX} characters (code points)` }]);
+    // `learn: false`: the run's learning keeps nothing of the message, for a host that cannot send `said` (the
+    // person's words past SAID_MAX); the model still gets `content`. `said` is what learning keeps, so the two
+    // exclude each other. `true` is as absent.
+    const learn = body.learn;
+    if (learn !== undefined && typeof learn !== "boolean") throw invalid([{ field: "learn", reason: "wrong_type", message: "learn is a boolean when sent: false keeps nothing of this message in the run's learning" }]);
+    if (learn === false && words !== undefined) throw invalid([{ field: "learn", reason: "not_allowed", message: "learn: false and said exclude each other: said is what learning keeps of the message, learn: false keeps nothing; send one" }]);
+    // `question_asked_at`: the message is the answer to the question the run asked then (pending.asked_at), or
+    // nothing. Checked in the write's turn below, against the run read there.
+    const asked = body.question_asked_at;
+    if (asked !== undefined && (typeof asked !== "string" || !asked)) throw invalid([{ field: "question_asked_at", reason: "wrong_type", message: "question_asked_at is a non-empty string when sent: the asked_at of the question the run waits on" }]);
+    if (asked !== undefined && hostFiring) throw invalid([{ field: "question_asked_at", reason: "not_allowed", message: "A message for a trigger firing is the trigger's, never a person's answer: send it without question_asked_at." }]);
+    // `expect_mode`: the message is written only as that mode (steer, answer, follow_up), read again in the write's
+    // turn below; a steer or an answer never reopens a run that ended meanwhile (message's steerOnly).
+    const expected = body.expect_mode;
+    if (expected !== undefined && !MESSAGE_MODES.has(expected as string)) throw invalid([{ field: "expect_mode", reason: "not_an_option", message: "expect_mode is steer, answer or follow_up when sent: the mode the message is written as" }]);
+    const answer = await keyedMessage(store, req, id, body, Boolean(apiOnly()), async (key) => {
       // Checked against the servers the run calls: its workspace's (its own, else its agent's), whoever sends it.
       const secrets = await handed((await store.runs.workspace(run.id)) ?? null);
       const seal = await messageSeal(run, secrets);
-      const extra = [...unknownFields(body, [...MESSAGE_FIELDS, "trigger_firing"]), ...(hostFiring ? (["said", "learn"] as const).filter((field) => body[field] !== undefined).map((field) => ({ field, reason: "not_allowed", message: `A message for a trigger firing is the trigger's, and learning keeps it as the trigger's: send it without ${field}.` })) : [])];
-      if (extra.length) throw invalid(extra);
-      const given = body.content;
-      if (typeof given !== "string" || !/\S/.test(given)) throw invalid([{ field: "content", reason: given === undefined ? "missing" : "wrong_type", message: "content is a non-empty string" }]);
-      if (given.length > MAX_MESSAGE) throw invalid([{ field: "content", reason: "too_long", message: `content is at most ${MAX_MESSAGE} characters` }]);
-      // The person's own words, when `content` is a host's text around them: what the run's learning keeps of the
-      // message (runner/learning-end.ts ownerWords); the model gets `content`. It need not be inside `content`; text
-      // shaped like a secret is the learning checker's to refuse, as any correction's is.
-      const words = body.said;
-      if (words !== undefined && typeof words !== "string") throw invalid([{ field: "said", reason: "wrong_type", message: "said is a string when sent: the person's own words" }]);
-      if (typeof words === "string" && !words.trim()) throw invalid([{ field: "said", reason: "empty", message: "said is not empty when sent: the person's own words" }]);
-      // Counted in code points, as its schema's maxLength and a host's len() count it: an emoji is one, not two.
-      if (typeof words === "string" && [...words].length > SAID_MAX) throw invalid([{ field: "said", reason: "too_long", message: `said is at most ${SAID_MAX} characters (code points)` }]);
-      // `learn: false`: the run's learning keeps nothing of the message, for a host that cannot send `said` (the
-      // person's words past SAID_MAX); the model still gets `content`. `said` is what learning keeps, so the two
-      // exclude each other. `true` is as absent.
-      const learn = body.learn;
-      if (learn !== undefined && typeof learn !== "boolean") throw invalid([{ field: "learn", reason: "wrong_type", message: "learn is a boolean when sent: false keeps nothing of this message in the run's learning" }]);
-      if (learn === false && words !== undefined) throw invalid([{ field: "learn", reason: "not_allowed", message: "learn: false and said exclude each other: said is what learning keeps of the message, learn: false keeps nothing; send one" }]);
-      // `question_asked_at`: the message is the answer to the question the run asked then (pending.asked_at), or
-      // nothing. Checked in the write's turn below, against the run read there.
-      const asked = body.question_asked_at;
-      if (asked !== undefined && (typeof asked !== "string" || !asked)) throw invalid([{ field: "question_asked_at", reason: "wrong_type", message: "question_asked_at is a non-empty string when sent: the asked_at of the question the run waits on" }]);
-      if (asked !== undefined && hostFiring) throw invalid([{ field: "question_asked_at", reason: "not_allowed", message: "A message for a trigger firing is the trigger's, never a person's answer: send it without question_asked_at." }]);
-      // `expect_mode`: the message is written only as that mode (steer, answer, follow_up), read again in the write's
-      // turn below; a steer or an answer never reopens a run that ended meanwhile (message's steerOnly).
-      const expected = body.expect_mode;
-      if (expected !== undefined && !MESSAGE_MODES.has(expected as string)) throw invalid([{ field: "expect_mode", reason: "not_an_option", message: "expect_mode is steer, answer or follow_up when sent: the mode the message is written as" }]);
       if (hostFiring) {
         // Written by the trigger's own door (trigger-targets.ts message) as the trigger's (its origin, its bound, its
         // conversation), never the caller's, the firing marked sent in the same write; a repeat writes nothing and
@@ -141,6 +146,11 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
       // An answer to a named question reads the run again in that turn: an answer written before it (this route's,
       // or a console's) makes the run read going on, so the question is answered once and a late answer is refused
       // (412), never sent as a steer or a follow-up.
+      // A keyed steer never opens another turn. Record its acknowledgement with the
+      // command, before the runner can move on or the connection can lose the reply.
+      const snapshot = key && expected === "steer" ? await runStatusState(run.id) : undefined;
+      const acknowledge = (mode: MessageMode, messageId: string, view: { status: Status; state: State }) =>
+        ({ status: 202, body: messageBody(run.id, messageId, mode, view.status, view.state) });
       const { mode, messageId } = await runWrite(run.agentId, run.id, async () => {
         const now = asked === undefined && expected === undefined ? run : await needRun(run.id);
         if (expected !== undefined && !takesAs(now, expected as MessageMode)) throw modeNotExpected(modeOf(now));
@@ -150,11 +160,11 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
         }
         const content = await cutHeld(run.id, given, handedSecretValues(secrets));
         const said = typeof words === "string" ? await cutHeld(run.id, words, handedSecretValues(secrets)) : undefined;
-        return message(store, now, content, { ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}), ...(seal ? { launchSealed: seal } : {}), ...(beforeSubmit() ? { beforeSubmit: beforeSubmit() } : {}), ...(expected === "steer" || expected === "answer" ? { steerOnly: true } : {}) });
+        return message(store, now, content, {
+          ...(key && snapshot ? { receipt: (mode: MessageMode, messageId: string) => ({ ...key, answer: acknowledge(mode, messageId, snapshot) }) } : {}),
+          ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}), ...(seal ? { launchSealed: seal } : {}), ...(beforeSubmit() ? { beforeSubmit: beforeSubmit() } : {}), ...(expected === "steer" || expected === "answer" ? { steerOnly: true } : {}) });
       });
-      // The run's state after the command row is written (the run view): the runner applies the steer; the client polls.
-      const { status, state } = await runStatusState(run.id);
-      return { status: 202, body: messageBody(run.id, messageId, mode, status, state) };
+      return acknowledge(mode, messageId, snapshot ?? await runStatusState(run.id));
     });
     return send(res, answer.status, answer.body, answer.headers);
   }

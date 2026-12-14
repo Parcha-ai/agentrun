@@ -38,7 +38,7 @@ import { acknowledgeInDrive, attachInDrive, cliPath, CODEX_CLI, DriveFiles, SAND
 import { AppServer, type AppServerOptions, RpcError, type RpcNotification, type RpcServerRequest } from './app-server.js';
 import { threadInstructions } from './catalog.js';
 import { BARRIER_WAIT_MS, untilLogged } from './barrier.js';
-import { codeMode } from './code-mode.js';
+import { codeMode, type SilenceClock } from './code-mode.js';
 import { NESTED_CALL } from './scripts.js';
 import { danglingCalls, nextRolloutOrdinal, settleCall } from './transcript.js';
 import { BUILTINS_ON, checkConfig, codexConfig, type TomlValue, toToml } from './config.js';
@@ -158,6 +158,8 @@ export interface CodexHarnessOptions {
   inboxPollMs?: number;
   /** Diagnostics (stderr noise, declined approvals, the sandbox's lifecycle). */
   log?: (message: string, fields?: Record<string, unknown>) => void;
+  /** For tests: the clock a code-mode host's silence (HOST_SILENCE_MS) is timed on. Default the real one. */
+  clock?: SilenceClock;
   /**
    * The session's VM (internal: durable-harness's `codex()` resolves
    * `workspace: sandbox()` into it). Without it, or with an acquire that
@@ -915,6 +917,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         // the host. A turn the harness already stopped (its answer's cut, a command past the deadline) is not: what Codex
         // writes for the exec it stopped ("aborted by user ...") is the stop's.
         deadline,
+        ...(options.clock ? { clock: options.clock } : {}),
         hostFailed: (text) => {
           const t = active;
           log('codex: codex-code-mode-host did not run a script: the turn fails', { said: text.slice(0, 200) });

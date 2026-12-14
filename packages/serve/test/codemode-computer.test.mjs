@@ -485,36 +485,41 @@ test("codemode's description declares `computer` for the run's desktop, with onl
   assert.deepEqual(methodsOf(computer).filter((method) => method === "exec.run"), [], "nothing ran on the computer");
 });
 
-test("on Codex, whose own code mode reaches only the tools it is handed, a desktop run lists computer_op (and under surface code the step tools), and the host offers no codemode beside Codex's own", async (t) => {
+/** What a session's tools were handed as: each one's name, whether it is deferred, and codemode's languages. */
+const handedOf = (spec) => spec.tools.map((tool) => ({ name: tool.name, deferred: tool.deferred === true, ...(tool.name === CODEMODE ? { languages: tool.inputSchema?.properties?.language?.enum } : {}) }));
+
+test("on Codex, whose own code mode reaches only the tools it is handed, a desktop run lists computer_op (and under surface code the step tools), and the host's codemode beside Codex's own runs Python alone", async (t) => {
   const { fauxAdapter } = await import("@parcha/agentrun-kernel/testing");
   for (const surface of [undefined, "code"]) {
     const { run, tools } = await desktop({ more: VENDOR, ...(surface ? { surface } : {}) });
     let handed;
-    const faux = fauxAdapter({ script: (spec) => ((handed ??= spec.tools.map((tool) => ({ name: tool.name, deferred: tool.deferred === true }))), [{ say: "done" }]) });
+    const faux = fauxAdapter({ script: (spec) => ((handed ??= handedOf(spec)), [{ say: "done" }]) });
     // The faux harness under Codex's id and facts: the loop reads ownCodemode from the facts its spec names.
     const codex = Object.defineProperty(Object.create(faux), "id", { value: "codex" });
     await codemodeRun(t, [], tools, () => "allow", undefined, { computer: run.computer, adapter: codex, facts: codexFacts });
     const label = `surface ${surface}`;
     const names = handed.map((tool) => tool.name);
-    assert.ok(!names.includes(CODEMODE), `${label}: no host codemode beside Codex's own: ${JSON.stringify(names)}`);
+    // Codex's exec runs JavaScript and has no Python: the host's codemode beside it is Python alone, never a second JavaScript.
+    assert.deepEqual(handed.find((tool) => tool.name === CODEMODE)?.languages, ["python"], `${label}: Python codemode beside Codex's own: ${JSON.stringify(handed)}`);
     assert.ok(!names.includes("computer_script"), `${label}: ${JSON.stringify(names)}`);
     for (const name of ["computer_op", "computer_act", "computer_screenshot"]) assert.ok(handed.some((tool) => tool.name === name && !tool.deferred), `${label}: ${name} listed: ${JSON.stringify(handed)}`);
   }
 });
 
-test("a harness with a code mode of its own that does not run this session's scripts (Codex on a model its catalog runs no code mode for: its adapter's ownCodemode false) gets the host's codemode, and a desktop's step tools stay the scripts' as on every other harness", async (t) => {
+test("a harness with a code mode of its own that does not run this session's scripts (Codex on a model its catalog runs no code mode for: its adapter's ownCodemode false) gets the host's codemode in both languages (Python alone where it does), and a desktop's step tools stay the scripts' as on every other harness", async (t) => {
   const { fauxAdapter } = await import("@parcha/agentrun-kernel/testing");
   for (const own of [false, true]) {
     const { run, tools } = await desktop({ more: VENDOR, surface: "code" });
     let handed;
-    const faux = fauxAdapter({ script: (spec) => ((handed ??= spec.tools.map((tool) => ({ name: tool.name, deferred: tool.deferred === true }))), [{ say: "done" }]) });
+    const faux = fauxAdapter({ script: (spec) => ((handed ??= handedOf(spec)), [{ say: "done" }]) });
     const asked = [];
     const codex = Object.defineProperties(Object.create(faux), { id: { value: "codex" }, ownCodemode: { value: (spec) => (asked.push(spec.key), own) } });
     await codemodeRun(t, [], tools, () => "allow", undefined, { computer: run.computer, adapter: codex, facts: codexFacts });
     const label = `ownCodemode ${own}`;
     assert.deepEqual(asked, ["root"], `${label}: the adapter is asked about the run's session`);
     const names = handed.map((tool) => tool.name);
-    assert.equal(names.includes(CODEMODE), !own, `${label}: ${JSON.stringify(names)}`);
+    assert.ok(names.includes(CODEMODE), `${label}: ${JSON.stringify(names)}`);
+    assert.deepEqual(handed.find((tool) => tool.name === CODEMODE).languages, own ? ["python"] : ["javascript", "python"], `${label}: Python alone beside Codex's own code mode, both where it runs none: ${JSON.stringify(handed)}`);
     // Under surface code the step tools are the scripts' alone where the host's codemode can call them, listed where it can't.
     for (const name of ["computer_op", "computer_act", "computer_screenshot"]) assert.ok(handed.some((tool) => tool.name === name && tool.deferred === !own), `${label}: ${name} ${own ? "listed" : "deferred"}: ${JSON.stringify(handed)}`);
   }
@@ -557,8 +562,8 @@ async function codexRun(t, calls, options = {}) {
     standIn: { command: process.execPath, args: [standIn], env: { FAKE_CODEX_MODEL: "responses" } },
   });
   t.after(() => harness.close());
-  // A model Codex runs its own code mode for (its catalog's code-mode only), whose `exec` the stand-in runs: the host
-  // offers no codemode beside it, and lists the computer's tools for Codex's scripts.
+  // A model Codex runs its own code mode for (its catalog's code-mode only), whose `exec` the stand-in runs: the host's
+  // codemode beside it runs Python alone, and the computer's tools are listed for Codex's scripts.
   const adapterOf = async () => harness.adapter;
   const { server } = await codemodeRun(t, [], tools, options.gate ?? (() => "allow"), options.restartAt, { computer: run.computer, adapterOf, facts: codexFacts, record: harness.record, ...(options.settled ? { settled: options.settled } : {}), ...(options.beforeNext ? { beforeNext: options.beforeNext } : {}) });
   return { computer, server };
@@ -619,6 +624,25 @@ test("on Codex, a computer_op answers its script one text item: an op that ran i
     const skill = readFileSync(new URL(`../src/workspace/kind-skills/${kind}/SKILL.md`, import.meta.url), "utf8").replace(/\s+/g, " ");
     for (const opening of REFUSAL_OPENINGS) assert.ok(skill.includes(`\`${opening.trim()}\``), `the ${kind} skill names "${opening.trim()}"`);
   }
+});
+
+test("on Codex's code-mode model, its exec runs Python through the host's codemode: the script runs, its tool call is a nested call under codemode's own, and a JavaScript script sent there is refused with nothing run", async (t) => {
+  const script = 'listed = await tools.computer_op(op="apps.list", args={})\nprimes = [n for n in range(2, 200) if all(n % d for d in range(2, n))]\nreturn [len(primes), listed["foreground"]]';
+  const { computer, server } = await codexRun(t, [{ tool: CODEMODE, args: { language: "python", script } }, { tool: CODEMODE, args: { language: "javascript", script: "return 1" } }]);
+  const answers = await codexAnswers(server);
+  const ran = answers.find((one) => one.tool === CODEMODE && one.arguments?.language === "python");
+  const refused = answers.find((one) => one.tool === CODEMODE && one.arguments?.language === "javascript");
+  assert.ok(ran && refused, `both calls were answered: ${JSON.stringify(answers)}`);
+  assert.equal(ran.success, true, JSON.stringify(ran));
+  assert.match(ran.content_items[0].text, /\[46,"xfce4-terminal"\]/, `the Python script's value: ${JSON.stringify(ran)}`);
+  assert.equal(refused.success, false, JSON.stringify(refused));
+  assert.equal(refused.content_items[0].text, `${CODEMODE} runs Python only here: run JavaScript in your own code mode. Nothing was run.`);
+  assert.deepEqual(methodsOf(computer).filter((method) => method === "apps.list"), ["apps.list"], "the Python script's call reached the computer once");
+  const rows = await runTimeline(server, "run-1", ctx);
+  const scriptRow = rows.find((row) => row.kind === "tool_use" && row.tool_name === CODEMODE && row.tool_status !== "failed" && row.parent_tool_use_id === "call_exec");
+  assert.ok(scriptRow, `codemode's call sits under the exec: ${rowsSeen(rows)}`);
+  const nested = rows.filter((row) => (row.kind === "tool_use" || row.kind === "tool_result") && row.tool_name === "computer_op");
+  assert.deepEqual(nested.map((row) => [row.kind, row.parent_tool_use_id]), [["tool_use", scriptRow.tool_use_id], ["tool_result", scriptRow.tool_use_id]], `the Python script's call sits under codemode's: ${rowsSeen(rows)}`);
 });
 
 test("on Codex, a script that failed reads failed on its exec's result row, as a failed script's row does on every other harness, never ok", async (t) => {

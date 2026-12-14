@@ -7,10 +7,11 @@ import { format } from "node:util";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { ApiError } from "../dist/errors.js";
+import { startServe } from "../dist/index.js";
 import { mintSecret } from "../dist/standard-webhooks.js";
 import { openStore } from "../dist/store/index.js";
 import { openRunLaunch, sealRunLaunch, unsealColumn } from "../dist/store/seal.js";
-import { answerFlow, call, clientOwnerSession, serve, serverLog, withEnv } from "./support.mjs";
+import { answerFlow, call, clientOwnerSession, FAUX, scratch, serve, serverLog, withEnv } from "./support.mjs";
 import { hookServer } from "./trigger-support.mjs";
 
 const held = "not-a-secret-fixture-previous";
@@ -84,7 +85,7 @@ function sent(reply, message_id, mode = "steer", replayed = false) {
   assert.equal(reply.status, 202, reply.text);
   assert.equal(reply.headers["idempotent-replayed"], replayed ? "true" : undefined);
   assert.equal(reply.text, JSON.stringify({
-    run_id: "sample", message_id, mode, status: "queued", state: "working", poll_after_ms: 1000,
+    run_id: "sample", message_id, mode, status: mode === "answer" ? "working" : "queued", state: "working", poll_after_ms: 1000,
   }));
 }
 
@@ -120,6 +121,90 @@ test("message replay skips the workspace and seal reads and keeps the first comm
   assert.deepEqual(await rows(), commands);
   assert.equal((await post(messages, { ...body, model_key: 7 })).status, 422);
   assert.deepEqual(await rows(), commands);
+});
+
+test("message shape wins over key resolution without fencing the steer", async (t) => {
+  const { seed, db, token, post, rows } = await fixture(t);
+  await seed();
+  const headers = { ...token, "idempotency-key": "resolve" };
+  const body = { content: "Stay", expect_mode: "steer" };
+  const fence = t.mock.method(db, "fenceMessage");
+  const lookup = t.mock.method(db, "mutationReceipt");
+  for (const [invalid, field] of [
+    [{ extra: true, content: "" }, "extra"],
+    [{ content: "", said: 1 }, "content"],
+    [{ said: 1, learn: 1 }, "said"],
+    [{ learn: 1, question_asked_at: 1 }, "learn"],
+    [{ question_asked_at: 1, expect_mode: "unknown" }, "question_asked_at"],
+    [{ expect_mode: "unknown" }, "expect_mode"],
+  ]) {
+    const reply = await post(messages, { ...body, ...invalid, resolve_only: true }, headers);
+    assert.equal(reply.status, 422, reply.text);
+    assert.equal(reply.json.error.fields[0].field, field);
+  }
+  assert.equal(fence.mock.callCount(), 0);
+  assert.equal(lookup.mock.callCount(), 0);
+  assert.deepEqual(await rows(), []);
+  const first = await post(messages, body, headers);
+  sent(first, first.json.message_id);
+});
+
+test("a keyed steer stores its pre-write 202 and replays it after the run ends", async (t) => {
+  const { seed, db, store, token, post, rows } = await fixture(t);
+  await seed();
+  const headers = { ...token, "idempotency-key": "snapshot" };
+  const body = { content: "Keep going", expect_mode: "steer" };
+  const lookup = t.mock.method(db, "mutationReceipt");
+  const write = db.command.bind(db);
+  // Finish after the command commits, before the sender regains control.
+  t.mock.method(db, "command", async (...args) => {
+    const result = await write(...args);
+    const claim = await store.claim("sample", "runner", { leaseMs: 60_000 });
+    await store.runs.update(claim, { state: "ended", outcome: "completed", summary: "Done", costUsd: 0, endedAt: Date.now() });
+    await store.release(claim);
+    return result;
+  });
+  const first = await post(messages, body, headers);
+  const id = first.json.message_id;
+  sent(first, id);
+  const receipt = await store.mutationReceipt(lookup.mock.calls[0].arguments[0]);
+  assert.ok(receipt?.commandId);
+  assert.equal(receipt.answer.status, first.status);
+  assert.equal(JSON.stringify(receipt.answer.body), first.text);
+  for (const retry of [body, { ...body, resolve_only: true }]) {
+    const replay = await post(messages, retry, headers);
+    sent(replay, id, "steer", true);
+    assert.equal(replay.text, first.text);
+  }
+  assert.equal((await rows()).length, 1);
+  const follow = await post(messages, { content: "One more", expect_mode: "follow_up" });
+  sent(follow, follow.json.message_id, "follow_up");
+});
+
+test("the steer receipt lifetime reads the API-only profile at request time", async (t) => {
+  // Keep the original options object so the profile can change after construction.
+  let db;
+  const options = {
+    data: await scratch(t), port: 0, faux: FAUX, apiOnly: false,
+    openStore: async (opts) => (db = await openStore(opts)),
+  };
+  const server = await startServe(options);
+  t.after(() => server.close());
+  await db.agents.create({ id: "unit", name: "Unit" }, {
+    id: "rev-unit", kind: "agentic", body: { instructions: "Answer." },
+  });
+  await db.runs.create({ id: "sample", agentId: "unit", revisionId: "rev-unit" },
+    { body: { title: "Hi", place: { mode: "runner" }, input: { message: "Hello." } } });
+  const lookup = t.mock.method(db, "mutationReceipt");
+  for (const days of [7, 1]) {
+    options.apiOnly = days === 7;
+    const reply = await call(server.port, {
+      method: "POST", path: "/v2" + messages, body: { content: "Go", expect_mode: "steer" },
+      headers: { authorization: "Bearer " + server.token, "content-type": "application/json", "idempotency-key": "days-" + days },
+    });
+    sent(reply, reply.json.message_id);
+    assert.equal(lookup.mock.calls.at(-1).arguments[0].lifetimeMs, days * 86_400_000);
+  }
 });
 
 test("a workflow refuses a message before parsing its body", async (t) => {
@@ -222,8 +307,7 @@ test("a held answer makes a second answer stale inside its write turn", { timeou
     release.resolve();
   }
   const [winner, late] = await Promise.all([first, second]);
-  assert.equal(winner.status, 202, winner.text);
-  assert.equal(winner.json.mode, "answer");
+  sent(winner, winner.json.message_id, "answer");
   assert.equal(late.status, 412, late.text);
   assert.equal(late.text, refusal("precondition_failed", "Not sent: the run waits on no question now (answered meanwhile, or it went on). Read the run again.", {
     details: { reason: "question_not_pending", question_asked_at: null },

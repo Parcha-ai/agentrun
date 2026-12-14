@@ -128,7 +128,7 @@ async function relayed(t, secrets) {
   const client = localClient();
   const ws = fakeSocket();
   t.after(() => (ws.close(), client.stop()));
-  bridgeConnection(ws, { get: async () => ({ client, codex: binary }), drop: async () => {} }, new Set(), { clock: activityClock(), ...(secrets ? { secrets } : {}) });
+  bridgeConnection(ws, { get: async () => ({ client, codex: binary }), drop: async () => {} }, new Set(), { underClaim: (operation) => operation(), clock: activityClock(), ...(secrets ? { secrets } : {}) });
   let id = 0;
   const send = (frame) => ws.emit("message", Buffer.from(JSON.stringify(frame)));
   const frames = () => ws.sent.map((frame) => JSON.parse(frame));

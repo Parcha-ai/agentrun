@@ -1,7 +1,7 @@
 // Exa on the run's key (https://docs.exa.ai): /search for web_search, /contents for web_fetch, each one paid request
 // (fees.ts exaFeeOf) through the run's Pay, on the x-api-key header. Its settings are typed, each with a default
 // (EXA_DEFAULTS); a setting it does not take is refused when the Web is made. A 401 or 403 refuses the key for the run.
-import { EXA_SEARCH_TYPE_USD, type ExaSearchType, exaFeeOf, type Pay } from "../fees.js";
+import { EXA_SEARCH_TYPE_USD, exaBilledOf, exaFeeOf, type ExaSearchType, type Pay } from "../fees.js";
 import { clip, MAX_CHARS_MIN, PAGE_READ_MAX_CHARS, type Read, TITLE_CAP, URL_MAX, withoutCredentials, writtenRead } from "../page.js";
 import { failed, failure, type Hit, type Searched, SNIPPET_MAX, searchArgs, searchFailed, snippetOf } from "../search.js";
 import { defineProvider, type ProviderRun, settingsOf } from "../provider.js";
@@ -50,7 +50,7 @@ const EXA_CHECKS: Readonly<Record<keyof ExaSettings, Check>> = {
 export const exaSettingsProblems = (settings: unknown): string[] => settingsProblems("Exa", settings, EXA_CHECKS);
 
 /** Exa on `apiKey`, each request paid through `pay`. */
-export const exaClient = (apiKey: string, send: typeof fetch = fetch, pay?: Pay, base: string = EXA_API_URL): Keyed => keyedClient({ who: "Exa", base, headers: { "x-api-key": apiKey }, feeOf: exaFeeOf, timeoutMs: EXA_MS, refuseOn: [401, 403] }, send, pay);
+export const exaClient = (apiKey: string, send: typeof fetch = fetch, pay?: Pay, base: string = EXA_API_URL): Keyed => keyedClient({ who: "Exa", base, headers: { "x-api-key": apiKey }, feeOf: exaFeeOf, billedOf: exaBilledOf, timeoutMs: EXA_MS, refuseOn: [401, 403] }, send, pay);
 
 /** The /search request for `query`, `n` results, under `settings`, from `after` where given (startPublishedDate, the
  *  start of that day in UTC). */

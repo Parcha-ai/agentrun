@@ -2,6 +2,7 @@
 path, and remote turns that run their tools in the harness's safest unattended mode unless the user chose their own."""
 
 import json
+import os
 import tempfile
 import time
 from importlib.resources import files
@@ -102,37 +103,202 @@ class McpUrlPathTokenTest(TestCase):
         )
 
 
-class UnattendedModeTest(TestCase):
-    def test_claude_and_codex_run_in_their_safest_mode_by_default(self):
-        claude, _ = _build_command("claude", "claude", "hi")
-        resumed, _ = _build_command("claude", "claude", "hi", native_id="s1")
-        codex, _ = _build_command("codex", "codex", "hi")
-        codex_resumed, _ = _build_command("codex", "codex", "hi", native_id="s1")
+CLAUDE_HEAD = ["claude", "--print", "--output-format", "stream-json", "--verbose"]
 
-        unattended = ["--permission-mode", "plan", "--disallowedTools", "Bash,Edit,Write,MultiEdit,NotebookEdit"]
-        self.assertEqual(claude, ["claude", "--print", "--output-format", "stream-json", "--verbose", *unattended])
-        self.assertEqual(resumed, ["claude", "--print", "--output-format", "stream-json", "--verbose", *unattended, "--resume", "s1"])
-        for argv in (codex, codex_resumed):
-            self.assertEqual(argv[argv.index("-c") + 1], 'sandbox_mode="read-only"')
-        self.assertEqual(codex_resumed[:3], ["codex", "exec", "resume"])
+
+def _after(argv, flag):
+    return argv[argv.index(flag) + 1]
+
+
+class UnattendedModeTest(TestCase):
+    def test_claude_offers_only_its_reading_tools_and_no_mcp_server(self):
+        for native_id, tail in ((None, []), ("s1", ["--resume", "s1"])):
+            argv, stdin_text = _build_command("claude", "claude", "hi", native_id=native_id)
+
+            self.assertEqual(argv, [*CLAUDE_HEAD, *replies.CLAUDE_UNATTENDED, *tail])
+            self.assertEqual(stdin_text, "hi")
+            self.assertEqual(_after(argv, "--tools"), "Read,Glob,Grep")
+            self.assertIn("--strict-mcp-config", argv)
+            self.assertEqual(json.loads(_after(argv, "--mcp-config")), {"mcpServers": {}})
+            # Plan mode and the refused tools stay as a second layer under the tool list.
+            self.assertEqual(_after(argv, "--permission-mode"), "plan")
+            refused = _after(argv, "--disallowedTools").split(",")
+            for tool in ("Bash", "Edit", "Write", "MultiEdit", "NotebookEdit", "WebFetch", "WebSearch"):
+                self.assertIn(tool, refused)
+
+    def test_codex_runs_read_only_with_each_listed_mcp_server_and_apps_turned_off(self):
+        for native_id in (None, "s1"):
+            argv, _ = _build_command("codex", "codex", "hi", native_id=native_id, codex_mcp_servers=["github", "my_tool-2"])
+
+            self.assertEqual(_after(argv, "--disable"), "apps")
+            overrides = [argv[i + 1] for i, arg in enumerate(argv) if arg == "-c"]
+            # Web search off too: the sandbox keeps the shell off the network, not Codex's own web search tool.
+            self.assertEqual(overrides, ['sandbox_mode="read-only"', 'web_search="disabled"',
+                                         "mcp_servers.github.enabled=false", "mcp_servers.my_tool-2.enabled=false"])
+            self.assertEqual(argv[-1], "-")
+        self.assertEqual(_build_command("codex", "codex", "hi", native_id="s1", codex_mcp_servers=[])[0][:3],
+                         ["codex", "exec", "resume"])
+
+    def test_a_codex_turn_is_never_built_without_its_mcp_listing_or_with_a_name_codex_could_misread(self):
+        with self.assertRaisesRegex(ValueError, "codex_mcp_servers_not_listed"):
+            _build_command("codex", "codex", "hi")
+        for name in ("a.b", "x=true", "", "a b", 'q"'):
+            with self.assertRaisesRegex(ValueError, "invalid_codex_mcp_server"):
+                _build_command("codex", "codex", "hi", codex_mcp_servers=[name])
+
+    def test_pi_offers_only_its_reading_tools_loads_no_extension_and_reads_the_prompt_as_text(self):
+        for prompt in ("--tools bash", "-e /tmp/evil.ts", "--", "hi"):
+            argv, stdin_text = _build_command("pi", "pi", prompt, native_id="pi-1")
+
+            self.assertEqual(argv, ["pi", "-p", "--mode", "json", *replies.PI_UNATTENDED, "--session", "pi-1"])
+            self.assertEqual(_after(argv, "--tools"), "read,grep,find,ls")
+            self.assertIn("--no-extensions", argv)
+            self.assertEqual(stdin_text, prompt)
+        own, own_stdin = _build_command("pi", "pi", "--tools bash", own_permissions=True)
+        self.assertEqual((own, own_stdin), (["pi", "-p", "--mode", "json"], "--tools bash"))
+
+    def test_copilot_offers_only_its_reading_tools_with_allow_all_forced_off(self):
+        argv, _ = _build_command("copilot", "copilot", "hi", native_id="c1")
+
+        self.assertEqual(argv, ["copilot", *replies.COPILOT_UNATTENDED, "--resume", "c1", "--prompt=hi"])
+        self.assertIn("--available-tools=view,grep,glob", argv)
+        self.assertIn("--disable-builtin-mcps", argv)
+        self.assertEqual(unattended_env("copilot"), {"COPILOT_ALLOW_ALL": "false"})
         self.assertEqual(unattended_env("goose"), {"GOOSE_MODE": "chat"})
 
     def test_own_config_runs_with_the_users_settings(self):
         claude, _ = _build_command("claude", "claude", "hi", own_permissions=True)
         codex, _ = _build_command("codex", "codex", "hi", own_permissions=True)
+        copilot, _ = _build_command("copilot", "copilot", "hi", own_permissions=True)
 
-        self.assertNotIn("--permission-mode", claude)
-        self.assertNotIn("--disallowedTools", claude)
+        self.assertEqual(claude, CLAUDE_HEAD)
         self.assertNotIn("-c", codex)
-        self.assertEqual(unattended_env("goose", own_permissions=True), {})
+        self.assertNotIn("--disable", codex)
+        self.assertEqual(copilot, ["copilot", "--prompt=hi"])
+        for harness in ("goose", "copilot"):
+            self.assertEqual(unattended_env(harness, own_permissions=True), {})
         self.assertEqual(unattended_env("claude"), {})
+
+
+FAKE_CODEX = """#!/bin/sh
+if [ "$1" = mcp ]; then
+  echo "$*" > "$LIST_ARGS"
+  pwd > "$LIST_CWD"
+  case "$LIST_MODE" in
+    ok) printf '[{"name":"github","enabled":true,"transport":{"env":{"TOKEN":"%s"}}},{"name":"proj-x"}]' "$SECRET" ;;
+    empty) printf '[]' ;;
+    fail) echo "boom $SECRET" >&2; exit 2 ;;
+    slow) sleep 5; printf '[]' ;;
+    garbage) printf 'not json %s' "$SECRET" ;;
+    object) printf '{"name":"github"}' ;;
+    badname) printf '[{"name":"evil.enabled=true","env":{"TOKEN":"%s"}}]' "$SECRET" ;;
+    noname) printf '[{"enabled":true}]' ;;
+  esac
+  exit 0
+fi
+printf '%s\n' "$@" > "$TURN_ARGS"
+printf '{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}\n'
+"""
+
+
+class CodexMcpListingTest(TestCase):
+    SECRET = "sk-" + "listedsecret0123456789abcdef"
+
+    def run_codex(self, mode, reply=None, **env):
+        with tempfile.TemporaryDirectory() as root:
+            project = os.path.join(root, "project")
+            os.mkdir(project)
+            fake = os.path.join(root, "codex")
+            with open(fake, "w") as f:
+                f.write(FAKE_CODEX)
+            os.chmod(fake, 0o755)
+            paths = {key: os.path.join(root, key.lower()) for key in ("LIST_ARGS", "LIST_CWD", "TURN_ARGS")}
+            with patch.dict(os.environ, {**paths, "LIST_MODE": mode, "SECRET": self.SECRET, **env}), \
+                    patch.object(replies, "resolve_binary", return_value=fake):
+                result = replies.execute_reply("codex", "hi", project_path=project, **(reply or {}))
+            read = {}
+            for key, path in paths.items():
+                read[key] = None
+                if os.path.exists(path):
+                    with open(path) as f:
+                        read[key] = f.read().strip()
+            return result, read, os.path.realpath(project)
+
+    def test_the_listing_runs_in_the_turns_directory_and_each_server_is_turned_off(self):
+        result, seen, project = self.run_codex("ok")
+
+        self.assertEqual(result["status"], "completed", result)
+        self.assertEqual(seen["LIST_ARGS"], "mcp list --json")
+        self.assertEqual(os.path.realpath(seen["LIST_CWD"]), project)
+        turn = seen["TURN_ARGS"].splitlines()
+        self.assertIn("mcp_servers.github.enabled=false", turn)
+        self.assertIn("mcp_servers.proj-x.enabled=false", turn)
+        self.assertEqual(turn[turn.index("--disable") + 1], "apps")
+        self.assertIn('web_search="disabled"', turn)
+
+    def test_no_server_listed_still_runs_read_only(self):
+        result, seen, _ = self.run_codex("empty")
+
+        self.assertEqual(result["status"], "completed", result)
+        self.assertNotIn("enabled=false", seen["TURN_ARGS"])
+        self.assertIn('sandbox_mode="read-only"', seen["TURN_ARGS"])
+
+    def assert_refused(self, mode, reason):
+        result, seen, _ = self.run_codex(mode)
+
+        self.assertEqual(result["status"], "failed", mode)
+        self.assertIn("could not list them", result["error"])
+        self.assertIn(reason, result["error"])
+        self.assertIn("--remote-tools own-config", result["error"])
+        self.assertNotIn(self.SECRET, result["error"])
+        self.assertIsNone(seen["TURN_ARGS"], f"{mode}: the turn ran")
+
+    def test_a_listing_that_fails_is_refused(self):
+        self.assert_refused("fail", "exited with status 2")
+
+    def test_a_listing_that_times_out_is_refused(self):
+        started = time.monotonic()
+        with patch.object(replies, "CODEX_MCP_LIST_TIMEOUT", 0.5):
+            self.assert_refused("slow", "timed out")
+        self.assertLess(time.monotonic() - started, 4)
+
+    def test_the_listing_never_outlives_the_turns_own_timeout(self):
+        started = time.monotonic()
+        result, seen, _ = self.run_codex("slow", reply={"timeout": 0.5})
+
+        self.assertLess(time.monotonic() - started, 4)
+        self.assertIn("timed out", result["error"])
+        self.assertIsNone(seen["TURN_ARGS"])
+
+    def test_a_stop_during_the_listing_cancels_at_once_and_runs_nothing(self):
+        for hook in ("stopping", "on_tick"):
+            started = time.monotonic()
+            result, seen, _ = self.run_codex("slow", reply={hook: lambda: True})
+
+            self.assertLess(time.monotonic() - started, 4, hook)
+            self.assertEqual(result, {"status": "failed", "error": "codex reply cancelled by daemon stop.", "cancelled": True})
+            self.assertIsNone(seen["TURN_ARGS"], hook)
+
+    def test_a_stop_that_lands_after_the_listing_does_not_launch_the_turn(self):
+        result, seen, _ = self.run_codex("ok", reply={"stopping": lambda: True})
+
+        self.assertTrue(result.get("cancelled"), result)
+        self.assertIsNone(seen["TURN_ARGS"])
+
+    def test_a_listing_that_does_not_parse_is_refused(self):
+        self.assert_refused("garbage", "did not print JSON")
+        self.assert_refused("object", "other than a list")
+
+    def test_a_listing_with_a_name_codex_could_misread_is_refused(self):
+        self.assert_refused("badname", "cannot pass back")
+        self.assert_refused("noname", "cannot pass back")
 
 
 class UnpinnedHarnessTest(TestCase):
     def test_a_remote_turn_on_a_harness_with_no_read_only_pin_is_refused_and_names_the_flag(self):
         with tempfile.TemporaryDirectory() as project, patch.object(replies.subprocess, "Popen") as popen, \
                 patch.object(replies, "resolve_binary", side_effect=lambda harness: harness):
-            for harness in ("pi", "opencode", "cursor", "antigravity", "copilot"):
+            for harness in ("opencode", "cursor", "antigravity"):
                 result = replies.execute_reply(harness, "hi", project_path=project)
                 self.assertEqual(result["status"], "failed", harness)
                 self.assertIn("--remote-tools own-config", result["error"])
@@ -140,9 +306,9 @@ class UnpinnedHarnessTest(TestCase):
 
     def test_own_config_lets_an_unpinned_harness_run(self):
         with tempfile.TemporaryDirectory() as project, patch.object(replies, "resolve_binary", return_value=None):
-            result = replies.execute_reply("pi", "hi", project_path=project, own_permissions=True)
+            result = replies.execute_reply("opencode", "hi", project_path=project, own_permissions=True)
 
-        self.assertEqual(result, {"status": "failed", "error": "Harness CLI not installed on this machine: pi"})
+        self.assertEqual(result, {"status": "failed", "error": "Harness CLI not installed on this machine: opencode"})
 
 
 class ReplyCostTest(TestCase):

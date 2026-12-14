@@ -41,6 +41,7 @@ import { clearWaitEnded, waitForBrowserWait } from "../browser-wait-ended.js";
 import { clearBrowserHeld } from "../browser-hold.js";
 import { keptBy, readKept } from "../workspace/computer-kept.js";
 import { causeOfEnd, type FailureCause, isFailureCause } from "./failure-cause.js";
+import { lostTooOftenWords } from "./lost-too-often.js";
 import { hostedOutcomeFields, outcomeModelPhase, type ModelPhase, type OutcomeFields } from "./outcome-fields.js";
 import { failureOf } from "./failure-of.js";
 import { errorOfRow } from "../run-failure.js";
@@ -235,9 +236,7 @@ export function lostInARow(rows: readonly RunAttemptRow[], claim: Pick<Claim, "e
   return lost;
 }
 
-/** The failed run's summary when its turn lost its runner `lost` times in a row (lostInARow). */
-export const lostTooOftenWords = (lost: number): string =>
-  `This run's turn lost its runner ${lost} times in a row (each runner stopped, or could not renew its hold, while working it), so it was not resumed again: something in the turn may take a runner down, such as running out of memory. Start the run again to retry.`;
+export { lostTooOftenWords } from "./lost-too-often.js";
 
 export interface RunnerOptions {
   store: RunnerStore;
@@ -403,8 +402,9 @@ export type RunnerEvent =
   /** `cause` on a failed run's: the failure's class (failure-cause.ts). Never the run's words: the runner's cut is not
    *  the run's own (run-cut.ts), which its error is served under. */
   | { type: "ended"; runId: string; agent: string; status: RunState | "cancelled"; costUsd: number | null; costAtMostUsd?: number; cause?: FailureCause; hosted?: OutcomeFields; modelPhase?: ModelPhase; failureCode?: string }
-  /** `lateMs`: for a claim lost to its deadline (not-renewed), how late that deadline fired, in ms (0 on time). */
-  | { type: "claim-lost"; runId: string; epoch: number; why: "fenced" | "not-renewed"; lateMs?: number }
+  /** `lateMs`: for a claim lost to its deadline (not-renewed), how late that deadline fired, in ms (0 on time). `revive`:
+   *  for one whose late deadline's renew gave up (revive), why: its window ran out, its renew threw, or it was fenced. */
+  | { type: "claim-lost"; runId: string; epoch: number; why: "fenced" | "not-renewed"; lateMs?: number; revive?: ReviveGaveUp }
   /** A claim whose loss deadline fired `lateMs` late (this process was held), kept by the one renew that followed. */
   | { type: "claim-revived"; runId: string; epoch: number; lateMs: number }
   | { type: "released"; runId: string; epoch: number; end: LoopEnd["state"] }
@@ -453,6 +453,10 @@ export type RunnerEvent =
  *  `claim-lost`, and the store moves the run without the runner. */
 export type HandBackCause = "drain" | "interrupted" | "end_retry" | "give_back";
 
+/** Why the renew after a late loss deadline (runner.ts revive) gave the claim up: `window`, no renewal came within its
+ *  window; `threw`, its renew failed; `fenced`, the store refused it (another runner's claim, or the run moved on). */
+export type ReviveGaveUp = "window" | "threw" | "fenced";
+
 export interface Runner {
   readonly name: string;
   /** The incarnation of its word in the store (presence.ts: its caller's, else its own), which its loops hand each claim's
@@ -461,6 +465,9 @@ export interface Runner {
   readonly incarnation?: string;
   /** The claims this runner holds and has not lost. */
   held(): Claim[];
+  /** How many values its redactor holds (redact.ts heldRedactor): every key a claim opened, never dropped, so each held
+   *  text is searched for more of them as it serves runs. A count, never a value. */
+  heldValueCount(): number;
   /** The runs it holds that it may end for its machine's memory (memory-pressure.ts memoryEnder): each held run, not lost,
    *  stopping or ending, whose loop knows its own processes (Loop.processes). A run's `end` resolves once its end is done, its
    *  processes gone: true when it ended for the machine's cause, false when it ended on its own terms first. */
@@ -932,7 +939,14 @@ export function startRunner(options: RunnerOptions): Runner {
               }
               while (fence.state.reviving) await fence.state.reviving;
               if (fence.state.lost) throw new ClaimLost(`run ${runId}: this runner lost its claim; the commit is not written`);
-              return (await value.apply(target, sent)) as { stored?: number };
+              try {
+                return (await value.apply(target, sent)) as { stored?: number };
+              } catch (again) {
+                // Refused again under the claim the revive kept: its renewal was read after the lease it granted ran out,
+                // and another runner claimed the run meanwhile. This refusal proves the claim gone, as the first would have.
+                if (isFenced(again)) lost();
+                throw again;
+              }
             }
           }).then((result) => {
             // The store took the run's next step: a read's fault seen before it ended nothing.
@@ -998,45 +1012,66 @@ export function startRunner(options: RunnerOptions): Runner {
     void revive(held, lateMs);
   };
 
-  /** Another runner's claim in the gap wins because the revive fence requires this claim's epoch and runner.
-   *  For a lease on the database clock, the runner arms the deadline from the send time of the renew that landed.
-   *  Commits wait for a confirmed renewal. Busy retries within the same window. A refused, failed or expired revival
+  /** Another runner's claim in the gap wins because the revive fence requires this claim's epoch and runner: a fenced
+   *  answer loses the claim at once. For a lease on the database clock, the runner arms the deadline from the send time
+   *  of the renew that landed. Commits wait for a confirmed renewal. Busy retries within the same window. A renewal the
+   *  store granted stands however late this loop reads it: the revive fence already proved no one took the run.
+   *
+   *  A window that ran out, or a renew that failed, loses the claim, unless the keeper renewed it within the window
+   *  (renew-keeper.ts). Then the store's lease did not run out; this loop's own timers did, while it was held again
+   *  (a renew still waiting on the loop when the hold began runs past its store bound, and a window timer fires before a
+   *  held loop reads the answer that came meanwhile). The revive goes on in a new window, its renew still out waited
+   *  for, never sent twice at once. The keeper covers a held loop only up to KEEPER_MAX_HOLD_MS, so a longer hold still
    *  loses the claim. */
   const revive = async (held: Held, lateMs: number) => {
     let answered!: () => void;
     const pending = new Promise<void>((resolve) => (answered = resolve));
     advance(held.fence, { type: "revive", pending });
     const windowMs = leaseMs - stopMarginMs;
-    const reviveBy = clock.now() + windowMs;
     const inactive = () => held.fence.state.lost || held.fence.state.ending || shutdown.killed;
-    const renew = async () => {
+    const renew = async (reviveBy: number): Promise<{ claim: Claim; sentAt: number } | "fenced" | undefined> => {
       while (!inactive()) {
         const sentAt = clock.now();
         const deadlineMs = reviveBy - sentAt;
         if (deadlineMs <= 0) return;
         const [result] = await store.renewMany([held.claim], { leaseMs, revive: true, deadlineMs });
-        if (inactive() || clock.now() >= reviveBy || result === undefined) return;
+        if (inactive() || result === undefined) return;
         switch (result.kind) {
           case "renewed": return { claim: result, sentAt };
-          case "fenced": return;
+          case "fenced": return "fenced";
           case "busy":
+            if (clock.now() >= reviveBy) return;
             await new Promise<void>((resolve) => clock.setTimeout(resolve, Math.min(250, reviveBy - clock.now())));
             break;
           default: throw new TypeError(`Unknown lease renewal result ${result satisfies never}`);
         }
       }
     };
-    let bound: unknown;
-    let renewed: Awaited<ReturnType<typeof renew>>;
-    try {
-      renewed = await Promise.race([
-        renew(),
-        new Promise<undefined>((resolve) => (bound = clock.setTimeout(() => resolve(undefined), windowMs))),
-      ]);
-    } catch (error) {
-      emit({ type: "error", runId: held.claim.runId, step: "renew", message: message(error) });
-    } finally {
-      clock.clearTimeout(bound);
+    let renewed: { claim: Claim; sentAt: number } | undefined;
+    let gaveUp: ReviveGaveUp = "window";
+    let attempt: ReturnType<typeof renew> | undefined;
+    while (!inactive()) {
+      attempt ??= renew(clock.now() + windowMs);
+      let bound: unknown;
+      let outcome: Awaited<ReturnType<typeof renew>> | "window" | "threw";
+      try {
+        outcome = await Promise.race([attempt, new Promise<"window">((resolve) => (bound = clock.setTimeout(() => resolve("window"), windowMs)))]);
+      } catch (error) {
+        emit({ type: "error", runId: held.claim.runId, step: "renew", message: message(error) });
+        outcome = "threw";
+      } finally {
+        clock.clearTimeout(bound);
+      }
+      if (typeof outcome === "object") {
+        renewed = outcome;
+        break;
+      }
+      gaveUp = outcome ?? "window";
+      if (inactive() || gaveUp === "fenced" || !(keeper?.renewedWithin(windowMs) ?? false)) break;
+      if (outcome === "window") continue;
+      attempt = undefined;
+      // A renew that failed, or a window of busy answers, is not sent again at once.
+      await new Promise<void>((resolve) => clock.setTimeout(resolve, 250));
     }
     // The claim is settled before its waiting commits go on: written under the renewed claim, or refused as lost.
     if (!inactive()) {
@@ -1046,7 +1081,7 @@ export function startRunner(options: RunnerOptions): Runner {
         emit({ type: "claim-revived", runId: held.claim.runId, epoch: held.claim.epoch, lateMs });
       } else {
         advance(held.fence, { type: "revival-done" });
-        loseClaim(held, "not-renewed", lateMs);
+        loseClaim(held, "not-renewed", lateMs, gaveUp);
       }
     }
     advance(held.fence, { type: "revival-done" });
@@ -1054,8 +1089,8 @@ export function startRunner(options: RunnerOptions): Runner {
   };
 
   /** The claim is gone (fenced) or about to run out unrenewed: write nothing more, and stop the loop. `lateMs`: how late
-   *  its loss deadline fired (not-renewed). */
-  const loseClaim = (held: Held, why: "fenced" | "not-renewed", lateMs?: number) => {
+   *  its loss deadline fired (not-renewed). `revive`: why the renew after a late deadline gave up (revive). */
+  const loseClaim = (held: Held, why: "fenced" | "not-renewed", lateMs?: number, revive?: ReviveGaveUp) => {
     // A run that is ending gave its claim up itself (or is about to): a Fenced answer to a call that was in flight then
     // is no lost claim, and its loop has already stopped. A write refused while a late deadline's renew is on its way was
     // refused on the lease that ran out: that renew's answer says whether the claim is lost.
@@ -1063,7 +1098,7 @@ export function startRunner(options: RunnerOptions): Runner {
     if (!advance(held.fence, { type: "lose" })) return;
     clock.clearTimeout(held.deadline);
     keepClaims();
-    emit({ type: "claim-lost", runId: held.claim.runId, epoch: held.claim.epoch, why, ...(lateMs === undefined ? {} : { lateMs }) });
+    emit({ type: "claim-lost", runId: held.claim.runId, epoch: held.claim.epoch, why, ...(lateMs === undefined ? {} : { lateMs }), ...(revive === undefined ? {} : { revive }) });
     // Its attempt was cut by the lapse, said while this runner is still there (run_attempts); a store it cannot reach
     // leaves it unsaid, and the claim that takes the run over reads a crash.
     store.runAttempts?.lapsed(held.claim.runId, held.claim.epoch).catch(() => undefined);
@@ -1273,7 +1308,9 @@ export function startRunner(options: RunnerOptions): Runner {
    */
   const endRun = async (claim: Claim, given: { state: "stopped" | "failed"; summary: string; outcome?: "stopped" | "cancelled"; cause?: FailureCause }, take: readonly number[], withdrawnAs: "withdrawn" | "canceled" = "withdrawn", landed: () => void = () => {}, cost?: EndCost) => {
     // Why the run ended, as its end and its row say it: cut of every secret the runner holds (an error's text may echo one).
-    const data = { ...given, summary: headCut(redact, given.summary, SHOWN_HEAD_CHARS) };
+    // A failed end always keeps a class: the one given, else internal, the class its run_ended line says for it
+    // (announceEnd), so its served error names one (details.reason) as that line does.
+    const data = { ...given, summary: headCut(redact, given.summary, SHOWN_HEAD_CHARS), ...(given.state === "failed" ? { cause: isFailureCause(given.cause) ? given.cause : ("internal" as const) } : {}) };
     // Unknown means it may withdraw: false only once the journal was read and no call of it waits.
     let mayWithdraw = data.state === "stopped";
     // A run whose journal holds no conversation never sent a request: its end carries a cost of $0, as a loop's end does.
@@ -1495,7 +1532,8 @@ export function startRunner(options: RunnerOptions): Runner {
       // Its end in its journal with its class (endRun: an agentrun.end entry and the failed row in one commit), so its
       // served error names it (details.reason platform), as a loop's end does. A final row ends the claim (its epoch
       // moves on), so the end can't be appended after the row: it goes in the row's own commit. A journal that refuses
-      // that commit costs it the class only: endRun writes the row alone then. A lost claim (Fenced) writes neither.
+      // that commit costs it the class on the row: endRun writes the row alone then, in words the served error reads its
+      // class from (run-failure.ts errorOfRow, lostTooOftenEndMessage). A lost claim (Fenced) writes neither.
       await endRun(claim, { state: "failed", summary: lostTooOftenWords(lost), cause: "platform" }, [], "withdrawn", () => void (only.landed = true), cost);
       await store.flush();
       await announceEnd(claim, "platform");
@@ -2461,6 +2499,7 @@ export function startRunner(options: RunnerOptions): Runner {
     name,
     ...(incarnation ? { incarnation } : {}),
     held: () => [...runs.values()].filter((held) => !held.fence.state.lost && !held.fence.state.ending).map((held) => held.claim),
+    heldValueCount: () => redact.heldCount(),
     endable: () =>
       [...runs.values()]
         .filter((held) => !held.fence.state.lost && !held.fence.state.ending && !held.fence.state.stopping && held.loop.processes && held.loop.endFor)
