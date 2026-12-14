@@ -85,7 +85,28 @@ export interface CodeModeDeps {
   hostFailed?(text: string): void;
   /** When the invocation ends (the harness's deadline): a script's wait is not bounded past it. */
   deadline?: number;
+  /** What the host's silence is timed on (CodexHarnessOptions.clock). Default the real clock. */
+  clock?: SilenceClock;
 }
+
+/** The clock the host's silence (HOST_SILENCE_MS) is timed on. A test passes one it moves itself, so a quiet host's turn
+ *  fails without the test waiting out the minute. */
+export interface SilenceClock {
+  now(): number;
+  setTimeout(fire: () => void, ms: number): unknown;
+  clearTimeout(timer: unknown): void;
+}
+
+/** The real clock. Its timer is unref'd: a host's silence never holds the process open. */
+export const REAL_CLOCK: SilenceClock = {
+  now: () => Date.now(),
+  setTimeout: (fire, ms) => {
+    const timer = setTimeout(fire, ms);
+    timer.unref?.();
+    return timer;
+  },
+  clearTimeout: (timer) => clearTimeout(timer as ReturnType<typeof setTimeout>),
+};
 
 /** How long past its yield (the time Codex waits on an `exec` or a `wait` before it answers "Script running") the code-mode host
  *  may leave one unanswered, no nested call of it running, before the turn fails. The first `exec` of a session also starts
@@ -226,19 +247,19 @@ export function codeMode(deps: CodeModeDeps) {
    *  nested calls of a script running now, and the timer on the host's silence (HOST_SILENCE_MS). */
   let awaited: { exec: string; yieldMs: number } | undefined;
   let nestedLive = 0;
-  let silence: ReturnType<typeof setTimeout> | undefined;
+  const clock = deps.clock ?? REAL_CLOCK;
+  let silence: unknown;
   /** Times the host's silence again: from now, while an `exec` or `wait` waits on it and no nested call runs. */
   const watch = () => {
-    if (silence) clearTimeout(silence);
+    if (silence !== undefined) clock.clearTimeout(silence);
     silence = undefined;
     if (!awaited || nestedLive > 0 || !deps.hostFailed) return;
-    const left = deps.deadline === undefined ? Infinity : Math.max(0, deps.deadline - Date.now());
+    const left = deps.deadline === undefined ? Infinity : Math.max(0, deps.deadline - clock.now());
     const ms = Math.min(awaited.yieldMs, left) + HOST_SILENCE_MS;
-    silence = setTimeout(() => {
+    silence = clock.setTimeout(() => {
       silence = undefined;
       deps.hostFailed?.(`the host left it unanswered for ${Math.round(ms / 1000)} s`);
     }, ms);
-    silence.unref?.();
   };
   machine.signal?.addEventListener?.("abort", () => {
     awaited = undefined;
