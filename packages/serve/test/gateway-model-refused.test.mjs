@@ -37,7 +37,7 @@ async function refusingGateway(t) {
 async function everyFile(dir) {
   const out = [];
   for (const entry of await readdir(dir, { withFileTypes: true, recursive: true })) {
-    if (entry.isFile()) out.push(await readFile(join(entry.parentPath ?? entry.path, entry.name), "latin1").catch(() => ""));
+    if (entry.isFile()) out.push(await readFile(join(entry.parentPath ?? entry.path, entry.name), "latin1"));
   }
   return out.join("\n");
 }
@@ -46,7 +46,10 @@ test("a run whose model the gateway refuses fails in serve's words naming the mo
   const gw = await refusingGateway(t);
   withEnv(t, { AGENT_MODEL_BASE_URL: gw.url, AGENT_MODEL_API_KEY: "fake-test-key", AGENT_MODEL: SERVED, AGENT_MODEL_PRICE: "1,2" });
   const log = serverLog(t);
-  const { api, data } = await serve(t, { faux: undefined });
+  const ended = Promise.withResolvers();
+  const { api, data } = await serve(t, { faux: undefined, onEvent(event) {
+    if (event.type === "ended") ended.resolve(event);
+  } });
   const model = "agent-model/gpt-6.1-sol";
   assert.equal((await api("POST", "/agents", agent("sol", { model }))).status, 201);
   const started = await api("POST", "/agents/sol/runs", { input: { content: "What is six times seven?" } });
@@ -62,6 +65,11 @@ test("a run whose model the gateway refuses fails in serve's words naming the mo
   const timeline = JSON.stringify(rows);
   assert.match(timeline, /does not serve \S*gpt-6\.1-sol/, "the timeline's error row says it in the same words");
   assert.ok(!timeline.includes("agentrun_proxy") && !timeline.includes("model_refused"), `the timeline reads the words alone, not the proxy's answer around them: ${timeline.slice(0, 2000)}`);
+  // The timeline can show the failure while the runner is still moving and removing scratch.
+  // Its end event follows release. Keep the server open so the scan includes the live store.
+  const event = await ended.promise;
+  assert.equal(event.runId, started.body.run_id);
+  assert.equal(event.status, "failed");
   for (const [where, text] of [["the run's error", JSON.stringify(error)], ["its timeline", timeline], ["the store and its files", await everyFile(data)], ["the server's log", log.text()]]) {
     assert.ok(!text.includes(USER_ID), `${where} carries no gateway user id`);
     assert.ok(!text.includes("is not a valid model ID"), `${where} carries none of the gateway's words`);
