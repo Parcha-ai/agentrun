@@ -185,6 +185,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
   return (deps) => {
     const redact = mustHold(deps.redact, "A pane");
     const stop = new LoopStop("latest");
+    const stopping = new AbortController();
     let wake: (() => void) | undefined;
     const idleMs = host.paneTimes?.idleMs ?? PANE_IDLE_MS;
     const mirrorMs = host.paneTimes?.mirrorMs ?? MIRROR_MS;
@@ -197,6 +198,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
       },
       stop: async (reason) => {
         stop.move({ type: "stop", reason });
+        stopping.abort();
         wake?.();
         const { settled } = stop.snapshot;
         await settled?.catch(() => undefined);
@@ -900,6 +902,10 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             }
             const common = {
               runId: claim.runId,
+              claim: {
+                signal: AbortSignal.any([deps.signal, stopping.signal]),
+                current: async () => (await host.store.runs.heldAt(claim.runId)) === claim.epoch,
+              },
               ...(secrets ? { secrets } : {}),
               makeBox,
               dir: join(home, "private"),
