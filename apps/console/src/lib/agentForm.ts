@@ -260,14 +260,20 @@ export function defaultOptOut(before: readonly string[], after: readonly string[
   return next;
 }
 
+/** The server's picks that are a ceiling over an agent's own (serve's tool-plane.ts CEILINGS, served as the agent read's
+ *  `ceiling`, web-ceiling/1): under one, a run gets the server's resolution, never the agent's pick. */
+export const SERVER_CEILINGS: Readonly<Record<string, readonly string[]>> = { web_fetch: ["kernel"], web_search: ["native", "off"] };
+
 /** Whether `tool` runs here for an agent with these tool `settings`: the server can run it, or the agent picks a provider
  *  of its own for it (`choices`: the capabilities with a provider choice) over the server's pick, which the server
- *  resolves for the agent's runs (tool-plane.ts planeFor, its overrides) whatever the server's own pick lacks. */
+ *  resolves for the agent's runs (tool-plane.ts planeFor, its overrides) whatever the server's own pick lacks. Not where
+ *  the agent's pick is `off`, nor where the server's pick is a ceiling (SERVER_CEILINGS), which holds the pick down. */
 export function runsHere(tool: ToolOffer, choices: readonly ToolChoice[], settings: ToolSettings): boolean {
   if (tool.available) return true;
   const choice = choices.find((c) => c.name === tool.name);
   const ownPick = settings[tool.name]?.provider;
-  return !!choice && ownPick !== undefined && ownPick !== choice.provider;
+  if (!choice || ownPick === undefined || ownPick === "off" || ownPick === choice.provider) return false;
+  return !SERVER_CEILINGS[tool.name]?.includes(choice.provider);
 }
 
 /** The tools an agent's Tools list shows ticked: the ones it names, then each tool on by default (`by_default`: web_search,

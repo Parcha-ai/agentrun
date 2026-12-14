@@ -470,6 +470,17 @@ describe("a web tool on by default whose server pick can't run, on an agent that
     expect(shownTools(["read"], { web_search: { provider: "parallel" } }, offers, "pi", choices)).toEqual(["read"]);
     expect(shownTools(["read"], {}, offers, "pi", choices)).toEqual(["read"]);
   });
+  it("is not ticked where the server's pick is a ceiling over the agent's, or where the agent's pick is off", () => {
+    for (const provider of ["off", "native"]) {
+      const ceiling = [{ ...choices[0], provider }];
+      expect(shownTools(["read"], { web_search: { provider: "firecrawl-keyless" } }, offers, "pi", ceiling)).toEqual(["read"]);
+    }
+    expect(shownTools(["read"], { web_search: { provider: "off" } }, offers, "pi", choices)).toEqual(["read"]);
+    const fetches = toolOffers([{ name: "web_fetch", available: false, by_default: true, harnesses: ["pi"] }]);
+    const kernel = [{ name: "web_fetch", providers: ["auto", "firecrawl-keyless", "kernel"], provider: "kernel", default_provider: "auto", resolves: {}, available: false }];
+    expect(shownTools([], { web_fetch: { provider: "firecrawl-keyless" } }, fetches, "pi", kernel)).toEqual([]);
+    expect(shownTools([], { web_fetch: { provider: "firecrawl-keyless" } }, fetches, "pi", [{ ...kernel[0], provider: "parallel" }])).toEqual(["web_fetch"]);
+  });
   it("a deny still keeps it unticked", () => {
     expect(shownTools(["read"], { web_search: { provider: "firecrawl-keyless", permission: "deny" } }, offers, "pi", choices)).toEqual(["read"]);
   });
