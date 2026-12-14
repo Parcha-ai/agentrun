@@ -634,20 +634,33 @@ async function checkPostgresUpgradeAdvice(root, base, fragments) {
   const mergeBase = (await git(root, ['merge-base', base, 'HEAD'])).trim();
   const added = (await git(root, ['diff', '--name-only', '-z', '--no-renames', '--diff-filter=A', mergeBase, '--', directory])).split('\0');
   const advice = [];
+  const steps = [];
   for (const path of added) {
     const file = path.slice(directory.length + 1);
     if (!/^\d{4}_[a-z0-9_]+\.sql$/.test(file)) continue;
+    // 0045 was the last file shipped before release notes named each step.
+    if (Number(file.slice(0, 4)) > 45) steps.push(file);
     const sql = await readFile(join(root, path), 'utf8');
     if (Number(file.slice(0, 4)) <= 22 || hasRunnerBreakingHeader(sql)) {
       advice.push(`Back up your Postgres store before upgrading: this release applies ${file}.`);
     }
   }
-  if (!advice.length) return;
+  if (!advice.length && !steps.length) return;
   const changed = new Set((await git(root, ['diff', '--name-only', '-z', '--no-renames', '--diff-filter=AM', mergeBase, '--', 'changes'])).split('\0'));
-  const lines = new Set(fragments.filter(({ file, kind, packages }) => changed.has(`changes/${file}`)
-    && kind === 'breaking' && packages.includes('@parcha/agentrun-serve')).flatMap(({ body }) => openingParagraphLines(body)));
+  const serve = fragments.filter(({ file, packages }) => changed.has(`changes/${file}`) && packages.includes('@parcha/agentrun-serve'));
+  const notes = serve.flatMap(({ body }) => body.split(/\r?\n/).map(line => line.trim()));
+  const errors = [];
+  for (const file of steps) {
+    const expand = `Migration \`${file}\` (expand).`;
+    const contract = `Migration \`${file}\` (contract).`;
+    if (notes.filter(line => line === expand || line === contract).length !== 1) {
+      errors.push(`Include exactly one of these lines in a changed @parcha/agentrun-serve fragment in changes/: ${expand} or ${contract}`);
+    }
+  }
+  const lines = new Set(serve.filter(({ kind }) => kind === 'breaking').flatMap(({ body }) => openingParagraphLines(body)));
   const missing = advice.filter(line => !lines.has(line));
-  if (missing.length) throw new Error(missing.map(line => `Add this line to the first paragraph of a changed breaking fragment for @parcha/agentrun-serve in changes/: ${line}`).join('\n'));
+  for (const line of missing) errors.push(`Add this line to the first paragraph of a changed breaking fragment for @parcha/agentrun-serve in changes/: ${line}`);
+  if (errors.length) throw new Error(errors.join('\n'));
 }
 
 // The release notes summarize the first paragraph of each breaking entry.

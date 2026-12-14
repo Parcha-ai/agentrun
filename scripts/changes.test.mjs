@@ -998,6 +998,48 @@ const checkAt = async (root, base) => {
   return spawnSync(process.execPath, [join(root, 'scripts/changes.mjs'), '--check', ...(base ? ['--base', base] : [])], { cwd: root, encoding: 'utf8' });
 };
 
+test('--check requires a step in the serve changelog for each new Postgres migration', () => repo(async (root, git) => {
+  const dir = join(root, 'packages/serve/src/store/postgres/migrations');
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(root, 'packages/serve/package.json'), JSON.stringify({ name: '@parcha/agentrun-serve' }));
+  const log = join(root, 'packages/serve/CHANGELOG.md');
+  await writeFile(log, '# Changelog\n\n## Unreleased\n');
+  const expand = 'Migration `0046_extra.sql` (expand).';
+  const contract = 'Migration `0047_cleanup.sql` (contract).';
+  const note = join(root, 'changes/two-steps.md');
+  const serve = body => fragment('@parcha/agentrun-serve', 'feature', body);
+  await writeFile(join(dir, '0045_prior.sql'), 'SELECT 1;');
+  await writeFile(note, serve(expand));
+  await commitAll(git, 'prior schema and unchanged note');
+  const base = (await git('rev-parse', 'HEAD')).stdout.trim();
+  for (const name of ['0046_extra.check.sql', '0046_extra.sql', '0047_cleanup.sql']) {
+    await writeFile(join(dir, name), 'SELECT 1;');
+  }
+  await commitAll(git, 'two migrations and one companion check');
+  const missing = await checkAt(root, base);
+  assert.equal(missing.status, 1, missing.stdout);
+  assert.match(missing.stderr, /0046_extra\.sql/);
+  assert.match(missing.stderr, /0047_cleanup\.sql/);
+  assert.doesNotMatch(missing.stderr, /0045_prior|\.check\.sql/);
+  for (const body of [
+    fragment('repo', 'docs', expand + '\n' + contract),
+    serve(expand),
+    serve(expand + '\n' + contract.replace('contract', 'cleanup')),
+    serve(expand + '\n' + contract + '\n' + contract.replace('contract', 'expand')),
+  ]) {
+    await writeFile(note, body);
+    const result = await checkAt(root, base);
+    assert.equal(result.status, 1, body);
+    assert.match(result.stderr, /0047_cleanup\.sql/);
+  }
+  await writeFile(note, serve('Update the store.\n' + expand + '\n' + contract));
+  const ready = await checkAt(root, base);
+  assert.equal(ready.status, 0, ready.stderr);
+  await fold(root, '0.1.0-beta.13', '2026-10-10', { previous: null });
+  const text = await readFile(log, 'utf8');
+  for (const step of [expand, contract]) assert.ok(text.includes(step), text);
+}));
+
 test('--check requires backup advice in the release notes for new runner-breaking Postgres migrations', () => repo(async (root, git) => {
   const migrations = join(root, 'packages/serve/src/store/postgres/migrations');
   await mkdir(migrations, { recursive: true });

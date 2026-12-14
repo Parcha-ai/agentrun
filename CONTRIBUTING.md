@@ -78,6 +78,8 @@ If the model does not need to change, say why in the pull request. Never delete 
 
 ### Changing the store's Postgres schema
 
+Follow the [migration policy](docs/postgres-migrations.md) to plan expand and contract releases and record each new file's step in the serve changelog. Check both the previous published release and the build being replaced.
+
 Add a file in `packages/serve/src/store/postgres/migrations/` (`NNNN_name.sql`). Never edit an applied file. The server applies pending files at startup, or you can run `agentrun-serve migrate` before starting the server with `AGENTRUN_MIGRATE=off`.
 
 From 0045 on, the previous release's server and runners must still read and write the schema a migration leaves. That lets you roll back the app without restoring the database. Add tables, nullable columns, NOT NULL columns with a default, or constraints as described below. Avoid drops, renames, schema moves, type changes, new required values without defaults and rewrites of existing data. CI, startup, `migrate` and `migrate --plan` refuse the `-- runners: breaking` header and flag breaking statements even if marked.
