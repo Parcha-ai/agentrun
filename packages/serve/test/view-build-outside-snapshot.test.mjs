@@ -771,3 +771,75 @@ test("a run read again unchanged: its view and its Timeline's rows are byte-equa
     });
   }
 });
+
+test("overlapping views borrow only a matching frozen journal and keep their own snapshot", async () => {
+  let head = 1, opens = 0, snapshots = 0;
+  const store = {
+    snapshot: async (read) => {
+      const at = head;
+      const command = ++snapshots;
+      return read({
+        runs: { timelineActivity: async () => [at, "running", 1, "runner", null] },
+        commands: async () => [command],
+        readJournal: () => {
+          opens++;
+          return { scanEntries: async () => [at], close: async () => {} };
+        },
+      });
+    },
+  };
+  const read = async (s) => [await s.readJournal("r").scanEntries(), await s.commands("r")];
+  const view = (build = read, since = 0) => outsideSnapshot(store, read, build, assert.fail, { runId: "r", since });
+  const gate = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const first = view(async (s) => {
+    started.resolve();
+    await gate.promise;
+    return read(s);
+  });
+  await started.promise;
+  try {
+    const answers = await Promise.all(Array.from({ length: 9 }, () => view()));
+    assert.equal(opens, 1);
+    assert.deepEqual(answers, Array.from({ length: 9 }, (_, i) => [[1], [i + 2]]));
+    await view(read, 1);
+    assert.equal(opens, 2, "forgotten between reads");
+    head++;
+    assert.deepEqual(await view(), [[2], [12]]);
+    assert.equal(opens, 3, "commit after the first snapshot");
+    await assert.rejects(view(() => { throw new Error("broken build"); }), /broken build/);
+  } finally {
+    gate.resolve();
+  }
+  assert.deepEqual(await first, [[1], [1]]);
+  await view();
+  assert.equal(opens, 5, "no journal retained after the build");
+});
+
+test("a follower that catches a missing journal scan retries only its own build", async () => {
+  const store = {
+    snapshot: (read) => read({
+      runs: { timelineActivity: async () => [1, "running", 1, null, null] },
+      readJournal: () => ({ scanEntries: async (n) => [n], close: async () => {} }),
+    }),
+  };
+  const options = { runId: "r", since: 0 };
+  const ahead = (s) => s.readJournal("r").scanEntries(1);
+  const gate = Promise.withResolvers();
+  const leader = outsideSnapshot(store, ahead, async (s) => {
+    await gate.promise;
+    return ahead(s);
+  }, assert.fail, options);
+  const misses = [];
+  try {
+    const result = await outsideSnapshot(store, ahead, async (s) => {
+      try { return await s.readJournal("r").scanEntries(2); }
+      catch { return []; }
+    }, (...args) => misses.push(args), options);
+    assert.deepEqual(result, [2]);
+    assert.deepEqual(misses, [["readJournal.scanEntries", "missed"]]);
+  } finally {
+    gate.resolve();
+  }
+  assert.deepEqual(await leader, [1]);
+});

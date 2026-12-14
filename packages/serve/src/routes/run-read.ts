@@ -186,8 +186,12 @@ export function runReadRoutes({
     // or where its figure is not its booking's.
     // Names through the run's cut, and a withheld run refused (403), as its trace is.
     if (!ended) {
-      await needRun(id);
-      return send(res, 200, await usageOf(id));
+      // Routing already checked workspace and purge. Check existence before the cut (a missing run has
+      // no readable sign-ins). A live run has no end cost to heal, so it needs no view or timeline.
+      if (!ID.test(id) || !(await readSources.store.runs.get(id))) throw new ApiError("not_found", `no run ${id}`);
+      const usage = await usageOf(id);
+      if (!usage) throw new ApiError("not_found", `no run ${id}`);
+      return send(res, 200, usage);
     }
     return sendJson(res, 200, await keptAnswers.read(id, "usage", async (from) => {
       // Its view is read too, over the server's own store: a read of an ended run stores a cost its end could not (healStoredCost).

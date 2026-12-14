@@ -1533,6 +1533,7 @@ __all__ = [
     "TimelineRowComputerCallsItemStepsItemOn",
     "TimelineRowLearnedNodesItem",
     "TimelineRowLearning",
+    "TimelineRowMediaJob",
     "TimelineRowTrigger",
     "TimelineUsage",
     "Timestamp",
@@ -10454,6 +10455,7 @@ class TimelineRow(_TimelineRowRequired, total=False):
     trigger: TimelineRowTrigger
     learned_nodes: list[TimelineRowLearnedNodesItem]
     computer_calls: list[TimelineRowComputerCallsItem]
+    media_job: TimelineRowMediaJob
     computer_calls_dropped: int
     tool_input: dict[str, Any]
     tool_result_text: str | None
@@ -10531,6 +10533,19 @@ class _TimelineRowComputerCallsItemStepsItemOnRequired(TypedDict):
 
 class TimelineRowComputerCallsItemStepsItemOn(_TimelineRowComputerCallsItemStepsItemOnRequired, total=False):
     name: str
+
+
+class _TimelineRowMediaJobRequired(TypedDict):
+    index: int
+    model: str
+    status: Literal["running", "completed", "refused", "failed", "stopped", "unknown"]
+    meter: Literal["metered", "pending", "unknown", "none"]
+
+
+class TimelineRowMediaJob(_TimelineRowMediaJobRequired, total=False):
+    reason: str
+    outputs: int
+    runner_metered_usd: float | None
 
 
 class TimelineRowLearning(TypedDict):

@@ -34,7 +34,7 @@ export const rowFailed = (row: TimelineRow) => (row.tool_status === "failed" && 
 export const rowPaused = (row: TimelineRow) => row.paused === true;
 
 /** One step of a run as a person reads it: a row, and what folds into it. `ms`: how long a tool took (its call to its
- *  result); `saved`: the file it saved; `times` and `until`: a failure repeated in a row,
+ *  result; absent for a media job, whose end is not recorded); `saved`: the file it saved; `times` and `until`: a failure repeated in a row,
  *  how many times and its last; `detail`: what opens under it (a tool's input, then its result); `above`: a question
  *  the page shows above the timeline while the run waits on it, so the step points there instead of saying it again. */
 export type Step = { row: TimelineRow; ms?: number; saved?: string; times?: number; until?: string; detail?: string | null; above?: boolean };
@@ -75,10 +75,13 @@ export function steps(rows: readonly TimelineRow[]): Step[] {
       // A result with no status (`tool_status: null`) is a call that has not run yet: one parked for the owner's
       // approval (a finished result is "success" or "failed"). The time to that row is no run of the tool's: no duration.
       const ran = result.tool_status !== null;
+      // A media job's call and result both carry its admission time, and no completion time is recorded: no duration
+      // (as its trace span has no end). Its `media_job` rides on the call row alone, so the step keeps it.
+      const job = r.media_job;
       step = {
         // The call's charge (its usage: a browser call's session time) is the step's, never its result's.
-        row: { ...result, id: r.id, seq: r.seq, timestamp: r.timestamp, summary: ok ? (result.summary ?? "").replace(/:\s*ok$/i, "") : result.summary, ...(r.usage ? { usage: r.usage } : {}) },
-        ...(ran ? { ms: Math.max(0, Date.parse(result.timestamp) - Date.parse(r.timestamp)) } : {}),
+        row: { ...result, id: r.id, seq: r.seq, timestamp: r.timestamp, summary: ok ? (result.summary ?? "").replace(/:\s*ok$/i, "") : result.summary, ...(r.usage ? { usage: r.usage } : {}), ...(job ? { media_job: job } : {}) },
+        ...(ran && !job ? { ms: Math.max(0, Date.parse(result.timestamp) - Date.parse(r.timestamp)) } : {}),
         detail: parts.length === 2 ? `${parts[0]}\n\n→ ${parts[1]}` : parts[0] ?? null,
       };
     } else step = { row: r };

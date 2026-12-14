@@ -267,7 +267,7 @@ test("a working CLI run's last_progress_at takes an entry's message time when it
   ], context);
   clock.now = T0 + 1_000;
   await store.live.put([{ claim, state: {} }]);
-  // An input written into the open turn (adapter-loop.ts CliRecord input, opens=false): its time is its message's.
+  // An input written into the open turn (runner/loop/cli-record.ts CliRecord input, opens=false): its time is its message's.
   await commitWrites(journal, [await entry(KINDS.input, { data: { origin: { kind: "api" } }, model: [{ role: "user", content: "And this.", timestamp: T0 + 900_000 }] })], context);
   // A call's sent mark (CliRecord sent): no `at`, no message.
   await commitWrites(journal, [await entry(KINDS.callSent, { data: { callId: "toolu_1" } })], context);

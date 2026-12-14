@@ -5746,6 +5746,20 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       description: "On a tool call's `tool_result` row alone (a call a codemode script made included, on its own row): each computer protocol call the tool made, in order, at most 200. Never a typed or set value or an answer's bytes: no screenshot, and no text a step set or typed. Absent on a call that made none.",
       "x-agentrun-serve": "computercalls/1",
     },
+    media_job: {
+      type: "object", additionalProperties: false, required: ["index", "model", "status", "meter"],
+      properties: {
+        index: { type: "integer", minimum: 1, description: "The job's place among the media program's calls, 1 for its first call of any kind: a gap is a call that made no job (a search, an upload, a save)." },
+        model: { type: "string", description: "The model the job was sent to, as the program named it." },
+        status: { enum: ["running", "completed", "refused", "failed", "stopped", "unknown"], description: "`running`: the run is live and the job has no answer yet. `completed`: its answer is recorded. `refused`: no job was made for the call (the run's cap had no room for it, or the model gateway refused it). `failed`: fal refused the job's input. `stopped`: the run was stopped or cancelled while the job was open; this says nothing of fal's charge for it. `unknown`: the run ended with no record of how the job went." },
+        reason: { type: "string", description: "Why it was refused or failed, by the host's named kind (`budget`, `submission`, `model_unserved`, `model_input`), only where the run's record names one. Absent otherwise." },
+        outputs: { type: "integer", minimum: 0, description: "A completed job's output files, counted. Absent otherwise." },
+        meter: { enum: ["metered", "pending", "unknown", "none"], description: "The runner's own accounting of the job's charge, never a bill: `metered`, booked at the figure its record shows the runner was told; `pending`, admitted and not yet booked while the run is live; `unknown`, booked at no figure, cut, at its hold or at a figure its record can't tell from its hold, or left unbooked by the run's end; `none`, no charge admitted, or its hold given back unused." },
+        runner_metered_usd: { type: ["number", "null"], minimum: 0, description: "With `meter` `metered` alone: the figure the runner booked, $0 included. This server never sends null; a host in front that bills the run itself may leave it out or send null." },
+      },
+      description: "On a media program's `media.run` call's `tool_use` row alone: the paid job it is, read from what the run journals for its own recovery, so a live run's job reads `running` and a reclaimed one the same call. Its `tool_use_id` is the call its charge row (a `phase` row naming the tool) and its trace span carry. The program's code, the job's input, fal's answer, its request id and its files' references and URLs are never on it. Absent on every other row.",
+      "x-agentrun-serve": "mediajobs/1",
+    },
     computer_calls_dropped: {
       type: "integer",
       description: "On a `tool_result` row whose call made more than 200 computer calls: how many past the 200 its record left out. Absent otherwise.",

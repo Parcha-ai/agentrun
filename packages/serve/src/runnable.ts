@@ -15,7 +15,7 @@ import type { BoxOffer } from "./place-offers.js";
 import { NO_SHELL_WORDS } from "./archil-settings.js";
 import { boxAvailability, newAgentPlace, type NoExecAsker, noExecIssue, noPlaceIssue, placeFix } from "./place.js";
 import { allows, BOUND_TOOLS, CALL_TOOLS, grantedTools, missingEnv, needsWords, NODE_TOOLS, nodeToolUnbound, placeRefusal, shellTools, toolOf, workflowTools } from "./tools.js";
-import { DENIED, isUnavailable, NO_FIRECRAWL_KEY, NO_PARALLEL_KEY, type Pickable, planeFor, SETTINGS_NOT_READ, type ToolSettingsMap, whyUnavailable } from "./tool-plane.js";
+import { DENIED, isUnavailable, NO_FIRECRAWL_KEY, NO_PARALLEL_KEY, type Pickable, planeFor, type ToolSettingsMap, whyUnavailable } from "./tool-plane.js";
 import type { LeftOut } from "./default-tools.js";
 import { computerDenied, denyPlace, permissionFrom, permissionKeys, permissionOf } from "./tool-gate.js";
 import { approvalsOf } from "./approvals.js";
@@ -129,14 +129,15 @@ export async function blockersOf(env: NodeJS.ProcessEnv, revision: RevisionShape
   const out: Blocker[] = [];
   /** A web tool or the browser its run would resolve unavailable (tool-plane.ts), never another provider in its place:
    *  a warning at save. One set to deny is not: its run starts, and the gate refuses each call. `leftOut` holds why alone,
-   *  for its caller to say whose tool it is (named, nodeTool): a run starts without it. Settings that could not be read
-   *  (SETTINGS_NOT_READ) are not a pick's: that refuses the run, and a retry reads them again. */
+   *  for its caller to say whose tool it is (named, nodeTool): a run starts without it. planeFor never resolves settings
+   *  that could not be read (SETTINGS_NOT_READ): only a claim does (claimPlane), where the capability runs nothing; a
+   *  start over a row that does not read takes every default (tool-settings-store.ts). */
   const unavailable = (field: string, tools: readonly string[], tool: string): Blocker | undefined => {
     const tooling = { tools, harness, ...(revision.kind === "workflow" ? { workflow: true as const } : {}), ...(revision.kind === "agentic" && revision.model ? { model: revision.model } : {}), ...(revision.toolSettings ? { overrides: revision.toolSettings } : {}), ...(revision.approvals === "never" ? { approvals: "never" as const } : {}) };
     const resolved = planeFor(env, tooling, settings, { capped })[tool as Pickable];
     if (!isUnavailable(resolved) || resolved === DENIED) return undefined;
     const why = whyUnavailable(resolved);
-    return { field, reason: NOT_SET_UP, message: `The tool ${tool} does not run here on ${harness}: ${why}.`, host: true, ...(resolved === NO_PARALLEL_KEY ? { missing: { tool, vars: [PARALLEL_KEY_ENV] } } : resolved === NO_FIRECRAWL_KEY ? { missing: { tool, vars: [FIRECRAWL_KEY_ENV] } } : {}), ...(resolved === SETTINGS_NOT_READ ? {} : { leftOut: { tool, why } }) };
+    return { field, reason: NOT_SET_UP, message: `The tool ${tool} does not run here on ${harness}: ${why}.`, host: true, ...(resolved === NO_PARALLEL_KEY ? { missing: { tool, vars: [PARALLEL_KEY_ENV] } } : resolved === NO_FIRECRAWL_KEY ? { missing: { tool, vars: [FIRECRAWL_KEY_ENV] } } : {}), leftOut: { tool, why } };
   };
   /** A bound tool whose variables this host does not set: a warning at save; `leftOut` as unavailable's. */
   const unset = (field: string, tool: string): Blocker | undefined => {

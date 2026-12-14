@@ -98,7 +98,7 @@ export class Turns {
       } else if (value.kind === "pi.assistant" && first?.api === ADAPTER_API && first.stopReason === "error" && typeof first.errorMessage === "string") {
         if (fresh) this.#sinceError = first.errorMessage;
       } else if (value.kind === KINDS.turnStart && id !== undefined) {
-        // A CLI run's turn, open from the commit of the message that starts it until its turn end (adapter-loop.ts CliRecord).
+        // A CLI run's turn, open from the commit of the message that starts it until its turn end (runner/loop/cli-record.ts CliRecord).
         this.#take(`c:${id}`, typeof data?.at === "number" ? data.at : now, id);
       } else if (value.kind === KINDS.turnEnd && data) {
         // Turns are taken one at a time, so the end closes the oldest turn still open.

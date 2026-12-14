@@ -108,7 +108,12 @@ function tailStart(bytes: Buffer, start: number, end: number, at: number): numbe
  *  longer than `max` bytes cut to its first and last `keep` bytes, the middle said as `… [n bytes not read] …`. Its JSON
  *  text, ready to parse. A record of no LIGHT_FIELDS kind, or with no such string, is its text unchanged. */
 export function lightRecord(raw: string | Uint8Array, keep: number = LIGHT_STRING_KEEP, max: number = lightMaxOf(keep)): string {
-  if (typeof raw === "string" && raw.length * 3 <= max) return raw;
+  if (typeof raw === "string") {
+    if (raw.length * 3 <= max) return raw;
+    // Postgres already gave us text. No cut is possible unless a kind occurs as a JSON string. An escape
+    // can spell a character of either kind only as a Unicode escape, so let the structural scan decide then.
+    if (!raw.includes("\\u") && !LIGHT_FIELDS.some(({ kind }) => raw.includes(`"${kind}"`))) return raw;
+  }
   const bytes = typeof raw === "string" ? Buffer.from(raw, "utf8") : Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
   if (bytes.length <= max) return typeof raw === "string" ? raw : bytes.toString("utf8");
   // One pass over the record's structure, each string stepped over whole: the top-level key each value is under, the
@@ -139,7 +144,7 @@ export function lightRecord(raw: string | Uint8Array, keep: number = LIGHT_STRIN
     i++;
   }
   const cut = long.filter((each) => LIGHT_FIELDS.some((field) => field.kind === kind && field.key === each.under));
-  if (cut.length === 0) return bytes.toString("utf8");
+  if (cut.length === 0) return typeof raw === "string" ? raw : bytes.toString("utf8");
   const parts: Buffer[] = [];
   let from = 0;
   for (const { start, end } of cut) {

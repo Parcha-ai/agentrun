@@ -1461,6 +1461,15 @@ export type TimelineRow = {
     }>;
     expect?: "met" | "unmet";
   }>;
+  media_job?: {
+    index: number;
+    model: string;
+    status: "running" | "completed" | "refused" | "failed" | "stopped" | "unknown";
+    reason?: string;
+    outputs?: number;
+    meter: "metered" | "pending" | "unknown" | "none";
+    runner_metered_usd?: number | null;
+  };
   computer_calls_dropped?: number;
   tool_input?: Record<string, unknown>;
   tool_result_text?: string | null;
