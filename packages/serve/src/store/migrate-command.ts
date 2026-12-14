@@ -23,7 +23,7 @@
 import { createHash } from "node:crypto";
 import { parseArgs } from "node:util";
 import type pg from "pg";
-import { STORE_CONNECT_TIMEOUT_MS } from "./postgres/connection.js";
+import { SCHEMA_NAME, STORE_CONNECT_TIMEOUT_MS } from "./postgres/connection.js";
 import {
   type AppliedRow, fileOf, hasRunnerMarks, LAST_BEFORE_COMPATIBLE, ledgerOf, migrate, type Migration, migrationFindings,
   migrationsIn, newerSchemaWords, pendingValidations, pendingWords, placeOf, runnerFloorOf, validateChecks,
@@ -200,6 +200,9 @@ export async function migrateMain(argv: readonly string[], defaultDataDir: strin
   let limits;
   try {
     target = url === undefined ? storeTarget(data ?? defaultDataDir, env) : storeTarget(data ?? defaultDataDir, env, url);
+    if (target.kind === "postgres" && !SCHEMA_NAME.test(target.schema)) {
+      throw new TypeError("AGENTRUN_STORE_SCHEMA must be 1 to 63 lowercase letters, digits or underscores and cannot start with a digit.");
+    }
     limits = migrationLimits(env);
   } catch (error) {
     console.error(`agentrun-serve migrate: ${(error as Error).message}`);
