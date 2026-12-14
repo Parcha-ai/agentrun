@@ -36,3 +36,19 @@ test("a run the runner ended past a turn's budget, in its own words, serves the 
     assert.equal(errorOfRow(words).details, undefined, words);
   }
 });
+
+test("a class the run's end kept is served before the runner's end words: with one, the words decide no class, and withFailureReason serves the kept one", async () => {
+  const { keptFailureCause, withFailureReason } = await import("../dist/end-evidence.js");
+  const run = { failureCause: "harness_error", launch: { model: { provider: "faux", modelId: "faux-1" } } };
+  for (const words of [lostTooOftenWords(3), storeRefused("x"), storeFailedForGood("x", 4, 3), diedForGood({ kind: "signal", signal: "SIGKILL" }, 4, 3), closedForGood(4, 3)]) {
+    const kept = keptFailureCause(false, undefined, run);
+    assert.equal(kept, "harness_error");
+    assert.deepEqual(errorOfRow(words, undefined, kept), { code: "run_failed", message: words, retryable: false }, words);
+    assert.deepEqual(withFailureReason(errorOfRow(words, undefined, kept), false, undefined, run, words).details, { reason: "harness_error", model: "faux/faux-1" }, words);
+  }
+  // A workflow with no error row of its own serves its own reason, so it keeps none here and the words still decide.
+  assert.equal(keptFailureCause(true, undefined, run), undefined);
+  assert.equal(errorOfRow(storeRefused("x"), undefined, keptFailureCause(true, undefined, run)).details.reason, "platform");
+  // No class kept: the words decide, as before.
+  assert.equal(keptFailureCause(false, undefined, {}), undefined);
+});
