@@ -413,6 +413,7 @@ export async function startPiAttach(opts: PiAttachOptions): Promise<PiAttach> {
         ...(opts.route.price ? { price: opts.route.price as never } : {}),
         ...(opts.route.fetch ? { fetch: opts.route.fetch } : {}),
         ...(opts.route.provider.headers ? { headers: opts.route.provider.headers } : {}),
+        ...(opts.route.provider.gateway ? { gateway: opts.route.provider.gateway } : {}),
         redact,
         ...(log ? { log: (message: string, detail?: Record<string, unknown>) => log(proxyLogLine("pi-attach model: ", message, detail)) } : {}),
       },

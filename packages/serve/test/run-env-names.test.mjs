@@ -222,6 +222,7 @@ const NOT_FOR_RUN = {
   AGENTRUN_STORE_MIGRATION_VALIDATION_MS: "as AGENTRUN_STORE_MIGRATION_LOCK_MS",
   AGENTRUN_STORE_MIGRATION_ATTEMPTS: "as AGENTRUN_STORE_MIGRATION_LOCK_MS",
   AGENTRUN_STORE_MIGRATION_BACKOFF_MS: "as AGENTRUN_STORE_MIGRATION_LOCK_MS",
+  AGENTRUN_MIGRATE: "whether the server migrates its Postgres store at its start (migrate.ts migrateMode), read where a store is opened: a run's process opens none",
   AGENTRUN_EXPERIMENTAL_CODEX_TUI: "the server opt-in to a terminal attach, read by attach-clis.ts",
   AGENTRUN_SERVE_HARNESS_RECIPES: "the host's recipe file list, read at bootstrap before a run starts",
   AGENTRUN_SERVE_HARNESS_MODULES: "the host's module file list, read at bootstrap before a run starts",

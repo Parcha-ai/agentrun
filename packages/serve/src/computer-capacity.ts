@@ -1,10 +1,10 @@
 // A computer's create its provider refused for capacity: the computer package's code `limit` on a create, which each
 // provider maps from its vendor's own answer (Daytona's 400 "Total memory limit exceeded", a 402, 429 or 507, Agent37's
-// no_capacity). The run is told in the server's words alone, the same for every provider, and may be started again; the
+// no_capacity). The run is told in the server's words alone, including a known one-phone limit, and may be started again; the
 // vendor's words (its body, which can link the operator's own dashboard) go to the server's log with the run's id. The
 // run's end begins with its code, so a reader of the run's summary serves it as the error computer_unavailable,
 // retryable (store-view.ts errorOfRow), as a lost sandbox's end is served (computer-lost.ts).
-import type { ComputerError } from "@parcha/agentrun-computer";
+import { type ComputerError, DESCRIPTORS } from "@parcha/agentrun-computer";
 import { COMPUTER_UNAVAILABLE_CODE } from "./computer-lost.js";
 import { ServerCantDial } from "./computer-unoffered.js";
 import { redactSecrets } from "./redact/secrets.js";
@@ -13,20 +13,47 @@ import { asOwnWords, DOWN_ANSWERED, DOWN_UNREACHED, providerError } from "./work
 /** The server's words for a provider at capacity: what the run's error and its Timeline say. */
 export const CAPACITY_WORDS = "the computer provider is at capacity; try again shortly or choose another computer";
 
+export const PHONE_IN_USE = "this plan has one phone and it is in use. Try again after it is released";
+
 /** The run's error's `details.reason` for a create refused for capacity: what a client matches, not the words. */
 export const CAPACITY_REASON = "capacity";
+
+/** The server's words for a provider that kept refusing the computer's calls for its rate limit past their waits. */
+export const RATE_LIMITED_WORDS = "the computer provider kept rate-limiting this server's calls; try again shortly";
+
+/** The run's error's `details.reason` for a computer whose provider's rate limit refused its start past the waits
+ *  (ComputerError.rateLimited): the provider's side, never the run's or its capacity; what a client matches, not the words. */
+export const RATE_LIMITED_REASON = "rate_limited";
+
+/** A computer's start its provider's rate limit refused past the waits, in the server's words; the vendor's were logged
+ *  where it was thrown. Marked as serve's own words, as CapacityRefused is. */
+export class RateLimited extends Error {
+  override name = "RateLimited";
+  constructor() {
+    super(RATE_LIMITED_WORDS);
+    asOwnWords(this);
+  }
+}
+
+/** Whether a provider's failure is its rate limit past the waits (ComputerError.rateLimited, kept by providerError). */
+export const isRateLimited = (error: unknown): boolean => typeof error === "object" && error !== null && (error as { rateLimited?: unknown }).rateLimited === true;
 
 /** A create its provider refused for capacity, in the server's words; the vendor's were logged where it was thrown. Marked
  *  as serve's own words (provider-error-words.ts), so a site that says a provider's failure passes it as it is. */
 export class CapacityRefused extends Error {
   override name = "CapacityRefused";
-  constructor() {
+  constructor(readonly sessionLimit?: number) {
     super(CAPACITY_WORDS);
     asOwnWords(this);
   }
+
+  words(kind: string): string {
+    return kind === "phone" && this.sessionLimit === 1 ? PHONE_IN_USE : CAPACITY_WORDS;
+  }
 }
 
-/** What a claim throws for a create `provider` refused for run `runId`: CapacityRefused for code limit, once `log` has
+/** What a claim throws for a create `provider` refused for run `runId`: RateLimited for code limit that is the vendor's
+ *  rate limit (ComputerError.rateLimited), else CapacityRefused for code limit, once `log` has
  *  the vendor's words, cut of every secret shape and of `secrets` (the provider's keys, where the site holds them);
  *  ServerCantDial for a create refused since this server can't take its machines' dial (serverLacks), once `log` has its
  *  fix; else the provider's failure, marked as the provider's (providerError), for its site to say in serve's words. */
@@ -36,19 +63,44 @@ export function createRefusal(error: ComputerError, runId: string, provider: str
     return new ServerCantDial(error.message);
   }
   if (error.code !== "limit") return providerError(error);
+  if (error.rateLimited === true) {
+    log(`run ${runId}: ${provider} refused its computer's create for its rate limit: ${redactSecrets(error.message, secrets, Number.POSITIVE_INFINITY)}`);
+    return new RateLimited();
+  }
   log(`run ${runId}: ${provider} refused its computer's create for capacity: ${redactSecrets(error.message, secrets, Number.POSITIVE_INFINITY)}`);
-  return new CapacityRefused();
+  return new CapacityRefused(error.sessionLimit);
 }
 
 const CAPACITY_END = `${COMPUTER_UNAVAILABLE_CODE}: `;
-const CAPACITY_TAIL = `: ${CAPACITY_WORDS}.`;
+const CAPACITY_TAILS = [CAPACITY_WORDS, PHONE_IN_USE].map((words) => `: ${words}.`);
 
 /** The run's end once `label`'s `kind` computer could not be made for capacity. */
-export const capacityEnd = (label: string, kind: string): string => `${CAPACITY_END}${label} could not start a ${kind} computer${CAPACITY_TAIL}`;
+export const capacityEnd = (label: string, kind: string, refusal?: CapacityRefused): string => `${CAPACITY_END}${label} could not start a ${kind} computer: ${refusal?.words(kind) ?? CAPACITY_WORDS}.`;
 
 /** The message of a run's end in capacityEnd's words: what follows its code; undefined for any other summary. */
 export const capacityEndMessage = (summary: string | null | undefined): string | undefined =>
-  typeof summary === "string" && summary.startsWith(CAPACITY_END) && summary.endsWith(CAPACITY_TAIL) ? summary.slice(CAPACITY_END.length) : undefined;
+  typeof summary === "string" && summary.startsWith(CAPACITY_END) && CAPACITY_TAILS.some((tail) => summary.endsWith(tail)) ? summary.slice(CAPACITY_END.length) : undefined;
+
+const RATE_LIMITED_TAIL = `: ${RATE_LIMITED_WORDS}.`;
+
+/** The run's end once `label`'s `kind` computer could not be started for its provider's rate limit, past the waits. It
+ *  begins with its code, as capacityEnd's does, so a reader of the run's summary serves it as computer_unavailable,
+ *  retryable, `details.reason` rate_limited. */
+export const rateLimitedEnd = (label: string, kind: string): string => `${CAPACITY_END}${label} could not start a ${kind} computer${RATE_LIMITED_TAIL}`;
+
+/** The message of a run's end in rateLimitedEnd's words: what follows its code; undefined for any other summary. Read
+ *  before startRefusedEndMessage, which would take it too. */
+export const rateLimitedEndMessage = (summary: string | null | undefined): string | undefined =>
+  typeof summary === "string" && summary.startsWith(CAPACITY_END) && summary.endsWith(RATE_LIMITED_TAIL) && summary.includes(" could not start a ") ? summary.slice(CAPACITY_END.length) : undefined;
+
+/** A rate-limited end's `details` (the message rateLimitedEndMessage read): its reason, the provider by its id where the
+ *  message's label is a built-in provider's (DESCRIPTORS), and 429, the status its provider kept answering: data a
+ *  client reads, never the words. */
+export const rateLimitedDetails = (message: string): { reason: string; provider?: string; status: number } => {
+  const label = message.slice(0, message.indexOf(" could not start a "));
+  const provider = DESCRIPTORS.find((descriptor) => descriptor.label === label)?.id;
+  return { reason: RATE_LIMITED_REASON, ...(provider === undefined ? {} : { provider }), status: 429 };
+};
 
 /** The run's error's `details.reason` for a computer whose provider was not reached at its start, past its launch's
  *  tries (computer-for-claim.ts providerLaunch): what a client matches, not the words. */

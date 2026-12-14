@@ -594,10 +594,11 @@ export async function runModels(env: NodeJS.ProcessEnv, ref: string | PinnedMode
     // and so does a model the catalog does not list.
     const thinking = catalogThinking(catalog, id, namedOf.get(id));
     // Its window (catalogWindow): pi sizes each request's output from it, so a stand-in smaller than the model's own leaves
-    // a long input almost nothing to answer in. gpt-6.1's, gpt-6.2's and gpt-6.3's from the catalog, under their price
+    // a long input almost nothing to answer in. Particle and GPT-6.1 through GPT-6.3 take their catalog windows under their price
     // tier; 128k else.
     const window = catalogWindow(catalog, id, namedOf.get(id)) ?? GATEWAY_WINDOW;
-    const shared = { id, name: id, provider: MODEL_PROVIDER, reasoning: true, input: ["text", "image"] as ("text" | "image")[], cost, contextWindow: window, maxTokens: 32_000, ...(thinking ? { thinkingLevelMap: thinking } : {}) };
+    // Its output ceiling (gatewayOutputCeiling): what pi asks each request for and what the cap holds it at, at most.
+    const shared = { id, name: id, provider: MODEL_PROVIDER, reasoning: true, input: ["text", "image"] as ("text" | "image")[], cost, contextWindow: window, maxTokens: gatewayOutputCeiling(catalog, id, namedOf.get(id)), ...(thinking ? { thinkingLevelMap: thinking } : {}) };
     return wireOf(id) === "anthropic-messages" ? { ...shared, api: "anthropic-messages", baseUrl: base } : { ...shared, api: "openai-responses", baseUrl, compat: { supportsDeveloperRole: false }, ...(writesUncached ? { [WRITES_UNCACHED]: true } : {}) };
   });
   const each = <A extends ProviderStreams>(api: A): A => (unpriced.size ? unpricedApi(api, unpriced, ai) : api);
@@ -947,18 +948,24 @@ function answersOf<A extends ProviderStreams>(api: A, ai: typeof import("@earend
   return { ...api, stream: touchedOf(api.stream.bind(api)), streamSimple: touchedOf(api.streamSimple.bind(api)) };
 }
 
-export type Listed = { provider: string; cost: ModelCost; thinkingLevelMap?: ThinkingLevelMap; contextWindow?: number };
+export type Listed = { provider: string; cost: ModelCost; thinkingLevelMap?: ThinkingLevelMap; contextWindow?: number; maxTokens?: number };
 
 /** pi-ai's catalog list prices by model id: every provider's entry for it, in the catalog's order, with the effort each
  *  thinking level asks for where the entry says. */
 export async function catalogPrices(): Promise<Map<string, Listed[]>> {
   const { builtinModels } = await import("@earendil-works/pi-ai/providers/all");
   const out = new Map<string, Listed[]>();
-  for (const model of withLocalModels(builtinModels()).getModels()) {
+  const models = builtinModels();
+  // A gateway can fail over to OpenRouter. Its published ceiling applies there,
+  // while the direct OpenRouter client keeps its own lower local override.
+  const backup = models.getModel("openrouter", "particle-ai/particle-1");
+  for (const model of withLocalModels(models).getModels()) {
     const { input = 0, output = 0, cacheRead = 0, cacheWrite = 0, tiers } = (model as { cost?: Partial<ModelCost> }).cost ?? {};
     const listed = out.get(model.id) ?? out.set(model.id, []).get(model.id)!;
     const window = (model as { contextWindow?: unknown }).contextWindow;
-    listed.push({ provider: model.provider, cost: { input, output, cacheRead, cacheWrite, ...(tiers ? { tiers } : {}) }, ...(model.thinkingLevelMap ? { thinkingLevelMap: model.thinkingLevelMap } : {}), ...(typeof window === "number" && Number.isSafeInteger(window) && window > 0 ? { contextWindow: window } : {}) });
+    const most = backup && model.provider === backup.provider && model.id === backup.id ? backup.maxTokens : (model as { maxTokens?: unknown }).maxTokens;
+    const whole = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+    listed.push({ provider: model.provider, cost: { input, output, cacheRead, cacheWrite, ...(tiers ? { tiers } : {}) }, ...(model.thinkingLevelMap ? { thinkingLevelMap: model.thinkingLevelMap } : {}), ...(whole(window) ? { contextWindow: window } : {}), ...(whole(most) ? { maxTokens: most } : {}) });
   }
   return withGatewayPriceIds(out);
 }
@@ -1019,16 +1026,34 @@ export async function catalogMissWarning(env: NodeJS.ProcessEnv, harness: string
 const GATEWAY_WINDOW = 128_000;
 
 /** The gateway models whose catalog window they take (catalogWindow), by vendor: OpenAI's gpt-6.1, gpt-6.2 and gpt-6.3
- *  models, whose gateway routes go to OpenAI and take more input than the catalog's window. Every other model keeps
+ *  models, Particle's own route, and Qwen4 Max on Fireworks, which serves 262,144 tokens
+ *  (https://fireworks.ai/models/fireworks/qwen4-max, read 2026-12-13) and bills them at one price. Every other model keeps
  *  GATEWAY_WINDOW. Claude's route falls back to Vertex, whose window is not known, and the catalog's 1M for it would let a
  *  conversation grow several times larger before pi compacts it, at Anthropic's long-context price. Other OpenAI models'
  *  routes state no window. Raising any of those is a decision of its own. */
-const RAISED_WINDOWS: ReadonlyMap<string, RegExp> = new Map([["openai", /^gpt-6[.-][1-3]-/]]);
+const RAISED_WINDOWS: ReadonlyMap<string, RegExp> = new Map([["openai", /^gpt-6[.-][1-3]-/], ["particle", /^particle-1$/], ["fireworks", /^qwen4-max$/]]);
 
 /** Whether `vendor`'s model `own` (its id less any vendor segment) is one RAISED_WINDOWS names: it takes its catalog window,
  *  under its first price tier, on the gateway and on the route's own translation (model-route.ts translatedWindow). */
 export function windowRaised(vendor: string | undefined, own: string): boolean {
   return vendor !== undefined && RAISED_WINDOWS.get(vendor)?.test(own) === true;
+}
+
+/** The provider and model whose own window the route uses, including gateway aliases. */
+export function raisedWindowModel(id: string, named?: string): { vendor: string; own: string } | undefined {
+  const segments = id.split("/");
+  const own = segments.at(-1)!;
+  const prefix = segments.at(-2) ?? named;
+  const said = prefix === MODEL_PROVIDER && (segments.length === 1 || own === "particle-1") ? undefined : prefix;
+  const vendor = said ?? [...RAISED_WINDOWS.keys()].find((key) => RAISED_WINDOWS.get(key)!.test(own));
+  return vendor && windowRaised(vendor, own) ? { vendor, own } : undefined;
+}
+
+function raisedEntry(catalog: ReadonlyMap<string, readonly Listed[]>, id: string, named: string | undefined): Listed | undefined {
+  const raised = raisedWindowModel(id, named);
+  if (!raised) return undefined;
+  const { vendor, own } = raised;
+  return [own, ...flippedForms(own)].flatMap((form) => catalog.get(form) ?? []).find((listed) => listed.provider === vendor && listed.contextWindow);
 }
 
 /** A gateway model's context window in `catalog` (catalogPrices'), by its own id (the last segment of `id`) in either
@@ -1037,15 +1062,53 @@ export function windowRaised(vendor: string | undefined, own: string): boolean {
  *  threshold (OpenAI bills 2x input and 1.5x output above it, and serves more), not the model's whole window. Undefined
  *  for any other model: GATEWAY_WINDOW. */
 export function catalogWindow(catalog: ReadonlyMap<string, readonly Listed[]>, id: string, named: string | undefined): number | undefined {
-  const segments = id.split("/");
-  const own = segments.at(-1)!;
-  const said = segments.length > 1 ? segments.at(-2) : named === MODEL_PROVIDER ? undefined : named;
-  const vendor = said ?? [...RAISED_WINDOWS.keys()].find((key) => RAISED_WINDOWS.get(key)!.test(own));
-  if (!windowRaised(vendor, own)) return undefined;
-  const entry = [own, ...flippedForms(own)].flatMap((form) => catalog.get(form) ?? []).find((listed) => listed.provider === vendor && listed.contextWindow);
+  const entry = raisedEntry(catalog, id, named);
   if (!entry?.contextWindow) return undefined;
   const tiers = (entry.cost.tiers ?? []).map((tier) => tier.inputTokensAbove).filter((above) => Number.isSafeInteger(above) && above > 0);
   return Math.min(entry.contextWindow, ...tiers);
+}
+
+/** The output ceiling of a gateway model the catalog lists no output max for (gatewayOutputCeiling), and the least any
+ *  gateway model is registered with: the figure every gateway model had before the catalog's was read. */
+export const GATEWAY_OUTPUT = 32_000;
+
+/** Default upper bound for gateway output (gatewayOutputCeiling). A
+ *  gateway model's ceiling is what pi asks each request for and the worst case the cap holds each request at (kernel cap
+ *  rule.ts, price.ts outputAsked), so a model whose catalog lists 128k is held at no more than this. */
+export const GATEWAY_OUTPUT_MOST = 64_000;
+
+/** A gateway model's most output tokens in `catalog` (catalogPrices'), by its own id (the last segment of `id`) in either
+ *  version form: its vendor's entry (the id's segment before it, else `named`, never the gateway's own route prefix),
+ *  else the least every entry that lists one says, so no provider listing the model sends less than it. Undefined when
+ *  no entry lists one: a model the catalog does not know (a local model, a gateway's own alias). */
+export function catalogOutput(catalog: ReadonlyMap<string, readonly Listed[]>, id: string, named: string | undefined): number | undefined {
+  const segments = id.split("/");
+  const own = segments.at(-1)!;
+  const vendor = segments.length > 1 ? segments.at(-2) : named === MODEL_PROVIDER ? undefined : named;
+  const listed = [own, ...flippedForms(own)].flatMap((form) => catalog.get(form) ?? []).filter((entry) => entry.maxTokens !== undefined);
+  const vendors = listed.filter((entry) => entry.provider === vendor);
+  const said = (vendors.length ? vendors : listed).map((entry) => entry.maxTokens!);
+  return said.length ? Math.min(...said) : undefined;
+}
+
+/** Particle serves its own route with a shared input/output window. Keep the existing
+ *  hold bounds on every other route, including other providers of the same model. */
+export function gatewayOutputCeiling(catalog: ReadonlyMap<string, readonly Listed[]>, id: string, named: string | undefined): number {
+  const entry = raisedEntry(catalog, id, named);
+  if (entry?.provider === "particle" && entry.maxTokens && entry.contextWindow) {
+    const backup = catalog.get("particle-ai/particle-1")?.find((item) => item.provider === "openrouter");
+    return Math.min(entry.maxTokens, entry.contextWindow, backup?.maxTokens ?? GATEWAY_OUTPUT_MOST);
+  }
+  const listed = catalogOutput(catalog, id, named);
+  return listed === undefined ? GATEWAY_OUTPUT : Math.max(GATEWAY_OUTPUT, Math.min(listed, GATEWAY_OUTPUT_MOST));
+}
+
+/** The base ceiling (the kernel's CapModel.baseCeiling) of a model on `provider` whose cap ceiling is `ceiling`: for a
+ *  gateway model (MODEL_PROVIDER) raised past GATEWAY_OUTPUT, GATEWAY_OUTPUT, the ceiling every gateway model had. A
+ *  request on it that reports no usage is booked at its input and at most that many output tokens, as before the raise.
+ *  Undefined for any other. */
+export function gatewayBaseCeiling(provider: string, ceiling: number | null | undefined): number | undefined {
+  return provider === MODEL_PROVIDER && typeof ceiling === "number" && ceiling > GATEWAY_OUTPUT ? GATEWAY_OUTPUT : undefined;
 }
 
 /** A gateway model's thinking levels in `catalog` (catalogPrices'), by its own id (the last segment of `id`) in either

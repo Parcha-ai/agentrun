@@ -38,13 +38,13 @@ import { type ErrorFacts, type FileSetting, filedSummary, retryAfterHeader, UNRE
 import { saveOnce } from "./save-once.js";
 import { LEFT_OPEN, paidLedger, paidStep, type PaidBooking } from "./paid-calls.js";
 import { budgetHost } from "./fetch-budget.js";
-import { metaToolOf } from "./mcp-meta.js";
+import { META_REASON, metaToolOf } from "./mcp-meta.js";
 import { prefixedName } from "./mcp-probe.js";
 import { SIGN_IN_AGAIN } from "./mcp-oauth.js";
 import { MIN_SECRET, secretShapes, valueLeft } from "./redact/secrets.js";
 import { capped, mcpClient, scrub } from "./mcp-wire.js";
 import { resourceResult, resourceToolOperation, resourceToolProblem } from "./mcp-resources.js";
-import { mcpNameOf, mcpToolName } from "./tool-names.js";
+import { formatToolName, MCP_TOOL_NAME, mcpToolName, parseToolName } from "./tool-names.js";
 import { type Workspace, workspaceAt, workspaceErrorWords } from "./workspace/index.js";
 
 /** The longest answer the model reads whole; past it, the rest is filed in the run's work/ as lines read pages through
@@ -169,17 +169,65 @@ export function mcpHeaderProblem(inputSchema: unknown): string | undefined {
   return undefined;
 }
 
-/** The pin of a revision granted `names`: each MCP tool among them, as its server lists it (the save's listing). Keyed by
- *  server name with no prototype, as every map of names here is: a server named `constructor` is a server like any
- *  other. A granted tool that cannot be pinned (its server not saved, a tool it does not list, a header declaration it
- *  cannot send) throws, naming it and why: the save is refused, never kept without it. */
-export function mcpPinOf(names: readonly string[], source: McpServerSource): McpPin {
+/** Why no grant can carry `tool` of a server at `url`, in words after "can't be granted: " (a name outside
+ *  mcp:<server>/<tool>'s grammar, a malformed resource operation, a meta tool, a header declaration it cannot send);
+ *  undefined when one can. A tool its reader already marked (`grantable: false`, a meta tool at the URL it was pinned on
+ *  or the server's now) is one too, for its reason. */
+export function mcpUngrantable(url: string, tool: McpTool & { readonly grantable?: boolean; readonly reason?: string }): string | undefined {
+  if (tool.grantable === false) return tool.reason ?? META_REASON;
+  // A name outside mcp:<server>/<tool>'s grammar can't be granted, called or gated by its catalog name.
+  if (!MCP_TOOL_NAME.test(tool.name)) return "its name is not one a grant can name (letters, digits, _ and -, at most 64)";
+  const resourceProblem = resourceToolProblem(tool);
+  if (resourceProblem) return resourceProblem;
+  const meta = metaToolOf(url, tool.name);
+  if (meta) return meta.reason;
+  const declared = mcpHeaderProblem(tool.inputSchema);
+  return declared ? `it declares a header it cannot send: ${declared}` : undefined;
+}
+
+/** A server carried from an earlier pin (`kept`), its tools as that pin holds them, a meta tool marked (`grantable: false`)
+ *  at the URL it was pinned on or at the server's URL now (`now`): a server moved to a meta host since keeps no meta tool,
+ *  though it could not be listed. What a save checks a carried server's grants on and pins a wildcard of it from. */
+export function carriedTools(kept: McpPin[string], now: string | undefined): (McpTool & { readonly grantable?: false; readonly reason?: string })[] {
+  return kept.tools.map((tool) => {
+    const meta = metaToolOf(kept.url, tool.name) ?? (now ? metaToolOf(now, tool.name) : undefined);
+    return meta ? { ...tool, grantable: false as const, reason: meta.reason } : tool;
+  });
+}
+
+/** The pin of a revision granted `names`: each MCP tool among them, as its server lists it (the save's listing), and for
+ *  a server's wildcard (`mcp:<server>/*`) every tool it lists that a grant can carry (mcpUngrantable: a name outside the
+ *  grammar, a meta tool, a header it cannot send, a malformed resource operation are left out), each tool once. Keyed by
+ *  server name with no prototype,
+ *  as every map of names here is: a server named `constructor` is a server like any other. A tool granted by name that
+ *  cannot be pinned (its server not saved, a tool it does not list, one no grant carries), or a wildcard of a server not
+ *  saved or listing nothing a grant carries, throws, naming it and why: the save is refused, never kept without it.
+ *  `leaveOut`: what a wildcard leaves out besides, a tool whose input the revision's harness would drop or retype
+ *  (runnable.ts harnessDrops); a tool granted by name is never left out (the save refuses that grant). */
+export function mcpPinOf(names: readonly string[], source: McpServerSource, leaveOut?: (server: string, tool: McpTool) => boolean): McpPin {
   const pin: McpPin = Object.create(null);
+  const add = (server: string, saved: NonNullable<ReturnType<McpServerSource["server"]>>, tool: McpTool) => {
+    const meter = meterNamed(saved.url, saved.meter ?? saved.toolkit);
+    if (!Object.hasOwn(pin, server)) pin[server] = { url: saved.url, tools: [], ...(meter ? { meter } : {}) };
+    const pinned = pin[server]!;
+    if (pinned.tools.some((one) => one.name === tool.name)) return;
+    pinned.tools.push(tool);
+    const price = saved.prices && Object.hasOwn(saved.prices, tool.name) ? saved.prices[tool.name] : undefined;
+    // Keyed by a tool's name, which may be an object's own property (`__proto__`): no prototype to fall into.
+    if (price !== undefined) (pinned.prices ??= Object.create(null) as Record<string, number>)[tool.name] = price;
+  };
   for (const name of names) {
-    const parsed = mcpNameOf(name);
-    const saved = parsed && source.server(parsed.server);
-    const tool = saved?.tools.find((t) => t.name === parsed!.tool);
-    if (!parsed) continue;
+    const parsed = parseToolName(name);
+    if (parsed?.kind !== "mcp" && parsed?.kind !== "mcp-server") continue;
+    const saved = source.server(parsed.server);
+    if (parsed.kind === "mcp-server") {
+      if (!saved) throw new Error(`The MCP tools ${name} cannot be pinned: no MCP server ${parsed.server} is saved.`);
+      const carried = saved.tools.filter((tool) => mcpUngrantable(saved.url, tool) === undefined && !leaveOut?.(parsed.server, tool));
+      if (!carried.length) throw new Error(`The MCP tools ${name} cannot be pinned: the MCP server ${parsed.server} lists no tool a grant can carry.`);
+      for (const tool of carried) add(parsed.server, saved, tool);
+      continue;
+    }
+    const tool = saved?.tools.find((t) => t.name === parsed.tool);
     // Gone since the save's check (deleted, or the server stopped listing the tool): the save is refused.
     if (!saved) throw new Error(`The MCP tool ${name} cannot be pinned: no MCP server ${parsed.server} is saved.`);
     if (!tool) throw new Error(`The MCP tool ${name} cannot be pinned: the MCP server ${parsed.server} does not list ${parsed.tool}.`);
@@ -190,15 +238,24 @@ export function mcpPinOf(names: readonly string[], source: McpServerSource): Mcp
     if (meta) throw new Error(`${name} can't be granted: ${meta.reason}`);
     const declared = mcpHeaderProblem(tool.inputSchema);
     if (declared) throw new Error(`The MCP tool ${name} declares a header it cannot send: ${declared}.`);
-    const meter = meterNamed(saved.url, saved.meter ?? saved.toolkit);
-    if (!Object.hasOwn(pin, parsed.server)) pin[parsed.server] = { url: saved.url, tools: [], ...(meter ? { meter } : {}) };
-    const pinned = pin[parsed.server]!;
-    pinned.tools.push(tool);
-    const price = saved.prices && Object.hasOwn(saved.prices, tool.name) ? saved.prices[tool.name] : undefined;
-    // Keyed by a tool's name, which may be an object's own property (`__proto__`): no prototype to fall into.
-    if (price !== undefined) (pinned.prices ??= Object.create(null) as Record<string, number>)[tool.name] = price;
+    add(parsed.server, saved, tool);
   }
   return pin;
+}
+
+/** `grants` with each server's wildcard (`mcp:<server>/*`) as the tools `pin` holds of that server, by name, in the pin's
+ *  order: what the wildcard grants a run, the tools its save pinned (mcpPinOf). Every name once, in the order first
+ *  given; any other name as given, and a wildcard of a server the pin does not hold too, for its reader's refusal. */
+export function expandMcpGrants(grants: readonly string[], pin: McpPin | undefined): string[] {
+  const out = new Set<string>();
+  for (const name of grants) {
+    const parsed = parseToolName(name);
+    const server = parsed?.kind === "mcp-server" ? parsed.server : undefined;
+    const at = server !== undefined && pin && Object.hasOwn(pin, server) ? pin[server] : undefined;
+    if (!at) out.add(name);
+    else for (const tool of at.tools) out.add(formatToolName({ kind: "mcp", server: server!, tool: tool.name }));
+  }
+  return [...out];
 }
 
 /** An HTTP answer's facts a call's error reads: its status, and the wait its Retry-After names (filed-tool.ts errorLine). */

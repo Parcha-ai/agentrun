@@ -11,12 +11,13 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { responsesEndpoint } from "./support.mjs";
 import { anthropicPolicy } from "@parcha/agentrun-harness-claude";
 
 const { openSqliteStore } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createWorkflowLoop } = await import("../dist/runner/workflow-loop.js");
-const { workflowSpecOf } = await import("../dist/runner/workflow-spec.js");
+const { callHoldOf, LLM_FRAMING_BYTES, routeProviderOf, workflowSpecOf } = await import("../dist/runner/workflow-spec.js");
 const { callNodeAskText, deniedText } = await import("../dist/refusal-words.js");
 const { TOOL_SETTINGS_KEY } = await import("../dist/tool-plane.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
@@ -55,8 +56,8 @@ const llmCalls = (...words) => ({
 });
 
 const sse = (events) => new Response(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""), { status: 200, headers: { "content-type": "text/event-stream" } });
-const said = (model, text, output = 10) => sse([
-  { type: "message_start", message: { id: "msg_0", type: "message", role: "assistant", model, content: [], stop_reason: null, usage: { input_tokens: 1, output_tokens: 1 } } },
+const said = (model, text, output = 10, input = 1) => sse([
+  { type: "message_start", message: { id: "msg_0", type: "message", role: "assistant", model, content: [], stop_reason: null, usage: { input_tokens: input, output_tokens: 1 } } },
   { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
   { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } },
   { type: "content_block_stop", index: 0 },
@@ -78,7 +79,7 @@ function wordsOrigin(words, output = 10) {
 
 /** run-1, a workflow run of `workflow` (its revision granting `tools`, with `toolSettings`), on a runner whose models go
  *  to `fetch`; its row once it leaves running. */
-async function runOn(t, { workflow, tools = ["llm"], toolSettings, fetch, capUsd = 100, plane, env, during, serverToolSettings, runnerStore = (store) => store }) {
+async function runOn(t, { workflow, operatorSystem, providerOf: route, tools = ["llm"], toolSettings, fetch, capUsd = 100, plane, env, during, serverToolSettings, runnerStore = (store) => store }) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-call-nodes-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -91,12 +92,12 @@ async function runOn(t, { workflow, tools = ["llm"], toolSettings, fetch, capUsd
   });
   if (serverToolSettings) await server.settings.put(TOOL_SETTINGS_KEY, serverToolSettings);
   await server.agents.create({ id: "agent-1", name: "Calls" }, { id: "rev-1", kind: "workflow", body: { workflow, tools, ...(toolSettings ? { toolSettings } : {}) } });
-  await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: {}, title: "t", place: { mode: "runner" }, max_cost_usd: capUsd, ...(plane ? { plane } : {}) } });
+  await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: {}, title: "t", place: { mode: "runner" }, max_cost_usd: capUsd, operator_system: operatorSystem, ...(plane ? { plane } : {}) } });
   const providerOf = () => ({
     modelId: "faux-priced", api: "anthropic-messages", origin: "https://faux.invalid", credential: () => `not-a-secret-${"n"}`,
     policy: anthropicPolicy({ model: "faux-priced", tools: [] }), price: (_model, usage) => (usage.output ?? 0) * 100 / 1e6, capModel: PRICED, fetch,
   });
-  runner = startRunner({ store, createLoop: createWorkflowLoop(workflowSpecOf({ store: runnerStore(store), providerOf, ...(env ? { env } : {}) })), name: "runner-a", ...TIMING });
+  runner = startRunner({ store, createLoop: createWorkflowLoop(workflowSpecOf({ store: runnerStore(store), providerOf: route ?? providerOf, ...(env ? { env } : {}) })), name: "runner-a", ...TIMING });
   const from = Date.now();
   let acted = false;
   for (;;) {
@@ -203,6 +204,49 @@ const boundedCall = (word, maxTokens) => ({
   root: { node: "call", label: "call-0", via: "tool", tool: "llm", args: { prompt: `${word}: say ok.`, maxTokens }, out: "Llm", as: "c0", deadline_s: 120 },
 });
 
+const particleGateway = (endpoint) => routeProviderOf({
+  AGENT_MODEL_BASE_URL: endpoint.url, AGENT_MODEL_API_KEY: `not-a-secret-${"gateway"}`,
+  AGENT_MODEL: "particle-1", AGENT_MODEL_PRICE: "0,1",
+});
+
+test("only raised Particle routes get the tool limit as their default llm hold", () => {
+  const hold = (id, outputCeiling) => callHoldOf("llm", { prompt: "ok" }, {}, () => ({
+    id, outputCeiling, price: { input: 0, output: 1 },
+  }));
+  for (const id of ["particle-1", "particle/particle-1", "agent-model/particle-1"]) {
+    assert.equal(hold(id, 1_048_576).usd, 0.064, id);
+  }
+  assert.equal(hold("particle-1", 48_000).usd, 0.048);
+  assert.equal(hold("particle-ai/particle-1", 131_072).usd, 0.131072);
+  assert.equal(hold("other-model", 128_000).usd, 0.128);
+});
+
+test("a $0.20 Particle workflow holds and asks for the llm tool's 64k maximum when maxTokens is omitted", async (t) => {
+  const endpoint = await responsesEndpoint(t, "ok", 10);
+  const row = await runOn(t, { workflow: llmCalls("CALL-ONE"), providerOf: particleGateway(endpoint), capUsd: 0.20 });
+  assert.equal(row.state, "ended", JSON.stringify({ state: row.state, summary: row.summary }));
+  assert.deepEqual(endpoint.bodies.map((body) => [body.model, body.max_output_tokens]), [["particle-1", 64_000]]);
+  const holds = await row.paidRequests();
+  assert.deepEqual(holds.map((hold) => hold.heldUsd), [0.064], JSON.stringify(holds));
+  assert.equal(eight(row.costUsd), eight(10 / 1e6));
+});
+
+test("a Particle workflow holds and sends the smaller explicit llm maxTokens", async (t) => {
+  const endpoint = await responsesEndpoint(t, "ok", 10);
+  const row = await runOn(t, { workflow: boundedCall("CALL-ONE", 4_000), providerOf: particleGateway(endpoint), capUsd: 0.20 });
+  assert.equal(row.state, "ended");
+  assert.deepEqual(endpoint.bodies.map((body) => body.max_output_tokens), [4_000]);
+  assert.deepEqual((await row.paidRequests()).map((hold) => hold.heldUsd), [0.004]);
+});
+
+test("a Particle workflow still refuses an explicit maxTokens above the llm tool's 64k maximum", async (t) => {
+  const endpoint = await responsesEndpoint(t, "ok", 10);
+  const row = await runOn(t, { workflow: boundedCall("CALL-ONE", 64_001), providerOf: particleGateway(endpoint), capUsd: 0.20 });
+  assert.equal(row.state, "failed", JSON.stringify({ state: row.state, summary: row.summary }));
+  assert.ok((await row.journalText()).includes("llm: maxTokens is an integer from 1 to 64000"));
+  assert.equal(endpoint.bodies.length, 0);
+});
+
 test("a paid web_search call node on Parallel: its search sent once, and booked once on the run's ledger at Parallel's fee", async (t) => {
   globalThis.fauxParallelSearches = 0;
   const workflow = {
@@ -250,6 +294,28 @@ test("a call charged exactly its hold is never failed by the net: an llm answer 
   const row = await runOn(t, { workflow: boundedCall("CALL-ONE", 10), fetch: origin.fetch });
   assert.equal(row.state, "ended", JSON.stringify({ state: row.state, summary: row.summary, why: whyIn(await row.journalText()) }));
   assert.equal(eight(row.costUsd), eight(PER_ANSWER));
+});
+
+test("a paid llm answer survives the hold check with the exact operator and call system bytes", async (t) => {
+  const operatorSystem = "Café. ".repeat(1_000);
+  const workflow = llmCalls("ONE", "TWO");
+  const [first, second] = workflow.root.steps;
+  first.args.system = "Be brief.";
+  first.args.maxTokens = second.args.maxTokens = 10;
+  const capModel = { ...PRICED, price: { input: 1, output: 1 } };
+  const providerOf = () => ({
+    modelId: capModel.id, api: capModel.api, origin: "https://faux.invalid", credential: () => "faux",
+    policy: anthropicPolicy({ model: capModel.id, tools: [] }), capModel,
+    price: (_model, usage) => (usage.input + usage.output) / 1e6,
+    fetch: async () => said(capModel.id, "ok", 10, 3_000),
+  });
+  const row = await runOn(t, { workflow, operatorSystem, providerOf });
+  assert.equal(row.state, "ended", row.summary);
+  assert.equal(eight(row.costUsd), 2 * 3_010 / 1e6);
+  const held = (step, system) => (Buffer.byteLength(step.args.prompt) + Buffer.byteLength(system) + LLM_FRAMING_BYTES + 10) / 1e6;
+  assert.deepEqual((await row.paidRequests()).map((call) => call.heldUsd), [
+    held(first, `${operatorSystem}\n\n${first.args.system}`), held(second, operatorSystem),
+  ]);
 });
 
 test("the net: an llm call whose answer costs more than its hold fails in the cap's words", async (t) => {

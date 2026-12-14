@@ -614,6 +614,8 @@ const AT_APPROVAL = 'waiting';
 const GROUPED_UPLOADS = ['pypi', 'box'];
 /** The statuses of a job GitHub has not started: queued, for a runner or for its concurrency group. */
 const NOT_STARTED = ['queued', 'pending'];
+/** The environment the upload jobs ask approval for (release.yml). */
+export const UPLOAD_ENVIRONMENT = 'npm-release';
 // The publish job's two upload steps, by name (release.yml): the release packages first, then the launcher once npm lists its pins.
 // Releases overlap: a newer one uploads once the older ones have uploaded their release packages, and its launcher only after every
 // older launcher's step has ended, so no older launcher lands after a newer one.
@@ -642,6 +644,27 @@ async function holdWhile({ repository, token, fetchImpl, wait, now, budgetMs, lo
       return { failed: `${label}: ${error.name}` };
     }
   };
+  // A job's npm-release deployment says whether it waits for a person when the job's status can't: beta.618's publish job read
+  // "queued" for 90 minutes with no runner, while its deployment went from waiting to queued and back to waiting in one second
+  // (22:18:43-44Z on 12-11) and was never approved again, so every wait took it for a job about to start and ran out its 40 minutes
+  // (beta.619's verify, beta.620's cut). For each job not started, the newest status of the deployment naming it (its log_url ends
+  // in the job's id) decides: `waiting` is at the approval. A read that fails, or no deployment naming the job, leaves the job's status.
+  const deploymentWaits = async (run, ids) => {
+    const waiting = new Set();
+    if (!/^[0-9a-f]{40}$/.test(String(run?.head_sha))) return waiting;
+    try {
+      const response = await fetchImpl(`https://api.github.com/repos/${repository}/deployments?environment=${UPLOAD_ENVIRONMENT}&sha=${run.head_sha}&per_page=100`, { headers, signal: AbortSignal.timeout(30_000) });
+      const deployments = response.ok ? await response.json() : [];
+      for (const deployment of Array.isArray(deployments) ? deployments : []) {
+        if (!Number.isInteger(deployment?.id)) continue;
+        const answer = await fetchImpl(`https://api.github.com/repos/${repository}/deployments/${deployment.id}/statuses?per_page=1`, { headers, signal: AbortSignal.timeout(30_000) });
+        const newest = answer.ok ? (await answer.json())?.[0] : undefined;
+        const job = Number(/\/job\/(\d+)$/.exec(String(newest?.log_url ?? newest?.target_url ?? ''))?.[1]);
+        if (newest?.state === AT_APPROVAL && ids.has(job)) waiting.add(job);
+      }
+    } catch { /* the jobs' own statuses stand */ }
+    return waiting;
+  };
   for (;;) {
     const reads = await Promise.all([undefined, ...statuses].map(status => read(status ?? 'newest', `workflows/release.yml/runs?${status ? `status=${status}&per_page=100` : 'per_page=20'}`, 'workflow_runs')));
     const failed = reads.filter(each => each.failed).map(each => each.failed);
@@ -651,6 +674,11 @@ async function holdWhile({ repository, token, fetchImpl, wait, now, budgetMs, lo
       const jobs = await read(`jobs of run ${run.id}`, `runs/${run.id}/jobs?per_page=100`, 'jobs');
       if (jobs.failed) { failed.push(jobs.failed); continue; }
       const uploads = Object.fromEntries(UPLOAD_JOBS.map(name => [name, jobs.list.find(job => job?.name === name)?.status ?? 'not listed']));
+      const unstarted = jobs.list.filter(job => UPLOAD_JOBS.includes(job?.name) && NOT_STARTED.includes(job.status) && Number.isInteger(job.id));
+      if (unstarted.length) {
+        const waiting = await deploymentWaits(run, new Set(unstarted.map(job => job.id)));
+        for (const job of unstarted) if (waiting.has(job.id)) uploads[job.name] = AT_APPROVAL;
+      }
       const publish = jobs.list.find(job => job?.name === 'publish');
       const steps = Object.fromEntries(Object.entries(PUBLISH_STEPS).map(([key, name]) => [key, (Array.isArray(publish?.steps) ? publish.steps : []).find(step => step?.name === name)?.status ?? 'not listed']));
       seen.push({ run, uploads, steps });

@@ -1,5 +1,6 @@
 // What a run's trace says of the agent that ran, and what the tracer says in the log. A trace names the agent as the
-// person named it (gen_ai.agent.name) with its id (gen_ai.agent.id), the harness on agentrun.harness; the tracer says
+// person named it (gen_ai.agent.name) with its id (gen_ai.agent.id), who the run was started for on agentrun.caller (its
+// launch's caller, run-caller.ts), the harness on agentrun.harness; the tracer says
 // once, at the runner's start, that tracing is on and where spans go (the endpoint's origin alone), and a collector
 // that keeps failing is one line, then at most one a minute with the count of the failures it did not say.
 //
@@ -61,8 +62,10 @@ const TOKEN_SHAPED = `ghp_${"a1B2".repeat(9)}`;
 
 const attributesOf = (span) => Object.fromEntries((span.attributes ?? []).map(({ key, value }) => [key, value.stringValue ?? value.intValue ?? value.boolValue ?? value.doubleValue]));
 const credentialFree = (line) => ![USER, PASS, KEY, "dummy-header-key-0000"].some((value) => line.includes(value));
+/** The person a backend names in a start's AgentRun-Caller header (run-caller.ts CALLER_NAME). */
+const PERSON = "user:walk-person-1";
 
-test("a traced run of a saved agent names it: gen_ai.agent.name is the agent's name, gen_ai.agent.id its id, the harness on agentrun.harness; and the runner's start says once that tracing is on, without the key its header carries", { timeout: 120_000 }, async (t) => {
+test("a traced run of a saved agent names it: gen_ai.agent.name is the agent's name, gen_ai.agent.id its id, the run's caller on agentrun.caller, the harness on agentrun.harness; and the runner's start says once that tracing is on, without the key its header carries", { timeout: 120_000 }, async (t) => {
   // A collector on loopback that takes OTLP/HTTP JSON: every span it was sent.
   const spans = [];
   const collector = createServer((req, res) => {
@@ -102,8 +105,11 @@ test("a traced run of a saved agent names it: gen_ai.agent.name is the agent's n
   assert.equal(made.status, 201, JSON.stringify(made.body));
   const agentId = made.body.id ?? made.body.agent?.id ?? "agt-billing-7";
   assert.notEqual(agentId, "billing-helper", "the agent's id and its name differ, so each attribute is read apart");
-  const run = await whenFree(() => server.api("POST", `/agents/${agentId}/runs`, { input: { content: "Hello." } }));
+  // Started by the server's token for a backend's person: the run's caller is `token:<its id>/user:walk-person-1`.
+  const run = await whenFree(() => server.api("POST", `/agents/${agentId}/runs`, { input: { content: "Hello." } }, { "AgentRun-Caller": PERSON }));
   assert.equal(run.status, 202, JSON.stringify(run.body));
+  const caller = (await server.store.runs.launch(run.body.run_id)).body.caller;
+  assert.match(caller ?? "", /^token:[^/]+\/user:walk-person-1$/, `the launch's caller: ${caller}`);
   const { last } = await follow(server.api, run.body.run_id, ["completed", "failed"], { deadlineMs: 60_000 });
   assert.equal(last.status, "completed");
   await until(async () => (await server.store.runs.get(run.body.run_id)).runner === null, "the run's claim was released", 20_000);
@@ -119,7 +125,9 @@ test("a traced run of a saved agent names it: gen_ai.agent.name is the agent's n
   for (const span of ofRun) {
     assert.equal(attributesOf(span)["gen_ai.agent.name"], "billing-helper", `${span.name} names the agent`);
     assert.equal(attributesOf(span)["gen_ai.agent.id"], agentId, `${span.name} carries its id`);
+    assert.equal(attributesOf(span)["agentrun.caller"], caller, `${span.name} names the run's caller`);
   }
+  assert.ok(ofRun.some((span) => attributesOf(span)["gen_ai.operation.name"] === "chat"), `a chat span names it too: ${ofRun.map((span) => span.name)}`);
   // The runner's start said once that tracing is on, and where: the endpoint's origin alone.
   const on = said.filter((line) => line.startsWith("[otel] tracing is on"));
   assert.equal(on.length, 1, `one line at the start: ${JSON.stringify(said)}`);
@@ -221,11 +229,11 @@ test("the startup line and a failed export's line show the endpoint's origin alo
   });
 });
 
-test("a run's process's trace names the agent its runner knows, never one the process posts, and a name of a credential's shape is cut", async () => {
+test("a run's process's trace names the agent and the caller its runner knows, never ones the process posts, and a name of a credential's shape is cut", async () => {
   const exporter = new InMemorySpanExporter();
-  const posts = tracePosts(await genAiTracing({ OTEL_EXPORTER_OTLP_ENDPOINT: "http://otlp.invalid:4318" }, { exporter, log: () => {} }), "run-own", secretRedactor([]), { id: "agt-billing-7", name: "billing-helper" });
+  const posts = tracePosts(await genAiTracing({ OTEL_EXPORTER_OTLP_ENDPOINT: "http://otlp.invalid:4318" }, { exporter, log: () => {} }), "run-own", secretRedactor([]), { id: "agt-billing-7", name: "billing-helper" }, `token:host/${PERSON}`);
   posts.post("open", [Date.now()]);
-  posts.post("known", [{ runId: "run-other", harness: "pi", agent: { id: "agt-other", name: "someone-else" } }]);
+  posts.post("known", [{ runId: "run-other", harness: "pi", agent: { id: "agt-other", name: "someone-else" }, caller: "token:host/user:someone-else" }]);
   posts.post("request", [0, "m", undefined]);
   posts.post("ended", [0, { input: 1, output: 1, usd: 0 }, { end: "answered", usd: 0 }]);
   posts.post("end", [undefined]);
@@ -234,6 +242,7 @@ test("a run's process's trace names the agent its runner knows, never one the pr
   for (const span of spans) {
     assert.equal(span.attributes["gen_ai.agent.name"], "billing-helper", `${span.name}: the runner's agent`);
     assert.equal(span.attributes["gen_ai.agent.id"], "agt-billing-7");
+    assert.equal(span.attributes["agentrun.caller"], `token:host/${PERSON}`, `${span.name}: the runner's caller`);
     assert.equal(span.attributes["agentrun.harness"], "pi");
   }
   assert.equal(spans.find((span) => span.attributes["gen_ai.operation.name"] === "invoke_agent").name, "invoke_agent billing-helper");
@@ -242,12 +251,32 @@ test("a run's process's trace names the agent its runner knows, never one the pr
   const shaped = new InMemorySpanExporter();
   const cut = tracePosts(await genAiTracing({ OTEL_EXPORTER_OTLP_ENDPOINT: "http://otlp.invalid:4318" }, { exporter: shaped, log: () => {} }), "run-shaped", secretRedactor([]), { id: "agt-shaped", name: TOKEN_SHAPED });
   cut.post("open", [Date.now()]);
-  cut.post("known", [{ runId: "run-shaped", harness: "pi" }]);
+  cut.post("known", [{ runId: "run-shaped", harness: "pi", caller: "token:host/user:posted" }]);
   cut.post("end", [undefined]);
   const [root] = shaped.getFinishedSpans();
+  assert.equal(Object.hasOwn(root.attributes, "agentrun.caller"), false, "a runner that read no caller names none, whatever the process posts");
   assert.equal(root.attributes["gen_ai.agent.id"], "agt-shaped");
   assert.equal(root.attributes["gen_ai.agent.name"], "[redacted]");
   assert.ok(![root.name, ...Object.values(root.attributes)].some((value) => String(value).includes(TOKEN_SHAPED)), `the shape is on no span: ${root.name}`);
+});
+
+test("a run in its own process carries the caller its runner read from the launch on every span: its invoke_agent and each chat span", { timeout: 120_000 }, async (t) => {
+  const exporter = new InMemorySpanExporter();
+  const server = await serve(t, { childRuns: { tracing: genAiTracing({ OTEL_EXPORTER_OTLP_ENDPOINT: "http://otlp.invalid:4318" }, { exporter, log: () => {} }) } });
+  const made = await whenFree(() => server.api("POST", "/agents", agent("agt-own-process", { name: "own-process-helper" })));
+  assert.equal(made.status, 201, JSON.stringify(made.body));
+  const run = await whenFree(() => server.api("POST", "/agents/agt-own-process/runs", { input: { content: "Hello." } }, { "AgentRun-Caller": PERSON }));
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  const caller = (await server.store.runs.launch(run.body.run_id)).body.caller;
+  assert.match(caller ?? "", /^token:[^/]+\/user:walk-person-1$/, `the launch's caller: ${caller}`);
+  const { last } = await follow(server.api, run.body.run_id, ["completed", "failed"], { deadlineMs: 60_000 });
+  assert.equal(last.status, "completed");
+  await until(async () => (await server.store.runs.get(run.body.run_id)).runner === null, "the run's claim was released", 20_000);
+  await until(() => exporter.getFinishedSpans().some((span) => span.attributes["gen_ai.operation.name"] === "invoke_agent" && span.attributes["agentrun.run.id"] === run.body.run_id), "the run's invoke_agent span ended", 20_000);
+  const ofRun = exporter.getFinishedSpans().filter((span) => span.attributes["agentrun.run.id"] === run.body.run_id);
+  const operations = new Set(ofRun.map((span) => span.attributes["gen_ai.operation.name"]));
+  assert.ok(operations.has("invoke_agent") && operations.has("chat"), `its run's span and its model requests: ${ofRun.map((span) => span.name)}`);
+  for (const span of ofRun) assert.equal(span.attributes["agentrun.caller"], caller, `${span.name} names the run's caller`);
 });
 
 test("a trace with no agent known names none: no gen_ai.agent.name (never the harness), no gen_ai.agent.id, the span `invoke_agent` alone", async () => {
@@ -257,6 +286,7 @@ test("a trace with no agent known names none: no gen_ai.agent.name (never the ha
   trace.known({ runId: "run-1", harness: "pi" });
   await trace.end();
   const [root] = exporter.getFinishedSpans();
+  assert.equal(Object.hasOwn(root.attributes, "agentrun.caller"), false, "no caller known, none named");
   assert.equal(root.name, "invoke_agent");
   assert.equal(root.attributes["gen_ai.agent.name"], undefined, "a framework default is no agent's name (AGENT_SPANS)");
   assert.equal(root.attributes["gen_ai.agent.id"], undefined);

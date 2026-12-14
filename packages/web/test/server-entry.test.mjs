@@ -19,7 +19,7 @@ const SERVER = [
   "destinationsWords", "exaFeeOf", "exaSearch", "fetchPage", "firecrawlFeeOf", "firecrawlFetch", "firecrawlOwnerChargeOf", "firecrawlOwnerFeeOf", "firecrawlScrape",
   "firecrawlSearch", "fitSearch", "holdOf", "holdingWords", "hostOf", "isProviderId", "judgeRequest", "pageGuardRequest", "parallelChargeOf", "parallelExtract",
   "parallelExtractFee", "parallelFeeOf", "parallelReads", "parallelSearchFee", "parallelSearched", "partEnd", "partProblem", "passagesOf", "providerName", "providerOf",
-  "readDirect", "readerOf", "searchArgs", "searchInTurn", "serves", "settingsProblemsOf", "settledCharge", "settledUsd", "siftRequest", "siftSearch", "snippetOf", "unmetered",
+  "readDirect", "readerOf", "resultsAfter", "searchArgs", "searchInTurn", "serves", "settingsProblemsOf", "settledCharge", "settledUsd", "siftRequest", "siftSearch", "snippetOf", "unmetered",
   "unpricedRefusal", "webFetch",
 ];
 

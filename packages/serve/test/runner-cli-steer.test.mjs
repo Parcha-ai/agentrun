@@ -1,0 +1,256 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { setImmediate as drain } from "node:timers/promises";
+import { createTurnMessages } from "../dist/runner/loop/turn-messages.js";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { stores, queue, until, STEADY_LEASE, commandRow } from "./runner-support.mjs";
+import { claudeAgentSpec, closeOpenSessions } from "./conformance-claude-agent.mjs";
+import { suiteTools } from "../dist/runner/conformance/harness.js";
+import { quiet } from "../dist/runner/loop.js";
+import { createAdapterLoop } from "../dist/runner/adapter-loop.js";
+import { startRunner } from "../dist/runner/runner.js";
+import { sendCommand } from "../dist/runner/commands.js";
+import { journalRecords } from "../dist/runner/journal-reader.js";
+
+const id = "agentrun:command:7";
+const other = "agentrun:command:8";
+const origin = { kind: "trigger", trigger_id: "t", source: "webhook", owner: false };
+const end = { status: "completed" };
+const gate = { expect: () => Promise.resolve() };
+const session = { async steer() {}, turnEnd: async () => end };
+
+function place(claim, steered, request = id, on = session, by) {
+  return claim.steerCli(on, { steered }, gate, 7, "check", request, by);
+}
+
+for (const [by, kind, wrong] of [
+  [undefined, "agentrun.message", "agentrun.input"],
+  [origin, "agentrun.input", "agentrun.message"],
+]) {
+  test("a CLI take needs the exact request id on " + kind, async () => {
+    const entry = (kind, requestId) => ({ type: "entry", value: { id: 19, kind, data: { requestId } } });
+    const misses = [entry(wrong, "7"), entry(kind, 7), entry(kind, other)];
+    const captured = { expect(match, patch) {
+      assert.deepEqual(patch, { take: [7] });
+      assert.equal(match([misses]), undefined);
+      assert.deepEqual(match([misses, [entry(kind, "7")]]), { index: 1, id: 19 });
+      return Promise.resolve();
+    } };
+    const claim = createTurnMessages({});
+    const placed = await claim.steerCli(session, { steered: assert.fail }, captured, 7, "check", "7", by);
+    assert.deepEqual(placed, { taken: true });
+  });
+}
+
+test("the model can take a steer during placement, but recording waits for the live hook", async () => {
+  const log = [];
+  const sent = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  const live = { specNow: { hooks: { afterSteerPlaced: assert.fail } } };
+  const claim = createTurnMessages(live);
+  const captured = { async expect() { log.push("expect"); throw new Error("sealed"); } };
+  const record = { async steered(...args) { log.push(["record", ...args]); } };
+  const on = {
+    steer(...args) {
+      assert.equal(this, on);
+      log.push(["steer", ...args]);
+      claim.tookNow([id]);
+      return sent.promise;
+    },
+  };
+  const pending = claim.steerCli(on, record, captured, 7, "check", id, origin);
+  assert.deepEqual(log, ["expect", ["steer", "check", id, "steer", { origin }]]);
+  Object.assign(live, { session, gate, cliRecord: { steered: assert.fail } });
+  live.specNow = { hooks: { afterSteerPlaced() { log.push("hook"); return resume.promise; } } };
+  sent.resolve();
+  await drain();
+  assert.deepEqual(log.slice(2), ["hook"]);
+  assert.deepEqual(claim.steeredIn, []);
+  resume.resolve();
+  assert.deepEqual(await pending, { taken: true });
+  assert.deepEqual(log.slice(2), ["hook", ["record", "check", id, origin]]);
+  assert.deepEqual(claim.steeredIn, [id]);
+});
+
+test("a batch wakes all waiters in receipt order and duplicates never repeat a write", async () => {
+  const claim = createTurnMessages({});
+  const writes = [];
+  const note = word => async () => { writes.push(word); };
+  for (const word of ["first", "second"]) await place(claim, note(word));
+  await place(claim, note("other"), other);
+  assert.deepEqual(claim.steeredIn, [id, id, other]);
+  assert.deepEqual(writes, []);
+  claim.tookNow([other, id, id]);
+  claim.tookNow([id]);
+  assert.deepEqual(writes, []);
+  await drain();
+  assert.deepEqual(writes, ["other", "first", "second"]);
+  await place(claim, note("already taken"));
+  assert.deepEqual(writes, ["other", "first", "second", "already taken"]);
+});
+
+test("a pass rebind preserves the queues and receipts without leaking to another claim", async () => {
+  const live = { session };
+  const one = createTurnMessages(live);
+  const two = createTurnMessages(live);
+  const { afterTurn, steeredIn } = one;
+  const log = [];
+  one.rememberIdle(other, Promise.resolve());
+  afterTurn.push({ requestId: other });
+  one.tookNow([other]);
+  await place(one, async () => { log.push("one"); });
+  Object.assign(live, { session: { ...session }, specNow: {} });
+  assert.equal(one.afterTurn, afterTurn);
+  assert.equal(one.steeredIn, steeredIn);
+  assert.deepEqual(one.afterTurn, [{ requestId: other }]);
+  assert.equal(one.takeIdle().requestId, other);
+  assert.equal(two.takeIdle(), undefined);
+  assert.deepEqual(two.afterTurn, []);
+  assert.deepEqual(two.steeredIn, []);
+  assert.equal(await two.cliSteerAnswered({ turnEnd: session.turnEnd, steer: assert.fail }, id), end);
+  await place(two, async () => { log.push("two"); }, other);
+  await place(one, async () => { log.push("known"); }, other);
+  one.tookNow([id]);
+  await drain();
+  assert.deepEqual(log, ["known", "one"]);
+  await one.cliSteerAnswered({ turnEnd: session.turnEnd, steer: assert.fail }, id);
+  two.tookNow([other]);
+  await drain();
+  assert.deepEqual(log, ["known", "one", "two"]);
+});
+
+test("a missed steer is re-placed with its origin and retained if the turn ends without receipt", async () => {
+  const claim = createTurnMessages({});
+  const calls = [];
+  const on = {
+    async steer(...args) { calls.push(args); },
+    async turnEnd() { calls.push("end"); return end; },
+  };
+  await place(claim, assert.fail, id, session, origin);
+  for (let i = 0; i < 2; ++i) assert.equal(await claim.cliSteerAnswered(on, id), end);
+  const retry = ["check", id, "steer", { origin }];
+  assert.deepEqual(calls, [retry, "end", retry, "end"]);
+});
+
+for (const during of [false, true]) {
+  test("the answer waits for the write when receipt comes " + (during ? "as the turn ends" : "before the race"), async () => {
+    const claim = createTurnMessages({});
+    const write = Promise.withResolvers();
+    const first = Promise.withResolvers();
+    const calls = [];
+    let ends = 0;
+    const on = {
+      async steer() { calls.push("retry"); },
+      turnEnd() {
+        calls.push("end");
+        return ++ends === 1 ? first.promise : Promise.resolve(end);
+      },
+    };
+    await place(claim, () => { calls.push("record"); return write.promise; });
+    if (!during) claim.tookNow([id]);
+    const answered = claim.cliSteerAnswered(on, id);
+    answered.then(() => calls.push("answered"));
+    await drain();
+    if (during) {
+      first.resolve({ status: "failed" });
+      claim.tookNow([id]);
+      await drain();
+    }
+    const before = during ? ["retry", "end", "record"] : ["end", "record"];
+    assert.deepEqual(calls, before);
+    write.resolve();
+    await drain();
+    assert.deepEqual(calls, [...before, "end", "answered"]);
+    assert.equal(await answered, end);
+    assert.equal(await claim.cliSteerAnswered(on, id), end);
+    assert.equal(ends, 3);
+  });
+}
+
+test("a rejected write is still owed on the next check", async () => {
+  const claim = createTurnMessages({});
+  const loss = new Error("record lost");
+  await place(claim, async () => { throw loss; });
+  claim.tookNow([id]);
+  const on = { steer: assert.fail, turnEnd: session.turnEnd };
+  await drain();
+  for (let i = 0; i < 2; ++i) await assert.rejects(claim.cliSteerAnswered(on, id), error => error === loss);
+});
+
+test("ending is read live before arming the gate, and failed placements never enqueue", async () => {
+  const live = { turnsOver: false };
+  const claim = createTurnMessages(live);
+  live.turnsOver = true;
+  const outcome = await claim.steerCli(session, {}, { expect: assert.fail }, 7, "check", id);
+  assert.deepEqual(outcome, { later: "the run has answered and is ending: the message waits for the run's end" });
+  live.turnsOver = false;
+  const failed = { async steer() { throw new Error("gone"); } };
+  for (const sealed of [false, true]) {
+    const answer = await claim.steerCli(failed, { steered: assert.fail }, { ...gate, sealed }, 7, "check", id);
+    assert.deepEqual(answer, sealed
+      ? { later: "the run is parking: the steer waits for its resume" }
+      : { refused: "the steer was not placed: gone" });
+  }
+  claim.tookNow([id]);
+  await drain();
+  assert.deepEqual(claim.steeredIn, []);
+});
+
+// Characterize steer-placed-crash on the Claude stand-in, including the absence of a later model row.
+test("the next runner places the untaken steer again and records one receipt", { timeout: 60_000 }, async (t) => {
+  const { server, runners, clock } = await stores({ runners: 2 });
+  const { tools, slowStarted, letSlowGo } = suiteTools();
+  const script = [{ call: "slow" }, { sayLastSteer: true }, { sayLastSteer: true }];
+  const text = "check the totals";
+  const request = "agentrun:command:1";
+  const placements = [];
+  const receipts = [];
+  const lost = Promise.withResolvers();
+  function start(store, name, hooks) {
+    const spec = claudeAgentSpec({ script, tools, hooks: { ...quiet, ...hooks } });
+    const createLoop = createAdapterLoop(async (...args) => {
+      const pass = await spec(...args);
+      const open = pass.adapter.open;
+      pass.adapter.open = async (options, io) => {
+        const onEvent = (event) => {
+          if (event.type === "message_taken") receipts.push(...event.ids.filter(id => id === request));
+          return io.onEvent(event);
+        };
+        const session = await open(options, { ...io, onEvent });
+        const steer = session.steer.bind(session);
+        session.steer = (...args) => { placements.push([name, args[1]]); return steer(...args); };
+        return session;
+      };
+      return pass;
+    });
+    return startRunner({ store, name, createLoop, loops: 1, ...STEADY_LEASE, pollMs: 20, commandPollMs: 30 });
+  }
+  await queue(server, "run");
+  const afterSteerPlaced = () => {
+    a.kill();
+    lost.resolve();
+    return new Promise(() => {});
+  };
+  const a = start(runners[0], "runner-a", { afterSteerPlaced });
+  let b;
+  t.after(async () => { a.kill(); letSlowGo(); await a.close(); await b?.close(); await closeOpenSessions(); });
+  await slowStarted;
+  const row = await sendCommand(server, "run", { kind: "steer", body: { text } });
+  await lost.promise;
+  assert.equal((await commandRow(server, "run", row.id)).takenAt, null);
+  clock.skewMs += 2 * STEADY_LEASE.leaseMs;
+  letSlowGo();
+  b = start(runners[1], "runner-b", {});
+  const run = () => server.runs.get("run");
+  await until(async () => (await run()).state === "ended", "the replacement ended the run", 30_000);
+  const { epoch, state } = await run();
+  const journal = server.journal({ runId: "run", runner: "reader", epoch, until: 0, from: state });
+  const { entries } = await journalRecords(journal, BACKGROUND_CONTEXT);
+  assert.deepEqual(placements, [["runner-a", request], ["runner-b", request]]);
+  assert.deepEqual(receipts, [request]);
+  const messages = entries.filter(e => e.kind === "agentrun.message").map(e => e.data);
+  const fromSteer = messages.slice(messages.findIndex(m => m.role === "steer"));
+  assert.deepEqual(fromSteer.map(m => [m.role, m.text, m.requestId]), [["steer", text, request]]);
+  const taken = await commandRow(server, "run", row.id);
+  assert.ok(taken.takenAt !== null && taken.refused === null);
+});

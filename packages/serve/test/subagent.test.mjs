@@ -48,10 +48,10 @@ async function setup(t, { mcp = false, sandbox, runner = true, strong = "faux-st
     }
   };
   /** A new agent `id` (its definition's `extra` beside the suite's) started on `content`: its run's id. */
-  const start = async (id, extra, content, { max_cost_usd } = {}) => {
+  const start = async (id, extra, content, { max_cost_usd, operator_system } = {}) => {
     const made = await server.api("POST", "/agents", agent(id, { approvals: "never", ...extra }));
     assert.equal(made.status, 201, JSON.stringify(made.body));
-    const started = await server.api("POST", `/agents/${id}/runs`, { input: { content }, ...(max_cost_usd ? { max_cost_usd } : {}) });
+    const started = await server.api("POST", `/agents/${id}/runs`, { input: { content }, operator_system, ...(max_cost_usd ? { max_cost_usd } : {}) });
     assert.equal(started.status, 202, JSON.stringify(started.body));
     return started.body.run_id;
   };
@@ -77,6 +77,16 @@ const rowsNow = async (api, runId) => (await api("GET", `/runs/${runId}/timeline
 
 const delegate = (calls) => `Delegate ${JSON.stringify(calls)}`;
 const resultsOf = (rows) => rows.filter((row) => row.kind === "tool_result" && row.tool_name === "subagent");
+
+test("operator instructions precede the environment for children on both the default and named model", async (t) => {
+  const { start, ended, lines, data } = await setup(t, { runner: false });
+  const id = await start("children", { tools: ["subagent", "read"] }, delegate([{ prompt: "Say one" }, { prompt: "Say two", model: "strong", tools: ["read"] }]), { operator_system: "Use headings." });
+  t.after(await startInProcessRunner(data, { faux: FAUX_SUBAGENT }));
+  assert.equal((await ended(id)).last.status, "completed");
+  const children = lines().filter((line) => line.child);
+  assert.deepEqual(children.map((line) => line.model).sort(), ["faux-1", "faux-strong"]);
+  for (const child of children) assert.match(child.system.trimStart(), /^<instructions>\nUse headings\.\n\nToday is /);
+});
 
 test("subagent is refused unless granted: an agent without it never starts a child, and a deny on it refuses the call", { timeout: 240_000 }, async (t) => {
   const { run, lines } = await setup(t);
@@ -132,14 +142,17 @@ test("past the deferral threshold, a child is offered the catalog tools it was g
   assert.equal(offered.answer, "Results: Offered: mcp__fake__add", "the child is offered the tool it was given");
 });
 
-test("an MCP server's wildcard is no grant: the save refuses mcp:<server>/*, so no subagent is ever handed one", async (t) => {
-  const { api } = await setup(t, { mcp: true, runner: false });
-  const refused = await api("POST", "/agents", agent("wildcard", { tools: ["read", "mcp:fake/*", "subagent"] }));
-  assert.equal(refused.status, 422, JSON.stringify(refused.body));
-  assert.equal(refused.body.error.code, "input_invalid");
-  assert.deepEqual(refused.body.error.fields.map(({ field, reason }) => [field, reason]), [["definition.tools[1]", "not_an_option"]]);
-  assert.match(refused.body.error.fields[0].message, /^mcp:fake\/\* is not an MCP tool's name: mcp:<server>\/<tool>/);
-  assert.equal((await api("GET", "/agents/wildcard")).status, 404, "nothing saved");
+test("under an MCP server's wildcard grant, a child is given one of its tools by catalog name, or the whole server by the wildcard; never a tool its pin does not hold", { timeout: 240_000 }, async (t) => {
+  const { run } = await setup(t, { mcp: true });
+  const tools = ["read", "mcp:fake/*", "subagent"];
+  const one = await run("wild-one", { tools }, delegate([{ prompt: "Tools?", tools: ["mcp:fake/add"], model: "strong" }]));
+  assert.equal(one.last.status, "completed", JSON.stringify(one.view));
+  assert.equal(one.answer, "Results: Offered: mcp__fake__add", "the child is offered the one tool it was given");
+  const all = await run("wild-all", { tools }, delegate([{ prompt: "Tools?", tools: ["mcp:fake/*"], model: "strong" }]));
+  assert.equal(all.last.status, "completed", JSON.stringify(all.view));
+  assert.deepEqual(all.answer.replace(/^Results: Offered: /, "").split(",").sort(), ["mcp__fake__add", "mcp__fake__delete_thing", "mcp__fake__paid", "mcp__fake__slow_write"], all.answer);
+  const outside = await run("wild-outside", { tools }, delegate([{ prompt: "Tools?", tools: ["mcp:fake/not_listed"], model: "strong" }]));
+  assert.match(outside.answer, /mcp:fake\/not_listed is not one of this agent's tools, so no subagent may have it/);
 });
 
 test("a session name gives the child that one tool alone; its catalog name gives every tool of it", () => {

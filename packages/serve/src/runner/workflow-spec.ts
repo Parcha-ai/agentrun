@@ -23,7 +23,7 @@ import type { DecisionModelPrice } from "@parcha/agentrun-decisions";
 import { type BeforeRequest, modelPortFor, type Refusal, type RunSessions, type SessionWriter, type Wire } from "@parcha/agentrun-kernel";
 import { LOCAL_MODEL_STALL_MS, type ModelProxy, type ProviderPolicy, type ProxyUsage, startModelProxy } from "@parcha/agentrun-kernel/host";
 import { type CapModel, CapRefused, checkRaise, DecisionPriceUnreadable, DECISION_SESSION, type DecisionCapRequest, followUpOf, freeRequestLimitOf, maxRequestsOf, parkOf, type RaiseState, runCap, type RunDecisions } from "@parcha/agentrun-kernel/kernel/cap";
-import { completer } from "../llm.js";
+import { completer, llmSystemPrompt, MAX_TOKENS as LLM_MAX_TOKENS } from "../llm.js";
 import { absorbedProviders } from "../prices.js";
 import { codeRunner } from "./code-wasm.js";
 // The decision providers' list prices, the catalog's read and the replay check (decision-cap.ts), with holdOf, which the
@@ -43,7 +43,7 @@ import { localWorkspace } from "../workspace/local.js";
 import type { Workspace } from "../workspace/workspace.js";
 import { SpecHolds } from "./spec-holds.js";
 import { readLaunchBody, type RunLaunch } from "../run-launch.js";
-import { llmTiers, nodeTiers, type Tier, workflowNodes } from "../model.js";
+import { llmTiers, nodeTiers, raisedWindowModel, type Tier, workflowNodes } from "../model.js";
 import { answersCutInside, CALL_TOOLS, type EffectRun, NODE_TOOLS, nodeToolUnbound, type ToolBinding, type ToolHost, toolOf, workflowTools } from "../tools.js";
 import { forModel } from "../result.js";
 import { runGate } from "../tool-gate.js";
@@ -75,7 +75,7 @@ import type { WorkflowBody } from "../store/agent-body.js";
 import { SUBMIT_TOOL } from "../workflow/host-tools.js";
 import { endCostOf, runCostOf } from "./metrics.js";
 import { journalEntries } from "./journal-reader.js";
-import { warnHoldShort } from "../print.js";
+import { warnHoldShort, warnNoUsage } from "../print.js";
 import { type KeyHeard, keyWatchOf } from "../key-refusals.js";
 import { agentOfRun, routeTrace, type RouteTrace, type SpecTrace, written } from "../otel/genai.js";
 import type { RunTrace } from "../otel/tracer.js";
@@ -106,7 +106,7 @@ export interface WorkflowProvider {
   readonly like?: { readonly reasoning?: boolean; readonly contextWindow?: number; readonly maxTokens?: number };
   readonly origin: string;
   readonly credential: () => string | Promise<string>;
-  readonly headers?: Readonly<Record<string, string>>;
+  readonly headers?: Readonly<Record<string, string>>; readonly gateway?: "litellm";
   /** The proxy's policy for this provider: its wire's, as pi's session takes it (pi.ts policyFor). */
   readonly policy: ProviderPolicy;
   /** The price of an answered request's usage, tiered (pi-ai's calculateCost on the catalog model): the proxy's booking. */
@@ -117,6 +117,8 @@ export interface WorkflowProvider {
   readonly fetch?: typeof fetch;
   /** A ChatGPT plan's route: its policy keeps the plan's rules (pi.ts policyFor). */
   readonly plan?: boolean;
+  /** The most output its policy lets a request ask on Responses (a gateway model's ceiling: pi.ts policyFor). */
+  readonly maxOutputTokens?: number;
   /** A model on the host's own machine (the route's `local`: an Ollama model), which says nothing while it loads: its
    *  proxy waits LOCAL_MODEL_STALL_MS, and pi-ai's client of it as long, as a pi session's on one does. */
   readonly local?: boolean;
@@ -150,6 +152,7 @@ export async function providerFromRoute(route: ModelRoute): Promise<WorkflowProv
     origin: route.provider.origin,
     credential: route.provider.credential,
     ...(route.provider.headers ? { headers: route.provider.headers } : {}),
+    ...(route.provider.gateway ? { gateway: route.provider.gateway } : {}),
     ...(route.provider.key ? { key: route.provider.key } : {}),
     policy: await policyFor(route.provider, route.model, []),
     price: (route.price ?? (() => null)) as (model: string, usage: ProxyUsage) => number | null,
@@ -158,6 +161,7 @@ export async function providerFromRoute(route: ModelRoute): Promise<WorkflowProv
     capModel: capModelOf(route),
     ...(route.fetch ? { fetch: route.fetch } : {}),
     ...(route.provider.plan ? { plan: true } : {}),
+    ...(route.provider.maxOutputTokens ? { maxOutputTokens: route.provider.maxOutputTokens } : {}),
     ...(route.local ? { local: true } : {}),
     ...(route.provider.refused ? { refused: route.provider.refused } : {}),
     trace: traceOfRoute(route),
@@ -366,13 +370,15 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: WorkflowClaim, r
     const models = createModels();
     const hooks = deferredHooks();
     // What the run's trace names: its default tier's route, each tier's route by the name its proxy gives its requests
-    // (ModelRequest.route), and the agent it is a run of. Its requests' chat spans are named by these (requestModel).
+    // (ModelRequest.route), the agent it is a run of, and its launch's caller. Its requests' chat spans are named by these
+    // (requestModel).
     const traceOf = (provider: WorkflowProvider): RouteTrace => provider.trace ?? routeTrace({ ...(provider.named ? { named: provider.named } : {}), origin: provider.origin, model: provider.modelId });
     const runDefault = providers.get("default");
     const specTrace: SpecTrace = {
       ...(runDefault ? traceOf(runDefault) : {}),
       routes: new Map([...providers].map(([tier, provider]) => [providerId(tier), traceOf(provider)])),
       agent: await agentOfRun(deps.store.agents, read.agentId),
+      ...(read.launch?.caller ? { caller: read.launch.caller } : {}),
     };
     // The call nodes' effects in flight: a model request inside one is not where a pause lands (pauseAtEffects).
     const flight: EffectsInFlight = { count: 0 };
@@ -393,7 +399,7 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: WorkflowClaim, r
         // Each request names its tier's route (ModelRequest.route), so the cap prices it as that tier books it: two tiers
         // on one model id (a plan's and a paid one) are held apart, never at the other's price (capModelOf).
         route: providerId(tier),
-        policy: await policyFor({ api: provider.api, origin: provider.origin, credential: provider.credential, ...(provider.headers ? { headers: provider.headers } : {}), ...(provider.plan ? { plan: true } : {}) }, provider.modelId, offered),
+        policy: await policyFor({ api: provider.api, origin: provider.origin, credential: provider.credential, ...(provider.headers ? { headers: provider.headers } : {}), ...(provider.gateway ? { gateway: provider.gateway } : {}), ...(provider.plan ? { plan: true } : {}), ...(provider.maxOutputTokens ? { maxOutputTokens: provider.maxOutputTokens } : {}) }, provider.modelId, offered),
         // Each request the booking admits is a chat span of the claim's trace (loop-trace.ts chatTraced).
         hooks: chatTraced(hooks.port as never, () => hooks.trace(), () => ({ trace: specTrace, redact })) as never,
         model: provider.modelId,
@@ -401,6 +407,7 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: WorkflowClaim, r
         credential: async () => (await provider.credential()) ?? "",
         price: provider.price as never,
         ...(provider.headers ? { headers: provider.headers } : {}),
+        ...(provider.gateway ? { gateway: provider.gateway } : {}),
         ...(provider.fetch ? { fetch: provider.fetch } : {}),
         ...(provider.refused ? { credentialRefused: provider.refused } : {}),
         ...watchOf(provider),
@@ -491,7 +498,8 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: WorkflowClaim, r
 
     // The run's completer for a call node's `llm` tool: one completion on the run's models, its tier's model (the proxy
     // books it under the cap like a model node's).
-    const complete = completer(models as never, (tier) => modelOf(tier as string | undefined), undefined as never);
+    const operatorSystem = read.launch?.operatorSystem;
+    const complete = completer(models as never, (tier) => modelOf(tier as string | undefined), undefined as never, operatorSystem);
 
     let booking: Awaited<ReturnType<typeof modelPortFor>> | undefined;
 
@@ -509,6 +517,7 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: WorkflowClaim, r
       build: (loopHooks: WorkflowHostHooks) => {
         hooks.setPark(loopHooks);
         const hostDeps: WorkflowHostDeps = {
+          operatorSystem,
           modelOf,
           // Each model node's execution, kept on the node log (KINDS.nodeModel) before it runs: its path, the tier it asked
           // for and the model id that tier's route sends it to, so the run's graph says what each execution ran on, and a
@@ -540,7 +549,7 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: WorkflowClaim, r
           // run its host never raises, a paid tool's call fails in words that name no raise instead (claimed.raises).
           cap: pauseAtEffects(holdAtEffects(failingEffects(decisions ? decisionWorkflowCap(() => decisionCap, decisions, { park: parkAt }, pause) : identityWorkflowCap()), {
             paid: () => paidTools,
-            holdOf: (tool, input) => callHoldOf(tool, input, callEnv, tierModel),
+            holdOf: (tool, input) => callHoldOf(tool, input, callEnv, tierModel, operatorSystem),
             park: parkAt,
             flush: () => deps.store.flush(),
             ...(claimed.raises ? { raises: claimed.raises } : {}),
@@ -579,6 +588,7 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: WorkflowClaim, r
           onEvent: async (event) => {
             if (event.type === "request_start") await deps.store.flush();
             warnHoldShort(claim.runId, "workflow", event);
+            warnNoUsage(claim.runId, "workflow", event);
           },
         });
         // An earlier claim's requests, before the workflow sends anything: one this runner's lost claim saw answer, its
@@ -875,17 +885,17 @@ function identityWorkflowCap(): WorkflowCap {
 /** What a call node's request may cost at most, judged once the engine has admitted it (holdAtEffects): a Parallel search's
  *  or extract's fee as paidRequest prices it (a fixed fee, what it may charge at most); an `llm` call's request at the
  *  cap's worst price for it (its model's tiered rates over an input bound of one token per UTF-8 byte of its prompt and
- *  system plus LLM_FRAMING_BYTES for the request's own framing, and the output it asks for, else its model's most);
+ *  system plus LLM_FRAMING_BYTES for the request's own framing, and the output it asks for or the default for its model);
  *  nothing for a call that pays no one (pdf_pages, a search the plane sends elsewhere). `pricing` and `bound` for `llm`:
  *  what its answer's own usage is priced at after (the net, holdAtEffects). */
-export type CallHold = { readonly usd: number; readonly name: string; readonly basis: string; readonly chargedBy?: string; readonly llm?: { readonly price: CapModel["price"] } };
+export type CallHold = { readonly usd: number; readonly name: string; readonly basis: string; readonly chargedBy?: string; readonly llm?: { readonly price: CapModel["price"]; readonly defaultMaxTokens?: number } };
 /** The request's own framing beside its prompt and system (its JSON, the model, its limits), in bytes: a bound. */
 export const LLM_FRAMING_BYTES = 2_048;
-/** The output an `llm` call that names none is sent asking for at most (port-models.ts sessionModel's maxTokens). */
+/** The fallback output limit for a model with none listed (port-models.ts sessionModel's maxTokens). */
 export const LLM_DEFAULT_OUTPUT = 32_000;
 const NO_HOLD = (tool: string): CallHold => ({ usd: 0, name: tool, basis: "nothing paid" });
 
-export function callHoldOf(tool: string, input: Record<string, unknown>, env: NodeJS.ProcessEnv, modelOfTier: (tier: string | undefined) => CapModel | undefined): CallHold {
+export function callHoldOf(tool: string, input: Record<string, unknown>, env: NodeJS.ProcessEnv, modelOfTier: (tier: string | undefined) => CapModel | undefined, operatorSystem?: string): CallHold {
   if (tool === "web_search" || tool === "web_fetch") {
     if (planeOf(env)[tool] !== "parallel") return NO_HOLD(tool);
     const fee = tool === "web_search" ? parallelSearchFee(searchArgs(input).n) : parallelExtractFee(1);
@@ -896,10 +906,14 @@ export function callHoldOf(tool: string, input: Record<string, unknown>, env: No
     const model = modelOfTier(typeof input.tier === "string" ? input.tier : undefined);
     if (!model?.price) return NO_HOLD(tool);
     const bytes = (text: unknown) => (typeof text === "string" ? Buffer.byteLength(text, "utf8") : 0);
-    const bound = bytes(input.prompt) + bytes(input.system) + LLM_FRAMING_BYTES;
-    const output = typeof input.maxTokens === "number" ? input.maxTokens : Math.max(LLM_DEFAULT_OUTPUT, model.outputCeiling ?? 0);
+    const bound = bytes(input.prompt) + bytes(llmSystemPrompt(operatorSystem, input.system)) + LLM_FRAMING_BYTES;
+    // Particle's raised window is for turns. A single llm call with no explicit
+    // limit holds and sends at most the tool's own maximum, even on a small run.
+    const ceiling = model.outputCeiling ?? 0;
+    const defaultMaxTokens = input.maxTokens === undefined && ceiling > LLM_MAX_TOKENS && raisedWindowModel(model.id)?.vendor === "particle" ? LLM_MAX_TOKENS : undefined;
+    const output = typeof input.maxTokens === "number" ? input.maxTokens : defaultMaxTokens ?? Math.max(LLM_DEFAULT_OUTPUT, ceiling);
     const usd = requestPrice(pricingOf(model.price), bound)(output);
-    return { usd, name: `the ${model.id} answer`, basis: `${model.id}'s worst price for ${bound} input and ${output} output tokens`, llm: { price: model.price } };
+    return { usd, name: `the ${model.id} answer`, basis: `${model.id}'s worst price for ${bound} input and ${output} output tokens`, llm: { price: model.price, ...(defaultMaxTokens === undefined ? {} : { defaultMaxTokens }) } };
   }
   return NO_HOLD(tool);
 }
@@ -1121,11 +1135,12 @@ const toolFailed = (output: unknown): boolean => output !== null && typeof outpu
 
 /** A call node with `via: "tool"` takes its effect from the node-tool table and uses the run's context. Paid model
  *  requests book under the run's cap. The loop reads the effect's CAP_HELD or TOOL_FAILED outcome. */
-function runEffectOf(claimed: Claimed, complete: ReturnType<typeof completer>, env: NodeJS.ProcessEnv, policy: CallPolicy, paidTools: () => RunTools | undefined, log: (line: NodeLine) => Promise<void>, tracing?: CallTracing): EffectRun extends never ? never : WorkflowHostDeps["runEffect"] {
+function runEffectOf(claimed: Claimed, complete: ReturnType<typeof completer>, env: NodeJS.ProcessEnv, policy: CallPolicy, paidTools: () => RunTools | undefined, log: (line: NodeLine) => Promise<void>, tracing: CallTracing): EffectRun extends never ? never : WorkflowHostDeps["runEffect"] {
   // An `llm` call gives its call's hold back as its own model request is judged (the cap holds that request itself).
   const completeHeld: typeof complete = async (args, signal) => {
+    const maxTokens = reservations.getStore()?.hold.llm?.defaultMaxTokens;
     await releaseCallHold();
-    return complete(args, signal);
+    return complete(maxTokens === undefined ? args : { ...args, maxTokens }, signal);
   };
   // A line the node log could not take (the claim lost meanwhile) costs the graph a line, never the call.
   const logged = (line: NodeLine) => log(line).catch(() => undefined);
@@ -1152,7 +1167,7 @@ function runEffectOf(claimed: Claimed, complete: ReturnType<typeof completer>, e
         if (permission === "deny") throw new Error(deniedText(node.tool!, undefined, denyFrom));
         if (quota) throw new Error(quotaNodeText(node.tool!, quota));
         if (permission === "ask") throw new Error(callNodeAskText(node.tool!));
-        const output = await effect(input, { signal, env, work: claimed.workRoot, workspace: claimed.work, complete: completeHeld, ...(ledger ? { ledger } : {}) });
+        const output = await effect(input, { signal, env, redact: tracing.redact, work: claimed.workRoot, workspace: claimed.work, complete: completeHeld, ...(ledger ? { ledger } : {}) });
         await logged({ t: "effect.end", ...at, status: "done", output, at: new Date().toISOString() });
         return output;
       } catch (error) {
@@ -1179,10 +1194,10 @@ function runEffectOf(claimed: Claimed, complete: ReturnType<typeof completer>, e
     };
     // Its execute_tool span, from its start to its end (loop-trace.ts tracedCall): named by its tool, its id its execution's
     // path, each cut by the runner's redactor; an error when it fails. Its input and output are on no span.
-    const on = tracing?.trace();
+    const on = tracing.trace();
     if (!on) return call();
     const callId = `${executionPath ?? node.label}${item ? `#${item.index}` : ""}`;
-    return tracedCall(on, { callId, shownId: written(callId, tracing!.redact), name: written(node.tool!, tracing!.redact) }, call, toolFailed, tracing!.claim);
+    return tracedCall(on, { callId, shownId: written(callId, tracing.redact), name: written(node.tool!, tracing.redact) }, call, toolFailed, tracing.claim);
   }) as never;
 }
 

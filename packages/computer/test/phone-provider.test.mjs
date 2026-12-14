@@ -627,6 +627,7 @@ test("the service's refusals are words with a code, and never the key", async ()
 		assert.equal(created.ok, false, start);
 		assert.equal(created.error.code, code, start);
 		assert.match(created.error.message, words);
+		assert.equal(created.error.sessionLimit, start === "limit" ? 1 : undefined);
 		noKey(created);
 	}
 	const fake = fakePhoneHarness();

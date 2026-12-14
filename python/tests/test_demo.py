@@ -40,14 +40,12 @@ class Demo(unittest.TestCase):
 
         # A capped run, waited for. Capped at $5: under three held requests' worth, the server's wrap-up note comes
         # before the first request, which this faux model would read as its person's message.
-        started = client.runs.start("notes", {"input": {"content": "Write notes.md with three facts about the Moon."}, "max_cost_usd": 5})
+        prompt = "Write notes.md with three facts about the Moon."
+        started = client.runs.start("notes", {"input": {"content": prompt}, "max_cost_usd": 5})
         self.assertEqual(started["agent_id"], "notes")
-        # The server's first run starts its first Docker computer (the agent writes a file), and on a fresh machine the
-        # server first builds that computer's image from its recipe (apt installs git, node, npm and rg): about 6 minutes
-        # cold on a loaded build box, under one on a CI runner. The server bounds that build at 10 minutes
-        # (IMAGE_TIMEOUT_MS), so the run gets that bound plus a minute for its own turn.
         done = client.runs.wait(started["run_id"], timeout=660)
         self.assertEqual((done["run_id"], done["status"], done["cost"].get("cap_usd")), (started["run_id"], "completed", 5))
+        self.assertEqual(client.runs.read_file(started["run_id"], "notes.md"), f"# {prompt}\n".encode())
         listed = client.runs.list(limit=10)
         self.assertTrue(any(run["run_id"] == started["run_id"] for run in listed["runs"]), "the run is listed")
         self.assertTrue(any(run["run_id"] == started["run_id"] for run in client.agents.runs("notes")["runs"]), "and in the agent's runs")
@@ -81,6 +79,8 @@ class Demo(unittest.TestCase):
 
         # Following a run live gives every row the timeline holds once it ended, each once.
         followed = client.runs.start("notes", {"input": {"content": "Write sun.md with three facts about the Sun."}, "max_cost_usd": 5})
+        for run in (started, asking, capped, followed):
+            self.assertEqual(run["place"], {"mode": "runner"})
         rows: dict[str, Any] = {}
         pages = []
         for page in client.runs.follow(followed["run_id"]):

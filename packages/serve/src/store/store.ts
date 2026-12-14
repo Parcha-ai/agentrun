@@ -14,6 +14,7 @@ import type { Storage, StorageWrite } from "@earendil-works/pi-durable";
 import type { Source } from "@parcha/agentrun-import";
 import type { JournalPage } from "./journal/storage.js";
 import type { MonidPinBody } from "./agent-body.js";
+import { decodeRunLife } from "./run-life.js";
 import { FINAL_RUN_STATES, type FinalRunState } from "./run-states.js";
 import type { LedgerRow, SpendRow } from "../learn/ledger.js";
 import type { PauseRequest } from "../run-pause-state.js";
@@ -314,7 +315,7 @@ export interface RunListing {
 }
 
 export function stoppedByPerson(run: Pick<RunRow, "state" | "outcome" | "importedFrom">, kind: string): boolean {
-  return run.state === "stopped" && run.outcome === "stopped" && kind === "agentic" && run.importedFrom === null;
+  return decodeRunLife(run, kind).tag === "idle";
 }
 
 /** The harness an imported run came from. */
@@ -1545,6 +1546,13 @@ export interface Runs {
    *  again never opens the run twice. Its
    *  `conversation` no longer reaching the run is ConversationMoved, nothing written (MessageFiring). */
   reopen(runId: string, command: { kind: string; body?: unknown }, options?: LaunchSealedWrite & { readonly endedAt?: number; readonly firing?: MessageFiring }): Promise<Command>;
+  /** A cancel of a run a person stopped that still stands (an agentic run, not imported, not purged, its row stopped with
+   *  outcome 'stopped': it reads input_required and idle, and a message continues it). Its row is already final, so no
+   *  cancel command can be written for it (RunFinal); instead its outcome becomes 'cancelled' (summary 'cancelled', as a
+   *  cancel that wins a stop's end writes it, run-patch.ts refuseLeftovers) and its end time this write's, and it reads
+   *  cancelled from then on and takes no message. Its cost and journal stay the stop's. True when this call ended it;
+   *  false for any other run, nothing written. */
+  cancelStopped(runId: string): Promise<boolean>;
   /** Wakes a parked run: its wake_at set to now on the deadlines' clock, so a runner claims it at its next poll (the
    *  claimable rule's wake branch) and its loop reads what it waits on again. True when the run was parked; a run in any
    *  other state (or none) is left as it is, false. Its claim, if one holds it while it parks, is let go as before: the
@@ -1798,6 +1806,8 @@ export type AgentComputerRecordChange =
   | { readonly kind: "replace"; readonly expected: string; readonly value: unknown }
   | { readonly kind: "remove"; readonly expected: string };
 
+export const OBSERVATION_MEASUREMENT_PREFIX = "observation.measurement.";
+
 export interface Settings {
   /** The value saved under `key`, or undefined when none is (a value saved as null reads as null, told apart from none). */
   get(key: string): Promise<unknown | undefined>;
@@ -1830,6 +1840,11 @@ export interface Settings {
    *  With source guards, lock their keys and this destination key in sorted order, compare the guards, then perform
    *  the same CAS. A changed/missing guard refuses the transaction; a stale destination still answers false. */
   replaceIf(key: string, was: unknown, value: unknown, claim?: Claim, guards?: readonly SettingsGuard[]): Promise<boolean>;
+  /** Compare and replace all rows in one transaction. An absent expected value means insert only.
+   * Each key occurs once. A concurrent change returns false with every row left as it was. */
+  replaceManyIf(changes: readonly { key: string; was: unknown; value: unknown }[]): Promise<boolean>;
+  /** Drop retained native polling receipts strictly before this UTC day. */
+  pruneObservationMeasurements(beforeDay: string): Promise<void>;
   /** The key's row goes only while it still holds `was`, in one statement: true when it went. */
   removeIf(key: string, was: unknown): Promise<boolean>;
   /** The key's row goes; a key with no row is left as it is. */

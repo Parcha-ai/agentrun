@@ -917,6 +917,80 @@ test("template apply --grant names each MCP tool to grant, added to a --body's g
   assert.match(help.out, /--grant-all/);
 });
 
+test("template apply that leaves the package's MCP tools ungranted ends with the line that grants them to the agent it made, on stderr; a parameter is named, never its value", async (t) => {
+  const { env } = scratch(t);
+  const template = "github:acme/agents/quick";
+  const warned = (agent) => ({ template, version: "1.0.0", agent_id: agent, warnings: [{ field: "grants", reason: "not_granted", message: "This apply grants none of the quick template's MCP tools: mcp:fal/run_model.", fix: "..." }] });
+  let answer = warned("ag_made_1");
+  const server = await listener(t, (request) => (request.url.endsWith("/apply") ? [201, "application/json", JSON.stringify(answer)] : [404, "application/json", "{}"]));
+  const extra = { AGENTRUN_API_KEY: "fake-test-key" };
+  const at = ["--base-url", server.base];
+
+  const made = await run(env, ["template", "apply", template, "--body", "{}", ...at], { extra });
+  assert.equal(made.code, 0, made.err);
+  assert.equal(JSON.parse(made.out).agent_id, "ag_made_1", "the answer is printed as it was");
+  assert.ok(made.err.includes(`agentrun template apply ${template} --agent-id ag_made_1 --grant-all`), made.err);
+  assert.doesNotMatch(made.out, /--grant-all/, "the line is on stderr, never in the answer");
+
+  // The line goes to the server this apply went to: the --base-url it was given is in it.
+  assert.ok(made.err.includes(`--base-url ${server.base}`), made.err);
+
+  // Given parameters and a server pick: the line says to send them again, by name; a value is never printed.
+  const given = await run(env, ["template", "apply", template, "--body", '{"parameters":{"api_token":"tok-not-shown-123"},"servers":{"fal":"fal-work"}}', ...at], { extra });
+  assert.equal(given.code, 0, given.err);
+  assert.ok(given.err.includes("--agent-id ag_made_1 --grant-all"), given.err);
+  assert.match(given.err, /parameters \(api_token\)/);
+  assert.match(given.err, /\bservers\b/);
+  assert.doesNotMatch(given.err, /tok-not-shown-123|fal-work/);
+
+  // Every tool granted (no not_granted warning), or a dry run's plan: no line.
+  answer = { template, version: "1.0.0", agent_id: "ag_made_2", warnings: [] };
+  const granted = await run(env, ["template", "apply", template, "--body", "{}", ...at], { extra });
+  assert.equal(granted.code, 0, granted.err);
+  assert.doesNotMatch(granted.err, /--grant-all/);
+  answer = { plan: { action: "create" }, warnings: [] };
+  const planned = await run(env, ["template", "apply", template, "--body", "{}", "--dry-run", ...at], { extra });
+  assert.equal(planned.code, 0, planned.err);
+  assert.doesNotMatch(planned.err, /--grant-all/);
+});
+
+test("template apply says on stderr when it would make, or made, another agent from a template that already made one here, and names the apply onto it", async (t) => {
+  const { env } = scratch(t);
+  const template = "quick-image";
+  let answer = { plan: { action: "create", agent_id: null, twins: ["ag_first", "ag_second"] }, warnings: [] };
+  const server = await listener(t, (request) => (request.url.endsWith("/apply") ? [200, "application/json", JSON.stringify(answer)] : [404, "application/json", "{}"]));
+  const extra = { AGENTRUN_API_KEY: "fake-test-key" };
+  const at = ["--base-url", server.base];
+
+  // A dry run whose plan makes a twin: the agents already made, and the apply that updates the first instead.
+  const planned = await run(env, ["template", "apply", template, "--dry-run", "--body", '{"parameters":{"api_token":"tok-not-shown-123"}}', ...at], { extra });
+  assert.equal(planned.code, 0, planned.err);
+  assert.deepEqual(JSON.parse(planned.out), answer, "the answer is printed as it was");
+  assert.match(planned.err, /would make another agent from the quick-image template/);
+  assert.ok(planned.err.includes("ag_first, ag_second"), planned.err);
+  assert.ok(planned.err.includes(`agentrun template apply quick-image --agent-id ag_first --grant-all --base-url ${server.base}`), planned.err);
+  assert.match(planned.err, /parameters \(api_token\)/);
+  assert.doesNotMatch(planned.err, /tok-not-shown-123/);
+  assert.doesNotMatch(planned.out, /--agent-id/, "the line is on stderr, never in the answer");
+
+  // An apply that made one anyway (its duplicate warning): which agent is the extra one, and how to archive it.
+  answer = { template, version: "1.0.0", agent_id: "ag_third", warnings: [{ field: "agent_id", reason: "duplicate", message: "The agent ag_first was made from the quick-image template with these parameters, and this apply made another. To change that one instead, apply with agent_id ag_first." }] };
+  const made = await run(env, ["template", "apply", template, "--body", "{}", ...at], { extra });
+  assert.equal(made.code, 0, made.err);
+  assert.match(made.err, /Agent ag_third is another agent from the quick-image template/);
+  assert.ok(made.err.includes(`agentrun agents archive ag_third --base-url ${server.base}`), made.err);
+
+  // No twin in the plan, or a revise: nothing said.
+  answer = { plan: { action: "create", agent_id: null, twins: [] }, warnings: [] };
+  const fresh = await run(env, ["template", "apply", template, "--dry-run", ...at], { extra });
+  assert.equal(fresh.code, 0, fresh.err);
+  assert.doesNotMatch(fresh.err, /another agent/);
+  answer = { plan: { action: "revise", agent_id: "ag_first", twins: [] }, warnings: [] };
+  const revise = await run(env, ["template", "apply", template, "--dry-run", "--agent-id", "ag_first", ...at], { extra });
+  assert.equal(revise.code, 0, revise.err);
+  assert.doesNotMatch(revise.err, /another agent/);
+});
+
 // `runs stop`: the server answers with the run as it reads when the stop is taken, and the runner applies it a few seconds
 // later, so a stopped turn's answer said `working`. The CLI reads the run until it settles (10 s at most) and prints that.
 const RUN = "01a25ada-d13c-7000-82d1-b1afb33ea354";

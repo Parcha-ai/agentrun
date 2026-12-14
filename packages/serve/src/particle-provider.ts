@@ -9,6 +9,10 @@ import { createProvider } from "@earendil-works/pi-ai/models";
  * never claim to be a provider-reported charge. */
 export const PARTICLE_1_PRICE = { input: 0.25, output: 1, cacheRead: 0.03, cacheWrite: 0 } as const;
 
+// https://docs.particle.ai/models-endpoint lists the whole window as the explicit output
+// ceiling. Pi subtracts the prompt and its safety margin before the spend check.
+const PARTICLE_WINDOW = 1_048_576;
+
 /** Direct Particle uses Chat Completions, not OpenRouter's reasoning envelope or text tools.
  * HTTP Responses is unsupported (https://docs.particle.ai/responses); Pi translates its session
  * requests through this provider. Limits are Particle's own model catalog, not OpenRouter's. */
@@ -20,8 +24,8 @@ const PARTICLE_1: Model<"openai-completions"> = {
   baseUrl: "https://api.particle.ai/v1",
   reasoning: true,
   input: ["text", "image"],
-  contextWindow: 1_048_576,
-  maxTokens: 131_072,
+  contextWindow: PARTICLE_WINDOW,
+  maxTokens: PARTICLE_WINDOW,
   cost: PARTICLE_1_PRICE,
   thinkingLevelMap: { off: "none", minimal: "low", low: "low", medium: "high", high: "high", xhigh: "high", max: "max" },
   compat: {

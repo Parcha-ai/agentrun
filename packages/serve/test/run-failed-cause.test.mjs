@@ -99,13 +99,26 @@ test("a run whose Claude Code turn refused its input as too long for its window:
   assert.deepEqual(error.details, { reason: "limit" }, JSON.stringify(error));
 });
 
-test("a run whose provider answered a failure's status: its error carries that status and its model as data, beside the words it is served in", { timeout: 90_000 }, async (t) => {
-  const lines = [];
-  const server = await serve(t, { harnessTable: fauxTable(FAUX_HARNESS), log: (line) => lines.push(line) });
-  const { error } = await failed(server, lines, "missing", "hi", { harness: "codex", instructions: "Fail with: unexpected status 404 Not Found: the model api error (500) is not deployed" });
-  assert.equal(error.code, "run_failed");
-  assert.deepEqual(error.details, { reason: "harness_error", model: MODEL, status: 404 }, JSON.stringify(error));
-});
+// A CLI harness's turn that ended on its model request's failed status, as each one words it: run_ended says
+// model_error, as pi's does, and its error carries the status and its model as data, its words as they came. The model
+// proxy's own words for a provider's refusal of the model (the kernel's modelRefusedWords) are one, on every CLI harness.
+for (const [harness, words, status] of [
+  ["codex", "unexpected status 404 Not Found: the model api error (500) is not deployed", 404],
+  ["claude-agent", "API Error: 404 There's an issue with the selected model (faux-1). It may not exist or you may not have access to it.", 404],
+  ["claude-agent", "the model provider does not serve faux-1 (HTTP 404): name a model it serves", 404],
+  ["codex", "the model provider does not serve faux-1 (HTTP 400): name a model it serves", 400],
+  ["opencode", "the model provider does not serve faux-1 (HTTP 404): name a model it serves", 404],
+]) {
+  test(`a ${harness} run whose model request failed with ${status} (${words.slice(0, 40)}…): run_ended says model_error, and its error carries the status and its model as data, beside its words`, { timeout: 90_000 }, async (t) => {
+    const lines = [];
+    const server = await serve(t, { harnessTable: fauxTable(FAUX_HARNESS), log: (line) => lines.push(line) });
+    const { line, error } = await failed(server, lines, "missing", "hi", { harness, instructions: `Fail with: ${words}` });
+    assert.equal(line.cause, "model_error", JSON.stringify(line));
+    assert.equal(error.code, "run_failed");
+    assert.ok(error.message.endsWith(words), JSON.stringify(error));
+    assert.deepEqual(error.details, { reason: "model_error", model: MODEL, status }, JSON.stringify(error));
+  });
+}
 
 test("a run whose own process exited before its loop ended: run_ended says child_exit, and its error the exit code", { timeout: 90_000 }, async (t) => {
   const lines = [];

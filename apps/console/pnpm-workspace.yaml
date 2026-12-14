@@ -6,3 +6,8 @@ nodeLinker: hoisted
 # it is named here.
 allowBuilds:
   esbuild: false
+
+# ws 8 before 8.23.0 (GHSA-37g9-w4hg-h9qr), which jsdom, storybook and @vitest/browser bring as dev tools; none of it
+# ships in the console's bundle.
+overrides:
+  ws@>=8.0.0 <8.23.0: ^8.23.1

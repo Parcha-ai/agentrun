@@ -90,6 +90,8 @@ export interface ProviderDescriptor<Module extends ProviderModule = ProviderModu
 	readonly settings?: readonly DescriptorSetting[];
 	/** The vendor bills by time; prices are the vendor's page, not ours. */
 	readonly metered: boolean;
+	/** Flat list price for the router, in USD per hour, independent of a benchmark or a run's metering. */
+	readonly usdPerHour?: number;
 	/**
 	 * Its create answers the size the vendor runs each computer at (CreatedComputer.resources: its CPUs and memory), on
 	 * every create, the vendor's figure over the spec's. A metered provider's time is priced by that size, so one
@@ -194,8 +196,9 @@ export interface ProviderDescriptor<Module extends ProviderModule = ProviderModu
 	 * most sets it. Where that box is not available, a server gives such an agent no other box in its place.
 	 */
 	readonly defaultBox?: true;
-	/** create() takes a ledger the server keeps for it, as `options[ledger.option]` (the phone harness's sessions). */
-	readonly ledger?: { readonly option: string };
+	/** create() takes a ledger the server keeps for it, as `options[ledger.option]`. A phone provider can name
+	 * the server setting for a one-session plan so the router checks this ledger before a start. */
+	readonly ledger?: { readonly option: string; readonly sessionLimitEnv?: string };
 	/**
 	 * create() takes the server's store of secrets the provider makes for itself (ProviderSecrets: Agent37's SSH key), as
 	 * `options[secrets.option]`: one per server store, sealed at rest, never shown. Without one, a provider keeps what it
@@ -256,6 +259,7 @@ export function descriptorProblems(value: unknown): string[] {
 	if (typeof d.label !== "string" || d.label.trim() === "") problems.push("label is not a name in words");
 	if (typeof d.metered !== "boolean") problems.push("metered is not true or false");
 	if (d.sized !== undefined && typeof d.sized !== "boolean") problems.push("sized is not true or false");
+	if (d.usdPerHour !== undefined && (typeof d.usdPerHour !== "number" || !Number.isFinite(d.usdPerHour) || d.usdPerHour < 0)) problems.push("usdPerHour is a list price in USD per hour: a finite number, 0 or more");
 	if (d.ports !== undefined && d.ports !== "provider_token") problems.push("ports is provider_token, how the vendor guards a port's URL, or absent for none");
 	problems.push(...providerSizesProblems(d.sizes));
 	if (d.unsized !== undefined && (typeof d.unsized !== "string" || d.unsized.trim() === "")) problems.push("unsized is why a computer of it can't be sized as asked, in words");

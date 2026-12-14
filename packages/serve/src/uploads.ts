@@ -719,12 +719,12 @@ export const messageBytes = (message: string): Buffer => Buffer.from(message.rep
  *  copyRunFiles copies them. Neither, and nothing is written. `rootMade` (RunWorkspace.rootMade): the claim's open just
  *  made the workspace's folder, so no message is there to look for, and inputs/ is made before the file (unless the
  *  copy made it), each put landing at once on an Archil that makes no parent for a put. */
-export async function placeRunInputs(data: string, runId: string, workspace: Workspace, ids: readonly string[], message: string, rootMade = false): Promise<void> {
-  if (ids.length) await copyRunFiles(data, runId, workspace, ids);
-  if (!message) return;
+export async function placeRunInputs(data: string, runId: string, workspace: Workspace, ids: readonly string[], message: string, rootMade = false): Promise<number> {
+  const copied = ids.length ? await copyRunFiles(data, runId, workspace, ids) : 0;
+  if (!message) return copied;
   if (!rootMade) {
     const there = await workspace.list(INPUTS_DIR).then((entries) => entries.some((entry) => entry.name === MESSAGE_FILE), () => false);
-    if (there) return;
+    if (there) return copied;
   }
   try {
     if (rootMade && !ids.length) await workspace.mkdir(INPUTS_DIR);
@@ -732,18 +732,22 @@ export async function placeRunInputs(data: string, runId: string, workspace: Wor
   } catch (error) {
     throw new Error(`The run's message could not be saved in its workspace as ${INPUTS_DIR}/${MESSAGE_FILE}: ${(error as Error).message}`, { cause: error });
   }
+  return copied;
 }
 
 /** At a run's claim: its uploaded files (`ids`, the launch's file_ids) copied into its work/inputs/ once, from its hold
  *  (Uploads.hold), and the hold let go. A resumed claim finds inputs/ there and copies nothing, so the copy's suffixes
- *  never duplicate a file across claims. A copy that fails throws in notCopied's words: the run ends failed, saying why. */
-export async function copyRunFiles(data: string, runId: string, workspace: Workspace, ids: readonly string[]): Promise<void> {
+ *  never duplicate a file across claims. A copy that fails throws in notCopied's words: the run ends failed, saying why.
+ *  How many files it copied: none on a claim that found inputs/ there. */
+export async function copyRunFiles(data: string, runId: string, workspace: Workspace, ids: readonly string[]): Promise<number> {
   const uploads = new Uploads(join(data, UPLOADS_DIR));
-  const copied = await workspace.list(INPUTS_DIR).then(() => true, () => false);
-  if (!copied) {
+  const there = await workspace.list(INPUTS_DIR).then(() => true, () => false);
+  let copied = 0;
+  if (!there) {
     try {
       const { files, bytesOf } = await uploads.heldFiles(runId, ids);
       await uploads.copyInto(workspace, files, bytesOf);
+      copied = files.length;
     } catch (error) {
       // The run ends failed on this: its hold goes with it.
       await uploads.release(runId).catch(() => undefined);
@@ -752,6 +756,7 @@ export async function copyRunFiles(data: string, runId: string, workspace: Works
     }
   }
   await uploads.release(runId);
+  return copied;
 }
 
 type Kind = Entry["kind"];

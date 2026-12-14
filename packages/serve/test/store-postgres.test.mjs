@@ -96,21 +96,54 @@ test("a server whose owner lock's connection is killed refuses every call until 
   await assert.rejects(openPostgresStore({ url: PG_URL, schema, ownerWaitMs: 0 }), StoreOwned, "and it is the schema's one server");
 });
 
-test("a server that takes its lost owner lock back on a schema a newer build migrated meanwhile gives it up for good: told (onOwnerLost), naming both versions, never serving the schema", ONLY, async (t) => {
+test("a server that takes its lost owner lock back on a schema a later build migrated meanwhile serves on; on one moved behind its build it gives it up for good: told (onOwnerLost), naming both versions", ONLY, async (t) => {
   const schema = await schemaFor(t);
   const lost = [];
   const server = await openPostgresStore({ url: PG_URL, schema, onOwnerLost: (error) => lost.push(error) });
   t.after(() => server.close());
+  await server.agents.put({ id: "agent-1", name: "Agent" });
   const known = migrationsIn().at(-1).version;
-  // A newer server took the schema while the lock was not held, migrated it and let it go: its version is past this build's.
+  // A later release's migrate applied one more migration while the lock was not held: this build runs on it, as at its open.
   await killOwner(schema);
   await sql(schema, "INSERT INTO schema_migrations (version, name, sha256, applied_at) VALUES ($1, 'newer', 'x', 0)", known + 1);
+  let served;
+  for (const deadline = Date.now() + 10_000; !served && Date.now() < deadline; ) {
+    served = await server.agents.get("agent-1").catch(() => undefined);
+    if (!served) await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  assert.equal(served?.name, "Agent", "it took the lock back and serves on the later schema");
+  assert.deepEqual(lost, []);
+  // A schema now behind this build (its ledger put back to an earlier version, as a restore would): given up for good.
+  await killOwner(schema);
+  await sql(schema, "DELETE FROM schema_migrations WHERE version >= $1", known);
   for (const deadline = Date.now() + 10_000; lost.length === 0 && Date.now() < deadline; ) await new Promise((resolve) => setTimeout(resolve, 100));
   assert.equal(lost.length, 1, "told once");
-  assert.match(lost[0].message, new RegExp(`the schema is at version ${known + 1} now, and this build knows ${known}`));
+  assert.match(lost[0].message, new RegExp(`the schema is at version ${known - 1} now, and this build knows ${known}`));
   await assert.rejects(server.agents.get("agent-1"), (error) => error === lost[0], "every call refused");
-  // The lock let go: a server of this build opening the schema now is refused by its version, never by the owner lock.
-  await assert.rejects(openPostgresStore({ url: PG_URL, schema, ownerWaitMs: 0 }), (error) => !(error instanceof StoreOwned), "not StoreOwned: the lock was given up");
+});
+
+test("a server that takes its lost owner lock back checks the schema as its open does: an applied file changed meanwhile, or a runner floor past its build, gives the lock up for good, in words", ONLY, async (t) => {
+  const known = migrationsIn().at(-1).version;
+  const file = (m) => `${String(m.version).padStart(4, "0")}_${m.name}.sql`;
+  const cases = [
+    ["an applied file's sha256 changed (a restore of another store's ledger)", (schema) => sql(schema, "UPDATE schema_migrations SET sha256 = $1 WHERE version = $2", "0".repeat(64), known),
+      new RegExp(`applied ${file(migrationsIn().at(-1))} \\(sha256 000000000000\\) where this build has`)],
+    ["a later release's migration raised the runner floor past this build", (schema) => sql(schema, "INSERT INTO schema_migrations (version, name, sha256, applied_at, runners_breaking) VALUES ($1, 'later_breaking', 'x', 0, true)", known + 1),
+      new RegExp(`the schema is at version ${known + 1} now, its runner floor ${known + 1} past this build's ${known}`)],
+  ];
+  for (const [what, change, words] of cases) {
+    const schema = await schemaFor(t);
+    const lost = [];
+    const server = await openPostgresStore({ url: PG_URL, schema, onOwnerLost: (error) => lost.push(error) });
+    t.after(() => server.close());
+    await server.agents.put({ id: "agent-1", name: "Agent" });
+    await killOwner(schema);
+    await change(schema);
+    for (const deadline = Date.now() + 10_000; lost.length === 0 && Date.now() < deadline; ) await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(lost.length, 1, `${what}: told once`);
+    assert.match(lost[0].message, words, what);
+    await assert.rejects(server.agents.get("agent-1"), (error) => error === lost[0], `${what}: every call refused`);
+  }
 });
 
 test("a store closed while its taken-back owner lock's schema check is in flight lets the lock go: the fresh owner connection is never installed, and another server takes the schema", ONLY, async (t) => {
@@ -784,7 +817,7 @@ test("servers of two schemas in one database hold their own owner locks", ONLY, 
   await one.close();
 });
 
-test("a runner refuses a schema not set up yet, and one a later build migrated past its runner floor (RunnerBelowFloor); a server refuses any later schema", ONLY, async (t) => {
+test("a runner refuses a schema not set up yet, and one a later build migrated past its runner floor (RunnerBelowFloor); a server opens a later schema below that floor and refuses one past it", ONLY, async (t) => {
   const schema = await schemaFor(t);
   await assert.rejects(openPostgresStore({ url: PG_URL, schema, role: "runner" }), (error) => error instanceof SchemaVersionUnknown && error.found === null && error.message.includes(`the Postgres schema ${schema}`));
   const server = await openPostgresStore({ url: PG_URL, schema });
@@ -798,11 +831,15 @@ test("a runner refuses a schema not set up yet, and one a later build migrated p
   const floor = Math.max(...migrationsIn().filter((m) => m.breaking || m.version <= LAST_UNMARKED).map((m) => m.version));
   assert.deepEqual(await runner.schemaState(), { version: known + 1, runnerFloor: floor, known });
   await runner.close();
-  await assert.rejects(openPostgresStore({ url: PG_URL, schema, role: "server" }), SchemaVersionUnknown, "the server does not open a later build's schema");
+  const said = [];
+  const later = await openPostgresStore({ url: PG_URL, schema, role: "server", warn: (words) => said.push(words) });
+  assert.deepEqual(await later.schemaState(), { version: known + 1, runnerFloor: floor, known }, "the server opens it, and leaves it as it was");
+  await later.close();
+  assert.ok(said.some((words) => words.includes(`a later release applied ${String(known + 1).padStart(4, "0")}_later.sql, which this build does not know`)), said.join(" | "));
   // Breaking (marked): the floor rises past this build, and its runner is refused, as a schema it does not know.
   await sql(schema, "INSERT INTO schema_migrations (version, name, sha256, applied_at, runners_breaking) VALUES ($1, 'later_breaking', 'y', 0, true)", known + 2);
   await assert.rejects(openPostgresStore({ url: PG_URL, schema, role: "runner" }), (error) => error instanceof RunnerBelowFloor && error instanceof SchemaVersionUnknown && error.found === known + 2 && error.known === known && error.floor === known + 2);
-  await assert.rejects(openPostgresStore({ url: PG_URL, schema, role: "server" }), SchemaVersionUnknown, "nor does the server");
+  await assert.rejects(openPostgresStore({ url: PG_URL, schema, role: "server" }), (error) => error instanceof SchemaVersionUnknown && error.found === known + 2 && /set up by a later release/.test(error.message), "nor does the server, past the floor");
 });
 
 test("a runner sets nothing up: its open of a schema not set up leaves no schema behind", ONLY, async (t) => {

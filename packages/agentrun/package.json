@@ -9,6 +9,7 @@
   },
   "files": [
     "bin",
+    "connector",
     "lib",
     "skills",
     "install.sh",

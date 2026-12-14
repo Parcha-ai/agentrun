@@ -9,7 +9,7 @@ export type { ChildCommand, ConfineChild } from "./host/machine.js";
 export { CODEX_VERSION, codexBinary, codexTarget } from "./binary.js";
 export { codexRunsCodeMode } from "./catalog.js";
 /** The shapes of a tool's schema Codex 0.164 drops or retypes (schema.ts): a host may refuse them sooner (an MCP grant, at its save). */
-export { codexSchemaProblems } from "./schema.js";
+export { codexSchemaProblems, codexToolSchemaProblems } from "./schema.js";
 /** Codex's state databases, made once by the host for its binary and copied into each session (state-seed.ts). */
 export { holdStateSeed, makeStateSeed, readStateSeed, seedBytesWhy, STATE_SEED_FILES } from "./state-seed.js";
 export type { HeldStateSeed } from "./state-seed.js";

@@ -14,7 +14,8 @@ import { claimSeam, heldServer, letGoSeen, mcpClient } from "./computers-held-fi
 import { scratch, withEnv } from "./support.mjs";
 
 const { computerTools } = await import("../dist/mcp-computers.js");
-const { MAX_SCRIPTS } = await import("../dist/mcp-code.js");
+const { codeTools, MAX_SCRIPTS } = await import("../dist/mcp-code.js");
+const { ownResult, READ, WRITE } = await import("../dist/mcp-tool.js");
 
 const tool = (name) => computerTools().find((one) => one.name === name);
 const CALLS = ["providers", "start", "call", "exec", "push", "volumes", "volume_delete", "port", "list", "release"];
@@ -25,6 +26,76 @@ const recording = (answer = () => answered({}), timing) => {
   return { sent, context: { call: async (request) => (sent.push(request), answer(request)), client: {}, origin: "http://serve.test", version: "0", requestId: "req_test", ...(timing ? { timing } : {}) } };
 };
 const textOf = (result) => result.content.filter((one) => one.type === "text").map((one) => one.text).join("\n");
+
+const NOTES = {
+  prefix: "notes_", binding: { name: "notes", owner: "the notes API", members: "calls" },
+  search: "notes_search", code: "notes_code", searchTitle: "Search notes", codeTitle: "Run a script over notes",
+  example: '`await notes.get({id: "a"})`', queryExample: '"save a note"',
+};
+const noteId = { type: "string" };
+const notes = [
+  {
+    name: "notes_get", title: "Read a note", description: "Read a note by id.", annotations: READ,
+    inputSchema: { type: "object", required: ["id"], properties: { id: noteId } },
+    run: async ({ id }) => id === "a" ? ownResult({ id, body: "first" }) : ownResult({ error: { message: "no such note" } }, true),
+  },
+  {
+    name: "notes_put", title: "Save a note", description: "Save the note's body.", annotations: WRITE,
+    inputSchema: { type: "object", required: ["id", "body"], properties: { id: noteId, body: { type: "string" } } },
+    run: async ({ id, body }) => ownResult({ saved: id, body }),
+  },
+];
+
+test("codeTools defaults to the computers API", () => {
+  assert.deepEqual(codeTools([tool("computers_list")]).map((one) => one.name), ["computers_search", "computers_code"]);
+});
+
+test("a second API has its own search, declarations and examples", async () => {
+  const [search, code] = codeTools(notes, NOTES);
+  assert.deepEqual([search.name, code.name], ["notes_search", "notes_code"]);
+  assert.deepEqual([search.title, code.title], [NOTES.searchTitle, NOTES.codeTitle]);
+  assert.ok(search.inputSchema.properties.query.description.includes(NOTES.queryExample));
+  assert.ok(code.description.includes(NOTES.example));
+  assert.doesNotMatch(search.description + code.description, /computer|billed|release/i);
+  const { context } = recording();
+  const all = textOf(await search.run({}, context));
+  assert.match(all, /^declare const notes: \{/m);
+  assert.match(all, /^\s*get\(args/m);
+  assert.match(all, /^\s*put\(args/m);
+  const save = textOf(await search.run({ query: "save" }, context));
+  assert.match(save, /^\s*put\(args/m);
+  assert.doesNotMatch(save, /^\s*get\(args/m);
+  const none = await search.run({ query: "zzqx" }, context);
+  assert.match(none.structuredContent.error.message, /the notes API.*get, put.*notes_search/);
+});
+
+test("notes_code answers the calls' values, together too, and a refusal throws its words", async () => {
+  const [, notesScript] = codeTools(notes, NOTES);
+  const { context } = recording();
+  const run = async (script, language) => {
+    const result = await notesScript.run({ code: script, language }, context);
+    assert.equal(result.isError, undefined, textOf(result));
+    assert.doesNotMatch(textOf(result), /Still held/);
+    return textOf(result);
+  };
+  const first = { id: "a", body: "first" };
+  assert.deepEqual(JSON.parse(await run('return await notes.get({id: "a"});')), first);
+  assert.deepEqual(JSON.parse(await run('return await Promise.all([notes.get({id: "a"}), notes.put({id: "b", body: "second"})]);')), [first, { saved: "b", body: "second" }]);
+  assert.match(await run('try { await notes.get({id: "b"}); } catch (error) { return "threw: " + error.message; }'), /^threw: .*no such note/);
+  assert.equal(await run('note = await notes.get(id="a")\nnote["body"]', "python"), "first");
+});
+
+test("another API's start holds no computer and its call leaves an image's name alone", async () => {
+  const [, notesScript] = codeTools([
+    { ...notes[0], name: "notes_start", run: async ({ id }) => ownResult({ id }) },
+    {
+      ...notes[0], name: "notes_call", inputSchema: { type: "object", properties: { method: { type: "string" } } },
+      run: async () => ({ structuredContent: { value: { data: "cover" } }, content: [{ type: "image", mimeType: "image/png", data: "YQ==" }] }),
+    },
+  ], NOTES);
+  const result = await notesScript.run({ code: 'await notes.start({id: "a"}); return (await notes.call({method: "screen.shot"})).value.data;' }, recording().context);
+  assert.equal(textOf(result), "cover");
+});
 
 test("computers_search answers the computers API as TypeScript, rendered from the tools: without a query every call, with one the calls that match it, each with its tool's docs", async () => {
   const search = tool("computers_search");
@@ -42,7 +113,7 @@ test("computers_search answers the computers API as TypeScript, rendered from th
   for (const name of ["computers_providers", "computers_call", "computers_exec", "computers_release"]) assert.ok(tool(name).description.length < 400 && tool(name).docs.length > tool(name).description.length, name);
   // The release's processes (how each computers_exec command ended) is in its short listing, and its docs say the rest.
   assert.match(tool("computers_release").description, /processes.*ended_by/);
-  assert.match(tool("computers_release").docs, /\{task_id, process_id, exit_code, signal, ended_by: "itself" or "release"\}/);
+  assert.match(tool("computers_release").docs, /\{task_id, process_id, argv, started_at, exit_code, signal, ended_by: "itself" or "release"\}/);
 
   const background = textOf(await search.run({ query: "run a long command in the background" }, recording().context));
   assert.match(background, /^\s*exec\(args/m, background);

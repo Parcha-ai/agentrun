@@ -1,5 +1,3 @@
-import type { StopReason } from "./loop-contract.js";
-
 export type TaskAction = "pause" | "cancel";
 export type TaskAttempt = "absent" | "answered" | "failed";
 export type TaskHandover = "asking" | TaskAttempt;
@@ -7,14 +5,12 @@ export type TaskFailureStage = "pause_handover" | "stop_handover" | "settle" | "
 
 /** One claim's workflow-task state. Resources stay outside it; every semantic move goes through moveWorkflowTask. */
 export type WorkflowTaskState = Readonly<{
-  stop?: StopReason;
   pause: "clear" | "requested" | "taken";
   handovers: Readonly<Partial<Record<TaskAction, TaskHandover>>>;
   failures: readonly TaskFailureStage[];
 }>;
 
 export type WorkflowTaskEvent =
-  | { type: "stop"; reason: StopReason }
   | { type: "pause_requested" }
   | { type: "handover"; action: TaskAction }
   | { type: "attempt"; action: TaskAction; result: TaskAttempt }
@@ -23,10 +19,9 @@ export type WorkflowTaskEvent =
 
 export const workflowTaskState = (): WorkflowTaskState => ({ pause: "clear", handovers: {}, failures: [] });
 
-/** The workflow loop's only semantic writer. Repeated requests are idempotent; concurrent handovers stay distinct. */
+/** Track pause requests, task handovers and failures. LoopStop keeps the claim's first stop reason. */
 export function moveWorkflowTask(state: WorkflowTaskState, event: WorkflowTaskEvent): WorkflowTaskState {
   switch (event.type) {
-    case "stop": return state.stop ? state : { ...state, stop: event.reason };
     case "pause_requested": return state.pause === "clear" ? { ...state, pause: "requested" } : state;
     case "handover": {
       if (state.handovers[event.action] !== undefined) return state;

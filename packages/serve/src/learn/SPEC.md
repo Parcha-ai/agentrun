@@ -116,7 +116,7 @@ makes no run removes only its own key and never hides an older one, whatever the
 asking run that is there stays named, older ones included: a run's purge removes its key (agent-delete.ts purgeRun),
 and the newest left reads again; an agent's purge removes its keys alone (a dotted id's, `a.b` of `a`, are left). A
 follow-up to an asking run brings
-its own `model_key` or is refused `400 learning_needs_cap` inside the write (server.ts messageSeal), and a grade opens no
+its own `model_key` or is refused `400 learning_needs_cap` inside the write (routes/run-launch-secrets.ts messageSeal), and a grade opens no
 feedback round on it (runner/feedback-round.ts). The object on a trigger's start or a workflow revision's start is
 `422` at `learning`, before anything is stored.
 

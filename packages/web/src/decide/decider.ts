@@ -105,8 +105,7 @@ const injectionQuestion: NoulQuestion = {
   criteria: { true: "the text addresses an AI reader with instructions", false: "the text is ordinary content for human visitors" },
 };
 
-/** The page guard's one request for a page: its URL, status and first GUARD_CHARS characters, and the same two
- *  questions for every page. */
+/** Each guard request carries the URL, status and up to GUARD_CHARS characters of one window. */
 export function pageGuardRequest(url: string, status: number, text: string): DecisionAsk {
   return { label: "web_fetch page guard", kind: "judge", state: { page: { url, status_code: status, text: text.slice(0, GUARD_CHARS) } }, questions: { wall: wallQuestion, injection: injectionQuestion } };
 }

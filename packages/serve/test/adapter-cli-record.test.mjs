@@ -8,7 +8,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { observed, queue, recorder, release, STEADY_LEASE, stores, until } from "./runner-support.mjs";
+import { observed, queue, recorder, release, STEADY_LEASE, stores, until, within } from "./runner-support.mjs";
 
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
@@ -560,7 +560,16 @@ test("an output retry written on the record but never sent is sent by the next c
   ], "written once, answered once");
 });
 
-test("a continue written on the record but never sent is sent by the next claim, once, and the run ends on its answer", async (t) => {
+for (const attempt of [0, 1, 2]) {
+  const kind = attempt ? `output continuation ${attempt}` : "silent-turn nudge";
+  test(`a claim recovers an unsent ${kind} once with the original id`, (t) => lostContinuation(t, attempt));
+}
+
+async function lostContinuation(t, attempt) {
+  const { OUTPUT_CONTINUE_WORDS } = await import("../dist/runner/output-continuation.js");
+  const words = attempt ? OUTPUT_CONTINUE_WORDS : CONTINUE_WORDS;
+  const count = attempt || 1;
+  const ids = [];
   const opened = await stores({ runners: 2 });
   await queue(opened.server, "run-1");
   const sent = [];
@@ -574,14 +583,18 @@ test("a continue written on the record but never sent is sent by the next claim,
       let turn;
       return {
         get state() { return state; },
-        async send(text) {
-          if (text === CONTINUE_WORDS && lost++ === 0) return new Promise(() => {});
+        async send(text, options) {
+          if (sent.length === count && lost === 0) {
+            lost++;
+            return new Promise(() => {});
+          }
+          if (options?.id) ids.push(options.id);
           sent.push(text);
           await io.writer.append([{ kind: "stand-in.sent", data: null }]);
           state = "idle";
           turn = (async () => {
-            if (text === CONTINUE_WORDS) io.onEvent({ type: "text", delta: "Went on." });
-            io.onEvent({ type: "turn_end", status: "completed" });
+            if (sent.length > count) io.onEvent({ type: "text", delta: "Went on." });
+            io.onEvent({ type: "turn_end", status: "completed", ...(attempt && sent.length <= count ? { stopReason: "length" } : {}) });
             return { status: "completed" };
           })();
         },
@@ -609,7 +622,7 @@ test("a continue written on the record but never sent is sent by the next claim,
   const journalOf = async (row) => journalRecords(opened.server.journal({ runId: "run-1", runner: "reader", epoch: row.epoch, until: 0, from: row.state }), BACKGROUND_CONTEXT);
   await until(async () => {
     const now = await opened.server.runs.get("run-1");
-    return lost === 1 && messagesOf(await journalOf(now)).length === 2;
+    return lost === 1 && messagesOf(await journalOf(now)).length === count + 1;
   }, "the continue on the record, its send never done", 10_000);
   first.kill();
   // The killed claim's lease runs out for the next runner at once.
@@ -625,15 +638,16 @@ test("a continue written on the record but never sent is sent by the next claim,
     return ["ended", "failed"].includes(now.state) && now.runner === null && now;
   }, "the run ended and released", 10_000);
   assert.equal(row.state, "ended", JSON.stringify(row));
-  assert.deepEqual(sent, ["Say hello.", CONTINUE_WORDS], "the continue reached the session once, after the claim that lost it");
+  if (attempt) assert.deepEqual(ids, Array.from({ length: count }, (_, i) => `agentrun:output-continue:${i + 1}`));
+  assert.deepEqual(sent, ["Say hello.", ...Array(count).fill(words)], "the continue reached the session once, after the claim that lost it");
   assert.deepEqual(messagesOf(await journalOf(row)).map((message) => [message.role, message.text]), [
     ["person", "Say hello."],
-    ["person", CONTINUE_WORDS],
+    ...Array(count).fill(["person", words]),
     ["model", "Went on."],
   ], "written once, answered once");
-});
+}
 
-test("a CLI turn its output limit cut with no text (turn_end stopReason length) is no natural stop: it is never asked to go on, and the run ends as before", async (t) => {
+test("a CLI turn its output limit cut with no text (turn_end stopReason length) is no natural stop and no answer: the run fails at that limit after two continuations", async (t) => {
   const opened = await stores({ runners: 1 });
   await queue(opened.server, "run-1");
   const sent = [];
@@ -681,15 +695,72 @@ test("a CLI turn its output limit cut with no text (turn_end stopReason length) 
     const now = await opened.server.runs.get("run-1");
     return ["ended", "failed"].includes(now.state) && now.runner === null && now;
   }, "the run ended and released", 10_000);
-  assert.deepEqual(sent, ["Say hello."], "never asked to go on");
-  assert.equal(row.state, "ended", JSON.stringify(row));
+  assert.equal(sent.length, 3, "two continuations and no empty-turn retry");
+  assert.equal(row.state, "failed", JSON.stringify(row));
+  assert.equal(row.summary, "the model stopped at its output limit (1024 tokens) before finishing its answer", JSON.stringify(row));
   const { entries } = await journalRecords(opened.server.journal({ runId: "run-1", runner: "reader", epoch: row.epoch, until: 0, from: row.state }), BACKGROUND_CONTEXT);
   assert.equal(entries.findLast((entry) => entry.kind === KINDS.turnEnd)?.data?.cut, "length", "the turn's end keeps the cut");
   const { view } = await runViewOverStore(opened.server, "run-1", { origin: "", serverSecrets: () => [], sealKey: undefined });
-  // As a reader sees it: completed with no answer, as such a run read before a turn could be asked to go on.
-  assert.deepEqual({ status: view.status, output: view.result?.output, final_answer: view.result?.final_answer, error: view.error, stopped_for: view.stopped_for }, { status: "completed", output: null, final_answer: null, error: null, stopped_for: null });
-  // No cut answer to name: the cut is the turn's, and the turn said nothing (result.cut is an answer's, cutOf).
-  assert.equal("cut" in (view.result ?? {}), false, `no result.cut: ${JSON.stringify(view.result)}`);
+  // As a reader sees it: failed at the model's own output limit, never completed with nothing to serve.
+  assert.deepEqual({ status: view.status, final_answer: view.result?.final_answer ?? null, code: view.error?.code, reason: view.error?.details?.reason, stopped_for: view.stopped_for }, { status: "failed", final_answer: null, code: "run_failed", reason: "output_limit", stopped_for: null }, JSON.stringify(view.error));
+});
+
+test("a CLI turn its cap's output limit cut with no text (turn_end capCut) fails at the cap, never blamed on the model's own limit", async (t) => {
+  const opened = await stores({ runners: 1 });
+  await queue(opened.server, "run-1");
+  const sent = [];
+  const adapter = {
+    id: "stand-in-cli",
+    capabilities: () => ({}),
+    check: () => [],
+    async open(_spec, io) {
+      let state = "new";
+      let turn;
+      return {
+        get state() { return state; },
+        async send(text) {
+          sent.push(text);
+          state = "idle";
+          // The run's cap left the model too little output: it spent it on reasoning and was cut there, with no text.
+          turn = (async () => {
+            io.onEvent({ type: "turn_end", status: "completed", stopReason: "length", outputTokens: 1024, capCut: { capUsd: 0.5, raiseToUsd: 0.75 } });
+            return { status: "completed" };
+          })();
+        },
+        async recover() {},
+        async settleOpenTurn() { state = "idle"; },
+        turnEnd: () => turn,
+        async interrupt() {},
+        async close() {},
+      };
+    },
+  };
+  const createLoop = createAdapterLoop(() => ({
+    adapter,
+    session: { key: "root", label: "root", system: [], tools: [], context: "fresh" },
+    input: "Say hello.",
+    runCap: { capUsd: () => undefined, modelOf: () => undefined },
+    record: "loop",
+    hooks: quiet,
+    gate: () => "allow",
+  }));
+  const runner = startRunner({ store: observed(opened.runners[0], recorder()), createLoop, name: "runner-a", ...STEADY });
+  t.after(async () => {
+    await runner.close();
+    await release(opened);
+  });
+  const row = await until(async () => {
+    const now = await opened.server.runs.get("run-1");
+    return ["ended", "failed"].includes(now.state) && now.runner === null && now;
+  }, "the run ended and released", 10_000);
+  assert.deepEqual(sent, ["Say hello."], "never asked to go on");
+  assert.equal(row.state, "failed", JSON.stringify(row));
+  assert.equal(row.summary, "the run's $0.50 cap stopped the model at 1024 tokens before it finished its answer: raise the cap to at least $0.75 to let it finish", JSON.stringify(row));
+  const { entries } = await journalRecords(opened.server.journal({ runId: "run-1", runner: "reader", epoch: row.epoch, until: 0, from: row.state }), BACKGROUND_CONTEXT);
+  assert.deepEqual(entries.findLast((entry) => entry.kind === KINDS.turnEnd)?.data?.capCut, { capUsd: 0.5, raiseToUsd: 0.75 }, "the turn's end keeps the cap's cut");
+  const { view } = await runViewOverStore(opened.server, "run-1", { origin: "", serverSecrets: () => [], sealKey: undefined });
+  // As a reader sees it: failed at the cap (cap_cut), which a larger cap lets finish, never the model's own limit.
+  assert.deepEqual({ status: view.status, final_answer: view.result?.final_answer ?? null, code: view.error?.code, reason: view.error?.details?.reason, stopped_for: view.stopped_for }, { status: "failed", final_answer: null, code: "run_failed", reason: "cap_cut", stopped_for: null }, JSON.stringify(view.error));
 });
 
 test("a continue whose turn ended with no answer, its runner lost before the run's end, is never sent again: the next claim fails the run with no answer", async (t) => {
@@ -760,15 +831,25 @@ test("a continue whose turn ended with no answer, its runner lost before the run
   const lost = await opened.server.runs.get("run-1");
   assert.equal(lost.state, "running", `the first runner died before the run's end: ${JSON.stringify(lost)}`);
   opened.clock.skewMs += STEADY.leaseMs * 2;
-  const next = startRunner({ store: observed(opened.runners[1], recorder()), createLoop, name: "runner-b", ...STEADY });
+  // A poll can return the old holder's row after the next runner has already finished.
+  // Wait for the release of the claim runner-b took, then read the durable result once.
+  const takeover = recorder();
+  const released = Promise.withResolvers();
+  const onEvent = (event) => {
+    const [claim] = takeover.claims;
+    if (event.type === "released" && claim?.runId === "run-1" && event.runId === claim.runId && event.epoch === claim.epoch) {
+      released.resolve();
+    }
+  };
+  const next = startRunner({ store: observed(opened.runners[1], takeover), createLoop, name: "runner-b", onEvent, ...STEADY });
   t.after(async () => {
     await next.close();
     await release(opened);
   });
-  const row = await until(async () => {
-    const now = await opened.server.runs.get("run-1");
-    return ["ended", "failed"].includes(now.state) && now.runner === null && now;
-  }, "the run ended and released", 10_000);
+  await within(released.promise, "runner-b released its claim on run-1", 10_000);
+  const row = await opened.server.runs.get("run-1");
+  assert.deepEqual([...died.claims, ...takeover.claims].map((claim) => claim.runner), ["runner-a", "runner-b"]);
+  assert.equal(row.runner, null);
   assert.equal(row.state, "failed", JSON.stringify(row));
   assert.deepEqual(sent, ["Say hello.", CONTINUE_WORDS], "the continue reached the session once: the next claim never sent it again");
   const end = (await journalOf(row)).entries.findLast((entry) => entry.kind === KINDS.end);

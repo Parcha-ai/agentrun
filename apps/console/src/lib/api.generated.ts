@@ -151,6 +151,10 @@ export interface components {
     features: components["Features"];
     regions: components["Region"][];
     limits: components["Limits"];
+    page_guard: {
+      mode: "off" | "warn" | "shadow" | "gate";
+      route: "direct" | "unavailable";
+    };
     hosted?: boolean;
     deployments?: boolean;
     sign_in?: {
@@ -727,6 +731,8 @@ export interface components {
     tool_quotas?: boolean;
     run_tool_denies?: boolean;
     tool_quota_check?: boolean;
+    operator_system?: boolean;
+    media_program?: boolean;
     caller_run_id?: boolean;
     run_learning?: boolean;
     browser_live?: {
@@ -755,11 +761,13 @@ export interface components {
       composio_key_envs?: string[];
       composio_max_tools?: number;
       composio_per_run: boolean;
+      server_grant?: boolean;
+      server_grant_leaves_out_retyped?: boolean;
     };
     tool_permissions?: boolean;
     webhooks?: {
       routes: boolean;
-      events: ("run.needs_input" | "run.ended" | "trigger.failed")[];
+      events: ("run.needs_input" | "run.ended" | "trigger.failed" | "computer.released" | "computer.process_exited")[];
       signing: "standard-webhooks/v1";
       at_rest: "sealed";
       env?: boolean;
@@ -1400,6 +1408,12 @@ export interface components {
     effort?: components["Effort"];
     max_cost_usd?: number;
     quote_id?: string;
+    operator_system?: string;
+    media_program?: {
+      version: 1;
+      language: "javascript" | "python";
+      code: string;
+    };
     revision?: string;
     limits?: {
       time_usd: number;
@@ -1473,6 +1487,12 @@ export interface components {
     effort?: components["Effort"];
     max_cost_usd?: number;
     quote_id?: string;
+    operator_system?: string;
+    media_program?: {
+      version: 1;
+      language: "javascript" | "python";
+      code: string;
+    };
     limits?: {
       time_usd: number;
       other_usd: number;
@@ -1519,13 +1539,14 @@ export interface components {
     retryable: boolean;
     next_action?: components["NextAction"];
     details?: {
-      reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "unreached" | "start_refused" | "output_limit" | "cap_cut" | "workflow_failed" | "model_error" | "harness_error" | "harness_install" | "harness_signin" | "child_exit" | "refused" | "setup" | "protocol" | "platform" | "limit" | "no_answer" | "internal";
+      reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "unreached" | "rate_limited" | "start_refused" | "output_limit" | "cap_cut" | "workflow_failed" | "model_error" | "harness_error" | "harness_install" | "harness_signin" | "child_exit" | "refused" | "setup" | "protocol" | "platform" | "limit" | "no_answer" | "internal";
       model?: string;
+      provider?: string;
       status?: number;
     };
     limit?: "usd" | "requests";
   };
-  RunErrorCode: "run_failed" | "moderated" | "agent_not_runnable" | "needs_connection" | "needs_reconnect" | "connection_revoked" | "output_invalid" | "spend_cap_reached" | "wall_clock_timeout" | "input_expired" | "internal" | "computer_unavailable" | "runner_refused" | "harness_not_allowed" | "code_nodes_off" | "code_node_failed";
+  RunErrorCode: "run_failed" | "moderated" | "agent_not_runnable" | "needs_connection" | "needs_reconnect" | "connection_revoked" | "output_invalid" | "spend_cap_reached" | "wall_clock_timeout" | "input_expired" | "internal" | "computer_unavailable" | "runner_refused" | "harness_not_allowed" | "code_nodes_off" | "code_node_failed" | "media_failed";
   RunFile: {
     path: string;
     size_bytes: number;
@@ -3522,7 +3543,7 @@ export interface operations {
       provider: string | null;
       kind: string | null;
       state: "starting" | "waiting" | "ended" | null;
-      ended_by: "release" | "cancel" | "cap" | "idle" | "lost" | null;
+      ended_by: "release" | "cancel" | "expired" | "idle" | "lost" | null;
       until: string | null;
       image: {
         ref: string;
@@ -3544,6 +3565,7 @@ export interface operations {
       limits: {
         max_seconds: number;
       } | null;
+      expires_at: string | null;
       age_s: number | null;
       gpu_seconds: number;
       run_status: components["RunStatus"];
@@ -3557,6 +3579,8 @@ export interface operations {
       }[];
       processes?: {
         process_id: string;
+        argv: string[];
+        started_at: number;
         exit_code: number | null;
         signal: string | null;
         ended_by: "itself" | "release" | "cap" | "idle" | null;
@@ -3574,6 +3598,7 @@ export interface operations {
       limits: {
         max_seconds: number;
       } | null;
+      expires_at: string | null;
       age_s: number | null;
       gpu_seconds: number;
       tried: {
@@ -3977,7 +4002,7 @@ export interface operations {
         connector_id: string;
         source_id: string;
         external_session_id: string;
-        harness: "claude" | "codex";
+        harness: "claude" | "codex" | "pi" | "opencode" | "goose" | "cursor" | "antigravity" | "copilot";
         activity: "unknown" | "working" | "idle" | "waiting_input" | "finished" | "failed" | "stopped";
         reported_activity: "unknown" | "working" | "idle" | "waiting_input" | "finished" | "failed" | "stopped";
         connection_state: "online" | "offline" | "disconnected";
@@ -3998,6 +4023,7 @@ export interface operations {
           total_tokens: number;
           cache_hit_rate: number | null;
           overflow: boolean;
+          cost_usd?: number;
           status: "reported" | "unavailable";
         };
         observation_only: true;
@@ -4017,6 +4043,7 @@ export interface operations {
         total_tokens: number | null;
         cache_hit_rate: number | null;
         overflow: boolean;
+        cost_usd?: number;
         status: "partial" | "unavailable";
         models: {
           input_tokens: number | null;
@@ -4026,6 +4053,7 @@ export interface operations {
           total_tokens: number | null;
           cache_hit_rate: number | null;
           overflow: boolean;
+          cost_usd?: number;
           model: string;
         }[];
         daily: {
@@ -6013,8 +6041,12 @@ export interface operations {
         provider: string | null;
         kind: string | null;
         state: "starting" | "waiting" | "ended";
-        ended_by: "release" | "cancel" | "cap" | "idle" | "lost" | null;
+        ended_by: "release" | "cancel" | "expired" | "idle" | "lost" | null;
         until: string | null;
+        image: {
+          ref: string;
+          id: string | null;
+        } | null;
         size: {
           via: "range" | "type" | "configuration" | "default";
           name?: string;
@@ -6026,6 +6058,7 @@ export interface operations {
         limits: {
           max_seconds: number;
         } | null;
+        expires_at: string | null;
         age_s: number | null;
         gpu_seconds: number;
       }[];
@@ -7071,7 +7104,7 @@ export interface operations {
     answer: {
       attempts: {
         webhook_id: string;
-        type: "run.needs_input" | "run.ended" | "trigger.failed" | "webhook.test";
+        type: "run.needs_input" | "run.ended" | "trigger.failed" | "computer.released" | "computer.process_exited" | "webhook.test";
         at: string;
         status_code: number | null;
         latency_ms: number;
@@ -7723,7 +7756,7 @@ export interface operations {
     body: never;
     answer: {
       webhook_id: string;
-      type: "run.needs_input" | "run.ended" | "trigger.failed" | "webhook.test";
+      type: "run.needs_input" | "run.ended" | "trigger.failed" | "computer.released" | "computer.process_exited" | "webhook.test";
       at: string;
       status_code: number | null;
       latency_ms: number;
@@ -7830,6 +7863,8 @@ export interface operations {
       run_status: components["RunStatus"];
       processes: {
         process_id: string;
+        argv: string[];
+        started_at: number;
         exit_code: number | null;
         signal: string | null;
         ended_by: "itself" | "release" | "cap" | "idle" | null;
@@ -8784,6 +8819,7 @@ export interface operations {
       limits: {
         max_seconds: number;
       } | null;
+      expires_at: string | null;
       age_s: number | null;
       gpu_seconds: number;
       why: {
@@ -8873,6 +8909,7 @@ export interface operations {
       limits: {
         max_seconds: number;
       } | null;
+      expires_at: string | null;
       age_s: number | null;
       gpu_seconds: number;
       tried: {
@@ -9074,7 +9111,7 @@ export interface operations {
     body: never;
     answer: {
       webhook_id: string;
-      type: "run.needs_input" | "run.ended" | "trigger.failed" | "webhook.test";
+      type: "run.needs_input" | "run.ended" | "trigger.failed" | "computer.released" | "computer.process_exited" | "webhook.test";
       at: string;
       status_code: number | null;
       latency_ms: number;

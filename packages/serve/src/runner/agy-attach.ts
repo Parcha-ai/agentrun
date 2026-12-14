@@ -24,9 +24,11 @@
 // model and booked on the run. agy holds the proxy's key, never a provider's. Every other request it would make (updates, telemetry) is pointed at a closed port. Its `!` lines run in
 // $SHELL: the pane's sandbox shell (pane-sh.ts), so they run in the sandbox, never here.
 //
-// It never runs in the pane's jail (AGY_UNJAILED): its terminal UI starts only with its language server, which listens on
-// a loopback port, and the jail takes no listening socket. It runs as the runner's user then, its environment the names
-// set here alone (pty-pane.ts), with none of the runner's.
+// It never runs in the pane's jail at a tier (AGY_UNJAILED): its terminal UI starts only with its language server, which
+// listens on a loopback port, and the jail at a tier takes no listening socket. It runs as the runner's user then, its
+// environment the names set here alone (pty-pane.ts), with none of the runner's, and its network held by the network-only
+// jail where the host gives that: TCP to its own ports on loopback alone, its language server's two listening sockets
+// the jail's own, which nothing can connect to (AGY_LISTENS). Where the host can't, its network is open, saying why.
 //
 // Its working directory on the runner is a folder of the run's own (`cwd`, the same at every claim of the run: agy keys
 // its last conversation by it), private to this user (0700). The agent file there and the MCP config in agy's home are
@@ -98,23 +100,26 @@ export type AgyAttach = PtyPane;
 const AGY_SYSTEM_READ = ["/usr/bin", "/usr/lib", "/usr/lib64"] as const;
 
 /** Why agy never runs in the pane's jail: it starts no terminal UI without its language server, which it starts by
- *  resolving localhost and listening on a loopback port, and the jail takes no listening socket (pane.go). It runs
+ *  resolving localhost and listening on a loopback port, and the jail at a tier takes no listening socket (pane.go). It runs
  *  without the jail then, saying so (pty-pane.ts ptyIsolation), with the same scrubbed environment. */
-export const AGY_UNJAILED = "agy's language server listens on loopback, and the pane jail takes no listening socket";
+export const AGY_UNJAILED = "agy's language server listens on loopback, and the pane jail at a tier takes no listening socket";
 
-/** Why agy's network stays open: the network-only jail takes no listening socket either. */
-export const AGY_NETWORK_OPEN = "it listens, and the network-only jail takes no listening socket either";
+/** How many listening sockets agy makes at its start: its language server binds 127.0.0.1 port 0 twice and reads each
+ *  port back (the pinned 1.5.14). Under the network-only jail they are the jail's (`--listen`), which nothing can connect
+ *  to: nothing does in a pane's session, agy included. */
+export const AGY_LISTENS = 2;
 
 /** What the pane's jail would let agy reach (its install, the system's programs and libraries, node, the sandbox
  *  shell's program (claudeBinOf) and its script's folder; its home and its working directory to write; the pane's MCP
- *  server's port), and why it runs without it (AGY_UNJAILED). Its version answers with no /proc, so it never asks for it. */
+ *  server's port), why it runs without it at a tier (AGY_UNJAILED), and the listening sockets the network-only jail
+ *  makes for it (AGY_LISTENS). Its version answers with no /proc, so it never asks for it. */
 export function agyJailed(opts: Pick<AgyAttachOptions, "binary" | "home" | "cwd" | "dir" | "path" | "mcp">): PtyPaneJailed {
   return {
     probe: opts.binary,
     path: opts.path ?? "/usr/bin:/bin",
     read: [installOf(opts.binary), ...AGY_SYSTEM_READ, installOf(process.execPath), dirname(PANE_SH), claudeBinOf(opts.dir)],
     unjailed: AGY_UNJAILED,
-    networkOpen: AGY_NETWORK_OPEN,
+    listens: AGY_LISTENS,
     write: [opts.home, opts.cwd],
     ...(opts.mcp ? { connect: [portOf(opts.mcp.url)] } : {}),
   };

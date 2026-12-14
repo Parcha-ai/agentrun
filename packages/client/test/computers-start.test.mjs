@@ -50,13 +50,13 @@ test("computers.start with wait: false is the route's answer, 202 and all; a sta
 });
 
 test("computers.start throws ComputerEnded for a computer its read finds already ended (its cap passed between reads, a retry onto one let go), never answers it as up", { timeout: 60_000 }, async (t) => {
-  const ended = { ...UP, state: "ended", ended_by: "cap", until: null, run_status: "cancelled", processes: [] };
+  const ended = { ...UP, state: "ended", ended_by: "expired", until: null, run_status: "cancelled", processes: [] };
   const server = await heldServer(t, [[202, STARTING], [200, ended]]);
   const client = new AgentRun({ baseUrl: server.base, apiKey: "test-key", timeoutMs: 1_000, maxRetries: 0 });
   await assert.rejects(client.computers.start({ kind: "desktop" }, undefined, { pollMs: 10 }), (error) => {
     assert.ok(error instanceof ComputerEnded, String(error));
-    assert.deepEqual([error.id, error.endedBy, error.kind], ["attempt-2", "cap", "refused"]);
-    assert.match(error.message, /attempt-2 ended .*ended_by cap/);
+    assert.deepEqual([error.id, error.endedBy, error.kind], ["attempt-2", "expired", "refused"]);
+    assert.match(error.message, /attempt-2 ended .*ended_by expired/);
     return true;
   });
   // A read of it as history is the route's own answer, ended and all.

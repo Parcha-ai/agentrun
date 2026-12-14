@@ -30,7 +30,8 @@ for (const runtime of ['claude-code', 'codex']) for (const instructions of ['', 
     assert.equal(connected.status, 200, JSON.stringify(connected.body));
     const id = connected.body.agent.agent_id;
     assert.equal((await api('PUT', `/agents/${id}/definition`, { definition: { instructions, learning: false } })).status, 200);
-    const queued = await api('POST', `/agents/${id}/runs`, { input: { content: 'Answer this release request.' } });
+    const operator_system = instructions ? 'Use headings.' : undefined;
+    const queued = await api('POST', `/agents/${id}/runs`, { operator_system, input: { content: 'Answer this release request.' } });
     assert.equal(queued.status, 202, JSON.stringify(queued.body));
     assert.equal((await api('PUT', `/agents/${id}/definition`, { definition: { instructions: 'LATER_REVISION_MUST_NOT_REPLACE_PINNED_POLICY', learning: false } })).status, 200);
     runnerStore = await openSqliteStore({ dataDir: data, role: 'runner' });
@@ -44,7 +45,7 @@ for (const runtime of ['claude-code', 'codex']) for (const instructions of ['', 
     assert.equal(calls.length, 1, 'the queued task is dispatched exactly once');
     const inputs = (await readFile(inputLog, 'utf8')).trim().split('\n').map(JSON.parse);
     const taskContext = runtime === 'codex' ? inputs[0].prompt : calls[0].args[calls[0].args.indexOf('--append-system-prompt') + 1] ?? '';
-    if (instructions) assert.ok(taskContext.includes(instructions), 'the saved instruction reaches the actual native process boundary');
+    if (instructions) assert.ok(taskContext.includes(`${operator_system}\n\n${instructions}`), 'operator text precedes the saved instruction at the native process boundary');
     else assert.equal(calls[0].args.includes('--append-system-prompt') || inputs[0].prompt.includes('<agentrun_context>'), false, 'empty saved instructions add no override');
     assert.doesNotMatch(taskContext, /LATER_REVISION_MUST_NOT_REPLACE_PINNED_POLICY/);
     assert.equal(await readFile(sourcePath, 'utf8'), sourcePolicy, 'native source policy is not modified');

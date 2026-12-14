@@ -701,14 +701,15 @@ export type RunError = {
   retryable: boolean;
   next_action?: NextAction;
   details?: {
-    reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "unreached" | "start_refused" | "output_limit" | "cap_cut" | "workflow_failed" | "model_error" | "harness_error" | "harness_install" | "harness_signin" | "child_exit" | "refused" | "setup" | "protocol" | "platform" | "limit" | "no_answer" | "internal";
+    reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "unreached" | "rate_limited" | "start_refused" | "output_limit" | "cap_cut" | "workflow_failed" | "model_error" | "harness_error" | "harness_install" | "harness_signin" | "child_exit" | "refused" | "setup" | "protocol" | "platform" | "limit" | "no_answer" | "internal";
     model?: string;
+    provider?: string;
     status?: number;
   };
   limit?: "usd" | "requests";
 };
 
-export type RunErrorCode = "run_failed" | "moderated" | "agent_not_runnable" | "needs_connection" | "needs_reconnect" | "connection_revoked" | "output_invalid" | "spend_cap_reached" | "wall_clock_timeout" | "input_expired" | "internal" | "computer_unavailable" | "runner_refused" | "harness_not_allowed" | "code_nodes_off" | "code_node_failed";
+export type RunErrorCode = "run_failed" | "moderated" | "agent_not_runnable" | "needs_connection" | "needs_reconnect" | "connection_revoked" | "output_invalid" | "spend_cap_reached" | "wall_clock_timeout" | "input_expired" | "internal" | "computer_unavailable" | "runner_refused" | "harness_not_allowed" | "code_nodes_off" | "code_node_failed" | "media_failed";
 
 export type NextAction = RequestAction | PersonAction;
 
@@ -1192,6 +1193,12 @@ export type RunCreateInline = {
   effort?: Effort;
   max_cost_usd?: number;
   quote_id?: string;
+  operator_system?: string;
+  media_program?: {
+    version: 1;
+    language: "javascript" | "python";
+    code: string;
+  };
   limits?: {
     time_usd: number;
     other_usd: number;
@@ -1293,6 +1300,12 @@ export type RunCreate = {
   effort?: Effort;
   max_cost_usd?: number;
   quote_id?: string;
+  operator_system?: string;
+  media_program?: {
+    version: 1;
+    language: "javascript" | "python";
+    code: string;
+  };
   revision?: string;
   limits?: {
     time_usd: number;
@@ -1491,6 +1504,10 @@ export type Capabilities = {
   features: Features;
   regions: Array<Region>;
   limits: Limits;
+  page_guard: {
+    mode: "off" | "warn" | "shadow" | "gate";
+    route: "direct" | "unavailable";
+  };
   hosted?: boolean;
   deployments?: boolean;
   sign_in?: {
@@ -1743,6 +1760,8 @@ export type Features = {
   tool_quotas?: boolean;
   run_tool_denies?: boolean;
   tool_quota_check?: boolean;
+  operator_system?: boolean;
+  media_program?: boolean;
   caller_run_id?: boolean;
   run_learning?: boolean;
   browser_live?: {
@@ -1771,11 +1790,13 @@ export type Features = {
     composio_key_envs?: Array<string>;
     composio_max_tools?: number;
     composio_per_run: boolean;
+    server_grant?: boolean;
+    server_grant_leaves_out_retyped?: boolean;
   };
   tool_permissions?: boolean;
   webhooks?: {
     routes: boolean;
-    events: Array<"run.needs_input" | "run.ended" | "trigger.failed">;
+    events: Array<"run.needs_input" | "run.ended" | "trigger.failed" | "computer.released" | "computer.process_exited">;
     signing: "standard-webhooks/v1";
     at_rest: "sealed";
     env?: boolean;
@@ -3090,7 +3111,7 @@ export type GetHeldComputerResponse = {
   provider: string | null;
   kind: string | null;
   state: "starting" | "waiting" | "ended" | null;
-  ended_by: "release" | "cancel" | "cap" | "idle" | "lost" | null;
+  ended_by: "release" | "cancel" | "expired" | "idle" | "lost" | null;
   until: string | null;
   image: {
     ref: string;
@@ -3112,6 +3133,7 @@ export type GetHeldComputerResponse = {
   limits: {
     max_seconds: number;
   } | null;
+  expires_at: string | null;
   age_s: number | null;
   gpu_seconds: number;
   run_status: RunStatus;
@@ -3125,6 +3147,8 @@ export type GetHeldComputerResponse = {
   }>;
   processes?: Array<{
     process_id: string;
+    argv: Array<string>;
+    started_at: number;
     exit_code: number | null;
     signal: string | null;
     ended_by: "itself" | "release" | "cap" | "idle" | null;
@@ -3142,6 +3166,7 @@ export type GetHeldComputerResponse = {
   limits: {
     max_seconds: number;
   } | null;
+  expires_at: string | null;
   age_s: number | null;
   gpu_seconds: number;
   tried: Array<{
@@ -3191,8 +3216,12 @@ export type ListHeldComputersResponse = {
     provider: string | null;
     kind: string | null;
     state: "starting" | "waiting" | "ended";
-    ended_by: "release" | "cancel" | "cap" | "idle" | "lost" | null;
+    ended_by: "release" | "cancel" | "expired" | "idle" | "lost" | null;
     until: string | null;
+    image: {
+      ref: string;
+      id: string | null;
+    } | null;
     size: {
       via: "range" | "type" | "configuration" | "default";
       name?: string;
@@ -3204,6 +3233,7 @@ export type ListHeldComputersResponse = {
     limits: {
       max_seconds: number;
     } | null;
+    expires_at: string | null;
     age_s: number | null;
     gpu_seconds: number;
   }>;
@@ -3409,6 +3439,8 @@ export type ReleaseHeldComputerResponse = {
   run_status: RunStatus;
   processes: Array<{
     process_id: string;
+    argv: Array<string>;
+    started_at: number;
     exit_code: number | null;
     signal: string | null;
     ended_by: "itself" | "release" | "cap" | "idle" | null;
@@ -3472,6 +3504,7 @@ export type StartHeldComputerResponse = {
   limits: {
     max_seconds: number;
   } | null;
+  expires_at: string | null;
   age_s: number | null;
   gpu_seconds: number;
   why: {
@@ -3561,6 +3594,7 @@ export type StartHeldComputerResponse = {
   limits: {
     max_seconds: number;
   } | null;
+  expires_at: string | null;
   age_s: number | null;
   gpu_seconds: number;
   tried: Array<{
@@ -6141,7 +6175,7 @@ export type GetObservationsResponse = {
     connector_id: string;
     source_id: string;
     external_session_id: string;
-    harness: "claude" | "codex";
+    harness: "claude" | "codex" | "pi" | "opencode" | "goose" | "cursor" | "antigravity" | "copilot";
     activity: "unknown" | "working" | "idle" | "waiting_input" | "finished" | "failed" | "stopped";
     reported_activity: "unknown" | "working" | "idle" | "waiting_input" | "finished" | "failed" | "stopped";
     connection_state: "online" | "offline" | "disconnected";
@@ -6162,6 +6196,7 @@ export type GetObservationsResponse = {
       total_tokens: number;
       cache_hit_rate: number | null;
       overflow: boolean;
+      cost_usd?: number;
       status: "reported" | "unavailable";
     };
     observation_only: true;
@@ -6181,6 +6216,7 @@ export type GetObservationsResponse = {
     total_tokens: number | null;
     cache_hit_rate: number | null;
     overflow: boolean;
+    cost_usd?: number;
     status: "partial" | "unavailable";
     models: Array<{
       input_tokens: number | null;
@@ -6190,6 +6226,7 @@ export type GetObservationsResponse = {
       total_tokens: number | null;
       cache_hit_rate: number | null;
       overflow: boolean;
+      cost_usd?: number;
       model: string;
     }>;
     daily: Array<{
@@ -9077,7 +9114,7 @@ export type GetUsageResponse = Usage;
 export type ListWebhookDeliveriesResponse = {
   attempts: Array<{
     webhook_id: string;
-    type: "run.needs_input" | "run.ended" | "trigger.failed" | "webhook.test";
+    type: "run.needs_input" | "run.ended" | "trigger.failed" | "computer.released" | "computer.process_exited" | "webhook.test";
     at: string;
     status_code: number | null;
     latency_ms: number;
@@ -9106,7 +9143,7 @@ export type GetWebhookResponse = {
 /** Send a message of the log again, once now, under the same webhook-id and body (POST /settings/webhook/deliveries/{webhook_id}/redeliver). */
 export type RedeliverWebhookResponse = {
   webhook_id: string;
-  type: "run.needs_input" | "run.ended" | "trigger.failed" | "webhook.test";
+  type: "run.needs_input" | "run.ended" | "trigger.failed" | "computer.released" | "computer.process_exited" | "webhook.test";
   at: string;
   status_code: number | null;
   latency_ms: number;
@@ -9170,7 +9207,7 @@ export type SaveWebhookResponse = {
 /** Send a `webhook.test` message now, once, and say how it went (POST /settings/webhook/test). */
 export type TestWebhookResponse = {
   webhook_id: string;
-  type: "run.needs_input" | "run.ended" | "trigger.failed" | "webhook.test";
+  type: "run.needs_input" | "run.ended" | "trigger.failed" | "computer.released" | "computer.process_exited" | "webhook.test";
   at: string;
   status_code: number | null;
   latency_ms: number;

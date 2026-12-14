@@ -4042,6 +4042,12 @@ export const COMMANDS = [
         "description": "Run at a quote's terms. A different `effort` or `max_cost_usd` than the quote's is `409 quote_invalid`."
       },
       {
+        "name": "operator_system",
+        "type": "string",
+        "required": false,
+        "description": "First system section for this agent run, ahead of the environment and definition. Only a server token may supply it, including when naming a caller. A console key or session receives 403. Check features.operator_system before sending it."
+      },
+      {
         "name": "cap_pricing",
         "type": "string",
         "enum": [
@@ -4865,6 +4871,12 @@ export const COMMANDS = [
         "type": "string",
         "required": false,
         "description": "Run at a quote's terms. A different `effort` or `max_cost_usd` than the quote's is `409 quote_invalid`."
+      },
+      {
+        "name": "operator_system",
+        "type": "string",
+        "required": false,
+        "description": "First system section for this agent run, ahead of the environment and definition. Only a server token may supply it, including when naming a caller. A console key or session receives 403. Check features.operator_system before sending it."
       },
       {
         "name": "revision",

@@ -50,10 +50,8 @@ const FIREWORKS_QWEN4_MAX_PRICE = { input: 1.5, output: 4.5, cacheRead: 0.075, c
 export const PRICE_OVERRIDES: readonly { readonly provider: string; readonly id: string; readonly cost: Model<Api>["cost"]; readonly toolsAs?: ToolsAs; readonly maxTokens?: number }[] = [
   // Particle-1 takes its tools as text: Particle AI, its one provider on OpenRouter, caches no prefix of a request that
   // carries a tools parameter (measured 2026-11-11: such a request renders to a prompt whose token count varies by send,
-  // and 0-30% of it is cached); with its tools as text, 76-92% of a review's input is read from the cache. Its output
-  // ceiling is Particle's own, 131,072 tokens (particle-provider.ts, and pi-ai 1.5.2's entry): pi-ai 1.8.0 gives the
-  // entry 90% of its context (943,718), its default where OpenRouter names no ceiling, which would ask for, and hold a
-  // cap for, seven times the output Particle sends.
+  // and 0-30% of it is cached); with its tools as text, 76-92% of a review's input is read from the cache. OpenRouter has a separate
+  // output limit from the direct Particle route.
   { provider: "openrouter", id: "particle-ai/particle-1", cost: { ...PARTICLE_1_PRICE }, toolsAs: "text", maxTokens: 131_072 },
   // Gemini 4 Argon: the promotional price that ended 2026-11-30 ($2 / $10) was half of what Google bills since; Google's
   // own providers and OpenRouter (which bills Google's price) take the current one, as pi-ai 1.8.0 lists it too (on

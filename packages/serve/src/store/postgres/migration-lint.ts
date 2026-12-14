@@ -1,11 +1,9 @@
-// Which statements of a Postgres migration a runner of an earlier build cannot run beside (migrate.ts RUNNERS_BREAKING):
-// a migration past LAST_UNMARKED with any of them carries the header, or the migration lint (its test) fails. The rule
-// is the deploy order's: the server migrates first, under runners of the earlier release that keep running; a schema
-// change those runners' statements no longer fit (a table or column they read gone or renamed, a type they write changed,
-// a column they never write made NOT NULL) fails their runs. Such a change lands in two releases: the additive half first,
-// and the destructive cleanup one release later, marked, which raises the runner floor.
+// Statements a runner of an earlier build cannot run beside. From 0045 on they are refused even with a marker:
+// the previous release keeps running on the schema a migration leaves. Only 0023 through 0044 could use a
+// -- runners: breaking header to raise the runner floor.
 //
-// The migration policy also checks explicit constraint additions. Procedural bodies and dynamic SQL need review.
+// The migration policy also checks explicit constraint additions, and those an ALTER TABLE makes in a procedural body (a
+// DO block that finds the constraint first). A body's other statements, and SQL it puts together, need review.
 
 /** One statement of a migration an earlier build's runner cannot run beside, and why. */
 export interface BreakingStatement {
@@ -17,6 +15,8 @@ export interface BreakingStatement {
 export interface Statement {
   readonly words: string[];
   readonly batched: boolean;
+  /** The text of each string literal in it, dollar-quoted or not, which `words` reads as ''. */
+  readonly strings: string[];
 }
 
 // Keep quoted identifiers as single tokens. Neither their punctuation nor anything in a string or
@@ -24,10 +24,12 @@ export interface Statement {
 export function statements(sql: string): Statement[] {
   const found: Statement[] = [];
   let words: string[] = [];
+  let strings: string[] = [];
   let batched = false;
   function finish() {
-    if (words.length) found.push({ words, batched });
+    if (words.length) found.push({ words, batched, strings });
     words = [];
+    strings = [];
     batched = false;
   }
   const token = /\s+|--[^\r\n]*|\/\*|\$(?:[a-z_]\w*)?\$|"(?:[^"]|"")*"|e'(?:\\[\s\S]|''|[^'\\])*'|'(?:''|[^'])*'|[a-z_\u0080-\uffff][\w$\u0080-\uffff]*|\d+|./giy;
@@ -52,10 +54,14 @@ export function statements(sql: string): Statement[] {
       if (!depth) token.lastIndex = delimiter.lastIndex;
     } else if (word.startsWith("$") && word.length > 1) {
       const end = sql.indexOf(word, token.lastIndex);
+      strings.push(sql.slice(token.lastIndex, end < 0 ? sql.length : end));
       token.lastIndex = end < 0 ? sql.length : end + word.length;
       words.push("''");
-    } else if (word.endsWith("'")) words.push("''");
-    else words.push(word);
+    } else if (word.endsWith("'")) {
+      // An escape of E'' other than a quote's is whitespace to the rules (\n, \t) or nothing they read.
+      strings.push(/^e/i.test(word) ? word.slice(2, -1).replace(/\\([\s\S])|''/g, (_, c) => !c || c === "'" ? "'" : " ") : word.slice(1, -1).replaceAll("''", "'"));
+      words.push("''");
+    } else words.push(word);
   }
   finish();
   return found;
@@ -69,6 +75,7 @@ const BREAKING: readonly { readonly why: string; readonly test: (statement: stri
   // is the database's own work, which no runner's statement names.
   { why: "drops what an earlier runner may read or write", test: (s) => /\bDROP\b/.test(s.replace(/\bDROP\s+NOT\s+NULL\b|^DROP\s+TRIGGER\b/g, "")) },
   { why: "renames what an earlier runner names", test: (s) => /\bRENAME\b/.test(s) },
+  { why: "moves what an earlier runner names to another schema", test: (s) => /\bSET\s+SCHEMA\b/.test(s) },
   { why: "changes a column's type", test: (s) => /\bALTER\s+(?:COLUMN\s+)?(?:"[^"]+"|\w+)\s+(?:SET\s+DATA\s+)?TYPE\b/.test(s) },
   { why: "makes a column NOT NULL that an earlier runner may leave empty", test: (s) => /\bSET\s+NOT\s+NULL\b/.test(s) },
   // A primary key makes each of its columns NOT NULL, and is unique besides.

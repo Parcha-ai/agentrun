@@ -71,6 +71,7 @@ export interface LocalMachineOptions {
     auth?: AnthropicPolicyOptions["auth"];
     /** Headers the host adds to every forwarded request (a gateway's spend tags). */
     headers?: ModelProxyOptions["headers"];
+    gateway?: ModelProxyOptions["gateway"];
     log?: ModelProxyOptions["log"];
     fetch?: typeof fetch;
     /** How long the provider may send nothing on a request before the proxy stops it (ModelProxyOptions.stallMs). */
@@ -215,6 +216,7 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
       credential: async () => (await route.credential()) ?? "",
       ...(po.price ? { price: withWebSearches(po.price) } : {}),
       ...(po.headers ? { headers: po.headers } : {}),
+      ...(po.gateway ? { gateway: po.gateway } : {}),
       ...(po.log ? { log: po.log } : {}),
       ...(po.stallMs !== undefined ? { stallMs: po.stallMs } : {}),
       // The provider stopped the turn's answer on its content filter: no retry of it can pass, so the turn ends at once.

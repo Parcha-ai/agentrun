@@ -52,6 +52,7 @@
 // by its id (an exec vendor's sandbox, a phone) is not pinned, and moves.
 import { type ComputerProvider, connectOf, type MountKind, type ProviderEntry } from "@parcha/agentrun-computer";
 import { type Claim, FINAL_STATES, KEPT_PREFIX, RUNNER_STALE_MS, type Runners, type Settings, type Store } from "../store/index.js";
+import { type KeptEndDecision, keptEvents } from "./run-computer-event.js";
 
 /** How long a park keeps the run's computer for its resume: 10 minutes. */
 export const KEEP_MS = 10 * 60_000;
@@ -273,11 +274,10 @@ export async function keepKept(settings: Pick<KeptSettings, "get" | "putIfAbsent
       if (JSON.stringify(await settings.putIfAbsent(key, row, undefined, claim)) === JSON.stringify(row)) return row;
       continue;
     }
-    const other = keptOf(was);
-    // An earlier run's live row still owns its cleanup. Leave it for its keeper or the janitor.
-    if (other && !other.ended && other.started !== kept.started) return undefined;
-    if (other && !other.ended && (other.ending === true || other.taking !== undefined || (await elsewhere(other)))) {
-      if (!other.ending) await settings.replaceIf(key, was, rowOf(other, "ending"), claim);
+    const park = keptEvents.park(keptOf(was), kept.started);
+    if (park.action === "leave") return undefined;
+    if (park.action === "end" || (park.action === "check-holder" && await elsewhere(park.row))) {
+      await settings.replaceIf(key, was, rowOf(park.row, "ending"), claim);
       return undefined;
     }
     if (await settings.replaceIf(key, was, row, claim)) return row;
@@ -300,7 +300,7 @@ export type KeptEnding =
  *  "leave": its machine is not this delete's; "mark": marked ending, only while it still reads so), read again after a
  *  write that lost, up to KEEP_TRIES times. A read or write the store fails is tried again, up to GIVE_BACK_TRIES times
  *  in all; past them it is `unmarked` in the store's words. Never throws. */
-async function markEnding(settings: Pick<KeptSettings, "get" | "replaceIf">, runId: string, judge: (kept: Kept | undefined, was: unknown) => "go" | "leave" | "mark"): Promise<KeptEnding> {
+async function markEnding(settings: Pick<KeptSettings, "get" | "replaceIf">, runId: string, judge: (kept: Kept | undefined, was: unknown) => KeptEndDecision): Promise<KeptEnding> {
   const key = keptKeyOf(runId);
   let id: string | undefined;
   try {
@@ -330,10 +330,7 @@ async function markEnding(settings: Pick<KeptSettings, "get" | "replaceIf">, run
  *  as that claim wrote it, and so is its machine (`left`). A store that fails the mark is asked again (markEnding);
  *  `unmarked` past every try, and the run's end then deletes no machine the row names. */
 export async function endingKept(settings: Pick<KeptSettings, "get" | "replaceIf">, runId: string, epoch: number, startedAt?: number): Promise<KeptEnding> {
-  return markEnding(settings, runId, (kept) => {
-    if (!kept || kept.ending || kept.ended) return "go";
-    return (startedAt !== undefined && kept.started !== startedAt) || kept.epoch > epoch || (kept.taking ?? 0) > epoch ? "leave" : "mark";
-  });
+  return markEnding(settings, runId, (kept) => keptEvents.endRun(kept, epoch, startedAt));
 }
 
 /** Marks `runId`'s kept row ending before a janitor's provider sweep deletes `machine`, the one the row kept when the
@@ -344,12 +341,7 @@ export async function endingKept(settings: Pick<KeptSettings, "get" | "replaceIf
  *  now, or already reads ending or ended, needs no mark. Terminal recovery supplies the exact observed setting value
  *  so a replacement keep for the same machine is left even after a compare-and-set retry. */
 export async function endingKeptMachine(settings: Pick<KeptSettings, "get" | "replaceIf">, runId: string, machine: { readonly provider: string; readonly id: string }, expected?: unknown): Promise<KeptEnding> {
-  return markEnding(settings, runId, (kept, was) => {
-    if (expected !== undefined && JSON.stringify(was) !== JSON.stringify(expected)) return "leave";
-    if (!kept) return "leave";
-    if (kept.provider !== machine.provider || kept.id !== machine.id || kept.ending || kept.ended) return "go";
-    return kept.taking === undefined ? "mark" : "leave";
-  });
+  return markEnding(settings, runId, (kept, was) => keptEvents.endMachine(kept, machine, was, expected));
 }
 
 /** Takes `row` off `runId`'s row, only while it still reads so: a keep written for a park that never followed. */
@@ -376,7 +368,7 @@ async function tried<T>(work: () => Promise<T>): Promise<T> {
  *  another claim) had it first. The row stays while the claim reaches the machine: it holds it once keptTaken takes the
  *  mark off, and goes on without it through restoreKept. */
 export async function takeKept(settings: Pick<KeptSettings, "replaceIf">, runId: string, kept: Kept, epoch: number, claim?: Claim): Promise<Kept | undefined> {
-  const taking = rowOf({ ...kept, taking: epoch });
+  const taking = rowOf(keptEvents.take(kept, epoch));
   return (await settings.replaceIf(keptKeyOf(runId), rowOf(kept), taking, claim)) ? taking : undefined;
 }
 
@@ -406,7 +398,7 @@ export async function restoreKept(settings: Pick<KeptSettings, "get" | "putIfAbs
       // No row: this claim took the mark off (keptTaken) and then could not go on with the machine. Put back so.
       const was = await settings.get(key);
       const now = keptOf(was === undefined ? await settings.putIfAbsent(key, ending) : was);
-      return sameKeep(now, taking) && (now!.ending === true || now!.ended === true);
+      return keptEvents.restored(now, sameKeep(now, taking));
     });
   } catch {
     return false;
@@ -443,7 +435,7 @@ export async function endKept(settings: Pick<KeptSettings, "get" | "replaceIf">,
  *  Without `revokeMount`, or with one that throws, the row is left ending, and the janitor's kept pass (sweepKept)
  *  removes the credential and ends it. Never throws: a row left ending is still ended at its time. */
 export async function finishedKept(settings: Pick<KeptSettings, "replaceIf">, runId: string, kept: Kept, revokeMount?: KeptMountRevoke): Promise<boolean> {
-  if (kept.folder === "archil" && kept.disk !== undefined) {
+  if (keptEvents.finish(kept) === "revoke") {
     if (!revokeMount) return false;
     try {
       await revokeMount(runId, kept);
@@ -465,7 +457,7 @@ export async function forgetEnded(settings: Pick<KeptSettings, "get" | "removeIf
   try {
     const was = await settings.get(keptKeyOf(runId));
     const kept = keptOf(was);
-    if (kept?.ended !== true || kept.epoch > epoch || kept.started !== startedAt) return false;
+    if (!keptEvents.forget(kept, epoch, startedAt)) return false;
     return await settings.removeIf(keptKeyOf(runId), was);
   } catch {
     return false;

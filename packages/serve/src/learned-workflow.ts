@@ -186,6 +186,7 @@ type RunModels = {
 };
 
 export type LearnedWorkflowRun = {
+  operatorSystem?: string | undefined;
   /** The run's learned workflows (learning.ts chooseWorkflows): those its claim's seed lay chose
    *  (runner/learning-seed.ts). */
   workflows: readonly LearnedWorkflow[];
@@ -195,6 +196,7 @@ export type LearnedWorkflowRun = {
   /** The run's plane (tool-plane.ts planeOf), as its harness and its tools read it. */
   plane?: Plane;
   env: NodeJS.ProcessEnv;
+  redact: (text: string) => string;
   work: string;
   models: RunModels;
   /** The run's model a model node of `tier` runs on: the tier's, else the run's own. */
@@ -520,7 +522,8 @@ export async function runLearned(run: LearnedWorkflowRun, flow: LearnedWorkflow,
     const user = cap === undefined ? request.user : capState(request.user, cap);
     // A state past the cap with every string cut to nothing is never sent: the node fails and the re-pick hands back.
     if (user === undefined) throw new Error(`${REPICK_STATE_REFUSED}: its node "${request.label}" holds more than learning.repick_max_chars (${cap}) characters of state with every string cut`);
-    const sent = user === request.user ? request : { ...request, user };
+    const system = run.operatorSystem ? [run.operatorSystem, ...request.system] : request.system;
+    const sent = { ...request, user, system };
     // Its own signal, which the DSL ties to the call's (a sibling's failure, a deadline, the call's stop).
     return fixed(`node:${nestedKey(request.label, request.executionPath, request.item)}`, async () => (await runnerFor(request.tier as string | undefined))(sent));
   };
@@ -591,7 +594,7 @@ export async function runLearned(run: LearnedWorkflowRun, flow: LearnedWorkflow,
     // Its paid requests booked under the tool's call, as a call of its own: the node, its execution path, its item in a map.
     const booked = ledger ? { ledger: { ...ledger, call: callId } } : {};
     // The run's files through its Workspace (Mode 2: its folder on the run's disk), as its decisions' images are read.
-    return effect(given, { signal: own, env: run.env, work: run.work, ...(run.workspace ? { workspace: run.workspace } : {}), ...(run.complete ? { complete: run.complete } : {}), ...(run.search ? { search: run.search } : {}), ...booked });
+    return effect(given, { signal: own, env: run.env, redact: run.redact, work: run.work, ...(run.workspace ? { workspace: run.workspace } : {}), ...(run.complete ? { complete: run.complete } : {}), ...(run.search ? { search: run.search } : {}), ...booked });
   };
   // A replay run's call nodes through the replay's rules (learn/replay-calls.ts); a live one runs as above, gate and all.
   const replay = run.replay;

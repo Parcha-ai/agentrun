@@ -159,6 +159,11 @@ export interface ProviderPolicy {
    *  through a gateway or any other base, so the key and the request go nowhere the request itself would not. Its count,
    *  plus `margin`, is that request's input bound when it is below the byte bound. Absent: never counted. */
   countInput?: InputCounter;
+  /** The count, at the session's upstream (its gateway), of the input of a request its client stopped that reported none
+   *  and whose gateway keeps no record of it (gatewayKeepsNoStop): asked once, after the stop, to the base the request
+   *  itself went to with its own credential, so the stop's input is priced at its provider's count, not its bound.
+   *  Undefined, failed, or a count its provider did not make: the stop keeps its bound, and says so. Absent: never asked. */
+  countStoppedInput?: StoppedInputCounter;
   /** A local count of the body `apply` returned, its margin included (`responsesLocalInputTokens`), for a request the
    *  provider did not count: no `countInput`, an upstream that is not its origin (a gateway), a side or host request, or a
    *  count that failed or said none. That request's input bound when it is below the byte bound. Undefined: the body has
@@ -909,6 +914,10 @@ export interface ModelProxyOptions {
    *  after the client's, so the client can neither set nor override them, and before the credential's. Checked when the
    *  proxy starts (`hostHeaderProblems`). */
   headers?: Readonly<Record<string, string>>;
+  /** What the upstream is, as the host's configuration says at start: `litellm`, a LiteLLM gateway, which keeps no
+   *  record of a stream its client stopped, so a stop counts what was seen of it (gatewayKeepsNoStop), a stop before the
+   *  first token included. Absent: only a response's own LiteLLM call id says so. */
+  gateway?: "litellm";
   /** The fetch the proxy forwards with: the host's route for a model it translates onto the wire (a test's recorder,
    *  too); absent, the network. Each request's init carries `heard` (ProviderHeard), for a route that holds back what its
    *  provider sends, and `inputRead` (ProviderInputRead), for a route that writes its own start before its provider's. */
@@ -1018,13 +1027,22 @@ export function modelRefusalOf(status: number, body: string, models: readonly st
   const top = parsed as Record<string, unknown>;
   const error = (top.error && typeof top.error === "object" ? top.error : top) as Record<string, unknown>;
   if (error.param === "model" || error.code === "model_not_found" || error.type === "model_not_found") return true;
-  // A refusal of another parameter (OpenAI's "'none' is not supported with the '<id>' model", param reasoning.effort) or
-  // another problem by its code names the model too, and is the provider's own answer to keep.
-  if (typeof error.param === "string" && error.param) return false;
-  if (typeof error.code === "string" && !/^\d+$/.test(error.code)) return false;
   const message = typeof error.message === "string" ? error.message : "";
-  return MODEL_REFUSAL_WORDS.test(message) && models.some((model) => namesId(message, model));
+  // Anthropic's 404 for a model: not_found_error, its message `model: <id>` (its 404 for a route says "Not Found").
+  if (status === 404 && error.type === "not_found_error" && /^model: \S/.test(message)) return true;
+  // A refusal of another parameter (OpenAI's "'none' is not supported with the '<id>' model", param reasoning.effort) or
+  // another problem by its code names the model too, and is the provider's own answer to keep. A 404's code that says
+  // only "not found" (Fireworks' NOT_FOUND) names no other problem: its words say what was not.
+  if (typeof error.param === "string" && error.param) return false;
+  if (typeof error.code === "string" && !/^\d+$/.test(error.code) && !(status === 404 && /^not_found$/i.test(error.code))) return false;
+  if (MODEL_REFUSAL_WORDS.test(message) && models.some((model) => namesId(message, model))) return true;
+  // A 404 whose words say the model itself is not served, whether or not they name its id: Fireworks' "Model not found,
+  // inaccessible, and/or not deployed", OpenAI's "The model `<id>` has been deprecated", as LiteLLM passes either on.
+  return status === 404 && MODEL_NOT_SERVED.test(message);
 }
+/** Words whose subject is the model and that say it is not served: "model" (or "model <id>"), then the refusal. A 404 for
+ *  anything else (a route, a page, an agent, a file) says it of that, and "the model's route" is no refusal of it. */
+const MODEL_NOT_SERVED = /\bmodel(?:\s+[`'"]?[\w./:@+-]+[`'"]?)?\s+(?:(?:is\s+|was\s+)?not\s+found|does\s+not\s+exist|(?:is\s+)?not\s+deployed|has\s+been\s+(?:deprecated|retired|removed)|is\s+(?:deprecated|retired)|is\s+no\s+longer\s+(?:available|served|supported))\b/i;
 /** Words that refuse a model itself, for an answer that says so only in its message (OpenRouter's "<id> is not a valid
  *  model ID"); words that only name the model ("not supported with the <id> model") are not among them. */
 const MODEL_REFUSAL_WORDS = /not a valid model|invalid model|unknown model|no such model|does not exist|not found|no endpoints found|is not available|not served/i;
@@ -1215,11 +1233,13 @@ export function providerIdsOf(headers: Headers): Record<string, string> | undefi
 /** LiteLLM's own call id, the id its spend log records a request by (providerIdsOf keeps it). */
 const LITELLM_CALL_ID = "x-litellm-call-id";
 
-/** Whether a response came through a gateway that keeps no record of a stream its client stopped: LiteLLM's (its call id
- *  among the response's ids), which writes no spend row for a stream cut part way, so the host's figure for the stop is
- *  the one billed. Such a stop counts what was seen of it (booking.ts `seenOnly`), never the stop's bound. */
-export function gatewayKeepsNoStop(ids: Record<string, string> | undefined): boolean {
-  return ids !== undefined && Object.hasOwn(ids, LITELLM_CALL_ID);
+/** Whether a request went through a gateway that keeps no record of a stream its client stopped: LiteLLM, which writes
+ *  no spend row for a stream cut part way, so the host's figure for the stop is the one billed. Such a stop counts what was
+ *  seen of it (booking.ts `seenOnly`), never the stop's bound. Known by the host's configuration (`litellm`, the proxy's
+ *  `gateway` option), or by LiteLLM's call id among the response's ids. LiteLLM holds a stream's headers back until its
+ *  first chunk, so a stop before the first token has no ids to read: only the configuration knows it. */
+export function gatewayKeepsNoStop(ids: Record<string, string> | undefined, litellm = false): boolean {
+  return litellm || (ids !== undefined && Object.hasOwn(ids, LITELLM_CALL_ID));
 }
 
 /** The header in which LiteLLM names the api_base of the deployment that served a response. */
@@ -1560,12 +1580,57 @@ export interface InputCounter {
 
 /** How long a count may take before the request goes on its byte bound: a count never holds a request up for long. */
 export const COUNT_TIMEOUT_MS = 3_000;
+/** How long a stopped request's count may take (stoppedInputOf): short, as its booking settles after it, and a host
+ *  waits a little for a stopped turn's bookings before it books what is left at its hold. */
+export const STOP_COUNT_TIMEOUT_MS = 1_000;
 
 /**
  * The exact input tokens of a request with body `body`, by its provider's own count (`policy.countInput`), plus its
  * margin; undefined (the request keeps its byte bound) when the policy has no counter, the upstream `origin` is not
  * the counter's own, or the count fails, times out or says no count. Never throws: a count is only ever a tighter bound.
  */
+/** How a policy has a stopped request's input counted at its gateway (ProviderPolicy.countStoppedInput). */
+export interface StoppedInputCounter {
+  /** The counting endpoint's path for a request sent upstream at `path`; undefined: that request has none. */
+  path(path: string): string | undefined;
+  /** The body to count, from the request's as it was sent (the fields the endpoint takes). */
+  body(body: Record<string, unknown>): Record<string, unknown>;
+  /** The input tokens its answer says, only when the provider itself counted them; undefined otherwise (an estimate of
+   *  the gateway's own, or no count), so a stop is never priced below its bound on a guess. */
+  tokensOf(answer: unknown): number | undefined;
+}
+
+/**
+ * The input tokens of a request its client stopped, counted at its upstream by `policy.countStoppedInput` (the request
+ * sent at `path` with body `sent` and `headers`), or undefined: none to ask, or a count that failed, timed out or was
+ * not its provider's. Each outcome is said, the count beside its bound. Never throws.
+ */
+export async function stoppedInputOf(policy: ProviderPolicy, origin: string, path: string, sent: string, headers: Record<string, string>, bound: number | undefined, fetch: typeof globalThis.fetch, say: (message: string, detail?: Record<string, unknown>) => void = () => {}, timeoutMs = STOP_COUNT_TIMEOUT_MS): Promise<number | undefined> {
+  const counter = policy.countStoppedInput;
+  if (!counter) return undefined;
+  const keeps = "the stop counts its input bound";
+  try {
+    const at = counter.path(path);
+    if (at === undefined) return undefined;
+    const response = await fetch(`${origin}${at}`, { method: "POST", headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify(counter.body(JSON.parse(sent) as Record<string, unknown>)), signal: AbortSignal.timeout(timeoutMs) });
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
+      say(`model proxy (${policy.id}): the gateway's count of a stopped request's input answered ${response.status}; ${keeps}`, { bound: bound ?? null });
+      return undefined;
+    }
+    const tokens = counter.tokensOf(await response.json());
+    if (!Number.isSafeInteger(tokens) || tokens! <= 0) {
+      say(`model proxy (${policy.id}): the gateway gave no provider count of a stopped request's input; ${keeps}`, { bound: bound ?? null });
+      return undefined;
+    }
+    say(`model proxy (${policy.id}): a stopped request's input, counted by its provider through the gateway`, { tokens: tokens!, bound: bound ?? null });
+    return tokens!;
+  } catch (error) {
+    say(`model proxy (${policy.id}): the gateway's count of a stopped request's input failed; ${keeps}`, { bound: bound ?? null, error: String((error as Error)?.message ?? error).slice(0, 200) });
+    return undefined;
+  }
+}
+
 export async function countedInputOf(policy: ProviderPolicy, origin: string, body: Record<string, unknown>, headers: Record<string, string>, fetch: typeof globalThis.fetch, say: (message: string, detail?: Record<string, unknown>) => void = () => {}, timeoutMs = COUNT_TIMEOUT_MS, signal?: AbortSignal): Promise<number | undefined> {
   const counter = policy.countInput;
   if (!counter) return undefined;
@@ -3048,12 +3113,18 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         } catch (error) {
           say(`model proxy (${policy.id}): the input its answer reported could not be read; the stop counts its whole input bound`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
         }
+        // None reported, behind a gateway that keeps no record of the stop (its figure is the one billed): its input as
+        // its provider counts it, asked at the gateway, in place of its bound. A count that fails keeps the bound.
+        if (stopInput === undefined && gatewayKeepsNoStop(ids, options.gateway === "litellm") && policy.countStoppedInput) {
+          const tokens = await stoppedInputOf(policy, origin, route.upstreamPath ?? route.path, sent, headers, inputTokensMax, forward, say);
+          if (tokens !== undefined) stopInput = { input: tokens, cacheRead: 0 };
+        }
       }
       const { stopped: bound, ended } = bookingEndOf({
         seen, answered: answered !== undefined, failedCode, routeAnsweredError: answeredErrorRead !== undefined,
         refusedIn, erredIn, filtered: finish.filter.kind !== "none", usd, tableUsd, noUsage,
         stoppedByClient, streamed, hiddenTokens, reasonedBytes, contentSeen, openMs, wholeBody, rate, stopInput,
-        seenOnly: gatewayKeepsNoStop(ids),
+        seenOnly: gatewayKeepsNoStop(ids, options.gateway === "litellm"),
       });
       // On an origin whose answers state their cost (OpenRouter's, a translation's), the answer's id there, from the start
       // of its body (kept to read its usage, nothing more): the host may ask OpenRouter what it cost by it.

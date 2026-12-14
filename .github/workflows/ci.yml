@@ -190,6 +190,9 @@ jobs:
     # The build job's runner (a shard takes about half as long on Blacksmith as on GitHub's).
     runs-on: *own-runner
     timeout-minutes: 30
+    env:
+      # The live BuildKit check can land on any serve test shard.
+      AGENTRUN_COMPUTER_LIVE_DOCKER: "1"
     strategy:
       fail-fast: false
       matrix:

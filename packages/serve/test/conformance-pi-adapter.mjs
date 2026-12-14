@@ -65,6 +65,16 @@ export function scriptedOrigin(script, requests = [], { inputOf } = {}) {
         { type: "message_stop" },
       ]);
     }
+    if (next?.thinking) {
+      return sse([
+        start,
+        { type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } },
+        { type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: next.thinking } },
+        { type: "content_block_stop", index: 0 },
+        { type: "message_delta", delta: { stop_reason: "max_tokens", stop_sequence: null }, usage: { output_tokens: usage.output_tokens } },
+        { type: "message_stop" },
+      ]);
+    }
     // The newest person message with text (a steer, once one was placed), not a tool result.
     const hasText = (message) => typeof message.content === "string" || (Array.isArray(message.content) && message.content.some((part) => part.type === "text"));
     const lastPerson = [...(body.messages ?? [])].reverse().find((message) => message.role === "user" && hasText(message));
