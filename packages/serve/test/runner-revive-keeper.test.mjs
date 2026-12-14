@@ -249,9 +249,9 @@ for (const leaseClock of [true, false]) {
     const takenUntil = (await opened.server.runs.get("run-1")).claimedUntil;
     const landedBefore = record.commits.filter((commit) => commit.epoch === 1).length;
     held.open();
-    // Runner A reads the store's late answer and goes on, until the store refuses it. (A deadline already past fires on the
-    // fake clock's next move.)
-    const [loss] = await until(() => (clock.advance(0), lost(events).length > 0 && lost(events)), "runner A's claim is lost", WAIT_MS);
+    // Runner A reads the store's late answer and goes on, until the store refuses its next commit. The clock stands still, so
+    // the claim's next deadline (already past) does not fire: the refused commit alone loses the claim.
+    const [loss] = await until(() => lost(events).length > 0 && lost(events), "runner A's claim is lost", WAIT_MS);
     assert.equal(revived(events).length, 1, "runner A honored the renewal the store granted");
     assert.deepEqual(renews, ["revive"]);
     assert.ok(loops[0].commitErrors.some(({ name }) => name === "Fenced"), "runner A's loop wrote after the takeover, and the store refused it");
