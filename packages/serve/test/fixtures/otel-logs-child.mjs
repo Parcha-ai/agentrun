@@ -16,10 +16,10 @@ registerHooks({
 const { errLine, flushLines, outLine } = await import("../../dist/line-out.js");
 const steps = JSON.parse(process.argv[2]);
 // A step `{ via: "gauge", line }` or `{ via: "keeper", runner, said }` writes through the runner's own writer
-// (runner-metrics.ts gaugeOut, keeperLine), at the level the runner says, not one the test names.
+// (runner-metrics.ts gaugeWriter, keeperLine), at the level the runner says, not one the test names.
 const metrics = steps.some((step) => step.via) ? await import("../../dist/runner/runner-metrics.js") : undefined;
 for (const { to, line, level, run, via, runner, said } of steps) {
-  if (via === "gauge") metrics.gaugeOut(line);
+  if (via === "gauge") metrics.gaugeWriter()(line);
   else if (via === "keeper") metrics.keeperLine(runner)(said);
   else (to === "err" ? errLine : outLine)(line, level === undefined ? "info" : level, ...(run === undefined ? [] : [run]));
 }

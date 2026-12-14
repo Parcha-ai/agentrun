@@ -74,7 +74,7 @@ import { eventRun } from "./beside.js";
 import { keepPresence, type Presence } from "./presence.js";
 import { diskFreeGate } from "./disk-free.js";
 import { checkLines, checkRunnerEnv, type CheckRow, STORE_URL_ENV } from "./runner-check.js";
-import { gaugeOut, keeperLine, metricLine, startRunnerGauge } from "./runner-metrics.js";
+import { gaugeWriter, keeperLine, metricLine, startRunnerGauge } from "./runner-metrics.js";
 import { heldSnapshot } from "../open-steps.js";
 import { STALL_PROFILE_ENV, startStallProfile } from "../stall-profile.js";
 import { cgroupFields, cgroupReport } from "./cgroup-report.js";
@@ -896,7 +896,7 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
     events,
     onRead: oomKillTeller({ runner: started.runner.name, write: (line) => outLine(line, "warn") }),
   });
-  const gauge = startRunnerGauge({ runner: started.runner.name, held: () => started.runner.held().length, slots: holds.loops, write: gaugeOut, memory: () => containerMemory(), memoryEnds: ender.ends });
+  const gauge = startRunnerGauge({ runner: started.runner.name, held: () => started.runner.held().length, slots: holds.loops, write: gaugeWriter(), memory: () => containerMemory(), memoryEnds: ender.ends });
   // Its stall profile (stall-profile.ts), as the server's: a `runner_stall_profile` line naming the code that held its loop
   // (a held loop delays every run's step and the claim renewals of all of them), with the steps its runs had open and its
   // memory before and after the hold. A hold still under way when its profile ends is said by the watch's worker itself,
