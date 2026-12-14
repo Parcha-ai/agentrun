@@ -301,8 +301,8 @@ was answered 500, `level=warn` when one was retried later, degraded or dropped s
 unreadable, an outside service unavailable or refusing, messages dropped) or a request was answered 502, 503 or 504. A
 run or request that fails for its own reasons (a run's error, a 4xx or 501, a refused credential) says no level and
 stays INFO, as does a race the next read repairs. The runner's gauge
-line (`runner_gauge`, once a minute) is not sent, and `AGENTRUN_LOG=quiet` leaves the request lines out of the records
-as out of stdout. Before it is sent, a line is cut of every OTLP header value and of the runner's held secrets; a line
+line (`runner_gauge`) is a record at INFO, one a minute per runner, and `AGENTRUN_LOG=quiet` leaves the request lines out
+of the records as out of stdout. Before it is sent, a line is cut of every OTLP header value and of the runner's held secrets; a line
 on stdout stays as written. Records are sent in the background, so no line waits on the collector; a server or runner
 that stops waits at most 2 s to send what is left, and a process that exits at once (a fatal error) loses what it held.
 The first log line says that logs are on and where they go (`[otel] logs are on: records export to
@@ -881,7 +881,7 @@ the runner's process was held was followed by one renew that kept the claim, `ru
 with `claims`, `renewed`, `fenced`, `busy` and `held_ms`) each time the renew keeper renewed the claims while the
 runner's event loop was held (Postgres; `state=ready` at its start, `state=error` when it failed), `runner_drained` once per close that held a
 run (`ms`, `held`, `left`), and `runner_gauge` every minute (`active`, `slots`, `rss_mib`, and `loop_delay_ms`, the
-longest its event loop was held that minute).
+longest its event loop was held that minute), a log record too where logs are sent.
 
 Each run's way from its create to its first model answer is said step by step, one line per awaited step as it ends:
 `event=step run=<run id> step=<dotted name> ms=<its length>`, so the step began `ms` before `at` (a point is `ms=0`). The
@@ -7401,10 +7401,12 @@ Each part of the usage is matched to its claim this way:
 
 Each model request a claim sends to this server's model gateway carries the run, turn and attempt as LiteLLM's
 spend-logs metadata, in the header `x-litellm-spend-logs-metadata` (LiteLLM v1.110.0 and later). For example:
-`{"agentrun_run_id":"run_…","agentrun_turn":1,"agentrun_attempt":2}`. A gateway's spend logs can then be matched to the
-run's lines call by call. "This server's model gateway" means `AGENT_MODEL_BASE_URL`, or `ANTHROPIC_BASE_URL` on its
-origin. The header is sent on pi's routes and Claude Code's; Codex's adapter takes no extra headers yet. It is never
-sent to a vendor's own endpoint.
+`{"agentrun_run_id":"run_…","agentrun_turn":1,"agentrun_attempt":2}`. The attempt also goes as a request tag, in the
+header `x-litellm-tags` (`agentrun_attempt:2`): LiteLLM keeps a request's tags on the row it writes for a failed request,
+where on its Responses and Messages routes it leaves out the spend-logs metadata, and a stream its provider ended part
+way is such a row, with spend. A gateway's spend logs can then be matched to the run's lines call by call. "This
+server's model gateway" means `AGENT_MODEL_BASE_URL`, or `ANTHROPIC_BASE_URL` on its origin. Both headers are sent on the
+routes of pi, Claude Code, Codex and OpenCode. Neither is ever sent to a vendor's own endpoint.
 
 ### Computer time
 

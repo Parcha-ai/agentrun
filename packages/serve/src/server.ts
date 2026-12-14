@@ -121,7 +121,7 @@ import { answerPage, byConsoleSession, byOwnerSession, ConsoleSessions, consoleE
 import { hostFix, hostName, loopbackNames, movedFix } from "./host-check.js";
 import { movedAddress, publicAddressChanged, readPublicAddress } from "./public-address.js";
 import { computerViewerLink, familyReaches, type LiveFamily, type LiveHandover, liveViewerById, liveViewerFor, liveViewerLink, OpenViewers, proxyLiveUpgrade, serveViewerFile, viewerAnswers } from "./browser-live.js";
-import { browserHandBack, handBackTarget } from "./browser-commands.js";
+import { runComputerRoutes } from "./routes/run-computer.js";
 import { type ComputerOf, computerView, type JournalEntry, lapsedOf, offeredViewer, sessionIn } from "./computer-view.js";
 import { readKept } from "./workspace/computer-kept.js";
 import { dialHost, liveReachOf, reachForRun, refusedHostWords, RELAY_SIGNING_KEY_ENV } from "./live-reach.js";
@@ -157,6 +157,7 @@ import { LocalSources } from "./source-sync/local.js";
 import { beginSourceIO } from "./source-sync/io.js";
 import { createLister, listerTimesOf } from "./run-listing.js";
 import { heldWaitRereadMsOf } from "./held-waits.js";
+import { createRunChangeFeed } from "./jobs/run-change-feed.js";
 import { createRunNotices } from "./jobs/run-notices.js";
 import { type ServedTimelineDeps, servedTimelineRows } from "./run-timeline-served.js";
 import { servedRunTrace } from "./run-trace.js";
@@ -192,7 +193,7 @@ import { gradeRow } from "./runner/audit.js";
 import { isShadowRun, readAudits, shadowRunId } from "./learn/audit.js";
 import { holdsReservedKey, RESERVED_SEGMENT, runLearningIssues } from "./learning-setting.js";
 import { askedLearningOf, forgetRunLearning, learningOfAgentNow } from "./agent-run-learning.js";
-import { FINAL_STATES, RUN_CHANGES_PAGE, type RunChange, type RunChangeCursor } from "./store/store.js";
+import { FINAL_STATES } from "./store/store.js";
 import { forgetRunCopies, type Grade, GRADE_SOURCES, GRADES_KEPT, type GradeSource, gradeView, LABEL_MAX } from "./learn/promote.js";
 import { deleteLearning } from "./learn/delete.js";
 import { forgetLegacyRunLearning, legacyLearningRemovals } from "./learn/legacy/scrub.js";
@@ -251,7 +252,8 @@ import { LOOPBACK } from "./mcp-oauth.js";
 import { type EnvWebhook, WEBHOOK_EVENTS, WEBHOOK_FILE, Webhooks } from "./webhooks.js";
 import { SLACK_EVENTS, SlackPosts } from "./slack.js";
 import { templateApply } from "./template-apply.js";
-import { scopedShown, templateApplied, triggerMade, triggerRotated, webhookRotated, webhookSaved, withTriggerSecret } from "./trigger-secrets-shown.js";
+import { scopedShown, templateApplied, triggerMade, triggerRotated, withTriggerSecret } from "./trigger-secrets-shown.js";
+import { outboundRoutes } from "./routes/outbound.js";
 import { type SealedSettingsOverStore } from "./sealed-settings-store.js";
 import { type ServerSecrets } from "./server-secrets.js";
 import { openServerSecretsOverStore, retainedAccountSecrets } from "./server-secrets-store.js";
@@ -294,10 +296,10 @@ import { recordingsOf, recordingsWorkspace } from "./run-recordings.js";
 import { keptRecordingsReader, recordingsOnBoth } from "./recordings-disk.js";
 import { recordingsFolder } from "./workspace/paths.js";
 import { heldRoute, holdIssues, runComputerRead } from "./computer-held-routes.js";
-import { COMPUTER_ROUTES, computerHoldOf, computerRoute, runComputerKind } from "./computer-routes.js";
+import { COMPUTER_ROUTES, computerHoldOf, runComputerKind } from "./computer-routes.js";
 import { entriesOf, runOver } from "./computer-commands.js";
 import { heldIn } from "./computer-held.js";
-import { mintViewerCredential, VIEWER_PARAM, viewerCookie, viewerCredentialFor, viewerCredentialKey, viewerCredentialOf } from "./viewer-credential.js";
+import { mintViewerCredential, viewerCookie, viewerCredentialFor, viewerCredentialKey, viewerCredentialOf } from "./viewer-credential.js";
 import { ATTACH_PATH, AttachHub, type CallerImage, containerSigns, type HostedDial, PROVIDERS as COMPUTER_PROVIDERS, ROUTE_TABLE, type RouteRow, SETTING_KINDS, servingRefusals } from "@parcha/agentrun-computer";
 import { dockerDaemonOf } from "@parcha/agentrun-computer/docker";
 import { type AttachTiming, createAttachRoutes, liveRelays, pairedView } from "./computer-attach.js";
@@ -3891,7 +3893,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // paneModelRevision): its model is checked, and priced under a cap, as the one its launch pins.
     const paneRevision = pane === undefined ? revision : paneModelRevision(revision, pane);
     const modelHarness = paneRevision !== revision && paneRevision.kind === "agentic" ? paneRevision.body.harness : undefined;
-    const blockers = await blockersOf(withCarried(envAtPlace(env, shape.place), carried), shape, settings.get(), { capped, boxes: boxOffers, computerReady: (setting) => computerReady(setting, { noFolder }), shellOf, noExec: await noExecNow(), offers, mcp: revision.kind === "agentic" ? pinnedTools : mcpTools, ...(revision.kind === "agentic" ? { mcpUrl: (server: string) => (Object.hasOwn(pin, server) ? pin[server]!.url : undefined), mcpPinned: true } : {}), monid, decisionPrice: price, ...(modelHarness ? { modelHarness } : {}) });
+    const blockers = await blockersOf(withCarried(envAtPlace(env, shape.place), carried), shape, settings.get(), { capped, boxes: boxOffers, computerReady: (setting) => computerReady(setting, { noFolder }), shellOf, noExec: await noExecNow(), offers, mcp: revision.kind === "agentic" ? pinnedTools : mcpTools, ...(revision.kind === "agentic" ? { mcpUrl: (server: string) => (Object.hasOwn(pin, server) ? pin[server]!.url : undefined), mcpPinned: true } : {}), monid, decisionPrice: price, ...(modelHarness ? { modelHarness } : {}), ...(pane !== undefined ? { pane: true } : {}) });
     if (!blockers.length) return;
     // An agent refused for its model in a box while its harness runs on the login at the runner, on a model the login
     // runs: the words say so, and how to run it there (details.login_on_runner, the console's offer to move it). Its
@@ -4116,7 +4118,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const blockers = await blockersOf(envAtPlace(env, shape.place), shape, settings.get(), { boxes: boxOffers, computerReady, shellOf, noExec: await noExecNow(), asker, offers, mcp, mcpUrl, monid });
     // An agent's default cap caps each run started without one of its own, and a web tool resolves by the cap: what a cap
     // alone keeps from running under the definition's own picks, whatever this host's settings, would keep every such run
-    // from running, so the save is refused, not each run (claude-agent's or codex's own search, picked, under a cap).
+    // from running, so the save is refused, not each run. A named web_search the cap alone keeps out is no such tool: its
+    // run starts without it and says why (default-tools.ts capLeftOut), so the save takes it.
     if ((body.maxCostUsd ?? 0) > 0) {
       const key = (b: Blocker) => `${b.field}\n${b.message}`;
       const plain = new Set((await blockersOf(env, shape, {}, { boxes: boxOffers, computerReady, shellOf, noExec: await noExecNow(), asker, offers, mcp, mcpUrl, monid })).map(key));
@@ -4490,6 +4493,15 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     return send(res, 200, { agent: id, completed_runs: read.completed_runs, compiles });
   }
 
+  const runComputers = runComputerRoutes({
+    store, ctx, needRun, bodyOf, send,
+    get apiOnly() { return options.apiOnly; },
+    get publicUrl() { return options.publicUrl; },
+    entriesFor: (id) => runEntries(store, id, ctx) as unknown as Promise<readonly JournalEntry[]>,
+    runOver: (id) => runOver(store, id),
+    viewerLink: (id) => computerViewerLink(store, sealKey, id, answers(id)),
+    mint: (id, now) => mintViewerCredential(viewerKey, id, now),
+  });
   const learningReads = learningReadRoutes({
     store, needAgent, needRunnableAgent, bodyOf,
     agentWrite, learningShown, replayAskOf, send,
@@ -4593,6 +4605,14 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     runningViews: () => {
       const vd = viewDepsFor(ownOriginOf());
       return (id) => viewOverStore(store, id, vd);
+    },
+  });
+  const outbound = outboundRoutes({
+    webhooks, slack, bodyOf, send, mayHoldSecrets,
+    watchRunning: () => {
+      // The setting is saved. A failed read must not cost the owner the one response carrying the secret.
+      void store.runs.list({ state: "running" }).then(watchStartedProcesses)
+        .catch((error: Error) => log?.(logLine("webhook", { condition: "process_list_unread", error: error.message })));
     },
   });
   const usage = usageRoute({ store, ctx, agents });
@@ -5425,48 +5445,14 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         return send(res, 200, view, { "cache-control": "no-store" });
       }
       case "handBackRunBrowser": {
-        // The owner's answer to the agent's ask for them in its browser (browser-commands.ts): the first answer wins, the same
-        // one again is that answer, a different one is 409; an ask past its expiry has `expired`. A hand-over command row the
-        // runner reads and applies.
-        const run = await needRun(id);
-        const body = await bodyOf(req);
-        const issues = unknownFields(body, BODY_FIELDS.handBackRunBrowser);
-        if (body.outcome !== "done" && body.outcome !== "cancelled") issues.push({ field: "outcome", reason: body.outcome === undefined ? "missing" : "not_an_option", message: "outcome is done or cancelled" });
-        if (issues.length) throw invalid(issues);
-        // The ask this answer targets, read over the run's hand-over entries and the hand-back commands before this write;
-        // browserHandBack writes the answer (its not_found and handoff_answered words, with details.outcome, as the console
-        // and tests read them), then lets the lowest-id command win, re-reading the journal for a live view's own give.
-        const entries = (await runEntries(store, run.id, ctx)) as unknown as Parameters<typeof handBackTarget>[0];
-        const target = handBackTarget(entries, await store.commands(run.id, 0));
-        const answered = await browserHandBack(store, run.id, body.outcome as "done" | "cancelled", target, Date.now(), async () => (await runEntries(store, run.id, ctx)) as unknown as Parameters<typeof handBackTarget>[0]);
-        return send(res, 200, { outcome: answered.outcome }, { "cache-control": "no-store" });
+        return await runComputers.handBackRunBrowser(req, res, id);
       }
       case "takeOverRunComputer":
       case "handBackRunComputer": {
-        // The owner's take-over of a run's desktop or phone, and the hand-back for every kind (computer-routes.ts), over the
-        // store: the hold is the run's journal, a take-over and a hand-back are command rows its runner applies; a browser's
-        // hand-back is the browser's own answer row, as POST .../browser/hand-back writes it.
-        const run = await needRun(id);
-        const answer = await computerRoute(found.name, run.id, await bodyOf(req), store, { context: ctx });
-        return send(res, 200, answer, { "cache-control": "no-store" });
+        return await runComputers.control(req, res, id, found.name);
       }
       case "createRunComputerViewer": {
-        // A viewer credential for the run's live view (viewer-credential.ts), for an API-only server's backend to hand its
-        // user: a link on the public address to the run's open viewer, the credential in its query, the viewer's own token
-        // in its fragment. A server with no backend in between has an owner who opens the view in the console: not here.
-        if (!options.apiOnly) throw new ApiError("not_found", "A run's viewer link is minted on an API-only server alone (AGENTRUN_API_ONLY=1): here its owner opens the live view in the console.");
-        const run = await needRun(id);
-        const body = await bodyOf(req);
-        const issues = unknownFields(body, BODY_FIELDS.createRunComputerViewer);
-        if (issues.length) throw invalid(issues);
-        if (!options.publicUrl) throw new ApiError("unsupported_here", "A run's viewer link is on this server's public address, and AGENTRUN_PUBLIC_URL is unset: set it to the address your users' browsers open this server at.");
-        if (await runOver(store, run.id)) throw new ApiError("computer_not_live", "This run has ended: its computer has no live view.");
-        const link = await computerViewerLink(store, sealKey, run.id, answers(run.id));
-        if (link === undefined) throw new ApiError("computer_not_live", "This run's computer has no live view open now: ask again once GET /v2/runs/{run_id}/computer reads live.");
-        const { credential, expiresAt } = mintViewerCredential(viewerKey, run.id, Date.now());
-        const [path, fragment] = link.viewer.split("#");
-        const minted = `${options.publicUrl.replace(/\/+$/, "")}${path}?${VIEWER_PARAM}=${credential}${fragment === undefined ? "" : `#${fragment}`}`;
-        return send(res, 201, { url: minted, expires_at: new Date(expiresAt).toISOString() }, { "cache-control": "no-store" });
+        return await runComputers.createRunComputerViewer(req, res, id);
       }
       case "startRun":
       case "callRunComputer":
@@ -5850,55 +5836,31 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "revokeApiKey":
         return await keyOwner.revokeApiKey(res, id);
       case "getWebhook":
-        return send(res, 200, webhooks.view());
-      case "saveWebhook": {
-        // Never through `idempotent`: its record would keep the answer, and the first one holds the secret.
-        // Its minted secret to the owner's session alone (trigger-secrets-shown.ts); the token gets its metadata and the words.
-        const body = await bodyOf(req);
-        const listening = webhooks.hears("computer.process_exited");
-        const saved = await webhooks.save(body);
-        if (!listening) {
-          // The setting is saved. A failed read must not cost the owner the one response carrying the secret.
-          void store.runs.list({ state: "running" }).then(watchStartedProcesses)
-            .catch((error: Error) => log?.(logLine("webhook", { condition: "process_list_unread", error: error.message })));
-        }
-        return send(res, saved.created ? 201 : 200, webhookSaved(saved.view, saved.secret, mayHoldSecrets(req)));
-      }
-      case "rotateWebhookSecret": {
-        // A secret write: the dispatch's one check let only the owner's session this far (trigger-secrets-shown.ts). Never
-        // through `idempotent`, whose record would keep the secret. It takes no body, as a trigger's rotation takes none.
-        if (req.headers["transfer-encoding"] !== undefined || Number(req.headers["content-length"] ?? 0) !== 0) {
-          throw invalid([{ field: "body", reason: "not_allowed", message: "Rotating the webhook's secret takes no body: send none, and the new secret is made here." }]);
-        }
-        const rotated = await webhooks.rotate();
-        return send(res, 200, webhookRotated(rotated.view, rotated.secret), { "cache-control": "no-store" });
-      }
+        return outbound.getWebhook(res);
+      case "saveWebhook":
+        return await outbound.saveWebhook(req, res);
+      case "rotateWebhookSecret":
+        return await outbound.rotateWebhookSecret(req, res);
       case "deleteWebhook":
-        await webhooks.remove();
-        return void res.writeHead(204, { "cache-control": "no-store" }).end();
+        return await outbound.webhook.remove(res);
       case "testWebhook":
-        return send(res, 200, await webhooks.test());
+        return await outbound.webhook.test(res);
       case "listWebhookDeliveries":
-        return send(res, 200, await webhooks.attemptsView());
+        return await outbound.webhook.list(res);
       case "redeliverWebhook":
-        return send(res, 200, await webhooks.redeliver(id));
+        return await outbound.webhook.redeliver(res, id);
       case "getSlack":
-        return send(res, 200, slack.slackView());
-      case "saveSlack": {
-        // A body with `url` is a secret write: the dispatch's one check let only the owner's session this far
-        // (slack.ts registers it). The URL is never in the answer.
-        const saved = await slack.saveSlack(await bodyOf(req));
-        return send(res, saved.created ? 201 : 200, saved.view);
-      }
+        return outbound.getSlack(res);
+      case "saveSlack":
+        return await outbound.saveSlack(req, res);
       case "deleteSlack":
-        await slack.remove();
-        return void res.writeHead(204, { "cache-control": "no-store" }).end();
+        return await outbound.slack.remove(res);
       case "testSlack":
-        return send(res, 200, await slack.test());
+        return await outbound.slack.test(res);
       case "listSlackDeliveries":
-        return send(res, 200, await slack.attemptsView());
+        return await outbound.slack.list(res);
       case "redeliverSlack":
-        return send(res, 200, await slack.redeliver(id));
+        return await outbound.slack.redeliver(res, id);
       case "listTriggers": {
         // A scoped request lists the triggers of its own workspace's agents alone (trigger-scope.ts).
         const workspace = workspaceNow();
@@ -6521,15 +6483,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   costHealed = healEndedCosts(store, { stopped: () => costHealStopped })
     .then(({ read, healed, failed }) => (read > 0 ? costHealSaid({ read, healed, failed, ...(failed > 0 ? { level: "warn" } : {}) }) : undefined))
     .catch((error: Error) => costHealSaid({ condition: "cost_heal_failed", error: error.message, level: "error" }));
-  // A run's end and its wait are the outbound webhook's run.ended and run.needs_input (webhooks.ts). The runners write them
-  // to the store and this server runs no run, so it follows the store's run-change feed (Store.runs.changedSince): every
-  // run reaching a final state, or let go by its runner (parked, or running with none), once, in order, under a cursor
-  // kept in this process. It tells each end once the run reads final, and each wait of a run let go once it reads
-  // input_required. The markers are an end's time and a wait's ask (webhooks.ts waitMarkerOf), so each webhook-id is the
-  // same on every read, and the ledger tells each once across restarts. The feed is read every 250 ms; a store that woke its readers on a
-  // change would be the next seam.
-  const RUN_CHANGES_POLL_MS = 250;
-  const { final, stopRow, endOf, endNotice, tellEnd, tellWait, letGo, tellLetGo, waits, sayUnread } = createRunNotices({
+  const notices = createRunNotices({
     store, webhooks, slack, log,
     summary: (id) => summaryOverStore(store, id, viewDepsFor(ownOriginOf())),
     view: (id) => viewOverStore(store, id, viewDepsFor(ownOriginOf())),
@@ -6538,84 +6492,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     endComputer: (run) => computerEnd(heldComputers, run),
     rereadMs: heldWaitRereadMsOf(process.env),
   });
-  /** One change of the feed, handled: an end told, a wait told, or nothing to tell. One not done goes to endsLeft or
-   *  waitsLeft, by its run, which each read tries first until it is: a run that stays undone holds back no other. A wait is
-   *  read from the run as it is now (a run gone since, or moved on, has none to tell). */
-  const handle = async (change: RunChange): Promise<void> => {
-    if (final(change)) {
-      if (!(await tellEnd(change.id))) endsLeft.add(change.id);
-      return;
-    }
-    if (change.state === "parked" || (change.state === "running" && change.runner === null)) {
-      if (!(await tellLetGo(change.id))) waitsLeft.add(change.id);
-    }
-  };
-  /** Where the feed is read on from: past each page once its changes are handled, each told or left in endsLeft or
-   *  waitsLeft. None is dropped (a run left is tried again on each read), none is skipped, and none is read twice. */
-  let changesCursor: RunChangeCursor | undefined;
-  /** The runs whose end, or whose wait, is not told yet (a read that failed, or a notice not saved): from the feed, or from
-   *  the start. Each read tries them first, until each is done. */
-  const endsLeft = new Set<string>();
-  const waitsLeft = new Set<string>();
-  const readChanges = async (): Promise<void> => {
-    for (const id of [...endsLeft]) {
-      if (closing) return;
-      if (await tellEnd(id)) endsLeft.delete(id);
-    }
-    for (const id of [...waitsLeft]) {
-      if (closing) return;
-      if (await tellLetGo(id)) waitsLeft.delete(id);
-    }
-    for (;;) {
-      if (closing) return;
-      const page = await store.runs.changedSince(changesCursor, { limit: RUN_CHANGES_PAGE });
-      for (const change of page.changes) await handle(change);
-      changesCursor = page.next;
-      if (page.changes.length < RUN_CHANGES_PAGE) break;
-    }
-    // The held waits, which the feed has no change for (held-waits.ts readHeld): each read again every
-    // AGENTRUN_HELD_WAIT_REREAD_MS while someone hears, none read while no one does.
-    await waits.readHeld(() => store.runs.list({ state: "running" }), () => closing, (id) => waitsLeft.add(id));
-  };
-  let endsTimer: NodeJS.Timeout | undefined;
-  let endsRead: Promise<void> = Promise.resolve();
-  /** Whether the start (startFollowing) is done: until it is, each turn runs it again before it reads the feed, so the ends
-   *  and waits from while no server was up are told whatever failed it. Said once. */
-  let started = false;
-  let startSaid = false;
-  const followChanges = () => {
-    if (closing) return;
-    const turn = started
-      ? readChanges()
-      : startFollowing().then(
-          () => ((started = true), readChanges()),
-          (error: Error) => void (startSaid || ((startSaid = true), log?.(logLine("webhook", { condition: "catch_up_unread", error: error.message, level: "error" })))),
-        );
-    endsRead = turn
-      .catch((error: Error) => log?.(logLine("webhook", { condition: "run_changes_unread", error: error.message, level: "error" })))
-      .finally(() => {
-        if (!closing) (endsTimer = setTimeout(followChanges, RUN_CHANGES_POLL_MS)).unref();
-      });
-  };
-  /** The start, in this order, so no change is lost between its steps: the feed's head first (one read, untold),
-   *  then what the store holds now (the ends the ledger lacks, webhooks.ts catchUp, and the waits of the runs let go: the
-   *  feed has none from before its table, and none from a time no server read it), then the feed from that head. A change
-   *  after the head is read by the feed even when the store's rows already showed it, and the ledger tells it once. */
-  const startFollowing = async () => {
-    changesCursor = await store.runs.changesHead();
-    const rows = await store.runs.list({});
-    // An end catchUp cannot read, or whose notice the store refused, is said there and left for each read to try
-    // (endsLeft): it is before the feed's head, so no change of the feed brings it back.
-    const ends = rows.filter((row) => !row.importedFrom && !isShadowRun(row.id)).map(endOf);
-    const unsaved = await webhooks.catchUp(ends, (id) => endNotice(id).catch((error: Error) => (endsLeft.add(id), Promise.reject(error))));
-    for (const id of unsaved) endsLeft.add(id);
-    for (const id of await slack.catchUp(ends, (id) => endNotice(id).catch((error: Error) => (endsLeft.add(id), Promise.reject(error))))) endsLeft.add(id);
-    await watchStartedProcesses(rows);
-    // A run that stands at a person's stop waits too (tellWait reads its view: one its stop ended reads no wait).
-    for (const row of rows) if (!closing && (letGo(row) || stopRow(row)) && !(await tellWait(row).catch((error: Error) => (sayUnread(row.id, error.message), false)))) waitsLeft.add(row.id);
-  };
+  const feed = createRunChangeFeed({
+    store, webhooks, slack, notices, watchStartedProcesses, closing: () => closing, log,
+  });
   // Nor does a share host follow the runs' changes: it tells no one of a run's end or wait.
-  if (!options.shareHost) followChanges();
+  if (!options.shareHost) feed.follow();
   const setupUrl = owner && !owner.hasPassword() ? owner.setupLink() : undefined;
   /** The server's stop: once (`close` keeps its promise). */
   let stopped: Promise<void> | undefined;
@@ -6660,8 +6541,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     await observationStopped;
     await localSourceSweep;
     // The ends' follower stops before the webhooks it feeds and the store it reads.
-    clearTimeout(endsTimer);
-    await endsRead;
+    await feed.stop();
     await webhooks.close();
     await slack.close();
     // An upgraded socket is no connection closeAllConnections ends, and server.close waits for it.
