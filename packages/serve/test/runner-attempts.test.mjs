@@ -13,6 +13,7 @@ import { LOST_READS, lostInARow, lostTooOftenWords, MAX_LOST_RUNNERS, startRunne
 import { runUsageOverStore } from "../dist/run-usage.js";
 import { viewOverStore } from "../dist/store-view.js";
 import { Fenced } from "../dist/store/store.js";
+import { leaseTicks, pauseAt } from "./runner-lease-ticks.mjs";
 import { queue, STEADY_LEASE, stores, until, within } from "./runner-support.mjs";
 import { PG_URL } from "./store-target.mjs";
 
@@ -299,7 +300,7 @@ test("a lapse said while the claim taking the run over is between its read and i
  *  run on the short lease, holding it on `last` options (a long lease, say). Returns the loops and the last runner's
  *  events. */
 async function lostOneAfterAnother(t, names, extra = {}, lastOptions = {}, lastStore = (store) => store, spare = 0, step = { usd: [0.01], unfinished: true }, harness = undefined) {
-  const { server, runners, clock } = await stores({ runners: names.length + spare });
+  const { server, runners, clock } = await stores({ runners: names.length + spare, time: lastOptions.clock?.now });
   // On another harness's agent when one is named (the default agent's revision names none: pi).
   if (harness) {
     await server.agents.create({ id: `agent-${harness}`, name: harness }, { id: `rev-${harness}`, kind: "agentic", body: { instructions: "Answer.", harness } });
@@ -446,8 +447,11 @@ test("a turn the guard ends keeps what its lost claims spent: the failed row sto
 });
 
 test("a turn the guard ends whose census outlasts its lease still ends failed: its claim is renewed until the end lands", async (t) => {
-  const slow = { census: async () => { await new Promise((resolve) => setTimeout(resolve, 1_500)); return undefined; }, censusMs: 5_000 };
-  const { server, loops } = await lostOneAfterAnother(t, ["runner-a", "runner-b", "runner-c", "runner-d"], {}, slow);
+  const lease = leaseTicks(t, RUN);
+  const census = pauseAt(t, "the guard started its census");
+  const slow = { ...lease.options, census: census.wait, censusMs: 5_000 };
+  const { server, loops } = await lostOneAfterAnother(t, ["runner-a", "runner-b", "runner-c", "runner-d"], {}, slow, lease.watch);
+  await census.during(() => lease.advance(15));
   const row = await failedRun(server);
   assert.equal(row.summary, lostTooOftenWords(3));
   assert.equal(loops.claims.length, 3);
@@ -455,22 +459,22 @@ test("a turn the guard ends whose census outlasts its lease still ends failed: i
 
 test("a turn the guard ends holds one of its runner's loops until the end lands: a runner with one loop claims no other run meanwhile", async (t) => {
   // runner-d's end of the turn waits on its census until the test lets it go: the end's reads and scans take a slot.
-  let letGo;
-  const gate = new Promise((resolve) => (letGo = resolve));
-  const census = async (runId) => {
-    if (runId === RUN) await gate;
-    return undefined;
-  };
-  const { server, events } = await lostOneAfterAnother(t, ["runner-a", "runner-b", "runner-c", "runner-d"], {}, { loops: 1, census, censusMs: 60_000 });
-  await until(() => events.some((event) => event.type === "lost-too-often"), "the guard ended the turn");
-  try {
+  const lease = leaseTicks(t, RUN);
+  const census = pauseAt(t, "the guard started its census");
+  // The runner asks for jitter when it schedules its next poll or wake.
+  let scheduled = 0;
+  const random = () => { scheduled++; return 0; };
+  const options = { ...lease.options, loops: 1, census: census.wait, censusMs: 60_000, random };
+  const { server, events } = await lostOneAfterAnother(t, ["runner-a", "runner-b", "runner-c", "runner-d"], {}, options, lease.watch);
+  await census.during(async () => {
+    await until(() => events.some((event) => event.type === "lost-too-often"), "the guard ended the turn");
     await queue(server, "run-2");
-    // Many polls (pollMs 25) while the end is still writing: none claims run-2.
-    await new Promise((resolve) => setTimeout(resolve, 400));
+    // Allow for the queue wake and wait for subsequent polls with the slot still occupied.
+    const before = scheduled;
+    await until(() => scheduled >= before + 3, "the runner polled with run-2 queued");
+    await lease.advance(4);
     assert.equal((await server.runs.get("run-2")).runner, null, "run-2 waits for the slot the end holds");
-  } finally {
-    letGo();
-  }
+  });
   const row = await failedRun(server);
   assert.equal(row.summary, lostTooOftenWords(3));
   await until(async () => (await server.runs.get("run-2")).runner === "runner-d" || events.some((event) => event.runId === "run-2"), "run-2 claimed once the end landed");
@@ -577,14 +581,18 @@ test("a turn at its third lost runner, past its learning deadline, whose cancel 
 });
 
 test("a batch whose lost runners take longer than a lease to read keeps its claims: renewed while they wait, the turn ends at its third lost runner", async (t) => {
-  // runner-d's read takes three leases (400 ms each).
+  const lease = leaseTicks(t, RUN);
+  const read = pauseAt(t, "runner-d started its batch read");
   const slow = lostReadsBy(async (target, runIds) => {
-    await new Promise((resolve) => setTimeout(resolve, 1_200));
+    await read.wait();
     return target.forRuns(runIds);
   });
-  const { server, loops, runners, short } = await lostOneAfterAnother(t, ["runner-a", "runner-b", "runner-c", "runner-d"], {}, {}, slow, 1);
-  // A runner that would take the run over the moment runner-d's claim ran out: it never gets the chance.
-  runnerOn(t, runners[4], loops, "runner-e", short);
+  const { server, loops, runners, short } = await lostOneAfterAnother(t, ["runner-a", "runner-b", "runner-c", "runner-d"], {}, lease.options, (store) => slow(lease.watch(store)), 1);
+  await read.during(async () => {
+    // A runner that would take the run over the moment runner-d's claim ran out: it never gets the chance.
+    runnerOn(t, runners[4], loops, "runner-e", short);
+    await lease.advance(12);
+  });
   const row = await failedRun(server);
   assert.equal(row.summary, lostTooOftenWords(3), "ended by runner-d, its claim never lost");
   assert.equal(loops.claims.length, 3);
@@ -599,16 +607,20 @@ test(`a claim renewed while its batch was read starts its loop on the renewed le
   // runner-c's read of the batch's lost runners takes a lease and a half (400 ms each): the claim it starts on was renewed
   // meanwhile, and its deadline is reckoned from that renew, not from the claim's send (which it is past, by less than the
   // late margin: on the claim's own lease the deadline would fire on time and lose it).
+  const lease = leaseTicks(t, RUN);
+  const batch = pauseAt(t, "runner-c started its batch read");
   const read = lostReadsBy(async (target, runIds) => {
-    await new Promise((resolve) => setTimeout(resolve, 600));
+    await batch.wait();
     return target.forRuns(runIds);
   });
-  const slow = (store) => wrap(read(store));
-  const { server, loops, events, runners, short } = await lostOneAfterAnother(t, ["runner-a", "runner-b", "runner-c"], {}, {}, slow, 1);
-  await until(() => loops.claims.length === 3, "runner-c resumed the turn");
+  const slow = (store) => wrap(read(lease.watch(store)));
+  const { server, loops, events, runners, short } = await lostOneAfterAnother(t, ["runner-a", "runner-b", "runner-c"], {}, lease.options, slow, 1);
+  await batch.during(() => lease.advance(6));
+  // The booking commit holds the run row on Postgres. Start ticking only once it has released it.
+  await until(() => loops.state.booked === 3, "runner-c booked its requests");
   // A runner that would take the run over the moment runner-c's claim was lost: it never gets the chance.
   runnerOn(t, runners[3], loops, "runner-e", short);
-  await new Promise((resolve) => setTimeout(resolve, 2_000));
+  await lease.advance(20);
   assert.deepEqual(events.filter((event) => event.type === "claim-lost"), [], "runner-c's claim was never lost");
   assert.equal(loops.claims.length, 3, "runner-e took nothing over");
   const row = await server.runs.get(RUN);

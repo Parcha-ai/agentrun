@@ -219,6 +219,20 @@ test("one of 300 held values split by a blank is cut whole, though the text hold
   }
 });
 
+test("a held form split by a blank is cut from MIN_SECRET characters on, never shorter: two short words are prose", () => {
+  // Shorter than MIN_SECRET, a value's halves split by a blank are any two words; MIN_SECRET long, it is the value.
+  const written = "Zq7xKp2mWv9tLr4nBc8d";
+  for (const length of [MIN_SECRET - 1, MIN_SECRET, MIN_SECRET + 1]) {
+    const value = written.slice(0, length);
+    for (const at of [1, 3, length - 1]) {
+      const text = `a ${value.slice(0, at)} ${value.slice(at)} b`;
+      const spans = heldSpans(text, [value]);
+      assert.deepEqual(spans, referenceHeldSpans(text, [value]), `${length} characters split after ${at}`);
+      assert.deepEqual(spans, length < MIN_SECRET ? [] : [[2, 3 + length]], `${length} characters split after ${at}`);
+    }
+  }
+});
+
 test("a runner holding 3000 values cuts a MiB of text in a third of the time one search per form took, or less", (t) => {
   const rng = rngOf(29);
   const values = Array.from({ length: 3000 }, () => wordOf(rng, BASE64, 30 + rng(20)));
