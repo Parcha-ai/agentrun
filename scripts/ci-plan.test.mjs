@@ -273,6 +273,22 @@ test("the Postgres job's shares hold every test file that opens the store once, 
   assert.ok(shares.every((share) => share.length), `Empty Postgres share\n${split}`);
 });
 
+test('only the first Postgres share smokes the published release, limited to schema changes', () => {
+  const root = join(dirname(fileURLToPath(import.meta.url)), '..');
+  const job = parse(readFileSync(join(root, '.github/workflows/ci.yml'), 'utf8')).jobs['serve-postgres'];
+  const steps = job.steps.filter(step => step.run?.includes('test-previous-release.mjs'));
+  assert.equal(steps.length, 1);
+  assert.equal(steps[0].if, "github.event_name == 'pull_request' && matrix.shard == 1");
+  assert.match(steps[0].run, /git diff --name-only --no-renames HEAD\^1 HEAD -- packages\/serve\/src\/store\/postgres\/migrations\/ packages\/serve\/src\/store\/schema\.ts/);
+  assert.match(steps[0].run, /if \[ -z "\$paths" \]; then exit 0; fi[\s\S]*npm install.*@parcha\/agentrun-serve@latest/);
+  assert.equal(job.steps.find(step => step.uses?.startsWith('actions/checkout@')).with['fetch-depth'], 2);
+  const nightly = parse(readFileSync(join(root, '.github/workflows/previous-store.yml'), 'utf8'));
+  assert.ok(nightly.on.schedule.length);
+  assert.equal(nightly.on.pull_request, undefined);
+  assert.deepEqual(nightly.jobs.store.strategy.matrix.shard, job.strategy.matrix.shard);
+  assert.ok(nightly.jobs.store.steps.some(step => step.run?.includes('test:pg --shard=')));
+});
+
 test('a pool\'s "affected" is true or false', () => {
   const root = repo('affected-flag', { workspaces: { a: ['@x/a', "node --test 'test/*.test.mjs'", ['test/a.test.mjs']] }, config: { pools: { any: { shards: 1, affected: 'yes' } } } });
   assert.throws(() => testShards(root), /the pool any's "affected" is true or false, not "yes"/);

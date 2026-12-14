@@ -74,3 +74,25 @@ Migration `0047_cleanup.sql` (contract).
 
 Run `node scripts/changes.mjs --check --base origin/main` after staging the files. Reviewers confirm that the
 step matches the SQL and that any older writers still satisfy new constraints.
+
+## Check the previous release
+
+When a pull request changes this store's migrations directory or the SQLite schema source, the first Postgres CI
+shard installs the published `@parcha/agentrun-serve@latest` in a clean directory. On an empty store and one seeded
+by the release, it applies the proposed Postgres migrations and starts the published server and a separate published
+runner with automatic migration off. A faux model completes a run. The test checks the run through the API and
+verifies the claim and release in Postgres. On the disposable seeded store it then drops a column and checks that
+the same read fails. The job summary reports the time for installation and the smoke.
+
+To reproduce, build the checkout, set `AGENTRUN_TEST_PG_URL` to a disposable test Postgres service, then run:
+
+```sh
+previous=$(mktemp -d)
+npm install --prefix "$previous" --no-audit --no-fund --ignore-scripts @parcha/agentrun-serve@latest
+AGENTRUN_TEST_PREVIOUS_BIN="$previous/node_modules/.bin/agentrun-serve" node --test packages/serve/scripts/test-previous-release.mjs
+```
+
+The [nightly suite](../.github/workflows/previous-store.yml) runs all four Postgres test shards from the published
+release tag. Its shared store, runner and journal fixtures use the current migrations before the release opens them.
+Tests arranging a particular ledger keep control of their own schema. Neither check exercises the actual outgoing
+deployment. Check that build separately when it differs from the published release.
