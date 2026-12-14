@@ -485,6 +485,10 @@ jobs:
       - name: The build job's output, for this tree and this Node
         run: node scripts/ci-build-output.mjs unpack "$RUNNER_TEMP/build"
       - name: The store's suite on Postgres
+        # Each test file starts a fresh Node process. Reuse compiled modules within this shard on pull
+        # requests. An empty path leaves the merge queue on the default, uncached execution path.
+        env:
+          NODE_COMPILE_CACHE: ${{ github.event_name == 'pull_request' && format('{0}/pg-compile-cache', runner.temp) || '' }}
         run: AGENTRUN_TEST_PG_URL="postgres://${PGUSER}:${PGPASSWORD}@127.0.0.1:5432/${PGDATABASE}" pnpm --filter ./packages/serve run test:pg --shard=${{ matrix.shard }}/4
 
   console:
