@@ -202,8 +202,9 @@ function metersOf(entries: readonly EntryLike[], calls: ReadonlySet<string>, end
 }
 
 /** `rows` with each media job's `tool_use` row carrying what its job is (`media_job`): its index among the program's calls,
- *  its model, how it ended, why where a persisted entry names it, its output files' count, and its meter. */
-export function withMediaJobs(rows: TimelineEvent[], entries: readonly EntryLike[], jobs: readonly Job[] = mediaJobsOf(entries)): TimelineEvent[] {
+ *  its model (through `redact` when given: the run's cut), how it ended, why where a persisted entry names it, its output
+ *  files' count, and its meter. */
+export function withMediaJobs(rows: TimelineEvent[], entries: readonly EntryLike[], jobs: readonly Job[] = mediaJobsOf(entries), redact?: (text: string) => string): TimelineEvent[] {
   if (!jobs.length) return rows;
   const ended = entries.some((entry) => entry.kind === KINDS.end);
   const meters = metersOf(entries, new Set(jobs.map((job) => mediaCallId(job.step))), ended);
@@ -212,6 +213,7 @@ export function withMediaJobs(rows: TimelineEvent[], entries: readonly EntryLike
     const job = row.kind === "tool_use" && row.tool_name === MEDIA_RUN_TOOL && row.tool_use_id ? byCall.get(row.tool_use_id) : undefined;
     if (!job) return row;
     const meter = meters.get(mediaCallId(job.step)) ?? { meter: "none" as const };
-    return { ...row, media_job: { ...job.row, ...meter } };
+    // The model is the program's own text, so it goes through the run's cut as the row's summary does.
+    return { ...row, media_job: { ...job.row, model: redact ? redact(job.row.model) : job.row.model, ...meter } };
   });
 }

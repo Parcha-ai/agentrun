@@ -285,6 +285,25 @@ for (const { name, kind, usd, private: secret, code, fal, ends } of REFUSALS) {
   });
 }
 
+// A job's model is the program's own text. The run's model key named as one is never sent and never shown: the host
+// refuses it before any job, so no row carries it (a model the run's cut holds otherwise reads cut: media-jobs.test.mjs).
+test("the run's model key named as a job's model is never sent, and no row says it", async (t) => {
+  const original = globalThis.fetch;
+  const asked = [];
+  t.mock.method(FAL_LENGTH_RULES, "inputFor", async () => ({ fields: [], open: true }));
+  t.mock.method(FAL_LENGTH_RULES, "schemaFor", async () => ({ why: "is not read in this test" }));
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    if (!String(url).startsWith("http://127.0.0.1:9/")) return original(url, init);
+    asked.push(new URL(url).pathname);
+    return new Response(null, { status: 404 });
+  });
+  const { rows, run } = await start(t, 'return await media.run({model:"demo/fake-run-key",input:{prompt:"a cat"}})', {}, { status: "failed" });
+  assert.equal(run.error.code, "media_failed");
+  assert.deepEqual(asked.filter((path) => path.includes("fake-run-key")), []);
+  assert.deepEqual(jobsOf(rows), []);
+  assert.doesNotMatch(JSON.stringify(rows), /fake-run-key/);
+});
+
 // A submit refused for this server's or the gateway's own reasons (its prices, its key, its caps) is ours: it fails as it
 // did before refusals of the caller's input were named, a run_failed in the host's own words. Only an invalid input is
 // the program's.

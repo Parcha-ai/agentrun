@@ -292,7 +292,7 @@ export async function runTimeline(store: Store, runId: string, context: Context,
   // An imported run's usage row says the cost its run reads (costOfRun), never a sum of its transcript's unpriced requests.
   const run = await store.runs.get(runId);
   const rows = run?.importedFrom ? importedUsage(priced, run, options) : priced;
-  return labelled(reflect, withMediaJobs(withComputerCalls(withLearnedNodes(await datedRows(store, runId, catalogNamed(rows, catalog)), entries, options.redact), entries, options.redact), shown, jobs));
+  return labelled(reflect, withMediaJobs(withComputerCalls(withLearnedNodes(await datedRows(store, runId, catalogNamed(rows, catalog)), entries, options.redact), entries, options.redact), shown, jobs, options.redact));
 }
 
 /** The CLI of run `runId`'s pane, as its launch names it; undefined for a run that is no pane, or whose launch is gone. */

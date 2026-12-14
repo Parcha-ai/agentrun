@@ -286,3 +286,15 @@ test("the job's charge stays one row and one source of its span's cost: the coun
   assert.deepEqual(tools.map((span) => [span.started_at, span.ended_at]), [["2026-01-01T00:00:01.000Z", null], ["2026-01-01T00:00:02.000Z", null]]);
   assert.deepEqual(jobsOf(j.entries).map(({ meter, runner_metered_usd }) => [meter, runner_metered_usd]), [["metered", 0.1], ["unknown", undefined]]);
 });
+
+test("a job's model goes through the run's cut, as the row's summary does", () => {
+  const j = journal();
+  j.start();
+  j.intent(1, "demo/held-value-1234");
+  j.end({ state: "failed", summary: "x", cause: "refused", mediaFailure: { kind: "model_unserved" } });
+  const redact = (text) => text.replaceAll("held-value-1234", "[redacted]");
+  const rows = withMediaJobs(timelineOf(withPaidCosts(mediaShaped(j.entries))), j.entries, undefined, redact);
+  assert.deepEqual(rows.filter((row) => row.media_job).map((row) => row.media_job.model), ["demo/[redacted]"]);
+  // With no cut given (a whole render), the model is as the program named it.
+  assert.deepEqual(jobsOf(j.entries).map((job) => job.model), ["demo/held-value-1234"]);
+});

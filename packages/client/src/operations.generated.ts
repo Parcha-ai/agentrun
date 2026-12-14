@@ -1467,7 +1467,7 @@ export type TimelineRow = {
     reason?: string;
     outputs?: number;
     meter: "metered" | "pending" | "unknown" | "none";
-    runner_metered_usd?: number;
+    runner_metered_usd?: number | null;
   };
   computer_calls_dropped?: number;
   tool_input?: Record<string, unknown>;

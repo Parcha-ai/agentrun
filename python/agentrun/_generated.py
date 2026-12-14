@@ -10544,7 +10544,7 @@ class _TimelineRowMediaJobRequired(TypedDict):
 class TimelineRowMediaJob(_TimelineRowMediaJobRequired, total=False):
     reason: str
     outputs: int
-    runner_metered_usd: float
+    runner_metered_usd: float | None
 
 
 class TimelineRowLearning(TypedDict):
