@@ -2734,8 +2734,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           },
         });
         const { facts } = spec;
-        // tools_search, tools_call and codemode over the session's tools (meta-tools.ts), on every harness (codemode on
-        // each session but one whose harness runs its scripts in a code mode of its own): what they call is called nested,
+        // tools_search, tools_call and codemode over the session's tools (meta-tools.ts), on every harness (codemode in
+        // Python alone on a session whose harness runs its scripts in a code mode of its own): what they call is called nested,
         // each call asked about and recorded as its own tool's. A search finds a tool whose setting is not deny; an MCP
         // tool's setting is its catalog name's.
         const settingOf = spec.gate?.permission;
@@ -2746,10 +2746,13 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // no way to run code but the host's codemode). The same engine, gate and journal as every other harness's.
         const ownScripts = facts?.ownCodemode === true && (spec.adapter.ownCodemode?.(spec.session) ?? true);
         const hostCodemode = !ownScripts && (await allowed(CODEMODE));
+        // Beside that code mode (Codex's exec, which runs the model's JavaScript and has no Python), the host's codemode
+        // runs Python alone: never JavaScript inside JavaScript, and never a run with no way to run Python but a website.
+        const codemodeOffer = hostCodemode || (ownScripts && (await allowed(CODEMODE)) ? "python" : false);
         // A tool the spec binds for a script's nested calls alone (deferred: a desktop's computer_op, and its step tools
-        // under its surface "code") is listed wherever the host offers no codemode to call it: on a session whose harness
-        // runs scripts in its own code mode, which reaches only the tools it is handed (Codex's exec), and on a run whose
-        // codemode is set to deny, so the computer is never out of the model's reach.
+        // under its surface "code") is listed wherever the host offers no JavaScript codemode to call it: on a session whose
+        // harness runs scripts in its own code mode, which reaches only the tools it is handed (Codex's exec; a Python
+        // script has no `computer`), and on a run whose codemode is set to deny, so the computer is never out of the model's reach.
         const listedFor = ({ deferred: _, ...tool }: HostTool): HostTool => tool;
         const own: HostTool[] = [...spec.session.tools, ...(mcp.current?.tools ?? [])].map((tool) => (!hostCodemode && tool.deferred ? listedFor(tool) : tool)).map(hosted);
         // The harness's own tools beside them (pi's subagent, its browser's): found and called by name as the host's are,
@@ -2774,7 +2777,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         const metas = metaTools({
           tools: () => [...own, ...native],
           granted: async (name) => !settingOf || (await settingOf(mcp.current?.catalogOf(name) ?? name).catch(() => "deny" as const)) !== "deny",
-          codemode: hostCodemode,
+          codemode: codemodeOffer,
           discovery: { search: offered, call: offered },
           ...(facts?.hostName ? { hostName: facts.hostName } : {}),
           ...(spec.scriptComputer ? { computer: spec.scriptComputer } : {}),
