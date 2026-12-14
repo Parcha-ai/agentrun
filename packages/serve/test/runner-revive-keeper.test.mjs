@@ -36,14 +36,15 @@ function gate() {
 const testKeeper = (renewedWithin) => ({ hold: () => {}, renewedWithin, close: async () => {} });
 
 /** Runner A holding run-1 at epoch 1 with `keeper`, its loop committing. Each renew its store sends is counted in `renews`
- *  by kind; `before` runs ahead of each (a gate, a failure), `after` once the store answered it, before the runner reads
- *  the answer. `leaseClock: false`: a store whose lease clock is not the runner's (Postgres), so a claim's deadline is
+ *  by kind, and the store's answer to it in `answers`; `before` runs ahead of each (a gate, a failure), `after` once the
+ *  store answered it, before the runner reads the answer. `leaseClock: false`: a store whose lease clock is not the runner's (Postgres), so a claim's deadline is
  *  reckoned from when its renew was sent. */
 async function claimed(t, { keeper, before = async () => {}, after = async () => {}, leaseClock = true, runners = 1 }) {
   const clock = fakeClock();
   const opened = await stores({ runners, time: clock.now });
   const record = recorder();
   const renews = [];
+  const answers = [];
   const base = observed(opened.runners[0], record);
   let committed;
   const store = {
@@ -67,6 +68,7 @@ async function claimed(t, { keeper, before = async () => {}, after = async () =>
       const sent = renews.length;
       await before(options, sent);
       const answer = await base.renewMany(claims, options);
+      answers.push(answer[0]?.kind);
       await after(options, sent);
       return answer;
     },
@@ -90,7 +92,21 @@ async function claimed(t, { keeper, before = async () => {}, after = async () =>
         resolve();
       };
     });
-  return { clock, opened, record, events, renews, late, loops, afterCommit };
+  /** Waits for `done`, moving the clock 250 ms past each busy answer: a revive asks again that long after one (on Postgres
+   *  a commit of the loop's can hold the run's row when the renew comes), and the clock moves only as the test moves it. */
+  const settleBusy = (done, what) => {
+    let paced = 0;
+    return until(() => {
+      if (done()) return true;
+      const busy = answers.filter((kind) => kind === "busy").length;
+      if (busy > paced && answers.length === renews.length) {
+        paced = busy;
+        clock.advance(250);
+      }
+      return false;
+    }, what, WAIT_MS);
+  };
+  return { clock, opened, record, events, renews, late, loops, afterCommit, settleBusy };
 }
 
 const lost = (events) => events.filter((event) => event.type === "claim-lost");
@@ -131,7 +147,7 @@ test("a late deadline's renew whose window runs out while the loop is held again
 
 test("a late deadline's renew the store granted before the loop was held again, its answer read past the window, keeps the claim the keeper kept, and the loop's commits go on", async (t) => {
   const held = gate();
-  const { clock, opened, record, events, renews, late } = await claimed(t, {
+  const { clock, opened, record, events, renews, late, settleBusy } = await claimed(t, {
     keeper: testKeeper(() => true),
     // The deadline is reckoned from each renew's send time, as on Postgres.
     leaseClock: false,
@@ -154,7 +170,7 @@ test("a late deadline's renew the store granted before the loop was held again, 
   // Its deadline, reckoned from the renew's send time, is past by now: it fires late at once (the fake clock fires a timer
   // already due on its next move), and one more revive asks the store, which still holds the lease it granted.
   clock.advance(0);
-  await until(() => renews.length >= 2 && revived(events).length >= 2, "the deadline reckoned from the send time is renewed again", WAIT_MS);
+  await settleBusy(() => renews.length >= 2 && revived(events).length >= 2, "the deadline reckoned from the send time is renewed again");
   assert.deepEqual(lost(events), [], "not lost");
   assert.ok(renews.every((kind) => kind === "revive"), "only the late deadlines' renews");
   const run = await opened.server.runs.get("run-1");
