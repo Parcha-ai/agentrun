@@ -2677,36 +2677,106 @@ test("a pane whose earlier claim was lost mid-request books that request cut at 
   assert.equal(String(cut?.conversationId), String(ROOT_CONVERSATION_ID), "in the run's conversation, where its request is");
 });
 
+/** The stand-in app-server connects to the bridge on its own. The test controls the claim and computer. */
+async function bridgeSession(t, underClaim, makeBox, options = {}) {
+  const root = scratch(t, "codex-bridge");
+  let hand;
+  const session = await startCodexAttach({
+    runId: RUN, home: join(root, "home"), dir: join(root, "private"), path: process.env.PATH,
+    claim: { signal: new AbortController().signal, underClaim },
+    binary: APP_SERVER, jail: FAKE_JAIL, makeBox,
+    model: { model: "gpt-5.4-mini", origin: "https://example.com", credential: () => "unused", fetch: async () => new Response(null, { status: 503 }) },
+    hooks: { beforeRequest: async () => ({}), afterRequest: async () => {} },
+    hand: { put: async (value) => { hand = value; return true; }, drop: async () => {} },
+    ...options,
+  });
+  t.after(() => session.stop());
+  return { session, hand };
+}
+
 test("the Codex bridge does not install Codex on a computer delivered after a handoff", { timeout: 15_000 }, async (t) => {
-  const root = scratch(t, "codex-late-box");
   const making = Promise.withResolvers();
   const deliver = Promise.withResolvers();
   const released = Promise.withResolvers();
   const calls = [];
   let held = true;
-  const session = await startCodexAttach({
-    runId: RUN, home: join(root, "home"), dir: join(root, "private"), path: process.env.PATH,
-    claim: { signal: new AbortController().signal, underClaim: async (operation) => {
-      if (!held) throw new Error("claim ended");
-      return operation();
-    } },
-    binary: APP_SERVER, jail: FAKE_JAIL,
-    makeBox: async () => {
-      making.resolve();
-      await deliver.promise;
-      return {
-        client: { call: async (method) => { calls.push(method); return { ok: false }; } },
-        release: async () => released.resolve(),
-      };
-    },
-    model: { model: "gpt-5.4-mini", origin: "https://example.com", credential: () => "unused", fetch: async () => new Response(null, { status: 503 }) },
-    hooks: { beforeRequest: async () => ({}), afterRequest: async () => {} },
-    hand: { put: async () => true, drop: async () => {} },
+  t.after(() => deliver.resolve());
+  await bridgeSession(t, async (operation) => {
+    if (!held) throw new Error("claim ended");
+    return operation();
+  }, async () => {
+    making.resolve();
+    await deliver.promise;
+    return {
+      client: { call: async (method) => { calls.push(method); return { ok: false }; } },
+      release: async () => released.resolve(),
+    };
   });
-  t.after(async () => { deliver.resolve(); await session.stop(); });
   await making.promise;
   held = false;
   deliver.resolve();
   await released.promise;
   assert.deepEqual(calls, []);
 });
+
+test("the Codex bridge waits for late provisioning and release when the dispatch commit fails", { timeout: 15_000 }, async (t) => {
+  const failed = Promise.withResolvers();
+  const delivery = Promise.withResolvers();
+  const releasing = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  const events = [];
+  t.after(() => { delivery.reject(new Error("test ended")); finish.resolve(); });
+  const { session } = await bridgeSession(t, async (operation) => {
+    const result = await operation();
+    if (result?.answer === delivery.promise) {
+      failed.resolve();
+      throw new Error("dispatch commit failed");
+    }
+    return result;
+  }, () => delivery.promise);
+  await failed.promise;
+  const stopped = session.stop().then(() => events.push("stopped"));
+  delivery.resolve({
+    client: { call: async () => assert.fail("the discarded computer must not be used") },
+    release: async () => {
+      releasing.resolve();
+      await finish.promise;
+      events.push("released");
+    },
+  });
+  await releasing.promise;
+  // An untracked release lets the whole session drain while deletion is still pending.
+  await Promise.race([stopped, new Promise((resolve) => setTimeout(resolve, 500))]);
+  finish.resolve();
+  await stopped;
+  assert.deepEqual(events, ["released", "stopped"]);
+});
+
+for (const method of ["command/exec", "thread/shellCommand"]) {
+  test(`the Codex bridge reports an uncertain ${method} result after handoff without replay or output`, { timeout: 15_000 }, async (t) => {
+    const { WebSocket } = await import("ws");
+    let dispatched = 0;
+    const client = {
+      async call(name) {
+        if (name !== "exec.run") return { ok: false };
+        dispatched++;
+        return { ok: true, value: { exitCode: 0, stdout: Buffer.from("withheld output").toString("base64"), stderr: "" } };
+      },
+    };
+    const { hand } = await bridgeSession(t, async (operation) => {
+      if (dispatched) throw new Error("claim ended");
+      return operation();
+    }, async () => ({ client, release: async () => {} }), { boxBinary: "/fake/codex" });
+    const ws = new WebSocket(`ws://127.0.0.1:${hand.port}`, { headers: { authorization: `Bearer ${hand.token}` } });
+    t.after(() => ws.terminate());
+    const got = [];
+    ws.on("message", (data) => got.push(JSON.parse(data.toString())));
+    await once(ws, "open");
+    const params = method === "command/exec" ? { command: ["pwd"] } : { threadId: "th-1", command: "pwd" };
+    ws.send(JSON.stringify({ id: 1, method, params }));
+    const message = await until(() => got.find((m) => m.id === 1)?.error?.message ?? got.find((m) => m.method === "item/completed")?.params.item.aggregatedOutput, "the command outcome");
+    assert.match(message, /may have run.*before retrying/i);
+    assert.doesNotMatch(JSON.stringify(got), /did not run|withheld output|claim ended/);
+    assert.equal(dispatched, 1);
+  });
+}

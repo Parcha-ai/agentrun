@@ -640,6 +640,7 @@ test("a person's command's record for the model keeps at most RECORD_CHARS of it
   assert.match(text, /Duration: 1\.2340 seconds/);
   assert.match(text, /\[\.\.\. 5 more characters not kept\]/);
   assert.match(userShellRecord("kill", null, 1, ""), /Exit code: none \(ended by a signal\)/);
+  assert.match(userShellRecord("pwd", undefined, 1, "result unavailable"), /Exit code: unknown/);
 });
 
 test("the session's config names the model by its own id (a gateway's provider/model route stays the proxy's) and carries the run's effort when it has one", () => {

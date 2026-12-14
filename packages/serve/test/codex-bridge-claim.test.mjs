@@ -3,7 +3,9 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { DatabaseSync } from "node:sqlite";
+import { PassThrough } from "node:stream";
 import { test } from "node:test";
+import { DaemonClient } from "@parcha/agentrun-computer";
 import { activityClock } from "../dist/runner/activity-clock.js";
 import { bridgeConnection } from "../dist/runner/codex-attach.js";
 import { queued, storeOn } from "./store-helpers.mjs";
@@ -124,47 +126,51 @@ for (const edge of ["start", "write acknowledgement", "write", "read"]) {
   });
 }
 
-test("Codex bridge releases a stalled start, cancels it and cleans up a late acknowledgement without replay", { timeout: 12_000 }, async (t) => {
-  const { store, file, clock } = await storeOn(t);
-  await queued(store);
-  const { store: owner } = await storeOn(t, { file, clock, role: "runner" });
-  const { store: next } = await storeOn(t, { file, clock, role: "runner" });
-  const claim = await owner.claim("run-1", "first", { leaseMs: 30_000 });
-  const started = Promise.withResolvers();
-  const answer = Promise.withResolvers();
-  const closed = Promise.withResolvers();
-  const killed = Promise.withResolvers();
-  const calls = [];
-  const client = {
-    async call(method, params, options) {
+for (const reason of ["socket close", "store deadline"]) {
+  test(`Codex bridge keeps the daemon's late start ID for cleanup after ${reason}`, { timeout: 12_000 }, async (t) => {
+    const { store, file, clock } = await storeOn(t);
+    await queued(store);
+    const { store: owner } = await storeOn(t, { file, clock, role: "runner" });
+    const { store: next } = await storeOn(t, { file, clock, role: "runner" });
+    const claim = await owner.claim("run-1", "first", { leaseMs: 30_000 });
+    // DaemonClient forgets the ID of an aborted request. Delay the wire reply, not the call's promise.
+    const readable = new PassThrough();
+    const writable = new PassThrough();
+    const client = new DaemonClient({ readable, writable });
+    const started = Promise.withResolvers();
+    const closed = Promise.withResolvers();
+    const killed = Promise.withResolvers();
+    const calls = [];
+    writable.on("data", (chunk) => {
+      const { id, method, params } = JSON.parse(chunk.toString());
       calls.push(method);
-      if (method === "process.start") {
-        started.resolve(options.signal);
-        // A transport which cannot cancel a request the computer already received.
-        await answer.promise;
-        return { ok: true, value: { id: "late" } };
+      if (method === "process.start") started.resolve(id);
+      if (method === "process.signal") {
+        readable.write(JSON.stringify({ jsonrpc: "2.0", id, result: {} }) + "\n");
+        killed.resolve(params);
       }
-      if (method === "process.signal") killed.resolve(params);
-      return { ok: true, value: {} };
-    },
-  };
-  const ws = Object.assign(new EventEmitter(), {
-    readyState: 1, OPEN: 1, CONNECTING: 0,
-    close() { this.readyState = 3; this.emit("close"); closed.resolve(); },
+    });
+    const ws = Object.assign(new EventEmitter(), {
+      readyState: 1, OPEN: 1, CONNECTING: 0,
+      close() { this.readyState = 3; this.emit("close"); closed.resolve(); },
+    });
+    t.after(() => { ws.close(); client.close(); });
+    bridgeConnection(ws, { get: async () => ({ client, codex: "/fake/codex" }) }, new Set(), {
+      underClaim: (operation) => owner.runs.withBridgeClaim(claim, operation),
+      clock: activityClock(),
+    });
+    ws.emit("message", Buffer.from(JSON.stringify({ id: 1, method: "initialize" })));
+    const id = await started.promise;
+    if (reason === "socket close") ws.close();
+    await closed.promise;
+    assert.deepEqual(calls, ["process.start"], "no cancellation that would discard the late ID");
+    if (reason === "store deadline") {
+      assert.equal(await next.runs.heldAt(claim.runId), claim.epoch);
+      await owner.release(claim);
+      assert.ok((await next.claim(claim.runId, "second")).epoch > claim.epoch);
+    }
+    readable.write(JSON.stringify({ jsonrpc: "2.0", id, result: { id: "late" } }) + "\n");
+    assert.deepEqual(await killed.promise, { id: "late", signal: "KILL" });
+    assert.deepEqual(calls, ["process.start", "process.signal"]);
   });
-  t.after(() => { ws.close(); answer.resolve(); });
-  bridgeConnection(ws, { get: async () => ({ client, codex: "/fake/codex" }) }, new Set(), {
-    underClaim: (operation) => owner.runs.withBridgeClaim(claim, operation),
-    clock: activityClock(),
-  });
-  ws.emit("message", Buffer.from(JSON.stringify({ id: 1, method: "initialize" })));
-  const signal = await started.promise;
-  await closed.promise;
-  assert.equal(signal.aborted, true);
-  assert.equal(await next.runs.heldAt(claim.runId), claim.epoch, "the store deadline closed the socket before lease expiry");
-  await owner.release(claim);
-  assert.ok((await next.claim(claim.runId, "second")).epoch > claim.epoch);
-  answer.resolve();
-  assert.deepEqual(await killed.promise, { id: "late", signal: "KILL" });
-  assert.deepEqual(calls, ["process.start", "process.signal"]);
-});
+}

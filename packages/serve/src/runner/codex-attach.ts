@@ -36,7 +36,7 @@ import { CODEX_CLI } from "../attach-clis.js";
 import { npmEnv } from "../harness-install.js";
 import { codexRelay, secretRun } from "../onepassword/codex-secrets.js";
 import type { PaneSecrets } from "../onepassword/pane-secrets.js";
-import { SESSION_GONE, type SessionEnd, startCodexFront } from "./codex-front.js";
+import { CommandOutcomeUnknown, SESSION_GONE, type SessionEnd, startCodexFront } from "./codex-front.js";
 import { holdNetwork, installOf, jailRefusal, PANE_JAIL, paneIsolation, paneIsolationLine, portOf, spawnPane } from "./pane-jail.js";
 import { activityClock, type ActivityClock } from "./activity-clock.js";
 import type { PaneCommon } from "./pane-drivers.js";
@@ -380,11 +380,11 @@ export function bridgeConnection(ws: WebSocket, box: SharedBox, live: Set<() => 
   const begin = async () => {
     try {
       const made = await box.get(() => void end("the sandbox went"));
-      // Provisioning can outlast the claim. Keep a late start's answer for cleanup even
-      // when the transaction timed out or the socket closed before the computer answered.
+      // Once sent, keep the start pending even after a close or store deadline. Aborting
+      // DaemonClient would discard the reply and the only ID with which to stop the process.
       client = made.client;
       await guarded(async () => {
-        const proc = await call<{ id: string }>(made.client, "process.start", { argv: [made.codex, "exec-server", "--listen", "stdio"], cwd: BOX_CWD, stdin: true }, { signal: stopped.signal });
+        const proc = await call<{ id: string }>(made.client, "process.start", { argv: [made.codex, "exec-server", "--listen", "stdio"], cwd: BOX_CWD, stdin: true });
         if (stopped.signal.aborted) {
           await call(made.client, "process.signal", { id: proc.id, signal: "KILL" }).catch(() => undefined);
           return;
@@ -607,8 +607,9 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
         return await underClaim(async () => value);
       } catch (error) {
         cancel.abort();
-        // A failed commit can leave provisioning in flight. Never adopt that computer.
-        if (discard) void pending?.then(discard).catch(() => undefined);
+        // Keep provisioning and its release in sharedBox's pending promise. Session shutdown
+        // must wait for both before the pane settles its computers and releases the workspace.
+        if (discard) await pending?.then(discard).catch(() => undefined);
         throw error;
       }
     };
@@ -797,11 +798,21 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
       // A command that uses `agentrun-secret` is granted or refused, and both streams are cut of the pane's keys.
       run: secretRun(async ({ argv, cwd, timeoutMs, env, maxOutput, signal }) => {
         const { client } = await box.get(() => undefined);
-        const r = await longCall((held) => call<{ exitCode: number | null; stdout: string; stderr: string; timedOut?: boolean }>(
-          client, "exec.run", { argv: [...argv], cwd, timeoutMs, ...(env ? { env } : {}), ...(maxOutput ? { maxOutput } : {}) },
-          { signal: signal ? AbortSignal.any([held, signal]) : held },
-        ));
-        return { exitCode: r.exitCode, stdout: unb64(r.stdout), stderr: unb64(r.stderr), timedOut: r.timedOut === true };
+        let dispatched = false;
+        try {
+          const r = await longCall((held) => {
+            dispatched = true;
+            return call<{ exitCode: number | null; stdout: string; stderr: string; timedOut?: boolean }>(
+              client, "exec.run", { argv: [...argv], cwd, timeoutMs, ...(env ? { env } : {}), ...(maxOutput ? { maxOutput } : {}) },
+              { signal: signal ? AbortSignal.any([held, signal]) : held },
+            );
+          });
+          return { exitCode: r.exitCode, stdout: unb64(r.stdout), stderr: unb64(r.stderr), timedOut: r.timedOut === true };
+        } catch (error) {
+          // Losing the claim after dispatch withholds the result, but cannot undo the command.
+          if (dispatched) throw new CommandOutcomeUnknown();
+          throw error;
+        }
       }, opts.secrets),
       clock,
       ...(log ? { log } : {}),
