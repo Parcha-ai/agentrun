@@ -68,7 +68,7 @@ import { FAUX_EXA_ENV, FAUX_FIRECRAWL_ENV, FAUX_FIRECRAWL_KEYED_ENV, FAUX_WEB_EN
 import { FAUX_MONID_ENV, MONID_KEY_ENV, monidReads, pinMonid, PRICED_BY_USAGE } from "./monid.js";
 import { FAUX_BROWSER_ENV, grantedTools, NODE_TOOLS, shellTools, toolOf, toolsView } from "./tools.js";
 import { ApiError, type InputIssue, invalid, sentence, unsupported } from "./errors.js";
-import { ANSWER_BODY_MAX, answerScript, SCRIPT_BACKEND_ONLY, startScript, stopScript } from "./remote-script.js";
+import { scriptRoute } from "./remote-script.js";
 import { opensFiles, unreadFilesWarning } from "./run-manifest.js";
 import { deref, explain } from "./explain.js";
 import { HOME_HOST_OWNED } from "./files.js";
@@ -5704,17 +5704,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       }
       case "startScript":
       case "answerScript":
-      case "stopScript": {
-        // A backend's alone (remote-script.ts): its own token, sent for no person, in its user's workspace or in none.
-        if (!byHost(req)) throw new ApiError("forbidden", SCRIPT_BACKEND_ONLY);
-        if (found.name === "startScript") return await startScript(await bodyOf(req), res, workspaceNow());
-        if (found.name === "answerScript") {
-          answerScript(id, await bodyOf(req, ANSWER_BODY_MAX), workspaceNow());
-          return void res.writeHead(204, { "cache-control": "no-store" }).end();
-        }
-        stopScript(id, workspaceNow());
-        return void res.writeHead(204, { "cache-control": "no-store" }).end();
-      }
+      case "stopScript":
+        return await scriptRoute(req, res, found.name, id, { byHost, bodyOf });
       case "listToolKeys":
         return await keyOwner.listToolKeys(res);
       case "saveToolKey":
