@@ -66,8 +66,9 @@ def _validate_native_id(native_id):
 # pin names the tools the harness may offer at all, so a user's allow rule, saved approval or MCP server cannot add one:
 # - Claude: plan mode with only Read, Glob and Grep, and no MCP server. Web tools stay out too: a turn that can read
 #   files and reach the network can send what it read anywhere.
-# - Codex: its read-only sandbox, with every MCP server and ChatGPT app turned off. Codex runs MCP servers outside its
-#   sandbox, and a user's per-tool approval would let one write.
+# - Codex: its read-only sandbox, with web search, every MCP server and every ChatGPT app turned off. Codex runs MCP
+#   servers outside its sandbox, and a user's per-tool approval would let one write; its sandbox keeps the shell off the
+#   network but not its web search tool, which the user may have set to live.
 # - pi: only its read, grep, find and ls tools, with no extension loaded (an extension runs code when it loads).
 # - Copilot: only its view, grep and glob tools, with its built-in MCP servers off and allow-all forced off.
 # - Goose: chat mode, with no tools.
@@ -79,7 +80,7 @@ CLAUDE_UNATTENDED = (
     "--disallowedTools", "Bash,Edit,Write,MultiEdit,NotebookEdit,WebFetch,WebSearch",
     "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
 )
-CODEX_UNATTENDED = ("-c", 'sandbox_mode="read-only"', "--disable", "apps")
+CODEX_UNATTENDED = ("-c", 'sandbox_mode="read-only"', "-c", 'web_search="disabled"', "--disable", "apps")
 PI_UNATTENDED = ("--tools", "read,grep,find,ls", "--no-extensions")
 COPILOT_UNATTENDED = (
     "--available-tools=view,grep,glob",

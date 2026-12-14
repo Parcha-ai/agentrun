@@ -151,7 +151,7 @@ export async function runConnect(argv, env = process.env) {
       "  --share-session-details also shares the selected sessions' conversation, tool arguments and results with this workspace.\n" +
       "  --allow-remote-commands also allows this workspace to run remote replies and setup capture on selected harnesses.\n" +
       "    Remote turns run their tools unattended, read-only by default and with no MCP server: Claude in plan mode, pi and\n" +
-      "    Copilot with only their file-reading tools, Codex in its read-only sandbox, Goose with no tools. Remote turns on\n" +
+      "    Copilot with only their file-reading tools, Codex in its read-only sandbox without web search, Goose with no tools.\n" +
       "    opencode, Cursor and Antigravity are refused.\n" +
       "  --remote-tools own-config runs remote turns on every harness with your own CLI permission settings instead.\n" +
       "  agentrun connect discover | status | disconnect\n" +

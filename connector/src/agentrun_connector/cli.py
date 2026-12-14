@@ -293,7 +293,8 @@ def _connect(args, state):
                   ("They run with your own CLI permission settings (--remote-tools own-config), so whatever those allow runs without asking."
                    if remote_tools == "own-config" else
                    "They run read-only, with no MCP server: Claude in plan mode with only its file-reading tools, Codex in its "
-                   "read-only sandbox, pi and Copilot with only their file-reading tools, Goose with no tools. Remote turns on "
+                   "read-only sandbox without web search, pi and Copilot with only their file-reading tools, Goose with no tools. "
+                   "Remote turns on "
                    "opencode, Cursor and Antigravity are refused. Connect with --remote-tools own-config to run them with your own "
                    "CLI permission settings instead."))
         if share_details and allow_remote_commands:
@@ -434,7 +435,7 @@ def main(argv=None):
     parser.add_argument("--share-session-details", action="store_true", help="Share selected sessions' conversation text, tool arguments and results with this workspace")
     parser.add_argument("--allow-remote-commands", action="store_true", help="Allow this workspace to run interactive replies, new turns, and setup capture on selected harnesses")
     parser.add_argument("--remote-tools", choices=["read-only", "own-config"], default="read-only",
-                        help="How remote replies and new turns run their tools, unattended: read-only (the default: no MCP server; Claude plan mode, pi and Copilot with only their file-reading tools, Codex read-only sandbox, Goose with no tools; opencode, Cursor and Antigravity refused) or own-config (your own CLI permission settings, on every harness)")
+                        help="How remote replies and new turns run their tools, unattended: read-only (the default: no MCP server; Claude plan mode, pi and Copilot with only their file-reading tools, Codex read-only sandbox without web search, Goose with no tools; opencode, Cursor and Antigravity refused) or own-config (your own CLI permission settings, on every harness)")
     parser.add_argument("--target", choices=["auto", "existing-sessions", "deployment"], default="auto", help="Setup recommendation target")
     parser.add_argument("--hook-endpoint", default="http://127.0.0.1:4318/v1/logs", help="Loopback Collector endpoint for the Claude lifecycle hook")
     parser.add_argument("--select", action="append", default=[])

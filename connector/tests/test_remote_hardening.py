@@ -130,10 +130,11 @@ class UnattendedModeTest(TestCase):
         for native_id in (None, "s1"):
             argv, _ = _build_command("codex", "codex", "hi", native_id=native_id, codex_mcp_servers=["github", "my_tool-2"])
 
-            self.assertEqual(argv[argv.index("-c") + 1], 'sandbox_mode="read-only"')
             self.assertEqual(_after(argv, "--disable"), "apps")
             overrides = [argv[i + 1] for i, arg in enumerate(argv) if arg == "-c"]
-            self.assertEqual(overrides[1:], ["mcp_servers.github.enabled=false", "mcp_servers.my_tool-2.enabled=false"])
+            # Web search off too: the sandbox keeps the shell off the network, not Codex's own web search tool.
+            self.assertEqual(overrides, ['sandbox_mode="read-only"', 'web_search="disabled"',
+                                         "mcp_servers.github.enabled=false", "mcp_servers.my_tool-2.enabled=false"])
             self.assertEqual(argv[-1], "-")
         self.assertEqual(_build_command("codex", "codex", "hi", native_id="s1", codex_mcp_servers=[])[0][:3],
                          ["codex", "exec", "resume"])
@@ -233,6 +234,7 @@ class CodexMcpListingTest(TestCase):
         self.assertIn("mcp_servers.github.enabled=false", turn)
         self.assertIn("mcp_servers.proj-x.enabled=false", turn)
         self.assertEqual(turn[turn.index("--disable") + 1], "apps")
+        self.assertIn('web_search="disabled"', turn)
 
     def test_no_server_listed_still_runs_read_only(self):
         result, seen, _ = self.run_codex("empty")
