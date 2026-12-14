@@ -11,7 +11,8 @@ import { createHash } from "node:crypto";
 import { test } from "node:test";
 import { builtImageName, defineProvider, entryOf, PROVIDERS, ROUTE_TABLE } from "@parcha/agentrun-computer";
 import { claimSeam, DAY_MS, heldServer, letGoSeen, memoryWalks, tableNow } from "./computers-held-fixture.mjs";
-import { scratch, startRun } from "./support.mjs";
+import { join } from "node:path";
+import { scratch, serve, startRun, withEnv } from "./support.mjs";
 
 const { attemptBody, attemptId, EXEC_KEEP_MS, HELD_CAP_WORDS, heldComputersRoute, KEY_SPACE, runOverIn, SIZE_FILE, sizeEnv, WALK } = await import("../dist/computers-held.js");
 const { uuidv7Ms } = await import("../dist/ids.js");
@@ -1570,38 +1571,42 @@ test("needs.image as a spec: routed to a provider that builds one, its run's set
 test("network visibility follows the claim decision and distinguishes the vendor from the server", async () => {
   const { networkPolicy } = await import("../dist/computer-network.js");
   const hosts = ["pypi.org", "*.example.org"];
-  const forms = ["none", "open", "allow"];
+  const entry = { network: ["none", "open", "allow"] };
   const allow = { mode: "allow", managed_by: "server", hosts: ["*.example.org", "pypi.org"] };
-  assert.deepEqual(networkPolicy("sandbox", forms, hosts, false), allow);
-  assert.deepEqual(networkPolicy("desktop", forms, hosts, false), { mode: "open", managed_by: "server" });
-  assert.deepEqual(networkPolicy("browser", forms, hosts, true), allow);
-  assert.deepEqual(networkPolicy("desktop", forms, hosts, true), allow);
-  assert.deepEqual(networkPolicy("sandbox", ["none"], hosts, true), { mode: "none", managed_by: "server" });
-  assert.deepEqual(networkPolicy("sandbox", forms, "none", true), { mode: "none", managed_by: "server" });
-  assert.deepEqual(networkPolicy("phone", ["open"], hosts, true), { mode: "open", managed_by: "vendor" });
-  assert.deepEqual(networkPolicy("sandbox", forms, undefined, true), { mode: "unknown" });
+  assert.deepEqual(networkPolicy("sandbox", entry, hosts, false), allow);
+  assert.deepEqual(networkPolicy("desktop", entry, hosts, false), { mode: "open", managed_by: "server" });
+  assert.deepEqual(networkPolicy("browser", entry, hosts, true), allow);
+  assert.deepEqual(networkPolicy("desktop", entry, hosts, true), allow);
+  assert.deepEqual(networkPolicy("sandbox", { network: ["none"] }, hosts, true), { mode: "none", managed_by: "server" });
+  assert.deepEqual(networkPolicy("sandbox", entry, "none", true), { mode: "none", managed_by: "server" });
+  assert.deepEqual(networkPolicy("phone", { network: ["open"] }, hosts, true), { mode: "open", managed_by: "vendor" });
+  assert.deepEqual(networkPolicy("sandbox", entry, undefined, true), { mode: "unknown" });
+  assert.deepEqual(networkPolicy("sandbox", undefined, hosts, true), { mode: "unknown" });
+  assert.deepEqual(networkPolicy("sandbox", {}, hosts, true), allow);
   assert.deepEqual(hosts, ["pypi.org", "*.example.org"]);
 });
 
 test("network visibility on discovery, start and read comes from the held launch", { timeout: 120_000 }, async (t) => {
-  const before = process.env.AGENTRUN_BOX_ALLOW;
-  t.after(() => {
-    if (before === undefined) delete process.env.AGENTRUN_BOX_ALLOW;
-    else process.env.AGENTRUN_BOX_ALLOW = before;
-  });
-  process.env.AGENTRUN_BOX_ALLOW = "PYPI.org,*.example.org,pypi.org";
-  const { server } = await heldServer(t);
+  withEnv(t, { AGENTRUN_BOX_ALLOW: "PYPI.org,*.example.org,pypi.org" });
+  const seam = claimSeam(await scratch(t));
+  const data = join(await scratch(t), "agents");
+  const boot = () => serve(t, { data, mcpRouteTable: tableNow(), computerForClaim: seam.computerForClaim });
+  const server = await boot();
   const expected = { mode: "allow", managed_by: "server", hosts: ["*.example.org", "pypi.org"] };
   const offers = await server.api("GET", "/computers/providers?kind=desktop");
   assert.deepEqual(offers.body.picks.map(one => one.network), [expected, expected]);
-  const held = await server.api("POST", "/computers/held", { kind: "desktop", wait: false });
-  assert.equal(held.status, 202);
+  const held = await server.api("POST", "/computers/held", { kind: "desktop" });
+  assert.equal(held.status, 201, JSON.stringify(held.body));
   assert.deepEqual(held.body.network, expected);
+  await server.stop();
   process.env.AGENTRUN_BOX_ALLOW = "none";
+  const restarted = await boot();
+  const now = await restarted.api("GET", "/computers/providers?kind=desktop");
+  assert.deepEqual(now.body.picks.map(one => one.network.mode), ["none", "none"]);
   const path = "/computers/held/" + held.body.id;
-  const read = await server.api("GET", path);
+  const read = await restarted.api("GET", path);
   assert.deepEqual(read.body.network, expected);
-  await server.api("DELETE", path);
+  await restarted.api("DELETE", path);
 });
 
 test("network visibility on a retry belongs to the new attempt and a legacy read never guesses", async () => {

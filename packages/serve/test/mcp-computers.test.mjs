@@ -66,7 +66,10 @@ test("computer output schemas validate tool results, including MCP additions and
   assert.deepEqual((await check("computers_list", {})).computers.find(one => one.id === id).network, network);
   for (const name of ["computers_start", "computers_providers"]) {
     const listing = tools.find(one => one.name === name);
-    assert.match(listing.description, /computers_providers before paying for a GPU/);
+    assert.match(listing.description, /80\/443/);
+    assert.ok(listing.description.length <= 400);
+    if (name === "computers_start") assert.match(listing.description, /computers_providers before paying for a GPU/);
+    else assert.doesNotMatch(listing.description, /^Check computers_providers/);
     assert.equal(listing.inputSchema.properties.network, undefined);
   }
   assert.match(tools.find(one => one.name === "computers_call").description, /download\.blender\.org/);
