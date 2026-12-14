@@ -148,7 +148,9 @@ export async function cancel(store: RunsStore, moment: RunMoment): Promise<boole
     await sendCommand(store, moment.id, { kind: "cancel", body: {} });
     return true;
   } catch (error) {
-    if (error instanceof RunFinal) return false;
+    // A person's stop that still stands reads idle, not ended, yet its row is final: no command can be written for it, so
+    // the cancel ends it in the store itself (cancelStopped). Any other final run was already ended: false.
+    if (error instanceof RunFinal) return await store.runs.cancelStopped(moment.id);
     throw error;
   }
 }

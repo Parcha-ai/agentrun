@@ -27,6 +27,10 @@ export const liveRun = `runs.state IN ('queued', 'running', 'parked')
 export const costAgentic = `COALESCE((SELECT kind FROM revisions WHERE revisions.id = runs.revision_id), '${kind}') = '${kind}'`;
 export const costPersonStop = `state = '${state}' AND COALESCE(outcome, '') = '${outcome}' AND ${costAgentic}`;
 
+/** A person's stop of an agentic run that still stands (it reads input_required and idle): the row a cancel ends. A purged
+ *  run keeps its state and outcome, and is no run to end. */
+export const idleStoppedTurn = `${stoppedTurn} AND imported_from IS NULL AND purged_at IS NULL AND ${agenticRevision}`;
+
 /** Reopening checks the launch harness, even before a proposal links the learning run.
  *  The caller supplies its dialect's JSON expression for the harness. */
 export const reopenableRun = (harness: string): string => `(state = 'ended' OR (${stoppedTurn})) AND imported_from IS NULL AND purged_at IS NULL
