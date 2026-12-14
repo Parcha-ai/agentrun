@@ -86,10 +86,8 @@ import { DEFAULT_PORT, type Health, healthOf, hostMemory, maxRunsOf, runsThatFit
 import { readAheadFallbacks } from "./read-ahead.js";
 import { liveStallMsOf, LoopWatch } from "./liveness.js";
 import { loopDoing } from "./loop-doing.js";
-import { startServerGauge } from "./server-gauge.js";
+import { startDiagnostics, watchStalls } from "./jobs/diagnostics.js";
 import { LoadShed, type ShedLane, type ShedSettings, shedRefusalLog, shedSettingsOf, WAITING_READS } from "./load-shed.js";
-import { startHeapWatch } from "./heap-watch.js";
-import { STALL_PROFILE_ENV, startStallProfile } from "./stall-profile.js";
 import { DEFAULT_HOST, elsewhereOf, listenOn, minFreeMibOf, requestIdOf, takeOver, urlOf } from "./listen-first.js";
 import { IMPORT_HEAP_MB, MAX_CANDIDATES } from "./import.js";
 import type { ImportTask } from "./import-worker.js";
@@ -152,7 +150,8 @@ import { approve, archiveRun, cancel, message, MESSAGE_MODES, type MessageMode, 
 import { capOfBody, ceilingIssues, type KnownProviders, limitsBody, limitsIssues } from "./run-limits.js";
 import { warnSchemaUnread } from "./store-schema-warning.js";
 import { factsOverStore, lookingBackEnd, momentOverStore, summaryOverStore, timelineOverStore, type ViewDeps, viewOverStore, withheldOverStore } from "./store-view.js";
-import { healEndedCosts } from "./cost-heal.js";
+import { startCostHeal } from "./cost-heal.js";
+import { startLedgerRerecord } from "./jobs/ledger-rerecord.js";
 import { reconcileProjectCheckpoints } from "./source-sync/checkpoints.js";
 import { acknowledgeProjects } from "./source-sync/checkpoint-gate.js";
 import { LocalSources } from "./source-sync/local.js";
@@ -187,7 +186,7 @@ import { listRuns as listRunsOverStore, readRun as readRunOverStore, runOfOrigin
 import { runEntries } from "./store-reads/journal.js";
 import { metersOverStore, spendOverStore } from "./store-reads/cap.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { type AgenticBody, type AgentRow, LearningRecordRefused, type McpCredentialMark, type MonidPinBody, type NewRevision, openStore, type RevisionPlace, type RevisionRow, RUNNER_STALE_MS, type RunRow, type Store, StoreLaunchMissing, StoreOwned, storeTarget, type TemplatePackage, type WorkflowBody } from "./store/index.js";
+import { type AgenticBody, type AgentRow, LearningRecordRefused, type McpCredentialMark, type MonidPinBody, type NewRevision, openStore, type RevisionPlace, type RevisionRow, type RunRow, type Store, StoreLaunchMissing, StoreOwned, storeTarget, type TemplatePackage, type WorkflowBody } from "./store/index.js";
 import { agentDeleting, answerOf, clientGone, logged, purgedAgent } from "./agents.js";
 import { captureFault, routeTag } from "./sentry.js";
 import { keepGrade } from "./runner/feedback-round.js";
@@ -1746,14 +1745,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // while and at most so many lines in all (shedRefusalLog).
   const refusalLine = shedRefusalLog();
   const shed = shedSettings ? new LoadShed(shedSettings, () => ({ lagMs: loopWatch.lagMs(), busyMs: loopWatch.busyMs(), longestMs: loopWatch.longestMs() }), log ? { onRefuse: (refusal) => { for (const line of refusalLine(refusal)) log(line); } } : {}) : undefined;
-  // A hold of the loop past its stall bound is said once it is over, with the work that overlapped it, background builds
-  // first and then requests, newest first (loop-doing.ts): a listing's build, a webhook's notice, a request. One of them
-  // held the loop.
-  loopWatch.onStall((heldMs) => {
-    const doing = loopDoing.during(heldMs).map((work) => `${work.label} ${work.ms}ms`).join(", ");
-    const line = logLine("server_loop_stall", { held_ms: Math.round(heldMs), doing: doing || "none", level: "warn" });
-    log ? log(line) : void process.stderr.write(`agentrun-serve: ${line}\n`);
-  });
+  watchStalls(loopWatch, log);
   // The packages served: the bundled ones, read and checked before the start, and those imported here, which the store
   // keeps and are checked again as they load (template-import.ts). One that no longer checks is left out, said in the log.
   const registry = new TemplateRegistry(templates);
@@ -1885,9 +1877,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const monidShared = monidReads();
   /** The after-start seal by the events' schemas (composio-triggers.ts sealMarked), drained by stop. */
   let schemaSealed: Promise<unknown> = Promise.resolve();
-  // The start's sweep of ended runs whose stored cost is unknown (cost-heal.ts), once this server listens; stop drains it.
-  let costHealed: Promise<unknown> = Promise.resolve();
-  let costHealStopped = false;
   // This server's saved keys, read by name: handed to its own reading and its own runs, never shared with another server.
   const storedKeys: StoredKeys = (name) => toolKeys.value(name);
   // A stored key that does not open is said once at the start, never a refusal to start.
@@ -2747,29 +2736,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     clearInterval(refusedTimer);
     await refusedSweep;
   });
-  // The reopened runs' ledger rows, recorded again at the store's open (run-patch.ts backfillLedger), are marked done only
-  // by a pass that started with no runner of an earlier build there and no run held by a claim taken before the store's
-  // open and RUNNER_STALE_MS (an earlier runner whose name a rolling restart took): one such runner ends its runs until
-  // its floor read stops it, under the split before. Until a pass marks it, the pass runs again every RUNNER_STALE_MS (the age at which
-  // such a runner's row reads as gone), so a run it ended meanwhile is recorded under this build's split with no restart;
-  // then the timer stops. A pass that fails is said on stderr and tried at the next tick.
-  let rerecordPass: Promise<void> = Promise.resolve();
-  let rerecordStopped = store.rerecordReopened === undefined;
-  const rerecordTimer = setInterval(() => {
-    rerecordPass = rerecordPass.then(async () => {
-      if (rerecordStopped) return;
-      if (!(await store.rerecordReopened!())) return;
-      rerecordStopped = true;
-      clearInterval(rerecordTimer);
-    }).catch((error: Error) => void process.stderr.write(`agentrun-serve: the ledger rows of the runs a follow-up opened again could not be recorded again (tried again in ${RUNNER_STALE_MS / 1000} s): ${error.message}\n`));
-  }, RUNNER_STALE_MS);
-  rerecordTimer.unref();
-  if (rerecordStopped) clearInterval(rerecordTimer);
-  const stopRerecord = async () => {
-    rerecordStopped = true;
-    clearInterval(rerecordTimer);
-    await rerecordPass;
-  };
+  const stopRerecord = startLedgerRerecord(store);
   stops.unshift(stopRerecord);
   // The runner beside this server, when its run isolation was refused (cli.ts): its word, kept in this store until the stop.
   let refusedBeside: Presence | undefined;
@@ -6239,17 +6206,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   };
   // The CLI's early listener answers with this server's routes from here on, where a new one would start to listen.
   if (!options.loopWatch) loopWatch.start();
-  // Its gauge (server-gauge.ts): the loop's delay, its memory and the work under way, every minute, where it logs.
-  const gauge = log && !quiet ? startServerGauge({ write: log, inFlight: () => loopDoing.inFlight(), ...(shed ? { shed: () => ({ reads: shed.inFlight(), refused: shed.refused() }) } : {}), ...(options.gaugeEveryMs === undefined ? {} : { everyMs: options.gaugeEveryMs }) }) : undefined;
-  stops.unshift(async () => gauge?.stop());
-  // Its heap watch (heap-watch.ts): a line naming the work under way while the heap climbs toward its limit, every second.
-  const heapWatch = log && !quiet ? startHeapWatch({ write: log }) : undefined;
-  const stopHeapWatch = async () => heapWatch?.stop();
-  stops.unshift(stopHeapWatch);
-  // Its stall profile (stall-profile.ts): a line naming the code that held the loop, taken from a worker while it is held.
-  const stallProfile = log && !quiet && process.env[STALL_PROFILE_ENV]?.trim() !== "0" ? startStallProfile({ write: log }) : undefined;
-  const stopStallProfile = async () => stallProfile?.stop();
-  stops.unshift(stopStallProfile);
+  const diagnostics = startDiagnostics({ log, quiet, shed, options, stops });
   if (options.listener) takeOver(server, onRequest, onUpgrade);
   else {
     server.on("request", onRequest);
@@ -6302,17 +6259,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   }
   // The lister's own passes (above), once this server listens and knows its own address (ownOriginOf).
   lister.start();
-  // Then, not waited on: every ended run whose stored cost is unknown heals by its run read's rule, the store's figure
-  // from a priced booking (cost-heal.ts), a page at a time. One count line when it read any run, no ids; a store with
-  // none says nothing. Drained by stop.
-  const costHealSaid = (fields: Record<string, string | number>) => {
-    const line = logLine("cost_heal", fields);
-    if (log) log(line);
-    else process.stderr.write(`agentrun-serve: ${line}\n`);
-  };
-  costHealed = healEndedCosts(store, { stopped: () => costHealStopped })
-    .then(({ read, healed, failed }) => (read > 0 ? costHealSaid({ read, healed, failed, ...(failed > 0 ? { level: "warn" } : {}) }) : undefined))
-    .catch((error: Error) => costHealSaid({ condition: "cost_heal_failed", error: error.message, level: "error" }));
+  const costHeal = startCostHeal(store, log);
   const notices = createRunNotices({
     store, webhooks, slack, log,
     summary: (id) => summaryOverStore(store, id, viewDepsFor(ownOriginOf())),
@@ -6339,10 +6286,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     stopping.abort();
     clearInterval(localSourceTimer);
     loopWatch.stop();
-    gauge?.stop();
+    diagnostics.stopGauge();
     const uploadRetentionStopped = stopUploadRetention?.();
-    await stopHeapWatch();
-    await stopStallProfile();
+    await diagnostics.stopWatches();
     // Cancel a pending ChatGPT callback without signing out or changing the saved credential. One past its code's
     // exchange is waited for a short while (planClosed), so its row lands before the store closes.
     const planStopped = planClosed(plan, options.planCloseMs ?? PLAN_CLOSE_MS);
@@ -6389,8 +6335,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     await fauxGitHub?.close();
     // The start's cost heal stops at its next run, and the listings' builder ends its pass, before the store they read
     // and write closes.
-    costHealStopped = true;
-    await costHealed;
+    await costHeal.stop();
     await lister.stop();
     // No more sweeps of the runs no runner can take, and the refused word of the runner beside it goes with it: a start
     // whose runner can claim finds no refusal of this one.
