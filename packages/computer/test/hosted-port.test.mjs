@@ -157,11 +157,12 @@ test("a port with no listener starts no relay and issues no tunnel, even on reop
 });
 
 test("an unreadable listener table refuses verification before starting either relay", async () => {
-	const { provider, fake } = setup({ box: { listening: null } });
+	const reason = "cannot verify listeners on port 8080: /proc/net/tcp: permission denied " + "x".repeat(350);
+	const { provider, fake } = setup({ box: { listening: null, listenerError: "  " + reason + "\n" } });
 	const ref = await computer(provider);
 	const result = await provider.port(ref, 8080);
 	assert.equal(result.error?.code, "refused");
-	assert.match(result.error.message, /verify.*8080/);
+	assert.equal(result.error.message, `Could not verify the listener on port 8080 (exit 4): ${reason.slice(0, 300)}`);
 	assert.deepEqual([only(fake).portsOut, fake.tunnels], [[], []]);
 });
 

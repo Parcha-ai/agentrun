@@ -2977,7 +2977,10 @@ export class HostedProvider implements ComputerProvider {
 			if (!check.ok) return this.#failAs(check.error, `Could not verify the listener on port ${port}: ${check.error.message}`);
 			if (check.value.timedOut) return this.#fail("timeout", `Could not verify the listener on port ${port} before the check timed out.`);
 			if (check.value.exitCode === 3) return this.#fail("refused", `Nothing is listening on port ${port}. Start the server first.`);
-			if (check.value.exitCode !== 0) return this.#fail("refused", `Could not verify the listener on port ${port}.`);
+			if (check.value.exitCode !== 0) {
+				const detail = Buffer.from(check.value.stderr, "base64").toString("utf8").trim().slice(0, 300);
+				return this.#fail("refused", `Could not verify the listener on port ${port} (exit ${check.value.exitCode})${detail ? ": " + detail : "."}`);
+			}
 			relays = portCommands(port, String(read.value.uid));
 			const started = await opened.value.client.call("process.start", { argv: relays.in }, { signal: bounded(this.#timeouts.requestMs, signal) });
 			if (!started.ok) return this.#fail(started.error.code, `port ${port}'s relay in ${ref.name} did not start: ${started.error.message}`);

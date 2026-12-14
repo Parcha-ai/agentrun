@@ -423,7 +423,8 @@ export function fakeHost({
 				if (argv[2] === "--listening") {
 					const ports = m.box.listening;
 					const exitCode = ports === null ? 4 : ports?.includes(Number(argv[3])) ? 0 : 3;
-					return result({ exitCode, stdout: "", stderr: "", timedOut: false, truncated: false });
+					const stderr = Buffer.from(m.box.listenerError ?? "").toString("base64");
+					return result({ exitCode, stdout: "", stderr, timedOut: false, truncated: false });
 				}
 				// Init's egress relay answers on the loopback where init started a proxy, unless the box says it is down.
 				const relayed = m.init?.network && m.box.relay !== "down" ? [RELAY] : [];
