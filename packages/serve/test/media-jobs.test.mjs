@@ -105,6 +105,19 @@ test("a live job reads running, and the rows a later read adds are its result al
   assert.deepEqual(done.filter((row) => !ids(parked).includes(row.id)).map((row) => row.kind), ["tool_result"]);
 });
 
+test("a job journaled again and again (its intent, its receipt, each poll) is one job, made once at its intent", () => {
+  const j = journal();
+  j.start();
+  j.intent(1);
+  j.receipt(1);
+  for (const polls of [1, 2, 3]) j.receipt(1, "request-1", "demo/edit", "d1", { polls });
+  j.answer(1);
+  const jobs = mediaJobsOf(j.entries);
+  assert.deepEqual(jobs.map((job) => [job.step, job.index]), [[stepOf(1), 1]], "one job for its step, however many times it was journaled");
+  // Made at its intent: the job's entry is the intent's, so its call sits there, before its receipt and polls.
+  assert.equal(jobs[0].at, j.entries.find((entry) => entry.data?.type === "job"));
+});
+
 test("a reclaim that recovers a lost submit's receipt keeps the one call", () => {
   const j = journal();
   j.start();
