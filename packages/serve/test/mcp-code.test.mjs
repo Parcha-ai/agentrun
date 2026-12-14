@@ -40,13 +40,13 @@ test("computers_search answers the computers API as TypeScript, rendered from th
   assert.match(start.docs, /idempotency_key: a retry with the same key/);
   assert.ok(all.includes("idempotency_key: a retry with the same key"), "its docs are in the API's declarations");
   for (const name of ["computers_providers", "computers_call", "computers_exec", "computers_release"]) assert.ok(tool(name).description.length < 400 && tool(name).docs.length > tool(name).description.length, name);
-  // Both the short listing and the code reference direct long work to a task.
+  // The short listing and the code reference both cover clients without MCP Tasks.
   const call = tool("computers_call");
   for (const words of [call.description, call.docs]) {
     assert.match(words, /short calls only/i);
-    assert.match(words, /55 s.*computers_exec.*tasks\/get/);
+    assert.match(words, /55 s.*computers_exec.*MCP Tasks.*tasks\/get.*process\.wait.*process\.read/);
   }
-  assert.match(all, /Short calls only .*55 s.*computers_exec.*tasks\/get/);
+  assert.match(all, /Short calls only .*55 s.*computers_exec.*MCP Tasks.*tasks\/get.*process\.wait.*process\.read/);
   // The release's processes (how each computers_exec command ended) is in its short listing, and its docs say the rest.
   assert.match(tool("computers_release").description, /processes.*ended_by/);
   assert.match(tool("computers_release").docs, /\{task_id, process_id, argv, started_at, exit_code, signal, ended_by: "itself" or "release"\}/);
