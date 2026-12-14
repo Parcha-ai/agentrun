@@ -14,7 +14,7 @@ export const RUN_FIELDS = ["input", "operator_system", "revision", "file_ids", "
 export const DEFINITION_BODY_FIELDS = ["definition", "skills", "note"] as const;
 
 /** A message to a run, beside the launch secrets. */
-export const MESSAGE_FIELDS = ["content", "said", "learn", "question_asked_at", "expect_mode"] as const;
+export const MESSAGE_FIELDS = ["content", "said", "learn", "question_asked_at", "expect_mode", "resolve_only"] as const;
 
 /** An email account, saved or tested (email/account.ts accountOf). */
 const EMAIL_FIELDS = ["preset", "address", "user", "password", "imap", "smtp"] as const;

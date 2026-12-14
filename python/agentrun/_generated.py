@@ -10156,6 +10156,7 @@ class _MessageCreateRequired(TypedDict):
 
 class MessageCreate(_MessageCreateRequired, total=False):
     question_asked_at: str
+    resolve_only: Literal[True]
     expect_mode: Literal["steer", "answer", "follow_up"]
     said: str
     learn: bool
@@ -11017,6 +11018,7 @@ class _FeaturesMessagesRequired(TypedDict):
 
 
 class FeaturesMessages(_FeaturesMessagesRequired, total=False):
+    durable_steer: bool
     said: bool
     learn: bool
     expect_mode: bool
