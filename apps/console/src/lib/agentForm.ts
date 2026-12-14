@@ -243,18 +243,19 @@ export const defaultTools = (harness: string, offers: ToolOffer[], place: Place 
 
 /** An agent's tool settings after a tick in its tool list moved from `before` to `after`. A tool on by default (`by_default`:
  *  web_search, web_fetch and the browser) comes back at every run unless the agent denies it, so taking one away is a deny
- *  (`tool_settings.<tool>.permission`), and ticking it again clears that deny; the tool's other settings stay. `settings`
- *  itself when nothing of a default tool moved. */
+ *  (`tool_settings.<tool>.permission`), and ticking it again clears that deny, and an `off` provider pick, which keeps it
+ *  from its runs as well (runsHere); the tool's other settings stay. `settings` itself when nothing of a default tool moved. */
 export function defaultOptOut(before: readonly string[], after: readonly string[], settings: ToolSettings, offers: readonly ToolOffer[]): ToolSettings {
   let next = settings;
   for (const { name } of offers.filter((offer) => offer.by_default)) {
     const was = before.includes(name);
     const now = after.includes(name);
     if (was && !now) next = { ...next, [name]: { ...next[name], permission: "deny" } };
-    else if (!was && now && next[name]?.permission === "deny") {
-      const { permission: _deny, ...rest } = next[name]!;
+    else if (!was && now && (next[name]?.permission === "deny" || next[name]?.provider === "off")) {
+      const { permission, provider, ...rest } = next[name]!;
+      const kept = { ...rest, ...(permission !== undefined && permission !== "deny" ? { permission } : {}), ...(provider !== undefined && provider !== "off" ? { provider } : {}) };
       const { [name]: _gone, ...others } = next;
-      next = Object.keys(rest).length ? { ...others, [name]: rest } : others;
+      next = Object.keys(kept).length ? { ...others, [name]: kept } : others;
     }
   }
   return next;
@@ -278,6 +279,14 @@ export function runsHere(tool: ToolOffer, choices: readonly ToolChoice[], settin
   const choice = choices.find((c) => c.name === tool.name);
   if (!choice || ownPick === undefined || ownPick === choice.provider) return false;
   return !SERVER_CEILINGS[tool.name]?.includes(choice.provider);
+}
+
+/** Whether `tool` is unticked only by the agent's own `off` pick: it would run here without that pick (runsHere). Its card
+ *  stays tickable, ticking it clears the pick (defaultOptOut), and its settings row stays, so the pick can be undone. */
+export function offByOwnPick(tool: ToolOffer, choices: readonly ToolChoice[], settings: ToolSettings): boolean {
+  if (settings[tool.name]?.provider !== "off") return false;
+  const { provider: _off, ...rest } = settings[tool.name]!;
+  return runsHere(tool, choices, { ...settings, [tool.name]: rest });
 }
 
 /** The tools an agent's Tools list shows ticked: the ones it names, then each tool on by default (`by_default`: web_search,

@@ -25,12 +25,12 @@ const agentWith = (toolSettings?: Agent["definition"]["tool_settings"]): Agent =
   tools: [{ name: "read", ...GATE }],
 });
 
-function mount(agent: Agent) {
+function mount(agent: Agent, extra: Record<string, unknown> = {}) {
   let saved: AgentFields | undefined;
   const onSave = async (fields: AgentFields): Promise<SaveProblem | null> => { saved = fields; return null; };
   const host = document.body.appendChild(document.createElement("div"));
   root = createRoot(host);
-  act(() => root!.render(createElement(AgentEditor, { agent, caps, step: "tools", onSave } as never)));
+  act(() => root!.render(createElement(AgentEditor, { agent, caps, step: "tools", onSave, ...extra } as never)));
   const box = (name: string) => host.querySelector(`input[type="checkbox"][value="${name}"]`) as HTMLInputElement;
   const click = (name: string) => act(() => { box(name).click(); });
   const save = async () => { await act(async () => { [...host.querySelectorAll("button")].find((b) => /^Save revision$/.test(b.textContent?.trim() ?? ""))!.click(); }); return saved; };
@@ -83,6 +83,20 @@ describe("AgentEditor, the web tools an agent gets without naming them", () => {
     expect(both.box("web_search").checked).toBe(false);
     expect(both.box("web_fetch").checked).toBe(false);
     expect(both.host.textContent).not.toContain("can't reach the web");
+  });
+
+  it("unticked by the agent's own off pick, its card stays tickable and its settings row stays; ticked again, the off is cleared", async () => {
+    const providerChoices = [{ name: "web_search", providers: ["auto", "firecrawl-keyless", "off"], provider: "auto", default_provider: "auto", resolves: {}, available: true }];
+    const served = agentWith({ web_search: { provider: "off" } });
+    const form = mount({ ...served, tools: [...(served.tools ?? []), { name: "web_search", ...GATE }, { name: "web_fetch", ...GATE }] }, { providerChoices });
+    expect(form.box("web_search").checked).toBe(false);
+    expect(form.box("web_search").disabled).toBe(false);
+    const rows = [...form.host.querySelectorAll('section[aria-label="Tool settings"] tr[data-tool]')].map((row) => row.getAttribute("data-tool"));
+    expect(rows).toContain("web_search");
+    form.click("web_search");
+    expect(form.box("web_search").checked).toBe(true);
+    const saved = await form.save();
+    expect(saved?.tool_settings?.web_search).toBeUndefined();
   });
 
   it("ticked again after a deny, it is saved with the deny cleared", async () => {

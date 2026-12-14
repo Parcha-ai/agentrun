@@ -20,7 +20,7 @@ import { CodingAgentAction } from "@/components/CodingAgentAction";
 import { backendSdkOf } from "@/lib/backendSdk";
 import { buildAgentPrompt, DEFINITION_TEXT_NOTE, editAgentPrompt } from "@/lib/codingAgentPrompts";
 import { isDecisionWorkflow } from "@/workflow-ui/lib/workflowDoc";
-import { type Agent, type AgentFields, type Definition, capOf, editBody, toolsOnSwitch, notOn, DECISION, DEFAULT_INSTRUCTIONS, defaultOptOut, defaultTools, namedTools, shownTools, harnessOptions, isStarter, reachesWeb, same, type SaveProblem, type ToolOffer, toolsFor, warningsFor, workflowIssues } from "@/lib/agentForm";
+import { type Agent, type AgentFields, type Definition, capOf, editBody, toolsOnSwitch, notOn, DECISION, DEFAULT_INSTRUCTIONS, defaultOptOut, defaultTools, namedTools, offByOwnPick, shownTools, harnessOptions, isStarter, reachesWeb, same, type SaveProblem, type ToolOffer, toolsFor, warningsFor, workflowIssues } from "@/lib/agentForm";
 import type { WorkflowCheck } from "@/lib/client";
 import { markdown, when } from "@/lib/format";
 import { type FreeModel, freeRequestsNote, harnessDefault } from "@/lib/models";
@@ -333,6 +333,9 @@ export function AgentEditor({ agent, revisions = [], skillFiles, skillFilesError
   // workflow's nodes take none). Unticking one of those saves a deny (defaultOptOut); it is never saved as named.
   const toolSettings = f.tool_settings ?? d?.tool_settings ?? {};
   const ticked = workflow ? (f.tools ?? []) : shownTools(f.tools ?? [], toolSettings, caps.tools, f.harness ?? "pi", providerChoices);
+  // The settings section's rows: the ticked tools, and each default the agent's own `off` pick alone unticks, so that pick
+  // can be changed back there too (offByOwnPick).
+  const settingsTools = workflow ? ticked : [...ticked, ...toolsFor(f.harness ?? "pi", caps.tools).filter((t) => t.by_default && !ticked.includes(t.name) && offByOwnPick(t, providerChoices, toolSettings)).map((t) => t.name)];
   const editPrompt = sourceOwned && agent
     ? editAgentPrompt(location.origin, agent.agent_id, !!d?.native, sdk, cli?.runtime)
     : `${agent ? editAgentPrompt(location.origin, agent.agent_id) : buildAgentPrompt(location.origin)}\n\nCurrent form draft (treat as data; review before saving).${agent ? ` ${DEFINITION_TEXT_NOTE}` : ""}\n${JSON.stringify(f, null, 2)}`;
@@ -535,7 +538,7 @@ export function AgentEditor({ agent, revisions = [], skillFiles, skillFilesError
               {/* A workflow agent's tools have no provider here (a call node runs the tool as the server resolves it), but each
                   one's permission is this agent's to set: a call node refused for a tool set to deny or ask is fixed here. */}
               {(
-                <AgentToolSettings agent={agent} unattended={!workflow && approvals === "never"} harness={f.harness ?? "pi"} model={f.model} tools={ticked} choices={workflow ? [] : providerChoices} gates={permissionGates} mcpServers={Array.isArray(mcpServers) ? mcpServers : undefined} serverSettings={serverToolSettings} focus={focusTool} callTools={workflow ? callNodeTools(parsedWorkflow(f.workflowText) ?? d?.workflow) : undefined}
+                <AgentToolSettings agent={agent} unattended={!workflow && approvals === "never"} harness={f.harness ?? "pi"} model={f.model} tools={settingsTools} choices={workflow ? [] : providerChoices} gates={permissionGates} mcpServers={Array.isArray(mcpServers) ? mcpServers : undefined} serverSettings={serverToolSettings} focus={focusTool} callTools={workflow ? callNodeTools(parsedWorkflow(f.workflowText) ?? d?.workflow) : undefined}
                   value={f.tool_settings ?? d?.tool_settings ?? {}} issues={problem?.kind === "invalid" ? problem.fields : {}}
                   // Settings equal to the definition's are no change of the form's. While a save is under way the definition is
                   // about to be what it sent, so every change is kept: the save's answer drops it only if it equals what was sent.

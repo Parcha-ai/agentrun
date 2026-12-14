@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { capOf, createBody, DECISION, defaultOptOut, decisionProvider, defaultTools, editBody, harnessOptions, learningOn, reachesWeb, same, sandboxReason, saveError, shownTools, toolOffers, toolsFor, WORKFLOW } from "./agentForm";
+import { capOf, createBody, DECISION, defaultOptOut, decisionProvider, defaultTools, editBody, harnessOptions, learningOn, reachesWeb, same, sandboxReason, offByOwnPick, saveError, shownTools, toolOffers, toolsFor, WORKFLOW } from "./agentForm";
 import { DECISION_STARTER } from "./decisionStarter";
 import { WORKFLOW_STARTER } from "./workflowStarter";
 import { shellToolsOf } from "./place";
@@ -493,6 +493,17 @@ describe("a web tool on by default whose server pick can't run, on an agent that
     expect(shownTools(["read"], { web_search: { provider: "off" } }, runs, "pi", auto)).toEqual(["read"]);
     expect(shownTools(["read"], {}, runs, "pi", auto)).toEqual(["read", "web_search"]);
     expect(shownTools(["read"], { web_search: { provider: "off" } }, runs, "pi", [{ ...auto[0], provider: "native" }])).toEqual(["read"]);
+  });
+  it("unticked by the agent's own off alone, it can be ticked back: ticking it clears the off, and only the off", () => {
+    const runs = toolOffers([{ name: "web_search", available: true, by_default: true, harnesses: ["pi"] }])[0]!;
+    const auto = [{ ...choices[0], provider: "auto", available: true, reason: undefined }];
+    expect(offByOwnPick(runs, auto, { web_search: { provider: "off" } })).toBe(true);
+    expect(offByOwnPick(runs, auto, {})).toBe(false);
+    // An off on a tool that would not run here anyway is no pick to undo: the card says why it can't run.
+    const keyless = toolOffers([{ name: "web_search", available: false, by_default: true, harnesses: ["pi"] }])[0]!;
+    expect(offByOwnPick(keyless, choices, { web_search: { provider: "off" } })).toBe(false);
+    expect(defaultOptOut(["read"], ["read", "web_search"], { web_search: { provider: "off", permission: "ask" } }, offers)).toEqual({ web_search: { permission: "ask" } });
+    expect(defaultOptOut(["read"], ["read", "web_search"], { web_search: { provider: "off" } }, offers)).toEqual({});
   });
   it("unticking it saves a deny beside the agent's pick", () => {
     expect(defaultOptOut(["read", "web_search"], ["read"], { web_search: { provider: "firecrawl-keyless" } }, offers)).toEqual({ web_search: { provider: "firecrawl-keyless", permission: "deny" } });

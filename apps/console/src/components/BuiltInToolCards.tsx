@@ -1,5 +1,5 @@
 import { ToolCard } from "@/components/ToolCard";
-import { defaultPlaceOf, notOn, runsHere, runsOn, sandboxReason, type ToolOffer } from "@/lib/agentForm";
+import { defaultPlaceOf, notOn, offByOwnPick, runsHere, runsOn, sandboxReason, type ToolOffer } from "@/lib/agentForm";
 import type { Place, Places } from "@/lib/place";
 import { SERVER_DENY, serverDenies, type ToolChoice, type ToolGate } from "@/lib/toolSettings";
 import type { AgentTool, ToolSettings } from "@/lib/v2";
@@ -22,7 +22,8 @@ export function BuiltInToolCards({ shown, offers, tools, harness, place, places,
     const choice = choices.find((c) => c.name === t.name);
     // With no place, ticking a shell tool is what moves the agent to the box: read the place with it ticked.
     const sandbox = sandboxReason(t, place ?? defaultPlaceOf(workflow, [...tools, t.name], places), runnerShell);
-    const unavailable = !runsHere(t, choices, settings) ? (choice?.reason ?? t.reason ?? `Needs ${(t.missing ?? []).join(", ")}`) : undefined;
+    // Unticked only by the agent's own `off` pick, it stays tickable: ticking it clears the pick (offByOwnPick).
+    const unavailable = !runsHere(t, choices, settings) && !offByOwnPick(t, choices, settings) ? (choice?.reason ?? t.reason ?? `Needs ${(t.missing ?? []).join(", ")}`) : undefined;
     // Every rule that keeps it off here, together (QA: a tool can run on some harnesses only and only on the server, and the card
     // said one rule at a time): the harnesses that run it, where it runs, and what it lacks.
     const rules = [!runs ? notOn(harness, t.name, offers) : undefined, sandbox, unavailable].filter((rule): rule is string => !!rule);
