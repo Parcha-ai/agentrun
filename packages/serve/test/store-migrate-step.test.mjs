@@ -5,13 +5,15 @@
 // is not this build's text. "This build" is the earlier release in these tests: the later one is this build's migrations
 // and one more, applied as its migrate would (migrate()).
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { AppliedMigrationChanged, migrate, migrateMode, migrationsIn, openPostgresStore, openStore, SchemaVersionUnknown, StoreAwaitsMigration } from "../dist/store/index.js";
-import { fileOf } from "../dist/store/postgres/migrate.js";
+import { fileOf, validateChecks } from "../dist/store/postgres/migrate.js";
 import { answerMs, migrateMain, planLines, planMigrations } from "../dist/store/migrate-command.js";
 import { readStoreSchema } from "../dist/store/store-schema.js";
 import { client, dropSchema, freshSchema, PG_URL, postgresOnly } from "./store-target.mjs";
@@ -244,6 +246,119 @@ test("a server refuses a schema a later release took past its runner floor (a br
   }
 });
 
+// The digest a release tool can compute from the numbered files alone, in version order.
+const digest = (files) => createHash("sha256").update(JSON.stringify(files.map(({ version, name, sql }) =>
+  [version, name, createHash("sha256").update(sql).digest("hex")]))).digest("hex");
+const planned = (files) => files.map((m) => ({ file: fileOf(m), sha256: m.sha256, sql: m.sql }));
+
+test("the CLI's JSON plan on an empty store reaches a pipe whole, including every pending SQL file", ONLY, async (t) => {
+  const { schema, sql } = await schemaFor(t);
+  const before = await snapshot(sql, schema);
+  const { status, stdout, stderr } = spawnSync(process.execPath, [fileURLToPath(new URL("../dist/cli.js", import.meta.url)), "migrate", "--plan", "--json"], {
+    env: { PATH: process.env.PATH, AGENTRUN_STORE_URL: PG_URL, AGENTRUN_STORE_SCHEMA: schema },
+    encoding: "utf8", timeout: 30_000, maxBuffer: 8 * 1024 * 1024,
+  });
+  assert.equal(status, 0, stderr);
+  assert.deepEqual(JSON.parse(stdout), {
+    formatVersion: 1, version: null, runnerFloor: null, build: KNOWN, supportsNewerSchema: true,
+    ledgerSha256: "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945", buildSha256: digest(SHIPPED),
+    pending: SHIPPED.map(fileOf), sql: planned(SHIPPED), unknown: [], beforeCompatible: [], validationPending: [],
+    skipped: SHIPPED.filter((m) => m.check).map((m) => fileOf(m).replace(/\.sql$/, ".check.sql")), refusals: [], unchecked: [],
+  });
+  assert.deepEqual(await snapshot(sql, schema), before);
+});
+
+test("the JSON plan hashes even unknown ledger entries, checks the known prefix and refuses gaps", ONLY, async (t) => {
+  const { schema, sql } = await schemaFor(t);
+  const files = [...SHIPPED, later()];
+  await migrate(sql, schema, at, files);
+  const read = () => main(t, schema, ["--plan", "--json"]);
+  const ahead = await read();
+  assert.equal(ahead.code, 0, ahead.err);
+  const plan = JSON.parse(ahead.out);
+  assert.equal(plan.version, KNOWN + 1);
+  assert.equal(plan.build, KNOWN);
+  assert.equal(plan.runnerFloor, 43);
+  assert.equal(plan.ledgerSha256, digest(files));
+  assert.equal(plan.buildSha256, digest(SHIPPED));
+  assert.deepEqual(plan.unknown, [KNOWN + 1]);
+  assert.deepEqual(plan.pending, []);
+  assert.deepEqual(plan.sql, []);
+  assert.ok(!ahead.out.includes("later_additive"));
+  await sql.query(`UPDATE ${schema}.schema_migrations SET sha256 = repeat('0',64) WHERE version = 1`);
+  const changed = await read();
+  assert.equal(changed.code, 1);
+  assert.equal(changed.out, "");
+  await sql.query(`UPDATE ${schema}.schema_migrations SET sha256 = $1 WHERE version = 1`, [SHIPPED[0].sha256]);
+  await sql.query(`DELETE FROM ${schema}.schema_migrations WHERE version = $1`, [KNOWN]);
+  const before = await snapshot(sql, schema);
+  for (const args of [["--plan"], ["--plan", "--json"], ["--json"]]) {
+    const broken = await main(t, schema, args);
+    assert.equal(broken.code, 1, broken.out);
+    assert.equal(broken.out, "");
+  }
+  assert.deepEqual(await snapshot(sql, schema), before);
+});
+
+test("JSON plan names a refusing file without the preflight's row values, and omits SQL on refusal", ONLY, async (t) => {
+  const { schema, sql } = await schemaFor(t);
+  await migrate(sql, schema, at, SHIPPED.slice(0, 42));
+  await sql.query(`INSERT INTO ${schema}.pi_documents (run_id,id,kind,family,key_value,scope_kind,owner_id,created_at,record)
+    VALUES ('private-document',1,'"agentrun.effects"',1,$1,'session',1,1,'{}')`, ['"key\\u0001"']);
+  const before = await snapshot(sql, schema);
+  const human = await main(t, schema, ["--plan"]);
+  assert.equal(human.code, 1);
+  assert.match(human.out, /private-document/);
+  for (const args of [["--plan", "--json"], ["--json"]]) {
+    const found = await main(t, schema, args);
+    assert.equal(found.code, 1);
+    assert.doesNotMatch(found.out + found.err, /private-document/);
+    if (args.includes("--plan")) {
+      const plan = JSON.parse(found.out);
+      assert.deepEqual(plan.refusals, ["0043_effect_key_separator.sql"]);
+      assert.deepEqual(plan.sql, []);
+    }
+  }
+  assert.deepEqual(await snapshot(sql, schema), before);
+});
+
+test("migrate --json reports incomplete validation after commit and retries with zero pending files even with off", ONLY, async (t) => {
+  const { schema, sql } = await schemaFor(t);
+  await migrate(sql, schema, at, SHIPPED.slice(0, 44));
+  const pending = ["run_attempts_died_check", "run_attempts_fault_check"].map((name) => ({ table: "run_attempts", name }));
+  const env = { AGENTRUN_MIGRATE: "off", AGENTRUN_STORE_MIGRATION_LOCK_MS: "150" };
+  const apply = () => main(t, schema, ["--json"], env);
+  const holder = await client();
+  t.after(() => holder.end());
+  await holder.query(`BEGIN; LOCK TABLE ${schema}.run_attempts IN SHARE UPDATE EXCLUSIVE MODE`);
+  try {
+    for (const applied of [SHIPPED.slice(44).map(fileOf), []]) {
+      const result = await apply();
+      assert.equal(result.code, 3, result.err);
+      assert.deepEqual(JSON.parse(result.out), { formatVersion: 1, version: KNOWN, build: KNOWN, applied, validationPending: pending });
+    }
+    const old = await main(t, schema, [], env);
+    assert.equal(old.code, 0);
+    assert.match(old.err, /stays NOT VALID/);
+  } finally {
+    await holder.query("ROLLBACK");
+  }
+  const before = await snapshot(sql, schema);
+  const retry = await main(t, schema, ["--plan", "--json"], env);
+  assert.equal(retry.code, 0);
+  const plan = JSON.parse(retry.out);
+  assert.deepEqual(plan.pending, []);
+  assert.equal(plan.ledgerSha256, plan.buildSha256);
+  assert.deepEqual(plan.validationPending, pending);
+  assert.match((await main(t, schema, ["--plan"])).out, /Awaiting validation: run_attempts.run_attempts_died_check/);
+  assert.deepEqual(await snapshot(sql, schema), before, "planning never validates");
+  const done = await apply();
+  assert.equal(done.code, 0, done.err);
+  assert.deepEqual(JSON.parse(done.out), { formatVersion: 1, version: KNOWN, build: KNOWN, applied: [], validationPending: [] });
+  assert.deepEqual((await snapshot(sql, schema)).ledger, before.ledger);
+  assert.deepEqual(JSON.parse((await main(t, schema, ["--plan", "--json"])).out).validationPending, []);
+});
+
 test("migrate --plan writes nothing: one READ ONLY transaction, no schema, ledger or column made, a writing check refused by Postgres", ONLY, async (t) => {
   const { schema, sql } = await schemaFor(t);
   const extra = [
@@ -258,19 +373,25 @@ test("migrate --plan writes nothing: one READ ONLY transaction, no schema, ledge
   const fresh = await planMigrations(empty, schema, build);
   const checks = build.filter((m) => m.check !== undefined).map((m) => fileOf(m).replace(/\.sql$/, ".check.sql"));
   assert.ok(checks.length >= 5, "the shipped checks and the three here");
-  assert.deepEqual(fresh, { version: null, build: KNOWN + 3, pending: build.map(fileOf), unknown: [], refusals: [], unchecked: [], skipped: checks, beforeCompatible: [] });
+  assert.deepEqual(fresh, {
+    version: null, runnerFloor: null, build: KNOWN + 3, ledgerSha256: digest([]), buildSha256: digest(build),
+    pending: build.map(fileOf), sql: planned(build), unknown: [], refusals: [], unchecked: [], skipped: checks,
+    beforeCompatible: [], validationPending: [],
+  });
   assert.ok(planLines(schema, fresh).includes(`Checks not run, the store not set up yet (no table has a row to refuse): ${checks.join(", ")}.`), "the plan says which checks it did not run");
-  assert.equal(empty.queries[0], "BEGIN TRANSACTION READ ONLY");
+  assert.equal(empty.queries[0], "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
   assert.equal(empty.queries.at(-1), "ROLLBACK");
   assert.ok(!empty.queries.some((text) => /CREATE|ALTER|INSERT|UPDATE|DELETE|pg_advisory/.test(text)), empty.queries.join("\n"));
   assert.deepEqual((await sql.query("SELECT 1 FROM pg_namespace WHERE nspname = $1", [schema])).rows, [], "no schema made");
 
   // A schema this build's server left, on a ledger before the floor's column: three pending, each check run.
   await migrate(sql, schema, at, SHIPPED);
+  await validateChecks(sql, schema);
   await sql.query(`ALTER TABLE ${schema}.schema_migrations DROP COLUMN runners_breaking`);
   const before = await snapshot(sql, schema);
   const seen = tracked(sql);
   const plan = await planMigrations(seen, schema, build);
+  assert.equal(plan.runnerFloor, KNOWN);
   assert.deepEqual(plan.pending, extra.map(fileOf));
   assert.deepEqual(plan.refusals, [
     { file: fileOf(extra[0]), refusal: "run-1 holds a row this cannot take: end it first" },
@@ -280,7 +401,7 @@ test("migrate --plan writes nothing: one READ ONLY transaction, no schema, ledge
   assert.equal(plan.unchecked[0].file, `${String(KNOWN + 2).padStart(4, "0")}_writes_in_check.check.sql`);
   assert.match(plan.unchecked[0].why, /read-only transaction/, "Postgres refused the check's write");
   assert.match(plan.unchecked[1].why, /plan_refused/, "a check that reads what an earlier pending file makes is not run");
-  assert.equal(seen.queries[0], "BEGIN TRANSACTION READ ONLY");
+  assert.equal(seen.queries[0], "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
   assert.equal(seen.queries.at(-1), "ROLLBACK");
   assert.deepEqual(await snapshot(sql, schema), before, "nothing written: no row, no column, no table");
   assert.deepEqual(planLines(schema, plan), [
@@ -305,6 +426,7 @@ test("agentrun-serve migrate --plan through its command: exit 0 with the pending
   // Only migrations through 0044 require stopping the previous release. Check both sides of that boundary.
   for (const version of [43, 44]) {
     await migrate(sql, schema, at, SHIPPED.slice(0, version));
+    await validateChecks(sql, schema);
     const before = await snapshot(sql, schema);
     const plan = await main(t, schema, ["--plan"]);
     assert.equal(plan.code, 0, plan.err);
@@ -314,8 +436,12 @@ test("agentrun-serve migrate --plan through its command: exit 0 with the pending
       `Pending (${pending.length}):`,
       ...pending.map((file) => `  ${file}`),
       ...(version === 43 ? ["Written before migrations worked with the release before them: 0044_computer_owed.sql. Stop that release's servers and runners before agentrun-serve migrate applies them."] : []),
+      ...SHIPPED.slice(version).map((m) => `SQL for ${fileOf(m)}:\n${m.sql}`),
       "No refusal: agentrun-serve migrate applies these.",
     ].join("\n"));
+    const machine = JSON.parse((await main(t, schema, ["--plan", "--json"])).out);
+    assert.deepEqual(machine.sql, planned(SHIPPED.slice(version)));
+    assert.deepEqual(machine.beforeCompatible, version === 43 ? ["0044_computer_owed.sql"] : []);
     assert.deepEqual(await snapshot(sql, schema), before);
   }
   const applied = await main(t, schema, []);
@@ -356,6 +482,10 @@ test("agentrun-serve migrate --plan exits 1 when a check could not run: the plan
     const plan = await main(t, schema, ["--plan"], { AGENTRUN_STORE_MIGRATION_LOCK_MS: "200" });
     assert.equal(plan.code, 1, plan.out);
     assert.match(plan.out, /^Not checked: 0043_effect_key_separator\.check\.sql: .*lock timeout/m);
+    const json = await main(t, schema, ["--plan", "--json"], { AGENTRUN_STORE_MIGRATION_LOCK_MS: "200" });
+    assert.equal(json.code, 1);
+    assert.deepEqual(JSON.parse(json.out).unchecked, ["0043_effect_key_separator.check.sql"]);
+    assert.deepEqual(JSON.parse(json.out).sql, []);
     assert.match(plan.out, /1 check not run: this plan cannot say agentrun-serve migrate applies these\.$/);
   } finally {
     await holder.query("ROLLBACK");
