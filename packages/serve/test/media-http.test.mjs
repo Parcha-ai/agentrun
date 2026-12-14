@@ -57,6 +57,7 @@ for (const max of [0.5, 1]) {
     const original = globalThis.fetch;
     const calls = [];
     t.mock.method(FAL_LENGTH_RULES, "inputFor", async () => ({ fields: [], open: true }));
+    t.mock.method(FAL_LENGTH_RULES, "schemaFor", async () => ({ why: "is not read in this test" }));
     t.mock.method(globalThis, "fetch", async (url, init) => {
       if (!String(url).startsWith("http://127.0.0.1:9/")) return original(url, init);
       calls.push(new URL(url).pathname);
@@ -140,7 +141,8 @@ const fal422 = (pathname) => {
 // and the call-level sentence says so (`ends`).
 const REFUSALS = [
   {
-    name: "an unknown fal model", kind: "fal's catalog has no such model", usd: 0, private: "nope-private", ends: true,
+    // Its catalog has no row for it, so it is sent all the same, and fal's answer (404) names it: no job, no charge.
+    name: "an unknown fal model", kind: "fal does not serve this model", usd: 0, private: "nope-private", ends: true,
     code: 'return await media.run({model:"demo/nope-private",input:{prompt:"private"}})',
     fal: (pathname) => pathname === "/fal-models" ? Response.json({ models: [], loading: false }) : undefined,
   },
@@ -176,6 +178,7 @@ for (const { name, kind, usd, private: secret, code, fal, ends } of REFUSALS) {
     const original = globalThis.fetch;
     const asked = [];
     t.mock.method(FAL_LENGTH_RULES, "inputFor", async () => ({ fields: [], open: true }));
+    t.mock.method(FAL_LENGTH_RULES, "schemaFor", async () => ({ why: "is not read in this test" }));
     t.mock.method(globalThis, "fetch", async (url, init) => {
       if (!String(url).startsWith("http://127.0.0.1:9/")) return original(url, init);
       const { pathname } = new URL(url);
@@ -212,6 +215,7 @@ for (const { name, prices, fal } of OURS) {
   test(`a submit refused by ${name} fails as ours, never as the caller's program`, async (t) => {
     const original = globalThis.fetch;
     t.mock.method(FAL_LENGTH_RULES, "inputFor", async () => ({ fields: [], open: true }));
+    t.mock.method(FAL_LENGTH_RULES, "schemaFor", async () => ({ why: "is not read in this test" }));
     t.mock.method(globalThis, "fetch", async (url, init) => {
       if (!String(url).startsWith("http://127.0.0.1:9/")) return original(url, init);
       return fal(new URL(url).pathname) ?? new Response(null, { status: 404 });
@@ -237,6 +241,7 @@ for (const { name, status, body } of INPUT_REJECTED) {
   test(`a submit refused as ${name} is the caller's own, with no job made and nothing charged`, async (t) => {
     const original = globalThis.fetch;
     t.mock.method(FAL_LENGTH_RULES, "inputFor", async () => ({ fields: [], open: true }));
+    t.mock.method(FAL_LENGTH_RULES, "schemaFor", async () => ({ why: "is not read in this test" }));
     t.mock.method(globalThis, "fetch", async (url, init) => {
       if (!String(url).startsWith("http://127.0.0.1:9/")) return original(url, init);
       return submitAnswers(status, body)(new URL(url).pathname) ?? new Response(null, { status: 404 });
@@ -254,6 +259,7 @@ for (const { name, status, body } of INPUT_REJECTED) {
 test("a fault of ours in a media run still fails as internal, never as the caller's program", async (t) => {
   const original = globalThis.fetch;
   t.mock.method(FAL_LENGTH_RULES, "inputFor", async () => ({ fields: [], open: true }));
+    t.mock.method(FAL_LENGTH_RULES, "schemaFor", async () => ({ why: "is not read in this test" }));
   t.mock.method(globalThis, "fetch", async (url, init) => {
     if (!String(url).startsWith("http://127.0.0.1:9/")) return original(url, init);
     return new Response("gateway down", { status: 502 });

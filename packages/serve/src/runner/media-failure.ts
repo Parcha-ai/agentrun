@@ -6,7 +6,13 @@ export type MediaFailure =
   | { kind: "budget"; hold: number; available: number }
   // The caller's own program or input, each named by its kind alone: no script text, file reference, inline data or fal
   // answer crosses into the sentence.
-  | { kind: "program" | "sequential" | "inline_data" | "arguments" | "disk_path" | "model_unknown" | "model_input" | "submission" };
+  | { kind: "program" | "sequential" | "inline_data" | "arguments" | "disk_path" | "model_unknown" | "model_input" | "submission" }
+  // fal's own answer about a named model the catalog had no row for: it does not serve the model (a 404, or a 410 for
+  // one it retired).
+  | { kind: "model_unserved" }
+  // A named model with no catalog row and no input schema fal states, whose input names a file field: which of its fields
+  // take files can't be told, so nothing is staged or sent. Its schema may read again in a moment.
+  | { kind: "model_schema" };
 
 // A refusal of the caller's program or input: running it again as it is fails the same way.
 const refused = (message: string) => ({ code: MEDIA_FAILED, retryable: false, message });
@@ -51,6 +57,10 @@ export function mediaRunError(reason: MediaFailure | undefined) {
       return refused("fal rejected this model's input (422): a required field is missing or a value is not one it accepts. Check its input schema with media.search({ id }) and run again." + ENDS);
     case "submission":
       return refused("Media submission refused. No job was made for that step." + ENDS);
+    case "model_unserved":
+      return refused("fal does not serve this model (it answered that the model is not found or retired). Check the id, or search with media.search({ q }) for a current one. No job was made and nothing was charged." + ENDS);
+    case "model_schema":
+      return { code: MEDIA_FAILED, retryable: true, message: "fal states no input schema for this model right now, so its file fields could not be staged. Run again in a minute, or check the id with media.search({ id }). Nothing was sent." + ENDS };
     default:
       return undefined;
   }

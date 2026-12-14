@@ -358,6 +358,15 @@ export function refusedForInput(answer: FalAnswer): boolean {
   return INPUT_REFUSALS.has(answer);
 }
 
+/** A durable submit's refusals that are fal's answer that it does not serve the model: a 404 (no such model) or a 410
+ *  (one it retired). A media run names that end by its kind (refusedAsUnserved), as no catalog row may have said it. */
+const UNSERVED_REFUSALS = new WeakSet<FalAnswer>();
+
+/** Whether `answer` is a durable submit's refusal for a model fal does not serve (UNSERVED_REFUSALS). */
+export function refusedAsUnserved(answer: FalAnswer): boolean {
+  return UNSERVED_REFUSALS.has(answer);
+}
+
 /** Whether a submit's refusal is of its input: a 400, 413 or 422 that is not the gateway's pricer refusing the job
  *  (GATEWAY_REFUSED_UNSENT: its 422 fal_unpriceable is a price it does not have, not the caller's input). */
 function inputRejected(status: number, text: string): boolean {
@@ -812,7 +821,9 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
   if (step !== undefined && ((submitted.status >= 400 && submitted.status < 500 && submitted.status !== 408) ||
       (submitted.status >= 500 && refusedUnsent(submitted.text)))) {
     const refused: FalAnswer = { ok: false, model, refused: "The gateway refused the media submission. No job was made." };
-    return inputRejected(submitted.status, submitted.text) ? inputRefusal(refused) : refused;
+    if (inputRejected(submitted.status, submitted.text)) return inputRefusal(refused);
+    if (submitted.status === 404 || submitted.status === 410) UNSERVED_REFUSALS.add(refused);
+    return refused;
   }
   if (submitted.status < 200 || submitted.status >= 300) return { ok: false, model, error: scrub(notTaken(deps, key, model, submitted), key) };
   // The gateway sent the job and fal's answer was lost: settled above as taken (the gateway's stated charge, else the
