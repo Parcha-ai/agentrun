@@ -1072,6 +1072,27 @@ export async function viewOverStore(store: Store, runId: string, deps: ViewDeps)
   return run && viewOfRun(store, runId, deps, run);
 }
 
+/** Lightweight status-only read for GET /v2/stats: avoids secret-cut redaction, full view formatting, and
+ *  extra store round-trips when the run's status is determined from its row, revision, launch and journal alone.
+ *  Falls back to viewOverStore for any non-trivial active run so every edge case matches viewOverStore identically. */
+export async function statusOverStore(store: Store, runId: string, deps: ViewDeps): Promise<Status | undefined> {
+  const stored = await store.runs.get(runId);
+  if (!stored) return undefined;
+  const revision = await store.agents.revision(stored.revisionId);
+  const kind = revision?.kind === "workflow" ? "workflow" : "agentic";
+  if (kind === "agentic" && !FINAL_STATES.includes(stored.state) || (kind === "agentic" && stored.state === "stopped")) {
+    const [launch, records] = await Promise.all([
+      launchOf(store, runId),
+      journalRecords(store.readJournal(runId), BACKGROUND_CONTEXT),
+    ]);
+    if (!launch?.mediaProgram && !launch?.pane && records.entries.length === 0) {
+      return "queued";
+    }
+  }
+  const view = await viewOverStore(store, runId, deps);
+  return typeof view?.status === "string" ? (view.status as Status) : undefined;
+}
+
 /** viewOverStore's answer with, while the run is at work, what its absorbed lines cost as that read found them
  *  (StoreRun.absorbedAtWork), for the run read's cost (runCostOverStore), and whether it withholds the run (its sign-in
  *  can't be read back here), so nothing of its learning is said beside it. */

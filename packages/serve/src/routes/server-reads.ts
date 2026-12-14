@@ -23,7 +23,7 @@ interface ServerReadDeps {
   ownershipIssues(): string[];
   readWrapped(year: number): Promise<WrappedRead>;
   wrappedWaitMs(): number | undefined;
-  runningViews(): (id: string) => Promise<Json | undefined>;
+  runningViews(shared?: Store): (id: string) => Promise<Json | undefined>;
   byHost(req: IncomingMessage): boolean;
   bodyOf(req: IncomingMessage): Promise<Json>;
   send(res: ServerResponse, status: number, body: unknown, headers?: Record<string, string>): void;
@@ -63,19 +63,135 @@ export function serverReadRoutes({ store, ownershipIssues, readWrapped, wrappedW
     return send(res, 200, wrappedView(read.wrapped, analytics.bySource.filter((g) => g.source !== "live").map((g) => ({ source: g.source, runs: g.runs })), read.unread, analytics.cache, analytics.secrets));
   }
 
+  /** Request-scoped read cache for GET /v2/stats: shares the single full-table runs scan, agent index, and
+   *  revision lookups across stats, analytics, unifiedUsage and learningCounts instead of repeating them 4x. */
+  function cachedStatsStore(base: Store): Store {
+    let allRuns: ReturnType<Store["runs"]["list"]> | undefined;
+    let runsById: Promise<Map<string, Awaited<ReturnType<Store["runs"]["get"]>>>> | undefined;
+    let liveAgents: ReturnType<Store["agents"]["list"]> | undefined;
+    let archivedAgents: ReturnType<Store["agents"]["list"]> | undefined;
+    let agentsById: Promise<Map<string, Awaited<ReturnType<Store["agents"]["get"]>>>> | undefined;
+    const revisions = new Map<string, ReturnType<Store["agents"]["revision"]>>();
+
+    const getAllRuns = () => (allRuns ??= base.runs.list({ purged: true }));
+    const getRunsById = () => (runsById ??= getAllRuns().then((rows) => {
+      const map = new Map<string, Awaited<ReturnType<Store["runs"]["get"]>>>();
+      for (const r of rows) map.set(r.id, r);
+      return map;
+    }));
+    const getLiveAgents = () => (liveAgents ??= base.agents.list({ archived: false, purged: true }));
+    const getArchivedAgents = () => (archivedAgents ??= base.agents.list({ archived: true, purged: true }));
+    const getAgentsById = () => (agentsById ??= Promise.all([getLiveAgents(), getArchivedAgents()]).then(([live, archived]) => {
+      const map = new Map<string, Awaited<ReturnType<Store["agents"]["get"]>>>();
+      for (const a of live) map.set(a.id, a);
+      for (const a of archived) map.set(a.id, a);
+      return map;
+    }));
+    const getRevision = (id: string) => {
+      let p = revisions.get(id);
+      if (p === undefined) {
+        p = base.agents.revision(id);
+        revisions.set(id, p);
+      }
+      return p;
+    };
+
+    const runsProxy = new Proxy(base.runs, {
+      get(target, prop, receiver) {
+        if (prop === "get") {
+          return (id: string) => getRunsById().then((m) => m.get(id));
+        }
+        if (prop === "list") {
+          return (...args: Parameters<Store["runs"]["list"]>) => {
+            const opts = args[0];
+            if (opts && opts.purged === true) {
+              const keys = Object.keys(opts);
+              if (keys.length === 1) return getAllRuns();
+              if (keys.length === 2 && opts.agentId !== undefined) {
+                const agentId = opts.agentId;
+                return getAllRuns().then((rows) => rows.filter((r) => r.agentId === agentId));
+              }
+            }
+            return target.list(...args);
+          };
+        }
+        const v = Reflect.get(target, prop, receiver);
+        return typeof v === "function" ? v.bind(target) : v;
+      },
+    });
+
+    const agentsProxy = new Proxy(base.agents, {
+      get(target, prop, receiver) {
+        if (prop === "list") {
+          return (...args: Parameters<Store["agents"]["list"]>) => {
+            const opts = args[0];
+            if (opts && opts.purged === true && Object.keys(opts).length === 2 && typeof opts.archived === "boolean") {
+              return opts.archived ? getArchivedAgents() : getLiveAgents();
+            }
+            return target.list(...args);
+          };
+        }
+        if (prop === "get") {
+          return (id: string) => getAgentsById().then((m) => m.get(id));
+        }
+        if (prop === "revision") {
+          return getRevision;
+        }
+        const v = Reflect.get(target, prop, receiver);
+        return typeof v === "function" ? v.bind(target) : v;
+      },
+    });
+
+    return new Proxy(base, {
+      get(target, prop, receiver) {
+        if (prop === "runs") return runsProxy;
+        if (prop === "agents") return agentsProxy;
+        const v = Reflect.get(target, prop, receiver);
+        return typeof v === "function" ? v.bind(target) : v;
+      },
+    });
+  }
+
   async function getStats(res: ServerResponse, url: URL) {
     const filter = analyticsFilter(url);
-    // The store's counts and cost sums (store-reads/stats), the runs' metrics summed (store-reads/analytics), and the
-    // runs over the store for the learning counts. No in-process pending set and no held Runs: the runner writes a
-    // run's end to the store before it lets it go.
-    const [s, a, tokens] = await Promise.all([statsOverStore(store), analyticsOverStore(store, { ...filter }), unifiedUsage(store, filter)]);
+    const shared = cachedStatsStore(store);
+    // Pre-warm distinct revisions in parallel once the single runs scan lands, avoiding sequential N+1 worker round-trips.
+    const warmRevisions = shared.runs.list({ purged: true }).then((rows) => {
+      const seen = new Set<string>();
+      for (const r of rows) {
+        if (!seen.has(r.revisionId)) {
+          seen.add(r.revisionId);
+          void shared.agents.revision(r.revisionId);
+        }
+      }
+    });
+    // The store's counts and cost sums (store-reads/stats), the runs' metrics summed (store-reads/analytics),
+    // unified usage, and the learning counts all share the same request-scoped snapshot.
+    const [s, a, tokens, learning] = await Promise.all([
+      statsOverStore(shared),
+      analyticsOverStore(shared, { ...filter }),
+      unifiedUsage(shared, filter),
+      learningCountsOverStore(shared, filter),
+      warmRevisions,
+    ]);
     // Each running row's status over the store (viewOverStore), for the active/needs_input/unknown buckets.
-    const runningView = runningViews();
     const runningStatus = new Map<string, Status>();
-    await Promise.all(s.running.map(async (id) => { const v = await runningView(id); if (v?.status) runningStatus.set(id, v.status as Status); }));
-    // How the runs that tried to learn fared, over the store (learning-1's learningCountsOverStore): the same figures the
-    // ledger gave, run for run; no held run's learning from memory.
-    const learning = await learningCountsOverStore(store, filter);
+    if (s.running.length > 0) {
+      const listings = await store.runs.listings(s.running);
+      const stale: string[] = [];
+      const listingById = new Map(listings.map((l) => [l.id, l]));
+      for (const id of s.running) {
+        const l = listingById.get(id);
+        const rawStatus = l && !l.behind ? l.listing?.item.status : undefined;
+        const cached = typeof rawStatus === "string" ? (rawStatus as Status) : undefined;
+        if (cached !== undefined) runningStatus.set(id, cached);
+        else stale.push(id);
+      }
+      if (stale.length > 0) {
+        const runningView = runningViews(shared);
+        await Promise.all(stale.map(async (id) => { const v = await runningView(id); if (v?.status) runningStatus.set(id, v.status as Status); }));
+      }
+    }
     return send(res, 200, { ...statsView(s, (id) => runningStatus.get(id)), analytics: { ...analyticsView(a, filter), usage: tokens }, learning });
   }
 

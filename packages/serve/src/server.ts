@@ -151,7 +151,7 @@ import { openRoundsOf } from "./learning-rounds.js";
 import { archiveRun, cancel, prepareLaunch, raiseBudgets, raiseCap, runExists, type StartDeps, type StartedRun, type StartOptions, startRun } from "./runs-over-store.js";
 import { capOfBody, ceilingIssues, type KnownProviders, limitsBody, limitsIssues } from "./run-limits.js";
 import { warnSchemaUnread } from "./store-schema-warning.js";
-import { factsOverStore, lookingBackEnd, momentOverStore, summaryOverStore, timelineOverStore, type ViewDeps, viewOverStore, withheldOverStore } from "./store-view.js";
+import { factsOverStore, lookingBackEnd, momentOverStore, summaryOverStore, timelineOverStore, type ViewDeps, statusOverStore, viewOverStore, withheldOverStore } from "./store-view.js";
 import { startCostHeal } from "./cost-heal.js";
 import { startLedgerRerecord } from "./jobs/ledger-rerecord.js";
 import { reconcileProjectCheckpoints } from "./source-sync/checkpoints.js";
@@ -4228,9 +4228,13 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const serverReads = serverReadRoutes({
     store, send, bodyOf, byHost, readWrapped: setup.readWrapped, wrappedWaitMs: () => options.wrappedWaitMs,
     ownershipIssues: () => whyNotOwnersServer(options, data, options.apiOnly === true || options.harnessSignIn === true ? 0 : apiKeys.count),
-    runningViews: () => {
+    runningViews: (shared?: Store) => {
       const vd = viewDepsFor(ownOriginOf());
-      return (id) => viewOverStore(store, id, vd);
+      const reader = shared ?? store;
+      return async (id) => {
+        const status = await statusOverStore(reader, id, vd);
+        return status === undefined ? undefined : { status };
+      };
     },
   });
   const outbound = outboundRoutes({
