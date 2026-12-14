@@ -624,6 +624,21 @@ test("the run check resolves search as the run does: a tool an agent names that 
   const fal = await blockersOf({ AGENT_MODEL: env.AGENT_MODEL, ANTHROPIC_API_KEY: "not-a-secret" }, { kind: "agentic", instructions: "Draw.", tools: ["fal"] }, {});
   assert.equal(refusing(fal), "");
   assert.match(leftOut(fal)[0]?.why ?? "", /^fal is one of this agent's tools, and this run has none: it needs /);
+  // Set to deny, by the server or the agent: never left out, so its run keeps it and the gate refuses each call as
+  // denied; never refused either. A key it lacks (fal) or a harness that does not bind it (subagent on codex) alike.
+  const deny = (tool) => ({ [tool]: { permission: "deny" } });
+  const keyless = { AGENT_MODEL: env.AGENT_MODEL, ANTHROPIC_API_KEY: "not-a-secret" };
+  for (const by of ["server", "agent"]) {
+    const set = (tool) => (by === "server" ? [{}, deny(tool)] : [deny(tool), {}]);
+    const [falOwn, falServer] = set("fal");
+    assert.deepEqual(await ofTools(keyless, { kind: "agentic", instructions: "Draw.", tools: ["fal"], toolSettings: falOwn }, falServer), [], `fal with no key, denied by the ${by}: neither left out nor refused`);
+    const [subOwn, subServer] = set("subagent");
+    assert.deepEqual(await ofTools(env, { ...codex, tools: ["subagent"], toolSettings: subOwn }, subServer), [], `subagent on codex, denied by the ${by}: neither left out nor refused`);
+  }
+  // A workflow's model node: a keyless pick set to deny is not left out either.
+  const deniedNode = answerFlow();
+  deniedNode.root.steps[0].tools = ["web_search"];
+  assert.deepEqual(await ofTools(env, { kind: "workflow", workflow: deniedNode, toolSettings: { web_search: { provider: "parallel", permission: "deny" } } }, {}), [], "a model node's denied keyless pick: neither");
 });
 
 test("on a model the route translates onto the harness's wire (an Ollama model on Messages), the harness's own search never runs: native is unavailable, auto goes to Parallel or keyless Firecrawl and says why, in the resolver, capabilities and the run check", async () => {

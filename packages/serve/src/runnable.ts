@@ -145,10 +145,14 @@ export async function blockersOf(env: NodeJS.ProcessEnv, revision: RevisionShape
     const needs = needsWords(toolOf(tool), vars);
     return { field, reason: NOT_SET_UP, message: `The tool ${tool} needs ${needs}.`, host: true, missing: { tool, vars }, leftOut: { tool, why: `it needs ${needs}` } };
   };
+  /** Whether `tool` is set to deny for this revision (its own settings over the server's): a tool that does not run here
+   *  but is denied is no pick its run leaves out, as unavailable's DENIED is not; its run keeps it and the gate refuses
+   *  each call, saying it is denied. */
+  const deniedTool = (tool: string) => permissionOf(tool, settings as never, (revision.toolSettings ?? {}) as never, approvalsOf(revision.approvals)) === "deny";
   /** `blocker` of a tool this agent names, pushed: one whose run starts without the tool (`leftOut`) says so, in its
-   *  warning and in the run's tools_left_out. */
+   *  warning and in the run's tools_left_out; one set to deny is neither (deniedTool). */
   const ownTool = (blocker: Blocker | undefined) => {
-    if (!blocker) return;
+    if (!blocker || (blocker.leftOut && deniedTool(blocker.leftOut.tool))) return;
     const { leftOut } = blocker;
     out.push(leftOut ? { ...blocker, message: `${blocker.message} A run starts without it.`, leftOut: { tool: leftOut.tool, why: `${leftOut.tool} is one of this agent's tools, and this run has none: ${leftOut.why}` } } : blocker);
   };
