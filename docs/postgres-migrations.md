@@ -26,6 +26,27 @@ These are release sequences. The runner currently uses a single transaction, so 
 unique keys on existing tables. If the policy refuses a contract step, leave the old object in place until the
 step is supported. Never bypass the policy with a procedural block or a `-- runners: breaking` header.
 
+## Retire one object
+
+For a drop or rename, state the old table or `table.column` and the first release that stopped using it in
+the leading line comments. For example, after both rollback targets have retired the column:
+
+```sql
+-- contract: jobs.old_key unused since v1.2.3
+ALTER TABLE jobs DROP COLUMN IF EXISTS old_key;
+```
+
+Use unquoted lowercase names in the store schema and a published release number. Reviewers verify the release
+and the last use. The declaration covers only a single-object `DROP TABLE`, `DROP COLUMN`, table rename or
+`RENAME COLUMN` matching that name. Guard a rename against replay in a `DO` block. Do not combine actions or
+use `CASCADE`. This declaration cannot waive any other rule or authorize a preflight. Review procedural guards
+and assembled SQL by hand. The policy checks literal DDL in routine bodies and `EXECUTE` strings.
+
+Every ordinary `CREATE INDEX` blocks writers. Defer index builds until the runner supports concurrent execution.
+For added columns, choose a literal default or a known stable time expression such as `now()`. A default outside
+the supported forms is refused, including a function call hidden inside a larger expression. Adding serial,
+identity or stored generated columns can rewrite an existing table and is refused as well.
+
 ## Review each file
 
 1. Name the file `NNNN_name.sql`. Add it to [the migration directory](../packages/serve/src/store/postgres/migrations/).

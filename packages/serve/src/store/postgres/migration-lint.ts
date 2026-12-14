@@ -1,4 +1,4 @@
-// Statements a runner of an earlier build cannot run beside. From 0045 on they are refused even with a marker:
+// Statements a runner of an earlier build cannot run beside. From 0045 on, only reviewed contract steps may retire unused objects:
 // the previous release keeps running on the schema a migration leaves. Only 0023 through 0044 could use a
 // -- runners: breaking header to raise the runner floor.
 //
@@ -100,11 +100,12 @@ export function relation(words: string[], start: number) {
 
 // Split actions or column declarations only at their own depth. Hide expression contents (including
 // casts, collations, CHECK predicates and default values) from the column and constraint checks.
-export function clauses(words: string[], start: number): string[][] {
+export function clauses(words: string[], start: number, expressions = false): string[][] {
   const result: string[][] = [[]];
   let depth = 0;
   for (const word of words.slice(start)) {
     if (word === ")" && !depth) break;
+    if (expressions && depth) result.at(-1)!.push(word);
     if (word === ")" || word === "]") depth--;
     else if (!depth && word === ",") result.push([]);
     else if (!depth) result.at(-1)!.push(word);
@@ -115,7 +116,7 @@ export function clauses(words: string[], start: number): string[][] {
 
 export function alterTable(words: string[]) {
   const { table, next, qualified } = relation(words, words[2] === "if" ? 4 : 2);
-  return { table, qualified, actions: clauses(words, next) };
+  return { table, qualified, next, actions: clauses(words, next) };
 }
 
 // Check each action independently. A DEFAULT in another action or inside a CHECK does not

@@ -103,6 +103,7 @@ const refusals = {
       .map((body) => `DO ${body.replace("VALIDATE", "ALTER TABLE run_attempts VALIDATE CONSTRAINT run_attempts_died_check")}`),
   ],
   EXISTING_UNIQUE: [
+    "CREATE UNIQUE INDEX i ON jobs (id)", "CREATE UNIQUE INDEX CONCURRENTLY i ON jobs (id)",
     mark + "ALTER TABLE runs ADD CONSTRAINT u UNIQUE (epoch)",
     mark + "ALTER TABLE runs ADD COLUMN x integer UNIQUE",
     mark + "ALTER TABLE runs ADD UNIQUE USING INDEX runs_by_agent",
@@ -123,7 +124,19 @@ const refusals = {
     batch.slice(batch.indexOf("WITH")), batch.replace("LIMIT 2", "LIMIT 1001"), batch.replace("LIMIT 2", "LIMIT 0"),
     batch.replace("ORDER BY id", "ORDER BY epoch"), batch + " OR true", journal.replace("target.run_id = batch.run_id AND ", ""),
   ],
+  UNSAFE_DEFAULT: [
+    "ALTER TABLE jobs ADD state int NOT NULL DEFAULT (NULL)",
+    "ALTER TABLE jobs ADD token uuid DEFAULT gen_random_uuid()",
+    "ALTER TABLE jobs ADD total int GENERATED ALWAYS AS (a + b) STORED",
+    "ALTER TABLE jobs ADD id serial", "ALTER TABLE jobs ADD id int GENERATED ALWAYS AS IDENTITY",
+    "ALTER TABLE jobs ADD x int, ADD y float DEFAULT (1 + random())",
+    "ALTER TABLE jobs ADD x timestamptz DEFAULT pg_catalog.clock_timestamp()",
+    "DO $$ BEGIN ALTER TABLE jobs ADD n int DEFAULT nextval('seq'); END $$",
+  ],
   BLOCKING_INDEX: [
+    "ALTER TABLE jobs ADD CONSTRAINT overlap EXCLUDE USING gist (slot WITH &&)",
+    "CREATE INDEX i ON run_attempts (epoch)", 'CREATE INDEX i ON "Other" (id)',
+    "DO $$ BEGIN CREATE INDEX i ON jobs (id); END $$",
     "CREATE INDEX i ON runs (epoch)", 'CREATE UNIQUE INDEX IF NOT EXISTS i ON ONLY s."runs" (epoch) WHERE epoch > 0',
     "CREATE INDEX /* CONCURRENTLY */ i ON runs (epoch)",
     'CREATE INDEX i ON "runs" ((coalesce(summary, \'CONCURRENTLY\')))',
@@ -140,7 +153,9 @@ test("CI admits neighboring safe statements", () => {
     "COMMENT ON TABLE run_attempts IS $$ALTER TABLE run_attempts VALIDATE CONSTRAINT run_attempts_died_check$$",
     'CREATE TABLE x (id TEXT COLLATE "C" UNIQUE, n int CHECK (n > 0), p int REFERENCES y(id))',
     'ALTER TABLE "runs" ADD "a,b" TEXT COLLATE "C", ADD "x;y" text COLLATE "C" DEFAULT \'x\'::text',
-    "CREATE INDEX i ON run_attempts (epoch)", "UPDATE store_meta SET schema_version = 50 WHERE singleton = 1",
+    "ALTER TABLE jobs ADD n int DEFAULT 0, ADD started timestamptz DEFAULT now()",
+    "ALTER TABLE jobs ADD n int DEFAULT (42)", "ALTER TABLE jobs ADD started timestamptz DEFAULT CURRENT_TIMESTAMP",
+    "UPDATE store_meta SET schema_version = 50 WHERE singleton = 1",
     "SELECT $$UPDATE runs SET id = 1;$$, 'CREATE INDEX i ON runs (id)'",
     '/* outer /* inner */ UPDATE runs */ ALTER TABLE runs ADD "drop" text COLLATE "C"',
   ]) assert.deepEqual(migrationFindings([migration(50, "safe", sql)]), [], sql);
@@ -170,13 +185,54 @@ test("after 0044 a registered CHECK or foreign key added NOT VALID passes with n
   assert.match(lint(44, "ALTER TABLE runs DROP COLUMN labels").join(" "), /RUNNER_BREAKING\] Make the change additive or mark it with -- runners: breaking\.$/);
 });
 
+test("a leading contract covers only the named retired object in a drop or rename", () => {
+  const lint = (sql, check) => migrationFindings([migration(50, "cleanup", sql, check)]);
+  const header = "-- contract: runs.old_id unused since v0.1.0-beta.12\n";
+  const drop = "ALTER TABLE runs DROP COLUMN IF EXISTS old_id";
+  for (const sql of [
+    header + drop, header + "DO $$ BEGIN ALTER TABLE runs DROP COLUMN IF EXISTS old_id; END $$",
+    header + "ALTER TABLE runs RENAME COLUMN old_id TO archived_id",
+    "-- contract: old_jobs unused since 1.2.3\nDROP TABLE IF EXISTS old_jobs",
+    "-- contract: old_jobs unused since 1.2.3\nALTER TABLE old_jobs RENAME TO archived_jobs",
+    header + "DO $$ BEGIN IF true THEN ALTER TABLE runs RENAME COLUMN old_id TO archived_id; END IF; END $$",
+  ]) assert.deepEqual(lint(sql), [], sql);
+  for (const sql of [
+    drop, header.replace("runs.", "other.") + drop, header.replace("v0.1.0-beta.12", "yesterday") + drop,
+    "SELECT 1;\n" + header + drop, "/* " + header + " */ " + drop, "SELECT $$" + header + "$$; " + drop,
+    header + drop + " CASCADE", header + drop + ", DROP COLUMN id", header + drop + "; DROP TABLE runs",
+    header + "ALTER TABLE s.runs DROP COLUMN old_id", header + "ALTER TABLE runs ALTER old_id TYPE text",
+    header + "ALTER TABLE runs ALTER COLUMN old_id DROP DEFAULT",
+    "DO $$ BEGIN ALTER TABLE runs DROP COLUMN old_id; END $$",
+    "DO $$ BEGIN EXECUTE 'DROP TABLE runs'; END $$",
+  ]) assert.match(lint(sql).join(" "), /RUNNER_BREAKING/, sql);
+  assert.match(lint(header + drop, header + drop).join(" "), /check.sql .*RUNNER_BREAKING/);
+  assert.match(lint(header + mark + drop).join(" "), /RUNNERS_MARKER/);
+  assert.match(lint(header + drop + "; CREATE INDEX i ON other (id)").join(" "), /BLOCKING_INDEX/);
+});
+
+test("migrate retires a reviewed column without raising the floor and refuses a different one first", pgOnly, async (t) => {
+  const { schema, conn } = await setup(t);
+  await migrate(conn, schema, at, shipped);
+  const prior = await runnerFloorOf(conn, schema);
+  await conn.query(`ALTER TABLE ${schema}.runs ADD COLUMN obsolete integer`);
+  const drop = (name) => migration(shipped.length + 1, "cleanup",
+    `-- contract: runs.obsolete unused since 1.2.3\nALTER TABLE runs DROP COLUMN IF EXISTS ${name}`);
+  const before = await snapshot(conn, schema);
+  await assert.rejects(migrate(conn, schema, at, [...shipped, drop("id")]), /RUNNER_BREAKING/);
+  assert.deepEqual(await snapshot(conn, schema), before);
+  const files = [...shipped, drop("obsolete")];
+  assert.equal(await migrate(conn, schema, at, files), files.length);
+  assert.equal((await runnerFloorOf(conn, schema)).runnerFloor, prior.runnerFloor);
+  await assert.rejects(conn.query(`SELECT obsolete FROM ${schema}.runs`), { code: "42703" });
+});
+
 test("neither a previous statement's marker nor a published file exempts a preflight", () => {
   assert.match(migrationFindings([migration(50, "batch", "-- backfill: batched\nSELECT 1;" + batch.slice(batch.indexOf("WITH")))])[0], /statement 2 .*UNBOUNDED_UPDATE/);
   assert.match(migrationFindings([{ ...shipped[25], check: "UPDATE runs SET epoch = 0" }])[0], /0026_run_disk.check.sql statement 1 .*UNBOUNDED_UPDATE/);
 });
 
 test("published exceptions require the exact version and digest", () => {
-  for (const version of [19, 20, 23, 26, 33, 43]) {
+  for (const version of [2, 19, 20, 23, 26, 33, 43, 45]) {
     const { sql, name } = shipped[version - 1];
     for (const changed of [migration(version, name, sql + " "), migration(50, name, sql)]) {
       assert.ok(migrationFindings([changed]).length, name);
