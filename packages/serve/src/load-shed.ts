@@ -144,7 +144,8 @@ export class LoadShed {
   #letIn = Number.NEGATIVE_INFINITY;
   #coolMs = 0;
 
-  /** `onRefuse`: told each read refused, with whose lane it was (a log line, shedRefusalLog). */
+  /** `onRefuse`: told each read refused, with whose lane it was (a log line, shedRefusalLog). What it throws is dropped:
+   *  the refusal stands either way. */
   constructor(settings: ShedSettings, loop: () => LoopNow, { now = () => performance.now(), windowMs = 5_000, onRefuse }: { now?: () => number; windowMs?: number; onRefuse?: (refusal: ShedRefusal) => void } = {}) {
     this.settings = settings;
     this.#loop = loop;
@@ -160,7 +161,11 @@ export class LoadShed {
     const key = `${lane.kind} ${lane.key}`;
     const inLane = this.#lanes.get(key) ?? 0;
     const refuse = (reason: ShedReason, waitMs: number): ShedVerdict => {
-      this.#onRefuse?.({ reason, lane, laneCap: cap, laneInFlight: inLane, reads: this.#reads, readsCap: this.settings.reads });
+      try {
+        this.#onRefuse?.({ reason, lane, laneCap: cap, laneInFlight: inLane, reads: this.#reads, readsCap: this.settings.reads });
+      } catch {
+        // Whoever is told (an embedder's log sink) never decides the answer: a teller that throws leaves the read refused.
+      }
       return this.#refuse(reason, waitMs);
     };
     if (lane.kind !== "sweep" && this.#loopBehind()) return refuse("loop_behind", this.#coolMs + this.#windowMs);
