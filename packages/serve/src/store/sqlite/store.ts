@@ -2388,6 +2388,22 @@ class SqliteStore implements Store, LeaseStore {
         const row = await db.get<{ epoch: number | string }>(`SELECT epoch FROM runs WHERE id = ? AND runner IS NOT NULL AND claimed_until >= ${n.sql}`, runId, ...n.params);
         return row === undefined ? undefined : Number(row.epoch);
       },
+      withBridgeClaim: (claim, operation) => db.transaction(async (tx) => {
+        // As in underClaim, lock before reading the deadline. Release, termination and takeover
+        // require the conflicting update lock. SQLite's BEGIN IMMEDIATE holds every writer, so
+        // bound the whole wait well below the lease renewal deadline, including time in the queue.
+        await tx.run(`SELECT 1 FROM runs WHERE id = ?${d.shareLock}`, claim.runId);
+        const check = async () => {
+          const fence = claimFence(claim, clock());
+          const held = await tx.get(`SELECT 1 FROM runs WHERE ${fence.where} AND runner = ? AND state = 'running'`, ...fence.params, claim.runner);
+          if (!held) throw new Fenced(claim.runId, claim.epoch);
+        };
+        await check();
+        const result = await operation();
+        // The lock excludes reassignment but time still passes while awaiting the computer.
+        await check();
+        return result;
+      }, { deadlineMs: 3_000, fromCall: true }),
       claimsOf: async (runner) => {
         const n = clock();
         const rows = await db.all<{ id: string; epoch: number | string; claimed_until: number | string; started_at: number | string }>(`SELECT id, epoch, claimed_until, started_at FROM runs WHERE runner = ? AND claimed_until >= ${n.sql}`, runner, ...n.params);
