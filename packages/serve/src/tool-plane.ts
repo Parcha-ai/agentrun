@@ -210,11 +210,30 @@ export type ResolveInput = {
 };
 
 /** Whether a harness's own search, `native` in its facts (the provider's search tool, through its proxy), has per-use fees
- *  a spend cap cannot reserve yet; `live` (the harness's own, booked per call) sends a request with no input bound. */
-const cappedOwn = (id: string, label: string, mode: "native" | "live"): { id: string; why: string } =>
+ *  a spend cap cannot reserve yet; `live` (the harness's own, booked per call) sends a request with no input bound.
+ *  `capped`: the cap is all that keeps it off, so a pick of native searches on a priced provider instead (cappedSearch). */
+const cappedOwn = (id: string, label: string, mode: "native" | "live"): { id: string; why: string; capped: true } =>
   mode === "native"
-    ? { id: `${id} under a spend cap: ${label}'s own search has per-use fees a spend cap cannot reserve yet, so web_search works under a cap through the default provider, auto`, why: `under a spend cap ${label}'s own search is not offered, since a cap cannot reserve its per-use fees yet` }
-    : { id: `${id} under a spend cap`, why: `under a spend cap ${label}'s own search is not offered, since its request has no input bound` };
+    ? { id: `${id} under a spend cap: ${label}'s own search has per-use fees a spend cap cannot reserve yet`, why: `under a spend cap ${label}'s own search is not offered, since a cap cannot reserve its per-use fees yet`, capped: true }
+    : { id: `${id} under a spend cap`, why: `under a spend cap ${label}'s own search is not offered, since its request has no input bound`, capped: true };
+
+/** The providers a capped run's pick of native searches on instead (cappedSearch), in DEFAULT_WEB_ORDER's order: those
+ *  on a key the server holds, each request at its list price, held and booked by the run's cap. Never a keyless one: a
+ *  pick of native (or the server's native ceiling) never sends a query to a free third party. */
+const PRICED_SEARCH: readonly AutoWeb[] = ["firecrawl", "parallel"];
+
+/** A pick of native search on a run whose cap is all that keeps the native one off (noNative's `capped`): the first
+ *  priced provider the server holds a key for (PRICED_SEARCH), so a capped run keeps web_search; with none, unavailable,
+ *  saying so in words the run's tools_left_out carries. */
+function cappedSearch(input: ResolveInput, without: { id: string; why: string }): { resolves: Resolution; why: string } {
+  const priced = PRICED_SEARCH.find((id) => keyedBy(id, input).held);
+  if (priced === undefined) {
+    const either = `${keyNeeded([FIRECRAWL_KEY_ENV])}; or ${keyNeeded([PARALLEL_KEY_ENV])}`;
+    return { resolves: `unavailable: no native search for ${without.id}, and no priced search to use instead: it needs ${either}`, why: `${without.why}, and there is no priced search to use instead: it needs ${either}` };
+  }
+  const words = keyedBy(priced, input).words;
+  return { resolves: priced, why: `native picked; ${without.why}, so it searches with ${priced === "firecrawl" ? `Firecrawl's search on ${words}` : `Parallel's search on ${words}`}, each request at its list price, held by the cap` };
+}
 
 /** `harness`'s facts on `env`'s owner table, as a ResolveInput carries them (a stand-in keeps the facts of the harness it
  *  stands in for, harness-table.ts); undefined for one that has none. */
@@ -230,7 +249,7 @@ export const ownSearchViaOpenRouter = (env: NodeJS.ProcessEnv, harness: string, 
 /** Why a run of `input` has no native search, where it has none: `id`, as the unavailable text names it, and `why`, the
  *  same in a sentence (capabilities' `why`); `reason`, what a pick of native is also told, where `id` alone does not say
  *  it. */
-function noNative(input: ResolveInput): { id: string; why: string; reason?: string } | undefined {
+function noNative(input: ResolveInput): { id: string; why: string; reason?: string; capped?: true } | undefined {
   // Native, where there is one: a harness's own (its facts' webSearch), else pi's, which asks Anthropic's or OpenAI's. A
   // harness's own search goes with its request on its wire, except on OpenRouter (which runs no harness's own search, nor
   // counts its searches), on a model the route translates onto its wire (wires.ts routed: the route asks that model, which
@@ -281,7 +300,9 @@ const searchesOwn = (resolves: string, facts: AdapterFacts | undefined): boolean
  *  on, still sees a kernel fetch's page or a native pi search's results: web-run.ts jevWebOf). Under one, an
  *  agent's pick that would send anywhere but the ceiling's own resolves as the server's setting does: a keyless third
  *  party (Firecrawl, Exa), Parallel even when the agent names it, and under `off` a native search even when the agent
- *  names it (ceilingOver). An operator who wants Parallel sets it server-wide; that is no ceiling. */
+ *  names it (ceilingOver). An operator who wants Parallel sets it server-wide; that is no ceiling. Where a spend cap is
+ *  all that keeps the native search off, `native` searches on a provider the server holds a key for (cappedSearch),
+ *  never a keyless one. */
 const CEILINGS: Partial<Record<Pickable, readonly string[]>> = { web_fetch: [DIRECT_FETCH], web_search: ["native", "off"] };
 /** The ceiling a claim holds each capability to where the server's tool settings could not be read: the strictest that
  *  leaves the run a tool (claimPlane). */
@@ -352,6 +373,7 @@ function explained(capability: Pickable, input: ResolveInput): { resolves: Resol
   // wait for a person, so it is unavailable; pi's is a tool of the run's, which the gate holds.
   const without = noNative(input);
   if (chosen === "native") {
+    if (without?.capped) return cappedSearch(input, without);
     if (without !== undefined) return { resolves: `unavailable: no native search for ${without.id}`, why: `no native search for ${without.id}${without.reason ? `: ${without.reason}` : ""}` };
     return input.permission === "ask" && input.facts !== undefined ? { resolves: NATIVE_ASKS, why: "native search cannot wait for an approval: it runs inside the harness's CLI" } : { resolves: "native", why: nativeWhy(input) };
   }

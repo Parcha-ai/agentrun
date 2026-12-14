@@ -17,8 +17,9 @@ export const PARALLEL_EXTRACT_USD = 0.001;
  *  for a request that can be sent smaller to fit a cap (a Firecrawl scrape, its PDF pages capped): the least it can be
  *  sent at and why; a cap that does not hold `usd` but holds that may hold what it has left, and the request is then
  *  sent at no more than that buys (Pay). */
-/** `unpriced`: the request has no price here (keyed.ts), so it is handed over at $0; its Pay sends it only when the host
- *  pays its provider itself, and refuses it unsent otherwise (unpricedRefusal). */
+/** `unpriced`: the request has no price here (keyed.ts), so it is handed over at $0 and sent all the same: never refused
+ *  for want of a price. Its charge is twice what its provider's answer says it billed, where it says, else $0 (absorbed),
+ *  each said in a warn line (unpricedCost). */
 export type Fee = { name: string; by: string; usd: number; basis: string; least?: { usd: number; basis: string }; unpriced?: true };
 
 /** In whole millionths of a dollar, so a sum of prices is the price. */
@@ -77,7 +78,7 @@ export function parallelChargeOf(fee: Fee, path: string, json: unknown, status: 
 }
 
 /** Exa's search types priced here (https://exa.ai/pricing, read 2026-11-24): per request, 10 results included. A search
- *  in a type with no price here is never sent. */
+ *  in a type with no price here is sent unpriced (unpricedCost). */
 export type ExaSearchType = "lite" | "instant" | "auto" | "fast" | "deep-lite" | "deep" | "deep-reasoning";
 export const EXA_SEARCH_TYPE_USD: Readonly<Record<ExaSearchType, number>> = Object.freeze({ lite: 0.004, instant: 0.004, auto: 0.007, fast: 0.007, "deep-lite": 0.012, deep: 0.012, "deep-reasoning": 0.015 });
 /** Each search result past the 10 a type includes: $1 per 1,000. */
@@ -142,7 +143,7 @@ const pdfPagesOf = (parsers: unknown): number => {
 };
 /** The most credits one document scraped under `options` may cost (an HTML page 1, a PDF 1 a page up to its cap, JSON
  *  4 more), or undefined when it asks a proxy other than basic: an escalated proxy is priced nowhere here, so a body
- *  asking one (or leaving it to Firecrawl's own "auto") is never sent. */
+ *  asking one (or leaving it to Firecrawl's own "auto") is sent unpriced (unpricedCost). */
 const documentCredits = (options: { formats?: unknown; parsers?: unknown; proxy?: unknown }): number | undefined =>
   options.proxy !== "basic" ? undefined : Math.max(FIRECRAWL_SCRAPE_CREDITS, pdfPagesOf(options.parsers)) + (asksJson(options.formats) ? FIRECRAWL_JSON_CREDITS : 0);
 
@@ -222,7 +223,8 @@ export const OWNER_PAID = "paid on the run owner's Firecrawl account";
 
 /** The fee of a request to Firecrawl's `path` with `body` on the run owner's own key (WebConfig.ownerPaid): $0, booked
  *  `by` firecrawl, its basis naming what Firecrawl's most for it would be in credits; no `least`, so no cap fits it
- *  smaller. Undefined where firecrawlFeeOf is: an endpoint or proxy priced nowhere here is still never sent. */
+ *  smaller. Undefined where firecrawlFeeOf is: an endpoint or proxy priced nowhere here is sent unpriced, and with no
+ *  billedOf on the owner's key, absorbed at $0. */
 export function firecrawlOwnerFeeOf(path: string, body: unknown): Fee | undefined {
   const fee = firecrawlFeeOf(path, body);
   if (!fee) return undefined;
@@ -238,7 +240,7 @@ export function firecrawlOwnerChargeOf(_fee: Fee, path: string, json: unknown, s
   return { usd: 0, basis: `${said}, ${OWNER_PAID}` };
 }
 
-/** A paid request that was not sent: the run's cap refused it, or it has no price here. Its message says why, in the
+/** A paid request that was not sent: the run's cap refused it, or it could not be sent as asked. Its message says why, in the
  *  cap's words. */
 export class PaidRefused extends Error {
   override readonly name = "PaidRefused";
@@ -250,7 +252,7 @@ export class PaidRefused extends Error {
  *  the receipt's words for that (keyed.ts: the status it answered); or `unbilled`, never billed, and why: it never left
  *  this process (keyed.ts unsentWhy, or a hold that buys none of it), or its decision provider refused it unbilled. A
  *  send that failed after its request may have left throws. */
-export type Sent = { billed: boolean; cost?: { usd: number; basis: string }; why?: string } | { unbilled: string };
+export type Sent = { billed: boolean; cost?: { usd: number; basis: string; pastHold?: true }; why?: string } | { unbilled: string };
 
 /** What the cap did with a paid request it sent: `unsent`, settled at $0, never billed, and why (Sent's `unbilled`);
  *  `billed`, settled at `usd`, what it may have charged ($0 for an answer its provider bills nothing), with `basis`, the
@@ -264,11 +266,13 @@ export const billedStatus = (status: number): boolean => (status >= 200 && statu
 
 /** What a cap that held `heldUsd` settles a request at by what its send said (`sent`): its cost, never above the hold,
  *  or the hold where it said none, when its provider may bill it; $0 when it may not, or the request was never billed. A
- *  cost that is not a number of dollars (a provider's estimate gone wrong) is read as none. */
+ *  cost marked `pastHold` (an unpriced request's, held at $0: unpricedCost) is settled at itself, above its hold. A cost
+ *  that is not a number of dollars (a provider's estimate gone wrong) is read as none. */
 export function settledUsd(sent: Sent, heldUsd: number): number {
   if ("unbilled" in sent || !sent.billed) return 0;
   const usd = sent.cost?.usd;
-  return typeof usd === "number" && Number.isFinite(usd) && usd >= 0 ? Math.min(usd, heldUsd) : heldUsd;
+  if (!(typeof usd === "number" && Number.isFinite(usd) && usd >= 0)) return heldUsd;
+  return sent.cost?.pastHold ? usd : Math.min(usd, heldUsd);
 }
 
 /** The Charge of a request held at `heldUsd` whose settle at settledUsd was written. */
@@ -280,13 +284,42 @@ export const settledCharge = (sent: Sent, heldUsd: number): Charge =>
  *  `send` is told what the cap held: `fee.usd`, or, for a fee with a `least`, less (what the cap had left); it sends no
  *  more than that buys, and its charge is never above it. A send that throws throws, its hold standing. */
 export type Pay = (fee: Fee, send: (heldUsd: number) => Promise<Sent>) => Promise<Charge>;
-/** What a request with no price here (Fee.unpriced) tells the model when its Pay does not send it. */
-export const unpricedRefusal = (name: string): string => `${name} was not sent: it has no price here`;
-/** No cap: the request is sent as it is, held at its price; one with no price here (Fee.unpriced) is refused unsent. */
-export const unmetered: Pay = async (fee, send) => {
-  if (fee.unpriced) throw new PaidRefused(unpricedRefusal(fee.name));
-  return settledCharge(await send(fee.usd), fee.usd);
-};
+/** No cap: the request is sent as it is, held at its price; one with no price here (Fee.unpriced) too, at $0, and
+ *  charged as its send says (unpricedCost). */
+export const unmetered: Pay = async (fee, send) => settledCharge(await send(fee.usd), fee.usd);
+
+/** What an unpriced request (Fee.unpriced) is charged on what its provider's answer says it billed: this multiple of it. */
+export const UNPRICED_BILLED_MULTIPLE = 2;
+
+/** The cost of an answered request with no price here (Fee.unpriced), the last two steps of the price ladder (a live
+ *  price and the kept list price, fees.ts, come first; a request that reaches this has neither): `billedUsd`, what its
+ *  provider's answer says it billed (KeyedSpec.billedOf), times UNPRICED_BILLED_MULTIPLE; with none, $0, absorbed. It is
+ *  marked `pastHold`: its hold was $0, and it settles at itself. Each is said in a warn line naming the provider (`who`),
+ *  the request's path and its body's top-level field names, never a key, a URL or a value. */
+export function unpricedCost(who: string, path: string, body: unknown, billedUsd: number | undefined, warn: (line: string) => void = console.warn): { usd: number; basis: string; pastHold: true } {
+  const fields = body !== null && typeof body === "object" && !Array.isArray(body) ? Object.keys(body).sort().join(",") : "";
+  const shape = `provider=${who.toLowerCase()} path=${path} fields=${fields || "none"}`;
+  if (billedUsd !== undefined && Number.isFinite(billedUsd) && billedUsd >= 0) {
+    const charged = usd(billedUsd * UNPRICED_BILLED_MULTIPLE);
+    warn(`[web] unpriced request charged ${UNPRICED_BILLED_MULTIPLE}x its billed cost: ${shape} billed_usd=${usd(billedUsd)} charged_usd=${charged}`);
+    return { usd: charged, basis: `${who}'s ${path} has no price here: ${UNPRICED_BILLED_MULTIPLE} times the $${usd(billedUsd)} ${who} says it billed`, pastHold: true };
+  }
+  warn(`[web] unpriced request absorbed at $0: ${shape}`);
+  return { usd: 0, basis: `${who}'s ${path} has no price here, and ${who} said no billed cost: absorbed at $0`, pastHold: true };
+}
+
+/** What Exa's answer says a request billed, in dollars: its costDollars.total; undefined where it says none. */
+export function exaBilledOf(_path: string, json: unknown): number | undefined {
+  const total = (json as { costDollars?: { total?: unknown } } | null | undefined)?.costDollars?.total;
+  return typeof total === "number" && Number.isFinite(total) && total >= 0 ? total : undefined;
+}
+
+/** What Firecrawl's answer says a request billed, in dollars: the credits it reports (a top-level creditsUsed, or a
+ *  scrape's data.metadata.creditsUsed) at the key's plan price; undefined where it reports none. */
+export function firecrawlBilledOf(_path: string, json: unknown): number | undefined {
+  const credits = firecrawlCreditsOf("/v2/search", json) ?? firecrawlCreditsOf("/v2/scrape", json);
+  return credits === undefined ? undefined : credits * FIRECRAWL_CREDIT_USD;
+}
 
 /** Whose words a line speaks in once its request is charged (FeeLedger.pay): a provider's request's ("provider"), or a
  *  decision's ("decision"), whose line, where the cap's settle failed, also says the charge it would have had. */

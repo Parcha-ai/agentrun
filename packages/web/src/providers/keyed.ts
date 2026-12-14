@@ -1,9 +1,9 @@
 // A provider on the run's key over its HTTP API (Exa's, Firecrawl's): each request paid through the injected Pay at its
-// price and never sent without one; a status in `refuseOn` stops the client for its life; a 402 is the key's credit
+// price, or at $0 where it has none here, then charged twice what its answer says it billed, else absorbed (unpricedCost); a status in `refuseOn` stops the client for its life; a 402 is the key's credit
 // spent (a quota) and a 429 a rate limit for its Retry-After, both for the run's breaker. A request on a stopped call is
 // never asked of the Pay, and one that failed before it left (paidSend) is settled at $0. Nothing is retried. A
 // provider's own words are never passed on: a failure is said in ours, with its status and, where it gives one, its code.
-import { billedStatus, type Charge, type Fee, type FeeLedger, PaidRefused, type Pay, type Sent, unmetered } from "../fees.js";
+import { billedStatus, type Charge, type Fee, type FeeLedger, PaidRefused, type Pay, type Sent, unmetered, unpricedCost } from "../fees.js";
 import { cutAt, withoutUserinfo } from "../page.js";
 import { type Failed, failed, keyWide, type Limit } from "../search.js";
 
@@ -20,18 +20,22 @@ export type Keyed = { who: string; live(): boolean; post(path: string, body: unk
  *  a cap books at its price (billedStatus: a 2xx, a 408 or a 5xx) held at `fee` is charged and the receipt's words for
  *  it, from its body (`json`, undefined when not JSON) and its `status`; without it, such an answer is charged its fee.
  *  `fitOf`, for a provider whose fee has a `least` (Fee.least): the body to send, and its fee, when the cap held only
- *  `heldUsd` of the fee; undefined when that buys none, and then nothing is sent. */
-export type KeyedSpec = { who: string; base: string; headers: Record<string, string>; feeOf: (path: string, body: unknown) => Fee | undefined; timeoutMs: number; refuseOn: readonly number[]; chargeOf?: (fee: Fee, path: string, json: unknown, status: number) => { usd: number; basis: string }; fitOf?: (path: string, body: unknown, heldUsd: number) => { body: unknown; fee: Fee } | undefined };
+ *  `heldUsd` of the fee; undefined when that buys none, and then nothing is sent.
+ *  `billedOf`, for a provider whose answer says what it billed in dollars (Exa's costDollars, Firecrawl's credits at the
+ *  key's plan price): that figure, read only for a request with no price here (Fee.unpriced), which is charged twice it
+ *  (unpricedCost); undefined where the answer says none. A request on the run owner's own key has none: its provider
+ *  bills that account. */
+export type KeyedSpec = { who: string; base: string; headers: Record<string, string>; feeOf: (path: string, body: unknown) => Fee | undefined; timeoutMs: number; refuseOn: readonly number[]; chargeOf?: (fee: Fee, path: string, json: unknown, status: number) => { usd: number; basis: string }; fitOf?: (path: string, body: unknown, heldUsd: number) => { body: unknown; fee: Fee } | undefined; billedOf?: (path: string, json: unknown) => number | undefined };
 
-export function keyedClient({ who, base, headers, feeOf, timeoutMs, refuseOn, chargeOf, fitOf }: KeyedSpec, send: typeof fetch = fetch, pay: Pay = unmetered): Keyed {
+export function keyedClient({ who, base, headers, feeOf, timeoutMs, refuseOn, chargeOf, fitOf, billedOf }: KeyedSpec, send: typeof fetch = fetch, pay: Pay = unmetered): Keyed {
   let refused = false;
   const root = base.replace(/\/+$/, "");
   const on = (fees: FeeLedger | undefined): Keyed => ({
     who,
     live: () => !refused,
     async post(path, body, signal) {
-      // A request with no price here goes to its Pay at $0 under its provider, marked unpriced: the Pay sends it only
-      // when the host pays that provider itself (serve's absorbedProviders) and refuses it unsent otherwise.
+      // A request with no price here goes to its Pay at $0 under its provider, marked unpriced, and is sent: never refused
+      // for want of a price. Its charge is read from its answer (unpricedCost: twice what it billed, else $0).
       const fee: Fee = feeOf(path, body) ?? { name: `${who}'s ${path}`, by: who.toLowerCase(), usd: 0, basis: `${who}'s ${path} has no price here; its provider's charge is the host's`, unpriced: true };
       // The answer handed to the caller: the provider's. A hold that buys none of it hands none: `tooLittle` says why.
       let answer: Response | undefined;
@@ -59,6 +63,14 @@ export function keyedClient({ who, base, headers, feeOf, timeoutMs, refuseOn, ch
         });
         if (refuseOn.includes(response.status)) refused = true;
         const billed = billedStatus(response.status);
+        if (sent.fee.unpriced && billed) {
+          // Read once as a priced answer is (below), for what it says it billed; one that breaks says none.
+          const bytes = await bytesOf(response).catch(() => undefined);
+          const json = bytes === undefined ? undefined : parsed(bytes);
+          answer = new Response(bytes === undefined ? null : new Uint8Array(bytes), { status: response.status, statusText: response.statusText, headers: response.headers });
+          readAhead.set(answer, json);
+          return { billed, cost: unpricedCost(who, path, sent.body, json === undefined ? undefined : billedOf?.(path, json)) };
+        }
         if (!chargeOf || !billed) {
           answer = response;
           return billed ? { billed } : { billed, why: `${who} answered ${response.status}, which it does not bill` };
