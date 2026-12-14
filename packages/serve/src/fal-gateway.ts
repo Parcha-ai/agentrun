@@ -894,7 +894,16 @@ async function collect(deps: FalJobDeps, key: string, model: string, id: string,
   }
   // fal's units for the job, as its result's answer states them: on the answer whether it reads or not.
   const billable_units = answered.billableUnits;
-  if (answered.status < 200 || answered.status >= 300) return { ok: false, model, request_id: id, ...(deps.deadlineMs === 0 && temporaryRead(answered.status) ? { retryable: true } : {}), billable_units, error: scrub(`fal answered ${answered.status} for its result: ${answered.over ? `an answer ${overWords}` : detailOf(answered.text)}.${charged}`, key) };
+  if (answered.status < 200 || answered.status >= 300) {
+    // A host may credit the submit after this result. Only settled usage can establish the final charge.
+    const detail = answered.over ? `an answer ${overWords}` : detailOf(answered.text);
+    const units = billable_units === 0 ? " fal reported zero billable units." : "";
+    return {
+      ok: false, model, request_id: id, billable_units,
+      ...(deps.deadlineMs === 0 && temporaryRead(answered.status) ? { retryable: true } : {}),
+      error: scrub(`fal answered ${answered.status} for its result: ${detail}.${units} Check the run's settled usage for the final charge.`, key),
+    };
+  }
   if (answered.over) return { ok: false, model, request_id: id, billable_units, error: `its result is ${overWords}: the job is made and its outputs stay at fal, but this tool cannot read which they are.${charged}` };
   let result: unknown;
   try {

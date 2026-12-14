@@ -45,8 +45,8 @@ const onGateway = ({ submit = {}, status = {}, result = {}, resultStatus = 200 }
   [`GET ${BASE}/fal-requests/fal-ai/flux/requests/${REQ}/status`]: json({ status: "COMPLETED" }, 200, status),
   [`GET ${BASE}/fal-requests/fal-ai/flux/requests/${REQ}`]: json(resultStatus === 200 ? RESULT : { detail: "the model failed" }, resultStatus, result),
 });
-const gatewayJob = (routes) =>
-  bookedIn({ call: "call-1", paid: ledger() }, () => falJob({ model: MODEL, input: SIZED }, { base: BASE, key: () => KEY, models: [MODEL], prices: { prices: new Map([[MODEL, 0.003]]) }, wait: async () => {}, lengths: NO_DEFAULT, fetch: fetchOf(routes), work: workspace(), guard }));
+const gatewayJob = (routes, paid = ledger()) =>
+  bookedIn({ call: "call-1", paid }, () => falJob({ model: MODEL, input: SIZED }, { base: BASE, key: () => KEY, models: [MODEL], prices: { prices: new Map([[MODEL, 0.003]]) }, wait: async () => {}, lengths: NO_DEFAULT, fetch: fetchOf(routes), work: workspace(), guard }));
 
 /** A job straight on fal's queue on the server's own key, its result answered with `result` headers. */
 const directJob = (result = {}) => {
@@ -98,6 +98,29 @@ test("gateway: a result fal answered with an error keeps the units its answer st
   assert.equal(failed.ok, false);
   assert.match(failed.error, /fal answered 422 for its result/);
   assert.deepEqual([failed.request_id, failed.billable_units], [REQ, 2]);
+  assert.doesNotMatch(failed.error, /zero billable units|\$/);
+});
+
+test("a failed fal result reports zero units without quoting the submit price as a final charge", async () => {
+  const routes = onGateway({ resultStatus: 422, result: { [FAL_BILLABLE_UNITS_HEADER]: "0" } });
+  const settled = [];
+  const paid = { ...ledger(), settle: async (_turn, usd) => { settled.push(usd); } };
+  const answer = await gatewayJob(routes, paid);
+  assert.equal(answer.ok, false);
+  assert.equal(answer.request_id, REQ);
+  assert.equal(answer.billable_units, 0);
+  assert.deepEqual(settled, [0.003], "the runner still books the submit once");
+  assert.match(answer.error, /422.*the model failed/);
+  assert.match(answer.error, /zero billable units/);
+  assert.match(answer.error, /settled usage/);
+  assert.doesNotMatch(answer.error, /\$|charged|refunded/i);
+});
+
+test("an unknown unit count on a failed result implies neither zero units nor a final price", async () => {
+  const answer = await gatewayJob(onGateway({ resultStatus: 500 }));
+  assert.equal(answer.billable_units, null);
+  assert.match(answer.error, /500.*settled usage/);
+  assert.doesNotMatch(answer.error, /\$|charged|refunded|zero billable units/i);
 });
 
 test("gateway: a result whose body fails after its header keeps the units the header stated; one with no answer says null", async () => {
