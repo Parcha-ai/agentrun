@@ -543,6 +543,8 @@ for (const [why, catalog, submit, kind, sends] of [
     const f = named({ catalog, submit });
     await assert.rejects(f.claim(staged), (error) => {
       assert.equal(error.reason?.kind, kind, error.message);
+      // A refused submit is free for this call only: calls before it keep their charges.
+      if (kind === "model_unserved") assert.match(error.message, /No job was made and nothing was charged for this call\./);
       return true;
     });
     assert.equal(f.sent.length, sends);
@@ -619,6 +621,66 @@ for (const [how, answer] of [["answers 503", () => new Response("catalog unavail
       assert.deepEqual([f.other, f.sent, f.held], [[], [], []]);
     });
   }
+}
+
+// Each way the catalog can fail, by whether the same call may go through in a moment. One that does not answer for now
+// ends retryable as catalog_unavailable; one that refuses the call ends as catalog_refused, not retryable, with no
+// "run again" in its words. Either way nothing is held or sent.
+const big = "x".repeat(300 * 1024);
+const failing = {
+  catalog_unavailable: {
+    "answers 500": () => new Response("down", { status: 500 }),
+    "answers 503": () => new Response("down", { status: 503 }),
+    "answers 429": () => new Response("slow down", { status: 429 }),
+    "answers an unreadable page": () => new Response("<html>", { status: 200 }),
+    "answers a page with no models": () => Response.json({ loading: false }),
+    "answers 200 with no body": () => new Response(null, { status: 200 }),
+    "fails to connect": () => { throw new TypeError("fetch failed"); },
+    "times out": () => { throw new DOMException("The operation timed out.", "TimeoutError"); },
+  },
+  catalog_refused: {
+    "answers 401": () => new Response("no", { status: 401 }),
+    "answers 403": () => new Response("no", { status: 403 }),
+    "answers 404": () => new Response("no", { status: 404 }),
+    "answers 400": () => new Response("no", { status: 400 }),
+    "states a page larger than a call takes": () => new Response(big, { status: 200, headers: { "content-length": String(big.length) } }),
+    "sends a page larger than a call takes": () => new Response(big, { status: 200 }),
+  },
+};
+for (const [kind, ways] of Object.entries(failing)) {
+  for (const [how, answer] of Object.entries(ways)) {
+    for (const code of ['return await media.search({id: "demo/edit"})', 'return await media.list({})',
+      'return await media.run({model: "demo/edit", input: {prompt: "a cat"}})']) {
+      test(`${code.match(/media\.\w+/)[0]} against a catalog that ${how} ends as ${kind}`, async () => {
+        const f = looked(answer);
+        await assert.rejects(f.claim(code), (error) => {
+          assert.equal(error.reason?.kind, kind, error.message);
+          const said = mediaRunError(error.reason);
+          assert.equal(said?.retryable, kind === "catalog_unavailable");
+          assert.equal(/run again/i.test(said?.message ?? ""), kind === "catalog_unavailable", said?.message);
+          return true;
+        });
+        assert.deepEqual([f.other, f.reads, f.sent, f.held], [[], [], [], []]);
+      });
+    }
+  }
+}
+
+// A run with no key for the media gateway, or not on the gateway route, is refused the same way, with no call made.
+for (const [why, unset] of [["no key", (gateway) => { gateway.key = () => undefined; }], ["no gateway route", (gateway) => { gateway.route = "direct"; }]]) {
+  test(`media.search({ id }) for a run with ${why} ends as catalog_refused, with no call made`, async () => {
+    const f = looked(() => Response.json({ models: [row] }));
+    let asked = 0;
+    const fetch = f.host.gateway.fetch;
+    f.host.gateway.fetch = async (url, init) => { asked++; return fetch(url, init); };
+    unset(f.host.gateway);
+    await assert.rejects(f.claim('return await media.search({id: "demo/edit"})'), (error) => {
+      assert.equal(error.reason?.kind, "catalog_refused", error.message);
+      assert.equal(mediaRunError(error.reason)?.retryable, false);
+      return true;
+    });
+    assert.equal(asked, 0);
+  });
 }
 
 // A 404 that does not say fal does not serve the model (a gateway without the submit route) is the server's, never the
