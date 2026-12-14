@@ -1301,7 +1301,8 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   const planeEnv = withCarried(deps.planeEnv(), carried);
   const defaults = native || pane !== undefined || agentless ? undefined : defaultTools(planeEnv, revision, place, deps.toolSettings(), { capped: cap !== undefined, ...(runSettings ? { runSettings } : {}) });
   const own = await toolingOf(asRun(revision));
-  const granted = defaults?.granted.length ? { ...own, tools: runTools(own.tools, { defaultTools: defaults.granted }) } : own;
+  // A tool it names that its cap alone keeps out (default-tools.ts capLeftOut) is left out as a default is: never granted.
+  const granted = defaults && (defaults.granted.length || defaults.leftOut.length) ? { ...own, tools: runTools(own.tools, { defaultTools: defaults.granted, toolsLeftOut: defaults.leftOut }) } : own;
   const tooling = pane !== undefined ? { ...granted, tools: [...new Set([...granted.tools, ...WEB_TOOLS])] } : granted;
   const plane: Plane = tooling ? planeFor(planeEnv, tooling, deps.toolSettings(), { capped: cap !== undefined, run: true }) : {};
   // The run's model, resolved once, at start (the runner reads launch.model only). None for a held run whose model was
