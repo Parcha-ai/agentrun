@@ -120,6 +120,11 @@ describe("WorkflowEditor", () => {
     expect(failed.textContent).toBe("Check failedRetry");
     expect(failed.title).toContain("boom");
     expect(header.textContent).not.toContain("Valid");
+    // Its reason is in words under the header, not only in a title a phone cannot hover, and the list says it is partial.
+    const why = box.querySelector<HTMLElement>("[data-check-failed-why]")!;
+    expect(why.textContent).toContain("The server's check failed: boom.");
+    expect(why.textContent).toContain("The console's own checks find no problem.");
+    expect(box.querySelector("[aria-label='Problems']")!.textContent).toContain("The server's check failed, so its own are not listed here");
     await act(async () => { [...failed.querySelectorAll("button")].find((b) => b.textContent === "Retry")!.click(); });
     await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
     expect(validate).toHaveBeenCalledTimes(2);
@@ -128,6 +133,33 @@ describe("WorkflowEditor", () => {
     await act(async () => { retry.click(); });
     await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
     expect(validate).toHaveBeenCalledTimes(3);
+  });
+  it("says a check that failed with no words by its status, and no reason once the check answers", async () => {
+    vi.useFakeTimers();
+    let fail = true;
+    const validate = vi.fn(async (): Promise<WorkflowCheck> => { if (fail) throw Object.assign(new Error(""), { status: 502 }); return { ok: true, issues: [], warnings: [] }; });
+    await mount({ text: JSON.stringify(WORKFLOW_STARTER, null, 2), onText: () => {}, validate });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(box.querySelector("[data-check-failed-why]")!.textContent).toContain("The server's check failed: the server answered 502.");
+    fail = false;
+    await act(async () => { [...box.querySelectorAll<HTMLButtonElement>("[data-check-failed] button")][0]!.click(); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(box.querySelector("[data-check-failed-why]")).toBeNull();
+  });
+  it("on a narrow window puts the graph's header, with Code, above the code, and the graph under both", async () => {
+    await mount({ text: JSON.stringify(wf(["a"]), null, 2), onText: () => {}, defaultShowCode: true });
+    // Under xl the panes stack in one column: the graph's pane gives its parts to the grid, ordered header, code, graph.
+    const order = (el: Element) => (el.className.match(/(?:^| )order-(\d)/) ?? [])[1];
+    const pane = box.querySelector<HTMLElement>("[data-graph-pane]")!;
+    expect(pane.className).toMatch(/(?:^| )contents(?: |$)/);
+    expect(pane.className).toMatch(/\bxl:flex\b/);
+    const header = box.querySelector<HTMLElement>("[data-graph-header]")!;
+    expect(header.querySelector("[aria-controls]")?.textContent).toBe("Code");
+    expect(order(header)).toBe("1");
+    expect(order(box.querySelector("[data-code]")!)).toBe("2");
+    expect(order(box.querySelector("[data-canvas]")!.parentElement!)).toBe("3");
+    // On the grid, each part may be narrower than its words, as the panes may at xl.
+    expect(header.className).toMatch(/\bmin-w-0\b/);
   });
   it("read-only shows the graph marked against the current revision, takes no edit, asks no check and lists no problems", async () => {
     vi.useFakeTimers();
