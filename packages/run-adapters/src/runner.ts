@@ -149,7 +149,7 @@ export type InFlight = { turn: number; model: string; inputTokensMax?: number; o
  *  allowance. `noUsageUsd`: what the request is booked at if it ends with no usage reported (no cost, a cut, a loss, a
  *  stop), at most, where that is below `holdUsd` (a model whose ceiling was raised: CapModel.baseCeiling); written on its
  *  runner.request, so a later process that books it cut books it so too. Absent: its hold, as ever. */
-export type Admission = { holdUsd?: number; outputTokensMax?: number; stoppedUsd?: (streamedTokens: number, input?: InputRead, seenOnly?: boolean) => number; withoutNote?: true; note?: { [key: string]: JsonValue }; freeRequest?: true; localRequest?: true; capCut?: CapCut & { again?: CapCutAgain }; chargedBy?: string; noUsageUsd?: number };
+export type Admission = { holdUsd?: number; outputTokensMax?: number; stoppedUsd?: (streamedTokens: number, input?: InputRead, seenOnly?: boolean, cachedInput?: number) => number; withoutNote?: true; note?: { [key: string]: JsonValue }; freeRequest?: true; localRequest?: true; capCut?: CapCut & { again?: CapCutAgain }; chargedBy?: string; noUsageUsd?: number };
 
 /** An admission as a host gives it: with `free` when the request is on a free model (its known price is $0 for every
  *  token, with no fee beside), so it costs nothing however it ends: booked a known $0 (booking.ts), its own cost 0, its
@@ -588,7 +588,7 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
     if (figure !== undefined) unmetered.set(data.turn, figure);
   }
   /** What the host counts each request of this process at if its client stops it part way (Admission.stoppedUsd). */
-  const stoppedAt = new Map<number, (streamedTokens: number, input?: InputRead, seenOnly?: boolean) => number>();
+  const stoppedAt = new Map<number, (streamedTokens: number, input?: InputRead, seenOnly?: boolean, cachedInput?: number) => number>();
   /** The host's record of a note each request of this process carries (Admission.note), for its runner.turn. */
   const notes = new Map<number, { [key: string]: JsonValue }>();
   /** The requests of this process on a free model (Admitted.free): each booked a known $0 however it ends. */
@@ -598,7 +598,7 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
   /** Each request of this process whose runner.turn write failed, as its afterRequest read it as admitted, and the figure
    *  it counted in `spentUsd`: an afterRequest asked again on the same ticket (a paid step's settle asked again) books it
    *  as that one would have, its spend counted once, at the figure it is booked at. */
-  const unwritten = new Map<number, { flight: InFlight | undefined; stoppedUsd: ((streamedTokens: number, input?: InputRead, seenOnly?: boolean) => number) | undefined; note: { [key: string]: JsonValue } | undefined; plan: boolean; free: boolean; counted: number | undefined; capCounted: number | undefined }>();
+  const unwritten = new Map<number, { flight: InFlight | undefined; stoppedUsd: ((streamedTokens: number, input?: InputRead, seenOnly?: boolean, cachedInput?: number) => number) | undefined; note: { [key: string]: JsonValue } | undefined; plan: boolean; free: boolean; counted: number | undefined; capCounted: number | undefined }>();
   const answered = read.answered;
   let spentUsd: number | null = read.spentUsd;
   // The cap's reading of the same (capSpentUsd, capHeldUsd): on a run with rates, each request at the rate of the

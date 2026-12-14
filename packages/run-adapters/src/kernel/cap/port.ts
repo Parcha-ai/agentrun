@@ -261,7 +261,7 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
         const capCut = raiseFrom === undefined ? undefined : { capUsd, raiseToUsd: raiseFigure(capUsd, raiseFrom), ...(again ? { again } : {}) };
         // On a run with rates, what is held and booked for it is its provider's dollars: the host's figure at its rate.
         const modelRate = sized.rate;
-        const provided = modelRate === undefined ? { holdUsd: judged.heldUsd, stoppedUsd: judged.stoppedUsd } : { holdUsd: judged.heldUsd / modelRate, stoppedUsd: (streamed: number, read?: InputRead, seenOnly?: boolean) => judged.stoppedUsd(streamed, read, seenOnly) / modelRate };
+        const provided = modelRate === undefined ? { holdUsd: judged.heldUsd, stoppedUsd: judged.stoppedUsd } : { holdUsd: judged.heldUsd / modelRate, stoppedUsd: (streamed: number, read?: InputRead, seenOnly?: boolean, cachedInput?: number) => judged.stoppedUsd(streamed, read, seenOnly, cachedInput) / modelRate };
         // What it is booked at if it ends with no usage reported: its input and at most the base ceiling's output, never
         // past its hold (noUsageOf). Absent: its hold, as ever.
         const noUsage = base === undefined ? undefined : noUsageOf(sized, judged.outputTokensMax, base);
