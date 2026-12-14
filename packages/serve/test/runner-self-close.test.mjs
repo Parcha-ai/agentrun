@@ -18,6 +18,7 @@ const { RUN_DEATH_RESUMES, RUN_SELF_CLOSE_RESUMES, RUN_STORE_FAULT_RESUMES } = a
 const { ReadsBusy } = await import("../dist/runner/big-reads.js");
 const { StoreDeadline, Unanswered } = await import("../dist/store/index.js");
 const { viewOverStore } = await import("../dist/store-view.js");
+const { journalEntries } = await import("../dist/runner/journal-reader.js");
 
 /** The words a run ends in when its harness session closed itself `closes` times in its turn. */
 const closedWords = (closes) => `the run's harness session closed itself ${closes} times in this turn, with no stop asked of it and no store fault seen. It was resumed from its journal after each of the first ${RUN_SELF_CLOSE_RESUMES}, so the runner ends it here rather than try it again on any runner.`;
@@ -153,6 +154,10 @@ test("a Session that closes itself past its budget ends with a class, internal, 
     assert.equal(row.summary, closedWords(RUN_SELF_CLOSE_RESUMES + 1));
     await until(() => events.some((event) => event.type === "ended"), "its end was said");
     assert.equal(events.find((event) => event.type === "ended").cause, "internal", harness ?? "pi");
+    // Kept on its end, not only read back from its words (run-failure.ts errorOfRow reads them too): the journal's end
+    // entry holds the class.
+    const ends = (await journalEntries(server.readJournal("run-1"), BACKGROUND_CONTEXT)).filter((entry) => entry.kind === "agentrun.end");
+    assert.deepEqual(ends.map((entry) => [entry.data.state, entry.data.cause]), [["failed", "internal"]], harness ?? "pi");
     const { error } = await viewOverStore(server, "run-1", { origin: "https://run.test", serverSecrets: () => [] });
     assert.deepEqual([error.code, error.message, error.details], ["run_failed", closedWords(RUN_SELF_CLOSE_RESUMES + 1), { reason: "internal" }], `${harness ?? "pi"}: ${JSON.stringify(error)}`);
   }

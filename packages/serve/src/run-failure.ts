@@ -1,5 +1,5 @@
 import { CONTENT_FILTER_WORDS, contentFiltered, MODERATED } from "./content-filter.js";
-import { CAPACITY_REASON, capacityEndMessage, rateLimitedDetails, rateLimitedEndMessage, START_REFUSED_REASON, startRefusedEndMessage, uncodedStartRefusedMessage, UNREACHED_REASON, unreachedEndMessage } from "./computer-capacity.js";
+import { CAPACITY_REASON, capacityEndMessage, rateLimitedDetails, rateLimitedEndMessage, START_REFUSED_REASON, startRefusedEndMessage, UNREACHED_REASON, unreachedEndMessage } from "./computer-capacity.js";
 import { unofferedEndMessage } from "./computer-unoffered.js";
 import { COMPUTER_UNAVAILABLE_CODE, lostEndMessage } from "./computer-lost.js";
 import type { CapLimit } from "./cap.js";
@@ -55,10 +55,6 @@ export const errorOfRow = (summary: string | null, stop?: EndData["stop"]): { co
   // A computer its provider would not start for any other reason (computer-capacity.ts startRefusedEnd): not retryable.
   const startRefused = startRefusedEndMessage(summary);
   if (startRefused !== undefined) return { code: COMPUTER_UNAVAILABLE_CODE, message: startRefused, retryable: false, details: { reason: START_REFUSED_REASON } };
-  // The same end as an earlier server kept it, with no code before its words (computer-capacity.ts
-  // uncodedStartRefusedMessage): served the same, so a run that ended that way still says why as data.
-  const uncoded = uncodedStartRefusedMessage(summary);
-  if (uncoded !== undefined) return { code: COMPUTER_UNAVAILABLE_CODE, message: uncoded, retryable: false, details: { reason: START_REFUSED_REASON } };
   // A run still queued when every runner here refused to claim (runner/presence.ts refusedEnd): runner_refused.
   const refused = refusedEndMessage(summary);
   if (refused !== undefined) return { code: RUNNER_REFUSED_CODE, message: refused, retryable: false };

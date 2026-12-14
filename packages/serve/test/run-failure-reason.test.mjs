@@ -1,26 +1,9 @@
-// A failed run's served error always says why as data (`details.reason`), whatever its row kept. Here, a computer start
-// its provider refused, as a run's row keeps it in either form: with the code a server writes now
-// (`computer_unavailable: <label> could not start a <kind> computer: <words>`) and without it, as an earlier server wrote
-// the same end. Both serve computer_unavailable, `details.reason` start_refused, in the same words after any code.
+// A failed run's served error says why as data (`details.reason`) from the runner's own end words, whatever its row kept:
+// a row whose journal refused its end keeps only them (runner.ts endRun).
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
 const { errorOfRow } = await import("../dist/run-failure.js");
-
-// The machine class's sentence (workspace/provider-error-words.ts) after the start's lead (computer-capacity.ts).
-const WORDS = "Groundbox could not start a desktop computer: Groundbox refused the desktop, or no longer has it. Try again, and a new one starts.";
-
-test("a computer start its provider refused serves computer_unavailable, reason start_refused, with or without the code before its words", () => {
-  for (const summary of [`computer_unavailable: ${WORDS}`, WORDS]) {
-    assert.deepEqual(errorOfRow(summary), { code: "computer_unavailable", message: WORDS, retryable: false, details: { reason: "start_refused" } }, summary);
-  }
-  // A sandbox and other kinds read the same; a summary that only mentions a start is still the run's own failure.
-  assert.equal(errorOfRow("Daytona could not start a sandbox computer: Daytona refused its key. Check the Daytona key in Settings.").details?.reason, "start_refused");
-  for (const own of ["The run failed.", "The agent said: it could not start a desktop computer: no idea why.", "npm could not start a build computer: see log"]) {
-    const served = errorOfRow(own);
-    assert.notEqual(served.details?.reason, "start_refused", own);
-  }
-});
 
 const { lostTooOftenWords } = await import("../dist/runner/runner.js");
 
