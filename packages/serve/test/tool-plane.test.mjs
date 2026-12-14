@@ -561,35 +561,69 @@ test("a run keeps the tools its first launch resolved through a PUT that sets no
   assert.equal((await asked()).length, sent.length, "only the first run asked Parallel");
 });
 
-test("the run check resolves search as the run does: a workflow picking native search is refused before it starts; a capped codex or claude-agent run naming it, where only the cap keeps it out, starts and leaves it out", async () => {
+test("the run check resolves search as the run does: a tool an agent names that its run would not have is left out, saying why, never refused, capped or not; a workflow's model nodes' tool is left out, and a call node's refuses its run, naming the node", async () => {
   const env = { AGENT_MODEL: "anthropic/claude-sonnet-5-5", ANTHROPIC_API_KEY: "not-a-secret" };
-  const said = (blockers) => blockers.map((blocker) => blocker.message).join(" ");
+  /** What refuses a run: every blocker but a tool it starts without. */
+  const refusing = (blockers) => blockers.filter((blocker) => !blocker.leftOut && /^definition\.(tools|workflow)/.test(blocker.field)).map((blocker) => blocker.message).join(" ");
+  const leftOut = (blockers) => blockers.flatMap((blocker) => (blocker.leftOut ? [blocker.leftOut] : []));
+  /** The blockers about a revision's tools (not its harness's or model's keys, which this host lacks for some). */
+  const ofTools = async (...args) => (await blockersOf(...args)).filter((blocker) => /^definition\.(tools|workflow)/.test(blocker.field));
+  const native = { web_search: { provider: "native" } };
+  // A workflow whose model node alone takes web_search: left out, naming the node; the run starts.
   const flow = answerFlow();
   flow.root.steps[0].tools = ["web_search"];
-  const native = { web_search: { provider: "native" } };
-  assert.match(said(await blockersOf(env, { kind: "workflow", workflow: flow, toolSettings: native }, {})), /The tool web_search does not run here on pi: no native search for a model with none named\./, "a workflow's nodes may run on another tier: never the default model's native search");
+  const modelOnly = await blockersOf(env, { kind: "workflow", workflow: flow, toolSettings: native }, {});
+  assert.equal(refusing(modelOnly), "", "a model node's tool refuses nothing");
+  assert.deepEqual(leftOut(modelOnly), [{ tool: "web_search", why: "web_search is a tool of this workflow's node answer, and this run has none: no native search for a model with none named" }], "a workflow's nodes may run on another tier: never the default model's native search");
+  assert.match(modelOnly[0].message, /^The tool web_search does not run here on pi: no native search for a model with none named\. A run starts, and when node answer calls it, the call answers that it does not run here\.$/, "the save's warning says so");
+  // A call node calling it: refused, naming the node and why, decided from the definition (whatever path a run takes).
+  const calling = answerFlow();
+  calling.schemas.Found = { type: "object" };
+  calling.root.steps[0].tools = ["web_search"];
+  calling.root.steps.unshift({ node: "call", label: "look", via: "tool", tool: "web_search", args: { query: "{question}" }, out: "Found", as: "found", deadline_s: 30 });
+  const called = await blockersOf(env, { kind: "workflow", workflow: calling, toolSettings: native }, {});
+  assert.deepEqual(leftOut(called), [], "a call node's tool is never left out: its result is the next node's input");
+  assert.equal(refusing(called), "This workflow's call node look calls web_search, which does not run here on pi: no native search for a model with none named. A call's result is the next node's input, so the run does not start.");
+  assert.equal(called[0].host, true, "a setting of this host fixes it: a warning at save, a 409 at a run");
   const codex = { kind: "agentic", harness: "codex", instructions: "Search the web.", tools: ["web_search"], toolSettings: native };
-  assert.doesNotMatch(said(await blockersOf(env, codex, {})), /web_search/, "uncapped: Codex's own search");
-  assert.doesNotMatch(said(await blockersOf(env, codex, {}, { capped: true })), /web_search/, "capped with no priced provider: only the cap keeps it out, so the run starts and leaves it out");
-  assert.doesNotMatch(said(await blockersOf({ ...env, FIRECRAWL_API_KEY: "not-a-secret" }, codex, {}, { capped: true })), /web_search/, "capped with Firecrawl's key: its search, held by the cap");
+  const capOnly = /^web_search is one of this agent's tools, and this run has none: no native search for codex under a spend cap/;
+  assert.deepEqual(await ofTools(env, codex, {}), [], "uncapped: Codex's own search");
+  const cappedCodex = await ofTools(env, codex, {}, { capped: true });
+  assert.equal(refusing(cappedCodex), "", "capped with no priced provider: never refused");
+  assert.match(leftOut(cappedCodex)[0]?.why ?? "", capOnly, "left out, saying why");
+  assert.match(cappedCodex[0].message, /A run starts without it\.$/, "the save's warning names the tool, why, and that a run starts without it");
+  // A priced key and a native pick, capped: the priced search runs, and nothing is left out.
+  for (const key of ["FIRECRAWL_API_KEY", "PARALLEL_API_KEY"]) assert.deepEqual(await ofTools({ ...env, [key]: "not-a-secret" }, codex, {}, { capped: true }), [], `capped with ${key}: its search, held by the cap, not left out`);
+  // Denied and capped: its run starts and the gate refuses each call; it is not left out.
+  for (const denied of [{ web_search: { permission: "deny" } }, { web_search: { provider: "native", permission: "deny" } }]) {
+    assert.deepEqual(await ofTools(env, codex, denied, { capped: true }), [], `denied and capped (${JSON.stringify(denied)}): neither refused nor left out`);
+    assert.deepEqual(await ofTools(env, { ...codex, toolSettings: { web_search: { provider: "native", permission: "deny" } } }, {}, { capped: true }), [], "denied by its own settings and capped: neither");
+  }
   const claude = { ...codex, harness: "claude-agent" };
-  assert.doesNotMatch(said(await blockersOf(env, claude, {})), /web_search/, "uncapped: Claude's own search");
-  assert.doesNotMatch(said(await blockersOf(env, claude, {}, { capped: true })), /web_search/, "capped with no priced provider: only the cap keeps it out, so the run starts and leaves it out");
+  assert.deepEqual(await ofTools(env, claude, {}), [], "uncapped: Claude's own search");
+  assert.match(leftOut(await blockersOf(env, claude, {}, { capped: true }))[0]?.why ?? "", /no native search for claude-agent under a spend cap/);
   // The server's native, a ceiling: a capped run naming web_search is never given a search past the ceiling, whatever keys
-  // the server holds. Only the cap keeps it out, so the run starts without it (tools_left_out says why).
+  // the server holds: left out, saying the ceiling is why.
   const named = { ...claude, toolSettings: {} };
   const keyed = { ...env, FIRECRAWL_API_KEY: "not-a-secret", PARALLEL_API_KEY: "not-a-secret" };
-  assert.doesNotMatch(said(await blockersOf(keyed, named, { web_search: { provider: "native" } }, { capped: true })), /web_search/, "capped under the native ceiling: left out, not refused");
-  assert.doesNotMatch(said(await blockersOf(env, { ...codex, toolSettings: {} }, { web_search: { provider: "native" } }, { capped: true })), /web_search/, "codex, capped under the native ceiling: left out, not refused");
-  // A pane's start leaves nothing out (it gets no default tools, and its CLI is offered the server's web tools whatever it
-  // grants), so a pane run naming it is still refused at its start, never offered a search that cannot run.
-  assert.match(said(await blockersOf(env, claude, {}, { capped: true, pane: true })), /The tool web_search does not run here on claude-agent: no native search for claude-agent under a spend cap/, "a capped pane: refused, as before");
-  assert.match(said(await blockersOf(keyed, named, { web_search: { provider: "native" } }, { capped: true, pane: true })), /the server's setting, native, is a ceiling/, "a capped pane under the ceiling: refused, as before");
-  // What keeps it out with no cap is still refused: a provider whose key the server lacks, capped or not.
+  const ceiling = await blockersOf(keyed, named, native, { capped: true });
+  assert.equal(refusing(ceiling), "");
+  assert.match(leftOut(ceiling)[0]?.why ?? "", /the server's setting, native, is a ceiling/, "capped under the native ceiling: left out, not refused");
+  // A provider whose key the server lacks: left out too, capped or not, its missing key named.
   const parallel = { ...codex, toolSettings: { web_search: { provider: "parallel" } } };
-  assert.match(said(await blockersOf(env, parallel, {}, { capped: true })), /The tool web_search does not run here on codex/, "a keyless pick: refused under a cap, as without one");
-  assert.doesNotMatch(said(await blockersOf(keyed, named, { web_search: { provider: "native" } })), /web_search/, "uncapped under the ceiling: the native search");
-  assert.doesNotMatch(said(await blockersOf(env, { ...claude, toolSettings: {} }, {}, { capped: true })), /web_search/, "capped on auto: keyless Exa, nothing to refuse");
+  for (const capped of [false, true]) {
+    const keyless = await ofTools(env, parallel, {}, { capped });
+    assert.equal(refusing(keyless), "", `a keyless pick${capped ? ", capped" : ""}: never refused`);
+    assert.match(leftOut(keyless)[0]?.why ?? "", /^web_search is one of this agent's tools, and this run has none: parallel is picked, and it needs a Parallel key/);
+    assert.deepEqual(keyless[0].missing, { tool: "web_search", vars: ["PARALLEL_API_KEY"] }, "the save's warning keeps naming the variable");
+  }
+  assert.deepEqual(await ofTools(keyed, named, native), [], "uncapped under the ceiling: the native search");
+  assert.deepEqual(await ofTools(env, { ...claude, toolSettings: {} }, {}, { capped: true }), [], "capped on auto: keyless Exa, nothing to leave out");
+  // A tool a harness does not bind (pi's alone) and one whose variables are unset: left out, saying why.
+  assert.deepEqual(leftOut(await blockersOf(env, { ...codex, tools: ["subagent"], toolSettings: {} }, {})), [{ tool: "subagent", why: "subagent is one of this agent's tools, and this run has none: subagent runs on pi here; on codex it is not bound yet" }]);
+  const fal = await blockersOf({ AGENT_MODEL: env.AGENT_MODEL, ANTHROPIC_API_KEY: "not-a-secret" }, { kind: "agentic", instructions: "Draw.", tools: ["fal"] }, {});
+  assert.equal(refusing(fal), "");
+  assert.match(leftOut(fal)[0]?.why ?? "", /^fal is one of this agent's tools, and this run has none: it needs /);
 });
 
 test("on a model the route translates onto the harness's wire (an Ollama model on Messages), the harness's own search never runs: native is unavailable, auto goes to Parallel or keyless Firecrawl and says why, in the resolver, capabilities and the run check", async () => {

@@ -36,7 +36,7 @@ import { thinkingLevel } from "./model.js";
 import { type Place, resolvePlace } from "./place.js";
 import { githubTargetOf } from "./github.js";
 import { type RepoBinding, repoOf } from "./run-repo.js";
-import { type HeldRefusal, type LaunchDisk, launchBody, mediaLaunch, readLaunchBody, RUN_TITLE_CHARS, sourceProjectOf, type RunLaunch } from "./run-launch.js";
+import { type LaunchDisk, launchBody, mediaLaunch, readLaunchBody, RUN_TITLE_CHARS, sourceProjectOf, type RunLaunch, type StartCheck } from "./run-launch.js";
 import { learningDiskOf } from "./learn/learning-of.js";
 import { type LearningLoop, runLearningSettingsOf, triggerLearningIssue, workflowLearningIssue } from "./learning-setting.js";
 import { noteRunLearning } from "./agent-run-learning.js";
@@ -602,8 +602,9 @@ export interface StartDeps {
   /** Refuses a revision this host cannot run, by field (server.ts runnable), each tool key the run carries (`carried`, by
    *  name) read as one the host holds. `held`: the run holds its computer (hold: true), so a refusal for its model alone
    *  is returned for its launch instead of thrown (computer-held.ts). `noFolder`: a computer held with no agent
-   *  (StartOptions.agentless), its computer checked as one that holds no run's folder. */
-  runnable(revision: Revision, place: Place, options: { capped: boolean; carried?: readonly string[]; held?: boolean; noFolder?: boolean; agent?: string; pane?: AttachCli }): Promise<HeldRefusal | undefined>;
+   *  (StartOptions.agentless), its computer checked as one that holds no run's folder. Answers, where it does not refuse
+   *  it, the tools the revision names that its run starts without (`leftOut`) and that held run's refusal (`refused`). */
+  runnable(revision: Revision, place: Place, options: { capped: boolean; carried?: readonly string[]; held?: boolean; noFolder?: boolean; agent?: string; pane?: AttachCli }): Promise<StartCheck | undefined>;
   /** Why an agentic revision's run cannot start under `capUsd` (and its own model key's budget under `limits`, when it
    *  brings one) with `input`: its
    *  harness sends each request with room for an output its model budget cannot pay for once (cap-short.ts
@@ -1281,7 +1282,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     throw new ApiError("input_invalid", short.message, { fields: [{ field: body.limits === undefined ? "max_cost_usd" : "limits", reason: "invalid", message: short.message }], details });
   }
   // A computer held with no agent is checked as one that holds no run's folder (computer-held.ts NO_AGENT).
-  const modelRefused = await deps.runnable(asRun(deps.pinFirst ? await deps.pinFirst(revision, entry.agent.id) : revision), place, { capped: cap !== undefined, carried, held: hold !== undefined, ...(agentless ? { noFolder: true } : {}), agent: entry.agent.id, ...(pane !== undefined ? { pane } : {}) });
+  const checked = await deps.runnable(asRun(deps.pinFirst ? await deps.pinFirst(revision, entry.agent.id) : revision), place, { capped: cap !== undefined, carried, held: hold !== undefined, ...(agentless ? { noFolder: true } : {}), agent: entry.agent.id, ...(pane !== undefined ? { pane } : {}) });
   // The title shows on the run's page, the runs list and Mission Control: built from its input as shown, each held value
   // redacted before a long one is cut (a cut key could no longer be found). Read whole first (redactedOutputWhole): an input
   // a held value is split across two fields of is "[redacted]", so a workflow's title is made of none of it. Only that
@@ -1301,8 +1302,12 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   const planeEnv = withCarried(deps.planeEnv(), carried);
   const defaults = native || pane !== undefined || agentless ? undefined : defaultTools(planeEnv, revision, place, deps.toolSettings(), { capped: cap !== undefined, ...(runSettings ? { runSettings } : {}) });
   const own = await toolingOf(asRun(revision));
-  // A tool it names that its cap alone keeps out (default-tools.ts capLeftOut) is left out as a default is: never granted.
-  const granted = defaults && (defaults.granted.length || defaults.leftOut.length) ? { ...own, tools: runTools(own.tools, { defaultTools: defaults.granted, toolsLeftOut: defaults.leftOut }) } : own;
+  // A tool it names that its check above left out (runnable.ts Blocker.leftOut, a pane's too) is left out as a default
+  // is: an agent's run is never granted it. A workflow's model nodes keep it on their plane, and each call of it answers
+  // why it does not run here (default-tools.ts runRevision).
+  const modelRefused = checked?.refused;
+  const leftOut = [...(defaults?.leftOut ?? []), ...(checked?.leftOut ?? [])];
+  const granted = revision.kind === "agentic" && (defaults?.granted.length || leftOut.length) ? { ...own, tools: runTools(own.tools, { defaultTools: defaults?.granted ?? [], toolsLeftOut: leftOut }) } : own;
   const tooling = pane !== undefined ? { ...granted, tools: [...new Set([...granted.tools, ...WEB_TOOLS])] } : granted;
   const plane: Plane = tooling ? planeFor(planeEnv, tooling, deps.toolSettings(), { capped: cap !== undefined, run: true }) : {};
   // The run's model, resolved once, at start (the runner reads launch.model only). None for a held run whose model was
@@ -1364,7 +1369,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     ...(typeof body.ceiling_usd === "number" ? { ceilingUsd: body.ceiling_usd } : {}),
     ...(Object.keys(plane).length ? { plane } : {}),
     ...(defaults?.granted.length ? { defaultTools: defaults.granted } : {}),
-    ...(defaults?.leftOut.length ? { toolsLeftOut: defaults.leftOut } : {}),
+    ...(leftOut.length ? { toolsLeftOut: leftOut } : {}),
     ...(deps.approvers !== undefined ? { approvers: deps.approvers } : {}),
     ...(deps.documents !== undefined ? { documents: deps.documents } : {}),
     ...(deps.boxAllow !== undefined ? { boxAllow: deps.boxAllow } : {}),

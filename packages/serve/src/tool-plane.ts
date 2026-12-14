@@ -538,17 +538,6 @@ export type Plane = Partial<Record<Pickable, Resolution>> & { model?: string; je
 /** `approvals`: the revision's, kept only when "never" (the agent runs unattended: an ask is an allow, never over a deny). */
 export type Tooling = { browserComputer?: true; harness?: string; tools: readonly string[]; model?: string; overrides?: ToolSettingsMap; workflow?: true; approvals?: "never" };
 
-/** Why a run's spend cap alone keeps `tool` from it, where it does: unavailable on a capped run of `tooling` and not on
- *  an uncapped one (a native search the cap keeps off, with no priced provider in its place or under the server's
- *  native ceiling: cappedSearch, ceilingKeepsNative). A run never fails to start over that: one that names the tool
- *  starts with it left out, saying this (default-tools.ts capLeftOut), as a default is; undefined where the cap is not
- *  what keeps it, or nothing does. */
-export function capAloneKeepsOut(env: NodeJS.ProcessEnv, tooling: Tooling, settings: ToolSettingsMap, tool: Pickable): string | undefined {
-  const capped = planeFor(env, tooling, settings, { capped: true })[tool];
-  if (!isUnavailable(capped) || capped === DENIED) return undefined;
-  return isUnavailable(planeFor(env, tooling, settings)[tool]) ? undefined : whyUnavailable(capped);
-}
-
 /** The run's process's description of its tools' providers: JSON of its Plane. */
 export const TOOL_PLANE_ENV = "AGENTRUN_SERVE_TOOL_PLANE";
 

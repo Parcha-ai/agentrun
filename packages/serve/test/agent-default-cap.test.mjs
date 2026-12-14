@@ -126,10 +126,10 @@ test("a named web_search that only a spend cap keeps out (claude-agent's or code
   const searchOut = (launch) => (launch.tools_left_out ?? []).find((one) => one.tool === "web_search")?.why;
   for (const harness of ["claude-agent", "codex"]) {
     const native = { harness, ...onModel(harness), tools: ["web_search"], tool_settings: { web_search: { provider: "native" } } };
-    // The agent's own native pick under its default cap: saved, no warning on web_search.
+    // The agent's own native pick under its default cap: saved, never a 422, its warning naming web_search and why.
     const capped = await api("POST", "/agents", agent(`capped-${harness}`, { ...native, max_cost_usd: 0.5 }));
     assert.equal(capped.status, 201, `${harness}: ${JSON.stringify(capped.body)}`);
-    assert.ok(!(capped.body.warnings ?? []).some((w) => /web_search/.test(w.message ?? "")), `${harness}: ${JSON.stringify(capped.body.warnings)}`);
+    assert.deepEqual((capped.body.warnings ?? []).filter((w) => /web_search/.test(w.message ?? "")).map((w) => [w.field, /^The tool web_search does not run here on .*: no native search for .* under a spend cap.*A run starts without it\.$/.test(w.message)]), [["definition.tools[0]", true]], `${harness}: ${JSON.stringify(capped.body.warnings)}`);
     // Its run under that cap starts, without web_search, and the record says why: no priced search on this server.
     const under = await leftOut(`capped-${harness}`);
     assert.match(searchOut(under) ?? "", new RegExp(`^web_search is one of this agent's tools, and this run has none: no native search for ${harness} under a spend cap.*no priced search`), `${harness}: ${JSON.stringify(under.tools_left_out)}`);
