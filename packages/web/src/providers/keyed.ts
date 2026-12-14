@@ -64,8 +64,9 @@ export function keyedClient({ who, base, headers, feeOf, timeoutMs, refuseOn, ch
         if (refuseOn.includes(response.status)) refused = true;
         const billed = billedStatus(response.status);
         if (sent.fee.unpriced && billed) {
-          // Read once as a priced answer is (below), for what it says it billed; one that breaks says none.
-          const bytes = await bytesOf(response).catch(() => undefined);
+          // Read once as a priced answer is (below), for what it says it billed: a 2xx whose body breaks throws, as a
+          // priced one does (its $0 hold standing); a 408 or a 5xx whose body breaks says none.
+          const bytes = response.ok ? await bytesOf(response).catch((error: unknown) => { throw brokeOff(error); }) : await bytesOf(response).catch(() => undefined);
           const json = bytes === undefined ? undefined : parsed(bytes);
           answer = new Response(bytes === undefined ? null : new Uint8Array(bytes), { status: response.status, statusText: response.statusText, headers: response.headers });
           readAhead.set(answer, json);

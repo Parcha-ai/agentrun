@@ -6,7 +6,7 @@
 // names, never the key, a URL or a value.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { settledCharge, unmetered, UNPRICED_BILLED_MULTIPLE, unpricedCost } from "../dist/server.js";
+import { FeeLedger, settledCharge, unmetered, UNPRICED_BILLED_MULTIPLE, unpricedCost } from "../dist/server.js";
 import { exaClient } from "../dist/providers/exa.js";
 import { firecrawlClient } from "../dist/providers/firecrawl.js";
 import { parallelExtract } from "../dist/providers/parallel.js";
@@ -89,6 +89,33 @@ test("with no cap, one whose answer says what it billed is charged twice that", 
   const charges = [];
   await warned(() => exaClient(KEY, async () => json({ costDollars: { total: 0.002 } }), uncapped(charges), BASE).post("/search", { type: "deep-new" }));
   assert.deepEqual(charges, [{ kind: "billed", usd: 0.004, basis: "Exa's /search has no price here: 2 times the $0.002 Exa says it billed" }]);
+});
+
+test("the call's receipt (client.on(fees)) says what the request was charged: twice its billed cost above its $0 hold, as its Pay settled it, or $0 absorbed", async () => {
+  for (const [answer, usd, basis] of [
+    [{ costDollars: { total: 0.0035 } }, 0.007, "Exa's /search has no price here: 2 times the $0.0035 Exa says it billed"],
+    [{}, 0, "Exa's /search has no price here, and Exa said no billed cost: absorbed at $0"],
+  ]) {
+    for (const [pay, how] of [[undefined, "no cap"], [capOf().pay, "a cap"]]) {
+      const fees = new FeeLedger();
+      await warned(() => exaClient(KEY, async () => json(answer), pay, BASE).on(fees).post("/search", { type: "deep-new" }));
+      assert.deepEqual(fees.lines().map((line) => [line.by, line.usd, line.basis]), [["exa", usd, basis]], `${how}: ${JSON.stringify(answer)}`);
+    }
+  }
+});
+
+test("an unpriced request whose 200 answer breaks off mid-body throws as a priced one does, never an empty 200, and writes no warn line", async () => {
+  const breaking = async () => new Response(new ReadableStream({
+    pull(controller) {
+      controller.enqueue(new TextEncoder().encode('{"results":['));
+      controller.error(Object.assign(new Error("other side closed"), { code: "UND_ERR_SOCKET" }));
+    },
+  }), { status: 200, headers: { "content-type": "application/json" } });
+  const { lines, got } = await warned(() => exaClient(KEY, breaking, undefined, BASE).post("/search", { type: "deep-new" }).then((answer) => `answered ${answer.status}`, (error) => error));
+  assert.ok(got instanceof Error, `it threw: ${got}`);
+  assert.equal(got.message, "other side closed");
+  assert.notEqual(got.name, "PaidRefused");
+  assert.deepEqual(lines, []);
 });
 
 test("the default Pay (no Pay given) sends an unpriced request too", async () => {
