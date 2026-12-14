@@ -75,7 +75,7 @@ export function reflectOf(records: Records): Pick<Reflect, "after" | "until" | "
   return { after: newest.from - 1, ...(newest.until !== undefined ? { until: newest.until } : {}), ...(earlier.length ? { earlier } : {}) };
 }
 
-/** The CLI record (a harness whose own records are resume log only, record "loop": adapter-loop.ts openCliRecord) as the
+/** The CLI record (a harness whose own records are resume log only, record "loop": runner/loop/cli-record.ts openCliRecord) as the
  *  pi-shaped entries the timeline renderer reads: a model message is an assistant turn, a person message a user turn, and a
  *  tool call its assistant tool-call and its result. So a claude-agent / codex / opencode run reads the same rows, words
  *  and final answer as a pi run of the same conversation. A run's own pi entries and its end-of-run turn (already model
@@ -93,7 +93,7 @@ export function piShaped(entries: readonly EntryLike[]): EntryLike[] {
       const stopReason = data.stopReason === "length" ? "length" : "stop";
       return { ...entry, kind: "pi.assistant", model: [{ role: "assistant", stopReason, content: [{ type: "text", text }], ...(typeof data.outputTokens === "number" ? { usage: { output: data.outputTokens } } : {}), ...timestamp }] };
     }
-    // The end-of-run turn's answer, as the CLI record keeps it (adapter-loop.ts answered): a model turn that ended, so the
+    // The end-of-run turn's answer, as the CLI record keeps it (runner/loop/cli-record.ts answered): a model turn that ended, so the
     // timeline shows it as pi's end-of-run turn shows its own (labelled then marks it the learning's).
     if (entry.kind === KINDS.endOfRunTurn && data.role === "model") {
       const text = typeof data.text === "string" ? data.text : "";
