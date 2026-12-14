@@ -2,7 +2,7 @@
 // each one paid request (fees.ts firecrawlFeeOf) through the run's Pay, on a bearer token. Its settings are typed, each
 // with a default (FIRECRAWL_DEFAULTS); a setting it does not take is refused when the Web is made. A 401 refuses the key
 // for the run; a 403 refuses one request only (Firecrawl answers it for a page, as for a prompt injection it found).
-import { firecrawlChargeOf, firecrawlFeeOf, firecrawlFitOf, firecrawlOwnerChargeOf, firecrawlOwnerFeeOf, type Pay } from "../fees.js";
+import { firecrawlBilledOf, firecrawlChargeOf, firecrawlFeeOf, firecrawlFitOf, firecrawlOwnerChargeOf, firecrawlOwnerFeeOf, type Pay } from "../fees.js";
 import { clip, markdownRead, type Read, TITLE_CAP } from "../page.js";
 import { defineProvider, type ProviderRun, settingsOf } from "../provider.js";
 import { type Failed, failed, failure, type Hit, type Limit, retryAfterMs, type SearchAsk, type Searched, searchArgs, snippetOf, waitOf } from "../search.js";
@@ -75,7 +75,7 @@ export const firecrawlClient = (apiKey: string, send: typeof fetch = fetch, pay?
   keyedClient(
     ownerPaid
       ? { who: "Firecrawl", base, headers: { authorization: `Bearer ${apiKey}` }, feeOf: firecrawlOwnerFeeOf, chargeOf: firecrawlOwnerChargeOf, timeoutMs: FIRECRAWL_KEYED_MS, refuseOn: [401] }
-      : { who: "Firecrawl", base, headers: { authorization: `Bearer ${apiKey}` }, feeOf: firecrawlFeeOf, chargeOf: firecrawlChargeOf, fitOf: firecrawlFitOf, timeoutMs: FIRECRAWL_KEYED_MS, refuseOn: [401] },
+      : { who: "Firecrawl", base, headers: { authorization: `Bearer ${apiKey}` }, feeOf: firecrawlFeeOf, chargeOf: firecrawlChargeOf, fitOf: firecrawlFitOf, billedOf: firecrawlBilledOf, timeoutMs: FIRECRAWL_KEYED_MS, refuseOn: [401] },
     send,
     pay,
   );

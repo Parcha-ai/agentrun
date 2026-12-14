@@ -75,6 +75,23 @@ test("a provider picked off, or picked with no key, leaves the tool out with why
   assert.match(keyless.leftOut.find((one) => one.tool === "web_fetch")?.why ?? "", /PARALLEL_API_KEY/);
 });
 
+test("under a spend cap, a default web_search on the server's native ceiling is left out with the ceiling's reason, keys or none, and the run is never refused; an agent's own native pick with no ceiling searches on a priced key, else is left out saying which keys", () => {
+  const keyed = { FIRECRAWL_API_KEY: "fake-test-key", PARALLEL_API_KEY: "fake-test-key" };
+  for (const harness of ["claude-agent", "codex"]) {
+    const ceiling = defaultTools(keyed, on(harness), RUNNER, { web_search: { provider: "native" } }, { capped: true });
+    assert.ok(!ceiling.granted.includes("web_search"), `${harness}: ${JSON.stringify(ceiling)}`);
+    assert.ok(ceiling.granted.includes("web_fetch"), `${harness}: the other web tool stays on`);
+    assert.match(ceiling.leftOut.find((one) => one.tool === "web_search")?.why ?? "", /^web_search is on by default, and this run has none: no native search for .* under a spend cap.*, and the server's setting, native, is a ceiling: no other search is used in its place/, `${harness}: ${JSON.stringify(ceiling.leftOut)}`);
+    assert.ok(defaultTools(keyed, on(harness), RUNNER, { web_search: { provider: "native" } }).granted.includes("web_search"), `${harness} uncapped: its native search`);
+
+    const own = (env) => defaultTools(env, on(harness, { toolSettings: { web_search: { provider: "native" } } }), RUNNER, {}, { capped: true });
+    assert.ok(own({ FIRECRAWL_API_KEY: "fake-test-key" }).granted.includes("web_search"), `${harness}: its own native pick under a cap, Firecrawl's key: granted`);
+    const none = own({});
+    assert.ok(!none.granted.includes("web_search"), `${harness}: ${JSON.stringify(none)}`);
+    assert.match(none.leftOut.find((one) => one.tool === "web_search")?.why ?? "", /and no priced search to use instead: it needs a Firecrawl key/, `${harness}: ${JSON.stringify(none.leftOut)}`);
+  }
+});
+
 test("an agent that names a web tool keeps its explicit grant, and a workflow gets none", () => {
   const named = defaultTools(BB, { ...PLAIN, body: { ...PLAIN.body, tools: ["read", "web_search"] } }, RUNNER, {});
   assert.deepEqual(sorted(named.granted), ["browser", "web_fetch"], "web_search is its own grant, not a default");
