@@ -105,6 +105,15 @@ test("many installations: the permissions read asks four at a time, and keeps re
   assert.equal(peak(), 4, "four reads open at once, never more");
 });
 
+test("read and unread accounts together: the warning names every unread account and none that was read, one reason said once for all that share it", async () => {
+  const writes = (n) => Array.from({ length: n }, (_, at) => ({ account: `a${at + 1}`, permissions: { issues: "write" } }));
+  const cut = { installations: writes(6), unread: Array.from({ length: 14 }, (_, at) => ({ account: `a${at + 7}`, why: "no answer within 0.4 s" })) };
+  assert.deepEqual(await appPermissionWarnings(RELEASE_NOTES, onApp, reads(cut)), [{ field: "grants.mcp:github/issue_write", reason: "not_set_up_here", message: "mcp:github/issue_write needs Issues: write of the GitHub App, and this server could not check whether it has it on a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20 (no answer within 0.4 s): if release-notes can't use it there, it keeps its draft in its answer." }]);
+  // Reasons that differ are said per account, in order, the read accounts still left out.
+  const apart = { installations: writes(1), unread: [{ account: "a2", why: "no answer within 0.4 s" }, { account: "a3", why: "GitHub gave no permissions for the installation on a3 (HTTP 404)" }] };
+  assert.match((await appPermissionWarnings(RELEASE_NOTES, onApp, reads(apart)))[0].message, /could not check whether it has it on a2 \(no answer within 0\.4 s\); a3 \(GitHub gave no permissions for the installation on a3 \(HTTP 404\)\): if release-notes can't use it there/);
+});
+
 test("installations that never answer: the permissions read answers at its limit, asks no more than four, and says the check could not be made", { timeout: 60_000 }, async (t) => {
   const routes = {};
   for (let id = 1; id <= 20; id++) routes[id] = { hang: true };
