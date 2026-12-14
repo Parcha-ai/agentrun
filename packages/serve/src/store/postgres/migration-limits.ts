@@ -50,6 +50,18 @@ export function exhausted(error: MigrationLimitError, limits: MigrationLimits): 
   return new MigrationLimitError(`${error.message}. Gave up after ${attempts} (${raise("attempts")}, backoff ${limits.backoff} ms from ${settings.backoff[0]})`, false, { cause: error });
 }
 
+/** Apply the same limits inside a transaction and during a standalone index build. */
+export async function migrationBudgets(client: pg.ClientBase, limits: MigrationLimits, statementLimit: StatementLimit) {
+  const { rows } = await client.query<{ name: string; setting: string }>(
+    "SELECT name, setting FROM pg_catalog.pg_settings WHERE name IN ('lock_timeout', 'statement_timeout')",
+  );
+  const current = (name: string): string | undefined => rows.find((row) => row.name === name)?.setting;
+  // An explicit lock override can raise the work pool's ordinary lock limit for this migration step.
+  const lockMs = limits.overrideLock ? limits.lock : within(limits.lock, current("lock_timeout"));
+  const statementMs = within(limits[statementLimit], current("statement_timeout"));
+  return { lockMs, statementMs };
+}
+
 /** Bounds one setup transaction. Only an acknowledged rollback makes a recognized pre-commit error retryable. */
 export async function migrationTransaction<T>(
   client: pg.ClientBase, limits: MigrationLimits, statementLimit: StatementLimit,
@@ -60,13 +72,7 @@ export async function migrationTransaction<T>(
   let statementMs = limits[statementLimit];
   let committing = false;
   try {
-    const { rows } = await client.query<{ name: string; setting: string }>(
-      "SELECT name, setting FROM pg_catalog.pg_settings WHERE name IN ('lock_timeout', 'statement_timeout')",
-    );
-    const current = (name: string): string | undefined => rows.find((row) => row.name === name)?.setting;
-    // An explicit lock override can raise the work pool's ordinary lock limit for this transaction alone.
-    if (!limits.overrideLock) lockMs = within(lockMs, current("lock_timeout"));
-    statementMs = within(statementMs, current("statement_timeout"));
+    ({ lockMs, statementMs } = await migrationBudgets(client, limits, statementLimit));
     await client.query("SELECT pg_catalog.set_config('lock_timeout', $1, true), pg_catalog.set_config('statement_timeout', $2, true)",
       [String(lockMs), String(statementMs)]);
     const result = await work();

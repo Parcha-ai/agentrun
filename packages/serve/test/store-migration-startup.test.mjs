@@ -599,3 +599,105 @@ test("server rejects nonpositive migration limits before taking ownership", pgOn
     }
   }
 });
+
+const concurrent = "-- transaction: none\nCREATE INDEX CONCURRENTLY IF NOT EXISTS migration_lookup ON runs (epoch, id);";
+
+test("transaction opt-out admits one guarded concurrent index and nothing else", () => {
+  const lint = (sql, check) => migrationFindings([migration(50, "lookup", sql, check)]);
+  assert.deepEqual(lint(concurrent), []);
+  assert.deepEqual(lint("-- Check old writers first.\r\n" + concurrent.replace("CREATE", "CREATE UNIQUE")), []);
+  assert.equal(lint(concurrent + " SELECT 1").length, 1, "one refusal for the whole opt-out file");
+  assert.match(lint(mark + concurrent).join(" "), /RUNNERS_MARKER/);
+  assert.match(lint("SELECT 1", concurrent).join(" "), /CONCURRENT_INDEX/);
+  for (const bad of [
+    "SELECT 1;\n" + concurrent, concurrent + " SELECT 1", concurrent + "\n" + concurrent,
+    "-- transaction: none\nSELECT 1", "-- transaction: other\nSELECT 1",
+    concurrent.replace("IF NOT EXISTS ", ""), concurrent.replace("CONCURRENTLY ", ""),
+    concurrent.replace("runs", "other.runs"), concurrent.replace("epoch", "abs(epoch)"),
+    concurrent.replace("epoch", "epoch DESC"), concurrent.replace(";", " WHERE epoch > 0"),
+    concurrent.replace("migration_lookup", "x".repeat(64)),
+  ]) assert.match(lint(bad).join(" "), /CONCURRENT_INDEX/, bad);
+});
+
+test("a concurrent index keeps the migration lock and resumes after a lost build reply", pgOnly, async (t) => {
+  const { schema, conn, connect } = await setup(t);
+  await migrate(conn, schema, at, shipped);
+  const probe = await connect();
+  const version = shipped.length + 1;
+  const file = migration(version, "lookup", concurrent);
+  const files = [...shipped, file];
+  const state = async () => (await probe.query(`SELECT (SELECT max(version) FROM ${schema}.schema_migrations) AS top,
+    schema_version, to_regclass('${schema}.migration_lookup')::oid AS oid FROM ${schema}.store_meta`)).rows[0];
+  await conn.query("SET search_path TO public; SET lock_timeout TO '9s'; SET statement_timeout TO '12s'");
+  const settings = async () => (await conn.query("SELECT current_setting('search_path') AS path, current_setting('lock_timeout') AS lock, current_setting('statement_timeout') AS statement")).rows;
+  const before = await settings();
+  await assert.rejects(migrate(conn, schema, at, [...shipped, { ...file, check: "SELECT 'wait for writers' AS refusal" }]), /wait for writers/);
+  await assert.rejects(migrate(conn, schema, at, [...shipped, { ...file, check: "DELETE FROM runs" }]), { code: "25006" });
+  assert.equal((await state()).oid, null);
+  const interrupted = track(conn, async (sql, params) => {
+    if (sql !== concurrent) return conn.query(sql, params);
+    assert.equal((await probe.query("SELECT pg_try_advisory_xact_lock(hashtext($1), hashtext('migrate')) AS free", [schema])).rows[0].free, false);
+    await conn.query(sql, params);
+    throw new Error("lost index build reply");
+  });
+  await assert.rejects(migrate(interrupted, schema, at, files), /lost index build reply/);
+  assert.deepEqual(await settings(), before);
+  const partial = await state();
+  assert.ok(partial.oid);
+  assert.equal(Number(partial.top), version - 1);
+  assert.equal(Number(partial.schema_version), version - 1);
+  await migrate(conn, schema, at, files);
+  assert.deepEqual(await state(), { top: version, schema_version: version, oid: partial.oid });
+  assert.deepEqual(await settings(), before);
+  const seen = track(conn);
+  await migrate(seen, schema, at, files);
+  assert.ok(!seen.queries.includes(concurrent));
+  await assert.rejects(migrate(conn, schema, at, [...shipped, migration(version, "lookup", concurrent + "\n")]), /an applied migration is never edited/);
+});
+
+test("a same-name index must be valid and match the entire definition before the ledger advances", pgOnly, async (t) => {
+  const { schema, conn } = await setup(t);
+  await migrate(conn, schema, at, shipped);
+  const files = [...shipped, migration(shipped.length + 1, "lookup", concurrent)];
+  for (const sql of [
+    "CREATE INDEX migration_lookup ON runs (id, epoch)", "CREATE INDEX migration_lookup ON runs (epoch, id DESC)",
+    "CREATE INDEX migration_lookup ON runs (epoch, id) WHERE epoch > 0", "CREATE UNIQUE INDEX migration_lookup ON runs (epoch, id)",
+    "CREATE TABLE migration_lookup (n int)", "CREATE INDEX migration_lookup ON runs (epoch, id) INCLUDE (state)",
+  ]) {
+    await conn.query(sql);
+    const before = await snapshot(conn, schema);
+    await assert.rejects(migrate(conn, schema, at, files), /migration_lookup.*invalid or different/);
+    assert.deepEqual(await snapshot(conn, schema), before);
+    await conn.query(sql.startsWith("CREATE TABLE") ? "DROP TABLE migration_lookup" : "DROP INDEX migration_lookup");
+  }
+
+  await conn.query("CREATE TABLE duplicates (n int); INSERT INTO duplicates VALUES (1), (1)");
+  const unique = concurrent.replace("CREATE", "CREATE UNIQUE").replace("runs (epoch, id)", "duplicates (n)");
+  const candidate = [...shipped, migration(shipped.length + 1, "unique_lookup", unique)];
+  await assert.rejects(migrate(conn, schema, at, candidate), { code: "23505" });
+  assert.equal((await conn.query("SELECT indisvalid FROM pg_index WHERE indexrelid = 'migration_lookup'::regclass")).rows[0].indisvalid, false);
+  await assert.rejects(migrate(conn, schema, at, candidate), /migration_lookup.*invalid or different/);
+  assert.equal((await runnerFloorOf(conn, schema)).version, shipped.length);
+  await conn.query("DROP INDEX CONCURRENTLY migration_lookup");
+  await conn.query("TRUNCATE duplicates");
+  assert.equal(await migrate(conn, schema, at, candidate), shipped.length + 1);
+});
+
+test("a standalone index restores the original session limits or discards the session", pgOnly, async (t) => {
+  const { schema, conn } = await setup(t);
+  await migrate(conn, schema, at, shipped);
+  const files = [...shipped, migration(shipped.length + 1, "lookup", concurrent)];
+  setEnv(t, lockEnv, "200");
+  await conn.query("SET statement_timeout TO '7s'");
+  const seen = track(conn, async (sql, params) => {
+    if (sql === concurrent) {
+      assert.equal((await conn.query("SHOW lock_timeout")).rows[0].lock_timeout, "200ms");
+      assert.equal((await conn.query("SHOW statement_timeout")).rows[0].statement_timeout, "7s");
+    }
+    const result = await conn.query(sql, params);
+    if (sql.includes("set_config('search_path'") && params[0] === schema) throw new Error("lost settings reply");
+    return result;
+  });
+  await assert.rejects(migrate(seen, schema, at, files), { name: "SetupTransactionUncertain" });
+  assert.equal((await runnerFloorOf(conn, schema)).version, shipped.length);
+});

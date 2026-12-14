@@ -160,7 +160,7 @@ function notRunnableTwice(sql) {
   const statements = outside.split(";").map((one) => one.replace(/\s+/g, " ").trim()).filter(Boolean);
   const bad = [];
   for (const statement of statements) {
-    if (/\bCREATE (UNIQUE )?INDEX\b(?! IF NOT EXISTS)/i.test(statement) || /\bCREATE TABLE\b(?! IF NOT EXISTS)/i.test(statement)) bad.push(`made with no IF NOT EXISTS: ${statement}`);
+    if (/\bCREATE (UNIQUE )?INDEX\b(?!(?: CONCURRENTLY)? IF NOT EXISTS)/i.test(statement) || /\bCREATE TABLE\b(?! IF NOT EXISTS)/i.test(statement)) bad.push(`made with no IF NOT EXISTS: ${statement}`);
     if (/\bADD COLUMN\b(?! IF NOT EXISTS)/i.test(statement)) bad.push(`a column added with no IF NOT EXISTS: ${statement}`);
     if (/\bDROP (TABLE|INDEX|COLUMN|TRIGGER|FUNCTION|CONSTRAINT)\b(?! IF EXISTS)/i.test(statement)) bad.push(`dropped with no IF EXISTS: ${statement}`);
     if (/\bCREATE SEQUENCE\b(?! IF NOT EXISTS)/i.test(statement)) bad.push(`made with no IF NOT EXISTS: ${statement}`);
@@ -188,6 +188,8 @@ test("every shipped Postgres migration from 0021 on runs again unharmed on a sch
 });
 
 test("the run-again check finds a read of a dropped column outside its guard, each make or drop with no guard, a constraint or type made outside a DO body, and an insert with no ON CONFLICT", () => {
+  assert.deepEqual(notRunnableTwice("CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS i ON t (c);"), []);
+  assert.equal(notRunnableTwice("CREATE INDEX CONCURRENTLY i ON t (c);").length, 1);
   const reads = "DELETE FROM learning_ledger l WHERE l.epoch <> 0;\nALTER TABLE learning_ledger DROP COLUMN IF EXISTS epoch;";
   assert.equal(notRunnableTwice(reads).length, 1, reads);
   const unchecked = "DO $$ BEGIN EXECUTE $q$DELETE FROM learning_ledger WHERE epoch <> 0$q$; END $$;\nALTER TABLE learning_ledger DROP COLUMN IF EXISTS epoch;";

@@ -18,15 +18,15 @@ that no longer mentions the old column and wait until every rollback target has 
 | Require a value | Make every writer supply it. Repair existing nulls. | Add a named `CHECK (c IS NOT NULL) NOT VALID` and validate after commit. | Once validated, use the check to avoid a scan when setting `NOT NULL` on Postgres 12 or later. Retire the check separately. |
 | Drop a table or column | Stop reading it. Ensure omitted writes are valid. | Stop writing it and remove references from queries, defaults, triggers and constraints. | Drop the object when no rollback target needs it. |
 | Add an index | Build it with `CREATE INDEX CONCURRENTLY` on an existing table. | Verify the index is valid before relying on it. | No cleanup needed for a new index. |
-| Add a unique key | First make every writer respect uniqueness. Check for duplicates. | Build a unique index concurrently. Check the index and attach it with `UNIQUE USING INDEX` if a constraint is needed. | Retire any redundant key only when no writer names it in `ON CONFLICT`. |
+| Add a unique key | First make every writer respect uniqueness. Check for duplicates. | Build a unique index concurrently. Verify it. Defer attaching a named constraint until the policy supports that step. | Retire any redundant key only when no writer names it in `ON CONFLICT`. |
 | Add a CHECK or foreign key | Verify older writes, then add it named and `NOT VALID`. | Validate existing rows after commit. | No cleanup needed. |
 | Rewrite data | Ship readers of both formats before writing the new one. | Change writers, backfill in bounded batches and verify completion. | Stop reading the old format after rollback can no longer produce it. |
 
-The runner checks all pending files before applying any. It then commits each file with its own ledger row.
+The runner checks all pending files before applying any. It commits each ordinary file with its ledger row.
 A file's preflight runs inside that transaction after all previous files have committed. Each prefix of the
 upgrade must be safe to serve, including while a later file is waiting to retry. Leave transaction control
-to the runner. Defer concurrent indexes and unique keys on existing tables. If the policy refuses a contract step, leave the old object in place until the
-step is supported. Never bypass the policy with a procedural block or a `-- runners: breaking` header.
+to the runner. If the policy refuses a contract step, leave the old object in place until the step is supported.
+Never bypass the policy with a procedural block or a `-- runners: breaking` header.
 
 ## Retire one object
 
@@ -44,10 +44,29 @@ and the last use. The declaration covers only a single-object `DROP TABLE`, `DRO
 use `CASCADE`. This declaration cannot waive any other rule or authorize a preflight. Review procedural guards
 and assembled SQL by hand. The policy checks literal DDL in routine bodies and `EXECUTE` strings.
 
-Every ordinary `CREATE INDEX` blocks writers. Defer index builds until the runner supports concurrent execution.
 For added columns, choose a literal default or a known stable time expression such as `now()`. A default outside
 the supported forms is refused, including a function call hidden inside a larger expression. Adding serial,
 identity or stored generated columns can rewrite an existing table and is refused as well.
+
+## Build an index
+
+An ordinary index build blocks writers. For a concurrent build, use one numbered file with this leading
+line comment and a single guarded statement.
+
+```sql
+-- transaction: none
+CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_by_state ON jobs (state, id);
+```
+
+Use simple unquoted identifiers in the store schema. The runner accepts only a default B-tree on columns
+in order, with no other options, expressions, predicates or statements. For a unique index, first check for
+duplicates and show that both rollback targets already respect the key. Then use `CREATE UNIQUE INDEX
+CONCURRENTLY IF NOT EXISTS`. A unique build can enforce uniqueness before it finishes.
+
+The session lock spans the read-only preflight, standalone build and a transaction that verifies the index
+and records both the store version and ledger row. Omit the usual update of `store_meta` in this file.
+Postgres can finish the build even if the caller loses its reply. On retry the runner verifies the full
+definition and validity of the existing index. See [recovery](../deploy/README.md#recover-a-concurrent-index-build).
 
 ## Review each file
 
