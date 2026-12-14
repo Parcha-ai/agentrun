@@ -2290,7 +2290,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // its booking's capRate), as the reserve's other figures (requestFigures) are.
         const claimRateOf = specNow?.runCap?.rateOf;
         const costRecords = claimRateOf ? ratedRecords(claimRecords, claimRateOf, specNow?.runCap?.servedBy) : claimRecords;
-        const capNote: { costs: number[]; restUsd: number | null; live?: true; lastFigures?: RequestFigures; lastModel?: string; lastEffort?: string } = {
+        const capNote: { costs: number[]; restUsd: number | null; live?: true; lastFigures?: RequestFigures; lastModel?: string; lastEffort?: string; lastRate?: number } = {
           costs: costRecords.flatMap((record) => {
             if (record.kind !== RUNNER_RECORDS.turn) return [];
             const data = (record.data ?? {}) as { turn?: number; usd?: unknown; cut?: unknown; unsent?: unknown; givenBack?: unknown; estimated?: unknown; stopped?: unknown; rule?: unknown };
@@ -2580,7 +2580,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           const reachUsd = capReachOf(capUsd, ceilingNow())!;
           if (!wrappingUp(reachUsd, wrapUpTaken(reads, beside, reserveUsd), reserveUsd)) return undefined;
           // A cap below what the model needs for one more step and an answer is named in the words, by the same rule.
-          return { words: wrapUpText(reachUsd, capNote.lastModel, stepAndAnswerFor(capNote.lastFigures, (step0Usd) => typicalCost(capNote.costs, step0Usd)), capNote.lastEffort), capUsd };
+          return { words: wrapUpText(reachUsd, capNote.lastModel, stepAndAnswerFor(capNote.lastFigures, (step0Usd) => typicalCost(capNote.costs, step0Usd)), capNote.lastEffort, capNote.lastRate), capUsd };
         };
         /** The wrap-up's words alone (wrapUpAt). */
         const wrapUp = async (): Promise<string | undefined> => (await wrapUpAt())?.words;
@@ -2820,8 +2820,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               }
               // Refresh the wrap-up's reading outside serialized admission, before the last check and registration.
               if (!request.side && request.host === undefined) {
-                const figures = figuresOf(request.model, request);
-                if (figures) Object.assign(capNote, { lastFigures: figures, lastModel: request.model, lastEffort: request.effort });
+                // Its rate beside its figures, on a run with rates (the model's provider's): the wrap-up's words name the cap
+                // as its host set it and the share of it left for the model (wrap-up.ts capBelowText).
+                const priced = specNow?.runCap?.modelOf(request.model) ? pricedOf(request.model, request) : undefined;
+                const figures = priced && requestFigures(priced);
+                if (figures) Object.assign(capNote, { lastFigures: figures, lastModel: request.model, lastEffort: request.effort, lastRate: priced.rate });
               }
               try {
                 capNote.restUsd = await restOf();
