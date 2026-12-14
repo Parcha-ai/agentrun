@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { capOf, createBody, DECISION, defaultOptOut, decisionProvider, defaultTools, editBody, harnessOptions, learningOn, reachesWeb, same, sandboxReason, saveError, toolOffers, toolsFor, WORKFLOW } from "./agentForm";
+import { capOf, createBody, DECISION, defaultOptOut, decisionProvider, defaultTools, editBody, harnessOptions, learningOn, reachesWeb, same, sandboxReason, saveError, shownTools, toolOffers, toolsFor, WORKFLOW } from "./agentForm";
 import { DECISION_STARTER } from "./decisionStarter";
 import { WORKFLOW_STARTER } from "./workflowStarter";
 import { shellToolsOf } from "./place";
@@ -454,6 +454,27 @@ describe("toolOffers, a host tool over the run's own tools (capabilities' `meta`
       { name: "codemode", available: true, meta: true, harnesses: ["pi"] },
     ]);
     expect(offered.map((t) => t.name)).toEqual(["read"]);
+  });
+});
+
+describe("a web tool on by default whose server pick can't run, on an agent that picks a provider of its own", () => {
+  // The server picks Parallel with no key, so capabilities mark web_search unavailable; the agent's own keyless pick
+  // still runs it, and its runs get it by default (default-tools.ts), so the list shows it ticked, to untick as a deny.
+  const offers = toolOffers([
+    { name: "read", available: true, harnesses: ["pi"] },
+    { name: "web_search", available: false, by_default: true, harnesses: ["pi"] },
+  ]);
+  const choices = [{ name: "web_search", providers: ["auto", "firecrawl-keyless", "parallel"], provider: "parallel", default_provider: "auto", resolves: {}, available: false, reason: "no Parallel key" }];
+  it("is ticked on the agent's own pick, and not on the server's", () => {
+    expect(shownTools(["read"], { web_search: { provider: "firecrawl-keyless" } }, offers, "pi", choices)).toEqual(["read", "web_search"]);
+    expect(shownTools(["read"], { web_search: { provider: "parallel" } }, offers, "pi", choices)).toEqual(["read"]);
+    expect(shownTools(["read"], {}, offers, "pi", choices)).toEqual(["read"]);
+  });
+  it("a deny still keeps it unticked", () => {
+    expect(shownTools(["read"], { web_search: { provider: "firecrawl-keyless", permission: "deny" } }, offers, "pi", choices)).toEqual(["read"]);
+  });
+  it("unticking it saves a deny beside the agent's pick", () => {
+    expect(defaultOptOut(["read", "web_search"], ["read"], { web_search: { provider: "firecrawl-keyless" } }, offers)).toEqual({ web_search: { provider: "firecrawl-keyless", permission: "deny" } });
   });
 });
 

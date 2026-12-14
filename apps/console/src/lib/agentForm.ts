@@ -3,6 +3,7 @@ import { type Place, type Places, computerOfPlace, placeOf } from "./place";
 import type { ClientError } from "./client";
 import type { LearningProblem } from "./learning";
 import type { Agent, Approvals, Computer, ToolSettings } from "./v2";
+import type { ToolChoice } from "./toolSettings";
 import { decisionStarter, STARTER_PROVIDERS } from "./decisionStarter";
 import { workflowStarter } from "./workflowStarter";
 import { monidWebToolsOf } from "@agentrun/tool-names";
@@ -259,12 +260,23 @@ export function defaultOptOut(before: readonly string[], after: readonly string[
   return next;
 }
 
+/** Whether `tool` runs here for an agent with these tool `settings`: the server can run it, or the agent picks a provider
+ *  of its own for it (`choices`: the capabilities with a provider choice) over the server's pick, which the server
+ *  resolves for the agent's runs (tool-plane.ts planeFor, its overrides) whatever the server's own pick lacks. */
+export function runsHere(tool: ToolOffer, choices: readonly ToolChoice[], settings: ToolSettings): boolean {
+  if (tool.available) return true;
+  const choice = choices.find((c) => c.name === tool.name);
+  const ownPick = settings[tool.name]?.provider;
+  return !!choice && ownPick !== undefined && ownPick !== choice.provider;
+}
+
 /** The tools an agent's Tools list shows ticked: the ones it names, then each tool on by default (`by_default`: web_search,
- *  web_fetch and the browser) that its harness runs here and its settings don't deny, since every run gets those unnamed.
+ *  web_fetch and the browser) that its harness runs here (runsHere: on the agent's own provider pick too) and its
+ *  settings don't deny, since every run gets those unnamed. Ticked, it can be unticked to save a deny.
  *  A default whose work a named Monid grant does (monidWebToolsOf) is no tool of its runs (default-tools.ts): not ticked. */
-export function shownTools(named: readonly string[], settings: ToolSettings, offers: ToolOffer[], harness: string): string[] {
+export function shownTools(named: readonly string[], settings: ToolSettings, offers: ToolOffer[], harness: string, choices: readonly ToolChoice[] = []): string[] {
   const displaced = new Set<string>(named.flatMap((grant) => monidWebToolsOf(grant)));
-  const implicit = toolsFor(harness, offers).filter((t) => t.by_default && t.available && !named.includes(t.name) && !displaced.has(t.name) && settings[t.name]?.permission !== "deny");
+  const implicit = toolsFor(harness, offers).filter((t) => t.by_default && runsHere(t, choices, settings) && !named.includes(t.name) && !displaced.has(t.name) && settings[t.name]?.permission !== "deny");
   return [...named, ...implicit.map((t) => t.name)];
 }
 

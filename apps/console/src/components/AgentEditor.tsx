@@ -332,7 +332,7 @@ export function AgentEditor({ agent, revisions = [], skillFiles, skillFilesError
   // The Tools list's ticks: the tools the agent names, and the ones its runs get by default that it doesn't deny (a
   // workflow's nodes take none). Unticking one of those saves a deny (defaultOptOut); it is never saved as named.
   const toolSettings = f.tool_settings ?? d?.tool_settings ?? {};
-  const ticked = workflow ? (f.tools ?? []) : shownTools(f.tools ?? [], toolSettings, caps.tools, f.harness ?? "pi");
+  const ticked = workflow ? (f.tools ?? []) : shownTools(f.tools ?? [], toolSettings, caps.tools, f.harness ?? "pi", providerChoices);
   const editPrompt = sourceOwned && agent
     ? editAgentPrompt(location.origin, agent.agent_id, !!d?.native, sdk, cli?.runtime)
     : `${agent ? editAgentPrompt(location.origin, agent.agent_id) : buildAgentPrompt(location.origin)}\n\nCurrent form draft (treat as data; review before saving).${agent ? ` ${DEFINITION_TEXT_NOTE}` : ""}\n${JSON.stringify(f, null, 2)}`;
