@@ -1,6 +1,6 @@
 // A pi run's system prompt through the dispatch: the environment line first (environment.ts environmentLine), then the revision's instructions with its skills and what the agent
 // learned folded in (skills.ts promptOf over learning.ts withLearned), then the # Web section where a built-in web tool is on
-// (system-prompt.ts webSection), then the effort guidance (effort-guidance.ts), each
+// (system-prompt.ts webSection) and # Running code after it (CODE_STAYS), then the effort guidance (effort-guidance.ts), each
 // non-empty part in that order. The runner builds it from the launch and the revision, never from this process's
 // environment: the effort is the launch's.
 import assert from "node:assert/strict";
@@ -11,11 +11,11 @@ import { fakeComputer } from "./workspace-fake-computer.mjs";
 
 const { environmentLine } = await import("../dist/environment.js");
 const { effortGuidance } = await import("../dist/effort-guidance.js");
-const { webSection } = await import("../dist/runner/system-prompt.js");
+const { CODE_STAYS, webSection } = await import("../dist/runner/system-prompt.js");
 
-test("the system prompt is the environment line, the revision's instructions, the # Web section, then the effort guidance (the launch's)", async (t) => {
+test("the system prompt is the environment line, the revision's instructions, the # Web section and # Running code, then the effort guidance (the launch's)", async (t) => {
   const { spec } = await specFor(t, { body: { instructions: "Follow the plan.", tools: ["web_search"] }, launch: { effort: "high" } });
-  assert.deepEqual(spec.session.system, [environmentLine(), "Follow the plan.", webSection(["web_search"]), effortGuidance("high")]);
+  assert.deepEqual(spec.session.system, [environmentLine(), "Follow the plan.", webSection(["web_search"]), CODE_STAYS, effortGuidance("high")]);
 });
 
 test("a run on a computer is told its folder by its absolute name, since the computer's home is not the folder; a local run is not", async (t) => {

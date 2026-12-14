@@ -1,10 +1,10 @@
-// `agentrun-serve migrate [--plan] [--data DIR]`: the Postgres store's migrations as a deploy step of their own, ahead of
+// `agentrun-serve migrate [--plan] [--json] [--data DIR]`: the Postgres store's migrations as a deploy step of their own, ahead of
 // the server's start (which then runs with AGENTRUN_MIGRATE=off and applies none). The store is the one the server opens
 // (store/open.ts: AGENTRUN_STORE_URL's Postgres, in AGENTRUN_STORE_SCHEMA), and its URL is never printed. It takes no
 // owner lock: the server of the release before may keep serving while this applies, since every migration from here on
 // works with the release before it.
 //
-// --plan reads and writes nothing, in one READ ONLY transaction: it lists the pending files, refuses an applied file whose
+// --plan uses a single read-only snapshot. It lists pending files and their SQL on a clean plan, refuses an applied file whose
 // text is not this build's and a pending one the migration policy refuses (as migrate would), runs each pending file's check
 // (NNNN_name.check.sql) and prints each refusal. Each check goes as one statement (the extended protocol, which refuses
 // more), so none can end the transaction and write after it. A check that cannot run on the schema as it is now (it reads
@@ -18,11 +18,16 @@
 //
 // Exit 0 once planned with no refusal and every check run, or applied; 1 on a refusal or a check not run, or when the
 // store could not be read or migrated; 2 for bad arguments, or a store that is not Postgres (the SQLite store's server
-// upgrades it at its start: store/open.ts).
+// upgrades it at its start: store/open.ts). With --json, exit 3 if validation remains after commit, even on a retry
+// with no pending files. The server with AGENTRUN_MIGRATE=off never retries it.
+import { createHash } from "node:crypto";
 import { parseArgs } from "node:util";
 import type pg from "pg";
-import { STORE_CONNECT_TIMEOUT_MS } from "./postgres/connection.js";
-import { fileOf, LAST_BEFORE_COMPATIBLE, ledgerOf, migrate, type Migration, migrationFindings, migrationsIn, newerSchemaWords, pendingWords, placeOf, validateChecks } from "./postgres/migrate.js";
+import { SCHEMA_NAME, STORE_CONNECT_TIMEOUT_MS } from "./postgres/connection.js";
+import {
+  type AppliedRow, fileOf, hasRunnerMarks, LAST_BEFORE_COMPATIBLE, ledgerOf, migrate, type Migration, migrationFindings,
+  migrationsIn, newerSchemaWords, pendingValidations, pendingWords, placeOf, runnerFloorOf, validateChecks,
+} from "./postgres/migrate.js";
 import { migrationLimits, type MigrationLimits } from "./postgres/migration-limits.js";
 import { storeTarget } from "./open.js";
 
@@ -32,6 +37,12 @@ export interface MigrationPlan {
   readonly version: number | null;
   /** The version this build knows. */
   readonly build: number;
+  readonly runnerFloor: number | null;
+  readonly ledgerSha256: string;
+  readonly buildSha256: string;
+  readonly validationPending: readonly { readonly table: string; readonly name: string }[];
+  /** SQL for a passing plan only, in application order. */
+  readonly sql: readonly { readonly file: string; readonly sha256: string; readonly sql: string }[];
   /** This build's files not applied yet, in order. */
   readonly pending: readonly string[];
   /** Applied files this build does not know (a later release's). */
@@ -47,6 +58,12 @@ export interface MigrationPlan {
   readonly beforeCompatible: readonly string[];
 }
 
+// The same bytes for a build and its fully applied ledger. pg reads BIGINT as a string by default.
+function digest(files: readonly AppliedRow[]): string {
+  const tuples = files.map(({ version, name, sha256 }) => [Number(version), name, sha256]);
+  return createHash("sha256").update(JSON.stringify(tuples)).digest("hex");
+}
+
 /** The plan for `schema` on `client`, in one READ ONLY transaction rolled back at its end: nothing is written, whatever a
  *  check's text says. Postgres refuses a write in it (25006); each check goes as one statement on the extended protocol,
  *  so a COMMIT and a write after it in one check are refused together (42601), and a check that is a COMMIT alone ends
@@ -55,10 +72,12 @@ export interface MigrationPlan {
  *  (AppliedMigrationChanged), as migrate throws it. */
 export async function planMigrations(client: pg.ClientBase, schema: string, migrations: readonly Migration[] = migrationsIn(), limits: MigrationLimits = migrationLimits()): Promise<MigrationPlan> {
   const build = migrations.at(-1)!.version;
-  await client.query("BEGIN TRANSACTION READ ONLY");
+  await client.query("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
   try {
     await client.query("SELECT pg_catalog.set_config('lock_timeout', $1, true), pg_catalog.set_config('statement_timeout', $2, true)", [String(limits.lock), String(limits.statement)]);
-    const { top, pending, unknown } = await ledgerOf(client, schema, migrations);
+    const { top, pending, unknown, applied } = await ledgerOf(client, schema, migrations);
+    const runnerFloor = top !== null && await hasRunnerMarks(client, schema) ? (await runnerFloorOf(client, schema)).runnerFloor : top;
+    const validationPending = await pendingValidations(client, schema);
     const refusals: { file: string; refusal: string }[] = [];
     const unchecked: { file: string; why: string }[] = [];
     // The migration policy migrate applies before any pending SQL (migrationFindings): each finding a refusal of its file.
@@ -86,10 +105,26 @@ export async function planMigrations(client: pg.ClientBase, schema: string, migr
       for (const row of rows) refusals.push({ file: fileOf(migration), refusal: String(row.refusal) });
     }
     const beforeCompatible = top === null ? [] : pending.filter((migration) => migration.version <= LAST_BEFORE_COMPATIBLE).map(fileOf);
-    return { version: top, build, pending: pending.map(fileOf), unknown, refusals, unchecked, skipped, beforeCompatible };
+    const sql = refusals.length || unchecked.length ? [] : pending.map((m) => ({ file: fileOf(m), sha256: m.sha256, sql: m.sql }));
+    return {
+      version: top, build, runnerFloor, ledgerSha256: digest(applied), buildSha256: digest(migrations),
+      pending: pending.map(fileOf), sql, unknown, refusals, unchecked, skipped, beforeCompatible, validationPending,
+    };
   } finally {
     await client.query("ROLLBACK").catch(() => undefined);
   }
+}
+
+// Only release metadata and shipped SQL. Check results, database errors and names from a later ledger can carry
+// private data. Identify the checks by file and later versions by number.
+function jsonPlan(plan: MigrationPlan) {
+  return {
+    formatVersion: 1, supportsNewerSchema: true, version: plan.version, runnerFloor: plan.runnerFloor, build: plan.build,
+    ledgerSha256: plan.ledgerSha256, buildSha256: plan.buildSha256, pending: plan.pending, sql: plan.sql,
+    unknown: plan.unknown.map((_, i) => plan.build + i + 1), beforeCompatible: plan.beforeCompatible,
+    refusals: plan.refusals.map(({ file }) => file), unchecked: plan.unchecked.map(({ file }) => file),
+    skipped: plan.skipped, validationPending: plan.validationPending,
+  };
 }
 
 /** The plan in words, a line each: what `migrate --plan` prints. */
@@ -103,6 +138,8 @@ export function planLines(schema: string, plan: MigrationPlan): string[] {
   if (plan.beforeCompatible.length > 0) lines.push(`Written before migrations worked with the release before them: ${plan.beforeCompatible.join(", ")}. Stop that release's servers and runners before agentrun-serve migrate applies them.`);
   for (const { file, why } of plan.unchecked) lines.push(`Not checked: ${file}: ${why}. migrate runs it after the files before it, and refuses then, applying nothing.`);
   for (const { file, refusal } of plan.refusals) lines.push(`Refused: ${file}: ${refusal}`);
+  for (const { table, name } of plan.validationPending) lines.push(`Awaiting validation: ${table}.${name}. Run agentrun-serve migrate to retry.`);
+  for (const { file, sql } of plan.sql) lines.push(`SQL for ${file}:\n${sql}`);
   if (plan.pending.length > 0) {
     const refused = plan.refusals.length === 0 ? "" : `${plan.refusals.length} refusal${plan.refusals.length === 1 ? "" : "s"}: agentrun-serve migrate would apply nothing.`;
     const unrun = plan.unchecked.length === 0 ? "" : `${plan.unchecked.length} check${plan.unchecked.length === 1 ? "" : "s"} not run: this plan cannot say agentrun-serve migrate applies these.`;
@@ -145,13 +182,16 @@ async function boundedRead<T>(client: pg.ClientBase, limits: MigrationLimits, re
   }
 }
 
-/** `agentrun-serve migrate [--plan] [--data DIR]`: the exit code (the file's head). `url`: the store's URL, for a test;
+/** `agentrun-serve migrate [--plan] [--json] [--data DIR]`: the exit code (the file's head). `url`: the store's URL, for a test;
  *  by default this process's AGENTRUN_STORE_URL secret. */
 export async function migrateMain(argv: readonly string[], defaultDataDir: string, usage: string, env: NodeJS.ProcessEnv = process.env, url?: string): Promise<number> {
   let data: string | undefined;
   let plan: boolean | undefined;
+  let json: boolean | undefined;
   try {
-    ({ data, plan } = parseArgs({ args: [...argv], options: { data: { type: "string" }, plan: { type: "boolean" } } }).values);
+    ({ data, plan, json } = parseArgs({ args: [...argv], options: {
+      data: { type: "string" }, plan: { type: "boolean" }, json: { type: "boolean" },
+    } }).values);
   } catch (error) {
     console.error(`agentrun-serve migrate: ${(error as Error).message}\n\n${usage}`);
     return 2;
@@ -160,6 +200,9 @@ export async function migrateMain(argv: readonly string[], defaultDataDir: strin
   let limits;
   try {
     target = url === undefined ? storeTarget(data ?? defaultDataDir, env) : storeTarget(data ?? defaultDataDir, env, url);
+    if (target.kind === "postgres" && !SCHEMA_NAME.test(target.schema)) {
+      throw new TypeError("AGENTRUN_STORE_SCHEMA must be 1 to 63 lowercase letters, digits or underscores and cannot start with a digit.");
+    }
     limits = migrationLimits(env);
   } catch (error) {
     console.error(`agentrun-serve migrate: ${(error as Error).message}`);
@@ -177,14 +220,23 @@ export async function migrateMain(argv: readonly string[], defaultDataDir: strin
     client = await connect(target.url, plan === true, limits);
     if (plan) {
       const found = await planMigrations(client, schema, migrations, limits);
-      for (const line of planLines(schema, found)) console.log(line);
+      if (json) console.log(JSON.stringify(jsonPlan(found)));
+      else for (const line of planLines(schema, found)) console.log(line);
       return found.refusals.length === 0 && found.unchecked.length === 0 ? 0 : 1;
     }
-    const warn = (words: string) => console.error(`agentrun-serve migrate: ${words}`);
+    const warn = (words: string) => {
+      if (!json) console.error(`agentrun-serve migrate: ${words}`);
+    };
     // What this process applied, read under the migration lock: none when another migrate applied them first.
     let applied: readonly Migration[] = [];
     const found = await migrate(client, schema, Date.now(), migrations, warn, limits, (files) => (applied = files));
     const left = await validateChecks(client, schema, undefined, limits);
+    if (json) {
+      // Report current catalog state, even if a concurrent migrate completed a check that this one could not.
+      const validationPending = await boundedRead(client, limits, () => pendingValidations(client!, schema));
+      console.log(JSON.stringify({ formatVersion: 1, version: found, build: known, applied: applied.map(fileOf), validationPending }));
+      return validationPending.length ? 3 : 0;
+    }
     for (const words of left) warn(words);
     if (found > known) warn(`${newerSchemaWords(schema, found, known, (await boundedRead(client, limits, () => ledgerOf(client!, schema, migrations))).unknown)}.`);
     console.log(applied.length === 0
@@ -194,7 +246,8 @@ export async function migrateMain(argv: readonly string[], defaultDataDir: strin
   } catch (error) {
     // Never the URL: a connection error's own words name the host at most.
     // migrate's own words say whether anything was applied (one transaction: nothing, unless its commit is uncertain).
-    console.error(`agentrun-serve migrate: ${(error as Error)?.message ?? String(error)}`);
+    console.error(json ? "agentrun-serve migrate: could not verify the store. Inspect a fresh plan before retrying."
+      : `agentrun-serve migrate: ${(error as Error)?.message ?? String(error)}`);
     return 1;
   } finally {
     await client?.end().catch(() => undefined);

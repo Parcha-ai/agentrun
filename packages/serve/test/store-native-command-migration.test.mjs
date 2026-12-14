@@ -155,8 +155,13 @@ for (const version of [11, 12]) {
     const sqlText = version === 11 ? oldNativeSql : oldNativeSql.replace("schema_version = 11", "schema_version = 12");
     const digest = createHash("sha256").update(sqlText).digest("hex");
     assert.equal(digest, version === 11 ? "aca434858b2e4d7ec4dfa260f1a66b5dca432c83c96c9eb25314154916a45dab" : "8315e5ba089c4e7ac51178e1572c152a880fc9d7c6671a6aff87d9810b94fa38");
-    const migrations = [...migrationsIn().slice(0, version - 1), { version, name: "native_command_owner", sql: sqlText, sha256: digest }];
-    const { sql, open } = await fixture(t, migrations);
+    const { sql, schema, open } = await fixture(t, migrationsIn().slice(0, version - 1));
+    // The unpublished branch built a blocking index. Confirm today's policy refuses it, then restore its
+    // exact SQL and ledger row as historical input to open(), without exempting that SQL in production.
+    const native = { version, name: "native_command_owner", sql: sqlText, sha256: digest };
+    await assert.rejects(migrate(sql, schema, 123, [...migrationsIn().slice(0, version - 1), native]), /BLOCKING_INDEX/);
+    await sql.query(sqlText);
+    await sql.query("INSERT INTO schema_migrations (version, name, sha256, applied_at) VALUES ($1, $2, $3, 123)", [version, native.name, digest]);
     const snapshot = async () => ({
       history: (await sql.query("SELECT * FROM schema_migrations ORDER BY version")).rows,
       settings: (await sql.query("SELECT * FROM settings ORDER BY key")).rows,

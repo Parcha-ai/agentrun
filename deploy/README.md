@@ -399,7 +399,7 @@ What each takes, from its environment alone:
 Set the migration options on the Postgres server process, and on `agentrun-serve migrate` when it applies the migrations. Each accepts a positive whole number up to 2147483647. A
 migration that exceeds a limit can refuse startup. The refusal names the setting and value so you can raise the limit for
 the upgrade and restart. Postgres's own lower session `statement_timeout`, when set, still applies. A timed-out constraint
-validation after commit warns and is tried on the next server start.
+validation after commit warns and is retried by `migrate` or the next server start with automatic migration enabled.
 
 The server listens where `--listen` says: above, its container's own address (its hostname), where Docker publishes the
 port. A runner listens on nothing.
@@ -494,9 +494,39 @@ runners. To review and apply migrations as a step of their own, before the new s
 `AGENTRUN_STORE_SCHEMA`:
 
 ```sh
-agentrun-serve migrate --plan   # reads only: the pending files, each one's check, every refusal (exit 1 on any, or on a check not run)
+agentrun-serve migrate --plan   # read only, with pending SQL in order if the plan passes
 agentrun-serve migrate          # applies them: one transaction under the migration lock, then validates new checks
 ```
+
+For automation, add `--json` to either command. Read one JSON object from stdout, require `formatVersion: 1` and
+check the exit code. JSON omits connection details, row values, refusal text and database errors. Use the text
+plan privately to investigate refusals.
+
+| `migrate --plan --json` field | Meaning in one read-only snapshot |
+| --- | --- |
+| `version`, `runnerFloor`, `build` | Highest applied version and minimum runner version (both null before setup), then the highest migration in this build. A ledger predating runner marks has its version as its floor. |
+| `supportsNewerSchema`, `unknown` | This build can open a newer schema if `runnerFloor <= build`. The array lists later applied version numbers in order. A successful plan alone does not establish that the build can run. |
+| `ledgerSha256`, `buildSha256` | Digests of the full applied ledger (including later versions) and all this build's migrations, respectively. |
+| `pending`, `sql` | Ordered filenames, and on success the corresponding `{file, sha256, sql}` entries with the exact file text. Both arrays are empty when current or ahead. |
+| `beforeCompatible` | Pending files through 0044 on an existing store. Stop the previous release before applying these. |
+| `refusals`, `unchecked`, `skipped` | Filenames for refusals, checks that could not run and checks skipped on an empty store, respectively. Only the last is allowed on success. |
+| `validationPending` | Registered `{table, name}` constraints still awaiting validation, even when no files are pending. |
+
+Each digest is lowercase hex SHA-256 of the UTF-8 bytes of `JSON.stringify([[version, name, sha256], ...])`,
+without spaces or a final newline. Versions are numbers from 1 in order. For `NNNN_name.sql`, use the bare
+`name` and lowercase hex SHA-256 of the exact UTF-8 SQL including comments and trailing whitespace. Exclude
+the separate check files. An empty ledger hashes `[]`. A successful plan guarantees contiguous versions and
+matching checksums for every applied version this build knows. It cannot verify later versions against local files.
+
+`migrate --json` returns `formatVersion`, `version`, `build`, `applied` (filenames applied by this invocation) and
+`validationPending`. Exit 0 means validation finished. **Exit 3 means SQL has committed and validation remains.**
+Resolve the cause and run `migrate --json` again even with zero pending files. A server with `AGENTRUN_MIGRATE=off`
+does not retry. Text mode keeps its warning and exit 0 for deferred validation.
+
+Both commands exit 1 on refusal, a check that cannot run, a gap, a changed checksum or a database error.
+A refused or unchecked plan reports filenames and omits SQL entries. Other failures may leave no object.
+Exit 2 indicates bad arguments, configuration or SQLite. On failure, stop and plan again before any retry.
+Planning never reserves the database for a later apply.
 
 `migrate` takes no owner lock, so the server of the release before keeps serving while it runs, which is safe for the
 migrations from 0045 on: each works with the release before it. A file numbered 0044 or before may not (the server that

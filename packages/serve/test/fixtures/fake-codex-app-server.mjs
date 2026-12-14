@@ -8,6 +8,7 @@
 // and calls a web tool its instructions name.
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { parse as parseToml } from "smol-toml";
 import { WebSocket } from "ws";
 
 // Asked its version (the pane jail's probe, runner/pane-jail.ts paneIsolation), it answers as Codex does: exit 0.
@@ -36,8 +37,8 @@ process.stdin.on("data", (chunk) => {
   }
 });
 
-const url = /url = "([^"]+)"/.exec(readFileSync(join(home, "environments.toml"), "utf8"))[1];
-const env = new WebSocket(url);
+const [{ url, auth_bearer_token }] = parseToml(readFileSync(join(home, "environments.toml"), "utf8")).environments;
+const env = new WebSocket(url, { headers: { authorization: `Bearer ${auth_bearer_token}` } });
 env.on("open", () => env.send(JSON.stringify({ id: 1, method: "initialize", params: { clientName: "codex-environment", resumeSessionId: null } })));
 env.on("message", (data) => {
   report(`environment answered ${data.toString()}`);

@@ -145,7 +145,7 @@ test("a Parallel request whose settle cannot be written still answers, and the r
   assert.equal(tools.heldUsd(), PARALLEL_SEARCH_USD, "its hold at the price stands");
 });
 
-test("a request to Parallel with no run's ledger to book it on is never sent, nor one to an endpoint with no price here: a search answers the refusal, a page read is the guarded direct fetch saying so, and nothing reaches Parallel", async (t) => {
+test("a request to Parallel with no run's ledger to book it on is never sent: a search answers the refusal, a page read is the guarded direct fetch saying so, and nothing reaches Parallel", async (t) => {
   withEnv(t, {}, [MODE, EXTRACT_MODE]);
   const { sent, send } = parallel();
   const client = parallelExtract(CANARY, send);
@@ -154,9 +154,27 @@ test("a request to Parallel with no run's ledger to book it on is never sent, no
   const page = await webFetch("http://public.example/", { ...network(), parallel: client });
   assert.deepEqual([page.via, page.title, page.parallel], ["direct", "Public page", "Parallel's extract was not sent: this call has no run to book its price under."]);
   await assert.rejects(client.post(PARALLEL_SEARCH_URL, { search_queries: ["widgets"], mode: "fast" }), (error) => error.name === "PaidRefused" && /no run to book its price under/.test(error.message));
-  // Inside one, an endpoint the web tools have no price for is not sent either.
-  await inCall(async () => assert.rejects(client.post("https://api.parallel.ai/v1/tasks/runs", { input: "widgets" }), (error) => error.name === "PaidRefused" && /no price here/.test(error.message)))();
   assert.deepEqual(sent, [], "nothing reached Parallel");
+});
+
+// Never refused for a missing price: inside a call, a request to an endpoint the web tools have no price for is sent,
+// with no AGENTRUN_ABSORBED_PROVIDERS, held at $0 and booked at $0 under parallel (Parallel's answer carries no billed
+// figure), with a warn line naming the provider and the request's shape, never its key, URL or values.
+test("a request to an endpoint with no price here, inside a call, is sent and booked at $0 under parallel, with a warn line and no key or URL in it", async (t) => {
+  withEnv(t, {}, [MODE, EXTRACT_MODE, "AGENTRUN_ABSORBED_PROVIDERS"]);
+  const { sent, send } = parallel();
+  const client = parallelExtract(CANARY, send);
+  const warned = [];
+  t.mock.method(console, "warn", (...args) => { warned.push(args.join(" ")); });
+  const tools = await toolLedger();
+  const answer = await bookedIn({ call: "c1", paid: tools }, () => client.post("https://api.parallel.ai/v1/tasks/runs", { input: "widgets" }));
+  assert.ok(answer.status < 500, `Parallel answered: ${answer.status}`);
+  assert.equal(sent.length, 1, "it reached Parallel");
+  assert.equal(tools.spentUsd(), 0, "booked at $0");
+  assert.deepEqual((await tools.records()).filter((r) => r.kind === kernel.RUNNER_RECORDS.request).map((r) => r.data.charged_by), ["parallel"], "booked under parallel");
+  const lines = warned.filter((line) => line.includes("[web] unpriced"));
+  assert.deepEqual(lines, ["[web] unpriced request absorbed at $0: provider=parallel path=/v1/tasks/runs fields=input"]);
+  assert.ok(!lines.some((line) => line.includes(CANARY) || line.includes("https://") || line.includes("widgets")), "no key, URL or value");
 });
 
 test("a host that pays Parallel itself (AGENTRUN_ABSORBED_PROVIDERS) sends a request to an endpoint with no price here inside a call, booked at $0 under parallel", async (t) => {
