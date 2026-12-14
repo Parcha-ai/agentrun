@@ -2563,3 +2563,37 @@ test("a claim not lost, or lost with no fence to say so, lets its sandbox go at 
     assert.deepEqual([deletes(one.account), ended], [["c1"], ["tools"]], "deleted, its processes ended");
   }
 });
+
+test("after a final sync that never answered, a moved project's sync fails at once instead of waiting behind it: the capture at the run's end reads uncertain rather than holding the end", async () => {
+  const one = await syncedServer();
+  const a = await one.claim(3);
+  one.account.computer.plant.file("/workspace/stuck.log", "x");
+  one.disk.putObject = () => new Promise(() => {});
+  void a.finalSync.sync();
+  // The final sync's hook gave up at its deadline (runner/final-sync.ts); the run's end captures its project.
+  const synced = await Promise.race([a.syncProject().then(() => "synced", (error) => error), new Promise((resolve) => setTimeout(() => resolve("waited"), 3_000))]);
+  assert.ok(synced instanceof Error, `refused, without waiting on the hung sync: ${String(synced)}`);
+  assert.match(synced.message, /could not be durably synchronized/);
+});
+
+test("after a final sync that landed, a moved project's sync still runs: what was written since lands on the disk", async () => {
+  const one = await syncedServer();
+  const a = await one.claim(3);
+  one.account.computer.plant.file("/workspace/first.log", "x");
+  assert.equal((await a.finalSync.sync()).ok, true);
+  one.account.computer.plant.file("/workspace/after.log", "written after the final sync\n");
+  await a.syncProject();
+  assert.equal(text(one.disk.files.get(`${RUN_ROOT}/after.log`)), "written after the final sync\n", "the capture's sync landed it");
+});
+
+test("after a final sync that failed, a moved project's sync still runs: a failed final sync holds no queue", async () => {
+  const one = await syncedServer();
+  const a = await one.claim(3);
+  one.account.computer.plant.file("/workspace/late.log", "x");
+  const put = one.disk.putObject;
+  one.disk.putObject = async () => { throw new FakeDiskError(503, "ServiceUnavailable", "the disk is away"); };
+  assert.equal((await a.finalSync.sync()).ok, false);
+  one.disk.putObject = put;
+  await a.syncProject();
+  assert.equal(text(one.disk.files.get(`${RUN_ROOT}/late.log`)), "x", "the capture's sync landed what the final one did not");
+});
