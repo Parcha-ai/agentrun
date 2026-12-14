@@ -2953,6 +2953,9 @@ is used in its place.
   Every request carries the run's key, and a redirect is an error, never followed. Each image, audio or video file the
   result names (at most 16) is saved under `media/` through `web_save`'s guard, and the key never goes to fal's file
   host. Any other output (a JSON file, a 3D model) is answered unsaved with its URL, for `web_save` to save.
+- **Failed results.** When fal returns an error for a submitted job, use `request_id` to identify it and check the run's
+  settled usage for the final charge. A host can credit the submission after the error. The tool reports
+  `billable_units` when fal supplies a count, including zero. An unknown count is `null`.
 - **Long jobs.** A job still running after 10 minutes answers `{ok: false, pending: true, request_id}`. A call with
   `{model, request_id}` collects it with no new submit and no new charge.
 - **Booked once.** The submit is a paid step on the run's ledger. The run's cap holds the job's price before it is sent
