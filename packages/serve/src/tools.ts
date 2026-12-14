@@ -267,7 +267,8 @@ export type ToolEntry = {
    *  files the run's work through the run's Workspace, never by a path of this machine, so a sandbox place takes it. */
   runnerOnly?: true;
   /** An agentic run whose definition does not name it gets it anyway, where an explicit grant would run here and its
-   *  agent does not deny it (default-tools.ts); one it can't be given is said in the run's record, never a refusal. */
+   *  agent does not deny it (default-tools.ts: web_fetch, web_search and the browser); one it can't be given is said in
+   *  the run's record, never a refusal. */
   byDefault?: true;
   /** On the runner, before the intent of a call its setting allows: why this call asks a person anyway, in words (shown
    *  on its approval), or nothing. No setting lifts it; where no one can approve, the call is refused in those words. */
@@ -965,11 +966,14 @@ export const TOOLS: Readonly<Record<string, ToolEntry>> = Object.freeze({
     nodes: false,
     bind: async (host) => installTool(host, "person", askPerson as ToolRegistration),
   },
-  [WEB_FETCH_TOOL]: webFetchEntry(WEB_FETCH_TOOL),
+  // web_fetch and web_search, like the browser, are on for every agentic run unless its agent denies them (default-tools.ts):
+  // each paid call books on the run's ledger as a named grant's does, and a run that never reads the web spends nothing.
+  [WEB_FETCH_TOOL]: { ...webFetchEntry(WEB_FETCH_TOOL), byDefault: true },
   [WEB_SEARCH_TOOL]: {
     summary: "The built-in web search (web_search). Its engine: Parallel's Search API where the server holds its key, else Firecrawl's keyless search with Exa's behind it; or the provider picked, the harness's own search (claude-agent's, codex's) or on pi the model provider's hosted search (Anthropic, OpenAI) only where native is picked: { objective, queries?, n?, after? } (query is deprecated: a model's call gives objective, which the schema requires; a call node's { query } alone is the objective and its one query; after, YYYY-MM-DD in UTC, keeps only results published on or after that day, and a result with no known date is kept) -> { provider, objective, queries, after?, results: [{ url, title, snippet, published? }], text? }, provider naming the one that served it, 1 to 25 results, each snippet at most 3,000 characters; { error } when the search gives no answer.",
     needs: [],
     nodes: true,
+    byDefault: true,
     // On the runner its hosted search goes through the run's own route (host.search, run.search), labelled web_search.
     // A template eval's web fake (host.web) answers in the provider's place.
     bind: async (host) => installTool(host, "web-search", booking(webSearchTool(host.env, host.search, host.web && ((args, provider) => fakeSearch(host.web!, args, provider)))) as unknown as ToolRegistration),

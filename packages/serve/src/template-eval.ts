@@ -44,6 +44,7 @@ export { CALLS_PAGE_ROWS };
 import { ASK_TOOL, BOUND_TOOLS } from "./tools.js";
 import { type WebFake, webFixtureOf } from "./web-fake.js";
 import { WEB_FETCH_TOOL } from "./web-fetch.js";
+import { BY_DEFAULT } from "./default-tools.js";
 import { WEB_SAVE_TOOL } from "./web-save.js";
 import { WEB_SEARCH_TOOL } from "./web-search.js";
 import { dayIn, serverZone } from "./environment.js";
@@ -471,8 +472,10 @@ export function readCases(dir: string, names?: readonly string[]): { pkg: Packag
     let web: WebFake | undefined;
     if (c.web !== undefined) {
       const path = c.web === "unavailable" ? undefined : inside(root, c.web, "file");
-      // Only a package that names a web tool has one: one that names no tools gets its computer's shell tools, or none.
-      if (![WEB_SEARCH_TOOL, WEB_FETCH_TOOL, WEB_SAVE_TOOL].some((tool) => pkg.tools?.includes(tool))) bad(`${at}/case.yaml: web fakes web_search, web_fetch and web_save, and the package's tools name none of them`);
+      // A package that names a web tool has one, and so does every agentic package's agent, which gets web_search and
+      // web_fetch by default (default-tools.ts): its case fakes them, so its calls never reach a real provider.
+      const webByDefault = pkg.workflow === undefined && [WEB_SEARCH_TOOL, WEB_FETCH_TOOL].some((tool) => BY_DEFAULT.includes(tool));
+      if (!webByDefault && ![WEB_SEARCH_TOOL, WEB_FETCH_TOOL, WEB_SAVE_TOOL].some((tool) => pkg.tools?.includes(tool))) bad(`${at}/case.yaml: web fakes web_search, web_fetch and web_save, and the package's tools name none of them`);
       else if (c.web === "unavailable") web = "unavailable";
       else if (!path) bad(`${at}/case.yaml: web is unavailable, or a fixture file in the case (not ${JSON.stringify(c.web)})`);
       else {

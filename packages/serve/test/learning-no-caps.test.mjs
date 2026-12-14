@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ended, LEARN, learner, made, started } from "./learn-support.mjs";
-import { serve } from "./support.mjs";
+import { NO_WEB, serve } from "./support.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 
 const { createReflectHook } = await import("../dist/runner/reflect-hook.js");
@@ -160,7 +160,7 @@ test("a run's bill on this server's figures never passes its cap: a job booked p
 // max_cost_usd. Each, settled, reads every learning figure: none null.
 for (const [shape, capped] of [["max_cost_usd", { max_cost_usd: 0.01 }], ["limits", { limits: { time_usd: 0, other_usd: 0.01 } }]]) test(`through the server (capped by ${shape}): a run whose job leaves its cap less than its compile turn needs still compiles, its settled read gives every learning figure, and the compile's spend past the cap reads absorbed, never billable`, { timeout: 180_000 }, async (t) => {
   const { api } = await serve(t, { learning: "on", faux: LEARN, harnessTable: fauxTable(LEARN) });
-  await made(api, learner("no-caps", { learning: { compile_after: 1 } }));
+  await made(api, learner("no-caps", { learning: { compile_after: 1 }, tool_settings: NO_WEB }));
   // The job's input sized so its one request fits the run's smallest cap ($0.01) and leaves less than its compile turn
   // costs (the faux model: $1 a million tokens each way).
   const runId = await started(api, "no-caps", `Go. ${"word ".repeat(1240)}`, capped);

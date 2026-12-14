@@ -778,6 +778,10 @@ export async function answered(call, status) {
   return answer;
 }
 
+/** Tool settings that turn off the web tools every agentic run gets by default (default-tools.ts): for a test whose caps
+ *  or prompts are sized to a request without their schemas and the # Web section, or whose agent must lack them. */
+export const NO_WEB = Object.freeze({ web_search: { permission: "deny" }, web_fetch: { permission: "deny" } });
+
 export const agent = (id, extra = {}) => ({ definition: { id, version: 1, name: id, instructions: "Answer.", skills: [], tools: [], ...extra } });
 
 /** A workflow of one model node: `answer` extracts `{answer: number}` from the input's `question`. */

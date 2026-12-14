@@ -1,5 +1,5 @@
 // The tools an agentic run gets by default, beside the ones its definition names: each tool the catalog marks `byDefault`
-// (tools.ts: the browser), decided once, at the run's start (runs-over-store.ts startRun), and kept in its launch. Every
+// (tools.ts: web_fetch, web_search and the browser), decided once, at the run's start (runs-over-store.ts startRun), and kept in its launch. Every
 // reader after that (the plane resolved at the start, the claim's run spec on pi and on each CLI harness, the gate, the
 // plane browser's keys, the run-end sweep and GET /runs/{id}/browser) takes the run's tools from runTools, never from
 // the definition alone, so they cannot drift. Nothing is written back into a stored definition: an existing agent gets the
@@ -13,6 +13,8 @@ import { permissionOf } from "./tool-gate.js";
 import { type RunToolSettings, withRunToolSettings } from "./run-tool-settings.js";
 import { adapterBinds } from "./tool-list.js";
 import { isUnavailable, type Pickable, PICKABLE, planeFor, type Tooling, type ToolSettingsMap, whyUnavailable } from "./tool-plane.js";
+import { monidWebToolsOf } from "./tool-names.js";
+import { sourceSyncOf } from "./source-sync/types.js";
 import { placeRefusal, TOOLS } from "./tools.js";
 
 /** The tools an agentic run gets by default, in the catalog's order (ToolEntry.byDefault). */
@@ -52,6 +54,16 @@ function leftOutWhy(env: NodeJS.ProcessEnv, revision: DefaultOf, tool: string, p
   return undefined;
 }
 
+/** Why a run of a revision its agent's move made gets no default its source lacks, or undefined for an agent never moved.
+ *  The move's binding is the revision's own `sourceSync` (source-sync/types.ts sourceSyncOf: kept across the owner's
+ *  edits), read with the revision the run starts from: no store read. One present that does not read as a binding is
+ *  never taken for no move: its defaults are withheld too, and the run starts without them. */
+function movedWhy(body: DefaultOf["body"]): string | undefined {
+  const binding = (body as { readonly sourceSync?: unknown }).sourceSync;
+  if (binding === undefined) return undefined;
+  return sourceSyncOf(body) ? "its agent was moved from a source that does not have it" : "couldn't confirm this moved agent's source allows it";
+}
+
 /**
  * The default tools of a run of `revision` started in `place` on this server: `env` (with the keys the run carries) and
  * its tool `settings`. Only an agentic revision gets any: a workflow's model nodes never do (the browser is no node's
@@ -69,14 +81,31 @@ export function defaultTools(env: NodeJS.ProcessEnv, given: DefaultOf, place: { 
   const computerKind = (body.computer as { kind?: unknown } | undefined)?.kind;
   const granted: string[] = [];
   const leftOut: LeftOut[] = [];
+  const moved = movedWhy(given.body);
   for (const tool of BY_DEFAULT) {
     if (named.includes(tool) || computerKind === tool) continue;
     // Denied by its definition or this server, whatever the run's start says: the way a default is turned off, as before.
     if (permissionOf(tool, settings, (given.body.toolSettings ?? {}) as ToolSettingsMap, body.approvals === "never" ? "never" : "ask") === "deny") continue;
+    // An agent moved from a source has its source's tools alone: a move never widens what the source could do through a
+    // host default. A move now denies each default its source lacks (source-sync/destination.ts sourcePolicy); one made
+    // before a tool became a default has no deny of it, so it is left out here, and the run's record says why. A tool the
+    // source has is among the tools the move named, so it stands, as a named tool does for any agent.
+    if (moved !== undefined) {
+      leftOut.push({ tool, why: `${tool} is on by default, and this run has none: ${moved}` });
+      continue;
+    }
     // Else denied by the run's own start, the deciding deny: left out, and its record says so (its launch's
     // tools_left_out, the browser's read).
     if (runSettings && Object.hasOwn(runSettings, tool)) {
       leftOut.push({ tool, why: `${tool} is on by default, and this run has none: its start denied it (tool_settings.${tool})` });
+      continue;
+    }
+    // A monid grant the agent names that does this tool's work (MONID_WEB: a search or a page read) is its choice of web:
+    // given this tool too, the run would not be offered that endpoint (runner/monid-run.ts besideBuiltInWeb), so the
+    // default leaves it be, and the run's record says why.
+    const chosen = named.find((grant) => monidWebToolsOf(grant).includes(tool as "web_search" | "web_fetch"));
+    if (chosen !== undefined) {
+      leftOut.push({ tool, why: `${tool} is on by default, and this run has none: its agent grants ${chosen}, which does its work` });
       continue;
     }
     const why = leftOutWhy(env, revision, tool, place, settings, capped);

@@ -13,7 +13,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { bookedCapSpend } from "../dist/runner/metrics.js";
 import { runEntries } from "../dist/store-reads/journal.js";
-import { agent, follow, serve } from "./support.mjs";
+import { NO_WEB, agent, follow, serve } from "./support.mjs";
 import { until } from "./runner-support.mjs";
 
 
@@ -399,7 +399,7 @@ test("QA 7.4: a pi run under a $1 cap, stopped while its clamped request is out,
 test("a capped pi run refused for room with no stop pauses at its cap: its cost stays the known total it spent, and the refused request counts as no request", async (t) => {
   const { api, store } = await serve(t, { faux: new URL("./fixtures/faux-input-priced.mjs", import.meta.url).pathname });
   // A probe: one paid request (asking the person), to learn what one costs.
-  assert.equal((await api("POST", "/agents", agent("probe", { tools: ["ask_person"] }))).status, 201);
+  assert.equal((await api("POST", "/agents", agent("probe", { tools: ["ask_person"], tool_settings: NO_WEB }))).status, 201);
   const probe = (await api("POST", "/agents/probe/runs", { input: { content: "Pick a region." } })).body.run_id;
   await follow(api, probe, ["input_required"]);
   const first = (await view(api, probe)).cost.usd;
@@ -409,7 +409,7 @@ test("a capped pi run refused for room with no stop pauses at its cap: its cost 
   // line is near $1.05; under it the run is told to finish), so the ask goes with no note. The answer is a long message,
   // input priced: its least, its 20,000 bytes read as tokens (about $2), is more than what the cap leaves after the ask,
   // so it cannot be bought.
-  assert.equal((await api("POST", "/agents", agent("plain", { tools: ["ask_person"] }))).status, 201);
+  assert.equal((await api("POST", "/agents", agent("plain", { tools: ["ask_person"], tool_settings: NO_WEB }))).status, 201);
   const runId = (await api("POST", "/agents/plain/runs", { input: { content: "Pick a region." }, max_cost_usd: 1.2 })).body.run_id;
   await follow(api, runId, ["input_required"]);
   assert.equal((await api("POST", `/runs/${runId}/messages`, { content: "eu ".repeat(6_666) })).body.mode, "answer");
