@@ -2,4 +2,4 @@
 packages: @parcha/agentrun-serve
 kind: ci
 ---
-Serve tests wait for runner cleanup before measuring Postgres traffic or reading files, track the grep worker that belongs to the search, and use a controlled clock for the large Composio snapshot.
+Serve tests inspect temporary files before cleanup and stored files after it. They measure Postgres traffic after release, track the search worker and use a controlled clock for the large Composio snapshot.

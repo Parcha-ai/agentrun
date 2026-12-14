@@ -7,6 +7,8 @@ import { createServer } from "node:http";
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
+import { scratchHold } from "../dist/store/scratch-hold.js";
+import { scratchFolder } from "../dist/workspace/paths.js";
 import { stranger } from "./fixtures/stranger.mjs";
 import { agent, follow, serve, serverLog, withEnv } from "./support.mjs";
 
@@ -15,14 +17,16 @@ const USER_ID = "user_fake0000";
 
 /** A gateway that refuses every model request as OpenRouter refuses a model it does not serve. */
 async function refusingGateway(t) {
-  const asked = [];
+  const asked = Promise.withResolvers();
+  const reply = Promise.withResolvers();
   const server = createServer((req, res) => {
     if (stranger(req, res)) return;
     const chunks = [];
     req.on("data", (chunk) => chunks.push(chunk));
-    req.on("end", () => {
+    req.on("end", async () => {
       const model = JSON.parse(Buffer.concat(chunks).toString("utf8") || "null")?.model;
-      asked.push(model);
+      asked.resolve();
+      await reply.promise;
       res.writeHead(400, { "content-type": "application/json" });
       res.end(JSON.stringify({ error: { message: `${model} is not a valid model ID`, code: 400 }, user_id: USER_ID }));
     });
@@ -30,7 +34,7 @@ async function refusingGateway(t) {
   server.on("connection", (socket) => t.after(() => socket.destroy()));
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() => new Promise((resolve) => server.close(resolve)));
-  return { url: `http://127.0.0.1:${server.address().port}/v1`, asked };
+  return { url: `http://127.0.0.1:${server.address().port}/v1`, asked: asked.promise, refuse: reply.resolve };
 }
 
 /** Every byte under `dir`, each file read as text. */
@@ -54,8 +58,15 @@ test("a run whose model the gateway refuses fails in serve's words naming the mo
   assert.equal((await api("POST", "/agents", agent("sol", { model }))).status, 201);
   const started = await api("POST", "/agents/sol/runs", { input: { content: "What is six times seven?" } });
   assert.equal(started.status, 202, JSON.stringify(started.body));
-  const rows = await follow(api, started.body.run_id, ["completed", "failed"]);
-  assert.ok(gw.asked.length > 0, "the gateway was asked");
+  // The gateway request means the harness has opened its scratch. Hold it through the
+  // refusal so the runner cannot sweep it between listing the files and reading them.
+  const runId = started.body.run_id;
+  await gw.asked;
+  const { rows, scratch } = await scratchHold(data, runId)(async () => {
+    gw.refuse();
+    const rows = await follow(api, runId, ["completed", "failed"]);
+    return { rows, scratch: await everyFile(scratchFolder(data, "sol", runId)) };
+  });
 
   const { status, error } = (await api("GET", `/runs/${started.body.run_id}`)).body;
   assert.equal(status, "failed");
@@ -70,7 +81,7 @@ test("a run whose model the gateway refuses fails in serve's words naming the mo
   const event = await ended.promise;
   assert.equal(event.runId, started.body.run_id);
   assert.equal(event.status, "failed");
-  for (const [where, text] of [["the run's error", JSON.stringify(error)], ["its timeline", timeline], ["the store and its files", await everyFile(data)], ["the server's log", log.text()]]) {
+  for (const [where, text] of [["the run's error", JSON.stringify(error)], ["its timeline", timeline], ["the harness scratch", scratch], ["the store and its files", await everyFile(data)], ["the server's log", log.text()]]) {
     assert.ok(!text.includes(USER_ID), `${where} carries no gateway user id`);
     assert.ok(!text.includes("is not a valid model ID"), `${where} carries none of the gateway's words`);
   }
