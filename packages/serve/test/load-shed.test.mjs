@@ -299,12 +299,15 @@ test("the gauge line says the reads in flight and those refused, by why, as numb
 async function heldServer(t, shed, more = {}) {
   let open;
   let gate = new Promise((resolve) => (open = resolve));
+  // Resolves once a read of run-held is in the store, so in flight: its lane is taken.
+  let reach;
+  const reached = new Promise((resolve) => (reach = resolve));
   const held = async (options) => {
     const store = await openStore(options);
     const runs = store.runs;
     const get = runs.get.bind(runs);
     runs.get = async (id, ...rest) => {
-      if (id === "run-held") await gate;
+      if (id === "run-held") reach(), await gate;
       return get(id, ...rest);
     };
     return store;
@@ -314,6 +317,7 @@ async function heldServer(t, shed, more = {}) {
   const server = await serve(t, { runner: false, openStore: held, loopWatch, shed, ...more });
   return {
     server,
+    reached,
     hold: (ms) => ((now += 250 + ms), loopWatch.tick()),
     calm: () => {
       for (let i = 0; i < 40; i++) (now += 250), loopWatch.tick();
@@ -382,9 +386,9 @@ test("a read sent with a server token for no one is refused in the host lane at 
 
 test("a log that throws on the refusal line changes nothing in the answer: the same 503, body and Retry-After", { timeout: 60_000 }, async (t) => {
   const refusedWith = async (log) => {
-    const { as, release } = await heldServer(t, { ...DEFAULT_SHED, callerReads: 1 }, { log });
+    const { as, reached, release } = await heldServer(t, { ...DEFAULT_SHED, callerReads: 1 }, { log });
     const first = as("user:alice")("GET", "/runs/run-held");
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    await reached;
     const refused = await answer(await as("user:alice")("GET", "/runs/run-other"));
     release();
     await first;
