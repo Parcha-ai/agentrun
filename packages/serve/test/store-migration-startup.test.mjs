@@ -141,6 +141,7 @@ const refusals = {
     "CREATE INDEX /* CONCURRENTLY */ i ON runs (epoch)",
     'CREATE INDEX i ON "runs" ((coalesce(summary, \'CONCURRENTLY\')))',
   ],
+  TRANSACTION_CONTROL: ["BEGIN", "END", "ROLLBACK", "ABORT", "COMMIT", "START TRANSACTION", "PREPARE TRANSACTION 'x'"],
   CONCURRENT_INDEX: ["CREATE INDEX CONCURRENTLY i ON runs (epoch)"],
 };
 
@@ -349,7 +350,7 @@ test("after 0044 an unmarked NOT VALID CHECK and foreign key apply, bind every w
   const constraints = `${guarded(check + " NOT VALID")};\n${guarded(fk + " NOT VALID DEFERRABLE INITIALLY IMMEDIATE")}`;
   const before = await snapshot(conn, schema);
   assert.deepEqual(before.floor, { version: 40, runnerFloor: 39 });
-  // Refused before any pending file runs: the marker, and validation in the same transaction.
+  // Refused before any pending file runs: the marker and inline validation.
   for (const [sql, rule] of [[mark + constraints, /0045_constraints\.sql leading comment \[RUNNERS_MARKER\]/],
     [`${constraints};\nALTER TABLE run_attempts VALIDATE CONSTRAINT run_attempts_fault_check`, /0045_constraints\.sql statement 3 \[CONSTRAINT_VALIDATION\]/]]) {
     await assert.rejects(migrate(conn, schema, at, [...files, migration(45, "constraints", sql)]), { name: "MigrationLintError", message: rule });
@@ -375,6 +376,45 @@ test("after 0044 an unmarked NOT VALID CHECK and foreign key apply, bind every w
 test("deeply nested literals in a body are read without exhausting the stack", () => {
   const tags = Array.from({ length: 10_000 }, (_, i) => `$t${i}$`);
   for (const sql of [`SELECT ${tags.join("")}${[...tags].reverse().join("")}`, `DO ${tags.join(" EXECUTE ")}`]) assert.deepEqual(migrationFindings([migration(45, "nested", sql)]), []);
+});
+
+test("a committed file is visible before the next check while the session lock excludes another migrator", pgOnly, async (t) => {
+  const { schema, conn, connect } = await setup(t);
+  const probe = await connect();
+  const first = migration(1, "first", "CREATE TABLE first_file (n int)");
+  const second = migration(2, "second", "CREATE TABLE second_file (n int)", "SELECT 'fix the second file' AS refusal");
+  const lockFree = async () => (await probe.query("SELECT pg_try_advisory_xact_lock(hashtext($1), hashtext('migrate')) AS free", [schema])).rows[0].free;
+  let checked = false;
+  const seen = track(conn, async (sql, params) => {
+    if (sql === second.check) {
+      assert.equal(await lockFree(), false, "a competing migrator cannot enter between files");
+      assert.equal((await probe.query(`SELECT version FROM ${schema}.schema_migrations`)).rows[0].version, 1);
+      await probe.query(`INSERT INTO ${schema}.first_file VALUES (7)`);
+      checked = true;
+    }
+    return conn.query(sql, params);
+  });
+  await assert.rejects(migrate(seen, schema, at, [first, second]), /fix the second file/);
+  assert.ok(checked);
+  assert.equal(await lockFree(), true, "failure releases the session lock");
+  delete second.check;
+  let applied;
+  assert.equal(await migrate(conn, schema, at, [first, second], undefined, undefined, (files) => { applied = files; }), 2);
+  assert.deepEqual(applied, [second]);
+  assert.equal(await lockFree(), true, "success releases the session lock");
+  assert.deepEqual((await probe.query(`SELECT n FROM ${schema}.first_file`)).rows, [{ n: 7 }]);
+});
+
+test("a lost unlock acknowledgement discards the migrating session", pgOnly, async (t) => {
+  const { schema, conn } = await setup(t);
+  const seen = track(conn, async (sql, params) => {
+    const result = await conn.query(sql, params);
+    if (sql.includes("pg_advisory_unlock")) throw new Error("lost reply");
+    return result;
+  });
+  const first = migration(1, "first", "CREATE TABLE first_file (n int)");
+  await assert.rejects(migrate(seen, schema, at, [first]), { name: "SetupTransactionUncertain" });
+  assert.equal((await conn.query(`SELECT version FROM ${schema}.schema_migrations`)).rows[0].version, 1);
 });
 
 test("migration lock refusal leaves no queued writer and the next open applies the pending files once", { ...pgOnly, timeout: 25_000 }, async (t) => {
@@ -404,7 +444,12 @@ test("migration lock refusal leaves no queued writer and the next open applies t
     });
     assert.equal(seen.queries.filter((sql) => sql === "ROLLBACK").length, 2);
     assert.equal((await probe.query("SELECT count(*)::int AS n FROM " + schema + ".runs")).rows[0].n, 23);
-    assert.deepEqual(await snapshot(probe, schema), before);
+    const partial = await snapshot(probe, schema);
+    assert.deepEqual(partial.ledger.slice(0, -1), before.ledger);
+    assert.equal(partial.ledger.at(-1).version, 41);
+    assert.deepEqual(partial.runs, before.runs);
+    assert.equal(seen.queries.filter((sql) => sql === migrations[40].sql).length, 1);
+    assert.equal(partial.catalog.some((row) => row.column_name === "migration_test"), false);
     assert.equal((await conn.query("SHOW lock_timeout")).rows[0].lock_timeout, "13s");
   } finally {
     await holder.query("ROLLBACK");
@@ -430,7 +475,7 @@ test("server lock and attempt overrides reach the migrating session", { ...pgOnl
   }
 });
 
-test("a transient lock refusal releases the migration lock before retry", pgOnly, async (t) => {
+test("a transient lock refusal keeps the session lock across retry", pgOnly, async (t) => {
   const { schema, conn, connect } = await setup(t);
   await restore(conn, schema);
   const holder = await connect();
@@ -444,7 +489,7 @@ test("a transient lock refusal releases the migration lock before retry", pgOnly
     if (sql === candidate.sql) assert.equal((await conn.query("SHOW lock_timeout")).rows[0].lock_timeout, "150ms");
     const result = await conn.query(sql, params);
     if (sql === "ROLLBACK") {
-      assert.equal((await probe.query("SELECT pg_try_advisory_xact_lock(hashtext($1), hashtext('migrate')) AS available", [schema])).rows[0].available, true);
+      assert.equal((await probe.query("SELECT pg_try_advisory_xact_lock(hashtext($1), hashtext('migrate')) AS available", [schema])).rows[0].available, false);
       await holder.query("ROLLBACK");
     }
     return result;
@@ -509,7 +554,7 @@ test("retry waits for acknowledged rollback and never replays an uncertain commi
   const transient = Object.assign(new Error("forced deadlock"), { code: "40P01" });
   const candidate = migration(1, "initial", "CREATE TABLE migration_initial (id integer)");
   const broken = track(conn, async (sql, params) => {
-    if (sql.includes("pg_advisory_xact_lock")) throw transient;
+    if (sql.includes("pg_advisory_lock")) throw transient;
     if (sql === "ROLLBACK") throw new Error("rollback refused");
     return conn.query(sql, params);
   });

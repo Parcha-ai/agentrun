@@ -22,8 +22,10 @@ that no longer mentions the old column and wait until every rollback target has 
 | Add a CHECK or foreign key | Verify older writes, then add it named and `NOT VALID`. | Validate existing rows after commit. | No cleanup needed. |
 | Rewrite data | Ship readers of both formats before writing the new one. | Change writers, backfill in bounded batches and verify completion. | Stop reading the old format after rollback can no longer produce it. |
 
-These are release sequences. The runner currently uses a single transaction, so defer concurrent indexes and
-unique keys on existing tables. If the policy refuses a contract step, leave the old object in place until the
+The runner checks all pending files before applying any. It then commits each file with its own ledger row.
+A file's preflight runs inside that transaction after all previous files have committed. Each prefix of the
+upgrade must be safe to serve, including while a later file is waiting to retry. Leave transaction control
+to the runner. Defer concurrent indexes and unique keys on existing tables. If the policy refuses a contract step, leave the old object in place until the
 step is supported. Never bypass the policy with a procedural block or a `-- runners: breaking` header.
 
 ## Retire one object

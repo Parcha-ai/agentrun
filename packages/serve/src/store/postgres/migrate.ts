@@ -1,7 +1,7 @@
 // The store's Postgres schema, owned by AgentRun: versioned SQL files (migrations/NNNN_name.sql), applied in order by
 // `agentrun-serve migrate` or by the server at its start (AGENTRUN_MIGRATE=auto, the default; off, the server applies
-// nothing and refuses a schema behind its build, naming the pending files and that command), all pending ones in one
-// transaction under an advisory lock (two processes at once apply each file once), each recorded in
+// nothing and refuses a schema behind its build, naming the pending files and that command), one transaction per
+// file under a session advisory lock (two processes at once apply each file once), each recorded in
 // <schema>.schema_migrations with its file's SHA-256. An applied file is never edited: a server or a runner that finds one
 // changed refuses to start, naming it (AppliedMigrationChanged). A server opens a schema ahead of its build (a later
 // release migrated it, and this one is its rollback): it says which versions it does not know, and runs while the runner
@@ -17,7 +17,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import type pg from "pg";
 import { setTimeout as sleep } from "node:timers/promises";
 import { RunnerBelowFloor } from "../store.js";
-import { SCHEMA_NAME, SetupTransactionUncertain } from "./connection.js";
+import { answered, ROLLBACK_ANSWER_MS, SCHEMA_NAME, SetupTransactionUncertain } from "./connection.js";
 import { findings } from "./migration-policy.js";
 import { exhausted, MigrationLimitError, migrationLimits, migrationTransaction, sqlstate, type MigrationLimits } from "./migration-limits.js";
 import { serveFile } from "../../serve-file.js";
@@ -313,78 +313,106 @@ export class StoreAwaitsMigration extends Error {
   }
 }
 
-/** Applies every pending migration to `schema`, in one transaction under the schema's migration lock, at `at` (ms). An
- *  applied file whose text changed since is refused (AppliedMigrationChanged); a schema ahead of this build has nothing
- *  pending, and nothing is written to it. Answers the version it leaves: this build's, or the schema's when it is ahead.
- *  `applied` is told the files this call applied, read under the lock (none when another process applied them first),
- *  before its transaction commits: a commit that fails throws after it. */
+/** Apply one file and its ledger row per transaction. A session lock spans commits and retries, using the same key
+ *  as an earlier release's transaction lock. On failure, the next invocation resumes at the first unrecorded file.
+ *  A schema ahead of this build is left alone. Report only the files this invocation committed. */
 export async function migrate(client: pg.ClientBase, schema: string, at: number, migrations: readonly Migration[] = migrationsIn(), warn?: (message: string) => void, limits = migrationLimits(), applied?: (files: readonly Migration[]) => void): Promise<number> {
   schemaName(schema);
-  let warned = false;
-  const warnOnce = warn ? (words: string): void => {
-    if (warned) return;
-    warned = true;
-    warn(words);
-  } : undefined;
-  for (let attempt = 1; ; attempt++) {
-    try {
-      return await migrateOnce(client, schema, at, migrations, warnOnce, limits, applied);
-    } catch (error) {
-      if (!(error instanceof MigrationLimitError && error.transient)) throw error;
-      if (attempt >= limits.attempts) throw exhausted(error, limits);
-      await sleep(limits.backoff);
-    }
-  }
-}
-
-async function migrateOnce(client: pg.ClientBase, schema: string, at: number, migrations: readonly Migration[], warn: ((message: string) => void) | undefined, limits: MigrationLimits, applied?: (files: readonly Migration[]) => void): Promise<number> {
   const known = migrations.at(-1)!.version;
+  let locked = false;
+  let requested = false;
+  let warned = false;
   let step = "migration lock";
-  return migrationTransaction(client, limits, "statement", () => `${placeOf(schema)}: ${step}`, async () => {
-    await client.query("SELECT pg_advisory_xact_lock(hashtext($1), hashtext('migrate'))", [schema]);
-    step = "migration ledger";
-    const { exists, ledger, top, pending } = await ledgerOf(client, schema, migrations);
-    // Ahead of this build (a later release migrated it; this is its rollback): nothing to apply, and nothing written. The
-    // caller says so, once it knows whether it runs on it.
-    if (top !== null && top > known) {
-      applied?.([]);
-      return top;
-    }
-    const issues = migrationFindings(pending);
-    if (issues.length > 0) {
-      throw new MigrationLintError(`${placeOf(schema)} refuses pending migrations ${issues.join(" ")} No migration was applied.`);
-    }
-    // Postgres checks database CREATE privilege even with IF NOT EXISTS. A schema made ahead of time needs no CREATE.
-    if (!exists) await createSchema(client, schema);
-    await client.query(`SET LOCAL search_path TO ${schema}`);
-    if (!ledger) await client.query("CREATE TABLE schema_migrations (version BIGINT PRIMARY KEY, name TEXT NOT NULL, sha256 TEXT NOT NULL, applied_at BIGINT NOT NULL)");
-    // Only take the ledger's ALTER lock if the column is missing. Runners read their floor from this ledger.
-    const marked = ledger && await hasRunnerMarks(client, schema);
-    if (!marked) await client.query("ALTER TABLE schema_migrations ADD COLUMN runners_breaking BOOLEAN NOT NULL DEFAULT false");
-    if (warn && top !== null && pending.length > 0) {
-      const breaking = pending.filter((migration) => migration.version <= LAST_UNMARKED || (migration.breaking ?? marksBreaking(migration.sql)));
-      if (breaking.length > 0) {
-        const files = breaking.map(fileOf).join(", ");
-        try {
-          warn(`${placeOf(schema)} is at migration ${top} and is applying runner-breaking migrations ${files}: a runner from an earlier release can't use the store after this. To go back, restore a backup taken before this upgrade.`);
-        } catch {
-          // The notice is advisory.
-        }
+  let pending: readonly Migration[] = [];
+  let found = known;
+
+  // Keep setup and the first file together: a failed first file must not leave an empty schema behind.
+  async function apply(index: number) {
+    await migrationTransaction(client, limits, "statement", () => `${placeOf(schema)}: ${step}`, async () => {
+      if (!locked) {
+        requested = true;
+        await client.query("SELECT pg_catalog.pg_advisory_lock(hashtext($1), hashtext('migrate'))", [schema]);
+        locked = true;
       }
-    }
-    for (const migration of pending) {
+      if (index === 0) {
+        step = "migration ledger";
+        const ledger = await ledgerOf(client, schema, migrations);
+        pending = ledger.pending;
+        if (ledger.top !== null && ledger.top > known) {
+          found = ledger.top;
+          return;
+        }
+        const issues = migrationFindings(pending);
+        if (issues.length > 0) throw new MigrationLintError(`${placeOf(schema)} refuses pending migrations ${issues.join(" ")} No migration was applied.`);
+        await prepareLedger(client, schema, ledger);
+        if (!warned && warn && ledger.top !== null) {
+          warned = true;
+          warnBreaking(warn, schema, ledger.top, pending);
+        }
+      } else {
+        await client.query(`SET LOCAL search_path TO ${schema}`);
+      }
+      const migration = pending[index];
+      if (!migration) return;
       if (migration.check !== undefined) {
         step = fileOf(migration).replace(/\.sql$/, ".check.sql");
         const refusals = (await client.query(migration.check)).rows.map((row: { refusal?: unknown }) => String(row.refusal));
-        if (refusals.length > 0) throw new Error(`${placeOf(schema)} cannot take migration ${String(migration.version).padStart(4, "0")}_${migration.name}.sql, so nothing was applied: ${refusals.join("; ")}`);
+        if (refusals.length > 0) throw new Error(`${placeOf(schema)} cannot take migration ${fileOf(migration)}: ${refusals.join("; ")}`);
       }
       step = fileOf(migration);
       await client.query(migration.sql);
       await client.query("INSERT INTO schema_migrations (version, name, sha256, applied_at, runners_breaking) VALUES ($1, $2, $3, $4, $5)", [migration.version, migration.name, migration.sha256, at, migration.breaking ?? marksBreaking(migration.sql)]);
-    }
+    });
+  }
+
+  try {
+    let index = 0;
+    do {
+      for (let attempt = 1; ; attempt++) {
+        try {
+          await apply(index);
+          break;
+        } catch (error) {
+          if (!(error instanceof MigrationLimitError && error.transient)) throw error;
+          if (attempt >= limits.attempts) throw exhausted(error, limits);
+          await sleep(limits.backoff);
+        }
+      }
+    } while (++index < pending.length);
     applied?.(pending);
-    return known;
-  });
+    return found;
+  } finally {
+    // Even a lost lock reply may have acquired the lock. Never put a session with uncertain ownership back
+    // in the pool (PgConnection.withClient destroys a client on SetupTransactionUncertain).
+    if (requested) {
+      try {
+        const reply = await answered(client.query("SELECT pg_catalog.pg_advisory_unlock(hashtext($1), hashtext('migrate')) AS unlocked", [schema]), ROLLBACK_ANSWER_MS, "migration unlock");
+        if (locked && !reply.rows[0]?.unlocked) throw new Error("migration lock was not held");
+      } catch (error) {
+        throw new SetupTransactionUncertain(`${placeOf(schema)}: migration unlock not confirmed. Reopen to read the ledger.`, { cause: error });
+      }
+    }
+  }
+}
+
+async function prepareLedger(client: pg.ClientBase, schema: string, { exists, ledger }: Ledger) {
+  // Postgres checks database CREATE privilege even with IF NOT EXISTS. A schema made ahead of time needs no CREATE.
+  if (!exists) await createSchema(client, schema);
+  await client.query(`SET LOCAL search_path TO ${schema}`);
+  if (!ledger) await client.query("CREATE TABLE schema_migrations (version BIGINT PRIMARY KEY, name TEXT NOT NULL, sha256 TEXT NOT NULL, applied_at BIGINT NOT NULL)");
+  // Only take the ledger's ALTER lock if the column is missing. Runners read their floor from this ledger.
+  if (!ledger || !await hasRunnerMarks(client, schema)) await client.query("ALTER TABLE schema_migrations ADD COLUMN runners_breaking BOOLEAN NOT NULL DEFAULT false");
+}
+
+function warnBreaking(warn: (message: string) => void, schema: string, top: number, pending: readonly Migration[]) {
+  const breaking = pending.filter((migration) => migration.version <= LAST_UNMARKED || (migration.breaking ?? marksBreaking(migration.sql)));
+  if (!breaking.length) return;
+  const files = breaking.map(fileOf).join(", ");
+  try {
+    warn(`${placeOf(schema)} is at migration ${top} and is applying runner-breaking migrations ${files}: a runner from an earlier release can't use the store after this. To go back, restore a backup taken before this upgrade.`);
+  } catch {
+    // The notice is advisory.
+  }
 }
 
 /** The constraints a migration adds NOT VALID for the server to validate once its transaction has committed

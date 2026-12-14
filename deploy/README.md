@@ -372,10 +372,10 @@ What each takes, from its environment alone:
 | `AGENTRUN_STORE_POOL_SIZE` | optional | optional | The most connections this process's Postgres store holds at once (default `10`): a whole number from 1 to 1000; any other value stops the process at start, in words. Each process holds its own pool, plus one connection for renewing claims, and the server two more, for its owner lock and for its readiness check (`GET /v2/health`), so a server with a runner beside it holds up to twice the size plus four. A runner process of its own (`agentrun-serve runner`) holds up to three more for its renew keeper (`AGENTRUN_RENEW_KEEPER`): up to the size plus four in all. Keep the sum over every server and runner below the database's `max_connections`. With the SQLite store the size has no effect, but a value that is no size still stops the start. |
 | `AGENTRUN_MIGRATE` | `auto` | — | Whether the server applies the Postgres store's pending migrations at its start. `auto` (unset or empty too): it does, as before. `off`: it applies none and writes nothing to `schema_migrations`; on a store behind its build, or an empty database, it refuses to start, naming the pending files and `agentrun-serve migrate`, which applies them as a deploy step of its own (see "Upgrading on Postgres"). Any other value stops the start, in words. The SQLite store refuses `off` at the server's start: it has no migrate step, and its server upgrades the file at its start after a snapshot of it. |
 | `AGENTRUN_STORE_MIGRATION_LOCK_MS` | 5000 | — | Milliseconds to wait for each Postgres migration or validation lock. |
-| `AGENTRUN_STORE_MIGRATION_STATEMENT_MS` | 30000 | — | Milliseconds per SQL statement in the Postgres migration transaction. |
+| `AGENTRUN_STORE_MIGRATION_STATEMENT_MS` | 30000 | — | Milliseconds per SQL statement in each Postgres migration transaction. |
 | `AGENTRUN_STORE_MIGRATION_VALIDATION_MS` | 30000 | — | Milliseconds per statement when finding or validating Postgres checks after the migration commits. |
-| `AGENTRUN_STORE_MIGRATION_ATTEMPTS` | 2 | — | Total migration attempts. A transient lock, deadlock or serialization failure can retry after rollback is confirmed. |
-| `AGENTRUN_STORE_MIGRATION_BACKOFF_MS` | 250 | — | Milliseconds to wait between migration attempts, after releasing the transaction's locks. |
+| `AGENTRUN_STORE_MIGRATION_ATTEMPTS` | 2 | — | Attempts per file. A transient lock, deadlock or serialization failure can retry after rollback is confirmed. |
+| `AGENTRUN_STORE_MIGRATION_BACKOFF_MS` | 250 | — | Milliseconds to wait between migration attempts, after rollback, with the session migration lock still held. |
 | `AGENTRUN_LIVE_STALL_MS` | optional | | How long the server's event loop may be held, in ms, before `GET /v2/live` answers `503` (default `2000`); a value that is not a number of 1 or more reads as the default. |
 | `AGENTRUN_MAX_RUNS` | optional | optional | The most runs at once: the server's `--max-runs` and a runner's `--loops` when not given. Unset, as many pi runs as the host's memory holds. |
 | `AGENTRUN_RUN_USER` | optional | optional | Unset, each run runs as a user of its own (slot `s`: uid `1001 + s`) where the image's helper can switch, and the runner refuses to claim, in words, where the platform stripped its file capabilities or set `no-new-privileges`. `same`: every run as the runner's own user, each still a process of its own, said on the runner's log. The Render and Railway templates set `same`, since neither platform has been shown to keep the helper's file capabilities. |
@@ -495,7 +495,7 @@ runners. To review and apply migrations as a step of their own, before the new s
 
 ```sh
 agentrun-serve migrate --plan   # read only, with pending SQL in order if the plan passes
-agentrun-serve migrate          # applies them: one transaction under the migration lock, then validates new checks
+agentrun-serve migrate          # commits each file under one session lock, then validates new checks
 ```
 
 For automation, add `--json` to either command. Read one JSON object from stdout, require `formatVersion: 1` and
@@ -551,7 +551,14 @@ Before applying any pending SQL, startup checks the whole pending set against th
 [migration rules](../CONTRIBUTING.md#changing-the-stores-postgres-schema). A refusal names the file,
 statement number, rule and remedy. Use a corrected build and leave applied files unchanged.
 The marked batch limit bounds how many rows one statement can update. The time a full backfill holds
-locks depends on how it runs. All pending files share a transaction, and its locks last until it ends.
+locks depends on how it runs. Each file, its preflight and its ledger entry share one transaction. Committing
+releases that file's table locks. A session advisory lock prevents competing migrators from interleaving, including
+during a retry. It uses the same key as earlier releases.
+
+If a later check or file fails, earlier files stay committed. Run `agentrun-serve migrate --plan` again to find the
+first pending file. Fix the cause and rerun `agentrun-serve migrate` to resume and complete any outstanding
+validation. After an uncertain commit, reopen the store and inspect the ledger before retrying. Keep the previous
+release stopped while any migration through 0044 remains pending.
 
 On SIGTERM a runner claims nothing more and lets each busy run finish its turn for up to `--drain-timeout` (default 6 s),
 so a model request in flight is not cut and sent again; then it stops the loops left where they can resume and hands

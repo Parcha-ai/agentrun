@@ -9,6 +9,7 @@ import { migrate } from "../dist/store/postgres/migrate.js";
 /** A client whose schema holds `applied` (schema_migrations rows): every read migrate makes before it applies anything. */
 const clientOf = (applied) => ({
   query: async (sql) => {
+    if (sql.includes("pg_advisory_unlock")) return { rows: [{ unlocked: true }] };
     if (sql.includes("pg_catalog.to_regclass")) return { rows: [{ exists: true, ledger: true }] };
     if (sql.startsWith("SELECT version, name, sha256 FROM ")) return { rowCount: applied.length, rows: applied };
     return { command: sql, rowCount: 0, rows: [] };

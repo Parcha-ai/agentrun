@@ -209,7 +209,7 @@ once read, 1 when the store could not be read, 2 for bad arguments. --build read
 this build knows. A running server says the same in GET /v2/capabilities (store_schema).
 
 \`agentrun-serve migrate\` applies the Postgres store's pending migrations (AGENTRUN_STORE_URL, in AGENTRUN_STORE_SCHEMA) as
-a deploy step of its own, before the server of this build starts: in one transaction under the migration lock, each
+a deploy step of its own, before the server of this build starts: one transaction per file under a session lock, each
 applied file's text checked against this build's and each pending file's check run first, then it validates the checks a
 migration added NOT VALID. A server started with AGENTRUN_MIGRATE=off applies none itself, and refuses a store behind its
 build, naming the pending files. --plan runs the checks in one read-only snapshot. It lists pending files and, when
