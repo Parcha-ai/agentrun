@@ -8,8 +8,9 @@
  *  check-before-acting.test.mjs calls it directly, so the rule a reviewer reads is the rule that runs.
  *
  *  It returns `next`:
- *  - `post`: every figure adds up, appears in the invoice, and the invoice is within policy.
- *  - `reread`: the reading does not add up or names a figure the invoice does not print. A second reading
+ *  - `post`: every figure adds up, every value is printed on the invoice (each item's quantity, unit price and
+ *    amount on its own row), and the invoice is within policy.
+ *  - `reread`: the reading does not add up or reports a value the invoice does not print. A second reading
  *    can fix that, so it gets one.
  *  - `review`: a second reading would not help (already read twice, a duplicate, another currency, over the
  *    approval limit). A person decides; nothing is posted.
@@ -24,21 +25,42 @@ export const checkInvoice = (s) => {
     const fraction = (cents % 100).toString().padStart(2, '0');
     return { plain: `${units}.${fraction}`, grouped: `${units.replace(/\B(?=(\d{3})+(?!\d))/g, ',')}.${fraction}` };
   };
-  // Grounding: a figure the reading reports must be printed in the invoice. This is what stops a second
-  // reading from "fixing" the totals by inventing numbers that happen to agree.
-  // A figure counts only as a whole number on the page: 4.75 is not found inside 64.75.
-  const appears = (figure) => new RegExp(`(^|[^0-9.,])${figure.replace(/\./g, '\\.')}(?![0-9])`).test(s.invoice_text);
-  const printed = (cents) => appears(money(cents).grouped) || appears(money(cents).plain);
+  // Grounding: every value the reading reports must be printed on the invoice. This is what stops a second reading
+  // from "fixing" the totals by inventing numbers that happen to agree. A value counts only as a whole token: 4.75
+  // is not found inside 64.75, and 2,825.82 is not found in -2,825.82. Brackets and colons around a token are
+  // ignored, so (USD) holds USD.
+  const tokensOf = (text) => text.split(/\s+/).map(token => token.replace(/^[([:;]+|[)\]:;,]+$/g, '')).filter(Boolean);
+  const pageTokens = tokensOf(s.invoice_text);
+  const has = (tokens, cents) => tokens.includes(money(cents).grouped) || tokens.includes(money(cents).plain);
+  // An item's quantity, unit price and amount must all be on its own row, the first that names its description.
+  const rowOf = (description) => s.invoice_text.split('\n').find(row => row.toLowerCase().includes(description.toLowerCase()));
 
   // Problems a second reading can fix.
   const problems = [];
+  // Past 2^53 JavaScript can't add cents exactly, so a check on such figures proves nothing.
+  const figures = [
+    ...invoice.lines.flatMap(line => [line.quantity, line.unit_price_cents, line.amount_cents, line.quantity * line.unit_price_cents]),
+    invoice.subtotal_cents, invoice.tax_cents, invoice.total_cents,
+    invoice.lines.reduce((sum, line) => sum + line.amount_cents, 0), invoice.subtotal_cents + invoice.tax_cents,
+  ];
+  if (!figures.every(Number.isSafeInteger)) problems.push('A figure is too large to check exactly.');
+  if (!pageTokens.includes(invoice.invoice_number)) problems.push(`The invoice number ${invoice.invoice_number} is not printed on the invoice.`);
+  if (!pageTokens.includes(invoice.currency)) problems.push(`The currency ${invoice.currency} is not printed on the invoice.`);
   let lineSum = 0;
   invoice.lines.forEach((line, i) => {
+    const name = `Line ${i + 1} (${line.description})`;
     const expected = line.quantity * line.unit_price_cents;
     if (expected !== line.amount_cents) {
-      problems.push(`Line ${i + 1} (${line.description}): ${line.quantity} × ${money(line.unit_price_cents).plain} is ${money(expected).plain}, but the reading says ${money(line.amount_cents).plain}.`);
+      problems.push(`${name}: ${line.quantity} × ${money(line.unit_price_cents).plain} is ${money(expected).plain}, but the reading says ${money(line.amount_cents).plain}.`);
     }
-    if (!printed(line.amount_cents)) problems.push(`Line ${i + 1} (${line.description}): the amount ${money(line.amount_cents).plain} is not printed on the invoice.`);
+    const row = rowOf(line.description);
+    if (row === undefined) problems.push(`${name}: no row on the invoice names this item.`);
+    else {
+      const rowTokens = tokensOf(row);
+      if (!rowTokens.includes(String(line.quantity))) problems.push(`${name}: the quantity ${line.quantity} is not on its row.`);
+      if (!has(rowTokens, line.unit_price_cents)) problems.push(`${name}: the unit price ${money(line.unit_price_cents).plain} is not on its row.`);
+      if (!has(rowTokens, line.amount_cents)) problems.push(`${name}: the amount ${money(line.amount_cents).plain} is not on its row.`);
+    }
     lineSum += line.amount_cents;
   });
   if (lineSum !== invoice.subtotal_cents) {
@@ -47,11 +69,12 @@ export const checkInvoice = (s) => {
   if (invoice.subtotal_cents + invoice.tax_cents !== invoice.total_cents) {
     problems.push(`Subtotal ${money(invoice.subtotal_cents).plain} plus tax ${money(invoice.tax_cents).plain} is ${money(invoice.subtotal_cents + invoice.tax_cents).plain}, but the reading says the total is ${money(invoice.total_cents).plain}.`);
   }
-  for (const [name, cents] of [['subtotal', invoice.subtotal_cents], ['tax', invoice.tax_cents], ['total', invoice.total_cents]]) {
-    if (!printed(cents)) problems.push(`The ${name} ${money(cents).plain} is not printed on the invoice.`);
+  for (const [label, cents] of [['subtotal', invoice.subtotal_cents], ['tax', invoice.tax_cents], ['total', invoice.total_cents]]) {
+    if (!has(pageTokens, cents)) problems.push(`The ${label} ${money(cents).plain} is not printed on the invoice.`);
   }
 
-  // Reasons a person decides. Judged only on a reading that adds up: a misread total says nothing about the limit.
+  // Reasons a person decides. Judged only on a reading that adds up and is printed on the page: a misread total says
+  // nothing about the limit, and a misread invoice number nothing about duplicates.
   const blockers = [];
   if (problems.length === 0) {
     if (invoice.currency !== policy.currency) blockers.push(`The invoice is in ${invoice.currency}; this ledger takes ${policy.currency}.`);
@@ -123,8 +146,9 @@ export const workflow = {
         summary: 'Not posted. {check.summary}',
       },
       {
-        // The one side effect, reached only by a reading that passed. The host sends the run's idempotency key
-        // with it, so a retry after a 5xx cannot post the invoice twice.
+        // The one side effect, reached only by a reading that passed. Every attempt of this call gets the same
+        // idempotencyKey (a hash of the step and its input), so a host that passes it to the ledger can refuse
+        // a second posting after a retry.
         node: 'call', label: 'post-to-ledger', via: 'tool', tool: 'ledger.post_invoice',
         args: { invoice: '{invoice}' }, out: 'Posting', as: 'posting',
         deadline_s: 15, retry: { attempts: 3, backoff_s: 1, on: ['timeout', 'http_5xx', 'http_429', 'connection'] },

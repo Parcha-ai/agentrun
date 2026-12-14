@@ -33,6 +33,7 @@ test('the second reading is told exactly what failed', async () => {
   const reread = calls.find(call => call.tier === 'strong');
   assert.deepEqual(reread.input.problems, [
     'Line 1 (Ergonomic chair): 1 × 312.50 is 312.50, but the reading says 1250.00.',
+    'Line 1 (Ergonomic chair): the quantity 1 is not on its row.',
   ]);
 });
 
@@ -42,6 +43,23 @@ test('a second reading that makes the totals agree with invented figures is not 
   assert.equal(result.status, 'escalated');
   assert.match(result.escalation.summary, /subtotal 2228\.00 is not printed/);
   assert.match(result.escalation.summary, /total 2437\.32 is not printed/);
+});
+
+test('a second reading that invents a quantity and unit price to match the amount is not posted', async () => {
+  const { deps } = createScriptedAdapters('invented-line');
+  const result = await runWorkflow(workflow, scenarios['invented-line'].input, deps);
+  assert.equal(result.status, 'escalated');
+  assert.match(result.escalation.summary, /the quantity 5 is not on its row/);
+  assert.match(result.escalation.summary, /the unit price 250\.00 is not on its row/);
+});
+
+test('a misread invoice number cannot get a duplicate past the policy', async () => {
+  const { deps, calls } = createScriptedAdapters('duplicate-misread-number');
+  const result = await runWorkflow(workflow, scenarios['duplicate-misread-number'].input, deps);
+  const reread = calls.find(call => call.tier === 'strong');
+  assert.deepEqual(reread.input.problems, ['The invoice number INV-20432 is not printed on the invoice.']);
+  assert.equal(result.status, 'escalated');
+  assert.equal(result.escalation.summary, 'Not posted. Invoice INV-20431 is already posted.');
 });
 
 test('a ledger 503 is retried with the same idempotency key and posts once', async () => {
@@ -75,7 +93,29 @@ test('check: a faithful reading posts', () => {
 test('check: a figure found only inside another number does not count as printed', () => {
   // 4.75 appears on the page only as part of 64.75.
   const reading = { ...faithful, lines: [...faithful.lines.slice(0, 2), { ...faithful.lines[2], quantity: 1, unit_price_cents: 475, amount_cents: 475 }] };
-  assert.ok(check(reading).problems.includes('Line 3 (Monitor arm): the amount 4.75 is not printed on the invoice.'));
+  assert.ok(check(reading).problems.includes('Line 3 (Monitor arm): the amount 4.75 is not on its row.'));
+});
+
+test('check: quantity and unit price must be on the item\'s own row, not just multiply to its amount', () => {
+  // 2 × 625.00 is 1,250.00, and 2 is printed on the page, but on the desk frame's row.
+  const reading = { ...faithful, lines: [{ ...faithful.lines[0], quantity: 2, unit_price_cents: 62500 }, ...faithful.lines.slice(1)] };
+  assert.deepEqual(check(reading).problems, [
+    'Line 1 (Ergonomic chair): the quantity 2 is not on its row.',
+    'Line 1 (Ergonomic chair): the unit price 625.00 is not on its row.',
+  ]);
+  const unnamed = { ...faithful, lines: [{ ...faithful.lines[0], description: 'Office chair' }, ...faithful.lines.slice(1)] };
+  assert.deepEqual(check(unnamed).problems, ['Line 1 (Office chair): no row on the invoice names this item.']);
+});
+
+test('check: a negative figure on the page does not ground a positive reading', () => {
+  const creditNote = invoiceText.replace('2,825.82', '-2,825.82');
+  assert.deepEqual(check(faithful, { invoice_text: creditNote }).problems, ['The total 2825.82 is not printed on the invoice.']);
+});
+
+test('check: figures too large to add exactly are not trusted', () => {
+  const huge = 2 ** 53;
+  const reading = { ...faithful, total_cents: huge };
+  assert.ok(check(reading).problems.includes('A figure is too large to check exactly.'));
 });
 
 test('check: a reading that does not add up gets one reread, then review', () => {
@@ -92,8 +132,14 @@ test('check: policy is judged only on a reading that adds up', () => {
   assert.equal(check(short, overLimit).next, 'reread');
 });
 
+test('check: the invoice number and currency must be printed on the invoice', () => {
+  assert.deepEqual(check({ ...faithful, invoice_number: 'INV-20432' }).problems, ['The invoice number INV-20432 is not printed on the invoice.']);
+  assert.deepEqual(check({ ...faithful, currency: 'EUR' }).problems, ['The currency EUR is not printed on the invoice.']);
+});
+
 test('check: another currency and a duplicate number are each a reason to review', () => {
-  assert.deepEqual(check({ ...faithful, currency: 'EUR' }).blockers, ['The invoice is in EUR; this ledger takes USD.']);
+  const inEuros = invoiceText.replace('(USD)', '(EUR)');
+  assert.deepEqual(check({ ...faithful, currency: 'EUR' }, { invoice_text: inEuros }).blockers, ['The invoice is in EUR; this ledger takes USD.']);
   const seen = { policy: { ...input.policy, posted_invoice_numbers: ['INV-20431'] } };
   assert.deepEqual(check(faithful, seen).blockers, ['Invoice INV-20431 is already posted.']);
 });

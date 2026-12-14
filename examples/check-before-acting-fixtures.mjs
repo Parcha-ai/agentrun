@@ -32,6 +32,11 @@ const misread = { ...faithful, lines: [line('Ergonomic chair', 1, 31250, 125000)
 const droppedRow = { ...faithful, lines: faithful.lines.slice(0, 2) };
 // A second reader "fixes" the dropped row by changing the subtotal and total to agree. Neither figure is on the page.
 const madeToAgree = { ...droppedRow, subtotal_cents: 222800, total_cents: 243732 };
+// A second reader "fixes" the misread chair with a quantity and unit price that multiply to the printed amount.
+// 5 × 250.00 is 1,250.00, but neither 5 nor 250.00 is on the chair's row.
+const inventedLine = { ...faithful, lines: [line('Ergonomic chair', 5, 25000, 125000), ...faithful.lines.slice(1)] };
+// A quick reader takes the invoice number as INV-20432, which is not on the page and not yet posted.
+const wrongNumber = { ...faithful, invoice_number: 'INV-20432' };
 
 const policy = (changes = {}) => ({ currency: 'USD', approval_limit_cents: 500000, posted_invoice_numbers: ['INV-20398'], ...changes });
 
@@ -60,6 +65,18 @@ export const scenarios = {
     input: { invoice_text: invoiceText, policy: policy({ posted_invoice_numbers: ['INV-20398', 'INV-20431'] }) },
     readings: { fast: faithful },
     expect: { status: 'escalated', reads: ['fast'], posted: false },
+  },
+  'invented-line': {
+    input: { invoice_text: invoiceText, policy: policy() },
+    readings: { fast: misread, strong: inventedLine },
+    expect: { status: 'escalated', reads: ['fast', 'strong'], posted: false },
+  },
+  // A misread invoice number must not slip a duplicate past the policy: the check sends it back for a reread, and
+  // the reread's correct number is then caught as already posted.
+  'duplicate-misread-number': {
+    input: { invoice_text: invoiceText, policy: policy({ posted_invoice_numbers: ['INV-20398', 'INV-20431'] }) },
+    readings: { fast: wrongNumber, strong: faithful },
+    expect: { status: 'escalated', reads: ['fast', 'strong'], posted: false },
   },
 };
 
