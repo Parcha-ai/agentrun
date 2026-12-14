@@ -312,7 +312,8 @@ import { settingOptions } from "./computer-keys.js";
 import { agentDiskOf, agentsOnDisk, ARCHIL_DISK_ID, archilProviderSettings, archilSettingsFromEnv, forgetRunDisk, inArchilMode, loadArchilSettings, NO_SHELL_WORDS, noExecRegionOf, runDiskKept } from "./archil-settings.js";
 import { forgetLearningWork } from "./learning-work.js";
 import { computerOfPlace, type ComputerKind, type ComputerSetting, type PlaceView, settingOfDefinition } from "./computer-setting.js";
-import { computerCapabilities, type ComputerRoutes, createComputerRoutes, folderModeOf, hostCommandRefusals, settingsComputerRoute } from "./computers.js";
+import { computerCapabilities, type ComputerRoutes, createComputerRoutes, folderModeOf, hostCommandRefusals } from "./computers.js";
+import { computerHttpRoutes } from "./routes/computers.js";
 import { runningComputers } from "./computers-running.js";
 import { type FauxComputers, fauxComputers } from "./faux-computers.js";
 import { writesHeld } from "./workspace.js";
@@ -4510,6 +4511,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const { listRuns, listAllRuns } = runListRoutes({
     store, ctx, lister, viewDepsFor, serverSecrets, scopeOf, needAgent, linkOrigin, send,
   });
+  const computerHttp = computerHttpRoutes({
+    attach, bodyOf, clientOf, authFailed, send, computersOf, boxesAgain, linkOrigin,
+    running: (origin) => runningComputers(store, (runId) => runRead(runId, origin), scopeOf()),
+  });
   const validateWorkflow = workflowValidation({
     bodyOf, send, getEnv: () => env, getSettings: () => settings.get(),
     blockersOf: (env, shape, settings) => blockersOf(env, shape, settings, { offers, mcp: mcpTools }),
@@ -4923,20 +4928,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     }
     // A paired computer's driver trading its pairing code for its token: the code is its credential (computer-attach.ts),
     // limited by source address before anything in the body is checked.
-    if (found.name === "pairComputer") return send(res, 201, await attach.pair(await bodyOf(req), clientOf(req)), { "cache-control": "no-store" });
+    if (found.name === "pairComputer") return await computerHttp.pairComputer(req, res);
     // A hosted machine fetching this server's computerd build: the token its create minted is its credential, never the
     // owner's (computer-attach.ts daemon).
-    if (found.name === "getComputerDaemon") {
-      const file = await attach.daemon(req.headers.authorization, url.searchParams.get("arch")).catch((error: unknown) => {
-        if (error instanceof ApiError && error.status === 401) authFailed(`/v2${path}`, "machine_token");
-        throw error;
-      });
-      const bytes = await readFile(file).catch(() => {
-        throw new ApiError("unavailable", `this server has no computerd build at ${file}: run pnpm --filter @parcha/agentrun-computer run build:daemon where it runs`);
-      });
-      res.writeHead(200, { "content-type": "application/octet-stream", "content-length": String(bytes.length), "cache-control": "no-store", "x-content-type-options": "nosniff" });
-      return void res.end(req.method === "HEAD" ? undefined : bytes);
-    }
+    if (found.name === "getComputerDaemon") return await computerHttp.getComputerDaemon(req, res, url, path);
     if (found.name === "mcpOAuthCallback") return await mcpWrites.mcpOAuthCallback(req, res, url);
     if (found.name === "mcpOAuthClient") return mcpWrites.mcpOAuthClient(res);
     if (found.name === "gitHubCallback") return await githubRoutes.gitHubCallback(req, res, url);
@@ -5540,28 +5535,19 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         return send(res, answer.status, answer.body, { "cache-control": "no-store", ...answer.headers });
       }
       case "createPairing":
-        return send(res, 201, await attach.createPairing(), { "cache-control": "no-store" });
+        return await computerHttp.createPairing(res);
       case "attachComputer":
-        throw new ApiError("bad_request", `${ATTACH_PATH} is the attach WebSocket: a paired computer's driver dials it with Upgrade: websocket and its own token`);
+        return computerHttp.attachComputer();
       case "deleteComputer":
-        await attach.remove(id);
-        return void res.writeHead(204, { "cache-control": "no-store" }).end();
+        return await computerHttp.deleteComputer(res, id);
       case "listRunningComputers": {
-        const origin = linkOrigin(req);
-        return send(res, 200, await runningComputers(store, (runId) => runRead(runId, origin), scopeOf()), { "cache-control": "no-store" });
+        return await computerHttp.listRunningComputers(req, res);
       }
       case "listComputers":
       case "saveComputerKeys":
       case "testComputer":
       case "listComputerChoices": {
-        // Settings → Computers (computers.ts): the rules are the handler's; this sends its answer.
-        const provider = found.name === "listComputers" ? undefined : id;
-        const body = found.name === "saveComputerKeys" ? await bodyOf(req) : undefined;
-        const controller = new AbortController();
-        req.once("close", () => controller.abort());
-        // A key save or removal reads the vendors' boxes again before it answers (boxesAgain), even one that failed part way.
-        const answer = await settingsComputerRoute(computersOf(), found.name, { ...(provider !== undefined ? { provider } : {}), ...(body !== undefined ? { body } : {}), signal: controller.signal, scoped: workspaceNow() !== undefined }).finally(() => (found.name === "saveComputerKeys" ? boxesAgain() : undefined));
-        return send(res, 200, answer, { "cache-control": "no-store" });
+        return await computerHttp.settings(req, res, found.name, id);
       }
       case "getWorkspaceArchil":
       case "putWorkspaceArchil":
