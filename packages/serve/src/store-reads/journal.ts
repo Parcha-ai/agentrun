@@ -12,7 +12,7 @@ import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { wireName } from "../catalog.js";
 import { TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { Hearing } from "../heard.js";
-import { heldNumber, redacted, redactedAnswer, withheldWhole } from "../key-refusal.js";
+import { heldNumber, redacted, redactedAnswer, redactionWindow, withheldWhole } from "../key-refusal.js";
 import { LEARNED_NODES_MAX, learnedCallEntries } from "../learned-nodes.js";
 import { type ComputerCallRecord, computerCallsOf, shownName } from "../computer-calls.js";
 import { labelled, type Reflect, reflects } from "../reflect-range.js";
@@ -546,7 +546,7 @@ export function forgetServedAnswers(store: Store, runId: string): string[] {
  *  held value, in the order the reader was handed them (redacted takes them in that order, so a set read in another
  *  order is cut again, never served a cut made of another order), and its census mode (its censusDigest, "none", or
  *  "unreadable"), so a value saved or a census written since is a new set and every text is cut again (the values'
- *  JSON escapes a lone surrogate as written, so values that differ only in one are two sets). By each text's digest, of
+ *  JSON escapes a lone surrogate as written, so values that differ only in one are two sets). By the digest of the part each cut reads, of
  *  its UTF-16 units as written (as UTF-8 every lone surrogate is the one replacement character, and two texts that
  *  differ only in one would share a slot), what the row's redactor made of it (key-refusal.ts
  *  redacted) or whether it is withheld whole (withheldWhole). A reader that follows a run (a console's live Timeline,
@@ -667,8 +667,11 @@ export function rowCutsOnce(store: Store, runId: string, cut: RowCut, since: num
     }
     return made;
   };
+  // One extra unit distinguishes a complete text from a longer one that redacted clips at the same window.
+  // Only the preview has this bound. A held value anywhere in the text can change holds.
+  const preview = redactionWindow(values) + 1;
   const cutters = {
-    redact: (text: string) => once("redact", text, () => redacted(text, values)),
+    redact: (text: string) => once("redact", text.slice(0, preview), () => redacted(text, values)),
     holds: (text: string) => once("holds", text, () => withheldWhole(text, values)),
     held: (value: number | bigint) => heldNumber(value, values),
   };
