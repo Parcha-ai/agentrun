@@ -37,7 +37,7 @@ async function repo(fn) {
     // No background maintenance: a commit's detached `git maintenance run --auto` can write in .git while the rm below
     // empties it (ENOTEMPTY). maxRetries covers any other late writer.
     const git = (...args) => exec('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'gc.auto=0', '-c', 'maintenance.auto=false', ...args], { cwd: root });
-    await git('init', '-q'); await git('add', '-A'); await git('commit', '-q', '-m', 'base');
+    await git('init', '-q', '-b', 'main'); await git('add', '-A'); await git('commit', '-q', '-m', 'base');
     await fn(root, git);
   } finally { await rm(root, { recursive: true, force: true, maxRetries: 5 }); }
 }
@@ -997,6 +997,37 @@ const checkAt = async (root, base) => {
   await copyScript(root);
   return spawnSync(process.execPath, [join(root, 'scripts/changes.mjs'), '--check', ...(base ? ['--base', base] : [])], { cwd: root, encoding: 'utf8' });
 };
+
+test('--check excludes migration notes in fragments shipped on or off main', () => repo(async (root, git) => {
+  const dir = join(root, 'packages/serve/src/store/postgres/migrations');
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(root, 'packages/serve/package.json'), JSON.stringify({ name: '@parcha/agentrun-serve' }));
+  const note = join(root, 'changes/store.md');
+  const serve = body => fragment('@parcha/agentrun-serve', 'feature', body);
+  await writeFile(note, serve('Previously shipped.'));
+  await commitAll(git, 'changes on main at the cut');
+  const base = (await git('rev-parse', 'HEAD')).stdout.trim();
+  await git('checkout', '-q', '-b', 'cut');
+  await git('rm', '-q', 'changes/store.md');
+  await commitAll(git, 'release off main consumes the fragment');
+  await git('tag', 'v0.1.0-beta.13');
+  await git('checkout', '-q', '-');
+  await writeFile(join(dir, '0046_extra.sql'), 'SELECT 1;');
+  const step = serve('Migration `0046_extra.sql` (expand).');
+  await writeFile(note, step);
+  await commitAll(git, 'reuse the shipped filename');
+  const result = await checkAt(root, base);
+  assert.equal(result.status, 1, result.stdout);
+  assert.match(result.stderr, /0046_extra\.sql/);
+  await writeFile(join(root, 'changes/new-step.md'), step);
+  await git('add', 'changes/new-step.md');
+  const fresh = await checkAt(root, base);
+  assert.equal(fresh.status, 0, fresh.stderr);
+  // A tag on main can also carry a late fragment whose original text already shipped.
+  await git('tag', 'v0.1.0-beta.14', base);
+  const onMain = await checkAt(root, base);
+  assert.equal(onMain.status, 0, onMain.stderr);
+}));
 
 test('--check requires a step in the serve changelog for each new Postgres migration', () => repo(async (root, git) => {
   const dir = join(root, 'packages/serve/src/store/postgres/migrations');
