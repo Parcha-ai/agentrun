@@ -1,5 +1,6 @@
 // Three host tools over the run's own tools, on every harness: tools_search finds the run's tools by what they do,
-// tools_call calls one by name, and codemode runs a script that calls them (not on a Codex model its own code mode runs).
+// tools_call calls one by name, and codemode runs a script that calls them (in Python alone beside a harness's own code
+// mode, which runs the model's JavaScript: Codex's exec on a code-mode model).
 //
 // None of them is a door around the gate. Each call they make is a call of its own nested in theirs (NestedCalls, which
 // each harness gives a tool that `nests`): asked about at the gate as the tool it calls, by that tool's name, its intent
@@ -100,6 +101,9 @@ export function refusedName(caller: string, name: string, tools: readonly HostTo
   return undefined;
 }
 
+/** What codemode beside a harness's own JavaScript code mode answers a script that is not Python: nothing ran. */
+export const PYTHON_ONLY_WORDS = `${CODEMODE} runs Python only here: run JavaScript in your own code mode. Nothing was run.`;
+
 const NO_NESTED = (caller: string) => `${caller} can't run here: this harness gives it no way to call the run's tools. Nothing was run.`;
 
 /** A nested answer as a tool's answer. */
@@ -110,9 +114,11 @@ export interface MetaToolsOptions {
   tools: () => readonly HostTool[];
   /** Whether a tool is granted to search: its setting is not deny. */
   granted: (name: string) => Promise<boolean>;
-  /** Whether to offer codemode (every session but one whose harness runs its scripts in its own code mode, Codex's on a
-   *  code-mode model; and not where its setting is deny). */
-  codemode: boolean;
+  /** Whether to offer codemode, and in which languages: true, JavaScript and Python (every session but one whose harness
+   *  runs its scripts in its own code mode); "python", Python alone, beside a harness's own code mode that runs the model's
+   *  JavaScript and has no Python (Codex's exec on a code-mode model), so the two never both run JavaScript; false, none
+   *  (its setting is deny). */
+  codemode: boolean | "python";
   /** Whether to offer tools_search and tools_call: the run's catalog tools are deferred (not listed), so the model finds
    *  and calls them through these (tool-deferral.ts; never where the harness defers them itself, or a setting is deny). */
   discovery: { search: boolean; call: boolean };
@@ -187,28 +193,46 @@ export function metaTools(options: MetaToolsOptions): HostTool[] {
   const files = (["read", "write"] as const).filter((name) => names.has(name));
   const reach = files.length === 2 ? "reads and writes the run's folder" : files[0] === "read" ? "reads the run's folder" : "writes files in the run's folder";
   const filesLine = files.length ? `It ${reach} through ${files.map((name) => `\`tools.${name}\``).join(" and ")}, and has no timers or network of its own.` : "It has no timers, network or files of its own: only the tools.";
+  // Beside a harness's own code mode (Codex's exec), which runs the model's JavaScript: Python alone, the one language it
+  // lacks, so a run with no computer still has somewhere to run Python and never looks for one off the run.
+  const pythonOnly = options.codemode === "python";
+  const pythonWords = [
+    `Run a Python script (Monty's subset of Python, no packages) that calls this run's tools as \`await tools.<name>(...)\` with a dict or keyword arguments${options.discovery.search ? `; find them with ${TOOLS_SEARCH}` : ""}. A call answers its value, and a call that fails raises. A tool is called by its own name${examples.length ? ` (here: ${examples.join(", ")})` : ""}, never by the name your own tool list may show for it with a harness's prefix. JavaScript runs in your own code mode, not here: this is where Python runs.`,
+    ...(noShell ? ["This run has no shell, so this is where its Python runs: reshape JSON and CSV, sum, count and group, work out dates and percentages, parse text, or call a tool once per item of a list and keep only what matters."] : []),
+    `The script's print() output, and its returned or last value, are the answer. ${filesLine}`,
+    "Each call is asked about and recorded as that tool's own. A call that needs a person's approval stops the script: once they answer, that call runs (or is refused), its outcome is the answer, and the rest of the script does not run. A refused call ends the script with the refusal.",
+  ];
   const codemode: HostTool = {
     name: CODEMODE,
-    description: [
+    // A Python script has no `computer` (only a JavaScript one has), so its words declare none.
+    description: pythonOnly ? pythonWords.join(" ") : [
       `Run a JavaScript script (the body of an async function: top-level await and return work) that calls this run's tools as \`await tools.<name>(args)\`; ${options.discovery.search ? `find them with ${TOOLS_SEARCH}, and ` : ""}\`ALL_TOOLS\` lists them. A call answers its value, and a call that fails throws. A tool is called by its own name, exactly as \`ALL_TOOLS\`${options.discovery.search ? ` and ${TOOLS_SEARCH}` : ""} give it${examples.length ? ` (here: ${examples.join(", ")})` : ""}, never by the name your own tool list may show for it with a harness's prefix (\`hands_\`, \`mcp__hands__\`): leave the prefix off.`,
       ...(noShell ? ["This run has no shell, so this is where it runs code: reshape JSON and CSV, sum, count and group, work out dates and percentages, parse text, or call a tool once per item of a list and keep only what matters."] : []),
       `The script's text(...) and console output, and its returned value, are the answer. ${filesLine}`,
       "Each call is asked about and recorded as that tool's own. A call that needs a person's approval stops the script: once they answer, that call runs (or is refused), its outcome is the answer, and the rest of the script does not run. A refused call ends the script with the refusal.",
       `With \`language: "python"\` it is Python (Monty's subset, no packages): \`await tools.<name>(...)\` takes a dict or keyword arguments, and print() output and the returned or last value are the answer.`,
     ].join(" ") + (options.computer ? `\n${computerWords(options.computer)}` : ""),
-    inputSchema: {
-      type: "object",
-      properties: {
-        script: { type: "string", description: "The script: the body of an async function." },
-        language: { type: "string", enum: [...CODEMODE_LANGUAGES] },
-      },
-      required: ["script"],
-      additionalProperties: false,
-    },
+    inputSchema: pythonOnly
+      ? {
+          type: "object",
+          properties: { script: { type: "string", description: "The Python script." }, language: { type: "string", enum: ["python"] } },
+          required: ["script", "language"],
+          additionalProperties: false,
+        }
+      : {
+          type: "object",
+          properties: {
+            script: { type: "string", description: "The script: the body of an async function." },
+            language: { type: "string", enum: [...CODEMODE_LANGUAGES] },
+          },
+          required: ["script"],
+          additionalProperties: false,
+        },
     replay: "safe",
     nests: true,
     call: async (args, context) => {
       const { script, language } = (args ?? {}) as { script?: unknown; language?: unknown };
+      if (pythonOnly && language !== "python") return { text: PYTHON_ONLY_WORDS, isError: true };
       if (language !== undefined && !CODEMODE_LANGUAGES.includes(language as (typeof CODEMODE_LANGUAGES)[number])) return { text: `${CODEMODE}'s language is javascript (the default) or python. Nothing was run.`, isError: true };
       if (typeof script !== "string" || script.trim() === "") return { text: `${CODEMODE} needs a script: ${language === "python" ? "Python" : "the body of an async function"}.`, isError: true };
       if (!context.nested) return { text: NO_NESTED(CODEMODE), isError: true };
