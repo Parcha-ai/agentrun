@@ -21,7 +21,7 @@ import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { serve } from "./support.mjs";
 import { readBackOf } from "./fixtures/archil-readback.mjs";
 import { memoryWalks } from "./computers-held-fixture.mjs";
-import { storeOn } from "./store-helpers.mjs";
+import { queued, storeOn } from "./store-helpers.mjs";
 import { KINDS } from "./workspace-kinds-fixture.mjs";
 
 const SPEC = { from: "python:3.12-slim", build: ["pip install requests"], env: { APP_MODE: "eval" } };
@@ -72,6 +72,8 @@ async function claimer(t, sdk, Provider = ModalProvider, extra = {}) {
   await putSealedKey(store, sealKey, "MODAL_TOKEN_SECRET", "fake-test-modal-token-secret-0001");
   const lines = [];
   const claim = async (runId, image = SPEC) => {
+    // A held claim looks up its owner on the queued run before it can prepare an image.
+    if (extra.noFolder) await queued(store, runId);
     const workspace = archilWorkspace(new FakeArchilDisk(), `agents/a/runs/${runId}/work`, { region: "aws-us-east-1", mountToken: async () => `tok-${randomBytes(16).toString("hex")}` });
     try {
       // A computer held with no agent (`extra.noFolder`) starts at the claim; an agent's sandbox at its first use.
