@@ -944,6 +944,10 @@ loop is held for 500 ms a worker thread profiles the server's thread for 10 s, a
 gives the three busiest functions with their callers. It opens no port, and holds function names and line numbers, never a
 value. One long native call is over before the profiler starts, so only another within the 10 s is seen.
 `AGENTRUN_STALL_PROFILE=0` turns it off. A `server_stall_profile_off` line says the profiler itself failed; the server goes on.
+A runner says the same in `runner_stall_profile`, with the steps its runs had open before the hold. When the hold is
+still going after the profile, the worker thread writes the line itself, marked `still_held=1` with `held_ms` so far. A
+supervisor that kills a runner over a stale heartbeat still gets the line. A hold in one native call, which the profiler
+can't sample, is written as `profile=unanswered`. That's one line per hold, at most 2 KiB.
 
 A server that falls behind refuses reads before it starts them, so a run's start, message, stop and cancel, and the
 health, liveness and capabilities checks, still answer while clients poll more than it can serve. Only a read (a GET or
