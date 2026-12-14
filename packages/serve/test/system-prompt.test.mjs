@@ -46,3 +46,11 @@ test("a run with the web or the browser is told its code and data never go to a 
   }
   for (const parts of [{}, { web: [] }]) assert.ok(!systemPrompt({ ...PARTS, ...parts }).includes(CODE_STAYS), JSON.stringify(parts));
 });
+
+test("a run whose only web is the harness's own search (no web tool named, no browser) is told it too", async () => {
+  const { CODE_STAYS } = await import("../dist/runner/system-prompt.js");
+  const system = systemPrompt({ ...PARTS, web: [], reachesWeb: true });
+  assert.equal(system.filter((line) => line === CODE_STAYS).length, 1, JSON.stringify(system));
+  assert.ok(!system.some((line) => line.startsWith("# Web")), "no # Web section: it names no tool");
+  assert.ok(!systemPrompt({ ...PARTS, reachesWeb: false }).includes(CODE_STAYS));
+});

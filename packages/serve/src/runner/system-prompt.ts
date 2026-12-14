@@ -22,6 +22,9 @@ export interface SystemParts {
    *  extension renders it on pi), for a harness that renders no extension section of its own; undefined on pi, which
    *  renders it once itself. */
   browser?: { section: string | undefined } | undefined;
+  /** Set when the run reaches the web by a way `web` and `browser` don't name: the harness's own search (native on its
+   *  plane), which no # Web section names. It still gets # Running code. */
+  reachesWeb?: boolean | undefined;
   outputSchema?: unknown;
   learned?: { section: string | undefined } | undefined;
   guidance?: string | undefined;
@@ -48,11 +51,12 @@ export function webSection(web: readonly string[], browser = false): string | un
   return `# Web\n${what}, built for agents. Use ${use}, not another tool that ${other}.${data}${session}`;
 }
 
-/** For a run that can reach the web (its built-in web tools or the browser): the code it writes runs only in its own tools.
+/** For a run that can reach the web (its built-in web tools, the browser, or the harness's own search): the code it writes
+ *  runs only in its own tools.
  *  A model with no way to run a language here once opened an online compiler and pasted the run's code into it. */
 export const CODE_STAYS =
   "# Running code\nRun code only with this run's own tools. Never paste the run's code or data into a website, online compiler or code runner to run it there. If no tool here runs the language you need, say so instead.";
 
 /** The run's system prompt, one entry per section, in order (see the file's head). */
 export const systemPrompt = (parts: SystemParts): string[] =>
-  [parts.operatorSystem, parts.environment, parts.note, parts.instructions, parts.web && webSection(parts.web, parts.browser !== undefined), parts.browser?.section && `# Browser\n${parts.browser.section}`, (parts.web?.length || parts.browser) && CODE_STAYS, outputContract(parts.outputSchema), parts.learned && learnedBlock(parts.learned.section), parts.guidance].filter((line): line is string => Boolean(line));
+  [parts.operatorSystem, parts.environment, parts.note, parts.instructions, parts.web && webSection(parts.web, parts.browser !== undefined), parts.browser?.section && `# Browser\n${parts.browser.section}`, (parts.web?.length || parts.browser || parts.reachesWeb) && CODE_STAYS, outputContract(parts.outputSchema), parts.learned && learnedBlock(parts.learned.section), parts.guidance].filter((line): line is string => Boolean(line));
