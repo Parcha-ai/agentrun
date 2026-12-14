@@ -2971,10 +2971,13 @@ would find tools the model already has, at about 640 tokens on every request. Cl
 ToolSearch), so it is offered neither of the two; Codex has them. The server makes one
 decision for every harness (`SessionSpec.deferCatalog`: past 20, with both `tools_search` and `tools_call` allowed), and
 Claude Code's adapter turns its ToolSearch on exactly then (`ENABLE_TOOL_SEARCH`, `claudeToolSearch`). `codemode` is
-offered on every run but a Codex run on a model Codex runs its own code mode for: one its pinned catalog marks
-code-mode only (gpt-6-luna, gpt-6.1-sol, ...), whose model calls every tool from a script of Codex's own. A Codex run on
-any other model (gpt-6.1-terra, gpt-6.2-sol, a route's model) has no code mode of Codex's, and gets `codemode` as every
-other harness does (the adapter's `ownCodemode`). Each of the three has a tool-settings key of its own, allow by default: set to `deny`,
+offered on every run, in JavaScript and Python. A Codex run on a model Codex runs its own code mode for (one its pinned
+catalog marks code-mode only: gpt-6-luna, gpt-6.1-sol, ...) calls every tool from a JavaScript script of Codex's own,
+which has no Python, so its `codemode` takes Python alone (`language: "python"`, a script in any other language refused
+with nothing run): a script of Codex's calls it as it calls any other tool. A Codex run on any other model (gpt-6.1-terra,
+gpt-6.2-sol, a route's model) has no code mode of Codex's, and gets `codemode` in both languages as every other harness
+does (the adapter's `ownCodemode`). A run with the web or the browser is told in its system prompt (# Running code) to
+run code only with its own tools, never by pasting it into a website or an online compiler. Each of the three has a tool-settings key of its own, allow by default: set to `deny`,
 it is not offered at all, and a call to it is refused. A deny of `tools_search` or `tools_call` therefore lists every
 tool in full, on Claude Code too, where its ToolSearch is off. Settings → Tools lists the three (in
 `capabilities.tools` with `meta: true`), each allow or deny; no agent grants them, so the agent editor does not offer

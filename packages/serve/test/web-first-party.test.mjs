@@ -96,7 +96,7 @@ test("the web section names the tools that are on and says to use them for every
   assert.match(webSection(["web_fetch"]), /web_fetch is this platform's own web page reader/);
   assert.doesNotMatch(webSection(["web_fetch"]), /web_search/);
   const system = systemPrompt({ environment: "env", instructions: "Do the task.", web: ["web_search"] });
-  assert.equal(system.length, 3, JSON.stringify(system));
+  assert.equal(system.length, 4, `the environment, the instructions, # Web and # Running code: ${JSON.stringify(system)}`);
   assert.ok(system.indexOf(webSection(["web_search"])) > system.indexOf("Do the task."), "after the agent's own instructions");
 });
 

@@ -2,7 +2,7 @@
 // optional operator section, the environment line, the checkout's note, the revision's instructions with its skills, the run's web tools where it has
 // any (webSection: on every harness, the one place a run is told the built-in web_search and web_fetch are the ones to use),
 // the browser's section where the session has the browser and its harness renders none of its own (pi renders pi-browser's
-// section itself, from the same text: browserSection), the output schema it answers in
+// section itself, from the same text: browserSection), # Running code where it has either (CODE_STAYS), the output schema it answers in
 // (answer-json.ts outputContract), what it learned (learning.ts learnedBlock), then the effort guidance. # Learned comes
 // after the contract, so its owner's corrections are the last of the run's own words and are read as covering the whole
 // answer, not as overruled by the contract's "end with the json block".
@@ -48,6 +48,11 @@ export function webSection(web: readonly string[], browser = false): string | un
   return `# Web\n${what}, built for agents. Use ${use}, not another tool that ${other}.${data}${session}`;
 }
 
+/** For a run that can reach the web (its built-in web tools or the browser): the code it writes runs only in its own tools.
+ *  A model with no way to run a language here once opened an online compiler and pasted the run's code into it. */
+export const CODE_STAYS =
+  "# Running code\nRun code only with this run's own tools. Never paste the run's code or data into a website, online compiler or code runner to run it there. If no tool here runs the language you need, say so instead.";
+
 /** The run's system prompt, one entry per section, in order (see the file's head). */
 export const systemPrompt = (parts: SystemParts): string[] =>
-  [parts.operatorSystem, parts.environment, parts.note, parts.instructions, parts.web && webSection(parts.web, parts.browser !== undefined), parts.browser?.section && `# Browser\n${parts.browser.section}`, outputContract(parts.outputSchema), parts.learned && learnedBlock(parts.learned.section), parts.guidance].filter((line): line is string => Boolean(line));
+  [parts.operatorSystem, parts.environment, parts.note, parts.instructions, parts.web && webSection(parts.web, parts.browser !== undefined), parts.browser?.section && `# Browser\n${parts.browser.section}`, (parts.web?.length || parts.browser) && CODE_STAYS, outputContract(parts.outputSchema), parts.learned && learnedBlock(parts.learned.section), parts.guidance].filter((line): line is string => Boolean(line));
