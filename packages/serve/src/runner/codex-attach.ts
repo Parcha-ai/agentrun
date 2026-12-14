@@ -351,6 +351,14 @@ export function bridgeConnection(ws: WebSocket, box: SharedBox, live: Set<() => 
   };
   const stop = () => end("session stopped");
   live.add(stop);
+  // The store can hand the run to a new runner before this one receives cancellation. Check again
+  // at each batch crossing the bridge, including a read that waited in the computer for up to 25 s.
+  const stillHeld = async () => {
+    if (closed) return false;
+    if (await opts.current().catch(() => false)) return !closed;
+    await end("the claim ended or could not be checked");
+    return false;
+  };
   // One write at a time, in order, each with every frame queued since the last: a write is a round trip to the sandbox
   // (over E2B an HTTP request to envd), so the requests app-server sends at once go together rather than one round trip
   // each.
@@ -360,6 +368,7 @@ export function bridgeConnection(ws: WebSocket, box: SharedBox, live: Set<() => 
     try {
       while (queued.length && !closed) {
         const data = queued.splice(0).map((frame) => (frame.endsWith("\n") ? frame : `${frame}\n`)).join("");
+        if (!(await stillHeld()) || closed) return;
         await call(client, "process.write", { id, data: b64(data) });
       }
     } catch (e) {
@@ -372,18 +381,18 @@ export function bridgeConnection(ws: WebSocket, box: SharedBox, live: Set<() => 
     try {
       const made = await box.get(() => void end("the sandbox went"));
       // Provisioning can outlast the claim.
-      if (!(await opts.current())) return void (await end("the claim ended"));
-      if (closed) return;
+      if (!(await stillHeld()) || closed) return;
       client = made.client;
       ({ id } = await call<{ id: string }>(client, "process.start", { argv: [made.codex, "exec-server", "--listen", "stdio"], cwd: BOX_CWD, stdin: true }));
       log?.(`codex-attach: the sandbox's exec-server ${id} started`);
       if (closed) return void (await call(made.client, "process.signal", { id, signal: "KILL" }).catch(() => undefined));
+      if (!(await stillHeld()) || closed) return;
       void flush();
       let offset = 0;
       let pending = "";
       while (!closed) {
         const r = await call<{ data: string; nextOffset: number; exited: boolean }>(made.client, "process.read", { id, stream: "stdout", offset, waitMs: 25_000 });
-        if (closed) return;
+        if (!(await stillHeld()) || closed) return;
         offset = r.nextOffset;
         if (r.data) {
           pending += unb64(r.data);
@@ -411,10 +420,9 @@ export function bridgeConnection(ws: WebSocket, box: SharedBox, live: Set<() => 
       if (resuming) return void end("a resume of an exec-server that went with its sandbox");
       started = true;
       // The first frame can arrive long after the upgrade. Check again before the sandbox or relay sees it.
-      inbound = opts.current().then(async (held) => {
-        if (!held) return end("the claim ended");
-        if (!closed) void begin();
-      }, () => end("the claim could not be checked"));
+      inbound = stillHeld().then((held) => {
+        if (held && !closed) void begin();
+      });
     }
     asked(frame);
     inbound = inbound.then(async () => {
