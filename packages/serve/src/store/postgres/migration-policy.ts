@@ -145,13 +145,31 @@ function unsafeDefault(action: string[]): boolean {
   if (action[column] === "if") column += 3;
   if (/^(?:smallserial|serial|bigserial|serial[248])$/.test(action[column + 1])) return true;
   if (action.includes("generated") && (action.includes("identity") || action.includes("stored"))) return true;
-  const start = action.findIndex((word, i) => word === "default" && action[i - 1] !== "set");
-  if (start < 0) return false;
-  const value = action.slice(start + 1);
-  const end = value.findIndex((word, i) => i > 0 && ["constraint", "not", "null", "primary", "unique", "check", "references"].includes(word));
-  const expression = (end < 0 ? value : value.slice(0, end)).join(" ");
-  if (action.some((w, i) => w === "not" && action[i + 1] === "null") && /^(?:\( )*null\b/.test(expression)) return true;
-  return !/^(?:\( )*(?:''|(?:[+-] )?\d+(?: \. \d+)?|null|true|false|current_timestamp|current_date|now \( \))(?: \))*(?: : : (?:text|bigint|integer|boolean|jsonb?))?$/.test(expression);
+  const defaults = action.flatMap((word, i) => word === "default" && action[i - 1] !== "set" ? [i] : []);
+  if (!defaults.length) return false;
+  if (defaults.length > 1) return true;
+  // Consume a whole known expression. NOT starts a new constraint only as NOT NULL, never as NOT IN
+  // or NOT BETWEEN. Every opening parenthesis must close before a constraint can follow the value.
+  let i = defaults[0] + 1;
+  let depth = 0;
+  while (action[i] === "(") { depth++; i++; }
+  const value = action[i++];
+  if (value === "now" && action[i] === "(" && action[i + 1] === ")") i += 2;
+  else if (value === "null") {
+    if (action.some((w, j) => w === "not" && action[j + 1] === "null")) return true;
+  } else if (!["''", "true", "false", "current_timestamp", "current_date"].includes(value)) {
+    const number = value === "+" || value === "-" ? action[i++] : value;
+    if (!/^\d+$/.test(number)) return true;
+    if (action[i] === "." && /^\d+$/.test(action[i + 1])) i += 2;
+  }
+  while (i < action.length) {
+    if (action[i] === ")" && depth) { depth--; i++; }
+    else if (action[i] === ":" && action[i + 1] === ":" && ["text", "bigint", "integer", "boolean", "json", "jsonb"].includes(action[i + 2])) i += 3;
+    else break;
+  }
+  if (depth || i === action.length) return depth !== 0;
+  if (action[i] === "not") return action[i + 1] !== "null";
+  return !["constraint", "null", "primary", "unique", "check", "references"].includes(action[i]);
 }
 
 // A leading declaration applies to one unqualified object. Review checks the release's actual reads and writes.
@@ -201,10 +219,14 @@ function bodyRules(bodies: string[], checks: readonly Check[], rules: Set<Rule>,
       const words = lower(nested.words);
       if (words.includes("execute")) bodies.push(...nested.strings);
       for (const [i, word] of words.entries()) {
+        if (word === "do") {
+          const body = words[i + 1] === "language" ? i + 3 : i + 1;
+          if (words[body] === "''") bodies.push(nested.strings[words.slice(0, body).filter((w) => w === "''").length]);
+        }
         if (word === "create") indexRules(words.slice(i), rules);
-        if (!(word === "alter" && words[i + 1] === "table") && word !== "drop") continue;
+        if (word !== "alter" && word !== "drop") continue;
         const ddl = words.slice(i);
-        if (word === "alter") alterRules(ddl, checks, rules);
+        if (ddl[0] === "alter" && ddl[1] === "table") alterRules(ddl, checks, rules);
         if (retired && breakingIn({ ...nested, words: ddl }).length && !retiredObject(ddl, retired)) rules.add("RUNNER_BREAKING");
         break; // DROP COLUMN belongs to the ALTER TABLE just read.
       }

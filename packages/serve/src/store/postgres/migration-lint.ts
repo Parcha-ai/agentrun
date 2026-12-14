@@ -104,7 +104,11 @@ export function clauses(words: string[], start: number, expressions = false): st
   const result: string[][] = [[]];
   let depth = 0;
   for (const word of words.slice(start)) {
-    if (word === ")" && !depth) break;
+    if (word === ")" && !depth) {
+      // A table declaration ends here. An ALTER action has no enclosing parentheses.
+      if (expressions) result.at(-1)!.push(word);
+      break;
+    }
     if (expressions && depth) result.at(-1)!.push(word);
     if (word === ")" || word === "]") depth--;
     else if (!depth && word === ",") result.push([]);

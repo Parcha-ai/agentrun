@@ -185,6 +185,47 @@ test("after 0044 a registered CHECK or foreign key added NOT VALID passes with n
   assert.match(lint(44, "ALTER TABLE runs DROP COLUMN labels").join(" "), /RUNNER_BREAKING\] Make the change additive or mark it with -- runners: breaking\.$/);
 });
 
+const nestedBlock = (ddl) => `DO $$ BEGIN DO $inner$ BEGIN ${ddl}; END $inner$; END $$`;
+
+test("nested procedural DDL is checked in migrations and preflights", () => {
+  for (const [rule, ddl] of [
+    ["RUNNER_BREAKING", "ALTER TABLE jobs DROP COLUMN active"],
+    ["BLOCKING_INDEX", "CREATE INDEX i ON jobs (id)"],
+    ["UNSAFE_DEFAULT", "ALTER TABLE jobs ADD n float DEFAULT random()"],
+    ["CONSTRAINT_VALIDATION", "ALTER TABLE jobs ADD CHECK (id > 0)"],
+    ["EXISTING_UNIQUE", "ALTER TABLE jobs ADD UNIQUE (id)"],
+  ]) {
+    const sql = nestedBlock(ddl);
+    for (const candidate of [migration(50, "nested", sql), migration(50, "nested", "SELECT 1", sql)]) {
+      assert.match(migrationFindings([candidate]).join(" "), new RegExp(rule), ddl);
+    }
+  }
+  assert.deepEqual(migrationFindings([migration(50, "nested", nestedBlock("ALTER TABLE jobs ADD n int DEFAULT (1)"))]), []);
+  assert.deepEqual(migrationFindings([migration(50, "nested", nestedBlock("RAISE NOTICE 'ALTER TABLE jobs DROP COLUMN active'"))]), []);
+});
+
+test("a default ends only before a top-level column constraint, never inside NOT IN or NOT BETWEEN", () => {
+  const lint = (expression) => migrationFindings([migration(50, "flag", `ALTER TABLE jobs ADD flag boolean DEFAULT ${expression}`)]);
+  for (const expression of [
+    "(0 NOT IN (random()))", "(true NOT IN (random() > 0.5))", "(1 NOT BETWEEN random() AND 2)", "true NOT IN (random() > 0.5)",
+    "((true) NOT IN (false, random() > 0.5)) NOT NULL", "(true", "true)", "(true) NOT NULL DEFAULT random()",
+  ]) assert.match(lint(expression).join(" "), /UNSAFE_DEFAULT/, expression);
+  assert.deepEqual(migrationFindings([migration(50, "nullable", "ALTER TABLE jobs ADD n integer DEFAULT (NULL)")]), []);
+  for (const expression of ["true NOT NULL", "((false)) NULL", "(true) CONSTRAINT jobs_flag NOT NULL", "((true)::boolean) NOT NULL"]) {
+    assert.deepEqual(lint(expression), [], expression);
+  }
+});
+
+test("routine bodies check non-table ALTER statements against the same breaking rules", () => {
+  for (const ddl of ["ALTER VIEW pending_jobs RENAME TO queued_jobs", "ALTER INDEX i RENAME TO j",
+    "ALTER TYPE state RENAME VALUE 'a' TO 'b'", "ALTER VIEW jobs SET SCHEMA archived"]) {
+    const block = `DO $$ BEGIN ${ddl}; END $$`;
+    assert.match(migrationFindings([migration(50, "rename", block)]).join(" "), /RUNNER_BREAKING/, ddl);
+    assert.match(migrationFindings([migration(50, "rename", "SELECT 1", block)]).join(" "), /check.sql .*RUNNER_BREAKING/, ddl);
+  }
+  assert.deepEqual(migrationFindings([migration(50, "safe", "DO $$ BEGIN ALTER VIEW jobs SET (security_barrier = true); END $$")]), []);
+});
+
 test("a leading contract covers only the named retired object in a drop or rename", () => {
   const lint = (sql, check) => migrationFindings([migration(50, "cleanup", sql, check)]);
   const header = "-- contract: runs.old_id unused since v0.1.0-beta.12\n";
