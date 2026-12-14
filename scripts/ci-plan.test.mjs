@@ -2,6 +2,7 @@
 // the same plan every time), then this repository's own: every test file in one shard, and ci.yml's matrices in step
 // with scripts/ci-shards.json.
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -271,6 +272,40 @@ test("the Postgres job's shares hold every test file that opens the store once, 
   const sizes = shares.map((share) => share.length);
   assert.ok(Math.max(...sizes) - Math.min(...sizes) <= 1, `Unbalanced Postgres shares\n${split}`);
   assert.ok(shares.every((share) => share.length), `Empty Postgres share\n${split}`);
+});
+
+test('only the first Postgres share smokes the published release, limited to schema changes', () => {
+  const root = join(dirname(fileURLToPath(import.meta.url)), '..');
+  const job = parse(readFileSync(join(root, '.github/workflows/ci.yml'), 'utf8')).jobs['serve-postgres'];
+  const steps = job.steps.filter(step => step.run?.includes('test-previous-release.mjs'));
+  assert.equal(steps.length, 1);
+  assert.equal(steps[0].if, "github.event_name == 'pull_request' && matrix.shard == 1");
+  assert.match(steps[0].run, /git diff --name-only --no-renames HEAD\^1 HEAD -- packages\/serve\/src\/store\/postgres\/migrations\/ packages\/serve\/src\/store\/schema\.ts/);
+  assert.match(steps[0].run, /if \[ -z "\$paths" \]; then exit 0; fi[\s\S]*npm install.*@parcha\/agentrun-serve@latest/);
+  assert.equal(job.steps.find(step => step.uses?.startsWith('actions/checkout@')).with['fetch-depth'], 2);
+  const nightly = parse(readFileSync(join(root, '.github/workflows/previous-store.yml'), 'utf8'));
+  assert.ok(nightly.on.schedule.length);
+  assert.equal(nightly.on.pull_request, undefined);
+  assert.deepEqual(nightly.jobs.store.strategy.matrix.shard, job.strategy.matrix.shard);
+  assert.ok(nightly.jobs.store.steps.some(step => step.run?.includes('test:pg --shard=')));
+});
+
+test('the published catalog and table list keep their fixtures while behavioral tests open the upgraded store', () => {
+  const cwd = join(scratch, 'previous');
+  const preload = join(cwd, 'scripts/previous-store-fixtures.mjs');
+  write(preload, readFileSync(new URL('../packages/serve/scripts/previous-store-fixtures.mjs', import.meta.url), 'utf8'));
+  write(join(cwd, 'package.json'), { type: 'module' });
+  write(join(cwd, 'dist/store/postgres/migrate.js'), 'export const migrate = () => 99, validateChecks = () => [];');
+  write(join(cwd, 'test/store-target.mjs'), 'export const freshSchema = () => "example", client = () => ({ end() {} });');
+  write(join(cwd, 'test/store-helpers.mjs'), 'export { freshSchema } from "./store-target.mjs";');
+  const run = (name) => {
+    const file = join(cwd, 'test', name);
+    write(file, 'import { freshSchema } from "./store-helpers.mjs"; console.log(await freshSchema());');
+    return execFileSync(process.execPath, ['--import', preload, file], { cwd, encoding: 'utf8' }).trim();
+  };
+  assert.equal(run('store-schema-snapshot.test.mjs'), 'example');
+  assert.equal(run('store-schema.test.mjs'), 'example');
+  assert.equal(run('store-claim-fence.test.mjs'), 'Previous release fixture migrated to 99\nexample');
 });
 
 test('a pool\'s "affected" is true or false', () => {

@@ -1,0 +1,79 @@
+name: Previous release store suite
+
+on:
+  schedule:
+    - cron: '23 5 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.published.outputs.tag }}
+    steps:
+      - id: published
+        run: |
+          version=$(npm view @parcha/agentrun-serve@latest version)
+          test -n "$version"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+
+  store:
+    needs: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    env:
+      PGUSER: agentrun
+      PGPASSWORD: agentrun
+      PGDATABASE: agentrun
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: agentrun
+          POSTGRES_PASSWORD: agentrun
+          POSTGRES_DB: agentrun
+        ports:
+          - 5432:5432
+        options: >-
+          --tmpfs /var/lib/postgresql/data
+          --health-cmd "pg_isready -U agentrun -d agentrun"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: current
+      - uses: actions/checkout@v4
+        with:
+          path: previous
+          ref: ${{ needs.release.outputs.tag }}
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: current/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: current/.nvmrc
+          cache: pnpm
+          cache-dependency-path: |
+            current/pnpm-lock.yaml
+            previous/pnpm-lock.yaml
+      - name: Build the current migrations and published release
+        run: |
+          for tree in current previous; do
+            (cd "$tree" && pnpm install --frozen-lockfile --ignore-scripts && pnpm run build)
+          done
+      - name: Run the published release's full Postgres suite
+        working-directory: previous
+        run: |
+          export AGENTRUN_TEST_PG_URL="postgres://${PGUSER}:${PGPASSWORD}@127.0.0.1:5432/${PGDATABASE}"
+          pnpm --filter ./packages/serve run test:pg --shard=${{ matrix.shard }}/4 --import="$GITHUB_WORKSPACE/current/packages/serve/scripts/previous-store-fixtures.mjs" | tee "$RUNNER_TEMP/store.log"
+          grep -q 'Previous release fixture migrated to' "$RUNNER_TEMP/store.log"
+        shell: bash

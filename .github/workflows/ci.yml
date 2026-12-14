@@ -409,6 +409,8 @@ jobs:
           --health-retries 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
       # A service takes no command, so the settings compose.yaml passes as flags are set here and reloaded: no fsync and
       # no full-page writes (a throwaway database), and a lock wait past 1 s logged with the holder's pid and statement, so
       # a stall that is a lock says whose.
@@ -435,6 +437,18 @@ jobs:
       - run: npm install --global npm@11.21.0 --ignore-scripts
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - run: pnpm run build
+      - name: Previous published server and runner on the new schema
+        if: github.event_name == 'pull_request' && matrix.shard == 1
+        run: |
+          paths=$(git diff --name-only --no-renames HEAD^1 HEAD -- packages/serve/src/store/postgres/migrations/ packages/serve/src/store/schema.ts)
+          if [ -z "$paths" ]; then exit 0; fi
+          start=$SECONDS
+          previous=$(mktemp -d)
+          npm install --prefix "$previous" --no-audit --no-fund --ignore-scripts @parcha/agentrun-serve@latest
+          export AGENTRUN_TEST_PREVIOUS_BIN="$previous/node_modules/.bin/agentrun-serve"
+          export AGENTRUN_TEST_PG_URL="postgres://${PGUSER}:${PGPASSWORD}@127.0.0.1:5432/${PGDATABASE}"
+          node --test packages/serve/scripts/test-previous-release.mjs
+          echo "Previous release install and smoke took $((SECONDS - start)) seconds" >> "$GITHUB_STEP_SUMMARY"
       - name: The store's suite on Postgres
         run: AGENTRUN_TEST_PG_URL="postgres://${PGUSER}:${PGPASSWORD}@127.0.0.1:5432/${PGDATABASE}" pnpm --filter ./packages/serve run test:pg --shard=${{ matrix.shard }}/4
 
