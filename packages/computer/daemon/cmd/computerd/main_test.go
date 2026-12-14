@@ -23,8 +23,8 @@ import (
 
 	"github.com/Parcha-ai/agentrun/packages/computer/daemon/internal/daemon"
 	"github.com/Parcha-ai/agentrun/packages/computer/daemon/internal/egress"
-	"github.com/Parcha-ai/agentrun/packages/computer/daemon/internal/portrelay"
 	"github.com/Parcha-ai/agentrun/packages/computer/daemon/internal/nocgo"
+	"github.com/Parcha-ai/agentrun/packages/computer/daemon/internal/portrelay"
 	"github.com/Parcha-ai/agentrun/packages/computer/daemon/internal/windowmanager"
 )
 
@@ -933,4 +933,25 @@ func TestTwoOverlappingOpensOfAPortSomethingElseHoldsAreBothRefused(t *testing.T
 	if _, err := os.Stat(filepath.Join(portLockDir, strconv.Itoa(port)+".serving")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("a refused port is marked served: %v", err)
 	}
+}
+
+func TestProbeListening(t *testing.T) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0") // key-gate: loopback-rule private fixture bound only on loopback
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	port := strconv.Itoa(listener.Addr().(*net.TCPAddr).Port)
+	check := func(want int) {
+		t.Helper()
+		code, _, stderr := computerdOut(t, 30*time.Second, "probe", "--listening", port)
+		if code != want {
+			t.Fatalf("exit %d, want %d: %s", code, want, stderr)
+		}
+	}
+	check(0)
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	check(3)
 }

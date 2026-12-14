@@ -6026,7 +6026,7 @@ The endpoint offers twenty-nine tools.
 | `computers_exec` | `POST /computers/held/{id}/exec`; to a client that takes MCP tasks, a task its `tasks/get` follows through `/call` while it runs, and once it ended through `GET /computers/held/{id}/exec/{process_id}` (which keeps its end: `ended_by`, and `ttlMs` to its `kept_until`). |
 | `computers_push` | `POST /computers/held/{id}/push`, the archive given as `tar_base64` or downloaded from an https `url` on a public host. |
 | `computers_volumes`, `computers_volume_delete` | `GET /computers/volumes`, `DELETE /computers/volumes/{name}`. |
-| `computers_port` | `POST /computers/held/{id}/ports`: a port of the computer open through its provider's own tunnel, its URL and the token that guards it. |
+| `computers_port` | `POST /computers/held/{id}/ports`: start the server first, then open its TCP port through the provider's tunnel. Keep the returned token secret. If nothing listens on loopback or all interfaces, the relay provider returns `424 upstream_failed` before opening a tunnel. If the server stops later, an HTTP request that reaches the relay gets a 502 naming the port. |
 | `computers_list` | `GET /computers/held` (`name` filters), the ones let go in the last day too, and each start still on its way, `starting`. |
 | `computers_search` | None: the typed `computers` API a `computers_code` script calls, as TypeScript declarations rendered from the computer tools' schemas and docs. |
 | `computers_code` | The routes of the computer tools a script calls: `computers.<name>(args)` is `computers_<name>`. |

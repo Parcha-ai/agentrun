@@ -246,6 +246,11 @@ test("a message that declined a parked approval, then lost to a cancel that won 
   const store = await freshStore();
   const id = await queuedRun(store);
   const claim = await store.claim(id, "runner-a", { leaseMs: 30_000 });
+  await assert.rejects(
+    message(store, moment({ id, working: true, waitingApprovalId: "call-7" }), "Use Q3.", { steerOnly: true, receipt: () => assert.fail("no command") }),
+    (error) => error.extra?.details?.reason === "mode_not_expected",
+  );
+  assert.deepEqual(await commandsOf(store, id), []);
   const answer = await message(store, moment({ id, waitingApprovalId: "call-7" }), "no, don't");
   assert.equal(answer.mode, "answer");
   const [deny] = await commandsOf(store, id);
