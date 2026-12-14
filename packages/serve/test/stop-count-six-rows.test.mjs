@@ -94,19 +94,22 @@ const send = (p, row, body, stop) => new Promise((resolve) => {
   req.end(JSON.stringify(body));
 });
 
-/** `row`'s stop after its first chunk, after its turn before (`before`, `gapMs` earlier on the proxy's clock). */
-async function stopAfterFirstChunk(t, row, gapMs = row.before?.ms) {
+/** `row`'s stop after its first chunk, after its turn before (`before`, `gapMs` earlier on the proxy's clock), its
+ *  admission taking `admitMs` (a wait for room under the run's cap). */
+async function stopAfterFirstChunk(t, row, gapMs = row.before?.ms, admitMs = 0) {
   const seen = { counts: [], sent: 0 };
   const said = [];
   const ends = [];
   let report;
   let now = Date.now();
-  const p = await startModelProxy({ policy: await row.policy(), model: row.model.id, origin: "https://gateway.invalid", gateway: "litellm", credential: () => "gateway-key", price: () => 0.001, now: () => now, log: (line, detail) => said.push({ line, detail }), hooks: { beforeRequest: async () => {}, afterRequest: async (_usage, _ticket, ended) => (ends.push(ended), report?.(ended)) }, fetch: gateway(seen, row) }, KEY);
+  let admitting = 0;
+  const p = await startModelProxy({ policy: await row.policy(), model: row.model.id, origin: "https://gateway.invalid", gateway: "litellm", credential: () => "gateway-key", price: () => 0.001, now: () => now, log: (line, detail) => said.push({ line, detail }), hooks: { beforeRequest: async () => { if (admitting > 0) await new Promise((resolve) => setTimeout(resolve, admitting)); }, afterRequest: async (_usage, _ticket, ended) => (ends.push(ended), report?.(ended)) }, fetch: gateway(seen, row) }, KEY);
   t.after(() => p.close());
   if (row.before) {
     await send(p, row, bodyOf(row, false), false);
     await new Promise((resolve) => { const wait = () => (ends.length > 0 ? resolve() : setTimeout(wait, 10)); wait(); });
     now += gapMs;
+    admitting = admitMs;
   }
   const done = new Promise((resolve) => (report = resolve));
   await send(p, row, bodyOf(row, true), true);
@@ -160,4 +163,15 @@ test("the translated stop with no provider count, its cache warm, prices the cac
   assert.equal(ended.cachedInput, CACHED);
   const expected = ((row.bound - CACHED) * GPT.price.input + CACHED * GPT.price.cacheRead + row.streamed * GPT.price.output) / 1e6;
   assert.ok(Math.abs(booked(row, ended) - expected) < 1e-9, `${booked(row, ended)} at ${expected}`);
+});
+
+test("the translated stop measured with its cache warm, but admitted only after that window closed, prices its counted input uncached", { timeout: 20_000 }, async (t) => {
+  const row = ROWS[2];
+  // Measured 400 ms before its window closes: warm, as the same stop admitted at once shows.
+  const atOnce = await stopAfterFirstChunk(t, row, CACHE_WARM_MS - 400);
+  assert.deepEqual(atOnce.ended.input, { input: row.counted - CACHED, cacheRead: CACHED });
+  // Admitted 800 ms later, past the window: its provider read no cache it can be priced by.
+  const { ended, said } = await stopAfterFirstChunk(t, row, CACHE_WARM_MS - 400, 800);
+  assert.deepEqual(ended.input, { input: row.counted, cacheRead: 0 });
+  assert.equal(said.find((l) => l.line.includes("its answer having reported none")).detail.cacheRead, 0);
 });
