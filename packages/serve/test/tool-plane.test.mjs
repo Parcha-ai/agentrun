@@ -581,6 +581,10 @@ test("the run check resolves search as the run does: a workflow picking native s
   const keyed = { ...env, FIRECRAWL_API_KEY: "not-a-secret", PARALLEL_API_KEY: "not-a-secret" };
   assert.doesNotMatch(said(await blockersOf(keyed, named, { web_search: { provider: "native" } }, { capped: true })), /web_search/, "capped under the native ceiling: left out, not refused");
   assert.doesNotMatch(said(await blockersOf(env, { ...codex, toolSettings: {} }, { web_search: { provider: "native" } }, { capped: true })), /web_search/, "codex, capped under the native ceiling: left out, not refused");
+  // A pane's start leaves nothing out (it gets no default tools, and its CLI is offered the server's web tools whatever it
+  // grants), so a pane run naming it is still refused at its start, never offered a search that cannot run.
+  assert.match(said(await blockersOf(env, claude, {}, { capped: true, pane: true })), /The tool web_search does not run here on claude-agent: no native search for claude-agent under a spend cap/, "a capped pane: refused, as before");
+  assert.match(said(await blockersOf(keyed, named, { web_search: { provider: "native" } }, { capped: true, pane: true })), /the server's setting, native, is a ceiling/, "a capped pane under the ceiling: refused, as before");
   // What keeps it out with no cap is still refused: a provider whose key the server lacks, capped or not.
   const parallel = { ...codex, toolSettings: { web_search: { provider: "parallel" } } };
   assert.match(said(await blockersOf(env, parallel, {}, { capped: true })), /The tool web_search does not run here on codex/, "a keyless pick: refused under a cap, as without one");
