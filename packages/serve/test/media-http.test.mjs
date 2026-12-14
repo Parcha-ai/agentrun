@@ -394,9 +394,10 @@ test("a media run whose gateway is down ends as catalog_unavailable, retryable, 
   assert.equal(run.cost.usd, 0);
 });
 
-// A program's own catalog call ends by name too: a lookup while the catalog is still loading (no answer about the model
-// yet) and a catalog that does not answer are both retryable, never internal, and nothing is sent or charged.
-for (const { name, code, answer, kind, says } of [
+// A program's own catalog call ends by name too, never internal, with nothing sent or charged: a lookup while the
+// catalog is still loading (no answer about the model yet) and a catalog that does not answer are retryable; a catalog
+// that refuses the call (here a 403 to the run's key) is not, and says nothing about running again.
+for (const { name, code, answer, kind, says, retryable = true } of [
   {
     name: "media.search({ id }) while the catalog is still loading", kind: "catalog_loading", says: /still loading/,
     code: 'return await media.search({id:"demo/private-model"})',
@@ -407,8 +408,13 @@ for (const { name, code, answer, kind, says } of [
     code: 'const private_ = 1; return await media.list({})',
     answer: () => new Response("gateway down", { status: 502 }),
   },
+  {
+    name: "media.search({ id }) when the catalog refuses the run's key", kind: "catalog_refused", says: /refused this call/, retryable: false,
+    code: 'return await media.search({id:"demo/private-model"})',
+    answer: () => new Response("gateway down: forbidden", { status: 403 }),
+  },
 ]) {
-  test(`${name} ends as ${kind}, retryable, with nothing sent`, async (t) => {
+  test(`${name} ends as ${kind}, ${retryable ? "retryable" : "not retryable"}, with nothing sent`, async (t) => {
     const original = globalThis.fetch;
     const asked = [];
     t.mock.method(globalThis, "fetch", async (url, init) => {
@@ -419,10 +425,15 @@ for (const { name, code, answer, kind, says } of [
     });
     const { run, end } = await start(t, code, {}, { status: "failed" });
     assert.equal(run.error.code, "media_failed", JSON.stringify(run.error));
-    assert.equal(run.error.retryable, true, JSON.stringify(run.error));
+    assert.equal(run.error.retryable, retryable, JSON.stringify(run.error));
     assert.match(run.error.message, says);
-    // Retryable, but never as if the whole program were free: earlier media calls keep their charges.
-    assert.match(run.error.message, /for this call\. Run again in a minute\. Media calls the program made before this one keep their charges/);
+    assert.match(run.error.message, /nothing was sent or charged for this call/i);
+    if (retryable) {
+      // Retryable, but never as if the whole program were free: earlier media calls keep their charges.
+      assert.match(run.error.message, /for this call\. Run again in a minute\. Media calls the program made before this one keep their charges/);
+    } else {
+      assert.doesNotMatch(run.error.message, /run again/i);
+    }
     assert.doesNotMatch(JSON.stringify(run.error), /private|gateway down/);
     assert.notEqual(end?.cause, "internal", JSON.stringify(end));
     assert.equal(end?.mediaFailure?.kind, kind, JSON.stringify(end));

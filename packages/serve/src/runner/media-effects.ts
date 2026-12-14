@@ -39,10 +39,20 @@ export interface MediaHost {
 type Catalog = { models: Array<Record<string, JsonValue>>; loading: boolean; next_cursor?: string; note?: string };
 const INPUT_BYTES = 50 * 1024 * 1024;
 
+// A media service failure that says whether the same call may go through in a moment (a 5xx, a timeout or rate limit
+// answer, a page with no body) or fails the same way again (no key or no gateway route, a 401/403 or other refusal, an
+// answer larger than the call takes). The message is the same either way: no service text crosses into it.
+class BrokerFault extends Error {
+  constructor(message: string, readonly transient: boolean) {
+    super(message);
+  }
+}
+const TRANSIENT_STATUS = (status: number) => status >= 500 || status === 408 || status === 429;
+
 async function broker(host: MediaHost, path: string, limit: number, body?: unknown) {
   const { gateway, signal } = host;
   const key = gateway.key?.();
-  if (!key || !gateway.base || gateway.route !== "gateway") throw new Error("Media needs a run key.");
+  if (!key || !gateway.base || gateway.route !== "gateway") throw new BrokerFault("Media needs a run key.", false);
   const response = await (gateway.fetch ?? fetch)(gateway.base + path, {
     method: body === undefined ? "GET" : "POST", redirect: "error",
     headers: { authorization: `Bearer ${key}`, ...(body === undefined ? {} : { "content-type": "application/json" }) },
@@ -51,13 +61,14 @@ async function broker(host: MediaHost, path: string, limit: number, body?: unkno
   });
   if (!response.ok || !response.body || Number(response.headers.get("content-length")) > limit) {
     void response.body?.cancel().catch(() => {});
-    throw new Error("The media service could not read this model or file.");
+    const transient = response.ok ? !response.body : TRANSIENT_STATUS(response.status);
+    throw new BrokerFault("The media service could not read this model or file.", transient);
   }
   const chunks: Uint8Array[] = [];
   let size = 0;
   for await (const chunk of response.body) {
     size += chunk.length;
-    if (size > limit) throw new Error("Media input too large.");
+    if (size > limit) throw new BrokerFault("Media input too large.", false);
     chunks.push(chunk);
   }
   const mime = response.headers.get("content-type")?.split(";")[0]?.trim() || "application/octet-stream";
@@ -85,14 +96,19 @@ async function catalog(host: MediaHost, args: Record<string, string>): Promise<C
 const retired = (host: MediaHost, row: Record<string, JsonValue>) =>
   typeof row.retires_at === "string" && Date.parse(row.retires_at) <= (host.gateway.now ?? Date.now)();
 
-// A catalog read the program or a run depends on. A catalog that does not answer at all (an error, an unreadable page)
-// ends the run as catalog_unavailable before anything is held or sent; the same call may go through once it answers.
+// A catalog read the program or a run depends on. Either way it fails, it ends the run before anything is held or sent.
+// A catalog that does not answer for now (no connection or a timeout, a 5xx or rate limit answer, an unreadable page)
+// ends it as catalog_unavailable, retryable: the same call may go through once it answers. One that refuses the call (no
+// key or gateway route for the run, a 401/403 or other refusal, a page larger than a call takes) ends it as
+// catalog_refused: the same call fails the same way again.
 async function answered(host: MediaHost, args: Record<string, string>): Promise<Catalog> {
   try {
     return await catalog(host, args);
-  } catch {
+  } catch (error) {
     host.signal.throwIfAborted();
-    throw new MediaProblem({ kind: "catalog_unavailable" });
+    // Anything but a broker refusal is the connection or the page: fetch's network error or timeout, an unparsable page.
+    const transient = error instanceof BrokerFault ? error.transient : true;
+    throw new MediaProblem({ kind: transient ? "catalog_unavailable" : "catalog_refused" });
   }
 }
 
