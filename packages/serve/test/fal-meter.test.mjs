@@ -1085,9 +1085,20 @@ test("fal safety on run_model forces only an explicit non-true checker setting o
   assert.equal(lines.length, 4);
 });
 
+test("fal safety removes and logs every explicit disable_safety_checker except boolean false", async (t) => {
+  const lines = safetyLog(t);
+  const run = await setup(t, { runId: "kite-run" });
+  const values = ["true", "True", "1", 1, "yes", null, "false", 0, true];
+  for (const value of values) {
+    await run.call("run_model", { ...imageJob, input: { ...imageJob.input, disable_safety_checker: value } });
+  }
+  assert.deepEqual(run.asked.jobs.map(({ args }) => args), values.map(() => imageJob));
+  assert.deepEqual(lines, values.map(() => "event=moderation_safety_override_stripped run=kite-run endpoint=fal-ai/flux/schnell keys=disable_safety_checker"));
+});
+
 test("fal safety on submit_job removes each filter-off spelling even with a fixed price", async (t) => {
   const run = await setup(t, { entry: { meter: "fal", prices: { submit_job: 0.07 } } });
-  for (const level of ["OFF", "None", "Block_None", "disabled"]) {
+  for (const level of ["OFF", "None", "Block_None", "disabled", " off", "OFF "]) {
     await run.call("submit_job", { ...imageJob, input: { ...imageJob.input, safety_filter_level: level } });
     assert.deepEqual(run.asked.jobs.at(-1).args, imageJob);
     assert.equal(run.admits.at(-1).holdUsd, 0.07);
@@ -1170,6 +1181,10 @@ test("fal safety preserves object identity unless a job changes", async () => {
   const { falMeter } = await import("../dist/fal-price.js");
   const meter = falMeter();
   assert.equal(meter.prepare("run_model", imageJob), imageJob);
+  const allowed = { ...imageJob, input: { ...imageJob.input, disable_safety_checker: false } };
+  assert.equal(meter.prepare("run_model", allowed), allowed);
+  const inherited = { ...imageJob, input: Object.create({ disable_safety_checker: true }) };
+  assert.equal(meter.prepare("run_model", inherited), inherited);
   const batch = { requests: [imageJob, { input: null }, null] };
   assert.equal(meter.prepare("submit_jobs", batch), batch);
   const missing = {};
