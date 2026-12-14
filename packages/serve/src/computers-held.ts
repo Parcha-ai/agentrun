@@ -791,7 +791,7 @@ async function routeOf(call: Dispatch, deps: ComputersDeps, kinds: readonly stri
     const routed = routeComputer({ kind: kind as ComputerSettingKind, prefer, ...(region === undefined ? {} : { region }), ...routeAsk(needs) }, { providers, ready }, deps.table, { maxAgeDays: MAX_AGE_DAYS });
     const offers = (pick: RoutePick): Json => {
       const entry = providers.find((one) => one.id === pick.provider);
-      const network = networkPolicy(kind, entry?.network, deps.boxAllow, deps.explicitNetwork === true);
+      const network = networkPolicy(kind, entry, deps.boxAllow, deps.explicitNetwork === true);
       return { ...offersOf(entry, kind as ComputerSettingKind, needs), network, size: sizeJson(entry ? gotOf(entry, kind as ComputerSettingKind, needs, pick.size, pick.setting?.type) : pick.size) };
     };
     return { kind, picks: routed.picks.map((pick) => pickOf(pick, offers(pick), now)), skipped: routed.skipped.map(({ provider, reason }) => ({ provider, reason })) };

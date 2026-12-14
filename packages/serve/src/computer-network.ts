@@ -18,7 +18,9 @@ export function claimNetwork(kind: string, forms: readonly string[] | undefined,
   return forms?.includes("none") && !forms.includes("allow") ? "none" : { allow: [...allow] };
 }
 
-export function networkPolicy(kind: string, forms: readonly string[] | undefined, allow: Allow | undefined, explicit: boolean): NetworkPolicy {
+export function networkPolicy(kind: string, entry: { network?: readonly string[] } | undefined, allow: Allow | undefined, explicit: boolean): NetworkPolicy {
+  if (!entry) return { mode: "unknown" };
+  const forms = entry.network;
   if (allow === undefined || (allow === "none" && needsNetwork(forms))) return { mode: "unknown" };
   const network = claimNetwork(kind, forms, allow, explicit);
   const mode = typeof network === "object" ? "allow" : network;

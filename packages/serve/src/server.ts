@@ -2822,8 +2822,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const startDeps: StartDeps = {
     heldNetwork: (kind, provider) => {
       const entry = claimRegistry().PROVIDERS.find(one => one.id === provider);
-      if (!entry) return undefined;
-      const policy = networkPolicy(kind, entry.network, boxAllow, explicitNetwork);
+      const policy = networkPolicy(kind, entry, boxAllow, explicitNetwork);
       if (policy.mode === "unknown") return undefined;
       return policy.managed_by === "vendor" ? "vendor" : policy.mode;
     },
