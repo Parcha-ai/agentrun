@@ -45,8 +45,22 @@ async function claimed(t, { keeper, before = async () => {}, after = async () =>
   const record = recorder();
   const renews = [];
   const base = observed(opened.runners[0], record);
+  let committed;
   const store = {
     ...base,
+    journal(claim) {
+      return new Proxy(base.journal(claim), {
+        get(target, property) {
+          const value = Reflect.get(target, property, target);
+          if (property !== "commit") return value;
+          return async (...args) => {
+            const result = await value.apply(target, args);
+            committed?.();
+            return result;
+          };
+        },
+      });
+    },
     ...(leaseClock ? { leaseClock: opened.runners[0].leaseClock } : {}),
     async renewMany(claims, options) {
       renews.push(options?.revive ? "revive" : "renew");
@@ -66,7 +80,17 @@ async function claimed(t, { keeper, before = async () => {}, after = async () =>
   const claimedUntil = (await opened.server.runs.get("run-1")).claimedUntil;
   /** Fires the claim's loss deadline LATE_MS late: the loop was held past it. */
   const late = () => clock.advance(claimedUntil - MARGIN_MS + LATE_MS - clock.now());
-  return { clock, opened, record, events, renews, late, loops };
+  /** Runs `act` as the store answers the loop's next commit: the loop's commit after it is a turn away, so none is in
+   *  flight while `act` runs. */
+  const afterCommit = (act) =>
+    new Promise((resolve) => {
+      committed = () => {
+        committed = undefined;
+        act();
+        resolve();
+      };
+    });
+  return { clock, opened, record, events, renews, late, loops, afterCommit };
 }
 
 const lost = (events) => events.filter((event) => event.type === "claim-lost");
@@ -231,7 +255,7 @@ test("a late deadline's renew refused because another runner claimed the run in 
 for (const leaseClock of [true, false]) {
   test(`a late deadline's renew the store granted, read after its lease ran out and runner B claimed the run, lands none of runner A's writes after the takeover (${leaseClock ? "store lease clock" : "deadline from the send time"})`, async (t) => {
     const held = gate();
-    const { clock, opened, record, events, renews, late, loops } = await claimed(t, {
+    const { clock, opened, record, events, renews, late, loops, afterCommit } = await claimed(t, {
       runners: 2,
       keeper: testKeeper(() => true),
       leaseClock,
@@ -239,7 +263,9 @@ for (const leaseClock of [true, false]) {
         if (options?.revive && sent === 1) await held.pass();
       },
     });
-    late();
+    // The deadline fires between two of the loop's commits. A commit in flight when the clock jumps would be refused on
+    // the lease the jump ran out, wait for the revive, and be sent again after the takeover: not the path under test.
+    await afterCommit(late);
     await held.entered;
     const granted = (await opened.server.runs.get("run-1")).claimedUntil;
     // The loop is held past the whole lease the store granted, its answer unread; runner B claims the run in the gap.
