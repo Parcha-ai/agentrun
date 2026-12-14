@@ -484,6 +484,16 @@ describe("a web tool on by default whose server pick can't run, on an agent that
   it("a deny still keeps it unticked", () => {
     expect(shownTools(["read"], { web_search: { provider: "firecrawl-keyless", permission: "deny" } }, offers, "pi", choices)).toEqual(["read"]);
   });
+  it("is not ticked where the agent's own pick is off, even where the server's pick runs it", () => {
+    const runs = toolOffers([
+      { name: "read", available: true, harnesses: ["pi"] },
+      { name: "web_search", available: true, by_default: true, harnesses: ["pi"] },
+    ]);
+    const auto = [{ ...choices[0], provider: "auto", available: true, reason: undefined }];
+    expect(shownTools(["read"], { web_search: { provider: "off" } }, runs, "pi", auto)).toEqual(["read"]);
+    expect(shownTools(["read"], {}, runs, "pi", auto)).toEqual(["read", "web_search"]);
+    expect(shownTools(["read"], { web_search: { provider: "off" } }, runs, "pi", [{ ...auto[0], provider: "native" }])).toEqual(["read"]);
+  });
   it("unticking it saves a deny beside the agent's pick", () => {
     expect(defaultOptOut(["read", "web_search"], ["read"], { web_search: { provider: "firecrawl-keyless" } }, offers)).toEqual({ web_search: { provider: "firecrawl-keyless", permission: "deny" } });
   });

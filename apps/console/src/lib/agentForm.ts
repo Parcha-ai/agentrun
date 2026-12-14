@@ -267,12 +267,16 @@ export const SERVER_CEILINGS: Readonly<Record<string, readonly string[]>> = { we
 /** Whether `tool` runs here for an agent with these tool `settings`: the server can run it, or the agent picks a provider
  *  of its own for it (`choices`: the capabilities with a provider choice) over the server's pick, which the server
  *  resolves for the agent's runs (tool-plane.ts planeFor, its overrides) whatever the server's own pick lacks. Not where
- *  the agent's pick is `off`, nor where the server's pick is a ceiling (SERVER_CEILINGS), which holds the pick down. */
+ *  the agent's pick is `off`, even where the server can run it, nor where the server's pick is a ceiling
+ *  (SERVER_CEILINGS), which holds the pick down. */
 export function runsHere(tool: ToolOffer, choices: readonly ToolChoice[], settings: ToolSettings): boolean {
+  const ownPick = settings[tool.name]?.provider;
+  // The agent's own off sends nothing under any server pick, a ceiling's too: its runs leave the tool out
+  // (default-tools.ts), however available the server's pick is.
+  if (ownPick === "off") return false;
   if (tool.available) return true;
   const choice = choices.find((c) => c.name === tool.name);
-  const ownPick = settings[tool.name]?.provider;
-  if (!choice || ownPick === undefined || ownPick === "off" || ownPick === choice.provider) return false;
+  if (!choice || ownPick === undefined || ownPick === choice.provider) return false;
   return !SERVER_CEILINGS[tool.name]?.includes(choice.provider);
 }
 
