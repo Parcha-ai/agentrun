@@ -111,9 +111,14 @@ test('ci.yml: each gated job waits for the changes job and starts on its own out
     assert.ok(!/always\(\)|!cancelled\(\)|failure\(\)/.test(jobs[job].if), `${job} does not run when the changes job failed`);
     assert.ok(!JSON.stringify(jobs[job].steps).includes('steps.paths'), `${job} checks no paths of its own`);
   }
+  // The server's image is built once for the two jobs that run it, when either of them runs, and each waits for it.
+  const imageJobs = ['deploy-compose', 'image-custody'];
+  assert.equal(jobs['server-image'].if, imageJobs.map((job) => `needs.changes.outputs.${outputName(job)} == 'true'`).join(' || '));
+  assert.deepEqual(jobs['server-image'].needs, ['changes']);
+  for (const job of imageJobs) assert.ok(jobs[job].needs.includes('server-image'), `${job} loads the server-image job's image`);
   // A job is gated here or runs on every pull request; a new job chooses.
   const ungated = ['build', 'plan', 'changes', 'test', 'test-lean', 'import-wasm', 'verify', 'lean'];
-  assert.deepEqual(Object.keys(jobs).filter((job) => !every.includes(job)).sort(), ungated.sort());
+  assert.deepEqual(Object.keys(jobs).filter((job) => !every.includes(job) && job !== 'server-image').sort(), ungated.sort());
   for (const job of ungated) assert.ok(!/needs\.changes/.test(jobs[job].if ?? ''), `${job} runs on every change`);
   // The stranger job installs the packages its matrix names: those are the packages it is gated on.
   const strangers = jobs.stranger.strategy.matrix.spec.map((spec) => JSON.parse(readFileSync(join(repo, 'scripts/stranger', `${spec}.json`), 'utf8')).package);
