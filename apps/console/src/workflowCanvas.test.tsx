@@ -141,6 +141,76 @@ describe("the canvas: where a panel opens", () => {
       expect(top + height).toBeLessThanOrEqual(window.innerHeight);
     } finally { spy.mockRestore(); }
   });
+  it("moves a node's menu left to end inside the view's right edge, as on a phone with the node near that edge", async () => {
+    // The drawing starts 60px from the window's right edge: the menu, 288px wide, would open past it.
+    const layerLeft = window.innerWidth - 60, width = 288;
+    const spy = vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
+      if (this.matches("[role=menu]")) return rect(0, 200, 0, width);
+      if (this.matches("[data-canvas-layer]")) return rect(0, 400, layerLeft, 60);
+      return rect(0, 0);
+    });
+    try {
+      await mount(json(chain("a")));
+      await select("a");
+      await press(named("Actions for a"));
+      const menu = document.body.querySelector<HTMLElement>("[role=menu]")!;
+      const left = layerLeft + parseFloat(menu.style.left);
+      expect(left + width).toBeLessThanOrEqual(window.innerWidth);
+      expect(left).toBeGreaterThanOrEqual(0);
+    } finally { spy.mockRestore(); }
+  });
+  it("leaves a menu that fits where it opens, beside its node", async () => {
+    await mount(json(chain("a")));
+    await select("a");
+    const actions = named("Actions for a")!;
+    await press(actions);
+    expect(document.body.querySelector<HTMLElement>("[role=menu]")!.style.left).toBe(actions.style.left);
+  });
+});
+
+describe("the canvas on a touch screen", () => {
+  /** A pointer lifting, as a touch screen or a mouse sends it (jsdom has no PointerEvent: a MouseEvent carries its type). */
+  const pointerUp = (pointerType: string, x = 10, y = 10) => Object.assign(new MouseEvent("pointerup", { bubbles: true, clientX: x, clientY: y }), { pointerType });
+  /** A tap as a touch screen sends it: the pointer lifts, then the click. */
+  const tap = async (label: string, x = 10, y = 10) => {
+    const el = document.body.querySelector<HTMLElement>(`[data-node-label="${label}"]`)!;
+    await act(async () => {
+      el.dispatchEvent(pointerUp("touch", x, y));
+      el.click();
+    });
+  };
+  const properties = () => document.body.querySelectorAll("[aria-label='Node properties']").length;
+  it("opens a node's properties on a double tap, as a double-click does, and once when the browser sends a dblclick too", async () => {
+    await mount(json(chain("a", "b")));
+    await tap("a");
+    expect(selectedPath()).toBe("/root/steps/0");
+    expect(properties()).toBe(0);
+    await tap("a", 14, 12);
+    expect(properties()).toBe(1);
+    expect(document.body.querySelector("[data-node-form='/root/steps/0']")).toBeTruthy();
+    await act(async () => { document.body.querySelector("[data-node-label='a']")!.dispatchEvent(new MouseEvent("dblclick", { bubbles: true })); });
+    expect(properties()).toBe(1);
+  });
+  it("takes taps on two nodes, taps far apart, and a mouse's clicks as selections", async () => {
+    const now = vi.spyOn(performance, "now");
+    try {
+      await mount(json(chain("a", "b")));
+      now.mockReturnValue(1000);
+      await tap("a");
+      await tap("b");
+      expect(selectedPath()).toBe("/root/steps/1");
+      expect(properties()).toBe(0);
+      now.mockReturnValue(2000);
+      await tap("b");
+      expect(properties()).toBe(0);
+      await tap("b", 80, 80);
+      expect(properties()).toBe(0);
+      const el = document.body.querySelector<HTMLElement>("[data-node-label='a']")!;
+      for (let k = 0; k < 2; k++) await act(async () => { el.dispatchEvent(pointerUp("mouse")); el.click(); });
+      expect(selectedPath()).toBe("/root/steps/0");
+      expect(properties()).toBe(0);
+    } finally { now.mockRestore(); }
+  });
 });
 
 describe("the canvas: its controls on the drawing", () => {
