@@ -137,3 +137,36 @@ test("preparing a long diff yields before applying it and keeps cursor, drops an
   assert.equal(log.bytes, bytes);
   assert.equal(prepared.apply(log), false);
 });
+
+test("the first timeline page copies rows before publication and numbers a reused build for each log", async () => {
+  let copies = 0;
+  const rows = [row("a"), row("b"), row("usage", "total", "usage")].map((item) => ({
+    ...item,
+    get summary() { copies++; return item.summary; },
+  }));
+  const prepared = await RowLog.prepare(rows, true);
+  const first = new RowLog(new ChangeClock());
+  const before = copies;
+  prepared.apply(first);
+  assert.equal(copies, before, "publishing a fresh log reads no summary again");
+  assert.deepEqual(first.rows().map((r) => [r.id, r.seq]), [["a", 0], ["b", 1], ["usage", 2]]);
+  const second = new RowLog(new ChangeClock());
+  second.sync([row("earlier")]);
+  prepared.apply(second);
+  assert.deepEqual(second.rows().map((r) => [r.id, r.seq]), [["a", 1], ["b", 2], ["usage", 3]]);
+  assert.equal(first.rows()[0].seq, 0);
+});
+
+test("a first poll overtaken by another build or containing repeated ids matches synchronous publication", async () => {
+  const rows = [row("a"), row("a", "updated"), row("b"), row("c")];
+  for (const earlier of [[], [row("b"), row("gone")]]) {
+    const prepared = await RowLog.prepare(rows, true);
+    const log = new RowLog(new ChangeClock());
+    const expected = new RowLog(new ChangeClock());
+    for (const one of [log, expected]) one.sync(earlier);
+    prepared.apply(log);
+    expected.sync(rows);
+    assert.deepEqual(log.rows(), expected.rows());
+    assert.equal(log.bytes, expected.bytes);
+  }
+});

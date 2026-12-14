@@ -82,10 +82,20 @@ export class RowLog {
 
   /** Hash before taking a shared log. Only the returned function touches it, synchronously, so another
    *  poll can never page a half-applied diff. Callers of sync outside the polling path still hash inline. */
-  static async prepare(rows: readonly TimelineEvent[]) {
+  static async prepare(rows: readonly TimelineEvent[], fresh = false) {
     const hashes = new Map<TimelineEvent, ReturnType<typeof SEQ_FREE>>();
-    await visitRows(rows, (row) => hashes.set(row, SEQ_FREE(row)));
-    return { rows, apply: (log: RowLog) => log.apply(rows, (row) => hashes.get(row)!) };
+    // On a first poll, copying every row into its slot can cost as much as hashing it. Prepare those copies
+    // in the same batches. The log can change while we yield, so only its first sync can take them.
+    let initial: Row[] | undefined = fresh ? [] : undefined;
+    await visitRows(rows, (row) => {
+      hashes.set(row, SEQ_FREE(row));
+      initial?.push({ ...row, seq: initial.length });
+    });
+    return { rows, apply: (log: RowLog) => {
+      const copies = initial;
+      initial = undefined;
+      return log.apply(rows, (row) => hashes.get(row)!, undefined, log.seq === 0 ? copies : undefined);
+    } };
   }
 
   /** Make the served rows equal `rows`, in their order: new ids are added after every row served so far, changed ones
@@ -97,7 +107,7 @@ export class RowLog {
     return this.apply(rows, SEQ_FREE, keep);
   }
 
-  private apply(rows: readonly TimelineEvent[], digest: typeof SEQ_FREE, keep?: (id: string) => boolean): boolean {
+  private apply(rows: readonly TimelineEvent[], digest: typeof SEQ_FREE, keep?: (id: string) => boolean, initial?: readonly Row[]): boolean {
     let changed = false;
     const present = new Set<string>();
     // The latest seq of the rows so far, the usage row's left out (it goes last below).
@@ -126,7 +136,9 @@ export class RowLog {
       const seq = this.seq++;
       if (row.kind !== "usage") latest = seq;
       this.bytes += bytes;
-      this.slots.set(row.id, { id, source: row.id, seq, row: { ...row, id, seq }, change: this.next(), dropped: false, text, bytes });
+      // A repeated id can put the sequence behind the input position.
+      const copy = initial?.[seq];
+      this.slots.set(row.id, { id, source: row.id, seq, row: copy?.id === id ? copy : { ...row, id, seq }, change: this.next(), dropped: false, text, bytes });
       changed = true;
     }
     for (const [key, slot] of this.slots) {
