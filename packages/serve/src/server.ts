@@ -35,10 +35,10 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { Duplex } from "node:stream";
 import type { AddressInfo } from "node:net";
 import proxyaddr from "proxy-addr";
-import { API_ONLY_ROUTES, WORKSPACE_ROUTES, apiOnlyRefusal, apiOnlyTriggerEdit, apiOnlyTriggerMade, apiOnlyTurnsOn, servedApiOnly, servedScoped, servesConnectedLearning } from "./api-only.js";
+import { API_ONLY_ROUTES, WORKSPACE_ROUTES, apiOnlyRefusal, apiOnlyTurnsOn, servedApiOnly, servedScoped, servesConnectedLearning } from "./api-only.js";
 import { launchHookOffLine } from "./launch-hook-off.js";
 import { scrubberCheckLine } from "./scrubber-check.js";
-import { triggersInWorkspace } from "./trigger-scope.js";
+import { triggerRoutes } from "./routes/triggers.js";
 import { FETCH_GROUP_HEADER, FETCH_GROUP_NAME, fetchGroupOf, fetchGroupRefusal } from "./fetch-group.js";
 import { BROWSER_SENDS_HEADER, BROWSER_SENDS_NAME, BROWSER_SENDS_NOTE_HEADER, BROWSER_SENDS_NOTE_NAME, type BrowserSendLimits, browserSendsOf, browserSendsRefusal } from "./browser-sends.js";
 import { inWorkspace, outOfScope, outsideWorkspace, slotPath, WORKSPACE, WORKSPACE_HEADER, WORKSPACE_NAME, WORKSPACE_TOKENS_ENV, workspaceNow, workspaceTokensFrom } from "./workspace-scope.js";
@@ -250,7 +250,7 @@ import { LOOPBACK } from "./mcp-oauth.js";
 import { type EnvWebhook, WEBHOOK_EVENTS, WEBHOOK_FILE, Webhooks } from "./webhooks.js";
 import { SLACK_EVENTS, SlackPosts } from "./slack.js";
 import { templateApply } from "./template-apply.js";
-import { scopedShown, templateApplied, triggerMade, triggerRotated, webhookRotated, webhookSaved, withTriggerSecret } from "./trigger-secrets-shown.js";
+import { templateApplied, webhookRotated, webhookSaved, withTriggerSecret } from "./trigger-secrets-shown.js";
 import { type SealedSettingsOverStore } from "./sealed-settings-store.js";
 import { type ServerSecrets } from "./server-secrets.js";
 import { openServerSecretsOverStore, retainedAccountSecrets } from "./server-secrets-store.js";
@@ -4564,6 +4564,13 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     apiOnly: () => options.apiOnly, control: () => options.composioControl ?? {},
     scopedOffApiOnlyOrigins, mayHoldSecrets, bodyOf, send,
   });
+  const triggerApi = triggerRoutes({
+    triggers, agents: store.agents, bodyOf, send, idempotent, mayHoldSecrets, withSecretOf,
+    apiOnly: () => options.apiOnly, hasLaunchHook: () => options.launchHook !== undefined,
+    givenFor: (source) => adapters.find((a) => a.id === source.kind)?.givenSecret?.(source),
+    maskCachedGone: (id) => maskCachedGone(id).length, keep, idempotencySaid,
+    cutRelease: (text) => redacted(text, serverSecrets(), RELEASE_WORDS_MAX),
+  });
   const files = fileRoutes({
     data, store, runReadsDeps, homeWrites, ownedReadAt, needRun, needAgent, agentWrite, bytesOf, send,
   });
@@ -5895,35 +5902,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "redeliverSlack":
         return send(res, 200, await slack.redeliver(id));
       case "listTriggers": {
-        // A scoped request lists the triggers of its own workspace's agents alone (trigger-scope.ts).
-        const workspace = workspaceNow();
-        const listed = workspace === undefined ? (await triggers.list()).triggers : await triggersInWorkspace(workspace, store, async (keep) => (await triggers.list(keep)).triggers);
-        return send(res, 200, { triggers: listed.map(withSecretOf) });
+        return await triggerApi.listTriggers(res);
       }
       case "createTrigger": {
-        const body = await bodyOf(req);
-        // On an API-only server, made only where its apply would make it (api-only.ts); routing serves this to a scoped request alone.
-        if (options.apiOnly) {
-          const refused = apiOnlyTriggerMade(body, options.launchHook !== undefined);
-          if (refused.length) throw invalid(refused);
-        }
-        // A webhook trigger's secret is in its first answer alone: the Idempotency-Key's record keeps the trigger and a
-        // note, so a retry under the key gets the same trigger, never a second one, and never the secret.
-        let secret: string | undefined;
-        const answer = await idempotent(req, "/triggers", body, async () => {
-          const { secret: shown, ...made } = await triggers.create(body);
-          secret = shown;
-          // A trigger whose sender makes its secret (Stream's) starts with none: it answers its metadata, as a read does,
-          // and says how to give it.
-          const given = shown ? undefined : adapters.find((a) => a.id === made.source.kind)?.givenSecret?.(made.source);
-          const unset = given ? { ...withSecretOf(made), note: `${given.sender} makes this trigger's secret: give it on the trigger's page in the console (Set secret), or with PUT /v2/triggers/${made.id}/secret ({"secret": "${given.prefix}..."}) from the owner's signed-in session: the API token can't write a secret. Until then every request to its hook_url is refused.` } : withSecretOf(made);
-          return { status: 201, body: shown ? { ...made, note: `Its secret was shown once, in the first answer; POST /v2/triggers/${made.id}/secret makes a new one.` } : unset, headers: { location: `/v2/triggers/${made.id}` } };
-        });
-        const replayed = answer.headers?.["idempotent-replayed"] === "true";
-        const { note: _, ...first } = answer.body as Json;
-        // Its minted secret to the owner's session, or to a request in a workspace (trigger-secrets-shown.ts); the token
-        // gets secret_set and the words.
-        return send(res, answer.status, secret && !replayed ? triggerMade(first, secret, mayHoldSecrets(req) || scopedShown(), new Date().toISOString()) : answer.body, answer.headers);
+        return await triggerApi.createTrigger(req, res);
       }
       case "listTemplates": {
         return await listTemplates(res);
@@ -5963,74 +5945,30 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         return send(res, answer.status, answer.status === 201 || answer.status === 200 ? templateApplied(answer.body as Json, minted, shown) : answer.body, answer.headers);
       }
       case "rotateTriggerSecret": {
-        // A secret write: the dispatch's one check let only the owner's session, or a request in a workspace for a trigger
-        // of its own, this far (trigger-secrets-shown.ts).
-        // It takes no body: the new secret is made here, never given. Any body is refused before it rotates, `{}` too: a
-        // length other than 0, or one sent chunked, is a body whatever it holds.
-        if (req.headers["transfer-encoding"] !== undefined || Number(req.headers["content-length"] ?? 0) !== 0) {
-          throw invalid([{ field: "body", reason: "not_allowed", message: "Rotating a trigger's secret takes no body: send none, and the new secret is made here." }]);
-        }
-        // A trigger whose sender makes its secret (Stream's) has none made here: rotate refuses it, naming PUT.
-        return send(res, 200, triggerRotated(id, (await triggers.rotate(id)).secret, new Date().toISOString()));
+        return await triggerApi.rotateTriggerSecret(req, res, id);
       }
       case "setTriggerSecret": {
-        // A secret write, as a rotation is (trigger-secrets-shown.ts): the owner's session alone. A trigger whose sender
-        // makes its secret (Stream's) takes that secret as the body's `secret`, alone; it is sealed and never answered.
-        // One whose secret is made here takes none (triggers.ts give): POST makes a new one. Every refusal comes before
-        // anything is written, so an empty or wrong body never touches the secret the trigger has.
-        const body = await bodyOf(req);
-        const extra = unknownFields(body, BODY_FIELDS.setTriggerSecret);
-        if (extra.length) throw invalid(extra);
-        await triggers.give(id, body.secret);
-        return send(res, 200, triggerRotated(id, undefined, new Date().toISOString()));
+        return await triggerApi.setTriggerSecret(req, res, id);
       }
       case "getTrigger":
-        return send(res, 200, withSecretOf(await triggers.get(id)));
+        return await triggerApi.getTrigger(res, id);
       case "updateTrigger": {
-        const body = await bodyOf(req);
-        // On an API-only server, held to what it makes (api-only.ts apiOnlyTriggerEdit): in a workspace any field, a new
-        // source or target checked as a make's (its agent or run in the workspace: triggerDeps); with the server's own
-        // token `enabled` alone. On only where its firings go to the launch hook.
-        if (options.apiOnly) {
-          const trigger = await triggers.get(id);
-          const refused = apiOnlyTriggerEdit(body, trigger.source.kind, options.launchHook !== undefined, trigger.target.kind, workspaceNow() !== undefined);
-          if (refused.length) throw invalid(refused);
-        }
-        // Its secret's metadata as a read answers it, so a page showing the changed trigger keeps saying it is set.
-        return send(res, 200, withSecretOf(await triggers.update(id, body)));
+        return await triggerApi.updateTrigger(req, res, id);
       }
       case "deleteTrigger": {
-        // Deleted here whatever its sender says; what could not be removed there is answered (Composio's instance).
-        const said = await triggers.remove(id);
-        // Its cached create answers are masked now and saved, so no later start has to find the trigger to mask them. A
-        // failed save is said by a code; the map is masked already, so a replay is too.
-        if (maskCachedGone(id).length) await keep().catch((error: NodeJS.ErrnoException) => idempotencySaid({ condition: "idempotency_not_saved", trigger: id, error: typeof error?.code === "string" ? error.code : "error", level: "error" }));
-        if (said) return send(res, 200, { deleted: true, ...(said as Record<string, unknown>) });
-        return void res.writeHead(204, { "cache-control": "no-store" }).end();
+        return await triggerApi.deleteTrigger(res, id);
       }
       case "fireTrigger": {
-        const key = req.headers["idempotency-key"];
-        if (typeof key !== "string" || key.length < 1 || key.length > 255) throw new ApiError("bad_request", "Running a trigger now takes an Idempotency-Key of 1 to 255 characters: a retry with the same key fires it once.");
-        // On an API-only server, fired only where it may be on (api-only.ts apiOnlyTurnsOn), so the firing goes to the launch hook.
-        if (options.apiOnly) {
-          const trigger = await triggers.get(id);
-          if (!apiOnlyTurnsOn(trigger.source.kind, trigger.target.kind, options.launchHook !== undefined)) {
-            throw invalid([{ field: "id", reason: "not_an_option", message: `This server serves the run API only (${API_ONLY_ENV}=1), where a trigger is run now only if it may be on here: a schedule or a feed that starts runs, with the launch hook set, so its firing goes to your backend.` }]);
-          }
-        }
-        const fired = await triggers.fire(id, key);
-        return send(res, fired.created ? 202 : 200, fired.firing, fired.created ? {} : { "idempotent-replayed": "true" });
+        return await triggerApi.fireTrigger(req, res, id);
       }
       case "listTriggerFirings":
-        return send(res, 200, await triggers.firings(id));
+        return await triggerApi.listTriggerFirings(res, id);
       case "getTriggerFiring":
-        return send(res, 200, await triggers.firing(id, decodeURIComponent(second!)));
+        return await triggerApi.getTriggerFiring(res, id, second);
       case "getTriggerConversation":
-        return send(res, 200, await triggers.conversation(id, decodeURIComponent(second!)));
+        return await triggerApi.getTriggerConversation(res, id, second);
       case "releaseTriggerFiring":
-        // The launch hook's host took the firing and will start no run for it: failed now, its trigger's room free. Its
-        // words are kept and sent on (trigger.failed) as any stored string is, cut of every secret the server holds.
-        return send(res, 200, await triggers.release(id, decodeURIComponent(second!), await bodyOf(req), (text) => redacted(text, serverSecrets(), RELEASE_WORDS_MAX)));
+        return await triggerApi.releaseTriggerFiring(req, res, id, second);
     }
     throw new ApiError("not_found", `no route ${path}`);
   }
