@@ -79,6 +79,7 @@ const REFUSING_JAIL = fileURLToPath(new URL("./fixtures/refusing-pane-jail.sh", 
 const EXEC_SERVER = fileURLToPath(new URL("./fixtures/fake-codex-exec-server.mjs", import.meta.url));
 const FAKE_CLAUDE = fileURLToPath(new URL("./fixtures/fake-claude.mjs", import.meta.url));
 const FAKE_CLAUDE_ASKS = fileURLToPath(new URL("./fixtures/fake-claude-asks.mjs", import.meta.url));
+const FAKE_CLAUDE_ESC = fileURLToPath(new URL("./fixtures/fake-claude-esc.mjs", import.meta.url));
 const FAKE_AGY = fileURLToPath(new URL("./fixtures/fake-agy.mjs", import.meta.url));
 const FAKE_AGY_GROWS = fileURLToPath(new URL("./fixtures/fake-agy-grows.mjs", import.meta.url));
 const FAKE_AGY_GROWS_PAST = fileURLToPath(new URL("./fixtures/fake-agy-grows-past.mjs", import.meta.url));
@@ -1394,6 +1395,83 @@ for (const [stated, usd, basis, why] of [
     await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
   });
 }
+
+// A Claude Code pane on OpenRouter's Claude goes through the route's Messages translation, which writes its own `msg_` id
+// into message_start: OpenRouter's id for the answer reaches the model proxy only in the translation's `ping`. With it, a
+// request a person stopped is booked at what OpenRouter's record of it says it cost, by the same lookup as an agy pane's
+// (openRouterGenerationCost); with no OpenRouter id (another provider's), it stays at its bound.
+const CLAUDE_STOPPED_GEN = "gen-1765396800-ClaudeEscAbCdEfGh";
+async function claudeEscPane(t, { answerId, generation }) {
+  const { RUNNER_RECORDS } = await import("@parcha/agentrun-kernel");
+  const { routeOf } = await import("../dist/runner/model-route.js");
+  const { runPtyPane } = await import("../../agentrun/lib/pty-pane.mjs");
+  const { WebSocket } = await import("ws");
+  const asks = [];
+  const real = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    const href = String(url);
+    if (!href.startsWith("https://openrouter.ai/api/v1/generation?")) return real(url, init);
+    asks.push({ id: new URL(href).searchParams.get("id"), auth: new Headers(init.headers).get("authorization") });
+    return generation(asks.length);
+  };
+  t.after(() => { globalThis.fetch = real; });
+  // OpenRouter's Messages API, as the translation asks it for Claude: the answer's start (its id `answerId`), then its
+  // thinking, the stream held open as the model thinks on until the Esc's abort ends it.
+  const openRouter = async (_url, init) => new Response(new ReadableStream({
+    start(c) {
+      const send = (event) => c.enqueue(new TextEncoder().encode(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`));
+      send({ type: "message_start", message: { id: answerId, type: "message", role: "assistant", model: "anthropic/claude-sonnet-5.5", content: [], stop_reason: null, usage: { input_tokens: 4000, output_tokens: 1 } } });
+      send({ type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "", signature: "" } });
+      send({ type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "Let me plan the essay." } });
+      init.signal?.addEventListener("abort", () => c.error(new Error("aborted")), { once: true });
+    },
+  }), { status: 200, headers: { "content-type": "text/event-stream" } });
+  const key = `not-a-secret-${"openrouter"}`;
+  const route = await routeOf("openrouter/anthropic/claude-sonnet-5.5", { OPENROUTER_API_KEY: key }, "default", ["anthropic-messages"], openRouter);
+  const { server, logged, entries } = await paneRun(t, {
+    launched: { pane: "claude", model: { provider: "openrouter", modelId: "anthropic/claude-sonnet-5.5" }, max_cost_usd: 2 },
+    hostEnv: { AGENT_MODEL_BASE_URL: undefined, OPENROUTER_API_KEY: key },
+    hosted: { routeOf: async () => route, paneClaude: { binary: FAKE_CLAUDE_ESC }, paneTimes: { idleMs: 60_000, mirrorMs: 50, generationWaitMs: 1_500 } },
+  });
+  const said = () => logged.join("\n");
+  const handover = await until(() => readAgentAttach(server, SEAL_KEY, RUN, "claude"), `the session handed over: ${said()}`);
+  let input;
+  const screen = { columns: 100, rows: 30, written: "", start: (onInput) => (input = onInput), stop: () => undefined, write: (bytes) => void (screen.written += Buffer.from(bytes).toString("utf8")) };
+  const done = runTestPtyPane(t, runPtyPane, { url: `ws://127.0.0.1:${handover.port}`, token: handover.token, terminal: screen, hello: { pty: "new" }, WebSocketImpl: WebSocket, pingMs: 200 });
+  const stopped = await until(() => /STOPPED 200 [^\r]*\r/.exec(screen.written)?.[0], `the request stopped: ${JSON.stringify(screen.written)} ${said()}`);
+  const first = await until(async () => (await entries()).filter((e) => e.kind === RUNNER_RECORDS.turn).map((e) => e.data).find((d) => d.turn === 1), `the stopped request booked: ${said()}`);
+  const end = async () => {
+    input(Buffer.from([0x1d]));
+    await done;
+    await sendCommand(server, RUN, { kind: "stop" });
+    await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+  };
+  return { asks, first, stopped, end, said };
+}
+
+test("a Claude Code pane on OpenRouter's Claude, through the translated route: a request a person stopped is booked at what OpenRouter's record of it says it cost, its bound kept beside it", { timeout: 120_000 }, async (t) => {
+  const { asks, first, stopped, end } = await claudeEscPane(t, { answerId: CLAUDE_STOPPED_GEN, generation: () => new Response(JSON.stringify({ data: { id: CLAUDE_STOPPED_GEN, total_cost: 0.0004, is_byok: false } }), { status: 200 }) });
+  // The Claude client read the translation's own start, the id in a ping it skips, then the thinking.
+  assert.match(stopped, /STOPPED 200 message_start,ping,content_block_start/, stopped);
+  assert.deepEqual(asks.map((a) => a.id), [CLAUDE_STOPPED_GEN], "asked by OpenRouter's id of the answer, which the translation passed on");
+  assert.ok(asks.every((a) => a.auth === `Bearer not-a-secret-openrouter`), "on the server's OpenRouter key");
+  assert.equal(first.rule, "stopped", JSON.stringify(first));
+  assert.equal(first.usd, 0.0004, `booked at OpenRouter's figure: ${JSON.stringify(first)}`);
+  assert.equal(first.bookedUsd, 0.0004, JSON.stringify(first));
+  assert.ok(first.tableUsd > first.usd, `the stop's bound kept beside it, above what was charged: ${JSON.stringify(first)}`);
+  assert.equal(first.estimated, undefined, "a reported figure, not an estimate");
+  await end();
+});
+
+test("a Claude Code pane through the translated route whose answer has no OpenRouter id: a request a person stopped is booked at its bound, as before, and nothing is looked up", { timeout: 120_000 }, async (t) => {
+  const { asks, first, stopped, end } = await claudeEscPane(t, { answerId: "msg_01NotOpenRouters", generation: () => new Response("{}", { status: 500 }) });
+  assert.match(stopped, /STOPPED 200 message_start,ping,content_block_start/, stopped);
+  assert.deepEqual(asks, [], "no OpenRouter id, so no lookup");
+  assert.equal(first.rule, "stopped", JSON.stringify(first));
+  assert.equal(first.usd, null, JSON.stringify(first));
+  assert.ok(first.bookedUsd > 0, `booked at its bound: ${JSON.stringify(first)}`);
+  await end();
+});
 
 test("a live pane's run reads working while its turn works and between turns once it ends, for a codex pane and an agy pane", { timeout: 120_000 }, async (t) => {
   const statusOf = async (server) => {

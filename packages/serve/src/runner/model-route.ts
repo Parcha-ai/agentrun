@@ -110,8 +110,8 @@ type PiModel = { id: string; provider: string; api: string; baseUrl?: string; co
 /** The wires a caller of routeOf speaks when it names none: Anthropic's Messages alone. */
 const MESSAGES_ONLY: readonly Wire[] = ["anthropic-messages"];
 type PiModels = { getModel(provider: string, id: string): unknown; streamSimple(model: never, context: never, options?: never): AsyncIterable<PiEvent> };
-type PiEvent = { type: string; contentIndex?: number; delta?: string; partial?: { content?: { type: string; id?: string; name?: string }[]; usage?: { input?: number; cacheRead?: number; cacheWrite?: number } }; toolCall?: { id: string; name: string; arguments: unknown }; reason?: string; message?: PiMessage; error?: PiMessage };
-type PiMessage = { usage?: RouteUsage & { reasoning?: number }; stopReason?: string; errorMessage?: string; content?: { type: string; text?: string; thinking?: string }[] };
+type PiEvent = { type: string; contentIndex?: number; delta?: string; partial?: { content?: { type: string; id?: string; name?: string }[]; usage?: { input?: number; cacheRead?: number; cacheWrite?: number }; responseId?: string }; toolCall?: { id: string; name: string; arguments: unknown }; reason?: string; message?: PiMessage; error?: PiMessage };
+type PiMessage = { usage?: RouteUsage & { reasoning?: number }; stopReason?: string; errorMessage?: string; responseId?: string; content?: { type: string; text?: string; thinking?: string }[] };
 
 /** The route of `model` ("provider/model-id"; undefined for the host's model of `tier`; a claimed run's pin, sent as
  *  pinned: chooseModel's PinnedModel), resolved from `env` as main resolves a run's model, on a wire of `wires` (the
@@ -406,6 +406,18 @@ export function messagesFetch(models: PiModels, target: PiModel, redact: Redact 
           }
           send({ type: "error", message: words, error: { type: errorTypeOf(failed), message: words } });
         };
+        // The provider's own id for the answer (pi-ai's `responseId`: OpenRouter's generation id), in one `ping` as soon as
+        // pi-ai has it, which Messages clients skip. message_start keeps this translation's own `msg_` id; the model proxy
+        // reads the provider's from the start of the stream (openRouterGenerationOf), so a request a person stops can be
+        // booked at what OpenRouter's record of it says it cost, as a route that passes OpenRouter's stream on is.
+        let idSent = false;
+        const sendId = (event: PiEvent) => {
+          if (idSent) return;
+          const id = event.partial?.responseId ?? (event.type === "done" ? event.message : event.type === "error" ? event.error : undefined)?.responseId;
+          if (typeof id !== "string" || id === "") return;
+          idSent = true;
+          send({ type: "ping", responseId: id });
+        };
         // Its own id, never the clock's: two answers started in the same millisecond (a stalled stream and the whole one asked
         // again, or two requests side by side) are two messages, and the claude-agent transcript tells them apart by it.
         send({ type: "message_start", message: { id: `msg_${randomUUID().replaceAll("-", "")}`, type: "message", role: "assistant", model: body.model ?? target.id, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } } });
@@ -462,6 +474,7 @@ export function messagesFetch(models: PiModels, target: PiModel, redact: Redact 
           // provider's came, and a stop prices its input by what the provider reported, its cache reads at their rate.
           let inputTold = false;
           for await (const event of asText ? [] : events) {
+            sendId(event);
             const at = event.contentIndex;
             const started = inputTold ? undefined : event.partial?.usage;
             if (started && (started.input ?? 0) + (started.cacheRead ?? 0) + (started.cacheWrite ?? 0) > 0) {
@@ -543,6 +556,7 @@ export function messagesFetch(models: PiModels, target: PiModel, redact: Redact 
               // Whether this try's reply began: any of its content's events (pi-ai's `start` is the request's own).
               let began = false;
               for await (const event of replies) {
+                sendId(event);
                 if (event.type !== "done" && event.type !== "error") {
                   // Read whole at its end: the model proxy is told the provider is not silent (its stall bound).
                   if (event.type !== "start") {
