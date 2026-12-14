@@ -58,6 +58,11 @@ test("a steer committed before a lost reply survives a restart without its local
   const path = `/runs/${id}/messages`;
   const body = { content: "Use the latest quarter.", expect_mode: "steer" };
   const key = { "idempotency-key": "steer-a" };
+  // A malformed resolution must leave the key available for the corrected request.
+  for (const invalid of [{ expect_mode: "steer" }, { ...body, said: "Words", learn: false }, { ...body, extra: true }]) {
+    const refused = await first.api("POST", path, { ...invalid, resolve_only: true }, key);
+    assert.equal(refused.status, 422, JSON.stringify(refused.body));
+  }
   const sent = await first.api("POST", path, body, key);
   assert.equal(sent.status, 202, JSON.stringify(sent.body));
   await first.close();
