@@ -203,7 +203,7 @@ printf '{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}\n'
 class CodexMcpListingTest(TestCase):
     SECRET = "sk-" + "listedsecret0123456789abcdef"
 
-    def run_codex(self, mode, **env):
+    def run_codex(self, mode, reply=None, **env):
         with tempfile.TemporaryDirectory() as root:
             project = os.path.join(root, "project")
             os.mkdir(project)
@@ -214,7 +214,7 @@ class CodexMcpListingTest(TestCase):
             paths = {key: os.path.join(root, key.lower()) for key in ("LIST_ARGS", "LIST_CWD", "TURN_ARGS")}
             with patch.dict(os.environ, {**paths, "LIST_MODE": mode, "SECRET": self.SECRET, **env}), \
                     patch.object(replies, "resolve_binary", return_value=fake):
-                result = replies.execute_reply("codex", "hi", project_path=project)
+                result = replies.execute_reply("codex", "hi", project_path=project, **(reply or {}))
             read = {}
             for key, path in paths.items():
                 read[key] = None
@@ -259,6 +259,29 @@ class CodexMcpListingTest(TestCase):
         with patch.object(replies, "CODEX_MCP_LIST_TIMEOUT", 0.5):
             self.assert_refused("slow", "timed out")
         self.assertLess(time.monotonic() - started, 4)
+
+    def test_the_listing_never_outlives_the_turns_own_timeout(self):
+        started = time.monotonic()
+        result, seen, _ = self.run_codex("slow", reply={"timeout": 0.5})
+
+        self.assertLess(time.monotonic() - started, 4)
+        self.assertIn("timed out", result["error"])
+        self.assertIsNone(seen["TURN_ARGS"])
+
+    def test_a_stop_during_the_listing_cancels_at_once_and_runs_nothing(self):
+        for hook in ("stopping", "on_tick"):
+            started = time.monotonic()
+            result, seen, _ = self.run_codex("slow", reply={hook: lambda: True})
+
+            self.assertLess(time.monotonic() - started, 4, hook)
+            self.assertEqual(result, {"status": "failed", "error": "codex reply cancelled by daemon stop.", "cancelled": True})
+            self.assertIsNone(seen["TURN_ARGS"], hook)
+
+    def test_a_stop_that_lands_after_the_listing_does_not_launch_the_turn(self):
+        result, seen, _ = self.run_codex("ok", reply={"stopping": lambda: True})
+
+        self.assertTrue(result.get("cancelled"), result)
+        self.assertIsNone(seen["TURN_ARGS"])
 
     def test_a_listing_that_does_not_parse_is_refused(self):
         self.assert_refused("garbage", "did not print JSON")

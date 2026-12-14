@@ -106,33 +106,51 @@ def unattended_env(harness, *, own_permissions=False):
     return {} if own_permissions else dict(UNATTENDED_ENV.get(harness, {}))
 
 
-def codex_mcp_servers(binary, cwd, env, *, timeout=None):
+class ListingStopped(Exception):
+    """The daemon asked the turn to stop while Codex's MCP servers were being listed."""
+
+
+def codex_mcp_servers(binary, cwd, env, *, timeout=None, halt=None):
     """Names of the MCP servers Codex would start in ``cwd`` (the user's and a trusted project's), from Codex's own
     listing. Raises ValueError with a short reason when the listing fails, times out, does not parse, or names a server
     that cannot be passed back to Codex as a config key; the turn is then refused rather than run with a server on.
-    The listing holds each server's environment, so none of it is kept or reported."""
+    Raises ListingStopped as soon as ``halt()`` is true. The listing holds each server's environment, so none of it is
+    kept or reported."""
     timeout = CODEX_MCP_LIST_TIMEOUT if timeout is None else timeout
+    deadline = time.monotonic() + timeout
     try:
-        listed = subprocess.run(
+        process = subprocess.Popen(
             [binary, "mcp", "list", "--json"],
             cwd=cwd,
             env=env,
             stdin=subprocess.DEVNULL,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=timeout,
             start_new_session=True,
         )
-    except subprocess.TimeoutExpired:
-        raise ValueError(f"codex mcp list timed out after {timeout}s") from None
     except OSError:
         raise ValueError("codex mcp list could not start") from None
-    if listed.returncode != 0:
-        raise ValueError(f"codex mcp list exited with status {listed.returncode}")
     try:
-        rows = json.loads(listed.stdout)
+        while True:
+            try:
+                stdout, _ = process.communicate(timeout=0.05)
+                break
+            except subprocess.TimeoutExpired:
+                if halt is not None and halt():
+                    raise ListingStopped() from None
+                if time.monotonic() >= deadline:
+                    raise ValueError(f"codex mcp list timed out after {int(timeout)}s") from None
+    finally:
+        _terminate_process(process)
+        if process.stdout is not None:
+            process.stdout.close()
+    if process.returncode != 0:
+        raise ValueError(f"codex mcp list exited with status {process.returncode}")
+    try:
+        rows = json.loads(stdout)
     except ValueError:
         raise ValueError("codex mcp list did not print JSON") from None
     if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
@@ -426,12 +444,26 @@ def execute_reply(
         return {"status": "failed", "error": "Working directory is not available on this machine."}
     cwd = project_path
     env = {**os.environ, **unattended_env(canonical, own_permissions=own_permissions)}
+    run_timeout = float(timeout or os.environ.get("AGENTRUN_REPLY_TIMEOUT_SECONDS", DEFAULT_REPLY_TIMEOUT))
+    started = time.monotonic()
+    deadline = started + run_timeout
+    cancelled_result = {"status": "failed", "error": f"{canonical} reply cancelled by daemon stop.", "cancelled": True}
     mcp_servers = None
     if canonical == "codex" and not own_permissions:
+        # Listed inside the turn's own time and stop checks: a slow listing neither outlives the turn nor holds up a stop.
+        def halt():
+            return (stopping is not None and stopping()) or (on_tick is not None and on_tick() is True)
+
         try:
-            mcp_servers = codex_mcp_servers(binary, cwd, env)
+            mcp_servers = codex_mcp_servers(
+                binary, cwd, env, timeout=min(CODEX_MCP_LIST_TIMEOUT, max(0.0, deadline - time.monotonic())), halt=halt
+            )
+        except ListingStopped:
+            return cancelled_result
         except ValueError as exc:
             return {"status": "failed", "error": CODEX_MCP_REFUSAL.format(reason=exc)}
+        if stopping is not None and stopping():
+            return cancelled_result
     try:
         argv, stdin_text = _build_command(
             canonical, binary, prompt, native_id=native_id, usage_path=usage_path, own_permissions=own_permissions,
@@ -440,9 +472,6 @@ def execute_reply(
     except ValueError as exc:
         return {"status": "failed", "error": str(exc)}
 
-    run_timeout = float(timeout or os.environ.get("AGENTRUN_REPLY_TIMEOUT_SECONDS", DEFAULT_REPLY_TIMEOUT))
-    started = time.monotonic()
-    deadline = started + run_timeout
     process = None
     out_chunks = []
     err_chunks = []
@@ -492,7 +521,7 @@ def execute_reply(
             thread.join(timeout=1.0)
 
     if cancelled:
-        return {"status": "failed", "error": f"{canonical} reply cancelled by daemon stop.", "cancelled": True}
+        return cancelled_result
     if timed_out:
         return {"status": "failed", "error": f"{canonical} reply timed out after {int(run_timeout)}s"}
 
