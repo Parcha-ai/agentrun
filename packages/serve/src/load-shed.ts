@@ -239,19 +239,23 @@ const REFUSAL_LANES_KEPT = 1_024;
  *  in flight, the server's, and the reads refused in the lane since its last line, this one included. The first line of a
  *  window after one that held lines back is preceded by `read_shed_suppressed` with how many. */
 export function shedRefusalLog({ now = () => performance.now(), salt = randomBytes(16) }: { now?: () => number; salt?: Buffer } = {}): (refusal: ShedRefusal) => string[] {
-  const lanes = new Map<string, { at: number; refused: number }>();
+  // The lanes told in a line, by when and their refusals since. At most REFUSAL_LINES_AT_MOST join it a window, so one
+  // told within REFUSAL_LINE_EVERY_MS is never among those forgotten. Apart from it, the refusals of lanes the global
+  // bound held back, never told: past REFUSAL_LANES_KEPT of those, the oldest's count is dropped, never a told lane's.
+  const told = new Map<string, { at: number; refused: number }>();
+  const held = new Map<string, number>();
+  const bounded = <V>(lanes: Map<string, V>, id: string, value: V) => {
+    lanes.delete(id);
+    lanes.set(id, value);
+    if (lanes.size > REFUSAL_LANES_KEPT) lanes.delete(lanes.keys().next().value as string);
+  };
   let windowFrom = Number.NEGATIVE_INFINITY;
   let said = 0;
   let suppressed = 0;
-  const keep = (id: string, lane: { at: number; refused: number }) => {
-    lanes.delete(id);
-    lanes.set(id, lane);
-    if (lanes.size > REFUSAL_LANES_KEPT) lanes.delete(lanes.keys().next().value as string);
-  };
   return ({ reason, lane, laneCap, laneInFlight, reads, readsCap }) => {
     const id = createHmac("sha256", salt).update(`${lane.kind} ${lane.key}`).digest("hex").slice(0, 8);
     const at = now();
-    const last = lanes.get(id);
+    const last = told.get(id);
     if (last && at - last.at < REFUSAL_LINE_EVERY_MS) {
       last.refused++;
       return [];
@@ -264,15 +268,15 @@ export function shedRefusalLog({ now = () => performance.now(), salt = randomByt
       suppressed = 0;
     }
     if (said >= REFUSAL_LINES_AT_MOST) {
+      // Its refusals wait for its next line.
       suppressed++;
-      // Its refusals wait for its next line: not told, the lane is not marked as told.
-      if (last) last.refused++;
-      else keep(id, { at: Number.NEGATIVE_INFINITY, refused: 1 });
+      bounded(held, id, (held.get(id) ?? 0) + 1);
       return lines;
     }
     said++;
-    const refused = (last?.refused ?? 0) + 1;
-    keep(id, { at, refused: 0 });
+    const refused = (last?.refused ?? 0) + (held.get(id) ?? 0) + 1;
+    held.delete(id);
+    bounded(told, id, { at, refused: 0 });
     lines.push(logLine("read_shed", { reason, lane: lane.source ?? lane.kind, lane_id: id, lane_cap: laneCap, lane_in_flight: laneInFlight, reads_in_flight: reads, reads_cap: readsCap, refused, level: "warn" }));
     return lines;
   };

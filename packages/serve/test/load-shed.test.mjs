@@ -121,6 +121,23 @@ test("many lanes refused at once are told in at most so many lines a window, and
   assert.equal(log(refusal(REFUSAL_LINES_AT_MOST + 1)).length, 1, "said once");
 });
 
+test("lanes the global bound holds back never push out a lane told moments ago: it keeps its quiet spell and its count", () => {
+  let now = 0;
+  const log = shedRefusalLog({ now: () => now });
+  const refusal = (key) => ({ reason: "caller_busy", lane: { kind: "caller", key, source: "person" }, laneCap: 4, laneInFlight: 4, reads: 64, readsCap: 64 });
+  for (let n = 0; n < REFUSAL_LINES_AT_MOST - 1; n++) log(refusal(`person t p${n}`));
+  now = 4_900;
+  assert.equal(log(refusal("person t told")).length, 1, "told: the window's last line");
+  assert.deepEqual(log(refusal("person t told")), [], "counted, not told");
+  for (let n = 0; n < 1_100; n++) assert.deepEqual(log(refusal(`person t held${n}`)), [], "held back by the global bound");
+  now = 5_000;
+  const told = log(refusal("person t told"));
+  assert.deepEqual(told, [], "still within its own quiet spell");
+  now = 4_900 + REFUSAL_LINE_EVERY_MS;
+  const [line] = log(refusal("person t told")).filter((l) => l.includes("event=read_shed "));
+  assert.match(line, /refused=3 /, "its count since its last line, none lost");
+});
+
 test("while the loop is behind every read but the sweep's is refused; a lag that comes back soon after reads were let in keeps them out longer each time", () => {
   let now = 0;
   let lag = 0;
