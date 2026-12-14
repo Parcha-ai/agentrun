@@ -4,6 +4,7 @@
 // The renderer and the hearing keep their words; only where the entries come from changes.
 import { createHash } from "node:crypto";
 import { inspect } from "node:util";
+import { visitRows } from "../rows.js";
 import type { Context } from "@earendil-works/chord/context";
 import type { EntryLike, SideSpend, TimelineEvent, TimelineOptions } from "../timeline/index.js";
 import { CALL_ENDED_WITH_RUN, CALL_REFUSED, CAPS, endedOnTurnEndingTool, FEEDBACK_SUFFIX, isFeedbackRow, isMessageRow, MODEL_REQUEST_UNSENT, timelineOfYielding, TOOL_COST, toolCallWords, usageWords } from "../timeline/index.js";
@@ -277,10 +278,32 @@ export async function runTimeline(store: Store, runId: string, context: Context,
     const at = slot && journalRevisionOf(entries);
     const kept = slot && rendersKept.get(store.origin)?.get(slot.key);
     if (kept && kept.at === at) return [...kept.rows];
-    timelineRenders.seen?.(runId);
-    const rows = feedbackMarked(await timelineOfYielding(withPaidCosts(withFeedback(joinedAnswers(piShaped(mediaShaped(shown, jobs))))), asked), entries);
-    if (slot && at !== undefined) keepRender(store, slot, at, rows);
-    return rows;
+    const make = async () => {
+      timelineRenders.seen?.(runId);
+      return feedbackMarked(await timelineOfYielding(withPaidCosts(withFeedback(joinedAnswers(piShaped(mediaShaped(shown, jobs))))), asked), entries);
+    };
+    if (!slot || at === undefined) return make();
+    // Join only work eligible for the same memo entry, including the purge generation. Later passes
+    // may replace elements of the array, so each reader takes its own copy.
+    let pending = rendering.get(store.origin);
+    if (!pending) rendering.set(store.origin, (pending = new Map()));
+    const other = pending.get(slot.key);
+    if (other && other.at === at && other.since === slot.since) return [...await other.rows];
+    const rows = make().then(async (made) => {
+      const cost = await renderCost(slot.key, at, made);
+      if (pending.get(slot.key)?.rows === rows && servedSince(store) === slot.since) {
+        let cache = rendersKept.get(store.origin);
+        if (!cache) rendersKept.set(store.origin, (cache = new ByteLru(() => renderBudget.bytes, (_, entry) => entry.cost)));
+        cache.set(slot.key, { at, rows: made, cost });
+      }
+      return made;
+    });
+    pending.set(slot.key, { at, since: slot.since, rows });
+    try {
+      return await rows;
+    } finally {
+      if (pending.get(slot.key)?.rows === rows) pending.delete(slot.key);
+    }
   };
   const first = await render();
   const catalog = await runCatalog(store, runId, first);
@@ -672,7 +695,8 @@ const cutOfRedactor = new WeakMap<object, { readonly set: string; readonly since
  *  `calls` read's, labels, a live redactor: never kept), so the Whole, rendered with no redactor, is never kept. Dropped
  *  with the run's other texts (forgetServedAnswers), and kept only while no run's text was forgotten since the read that
  *  made its cut began. Each row kept is frozen: a pass after the render makes new rows, never writes into these. */
-const rendersKept = new WeakMap<Store, ByteLru<{ readonly at: string; readonly rows: readonly TimelineEvent[] }>>();
+const rendersKept = new WeakMap<Store, ByteLru<{ readonly at: string; readonly rows: readonly TimelineEvent[]; readonly cost: number }>>();
+const rendering = new WeakMap<Store, Map<string, { at: string; since: number; rows: Promise<TimelineEvent[]> }>>();
 /** The bound of the render memo (rendersKept): half the cut memo's, read at start. */
 export const renderBudget = { bytes: Math.floor(cutBudget.bytes / 2) };
 /** What one kept row costs beyond its strings: the object and its numbers and flags, as counted. */
@@ -687,8 +711,6 @@ function stringBytesOf(value: unknown): number {
   else for (const [key, item] of Object.entries(value)) sum += 2 * key.length + stringBytesOf(item);
   return sum;
 }
-const rowsCost = (key: string, kept: { readonly at: string; readonly rows: readonly TimelineEvent[] }): number =>
-  2 * (key.length + kept.at.length) + kept.rows.reduce((sum, row) => sum + RENDER_ROW + stringBytesOf(row), 0);
 
 /** The journal revision `entries` (a run's, in log order) are at: how many, the last id, and a hash of every id in order.
  *  A journal only grows, so a read with any entry more or other reads another revision. */
@@ -718,13 +740,14 @@ export function rendersKeptOf(store: Store): { bytes: number; keys: string[] } {
   return { bytes: kept?.bytes ?? 0, keys: [...(kept?.keys() ?? [])] };
 }
 
-/** `rows` kept in `slot` at journal revision `at`, frozen, while no run's text was forgotten since its cut was made. */
-function keepRender(store: Store, slot: { readonly key: string; readonly since: number }, at: string, rows: readonly TimelineEvent[]): void {
-  if (servedSince(store) !== slot.since) return;
-  let kept = rendersKept.get(store.origin);
-  if (!kept) rendersKept.set(store.origin, (kept = new ByteLru(() => renderBudget.bytes, rowsCost)));
-  for (const row of rows) Object.freeze(row);
-  kept.set(slot.key, { at, rows });
+/** Freeze and count in short slices before publishing. Insertion and eviction use the finished total. */
+async function renderCost(key: string, at: string, rows: readonly TimelineEvent[]): Promise<number> {
+  let cost = 2 * (key.length + at.length);
+  await visitRows(rows, (row) => {
+    Object.freeze(row);
+    cost += RENDER_ROW + stringBytesOf(row);
+  });
+  return cost;
 }
 
 /** What the readers of `store` keep of their cuts now: the bytes counted (cutBudget bounds it), the texts and the sets, and

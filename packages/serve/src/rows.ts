@@ -39,6 +39,21 @@ const SEQ_FREE = (row: TimelineEvent): { text: string; bytes: number } => {
   return { text: createHash("sha256").update(json).digest("base64"), bytes: json.length };
 };
 
+/** Give socket and timer callbacks a turn between batches of expensive, independent row work.
+ *  A long pass also yields at its end so its last batch does not run into the synchronous publish. */
+export async function visitRows(rows: readonly TimelineEvent[], visit: (row: TimelineEvent) => void): Promise<void> {
+  const started = performance.now();
+  let from = started;
+  for (const row of rows) {
+    visit(row);
+    if (performance.now() - from >= 8) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      from = performance.now();
+    }
+  }
+  if (from !== started) await new Promise<void>((resolve) => setImmediate(resolve));
+}
+
 export class RowLog {
   private readonly slots = new Map<string, Slot>();
   private readonly uses = new Map<string, number>();
@@ -65,19 +80,31 @@ export class RowLog {
     return this.clock.next();
   }
 
+  /** Hash before taking a shared log. Only the returned function touches it, synchronously, so another
+   *  poll can never page a half-applied diff. Callers of sync outside the polling path still hash inline. */
+  static async prepare(rows: readonly TimelineEvent[]) {
+    const hashes = new Map<TimelineEvent, ReturnType<typeof SEQ_FREE>>();
+    await visitRows(rows, (row) => hashes.set(row, SEQ_FREE(row)));
+    return { rows, apply: (log: RowLog) => log.apply(rows, (row) => hashes.get(row)!) };
+  }
+
   /** Make the served rows equal `rows`, in their order: new ids are added after every row served so far, changed ones
    *  keep their seq, and ids no longer there are dropped, except those `keep` says stay (a row a committed entry made: the
    *  timeline only grows). A row that now comes after a row served later than it moves after it (a new seq, as a change),
    *  so this log reads as a fresh one synced from the same rows: the learning row, which the view adds after every row of
    *  the run, moves after a feedback round's rows or a follow-up's. Returns whether anything changed. */
   sync(rows: readonly TimelineEvent[], keep?: (id: string) => boolean): boolean {
+    return this.apply(rows, SEQ_FREE, keep);
+  }
+
+  private apply(rows: readonly TimelineEvent[], digest: typeof SEQ_FREE, keep?: (id: string) => boolean): boolean {
     let changed = false;
     const present = new Set<string>();
     // The latest seq of the rows so far, the usage row's left out (it goes last below).
     let latest = -1;
     for (const row of rows) {
       present.add(row.id);
-      const { text, bytes } = SEQ_FREE(row);
+      const { text, bytes } = digest(row);
       const slot = this.slots.get(row.id);
       if (slot && !slot.dropped) {
         const behind = row.kind !== "usage" && slot.seq < latest;
