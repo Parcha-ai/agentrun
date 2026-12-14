@@ -83,7 +83,7 @@ test("the worker's check is the same check: a binary file holding a value is ref
   assert.equal(heldCutsPooled.data, small, "a small write is checked on the loop");
   assert.equal(readFileSync(join(dir, "small.txt"), "utf8"), "key=[redacted]");
   // Its start said in the run's log: its kind and size, never its path or its bytes.
-  assert.deepEqual(said, [heldCutStartWords("binary", MIB), heldCutStartWords("text", Buffer.byteLength(text))]);
+  assert.deepEqual(said, [heldCutStartWords("file", MIB), heldCutStartWords("text", Buffer.byteLength(text))]);
   assert.ok(said.every((words) => !words.includes("leaky") && !words.includes("log.txt") && !words.includes(CANARY)));
 });
 

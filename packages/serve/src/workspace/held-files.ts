@@ -178,7 +178,8 @@ function pooledCuts(redact: Redact, cuts: ReturnType<typeof heldCuts>, said?: (w
       const spec = big(size);
       if (!spec) return cuts.data(data);
       heldCutsPooled.data += 1;
-      starts(typeof data === "string" || textOf(data) !== undefined ? "text" : "binary", size);
+      // Named by what was handed, never read for it here: reading a file of megabytes for its kind is what this avoids.
+      starts(typeof data === "string" ? "text" : "file", size);
       try {
         const got = await poolOf().run({ kind: "data", spec, data: typeof data === "string" ? data : ownBytes(data) }, heldCutTime.ms(size));
         if ("same" in got) return { data };
