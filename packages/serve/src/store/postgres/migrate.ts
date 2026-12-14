@@ -1,7 +1,7 @@
 // The store's Postgres schema, owned by AgentRun: versioned SQL files (migrations/NNNN_name.sql), applied in order by
 // `agentrun-serve migrate` or by the server at its start (AGENTRUN_MIGRATE=auto, the default; off, the server applies
-// nothing and refuses a schema behind its build, naming the pending files and that command), one transaction per
-// file under a session advisory lock (two processes at once apply each file once), each recorded in
+// nothing and refuses a schema behind its build, naming the pending files and that command), a transaction per ordinary file
+// and standalone concurrent indexes under a session advisory lock (two processes at once apply each file once), each recorded in
 // <schema>.schema_migrations with its file's SHA-256. An applied file is never edited: a server or a runner that finds one
 // changed refuses to start, naming it (AppliedMigrationChanged). A server opens a schema ahead of its build (a later
 // release migrated it, and this one is its rollback): it says which versions it does not know, and runs while the runner
@@ -18,6 +18,7 @@ import type pg from "pg";
 import { setTimeout as sleep } from "node:timers/promises";
 import { RunnerBelowFloor } from "../store.js";
 import { answered, ROLLBACK_ANSWER_MS, SCHEMA_NAME, SetupTransactionUncertain } from "./connection.js";
+import { buildIndex, concurrentIndex, verifyIndex } from "./migration-index.js";
 import { findings } from "./migration-policy.js";
 import { exhausted, MigrationLimitError, migrationLimits, migrationTransaction, sqlstate, type MigrationLimits } from "./migration-limits.js";
 import { serveFile } from "../../serve-file.js";
@@ -313,7 +314,8 @@ export class StoreAwaitsMigration extends Error {
   }
 }
 
-/** Apply one file and its ledger row per transaction. A session lock spans commits and retries, using the same key
+/** Commit ordinary files with their ledger rows and verify standalone indexes before recording them.
+ *  A session lock spans commits and retries, using the same key
  *  as an earlier release's transaction lock. On failure, the next invocation resumes at the first unrecorded file.
  *  A schema ahead of this build is left alone. Report only the files this invocation committed. */
 export async function migrate(client: pg.ClientBase, schema: string, at: number, migrations: readonly Migration[] = migrationsIn(), warn?: (message: string) => void, limits = migrationLimits(), applied?: (files: readonly Migration[]) => void): Promise<number> {
@@ -326,9 +328,10 @@ export async function migrate(client: pg.ClientBase, schema: string, at: number,
   let pending: readonly Migration[] = [];
   let found = known;
 
+  const where = () => `${placeOf(schema)}: ${step}`;
   // Keep setup and the first file together: a failed first file must not leave an empty schema behind.
   async function apply(index: number) {
-    await migrationTransaction(client, limits, "statement", () => `${placeOf(schema)}: ${step}`, async () => {
+    const standalone = await migrationTransaction(client, limits, "statement", where, async () => {
       if (!locked) {
         requested = true;
         await client.query("SELECT pg_catalog.pg_advisory_lock(hashtext($1), hashtext('migrate'))", [schema]);
@@ -354,15 +357,33 @@ export async function migrate(client: pg.ClientBase, schema: string, at: number,
       }
       const migration = pending[index];
       if (!migration) return;
+      const build = concurrentIndex(migration.sql);
+      if (build === "invalid") throw new MigrationLintError(`Invalid index migration ${fileOf(migration)}`);
       if (migration.check !== undefined) {
+        if (build) await client.query("SET TRANSACTION READ ONLY");
         step = fileOf(migration).replace(/\.sql$/, ".check.sql");
         const refusals = (await client.query(migration.check)).rows.map((row: { refusal?: unknown }) => String(row.refusal));
         if (refusals.length > 0) throw new Error(`${placeOf(schema)} cannot take migration ${fileOf(migration)}: ${refusals.join("; ")}`);
       }
       step = fileOf(migration);
+      if (build) return { build, migration };
       await client.query(migration.sql);
-      await client.query("INSERT INTO schema_migrations (version, name, sha256, applied_at, runners_breaking) VALUES ($1, $2, $3, $4, $5)", [migration.version, migration.name, migration.sha256, at, migration.breaking ?? marksBreaking(migration.sql)]);
+      await record(migration);
     });
+    if (!standalone) return;
+    const { build, migration } = standalone;
+    await buildIndex(client, schema, migration.sql, limits);
+    await migrationTransaction(client, limits, "statement", where, async () => {
+      await client.query(`SET LOCAL search_path TO ${schema}`);
+      await verifyIndex(client, schema, build);
+      const updated = await client.query("UPDATE store_meta SET schema_version = $1 WHERE singleton = 1", [migration.version]);
+      if (updated.rowCount !== 1) throw new Error(`${where()}: missing store metadata`);
+      await record(migration);
+    });
+  }
+
+  async function record(migration: Migration) {
+    await client.query("INSERT INTO schema_migrations (version, name, sha256, applied_at, runners_breaking) VALUES ($1, $2, $3, $4, $5)", [migration.version, migration.name, migration.sha256, at, migration.breaking ?? marksBreaking(migration.sql)]);
   }
 
   try {

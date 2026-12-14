@@ -1,17 +1,18 @@
 import { createHash } from "node:crypto";
+import { concurrentIndex } from "./migration-index.js";
 import { alterTable, breakingIn, clauses, identifier, relation, statements, type Statement } from "./migration-lint.js";
 
 const remedy = {
   RUNNER_BREAKING: "Make the change additive or mark it with -- runners: breaking.",
   RUNNERS_MARKER: "Remove -- runners: breaking. From 0045 on, every migration must work with the previous release (CONTRIBUTING.md).",
   CONSTRAINT_VALIDATION: "Add a named CHECK or FOREIGN KEY NOT VALID on the unqualified table, register the table and constraint in VALIDATED_AT_OPEN for validation after commit, and confirm in review that the previous release's writes satisfy it.",
-  EXISTING_UNIQUE: "Defer existing-table UNIQUE until a concurrent index execution mode can verify the index before attachment.",
+  EXISTING_UNIQUE: "Review earlier writes and use a standalone unique index built concurrently. Leave constraint attachment for a separate change.",
   TEXT_COLLATION: 'Declare each scalar TEXT column with COLLATE "C".',
   UNBOUNDED_UPDATE: "Use a resumable backfill at server open like backfillNativeCommandOwners, or a marked single batch of at most 1000 primary keys.",
   UNSAFE_DEFAULT: "Add a nullable column or use a constant default. A volatile default, identity or stored expression can rewrite the table.",
-  BLOCKING_INDEX: "Use a concurrent index build outside the migration transaction. Defer the index until that mode is available.",
+  BLOCKING_INDEX: "Use a standalone concurrent index build with -- transaction: none.",
   TRANSACTION_CONTROL: "Leave transaction boundaries to the migration runner. Each file commits with its ledger row.",
-  CONCURRENT_INDEX: "CONCURRENTLY requires a separate execution mode outside the migration transaction.",
+  CONCURRENT_INDEX: "Use -- transaction: none on a file containing only CREATE [UNIQUE] INDEX CONCURRENTLY IF NOT EXISTS with simple column names.",
 };
 const additive = "Make the change additive. The previous release keeps running on this schema, so split the change across releases (CONTRIBUTING.md).";
 type Rule = keyof typeof remedy;
@@ -269,6 +270,11 @@ export function findings(file: string, sql: string, version: number, marked: boo
   const compatible = policyMode === "compatible";
   const retired = compatible && version > 0 ? contracts(sql) : new Set<string>();
   const refusals = compatible && marked ? [`${file} leading comment [RUNNERS_MARKER] ${remedy.RUNNERS_MARKER}`] : [];
+  const index = concurrentIndex(sql);
+  if (index) {
+    if (index === "invalid" || !compatible || !version) refusals.push(`${file} [CONCURRENT_INDEX] ${remedy.CONCURRENT_INDEX}`);
+    return refusals;
+  }
   for (const [i, statement] of statements(sql).entries()) {
     const rules = policy(statement, checks, compatible ? retired : undefined);
     if ((compatible || (policyMode === "require-marker" && !marked)) && breakingIn(statement).length &&

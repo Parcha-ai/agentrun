@@ -12,7 +12,7 @@
 // passes only when every check ran. On a store not set up yet no check runs (no table has a row), and the plan says so.
 // It names the pending files written before the rule that a migration works with the release before it (0044 and
 // before): the servers and runners of that release stop before migrate applies them.
-// Without --plan it applies the pending files with the server's own migrate() (one transaction per file, the session lock,
+// Without --plan it applies the pending files with the server's own migrate() (a session lock across files,
 // checksums, the lint and the checks), then validates the checks a migration added NOT VALID (validateChecks), as the
 // server's open does, and prints the files it applied (none when another migrate applied them first).
 //
