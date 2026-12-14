@@ -171,7 +171,7 @@ import { defaultTools, runRevision, runTools } from "./default-tools.js";
 import { serverKeyMissing } from "./run-model-key.js";
 import { exportReadsOverStore } from "./run-export-store.js";
 import { runGraphView, type RunReadsDeps } from "./run-reads-over-store.js";
-import { type CutScrub, ExportFailed, restoreIdsOf, runExport } from "./run-export.js";
+import { type CutScrub, runExport } from "./run-export.js";
 import { exportOffLoop } from "./export-pool.js";
 import { SHARE_HOST_ROUTES, shareHost } from "./share-host.js";
 import { fixedOperationsOf, requestSpans, type RequestSpans, templatesOf } from "./otel/request-spans.js";
@@ -4493,10 +4493,19 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     readRunLearning,
     readRunDiff: (runId) => servedRunDiff({ serverSecrets, signIns, sealKey }, store, data, runId),
   });
-  const { runRead, getRun, getRunGraph } = runReadRoutes({
+  const { runRead, getRun, getRunGraph, getRunUsage, getRunExport, listRollouts: getRollouts, listRunRollouts, getRunTrace } = runReadRoutes({
     readSources, keptAnswers, ctx, learning, learningShown, runReadDepsFor, needRun,
     graphOf: (id) => runGraphView(store, id, runReadsDeps),
-    send, sendJson,
+    usageOf: (id, from = readSources) => servedRunUsage({ serverSecrets: from.serverSecrets, signIns: from.signIns, sealKey }, from.store, id),
+    exportView: () => ownOriginOf(),
+    exportBundle: (id, origin, restore) => {
+      const viewDeps = viewDepsFor(origin);
+      return runExport(id, exportReadsOverStore(store, id, { view: viewDeps, timeline: servedTimelineDeps, runReads: runReadsDeps, cut: { serverSecrets, signIns, sealKey } }, ctx), { restore, version: VERSION, make: exportOffLoop, ...(options.shareScrub ? { scrub: options.shareScrub } : {}) });
+    },
+    scopedRollouts: (url) => listRollouts(store, url, scopeOf()),
+    rolloutsOf: (id, url) => runRollouts(servedTimelineDeps, store, id, url, ctx),
+    traceOf: (id) => servedRunTrace(servedTimelineDeps, store, id, ctx),
+    log, send, sendJson,
   });
   const { listRuns, listAllRuns } = runListRoutes({
     store, ctx, lister, viewDepsFor, serverSecrets, scopeOf, needAgent, linkOrigin, send,
@@ -5592,52 +5601,15 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "getRunGraph":
         return getRunGraph(res, id);
       case "getRunUsage":
-        // The run's lines from its booking (run-usage.ts), the figures its cost.usd joins: none, with why, while it is at work
-        // or where its figure is not its booking's.
-        // Names through the run's cut, and a withheld run refused (403), as its trace is.
-        if (!ended) {
-          await needRun(id);
-          return send(res, 200, await servedRunUsage({ serverSecrets, signIns, sealKey }, store, id));
-        }
-        return sendJson(res, 200, await keptAnswers.read(id, "usage", async (from) => {
-          // Its view is read too, over the server's own store: a read of an ended run stores a cost its end could not (healStoredCost).
-          await needRun(id);
-          const usage = await servedRunUsage({ serverSecrets: from.serverSecrets, signIns: from.signIns, sealKey }, from.store, id);
-          // A computer still open is billed up to now: its usage moves with the clock.
-          return { body: usage, final: usage !== undefined && usage.reason !== "running" && (usage.computer_intervals ?? []).every((one) => one.ended_at !== null) };
-        }));
-      case "getRunExport": {
-        await needRun(id);
-        const restore = restoreIdsOf(url);
-        const viewDeps = viewDepsFor(ownOriginOf());
-        let bundle: { body: string };
-        // Its scrubs run in the export worker (export-pool.ts exportOffLoop), never on this loop: a large run's took 58 s.
-        try {
-          bundle = await runExport(id, exportReadsOverStore(store, id, { view: viewDeps, timeline: servedTimelineDeps, runReads: runReadsDeps, cut: { serverSecrets, signIns, sealKey } }, ctx), { restore, version: VERSION, make: exportOffLoop, ...(options.shareScrub ? { scrub: options.shareScrub } : {}) });
-        } catch (error) {
-          if (error instanceof ApiError) throw error;
-          // Fails closed: a scrub that failed, a read-back that found a value, or anything else that threw while the
-          // bundle was made. Not one byte of it: a 500 with an empty body. The log names why (what threw by its class),
-          // never a word of the run. A scrub past its budget is no failure here: 413 export_too_large, an ApiError.
-          log?.(logLine("export_failed", { run: id, why: error instanceof ExportFailed ? error.message : (error as Error)?.name ?? "error", level: "error" }));
-          res.writeHead(500, { "cache-control": "no-store", "content-length": "0" });
-          return void res.end();
-        }
-        res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store", "x-content-type-options": "nosniff", "content-length": String(Buffer.byteLength(bundle.body)) });
-        return void res.end(bundle.body);
-      }
+        return await getRunUsage(res, id, ended);
+      case "getRunExport":
+        return await getRunExport(res, id, url);
       case "listRollouts":
-        // EXPERIMENTAL (rollouts.ts): the pane runs the caller reads, scoped as GET /runs is.
-        return send(res, 200, await listRollouts(store, url, scopeOf()));
+        return await getRollouts(res, url);
       case "listRunRollouts":
-        await needRun(id);
-        // One pane run's pieces from its cursor, cut by the run's one cut, as its timeline is (rollouts.ts).
-        return send(res, 200, await runRollouts(servedTimelineDeps, store, id, url, ctx));
+        return await listRunRollouts(res, id, url);
       case "getRunTrace":
-        await needRun(id);
-        // The run's spans over its served Timeline rows and its journal (run-trace.ts): cut by the run's one cut, as its
-        // Timeline is; a run withheld is refused (403), as its graph is.
-        return send(res, 200, await servedRunTrace(servedTimelineDeps, store, id, ctx));
+        return await getRunTrace(res, id);
       case "pauseRun":
       case "resumeRun":
         return await runCommands.pauseOrResume(req, res, id, found.name);
