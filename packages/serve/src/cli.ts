@@ -59,7 +59,7 @@ const USAGE = `usage: agentrun-serve [--data DIR] [--listen ADDR] [--port N] [--
 ${RUNNER_USAGE_LINES.map((line) => `       ${line}`).join("\n")}
        agentrun-serve store-schema [--data DIR]
        agentrun-serve store-schema --build
-       agentrun-serve migrate [--plan] [--data DIR]
+       agentrun-serve migrate [--plan] [--json] [--data DIR]
        agentrun-serve scrub RUN [--data DIR] [--json]
        agentrun-serve recensus RUN [--data DIR] [--values FILE] [--timeout-ms N]
        agentrun-serve workspace-backfill FILE [--data DIR] [--apply]
@@ -212,11 +212,11 @@ this build knows. A running server says the same in GET /v2/capabilities (store_
 a deploy step of its own, before the server of this build starts: in one transaction under the migration lock, each
 applied file's text checked against this build's and each pending file's check run first, then it validates the checks a
 migration added NOT VALID. A server started with AGENTRUN_MIGRATE=off applies none itself, and refuses a store behind its
-build, naming the pending files. --plan writes nothing (one READ ONLY transaction): it lists the pending files, runs each
-one's check and prints every refusal and every check it could not run, and names each pending file numbered 0044 or
-before, whose release before stops first. Exit 0 once applied, or planned with no refusal and every check run; 1 on a
-refusal or a check not run, or when the store could not be read or migrated; 2 for bad arguments, or the SQLite store,
-whose server upgrades it at its start.
+build, naming the pending files. --plan runs the checks in one read-only snapshot. It lists pending files and, when
+the plan passes, their SQL. Stop the previous release before applying any pending files it names through 0044.
+--json prints a single plan or result for automation (deploy/README.md). Exit 0 on a clean plan or completed apply,
+1 on a refusal, a check that could not run or a database error, 2 for bad arguments or SQLite. After commit, incomplete
+validation warns in text mode (exit 0) and exits 3 with --json. Run migrate again even with no pending files to retry.
 
 \`agentrun-serve recensus RUN\` counts the files of run RUN again when its end wrote "unscanned" (its census came too late
 or failed, and the runner's one retry did too), so its files read again with ?cut=run, in a share and in an export. Its end
@@ -568,6 +568,10 @@ if (process.argv[2] === "eval-template") {
     console.error(error.message);
     process.exitCode = 2;
   }
+} else if (process.argv[2] === "migrate") {
+  // A full plan can exceed a pipe's buffer. Let stdout drain before exiting.
+  const { migrateMain } = await import("./store/migrate-command.js");
+  process.exitCode = await migrateMain(process.argv.slice(3), defaultData(), USAGE);
 } else {
   // The runner process (runner/main.ts): beside the server, its own store connection in --data, claiming runs until SIGTERM
   // or SIGINT. Its exit: 2 bad arguments, 3 a store schema it does not know (or one whose runner floor rose above it while it
@@ -582,12 +586,6 @@ if (process.argv[2] === "eval-template") {
   if (process.argv[2] === "store-schema") {
     const { storeSchemaMain } = await import("./store/store-schema.js");
     process.exit(await storeSchemaMain(process.argv.slice(3), defaultData(), USAGE));
-  }
-
-  // The Postgres store's migrations as a step of their own (store/migrate-command.ts); --plan writes nothing.
-  if (process.argv[2] === "migrate") {
-    const { migrateMain } = await import("./store/migrate-command.js");
-    process.exit(await migrateMain(process.argv.slice(3), defaultData(), USAGE));
   }
 
   // Agents made before their backend named their workspace, put in one (workspace-backfill.ts); a dry run by default.

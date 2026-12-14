@@ -37,7 +37,7 @@ async function repo(fn) {
     // No background maintenance: a commit's detached `git maintenance run --auto` can write in .git while the rm below
     // empties it (ENOTEMPTY). maxRetries covers any other late writer.
     const git = (...args) => exec('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'gc.auto=0', '-c', 'maintenance.auto=false', ...args], { cwd: root });
-    await git('init', '-q'); await git('add', '-A'); await git('commit', '-q', '-m', 'base');
+    await git('init', '-q', '-b', 'main'); await git('add', '-A'); await git('commit', '-q', '-m', 'base');
     await fn(root, git);
   } finally { await rm(root, { recursive: true, force: true, maxRetries: 5 }); }
 }
@@ -998,6 +998,102 @@ const checkAt = async (root, base) => {
   return spawnSync(process.execPath, [join(root, 'scripts/changes.mjs'), '--check', ...(base ? ['--base', base] : [])], { cwd: root, encoding: 'utf8' });
 };
 
+test('--check excludes migration notes in fragments shipped on or off main', () => repo(async (root, git) => {
+  const dir = join(root, 'packages/serve/src/store/postgres/migrations');
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(root, 'packages/serve/package.json'), JSON.stringify({ name: '@parcha/agentrun-serve' }));
+  const note = join(root, 'changes/store.md');
+  const serve = body => fragment('@parcha/agentrun-serve', 'feature', body);
+  await writeFile(note, serve('Previously shipped.'));
+  await commitAll(git, 'changes on main at the cut');
+  const base = (await git('rev-parse', 'HEAD')).stdout.trim();
+  await git('checkout', '-q', '-b', 'cut');
+  await git('rm', '-q', 'changes/store.md');
+  await commitAll(git, 'release off main consumes the fragment');
+  await git('tag', 'v0.1.0-beta.13');
+  await git('checkout', '-q', '-');
+  await writeFile(join(dir, '0046_extra.sql'), 'SELECT 1;');
+  const step = serve('Migration `0046_extra.sql` (expand).');
+  await writeFile(note, step);
+  await commitAll(git, 'reuse the shipped filename');
+  const result = await checkAt(root, base);
+  assert.equal(result.status, 1, result.stdout);
+  assert.match(result.stderr, /0046_extra\.sql/);
+  await writeFile(join(root, 'changes/new-step.md'), step);
+  await git('add', 'changes/new-step.md');
+  const fresh = await checkAt(root, base);
+  assert.equal(fresh.status, 0, fresh.stderr);
+  // A tag on main can also carry a late fragment whose original text already shipped.
+  await git('tag', 'v0.1.0-beta.14', base);
+  const onMain = await checkAt(root, base);
+  assert.equal(onMain.status, 0, onMain.stderr);
+}));
+
+test('--check requires a step in the serve changelog for each new Postgres migration', () => repo(async (root, git) => {
+  const dir = join(root, 'packages/serve/src/store/postgres/migrations');
+  await mkdir(dir, { recursive: true });
+  const manifest = join(root, 'packages/serve/package.json');
+  const setVersion = version => writeFile(manifest, JSON.stringify({ name: '@parcha/agentrun-serve', version }));
+  await setVersion('0.1.0-beta.12');
+  const log = join(root, 'packages/serve/CHANGELOG.md');
+  await writeFile(log, '# Changelog\n\n## Unreleased\n');
+  const expand = 'Migration `0046_extra.sql` (expand).';
+  const contract = 'Migration `0047_cleanup.sql` (contract).';
+  const note = join(root, 'changes/two-steps.md');
+  const serve = body => fragment('@parcha/agentrun-serve', 'feature', body);
+  await writeFile(join(dir, '0045_prior.sql'), 'SELECT 1;');
+  await writeFile(note, serve(expand));
+  await commitAll(git, 'prior schema and unchanged note');
+  const base = (await git('rev-parse', 'HEAD')).stdout.trim();
+  for (const name of ['0046_extra.check.sql', '0046_extra.sql', '0047_cleanup.sql']) {
+    await writeFile(join(dir, name), 'SELECT 1;');
+  }
+  await commitAll(git, 'two migrations and one companion check');
+  const missing = await checkAt(root, base);
+  assert.equal(missing.status, 1, missing.stdout);
+  assert.match(missing.stderr, /0046_extra\.sql/);
+  assert.match(missing.stderr, /0047_cleanup\.sql/);
+  assert.doesNotMatch(missing.stderr, /0045_prior|\.check\.sql/);
+  for (const body of [
+    fragment('repo', 'docs', expand + '\n' + contract),
+    serve(expand),
+    serve(expand + '\n' + contract.replace('contract', 'cleanup')),
+    serve(expand + '\n' + contract + '\n' + contract.replace('contract', 'expand')),
+  ]) {
+    await writeFile(note, body);
+    const result = await checkAt(root, base);
+    assert.equal(result.status, 1, body);
+    assert.match(result.stderr, /0047_cleanup\.sql/);
+  }
+  await writeFile(note, serve('Update the store.\n' + expand + '\n' + contract));
+  const ready = await checkAt(root, base);
+  assert.equal(ready.status, 0, ready.stderr);
+  await fold(root, '0.1.0-beta.13', '2026-10-10', { previous: null });
+  const text = await readFile(log, 'utf8');
+  for (const step of [expand, contract]) assert.ok(text.includes(step), text);
+  assert.equal((await checkAt(root, base)).status, 1, 'no release version bump');
+  await setVersion('0.1.0-beta.13');
+  await commitAll(git, 'fold the migration notes and release serve');
+  const folded = await checkAt(root, base);
+  assert.equal(folded.status, 0, folded.stderr);
+  for (const invalid of [
+    text.replace('0.1.0-beta.13', '0.1.0-beta.12'),
+    text.replace('Update the store.', expand),
+    text.replace('  ' + expand, '- ' + expand),
+  ]) {
+    await writeFile(log, invalid);
+    const result = await checkAt(root, base);
+    assert.equal(result.status, 1, invalid);
+    assert.match(result.stderr, /0046_extra\.sql/);
+  }
+  await writeFile(log, text.replace('Update the store.', expand).replace('  ' + expand + '\n', ''));
+  const firstLine = await checkAt(root, base);
+  assert.equal(firstLine.status, 0, firstLine.stderr);
+  await writeFile(join(root, 'changes/late.md'), serve(contract));
+  await git('add', 'changes/late.md');
+  assert.equal((await checkAt(root, base)).status, 1, 'a late fragment duplicates a folded step');
+}));
+
 test('--check requires backup advice in the release notes for new runner-breaking Postgres migrations', () => repo(async (root, git) => {
   const migrations = join(root, 'packages/serve/src/store/postgres/migrations');
   await mkdir(migrations, { recursive: true });
@@ -1045,6 +1141,16 @@ test('--check requires backup advice in the release notes for new runner-breakin
     repository: 'example/agentrun',
   });
   assert.ok(breaking.includes(advice), breaking);
+  await writeFile(join(root, 'packages/serve/package.json'), JSON.stringify({ name: '@parcha/agentrun-serve', version }));
+  const folded = await checkAt(root, base);
+  assert.equal(folded.status, 0, folded.stderr);
+  const text = await readFile(serveLog, 'utf8');
+  for (const invalid of [text.replace('Breaking', 'Changes'), text.replace('  ' + advice, '\n  ' + advice)]) {
+    await writeFile(serveLog, invalid);
+    const result = await checkAt(root, base);
+    assert.equal(result.status, 1, invalid);
+    assert.ok(result.stderr.includes(advice), result.stderr);
+  }
 }));
 /** The kernel changelog `log` committed (the release that folded it), then the fragment re-added: what `--check` says, with and without a base. */
 const reAdded = async (root, git, log, body = keychainText) => {

@@ -15,7 +15,7 @@ import type { BoxOffer } from "./place-offers.js";
 import { NO_SHELL_WORDS } from "./archil-settings.js";
 import { boxAvailability, newAgentPlace, type NoExecAsker, noExecIssue, noPlaceIssue, placeFix } from "./place.js";
 import { allows, BOUND_TOOLS, CALL_TOOLS, grantedTools, missingEnv, needsWords, NODE_TOOLS, nodeToolUnbound, placeRefusal, shellTools, toolOf, workflowTools } from "./tools.js";
-import { DENIED, isUnavailable, NO_FIRECRAWL_KEY, NO_PARALLEL_KEY, type Pickable, planeFor, type ToolSettingsMap, whyUnavailable } from "./tool-plane.js";
+import { capAloneKeepsOut, DENIED, isUnavailable, NO_FIRECRAWL_KEY, NO_PARALLEL_KEY, type Pickable, planeFor, type ToolSettingsMap, whyUnavailable } from "./tool-plane.js";
 import { computerDenied, denyPlace, permissionFrom, permissionKeys, permissionOf } from "./tool-gate.js";
 import { approvalsOf } from "./approvals.js";
 import { PARALLEL_KEY_ENV } from "./decisions.js";
@@ -122,12 +122,17 @@ export function harnessDrops(env: NodeJS.ProcessEnv, harness: string | undefined
  *  which can't mount Archil; `asker`, whose shape that refusal is in (a template package's apply names agent.md's
  *  `computer`). `capUsd`: a save's cap (with `capped`), whose shortfall for one more step and an answer is a warning of
  *  its own (`short`, cap-short.ts); a run's check never names one. */
-export async function blockersOf(env: NodeJS.ProcessEnv, revision: RevisionShape, settings: ToolSettingsMap = {}, { capped = false, capUsd, boxes = [], offers, mcp, mcpUrl, mcpPinned = false, monid, decisionPrice, computerReady, shellOf, noExec, asker = "definition", modelHarness }: { capped?: boolean; capUsd?: number; asker?: NoExecAsker; modelHarness?: string; boxes?: readonly BoxOffer[]; offers?: readonly HarnessCapability[]; mcp?: (server: string) => readonly (McpTool & { grantable?: false; reason?: string })[] | undefined; mcpUrl?: (server: string) => string | undefined; mcpPinned?: boolean; monid?: MonidPinBody; decisionPrice?: (model: string) => Promise<unknown>; computerReady?: (setting: RevisionComputer) => Promise<{ readonly ok: true } | { readonly refused: string; readonly box?: string }>; shellOf?: (setting: RevisionComputer) => Promise<ShellPlace>; noExec?: string } = {}): Promise<Blocker[]> {
+export async function blockersOf(env: NodeJS.ProcessEnv, revision: RevisionShape, settings: ToolSettingsMap = {}, { capped = false, capUsd, boxes = [], offers, mcp, mcpUrl, mcpPinned = false, monid, decisionPrice, computerReady, shellOf, noExec, asker = "definition", modelHarness, pane = false }: { capped?: boolean; capUsd?: number; pane?: boolean; asker?: NoExecAsker; modelHarness?: string; boxes?: readonly BoxOffer[]; offers?: readonly HarnessCapability[]; mcp?: (server: string) => readonly (McpTool & { grantable?: false; reason?: string })[] | undefined; mcpUrl?: (server: string) => string | undefined; mcpPinned?: boolean; monid?: MonidPinBody; decisionPrice?: (model: string) => Promise<unknown>; computerReady?: (setting: RevisionComputer) => Promise<{ readonly ok: true } | { readonly refused: string; readonly box?: string }>; shellOf?: (setting: RevisionComputer) => Promise<ShellPlace>; noExec?: string } = {}): Promise<Blocker[]> {
   const out: Blocker[] = [];
   /** A web tool its run would resolve unavailable (tool-plane.ts): a warning at save, a 409 at a run, never another
-   *  provider in its place. One set to deny is not: its run starts, and the gate refuses each call. */
+   *  provider in its place. One set to deny is not: its run starts, and the gate refuses each call. Nor is an agent's
+   *  tool its cap alone keeps out (capAloneKeepsOut): its run starts with the tool left out, saying why
+   *  (default-tools.ts capLeftOut), as a default is. A pane's start leaves nothing out (runs-over-store.ts: no default
+   *  tools, and its CLI is offered the server's web tools whatever it grants), so for a pane (`pane`) it still refuses. */
   const unavailable = (field: string, tools: readonly string[], tool: string) => {
-    const resolved = planeFor(env, { tools, harness, ...(revision.kind === "workflow" ? { workflow: true as const } : {}), ...(revision.kind === "agentic" && revision.model ? { model: revision.model } : {}), ...(revision.toolSettings ? { overrides: revision.toolSettings } : {}), ...(revision.approvals === "never" ? { approvals: "never" as const } : {}) }, settings, { capped })[tool as Pickable];
+    const tooling = { tools, harness, ...(revision.kind === "workflow" ? { workflow: true as const } : {}), ...(revision.kind === "agentic" && revision.model ? { model: revision.model } : {}), ...(revision.toolSettings ? { overrides: revision.toolSettings } : {}), ...(revision.approvals === "never" ? { approvals: "never" as const } : {}) };
+    const resolved = planeFor(env, tooling, settings, { capped })[tool as Pickable];
+    if (capped && !pane && revision.kind === "agentic" && capAloneKeepsOut(env, tooling, settings, tool as Pickable) !== undefined) return;
     if (isUnavailable(resolved) && resolved !== DENIED) out.push({ field, reason: NOT_SET_UP, message: `The tool ${tool} does not run here on ${harness}: ${whyUnavailable(resolved)}.`, host: true, ...(resolved === NO_PARALLEL_KEY ? { missing: { tool, vars: [PARALLEL_KEY_ENV] } } : resolved === NO_FIRECRAWL_KEY ? { missing: { tool, vars: [FIRECRAWL_KEY_ENV] } } : {}) });
   };
   /** A bound tool whose variables this host does not set: a warning at save, a 409 at a run. */

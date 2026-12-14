@@ -40,6 +40,11 @@ async function pending(program, records = []) {
   assert.match(step.call.digest, /^[a-f0-9]{64}$/);
   return step.call;
 }
+// A refusal of the caller's own program or input: a MediaProblem of `kind`, its words the host's.
+const problem = (kind) => (error) => {
+  assert.equal(error.reason?.kind, kind, error.message);
+  return true;
+};
 
 test("the generated declarations name all five calls and the returned assets", () => {
   const text = mediaDeclarations();
@@ -118,9 +123,10 @@ for (const [language, code] of Object.entries(chain)) {
     const first = await pending({ language, code: `return await ${run}` });
     await runMediaProgram(program, [], signal).then(
       step => assert.deepEqual(step, { status: "pending", call: first }),
-      error => assert.match(error.message, /failed|sequential/),
+      problem("sequential"),
     );
-    await assert.rejects(runMediaProgram(program, [record(first, result(still))], signal), /failed|sequential/);
+    // The caller's program made the overlap: it reads as theirs, in the host's words, never as the runner failing.
+    await assert.rejects(runMediaProgram(program, [record(first, result(still))], signal), problem("sequential"));
   });
 }
 
@@ -153,8 +159,8 @@ test("a script exception or a malformed second call after a completed step yield
   const records = [record(await pending({ code }), result(still))];
   const after = 'await media.run({model:"second",input:{}})';
   await assert.rejects(runMediaProgram({ code: code + 'throw Error("private");' + after }, records, signal),
-    (error) => error.message.includes("failed") && !error.message.includes("private"));
-  await assert.rejects(runMediaProgram({ code: code + 'try {await media.list({x:1})} catch {};' + after }, records, signal), /Invalid arguments/);
+    (error) => error.reason?.kind === "program" && !error.message.includes("private"));
+  await assert.rejects(runMediaProgram({ code: code + 'try {await media.list({x:1})} catch {};' + after }, records, signal), problem("arguments"));
   assert.deepEqual(records[0].result, result(still));
 });
 
@@ -173,7 +179,8 @@ test("invalid controls, sources, file paths and payloads never produce an intent
     ["run", { model: "demo", input: { files: ["data:audio/mpeg;base64,QQ=="] } }],
   ]) {
     const program = { code: `return await media.${kind}(${JSON.stringify(args)})` };
-    await assert.rejects(runMediaProgram(program, [], signal), /Invalid arguments|without credentials|inline data/);
+    const inline = JSON.stringify(args).includes("data:");
+    await assert.rejects(runMediaProgram(program, [], signal), problem(inline ? "inline_data" : "arguments"));
   }
 });
 
@@ -184,7 +191,7 @@ test("the bounds apply to a replayed prefix, new calls and returned JSON", async
   const program = { code: `for (let i = 0; i <= ${MEDIA_MAX_CALLS}; i++) ${query}` };
   await assert.rejects(runMediaProgram(program, records, signal), /call limit/);
   await assert.rejects(runMediaProgram({ code: 'return "a".repeat(300000)' }, [], signal), /byte limit/);
-  await assert.rejects(runMediaProgram({ code: 'return await media.run({model:"demo",input:{foo:"a".repeat(300000)}})' }, [], signal), /byte limit/);
+  await assert.rejects(runMediaProgram({ code: 'return await media.run({model:"demo",input:{foo:"a".repeat(300000)}})' }, [], signal), problem("arguments"));
   await assert.rejects(runMediaProgram({ code: 'let a = []; for(let i=0; i<40; i++) a = [a]; return a;' }, [], signal), /nesting limit/);
 });
 
@@ -201,6 +208,42 @@ test("a script host that disappears after admission has a specific error without
     }
   } finally {
     process.env[SCRIPT_JAIL_PATH_ENV] = previous;
+  }
+});
+
+for (const language of ["javascript", "python"]) {
+  test(`${language}: the caller's syntax error or exception is theirs, without its words`, async () => {
+    const broken = language === "python" ? "x = (\nreturn 1" : "return (private";
+    const thrown = language === "python" ? 'raise ValueError("private")' : 'throw new Error("private")';
+    for (const code of [broken, thrown]) {
+      await assert.rejects(runMediaProgram({ language, code }, [], signal), (error) => {
+        assert.equal(error.reason?.kind, "program", error.message);
+        assert.doesNotMatch(error.message, /private/);
+        return true;
+      });
+    }
+  });
+}
+
+// A fault of the runner, its jail or its time is never the caller's program: it keeps the runner's own failure.
+test("a script that runs out of time, or a jail that is off or misset, never reads as the caller's program", async () => {
+  await assert.rejects(runMediaProgram({ code: "while (true) {}" }, [], signal, 100), (error) => {
+    assert.equal(error.reason, undefined);
+    assert.match(error.message, /Media program failed/);
+    return true;
+  });
+  for (const setting of ["off", "misset-value"]) {
+    process.env[SCRIPT_JAIL_ENV] = setting;
+    try {
+      for (const code of ["return 1", "return (private"]) {
+        await assert.rejects(runMediaProgram({ code }, [], signal), (error) => {
+          assert.equal(error.reason?.kind, "jail", `${setting}: ${error.message}`);
+          return true;
+        });
+      }
+    } finally {
+      process.env[SCRIPT_JAIL_ENV] = "required";
+    }
   }
 });
 

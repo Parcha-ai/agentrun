@@ -8,6 +8,7 @@
 // a run ends, never loops. Its OOM-kill count is memory-pressure.ts oomKills. Per turn, so a long conversation that met
 // deaths weeks ago is not ended by one now: each new turn is a person's new ask.
 import { readdirSync, readFileSync } from "node:fs";
+import type { FailureCause } from "./failure-cause.js";
 
 /** How many times in one turn a run whose process died is handed back to resume from its journal, across every runner,
  *  before the turn's next death ends it failed. */
@@ -221,4 +222,21 @@ export class RunDeaths {
   of(runId: string): number {
     return this.#deaths.get(runId) ?? 0;
   }
+}
+
+const ENDS_HERE = ", so the runner ends it here rather than try it again on any runner.";
+const ENDS_HERE_START = ", so the runner ends it here rather than start it again on any runner.";
+const COUNTED = "(?:once|[1-9][0-9]* times)";
+
+/** The class of a run's end in one of the words above, as the runner gives that end (runner.ts storeFaulted: platform; a
+ *  Session closed itself, with none: internal, its run_ended line's; run-child-host.ts RunProcessDied, failure-of.ts:
+ *  child_exit), read from the words alone: a row whose journal refused its end keeps only them (runner.ts endRun).
+ *  Undefined for any other summary. */
+export function runnerEndClass(summary: string | null | undefined): FailureCause | undefined {
+  if (typeof summary !== "string") return undefined;
+  if (summary.startsWith("the store failed this run's step with a fault no retry mends: ")) return "platform";
+  if (new RegExp(`^the store failed this run's step ${COUNTED} in this turn, the last: `).test(summary) && summary.endsWith(ENDS_HERE)) return "platform";
+  if (new RegExp(`^the run's harness session closed itself ${COUNTED} in this turn, with no stop asked of it and no store fault seen\\. `).test(summary) && summary.endsWith(ENDS_HERE)) return "internal";
+  if (new RegExp(`^the run's process died ${COUNTED} in this turn, the last by `).test(summary) && summary.endsWith(ENDS_HERE_START)) return "child_exit";
+  return undefined;
 }

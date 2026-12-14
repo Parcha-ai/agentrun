@@ -403,6 +403,9 @@ function replyTo(context, faux) {
   // "Hold the follow-up until <file>.": the first turn answers at once; a follow-up's turn waits for the file.
   const followHeld = /^Hold the follow-up until (\S+)\.$/.exec(first);
   if (followHeld) return users.length === 1 ? faux.message("First.") : untilExists(followHeld[1]).then(() => faux.message("Followed."));
+  // "Fail in these words: <text>": the provider refuses the request in exactly <text>.
+  const failWords = /^Fail in these words: (.+)$/.exec(first);
+  if (failWords) return faux.message("", { stopReason: "error", errorMessage: failWords[1] });
   // "Fail once <file> exists.": works until the test makes the file, then the provider refuses the request.
   const failOnce = /^Fail once (.+?) exists\.$/.exec(first);
   if (failOnce && users.length === 1) return untilExists(failOnce[1]).then(() => faux.message("", { stopReason: "error", errorMessage: "the provider refused the request" }));

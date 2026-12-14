@@ -1041,6 +1041,7 @@ class AllHarnessesE2ETest(TestCase):
         fake_bin = self.root / "fake-harness.sh"
         fake_bin.write_text(
             "#!/bin/sh\n"
+            "if [ \"$1\" = mcp ]; then echo '[]'; exit 0; fi\n"
             "args=\"$*\"\n"
             "printf '{\"type\":\"result\",\"result\":\"Replied ok: %s\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5},\"total_cost_usd\":0.001}\\n' \"$args\"\n"
         )
@@ -1687,11 +1688,11 @@ class AllHarnessesE2ETest(TestCase):
         # 1. Leading '-' in native_id is rejected across all harnesses.
         for h in ALL_HARNESSES:
             with self.assertRaises(ValueError):
-                _build_command(h, "/bin/true", "hello", native_id="--bad-flag")
+                _build_command(h, "/bin/true", "hello", native_id="--bad-flag", codex_mcp_servers=[])
 
         # 2. Prompt starting with '--dangerous-flag' is never passed as a bare CLI option.
         for h in ALL_HARNESSES:
-            argv, stdin_text = _build_command(h, "/bin/true", "--dangerous-flag", native_id="ok-id")
+            argv, stdin_text = _build_command(h, "/bin/true", "--dangerous-flag", native_id="ok-id", codex_mcp_servers=[])
             if stdin_text is not None:
                 self.assertEqual(stdin_text, "--dangerous-flag")
                 self.assertNotIn("--dangerous-flag", argv)

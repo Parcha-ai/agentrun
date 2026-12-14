@@ -1309,8 +1309,9 @@ test("after a header value's first URL query, a later URL's query is read while 
   assert.equal(over.includes(key(4089).replace("+", " ")), false, "a later query over 4,096 characters is not read as a query");
 });
 
-test("large OTLP headers start the tracer, keep the whole URL user and cut quoted values with bounded growth", () => {
-  // The parser's work is counted in otel-header-work.test.mjs. The cut's 16 KB and 1 KB medians use the same child.
+test("large OTLP headers start the tracer, keep the whole URL user and cut quoted values", () => {
+  // The parser's and the cut's work are counted, at 1 KB and 16 KB, in otel-header-work.test.mjs; this child only checks what
+  // 16 KB values do to a started tracer and its cuts.
   const script = [
     "const dist = process.env.TRACER_DIST;",
     "const { genAiTracing } = await import(`${dist}otel/tracer.js`);",
@@ -1319,50 +1320,26 @@ test("large OTLP headers start the tracer, keep the whole URL user and cut quote
     "const exporter = { export: (spans, done) => done({ code: 0 }), shutdown: async () => {}, forceFlush: async () => {} };",
     "const on = { OTEL_EXPORTER_OTLP_ENDPOINT: 'http://otlp.invalid:4318' };",
     "await genAiTracing(on, { exporter, log: () => {} });",
-    // `part` is 1 for 16 KB values and 16 for 1 KB ones.
-    "const shapes = (part) => {",
-    "  const user = `${'a@'.repeat(8000 / part - 1)}a`;",
-    "  return {",
-    "    user,",
-    "    at: { ...on, OTEL_EXPORTER_OTLP_TRACES_HEADERS: `X-Upstream=https://${user}@relay.invalid` },",
-    "    nested: { ...on, OTEL_EXPORTER_OTLP_TRACES_HEADERS: `X-Upstream=${'a://'.repeat(4000 / part)}` },",
-    "    queried: { ...on, OTEL_EXPORTER_OTLP_TRACES_HEADERS: `X-Upstream=${'a://h?token=a;b&'.repeat(1000 / part)}` },",
-    "  };",
-    "};",
+    "const user = `${'a@'.repeat(7999)}a`;",
+    "const at = { ...on, OTEL_EXPORTER_OTLP_TRACES_HEADERS: `X-Upstream=https://${user}@relay.invalid` };",
+    "const nested = { ...on, OTEL_EXPORTER_OTLP_TRACES_HEADERS: `X-Upstream=${'a://'.repeat(4000)}` };",
+    "const queried = { ...on, OTEL_EXPORTER_OTLP_TRACES_HEADERS: `X-Upstream=${'a://h?token=a;b&'.repeat(1000)}` };",
     "const value = (of) => of.OTEL_EXPORTER_OTLP_TRACES_HEADERS.slice('X-Upstream='.length);",
-    "const timed = async (shape) => {",
-    "  const line = `401 from relay: user ${shape.user}; 2 spans passed`;",
-    "  await genAiTracing(shape.at, { exporter, log: () => {} });",
-    "  const otel = otlpHeaderCut(shape.at)(line);",
-    "  const runner = secretRedactor(runnerSecrets(shape.at))(line);",
-    "  await genAiTracing(shape.nested, { exporter, log: () => {} });",
-    "  otlpHeaderCut(shape.nested)(line);",
-    "  await genAiTracing(shape.queried, { exporter, log: () => {} });",
-    "  otlpHeaderCut(shape.queried)(line);",
-    // The [otel] cut, which finds every place each value starts, over lines quoting each value twice.
-    "  const started = performance.now();",
-    "  const cuts = [shape.at, shape.queried].map((of) => otlpHeaderCut(of)(`401 from relay: ${value(of)} ${value(of)}; 2 spans passed`));",
-    "  return { cutMs: performance.now() - started, otel, runner, cuts };",
-    "};",
-    "const small = shapes(16);",
-    "const large = shapes(1);",
-    "await timed(small);",
-    "const rounds = [];",
-    "for (let round = 0; round < 3; round += 1) rounds.push({ small: await timed(small), large: await timed(large) });",
-    "const median = (values) => values.slice().sort((a, b) => a - b)[values.length >> 1];",
-    "const cutMedian = (size) => median(rounds.map((round) => round[size].cutMs));",
-    "const cut = { small: cutMedian('small'), large: cutMedian('large') };",
-    "const { otel, runner, cuts } = rounds[0].large;",
-    "const held = runnerSecrets(large.at).includes(large.user);",
-    "console.log(JSON.stringify({ cut, held, otel, runner, cuts }));",
+    "const line = `401 from relay: user ${user}; 2 spans passed`;",
+    "for (const of of [at, nested, queried]) await genAiTracing(of, { exporter, log: () => {} });",
+    "const otel = otlpHeaderCut(at)(line);",
+    "const runner = secretRedactor(runnerSecrets(at))(line);",
+    // The [otel] cut over lines quoting each value twice.
+    "const cuts = [at, queried].map((of) => otlpHeaderCut(of)(`401 from relay: ${value(of)} ${value(of)}; 2 spans passed`));",
+    "const held = runnerSecrets(at).includes(user);",
+    "console.log(JSON.stringify({ held, otel, runner, cuts }));",
     "process.exit(0);",
   ].join("\n");
   const env = { ...process.env, AGENTRUN_TELEMETRY: "0", TRACER_DIST: new URL("../dist/", import.meta.url).href };
   delete env.NODE_TEST_CONTEXT;
   const child = spawnSync(process.execPath, ["--max-old-space-size=1024", "--input-type=module", "-e", script], { encoding: "utf8", env, timeout: 20_000, maxBuffer: 16 * 1024 * 1024 });
   assert.equal(child.error?.code ?? child.signal ?? child.status, 0, `the tracer started within 20 s and the child ended on its own (stderr: ${(child.stderr ?? "").slice(-300)})`);
-  const { cut, held, otel, runner, cuts } = JSON.parse(child.stdout.trim().split("\n").at(-1));
-  assert.ok(cut.large <= 48 * Math.max(cut.small, 1), `the [otel] cut took ${Math.round(cut.large)} ms at 16 KB and ${Math.round(cut.small)} ms at 1 KB`);
+  const { held, otel, runner, cuts } = JSON.parse(child.stdout.trim().split("\n").at(-1));
   // The nested queries' value holds `token=a`, so the cut, which has no floor, takes every `a` of the line too.
   assert.deepEqual(cuts.map((cut) => !cut.includes("a@a") && !cut.includes("://") && cut.includes("[redacted] [redacted]") || cut.slice(0, 200)), [true, true], "each quoted value is cut, none of it left");
   assert.equal(held, true, "the URL's user before the last @ is held");

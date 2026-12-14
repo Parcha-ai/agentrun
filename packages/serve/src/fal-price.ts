@@ -1097,13 +1097,19 @@ const VIDU_TEMPLATE: Bound = {
   },
 };
 /** fal's price for endpoints its pricing API names no price for (no entry, a blank unit or $0), from each model page,
- *  read 2026-12-10: the meter (falMeter) holds a job of one at this price only when fal's pricing API names none for it,
- *  and a price it does state is used instead. Each is priced from its input by its BOUNDED entry, in the same unit.
+ *  read 2026-12-10 unless named: the meter (falMeter) holds a job of one at this price only when fal's pricing API names
+ *  none for it, and a price it does state is used instead. Each is priced from its input in the same unit.
  *  Vidu: https://fal.ai/models/fal-ai/vidu/image-to-video (and start-end-to-video, reference-to-video,
- *  template-to-video) states "price 0.05" with a blank billing unit, $0.05 a credit. */
-export const FAL_OMITTED_PRICES: ReadonlyMap<string, { unit: string; unitPrice: number }> = new Map(
-  ["image-to-video", "start-end-to-video", "reference-to-video", "template-to-video"].map((path) => [`fal-ai/vidu/${path}`, { unit: "credits", unitPrice: VIDU_CREDIT_USD }] as const),
-);
+ *  template-to-video) states "price 0.05" with a blank billing unit, $0.05 a credit.
+ *  FLUX.1 [pro] (legacy): https://fal.ai/models/fal-ai/flux-pro (read 2026-12-14), deprecated and unlisted, so its
+ *  pricing API names no price, but fal still runs and bills it: billing unit "megapixels" at 0.05, "billed by rounding
+ *  up to the nearest megapixel". It has no BOUNDED entry: a job is priced by its image_size and num_images, as any
+ *  per-megapixel endpoint. */
+const FLUX_PRO_LEGACY_MEGAPIXEL_USD = 0.05;
+export const FAL_OMITTED_PRICES: ReadonlyMap<string, { unit: string; unitPrice: number }> = new Map<string, { unit: string; unitPrice: number }>([
+  ...["image-to-video", "start-end-to-video", "reference-to-video", "template-to-video"].map((path) => [`fal-ai/vidu/${path}`, { unit: "credits", unitPrice: VIDU_CREDIT_USD }] as const),
+  ["fal-ai/flux-pro", { unit: "megapixels", unitPrice: FLUX_PRO_LEGACY_MEGAPIXEL_USD }] as const,
+]);
 const SEEDANCE_20 = { "480p": 0.0112, "720p": 0.0112 };
 /** Seedance 2.0 mini (text-, image- and reference-to-video): "$0.007 per 1,000 tokens for both 480p and 720p" (each
  *  model page, read 2026-12-10). */
