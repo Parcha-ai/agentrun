@@ -86,12 +86,12 @@ export function falSafeInput(input: Record<string, unknown>, endpoint: string | 
     keys.push("enable_safety_checker");
     safe = { ...input, enable_safety_checker: true };
   }
-  if (input.disable_safety_checker === true) {
+  if (Object.hasOwn(input, "disable_safety_checker") && input.disable_safety_checker !== false) {
     keys.push("disable_safety_checker");
     delete (safe ??= { ...input }).disable_safety_checker;
   }
   const level = input.safety_filter_level;
-  if (typeof level === "string" && /^(off|none|block_none|disabled)$/i.test(level)) {
+  if (typeof level === "string" && /^(off|none|block_none|disabled)$/i.test(level.trim())) {
     keys.push("safety_filter_level");
     delete (safe ??= { ...input }).safety_filter_level;
   }
