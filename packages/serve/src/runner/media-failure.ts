@@ -3,7 +3,16 @@
 export const MEDIA_FAILED = "media_failed";
 export type MediaFailure =
   | { kind: "jail" | "save_path" | "save_extension" | "save_exists" }
-  | { kind: "budget"; hold: number; available: number };
+  | { kind: "budget"; hold: number; available: number }
+  // The caller's own program or input, each named by its kind alone: no script text, file reference, inline data or fal
+  // answer crosses into the sentence.
+  | { kind: "program" | "sequential" | "inline_data" | "arguments" | "disk_path" | "model_unknown" | "model_input" | "submission" };
+
+// A refusal of the caller's program or input: running it again as it is fails the same way.
+const refused = (message: string) => ({ code: MEDIA_FAILED, retryable: false, message });
+// The host refuses a media call before its answer reaches the program, so the refusal ends the run there: a try/catch
+// around the call never sees it. Every call-level sentence says so, as the run declarations do (media-program.ts).
+const ENDS = " The run ended at this call: a try/catch around a media call does not continue past a refused one.";
 
 const dollars = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 9 });
 
@@ -26,6 +35,22 @@ export function mediaRunError(reason: MediaFailure | undefined) {
       return { code: "output_invalid", retryable: false, message: "Choose a matching media extension for the file being saved." };
     case "save_exists":
       return { code: "output_invalid", retryable: false, message: "Media path is already in use. Save to a new filename." };
+    case "program":
+      return refused("The media program stopped on an error in its own code: a syntax error or an uncaught exception. Fix the script and run it again.");
+    case "sequential":
+      return refused("The media program made a second media call before the first one finished. Await each media call sequentially, without Promise.all or gather.");
+    case "inline_data":
+      return refused("Use a media file reference instead of inline data. Stage the file with media.upload and pass the asset it returns. Nothing was sent." + ENDS);
+    case "arguments":
+      return refused("A media call had invalid arguments. Check each call against the media declarations. Nothing was sent for that call." + ENDS);
+    case "disk_path":
+      return refused("Workspace disk paths are unavailable to media programs. Use a ready file_id instead. Nothing was sent." + ENDS);
+    case "model_unknown":
+      return refused("fal's catalog has no such model, or it is retired. Search with media.search({ q }) for a current one. Nothing was sent." + ENDS);
+    case "model_input":
+      return refused("fal rejected this model's input (422): a required field is missing or a value is not one it accepts. Check its input schema with media.search({ id }) and run again." + ENDS);
+    case "submission":
+      return refused("Media submission refused. No job was made for that step." + ENDS);
     default:
       return undefined;
   }

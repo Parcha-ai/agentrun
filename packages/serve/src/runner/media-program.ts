@@ -18,6 +18,9 @@ const PASS_MS = 10_000;
 const CODE_BYTES = 64 * 1024;
 const VALUE_BYTES = 256 * 1024;
 const binding = { name: "media", owner: "media", members: "calls", jsonResult: true as const };
+// The words both runtimes throw at a second media call made while one is pending. Only the script's own error is
+// compared with them; neither the error nor anything else of the script's reaches the run's words.
+const SEQUENTIAL = "Await each media call sequentially.";
 
 const object = <P extends TProperties>(properties: P) => Type.Object(properties, { additionalProperties: false });
 const word = Type.String({ minLength: 1, maxLength: 1024, pattern: "\\S" });
@@ -59,7 +62,7 @@ const calls = {
     inputSchema: source, outputSchema: asset,
   },
   run: {
-    description: "Run an endpoint and await its result before another call. Use file references or assets in media fields.",
+    description: "Run an endpoint and await its result before another call. Use file references or assets in media fields. A call the host or fal refuses (its input, its model, its arguments) ends the run there: a try/catch cannot continue past it.",
     inputSchema: object({ model: word, input: fields }),
     outputSchema: object({ files: Type.Array(asset), data: Type.Unsafe<JsonValue>({}) }),
   },
@@ -108,7 +111,7 @@ function javascript(code: string): string {
   return `
     let busy = false;
     const invoke = async (fn, args) => {
-      if (busy) throw new Error("Await each media call sequentially.");
+      if (busy) throw new Error(${JSON.stringify(SEQUENTIAL)});
       busy = true;
       try { return await fn({args}); } finally { busy = false; }
     };
@@ -129,7 +132,7 @@ function python(code: string): string {
         return value
     def _call(self, fn, args, keywords):
         if self.busy:
-            raise ValueError("Await each media call sequentially.")
+            raise ValueError(${JSON.stringify(SEQUENTIAL)})
         if args is not None and keywords:
             raise TypeError("Pass one argument or keyword arguments.")
         self.busy = True
@@ -142,28 +145,30 @@ ${code}`;
 
 // Bound nesting before canonicalization. Reject non-JSON numbers, which otherwise hash as null.
 // Model-specific file slots, public fetch checks and ownership are checked by the host at dispatch.
+// A call's arguments are the caller's input: each refusal of them is a MediaProblem, named by its kind alone.
 function bounded(value: unknown, argument = false): void {
+  const refuse = (words: string) => argument ? new MediaProblem({ kind: "arguments" }) : new Error(words);
   function visit(item: unknown, depth: number): void {
-    if (depth > 32) throw new Error("Media value exceeds the nesting limit.");
+    if (depth > 32) throw refuse("Media value exceeds the nesting limit.");
     if (item === null || typeof item === "boolean" || (typeof item === "number" && Number.isFinite(item))) return;
     if (typeof item === "string") {
-      if (argument && /^\s*data:/i.test(item)) throw new Error("Use a media file reference instead of inline data.");
+      if (argument && /^\s*data:/i.test(item)) throw new MediaProblem({ kind: "inline_data" });
       return;
     }
-    if (typeof item !== "object") throw new Error("Expected a JSON media value.");
+    if (typeof item !== "object") throw refuse("Expected a JSON media value.");
     for (const child of Object.values(item)) visit(child, depth + 1);
   }
   visit(value, 0);
-  if (Buffer.byteLength(JSON.stringify(value)) > VALUE_BYTES) throw new Error("Media value exceeds the byte limit.");
+  if (Buffer.byteLength(JSON.stringify(value)) > VALUE_BYTES) throw refuse("Media value exceeds the byte limit.");
 }
 
 function callOf(index: number, kind: MediaKind, args: unknown): MediaCall {
   if (index > MEDIA_MAX_CALLS) throw new Error("Media program exceeds the call limit.");
   bounded(args, true);
-  if (!checks.get(kind)?.args.Check(args)) throw new Error(`Invalid arguments for media.${kind} at call ${index}.`);
+  if (!checks.get(kind)?.args.Check(args)) throw new MediaProblem({ kind: "arguments" });
   if (kind === "upload" && typeof args === "string") {
     const url = URL.parse(args);
-    if (!url || url.username || url.password) throw new Error("Expected an HTTPS URL without credentials.");
+    if (!url || url.username || url.password) throw new MediaProblem({ kind: "arguments" });
   }
   const digest = createHash("sha256").update(canonicalArgs(args)).digest("hex");
   return { index, kind, args, digest } as MediaCall;
@@ -174,6 +179,13 @@ function matchesResult(call: MediaCall, result: JsonValue): boolean {
   if (!checks.get(call.kind)!.result.Check(result)) return false;
   if (call.kind !== "search") return true;
   return "id" in call.args ? "id" in result && result.id === call.args.id : "models" in result;
+}
+
+/** Whether the script's own error is the binding's refusal of a second pending call: JavaScript's Error, or the last line
+ *  of Python's traceback. */
+function sequential(error: { readonly name?: string; readonly message: string }, language: ScriptLanguage): boolean {
+  if (language === "python") return error.message.trimEnd().split("\n").at(-1)?.trim() === `ValueError: ${SEQUENTIAL}`;
+  return (error.name ?? "Error") === "Error" && error.message === SEQUENTIAL;
 }
 
 /** Run one bounded pass with the same program, language and binding version as at admission.
@@ -188,7 +200,10 @@ export async function runMediaProgram(program: MediaProgram, records: readonly M
   if (records.length > MEDIA_MAX_CALLS) throw new Error("Media program exceeds the call limit.");
   if (scriptJailOf().mode !== "required") throw new MediaProblem({ kind: "jail" });
   const budget = Math.min(PASS_MS, ms);
-  const options = { binding, ms: budget, until: Date.now() + budget };
+  // The script's own error, told only when its code threw or failed to parse (ScriptErrorSink): a runner, jail or time
+  // fault never sets it, and stays the runner's failure.
+  let threw: { readonly name?: string; readonly message: string } | undefined;
+  const options = { binding, ms: budget, until: Date.now() + budget, onScriptError: (error: { readonly name?: string; readonly message: string }) => { threw = error; } };
   let index = 0;
   let pending: MediaCall | undefined;
   const park = new Error("Waiting for a media call.");
@@ -220,6 +235,7 @@ export async function runMediaProgram(program: MediaProgram, records: readonly M
     signal.throwIfAborted();
     // Script output, traceback and child diagnostics may include caller data. Do not send them to the journal.
     if (answer.jailUnavailable) throw new MediaProblem({ kind: "jail" });
+    if (answer.isError && threw) throw new MediaProblem({ kind: sequential(threw, language) ? "sequential" : "program" });
     if (answer.isError) throw new Error("Media program failed. Check the script, sequential awaits and runner availability.");
     if (index !== records.length) throw new Error("Media replay mismatch. The script ended before the recorded calls.");
     const value = answer.structured ?? null;

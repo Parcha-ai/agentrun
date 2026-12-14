@@ -424,3 +424,24 @@ test("save cannot traverse a symlink inside the output folder", async () => {
   await assert.rejects(f.claim(code, b.wakeAt));
   assert.equal(existsSync(join(outside, "final.png")), false);
 });
+
+// A model the catalog answers it has not is the caller's: a MediaProblem of that kind. A catalog still loading has not
+// answered about the model yet, so its miss stays the runner's failure, never a refusal of the caller's input.
+for (const [loading, kind] of [[false, "model_unknown"], [true, undefined]]) {
+  test(`a model the catalog ${loading ? "is still loading" : "does not hold"} ${kind ? "is the caller's unknown model" : "stays the runner's failure"}`, async () => {
+    const f = fixture();
+    const submitted = [];
+    f.host.gateway.fetch = async (url) => {
+      const { pathname } = new URL(url);
+      if (pathname === "/fal-models") return Response.json({ models: [], loading });
+      submitted.push(pathname);
+      return new Response(null, { status: 404 });
+    };
+    await assert.rejects(f.claim('return await media.run({model: "demo/edit", input: {}})'), (error) => {
+      assert.equal(error.reason?.kind, kind, error.message);
+      return true;
+    });
+    assert.deepEqual(submitted, []);
+    assert.deepEqual(f.bookings, []);
+  });
+}
