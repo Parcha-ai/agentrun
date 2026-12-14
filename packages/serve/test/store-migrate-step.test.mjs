@@ -81,6 +81,15 @@ test("AGENTRUN_MIGRATE is auto when unset or empty, auto or off as given, and an
   }
 });
 
+test("migrate rejects an invalid schema before connecting to Postgres", async (t) => {
+  const stderr = t.mock.method(console, "error", () => {});
+  for (const argv of [[], ["--plan"], ["--json"], ["--plan", "--json"]]) {
+    const code = await migrateMain(argv, "/nonexistent-data-dir", "usage", { AGENTRUN_STORE_SCHEMA: "bad-name" }, "postgres://127.0.0.1:1/example");
+    assert.equal(code, 2);
+    assert.match(stderr.mock.calls.at(-1).arguments[0], /AGENTRUN_STORE_SCHEMA/);
+  }
+});
+
 test("on the SQLite store, a server refuses AGENTRUN_MIGRATE=off and any unknown value, and migrate has no step to run (exit 2)", async () => {
   // url "": no Postgres named, so the SQLite store in the data directory. Each is refused before anything is opened.
   await assert.rejects(openStore({ dataDir: "/nonexistent-data-dir", url: "", env: { AGENTRUN_MIGRATE: "off" } }), /AGENTRUN_MIGRATE=off applies to a Postgres store \(AGENTRUN_STORE_URL\) alone: the SQLite store in .* has no separate migrate step/);
