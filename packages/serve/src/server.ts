@@ -121,7 +121,7 @@ import { answerPage, byConsoleSession, byOwnerSession, ConsoleSessions, consoleE
 import { hostFix, hostName, loopbackNames, movedFix } from "./host-check.js";
 import { movedAddress, publicAddressChanged, readPublicAddress } from "./public-address.js";
 import { computerViewerLink, familyReaches, type LiveFamily, type LiveHandover, liveViewerById, liveViewerFor, liveViewerLink, OpenViewers, proxyLiveUpgrade, serveViewerFile, viewerAnswers } from "./browser-live.js";
-import { browserHandBack, handBackTarget } from "./browser-commands.js";
+import { runComputerRoutes } from "./routes/run-computer.js";
 import { type ComputerOf, computerView, type JournalEntry, lapsedOf, offeredViewer, sessionIn } from "./computer-view.js";
 import { readKept } from "./workspace/computer-kept.js";
 import { dialHost, liveReachOf, reachForRun, refusedHostWords, RELAY_SIGNING_KEY_ENV } from "./live-reach.js";
@@ -295,10 +295,10 @@ import { recordingsOf, recordingsWorkspace } from "./run-recordings.js";
 import { keptRecordingsReader, recordingsOnBoth } from "./recordings-disk.js";
 import { recordingsFolder } from "./workspace/paths.js";
 import { heldRoute, holdIssues, runComputerRead } from "./computer-held-routes.js";
-import { COMPUTER_ROUTES, computerHoldOf, computerRoute, runComputerKind } from "./computer-routes.js";
+import { COMPUTER_ROUTES, computerHoldOf, runComputerKind } from "./computer-routes.js";
 import { entriesOf, runOver } from "./computer-commands.js";
 import { heldIn } from "./computer-held.js";
-import { mintViewerCredential, VIEWER_PARAM, viewerCookie, viewerCredentialFor, viewerCredentialKey, viewerCredentialOf } from "./viewer-credential.js";
+import { mintViewerCredential, viewerCookie, viewerCredentialFor, viewerCredentialKey, viewerCredentialOf } from "./viewer-credential.js";
 import { ATTACH_PATH, AttachHub, type CallerImage, containerSigns, type HostedDial, PROVIDERS as COMPUTER_PROVIDERS, ROUTE_TABLE, type RouteRow, SETTING_KINDS, servingRefusals } from "@parcha/agentrun-computer";
 import { dockerDaemonOf } from "@parcha/agentrun-computer/docker";
 import { type AttachTiming, createAttachRoutes, liveRelays, pairedView } from "./computer-attach.js";
@@ -4492,6 +4492,15 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     return send(res, 200, { agent: id, completed_runs: read.completed_runs, compiles });
   }
 
+  const runComputers = runComputerRoutes({
+    store, ctx, needRun, bodyOf, send,
+    get apiOnly() { return options.apiOnly; },
+    get publicUrl() { return options.publicUrl; },
+    entriesFor: (id) => runEntries(store, id, ctx) as unknown as Promise<readonly JournalEntry[]>,
+    runOver: (id) => runOver(store, id),
+    viewerLink: (id) => computerViewerLink(store, sealKey, id, answers(id)),
+    mint: (id, now) => mintViewerCredential(viewerKey, id, now),
+  });
   const learningReads = learningReadRoutes({
     store, needAgent, needRunnableAgent, bodyOf,
     agentWrite, learningShown, replayAskOf, send,
@@ -5435,48 +5444,14 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         return send(res, 200, view, { "cache-control": "no-store" });
       }
       case "handBackRunBrowser": {
-        // The owner's answer to the agent's ask for them in its browser (browser-commands.ts): the first answer wins, the same
-        // one again is that answer, a different one is 409; an ask past its expiry has `expired`. A hand-over command row the
-        // runner reads and applies.
-        const run = await needRun(id);
-        const body = await bodyOf(req);
-        const issues = unknownFields(body, BODY_FIELDS.handBackRunBrowser);
-        if (body.outcome !== "done" && body.outcome !== "cancelled") issues.push({ field: "outcome", reason: body.outcome === undefined ? "missing" : "not_an_option", message: "outcome is done or cancelled" });
-        if (issues.length) throw invalid(issues);
-        // The ask this answer targets, read over the run's hand-over entries and the hand-back commands before this write;
-        // browserHandBack writes the answer (its not_found and handoff_answered words, with details.outcome, as the console
-        // and tests read them), then lets the lowest-id command win, re-reading the journal for a live view's own give.
-        const entries = (await runEntries(store, run.id, ctx)) as unknown as Parameters<typeof handBackTarget>[0];
-        const target = handBackTarget(entries, await store.commands(run.id, 0));
-        const answered = await browserHandBack(store, run.id, body.outcome as "done" | "cancelled", target, Date.now(), async () => (await runEntries(store, run.id, ctx)) as unknown as Parameters<typeof handBackTarget>[0]);
-        return send(res, 200, { outcome: answered.outcome }, { "cache-control": "no-store" });
+        return await runComputers.handBackRunBrowser(req, res, id);
       }
       case "takeOverRunComputer":
       case "handBackRunComputer": {
-        // The owner's take-over of a run's desktop or phone, and the hand-back for every kind (computer-routes.ts), over the
-        // store: the hold is the run's journal, a take-over and a hand-back are command rows its runner applies; a browser's
-        // hand-back is the browser's own answer row, as POST .../browser/hand-back writes it.
-        const run = await needRun(id);
-        const answer = await computerRoute(found.name, run.id, await bodyOf(req), store, { context: ctx });
-        return send(res, 200, answer, { "cache-control": "no-store" });
+        return await runComputers.control(req, res, id, found.name);
       }
       case "createRunComputerViewer": {
-        // A viewer credential for the run's live view (viewer-credential.ts), for an API-only server's backend to hand its
-        // user: a link on the public address to the run's open viewer, the credential in its query, the viewer's own token
-        // in its fragment. A server with no backend in between has an owner who opens the view in the console: not here.
-        if (!options.apiOnly) throw new ApiError("not_found", "A run's viewer link is minted on an API-only server alone (AGENTRUN_API_ONLY=1): here its owner opens the live view in the console.");
-        const run = await needRun(id);
-        const body = await bodyOf(req);
-        const issues = unknownFields(body, BODY_FIELDS.createRunComputerViewer);
-        if (issues.length) throw invalid(issues);
-        if (!options.publicUrl) throw new ApiError("unsupported_here", "A run's viewer link is on this server's public address, and AGENTRUN_PUBLIC_URL is unset: set it to the address your users' browsers open this server at.");
-        if (await runOver(store, run.id)) throw new ApiError("computer_not_live", "This run has ended: its computer has no live view.");
-        const link = await computerViewerLink(store, sealKey, run.id, answers(run.id));
-        if (link === undefined) throw new ApiError("computer_not_live", "This run's computer has no live view open now: ask again once GET /v2/runs/{run_id}/computer reads live.");
-        const { credential, expiresAt } = mintViewerCredential(viewerKey, run.id, Date.now());
-        const [path, fragment] = link.viewer.split("#");
-        const minted = `${options.publicUrl.replace(/\/+$/, "")}${path}?${VIEWER_PARAM}=${credential}${fragment === undefined ? "" : `#${fragment}`}`;
-        return send(res, 201, { url: minted, expires_at: new Date(expiresAt).toISOString() }, { "cache-control": "no-store" });
+        return await runComputers.createRunComputerViewer(req, res, id);
       }
       case "startRun":
       case "callRunComputer":
