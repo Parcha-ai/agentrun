@@ -409,7 +409,9 @@ export function messagesFetch(models: PiModels, target: PiModel, redact: Redact 
         // The provider's own id for the answer (pi-ai's `responseId`: OpenRouter's generation id), in one `ping` as soon as
         // pi-ai has it, which Messages clients skip. message_start keeps this translation's own `msg_` id; the model proxy
         // reads the provider's from the start of the stream (openRouterGenerationOf), so a request a person stops can be
-        // booked at what OpenRouter's record of it says it cost, as a route that passes OpenRouter's stream on is.
+        // booked at what OpenRouter's record of it says it cost, as a route that passes OpenRouter's stream on is. Only one
+        // request to the provider: a reply read whole (tools as text) may be asked again, each try its own generation, and
+        // one try's record is not what the request cost, so it sends none and stays booked at its bound.
         let idSent = false;
         const sendId = (event: PiEvent) => {
           if (idSent) return;
@@ -556,7 +558,6 @@ export function messagesFetch(models: PiModels, target: PiModel, redact: Redact 
               // Whether this try's reply began: any of its content's events (pi-ai's `start` is the request's own).
               let began = false;
               for await (const event of replies) {
-                sendId(event);
                 if (event.type !== "done" && event.type !== "error") {
                   // Read whole at its end: the model proxy is told the provider is not silent (its stall bound).
                   if (event.type !== "start") {

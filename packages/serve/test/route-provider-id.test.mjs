@@ -72,14 +72,29 @@ test("an id pi-ai has only at the answer's end still goes in one ping, before it
   assert.ok(types.indexOf("ping") < types.indexOf("message_delta"), types.join(","));
 });
 
-test("a model that takes its tools as text, its reply read whole: the provider's id goes in one ping too", async () => {
-  const partial = { content: [], responseId: GEN };
-  const reply = { content: [{ type: "text", text: "hi" }], usage: USAGE, stopReason: "stop", responseId: GEN };
-  const { events } = await eventsOf(
-    scripted([{ type: "start", partial: { content: [] } }, { type: "text_start", contentIndex: 0, partial }, { type: "done", reason: "stop", message: reply }]),
-    { ...REQUEST, tools: TOOLS },
-    { toolsAs: "text" },
-  );
-  assert.deepEqual(events.filter((e) => e.type === "ping"), [{ type: "ping", responseId: GEN }]);
+test("a model that takes its tools as text, its reply read whole and maybe asked again: no id goes, each try being its own generation", async () => {
+  // A broken call block is asked again: two tries, two generations. One try's record is not what the request cost, so the
+  // route sends no id and a stopped request stays at its bound.
+  const replies = [
+    ["gen-1765396800-FirstTryAbCdEf", '<function_calls>\n<parameter name="zzz">1</parameter>\n</function_calls>'],
+    ["gen-1765396800-SecondTryAbCdE", "hi"],
+  ];
+  let asked = 0;
+  const models = {
+    streamSimple: () => {
+      const [id, text] = replies[asked++];
+      const partial = { content: [], responseId: id };
+      const reply = { content: [{ type: "text", text }], usage: USAGE, stopReason: "stop", responseId: id };
+      return (async function* () {
+        yield { type: "start", partial: { content: [] } };
+        yield { type: "text_start", contentIndex: 0, partial };
+        yield { type: "done", reason: "stop", message: reply };
+      })();
+    },
+  };
+  const { text, events } = await eventsOf(models, { ...REQUEST, tools: TOOLS }, { toolsAs: "text" });
+  assert.equal(asked, 2, "asked again");
+  assert.equal(events.filter((e) => e.type === "ping").length, 0);
+  assert.equal(openRouterGenerationOf(text), undefined);
   assert.match(events[0].message.id, /^msg_/);
 });
