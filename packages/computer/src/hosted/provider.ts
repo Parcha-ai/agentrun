@@ -2970,6 +2970,14 @@ export class HostedProvider implements ComputerProvider {
 			const read = await this.#probe(opened.value, ref.name, signal, []);
 			if (!read.ok) return this.#fail(read.error.code, `the user port ${port}'s relay in ${ref.name} runs as was not read: ${read.error.message}`);
 			if (read.value.uid === 0) return this.#fail("refused", `the daemon in ${ref.name} reads back as root, so no port of it is carried out`);
+			// Check every open, even if both relays are already running. The root side sees a different
+			// network (and its own listener), so run the check beside the program, without dialing it.
+			const ms = this.#timeouts.probeMs;
+			const check = await opened.value.client.call("exec.run", { argv: [DAEMON_IN_COMPUTER, "probe", "--listening", String(port)], timeoutMs: ms }, { signal: bounded(ms + CALL_SLACK_MS, signal) });
+			if (!check.ok) return this.#failAs(check.error, `Could not verify the listener on port ${port}: ${check.error.message}`);
+			if (check.value.timedOut) return this.#fail("timeout", `Could not verify the listener on port ${port} before the check timed out.`);
+			if (check.value.exitCode === 3) return this.#fail("refused", `Nothing is listening on port ${port}. Start the server first.`);
+			if (check.value.exitCode !== 0) return this.#fail("refused", `Could not verify the listener on port ${port}.`);
 			relays = portCommands(port, String(read.value.uid));
 			const started = await opened.value.client.call("process.start", { argv: relays.in }, { signal: bounded(this.#timeouts.requestMs, signal) });
 			if (!started.ok) return this.#fail(started.error.code, `port ${port}'s relay in ${ref.name} did not start: ${started.error.message}`);

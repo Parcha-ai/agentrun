@@ -24,7 +24,7 @@ const PORTS = { ...FAKE_DESCRIPTOR, network: ["none", "open", "allow"], ports: "
 const SOCKET = "/run/agentrun/port-8000.sock";
 
 function setup(fakeOptions = {}, options = {}) {
-	const fake = fakeHost({ descriptor: PORTS, tunnel: "ok", ...fakeOptions });
+	const fake = fakeHost({ descriptor: PORTS, tunnel: "ok", box: { listening: [8000] }, ...fakeOptions });
 	const provider = new HostedProvider(fake.host, { daemonPath: DAEMON_PATH, timeouts: TIMEOUTS, ...options });
 	return { fake, provider };
 }
@@ -92,14 +92,14 @@ test("port-out is told the uid the computer's daemon runs as, read from inside: 
 });
 
 test("a port something else in the machine listens on is refused in port-out's words, and no tunnel is asked; port-in that never served is port-out's refusal too", async () => {
-	const held = setup({ portOut: "something else listens on port 22 in the machine (the vendor's own service), so it is not opened" });
+	const held = setup({ box: { listening: [22] }, portOut: "something else listens on port 22 in the machine (the vendor's own service), so it is not opened" });
 	const ref = await computer(held.provider);
 	const refused = await held.provider.port(ref, 22);
 	assert.equal(refused.error?.code, "refused");
 	assert.match(refused.error.message, /port 22 .*not carried out .*exit 4.*the vendor's own service/);
 	assert.deepEqual(held.fake.tunnels, []);
 	// A vendor's exec that answers one stream (Daytona's) has port-out's words on stdout: they are said all the same.
-	const one = setup({ portOut: "something else listens on port 2280 in the machine", oneStream: true });
+	const one = setup({ box: { listening: [2280] }, portOut: "something else listens on port 2280 in the machine", oneStream: true });
 	const saidOnce = await one.provider.port(await computer(one.provider), 2280);
 	assert.match(saidOnce.error?.message ?? "", /port 2280 .*exit 4.*something else listens on port 2280/);
 	const unserved = setup();
@@ -133,4 +133,41 @@ test("a computer that dials this server takes no root command, so it opens no po
 	assert.equal(refused.error?.code, "unsupported");
 	assert.match(refused.error.message, /dials this server/);
 	assert.deepEqual(fake.calls, []);
+});
+
+test("a port with no listener starts no relay and issues no tunnel, even on reopen", async () => {
+	const { provider, fake } = setup({ box: { listening: [] } });
+	const ref = await computer(provider);
+	const m = only(fake);
+	const empty = async () => {
+		const processes = m.processes.length;
+		const relays = m.portsOut.length;
+		const tokens = fake.tunnels.length;
+		const result = await provider.port(ref, 8080);
+		assert.equal(result.error?.code, "refused");
+		assert.equal(result.error.message, "Nothing is listening on port 8080. Start the server first.");
+		assert.deepEqual([m.processes.length, m.portsOut.length, fake.tunnels.length], [processes, relays, tokens]);
+	};
+	await empty();
+	m.box.listening = [8080];
+	assert.equal((await provider.port(ref, 8080)).ok, true);
+	assert.equal(fake.tunnels.length, 1);
+	m.box.listening = [8081];
+	await empty();
+});
+
+test("an unreadable listener table refuses verification before starting either relay", async () => {
+	const { provider, fake } = setup({ box: { listening: null } });
+	const ref = await computer(provider);
+	const result = await provider.port(ref, 8080);
+	assert.equal(result.error?.code, "refused");
+	assert.match(result.error.message, /verify.*8080/);
+	assert.deepEqual([only(fake).portsOut, fake.tunnels], [[], []]);
+});
+
+test("a listening program inside the gVisor network still gets its tunnel", async () => {
+	const { provider, fake } = setup({ facts: { isolation: "gvisor" }, box: { kernel: "4.19.0-gvisor", helloPatch: { fence: "userns-netns" }, listening: [8080] } });
+	const opened = await provider.port(await computer(provider), 8080);
+	assert.equal(opened.ok, true, opened.ok ? "" : opened.error.message);
+	assert.deepEqual(fake.tunnels.map(({ port }) => port), [8080]);
 });
