@@ -81,7 +81,7 @@ import { allowedOnly, type HarnessAllow, harnessAllow, HARNESS_NOT_ALLOWED, harn
 import { readsRemedies, withoutRemedies, withoutServerNames } from "./capability-words.js";
 import { type Lookup, loopbackBind, loopbackBound, servesOthers as servesOthersOf, type ServesOthersFacts, systemLookup } from "./serves-others.js";
 import { HARNESS_MODULES_ENV, HARNESS_MODULES_SETTING, HARNESS_RECIPES_ENV, HARNESS_RECIPES_SETTING, HARNESS_TABLE_ENV, harnessIds, harnessModulesEnv, harnessOf, harnessRecipesEnv, harnessTable, planRecipesOf, recipeHarness, tableIds } from "./harness-table.js";
-import { claudeCliOf, HarnessInstall, type HarnessInstaller, installDirOf, NPM_STOP_GRACE_MS, npmInstall } from "./harness-install.js";
+import { claudeCliOf, cleanInstallLinks, HARNESS_INSTALLS, HarnessInstall, type HarnessInstaller, installDirOf, NPM_STOP_GRACE_MS, npmInstall } from "./harness-install.js";
 import { DEFAULT_PORT, type Health, healthOf, hostMemory, maxRunsOf, runsThatFit } from "./host.js";
 import { readAheadFallbacks } from "./read-ahead.js";
 import { liveStallMsOf, LoopWatch } from "./liveness.js";
@@ -2668,10 +2668,16 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       void probe(`${entry.id}_installed`).catch(() => undefined);
     })];
   }));
-  // Each harness found installed as this server starts has what earlier installs left beside it swept (HarnessInstall
-  // needed): the point sure to come after an install that could not remove one (a crashed server's npm still writing in
-  // it), since no install runs again until the pin changes. Not waited for; the close waits for it (install.stop).
-  for (const install of Object.values(installs)) void install.needed().catch(() => undefined);
+  // Older volumes can point into an already refused image. Clean every pin's links even then, before
+  // the best-effort npm sweep (needed) can compete for its hold. A claim never waits for this retry loop.
+  const linkCleanup = Promise.all(Object.keys(HARNESS_INSTALLS).map(async (harness) => {
+    await cleanInstallLinks(installDirOf(data, harness), stopping.signal, (reason) => {
+      const line = logLine(reason ? "harness_links_pending" : "harness_links_clean", { harness, ...(reason ? { reason, level: "warn" } : {}) });
+      log ? log(line) : void process.stderr.write(`agentrun-serve: ${line}\n`);
+    });
+    if (!stopping.signal.aborted) void installs[harness]?.needed().catch(() => undefined);
+  }));
+  stops.unshift(async () => { stopping.abort(); await linkCleanup; });
   // A capped start prices each OpenRouter Decisions model a workflow pins (runnable.ts) from OpenRouter's public catalog,
   // read once for this server (and again after a read that failed), through the faux one under --faux. The same read
   // lists openrouter's models in capabilities (listedDecisionModels).
@@ -6496,6 +6502,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     await Promise.all(workerExits);
     await setup.importing;
     await schemaSealed;
+    await linkCleanup;
     await installStopped;
     await signInStopped;
     await planStopped;

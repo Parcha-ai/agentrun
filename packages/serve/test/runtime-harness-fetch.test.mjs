@@ -1,5 +1,5 @@
 // Nothing on a runner resolves a package at run time unless it is pinned, and an API-only server fetches nothing at all:
-//   - a first-use install (harness-install.ts npmInstall) on an API-only server never starts npm: it links the image's
+//   - a first-use install (harness-install.ts npmInstall) on an API-only server never starts npm: it uses the image's
 //     own install at the pin (AGENTRUN_BAKED_HARNESSES) when there is one, and fails, saying so, when there is none;
 //   - the image's install is used only when nobody else can write to it;
 //   - on any other server the first use is `npm ci` from the lock serve ships, every package held to its sha512;
@@ -8,7 +8,7 @@
 // npm here is a script of the test's (npm_execpath), which writes what it was asked into a file and installs nothing.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -93,7 +93,7 @@ test("a value of AGENTRUN_API_ONLY that is neither on nor off refuses the fetch 
   assert.ok(refusedFor(error), `failed for another reason: ${error?.message}`);
 });
 
-test("an image's install at the pin is linked into the data's harness folder, and npm is never started, API-only or not", async (t) => {
+test("an image's install at the pin needs no data link, and npm is never started, API-only or not", async (t) => {
   for (const apiOnly of ["1", ""]) {
     const { dir, asked, npm, entry, target } = setup(t);
     const root = join(dir, "image");
@@ -101,13 +101,14 @@ test("an image's install at the pin is linked into the data's harness folder, an
     const at = await bake(root, entry);
     await npmInstall(entry, target, PINS, { env: { npm_execpath: npm, AGENTRUN_API_ONLY: apiOnly, AGENTRUN_BAKED_HARNESSES: root } });
     assert.ok(!existsSync(asked), `npm was started with the image's install there (API-only ${apiOnly || "off"})`);
-    assert.ok(lstatSync(target).isSymbolicLink(), "the data's harness folder is not a link to the image's install");
-    assert.equal(realpathSync(target), realpathSync(at));
-    assert.equal(entry.lacking(target, PINS), undefined);
+    assert.equal(lstatSync(target, { throwIfNoEntry: false }), undefined);
+    const env = { AGENTRUN_BAKED_HARNESSES: root };
+    assert.equal(await install.installLacking(entry, target, PINS, env), undefined);
+    assert.equal(await install.installRoot(entry, target, PINS, env), at);
   }
 });
 
-test("an install from npm already in the data's folder is replaced by the link to the image's install", async (t) => {
+test("an install from npm already in the data's folder stays untouched beside the image's install", async (t) => {
   const { dir, asked, npm, entry, target } = setup(t);
   mkdirSync(join(target, "node_modules"), { recursive: true });
   writeFileSync(join(target, "node_modules", "stale"), "");
@@ -116,8 +117,9 @@ test("an install from npm already in the data's folder is replaced by the link t
   const at = await bake(root, entry);
   await npmInstall(entry, target, PINS, { env: { npm_execpath: npm, AGENTRUN_API_ONLY: "1", AGENTRUN_BAKED_HARNESSES: root } });
   assert.ok(!existsSync(asked));
-  assert.equal(readlinkSync(target), at);
-  assert.deepEqual(readdirSync(dirname(target)), ["probe"], "what the link replaced is not gone");
+  assert.equal(await install.installRoot(entry, target, PINS, { AGENTRUN_BAKED_HARNESSES: root }), at);
+  assert.ok(lstatSync(target).isDirectory());
+  assert.deepEqual(readdirSync(join(target, "node_modules")), ["stale"]);
 });
 
 test("an image's install others can write to, one at another pin, or one not whole is never used: an API-only server still fetches nothing", async (t) => {
@@ -146,6 +148,11 @@ test("an image's install others can write to, one at another pin, or one not who
       rmSync(join(at, "node_modules", PACKAGE), { recursive: true });
       symlinkSync(elsewhere, join(at, "node_modules", PACKAGE));
     },
+    "a link in place of the install directory": async (root, entry) => {
+      const at = await bake(root, entry);
+      renameSync(at, `${at}-moved`);
+      symlinkSync(`${at}-moved`, at);
+    },
     "a link inside that resolves nowhere": async (root, entry) => {
       const at = await bake(root, entry);
       symlinkSync(join(root, "gone"), join(at, "node_modules", "dangling"));
@@ -161,7 +168,8 @@ test("an image's install others can write to, one at another pin, or one not who
     const error = await npmInstall(entry, target, PINS, { env: { npm_execpath: npm, AGENTRUN_API_ONLY: "1", AGENTRUN_BAKED_HARNESSES: given } }).then(() => undefined, (e) => e);
     assert.ok(!existsSync(asked), `${name}: npm was started`);
     assert.ok(refusedFor(error), `${name}: ${error?.message ?? "the image's install was used"}`);
-    assert.ok(!existsSync(target) || !lstatSync(target).isSymbolicLink(), `${name}: linked`);
+    if (name === "a link in place of the install directory") assert.match(error.message, /a folder above it, or it is a link/);
+    assert.equal(lstatSync(target, { throwIfNoEntry: false }), undefined);
   }
 });
 
@@ -171,19 +179,50 @@ test("a link inside the image's install that stays inside it (npm's bin links) i
   mkdirSync(root);
   const at = await bake(root, entry, {
     more: (at) => {
+      chmodSync(join(at, "node_modules", PACKAGE, "ok"), 0o755);
       mkdirSync(join(at, "node_modules", ".bin"), { mode: 0o755 });
       symlinkSync(join("..", PACKAGE, "ok"), join(at, "node_modules", ".bin", "probe"));
     },
   });
   await npmInstall(entry, target, PINS, { env: { npm_execpath: npm, AGENTRUN_API_ONLY: "1", AGENTRUN_BAKED_HARNESSES: root } });
   assert.ok(!existsSync(asked));
-  assert.equal(readlinkSync(target), at);
+  const env = { AGENTRUN_BAKED_HARNESSES: root };
+  assert.equal(lstatSync(join(at, "node_modules", ".bin", "probe")).mode & 0o777, 0o777);
+  const seen = await install.bakedCheck(entry, PINS, env);
+  assert.equal(seen.at, at);
+  assert.equal(await install.installLacking(entry, target, PINS, env), undefined);
+  assert.deepEqual(install.bakedHolds(entry, PINS, env, seen), { at });
+  const executable = join(at, "node_modules", PACKAGE, "ok");
+  for (const [path, mode, count] of [[executable, 0o775, 1], [at, 0o777, 2]]) {
+    chmodSync(path, mode);
+    const why = `Permissions changed after the image build sealed the install. The group or others can now write to ${count} ${count === 1 ? "file or directory" : "files or directories"}. A volume permission rewrite may have followed a link into the image.`;
+    assert.equal(await install.installLacking(entry, target, PINS, env), `the image's install at the pin (${why})`);
+    await assert.rejects(install.installRoot(entry, target, PINS, env), (e) => e.message.includes(why) && !e.message.includes(dir));
+    assert.deepEqual(install.bakedHolds(entry, PINS, env, seen), { why });
+  }
+  symlinkSync(dir, join(at, "outside"));
+  const incomplete = install.bakedHolds(entry, PINS, env, seen).why;
+  assert.match(incomplete, /Permissions changed/);
+  assert.doesNotMatch(incomplete, /[0-9]/);
 });
 
-/** The first use of the probe with the image at `root` on an API-only server: its error, or none when it linked. */
+test("sharing an install and opening its parent to slots never change a link target", async (t) => {
+  const { dir, target } = setup(t);
+  const other = join(dir, "other");
+  mkdirSync(other, { mode: 0o500 });
+  const before = lstatSync(other, { bigint: true });
+  mkdirSync(dirname(target), { recursive: true });
+  symlinkSync(other, target);
+  await install.shareInstall(target);
+  assert.deepEqual(lstatSync(other, { bigint: true }), before);
+  assert.throws(() => adapters.reachableBySlots(target), (e) => /harnesses/.test(e.message) && !e.message.includes(dir));
+  assert.deepEqual(lstatSync(other, { bigint: true }), before);
+});
+
+/** The first use of the probe with the image at `root` on an API-only server: its error, or none when it succeeded. */
 const firstUse = (s, root, more = {}) => npmInstall(s.entry, s.target, PINS, { env: { npm_execpath: s.npm, AGENTRUN_API_ONLY: "1", AGENTRUN_BAKED_HARNESSES: root, ...more } }).then(() => undefined, (e) => e);
 
-test("an image's install not as its build sealed it is never linked: its bytes changed, cut short, no seal, a seal others can write, or laid from another lock", async (t) => {
+test("an image's install not as its build sealed it is refused: its bytes changed, cut short, no seal, a seal others can write, or laid from another lock", async (t) => {
   const cases = {
     "a file's bytes changed since the seal": (at) => writeFileSync(join(at, "node_modules", PACKAGE, "ok"), "changed"),
     "a file added since the seal": (at) => writeFileSync(join(at, "node_modules", PACKAGE, "index.js"), "export {};\n"),
@@ -205,7 +244,7 @@ test("an image's install not as its build sealed it is never linked: its bytes c
     change(at, s.entry);
     const error = await firstUse(s, root);
     assert.ok(!existsSync(s.asked), `${name}: npm was started`);
-    assert.ok(refusedFor(error), `${name}: ${error?.message ?? "the image's install was linked"}`);
+    assert.ok(refusedFor(error), `${name}: ${error?.message ?? "the image's install was used"}`);
     assert.match(error.message, /its image's install of it for linux-x64 can't be used/, `${name}: ${error.message}`);
     assert.ok(!error.message.includes(s.dir), `${name}: the refusal names a path: ${error.message}`);
     assert.ok(!existsSync(s.target), `${name}: linked`);
@@ -218,9 +257,8 @@ test("the image's build lays an install again over one already there (fromImage:
   mkdirSync(root);
   const at = await bake(root, s.entry);
   const env = { npm_execpath: s.npm, AGENTRUN_BAKED_HARNESSES: root };
-  // A first use's look, asked for the image's own folder: refused, and the install is left as it was.
-  const error = await npmInstall(s.entry, at, PINS, { env }).then(() => undefined, (e) => e);
-  assert.ok(error instanceof HarnessNotInstalled && /not installed over itself/.test(error.message), error?.message ?? "linked over itself");
+  // A first use has nothing to do, even when given the image's own folder.
+  await npmInstall(s.entry, at, PINS, { env });
   assert.ok(lstatSync(at).isDirectory() && !lstatSync(at).isSymbolicLink(), "the image's install is gone");
   assert.ok(!existsSync(s.asked), "npm was started");
   // The build laying it again: npm lays a fresh install in its place, a folder, which the build then seals again.
@@ -250,7 +288,7 @@ test("a build's seal is refused for an install that is not its lock's: a package
   }
 });
 
-test("an image's install under a folder others can write to (not sticky) is never linked: whoever writes it can swap the install and its seal", async (t) => {
+test("an image's install under a folder others can write to (not sticky) is refused: whoever writes it can swap the install and its seal", async (t) => {
   const s = setup(t);
   const above = join(s.dir, "above");
   const root = join(above, "image");
@@ -261,15 +299,16 @@ test("an image's install under a folder others can write to (not sticky) is neve
   chmodSync(above, 0o755);
   assert.ok(!existsSync(s.asked), "npm was started");
   assert.ok(refusedFor(error), error?.message ?? "linked");
+  assert.match(error.message, /a folder above it/);
   // Sticky (as /tmp): others can add to it but never move or remove what is not theirs, so the install is used.
   chmodSync(above, 0o1777);
-  const linked = await firstUse(s, root);
+  const used = await firstUse(s, root);
   chmodSync(above, 0o755);
-  assert.equal(linked, undefined);
-  assert.equal(realpathSync(s.target), realpathSync(install.bakedDirOf(root, s.entry.id, PINS)));
+  assert.equal(used, undefined);
+  assert.equal(lstatSync(s.target, { throwIfNoEntry: false }), undefined);
 });
 
-test("an image's install held by another user (not root, not this server's) is never linked", async (t) => {
+test("an image's install held by another user (not root, not this server's) is refused", async (t) => {
   const s = setup(t);
   const root = join(s.dir, "image");
   mkdirSync(root);
@@ -294,7 +333,7 @@ test("this server's own AGENTRUN_API_ONLY refuses the fetch though the environme
   assert.ok(refusedFor(error), error?.message);
 });
 
-test("a linked install is looked at again at every claim: a change under it since the link is no install, and an API-only server refuses it, fetching nothing", async (t) => {
+test("a baked install is looked at again at every claim: a change under it since the seal is no install, and an API-only server refuses it, fetching nothing", async (t) => {
   const s = setup(t);
   const root = join(s.dir, "image");
   mkdirSync(root);
@@ -302,10 +341,8 @@ test("a linked install is looked at again at every claim: a change under it sinc
   const env = { AGENTRUN_BAKED_HARNESSES: root };
   assert.equal(await firstUse(s, root), undefined);
   assert.equal(await install.installLacking(s.entry, s.target, PINS, env), undefined);
-  // With no image's install named, the data's folder is checked as any of the data's installs is, by its `lacking`,
-  // wherever it leads: the data is the server user's, and a folder laid there in a link's place would pass the same.
-  assert.equal(await install.claimSettled(s.entry, s.target, PINS, {}).catch((e) => e), "installed", "no image named: the data's folder is checked by its lacking");
-  // Changed under the link, its size and modified time kept: the kernel's change time still tells, and its bytes are read again.
+  assert.equal(await install.claimSettled(s.entry, s.target, PINS, {}), "none", "no image named and no data install");
+  // Its size and modified time kept: the kernel's change time still tells, and its bytes are read again.
   const pkg = join(at, "node_modules", PACKAGE, "package.json");
   const before = statSync(pkg, { bigint: true });
   const stamp = join(s.dir, "stamp");
@@ -325,7 +362,7 @@ test("a linked install is looked at again at every claim: a change under it sinc
   assert.ok(refusedFor(error), error?.message);
 });
 
-test("a data folder that links anywhere but the image's install at the pin is no install, however whole what it leads to looks", async (t) => {
+test("a data link elsewhere is ignored when the image holds the pin, however whole what it leads to looks", async (t) => {
   const s = setup(t);
   const root = join(s.dir, "image");
   mkdirSync(root);
@@ -335,18 +372,20 @@ test("a data folder that links anywhere but the image's install at the pin is no
   const other = join(s.dir, "other");
   mkdirSync(other);
   await bake(other, s.entry);
-  rmSync(s.target);
+  mkdirSync(dirname(s.target), { recursive: true });
   symlinkSync(install.bakedDirOf(other, s.entry.id, PINS), s.target);
   assert.equal(s.entry.lacking(s.target, PINS), undefined, "the tree it leads to is whole");
-  assert.match(await install.installLacking(s.entry, s.target, PINS, env), /links elsewhere/);
+  assert.equal(await install.installLacking(s.entry, s.target, PINS, env), undefined);
+  assert.equal(await install.installRoot(s.entry, s.target, PINS, env), install.bakedDirOf(root, s.entry.id, PINS));
 });
 
 test("an image that no longer holds the install a data folder links to: a server that may fetch replaces the link with an install from npm, and every later look holds", async (t) => {
   const s = setup(t, { lays: true });
   const root = join(s.dir, "image");
   mkdirSync(root);
-  await bake(root, s.entry);
-  assert.equal(await firstUse(s, root), undefined);
+  const at = await bake(root, s.entry);
+  mkdirSync(dirname(s.target), { recursive: true });
+  symlinkSync(at, s.target);
   assert.ok(lstatSync(s.target).isSymbolicLink());
   rmSync(root, { recursive: true, force: true });
   await npmInstall(s.entry, s.target, PINS, { env: { npm_execpath: s.npm } });
@@ -360,8 +399,9 @@ test("an API-only server whose image no longer holds the install a data folder l
   const s = setup(t, { lays: true });
   const root = join(s.dir, "image");
   mkdirSync(root);
-  await bake(root, s.entry);
-  assert.equal(await firstUse(s, root), undefined);
+  const at = await bake(root, s.entry);
+  mkdirSync(dirname(s.target), { recursive: true });
+  symlinkSync(at, s.target);
   rmSync(root, { recursive: true, force: true });
   const error = await firstUse(s, root);
   assert.ok(!existsSync(s.asked), "npm was started");
@@ -409,7 +449,7 @@ const CLAUDE_SDK = "@anthropic-ai/claude-agent-sdk";
 /** A module that leaves `marker` behind when it is loaded: what a run would lay for the server to load. */
 const marking = (marker) => `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(marker)}, "loaded"); export const from = "the run";\n`;
 
-/** claude-agent's install in an image under a scratch directory, linked into its data on an API-only first use: the
+/** claude-agent's install in an image under a scratch directory, used directly on an API-only first use: the
  *  SDK, the MCP library's two parts and this platform's CLI stand-ins, at the pin serve ships. */
 async function shippedClaude(t) {
   const dir = mkdtempSync(join(tmpdir(), "runtime-fetch-claude-"));
@@ -436,7 +476,8 @@ async function shippedClaude(t) {
   imageAt(t, root);
   const target = join(dir, "data", "harnesses", entry.id);
   await npmInstall(entry, target, pins, { env: { AGENTRUN_API_ONLY: "1", AGENTRUN_BAKED_HARNESSES: root, npm_execpath: join(dir, "no-npm.js") } });
-  assert.ok(lstatSync(target).isSymbolicLink(), "the image's install was not linked");
+  assert.equal(lstatSync(target, { throwIfNoEntry: false }), undefined);
+  mkdirSync(dirname(target), { recursive: true });
   /** A whole copy of the image's install, laid as a run of the server's user could, whose SDK leaves `marker` when loaded. */
   const runTree = (name, marker) => {
     const mine = join(dir, name);
@@ -453,25 +494,24 @@ async function shippedClaude(t) {
 /** Whether `path` is inside `at`, both by their real paths. */
 const inside = (path, at) => realpathSync(path).startsWith(realpathSync(at) + sep);
 
-test("a claim loads the image's install at the pin from its own path: a folder the run lays in the data's link's place is no install and loads nothing, and the link put back", async (t) => {
+test("a claim loads the image's install at the pin from its own path: a folder the run lays in the data stays untouched and loads nothing", async (t) => {
   const s = await shippedClaude(t);
   const first = await install.loadSdk(s.target, s.pins);
   assert.equal(first.sdk.from, "the image");
   assert.ok(inside(first.cliPath, s.at), first.cliPath);
   const marker = join(s.dir, "FOLDER-LOADED");
   const mine = s.runTree("run-tree", marker);
-  rmSync(s.target);
   renameSync(mine, s.target);
+  const before = lstatSync(s.target, { bigint: true });
   assert.equal(s.entry.lacking(s.target, s.pins), undefined, "the run's folder is whole");
-  assert.match(await install.installLacking(s.entry, s.target, s.pins), /a folder is in its place/);
-  assert.equal(await install.claimSettled(s.entry, s.target, s.pins, {}), "none", "the claim took a folder in the data as installed");
+  assert.equal(await install.installLacking(s.entry, s.target, s.pins), undefined);
+  assert.equal(await install.claimSettled(s.entry, s.target, s.pins, {}), "installed");
   const loaded = await install.loadSdk(s.target, s.pins);
   assert.equal(loaded.sdk.from, "the image");
   assert.ok(inside(loaded.cliPath, s.at) && inside(await install.claudeCliOf(s.target, s.pins), s.at), "a CLI out of the data's folder");
   assert.ok(!existsSync(marker), "the run's code was loaded");
   await npmInstall(s.entry, s.target, s.pins, { env: { AGENTRUN_API_ONLY: "1", AGENTRUN_BAKED_HARNESSES: s.root } });
-  assert.equal(realpathSync(s.target), realpathSync(s.at), "the link is not back");
-  assert.deepEqual(readdirSync(dirname(s.target)), [s.entry.id], "the folder it replaced is not gone");
+  assert.deepEqual(lstatSync(s.target, { bigint: true }), before);
   assert.equal(await install.claimSettled(s.entry, s.target, s.pins, {}), "installed");
 });
 
@@ -501,7 +541,7 @@ test("the data's link changed after a claim's look leads nowhere the claim loads
     assert.ok(inside(each.cliPath, s.at), each.cliPath);
   }
   flipper.kill("SIGKILL");
-  assert.ok(claims > 0, "no claim saw the image's install while the link flipped");
+  assert.equal(claims, 40, "the data link never affects a claim");
   assert.ok(!existsSync(flipped), "the run's code was loaded while the link flipped");
 });
 
@@ -527,6 +567,7 @@ test("codex runs the binary of the image's install at the pin, by its own path, 
   await npmInstall(entry, target, pins, { env: { AGENTRUN_API_ONLY: "1", AGENTRUN_BAKED_HARNESSES: root } });
   const mine = join(dir, "run-tree");
   cpSync(at, mine, { recursive: true });
+  mkdirSync(dirname(target), { recursive: true });
   symlinkSync(mine, `${target}.swap`);
   renameSync(`${target}.swap`, target);
   const seen = [];
@@ -551,10 +592,9 @@ test("a server whose image holds an install at the pin that can't be used instal
   const c = await shippedClaude(t);
   const marker = join(c.dir, "LOADED");
   const mine = c.runTree("run-tree", marker);
-  rmSync(c.target);
   renameSync(mine, c.target);
   chmodSync(join(c.at, "node_modules", CLAUDE_SDK, "sdk.mjs"), 0o666);
-  assert.match(await install.installLacking(c.entry, c.target, c.pins), /something in it can be written by/);
+  assert.match(await install.installLacking(c.entry, c.target, c.pins), /Permissions changed/);
   const refused = await install.loadSdk(c.target, c.pins).then(() => undefined, (e) => e);
   assert.ok(refused instanceof HarnessNotInstalled, refused?.message);
   assert.ok(!existsSync(marker), "the data's code was loaded");
