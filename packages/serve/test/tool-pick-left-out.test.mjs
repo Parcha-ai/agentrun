@@ -4,6 +4,7 @@
 // not run here; a call node calling one refuses the run, naming the node, since a call's result is the next node's input.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { openStore } from "../dist/store/index.js";
 import { agent, answerFlow, flowAgent, follow, serve, withEnv } from "./support.mjs";
 
 const { runRevision } = await import("../dist/default-tools.js");
@@ -163,4 +164,48 @@ test("the tools a run starts without are its start check's (the env every other 
   // The check left nothing out: nothing is, though the plane's env has no priced search under the cap.
   const { launch: given } = await prepareLaunch(deps(undefined, {}), entry, { input: { content: "hi" }, max_cost_usd: 1 });
   assert.equal(given.toolsLeftOut?.find((one) => one.tool === "web_search"), undefined, "never decided again on the plane's env");
+});
+
+// Settings that could not be read are never a pick's: no start resolves them (planeFor never answers SETTINGS_NOT_READ;
+// only a claim does, claim-plane.test.mjs), and a start over a stored row that does not read takes every default. Were a
+// start to resolve them, the run check would leave the tool out with that why: this start says it does not.
+test("a start over a stored tool-settings row that does not read leaves no web tool out, capped or not: its search and fetch take their defaults", { timeout: 60_000 }, async (t) => {
+  withEnv(t, {}, KEYS);
+  const { api, store } = await serve(t, { runner: false, openStore: async (options) => {
+    const db = await openStore(options);
+    await db.settings.put("tool-settings", "not an object of tools");
+    return db;
+  } });
+  for (const cap of [undefined, 2]) {
+    const id = cap === undefined ? "unread" : "unread-capped";
+    const saved = await api("POST", "/agents", agent(id, { tools: ["web_search", "web_fetch", "read"], ...(cap !== undefined ? { max_cost_usd: cap } : {}) }));
+    assert.equal(saved.status, 201, JSON.stringify(saved.body));
+    assert.deepEqual(saved.body.warnings ?? [], [], `${id}: the save warns of no web tool`);
+    const launch = await started(api, store, id);
+    assert.deepEqual((launch.tools_left_out ?? []).filter((one) => one.tool !== "browser"), [], `${id}: no web tool is left out (the default browser is, for its keys alone)`);
+    assert.deepEqual([launch.plane?.web_search, launch.plane?.web_fetch], ["firecrawl-keyless", "firecrawl-keyless"], `${id}: the defaults, never the settings' read: ${JSON.stringify(launch.plane)}`);
+    assert.deepEqual(runRevision({ body: { tools: ["web_search", "web_fetch", "read"] } }, readLaunchBody(launch)).body.tools, ["web_search", "web_fetch", "read"], `${id}: every tool is the run's`);
+  }
+});
+
+test("a workflow whose model node takes web_search picked on Parallel with no key, set to deny: no save warning, the run starts with nothing left out, and the node's call is answered denied, never that it does not run here", { timeout: 120_000 }, async (t) => {
+  withEnv(t, {}, KEYS);
+  const { api, store } = await serve(t);
+  const flow = answerFlow();
+  flow.root.steps[0].tools = ["web_search"];
+  const saved = await api("POST", "/agents", flowAgent("denied-node", flow, { tool_settings: { web_search: { provider: "parallel", permission: "deny" } } }));
+  assert.equal(saved.status, 201, JSON.stringify(saved.body));
+  assert.deepEqual(saved.body.warnings ?? [], [], "denied is no pick that does not run here: the save warns of nothing");
+  const run = await api("POST", "/agents/denied-node/runs", { input: { question: "Search the web for widgets." } });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  const launch = await launchOf(store, run.body.run_id);
+  assert.equal(launch.toolsLeftOut, undefined, `nothing is left out: ${JSON.stringify(launch.toolsLeftOut)}`);
+  assert.deepEqual(runRevision({ kind: "workflow", body: { tools: ["web_search"] } }, launch).body.tools, ["web_search"], "the node keeps the tool");
+  const { rows, last } = await follow(api, run.body.run_id, ["completed", "failed"], { deadlineMs: 60_000 });
+  assert.equal(last.status, "completed", JSON.stringify(last));
+  const answered = rows.filter((row) => row.kind === "tool_result" && row.tool_name === "web_search");
+  assert.equal(answered.length, 1, JSON.stringify(rows.map((row) => [row.kind, row.tool_name])));
+  assert.equal(answered[0].tool_status, "failed");
+  assert.match(answered[0].tool_result_preview, /^Permission denied: web_search is set to deny for this agent\. It was not run: nothing was sent and nothing was charged\./, "the gate's denial");
+  assert.doesNotMatch(answered[0].tool_result_preview, /does not run here/, "never that it does not run here");
 });
