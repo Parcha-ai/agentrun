@@ -11,14 +11,14 @@ import { runEntries } from "../dist/store-reads/journal.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { agent, answered, follow, scratch, serve, withEnv } from "./support.mjs";
 
-async function start(t, code, options = {}, { price = 0.125, status = "completed", max = 1 } = {}) {
+async function start(t, code, options = {}, { price = 0.125, status = "completed", max = 1, prices } = {}) {
   const launcher = join(await scratch(t), "launch");
   await writeFile(launcher, '#!/bin/sh\nwhile [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n', { mode: 0o700 });
   withEnv(t, {
     AGENT_MODEL_BASE_URL: "http://127.0.0.1:9",
     AGENT_MODEL: "demo",
     AGENT_MODEL_PRICE: "1,2,1",
-    AGENT_FAL_PRICES: JSON.stringify({ "demo/edit": price }),
+    AGENT_FAL_PRICES: prices ?? JSON.stringify({ "demo/edit": price }),
     [SCRIPT_JAIL_PATH_ENV]: process.env[SCRIPT_JAIL_PATH_ENV] || launcher,
     [SCRIPT_JAIL_ENV]: "required",
   });
@@ -192,6 +192,62 @@ for (const { name, kind, usd, private: secret, code, fal, ends } of REFUSALS) {
     assert.equal(end?.cause, "refused", JSON.stringify(end));
     assert.ok(end?.mediaFailure?.kind, JSON.stringify(end));
     assert.equal(run.cost.usd, usd, `${name}: ${JSON.stringify(run.cost)} after ${asked.join(", ")}`);
+  });
+}
+
+// A submit refused for this server's or the gateway's own reasons (its prices, its key, its caps) is ours: it fails as it
+// did before refusals of the caller's input were named, a run_failed in the host's own words. Only an invalid input is
+// the program's.
+const listed = (pathname) => pathname === "/fal-models" ? Response.json({ models: [{ id: "demo/edit" }] }) : undefined;
+const submitAnswers = (status, body) => (pathname) =>
+  pathname === "/fal-submit/demo/edit" ? Response.json(body, { status }) : listed(pathname);
+const OURS = [
+  { name: "an operator price list that does not read", prices: "{not json", fal: listed },
+  { name: "the gateway's pricer, unavailable (503)", fal: submitAnswers(503, { error: { type: "fal_pricer_unavailable", message: "pricer down" } }) },
+  { name: "the gateway's pricer, with no price (422)", fal: submitAnswers(422, { error: { type: "fal_unpriceable", message: "no_price" } }) },
+  { name: "a model key the gateway does not take (401)", fal: submitAnswers(401, { error: { type: "auth_error", message: "key_not_live" } }) },
+  { name: "the gateway's rate limit (429)", fal: submitAnswers(429, { error: { type: "rate_limit_error", message: "slow down" } }) },
+];
+for (const { name, prices, fal } of OURS) {
+  test(`a submit refused by ${name} fails as ours, never as the caller's program`, async (t) => {
+    const original = globalThis.fetch;
+    t.mock.method(FAL_LENGTH_RULES, "inputFor", async () => ({ fields: [], open: true }));
+    t.mock.method(globalThis, "fetch", async (url, init) => {
+      if (!String(url).startsWith("http://127.0.0.1:9/")) return original(url, init);
+      return fal(new URL(url).pathname) ?? new Response(null, { status: 404 });
+    });
+    const { run, end } = await start(t, 'return await media.run({model:"demo/edit",input:{prompt:"private"}})', {}, { status: "failed", prices });
+    assert.deepEqual(run.error, {
+      code: "run_failed",
+      message: "Media submission refused. No job was made for that step.",
+      retryable: false,
+      details: { reason: "refused" },
+    });
+    assert.equal(end?.cause, "refused", JSON.stringify(end));
+    assert.equal(end?.mediaFailure, undefined);
+    assert.equal(run.cost.usd, 0);
+  });
+}
+
+const INPUT_REJECTED = [
+  { name: "the gateway's invalid request (400)", status: 400, body: { error: { type: "invalid_request_error", message: "private" } } },
+  { name: "fal's invalid input (422)", status: 422, body: { detail: [{ loc: ["body", "voice"], msg: "field required", input: { text: "private" } }] } },
+];
+for (const { name, status, body } of INPUT_REJECTED) {
+  test(`a submit refused as ${name} is the caller's own, with no job made and nothing charged`, async (t) => {
+    const original = globalThis.fetch;
+    t.mock.method(FAL_LENGTH_RULES, "inputFor", async () => ({ fields: [], open: true }));
+    t.mock.method(globalThis, "fetch", async (url, init) => {
+      if (!String(url).startsWith("http://127.0.0.1:9/")) return original(url, init);
+      return submitAnswers(status, body)(new URL(url).pathname) ?? new Response(null, { status: 404 });
+    });
+    const { run, end } = await start(t, 'return await media.run({model:"demo/edit",input:{prompt:"private"}})', {}, { status: "failed" });
+    assert.equal(run.error.code, "media_failed", JSON.stringify(run.error));
+    assert.ok(run.error.message.startsWith("Media submission refused."), run.error.message);
+    assert.doesNotMatch(JSON.stringify(run.error), /private|field required|on our side/);
+    assert.equal(end?.cause, "refused", JSON.stringify(end));
+    assert.equal(end?.mediaFailure?.kind, "submission", JSON.stringify(end));
+    assert.equal(run.cost.usd, 0);
   });
 }
 

@@ -342,6 +342,28 @@ function refusedUnsent(text: string): boolean {
   }
 }
 
+/** The refusals falJob makes of the caller's own call: no model or a malformed one, a session endpoint, a model the agent
+ *  does not list, a request_id or input of the wrong shape, input fields the model's schema does not take, or a submit
+ *  the gateway or fal turned down as invalid input. Every other refusal (an operator price list that does not read, a
+ *  price that could not be worked out, a missing gateway or key, a cap, the gateway's own checks) is this server's or
+ *  the gateway's. Kept beside the answer, never on it, so the tool's answer reads as before. */
+const INPUT_REFUSALS = new WeakSet<FalAnswer>();
+function inputRefusal(answer: FalAnswer): FalAnswer {
+  INPUT_REFUSALS.add(answer);
+  return answer;
+}
+
+/** Whether `answer` is falJob's refusal of the caller's own call (INPUT_REFUSALS), not of this server or its gateway. */
+export function refusedForInput(answer: FalAnswer): boolean {
+  return INPUT_REFUSALS.has(answer);
+}
+
+/** Whether a submit's refusal is of its input: a 400, 413 or 422 that is not the gateway's pricer refusing the job
+ *  (GATEWAY_REFUSED_UNSENT: its 422 fal_unpriceable is a price it does not have, not the caller's input). */
+function inputRejected(status: number, text: string): boolean {
+  return (status === 400 || status === 413 || status === 422) && !refusedUnsent(text);
+}
+
 /** Whether a submit's answer is the gateway's 202 fal_answer_lost (FAL_ANSWER_LOST): its error's type, or its own. */
 function answerLost(submitted: { status: number; text: string; over?: true }): boolean {
   if (submitted.status !== 202 || submitted.over) return false;
@@ -657,12 +679,12 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
   const given = (args && typeof args === "object" && !Array.isArray(args) ? args : {}) as { model?: unknown; input?: unknown; request_id?: unknown };
   const model = typeof given.model === "string" ? clip(given.model, 300) : "";
   // The schema requires no model, since a search names none: a call that names neither is refused in words.
-  if (given.model === undefined) return { ok: false, model, refused: "refused: name a model to make a job ({ model, input }), or search fal's catalog to find one ({ search }). Nothing was sent." };
+  if (given.model === undefined) return inputRefusal({ ok: false, model, refused: "refused: name a model to make a job ({ model, input }), or search fal's catalog to find one ({ search }). Nothing was sent." });
   const idIssue = falModelIdIssue(given.model);
-  if (idIssue) return { ok: false, model, refused: `refused: ${JSON.stringify(model)} ${idIssue}. Nothing was sent.` };
+  if (idIssue) return inputRefusal({ ok: false, model, refused: `refused: ${JSON.stringify(model)} ${idIssue}. Nothing was sent.` });
   // A session endpoint (fal-price.ts HIDDEN) makes no job, listed, priced by the operator or found: refused by name.
   const session = falHidden(model);
-  if (session) return { ok: false, model, refused: `refused: ${model} is ${session}. Nothing was sent.` };
+  if (session) return inputRefusal({ ok: false, model, refused: `refused: ${model} is ${session}. Nothing was sent.` });
   const list = listed(deps.models);
   if (!list.includes(model)) {
     // On the gateway, a model the agent does not list makes a job too where fal's catalog has it as one this server can
@@ -674,7 +696,7 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
     const collecting = given.request_id !== undefined && deps.route !== "direct" && deps.find !== undefined;
     const found = collecting ? ({ found: true } as const) : deps.route !== "direct" && deps.find ? await deps.find(model, deps.signal) : undefined;
     if (found === undefined) {
-      return { ok: false, model, refused: list.length ? `refused: ${model} is not one of this agent's fal models: ${list.join(", ")}. Nothing was sent.` : `refused: this agent lists no fal models (its tool settings' fal.models), so ${model} is not one. Nothing was sent.` };
+      return inputRefusal({ ok: false, model, refused: list.length ? `refused: ${model} is not one of this agent's fal models: ${list.join(", ")}. Nothing was sent.` : `refused: this agent lists no fal models (its tool settings' fal.models), so ${model} is not one. Nothing was sent.` });
     }
     if ("why" in found) return { ok: false, model, refused: `refused: ${model} is not one of this agent's fal models, and ${found.why}. Search fal's catalog ({ search }) for a model this server can price. Nothing was sent.` };
   }
@@ -687,11 +709,11 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
     return { ok: false, model, refused: "A durable submit needs a gateway and a new step." };
   }
   if (requestId !== undefined) {
-    if (typeof requestId !== "string" || !REQUEST_ID.test(requestId)) return { ok: false, model, refused: "refused: request_id is the id fal's answer gave a job of this run (letters, digits and dashes). Nothing was sent." };
+    if (typeof requestId !== "string" || !REQUEST_ID.test(requestId)) return inputRefusal({ ok: false, model, refused: "refused: request_id is the id fal's answer gave a job of this run (letters, digits and dashes). Nothing was sent." });
     return collect(deps, key, model, requestId, undefined);
   }
   const input = given.input;
-  if (input === null || typeof input !== "object" || Array.isArray(input)) return { ok: false, model, refused: `refused: input is an object, the model's own input as fal documents it (such as {"prompt": "..."}). Nothing was sent.` };
+  if (input === null || typeof input !== "object" || Array.isArray(input)) return inputRefusal({ ok: false, model, refused: `refused: input is an object, the model's own input as fal documents it (such as {"prompt": "..."}). Nothing was sent.` });
   // A new job only (collecting one made before submits nothing and charges nothing): on the gateway, the operator's price
   // for the model where its list names one (a list that does not read is no job); else fal's list price for its input
   // (liveQuote, below).
@@ -700,7 +722,7 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
   // Before any hold or charge: a field the model does not take is dropped by fal unread, and a job missing the input it
   // needs fails at fal after it is paid for (a reference-to-video job sent image_urls, not reference_image_urls).
   const fieldIssue = await inputFieldIssue(deps, model, input as Record<string, unknown>);
-  if (fieldIssue) return { ok: false, model, refused: fieldIssue };
+  if (fieldIssue) return inputRefusal({ ok: false, model, refused: fieldIssue });
 
   const ledger = carriedLedger();
   if (!ledger?.paid) return { ok: false, model, refused: unbookedRefusal(`fal ${model}`) };
@@ -789,7 +811,8 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
   if (deps.route !== "direct" && budgetSpent(submitted.status, submitted.text)) return { ok: false, model, refused: `refused: the model gateway refused this run's model key, whose budget is spent: no job was made and nothing was charged. No other key is tried.` };
   if (step !== undefined && ((submitted.status >= 400 && submitted.status < 500 && submitted.status !== 408) ||
       (submitted.status >= 500 && refusedUnsent(submitted.text)))) {
-    return { ok: false, model, refused: "The gateway refused the media submission. No job was made." };
+    const refused: FalAnswer = { ok: false, model, refused: "The gateway refused the media submission. No job was made." };
+    return inputRejected(submitted.status, submitted.text) ? inputRefusal(refused) : refused;
   }
   if (submitted.status < 200 || submitted.status >= 300) return { ok: false, model, error: scrub(notTaken(deps, key, model, submitted), key) };
   // The gateway sent the job and fal's answer was lost: settled above as taken (the gateway's stated charge, else the
