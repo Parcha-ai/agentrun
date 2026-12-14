@@ -629,7 +629,31 @@ export async function movedPython(root, base, dir = 'python') {
   return { was: before, now: after };
 }
 
-async function checkPostgresUpgradeAdvice(root, base, fragments) {
+// The fold deletes the fragments. Only marked entries in the new serve version can replace them.
+async function foldedServeNotes(root, mergeBase) {
+  const path = 'packages/serve/CHANGELOG.md';
+  const { version } = JSON.parse(await readFile(join(root, 'packages/serve/package.json'), 'utf8'));
+  if (!version || hasVersionSection(await gitShow(root, mergeBase, path) ?? '', version)) return [];
+  const lines = (await readOptional(join(root, path)) ?? '').split(/\r?\n/);
+  const heading = lines.findIndex(line => isVersionHeading(line, version));
+  if (heading < 0) return [];
+  const entries = [];
+  let kind = 'change';
+  let entry;
+  for (const line of lines.slice(heading + 1, sectionEnd(lines, heading))) {
+    if (blockLabel.test(line)) {
+      kind = isBreakingLabel(line) ? 'breaking' : 'change';
+      entry = undefined;
+    } else if (/^[-*+]\s/.test(line)) {
+      entry = { kind, body: line.replace(/^[-*+]\s+/, '') };
+      entries.push(entry);
+    } else if (entry) entry.body += '\n' + line;
+  }
+  return entries.filter(({ body }) => markersIn(body).length)
+    .map(({ kind, body }) => ({ kind, body: withoutMarkers(body) }));
+}
+
+async function checkPostgresUpgradeAdvice(root, base, fragments, bumped) {
   const directory = 'packages/serve/src/store/postgres/migrations';
   const mergeBase = (await git(root, ['merge-base', base, 'HEAD'])).trim();
   const added = (await git(root, ['diff', '--name-only', '-z', '--no-renames', '--diff-filter=A', mergeBase, '--', directory])).split('\0');
@@ -648,6 +672,7 @@ async function checkPostgresUpgradeAdvice(root, base, fragments) {
   if (!advice.length && !steps.length) return;
   const changed = new Set((await git(root, ['diff', '--name-only', '-z', '--no-renames', '--diff-filter=AM', mergeBase, '--', 'changes'])).split('\0'));
   const serve = fragments.filter(({ file, packages }) => changed.has(`changes/${file}`) && packages.includes('@parcha/agentrun-serve'));
+  if (bumped.includes('serve')) serve.push(...await foldedServeNotes(root, mergeBase));
   const notes = serve.flatMap(({ body }) => body.split(/\r?\n/).map(line => line.trim()));
   const errors = [];
   for (const file of steps) {
@@ -693,10 +718,10 @@ async function main() {
     const given = option('--base');
     if (!given || /^0+$/.test(given)) { console.log(`Changes: ${fragments.length} fragment(s) valid. No base commit given, so the Unreleased sections were not compared.`); return; }
     const base = await checkBase(root, given);
-    await checkPostgresUpgradeAdvice(root, base, fragments);
+    const { release, bumped } = await releaseCommit(root, base);
+    await checkPostgresUpgradeAdvice(root, base, fragments, bumped);
     const { fold: isFold, edited } = await unreleasedEdits(root, base);
     assert.deepEqual(edited, [], `An Unreleased section is edited in ${edited.join(', ')}. Add a fragment in changes/ instead (see CONTRIBUTING.md); only the release fold edits it.`);
-    const { release } = await releaseCommit(root, base);
     if (!release) {
       const moved = await movedOwnVersions(root, base);
       if (moved.length) throw new Error(moved.map(({ directory, was, now }) => `packages/${directory} moved its version from ${was} to ${now}; the release sets it (docs/releasing.md), so a pull request leaves it at ${was}`).join('\n'));

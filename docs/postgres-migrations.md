@@ -45,6 +45,8 @@ step is supported. Never bypass the policy with a procedural block or a `-- runn
 5. In a changed [changelog fragment](../changes/README.md) for `@parcha/agentrun-serve`, explain the change
    and give each new migration from 0046 on a line of its own, as below. Use the actual filenames. Companion
    `.check.sql` files belong to their migration. The release folds these lines into the package changelog.
+   When editing the release, keep each line in the entry with its fragment marker. CI counts entries in the
+   new serve version together with fragments added after the fold.
 
 ```text
 Migration `0046_extra.sql` (expand).
