@@ -402,6 +402,10 @@ export type StartedComputer = {
   /** What the run's disk keeps of the folder beyond what the computer wrote, now (a park lands it before the computer is
    *  kept): a synced folder's delta, or an Archil mount's modes and links in sync.json (recordMeta). */
   readonly sync?: () => Promise<Result<void>>;
+  /** A synced folder's final sync, made once, before the run's end or park is written (runner/final-sync.ts, the spec's
+   *  beforeRelease, under the live claim): its answer, the same to every caller. Once made, the release makes none, and
+   *  says nothing of it (its caller said what it answered). Absent: no synced folder. */
+  readonly final?: () => Promise<Result<void>>;
 };
 
 /** A setting resolved: its kind and provider, the run's folder in it where it mounts one, the ports, and how to start it. */
@@ -860,12 +864,18 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
       }
       if (!sync) return { computer, release: () => launched.release() };
       const final = sync;
+      /** The final delta, once made before the release (`final`): a release after it makes none. */
+      let made: Promise<Result<void>> | undefined;
       // A synced folder's release: a final delta (what a background program wrote since the last change), then the
-      // computer goes, whatever the delta answered; a failed one is said in archilRelease's words.
+      // computer goes, whatever the delta answered; a failed one is said in archilRelease's words. One made before the
+      // release (the run's end or park, under its claim) is not made again: the computer goes without waiting on it, so
+      // one that hung past its deadline holds nothing.
       return {
         computer,
         sync: final,
+        final: () => (made ??= final()),
         async release() {
+          if (made) return launched.release();
           const synced = await final();
           // Said on the runner's log as an alert before the computer goes, so a delete that fails too still leaves it: the
           // run's end is written before this release, so the run reads as ended while writes since its last sync may be

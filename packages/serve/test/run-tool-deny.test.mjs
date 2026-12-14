@@ -200,13 +200,15 @@ test("through the API: a run that denies the browser starts without it, its reco
   assert.notEqual(plainBrowser.json?.state, "off", `without the deny the named browser is the run's: ${plainBrowser.text}`);
 });
 
-test("through the API: an agent that names the browser on a server with no browser key is refused (409), and starts under the run's deny, as under its definition's", { timeout: 90_000 }, async (t) => {
+test("through the API: an agent that names the browser on a server with no browser key starts without it, saying why, and under the run's deny starts with it denied, as under its definition's, never left out", { timeout: 90_000 }, async (t) => {
   withEnv(t, {}, KEYS);
   const { api, store } = await serve(t);
   await runnerAtFloor(store);
   assert.equal((await whenFree(() => api("POST", "/agents", agent("named", { instructions: "Answer.", tools: ["read", "browser"] })))).status, 201);
-  const refused = await api("POST", "/agents/named/runs", { input: { content: "Say hello." } });
-  assert.equal(refused.status, 409, JSON.stringify(refused.body));
+  const keyless = await api("POST", "/agents/named/runs", { input: { content: "Say hello." } });
+  assert.equal(keyless.status, 202, JSON.stringify(keyless.body));
+  assert.match((await store.runs.launch(keyless.body.run_id)).body.tools_left_out?.find((one) => one.tool === "browser")?.why ?? "", /^browser is one of this agent's tools, and this run has none: it needs a Browserbase key/);
+  await api("POST", `/runs/${keyless.body.run_id}/cancel`, {});
   const started = await api("POST", "/agents/named/runs", { input: { content: "Say hello." }, tool_settings: DENY_BROWSER });
   assert.equal(started.status, 202, JSON.stringify(started.body));
   // It runs to its end: no browser or key refusal fails it.

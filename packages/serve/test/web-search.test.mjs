@@ -24,7 +24,7 @@ import { TOOL_PLANE_ENV } from "../dist/tool-plane.js";
 import fakeParallel, { CANARY } from "./fixtures/faux-parallel.mjs";
 import fakeExa, { EXA_LIMIT_TEXT, resetFauxExa } from "./fixtures/faux-exa.mjs";
 import { network } from "./fixtures/fake-network.mjs";
-import { FAUX, follow, journalOf, paidBookings, paidCallsOf, runDir, scratch, serve, toolLedger, withEnv } from "./support.mjs";
+import { FAUX, follow, journalOf, PARALLEL_KEYLESS, paidBookings, paidCallsOf, runDir, scratch, serve, startedWithout, toolLedger, withEnv } from "./support.mjs";
 import { forgetHolds } from "../dist/web-holds.js";
 
 // Each case starts as on a server just started: no keyless hold a case before it met (web-holds.ts).
@@ -291,9 +291,9 @@ async function calls(t, key) {
   return async () => (await readFile(file, "utf8").catch(() => "")).split("\n").filter(Boolean).map((line) => JSON.parse(line));
 }
 
-test("Parallel picked with no Parallel key: web_search is missing in capabilities, an agent naming it saves with a warning, and its run is refused, 409", async (t) => {
+test("Parallel picked with no Parallel key: web_search is missing in capabilities, an agent naming it saves with a warning, and its run starts without it, saying why", async (t) => {
   const seen = await calls(t, false);
-  const { api } = await serve(t, { fauxParallel: FAUX_PARALLEL });
+  const { api, store } = await serve(t, { fauxParallel: FAUX_PARALLEL });
   assert.equal((await api("PUT", "/settings/tools", { web_search: { provider: "parallel" } })).status, 200);
   const tool = (await api("GET", "/capabilities")).body.tools.find((entry) => entry.name === "web_search");
   assert.deepEqual([tool.available, tool.missing, tool.nodes, tool.calls], [false, ["PARALLEL_API_KEY"], true, true]);
@@ -301,8 +301,8 @@ test("Parallel picked with no Parallel key: web_search is missing in capabilitie
   assert.equal(saved.status, 201, JSON.stringify(saved.body));
   assert.deepEqual(saved.body.warnings.map((w) => [w.field, w.reason]), [["definition.tools[0]", "not_set_up_here"]]);
   assert.match(saved.body.warnings[0].message, /The\ tool\ web_search\ does\ not\ run\ here\ on\ pi:\ parallel\ is\ picked,\ and\ it\ needs\ a\ Parallel\ key:\ save\ one\ in\ Settings\ →\ API\ Keys\ \(or\ set\ PARALLEL_API_KEY\ where\ the\ server\ starts\)\./);
-  const refused = await api("POST", "/agents/searcher/runs", { input: { content: "Search the web for widgets" } });
-  assert.deepEqual([refused.status, refused.body.error?.code, refused.body.error?.details?.missing], [409, "agent_not_runnable", { web_search: ["PARALLEL_API_KEY"] }]);
+  assert.match(saved.body.warnings[0].message, /A run starts without it\.$/);
+  await startedWithout(api, store, "searcher", "web_search", PARALLEL_KEYLESS, { input: { content: "Search the web for widgets" } });
   assert.deepEqual(await seen(), [], "no request reached Parallel");
 });
 

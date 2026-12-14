@@ -61,7 +61,7 @@ test("workflow issues precede host checks and host warnings stay separate from l
     path: "", code: "NOT_RUNNABLE_HERE",
     message: "A workflow's model node names read, which the runner does not bind for a model node yet (it needs the run's workspace or computer); a workflow's model nodes take web_fetch, web_search here.",
   };
-  const warning = "The tool web_search does not run here on pi: parallel is picked, and it needs a Parallel key: save one in Settings → API Keys (or set PARALLEL_API_KEY where the server starts).";
+  const warning = "The tool web_search does not run here on pi: parallel is picked, and it needs a Parallel key: save one in Settings → API Keys (or set PARALLEL_API_KEY where the server starts). A run starts, and when node answer calls it, the call answers that it does not run here.";
   await expect(answerFlow(), []);
   const broken = agentFlow(["read"]);
   broken.output.schemaId = "Unknown";

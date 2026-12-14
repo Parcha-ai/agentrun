@@ -168,7 +168,7 @@ import { servedRunDiff, servedRunLearning } from "./run-learning-served.js";
 import { agentPointers, cutHanded, handedSecretValues, launchOf, launchValuesOf, WITHHELD_LEARNING, WITHHELD_MESSAGE } from "./handed-values.js";
 import { listRollouts, runRollouts } from "./rollouts.js";
 import { runCutValues } from "./run-cut.js";
-import { type HeldRefusal, mediaLaunch, readLaunchBody } from "./run-launch.js";
+import { mediaLaunch, readLaunchBody, type StartCheck } from "./run-launch.js";
 import { defaultTools, runRevision, runTools } from "./default-tools.js";
 import { serverKeyMissing } from "./run-model-key.js";
 import { exportReadsOverStore } from "./run-export-store.js";
@@ -284,7 +284,7 @@ import { GITHUB_HOSTS, IMPORT_LIMITS } from "./template-source.js";
 import { inputIssuesOf, runRevisionSelector, workflowInputIssues } from "./routes/run-input.js";
 import { runCreateRoutes } from "./routes/run-create.js";
 import { checkDefinitionBody, DEFAULT_INPUT_SCHEMA, type DefinitionBody, definitionBodyIssues, ID, IDEMPOTENCY_TTL_S, inputIssues, inputSchemaOf, isObject, type Json, runIdIssues, stable, unknownFields } from "./validate.js";
-import { BROWSER_VENDOR_IDS, browserKeyRow, webKeyRow, DEFAULT_BROWSER_VENDOR, isUnavailable, keptVendor, loadToolSettings, type Plane, recheckPlane, settingsIssues, type ToolSettingsMap, whyUnavailable, withDefaults } from "./tool-plane.js";
+import { BROWSER_VENDOR_IDS, browserKeyRow, webKeyRow, DEFAULT_BROWSER_VENDOR, isUnavailable, keptVendor, loadToolSettings, type Plane, recheckPlane, type ToolSettingsMap, whyUnavailable } from "./tool-plane.js";
 import { wakeAnsweredBySetting } from "./settings-wake.js";
 import { toolSettingsOverStore } from "./tool-settings-store.js";
 import { readApprovers, writeApprovers } from "./server-approvers.js";
@@ -2567,6 +2567,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   secretStores.add("calendar", calendarValues);
   const savedSettings = savedSettingsRoutes({
     bodyOf, send, stopping, mcpServers, heldEmailPassword, heldCalendar,
+    settings, recompose, log,
+    readTools: () => loadToolSettings(store),
+    wake: (read, before) => wakeAnsweredBySetting(store, read, before),
+    grants: (request) => secretGrantsRoute(store.settings, request),
     email: (name, body) => emailRoute({ store, sealKey }, name, body),
     calendar: (name, body, access) => calendarRoute({ store, sealKey, ...access }, name, body),
     gateway: (name, body) => modelGatewayRoute({ store, sealKey: seal.key, env: own(withSecrets(base, "own")), changed: gatewayChanged }, name,
@@ -3818,8 +3822,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  `carried`: the names of the tool keys the run carries (run-keys.ts), each read as one this host holds. `held`: the
    *  run holds its computer (hold: true): kept from running by its model alone, it is not refused, and the refusal is
    *  returned for its launch, its start to answer it (computer-held.ts). `noFolder`: a computer held with no agent (POST
-   *  /v2/computers/held), its computer checked as one that holds no run's folder (computerReady). */
-  async function runnable(revision: Revision, place: Place, { capped = false, price = decisionPrice, carried = [], held = false, noFolder = false, agent, pane }: { capped?: boolean; price?: (model: string) => Promise<unknown>; carried?: readonly string[]; held?: boolean; noFolder?: boolean; agent?: string; pane?: AttachCli } = {}): Promise<HeldRefusal | undefined> {
+   *  /v2/computers/held), its computer checked as one that holds no run's folder (computerReady). Answers the tools the
+   *  revision names that its run starts without (`leftOut`, runnable.ts Blocker.leftOut: never a refusal), checked in the
+   *  env of every other check here, and a held run's refusal (`refused`). */
+  async function runnable(revision: Revision, place: Place, { capped = false, price = decisionPrice, carried = [], held = false, noFolder = false, agent, pane }: { capped?: boolean; price?: (model: string) => Promise<unknown>; carried?: readonly string[]; held?: boolean; noFolder?: boolean; agent?: string; pane?: AttachCli } = {}): Promise<StartCheck | undefined> {
     if (cliLearningOf(revision.body)) throw new ApiError("agent_not_runnable", "Continue in the original CLI session; this connection records learning without launching its tools.");
     if (sdkOf(revision.body)) throw new ApiError("agent_not_runnable", "This agent runs in its backend SDK. Call its SDK wrapper to start a task; AgentRun does not launch its tools or credentials.");
     const native = nativeOf(revision.body);
@@ -3893,8 +3899,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // paneModelRevision): its model is checked, and priced under a cap, as the one its launch pins.
     const paneRevision = pane === undefined ? revision : paneModelRevision(revision, pane);
     const modelHarness = paneRevision !== revision && paneRevision.kind === "agentic" ? paneRevision.body.harness : undefined;
-    const blockers = await blockersOf(withCarried(envAtPlace(env, shape.place), carried), shape, settings.get(), { capped, boxes: boxOffers, computerReady: (setting) => computerReady(setting, { noFolder }), shellOf, noExec: await noExecNow(), offers, mcp: revision.kind === "agentic" ? pinnedTools : mcpTools, ...(revision.kind === "agentic" ? { mcpUrl: (server: string) => (Object.hasOwn(pin, server) ? pin[server]!.url : undefined), mcpPinned: true } : {}), monid, decisionPrice: price, ...(modelHarness ? { modelHarness } : {}), ...(pane !== undefined ? { pane: true } : {}) });
-    if (!blockers.length) return;
+    const found = await blockersOf(withCarried(envAtPlace(env, shape.place), carried), shape, settings.get(), { capped, boxes: boxOffers, computerReady: (setting) => computerReady(setting, { noFolder }), shellOf, noExec: await noExecNow(), offers, mcp: revision.kind === "agentic" ? pinnedTools : mcpTools, ...(revision.kind === "agentic" ? { mcpUrl: (server: string) => (Object.hasOwn(pin, server) ? pin[server]!.url : undefined), mcpPinned: true } : {}), monid, decisionPrice: price, ...(modelHarness ? { modelHarness } : {}) });
+    // A tool the run starts without is no refusal: its launch says why (tools_left_out), each tool once.
+    const leftOut = found.flatMap((b) => (b.leftOut ? [b.leftOut] : [])).filter((one, index, all) => all.findIndex((other) => other.tool === one.tool) === index);
+    const kept = leftOut.length ? { leftOut } : undefined;
+    const blockers = found.filter((b) => !b.leftOut);
+    if (!blockers.length) return kept;
     // An agent refused for its model in a box while its harness runs on the login at the runner, on a model the login
     // runs: the words say so, and how to run it there (details.login_on_runner, the console's offer to move it). Its
     // model is the blocker whichever field names it (runnable.ts Blocker.model: an agent that names none is refused on its
@@ -3916,7 +3926,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // A held run kept from running by its model alone opens (runnable.ts Blocker.model: a CLI harness that lacks only a
       // model key here among them): its computer is its owner's to call, and these words are its start's refusal
       // (computer-held.ts). Any other blocker refuses it here, as any run.
-      if (held && blockers.every((b) => b.model)) return { message, fields, details };
+      if (held && blockers.every((b) => b.model)) return { ...kept, refused: { message, fields, details } };
       throw new ApiError("agent_not_runnable", message, { fields, details });
     }
     const tier = blockers.find((b) => b.tier)?.tier;
@@ -4118,19 +4128,20 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const blockers = await blockersOf(envAtPlace(env, shape.place), shape, settings.get(), { boxes: boxOffers, computerReady, shellOf, noExec: await noExecNow(), asker, offers, mcp, mcpUrl, monid });
     // An agent's default cap caps each run started without one of its own, and a web tool resolves by the cap: what a cap
     // alone keeps from running under the definition's own picks, whatever this host's settings, would keep every such run
-    // from running, so the save is refused, not each run. A named web_search the cap alone keeps out is no such tool: its
-    // run starts without it and says why (default-tools.ts capLeftOut), so the save takes it.
+    // from running, so the save is refused, not each run. A named tool a run starts without (Blocker.leftOut) is no such
+    // tool: each run says why it has none, so the save warns of it.
     if ((body.maxCostUsd ?? 0) > 0) {
       const key = (b: Blocker) => `${b.field}\n${b.message}`;
       const plain = new Set((await blockersOf(env, shape, {}, { boxes: boxOffers, computerReady, shellOf, noExec: await noExecNow(), asker, offers, mcp, mcpUrl, monid })).map(key));
       const capped = await blockersOf(env, shape, {}, { capped: true, capUsd: body.maxCostUsd, boxes: boxOffers, computerReady, shellOf, noExec: await noExecNow(), asker, offers, mcp, mcpUrl, monid, decisionPrice });
       // A model with no price (`unpriced`) is a setting this host fixes (AGENT_MODEL_PRICE): a warning, as it is; the
       // agent saves and updates, and only a run under the cap is refused (409). So is a cap below what the model needs for
-      // one more step and an answer (`short`): the agent saves, and its runs wrap up at their first tool call. A tool's
-      // pick a cap rules out refuses it.
+      // one more step and an answer (`short`): the agent saves, and its runs wrap up at their first tool call. So is a tool
+      // its runs start without (`leftOut`). Any other a cap rules out refuses it.
       const added = capped.filter((b) => !plain.has(key(b)));
-      blockers.push(...added.filter((b) => b.unpriced || b.short));
-      blockers.push(...added.filter((b) => !b.unpriced && !b.short).map((b) => ({ ...b, reason: "not_an_option", fix: "Pick another provider for this tool in definition.tool_settings, or clear the agent's default cap (max_cost_usd: 0).", host: false })));
+      const warns = (b: Blocker) => b.unpriced || b.short || b.leftOut !== undefined;
+      blockers.push(...added.filter(warns));
+      blockers.push(...added.filter((b) => !warns(b)).map((b) => ({ ...b, reason: "not_an_option", fix: "Pick another provider for this tool in definition.tool_settings, or clear the agent's default cap (max_cost_usd: 0).", host: false })));
     }
     // A shell tool with no place is refused there already (runnable.ts shellOnRunner); no tools named is refused here.
     const never = blockers.filter((b) => !b.host).map(issueOf);
@@ -4536,6 +4547,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     restoreTriggers: () => Boolean(options.apiOnly && options.launchHook),
     needAgent, agentWrite, createAgentOf, reviseAgentOf, reconcileComputer, refuseHarness,
     bodyOf, linkOrigin, agentExtra, idempotent, send,
+    signIns,
     deleteAgentInTurn: (id) => deleteInTurn(id, async () => {
       const { agent } = await needAgent(id);
       if (agent.purgedAt !== null) return;
@@ -5178,16 +5190,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "deleteAgentArchil": {
         return await workspaceDisks.agentDisk(req, res, found.name, id);
       }
-      case "forgetSignIn": {
-        await needAgent(id);
-        let key: string;
-        try {
-          key = decodeURIComponent(second!);
-        } catch {
-          throw new ApiError("bad_request", "the sign-in's key is not a valid path segment");
-        }
-        return send(res, 200, await signIns.forget(id, key));
-      }
+      case "forgetSignIn":
+        return await agentWrites.forgetSignIn(res, id, second);
       case "createRun": {
         const answer = await keyedCreate(req, `/agents/${id}/runs`, () => startCreatedRun(req, id));
         return send(res, answer.status, answer.body, answer.headers);
@@ -5752,9 +5756,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "disconnectGitHub":
         return await githubRoutes.disconnectGitHub(res);
       case "getSecretGrants":
-        return send(res, 200, await secretGrantsRoute(store.settings, { method: "GET" }), { "cache-control": "no-store" });
+        return await savedSettings.getSecretGrants(res);
       case "putSecretGrants":
-        return send(res, 200, await secretGrantsRoute(store.settings, { method: "PUT", body: () => bodyOf(req) }), { "cache-control": "no-store" });
+        return await savedSettings.putSecretGrants(req, res);
       case "getMcpPrivateHosts":
         return await mcpWrites.getMcpPrivateHosts(res);
       case "putMcpPrivateHosts":
@@ -5762,23 +5766,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "deleteMcpServer":
         return await mcpWrites.deleteMcpServer(res, id, secretSeen as McpCredentialMark | undefined, byToken);
       case "getToolSettings":
-        return send(res, 200, withDefaults(settings.get()));
-      case "putToolSettings": {
-        // Replaces the settings: a capability the body leaves out takes its default. Runs launched from now on resolve
-        // on them, and capabilities say so at once.
-        const body = await bodyOf(req);
-        const issues = settingsIssues(body);
-        if (issues.length) throw invalid(issues);
-        const before = settings.get();
-        await settings.put(body as ToolSettingsMap);
-        // A setting changes what the web tools resolve to, never env or what a harness offers: capabilities again.
-        recompose();
-        // A run parked on a call whose tool reads allow now, on its pinned revision: woken, so its next claim's gate answers
-        // the ask by the setting (settings-wake.ts), before this answer. The settings as the runner's gate reads them.
-        const woken = await wakeAnsweredBySetting(store, await loadToolSettings(store), before);
-        if (woken.length) log?.(logLine("tool_settings", { condition: "runs_woken", runs: woken.join(",") }));
-        return send(res, 200, withDefaults(settings.get()));
-      }
+        return savedSettings.getToolSettings(res);
+      case "putToolSettings":
+        return await savedSettings.putToolSettings(req, res);
       // A person's view and control of what an agent learned (learning-routes.ts). Every text cut of the host's secrets as
       // they are now and of the agent's own sign-in pointers, live and forgotten (agentPointers); a write as the
       // definition's: an archived agent's too.

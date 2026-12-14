@@ -153,12 +153,13 @@ test("pick the browser through the API: a Kernel key saved and checked, Kernel p
   assert.match(bb.answer, /This browser is browserbase's\./);
   assert.equal(bb.plane.browser, "browserbase");
 
-  // Chrome picked: refused by name, in capabilities and at a run.
+  // Chrome picked: unavailable by name in capabilities, and a run starts without it, saying why.
   assert.equal((await api("PUT", "/settings/tools", { browser: { provider: "chrome" } })).status, 200);
   assert.deepEqual([(await browserTool()).available, (await browserTool()).reason], [false, "a local Chrome is not set up on this server"]);
-  const refused = await api("POST", "/agents/kern/runs", { input: { content: "Browse the example page." } });
-  assert.deepEqual([refused.status, refused.body.error.code], [409, "agent_not_runnable"]);
-  assert.match(refused.body.error.message, /The tool browser does not run here on pi: a local Chrome is not set up on this server\./);
+  const started = await api("POST", "/agents/kern/runs", { input: { content: "Browse the example page." } });
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  assert.deepEqual((await store.runs.launch(started.body.run_id)).body.tools_left_out, [{ tool: "browser", why: "browser is one of this agent's tools, and this run has none: a local Chrome is not set up on this server" }]);
+  await follow(api, started.body.run_id, ["completed"]);
 });
 
 /** The browser in capabilities once the start's check of `id`'s key has answered (at most 10 s). */
