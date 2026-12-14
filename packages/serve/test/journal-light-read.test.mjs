@@ -431,3 +431,22 @@ test("a read-only scan gives pending timers a turn before parsing a large record
   assert.deepEqual(page.items.map((item) => item.id), [1, 2, 3]);
   assert.equal(page.items[1].text, text);
 });
+
+test("the turn comes before parsing, and only readers yield for a large record", async () => {
+  const { RunStorage } = await import("../dist/store/index.js");
+  const malformed = " ".repeat(4 * 1024 * 1024) + "{";
+  for (const epoch of [0, 1]) {
+    let fired = false;
+    let timer;
+    const db = {
+      async all() {
+        timer = setTimeout(() => { fired = true; }, 0);
+        return [{ record: malformed }];
+      },
+    };
+    const journal = new RunStorage(db, { runId: "large-read", epoch });
+    await assert.rejects(journal.scanTasks({}, 1, undefined, context), SyntaxError);
+    clearTimeout(timer);
+    assert.equal(fired, epoch === 0);
+  }
+});
