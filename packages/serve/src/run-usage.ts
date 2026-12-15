@@ -44,7 +44,7 @@ import { inReflect, reflectRanges } from "./runner/end-of-run.js";
 import { journalRecords } from "./runner/journal-reader.js";
 import { buildsOutside, outsideSnapshot, readAheadSaid } from "./read-ahead.js";
 import { KINDS } from "./runner/journal-kinds.js";
-import { type BookedSpend, bookedSpend, type CostBasis, costBasisOf, costWordsOf, type CostWords, usageParts } from "./runner/metrics.js";
+import { type BookedSpend, bookedSpend, type CostBasis, costBasisOf, costWordsOf, type CostWords, extraBatchItems, usageParts } from "./runner/metrics.js";
 import { unbookedCli } from "./store-reads/cap.js";
 import { booksDecisions, chargedByParallel, decisionsOverStore, PARALLEL_CHARGER, receiptIdOf } from "./store-reads/decisions.js";
 import { MODEL_PROVIDER } from "./model.js";
@@ -573,7 +573,7 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
       // Its calls' holds beside an absorbed line: the most its cap let them spend, never what they cost.
       const holds = group.absorbed ? turns.map((turn) => heldOf.get(turn)) : [];
       const heldUsd = holds.every((hold) => typeof hold === "number" && Number.isFinite(hold) && hold >= 0) ? Math.round((holds as number[]).reduce((sum, hold) => sum + hold, 0) * 1e12) / 1e12 : null;
-      lines.push({ meter: "tools", model: null, provider: group.name, charged_by: group.name, quantity: booked.requests, unit: "call", basis, ...group.at, ...(group.absorbed ? { absorbed: group.absorbed, held_usd: heldUsd } : {}), ...(group.onModelKey ? { on_model_key: true as const } : {}), ...words, ...(notMetered ? { not_metered_calls: notMetered } : {}) });
+      lines.push({ meter: "tools", model: null, provider: group.name, charged_by: group.name, quantity: booked.requests - extraBatchItems(part), unit: "call", basis, ...group.at, ...(group.absorbed ? { absorbed: group.absorbed, held_usd: heldUsd } : {}), ...(group.onModelKey ? { on_model_key: true as const } : {}), ...words, ...(notMetered ? { not_metered_calls: notMetered } : {}) });
     } else {
       const s = seconds.get(key);
       // A browser's holds given back with no time charged (a call that held and used nothing, a provider priced at $0 with

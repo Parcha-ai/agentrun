@@ -429,6 +429,13 @@ export function standsOnPerson(approvals: ReadonlyMap<string, { readonly resolve
 }
 
 
+/** Read the row anew for each cut. A store deadline must reach the caller, not look like a missing sign-in. */
+async function viewCut(store: Store, runId: string, deps: ViewDeps) {
+  const runRow = await store.runs.get(runId);
+  if (!runRow) return "unreadable" as const;
+  return runCutValues(deps, store, runId, { runRow, launch: await launchOf(store, runId) });
+}
+
 /** Reads the run from the store and builds the RunView the view functions read. Every read of the run (its row, launch,
  *  journal, live tick and commands) is made in one snapshot of the store (Store.snapshot), so the view is of one moment: a
  *  runner's commit that lands while it is built is in all of it or in none. What is read through the server's own handles
@@ -436,22 +443,16 @@ export function standsOnPerson(approvals: ReadonlyMap<string, { readonly resolve
  *  before and after it: neither is part of the run's moment, and neither may wait on the snapshot's connection. `since`
  *  is what the run's text was forgotten as before anything was read (servedSince): what the read made of that text is
  *  kept only while it is the same (keptOnce, wholeAnswers), so a read a purge overtook keeps none of it. */
-async function storeRunOf(store: Store, runId: string, deps: ViewDeps, withPauseRequest = false, withRefused = false, notReadThrows = false): Promise<(StoreRun & { readonly shownEnd: Learning | null; readonly since: number }) | undefined> {
+async function storeRunOf(store: Store, runId: string, deps: ViewDeps, withPauseRequest = false, withRefused = false): Promise<(StoreRun & { readonly shownEnd: Learning | null; readonly since: number }) | undefined> {
   const since = servedSince(store);
   // The run's one cut (run-cut.ts): the pointers it was handed read back and every secret this server never shows, so a
   // run whose words could repeat one is cut of it, rows and all, or withheld when this server cannot read back what it
   // was handed (rowShown's choke point). The snapshot renders under it, so it is read first, and read again after: the cut
   // only grows, so one that is the same after the snapshot holds every value saved before the rows were read (underCut
   // builds again under a cut that grew meanwhile).
-  const cutOf = async () => {
-    const known = await store.runs.get(runId);
-    const cut = known ? runCutValues(deps, store, runId, { runRow: known, launch: await launchOf(store, runId) }) : undefined;
-    // A read guard (withheldOverStore) keeps CutNotReadYet: its route answers 503 with Retry-After, never a sign-in's 403.
-    return notReadThrows ? cut : cut?.catch(withheldWhenNotRead);
-  };
   const initial = await store.runs.get(runId);
   if (!initial) return undefined;
-  const run = await underCut(async () => (await cutOf()) ?? "unreadable", (cut) =>
+  const run = await underCut(() => viewCut(store, runId, deps).catch(withheldWhenNotRead), (cut) =>
     outsideSnapshot(store, (snapshot) => viewReadsAhead(snapshot, runId, deps, cut, withPauseRequest, withRefused), (snapshot) => storeRunIn(snapshot, runId, deps, cut, since, withPauseRequest, withRefused), readAheadSaid("view", runId),
       FINAL_STATES.includes(initial.state) ? undefined : { runId, since, keep: lightJournalOf(cut)?.keep }));
   // An ended run whose end stored its cost unknown while its booking is priced: its store is healed now, after the
@@ -1463,8 +1464,10 @@ export async function timelineOverStore(store: Store, runId: string, deps: ViewD
  *  is shown once it opens, as the view is. A cut not read in time throws CutNotReadYet (503, retryable), as the run's
  *  other reads answer it, never read as withheld here: a guard that said withheld would refuse it as a sign-in's 403. */
 export async function withheldOverStore(store: Store, runId: string, deps: ViewDeps): Promise<boolean> {
-  const run = await storeRunOf(store, runId, deps, false, false, true);
-  return run?.unshown ?? false;
+  if (!(await store.runs.get(runId))) return false;
+  // The view's unshown bit depends only on the cut. Keep its stability check and propagate CutNotReadYet
+  // without building the timeline, spend and turns. Imported runs still need their journal for person text.
+  return underCut(() => viewCut(store, runId, deps), async (cut) => cut === "unreadable");
 }
 
 /** Re-export so a caller need not reach into run-view for the type. */

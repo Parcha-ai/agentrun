@@ -51,10 +51,10 @@ export function mcpCatalog(
     workspace === null || workspace === undefined ? metaSeen(workspace) : new Map([...metaSeen(workspace)].filter(([name]) => mcpMeta.has(mcpRowKey(name, workspace))));
   /** A server's listing to pin, from the row `server` means in `workspace` (the request's, unless an agent's is named):
    *  its workspace's own when it saved one, read there, else the shared one (read as the server's own work, which reaches
-   *  the shared rows). */
-  const pinListingOf = (server: string, signal: AbortSignal, workspace: string | null) => {
+   *  the shared rows). `grants`: the revision's tools, of which the listing keeps the server's own (pinListing). */
+  const pinListingOf = (server: string, signal: AbortSignal, workspace: string | null, grants: readonly string[]) => {
     const own = workspace !== null && mcpMeta.has(mcpRowKey(server, workspace));
-    return own ? inWorkspace(workspace, () => mcpServers.pinListing(server, signal)) : outsideWorkspace(() => mcpServers.pinListing(server, signal));
+    return own ? inWorkspace(workspace, () => mcpServers.pinListing(server, grants, signal)) : outsideWorkspace(() => mcpServers.pinListing(server, grants, signal));
   };
   // Each saved server's tools in the harnesses' shape (the registry keeps input_schema; a bound tool takes inputSchema),
   // with whether each can be granted: a known meta tool can't (mcp-meta.ts).

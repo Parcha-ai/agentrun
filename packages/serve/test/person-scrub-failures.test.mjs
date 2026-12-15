@@ -11,6 +11,7 @@ import { storeOn } from "./store-helpers.mjs";
 
 const { personClean, personCountOf, personScrubLog, saidOf } = await import("../dist/person-text.js");
 const { CutNotReadYet, runCutValues } = await import("../dist/run-cut.js");
+const { StoreDeadline } = await import("../dist/store/store.js");
 const { runViewOverStore, withheldOverStore } = await import("../dist/store-view.js");
 const { ScrubOverBudget } = await import("../dist/secret-cut.js");
 const { ScrubFailed } = await import("../dist/first-read.js");
@@ -31,6 +32,18 @@ function countWith(t, inline) {
   t.after(() => { personCountOf.inline = was; });
   return () => { personCountOf.inline = was; };
 }
+
+test("the file visibility guard propagates a store deadline while rechecking the run row", async () => {
+  let reads = 0;
+  const runs = {
+    async get() {
+      if (++reads > 1) throw new StoreDeadline(10);
+      return {};
+    },
+    async launch() { return { body: {}, sealed: null, census: null }; },
+  };
+  await assert.rejects(withheldOverStore({ runs }, "busy", deps([])), StoreDeadline);
+});
 
 test("a blocked count holds the values it found and the whole text: an answer that quotes one found value alone has it cut", async () => {
   const key = stripe();
