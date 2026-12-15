@@ -34,6 +34,8 @@ export type GrepExec = {
 const LINE_BREAK_NAMES = "!*\n*";
 /** The bytes of ripgrep's own stderr kept: its end. */
 export const GREP_STDERR_BYTES = 2048;
+/** The line the shell says before ripgrep's stderr when it kept only that stderr's end. */
+export const GREP_CUT = "rg-cut";
 
 /**
  * The shell line: ripgrep in the mounted folder, from `./<within>`, every file there (hidden ones, and those an ignore
@@ -70,6 +72,8 @@ export function grepCommand(request: GrepExec): string {
     `cd ${quote(`/mnt/archil/${GREP_MOUNT}`)} || { echo rg-exit:3 >&2; exit 0; }`,
     ...into,
     `{ timeout -s KILL ${Math.max(1, Math.ceil(request.maxDurationSeconds))} ${args.map(quote).join(" ")} 2>"$t/err"; echo "$?" >"$t/code"; } | cut -b 1-${GREP_LINE_BYTES} | head -n ${request.maxResults + 1}`,
+    // Said first, by the shell alone, when the tail below cuts: bytes, which no reading of the text can count again.
+    `[ $(wc -c < "$t/err") -gt ${GREP_STDERR_BYTES} ] && echo ${GREP_CUT} >&2`,
     `tail -c ${GREP_STDERR_BYTES} "$t/err" >&2 2>/dev/null`,
     `echo "" >&2; echo "rg-exit:$(cat "$t/code" 2>/dev/null)" >&2`,
   ].join("\n");
@@ -106,8 +110,9 @@ export function grepAnswer(request: GrepExec, stdout: string, stderr: string): G
   // have that shape. Anything else (a flag it does not know, the start gone) is not a clean answer. A cut tail's first
   // line lost its start, never its end: it is a file's when it ends as one does, so a file's error longer than the tail
   // (a path over PATH_MAX) still reads as a search that ran.
-  const told = said.split("\n");
-  const cut = said.length >= GREP_STDERR_BYTES ? (told.shift() ?? "").trimEnd() : "";
+  const marked = said.startsWith(`${GREP_CUT}\n`);
+  const told = (marked ? said.slice(GREP_CUT.length + 1) : said).split("\n");
+  const cut = marked ? (told.shift() ?? "").trimEnd() : "";
   const errors = told.map((line) => line.trimEnd()).filter((line) => line !== "");
   const filesOnly = (cut === "" || /\(os error \d+\)$/.test(cut)) && (errors.length > 0 || cut !== "")
     && errors.every((line) => /^rg: \.\/.+: .*\(os error \d+\)$/.test(line));

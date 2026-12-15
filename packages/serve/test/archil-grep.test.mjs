@@ -36,17 +36,30 @@ test("archil grep: ripgrep's lines are read as matches under the folder; its exi
   assert.equal(grepAnswer(REQUEST, "./a\u00001:needle\n", "rg: ./a.txt: Permission denied (os error 13)\nsomething else\n\nrg-exit:2\n").stoppedReason, "incomplete");
   assert.equal(grepAnswer(REQUEST, "", "\nrg-exit:2\n").stoppedReason, "incomplete", "2 with nothing said");
   assert.equal(grepAnswer(REQUEST, "", "rg-exit:4\n").stoppedReason, "incomplete", "the path not gone into: not there, or not under the root");
-  // A tail cut at 2048 bytes: its first line may be a cut file line, and is not read.
+  // What the command's shell says for ripgrep's stderr `err` (bytes): "rg-cut" first when it keeps only the end.
+  const said = (err, code = 2) => {
+    const bytes = Buffer.from(err, "utf8");
+    return `${bytes.length > 2048 ? "rg-cut\n" : ""}${bytes.subarray(-2048).toString("utf8")}\nrg-exit:${code}\n`;
+  };
   const full = "rg: ./f.txt: Permission denied (os error 13)\n";
-  const tail = `ied (os error 13)\n${full.repeat(Math.ceil(2048 / full.length))}`.slice(-2048);
-  assert.equal(grepAnswer(REQUEST, "", `${tail}\nrg-exit:2\n`).stoppedReason, "completed", "the cut first line is not read");
-  assert.equal(grepAnswer(REQUEST, "", `${full}`.repeat(2) + "rg-exit:2\n").stoppedReason, "completed");
+  assert.equal(grepAnswer(REQUEST, "", said(full.repeat(60))).stoppedReason, "completed", "a cut tail of files' errors: its cut first line is a file's");
+  assert.equal(grepAnswer(REQUEST, "", said(full.repeat(2))).stoppedReason, "completed");
   // One file's error longer than the tail (a path over PATH_MAX): the tail is that line's end alone, and it is a file's.
   const long = `rg: ./${"d/".repeat(2150)}f.txt: File name too long (os error 36)\n`;
-  assert.ok(long.length > 4096);
-  assert.equal(grepAnswer(REQUEST, "", `${long.slice(-2048)}\nrg-exit:2\n`).stoppedReason, "completed", "a cut file line alone: a search that ran");
+  assert.equal(grepAnswer(REQUEST, "", said(long)).stoppedReason, "completed", "a cut file line alone: a search that ran");
+  // The same with a path of multibyte names: 2048 bytes are fewer than 2048 characters, so only the shell can say it cut.
+  const wide = `rg: ./${"日本/".repeat(700)}f.txt: File name too long (os error 36)\n`;
+  assert.ok(Buffer.from(wide).subarray(-2048).toString("utf8").length < 2048);
+  assert.equal(grepAnswer(REQUEST, "", said(wide)).stoppedReason, "completed", "a cut line of multibyte names: still a file's");
   // A cut first line whose end is not a file's error's: not clean, whatever follows.
-  assert.equal(grepAnswer(REQUEST, "", `${"x".repeat(2000)} not a file line\n${full}\nrg-exit:2\n`.slice(-2060)).stoppedReason, "incomplete");
+  assert.equal(grepAnswer(REQUEST, "", said(`${"x".repeat(3000)} not a file line\n${full}`)).stoppedReason, "incomplete");
+  // Exactly 2048 bytes is all of it, uncut: every line is read whole, the first too.
+  const whole = "rg: ./x.txt: Permission denied (os error 13)\n".repeat(40);
+  const lineOf = (n) => `rg: ./${"y".repeat(n)}: denied (os error 13)\n`;
+  const exact = whole + lineOf(2048 - whole.length - lineOf(0).length);
+  assert.equal(Buffer.from(exact).length, 2048);
+  assert.equal(grepAnswer(REQUEST, "", said(exact)).stoppedReason, "completed");
+  assert.equal(grepAnswer(REQUEST, "", said(`rg: .: No such file or directory (os error 2)\n${whole}`.slice(0, 2048))).stoppedReason, "incomplete", "uncut, the first line is read whole: the start's error is not a file's");
   assert.equal(grepAnswer(REQUEST, "./a\u00001:needle\n", "").stoppedReason, "incomplete", "no status said: not taken as completed");
   assert.equal(grepAnswer(REQUEST, "./a\u00001:needle\n", "\nrg-exit:\n").stoppedReason, "incomplete", "a status that could not be read back");
   assert.equal(grepAnswer(REQUEST, "", "rg-exit:3\n").stoppedReason, "incomplete", "the mount was not there to go into");
@@ -82,7 +95,7 @@ test("archil grep: the command searches ./<within> in the mounted root, quotes t
   assert.ok(!command.includes("'-L'") && !command.includes("--follow"), "links are never followed");
   assert.ok(command.includes("timeout -s KILL 5 "));
   assert.ok(command.includes("| cut -b 1-4096 | head -n 4\n"), command);
-  assert.ok(command.includes(`tail -c 2048 "$t/err" >&2`), "ripgrep's stderr, its end alone");
+  assert.ok(command.includes(`\n[ $(wc -c < "$t/err") -gt 2048 ] && echo rg-cut >&2\ntail -c 2048 "$t/err" >&2`), "ripgrep's stderr, its end alone, said cut by the shell when it is");
   assert.ok(command.endsWith(`echo "rg-exit:$(cat "$t/code" 2>/dev/null)" >&2`), "the status, last");
 });
 
