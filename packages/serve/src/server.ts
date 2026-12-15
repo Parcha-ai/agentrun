@@ -2662,7 +2662,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // shows and each browser sign-in pointer the run was handed; its decision rows among them, its error rows in the
     // error's words. A run whose hand can't be read back here is withheld: none of its rows. A run's Timeline is read
     // from its journal, which keeps what the run said whole.
-    timelineRows: (forStore, runId, context, calls) => servedTimelineRows(timelineDepsFor(sourcesOf(forStore)), forStore, runId, context, calls),
+    timelineRows: (forStore, runId, context, calls, bookings) => servedTimelineRows(timelineDepsFor(sourcesOf(forStore)), forStore, runId, context, calls, bookings),
     runView: (forStore, runId) => viewOverStore(forStore, runId, viewDepsFor(ownOriginOf(), sourcesOf(forStore))),
   });
   /** `text`, a person's words written into run `runId`, cut of `handed` and of what the run holds now, read inside runWrite:
@@ -4856,7 +4856,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "getRun":
         return getRun(res, id, linkOrigin(req), ended);
       case "getTimeline":
-        if (!ended) await needRun(id);
+        // The router already checked workspace and purge. Check existence before query validation or SSE
+        // headers, without decoding a whole journal for a moment the page immediately reads again.
+        if (!ended && (!ID.test(id) || await runOutOfScope(id) || !(await store.runs.get(id)))) throw new ApiError("not_found", `no run ${id}`);
         // Awaited, not dropped: a throw from the timeline (a run gone mid-stream, a bad page) reaches the router's catch,
         // which answers; a floated rejection would hang the request with no answer.
         return await timeline(req, res, url, id, ended);
