@@ -120,8 +120,8 @@ import { ownerRoutes } from "./routes/owner.js";
 import { API_KEYS_LIMIT, ApiKeys } from "./api-keys.js";
 import { acceptedTokens, type ApiToken, bearerCheck, tokenProblem } from "./api-token.js";
 import { asCaller, CALLER, CALLER_HEADER, CALLER_NAME, keyCaller, tokenCaller } from "./run-caller.js";
-import { answerPage, byConsoleSession, byOwnerSession, ConsoleSessions, consoleEntry, ownerCookieName, ownOrigin, sendHostRefused, sendMoved, sendMovedPage, signedIn } from "./page.js";
-import { hostFix, hostName, loopbackNames, movedFix } from "./host-check.js";
+import { answerHost, answerPage, byConsoleSession, byOwnerSession, ConsoleSessions, ownerCookieName, ownOrigin, refusesHost, signedIn } from "./page.js";
+import { loopbackNames } from "./host-check.js";
 import { movedAddress, publicAddressChanged, readPublicAddress } from "./public-address.js";
 import { computerViewerLink, type LiveFamily, type LiveHandover, liveViewerById, liveViewerFor, liveViewerLink, OpenViewers, proxyLiveUpgrade, viewerAnswers } from "./browser-live.js";
 import { liveViewRoutes } from "./routes/live-view.js";
@@ -130,7 +130,7 @@ import { type ComputerOf, computerView, type JournalEntry, lapsedOf, offeredView
 import { readKept } from "./workspace/computer-kept.js";
 import { dialHost, liveReachOf, reachForRun, refusedHostWords, RELAY_SIGNING_KEY_ENV } from "./live-reach.js";
 import { screenWaitEnded } from "./browser-wait-ended.js";
-import { durationMs, logLine, requestLevel } from "./print.js";
+import { durationMs, logLine } from "./print.js";
 import { stepMarks, stepNow } from "./step-marks.js";
 import { type RunMoment, type State, type Status } from "./run-view.js";
 import { learningWriteRoutes } from "./routes/learning-writes.js";
@@ -181,7 +181,8 @@ import { runGraphView, type RunReadsDeps } from "./run-reads-over-store.js";
 import { type CutScrub, runExport } from "./run-export.js";
 import { exportOffLoop } from "./export-pool.js";
 import { SHARE_HOST_ROUTES, shareHost } from "./share-host.js";
-import { fixedOperationsOf, requestSpans, type RequestSpans, templatesOf } from "./otel/request-spans.js";
+import { fixedOperationsOf, templatesOf } from "./otel/request-spans.js";
+import { requestReporting } from "./request-reporting.js";
 import { triggerTargets, type TriggerTargetDeps } from "./trigger-targets.js";
 import { labelsIssues } from "./run-labels.js";
 import { toolQuotasIssues } from "./tool-quotas.js";
@@ -2691,13 +2692,13 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const bearerOf = bearerCheck(tokens);
   const workspaceTokens = new Set(options.workspaceTokens ?? []);
   const tokenUsed = new WeakMap<IncomingMessage, string>();
-  // The operation each request was routed to and its route's template, for its span (otel/request-spans.ts): by routeOf
-  // for the route table, by serveRequest for the documented requests it answers before it (the MCP endpoint, the owner's
-  // session read, a share host's API). A request no route matched (the console's page and assets, a 404) has none.
-  const routed = new WeakMap<IncomingMessage, { operation: string; route?: string }>();
-  // The request spans, once this process's tracing has loaded: none before, none with tracing off (nothing loads then).
-  let spans: RequestSpans | undefined;
-  void requestSpans().then((made) => (spans = made), () => undefined);
+  const { markRoute, observeRequest } = requestReporting({
+    log,
+    quiet,
+    stopping,
+    identity: (req): Record<string, string> =>
+      byOwnerSession(req) ? { session: "owner" } : byConsoleSession(req) ? { session: "console" } : tokenUsed.has(req) ? { token: tokenUsed.get(req)! } : keyUsed.has(req) ? { api_key: keyUsed.get(req)! } : {},
+  });
   /** Whether `header` carries a token this server was started with: the one credential that stands in for the setup
    *  code (ownerRoute). A key made in the console never does. */
   const startToken = (header: string | undefined, req?: IncomingMessage): boolean => {
@@ -4306,7 +4307,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // `/v2` twice: a path an answer gives (upload.url, a Location) appended to the /v2 base, where it starts at the root.
     if (!matching.length) throw new ApiError("not_found", path.startsWith("/v2/") ? `no route /v2${path}: /v2 is in it twice. A path an answer gives (upload.url, a Location) starts at the server's root: send it to the server's address, not after the /v2 base.` : `no route ${path}`);
     const found = matching.find((r) => r.method === req.method || (req.method === "HEAD" && r.method === "GET"));
-    if (found) routed.set(req, { operation: found.name, route: routeTemplates.get(found.name) });
+    if (found) markRoute(req, found.name, routeTemplates.get(found.name));
     if (!found) throw new ApiError("method_not_allowed", `${req.method} is not a method of ${path}`, {}, { allow: [...new Set(matching.map((r) => r.method))].join(", ") });
     // Liveness, from memory alone (liveness.ts): first, before anything that may read the store.
     if (found.name === "getLive") {
@@ -5340,33 +5341,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     res.once("close", loopDoing.begin(`${req.method ?? "GET"} ${(req.url ?? "/").split("?")[0]}`));
     const requestId = requestIdOf(req);
     res.setHeader("x-request-id", requestId);
-    // Its span, with tracing on, once its answer is sent: by the operation it was routed to, from its start.
-    const tracing = spans;
-    if (tracing) {
-      const startedAt = Date.now();
-      res.once("finish", () => {
-        const at = routed.get(req);
-        if (at) tracing.served({ method: req.method ?? "GET", operation: at.operation, route: at.route, status: res.statusCode, startedAt, endedAt: Date.now(), requestId });
-      });
-    }
-    if (log && !quiet) {
-      const started = performance.now();
-      const method = req.method ?? "GET";
-      const path = (req.url ?? "/").split("?")[0]!;
-      // Who the request was answered for: the owner's or the console's session, the id of the API token it carried
-      // (api-token.ts), or the id of the key made in the console (api-keys.ts): never a secret. A request opened by none
-      // has no such field.
-      res.once("finish", () => {
-        const by: Record<string, string> = byOwnerSession(req) ? { session: "owner" } : byConsoleSession(req) ? { session: "console" } : tokenUsed.has(req) ? { token: tokenUsed.get(req)! } : keyUsed.has(req) ? { api_key: keyUsed.get(req)! } : {};
-        log(logLine("request", { method, path, status: res.statusCode, ms: Math.round(performance.now() - started), ...by, ...requestLevel(res.statusCode) }));
-      });
-      // A client that left before its answer began, while its body came in or while it waited (its own timeout): its line
-      // says so, with how long it waited. A stream's client leaves after its answer began, and a stop closes every
-      // connection itself: neither is one.
-      res.once("close", () => {
-        if (!res.headersSent && !stopping.signal.aborted) log(logLine("request", { method, path, closed: "client", ms: Math.round(performance.now() - started) }));
-      });
-    }
+    observeRequest(req, res, requestId);
     const fail = (error: unknown) => {
       // A client that hung up before its body was read to its end (agents.ts clientGone, GREP-3KW): no fault, so no stack
       // and no Sentry issue, and no answer, which would go nowhere. Its request line says the client closed it (above).
@@ -5391,21 +5366,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     } catch {
       return fail(new ApiError("bad_request", "the request target is not a URL"));
     }
-    // Under the server's earlier public address (public-address.ts): a browser that opens the console is sent on to the new
-    // address, whatever the listener. No other route is: on loopback, the rest is refused as any other name is, in words
-    // that name the new address. That name passes the Host check for this one fixed answer alone, which reads nothing of
-    // the request but its path: it is a name this server's operator set before, and a page that rebound it reads no data.
-    if (moved !== undefined && hostName(req.headers.host) === moved.from) {
-      const browser = /\btext\/html\b/i.test(String(req.headers.accept ?? ""));
-      if (browser && (req.method === "GET" || req.method === "HEAD") && consoleEntry((req.url ?? "/").split("?")[0]!)) return sendMoved(res, moved.to);
-      if (names) return browser ? sendMovedPage(req, res, moved.to) : fail(new ApiError("forbidden", `unexpected Host header: ${movedFix(moved.to)}`));
-    }
-    // On loopback, a Host that is not one of its names (host-check.ts) is a page that rebound a name of its own to this
-    // address. A browser is shown a page that says which names work; a script, the same in the error.
-    if (names && !names.has(hostName(req.headers.host) ?? "")) {
-      if (/\btext\/html\b/i.test(String(req.headers.accept ?? ""))) return sendHostRefused(req, res);
-      return fail(new ApiError("forbidden", `unexpected Host header: ${hostFix(req.socket.localPort ?? 0)}`));
-    }
+    if (answerHost(req, res, moved, names, fail)) return;
     // Routed on the path as sent: a parsed URL folds `..` and `%2E%2E` segments away, and a file path must see them.
     const raw = (req.url ?? "/").split("?")[0]!;
     // The person a backend serves this request for (run-caller.ts), the caller a run it starts is learned for: taken only
@@ -5463,7 +5424,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // hooks or the token check read anything of the request; every other address is its 404.
     if (shareRoute) {
       const api = SHARE_HOST_ROUTES.find((each) => each.method === req.method && each.pattern.test(raw));
-      if (api) routed.set(req, { operation: api.name, route: api.path });
+      if (api) markRoute(req, api.name, api.path);
       return void shareRoute(req, res, raw).catch(fail);
     }
     // API-only (api-only.ts): any address but the run routes is refused here, before the page, the owner's routes, the
@@ -5476,7 +5437,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // A documented operation answered here, before the route table, is named for its span as routeOf names the table's.
     const answeredHere = (): void => {
       const operation = fixedOperations.get(`${req.method ?? "GET"} ${raw}`);
-      if (operation) routed.set(req, { operation, route: raw });
+      if (operation) markRoute(req, operation, raw);
     };
     if (owner && pre === "owner") return void (answeredHere(), ownerRoute(req, res, raw.slice(3), owner).catch(fail));
     if (pre === "mcp") return void (answeredHere(), mcp(req, res).catch(fail));
@@ -5514,7 +5475,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // On loopback, the Host check every route gets (host-check.ts), first: a page that rebound a name of its own to this
     // address sends its own name as Origin too, which the Origin check below would take, so its Host is what gives it
     // away. Its name alone, on any port, as the HTTP routes check it.
-    if (names && !names.has(hostName(req.headers.host) ?? "")) return deny("403 Forbidden");
+    if (refusesHost(req, names)) return deny("403 Forbidden");
     // A share host takes no upgrade: it has no live view, computer or paired machine.
     if (options.shareHost) return deny("404 Not Found");
     // EXPERIMENTAL (agent-attach.ts): the owner's own TUI (Codex's; pi's, `agentrun pi`; a Claude Code pane's terminal,
