@@ -66,11 +66,12 @@ test("a secret-write route checks the credential before refusing the name", asyn
 
 test("home and run files keep their path refusal after a valid ID", async (t) => {
   const { check, store } = await fixture(t);
+  const home = "/agents/keeper/home/files";
   await store.agents.create({ id: "keeper", name: "Keeper" }, { id: "rev", kind: "agentic", body: { instructions: "Answer." } });
   await store.runs.create({ id: "run-1", agentId: "keeper", revisionId: "rev" }, { body: { input: {}, title: "Sample", place: { mode: "runner" } } });
   for (const part of malformed) {
     for (const method of ["GET", "HEAD", "PUT", "DELETE"]) {
-      await check(method, "/agents/keeper/home/files/" + part, 400, "invalid_file_path");
+      await check(method, home + "/" + part, 400, "invalid_file_path");
     }
     await check("GET", "/runs/run-1/files/" + part, 400, "invalid_file_path");
   }
