@@ -12,7 +12,7 @@
 // passes only when every check ran. On a store not set up yet no check runs (no table has a row), and the plan says so.
 // It names the pending files written before the rule that a migration works with the release before it (0044 and
 // before): the servers and runners of that release stop before migrate applies them.
-// Without --plan it applies the pending files with the server's own migrate() (one transaction, the migration lock,
+// Without --plan it applies the pending files with the server's own migrate() (the migration lock,
 // checksums, the lint and the checks), then validates the checks a migration added NOT VALID (validateChecks), as the
 // server's open does, and prints the files it applied (none when another migrate applied them first).
 //
@@ -23,6 +23,7 @@
 import { createHash } from "node:crypto";
 import { parseArgs } from "node:util";
 import type pg from "pg";
+import { concurrentIndex, indexState } from "./postgres/concurrent-index.js";
 import { SCHEMA_NAME, STORE_CONNECT_TIMEOUT_MS } from "./postgres/connection.js";
 import {
   type AppliedRow, fileOf, hasRunnerMarks, LAST_BEFORE_COMPATIBLE, ledgerOf, migrate, type Migration, migrationFindings,
@@ -47,7 +48,7 @@ export interface MigrationPlan {
   readonly pending: readonly string[];
   /** Applied files this build does not know (a later release's). */
   readonly unknown: readonly string[];
-  /** Why migrate would apply nothing: each refusal, by its file. */
+  /** Each refusal by its file. */
   readonly refusals: readonly { readonly file: string; readonly refusal: string }[];
   /** Checks that could not run on the schema as it is now, and why: migrate runs each after the files before it. */
   readonly unchecked: readonly { readonly file: string; readonly why: string }[];
@@ -83,6 +84,10 @@ export async function planMigrations(client: pg.ClientBase, schema: string, migr
     // The migration policy migrate applies before any pending SQL (migrationFindings): each finding a refusal of its file.
     for (const migration of pending) {
       for (const finding of migrationFindings([migration])) refusals.push({ file: fileOf(migration), refusal: `the migration policy refuses it: ${finding}` });
+      const index = concurrentIndex(migration);
+      if (index && await indexState(client, schema, index) === "different") {
+        refusals.push({ file: fileOf(migration), refusal: `${schema}.${index.name} has a different definition` });
+      }
     }
     // As migrate runs them: unqualified names are the store's. A store with no schema yet has no rows for a check to read.
     await client.query(`SET LOCAL search_path TO ${schema}`);
@@ -140,12 +145,12 @@ export function planLines(schema: string, plan: MigrationPlan): string[] {
   else lines.push(`Pending (${plan.pending.length}):`, ...plan.pending.map((file) => `  ${file}`));
   if (plan.skipped.length > 0) lines.push(`Checks not run, the store not set up yet (no table has a row to refuse): ${plan.skipped.join(", ")}.`);
   if (plan.beforeCompatible.length > 0) lines.push(`Written before migrations worked with the release before them: ${plan.beforeCompatible.join(", ")}. Stop that release's servers and runners before agentrun-serve migrate applies them.`);
-  for (const { file, why } of plan.unchecked) lines.push(`Not checked: ${file}: ${why}. migrate runs it after the files before it, and refuses then, applying nothing.`);
+  for (const { file, why } of plan.unchecked) lines.push(`Not checked: ${file}: ${why}. migrate checks it after the preceding files.`);
   for (const { file, refusal } of plan.refusals) lines.push(`Refused: ${file}: ${refusal}`);
   for (const { table, name } of plan.validationPending) lines.push(`Awaiting validation: ${table}.${name}. Run agentrun-serve migrate to retry.`);
   for (const { file, sql } of plan.sql) lines.push(`SQL for ${file}:\n${sql}`);
   if (plan.pending.length > 0) {
-    const refused = plan.refusals.length === 0 ? "" : `${plan.refusals.length} refusal${plan.refusals.length === 1 ? "" : "s"}: agentrun-serve migrate would apply nothing.`;
+    const refused = plan.refusals.length === 0 ? "" : `${plan.refusals.length} refusal${plan.refusals.length === 1 ? "" : "s"}: resolve before applying.`;
     const unrun = plan.unchecked.length === 0 ? "" : `${plan.unchecked.length} check${plan.unchecked.length === 1 ? "" : "s"} not run: this plan cannot say agentrun-serve migrate applies these.`;
     lines.push(refused || unrun ? [refused, unrun].filter(Boolean).join(" ") : "No refusal: agentrun-serve migrate applies these.");
   }
@@ -249,7 +254,7 @@ export async function migrateMain(argv: readonly string[], defaultDataDir: strin
     return 0;
   } catch (error) {
     // Never the URL: a connection error's own words name the host at most.
-    // migrate's own words say whether anything was applied (one transaction: nothing, unless its commit is uncertain).
+    // A prefix may already have committed before a concurrent index build.
     console.error(json ? "agentrun-serve migrate: could not verify the store. Inspect a fresh plan before retrying."
       : `agentrun-serve migrate: ${(error as Error)?.message ?? String(error)}`);
     return 1;

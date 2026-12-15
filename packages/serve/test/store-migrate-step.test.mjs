@@ -465,11 +465,11 @@ test("migrate --plan writes nothing: one READ ONLY transaction, no schema, ledge
     `the Postgres schema ${schema} is at migration ${KNOWN}; this build knows ${KNOWN + 3}.`,
     "Pending (3):",
     ...extra.map((m) => `  ${fileOf(m)}`),
-    `Not checked: ${String(KNOWN + 2).padStart(4, "0")}_writes_in_check.check.sql: ${plan.unchecked[0].why}. migrate runs it after the files before it, and refuses then, applying nothing.`,
-    `Not checked: ${String(KNOWN + 3).padStart(4, "0")}_reads_later_table.check.sql: ${plan.unchecked[1].why}. migrate runs it after the files before it, and refuses then, applying nothing.`,
+    `Not checked: ${String(KNOWN + 2).padStart(4, "0")}_writes_in_check.check.sql: ${plan.unchecked[0].why}. migrate checks it after the preceding files.`,
+    `Not checked: ${String(KNOWN + 3).padStart(4, "0")}_reads_later_table.check.sql: ${plan.unchecked[1].why}. migrate checks it after the preceding files.`,
     `Refused: ${fileOf(extra[0])}: run-1 holds a row this cannot take: end it first`,
     `Refused: ${fileOf(extra[0])}: and a second reason`,
-    "2 refusals: agentrun-serve migrate would apply nothing. 2 checks not run: this plan cannot say agentrun-serve migrate applies these.",
+    "2 refusals: resolve before applying. 2 checks not run: this plan cannot say agentrun-serve migrate applies these.",
   ]);
   // The migration policy's refusal too, as migrate makes it, before anything is applied.
   const linted = await planMigrations(sql, schema, [...SHIPPED, migration(KNOWN + 1, "drops", "DROP TABLE runs CASCADE;")]);

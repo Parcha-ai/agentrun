@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
+import { planMigrations } from "../dist/store/migrate-command.js";
 import { openStore } from "../dist/store/open.js";
 import { migrate, migrationFindings, migrationsIn, runnerFloorOf, validateChecks } from "../dist/store/postgres/migrate.js";
 import { client, dropSchema, freshSchema, PG_URL, postgresOnly } from "./store-target.mjs";
@@ -553,4 +554,110 @@ test("server rejects nonpositive migration limits before taking ownership", pgOn
       });
     }
   }
+});
+
+const indexSql = "-- index: concurrent\nCREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_by_slot ON jobs (slot, id);";
+const jobs = migration(shipped.length + 1, "jobs", "CREATE TABLE jobs (id integer, slot integer)");
+const bySlot = migration(jobs.version + 1, "by_slot", indexSql);
+const indexed = [...shipped, jobs, bySlot];
+
+test("only an isolated, marked concurrent build on plain columns can leave the transaction", () => {
+  assert.deepEqual(migrationFindings([bySlot]), []);
+  for (const sql of [
+    indexSql.replace("IF NOT EXISTS ", ""), indexSql + " SELECT 1", indexSql + indexSql, indexSql.replace("CONCURRENTLY", "/* CONCURRENTLY */"),
+    indexSql.replace("INDEX", "UNIQUE INDEX"), indexSql.replace("jobs (", "other.jobs ("),
+    indexSql.replace("slot, id", "lower(slot)"), indexSql.replace("slot, id", "slot DESC"),
+    indexSql.replace("jobs_by_slot", "a".repeat(64)), indexSql.replace(";", " WHERE slot > 0"),
+    "-- index: concurrent\nSELECT 1", nestedBlock(indexSql), mark + indexSql,
+  ]) assert.ok(migrationFindings([{ ...bySlot, sql }]).length, sql);
+  assert.match(migrationFindings([{ ...bySlot, check: indexSql }]).join(" "), /check.sql.*CONCURRENT_INDEX/);
+});
+
+test("an interrupted concurrent build permits writes, excludes migrators and repairs only its invalid index", pgOnly, async (t) => {
+  const { schema, conn, connect } = await setup(t);
+  const holder = await connect(), writer = await connect();
+  await migrate(conn, schema, at, indexed.slice(0, -1));
+  await conn.query("SET search_path TO public");
+  await conn.query("SET statement_timeout = '20s'");
+  await holder.query("BEGIN");
+  await holder.query("INSERT INTO jobs VALUES (1, 1)");
+  const state = async () => (await writer.query("SELECT indexrelid, indisvalid FROM pg_index WHERE indexrelid = to_regclass('jobs_by_slot')")).rows[0];
+  const attempt = assert.rejects(migrate(conn, schema, at, indexed), {
+    name: "MigrationLimitError", message: /by_slot.*cancel.*AGENTRUN_STORE_MIGRATION_STATEMENT_MS.*20000 ms/i,
+  });
+  try {
+    await t.waitFor(async () => assert.equal((await state())?.indisvalid, false));
+    await writer.query("SET lock_timeout = '500ms'");
+    await writer.query("INSERT INTO jobs VALUES (2, 2)");
+    assert.equal((await writer.query("SELECT pg_try_advisory_xact_lock(hashtext($1), hashtext('migrate')) AS free", [schema])).rows[0].free, false);
+    setEnv(t, attemptsEnv, "1");
+    setEnv(t, lockEnv, "100");
+    await assert.rejects(migrate(writer, schema, at, indexed), /migration lock.*lock timeout.*100 ms/);
+    await writer.query("SELECT pg_cancel_backend($1)", [conn.processID]);
+    await attempt;
+  } finally {
+    await holder.query("ROLLBACK");
+  }
+  const interrupted = await state();
+  assert.equal(interrupted.indisvalid, false);
+  const different = migration(bySlot.version, "other", indexSql.replace("slot, id", "id, slot"));
+  await assert.rejects(migrate(writer, schema, at, [...shipped, jobs, different]), /different definition/);
+  assert.deepEqual(await state(), interrupted, "a different invalid index is untouched");
+  assert.equal((await runnerFloorOf(writer, schema)).version, jobs.version);
+  assert.equal((await conn.query("SHOW statement_timeout")).rows[0].statement_timeout, "20s");
+  assert.equal((await conn.query("SHOW lock_timeout")).rows[0].lock_timeout, "0");
+  assert.equal((await writer.query("SELECT pg_try_advisory_xact_lock(hashtext($1), hashtext('migrate')) AS free", [schema])).rows[0].free, true);
+  const told = [];
+  const run = () => migrate(conn, schema, at, indexed, undefined, undefined, (files) => told.push(files));
+  await run();
+  const built = await state();
+  assert.equal(built.indisvalid, true);
+  assert.equal((await writer.query("SELECT schema_version FROM store_meta")).rows[0].schema_version, bySlot.version);
+  await run();
+  assert.deepEqual(told, [[bySlot], []]);
+  assert.deepEqual(await state(), built);
+  assert.equal((await conn.query("SHOW search_path")).rows[0].search_path, "public");
+});
+
+test("a valid build without its ledger entry is verified on retry, with the original plan and checksum", pgOnly, async (t) => {
+  const { schema, conn } = await setup(t);
+  const interrupted = track(conn, async (sql, params) => {
+    if (sql.startsWith("INSERT INTO") && params?.[0] === bySlot.version) throw new Error("lost ledger write");
+    return conn.query(sql, params);
+  });
+  await assert.rejects(migrate(interrupted, schema, at, indexed), /lost ledger write/);
+  const before = await snapshot(conn, schema);
+  const plan = await planMigrations(conn, schema, indexed);
+  assert.equal(plan.version, jobs.version);
+  assert.deepEqual(plan.sql, [{ file: String(bySlot.version).padStart(4, "0") + "_by_slot.sql", sql: indexSql, sha256: bySlot.sha256 }]);
+  for (const change of ["jobs (id, slot)", "runs (id)"]) {
+    const other = migration(bySlot.version, "other", indexSql.replace("jobs (slot, id)", change));
+    const files = [...shipped, jobs, other];
+    assert.match((await planMigrations(conn, schema, files)).refusals[0].refusal, /different definition/);
+    await assert.rejects(migrate(conn, schema, at, files), /different definition/);
+  }
+  assert.deepEqual(await snapshot(conn, schema), before);
+  const seen = track(conn);
+  await migrate(seen, schema, at, indexed);
+  assert.ok(!seen.queries.some((q) => /^(CREATE|DROP) INDEX/.test(q)));
+  const after = await planMigrations(conn, schema, indexed);
+  assert.equal(after.ledgerSha256, plan.buildSha256);
+  assert.deepEqual(after.pending, []);
+  assert.equal(after.runnerFloor, plan.runnerFloor);
+});
+
+test("lint and preflight precede a concurrent build, and a failed ordinary suffix rolls back as a batch", pgOnly, async (t) => {
+  const { schema, conn } = await setup(t);
+  const first = migration(bySlot.version + 1, "first", "CREATE TABLE suffix (n integer)");
+  const last = migration(first.version + 1, "last", "SELECT 1", "SELECT 'stop here' AS refusal");
+  await assert.rejects(migrate(conn, schema, at, [...indexed, { ...first, sql: "CREATE INDEX i ON jobs(id)" }]), /BLOCKING_INDEX/);
+  await assert.rejects(migrate(conn, schema, at, [...shipped, jobs, { ...bySlot, check: last.check }]), /stop here/);
+  assert.equal((await runnerFloorOf(conn, schema)).version, null);
+  await assert.rejects(migrate(conn, schema, at, [...indexed, first, last]), /stop here/);
+  assert.equal((await runnerFloorOf(conn, schema)).version, bySlot.version);
+  assert.equal((await conn.query("SELECT to_regclass('suffix') AS name")).rows[0].name, null);
+  const later = migration(last.version, "later", indexSql.replace("jobs_by_slot ON jobs (slot, id)", "suffix_by_n ON suffix (n)"));
+  const told = [];
+  await migrate(conn, schema, at, [...indexed, first, later], undefined, undefined, (files) => told.push(files));
+  assert.deepEqual(told, [[first, later]]);
 });

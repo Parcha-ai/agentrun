@@ -160,7 +160,7 @@ function notRunnableTwice(sql) {
   const statements = outside.split(";").map((one) => one.replace(/\s+/g, " ").trim()).filter(Boolean);
   const bad = [];
   for (const statement of statements) {
-    if (/\bCREATE (UNIQUE )?INDEX\b(?! IF NOT EXISTS)/i.test(statement) || /\bCREATE TABLE\b(?! IF NOT EXISTS)/i.test(statement)) bad.push(`made with no IF NOT EXISTS: ${statement}`);
+    if (/\bCREATE (UNIQUE )?INDEX\b(?! (?:CONCURRENTLY )?IF NOT EXISTS)/i.test(statement) || /\bCREATE TABLE\b(?! IF NOT EXISTS)/i.test(statement)) bad.push(`made with no IF NOT EXISTS: ${statement}`);
     if (/\bADD COLUMN\b(?! IF NOT EXISTS)/i.test(statement)) bad.push(`a column added with no IF NOT EXISTS: ${statement}`);
     if (/\bDROP (TABLE|INDEX|COLUMN|TRIGGER|FUNCTION|CONSTRAINT)\b(?! IF EXISTS)/i.test(statement)) bad.push(`dropped with no IF EXISTS: ${statement}`);
     if (/\bCREATE SEQUENCE\b(?! IF NOT EXISTS)/i.test(statement)) bad.push(`made with no IF NOT EXISTS: ${statement}`);
@@ -194,11 +194,11 @@ test("the run-again check finds a read of a dropped column outside its guard, ea
   assert.equal(notRunnableTwice(unchecked).length, 1, unchecked);
   const guarded = "DO $$ BEGIN IF EXISTS (SELECT 1 FROM information_schema.columns WHERE column_name = 'epoch') THEN EXECUTE $q$DELETE FROM learning_ledger WHERE epoch <> 0$q$; END IF; END $$;\nALTER TABLE learning_ledger DROP COLUMN IF EXISTS epoch;";
   assert.deepEqual(notRunnableTwice(guarded), [], guarded);
-  for (const sql of ["ALTER TABLE t DROP COLUMN c;", "CREATE INDEX i ON t (c);", "CREATE UNIQUE INDEX i ON t (c);", "CREATE TABLE t (c TEXT);", "ALTER TABLE t ADD COLUMN c TEXT;", "DROP TRIGGER x ON t;", "CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;", "CREATE TRIGGER x BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION f();", "ALTER TABLE t RENAME TO u;",
+  for (const sql of ["ALTER TABLE t DROP COLUMN c;", "CREATE INDEX i ON t (c);", "CREATE INDEX CONCURRENTLY i ON t (c);", "CREATE UNIQUE INDEX i ON t (c);", "CREATE TABLE t (c TEXT);", "ALTER TABLE t ADD COLUMN c TEXT;", "DROP TRIGGER x ON t;", "CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;", "CREATE TRIGGER x BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION f();", "ALTER TABLE t RENAME TO u;",
     "ALTER TABLE t ADD CONSTRAINT t_c CHECK (c <> '');", "CREATE TYPE k AS ENUM ('a');", "CREATE SEQUENCE s;", "CREATE VIEW v AS SELECT 1;", "INSERT INTO t (c) VALUES ('a');"]) {
     assert.ok(notRunnableTwice(sql).length > 0, sql);
   }
-  for (const sql of ["INSERT INTO t (c) VALUES ('a') ON CONFLICT DO NOTHING;", "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 't_c') THEN ALTER TABLE t ADD CONSTRAINT t_c CHECK (c <> ''); END IF; END $$;",
+  for (const sql of ["CREATE INDEX CONCURRENTLY IF NOT EXISTS i ON t (c);", "INSERT INTO t (c) VALUES ('a') ON CONFLICT DO NOTHING;", "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 't_c') THEN ALTER TABLE t ADD CONSTRAINT t_c CHECK (c <> ''); END IF; END $$;",
     "CREATE SEQUENCE IF NOT EXISTS s;", "CREATE OR REPLACE VIEW v AS SELECT 1;", "DROP TRIGGER IF EXISTS x ON t;\nCREATE TRIGGER x BEFORE INSERT OR UPDATE ON t FOR EACH ROW EXECUTE FUNCTION f();"]) {
     assert.deepEqual(notRunnableTwice(sql), [], sql);
   }

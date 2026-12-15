@@ -1,7 +1,7 @@
 // The store's Postgres schema, owned by AgentRun: versioned SQL files (migrations/NNNN_name.sql), applied in order by
 // `agentrun-serve migrate` or by the server at its start (AGENTRUN_MIGRATE=auto, the default; off, the server applies
-// nothing and refuses a schema behind its build, naming the pending files and that command), all pending ones in one
-// transaction under an advisory lock (two processes at once apply each file once), each recorded in
+// nothing and refuses a schema behind its build, naming the pending files and that command), in batches separated only by concurrent
+// index builds, under one advisory lock (two processes at once apply each file once), each recorded in
 // <schema>.schema_migrations with its file's SHA-256. An applied file is never edited: a server or a runner that finds one
 // changed refuses to start, naming it (AppliedMigrationChanged). A server opens a schema ahead of its build (a later
 // release migrated it, and this one is its rollback): it says which versions it does not know, and runs while the runner
@@ -17,7 +17,8 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import type pg from "pg";
 import { setTimeout as sleep } from "node:timers/promises";
 import { RunnerBelowFloor } from "../store.js";
-import { SCHEMA_NAME, SetupTransactionUncertain } from "./connection.js";
+import { buildIndex, concurrentIndex, indexState } from "./concurrent-index.js";
+import { answered, ROLLBACK_ANSWER_MS, SCHEMA_NAME, SetupTransactionUncertain } from "./connection.js";
 import { findings } from "./migration-policy.js";
 import { exhausted, MigrationLimitError, migrationLimits, migrationTransaction, sqlstate, type MigrationLimits } from "./migration-limits.js";
 import { serveFile } from "../../serve-file.js";
@@ -313,11 +314,10 @@ export class StoreAwaitsMigration extends Error {
   }
 }
 
-/** Applies every pending migration to `schema`, in one transaction under the schema's migration lock, at `at` (ms). An
+/** Applies every pending migration to `schema`, under the schema's migration lock, at `at` (ms). An
  *  applied file whose text changed since is refused (AppliedMigrationChanged); a schema ahead of this build has nothing
  *  pending, and nothing is written to it. Answers the version it leaves: this build's, or the schema's when it is ahead.
- *  `applied` is told the files this call applied, read under the lock (none when another process applied them first),
- *  before its transaction commits: a commit that fails throws after it. */
+ *  `applied` is told the files this call applied, read under the lock (none when another process applied them first). */
 export async function migrate(client: pg.ClientBase, schema: string, at: number, migrations: readonly Migration[] = migrationsIn(), warn?: (message: string) => void, limits = migrationLimits(), applied?: (files: readonly Migration[]) => void): Promise<number> {
   schemaName(schema);
   let warned = false;
@@ -326,9 +326,12 @@ export async function migrate(client: pg.ClientBase, schema: string, at: number,
     warned = true;
     warn(words);
   } : undefined;
+  const committed: Migration[] = [];
   for (let attempt = 1; ; attempt++) {
     try {
-      return await migrateOnce(client, schema, at, migrations, warnOnce, limits, applied);
+      const version = await migrateOnce(client, schema, at, migrations, warnOnce, limits, committed);
+      applied?.(committed);
+      return version;
     } catch (error) {
       if (!(error instanceof MigrationLimitError && error.transient)) throw error;
       if (attempt >= limits.attempts) throw exhausted(error, limits);
@@ -337,18 +340,18 @@ export async function migrate(client: pg.ClientBase, schema: string, at: number,
   }
 }
 
-async function migrateOnce(client: pg.ClientBase, schema: string, at: number, migrations: readonly Migration[], warn: ((message: string) => void) | undefined, limits: MigrationLimits, applied?: (files: readonly Migration[]) => void): Promise<number> {
+async function migrateOnce(client: pg.ClientBase, schema: string, at: number, migrations: readonly Migration[], warn: ((message: string) => void) | undefined, limits: MigrationLimits, committed: Migration[]): Promise<number> {
   const known = migrations.at(-1)!.version;
   let step = "migration lock";
-  return migrationTransaction(client, limits, "statement", () => `${placeOf(schema)}: ${step}`, async () => {
+  const transaction = <T>(work: () => Promise<T>) => migrationTransaction(client, limits, "statement", () => `${placeOf(schema)}: ${step}`, work);
+  async function prepare() {
     await client.query("SELECT pg_advisory_xact_lock(hashtext($1), hashtext('migrate'))", [schema]);
     step = "migration ledger";
     const { exists, ledger, top, pending } = await ledgerOf(client, schema, migrations);
     // Ahead of this build (a later release migrated it; this is its rollback): nothing to apply, and nothing written. The
     // caller says so, once it knows whether it runs on it.
     if (top !== null && top > known) {
-      applied?.([]);
-      return top;
+      return { pending, version: top };
     }
     const issues = migrationFindings(pending);
     if (issues.length > 0) {
@@ -372,19 +375,66 @@ async function migrateOnce(client: pg.ClientBase, schema: string, at: number, mi
         }
       }
     }
-    for (const migration of pending) {
-      if (migration.check !== undefined) {
-        step = fileOf(migration).replace(/\.sql$/, ".check.sql");
-        const refusals = (await client.query(migration.check)).rows.map((row: { refusal?: unknown }) => String(row.refusal));
-        if (refusals.length > 0) throw new Error(`${placeOf(schema)} cannot take migration ${String(migration.version).padStart(4, "0")}_${migration.name}.sql, so nothing was applied: ${refusals.join("; ")}`);
-      }
-      step = fileOf(migration);
-      await client.query(migration.sql);
-      await client.query("INSERT INTO schema_migrations (version, name, sha256, applied_at, runners_breaking) VALUES ($1, $2, $3, $4, $5)", [migration.version, migration.name, migration.sha256, at, migration.breaking ?? marksBreaking(migration.sql)]);
+    return { pending, version: known };
+  }
+
+  const record = (m: Migration) => client.query(
+    `INSERT INTO ${schema}.schema_migrations (version, name, sha256, applied_at, runners_breaking) VALUES ($1, $2, $3, $4, $5)`,
+    [m.version, m.name, m.sha256, at, m.breaking ?? marksBreaking(m.sql)]);
+
+  // Keep ordinary files together. Before committing the first prefix, take the same lock at
+  // session scope too. Even a migrator using only the old transaction lock must wait throughout.
+  let sessionLock = false;
+  let remaining: readonly Migration[] | undefined;
+  try {
+    for (;;) {
+      const batch = await transaction(async () => {
+        if (remaining) await client.query(`SET LOCAL search_path TO ${schema}`);
+        const { pending, version } = remaining ? { pending: remaining, version: known } : await prepare();
+        for (const [i, migration] of pending.entries()) {
+          if (migration.check !== undefined) {
+            step = fileOf(migration).replace(/\.sql$/, ".check.sql");
+            const refusals = (await client.query(migration.check)).rows.map((row: { refusal?: unknown }) => String(row.refusal));
+            if (refusals.length > 0) throw new Error(`${placeOf(schema)} cannot take migration ${fileOf(migration)}: ${refusals.join("; ")}`);
+          }
+          step = fileOf(migration);
+          const index = concurrentIndex(migration);
+          if (index) {
+            if (!sessionLock) {
+              sessionLock = true;
+              await client.query("SELECT pg_advisory_lock(hashtext($1), hashtext('migrate'))", [schema]);
+            }
+            return { files: pending.slice(0, i), build: { index, migration, rest: pending.slice(i + 1) }, version };
+          }
+          await client.query(migration.sql);
+          await record(migration);
+        }
+        return { files: pending, version };
+      });
+      committed.push(...batch.files);
+      if (!batch.build) return batch.version;
+      const { index, migration, rest } = batch.build;
+      await buildIndex(client, schema, index, limits, step);
+      await transaction(async () => {
+        if (await indexState(client, schema, index) !== "valid") throw new Error(`${step}: expected a valid matching index in ${schema}`);
+        await client.query(`UPDATE ${schema}.store_meta SET schema_version = $1 WHERE singleton = 1`, [migration.version]);
+        await record(migration);
+      });
+      committed.push(migration);
+      if (!rest.length) return known;
+      remaining = rest;
     }
-    applied?.(pending);
-    return known;
-  });
+  } finally {
+    if (sessionLock) {
+      try {
+        const result = await answered(client.query("SELECT pg_advisory_unlock(hashtext($1), hashtext('migrate')) AS released", [schema]),
+          ROLLBACK_ANSWER_MS, "releasing the migration lock");
+        if (!result.rows[0]?.released) throw new Error("migration lock was not held");
+      } catch (error) {
+        throw new SetupTransactionUncertain(`${placeOf(schema)}: migration lock release unconfirmed`, { cause: error });
+      }
+    }
+  }
 }
 
 /** The constraints a migration adds NOT VALID for the server to validate once its transaction has committed

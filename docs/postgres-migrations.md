@@ -22,8 +22,7 @@ that no longer mentions the old column and wait until every rollback target has 
 | Add a CHECK or foreign key | Verify older writes, then add it named and `NOT VALID`. | Validate existing rows after commit. | No cleanup needed. |
 | Rewrite data | Ship readers of both formats before writing the new one. | Change writers, backfill in bounded batches and verify completion. | Stop reading the old format after rollback can no longer produce it. |
 
-These are release sequences. The runner currently uses a single transaction, so defer concurrent indexes and
-unique keys on existing tables. If the policy refuses a contract step, leave the old object in place until the
+These are release sequences. Defer unique keys on existing tables. If the policy refuses a contract step, leave the old object in place until the
 step is supported. Never bypass the policy with a procedural block or a `-- runners: breaking` header.
 
 ## Retire one object
@@ -42,10 +41,30 @@ and the last use. The declaration covers only a single-object `DROP TABLE`, `DRO
 use `CASCADE`. This declaration cannot waive any other rule or authorize a preflight. Review procedural guards
 and assembled SQL by hand. The policy checks literal DDL in routine bodies and `EXECUTE` strings.
 
-Every ordinary `CREATE INDEX` blocks writers. Defer index builds until the runner supports concurrent execution.
 For added columns, choose a literal default or a known stable time expression such as `now()`. A default outside
 the supported forms is refused, including a function call hidden inside a larger expression. Adding serial,
 identity or stored generated columns can rewrite an existing table and is refused as well.
+
+## Build an index
+
+Use a numbered SQL file with this first line and exactly one statement, for example
+
+```sql
+-- index: concurrent
+CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_by_slot ON jobs (slot, id);
+```
+
+Use unqualified, unquoted names and plain columns in key order. Only non-unique default btree indexes
+are supported. Leave out predicates, expressions and the usual `store_meta` update.
+The runner updates that version together with the ledger after it verifies the index. A companion
+`.check.sql` still runs in the preceding transaction. Ordinary index builds block writers and are refused.
+
+Use a direct connection or session pooling. The migration lock spans the whole run. Each concurrent build
+commits the preceding batch and runs alone under the same lock and statement timeouts. A later failure
+leaves committed batches in place. Run `agentrun-serve migrate --plan` again before retrying.
+The runner reuses a matching valid index and drops a matching invalid index concurrently before rebuilding it.
+A different definition under the same name stops the migration. Resolve the conflict before retrying.
+Keep other schema changes under the migration lock so they cannot replace an index during repair.
 
 ## Review each file
 
