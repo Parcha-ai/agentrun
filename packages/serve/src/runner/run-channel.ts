@@ -195,6 +195,11 @@ export class Channel {
     return this.#handles.size + this.#handedSignals.size;
   }
 
+  /** How many calls this side made that wait for their answer. */
+  get waiting(): number {
+    return this.#pending.size;
+  }
+
   /** Answers calls to `name` with `dispatch`. */
   expose(name: string, dispatch: Dispatch): void {
     this.#targets.set(name, dispatch);
@@ -205,17 +210,33 @@ export class Channel {
     if (this.#closed) return Promise.reject(this.#closed);
     const id = this.#next++;
     return new Promise((resolve, reject) => {
-      this.#pending.set(id, { resolve, reject, ...(this.#reenters ? { context: AsyncLocalStorage.snapshot() } : {}) });
       const carried = this.#context?.();
       const serving = this.#serving.getStore();
-      this.#send({ t: "call", id, to, m: method, a: args.map((arg) => this.#encode(arg)), ...(carried !== undefined ? { c: this.#encode(carried) } : {}), ...(serving !== undefined ? { r: serving } : {}) });
+      // Encoded before the call is pending: args #encode cannot carry (a cycle, a promise inside them) fail this call
+      // alone, as the executor's throw, and leave nothing pending.
+      const message: Message = { t: "call", id, to, m: method, a: args.map((arg) => this.#encode(arg)), ...(carried !== undefined ? { c: this.#encode(carried) } : {}), ...(serving !== undefined ? { r: serving } : {}) };
+      this.#pending.set(id, { resolve, reject, ...(this.#reenters ? { context: AsyncLocalStorage.snapshot() } : {}) });
+      this.#send(message);
     });
   }
 
-  /** Sends `method` of target `to` with `args`, with no answer. In order with every call. */
+  /** Sends `method` of target `to` with `args`, with no answer. In order with every call. Args #encode cannot carry (a
+   *  cycle, a promise inside them) are thrown to the caller, nothing sent: a sender that must know (a journal's stage)
+   *  learns it. tryPost is for a sender with no caller to tell. */
   post(to: string | number, method: string, args: readonly unknown[]): void {
     if (this.#closed) return;
     this.#send({ t: "post", to, m: method, a: args.map((arg) => this.#encode(arg)) });
+  }
+
+  /** post, for a sender with no caller to tell (a timer's, a listener's): args #encode cannot carry are not sent and it
+   *  answers false, never a throw that would reach the process. */
+  tryPost(to: string | number, method: string, args: readonly unknown[]): boolean {
+    try {
+      this.post(to, method, args);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /** A stand-in for target `name`: `stub.a.b(...args)` calls method "a.b" of it. `props`: values read without a call. */
@@ -386,10 +407,25 @@ export class Channel {
     const answered = back ? back(served) : served();
     if (message.t === "call") {
       answered.then(
-        (value) => this.#closed || this.#send({ t: "ok", id: message.id, v: this.#encode(value) }),
-        (error: unknown) => this.#closed || this.#send({ t: "err", id: message.id, e: this.#encode(error instanceof Error ? error : new Error(String(error))) }),
+        (value) => this.#answer(message.id, { v: value }),
+        (error: unknown) => this.#answer(message.id, { e: error instanceof Error ? error : new Error(String(error)) }),
       );
     } else answered.catch(() => {});
+  }
+
+  /** Answers call `id` with its value or its error, encoded inside the try: an answer #encode cannot carry (a cycle, a
+   *  promise inside it, past its depth) fails that call alone, in the words of one that cannot serialize (#send), never
+   *  this process. An error #encode cannot carry crosses as its data alone (#encodeData). */
+  #answer(id: number, outcome: { v: unknown } | { e: Error }): void {
+    if (this.#closed) return;
+    let message: Message;
+    try {
+      message = "e" in outcome ? { t: "err", id, e: this.#encode(outcome.e) } : { t: "ok", id, v: this.#encode(outcome.v) };
+    } catch (error) {
+      const failed = "e" in outcome ? outcome.e : new TypeError(`an answer cannot cross to the other process: ${error instanceof Error ? error.message : String(error)}`);
+      message = { t: "err", id, e: this.#encodeData(failed) };
+    }
+    this.#send(message);
   }
 
   #decodeSafe(value: unknown): unknown {
@@ -443,7 +479,9 @@ export class Channel {
         if (!signal.aborted) {
           const listener = () => {
             this.#handedSignals.delete(h);
-            this.post(h, ABORT, [this.#encodeData(signal.reason)]);
+            // From a listener, with no caller to tell: a reason #encode cannot carry (a cycle a clone keeps) aborts the
+            // other side's signal with no reason, never a throw that reaches the process.
+            if (!this.tryPost(h, ABORT, [this.#encodeData(signal.reason)])) this.post(h, ABORT, []);
           };
           signal.addEventListener("abort", listener, { once: true });
           this.#handedSignals.set(h, { signal, listener });

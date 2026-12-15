@@ -1,0 +1,27 @@
+// A run's own process's live poll (run-child.ts): what it tells its runner of its loop's held state, as it moves.
+import type { HeldState } from "./loop-contract.js";
+
+/** One tick of the live poll: the loop's held state (`read`) and whether a plain stop keeps its computer (`keeps`),
+ *  posted to the runner when either moved since the last post. Run from a timer, with no caller to tell: a state that
+ *  cannot be said (JSON.stringify) or carried (the channel's tryPost) is skipped, never a throw that ends the process. */
+export function liveTick(channel: { tryPost(to: string, method: string, args: readonly unknown[]): boolean }, read: () => HeldState | undefined, keeps: () => boolean): () => void {
+  let last = "";
+  return () => {
+    let state: HeldState | undefined;
+    try {
+      state = read();
+    } catch {
+      state = undefined;
+    }
+    const kept = keeps();
+    let said: string;
+    try {
+      said = JSON.stringify([state ?? null, kept]);
+    } catch {
+      return;
+    }
+    if (said === last) return;
+    last = said;
+    channel.tryPost("runner", "live", [state, kept]);
+  };
+}
