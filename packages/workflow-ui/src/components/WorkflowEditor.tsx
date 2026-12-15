@@ -394,11 +394,12 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
               onText(typed.current);
               requestAnimationFrame(() => t.setSelectionRange(a + 2, a + 2));
             }}
-            className="peer flex-1 resize-none overflow-auto bg-background px-3 py-3 text-small selection:bg-primary/[0.28] selection:text-foreground focus-visible:outline focus-visible:outline-focus focus-visible:-outline-offset-2 focus-visible:outline-ring"
+            className="flex-1 resize-none overflow-auto bg-background px-3 py-3 text-small selection:bg-primary/[0.28] selection:text-foreground focus-visible:outline focus-visible:outline-focus focus-visible:-outline-offset-2 focus-visible:outline-ring"
             style={{ lineHeight: `${LINE_PX}px`, tabSize: 2 }} />
-          {!readOnly && <p id={`${codeId}-keys`} className="pointer-events-none absolute bottom-2 right-3 hidden border bg-card px-2 py-1 font-mono text-label text-muted-foreground peer-focus:block">
-            Tab indents. Esc, then Tab, moves on; Shift+Tab goes back.</p>}
         </div>
+        {/* A line of its own under the JSON, so it never covers the text or the caret. */}
+        {!readOnly && <p id={`${codeId}-keys`} className="border-t px-4 py-1.5 font-mono text-label text-muted-foreground">
+          Tab indents. Esc, then Tab, moves on; Shift+Tab goes back.</p>}
         {!readOnly && <ul className="max-h-48 min-h-[44px] overflow-auto border-t font-mono text-small" aria-label="Problems">
           {rows.length === 0 && <li className="px-4 py-3 text-muted-foreground">{server.mode === "server" ? "No problems: the server's validator takes this workflow as it is."
             : server.mode === "failed" ? "No problems the console can see. The server's check failed, so its own are not listed here; it checks again when you save."
