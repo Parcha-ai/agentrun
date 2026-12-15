@@ -10,6 +10,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from "node:net";
 import { networkInterfaces } from "node:os";
 import type { Duplex } from "node:stream";
+import { acceptsHtml, rawPathOf } from "./http-request.js";
 import { LIVE_OK } from "./liveness.js";
 import { diskCheck, freeBytesAt, minFreeMibOf } from "./disk-health.js";
 
@@ -101,7 +102,7 @@ function warming(data: string, minFreeBytes: number | undefined) {
     res.setHeader("x-request-id", requestIdOf(req));
     res.setHeader("retry-after", String(WARMING_RETRY_S));
     res.setHeader("cache-control", "no-store");
-    const path = (req.url ?? "/").split("?")[0]!;
+    const path = rawPathOf(req);
     const json = (body: unknown) => {
       res.writeHead(503, { "content-type": "application/json" });
       res.end(JSON.stringify(body));
@@ -120,7 +121,7 @@ function warming(data: string, minFreeBytes: number | undefined) {
       });
       return;
     }
-    if (req.method === "GET" && !path.startsWith("/v2/") && /\btext\/html\b/i.test(String(req.headers.accept ?? ""))) {
+    if (req.method === "GET" && !path.startsWith("/v2/") && acceptsHtml(req)) {
       res.writeHead(503, { "content-type": "text/html; charset=utf-8" });
       res.end(PAGE);
       return;

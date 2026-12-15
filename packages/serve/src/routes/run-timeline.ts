@@ -1,5 +1,6 @@
 // One timeline reader per server serves both JSON pages and the event stream.
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { acceptsEventStream } from "../http-request.js";
 import { send, sendJson } from "../http-reply.js";
 import { ApiError } from "../errors.js";
 import { driverPin } from "../graph-view.js";
@@ -69,7 +70,7 @@ export function runTimelineRoute({
     // The run's page from the store (runTimelines): run_id/status/state/reset/rows/drop/next_after/unchanged/has_more/final/
     // cost, byte-identical to the old live page. TODO(learning-row freshness): a learning row approved or retired since the
     // journal wrote it reads its journal state here (store-view owns the fresh learning view); folded in with learning-1.
-    if (!String(req.headers.accept ?? "").includes("text/event-stream")) {
+    if (!acceptsEventStream(req)) {
       const pageOf = async (from: Store) => {
         const page = await timelines.page(from, runId, after, waitMs, limit, calls);
         return { body: { ...page, poll_after_ms: page.final || page.has_more ? 0 : 1000 }, final: page.final };
