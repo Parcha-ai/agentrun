@@ -125,6 +125,11 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     // turn below; a steer or an answer never reopens a run that ended meanwhile (message's steerOnly).
     const expected = body.expect_mode;
     if (expected !== undefined && !MESSAGE_MODES.has(expected as string)) throw invalid([{ field: "expect_mode", reason: "not_an_option", message: "expect_mode is steer, answer or follow_up when sent: the mode the message is written as" }]);
+    const token = body.follow_up_after;
+    const target = typeof token === "string" && /^(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(token) ? token.split(".").map(Number) : undefined;
+    if (token !== undefined && (!target?.every(Number.isSafeInteger) || expected !== "follow_up" || asked !== undefined || hostFiring)) {
+      throw invalid([{ field: "follow_up_after", reason: "not_allowed", message: "Use a completed_turn with expect_mode follow_up, without a question or firing." }]);
+    }
     const answer = await keyedMessage(store, req, id, body, Boolean(apiOnly()), async (key) => {
       // Checked against the servers the run calls: its workspace's (its own, else its agent's), whoever sends it.
       const secrets = await handed((await store.runs.workspace(run.id)) ?? null);
@@ -148,11 +153,13 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
       // (412), never sent as a steer or a follow-up.
       // A keyed steer never opens another turn. Record its acknowledgement with the
       // command, before the runner can move on or the connection can lose the reply.
-      const snapshot = key && expected === "steer" ? await runStatusState(run.id) : undefined;
+      const snapshot = target ? { status: "queued", state: "working" } as const
+        : key && expected === "steer" ? await runStatusState(run.id) : undefined;
       const acknowledge = (mode: MessageMode, messageId: string, view: { status: Status; state: State }) =>
         ({ status: 202, body: messageBody(run.id, messageId, mode, view.status, view.state) });
       const { mode, messageId } = await runWrite(run.agentId, run.id, async () => {
         const now = asked === undefined && expected === undefined ? run : await needRun(run.id);
+        if (target && (!now.terminal || now.terminalKind !== "completed")) throw modeNotExpected(modeOf(now));
         if (expected !== undefined && !takesAs(now, expected as MessageMode)) throw modeNotExpected(modeOf(now));
         if (asked !== undefined && now.questionAskedAt !== asked) {
           const why = now.questionAskedAt === undefined ? "the run waits on no question now (answered meanwhile, or it went on)" : `the run waits on another question, asked at ${now.questionAskedAt}`;
@@ -161,6 +168,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
         const content = await cutHeld(run.id, given, handedSecretValues(secrets));
         const said = typeof words === "string" ? await cutHeld(run.id, words, handedSecretValues(secrets)) : undefined;
         return message(store, now, content, {
+          ...(target ? { completed: { epoch: target[0]!, endedAt: target[1]! } } : {}),
           ...(key && snapshot ? { receipt: (mode: MessageMode, messageId: string) => ({ ...key, answer: acknowledge(mode, messageId, snapshot) }) } : {}),
           ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}), ...(seal ? { launchSealed: seal } : {}), ...(beforeSubmit() ? { beforeSubmit: beforeSubmit() } : {}), ...(expected === "steer" || expected === "answer" ? { steerOnly: true } : {}) });
       });

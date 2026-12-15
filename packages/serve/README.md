@@ -2913,7 +2913,7 @@ is used in its place.
 
 - **The agent's models.** An agent lists its models in its own tool settings,
   `definition.tool_settings.fal.models`, as ids (`["fal-ai/flux/schnell"]`). On the gateway, a model not listed makes a
-  job when fal's catalog has it as one this server can price; anything else is refused unsent. An agent that sets
+  job when fal's catalog has it, even if the job has no quote. An agent that sets
   `definition.tool_settings.fal.only_listed: true` holds its fal tool to the listed models alone, on the gateway too: a
   model it does not list is refused unsent and fal's catalog is never asked. A save keeps it, and an export writes it
   as the package's `tool_policy.fal.only_listed`. On a server's own `FAL_KEY` the listed models are the only ones either
@@ -2921,22 +2921,27 @@ is used in its place.
   trailing slash is refused.
 - **fal's prices.** An agent never prices a job. On the gateway, each job is held at fal's list price for its own input,
   as on a server's own `FAL_KEY` (below): the unit price read at `GET <gateway>/fal-pricing?endpoint_id=<model>` on the
-  run's key (fal's pricing API's answer) and kept 5 minutes, the units read from the input. A job whose price can't be
-  read is refused unsent. A job whose units can't be worked out from its input is held and booked at its worst case:
+  run's key (fal's pricing API's answer) and kept 5 minutes, the units read from the input.
+  When estimates are enabled, a job whose input leaves its units unknown can use a worst-case price.
+  The bound is
   fal's unit price for the model times the most its own input schema (fal's OpenAPI for it) lets one job make. Billed by
   a length of output (seconds, minutes, hours, "5 seconds"), the longest its `duration` takes (its enum's largest, or its
   maximum; with shots, as Kling v3's `multi_prompt`, their sum where it is longer), in whole units; per image, video,
   audio, generation or request, the most outputs its count fields allow (`num_images`, `num_samples`, `max_images`, ...,
   multiplied; 1 where it has none); per megapixel, that many images at the largest `image_size` it takes. Each times
-  the most outputs. Its words start `estimated:` and name that worst case. Never one unit or a fixed length: a job is
-  still refused unsent where fal bills it in a unit no schema bounds ("units", tokens, compute or input seconds,
-  characters), where its schema states no most for what it is billed by (a lip-sync's length is its input video's),
-  where a setting such as audio or resolution may change its rate and no rate here names it, and with
-  `AGENT_FAL_ESTIMATE=off`. A model fal bills by its token usage (its pricing API
+  the most outputs. Its words start `estimated:` and name that worst case.
+  `AGENT_FAL_ESTIMATE=off` skips this bound. If no quote is available, the job still goes through the usual
+  budget check. It holds up to $3 while running and needs at least $0.01 of room under a cap. The gateway can
+  still state a charge. With no quoted or reported price, usage shows an unknown cost and the cap counts
+  the hold. On a server using its own key, fal bills the server separately. The runner logs `fal_unpriced`.
+  Session endpoints and the two OpenRouter
+  video routers remain excluded from unpriced submission. A model fal bills by its token usage (its pricing API
   states it in "units" at $1, a dollar of usage known only after the job; Nano Banana 3) is quoted before it is sent
   from the per-token rates fal publishes on its page: per image, its resolution's image tokens, a cap on its thinking
-  for its thinking level and its input, times its images. That quote is its hold and its charge; a job that turns on
-  web or image search is refused unsent, as its searches can't be counted first. For one more release the operator may still set
+  for its thinking level and its input, times its images. Where search or extra generations leave the
+  exact price unknown, the admission estimate is twice the list estimate. An unlisted tier uses the highest
+  known rate and an unreadable duration uses the model's maximum when available. These estimates reserve
+  room only. A reported charge stands in full. For one more release the operator may still set
   `AGENT_FAL_PRICES`, a JSON object of fal model id to the USD of one job (`{"fal-ai/flux/schnell": 0.003}`), each above
   0 and at most 100: a model it names is held at that price, and a list that does not read refuses every job.
 - **The price of a job, for a backend.** `POST /v2/fal/quote` (`{endpoint, input, price: {unit, unit_price}}`) answers
@@ -2970,7 +2975,7 @@ is used in its place.
 - **Long jobs.** A job still running after 10 minutes answers `{ok: false, pending: true, request_id}`. A call with
   `{model, request_id}` collects it with no new submit and no new charge.
 - **Booked once.** The submit is a paid step on the run's ledger. The run's cap holds the job's price before it is sent
-  and refuses it unsent in the cap's words when it does not fit. It settles, when the gateway takes the job, at what the
+  and refuses it unsent in the cap's words when it does not fit. For a priced job it settles, when the gateway takes the job, at what the
   gateway's answer says it charged the key (`x-litellm-response-cost`), else at the hold; at nothing when the gateway or fal refuses it (a 4xx, such as a spent key budget, which also ends the call in
   words), and at its hold when its answer is lost, in which case it is never sent again. A submit waits up to 190 s,
   past the gateway's own wait on fal. A gateway that sent the job but lost fal's answer says so (202, error type
@@ -7492,15 +7497,15 @@ settings, a setting it leaves out at its default, plus any charge the page adds 
 Where the page and `get_pricing` disagree, the higher is held. The endpoints of those families (Ideogram v3 and
 character, Nano Banana Pro and 2, each also served as a Gemini image preview, Veo 3 and 3.1, Kling v3, sync-lipsync v2,
 Fabric 1.0) are each decided: priced by their settings or at one rate. Some of their video endpoints have no reader for
-the length fal bills (the changelog lists them). These endpoints' rates are decided, but their holds aren't yet: under a cap, a job on one is refused until its length can be read. Ideogram v4, v4.5 and v4.6 and Nano Banana
-2.1 are such families with no rate decided, so all of them are refused under a cap. An image job whose `limit_generations` is anything but `true` or
-left out is refused under a cap too: `false` lets its prompt ask for more images than it names, each billed. A variant fal adds to one of them is refused under a cap until it is decided, in words that
-name it, never held at `get_pricing`'s one rate. Any other endpoint is priced at `get_pricing`'s one rate, whatever its
-settings. A job whose units can't be known before it runs (one billed by compute time or tokens,
-one that names no size or length, media whose length can't be read, an endpoint with no listed price, a setting value
-the model page names no rate for, a variant whose rate is not decided) is refused under a cap,
-in words that say why; with no cap it runs, booked as an unknown charge. A price saved for a fal tool takes the place
-of this. A request costs its input, plus the output it
+the length fal bills (the changelog lists them). A missing price or unit count leaves a job's charge unknown.
+That includes a length that cannot be measured, a rate that depends on an unknown setting, or an image count the
+prompt can change. For a capped run, a mixed `submit_jobs` batch holds the priced jobs in full, plus up to $3
+per unknown job with a minimum of $0.01 each. The cap counts that hold when the charge stays unknown.
+Usage shows an unknown cost until fal reports a charge. A completed result can supply its `usage.cost` or
+billable units at an established unit price. The first report replaces the unknown amount on the original
+job, even if the job resumed on a new runner. A result read's own fee never changes the job's charge.
+A price saved for a fal
+tool takes the place of this. A request costs its input, plus the output it
 is sent with at the output price, plus any fee its tokens do not show (below). Its input is priced at its worst case:
 every input token at the higher of the input and cache-write prices, since the provider may bill any of it as a cache
 write and a cache can miss at any request. So no request passes the cap, a cache miss included: a request costs at most

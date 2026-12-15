@@ -135,7 +135,7 @@ test("bytes several types share, when the path's type is none of them, keep the 
 });
 
 test("HEIF, AVIF, QuickTime and 3GPP files are refused on collection, never saved as an .mp4, whatever fal and the host declare", async () => {
-  for (const brand of ["heic", "mif1", "avif", "qt  ", "3gp4", "3g2a"]) {
+  for (const brand of ["heic", "mif1", "avif", "qt  ", "3gp4", "3g2a", "3ge6", "3gg6", "3gs7", "3gr6"]) {
     for (const [declared, suffix, served] of [["video/mp4", "mp4", "video/mp4"], ["image/png", "png", "image/png"], ["audio/mp4", "m4a", "audio/mp4"]]) {
       const { answer, files } = await collect({ declared, suffix, served, bytes: isoOf(brand) });
       assert.deepEqual(answer.files, [], `${brand} as ${declared}`);

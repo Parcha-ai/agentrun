@@ -1,11 +1,12 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { send } from "../http-reply.js";
 import { ApiError } from "../errors.js";
 import { isJson } from "../page.js";
 import { logLine } from "../print.js";
 import type { UploadedFile, UploadStore } from "../uploads.js";
 import type { Json } from "../validate.js";
 import { outsideWorkspace, workspaceNow } from "../workspace-scope.js";
-import { cursorOf, limitOf, nextCursor } from "./pagination.js";
+import { nextCursor, pageOf } from "../http-pagination.js";
 
 /** The file records a scoped file list reads at once while it fills a page from every workspace's newest-first ids. */
 const FILE_LIST_BATCH = 64;
@@ -16,11 +17,10 @@ interface UploadRouteDeps {
   uploadsHere(make?: boolean): Promise<UploadStore>;
   bodyOf(req: IncomingMessage): Promise<Json>;
   idempotent(req: IncomingMessage, path: string, body: Json, work: () => Promise<Answer>): Promise<Answer>;
-  send(res: ServerResponse, status: number, body: unknown, headers?: Record<string, string>): void;
   readonly log: ((line: string) => void) | undefined;
 }
 
-export function uploadRoutes({ uploadsHere, bodyOf, idempotent, send, log }: UploadRouteDeps) {
+export function uploadRoutes({ uploadsHere, bodyOf, idempotent, log }: UploadRouteDeps) {
   /** The uploads index's first pass while it runs (UploadStore.index): one at a time. */
   let uploadsIndexing: Promise<void> | undefined;
 
@@ -49,8 +49,7 @@ export function uploadRoutes({ uploadsHere, bodyOf, idempotent, send, log }: Upl
   async function listFiles(res: ServerResponse, url: URL) {
     const kept = await uploadsHere();
     // This server's own: its uploads, newest first, a page at a time, so an id is never lost with the answer that gave it.
-    const limit = limitOf(url.searchParams.get("limit"));
-    const offset = cursorOf(url.searchParams.get("cursor"));
+    const { limit, offset } = pageOf(url);
     const workspace = workspaceNow();
     const readBatch = (ids: string[]) => Promise.all(ids.map((fileId) => kept.get(fileId)));
     if (workspace === undefined) {

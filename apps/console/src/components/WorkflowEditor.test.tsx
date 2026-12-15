@@ -177,6 +177,38 @@ describe("WorkflowEditor", () => {
     expect(why.className).toMatch(/\bmin-w-0\b/);
     expect(why.textContent).toContain("The problems listed are the console's own checks and those the server gave for the last save.");
   });
+  it("lets the keyboard leave the JSON: Tab indents, Shift+Tab and Esc then Tab move on, and the pane says so", async () => {
+    const text = JSON.stringify(wf(["a"]), null, 2);
+    const onText = vi.fn();
+    await mount({ text, onText });
+    const area = box.querySelector("textarea")!;
+    const key = async (init: KeyboardEventInit) => {
+      const e = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init });
+      await act(async () => { area.dispatchEvent(e); });
+      return e.defaultPrevented;
+    };
+    area.setSelectionRange(0, 0);
+    // Shift+Tab goes back to the control before the code; it neither indents nor stays.
+    expect(await key({ key: "Tab", shiftKey: true })).toBe(false);
+    expect(onText).not.toHaveBeenCalled();
+    // Tab indents, as in a code editor.
+    expect(await key({ key: "Tab" })).toBe(true);
+    expect(onText).toHaveBeenCalledTimes(1);
+    expect(onText.mock.calls[0]![0]).toBe(`  ${text}`);
+    // Esc, then Tab, moves on to the graph; the next Tab in the pane indents again.
+    expect(await key({ key: "Escape" })).toBe(false);
+    expect(await key({ key: "Tab" })).toBe(false);
+    expect(onText).toHaveBeenCalledTimes(1);
+    expect(await key({ key: "Tab" })).toBe(true);
+    expect(onText).toHaveBeenCalledTimes(2);
+    // Esc followed by typing is forgotten: the Tab after it indents.
+    await key({ key: "Escape" });
+    await key({ key: "a" });
+    expect(await key({ key: "Tab" })).toBe(true);
+    // A person who arrives in the pane learns how to leave it.
+    const hint = document.getElementById(area.getAttribute("aria-describedby") ?? "");
+    expect(hint?.textContent).toBe("Tab indents. Esc, then Tab, moves on; Shift+Tab goes back.");
+  });
   it("read-only shows the graph marked against the current revision, takes no edit, asks no check and lists no problems", async () => {
     vi.useFakeTimers();
     const validate = vi.fn(async () => ({ ok: true, issues: [], warnings: [] }));
