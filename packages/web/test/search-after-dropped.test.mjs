@@ -92,3 +92,25 @@ test("emptied by after while another provider is held: the answer's words say th
   const { answer } = await w.search({ objective: "news", after: AFTER });
   assert.match(answer.error, /^native found no results \(2 results dropped by after=2026-12-11\), and parallel is rate-limited until /);
 });
+
+test("a provider that found nothing, then one the date emptied that met a rate limit: the answer still says the search is short of it", async () => {
+  const now = Date.parse("2026-12-13T15:00:00.000Z");
+  const limited = async (query) => ({ answer: { provider: "native", objective: query, queries: [query], results: [OLD_A, OLD_B] }, limit: { kind: "rate", retryAfter: 60 } });
+  const w = web.createWeb({ order: { search: ["parallel", "native"], fetch: [] }, keys: { parallel: KEY }, send: { parallel: parallel([]) }, native: limited, now: () => now });
+  const { answer, receipt } = await w.search({ objective: "news", after: AFTER });
+  assert.match(answer.error, /^native found no results \(2 results dropped by after=2026-12-11\), and native is rate-limited until /);
+  assert.deepEqual(turns(receipt), [["parallel", "empty", undefined], ["native", "empty", 2]]);
+});
+
+test("an answer near the size bound keeps its dropped line and its citation line within the bound", () => {
+  // One result sized so the answer's JSON lands just under the room the citation line alone leaves: the dropped line is
+  // what would cross the bound.
+  const room = web.SEARCH_MAX_CHARS - web.CITE.length - 1;
+  const sized = (snippet) => web.resultsAfter({ provider: "native", objective: "news", queries: ["news"], results: [{ ...NEW_A, snippet }, OLD_A, OLD_B] }, AFTER);
+  const answer = sized("y".repeat(room - JSON.stringify(sized("")).length - 5));
+  assert.equal(JSON.stringify(answer).length, room - 5);
+  const text = web.searchText(answer);
+  assert.ok(text.length <= web.SEARCH_MAX_CHARS, `${text.length} within ${web.SEARCH_MAX_CHARS}`);
+  assert.match(text, /\n2 results dropped by after=2026-12-11\n/);
+  assert.ok(text.endsWith(`\n${web.CITE}`));
+});

@@ -213,11 +213,11 @@ export function searchBreaker(now: () => number = Date.now): Breaker {
 /** The line that ends a search's answer to the model, as Claude Code's WebSearch ends its own. */
 export const CITE = "Cite the URL of each result you rely on.";
 
-/** `answer` within SEARCH_MAX_CHARS, as searchText writes it: whole when it fits, else without its least relevant results
- *  (the last), as many as it takes, `omitted` counting them. */
+/** `answer` within SEARCH_MAX_CHARS, as searchText writes it with its lines after the JSON (droppedLine, CITE): whole
+ *  when it fits, else without its least relevant results (the last), as many as it takes, `omitted` counting them. */
 export function fitSearch(answer: Search): Search {
   if ("error" in answer) return answer;
-  const room = SEARCH_MAX_CHARS - CITE.length - 1;
+  const room = SEARCH_MAX_CHARS - [...droppedLine(answer), CITE].reduce((chars, line) => chars + 1 + line.length, 0);
   let fitted: Search = answer;
   for (let kept = answer.results.length; JSON.stringify(fitted).length > room && kept > 0; ) {
     kept -= 1;
@@ -231,8 +231,11 @@ export function fitSearch(answer: Search): Search {
 export function searchText(answer: Search): string {
   const fitted = fitSearch(answer);
   if ("error" in fitted) return JSON.stringify(fitted);
-  return [JSON.stringify(fitted), ...(fitted.dropped && fitted.after ? [droppedWords(fitted.dropped, fitted.after)] : []), CITE].join("\n");
+  return [JSON.stringify(fitted), ...droppedLine(fitted), CITE].join("\n");
 }
+
+/** The line saying how many results `answer`'s after left out (droppedWords), where it left any out; else none. */
+const droppedLine = (answer: Exclude<Search, { error: string }>): string[] => (answer.dropped && answer.after ? [droppedWords(answer.dropped, answer.after)] : []);
 
 /** `dropped` results left out by `after`, in one line: "2 results dropped by after=2026-12-11". */
 export const droppedWords = (dropped: number, after: string): string => `${dropped} result${dropped === 1 ? "" : "s"} dropped by after=${after}`;
@@ -340,7 +343,9 @@ const emptyAnswer = (answer: Search): boolean => !("error" in answer) && !answer
 export async function searchInTurn(backends: readonly Backend[], breakerOf: (name: string) => Breaker, signal?: AbortSignal, boundMs: number = SEARCH_MS, tries?: Try[]): Promise<Search> {
   const deadline = AbortSignal.any([AbortSignal.timeout(boundMs), ...(signal ? [signal] : [])]);
   let last: Search | undefined;
-  // The first answer with no results: the call's, if no backend after it has any.
+  // The answers with no results. The first decides which held backends leave the call short: every held one but its own.
+  // The call's answer, if no backend after them has any, is the first the search's after emptied, else the first.
+  let first: Search | undefined;
   let empty: Search | undefined;
   for (const backend of backends) {
     const breaker = breakerOf(backend.name);
@@ -366,8 +371,10 @@ export async function searchInTurn(backends: readonly Backend[], breakerOf: (nam
     if (outcome === "ok") return answer;
     // Of the answers with none, the first whose results the search's after left out stands for them, so the answer says
     // why it holds none; else the first.
-    if (outcome === "empty" && (!empty || (!droppedOf(empty) && droppedOf(answer)))) empty = answer;
-    else last = answer;
+    if (outcome === "empty") {
+      first ??= answer;
+      if (!empty || (!droppedOf(empty) && droppedOf(answer))) empty = answer;
+    } else last = answer;
   }
   const breakers = backends.map((backend) => breakerOf(backend.name));
   // Each backend held now (off, or waiting out a short rate limit), in the model's words: who, why, and when it may be
@@ -378,7 +385,7 @@ export async function searchInTurn(backends: readonly Backend[], breakerOf: (nam
   });
   // No results while a backend is held reads as "nothing exists": the answer says the search is short of it instead.
   if (empty) {
-    const others = offs.filter(({ name }) => !("provider" in empty! && empty.provider === name));
+    const others = offs.filter(({ name }) => !("provider" in first! && first.provider === name));
     if (!others.length || "error" in empty) return empty;
     return { error: `${empty.provider} found no results${empty.dropped && empty.after ? ` (${droppedWords(empty.dropped, empty.after)})` : ""}, and ${others.map(({ name, holding }) => heldWords(name, holding)).join("; ")}; search again after that or answer from what you have` };
   }
