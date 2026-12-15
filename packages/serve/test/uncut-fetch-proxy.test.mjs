@@ -56,7 +56,7 @@ test("with HTTP_PROXY set and no loopback in NO_PROXY, a model on loopback is re
   assert.deepEqual(remote.asked, ["/api/tags"]);
 });
 
-test("each pool of a proxied dispatcher, direct and through the proxy, takes the options it is given: a short headers timeout ends a slow answer either way", async (t) => {
+test("each pool of a dispatcher, with no proxy, direct beside one and through it, takes the options it is given: a short headers timeout ends a slow answer each way", async (t) => {
   const { dispatcherOf } = await import("../dist/env-proxy.js");
   const { fetch } = await import("undici");
   const slow = createServer((_req, res) => void setTimeout(() => res.end("late"), 1500));
@@ -65,12 +65,12 @@ test("each pool of a proxied dispatcher, direct and through the proxy, takes the
   const slowUrl = `http://127.0.0.1:${slow.address().port}`;
   const proxy = await tunnel(t, slowUrl);
   const routed = { plain: proxy.url, direct: ["127.0.0.1"] };
-  for (const [name, target] of [["direct", `${slowUrl}/`], ["through the proxy", "http://slow.example/"]]) {
-    const short = dispatcherOf(routed, { headersTimeout: 200 });
+  for (const [name, proxy, target] of [["no proxy", undefined, `${slowUrl}/`], ["direct", routed, `${slowUrl}/`], ["through the proxy", routed, "http://slow.example/"]]) {
+    const short = dispatcherOf(proxy, { headersTimeout: 200 });
     const failed = await fetch(target, { dispatcher: short }).then(() => "answered", (error) => error.cause?.code ?? String(error));
     assert.equal(failed, "UND_ERR_HEADERS_TIMEOUT", name);
     await short.close();
-    const patient = dispatcherOf(routed, {});
+    const patient = dispatcherOf(proxy, {});
     assert.equal(await (await fetch(target, { dispatcher: patient })).text(), "late", name);
     await patient.close();
   }
