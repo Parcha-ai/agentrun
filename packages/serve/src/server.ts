@@ -76,6 +76,7 @@ import { scriptRoute } from "./remote-script.js";
 import { deref, explain } from "./explain.js";
 import { requestIssues } from "./request-issues.js";
 import { bytesOf, jsonBody, jsonObjectOf, MAX_BODY } from "./http-body.js";
+import { decodeRouteParam } from "./http-request.js";
 import { HOME_HOST_OWNED } from "./files.js";
 import { DATA_ENV, TOKEN_FILE, writeDurable } from "./server-fs.js";
 import type { OwnedReadAt } from "./home-path.js";
@@ -4252,7 +4253,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     if (shed && (req.method === "GET" || req.method === "HEAD") && !routeCall(req)) shedRead(shed, req, res, found.name, url, requestIds);
     if (["discoverNative","connectNative","enrollCliLearning"].includes(found.name) && servesOthers) throw new ApiError("forbidden", "Native connections require AgentRun on the source machine, bound to loopback without a public URL. A hosted browser cannot discover your laptop.");
     const [, first, second] = found.pattern.exec(path)!;
-    const id = first ? decodeURIComponent(first) : "";
+    const id = first ? decodeRouteParam(first, found.name) : "";
     // A scoped request (workspace-scope.ts) reads another workspace's run or agent as a missing one, before its purge or
     // anything else of it is said.
     if (id && ID.test(id) && workspaceNow() !== undefined) {
