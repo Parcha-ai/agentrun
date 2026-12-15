@@ -197,23 +197,22 @@ import { listRuns as listRunsOverStore, readRun as readRunOverStore, runOfOrigin
 import { runEntries } from "./store-reads/journal.js";
 import { metersOverStore, spendOverStore } from "./store-reads/cap.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { type AgenticBody, type AgentRow, LearningRecordRefused, type McpCredentialMark, type MonidPinBody, type NewRevision, openStore, type RevisionPlace, type RevisionRow, type RunRow, type Store, StoreLaunchMissing, StoreOwned, storeTarget, type TemplatePackage, type WorkflowBody } from "./store/index.js";
+import { type AgenticBody, type AgentRow, type McpCredentialMark, type MonidPinBody, type NewRevision, openStore, type RevisionPlace, type RevisionRow, type RunRow, type Store, StoreLaunchMissing, StoreOwned, storeTarget, type TemplatePackage, type WorkflowBody } from "./store/index.js";
 import { agentDeleting, answerOf, clientGone, logged, purgedAgent } from "./agents.js";
 import { captureFault, routeTag } from "./sentry.js";
 import { keepGrade } from "./runner/feedback-round.js";
 import { gradeRow } from "./runner/audit.js";
-import { isShadowRun, readAudits, shadowRunId } from "./learn/audit.js";
-import { holdsReservedKey, RESERVED_SEGMENT, runLearningIssues } from "./learning-setting.js";
+import { readAudits, shadowRunId } from "./learn/audit.js";
+import { runLearningIssues } from "./learning-setting.js";
 import { askedLearningOf, forgetRunLearning, learningOfAgentNow } from "./agent-run-learning.js";
 import { FINAL_STATES } from "./store/store.js";
-import { forgetRunCopies, type Grade, GRADE_SOURCES, GRADES_KEPT, type GradeSource, gradeView, LABEL_MAX } from "./learn/promote.js";
+import { forgetRunCopies } from "./learn/promote.js";
 import { deleteLearning } from "./learn/delete.js";
 import { forgetLegacyRunLearning, legacyLearningRemovals } from "./learn/legacy/scrub.js";
 import { runModelRef } from "./model.js";
 import { localModelRoutes, savedSettingsRoutes } from "./routes/settings.js";
 import type { Machine } from "./local-model.js";
 import { ollamaHostOf, ollamaHostRefused, ollamaListing, ollamaModels, ollamaReading } from "./ollama-provider.js";
-import { REDACTED } from "./secret-cut.js";
 import { type BoxOffer, boxesByDefault, boxesLog, type ContainerFacts, DOCKER_NO_SOCKET, enabledBoxes, LOCAL_BOXES, placeOffers, withNetworks } from "./place-offers.js";
 import { dockerComputerRefusal, type DockerPaths, dockerPathsOf, FAUX_MOUNTINFO_ENV, remoteDockerOnce } from "./box-paths.js";
 import { dockerDaemonCheck, type DockerDaemon } from "./docker-daemon.js";
@@ -238,7 +237,6 @@ import { recordRunEnv, runFacingNames, STORE_URL_ENV } from "./runner/runner-che
 import { DRAIN_TIMEOUT } from "./runner/beside.js";
 import { runnerName } from "./runner/runner.js";
 import { runLearningEnd } from "./store-reads/learning.js";
-import { RUN_PATHS } from "./learning-cost.js";
 import { keyOf, SEAL_KEY_ENV, TOOL_FIELDS } from "./tool-keys.js";
 import { toolKeysOverStore } from "./tool-keys-store.js";
 import { keyRoutes } from "./routes/keys.js";
@@ -3935,6 +3933,13 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   });
   const learningWrites = learningWriteRoutes({
     store, lister, MAX_BODY, needAgent, learningShown, learningValues, agentWrite, learnedDraftToolsOf, send,
+    bodyOf, runWrite,
+    lookingBack: (row) => lookingBackEnd(store, row),
+    saveGrade: (agentId, grade, label) => keepGrade(store, agentId, grade, label, (launch) => !serverKeyMissing(env, { kind: "agentic", model: launch.model, native: Boolean(launch.native) })),
+    auditGrade: (row, grade) => {
+      const said = (line: string, level?: "error") => log?.(logLine("audit", { run: row.id, said: line, ...(level ? { level } : {}) }));
+      return gradeRow({ store, agentId: row.agentId, revisionId: row.revisionId, context: ctx, shown: () => learningShown(row.agentId), log: said }, row, grade.correct, grade.expected).catch((error) => said(`the grade wrote no audit row (${(error as Error)?.message ?? error})`, "error"));
+    },
     reset: (id) => resetLearning(learningResetHost, id),
   });
   const runCommands = runCommandRoutes({
@@ -4420,53 +4425,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       }
       case "answerApproval":
         return await runCommands.answerApproval(req, res, id, second);
-      case "gradeRun": {
-        const row = ID.test(id) ? await store.runs.get(id) : undefined;
-        if (!row) throw new ApiError("not_found", `no run ${id}`);
-        const body = await bodyOf(req);
-        const extra = unknownFields(body, BODY_FIELDS.gradeRun);
-        if (extra.length) throw invalid(extra);
-        if (typeof body.correct !== "boolean") throw invalid([{ field: "correct", reason: body.correct === undefined ? "missing" : "wrong_type", message: "correct is true or false: whether the run's answer was right" }]);
-        if (body.expected !== undefined && !isObject(body.expected)) throw invalid([{ field: "expected", reason: "wrong_type", message: "expected is an object: the fields a right answer's JSON holds" }]);
-        if (holdsReservedKey(body.expected)) throw invalid([{ field: "expected", reason: "not_allowed", message: `expected holds no key named ${RESERVED_SEGMENT}, at any depth` }]);
-        if (body.source !== undefined && !GRADE_SOURCES.includes(body.source as never)) throw invalid([{ field: "source", reason: "not_an_option", message: `source is one of ${GRADE_SOURCES.join(", ")}` }]);
-        if (body.label !== undefined && (typeof body.label !== "string" || body.label.length > LABEL_MAX)) throw invalid([{ field: "label", reason: "wrong_type", message: `label is a string of at most ${LABEL_MAX} characters: the grade's words` }]);
-        // A run that reads ended while it still learns from that end (its look-back: store-view.ts lookingBackEnd) is graded
-        // once that ends: its row is not ended yet, and the round a grade opens reopens only an ended run.
-        if (!FINAL_STATES.includes(row.state) && (await lookingBackEnd(store, row))) throw new ApiError("run_learning", "The run is still learning from its answer: grade it once that ends.");
-        if (!FINAL_STATES.includes(row.state)) throw invalid([{ field: "run_id", reason: "not_allowed", message: "A run is graded once it has ended." }]);
-        const m = (isObject(row.metrics as Json) ? row.metrics : {}) as { path?: unknown; workflow?: unknown; workflow_digest?: unknown; workflow_promotion?: unknown };
-        if (m.path === "replay") throw invalid([{ field: "run_id", reason: "not_allowed", message: "A replay run is never graded: its answer is scored against the run it replays." }]);
-        if (m.path === "audit" || isShadowRun(row.id)) throw invalid([{ field: "run_id", reason: "not_allowed", message: "An audit's shadow run is never graded: grade the run it audits." }]);
-        const path = RUN_PATHS.includes(m.path as never) ? (m.path as Grade["path"]) : "agent";
-        const grade: Grade = {
-          run: row.id, correct: body.correct, ...(body.expected !== undefined ? { expected: body.expected as Record<string, unknown> } : {}), source: (body.source as GradeSource | undefined) ?? "feedback", at: new Date().toISOString(), path,
-          ...(typeof m.workflow === "string" ? { workflow: m.workflow } : {}), ...(typeof m.workflow_digest === "string" ? { digest: m.workflow_digest } : {}),
-          ...(typeof m.workflow_promotion === "number" ? { promotion: m.workflow_promotion } : {}),
-        };
-        // The grade and its audit row are written to the agent's learning in its delete turn (agentWrite): a grade whose body
-        // came in while a DELETE ran waits for it and finds the agent gone, so nothing is written after its learning went.
-        const kept = await runWrite(row.agentId, row.id, async () => {
-          // Kept with what it asks of the run's learning (runner/feedback-round.ts): nothing, or a look-back.
-          // Its feedback round is a turn with no caller's model key: on the server's key for the run's route, else not opened
-          // (never for a run that asked to learn: it spends its own key alone, feedback-round.ts openFeedbackRound).
-          // A purge of the run from another process, past the check above: the grade's write refuses it in its own
-          // transaction (Store.learning changeRecords), nothing written, and it answers as a purged run's grade does.
-          const graded = gradeView(await keepGrade(store, row.agentId, grade, typeof body.label === "string" ? body.label : undefined, (launch) => !serverKeyMissing(env, { kind: "agentic", model: launch.model, native: Boolean(launch.native) })).catch(async (error) => {
-            const now = error instanceof LearningRecordRefused ? await store.runs.get(row.id) : undefined;
-            throw now && now.purgedAt !== null ? purgedRun(now) : error;
-          }));
-          // A grade of a run its learned workflow answered alone is an audit row too (runner/audit.ts gradeRow): the hold rule
-          // reads it with the shadows'. A row not written now is logged, never the grade refused.
-          const said = (line: string, level?: "error") => log?.(logLine("audit", { run: row.id, said: line, ...(level ? { level } : {}) }));
-          await gradeRow({ store, agentId: row.agentId, revisionId: row.revisionId, context: ctx, shown: () => learningShown(row.agentId), log: said }, row, grade.correct, grade.expected).catch((error) => said(`the grade wrote no audit row (${(error as Error)?.message ?? error})`, "error"));
-          return graded;
-        });
-        // Its workflow's name cut as GET /runs/{id}/learning cuts it (learningShown); withheld whole when that cut can't be
-        // read (the grade is kept by then: never a shorter cut, never a refusal of a grade it kept).
-        const shown = await learningShown(row.agentId).catch(() => undefined);
-        return send(res, 200, { ...kept, workflow: kept.workflow === null ? null : shown ? shown.name(kept.workflow) : REDACTED });
-      }
+      case "gradeRun":
+        return await learningWrites.gradeRun(req, res, id);
       case "archiveRun":
       case "unarchiveRun":
         return await runCommands.archive(req, res, id, found.name);
