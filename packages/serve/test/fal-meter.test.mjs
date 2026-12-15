@@ -261,18 +261,18 @@ test("a job is held and booked at the rate its settings are billed at: get_prici
   near(variants.admits[0].holdUsd, 4 * (0.3 + 0.015), "edit: 4 images at 4K, each with the web search's $0.015");
   await variants.call("run_model", { endpoint_id: "fal-ai/ideogram/character", input: { prompt: "a mascot", reference_image_urls: ["https://v3.fal.media/files/r.png"] } });
   near(variants.admits[1].holdUsd, 0.15, "character: BALANCED, its default, at the page's $0.15");
-  await sentUnpriced(variants, "run_model", { endpoint_id: "fal-ai/veo3.1/ultra", input: { prompt: "a sunrise", duration: "8s" } });
   // Nano Banana Pro under another id at its rates; Nano Banana 2 at 4K; Ideogram v4 tiling at its page's per-megapixel
   // rate. A prompt that can ask for more images than num_images has no known charge.
   await variants.call("run_model", { endpoint_id: "fal-ai/gemini-3-pro-image-preview", input: { prompt: "a poster", num_images: 4, resolution: "4K", enable_web_search: true } });
-  near(variants.admits[3].holdUsd, 1.26, "Gemini 3 Pro: 4 images at 4K, each with the web search's $0.015");
+  near(variants.admits[2].holdUsd, 1.26, "Gemini 3 Pro: 4 images at 4K, each with the web search's $0.015");
   await variants.call("run_model", { endpoint_id: "fal-ai/nano-banana-2", input: { prompt: "a poster", resolution: "4K" } });
-  near(variants.admits[4].holdUsd, 0.16, "Nano Banana 2: 1 image at 4K, double its $0.08");
+  near(variants.admits[3].holdUsd, 0.16, "Nano Banana 2: 1 image at 4K, double its $0.08");
   await variants.call("run_model", { endpoint_id: "ideogram/v4/tiling", input: { prompt: "a pattern", expansion_model: "None" } });
-  near(variants.admits[5].holdUsd, 0.24, "Ideogram v4 tiling: square_hd, its default, held at 4 megapixels at BALANCED's $0.06");
+  near(variants.admits[4].holdUsd, 0.24, "Ideogram v4 tiling: square_hd, its default, held at 4 megapixels at BALANCED's $0.06");
   await variants.call("run_model", { endpoint_id: "fal-ai/nano-banana-pro", input: { prompt: "4 separate variations", num_images: 1, limit_generations: false } });
-  assert.match(variants.admits[6].basis, /additional generations/);
-  assert.equal((await variants.turns())[6], null);
+  assert.match(variants.admits[5].basis, /additional generations/);
+  assert.equal((await variants.turns())[5], null);
+  await sentUnpriced(variants, "run_model", { endpoint_id: "fal-ai/veo3.1/ultra", input: { prompt: "a sunrise", duration: "8s" } });
   // Settled at the images returned, at the same rate, the web search's charge per image.
   const done = await setup(t, { capUsd: 5, run: (args) => reply(args, { result: { images: [{ url: "https://v3.fal.media/1.png" }, { url: "https://v3.fal.media/2.png" }] } }) });
   await done.call("run_model", { endpoint_id: "fal-ai/ideogram/v3", input: { prompt: "a logo", num_images: 2 } });

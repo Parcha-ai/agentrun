@@ -52,8 +52,9 @@ async function reportedJob(t, price) {
     putIfAbsent: async (_, value) => (row ??= value),
     replaceIf: async (_, old, value) => row === old && Boolean(row = value),
   };
+  const logs = [];
   const store = { settings, commands: async () => [] };
-  const open = (epoch) => runnerLedger(store, { runId: "run", epoch }, 2);
+  const open = (epoch) => runnerLedger(store, { runId: "run", epoch }, 2, (line) => logs.push(line));
   const submitted = open(1);
   const both = submitted.over(paid);
   await both.admit({ id: "job", name: "render", holdUsd: 2, basis: "estimate" });
@@ -64,7 +65,7 @@ async function reportedJob(t, price) {
   t.after(close);
   runner.expose("collect", () => paidLedger().amend("receipt", price));
   const collect = () => bookedIn({ call: "tool", paid }, () => child.call("collect", "job", []));
-  return { paid, collect, close, own, charges: async () => (await sessions.read(TOOL_SESSION)).filter((r) => r.kind === "runner.charge") };
+  return { paid, collect, close, own, open, logs, charges: async () => (await sessions.read(TOOL_SESSION)).filter((r) => r.kind === "runner.charge") };
 }
 
 test("a disconnect before the runner reports its price leaves the hold available for one later report", { timeout: 10000 }, async (t) => {
@@ -103,6 +104,30 @@ test("a silent price callback releases waiting admissions at the charge deadline
   assert.equal(await own.spentUsd(), 2);
   assert.equal(paid.capSpentUsd(), 2);
   assert.equal((await charges()).length, 0);
+});
+
+test("a lost reply after the child commit reconciles the runner once, including on restart", async (t) => {
+  for (const [amount, restart] of [[0.75, false], [3, true]]) {
+    const { paid, own, open, charges } = await reportedJob(t, () => amount);
+    const lost = own.over({ amend: async (...args) => {
+      await paid.amend(...args);
+      throw new Error("lost reply");
+    } });
+    await assert.rejects(lost.amend("receipt", () => amount), /lost reply/);
+    const runner = restart ? open(3) : own;
+    assert.equal(await runner.spentUsd(), amount);
+    assert.equal(await runner.over(paid).amend("receipt", () => 0), undefined);
+    assert.equal(await runner.spentUsd(), amount);
+    assert.equal((await charges()).length, 1);
+  }
+});
+
+test("a different child amount cannot replace the runner's own report", async (t) => {
+  const { own, logs, open } = await reportedJob(t, () => 0);
+  const wrong = own.over({ amend: async (_, price) => { await price(9); return 0.1; } });
+  await wrong.amend("receipt", (rate) => rate * 3);
+  assert.equal(await open(3).spentUsd(), 0.75);
+  assert.match(logs[0], /charge_mismatch.*step=\w+ receipt=\w+ runner_usd=0.75 child_usd=0.1/);
 });
 
 test("a collected charge reaches the original booking across the channel only once", async (t) => {

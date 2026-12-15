@@ -17,6 +17,7 @@
 // lets through what the runner refuses, nor shrinks what the runner holds of a step sent at its price. An honest run's cap counts
 // everything the runner counts and more (its model requests, what was spent beside it), so it refuses first and what
 // it books is unchanged.
+import { createHash } from "node:crypto";
 import { chargeWithin, FIT_TOLERANCE, paidRefusal, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
 import type { PaidBooking } from "../paid-calls.js";
 import type { Command, Store } from "../store/store.js";
@@ -29,7 +30,8 @@ export const runnerLedgerKey = (runId: string): string => `runner-ledger.${runId
  *  hold-only step (`hold`: a computer's next stretch) is given back on a lost claim; any other open step is counted at its
  *  hold, as the run's own cap counts a step a crash cut. On a run with rates, its figures are the host's dollars (each
  *  step's at its provider's `rate`, kept on it while it is open), as its cap is. */
-type Pending = { usd: number; rate?: number; unitUsd?: number };
+const digest = (id: string) => createHash("sha256").update(id).digest("hex").slice(0, 16);
+type Pending = { step: string; usd: number; rate?: number; unitUsd?: number; reported?: number };
 type Row = { readonly awaiting?: Record<string, Pending>; readonly epoch: number; readonly settled: number; readonly open: Readonly<Record<string, { readonly usd: number; readonly hold?: true; readonly rate?: number }>> };
 
 /** A claim's ledger of the runner's paid steps for its run. */
@@ -193,7 +195,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
     const { [id]: _closed, ...open } = at.open;
     const receipt = usd === null && !options?.givenBack ? options?.awaitingCharge : undefined;
     const next: Row = { ...at, settled: at.settled + charge, open,
-      ...(receipt ? { awaiting: { ...at.awaiting, [receipt.key]: { ...step, ...(receipt.unitUsd === undefined ? {} : { unitUsd: receipt.unitUsd }) } } } : {}),
+      ...(receipt ? { awaiting: { ...at.awaiting, [receipt.key]: { ...step, step: digest(id), ...(receipt.unitUsd === undefined ? {} : { unitUsd: receipt.unitUsd }) } } } : {}),
     };
     row = next;
     // A settle that can't be written leaves the step open in the store at its hold: never less than it cost, unless it
@@ -214,21 +216,31 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
           let live = true;
           let started = false;
           let usd: number | undefined;
+          let writing: Promise<void> | undefined;
           try {
             const accepted = await chargeWithin(child.amend(key, async () => {
               if (!live || started) return;
               started = true;
-              usd = await price(held.unitUsd);
-              return live ? usd : undefined;
+              // Commit before delivery. If the acknowledgement is lost, the
+              // next claim can deliver this same amount without another delta.
+              if (held.reported !== undefined) return (usd = held.reported);
+              const amount = await price(held.unitUsd);
+              if (!live || amount === undefined || !Number.isFinite(amount) || amount < 0) return;
+              const awaiting = { ...at.awaiting, [key]: { ...held, reported: amount } };
+              const next = { ...at, awaiting, settled: at.settled - held.usd + micro(amount * (held.rate ?? 1)) };
+              writing = persist(next).then(() => { row = next; });
+              await writing;
+              if (live) return (usd = amount);
             }));
-            if (usd === undefined || !Number.isFinite(usd) || usd < 0 || usd !== accepted) return;
-            const { [key]: _done, ...awaiting } = at.awaiting!;
-            const next = { ...at, awaiting, settled: at.settled - held.usd + micro(usd * (held.rate ?? 1)) };
-            row = next;
-            await persist(next);
+            if (usd === undefined || accepted === undefined || !row?.awaiting) return;
+            if (usd !== accepted) log(`level=error event=charge_mismatch step=${held.step} receipt=${digest(key)} runner_usd=${usd} child_usd=${Number.isFinite(accepted) ? accepted : "unknown"}`);
+            const { [key]: _done, ...awaiting } = row.awaiting;
+            row = { ...row, awaiting };
+            await persist(row);
             return usd;
           } finally {
             live = false;
+            await writing;
           }
         }),
         async admit(request) {
