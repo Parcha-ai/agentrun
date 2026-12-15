@@ -143,6 +143,21 @@ test("a rise in get_pricing's rate raises the hold; a fall never lowers it under
   assert.match((await falQuote(OMNIHUMAN, input, { unit: "minutes", unitPrice: 8.4 }, { media })).unpriceable ?? "", /decided per second/);
 });
 
+test("a job held at the longest its OpenAPI takes, as its audio could not be read, is quoted as estimated; one held at its audio's own length is not", async () => {
+  const { falQuote } = await load();
+  const media = readers(9.4);
+  const price = { unit: "seconds", unitPrice: 0.05 };
+  // An mp4 is never timed: the job is held at 900 s, to the next whole second past it, × 1.2 past 15 s, at 1080P's $0.16.
+  const unread = await falQuote(H3_LIPSYNC, { image_url: IMAGE, audio_url: MP4, resolution: "1080P" }, price, { media, lengths: NO_RULES });
+  atLeast(unread, 901 * 0.16 * 1.2, "unread audio");
+  assert.ok(unread.words.startsWith("estimated:"), unread.words);
+  const offFal = await falQuote(H3_LIPSYNC, { image_url: IMAGE, audio_url: "https://media.example/voice.wav" }, price, { media, lengths: NO_RULES });
+  assert.ok("usd" in offFal && offFal.words.startsWith("estimated:"), JSON.stringify(offFal));
+  const read = await falQuote(H3_LIPSYNC, { image_url: IMAGE, audio_url: VOICE, resolution: "1080P" }, price, { media, lengths: NO_RULES });
+  atLeast(read, 10 * 0.16, "read audio");
+  assert.ok(!read.words.startsWith("estimated:"), read.words);
+});
+
 test("an audio off fal's media is not read on a server's own fal key: held at the longest, or refused where none is stated", async () => {
   const { falQuote } = await load();
   const read = [];
