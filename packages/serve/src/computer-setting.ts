@@ -189,6 +189,15 @@ export function computerIssues(value: unknown, field: string): InputIssue[] {
 }
 
 /**
+ * Whether this server keeps an agent's own computer of `kind` on a configuration: the configuration declares persistence,
+ * and the kind is not a sandbox. A sandbox's shell works in the run's folder, mounted for that run alone, and an agent's
+ * own computer outlives the run: a kept sandbox would have no folder of the run it serves, so none is kept until a sandbox
+ * can take each run's folder in turn. GET /computers' `persistent` (computers.ts) and the save's check read this one rule.
+ */
+export const keptHere = (kind: Exclude<ComputerKind, "none">, configuration: { readonly persistence?: unknown }): boolean =>
+  configuration.persistence !== undefined && kind !== "sandbox";
+
+/**
  * Why `persistent: true` is refused, at `field`: the configuration the setting selects keeps no computer for an agent.
  * Read from the computer package's registry, each configuration's declared persistence (kinds.test holds it equal to the
  * built provider's), so a save needs no vendor call. A provider the registry does not list (a --faux one, or one the
@@ -199,9 +208,8 @@ function persistenceIssues(kind: Exclude<ComputerKind, "none">, provider: string
   if (!entry) return [];
   const configuration = configurationOf(entry.capabilities.filter((one) => serves(one, kind)), image, entry.defaultImage?.[kind]);
   if (!configuration) return [];
-  // A sandbox's shell works in the run's folder, mounted for that run alone, and an agent's own computer outlives the run:
-  // a kept sandbox would have no folder of the run it serves. Refused until a sandbox can take each run's folder in turn.
-  if (configuration.persistence !== undefined && kind === "sandbox") {
+  // A sandbox whose provider keeps one is still not kept here (keptHere).
+  if (configuration.persistence !== undefined && !keptHere(kind, configuration)) {
     return [{
       field,
       reason: "not_allowed",
@@ -209,7 +217,7 @@ function persistenceIssues(kind: Exclude<ComputerKind, "none">, provider: string
       fix: `Remove ${field}: the run gets its own ${kind}, parked while it waits.`,
     }];
   }
-  if (configuration.persistence !== undefined) return [];
+  if (keptHere(kind, configuration)) return [];
   return [{
     field,
     reason: "not_allowed",
