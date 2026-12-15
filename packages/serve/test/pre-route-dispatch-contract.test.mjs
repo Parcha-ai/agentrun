@@ -163,9 +163,13 @@ test("MCP, connector control and the two fallback paths give distinct answers", 
 
 test("file content and both live families select their own method handler", async (t) => {
   const server = await serve(t, { runner: false });
-  for (const path of ["/v2/files/item/content", "/v2/runs/run/computer/live/", "/v2/runs/run/browser/live/view"]) {
+  for (const [path, marker] of [
+    ["/v2/files/item/content", /\/v2\/files\/item\/content/],
+    ["/v2/runs/run/computer/live/", /a run's live view/],
+    ["/v2/runs/run/browser/live/view", /a run's live view/],
+  ]) {
     const post = await request(server, path, "POST");
-    assert.equal(post.status, 405, path);
+    refusal(post, 405, "method_not_allowed", marker);
     assert.equal(post.headers.allow, "GET, HEAD", path);
   }
   for (const miss of ["/v2/files/item/content/", "/v2/runs/run/computer/live", "/v2/runs/run/browser/live"]) {
