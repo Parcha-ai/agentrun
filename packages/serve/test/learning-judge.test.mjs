@@ -513,7 +513,10 @@ for (const replaced of [false, true]) test("stopping an unclaimed result " + (re
     const other = { ...value, ask: { ...value.ask, event_id: "res_other" } };
     if (replaced) await settings.put(key, other);
     stop.abort();
-    assert.deepEqual(await Promise.race([job, new Promise(resolve => setImmediate(resolve))]), { verdict: "unjudged" }, "abort interrupts the held poll");
+    let answer;
+    job.then(value => { answer = value; });
+    await until(() => answer, 3000, "abort interrupts the held poll");
+    assert.deepEqual(answer, { verdict: "unjudged" });
     assert.deepEqual(await settings.get(key), replaced ? other : undefined);
   } finally {
     now = 30_001;
@@ -560,4 +563,74 @@ test("stopping a result beside the server closes the direct host request", async
   } finally {
     if (held && !held.destroyed) answerWith(200, { verdict: "allow" })(held);
   }
+});
+
+test("a result that cannot be read back after the take ends unjudged without a host send", async t => {
+  const { server, runner } = await stores(t);
+  const apart = await runner();
+  const { settings } = server;
+  const hook = await hookServer(t, answerWith(200, { verdict: "allow" }));
+  const relay = startLearningRelay({ settings: { ...settings, get: async () => { throw Error("read failed"); } },
+    hook: { url: hook.url, secret: mintSecret() }, pollMs: 5 });
+  await writeLearningJudge(settings, { judged: false, relay: true });
+  const stop = new AbortController();
+  const check = await connectorResultCheckOf(apart.settings, undefined, { pollMs: 5 });
+  let answer;
+  const job = check(RESULT, stop.signal).then(value => { answer = value; });
+  try {
+    await until(() => answer, 3000, "an unreadable take returns its slot");
+    assert.deepEqual(answer, { verdict: "unjudged" });
+    assert.equal(hook.got.length, 0);
+    assert.equal((await resultRows(settings)).length, 0);
+  } finally {
+    stop.abort();
+    await job;
+    await relay.close();
+  }
+});
+
+test("a take that wins the cancellation comparison is marked and a concurrent answer is discarded", async t => {
+  const { server } = await stores(t);
+  const { settings } = server;
+  const stop = new AbortController(), waiting = Promise.withResolvers();
+  await writeLearningJudge(settings, { judged: false, relay: true });
+  const transitions = [];
+  const check = await connectorResultCheckOf({ ...settings,
+    async removeIf(key, row) {
+      transitions.push(row.state);
+      if (row.state === "asked") await settings.replaceIf(key, row, { ...row, state: "taken" });
+      return settings.removeIf(key, row);
+    },
+    async replaceIf(key, row, next) {
+      transitions.push(next.state);
+      await settings.replaceIf(key, row, { ...row, state: "answered", verdict: { keep: true }, answeredAt: Date.now() });
+      return settings.replaceIf(key, row, next);
+    },
+  }, undefined, { sleep: () => { waiting.resolve(); return new Promise(() => {}); } });
+  const job = check(RESULT, stop.signal);
+  await waiting.promise;
+  stop.abort();
+  assert.deepEqual(await job, { verdict: "unjudged" });
+  assert.deepEqual(transitions, ["asked", "cancelled", "answered"]);
+  assert.equal((await resultRows(settings)).length, 0);
+});
+
+for (const state of ["taken", "answered"]) test("a result poll neither accepts nor removes a replacement " + state + " row", async t => {
+  const { server } = await stores(t);
+  const { settings } = server;
+  await writeLearningJudge(settings, { judged: false, relay: true });
+  let now = 0, replacement;
+  const check = await connectorResultCheckOf(settings, undefined, {
+    now: () => now,
+    async sleep() {
+      const [{ key, value }] = await resultRows(settings);
+      replacement = { ...value, state, ask: { ...value.ask, event_id: "res_other" }, verdict: { keep: true }, answeredAt: now };
+      await settings.put(key, replacement);
+      now = 30_000;
+    },
+  });
+  assert.deepEqual(await check(RESULT), { verdict: "unjudged" });
+  const rows = await resultRows(settings);
+  assert.equal(rows.length, 1);
+  assert.deepEqual(rows[0].value, replacement);
 });
