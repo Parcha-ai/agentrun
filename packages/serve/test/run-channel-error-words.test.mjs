@@ -1,0 +1,184 @@
+// An error that crosses the run channel says words, never code. An Error's message that is no text (a function, whose
+// String() is its source; a symbol; an object, whose toString is its own code) crosses as "(not text)", and a thrown value
+// that is not an Error as its words the same way: nothing of what the user wrote crosses to the other process in an
+// error, nor reaches a sender in the words of a refusal. A string message crosses as it is. On every path an error
+// takes (an answer holding one, a call's argument, a post's, a thrown one), each failure is that message's alone: the
+// next call on the channel answers. A function in an answer is a handle, never its source; an answer V8 cannot clone
+// (a detached buffer) is said in fixed words.
+import assert from "node:assert/strict";
+import { Duplex } from "node:stream";
+import { test } from "node:test";
+import { inspect } from "node:util";
+
+const { Channel } = await import("../dist/runner/run-channel.js");
+
+/** Two sockets, each delivering what the other writes, a chunk at a time. */
+function pair() {
+  const ends = [];
+  const make = (other) =>
+    new Duplex({
+      read() {},
+      write(chunk, _encoding, done) {
+        setImmediate(() => ends[other].push(chunk));
+        done();
+      },
+      final(done) {
+        setImmediate(() => ends[other].push(null));
+        done();
+      },
+    });
+  ends.push(make(1), make(0));
+  return ends;
+}
+
+/** A runner and a child channel; the runner's `svc` answers each method from `answers`, and `ping` with "pong". */
+function channels(answers) {
+  const [a, b] = pair();
+  const runner = new Channel(a);
+  const child = new Channel(b);
+  const heard = [];
+  runner.expose("svc", (method, args) => {
+    if (method === "ping") return "pong";
+    if (method === "hear") return void heard.push(args[0]);
+    return answers[method]();
+  });
+  return { runner, child, heard, close: () => (runner.close(), child.close()) };
+}
+
+const TOKEN = "TOKEN_abc";
+/** A function whose source holds the token, as a secret in a callback's body would. */
+const secret = function secret() { return "TOKEN_abc"; };
+/** An Error whose message is `message`, as a library may leave one (its own property, so its stack says only "e"). */
+const errorSaying = (message) => Object.defineProperty(new Error("e"), "message", { value: message, enumerable: false });
+/** The messages that are no text, each with what it must not say, and the plain string that is said as it is. */
+const KINDS = {
+  function: () => errorSaying(secret),
+  symbol: () => errorSaying(Symbol(TOKEN)),
+  object: () => errorSaying({ toString: () => TOKEN, [Symbol.toPrimitive]: () => TOKEN }),
+};
+const throwingGetter = () => Object.defineProperty(new Error("e"), "message", { get() { throw secret; } });
+
+/** Everything a side was handed, as text: names, messages, stacks and every field. */
+const seen = (value) => inspect(value, { depth: 6, showHidden: true });
+function saysNoCode(value, row) {
+  const text = seen(value);
+  for (const word of [TOKEN, "=>", "return "]) assert.equal(text.includes(word), false, `${row}: "${word}" crossed in ${text}`);
+}
+const rejection = (promise) => promise.then((v) => assert.fail(`answered ${seen(v)}`), (error) => error);
+
+for (const [kind, make] of Object.entries(KINDS)) {
+  test(`an error whose message is a ${kind} crosses as "(not text)" in an answer, a call's argument, a post's and a throw, and the channel goes on`, async () => {
+    const { child, heard, close } = channels({ answer: () => ({ failed: make() }), thrown: () => { throw make(); } });
+    try {
+      const answered = await child.call("svc", "answer", []);
+      assert.equal(answered.failed.message, "(not text)");
+      saysNoCode(answered, `${kind} in an answer`);
+      await child.call("svc", "hear", [make()]);
+      child.post("svc", "hear", [make()]);
+      assert.equal(await child.call("svc", "ping", []), "pong");
+      assert.deepEqual(heard.map((error) => [error.name, error.message]), [["Error", "(not text)"], ["Error", "(not text)"]]);
+      saysNoCode(heard, `${kind} as an argument`);
+      const thrown = await rejection(child.call("svc", "thrown", []));
+      assert.equal(thrown.message, "(not text)");
+      saysNoCode(thrown, `${kind} thrown`);
+      assert.equal(await child.call("svc", "ping", []), "pong");
+    } finally {
+      close();
+    }
+  });
+}
+
+test("a thrown value that is no Error crosses in its words: a function, a symbol and an object as \"(not text)\", a string and a number as they are", async () => {
+  const throws = { function: secret, symbol: Symbol(TOKEN), object: { toString: () => TOKEN }, string: "plain words", number: 42 };
+  const { child, close } = channels(Object.fromEntries(Object.entries(throws).map(([kind, value]) => [kind, () => { throw value; }])));
+  try {
+    const said = {};
+    for (const kind of Object.keys(throws)) said[kind] = (await rejection(child.call("svc", kind, []))).message;
+    assert.deepEqual(said, { function: "(not text)", symbol: "(not text)", object: "(not text)", string: "plain words", number: "42" });
+    saysNoCode(said, "thrown values");
+    assert.equal(await child.call("svc", "ping", []), "pong");
+  } finally {
+    close();
+  }
+});
+
+test("an error whose message getter throws fails that answer, call or post alone, in words with no code; the channel goes on", async () => {
+  const { child, heard, close } = channels({ answer: () => ({ failed: throwingGetter() }), thrown: () => { throw throwingGetter(); } });
+  try {
+    const answered = await rejection(child.call("svc", "answer", []));
+    assert.match(answered.message, /^an answer cannot cross to the other process: /);
+    saysNoCode(answered, "a getter in an answer");
+    // A call's and a post's sender learn it, in what their own getter threw: nothing of it crosses (heard stays empty).
+    await rejection(child.call("svc", "hear", [throwingGetter()]));
+    assert.throws(() => child.post("svc", "hear", [throwingGetter()]));
+    const thrown = await rejection(child.call("svc", "thrown", []));
+    saysNoCode(thrown, "a getter thrown");
+    assert.equal(await child.call("svc", "ping", []), "pong");
+    assert.deepEqual(heard, []);
+  } finally {
+    close();
+  }
+});
+
+test("an error's field that is an Error whose message is no text crosses as \"(not text)\", the error around it whole", async () => {
+  const { child, close } = channels({ thrown: () => { throw Object.assign(new Error("outer words"), { inner: errorSaying(secret) }); } });
+  try {
+    const thrown = await rejection(child.call("svc", "thrown", []));
+    assert.equal(thrown.message, "outer words");
+    assert.deepEqual([thrown.inner?.name, thrown.inner?.message], ["Error", "(not text)"]);
+    saysNoCode(thrown, "an Error field");
+    assert.equal(await child.call("svc", "ping", []), "pong");
+  } finally {
+    close();
+  }
+});
+
+test("an error whose message is a string crosses as it is, its name and stack with it", async () => {
+  const made = () => Object.assign(new RangeError("the input is too long"), { code: "E_LONG" });
+  const { child, heard, close } = channels({ answer: () => ({ failed: made() }), thrown: () => { throw made(); } });
+  try {
+    const answered = (await child.call("svc", "answer", [])).failed;
+    await child.call("svc", "hear", [made()]);
+    const thrown = await rejection(child.call("svc", "thrown", []));
+    for (const error of [answered, heard[0], thrown]) {
+      assert.deepEqual([error.name, error.message, error.code], ["RangeError", "the input is too long", "E_LONG"]);
+      assert.match(error.stack, /^RangeError: the input is too long\n/);
+    }
+  } finally {
+    close();
+  }
+});
+
+test("a function in an answer, a call's argument or a post's crosses as a handle, never its source", async () => {
+  const { child, heard, close } = channels({ answer: () => ({ cb: secret }) });
+  try {
+    const answered = await child.call("svc", "answer", []);
+    assert.equal(typeof answered.cb, "function");
+    assert.equal(String(answered.cb).includes(TOKEN), false, "the handle is not the function's source");
+    await child.call("svc", "hear", [{ cb: secret }]);
+    child.post("svc", "hear", [{ cb: secret }]);
+    assert.equal(await child.call("svc", "ping", []), "pong");
+    assert.equal(heard.length, 2);
+    for (const one of heard) assert.equal(typeof one.cb, "function");
+    // A handle's own words are the channel's stand-in, never the function's source.
+    for (const one of heard) assert.equal(String(one.cb).includes(TOKEN), false);
+  } finally {
+    close();
+  }
+});
+
+test("an answer V8 cannot clone (a detached buffer) fails that call in fixed words, naming nothing in it; the channel goes on", async () => {
+  const detached = () => {
+    const buffer = new ArrayBuffer(8);
+    structuredClone(buffer, { transfer: [buffer] });
+    return buffer;
+  };
+  const { child, close } = channels({ answer: () => ({ bytes: detached() }) });
+  try {
+    const failed = await rejection(child.call("svc", "answer", []));
+    assert.equal(failed.message, "an answer cannot cross to the other process: a value in it cannot be cloned");
+    assert.equal(await child.call("svc", "ping", []), "pong");
+  } finally {
+    close();
+  }
+});

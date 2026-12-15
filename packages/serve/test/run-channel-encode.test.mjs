@@ -106,7 +106,7 @@ const unreadable = (error) => {
   return error;
 };
 
-test("an error whose name and message cannot be read, and a thrown value whose words cannot be read, fail that call in plain words, the process untouched", async () => {
+test("an error whose name and message cannot be read fails that call in plain words, and a thrown value that is no text crosses as \"(not text)\" (its toString never read), the process untouched", async () => {
   const { runner, child, close } = channels();
   runner.expose("target", (method) => {
     if (method === "unreadable") throw unreadable(new Error("hidden"));
@@ -118,12 +118,11 @@ test("an error whose name and message cannot be read, and a thrown value whose w
     next: await child.call("target", "unreadable", []).then(() => "answered", (error) => error.name),
   }));
   assert.deepEqual(faults, []);
-  for (const error of [answer.unreadable, answer.wordless]) {
-    assert.ok(error instanceof Error, String(error));
-    assert.equal(error.name, "TypeError");
-    assert.match(error.message, /^an answer cannot cross to the other process: /);
-  }
-  assert.match(answer.wordless.message, /no words/);
+  assert.ok(answer.unreadable instanceof Error, String(answer.unreadable));
+  assert.equal(answer.unreadable.name, "TypeError");
+  assert.match(answer.unreadable.message, /^an answer cannot cross to the other process: /);
+  assert.ok(answer.wordless instanceof Error, String(answer.wordless));
+  assert.deepEqual([answer.wordless.name, answer.wordless.message], ["Error", "(not text)"]);
   assert.equal(answer.next, "TypeError");
   close();
 });
@@ -260,10 +259,10 @@ test("an answer whose getter throws an error whose words cannot be read, or a re
     revoked: await settled(child, "revoked"),
   }));
   assert.deepEqual(faults, []);
-  for (const { error } of [answer.unreadable, answer.revoked]) {
-    assert.ok(error instanceof Error, String(error));
-    assert.equal(error.message, "an answer cannot cross to the other process: it cannot be read");
-  }
+  for (const { error } of [answer.unreadable, answer.revoked]) assert.ok(error instanceof Error, String(error));
+  assert.equal(answer.unreadable.error.message, "an answer cannot cross to the other process: it cannot be read");
+  // A revoked Proxy is no text: said as such, never read.
+  assert.equal(answer.revoked.error.message, "an answer cannot cross to the other process: (not text)");
   close();
 });
 
@@ -299,7 +298,7 @@ test("a handed signal aborted with a reason that cannot be cloned aborts the oth
 const FRAME = 64 * 1024;
 
 // Bounded: before, such an answer was dropped and the call waited for ever.
-test("a thrown error past the frame (its message, a field) or one V8 cannot serialize (a message that is a function) fails that call in fixed words, nothing left waiting", { timeout: 10_000 }, async () => {
+test("a thrown error past the frame (its message, a field) fails that call in fixed words, and one whose message is a function crosses as \"(not text)\", nothing left waiting", { timeout: 10_000 }, async () => {
   const { runner, child, close } = channels({ maxFrame: FRAME });
   runner.expose("target", (method) => {
     // Its message crosses twice, as its message and in its stack: past the frame at well under it.
@@ -319,8 +318,7 @@ test("a thrown error past the frame (its message, a field) or one V8 cannot seri
     assert.equal(answer[key].error?.name, "FrameTooLarge", key);
     assert.match(answer[key].error.message, new RegExp(`^an error of \\d+ bytes is past the channel's ${FRAME}$`));
   }
-  assert.equal(answer.function.error?.name, "TypeError");
-  assert.equal(answer.function.error.message, "an error cannot cross to the other process: a value in it cannot be cloned");
+  assert.deepEqual([answer.function.error?.name, answer.function.error?.message], ["Error", "(not text)"]);
   assert.deepEqual(answer.next, { value: "fine" });
   assert.equal(child.waiting, 0);
   close();
@@ -332,7 +330,11 @@ test("a post past the frame, or one V8 cannot serialize, throws to its caller, s
   runner.expose("sink", (method, args) => void heard.push([method, ...args]));
   const { answer, faults } = await processFaults(async () => {
     assert.throws(() => child.post("sink", "stage", ["s".repeat(FRAME * 2)]), (error) => error.name === "FrameTooLarge" && /^a post of stage is \d+ bytes, past the channel's /.test(error.message));
-    assert.throws(() => child.post("sink", "stage", [Object.defineProperty(new Error("e"), "message", { value: () => 1 })]), (error) => error.name === "TypeError" && /^a value of stage cannot cross to the other process: /.test(error.message));
+    // A detached buffer is what V8 cannot serialize; an error whose message is a function crosses, its message no text.
+    const detached = new ArrayBuffer(8);
+    structuredClone(detached, { transfer: [detached] });
+    assert.throws(() => child.post("sink", "stage", [detached]), (error) => error.name === "TypeError" && /^a value of stage cannot cross to the other process: /.test(error.message));
+    child.post("sink", "stage", [Object.defineProperty(new Error("e"), "message", { value: () => 1 })]);
     const tried = child.tryPost("sink", "live", ["l".repeat(FRAME * 2)]);
     child.post("sink", "stage", ["small"]);
     await child.call("sink", "after", []);
@@ -340,7 +342,7 @@ test("a post past the frame, or one V8 cannot serialize, throws to its caller, s
   });
   assert.deepEqual(faults, []);
   assert.deepEqual(answer, { tried: false });
-  assert.deepEqual(heard, [["stage", "small"], ["after"]]);
+  assert.deepEqual(heard.map(([method, arg]) => [method, ...(arg === undefined ? [] : [arg instanceof Error ? `${arg.name}: ${arg.message}` : arg])]), [["stage", "Error: (not text)"], ["stage", "small"], ["after"]]);
   close();
 });
 

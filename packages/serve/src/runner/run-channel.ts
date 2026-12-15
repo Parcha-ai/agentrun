@@ -85,11 +85,23 @@ type Message =
 /** What `error` says, for words: its message, or itself as a string; never a throw (a getter or a toString may throw). */
 function wordsOf(error: unknown): string {
   try {
-    return error instanceof Error ? String(error.message) : String(error);
+    return isError(error) ? textOf(error.message) : textOf(error);
   } catch {
     return "it cannot be read";
   }
 }
+
+/** What a value says as an error's words: a string itself; a number, boolean or bigint as written; anything else NOT_TEXT.
+ *  Never a call of user code: String() of a function is its source, and an object's toString is its own code, so neither
+ *  is read (nor is a symbol's description), and none of them crosses to the other process in an error. */
+function textOf(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (typeof value === "number" || typeof value === "boolean" || typeof value === "bigint") return String(value);
+  return NOT_TEXT;
+}
+
+/** The words of an error whose message is no text (textOf). */
+const NOT_TEXT = "(not text)";
 
 /** Whether `value` is an Error; never a throw (a revoked Proxy, or one whose getPrototypeOf trap throws, is none). */
 function isError(value: unknown): value is Error {
@@ -342,8 +354,9 @@ export class Channel {
     } catch (error) {
       const words = wordsOf(error);
       if (message.t === "call") return this.#refuse(message.id, new TypeError(`a value of ${calledName(message)} cannot cross to the other process: ${words}`));
-      if (message.t === "ok") return this.#instead(message.id, new TypeError(`an answer cannot cross to the other process: ${words}`), false);
-      // Not its words: a clone's error may quote what failed (a message that is a function, its source), past the frame.
+      // Not its words, for an answer or an error: a clone's error may quote what failed, and an answer's crosses (as an error
+      // instead). A call's and a post's stay with their sender.
+      if (message.t === "ok") return this.#instead(message.id, new TypeError("an answer cannot cross to the other process: a value in it cannot be cloned"), false);
       if (message.t === "err") {
         const why = new TypeError("an error cannot cross to the other process: a value in it cannot be cloned");
         return last ? why : this.#instead(message.id, why, true);
@@ -491,8 +504,8 @@ export class Channel {
     let message: Message;
     let handed: readonly number[] = [];
     try {
-      // A thrown value that is not an Error is said as one: its words read here, inside the try (a toString may throw).
-      ({ message, handed } = this.#encoded((): Message => ("e" in outcome ? { t: "err", id, e: this.#encode(outcome.e instanceof Error ? outcome.e : new Error(String(outcome.e))) } : { t: "ok", id, v: this.#encode(outcome.v) })));
+      // A thrown value that is not an Error is said as one, in its words (wordsOf: never a function's source).
+      ({ message, handed } = this.#encoded((): Message => ("e" in outcome ? { t: "err", id, e: this.#encode(outcome.e instanceof Error ? outcome.e : new Error(wordsOf(outcome.e))) } : { t: "ok", id, v: this.#encode(outcome.v) })));
     } catch (error) {
       // An error read as its data alone (#encodeData, which cannot throw); one whose name or message cannot be read either,
       // and an answer, fail the call in the words of one that cannot cross. isError, as the try's instanceof may have thrown
@@ -547,7 +560,13 @@ export class Channel {
       if (value instanceof Error) {
         const fields: Record<string, unknown> = {};
         for (const key of Object.keys(value)) if (key !== "cause") fields[key] = this.#encodeData((value as unknown as Record<string, unknown>)[key]);
-        return { [TAG]: "error", name: value.name, message: value.message, ...(value.stack ? { stack: value.stack } : {}), fields } satisfies Tagged;
+        // Its name, message and stack as text alone (textOf): never a function's source, which a clone would quote. Its
+        // stack only beside a name and message that are text: V8 writes a stack's first line, `<name>: <message>`, when
+        // it is first read, so one read beside a function message would hold its source (and a symbol's throws).
+        const name: unknown = value.name;
+        const words: unknown = value.message;
+        const stack: unknown = typeof name === "string" && typeof words === "string" ? value.stack : undefined;
+        return { [TAG]: "error", name: typeof name === "string" ? name : "Error", message: textOf(words), ...(typeof stack === "string" && stack ? { stack } : {}), fields } satisfies Tagged;
       }
       if (value instanceof AbortSignal) {
         const h = this.#next++;
@@ -590,7 +609,7 @@ export class Channel {
     // Never a throw: an error whose name or message cannot be read (a getter that throws), and a value that cannot be
     // cloned, are no data.
     try {
-      if (value instanceof Error) return { [TAG]: "error", name: value.name, message: value.message, fields: {} } satisfies Tagged;
+      if (value instanceof Error) return { [TAG]: "error", name: typeof value.name === "string" ? value.name : "Error", message: textOf(value.message), fields: {} } satisfies Tagged;
       return deserialize(serialize(value));
     } catch {
       return undefined;
