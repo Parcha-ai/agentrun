@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { logRecordOf } from "../dist/otel/logs.js";
 import { guardResult } from "../dist/result-guard.js";
 
 const ask = { surface: "mcp", server: "example", tool: "mcp:example/list", runId: "run-a", agentId: "agent-a", labels: { team: "blue" }, arguments: { query: "ARG-A" }, text: "RESULT-A" };
@@ -26,10 +27,15 @@ test("gate starts both checks together and records only result moderation metada
   assert.equal(got.text, "LINE-A");
   assert.equal(logs.length, 1);
   assert.doesNotMatch(logs[0], /RESULT-A|ARG-A|LINE-A/);
-  const { latency_ms, ...row } = JSON.parse(logs[0]);
-  assert.ok(latency_ms >= 0);
-  assert.deepEqual(row, { event: "result_guard", mode: "gate", surface: "mcp", server: "example", tool: ask.tool,
-    chars: 8, sent_chars: 8, injection: 0.1, harm: "refuse", reason_class: "sample", action: "withhold" });
+  const { eventName, attributes } = logRecordOf(logs[0], "info");
+  assert.equal(eventName, "result_guard");
+  const { "agentrun.latency_ms": latency, ...fields } = attributes;
+  assert.ok(typeof latency === "number" && latency >= 0);
+  assert.deepEqual(fields, {
+    "agentrun.mode": "gate", "agentrun.surface": "mcp", "agentrun.server": "example", "agentrun.tool": ask.tool,
+    "agentrun.chars": "8", "agentrun.sent_chars": "8", "agentrun.injection": "0.1",
+    "agentrun.harm": "refuse", "agentrun.reason_class": "sample", "agentrun.action": "withhold",
+  });
 });
 
 test("a later window at the page threshold withholds the whole result", async () => {
@@ -87,7 +93,7 @@ for (const verdict of ["refuse", "timeout"]) test(`shadow returns before the ${v
   if (verdict === "timeout") waiting.reject(new Error("RESULT-A"));
   else waiting.resolve({ verdict, text: "LINE-A" });
   const line = await recorded.promise;
-  assert.equal(JSON.parse(line).action, "would_withhold");
+  assert.equal(logRecordOf(line, "info").attributes["agentrun.action"], "would_withhold");
   assert.doesNotMatch(line, /RESULT-A|LINE-A/);
 });
 
@@ -147,7 +153,7 @@ test("a missing MCP page judge only records would_withhold in shadow", async () 
   const logged = Promise.withResolvers();
   const result = await guardResult(ask, { mode: "shadow", check: allow, log: logged.resolve });
   assert.equal(result.text, ask.text);
-  assert.equal(JSON.parse(await logged.promise).action, "would_withhold");
+  assert.equal(logRecordOf(await logged.promise, "info").attributes["agentrun.action"], "would_withhold");
 });
 
 test("a stop bounds both pending checks and an unavailable host cannot pass on a good page score", async () => {
@@ -165,4 +171,28 @@ test("a stop bounds both pending checks and an unavailable host cannot pass on a
     assert.equal(answer.action, "withhold");
     assert.equal(answer.retryable, true);
   }
+});
+
+test("a retryable refusal without host text tells the model to retry", async () => {
+  const result = await guardResult(ask, { mode: "gate", check: async () => ({ verdict: "refuse", retryable: true }) });
+  assert.equal(result.action, "withhold");
+  assert.equal(result.retryable, true);
+  assert.match(result.text, /Retry the read/);
+});
+
+test("a full shadow pool skips both checks and logs only busy for that result", async () => {
+  const waiting = Promise.withResolvers(), lines = [];
+  let calls = 0;
+  const deps = { mode: "shadow", check: () => { calls++; return waiting.promise; },
+    decider: { guard: async () => { calls++; return { wall: null, injection: 0 }; } }, log: line => lines.push(line) };
+  try {
+    for (let i = 0; i < 9; i++) assert.equal((await guardResult(ask, deps)).text, ask.text);
+    assert.equal(calls, 16);
+    assert.equal(lines.length, 1);
+    assert.equal(logRecordOf(lines[0], "info").attributes["agentrun.skipped"], "busy");
+  } finally {
+    waiting.resolve({ verdict: "allow" });
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  assert.equal(lines.length, 9);
 });

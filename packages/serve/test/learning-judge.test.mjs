@@ -346,3 +346,35 @@ test("result moderation through the relay preserves refusal words, class and ret
   assert.deepEqual(sent, { ...RESULT, event_id: headers["webhook-id"] });
   assert.equal(await asksIn(server), 0);
 });
+
+test("eight slow result checks leave the tool check relay free and the next shadow result skips a full pool", { timeout: 25_000 }, async t => {
+  const { server, runner, dir } = await stores(t);
+  const { connectorResultCheckOf } = await import("../dist/learning-judge.js");
+  const { guardResult } = await import("../dist/result-guard.js");
+  const { logRecordOf } = await import("../dist/otel/logs.js");
+  const apart = await runner();
+  const pending = [], full = Promise.withResolvers();
+  const hook = await hookServer(t, (res, sent) => {
+    if (sent.kind === "tool_check") return answerWith(200, { verdict: "allow" })(res);
+    pending.push(res);
+    if (pending.length === 8) full.resolve();
+  });
+  await writeLearningJudge(server.settings, { judged: false, relay: true });
+  const relay = startLearningRelay({ settings: server.settings, hook: { url: hook.url, secret: mintSecret() }, pollMs: 10 });
+  const check = await connectorResultCheckOf(apart.settings, undefined, { pollMs: 10 });
+  const jobs = Array.from({ length: 8 }, () => check(RESULT));
+  try {
+    await full.promise;
+    assert.deepEqual(await toolCheckOf(apart.settings, dir, { pollMs: 10 })(CHECK), { keep: true });
+    const log = Promise.withResolvers();
+    const shown = await guardResult({ surface: "web", tool: "read", text: "PAGE-A", agentId: "agent-1", runId: "run-1" },
+      { mode: "shadow", check, log: log.resolve });
+    assert.equal(shown.text, "PAGE-A");
+    assert.equal(logRecordOf(await log.promise, "info").attributes["agentrun.skipped"], "busy");
+    assert.equal(pending.length, 8);
+  } finally {
+    for (const res of pending) answerWith(200, { verdict: "allow" })(res);
+    await Promise.all(jobs);
+    await relay.close();
+  }
+});
