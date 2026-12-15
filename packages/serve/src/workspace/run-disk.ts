@@ -143,10 +143,12 @@ export async function runDiskOf(options: RunDiskOptions): Promise<RunDisk> {
   const name = diskNameOf(await serverIdOf(options.store), options.agentId);
   let id: string;
   try {
-    id = (await ensureDisk(control, name, signal ? { signal } : {})).id;
+    const ensured = await ensureDisk(control, name, signal ? { signal } : {});
+    id = ensured.id;
     // Stored before the wait, as pending, so a disk that never becomes available is still the agent's (DELETE
     // /v2/agents/{id}/archil finds it, and the plan's slot it takes is never lost) and a claim that finds it waits.
-    await storePendingDisk(options.store, { diskId: id, region, scope: { kind: "agent", id: options.agentId } }, options.defaultRegion);
+    await storePendingDisk(options.store, { diskId: id, region, scope: { kind: "agent", id: options.agentId } },
+      options.defaultRegion, ensured.discardNew);
     await ready(id, true);
   } catch (error) {
     if (error instanceof ArchilDiskLimit) throw new ArchilClaimRefused(`This agent's Archil disk can't be made: ${diskLimitWords(error.limit)}.`, { cause: error });

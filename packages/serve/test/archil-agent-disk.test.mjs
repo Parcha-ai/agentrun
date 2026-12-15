@@ -472,6 +472,26 @@ const creatingFor = (state) => ({ method, path }) => {
   return { status: 200, body: { success: true, data: { id: path.split("/").pop(), name: "n", region: REGION, status: "creating" } } };
 };
 
+test("first claims in two regions delete only the newly made losing agent disk, even with identical ids", async (t) => {
+  const { store, control } = await setup(t, { disks: [] });
+  const region = "aws-us-west-2";
+  const winner = archilControlFetch({ region, strict: true });
+  let kept;
+  const fetch = async (url, init) => {
+    const response = await control.fetch(url, init);
+    if (init.method === "POST" && new URL(url).pathname === "/api/disks") {
+      kept = await runDiskOf({ store, agentId: "agent-a", runId: "run-west", defaultRegion: REGION,
+        control: { region, key: () => "fake-west", fetch: winner.fetch } });
+      assert.ok(control.disks.has(kept.diskId), "both regions issued the same id");
+    }
+    return response;
+  };
+  await assert.rejects(claimOf({ store, control: { ...control, fetch } }, { agentId: "agent-a" }), /another disk/);
+  assert.deepEqual(await agentDiskOf(store, "agent-a"), { ...agentA(kept.diskId), region });
+  assert.ok(winner.disks.has(kept.diskId));
+  assert.equal(control.disks.size, 0, "the losing disk is removed before the claim returns");
+});
+
 test("a first claim accepts the same pending disk from an older runner and records its scope before waiting", async (t) => {
   const { store, control } = await setup(t);
   const key = "archil.agent.agent-a";
@@ -489,6 +509,28 @@ test("a first claim accepts the same pending disk from an older runner and recor
   assert.deepEqual(waiting, { ...agentA(disk), pending: true });
   assert.deepEqual(await store.settings.get(key), agentA(disk));
   assert.equal(posts(control, "/api/disks").length, 1);
+});
+
+test("a disk already published by an older runner is never discarded on a later metadata conflict", async (t) => {
+  const { store, control } = await setup(t, { disks: [] });
+  const key = "archil.agent.agent-a";
+  let published;
+  const fetch = async (url, init) => {
+    const response = await control.fetch(url, init);
+    if (init.method === "POST") {
+      published = (await response.clone().json()).data.diskId;
+      await store.settings.put(key, { diskId: published, pending: true });
+    }
+    return response;
+  };
+  const replacement = { ...agentA(CUSTOMER), region: "aws-us-west-2" };
+  const settings = { ...store.settings, replaceIf: async (name, ...args) => {
+    if (name === key) await store.settings.put(key, replacement);
+    return store.settings.replaceIf(name, ...args);
+  } };
+  await assert.rejects(diskFor({ store: { ...store, settings }, control: { ...control, fetch } }, { agentId: "agent-a" }), /another disk/);
+  assert.deepEqual(await store.settings.get(key), replacement);
+  assert.ok(control.disks.has(published), "the first writer could already have used this disk");
 });
 
 test("a disk just made is stored on the agent as pending before the wait for it, so a wait that fails leaves it findable; a claim that finds it waits, then clears the mark", async (t) => {

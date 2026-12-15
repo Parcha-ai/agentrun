@@ -105,6 +105,61 @@ test("a concurrent first ensure in another region cannot replace the first works
     control: { region: REGION, key: () => API, fetch }, disk: () => new FakeArchilDisk(),
   }), /another disk/);
   assert.deepEqual(await workspaceDiskOf(store, "team-a"), first);
+  assert.equal(control.disks.size, 0, "the losing account gets its disk slot back");
+});
+
+test("a workspace ensure that loses placement leaves a disk it found by name alone", async (t) => {
+  const { store, control } = await setup(t);
+  const id = "dsk-1234567890abcdef";
+  const name = workspaceDiskNameOf(await serverIdOf(store), "team-a");
+  control.disks.set(id, { id, name, region: REGION, status: "available" });
+  const winner = { diskId: "dsk-abcdef1234567890", region: "aws-us-west-2", scope: { kind: "workspace", id: "team-a" } };
+  const fetch = async (url, init) => {
+    const response = await control.fetch(url, init);
+    if (init.method === "POST") await store.settings.put(workspaceDiskKey("team-a"), winner);
+    return response;
+  };
+  await assert.rejects(ensureWorkspaceDisk({ store, workspace: "team-a", agents: [], defaultRegion: REGION,
+    control: { region: REGION, key: () => API, fetch }, disk: () => new FakeArchilDisk(),
+  }), /another disk/);
+  assert.deepEqual(await workspaceDiskOf(store, "team-a"), winner);
+  assert.ok(control.disks.has(id));
+  assert.ok(!control.requests.some(r => r.method === "DELETE"));
+});
+
+test("when Archil refuses to remove a losing disk the store keeps its account and scope for cleanup", async (t) => {
+  const { store, control } = await setup(t, { answer: ({ method, path }) =>
+    method === "DELETE" && /^\/api\/disks\/dsk-[a-f0-9]+$/.test(path) ? { status: 503, body: { error: "try later" } } : undefined });
+  const scope = { kind: "workspace", id: "team-a" };
+  const winner = { diskId: "dsk-1234567890abcdef", region: "aws-us-west-2", scope };
+  const fetch = async (url, init) => {
+    const response = await control.fetch(url, init);
+    if (init.method === "POST") await store.settings.put(workspaceDiskKey(scope.id), winner);
+    return response;
+  };
+  await assert.rejects(ensureWorkspaceDisk({ store, workspace: scope.id, agents: [], defaultRegion: REGION,
+    control: { region: REGION, key: () => API, fetch }, disk: () => new FakeArchilDisk(),
+  }), /try later/);
+  assert.deepEqual(await workspaceDiskOf(store, scope.id), winner);
+  const [diskId] = control.disks.keys();
+  assert.ok(diskId);
+  assert.deepEqual(await store.settings.get(`archil.unused-disk.${REGION}.${diskId}`), { diskId, region: REGION, scope });
+});
+
+test("losing the reply to the workspace disk write leaves the published disk available for retry", async (t) => {
+  const { store, control, routes } = await setup(t);
+  const key = workspaceDiskKey("team-a");
+  const settings = { ...store.settings, putIfAbsent: async (name, value) => {
+    const result = await store.settings.putIfAbsent(name, value);
+    if (name === key) throw new Error("lost the reply");
+    return result;
+  } };
+  await assert.rejects(ensureWorkspaceDisk({ store: { settings }, workspace: "team-a", agents: [], defaultRegion: REGION,
+    control: { region: REGION, key: () => API, fetch: control.fetch }, disk: () => new FakeArchilDisk(),
+  }), /lost the reply/);
+  const { diskId } = await store.settings.get(key);
+  assert.ok(control.disks.has(diskId));
+  assert.equal((await routes.ensureWorkspaceDisk("team-a", [])).workspace_disk.disk_id, diskId);
 });
 
 test("a concurrent legacy workspace row belongs to the default region even if the placed disk has the same id", async (t) => {
@@ -124,6 +179,7 @@ test("a concurrent legacy workspace row belongs to the default region even if th
     env: { AGENTRUN_ARCHIL_REGION: "gcp-us-central1", AGENTRUN_ARCHIL_PLACEMENT: "workspace=aws-us-east-1", ARCHIL_API_KEY_AWS_US_EAST_1: API } });
   await assert.rejects(routes.ensureWorkspaceDisk(null, []), /another disk/);
   assert.deepEqual(await store.settings.get(key), first);
+  assert.equal(control.disks.size, 0, "the same id in the losing region is a different disk");
 });
 
 test("a workspace's disk is none until it is asked for, then made once, named for the server and the workspace, and laid out", async (t) => {
