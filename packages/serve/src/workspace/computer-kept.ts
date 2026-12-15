@@ -415,11 +415,14 @@ export async function restoreKept(settings: Pick<KeptSettings, "get" | "putIfAbs
  *  it since (the row gone) or a park that wrote another has it. A row already ending (a process that died mid-way, a
  *  delete that failed, a claim that gave it back, a park that kept nothing else or a stop: restoreKept, keepKept,
  *  endingKept) is deleted again. A delete that fails leaves the row ending, for the janitor's next pass, and throws its
- *  words. True when this call ended it. */
-export async function endKept(settings: Pick<KeptSettings, "get" | "replaceIf">, runId: string, kept: Kept, end: () => Promise<void>): Promise<boolean> {
+ *  words. A reclaim changing regions can retire the box before expiry only under its live claim,
+ *  while no other claim is taking or ending it. True when this call ended it. */
+export async function endKept(settings: Pick<KeptSettings, "get" | "replaceIf">, runId: string, kept: Kept, end: () => Promise<void>, claim?: Claim): Promise<boolean> {
   const key = keptKeyOf(runId);
   const ending = rowOf(kept, "ending");
-  if (!kept.ending && !(await settings.replaceIf(key, rowOf(kept), ending))) {
+  if (claim && (kept.ending || kept.ended || kept.taking !== undefined)) return false;
+  if (!kept.ending && !(await settings.replaceIf(key, rowOf(kept), ending, claim))) {
+    if (claim) return false;
     const was = await settings.get(key);
     const now = keptOf(was);
     if (JSON.stringify(was) !== JSON.stringify(ending) && !(now?.taking !== undefined && sameKeep(now, kept) && (await settings.replaceIf(key, was, ending)))) return false;

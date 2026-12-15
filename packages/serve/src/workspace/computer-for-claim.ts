@@ -71,7 +71,7 @@ import { archilBoxRegion } from "../archil-settings.js";
 import { withArchilKey } from "./archil-key.js";
 import { cleanupProviderOptions, type JanitorDeps, keptMountRevoke } from "./computer-janitor.js";
 import { getSealedKey } from "../server-keys.js";
-import type { Claim, Store } from "../store/index.js";
+import { type Claim, Fenced, type Store } from "../store/store.js";
 import { type AgentComputerHold, agentComputerOf, type AgentComputerSize, agentComputerSize, holdAgentComputer, liveHolderOf, prepareAgentComputerForget, reconcileAgentComputer, serverIdOf } from "./agent-computer.js";
 import { claimCutClient, tripwireHeld, TripwireRefused, type TripwireWatch, tripwireWatch } from "../computer-calls.js";
 import type { AttachableComputer, AttachCaller, MountCheck, ReadBackOptions } from "./attach.js";
@@ -1562,6 +1562,7 @@ export async function computerForClaim(
   // The run's disk as this claim writes the folder on it: each write refused once a later claim has taken the run (Q1).
   const runs = store.runs;
   const holds = runs ? claimHolds((runId) => runs.get(runId), launch) : undefined;
+  const fence = (launch.claim ?? { runId: launch.runId, epoch: launch.epoch }) as Claim;
   const diskOf = (): FolderStore | undefined => {
     const disk = deps.workspace.syncStore?.();
     return disk && holds ? fencedStore(disk, holds) : disk;
@@ -2052,7 +2053,6 @@ export async function computerForClaim(
         }
         // Its time over (on the store's clock, which stamped it): a new one, said lapsed. Marked under this claim's fence,
         // so a claim that lost the run takes nothing.
-        const fence = (launch.claim ?? { runId: launch.runId, epoch: launch.epoch }) as Claim;
         if ((await storeClock()) >= record.until) {
           keptResult = expiryResult(true);
           return undefined;
@@ -2253,8 +2253,9 @@ export async function computerForClaim(
       }
     };
     try {
-      await endKept(settings, launch.runId, record, () => bounded(KEPT_DELETE_MS, remove(), deps.signal));
+      await endKept(settings, launch.runId, record, () => bounded(KEPT_DELETE_MS, remove(), deps.signal), oldRegion === undefined ? undefined : fence);
     } catch (error) {
+      if (error instanceof Fenced) throw error;
       const why = redactedProviderText(error instanceof Error ? error : String(error), [...secrets]);
       (deps.log ?? stderrLog)(`the ${record.kind} kept for run ${launch.runId} was left for the janitor's next pass: ${why}`);
     }
@@ -2432,7 +2433,6 @@ export async function computerForClaim(
         const at = await storeClock();
         const stamped = now();
         const ref = keeps.computer.ref;
-        const fence = (launch.claim ?? { runId: launch.runId, epoch: launch.epoch }) as Claim;
         const disk = resolved.folder === "archil" ? keeps.disk ?? deps.mountDisk?.() : undefined;
         const region = regionOf(keeps.entry, resolved.folder);
         const row = await keepKept(settings, launch.runId, { provider: keeps.entry, kind: keeps.kind, id: ref.id, name: ref.name, epoch: keeps.epoch, until: at + KEEP_MS, ...(resolved.folder ? { folder: resolved.folder } : {}), ...(disk ? { disk } : {}), ...(region ? { region } : {}), ...(keeps.pinned && launch.holder ? { runner: launch.holder.runner, incarnation: launch.holder.incarnation } : {}), started: launch.startedAt }, { ...(store.runners ? { runners: store.runners } : {}), ...(launch.holder ? { self: launch.holder } : {}) }, fence);

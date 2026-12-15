@@ -549,6 +549,23 @@ async function parkedRegionalBox(t) {
   return { one, store, sealKey, env, control, defaults, region, key, made, providers };
 }
 
+test("a claim that loses the run before changing regions leaves the parked box and its mount for the new claim", async t => {
+  const { withArchilRegion } = await import("../dist/archil-settings.js");
+  const { one, store, env, control, providers } = await parkedRegionalBox(t);
+  const parked = await readKept(store.settings, "run-1");
+  const next = vendor(scratch(), ["exec", "files", "processes"]);
+  const resuming = one.claim(5, { noFolder: true, startNow: true,
+    settings: withArchilRegion({}, { region: "aws-us-west-2" }), keyOf: async () => "fake-west",
+    archilCleanup: () => ({ env, mountControl: { fetch: control.fetch } }),
+    providers: { archil: options => options.region === "aws-us-west-2" ? next.provider : providers.archil(options) } });
+  store.runs.take("run-1", 6);
+  await assert.rejects(resuming, Fenced);
+  assert.deepEqual(deletes(one.account), []);
+  assert.deepEqual(await readKept(store.settings, "run-1"), parked);
+  assert.ok(control.users.size > 0);
+  assert.equal(next.computers.size, 0);
+});
+
 test("a new disk region on reclaim ends the parked box and removes its mount in the old region", async t => {
   const { withArchilRegion } = await import("../dist/archil-settings.js");
   const { workspaceDiskKey } = await import("../dist/workspace/workspace-disk.js");

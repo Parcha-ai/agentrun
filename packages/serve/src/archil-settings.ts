@@ -296,7 +296,7 @@ export async function storeAgentDisk(store: { settings: Pick<Settings, "put"> },
   });
 }
 
-/** The settings key of the agent disk run `runId` first resolved to (its launch record is written once, before any disk). */
+/** A disk selected at claim time, after the run's immutable launch was written. */
 export const runDiskKey = (runId: string): string => `${ARCHIL_SETTINGS_KEY}.run.${runId}`;
 
 export const UNUSED_DISK_PREFIX = `${ARCHIL_SETTINGS_KEY}.unused-disk.`;
