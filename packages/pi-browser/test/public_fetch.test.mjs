@@ -638,12 +638,16 @@ test("a page cut by its own cap leaves the rest unread and its strict decoder cl
 });
 
 test("a page that reached its cap before its connection was reset answers cut: each coding", async (t) => {
-  // Far more than the cap on the wire, then a reset: the cap's cut comes first, and is the answer. A zstd frame gives up
-  // its bytes once it is whole, so zstd goes in small frames: its first bytes come out early, as the others' do.
+  // Far more than the cap on the wire, the connection held open until the reader has cut the page and let it go, then
+  // reset: the reset always comes after the cut, which stays the answer.
   const page = `<html><body>${randomBytes(192 * 1024).toString("base64")}</body></html>`;
-  const zstdFrames = (text) => Buffer.concat(Array.from({ length: Math.ceil(text.length / 16384) }, (_, i) => zstdCompressSync(text.slice(i * 16384, (i + 1) * 16384))));
-  for (const [what, coding, encode] of [["gzip", "gzip", gzipSync], ["br", "br", brotliCompressSync], ["deflate", "deflate", deflateSync], ["zstd", "zstd", zstdFrames]]) {
-    const answer = await publicFetch(PUBLIC_PAGE, { ...(await rawServed(t, { "content-encoding": coding, ...CLOSE_DELIMITED }, encode(page), reset)), cut: true, maxBytes: 1000 });
+  const resetAfterTheCut = (socket) => {
+    if (socket.destroyed) return;
+    if (socket.readableEnded) socket.resetAndDestroy();
+    else socket.once("end", () => socket.resetAndDestroy());
+  };
+  for (const [what, coding, encode] of [["gzip", "gzip", gzipSync], ["br", "br", brotliCompressSync], ["deflate", "deflate", deflateSync], ["zstd", "zstd", zstdCompressSync]]) {
+    const answer = await publicFetch(PUBLIC_PAGE, { ...(await rawServed(t, { "content-encoding": coding, ...CLOSE_DELIMITED }, encode(page), resetAfterTheCut)), cut: true, maxBytes: 1000 });
     assert.equal(answer.cut, true, what);
     assert.equal(answer.body, page.slice(0, 1000), what);
   }
