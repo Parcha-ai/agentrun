@@ -196,3 +196,16 @@ test("a full shadow pool skips both checks and logs only busy for that result", 
   }
   assert.equal(lines.length, 9);
 });
+
+test("a busy relay releases a pending shadow page check and gate withholds retryably", async () => {
+  const check = async () => ({ verdict: "unjudged", skipped: "busy" });
+  const lines = [];
+  const decider = { guard: () => new Promise(() => {}) };
+  assert.equal((await guardResult(ask, { mode: "shadow", check, decider, log: line => lines.push(line) })).text, ask.text);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(lines.length, 1);
+  assert.equal(logRecordOf(lines[0], "info").attributes["agentrun.skipped"], "busy");
+  const result = await guardResult(ask, { mode: "gate", check, decider: score(0) });
+  assert.equal(result.action, "withhold");
+  assert.equal(result.retryable, true);
+});

@@ -29,6 +29,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import type { McpCallResult, McpTool } from "@parcha/agentrun-kernel";
+import { checkedArguments } from "./tool-quotas.js";
 import { guardResult, type ResultGuardAsk, type ResultGuardDeps } from "./result-guard.js";
 import { TOOL_UNMETERED } from "./timeline/index.js";
 import { until } from "./until.js";
@@ -677,7 +678,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       if (!moderation || moderation.mode === "off") return;
       const candidate = extra ? text + "\n" + extra : text;
       const checked = await guardResult({
-        surface: "mcp", server, tool: mcpToolName(server, tool.name), arguments: original, text: candidate,
+        surface: "mcp", server, tool: mcpToolName(server, tool.name), arguments: checkedArguments(original, tool.inputSchema), text: candidate,
         runId: moderation.runId, agentId: moderation.agentId, labels: moderation.labels,
       }, { ...moderation, signal });
       if (checked.action === "withhold") return said(checked.text, true);

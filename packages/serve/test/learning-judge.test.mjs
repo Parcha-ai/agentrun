@@ -344,7 +344,7 @@ test("result moderation through the relay preserves refusal words, class and ret
   assert.equal(hook.got.length, 1);
   const [{ sent, headers }] = hook.got;
   assert.deepEqual(sent, { ...RESULT, event_id: headers["webhook-id"] });
-  assert.equal(await asksIn(server), 0);
+  assert.equal((await server.settings.all({ prefix: "result_ask:" })).length, 0);
 });
 
 test("eight slow result checks leave the tool check relay free and the next shadow result skips a full pool", { timeout: 25_000 }, async t => {

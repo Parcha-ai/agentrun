@@ -1,9 +1,11 @@
 // Result moderation runs on the text a tool would deliver, with the run identity supplied by its host.
+import { RESULT_CHECK_MS, RESULT_SLOTS } from "./learning-judge.js";
+import { logLine } from "./print.js";
 import { until } from "./until.js";
 import type { WebDecider } from "@parcha/agentrun-web";
 import { guardParts, guardPolicy, guardWindows, withheldLine } from "@parcha/agentrun-web/server";
 
-export const RESULT_CHECK_MS = 30_000;
+export { RESULT_CHECK_MS };
 export const RESULT_CHARS = 64_000;
 export type ResultGuardMode = "off" | "shadow" | "gate";
 export type ResultGuardAsk = {
@@ -15,6 +17,7 @@ export type ConnectorResultQuestion = {
   tool: string; arguments: unknown; result_text: string; result_chars: number;
 };
 export type ConnectorResultAnswer = {
+  skipped?: "busy";
   verdict: "allow" | "refuse" | "unjudged"; reason_class?: string; text?: string; retryable?: boolean;
 };
 export type ResultGuardDeps = {
@@ -46,7 +49,7 @@ async function harmOf(ask: ResultGuardAsk, text: string, check: NonNullable<Resu
   if (signal.aborted) return missing;
   try {
     const answer = await until(check(questionOf(ask, text)), signal);
-    return answer?.verdict === "allow" || answer?.verdict === "refuse" ? answer : missing;
+    return answer?.verdict === "allow" || answer?.verdict === "refuse" || answer?.skipped === "busy" ? answer : missing;
   } catch {
     return missing;
   }
@@ -55,11 +58,16 @@ async function harmOf(ask: ResultGuardAsk, text: string, check: NonNullable<Resu
 async function moderate(ask: ResultGuardAsk, deps: ResultGuardDeps, started: number): Promise<ResultGuardOutcome> {
   const text = prefix(ask.text, RESULT_CHARS);
   const deadline = AbortSignal.timeout(RESULT_CHECK_MS);
-  const signal = deps.signal ? AbortSignal.any([deadline, deps.signal]) : deadline;
-  const [answer, page] = await Promise.all([
-    deps.check && harmOf(ask, text, deps.check, signal),
-    deps.decider && guardParts(deps.decider, ask.tool, 200, guardWindows(text), { signal, ms: RESULT_CHECK_MS }, guardPolicy("gate")).catch(() => undefined),
-  ]);
+  const stop = new AbortController();
+  const signal = AbortSignal.any([deadline, stop.signal, ...(deps.signal ? [deps.signal] : [])]);
+  const harmCheck = deps.check && harmOf(ask, text, deps.check, signal);
+  const pageCheck = deps.decider && guardParts(deps.decider, ask.tool, 200, guardWindows(text), { signal, ms: RESULT_CHECK_MS }, guardPolicy("gate")).catch(() => undefined);
+  const answer = await harmCheck;
+  if (answer?.skipped && deps.mode === "shadow") {
+    stop.abort();
+    return skipped(ask, deps, started);
+  }
+  const page = await pageCheck;
   const score = page?.injection && page.injection !== "unjudged" ? page.injection.score : undefined;
   const injection = !deps.decider && ask.surface === "web" ? undefined : typeof score === "number" && score >= 0 && score <= 1 ? score : "unjudged";
   const reason = answer?.reason_class;
@@ -67,7 +75,7 @@ async function moderate(ask: ResultGuardAsk, deps: ResultGuardDeps, started: num
   const details = { sentChars: text.length, harm, injection } as const;
   let result: ResultGuardOutcome;
   if (answer?.verdict === "refuse") {
-    result = { ...details, action: "withhold", text: answer.text || withheldLine(ask.tool), retryable: answer.retryable === true };
+    result = { ...details, action: "withhold", text: answer.text || withheldLine(ask.tool, answer.retryable === true), retryable: answer.retryable === true };
   } else if (page?.withheld && injection !== "unjudged") {
     result = { ...details, action: "withhold", text: withheldLine(ask.tool) };
   } else if ((answer && answer.verdict !== "allow") || injection === "unjudged") {
@@ -80,25 +88,37 @@ async function moderate(ask: ResultGuardAsk, deps: ResultGuardDeps, started: num
   return result;
 }
 
-function record(ask: ResultGuardAsk, deps: ResultGuardDeps, result: ResultGuardOutcome, started: number) {
+function record(ask: ResultGuardAsk, deps: ResultGuardDeps, result: ResultGuardOutcome, started: number, skipped?: "busy") {
   try {
-    deps.log?.(JSON.stringify({
-      event: "result_guard", mode: deps.mode, surface: ask.surface, server: ask.server, tool: ask.tool,
-      chars: ask.text.length, sent_chars: result.sentChars, injection: result.injection,
-      harm: result.harm?.verdict, reason_class: result.harm?.reason_class,
+    deps.log?.(logLine("result_guard", {
+      mode: deps.mode, surface: ask.surface, ...(ask.server && { server: ask.server }), tool: ask.tool,
+      chars: ask.text.length, sent_chars: result.sentChars,
+      ...(result.injection !== undefined && { injection: result.injection }),
+      ...(result.harm && { harm: result.harm.verdict }),
+      ...(result.harm?.reason_class && { reason_class: result.harm.reason_class }),
+      ...(skipped && { skipped }),
       action: deps.mode === "shadow" && result.action === "withhold" ? "would_withhold" : result.action,
       latency_ms: Date.now() - started,
     }));
   } catch { /* A failed log cannot change delivery. */ }
 }
 
+function skipped(ask: ResultGuardAsk, deps: ResultGuardDeps, started: number): ResultGuardOutcome {
+  const pass = { action: "deliver", text: ask.text, sentChars: 0 } as const;
+  record(ask, deps, pass, started, "busy");
+  return pass;
+}
+
+let shadowChecks = 0;
+
 /** Shadow returns the original text immediately. Gate delivers only the prefix that both checks saw. */
 export async function guardResult(ask: ResultGuardAsk, deps: ResultGuardDeps): Promise<ResultGuardOutcome> {
   const started = Date.now();
   const pass = { action: "deliver", text: ask.text, sentChars: 0 } as const;
   if (deps.mode === "off" || (!deps.check && !deps.decider)) return pass;
-  const checked = moderate(ask, deps, started);
-  if (deps.mode === "gate") return checked;
-  void checked.catch(() => {});
+  if (deps.mode === "gate") return moderate(ask, deps, started);
+  if (shadowChecks >= RESULT_SLOTS) return skipped(ask, deps, started);
+  shadowChecks++;
+  void moderate(ask, deps, started).catch(() => {}).finally(() => { shadowChecks--; });
   return pass;
 }
