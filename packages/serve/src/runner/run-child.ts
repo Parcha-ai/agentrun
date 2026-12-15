@@ -22,6 +22,7 @@ import { runProcessRedactor } from "./redact.js";
 import { commitWithin, journalReaderOf as readerOf, ReadsBusy, startAnswer } from "./big-reads.js";
 import { Channel, TurnTooLarge } from "./run-channel.js";
 import { childDeps, type ChildInit } from "./run-child-deps.js";
+import { liveTick } from "./run-child-live.js";
 import { registerRunErrors } from "./run-errors.js";
 import { carriedLedger } from "../paid-calls.js";
 import { reportHoldsTo } from "../web-holds.js";
@@ -153,25 +154,10 @@ channel.expose("loop", async (method, args) => {
       loop = createDispatchLoop({ launchOf, resolve: resolveRunnerLoop(deps, { keysCounted: true }) })(loopDeps);
       made(loop);
       // The loop's held state and whether a plain stop keeps its computer, posted when either moved.
-      let last = "";
-      const poll = setInterval(() => {
-        let state: HeldState | undefined;
-        try {
-          state = read?.();
-        } catch {
-          state = undefined;
-        }
-        const keeps = loop?.keepsComputer?.({ kind: "command", commandId: 0 }) === true;
-        let said: string;
-        try {
-          said = JSON.stringify([state ?? null, keeps]);
-        } catch {
-          return;
-        }
-        if (said === last) return;
-        last = said;
-        channel.post("runner", "live", [state, keeps]);
-      }, LIVE_POLL_MS);
+      const poll = setInterval(
+        liveTick(channel, () => read?.(), () => loop?.keepsComputer?.({ kind: "command", commandId: 0 }) === true),
+        LIVE_POLL_MS,
+      );
       try {
         const end = await startAnswer(loop.start(init.claim), () => refusal);
         // An end's repair crosses the channel as what its end wrote unknown, never its read of the metrics: this process
