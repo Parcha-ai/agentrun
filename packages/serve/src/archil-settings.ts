@@ -12,7 +12,7 @@
 // run names it (launchDiskHolder). A row saved before that still names a
 // `diskId`: it is dropped on read, and no agent uses that disk.
 import { createHash, randomBytes } from "node:crypto";
-import type { InputIssue } from "./errors.js";
+import { ApiError, type InputIssue } from "./errors.js";
 import { ARCHIL_API_KEY_ROW, envValue, type KeyEnv } from "./key-meta.js";
 import type { Runs, Settings } from "./store/index.js";
 import type { LaunchDisk } from "./run-launch.js";
@@ -226,9 +226,9 @@ export async function storedDiskOf<K extends DiskKind>(
   const row = typeof read === "object" && read !== null ? read as Record<string, unknown> : {};
   if (typeof row.diskId !== "string" || !ARCHIL_DISK_ID.test(row.diskId)) return undefined;
   const saved = row.scope as { kind?: unknown; id?: unknown } | undefined;
-  if (saved !== undefined && (saved?.kind !== scope.kind || saved.id !== scope.id)) throw new Error(`The saved Archil disk ${row.diskId} has a different scope from its row.`);
+  if (saved !== undefined && (saved?.kind !== scope.kind || saved.id !== scope.id)) throw new ApiError("unavailable", `The saved Archil disk has a different scope from its settings row ${key}.`);
   const region = row.region === undefined ? defaultRegion ?? (await loadArchilSettings(store))?.region : row.region;
-  if (!nonEmpty(region)) throw new Error(`The saved Archil disk ${row.diskId} has no usable region.`);
+  if (!nonEmpty(region)) throw new ApiError("unavailable", `The Archil disk in settings row ${key} has no usable region.`);
   return { diskId: row.diskId, region, scope, ...(row.pending === true ? { pending: true } : {}), ...(scope.kind === "agent" && row.removing === true ? { removing: true } : {}) };
 }
 
@@ -270,13 +270,26 @@ export async function storeAgentDisk(store: { settings: Pick<Settings, "put"> },
 export const runDiskKey = (runId: string): string => `${ARCHIL_SETTINGS_KEY}.run.${runId}`;
 
 /** Publish a new disk before waiting for availability. Concurrent creators normally get the same
- *  disk by name. If their placement differs, the first row wins and the other claim must stop. */
-export async function storePendingDisk(store: { settings: Pick<Settings, "putIfAbsent"> }, disk: ArchilDiskRecord<"agent"> | ArchilDiskRecord<"workspace">): Promise<void> {
+ *  disk by name. An older writer can win with just the id and pending flag. Fill in its metadata
+ *  only while it still names the same disk and has not started removing it. */
+export async function storePendingDisk(
+  store: { settings: Pick<Settings, "get" | "putIfAbsent" | "replaceIf"> },
+  disk: ArchilDiskRecord<"agent"> | ArchilDiskRecord<"workspace">, defaultRegion = disk.region,
+): Promise<void> {
   const { scope } = disk;
   const key = scope.kind === "agent" ? agentDiskKey(scope.id) : workspaceDiskKey(scope.id);
-  const kept = await store.settings.putIfAbsent(key, { ...disk, pending: true }) as AgentDisk | ArchilDiskRecord<"workspace"> | undefined;
-  if (kept?.diskId !== disk.diskId || kept.region !== disk.region || kept.scope?.kind !== scope.kind || kept.scope.id !== scope.id ||
-      ("removing" in kept && kept.removing)) throw new Error(`The ${scope.kind} already has another disk or is removing it. Check its Archil disk before retrying.`);
+  let row = await store.settings.putIfAbsent(key, { ...disk, pending: true });
+  for (;;) {
+    const kept = row as Partial<ArchilDiskRecord> & { removing?: boolean };
+    if (kept?.diskId !== disk.diskId || kept.removing ||
+        (kept.region === undefined ? defaultRegion : kept.region) !== disk.region ||
+        (kept.scope !== undefined && (kept.scope?.kind !== scope.kind || kept.scope.id !== scope.id))) {
+      throw new Error(`The ${scope.kind} already has another disk or is removing it. Check its Archil disk before retrying.`);
+    }
+    if (kept.region !== undefined && kept.scope !== undefined) return;
+    if (await store.settings.replaceIf(key, kept, { ...kept, region: disk.region, scope })) return;
+    row = await store.settings.get(key);
+  }
 }
 
 /** The agent disk run `runId` first resolved to, or undefined when none is kept: a later claim of the same run (a reopened

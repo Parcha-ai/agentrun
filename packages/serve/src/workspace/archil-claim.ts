@@ -20,7 +20,7 @@
 // the store's sealed keys and the seal key are handed in.
 import { ARCHIL_API_KEY_ROW, type ArchilSettings, DEFAULT_ARCHIL_EXEC_IMAGE, runDiskRegion } from "../archil-settings.js";
 import type { KeyEnv } from "../key-meta.js";
-import type { SealedKeys, Settings } from "../store/store.js";
+import type { SealedKeys } from "../store/store.js";
 import { type FolderTakeover, takeOverFolder } from "./folder-takeover.js";
 import { leaveMountRevoke } from "./mount-revoke-left.js";
 import { stderrLog } from "./computer-intervals.js";
@@ -78,7 +78,7 @@ export interface ArchilClaimOptions {
   /** The run whose disk the claim resolves (run-disk.ts runDiskOf): its agent, the disk its launch record names, and the
    *  store the agent's disk and the server's id are kept in, where a remove left for the janitor is written (leave), with
    *  the runs and agents a launch disk's workspace is read from. */
-  readonly run: { readonly agentId: string; readonly launch?: LaunchDisk; readonly store: Omit<RunDiskOptions["store"], "settings"> & { readonly settings: RunDiskOptions["store"]["settings"] & Pick<Settings, "replaceIf"> } };
+  readonly run: { readonly agentId: string; readonly launch?: LaunchDisk; readonly store: RunDiskOptions["store"] };
   /** Where a remove the claim's end could not leave for the janitor is said (its release's, a lost claim's). Default: the
    *  runner's stderr. */
   readonly log?: (line: string) => void;
@@ -179,7 +179,7 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
   // it alone, the run's mount credential minted, revoked and reclaimed there.
   let chosen: RunDisk;
   try {
-    chosen = await runDiskOf({ store: options.run.store, agentId: options.run.agentId, ...(options.mount ? { runId: options.mount.runId } : {}), ...(options.run.launch ? { launch: options.run.launch } : {}), control, signal: options.signal, ...(options.beforeDiskUse ? { beforeDiskUse: options.beforeDiskUse } : {}) });
+    chosen = await runDiskOf({ ...run, defaultRegion: defaults.region, ...(options.mount ? { runId: options.mount.runId } : {}), control, signal: options.signal, ...(options.beforeDiskUse ? { beforeDiskUse: options.beforeDiskUse } : {}) });
   } catch (error) {
     held.clear();
     throw error;

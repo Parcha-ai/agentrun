@@ -98,7 +98,7 @@ async function backend(store: SourceStore, agentId: string, options: SourceWorks
     const problem = await launchDiskProblem(control, launchDisk.diskId, options.signal ? { signal: options.signal } : {});
     if (problem) throw new SnapshotError("prerequisite", problem);
   } else {
-    launchDisk = await runDiskOf({ store, agentId, control, ...(target.runId ? { runId: target.runId } : {}),
+    launchDisk = await runDiskOf({ store, agentId, control, defaultRegion: defaults.region, ...(target.runId ? { runId: target.runId } : {}),
       ...(target.launch?.archilDisk ? { launch: target.launch.archilDisk } : {}), ...(options.signal ? { signal: options.signal } : {}) });
   }
   const disk = (options.control?.makeDisk ?? archilDisk)({ disk: launchDisk.diskId, region: settings.region, s3BaseUrl: settings.s3Url,

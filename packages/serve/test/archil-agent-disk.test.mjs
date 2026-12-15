@@ -16,7 +16,7 @@ import { limitOf } from "../dist/workspace/archil-disks.js";
 import { runDiskOf } from "../dist/workspace/run-disk.js";
 import { archilControlFetch } from "./archil-control-fake.mjs";
 import { storeOn } from "./store-helpers.mjs";
-import { serve, withEnv } from "./support.mjs";
+import { agent, serve, withEnv } from "./support.mjs";
 
 const API = "fake-archil-account-key-0001";
 const DEFAULT_KEY = "fake-default-account";
@@ -55,6 +55,24 @@ async function claimOf({ store, control }, { agentId, runId = `run-${agentId}`, 
 }
 
 const posts = (control, path) => control.requests.filter((one) => one.method === "POST" && one.path === path);
+
+test("a disk saved under the wrong agent refuses reads, starts and deletion with the settings row to fix", async (t) => {
+  withEnv(t, { ARCHIL_API_KEY: API });
+  const control = archilControlFetch({ region: REGION, strict: true });
+  const { api, store } = await serve(t, { runner: false, archilControl: { fetch: control.fetch } });
+  assert.equal((await api("POST", "/agents", agent("notes"))).status, 201);
+  await saveArchilSettings(store, SETTINGS);
+  await store.settings.put("archil.agent.notes", agentA(CUSTOMER));
+  const refused = ({ status, body }) => {
+    assert.deepEqual([status, body.error?.code], [503, "unavailable"], JSON.stringify(body));
+    assert.match(body.error.message, /archil\.agent\.notes/);
+  };
+  refused(await api("GET", "/agents/notes/archil"));
+  refused(await api("POST", "/agents/notes/runs", { input: { content: "hi" } }));
+  assert.equal((await api("POST", "/agents/notes/archive")).status, 200);
+  refused(await api("DELETE", "/agents/notes"));
+  assert.deepEqual(control.requests, []);
+});
 
 test("an agent placement survives a new placement rule, a refused deletion and a later successful deletion", async (t) => {
   const { store } = await storeOn(t);
@@ -453,6 +471,25 @@ const creatingFor = (state) => ({ method, path }) => {
   state.left -= 1;
   return { status: 200, body: { success: true, data: { id: path.split("/").pop(), name: "n", region: REGION, status: "creating" } } };
 };
+
+test("a first claim accepts the same pending disk from an older runner and records its scope before waiting", async (t) => {
+  const { store, control } = await setup(t);
+  const key = "archil.agent.agent-a";
+  let waiting;
+  const fetch = async (url, init) => {
+    const response = await control.fetch(url, init);
+    if (init.method === "POST" && new URL(url).pathname === "/api/disks") {
+      const { data } = await response.clone().json();
+      await store.settings.put(key, { diskId: data.diskId, pending: true });
+    }
+    if (init.method === "GET") waiting = await store.settings.get(key);
+    return response;
+  };
+  const { disk } = await claimOf({ store, control: { ...control, fetch } }, { agentId: "agent-a" });
+  assert.deepEqual(waiting, { ...agentA(disk), pending: true });
+  assert.deepEqual(await store.settings.get(key), agentA(disk));
+  assert.equal(posts(control, "/api/disks").length, 1);
+});
 
 test("a disk just made is stored on the agent as pending before the wait for it, so a wait that fails leaves it findable; a claim that finds it waits, then clears the mark", async (t) => {
   const state = { left: 1000 };

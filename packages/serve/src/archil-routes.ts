@@ -414,7 +414,7 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
     let ensured;
     try {
       ensured = await ensureWorkspaceDisk({
-        store, workspace, agents, control: account.control, ...(signal ? { signal } : {}),
+        store, workspace, agents, control: account.control, defaultRegion: settings.region, ...(signal ? { signal } : {}),
         disk: (diskId) => (options.control?.makeDisk ?? archilDisk)({ disk: diskId, region, s3BaseUrl: account.s3Url, key: account.control.key }),
       });
     } catch (error) {

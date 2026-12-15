@@ -86,7 +86,9 @@ export class WorkspaceDiskRefused extends Error {
 }
 
 export interface EnsureWorkspaceDiskOptions {
-  readonly store: { readonly settings: Pick<Settings, "get" | "put" | "putIfAbsent"> };
+  readonly store: { readonly settings: Pick<Settings, "get" | "put" | "putIfAbsent" | "replaceIf"> };
+  /** The region of a disk made before placement. */
+  readonly defaultRegion: string;
   /** The request's workspace; null for a request that carries none. */
   readonly workspace: string | null;
   /** The workspace's agents: each gets its folder and an AGENTS.md where it has none. */
@@ -132,7 +134,7 @@ export async function ensureWorkspaceDisk(options: EnsureWorkspaceDiskOptions): 
   let diskId: string;
   let made = false;
   try {
-    const stored = await workspaceDiskOf(store, workspace, control.region);
+    const stored = await workspaceDiskOf(store, workspace, options.defaultRegion);
     if (stored !== undefined) {
       diskId = stored.diskId;
       if (stored.region !== control.region) throw new WorkspaceDiskRefused(`The workspace's disk ${diskId} needs the Archil account in ${stored.region}.`);
@@ -141,7 +143,7 @@ export async function ensureWorkspaceDisk(options: EnsureWorkspaceDiskOptions): 
       diskId = ensured.id;
       made = ensured.made;
       // Stored before the wait, as pending, so a disk that never becomes available is still the workspace's.
-      await storePendingDisk(store, { diskId, region: control.region, scope: { kind: "workspace", id: workspace } });
+      await storePendingDisk(store, { diskId, region: control.region, scope: { kind: "workspace", id: workspace } }, options.defaultRegion);
     }
     const disk = await availableDisk(control, diskId, { ...(options.availableMs !== undefined ? { timeoutMs: options.availableMs } : {}), ...context });
     if (disk.region !== "" && disk.region !== control.region) throw new WorkspaceDiskRefused(`The workspace's Archil disk ${diskId} is in region ${disk.region}, and this server's Archil key is for region ${control.region}.`);

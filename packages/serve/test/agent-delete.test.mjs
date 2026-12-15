@@ -402,8 +402,8 @@ test("an agent's stored Archil disk with Archil off keeps the delete from finish
   withEnv(t, { ARCHIL_API_KEY: FAKE_ARCHIL_KEY },["ARCHIL_API_KEY", "AGENTRUN_ARCHIL_REGION", "AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE"]);
   const { api, store } = await serve(t, { archilControl: { baseUrl: control.baseUrl, fetch: control.fetch } });
   const { agentId, runId } = await finishedAgent(api);
-  // The disk an earlier Archil mode made for it; Archil was turned off since, which leaves the disk stored on the agent.
-  await storeAgentDisk(store, agentId, { diskId: disk });
+  // A row from before placement, with no scope or region. Turning Archil off left it stored on the agent.
+  await store.settings.put(agentDiskKey(agentId), { diskId: disk });
 
   await notYet(api, agentId, runId, /Archil is off/);
   assert.ok(control.disks.has(disk), "the disk is still at Archil");

@@ -28,7 +28,7 @@ export interface RunDisk {
 export interface RunDiskOptions {
   /** The store's settings (the agent's stored disk, the server's id, a launch disk's workspace, every agent's disk), and the runs and agents a
    *  launch disk's workspace is read from (Runs.workspace, else Agents.workspace before the run's row is written). */
-  readonly store: { readonly settings: Pick<Settings, "get" | "put" | "putIfAbsent" | "all">; readonly runs: Pick<Runs, "list" | "workspace">; readonly agents: Pick<Agents, "workspace"> };
+  readonly store: { readonly settings: Pick<Settings, "get" | "put" | "putIfAbsent" | "all" | "replaceIf">; readonly runs: Pick<Runs, "list" | "workspace">; readonly agents: Pick<Agents, "workspace"> };
   readonly agentId: string;
   /** The run, when the claim is a run's: the agent's disk it first resolves to is kept for it (a reopened run mounts that one). */
   readonly runId?: string;
@@ -36,6 +36,8 @@ export interface RunDiskOptions {
   readonly launch?: LaunchDisk;
   /** The control plane of the account key's region, with the key. */
   readonly control: ArchilControlOptions;
+  /** A row from before placement belongs to this account even if a new disk would be placed elsewhere. */
+  readonly defaultRegion: string;
   readonly signal?: AbortSignal;
   /** A runner prefetching the disk waits here before creating it or changing a binding. */
   readonly beforeDiskUse?: () => Promise<void>;
@@ -87,7 +89,7 @@ export async function runDiskOf(options: RunDiskOptions): Promise<RunDisk> {
     }
     return { diskId: launch.diskId, region, kind: "launch" };
   }
-  const stored = await agentDiskOf(options.store, options.agentId, region);
+  const stored = await agentDiskOf(options.store, options.agentId, options.defaultRegion);
   if (stored && stored.region !== region) throw new ArchilClaimRefused(`The agent's Archil disk ${stored.diskId} needs the account in ${stored.region}.`);
   /** Waits for the disk to read available at Archil (one just made reads `creating` for a while; one made before reads
    *  available at once, one read), then clears a pending mark (unless it was removed or replaced meanwhile). */
@@ -96,7 +98,7 @@ export async function runDiskOf(options: RunDiskOptions): Promise<RunDisk> {
     if (disk.region !== "" && disk.region !== region) throw new ArchilClaimRefused(`This agent's Archil disk ${diskId} is in region ${disk.region}, and this server's Archil key is for region ${region}: a run's folder is only on a disk in the key's region.`);
     if (!pending) return disk;
     if (beforeDiskUse) await beforeDiskUse();
-    const now = await agentDiskOf(options.store, options.agentId, region);
+    const now = await agentDiskOf(options.store, options.agentId, options.defaultRegion);
     if (now?.diskId === diskId && now.region === region && !now.removing) await storeAgentDisk(options.store, options.agentId, { diskId, region });
     return disk;
   };
@@ -146,7 +148,7 @@ export async function runDiskOf(options: RunDiskOptions): Promise<RunDisk> {
     id = (await ensureDisk(control, name, signal ? { signal } : {})).id;
     // Stored before the wait, as pending, so a disk that never becomes available is still the agent's (DELETE
     // /v2/agents/{id}/archil finds it, and the plan's slot it takes is never lost) and a claim that finds it waits.
-    await storePendingDisk(options.store, { diskId: id, region, scope: { kind: "agent", id: options.agentId } });
+    await storePendingDisk(options.store, { diskId: id, region, scope: { kind: "agent", id: options.agentId } }, options.defaultRegion);
     await ready(id, true);
   } catch (error) {
     if (error instanceof ArchilDiskLimit) throw new ArchilClaimRefused(`This agent's Archil disk can't be made: ${diskLimitWords(error.limit)}.`, { cause: error });

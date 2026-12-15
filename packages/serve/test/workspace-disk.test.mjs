@@ -49,9 +49,11 @@ test("legacy disk rows read in the default region with the scope of their row, w
   assert.deepEqual(await store.settings.get("archil.agent.notes"), agent);
   assert.deepEqual(await store.settings.get("archil.workspace-disk"), workspace);
   await store.settings.put("archil.workspace-disk", { diskId, region, scope: { kind: "workspace", id: "other" } });
-  await assert.rejects(workspaceDiskOf(store, null, region), /different scope/);
+  await assert.rejects(workspaceDiskOf(store, null, region), (error) =>
+    error instanceof ApiError && error.status === 503 && /archil\.workspace-disk/.test(error.message) && /different scope/.test(error.message));
   await store.settings.put("archil.agent.notes", { diskId, region: "" });
-  await assert.rejects(agentDiskOf(store, "notes", region), /no usable region/);
+  await assert.rejects(agentDiskOf(store, "notes", region), (error) =>
+    error instanceof ApiError && error.status === 503 && /archil\.agent\.notes/.test(error.message) && /no usable region/.test(error.message));
 });
 
 test("placement creates the workspace disk in its own account, and retries and files keep using that account", async (t) => {
@@ -101,6 +103,25 @@ test("a concurrent first ensure in another region cannot replace the first works
     control: { region: REGION, key: () => API, fetch }, disk: () => new FakeArchilDisk(),
   }), /another disk/);
   assert.deepEqual(await workspaceDiskOf(store, "team-a"), first);
+});
+
+test("a concurrent legacy workspace row belongs to the default region even if the placed disk has the same id", async (t) => {
+  const { store, control } = await setup(t);
+  const key = workspaceDiskKey(null);
+  let first;
+  const fetch = async (url, init) => {
+    const response = await control.fetch(url, init);
+    if (init.method === "POST" && new URL(url).pathname === "/api/disks") {
+      const { data } = await response.clone().json();
+      first = { diskId: data.diskId, pending: true };
+      await store.settings.put(key, first);
+    }
+    return response;
+  };
+  const routes = createArchilRoutes({ store, sealKey: Buffer.alloc(32), control: { fetch, makeDisk: () => new FakeArchilDisk() },
+    env: { AGENTRUN_ARCHIL_REGION: "gcp-us-central1", AGENTRUN_ARCHIL_PLACEMENT: "workspace=aws-us-east-1", ARCHIL_API_KEY_AWS_US_EAST_1: API } });
+  await assert.rejects(routes.ensureWorkspaceDisk(null, []), /another disk/);
+  assert.deepEqual(await store.settings.get(key), first);
 });
 
 test("a workspace's disk is none until it is asked for, then made once, named for the server and the workspace, and laid out", async (t) => {
