@@ -269,6 +269,22 @@ export async function storeAgentDisk(store: { settings: Pick<Settings, "put"> },
 /** The settings key of the agent disk run `runId` first resolved to (its launch record is written once, before any disk). */
 export const runDiskKey = (runId: string): string => `${ARCHIL_SETTINGS_KEY}.run.${runId}`;
 
+export const UNUSED_DISK_PREFIX = `${ARCHIL_SETTINGS_KEY}.unused-disk.`;
+const unusedDiskKey = (region: string, diskId: string) => `${UNUSED_DISK_PREFIX}${region}.${diskId}`;
+
+/** Recheck a failed delete against the scope's current record. A later writer may have
+ *  published this very id, even in a legacy row. That cancels the cleanup. */
+export async function unusedDiskOf(settings: Pick<Settings, "get">, key: string, value: unknown, defaultRegion: string) {
+  const { diskId, region, scope } = (value ?? {}) as Partial<ArchilDiskRecord>;
+  const owner = scope?.kind === "agent" && nonEmpty(scope.id) ? agentDiskKey(scope.id)
+    : scope?.kind === "workspace" && (scope.id === null || nonEmpty(scope.id)) ? workspaceDiskKey(scope.id) : undefined;
+  if (!owner || !scope || !nonEmpty(diskId) || !ARCHIL_DISK_ID.test(diskId) || !nonEmpty(region) ||
+      key !== unusedDiskKey(region, diskId)) throw new Error("invalid unused disk record");
+  const current = await storedDiskOf({ settings }, owner, scope, defaultRegion);
+  if (!current) throw new Error(`cannot confirm a different disk in ${owner}`);
+  return current.diskId === diskId ? undefined : { diskId, region };
+}
+
 /** Publish a new disk before waiting for availability. Concurrent creators normally get the same
  *  disk by name. An older writer can win with just the id and pending flag. Fill in its metadata
  *  only while it still names the same disk and has not started removing it. Discard a disk
@@ -294,9 +310,8 @@ export async function storePendingDisk(
       try {
         await discard();
       } catch (error) {
-        // A retry of the original request will only see the winner. Leave the losing account and
-        // id for the operator to check before retrying a delete whose outcome may be unknown.
-        const unused = `${ARCHIL_SETTINGS_KEY}.unused-disk.${disk.region}.${disk.diskId}`;
+        // A retry of the original request sees the winner. Leave the losing disk for the janitor.
+        const unused = unusedDiskKey(disk.region, disk.diskId);
         const failed = `The ${scope.kind} already has another disk. Cleanup of ${unused} failed: ${(error as Error).message}`;
         try {
           await store.settings.putIfAbsent(unused, disk);

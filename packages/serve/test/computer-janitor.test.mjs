@@ -19,6 +19,7 @@ import { startJanitor, sweepServerComputers } from "../dist/workspace/computer-j
 import { releaseBoundMs } from "../dist/runner/loop-contract.js";
 import { keptKeyOf, readKept } from "../dist/workspace/computer-kept.js";
 import { runEndComputers } from "../dist/workspace/run-end-computers.js";
+import { archilControlFetch } from "./archil-control-fake.mjs";
 import { fauxLoops, until } from "./runner-support.mjs";
 import { withEnv } from "./support.mjs";
 import { memoryIntervals } from "./memory-intervals.mjs";
@@ -722,6 +723,108 @@ test("the vendor sweep leaves a replacement keep for the same computer untouched
   assert.equal(one.swept.ok, false);
   assert.deepEqual(daytona.released, []);
   assert.deepEqual(await real.settings.get(key), replacement);
+});
+
+const east = "aws-us-east-1", west = "aws-us-west-2";
+const eastKey = "fake-east", westKey = "fake-west";
+const diskEnv = { AGENTRUN_ARCHIL_REGION: west, ARCHIL_API_KEY: westKey, ARCHIL_API_KEY_AWS_US_EAST_1: eastKey };
+
+async function unusedDisk(settings, diskId, region = east, scope = { kind: "agent", id: "agent-1" }) {
+  const key = `archil.unused-disk.${region}.${diskId}`;
+  await settings.put(key, { diskId, region, scope });
+  return key;
+}
+
+test("the janitor retries unused Archil disks in their own accounts and clears only confirmed deletes and 404s", async t => {
+  const db = await sweptStore(t);
+  const id = "dsk-1000000000000001", gone = "dsk-1000000000000002", published = "dsk-1000000000000003";
+  const agent = await unusedDisk(db.settings, id);
+  const workspace = await unusedDisk(db.settings, gone, west, { kind: "workspace", id: null });
+  await db.settings.put("archil.agent.agent-1", { diskId: published });
+  await db.settings.put("archil.workspace-disk", { diskId: published, region: east });
+  let refuse = true;
+  const old = archilControlFetch({ region: east, strict: true, disks: [{ id }], answer: () =>
+    refuse ? { status: 503, body: { error: "try later" } } : undefined });
+  const home = archilControlFetch({ region: west, strict: true });
+  const log = [];
+  const fetch = (url, init) => (new URL(url).host.includes("us-east-1") ? old : home).fetch(url, init);
+  const pass = async () => {
+    const janitor = startJanitor({ store: db, computers: computers([], {}), env: diskEnv, mountControl: { fetch }, log: line => log.push(line) });
+    await janitor.first;
+    await janitor.close();
+  };
+  await pass();
+  assert.equal(await db.settings.get(workspace), undefined, "404 is already gone");
+  assert.equal(home.requests[0].authorization, `Bearer ${westKey}`);
+  assert.equal((await db.settings.get(agent)).diskId, id, "503 is retried");
+  assert.match(log.join("\n"), /try later/);
+  refuse = false;
+  await pass();
+  assert.ok(!old.disks.has(id));
+  assert.equal(await db.settings.get(agent), undefined);
+  assert.deepEqual(old.requests.map(r => [r.method, r.authorization]), [["DELETE", `Bearer ${eastKey}`], ["DELETE", `Bearer ${eastKey}`]]);
+});
+
+test("the janitor leaves a published Archil disk alone and preserves a cleanup row replaced during delete", async t => {
+  const db = await sweptStore(t);
+  const published = "dsk-1000000000000001", other = "dsk-2000000000000002";
+  const obsolete = await unusedDisk(db.settings, published);
+  const key = await unusedDisk(db.settings, other);
+  await db.settings.put("archil.agent.agent-1", { diskId: published, pending: true });
+  const control = archilControlFetch({ region: east, strict: true, disks: [{ id: published }, { id: other }] });
+  const replacement = { diskId: other, region: east, scope: { kind: "agent", id: "another" } };
+  const fetch = async (url, init) => {
+    const result = await control.fetch(url, init);
+    if (url.endsWith(other)) await db.settings.put(key, replacement);
+    return result;
+  };
+  const janitor = startJanitor({ store: db, computers: computers([], {}), env: diskEnv, mountControl: { fetch }, log: () => {} });
+  await janitor.first;
+  await janitor.close();
+  assert.deepEqual([...control.disks.keys()], [published]);
+  assert.equal(await db.settings.get(obsolete), undefined, "a later publish cancels the stale cleanup");
+  assert.deepEqual(await db.settings.get(key), replacement);
+});
+
+test("the janitor limits unused disk retries and never substitutes a default key for a missing region", async t => {
+  const db = await sweptStore(t);
+  const missing = await unusedDisk(db.settings, "dsk-0000000000000000");
+  await db.settings.put("archil.agent.agent-1", { diskId: "dsk-9999999999999999" });
+  for (let i = 1; i <= 20; i++) await unusedDisk(db.settings, `dsk-${String(i).padStart(16, "0")}`, west);
+  const control = archilControlFetch({ region: west, strict: true });
+  const log = [];
+  const janitor = startJanitor({ store: db, computers: computers([], {}), env: { AGENTRUN_ARCHIL_REGION: west, ARCHIL_API_KEY: westKey },
+    mountControl: { fetch: control.fetch }, log: line => log.push(line) });
+  await janitor.first;
+  await janitor.close();
+  assert.match(log.join("\n"), /ARCHIL_API_KEY_AWS_US_EAST_1/);
+  assert.ok(await db.settings.get(missing));
+  assert.ok(control.requests.length > 0 && control.requests.length < 20);
+  assert.ok(!control.requests.some(r => r.path.endsWith("dsk-0000000000000000")));
+  assert.equal((await db.settings.all({ prefix: "archil.unused-disk." })).length, 21 - control.requests.length);
+});
+
+test("the janitor bounds unused Archil disk cleanup as a whole and starts after a stalled delete next time", { timeout: 10_000 }, async t => {
+  const db = await sweptStore(t);
+  const stuck = "dsk-1000000000000001", later = "dsk-2000000000000002";
+  const stalled = await unusedDisk(db.settings, stuck);
+  const next = await unusedDisk(db.settings, later);
+  await db.settings.put("archil.agent.agent-1", { diskId: "dsk-3000000000000003" });
+  const calls = [];
+  const fetch = async (url, init) => {
+    calls.push({ url, signal: init.signal });
+    if (url.endsWith(stuck)) return new Promise(() => {});
+    return new Response(null, { status: 204 });
+  };
+  const janitor = startJanitor({ store: db, computers: computers([], {}), env: diskEnv, mountControl: { fetch },
+    deleteMs: 100, everyMs: 250, log: () => {} });
+  t.after(() => janitor.close());
+  await janitor.first;
+  assert.equal(calls.length, 1);
+  assert.ok(calls[0].signal.aborted);
+  await until(async () => await db.settings.get(next) === undefined, "the next sweep to pass the stalled row");
+  assert.ok(calls[1].url.endsWith(later));
+  assert.equal((await db.settings.get(stalled)).diskId, stuck);
 });
 
 test("the janitor sweeps at its start and then on its interval; a failing provider is said once and the others are swept", async (t) => {

@@ -6,6 +6,6 @@ Set `AGENTRUN_ARCHIL_PLACEMENT=workspace=aws-us-east-1` to create new workspace 
 region. Agent disks can have their own rule. Each disk keeps its region and scope across retries and placement
 changes. Older records and uploads use the default region. Invalid rules stop startup, and a missing regional
 key prevents access to disks there. A missing upload destination key or an inconsistent disk record returns 503.
-If two regions race to create a disk, Serve removes the unused disk or records it for cleanup only
-when the IDs differ. A region conflict with matching IDs leaves the disk in place.
+When two regions race to create a disk with different IDs, Serve removes the unused disk and the janitor
+retries any unconfirmed deletion. A region conflict with matching IDs leaves the disk in place.
 Panes on workspace disks keep the agent's learning. Deleting a run there removes only that run's folder.

@@ -2027,9 +2027,10 @@ The first creation records the disk's region and scope. A retry uses that region
 Existing disks stay in place. Older records without a region use the default region, with no migration.
 If two accounts race to create the first disk, the losing caller removes its disk only when the IDs differ.
 This includes a disk found by name on retry after an interrupted creation.
-If the IDs match but the regions disagree, Serve reports a conflict and leaves both accounts untouched. If Archil
-doesn't confirm removal, the error names a settings row `archil.unused-disk.<region>.<disk-id>` with the
-disk's scope. Check that the disk is still unused in that account before retrying removal.
+If the IDs match but the regions disagree, Serve reports a conflict and keeps the disk. If Archil doesn't
+confirm removal, Serve records the disk's scope at `archil.unused-disk.<region>.<disk-id>`. The janitor retries
+in that region only while the scope names a different disk. It clears the record when Archil confirms the disk
+is gone or the scope now names that disk.
 Keep the key for each region with disks in use. Uploads always use the default account and files copied into a run
 use the destination disk's account. A caller-supplied disk id that Serve does not manage uses the default account.
 
