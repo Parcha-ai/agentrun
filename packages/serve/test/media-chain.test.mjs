@@ -51,7 +51,7 @@ const chain = `
   return await media.save({file: last.files[0], path: "final.png"})
 `;
 
-function fixture(language = "javascript", { result, guard, log } = {}) {
+function fixture(language = "javascript", { result, status, guard, log } = {}) {
   let now = 100;
   const root = mkdtempSync(join(dir, "files-"));
   const work = localWorkspace(root);
@@ -96,7 +96,7 @@ function fixture(language = "javascript", { result, guard, log } = {}) {
         const path = "/fal-requests/" + app + "/requests/request-" + submits.length;
         if (pathname === path + "/status") {
           polls.push(pathname);
-          return Response.json({ status: "COMPLETED" });
+          return Response.json({ status: status ? status() : "COMPLETED" });
         }
         assert.equal(pathname, path);
         return result ? result() : Response.json({ images: [{ url: "https://cdn.example/files/cat.png", content_type: mime }] });
@@ -870,6 +870,27 @@ test("an output on a host that resolves to a private address is refused on the f
   const error = await f.claim(once, end.wakeAt).then(() => assert.fail("ended"), (thrown) => thrown);
   assert.deepEqual([error.reason, error.detail], [{ kind: "output_unsaved" }, ["refused: cdn.example is not a public host"]]);
   assert.equal(reads, 1);
+});
+
+test("a failed save, then a pending answer, then a failed save, ... ends the run on the fourth save, the save count kept through each pending park", async () => {
+  // fal's status alternates: COMPLETED (the result is read and its output's download fails), then IN_PROGRESS (pending).
+  // The pending park starts the read count again, never the save count: four downloads in all, then output_unsaved.
+  let statuses = 0, downloads = 0;
+  const status = () => (++statuses % 2 === 1 ? "COMPLETED" : "IN_PROGRESS");
+  const guard = { ...web(), fetchImpl: async () => (downloads++, new Response("busy", { status: 503, headers: { "content-type": "text/plain" } })) };
+  const f = fixture("javascript", { status, guard });
+  let end = await f.claim(once);
+  let error;
+  for (let n = 0; n < 20 && !error; n++) {
+    end = await f.claim(once, end.wakeAt).catch((thrown) => (error = thrown, end));
+  }
+  assert.equal(error?.reason?.kind, "output_unsaved", "the run ends");
+  assert.equal(downloads, 4, "four saves made, never more");
+  const jobs = f.history.filter((entry) => entry.type === "job" && entry.job.request_id);
+  assert.deepEqual(jobs.map((entry) => entry.job.saveFailures ?? 0).filter((count, i, all) => count !== all[i - 1]), [0, 1, 2, 3, 4]);
+  // The pending parks (no unsaved words: made from the intent) between the saves carry the count on.
+  assert.deepEqual(jobs.filter((entry) => entry.job.unsaved === undefined && entry.job.saveFailures !== undefined).map((entry) => entry.job.saveFailures), [1, 2, 3]);
+  assert.equal(f.submits.length, 1);
 });
 
 test("a PNG fal calls image/jpeg lands under its bytes' type across separate claims, and the program saves it", async () => {
