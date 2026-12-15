@@ -790,6 +790,29 @@ test("a body with no content-length or transfer-encoding ends where its connecti
   }
 });
 
+test("a body with no stated length whose connection drops before it ends fails as a read to make again, from every reader, whatever the error's words: the code decides", async () => {
+  // undici fails such a read with a dropped connection when the reader is behind its socket; a stated length or a chunked body keep their own words.
+  const dropped = (code, message) => network({ answers: { [PUBLIC_PAGE]: () => new Response(new ReadableStream({ pull(controller) { controller.error(new TypeError(message, { cause: Object.assign(new Error("closed"), { code }) })); } }), { status: 200, headers: { "content-type": "text/html" } }) } });
+  for (const [reader, noun, read] of READERS) {
+    for (const code of ["UND_ERR_SOCKET", "ECONNRESET"]) {
+      for (const message of ["terminated", "anything else"]) {
+        await assert.rejects(read(PUBLIC_PAGE, dropped(code, message)), unread(new RegExp(`^the ${noun}'s connection was cut before the ${noun} ended$`)), `${reader}, ${code}, ${message}`);
+      }
+    }
+  }
+});
+
+test("a large encoded body with no content-length whose connection is reset after its last byte, read behind its socket, fails as a read to make again from every reader", { timeout: 60_000 }, async (t) => {
+  // 4 MiB of incompressible text, gzip, close-delimited: the reset lands while the reader still holds bytes unread, and the read is cut
+  // either as a dropped connection or as a coding that never ended; both are a read to make again.
+  const page = `<html><body>${randomBytes(3 * MIB_BYTES).toString("base64")}</body></html>`;
+  const gz = gzipSync(page);
+  for (const [reader, noun, read] of READERS) {
+    const words = new RegExp(`^the ${noun}(?:'s connection was cut before the ${noun} ended| ended before its gzip stream did)$`);
+    await assert.rejects(read(PUBLIC_PAGE, await rawServed(t, { "content-encoding": "gzip", ...CLOSE_DELIMITED }, gz, reset)), unread(words), reader);
+  }
+});
+
 /** Reads `/page` in a child process, through `read` (publicFetch, publicDownload, publicHead or publicUpload), from a raw server in that child that
  *  sends a 200 with `headers` and `body` (given on the child's stdin), then ends its connection by `how` (end, a FIN, or resetAndDestroy, a reset).
  *  Answers the child's exit code (killed at a 60 s deadline), its stderr, and what the read answered: `ok` with the length read (null for an
