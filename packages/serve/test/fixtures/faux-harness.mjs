@@ -282,6 +282,13 @@ export function script(spec, session = {}) {
   if (page) return [{ call: page[2] ?? "web_fetch", args: { url: page[1] }, usd: 0.001 }, { say: "Fetched.", usd: 0.001 }];
   const query = /Search the web for (.+?) and say what you found\./.exec(text)?.[1];
   if (query) return [{ call: "web_search", args: { query, n: 3 }, usd: 0.001 }, { say: "Searched.", usd: 0.001 }];
+  // The harness refuses the turn itself before any request, in the line's words (a CLI's input over its model's window):
+  // `Refuse locally with: <text>`. `Echo and refuse locally with: <text>` says the words as an answer that booked no request
+  // first, as a CLI's adapter wrote its own error before it kept it out of what the model said.
+  const echoed = /^Echo and refuse locally with: (.*)$/m.exec(text)?.[1];
+  if (echoed) return [{ unbooked: echoed }, { refuseLocally: echoed }];
+  const refused = /^Refuse locally with: (.*)$/m.exec(text)?.[1];
+  if (refused) return [{ refuseLocally: refused }];
   // The turn fails on its first request with the line's text, as a harness passes on a provider's error: `Fail with: <text>`.
   const failWith = /^Fail with: (.*)$/m.exec(text)?.[1];
   if (failWith) return [{ fail: failWith }];

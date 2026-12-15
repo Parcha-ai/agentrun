@@ -75,6 +75,13 @@ export function withApiStatus(said: string, status: unknown): string {
   if (typeof status !== 'number' || !Number.isInteger(status) || status < 400 || status > 599 || API_STATUS.test(said)) return said;
   return `API Error: ${status} ${said}`;
 }
+/** `said` less its last text block when that block is exactly `error`, the CLI's own words for the turn's error (a turn's
+ *  text blocks are joined by a blank line); `said` as it is otherwise. */
+export function withoutEcho(said: string, error: string): string {
+  if (said === error) return '';
+  return said.endsWith(`\n\n${error}`) ? said.slice(0, -(error.length + 2)) : said;
+}
+
 // The SDK's message union, structurally (the SDK is a peer dependency).
 type SdkMessage = { type: string; subtype?: string; parent_tool_use_id?: string | null; [k: string]: unknown };
 
@@ -163,6 +170,12 @@ export class TranscriptBuilder {
       const errors = Array.isArray(m.errors) ? (m.errors as unknown[]).map(String) : [];
       const said = isError ? (typeof m.result === 'string' && m.result) || errors.join('; ') || String(m.subtype) : undefined;
       const error = said === undefined ? undefined : withApiStatus(said, m.api_error_status);
+      // A turn the CLI ended on its own error says that error as an answer first, the same words as its result (an input
+      // over the window it allows the model: "Prompt is too long", before any request is sent). Those words are the
+      // CLI's, not the model's: they are the turn's error (its `turn` entry, and the run's error row), never a message the
+      // model said, which would read as the model at work with no request booked. Only that exact text goes; what the
+      // model said before it in the turn stays.
+      if (isError && typeof m.result === 'string' && m.result) this.said = withoutEcho(this.said, m.result);
       const consumed = Array.isArray(m.user_message_uuids)
         ? (m.user_message_uuids as unknown[]).map(String)
         : typeof m.user_message_uuid === 'string'
