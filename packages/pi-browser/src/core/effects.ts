@@ -555,14 +555,16 @@ export class EffectObserver {
     session.deciding.set(id, cancel);
     const active = () => session.deciding.get(id) === cancel && !this.closed && !this.isCut && cutoff === this.cutoff
       && this.sessions.get(sessionId) === session && !intentLost && !this.lost.has(id) && performance.now() < deadline;
+    // Storage can outlive the pause. Stop waiting on cancellation, but only a completed save can authorize a send.
+    const stopped = Promise.race([cutoff, ended]);
+    const save = async (held: EffectRow["held"], verdict: EffectVerdict | null) =>
+      (await Promise.race([this.journal(row, request, held, verdict), stopped])) === true;
     const timer = setTimeout(cancel, this.decideMs);
     try {
-      // Both commits can outlive the call. A completed decision is usable only by this exact pause.
-      const saved = await this.journal(row, request, "pending", null);
-      const decision = saved && active()
-        ? await Promise.race([this.decide(request), cutoff, ended]).catch(() => REFUSED)
+      const decision = await save("pending", null) && active()
+        ? await Promise.race([this.decide(request), stopped]).catch(() => REFUSED)
         : REFUSED;
-      if (decision.allow && active() && await this.journal(row, request, "allowed", decision.verdict) && active()) {
+      if (decision.allow && active() && await save("allowed", decision.verdict) && active()) {
         // Consume and send synchronously, before another event can cancel or reuse the pause.
         cancel();
         await this.send("Fetch.continueRequest", { requestId: p.requestId }, sessionId);
@@ -571,7 +573,7 @@ export class EffectObserver {
       // Losing a hold can release the request. Only a confirmed refusal makes it safe to report a denial.
       if (!this.closed && this.sessions.get(sessionId) === session) {
         await this.send("Fetch.failRequest", { requestId: p.requestId, errorReason: "BlockedByClient" }, sessionId);
-        await this.journal(row, request, "denied", decision.verdict);
+        await save("denied", decision.verdict);
       }
       return false;
     } finally {

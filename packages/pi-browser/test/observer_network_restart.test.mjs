@@ -517,27 +517,39 @@ test("run tells the model the browser lost a request and it was NOT sent, names 
   assert.equal(out.details.sent, undefined);
 });
 
-test("a cancellation during the approval commit refuses that pause and leaves the next call usable", { timeout: 5000 }, async (t) => {
-  const { browser, observer } = await rig(t, effectDecider("allow"));
-  const saving = Promise.withResolvers();
-  const commit = Promise.withResolvers();
-  const rows = [];
-  observer.record(async (row) => {
-    rows.push(row.held);
-    if (row.held === "allowed") { saving.resolve(); await commit.promise; }
-  });
-  browser.pause("F1", "R1");
-  await saving.promise;
-  const flushed = observer.flush(AbortSignal.abort());
-  commit.resolve();
-  await flushed;
-  assert.deepEqual(rows, ["pending", "allowed", "denied"]);
-  observer.record(() => {});
-  browser.pause("F2", "R2");
-  await observer.flush(undefined, 100);
-  assert.deepEqual(browser.commands.filter(c => c.method.startsWith("Fetch.") && c.params.requestId)
-    .map(c => [c.method, c.params.requestId]), [["Fetch.failRequest", "F1"], ["Fetch.continueRequest", "F2"]]);
-});
+for (const stage of ["pending", "allowed", "denied"]) {
+  for (const end of ["cancel", "detach"]) {
+    test(`${end} releases a stalled ${stage} save and the next page can proceed`, { timeout: 5000 }, async (t) => {
+      const { browser, observer } = await rig(t, async request => ({ allow: stage !== "denied" || request.path === "/next", verdict: null }));
+      const saving = Promise.withResolvers();
+      const commit = Promise.withResolvers();
+      const rows = [];
+      observer.record(async row => {
+        rows.push(row.held);
+        if (row.held === stage) { saving.resolve(); await commit.promise; }
+      });
+      browser.attach("S2", "T2");
+      browser.pause("F1", "R1");
+      await saving.promise;
+      if (end === "detach") browser.detach("S1");
+      await observer.flush(end === "cancel" ? AbortSignal.abort() : undefined);
+      const refused = end === "cancel" || stage === "denied";
+      assert.equal(rows.at(-1), refused ? "denied" : stage);
+      const next = [];
+      observer.record(row => next.push([row.requestId, row.held]));
+      browser.pause("F2", "R2", "/next", "S2");
+      await observer.flush(undefined, 100);
+      // Let the original save finish only after a different page completed its decision.
+      commit.resolve();
+      await observer.flush();
+      assert.deepEqual(next, [["R2", "pending"], ["R2", "allowed"]]);
+      const commands = browser.commands.filter(c => c.method.startsWith("Fetch.") && c.params.requestId);
+      assert.deepEqual(commands.map(c => [c.method, c.params.requestId]), [
+        ...(refused ? [["Fetch.failRequest", "F1"]] : []), ["Fetch.continueRequest", "F2"],
+      ]);
+    });
+  }
+}
 
 test("only one decision is applied to a pause, and a finished request ignores a late approval", { timeout: 5000 }, async (t) => {
   const decision = Promise.withResolvers();

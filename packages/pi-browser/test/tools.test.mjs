@@ -2046,3 +2046,23 @@ for (const tool of ["snapshot", "browser_read"]) {
     });
   }
 }
+
+for (const replaced of [false, true]) {
+  test(`a late journal write cannot change ${replaced ? "a newer call" : "a confirmed denial"}`, async (t) => {
+    const run = async (_args, port, call) => {
+      await port.session();
+      const dispatch = callId => port.dispatching({ callId, codeSha: "example", url: START, observed: true, watched: true });
+      const row = { requestId: "R1", method: "POST", origin: "https://example.test", path: "/submit", at: new Date().toISOString(), irreversible: null };
+      await dispatch(call.callId);
+      if (replaced) await dispatch("next");
+      else await port.journal({ ...row, held: "denied" });
+      await port.journal({ ...row, held: "allowed" });
+      return said("done");
+    };
+    const { seen, sessions } = await session(t, [["run", { code: "example" }]], { tools: { run } });
+    assert.equal(seen[0].isError, false);
+    const entry = sessions.sessions[0].pendingEffect;
+    assert.equal(entry.callId, replaced ? "next" : "call-0");
+    assert.deepEqual(entry.sent.map(row => row.held), replaced ? [] : ["denied"]);
+  });
+}

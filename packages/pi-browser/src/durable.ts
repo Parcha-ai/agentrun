@@ -611,12 +611,14 @@ function portFor<D extends PageDriver>(c: Custody<D>, api: ToolExecutionApi, con
       });
     },
     journal: (row) => editState(c, scope, (state) => {
-      const pending = currentRecord(state, scope.plane)?.pendingEffect;
+      // A save may finish after cancellation, even after the next call has started.
+      const pending = inChain(currentRecord(state, scope.plane)?.pendingEffect, api.callId);
       if (!pending) return;
       const sent = pending.sent ?? (pending.sent = []);
       const scrubbed = { ...row, origin: c.redact(row.origin), path: c.redact(row.path) };
       const at = sent.findIndex((r) => r.requestId === row.requestId);
-      if (at === -1) sent.push(scrubbed); else sent[at] = scrubbed;
+      if (at === -1) sent.push(scrubbed);
+      else if (sent[at].held !== "denied") sent[at] = scrubbed;
     }),
     mark: async (step, callId, by) => {
       const found = { pending: false };
