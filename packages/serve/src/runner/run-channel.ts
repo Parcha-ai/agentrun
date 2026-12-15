@@ -103,6 +103,29 @@ function textOf(value: unknown): string {
 /** The words of an error whose message is no text (textOf). */
 const NOT_TEXT = "(not text)";
 
+/** An error's keys that cross as its own text, never as fields (#decode sets a field over them). */
+const UNFIELDED: ReadonlySet<string> = new Set(["cause", "name", "message", "stack"]);
+
+/** An error's `code`, read for its stack's first line alone; undefined when reading it throws. */
+function codeOf(error: Error): unknown {
+  try {
+    return (error as { code?: unknown }).code;
+  } catch {
+    return undefined;
+  }
+}
+
+/** `stack`, when its first line is the one `name` and `words` make (V8's `<name>: <message>`, or Node's
+ *  `<name> [<code>]: <message>`); else undefined. V8 writes that line from its own reads of the name and message when the
+ *  stack is first read: a getter may give it other words than it gave here, and a stack read before its message changed
+ *  keeps the old line, and either may be a function's source. */
+function stackUnder(stack: unknown, name: string, words: string, code: unknown): string | undefined {
+  if (typeof stack !== "string") return undefined;
+  const heads = [name === "" ? words : words === "" ? name : `${name}: ${words}`];
+  if (typeof code === "string" && code) heads.push(`${name} [${code}]${words === "" ? "" : `: ${words}`}`);
+  return heads.some((head) => head !== "" && (stack === head || stack.startsWith(`${head}\n`))) ? stack : undefined;
+}
+
 /** Whether `value` is an Error; never a throw (a revoked Proxy, or one whose getPrototypeOf trap throws, is none). */
 function isError(value: unknown): value is Error {
   try {
@@ -559,14 +582,15 @@ export class Channel {
     try {
       if (value instanceof Error) {
         const fields: Record<string, unknown> = {};
-        for (const key of Object.keys(value)) if (key !== "cause") fields[key] = this.#encodeData((value as unknown as Record<string, unknown>)[key]);
+        // Never its name, message or stack as a field: an own enumerable one (Object.assign) would be said over the text below.
+        for (const key of Object.keys(value)) if (!UNFIELDED.has(key)) fields[key] = this.#encodeData((value as unknown as Record<string, unknown>)[key]);
         // Its name, message and stack as text alone (textOf): never a function's source, which a clone would quote. Its
-        // stack only beside a name and message that are text: V8 writes a stack's first line, `<name>: <message>`, when
-        // it is first read, so one read beside a function message would hold its source (and a symbol's throws).
+        // stack only beside a name and message that are text, and only under the first line they make (stackUnder).
         const name: unknown = value.name;
         const words: unknown = value.message;
-        const stack: unknown = typeof name === "string" && typeof words === "string" ? value.stack : undefined;
-        return { [TAG]: "error", name: typeof name === "string" ? name : "Error", message: textOf(words), ...(typeof stack === "string" && stack ? { stack } : {}), fields } satisfies Tagged;
+        const code = codeOf(value);
+        const stack = typeof name === "string" && typeof words === "string" ? stackUnder(value.stack, name, words, code) : undefined;
+        return { [TAG]: "error", name: typeof name === "string" ? name : "Error", message: textOf(words), ...(stack ? { stack } : {}), fields } satisfies Tagged;
       }
       if (value instanceof AbortSignal) {
         const h = this.#next++;

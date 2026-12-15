@@ -48,7 +48,8 @@ function channels(answers) {
 const TOKEN = "TOKEN_abc";
 /** A function whose source holds the token, as a secret in a callback's body would. */
 const secret = function secret() { return "TOKEN_abc"; };
-/** An Error whose message is `message`, as a library may leave one (its own property, so its stack says only "e"). */
+/** An Error whose message is `message`, as a library may leave one (its own property, set after the Error is made: V8
+ *  writes its stack's first line from it when the stack is first read). */
 const errorSaying = (message) => Object.defineProperty(new Error("e"), "message", { value: message, enumerable: false });
 /** The messages that are no text, each with what it must not say, and the plain string that is said as it is. */
 const KINDS = {
@@ -115,6 +116,67 @@ test("an error whose message getter throws fails that answer, call or post alone
     saysNoCode(thrown, "a getter thrown");
     assert.equal(await child.call("svc", "ping", []), "pong");
     assert.deepEqual(heard, []);
+  } finally {
+    close();
+  }
+});
+
+/** Errors whose name, message or stack is an own enumerable property (Object.assign), with the name and message that cross. */
+const ASSIGNED = {
+  "a function message": [() => Object.assign(new Error("e"), { message: secret }), ["Error", "(not text)"]],
+  "an object message": [() => Object.assign(new Error("e"), { message: { said: TOKEN } }), ["Error", "(not text)"]],
+  "a function name": [() => Object.assign(new Error("e"), { name: secret }), ["Error", "e"]],
+  "a function stack": [() => Object.assign(new Error("e"), { stack: secret }), ["Error", "e"]],
+};
+
+for (const [row, [make, said]] of Object.entries(ASSIGNED)) {
+  test(`an error with ${row} as its own field crosses its text alone, never the field over it`, async () => {
+    const { child, heard, close } = channels({ answer: () => ({ failed: make() }), thrown: () => { throw make(); } });
+    try {
+      const answered = (await child.call("svc", "answer", [])).failed;
+      await child.call("svc", "hear", [make()]);
+      const thrown = await rejection(child.call("svc", "thrown", []));
+      for (const error of [answered, heard[0], thrown]) assert.deepEqual([error.name, error.message], said);
+      saysNoCode([answered, heard, thrown], row);
+      assert.equal(await child.call("svc", "ping", []), "pong");
+    } finally {
+      close();
+    }
+  });
+}
+
+/** Errors whose stack's first line V8 writes from other words than the ones that cross, with those words. */
+const UNDERWRITTEN = {
+  // A getter that says text here, then a function when V8 reads it again to write the stack.
+  "a message getter that changes its words": [() => { let reads = 0; return Object.defineProperty(new Error("e"), "message", { get: () => (reads++ === 0 ? "first words" : secret) }); }, "first words"],
+  // The same with no words first: the stack's first line is then the name alone, which V8's line begins with.
+  "a message getter that says nothing, then a function": [() => { let reads = 0; return Object.defineProperty(new Error("e"), "message", { get: () => (reads++ === 0 ? "" : secret) }); }, ""],
+  // A stack read while its message was a function, then the message changed to text.
+  "a stack read before its message changed": [() => { const error = new Error("e"); error.message = secret; void error.stack; error.message = "later words"; return error; }, "later words"],
+};
+
+for (const [row, [make, words]] of Object.entries(UNDERWRITTEN)) {
+  test(`an error with ${row} crosses its words without that stack`, async () => {
+    const { child, heard, close } = channels({ answer: () => ({ failed: make() }), thrown: () => { throw make(); } });
+    try {
+      const answered = (await child.call("svc", "answer", [])).failed;
+      await child.call("svc", "hear", [make()]);
+      const thrown = await rejection(child.call("svc", "thrown", []));
+      for (const error of [answered, heard[0], thrown]) assert.equal(error.message, words);
+      saysNoCode([answered, heard, thrown], row);
+    } finally {
+      close();
+    }
+  });
+}
+
+test("a Node error crosses with its stack, whose first line names its code", async () => {
+  const made = () => { try { Buffer.alloc(-1); } catch (error) { return error; } };
+  const { child, close } = channels({ thrown: () => { throw made(); } });
+  try {
+    const thrown = await rejection(child.call("svc", "thrown", []));
+    assert.deepEqual([thrown.name, thrown.code], ["RangeError", "ERR_OUT_OF_RANGE"]);
+    assert.match(thrown.stack, /^RangeError \[ERR_OUT_OF_RANGE\]: The value of "size" is out of range\./);
   } finally {
     close();
   }
