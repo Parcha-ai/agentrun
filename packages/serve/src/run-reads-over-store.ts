@@ -19,7 +19,7 @@ import { censusCut, censusDigest } from "./run-census.js";
 import { cutFileText } from "./run-file-cut.js";
 import { type RunCut, underCut } from "./run-cut.js";
 import { graphPaused } from "./run-pause-state.js";
-import { usageWordsOf, WITHHELD_SIGN_IN } from "./run-view.js";
+import { CANCEL_PHASE_ID, usageWordsOf, WITHHELD_SIGN_IN } from "./run-view.js";
 import { ChangeClock, type Page, RowLog } from "./rows.js";
 import { cutsAsText, entryAt, FILE_LIST_CAP, fileListOf, listFiles, RUN_FILE_CUT_MAX, sendFile, type FileView } from "./run-files.js";
 import { typeOf } from "./file-types.js";
@@ -412,7 +412,7 @@ export function runTimelines(deps: TimelineDeps): { page(store: Store, runId: st
   };
   const pollMs = deps.pollMs ?? 1_000;
 
-  async function once(store: Store, runId: string, after: number, limit: number, calls: boolean): Promise<TimelinePage> {
+  async function once(store: Store, runId: string, after: number, limit: number, calls: boolean): Promise<TimelinePage | undefined> {
     // The view first, then the rows, never both at once: the journal only grows, so the rows read after the view hold
     // every entry its status was read from. Read together, a message committed between the two reads gave a page that
     // said working before the message row it works on (#2307), or a waiting status with its parked call's row still
@@ -423,6 +423,10 @@ export function runTimelines(deps: TimelineDeps): { page(store: Store, runId: st
     const build = await rowsOf(key, store, runId, calls, ++ticks);
     const { rows, apply, bookings } = await build.rows;
     await tookBuild(store, build.store);
+    // A follower closes a stretch at a question. If cancellation committed between the reads, letting the
+    // phase run ahead would consume it at that question. Retry both reads before advancing the cursor:
+    // the phase is visible only after the run has committed its irreversible cancellation.
+    if (view.status !== "cancelled" && rows.some((row) => row.id === CANCEL_PHASE_ID)) return undefined;
     const status = String(view.status);
     const state = String(view.state);
     // Final when the run is terminal and settled (the view says so with poll_after_ms 0, as the old final did).
@@ -452,7 +456,8 @@ export function runTimelines(deps: TimelineDeps): { page(store: Store, runId: st
     async page(store, runId, after, waitMs, limit, calls = false) {
       const deadline = Date.now() + waitMs;
       for (;;) {
-        const page = await once(store, runId, after, limit, calls);
+        const page = await once(store, runId, after, limit, calls) ?? await once(store, runId, after, limit, calls);
+        if (!page) throw new ApiError("unavailable", "The run's cancellation is still being recorded. Try again.");
         if (!page.unchanged || page.final || Date.now() >= deadline) return page;
         await sleep(Math.min(pollMs, deadline - Date.now()));
       }

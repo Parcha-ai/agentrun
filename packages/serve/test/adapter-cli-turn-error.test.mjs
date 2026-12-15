@@ -2,6 +2,7 @@
 // words: the run's summary carries the error the adapter's turn ended with, never only the loop's generic "the run gave
 // no answer". Here the CLI is a scripted stand-in whose one turn ends failed with an error.
 import assert from "node:assert/strict";
+import { servedTimelineRows } from "../dist/run-timeline-served.js";
 import { test } from "node:test";
 import { observed, queue, recorder, release, STEADY_LEASE, stores, until } from "./runner-support.mjs";
 
@@ -192,6 +193,8 @@ test("a cancel accepted as a CLI turn ends interrupted on its own, before the ru
   assert.deepEqual([row.state, row.outcome, row.summary], ["stopped", "cancelled", "cancelled"], JSON.stringify(row));
   const view = await viewOverStore(opened.server, "run-1", { origin: "https://run.test", serverSecrets: () => [] });
   assert.equal(view.status, "cancelled", "the run reads cancelled, never input_required");
+  const rows = await servedTimelineRows({ serverSecrets: () => [], keyEnv: () => ({}) }, opened.server, "run-1", BACKGROUND_CONTEXT);
+  assert.equal(rows.filter((r) => r.kind === "phase" && r.summary === "Run cancelled").length, 1);
   await assert.rejects(opened.server.runs.reopen("run-1", { kind: "steer", body: { text: "Go on." } }), (e) => e instanceof RunFinal, "a cancelled run takes no further message");
 });
 
