@@ -16,6 +16,8 @@ import type { ClaimComputer } from "../workspace/computer-for-claim.js";
 import type { AdapterSpecDeps, ClaimRead } from "./adapter-run-spec.js";
 import type { Store } from "../store/store.js";
 import { postedTracing } from "../otel/tracer.js";
+import { logLine } from "../print.js";
+import type { Recording, RecordWatch } from "../computer-record.js";
 import { KNOWS_NOTHING } from "../claude-skill-args.js";
 import type { HostVerdict } from "../learning-judge.js";
 
@@ -121,15 +123,52 @@ export async function mirroredHold(remote: ComputerHold): Promise<ComputerHold> 
   };
 }
 
+/** What `error` says, for a log line: its message, or itself as a string; never a throw. */
+function reasonOf(error: unknown): string {
+  try {
+    return error instanceof Error ? String(error.message) : String(error);
+  } catch {
+    return "it cannot be read";
+  }
+}
+
+/** A browser's record (ClaimBrowser.record) as the run's process has it: across the channel a call, whose answer is a
+ *  promise of the runner's recording, never the recording. What this answers is one the caller can stop at once, as in
+ *  one process: its stop waits for the runner's recording and stops it. Neither throws, as a Recording's stop never does:
+ *  a record that failed (the recording never started) or a stop that failed is said once on `log`, at warn, with the
+ *  session and why, and the stop resolves. */
+export function recordHere(record: (id: string, watch: RecordWatch) => unknown, log: (line: string) => void): (id: string, watch: RecordWatch) => Pick<Recording, "stop"> {
+  const warn = (session: string, step: "record" | "stop", error: unknown): void => log(logLine("browser_recording_failed", { session, step, reason: reasonOf(error), level: "warn" }));
+  return (id, watch) => {
+    const made = new Promise<unknown>((resolve) => resolve(record(id, watch))).then(
+      (recording) => recording as Pick<Recording, "stop">,
+      (error: unknown) => void warn(id, "record", error),
+    );
+    return {
+      stop: async (why) => {
+        const recording = await made;
+        if (!recording) return;
+        await new Promise<void>((resolve) => resolve(recording.stop(why))).catch((error: unknown) => warn(id, "stop", error));
+      },
+    };
+  };
+}
+
 /** The claim's computer as the runner made it (Held.computer), with what must run here put back: the record of each
  *  computer call a tool call makes (computer-calls.ts recordedClient: the tool call's recordingCalls scope is this
  *  process's, and the runner's client sees each call arrive across the channel outside any), the mount check attach
  *  runs at once (the computer package's read-back, by its epoch, of a synced folder where it is one) and the person's hold over the computer's port (the
- *  runner's hold, mirrored: mirroredHold). */
-export async function computerHere(got: ClaimComputer): Promise<ClaimComputer> {
+ *  runner's hold, mirrored: mirroredHold), and a browser's record made one its caller can stop (recordHere: each failure
+ *  said on `log`). */
+export async function computerHere(got: ClaimComputer, log: (line: string) => void = () => {}): Promise<ClaimComputer> {
   const made = got as ClaimComputer & { computer?: { check?: { epoch?: number; sync?: true } } };
   const given = made.computer;
-  const recorded = given && "computer" in given ? { ...given, computer: { ...given.computer, client: recordedClient(given.computer.client) } } : given;
+  const recorded =
+    given && "computer" in given
+      ? { ...given, computer: { ...given.computer, client: recordedClient(given.computer.client) } }
+      : given?.kind === "browser" && typeof given.browser.record === "function"
+        ? { ...given, browser: { ...given.browser, record: recordHere(given.browser.record, log) } }
+        : given;
   const check = made.computer?.check;
   const computer = recorded && check ? { ...recorded, check: { readBackOf, ...(check.epoch !== undefined ? { epoch: check.epoch } : {}), ...(check.sync ? { sync: true as const } : {}) } } : recorded;
   const hold = got.held ? await mirroredHold(got.held.hold) : undefined;
@@ -162,7 +201,7 @@ export function childDeps(init: ChildInit, store: Store, journal: Journal, held:
       ...(typeof given.onMade === "function" ? { onMade: given.onMade as HeldComputerAsk["onMade"] } : {}),
       ...(given.startNow === true ? { startNow: true as const } : {}),
     };
-    return await computerHere((await held.computer(ask)) as ClaimComputer);
+    return await computerHere((await held.computer(ask)) as ClaimComputer, (line) => void channel.tryPost("runner", "log", [line]));
   }) as unknown as AdapterSpecDeps["computerForClaim"];
   // A harness's lines (its model proxy's) to the runner's log, as this process's own lines go: its stderr is collected
   // by no log. tryPost: a line past the channel's frame is not logged, never a throw into the writer.

@@ -3,7 +3,9 @@
 // (a name the other side exposed, or a handle it was given) and a method, and is answered with a value or an error.
 //
 // What crosses is data, with three exceptions, each passed by reference as a handle the receiver calls back through:
-// a function, an object with methods (a computer, a Workspace), and an AbortSignal (its abort is posted across). The
+// a function, an object with methods (a computer, a Workspace), and an AbortSignal (its abort is posted across). An
+// object with methods that is its own async iterator (next() and Symbol.asyncIterator: an async generator, a download's
+// read) stays one across, so `for await` reads it there as here, a call per step. The
 // sender keeps what it handed until the receiver's stand-in of it is collected (a release is then posted) or the
 // channel ends, so a long run's callbacks do not pile up on either side. An
 // error crosses as its name, message, code and own fields, made again on the other side as an instance of the class of
@@ -72,7 +74,7 @@ const RELEASE = "\u0000release";
 export const ABORT_UNCARRIED = "the abort's reason cannot cross to the other process";
 type Tagged =
   | { [TAG]: "fn"; h: number }
-  | { [TAG]: "obj"; h: number; data: Record<string, unknown>; methods: string[] }
+  | { [TAG]: "obj"; h: number; data: Record<string, unknown>; methods: string[]; ai?: true }
   | { [TAG]: "signal"; h: number; aborted: boolean; reason?: unknown }
   | { [TAG]: "error"; name: string; message: string; stack?: string; fields: Record<string, unknown> };
 
@@ -122,6 +124,19 @@ function methodsOf(value: object): string[] {
 const own = (target: Record<string, unknown>, key: string, value: unknown): void => {
   Object.defineProperty(target, key, { value, writable: true, enumerable: true, configurable: true });
 };
+
+/** Whether `value`, with methods `methods` (methodsOf), is its own async iterator (an async generator): it has next(), and
+ *  a Symbol.asyncIterator, each a method, read as methodsOf reads them (no getter runs). An iterable that is not its own
+ *  iterator (a ReadableStream, an object with Symbol.asyncIterator alone) is not one: what would cross is the iterator
+ *  its Symbol.asyncIterator makes, another object, made by running its code as it is encoded. */
+function isAsyncIterator(value: object, methods: readonly string[]): boolean {
+  if (!methods.includes("next")) return false;
+  for (let at: object | null = value; at && at !== Object.prototype; at = Object.getPrototypeOf(at)) {
+    const descriptor = Object.getOwnPropertyDescriptor(at, Symbol.asyncIterator);
+    if (descriptor) return typeof descriptor.value === "function";
+  }
+  return false;
+}
 
 /** Whether `value` holds a function anywhere (itself, or a member): it then crosses as a handle. */
 const hasMethods = (value: object): boolean => methodsOf(value).length > 0;
@@ -578,7 +593,7 @@ export class Channel {
       }
       if (isPlain(value) || !hasMethods(value)) return data;
       const methods = methodsOf(value);
-      return { [TAG]: "obj", h: this.#hand({ value, methods: new Set(methods) }), data, methods } satisfies Tagged;
+      return { [TAG]: "obj", h: this.#hand({ value, methods: new Set(methods) }), data, methods, ...(isAsyncIterator(value, methods) ? { ai: true as const } : {}) } satisfies Tagged;
     } finally {
       seen.delete(value);
     }
@@ -624,13 +639,15 @@ export class Channel {
       return fn;
     }
     if (tag === "obj" && Number.isSafeInteger(h)) {
-      const { data, methods } = tagged as { data?: unknown; methods?: unknown };
+      const { data, methods, ai } = tagged as { data?: unknown; methods?: unknown; ai?: unknown };
       if (!data || typeof data !== "object" || !Array.isArray(methods)) throw new ChannelRefused("a handed object is not one");
       const out = this.#decode(data) as Record<string, unknown>;
       // One token every method holds: the object is let go of once neither it nor any of its methods is held here.
       const kept = {};
       for (const name of methods) if (typeof name === "string") own(out, name, (...args: unknown[]) => (void kept, quiet(this.call(h as number, name, args))));
       this.#released.register(kept, h as number);
+      // Its own async iterator there, its own here: `for await` calls the stand-in's next(), and an early break its return().
+      if (ai === true) Object.defineProperty(out, Symbol.asyncIterator, { value: function (this: unknown) { return this; }, writable: true, configurable: true });
       return out;
     }
     if (tag === "signal" && Number.isSafeInteger(h)) {
