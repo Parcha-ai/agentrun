@@ -534,7 +534,7 @@ test("a page refusal is withheld, an allowed short result is unchanged and a cut
   const check = async () => ({ verdict: "allow" });
   const { gateway: blocked } = await setup(t, { resultGuard: moderate(check, 0.98) });
   const call = gateway => gateway.call("fake", "add", { a: 2, b: 3 }, { signal: signal() });
-  assert.match(textOf(await call(blocked)), /this page was withheld/);
+  assert.equal(textOf(await call(blocked)), "this tool result was withheld by result moderation mcp:fake/add");
   const { gateway, work } = await setup(t, { resultGuard: moderate(check) });
   assert.deepEqual(await call(gateway), { content: [{ type: "text", text: "5" }] });
   const long = await gateway.call("fake", "long", {}, { signal: signal() });
@@ -542,12 +542,29 @@ test("a page refusal is withheld, an allowed short result is unchanged and a cut
   assert.deepEqual(await readdir(work), []);
 });
 
-test("a shadow check cannot hold up or change a gateway answer", async (t) => {
-  const waiting = Promise.withResolvers();
+for (const verdict of ["allow", "refuse"]) test("a shadow check records a late " + verdict + " after the gateway answer ends the call", async (t) => {
+  const { logRecordOf } = await import("../dist/otel/logs.js");
+  const waiting = Promise.withResolvers(), logged = Promise.withResolvers(), call = new AbortController();
   let calls = 0;
-  const { gateway } = await setup(t, { resultGuard: moderate(() => { calls++; return waiting.promise; }, 0.98, "shadow") });
-  const answer = await gateway.call("fake", "add", { a: 2, b: 3 }, { signal: signal() });
-  waiting.resolve({ verdict: "refuse", text: "LINE-A" });
+  const resultGuard = { ...moderate(() => { calls++; return waiting.promise; }, 0, "shadow"), log: logged.resolve };
+  const { gateway } = await setup(t, { resultGuard });
+  const answer = await gateway.call("fake", "add", { a: 2, b: 3 }, { signal: call.signal });
+  call.abort();
   assert.equal(textOf(answer), "5");
   assert.equal(calls, 1);
+  waiting.resolve({ verdict });
+  const { attributes } = logRecordOf(await logged.promise, "info");
+  assert.equal(attributes["agentrun.harm"], verdict);
+  assert.equal(attributes["agentrun.action"], verdict === "allow" ? "deliver" : "would_withhold");
+});
+
+test("a result check takes its identity from the claim even when the call names another run, agent and workspace", async t => {
+  const args = { a: 2, b: 3, run_id: "run-b", agent_id: "agent-b", workspace: "other", labels: { workspace: "other" } };
+  const labels = { workspace: "here" };
+  let sent;
+  const { gateway, fake } = await setup(t, { resultGuard: { ...moderate(async q => { sent = q; return { verdict: "allow" }; }), labels } });
+  fake.tools.add = { ...fake.tools.add, input: { ...fake.tools.add.input, additionalProperties: true } };
+  assert.equal(textOf(await gateway.call("fake", "add", args, { signal: signal() })), "5");
+  assert.deepEqual(sent.arguments, args);
+  assert.deepEqual([sent.run_id, sent.agent_id, sent.labels], [identity.runId, identity.agentId, labels]);
 });

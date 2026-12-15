@@ -4,6 +4,7 @@ import { logRecordOf } from "../dist/otel/logs.js";
 import { guardResult } from "../dist/result-guard.js";
 
 const ask = { surface: "mcp", server: "example", tool: "mcp:example/list", runId: "run-a", agentId: "agent-a", labels: { team: "blue" }, arguments: { query: "ARG-A" }, text: "RESULT-A" };
+const unavailable = "this tool result was withheld: result moderation is unavailable right now. The call itself already ran; run it again only if it only reads data mcp:example/list";
 const allow = async () => ({ verdict: "allow" });
 const score = (injection) => ({ guard: async () => ({ wall: null, injection }) });
 
@@ -48,7 +49,7 @@ test("a later window at the page threshold withholds the whole result", async ()
   });
   assert.deepEqual(parts, ["a".repeat(15999), "🌱b"]);
   assert.equal(result.action, "withhold");
-  assert.match(result.text, /this page was withheld/);
+  assert.equal(result.text, "this tool result was withheld by result moderation mcp:example/list");
   assert.equal(result.injection, 0.75);
 });
 
@@ -98,13 +99,16 @@ for (const verdict of ["refuse", "timeout"]) test(`shadow returns before the ${v
 });
 
 test("missing scores and unavailable host answers withhold retryably in gate", async () => {
-  for (const deps of [{ check: async () => { throw Error("RESULT-A"); } }, { decider: score(null) },
-    { decider: score(NaN) }, { check: async () => ({ verdict: "refuse", retryable: true, text: "LINE-B" }) }]) {
+  for (const deps of [{ check: async () => { throw Error("RESULT-A"); }, decider: score(0) }, { decider: score(null) },
+    { decider: score(NaN) }]) {
     const result = await guardResult(ask, { mode: "gate", ...deps });
     assert.equal(result.action, "withhold");
     assert.equal(result.retryable, true);
-    assert.doesNotMatch(result.text, /RESULT-A/);
+    assert.equal(result.text, unavailable);
   }
+  const refused = await guardResult(ask, { mode: "gate", check: async () => ({ verdict: "refuse", retryable: true, text: "LINE-B" }) });
+  assert.equal(refused.text, "LINE-B");
+  assert.equal(refused.retryable, true);
 });
 
 test("disabled or unconfigured result checks stay silent", async () => {
@@ -120,7 +124,7 @@ test("a refusal without a line stays a refusal without suggesting a retry", asyn
   const result = await guardResult(ask, { mode: "gate", check: async () => ({ verdict: "refuse" }) });
   assert.equal(result.action, "withhold");
   assert.equal(result.retryable, false);
-  assert.match(result.text, /this page was withheld/);
+  assert.equal(result.text, "this tool result was withheld by result moderation mcp:example/list");
   assert.doesNotMatch(result.text, /Retry/);
 });
 
@@ -134,7 +138,8 @@ test("a configured MCP host still needs an operator page judge to deliver in gat
   const result = await guardResult(ask, { mode: "gate", check: allow });
   assert.equal(result.action, "withhold");
   assert.equal(result.injection, "unjudged");
-  assert.equal(result.retryable, true);
+  assert.equal(result.retryable, false);
+  assert.equal(result.text, "result moderation is not set up on this server mcp:example/list");
 });
 
 test("the operator result mode defaults to shadow, rejects unknown values and reaches children", async () => {
@@ -177,7 +182,9 @@ test("a retryable refusal without host text tells the model to retry", async () 
   const result = await guardResult(ask, { mode: "gate", check: async () => ({ verdict: "refuse", retryable: true }) });
   assert.equal(result.action, "withhold");
   assert.equal(result.retryable, true);
-  assert.match(result.text, /Retry the read/);
+  assert.equal(result.text, unavailable);
+  const web = await guardResult({ ...ask, surface: "web" }, { mode: "gate", check: async () => ({ verdict: "unjudged" }) });
+  assert.match(web.text, /Retry the read/);
 });
 
 test("a full shadow pool skips both checks and logs only busy for that result", async () => {

@@ -618,7 +618,9 @@ test("the runner checks an MCP answer with the run's identity before the faux mo
   assert.deepEqual(result.sent.arguments, { a: 2, b: 3 });
   assert.equal(result.sent.result_text, "5");
   assert.deepEqual((await api("GET", "/capabilities")).body.result_guard, { mode: "gate", injection: "unavailable" });
-  assert.equal(logs.filter(line => line.includes("event=result_guard_config ") && line.includes("injection=unavailable")).length, 1);
+  const starts = logs.filter(line => line.includes("event=result_guard_config "));
+  assert.equal(starts.length, 1);
+  assert.match(starts[0], /injection=unavailable .*level=warn/);
 });
 
 test("the runner uses the direct operator judge on a host-allowed MCP result", { timeout: 90_000 }, async t => {
@@ -638,8 +640,7 @@ test("the runner uses the direct operator judge on a host-allowed MCP result", {
   checkLocal();
   assert.equal(last.status, "completed");
   assert.deepEqual((await api("GET", "/capabilities")).body.result_guard, { mode: "gate", injection: "direct" });
-  const { withheldLine } = await import("@parcha/agentrun-web/server");
-  assert.equal((await api("GET", "/runs/" + runId)).body.result.final_answer, "The tool said: " + withheldLine("mcp:fake/add"));
+  assert.equal((await api("GET", "/runs/" + runId)).body.result.final_answer, "The tool said: this tool result was withheld by result moderation mcp:fake/add");
 });
 
 for (const source of ["withSecrets", "sealed store"]) test("an MCP result uses the operator judge saved only in " + source, async t => {
@@ -652,7 +653,6 @@ for (const source of ["withSecrets", "sealed store"]) test("an MCP result uses t
   const { mintSecret } = await import("../dist/standard-webhooks.js");
   const { mcpForClaim } = await import("../dist/runner/mcp-run.js");
   const { heldRedactor, keepText } = await import("../dist/runner/redact.js");
-  const { withheldLine } = await import("@parcha/agentrun-web/server");
   const { hookServer } = await import("./trigger-support.mjs");
   const { queued, storeOn } = await import("./store-helpers.mjs");
   const { store, dir } = await storeOn(t);
@@ -680,7 +680,7 @@ for (const source of ["withSecrets", "sealed store"]) test("an MCP result uses t
   t.after(() => mcp.release());
   const result = await mcp.tools[0].call({ a: 2, b: 3 }, { callId: "call-1", signal: new AbortController().signal });
   checkLocal();
-  assert.equal(result.text, withheldLine("mcp:fake/add"));
+  assert.equal(result.text, "this tool result was withheld by result moderation mcp:fake/add");
   assert.equal(hook.got.length, 1);
   assert.equal(Object.hasOwn(env, "TYPESAFE_API_KEY"), source === "withSecrets", "the claim's environment stays unchanged");
 });
