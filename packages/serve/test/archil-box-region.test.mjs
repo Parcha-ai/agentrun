@@ -9,7 +9,7 @@ import { agent, serve, withEnv } from "./support.mjs";
 import { archilControlFetch } from "./archil-control-fake.mjs";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 
-const { archilProviderSettings, withArchilRegion, noExecRegionOf } = await import("../dist/archil-settings.js");
+const { archilProviderSettings, archilRegionsEnabled, withArchilRegion, noExecRegionOf } = await import("../dist/archil-settings.js");
 
 const SRC = new URL("../src/", import.meta.url).pathname;
 const sources = (dir = SRC) => readdirSync(dir, { withFileTypes: true }).flatMap((entry) => (entry.isDirectory() ? sources(join(dir, entry.name)) : entry.name.endsWith(".ts") ? [join(dir, entry.name)] : []));
@@ -26,11 +26,21 @@ test("(b) where the region runs no exec, the Archil provider is handed no region
   const region = "gcp-us-central1";
   assert.equal(noExecRegionOf({ region }), region);
   assert.deepEqual(archilProviderSettings({ region }), {});
-  assert.deepEqual(withArchilRegion({ archilRegion: "aws-us-east-1", other: "kept" }, { region }), { other: "kept" });
+  const given = { archilRegion: "aws-us-east-1", other: "kept" };
+  assert.deepEqual(withArchilRegion(given, { region }, {}), given, "single-account claims keep the server's existing settings");
+  assert.deepEqual(withArchilRegion(given, { region }, { AGENTRUN_ARCHIL_PLACEMENT: "workspace=gcp-us-central1" }), { other: "kept" });
   assert.deepEqual(archilProviderSettings(undefined), {}, "Mode 1: none");
   const setting = PROVIDERS.find((one) => one.id === "archil")?.settings?.find((one) => one.option === "region");
   assert.equal(setting?.name, "archilRegion");
   assert.equal(setting?.required, true, "a provider with no region is not set up: no Archil box in another region");
+});
+
+test("account selection needs placement or a configured regional key, including a non-enumerable key", () => {
+  const env = { ARCHIL_API_KEY: "fake-test-key", AGENTRUN_ARCHIL_PLACEMENT: "  ", ARCHIL_API_KEY_AWS_US_EAST_1: "" };
+  assert.equal(archilRegionsEnabled(env), false);
+  assert.equal(archilRegionsEnabled({ AGENTRUN_ARCHIL_PLACEMENT: "agent=aws-us-east-1" }), true);
+  Object.defineProperty(env, "ARCHIL_API_KEY_AWS_US_WEST_2", { value: "fake-test-key" });
+  assert.equal(archilRegionsEnabled(env), true);
 });
 
 test("two workspace disks on one server select different providers after a placement change", async () => {
@@ -54,7 +64,7 @@ test("archilProviderSettings is the one source of archilRegion in serve, and a p
   const naming = sources().filter((file) => /\barchilRegion\b/.test(readFileSync(file, "utf8")));
   assert.deepEqual(naming.map((file) => file.slice(SRC.length)), ["archil-settings.ts"]);
   const pane = readFileSync(join(SRC, "runner/pane-loop.ts"), "utf8");
-  assert.match(pane, /settings: withArchilRegion\(host\.computerDeps\?\.settings, archil, host\.env\)/);
+  assert.match(pane, /settings: withArchilRegion\(host\.computerDeps\?\.settings, archil, claimArchilEnv\(host\.env\)\)/);
   assert.match(pane, /const noExec = noExecRegionOf\(archil\)/);
 });
 

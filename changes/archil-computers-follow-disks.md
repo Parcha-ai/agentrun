@@ -2,7 +2,8 @@
 packages: @parcha/agentrun-serve, @parcha/agentrun-client
 kind: feature
 ---
-Archil boxes, mounts, file access, serverless commands and pane repository mirrors use the disk's region.
+With placement or a regional key configured, Archil boxes, mounts, file access, serverless commands and
+pane repository mirrors use the disk's region. Single-account servers keep the existing record formats by default.
 With placement rules configured, GET and POST `/v2/workspace/disk` report the disk's
 stored region in `workspace_disk.region`, even after placement changes.
 In Mode 2 with an explicit workspace placement rule, a pane needs a ready workspace disk. Create it with

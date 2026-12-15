@@ -192,9 +192,13 @@ export function archilProviderSettings(archil: { readonly region: string } | und
 export function withArchilRegion(given: Readonly<Record<string, string | undefined>> | undefined, disk: { readonly region: string } | undefined, env: KeyEnv = process.env): Readonly<Record<string, string | undefined>> {
   const settings = { ...given };
   // An exec-less disk must also cancel a region carried over from the server's offers.
-  if (disk) delete settings.archilRegion;
+  if (disk && archilRegionsEnabled(env)) delete settings.archilRegion;
   return { ...settings, ...archilProviderSettings(disk, env) };
 }
+
+/** Stand-alone claims have always read their computer region from the runner process. Only
+ *  a regional deployment selects the account from the environment supplied to the claim. */
+export const claimArchilEnv = (env: KeyEnv = process.env): KeyEnv => archilRegionsEnabled(env) ? env : process.env;
 
 /** A stand-alone Archil box also needs its own region kept across a change to the server's settings. */
 export const archilBoxRegion = (settings?: Readonly<Record<string, string | undefined>>): string | undefined => settings?.archilRegion;

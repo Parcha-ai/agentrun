@@ -3408,7 +3408,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const paneRevision = pane === undefined ? revision : paneModelRevision(revision, pane);
     const modelHarness = paneRevision !== revision && paneRevision.kind === "agentic" ? paneRevision.body.harness : undefined;
     const defaults = await loadArchilSettings(store, process.env);
-    if (defaults && agent && !noFolder && !diskRegion) {
+    if (defaults && agent && !noFolder && !diskRegion && archilRegionsEnabled(process.env)) {
       if (namedDisk) {
         diskRegion = await archil.launchDiskRegion(namedDisk, defaults.region, await launchDiskScope(namedDisk));
       } else {

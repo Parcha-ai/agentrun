@@ -67,7 +67,7 @@ import { capacityEndMessage, createRefusal, startRefusedEnd, startRefusedEndMess
 import { LOST_RECREATES, lostEnd, lostInCallWords, lostRecreatedWords } from "../computer-lost.js";
 import { missingNeeds, needsNoSandboxWords, needsWords } from "../computer-needs.js";
 import { inToolCall, stopRun } from "../paid-calls.js";
-import { archilBoxRegion } from "../archil-settings.js";
+import { archilBoxRegion, archilRegionsEnabled } from "../archil-settings.js";
 import { withArchilKey } from "./archil-key.js";
 import { cleanupProviderOptions, type JanitorDeps, keptMountRevoke } from "./computer-janitor.js";
 import { getSealedKey } from "../server-keys.js";
@@ -1574,8 +1574,11 @@ export async function computerForClaim(
   const paired = deps.attached ? await deps.attached.rows() : [];
   const readKey = deps.keyOf ?? (async (name: string) => (deps.sealKey ? await getSealedKey(store, deps.sealKey, name) : undefined));
   const keyOf = withArchilKey(readKey, deps.archilKey);
-  const regionOf = (provider: string, folder?: string) => provider === "archil" ? deps.mountRegion ?? archilBoxRegion(deps.settings)
-    : folder === "archil" ? deps.mountRegion : undefined;
+  const regionOf = (provider: string, folder?: string) => {
+    if (deps.mountRegion && (provider === "archil" || folder === "archil")) return deps.mountRegion;
+    if (provider === "archil" && archilRegionsEnabled(deps.archilCleanup?.().env)) return archilBoxRegion(deps.settings);
+    return undefined;
+  };
   // Each provider as this server has it (registryHere: the mounts its keys turn on, whether the operator names its
   // image, and no Archil mount where its settings make its machines dial this server), as a run's start reads it, so the
   // claim holds the folder the start said it would.

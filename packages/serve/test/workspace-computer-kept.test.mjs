@@ -234,6 +234,64 @@ async function server({ setting = E2B_DESKTOP, mode = 1, groups = DESKTOP_GROUPS
 const creates = (account) => account.calls.filter(([verb]) => verb === "create").map(([, id]) => id);
 const deletes = (account) => account.calls.filter(([verb, , how]) => verb === "release" && how === "delete").map(([, id]) => id);
 
+test("single-account Archil keeps a park and a lost claim without a region", async () => {
+  const { takeLeft } = await import("../dist/workspace/computer-left.js");
+  const setting = { provider: "archil", kind: "sandbox" };
+  const one = await server({ setting, groups: ["exec", "files", "processes"] });
+  const env = { AGENTRUN_COMPUTER_ARCHIL_REGION: "aws-us-east-1", ARCHIL_API_KEY: "fake-test-key" };
+  const deps = { noFolder: true, startNow: true, providers: { archil: () => one.account.provider },
+    settings: { archilRegion: "aws-us-east-1" }, keyOf: async name => env[name], archilCleanup: () => ({ env }) };
+  const first = await one.claim(3, deps);
+  assert.equal(await first.park("approval"), true);
+  const ref = { ...setting, id: "c1", name: "c1", epoch: 3 };
+  assert.deepEqual(await one.store.settings.get(keptKeyOf("run-1")), { ...ref, until: T0 + KEEP_MS, started: STARTED });
+  const resumed = await one.claim(5, deps, { holder: RUNNER_A });
+  assert.equal(await resumed.leave(), true);
+  const claim = { runId: "run-1", ...one.whose, epoch: 7 };
+  const left = takeLeft(claim, RUNNER_A, setting);
+  assert.ok(left, "the runner can recover the original entry without a region");
+  const { drop, ...saved } = left;
+  await drop();
+  assert.deepEqual(saved, { ...ref, runId: "run-1", ...one.whose, holder: RUNNER_A });
+});
+
+test("single-account Archil leaves a second failed revoke under the run and disk pair", async () => {
+  let refuse = false;
+  const archil = archilControlFetch({ answer: ({ method }) => refuse && method === "DELETE" ? { status: 500, body: { error: "Archil is down" } } : undefined });
+  const one = await server({ mode: 2, archil });
+  const step = await archilStepOf(one, archil, 3, { env: {} });
+  await step.token();
+  const first = { epoch: 1, disk: "dsk-00000000000000ff", until: T0 };
+  await one.store.settings.put("archil_revoke:run-1", first);
+  step.release();
+  refuse = true;
+  await assert.rejects(step.revoke(), /Archil is down/);
+  assert.deepEqual(await one.store.settings.get("archil_revoke:run-1"), first);
+  assert.deepEqual(await one.store.settings.all({ prefix: "archil_revoke_disk:" }), [{
+    key: "archil_revoke_disk:" + JSON.stringify(["run-1", DISK]), value: { run: "run-1", epoch: 3, disk: DISK, until: T0 },
+  }]);
+});
+
+test("single-account Archil marks a legacy park ending before delete even when the claim epoch changed", async () => {
+  const { runLabels } = await import("@parcha/agentrun-computer");
+  const { store, account, whose, sealKey } = await server();
+  store.runs.set("run-1", "stopped");
+  const { value: box } = await account.provider.create({ labels: runLabels("run-1", 5, whose.server, STARTED) });
+  const key = keptKeyOf("run-1");
+  const kept = { provider: "archil", kind: "sandbox", ...box, epoch: 3, until: T0 + KEEP_MS, started: STARTED };
+  await store.settings.put(key, kept);
+  const marked = [];
+  const providers = { archil: () => ({ ...account.provider, release: async (...args) => {
+    marked.push((await store.settings.get(key)).ending);
+    return account.provider.release(...args);
+  } }) };
+  const env = { AGENTRUN_COMPUTER_ARCHIL_REGION: "aws-us-east-1" };
+  await sweepServerComputers({ store, computers: { kinds: KINDS, providers, keyOf: async () => "fake-test-key" }, env, sealKey });
+  assert.deepEqual(marked, [true]);
+  assert.deepEqual(deletes(account), [box.id]);
+  assert.deepEqual(await store.settings.get(key), { ...kept, ended: true });
+});
+
 test("a desktop parked and resumed within 10 minutes is the same computer: attached again, no create, nothing let go, never called a new one, its mount credential kept", async () => {
   const one = await server();
   const said = [];
@@ -505,7 +563,7 @@ test("reclaim after a stand-alone Archil region change ends the old box there an
   } };
   const claim = (epoch, env) => one.claim(epoch, { providers, noFolder: true, startNow: true,
     keyOf: async name => env[name], archilCleanup: () => ({ env }), settings: archilProviderSettings(undefined, env) });
-  const first = await claim(3, { AGENTRUN_COMPUTER_ARCHIL_REGION: "aws-us-east-1", ARCHIL_API_KEY: EAST_KEY });
+  const first = await claim(3, { AGENTRUN_COMPUTER_ARCHIL_REGION: "aws-us-east-1", ARCHIL_API_KEY: EAST_KEY, ARCHIL_API_KEY_AWS_US_WEST_2: WEST_KEY });
   assert.equal(await first.park("approval"), true);
   assert.equal((await readKept(one.store.settings, "run-1")).region, "aws-us-east-1");
   const resumed = await claim(5, { AGENTRUN_COMPUTER_ARCHIL_REGION: "aws-us-west-2", ARCHIL_API_KEY: WEST_KEY, ARCHIL_API_KEY_AWS_US_EAST_1: EAST_KEY });
@@ -534,12 +592,12 @@ for (const source of ["stand-alone", "legacy disk", "unchanged"]) {
     } };
     const claim = (epoch, env) => one.claim(epoch, { providers, noFolder: true, startNow: true, log: line => logged.push(line),
       keyOf: async name => env[name], archilCleanup: () => ({ env }), settings: archilProviderSettings(undefined, env) });
-    const first = await claim(3, { AGENTRUN_COMPUTER_ARCHIL_REGION: "aws-us-east-1", ARCHIL_API_KEY: EAST_KEY });
+    const first = await claim(3, { AGENTRUN_COMPUTER_ARCHIL_REGION: "aws-us-east-1", ARCHIL_API_KEY: EAST_KEY, ARCHIL_API_KEY_AWS_US_WEST_2: WEST_KEY });
     assert.equal(await first.park("approval"), true);
     const moved = source !== "unchanged";
     if (moved) {
       // The old key is unavailable on resume. The new runner dies before parking its own box.
-      await claim(5, { AGENTRUN_COMPUTER_ARCHIL_REGION: "aws-us-west-2", ARCHIL_API_KEY: WEST_KEY });
+      await claim(5, { AGENTRUN_COMPUTER_ARCHIL_REGION: "aws-us-west-2", ARCHIL_API_KEY: WEST_KEY, AGENTRUN_ARCHIL_PLACEMENT: "agent=aws-us-west-2" });
       assert.equal((await readKept(store.settings, "run-1")).ending, true);
       assert.ok(west.computers.has("c1"));
     }
@@ -1861,17 +1919,18 @@ test("Mode 2, a run's process whose credential remove failed, its runner's relea
   assert.deepEqual(nicknames(archil), [], "removed by the janitor's pass");
 });
 
-test("Mode 2, a lost claim's revoke failing after its release: the remove is left, and the janitor's next pass removes the credential, then the row", async () => {
+for (const placement of [false, true]) test(`Mode 2, a lost claim's revoke failing after its release leaves a row the janitor clears (placement ${placement ? "on" : "off"})`, async () => {
   let refuse = false;
   const archil = archilControlFetch({ answer: ({ method }) => (refuse && method === "DELETE" ? { status: 500, body: { error: "Archil is down" } } : undefined) });
   const one = await server({ mode: 2, archil });
-  const step = await archilStepOf(one, archil, 3);
+  const env = placement ? { AGENTRUN_ARCHIL_PLACEMENT: "agent=aws-us-east-1" } : {};
+  const step = await archilStepOf(one, archil, 3, { env });
   await step.token();
   // A lost claim: its release first (nothing owed yet, nothing left), then its revoke, which Archil refuses.
   step.release();
   refuse = true;
   await assert.rejects(step.revoke(), /Archil is down/);
-  assert.deepEqual(await one.store.settings.get("archil_revoke:run-1"), { epoch: 3, disk: DISK, region: "aws-us-east-1", until: T0 }, "the remove left for the janitor");
+  assert.deepEqual(await one.store.settings.get("archil_revoke:run-1"), { epoch: 3, disk: DISK, ...(placement ? { region: "aws-us-east-1" } : {}), until: T0 }, "the remove left for the janitor");
   assert.deepEqual(nicknames(archil), ["agentrun:run-1:3"], "still at Archil");
   refuse = false;
   assert.deepEqual((await one.janitor()).failed, []);

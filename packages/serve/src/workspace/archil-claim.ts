@@ -18,7 +18,7 @@
 // refused. A row that is missing, or that does not open under the seal key (sealed under another key, or for another
 // row), refuses in words that name the row and never hold a value. Nothing here reads the environment: the settings,
 // the store's sealed keys and the seal key are handed in.
-import { ARCHIL_API_KEY_ROW, archilPlacementEnabled, type ArchilSettings, DEFAULT_ARCHIL_EXEC_IMAGE, runDiskRegion } from "../archil-settings.js";
+import { ARCHIL_API_KEY_ROW, archilPlacementEnabled, archilRegionsEnabled, type ArchilSettings, DEFAULT_ARCHIL_EXEC_IMAGE, runDiskRegion } from "../archil-settings.js";
 import type { KeyEnv } from "../key-meta.js";
 import type { SealedKeys } from "../store/store.js";
 import { type FolderTakeover, takeOverFolder } from "./folder-takeover.js";
@@ -125,7 +125,7 @@ export interface ArchilClaim {
 /** What the computer composer needs for an Archil mount. The account key stays in the runner,
  *  behind the claim's lifetime check. Only the separately minted mount tokens reach a computer. */
 export function archilMount(claim: ArchilClaim) {
-  return { mountDisk: () => claim.disk.id, mountRegion: claim.region, ...(claim.providerKey ? { archilKey: claim.providerKey } : {}) };
+  return { mountDisk: () => claim.disk.id, ...(claim.providerKey ? { mountRegion: claim.region, archilKey: claim.providerKey } : {}) };
 }
 
 const RELEASED = "the run's Archil keys were released (its loop ended or its claim was lost)";
@@ -176,6 +176,7 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
   } catch (error) {
     throw new ArchilClaimRefused(`This server's Archil exec image ${JSON.stringify(defaults.image)} can't be used: ${(error as Error).message}`, { cause: error });
   }
+  const regional = archilRegionsEnabled(env);
   const region = await runDiskRegion(run.store, run.agentId, run.launch, defaults, env);
   const settings = await archilAccount(region, { defaults, store: { sealedKeys: options.keys }, env, sealKey, control: options.control });
   const held = new Set<string>();
@@ -230,7 +231,7 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
   const leave = (): Promise<void> => {
     const mount = options.mount;
     if (!owed || mount === undefined) return Promise.resolve();
-    const writing = (left ??= options.keys.clock().then((until) => leaveMountRevoke(options.run.store.settings, mount.runId, { epoch: mount.epoch, disk: chosen.diskId, region: chosen.region, until })));
+    const writing = (left ??= options.keys.clock().then((until) => leaveMountRevoke(options.run.store.settings, mount.runId, { epoch: mount.epoch, disk: chosen.diskId, ...(regional ? { region: settings.region } : {}), until })));
     void writing.catch(() => {
       if (left === writing) left = undefined;
     });
@@ -321,7 +322,7 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
     disk,
     diskKind: chosen.kind,
     region: settings.region,
-    providerKey: takeOverControl.key,
+    ...(regional ? { providerKey: takeOverControl.key } : {}),
     image,
     secrets: held,
     token: async () => {

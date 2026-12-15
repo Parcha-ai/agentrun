@@ -536,7 +536,8 @@ export async function sweepServerComputers(deps: Pick<JanitorDeps, "store" | "co
     const make = Object.hasOwn(computers.providers, entry.id) ? computers.providers[entry.id] : undefined;
     if (!make) continue;
     const regions: (string | undefined)[] = [undefined];
-    if (entry.id === "archil") {
+    const regional = entry.id === "archil" && archilRegionsEnabled(deps.env);
+    if (regional) {
       // A runner can die before parking a box. Sweep configured accounts even after a change
       // of stand-alone region or disk placement. The first pass already covers the current one.
       const current = archilBoxRegion(providerSettings);
@@ -556,7 +557,7 @@ export async function sweepServerComputers(deps: Pick<JanitorDeps, "store" | "co
         // An idle orphan past the longest timeout this provider accepts has already had its full idle window.
         const lookbackMs = provider.recoveryLookbackMs ?? maxLifetimeMs;
         if (list && Number.isSafeInteger(lookbackMs) && lookbackMs > 0) scopedProviders.push({ id: entry.id, provider, list, lookbackMs });
-        const boxRegion = entry.id === "archil" ? region ?? archilBoxRegion(providerSettings) : undefined;
+        const boxRegion = regional ? region ?? archilBoxRegion(providerSettings) : undefined;
         const account = boxRegion ? { region: boxRegion, byDefault: !region } : undefined;
         if (lifetime === "janitor" || (eligible && listing === "bulk")) await sweepProvider(entry.id, provider, lifetime === "vendor", undefined, account);
       } catch (error) {

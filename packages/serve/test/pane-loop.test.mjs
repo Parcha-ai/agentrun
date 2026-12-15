@@ -2199,6 +2199,17 @@ test("a runner's stop lets the pane's sandbox go before what the claim holds (it
   assert.equal(sandbox.made.heldAtRelease, true, `the sandbox was let go while the claim still held its keys, so its folder's modes and links are recorded: ${said()}`);
 });
 
+test("single-account Archil takes the stand-alone pane region from the process", { timeout: 60_000 }, async t => {
+  const { withEnv } = await import("./support.mjs");
+  withEnv(t, { AGENTRUN_COMPUTER_ARCHIL_REGION: "aws-us-east-1" }, [
+    "AGENTRUN_ARCHIL_PLACEMENT", ...Object.getOwnPropertyNames(process.env).filter(name => name.startsWith("ARCHIL_API_KEY_")),
+  ]);
+  const hostEnv = { AGENTRUN_COMPUTER_ARCHIL_REGION: "aws-us-west-2" };
+  const { server, sandbox } = await paneRun(t, { hostEnv });
+  await until(async () => sandbox.made.count || (await server.runs.get(RUN)).state === "failed", "a box requested or a failed pane");
+  assert.deepEqual(sandbox.made.settings, [{ archilRegion: "aws-us-east-1" }], JSON.stringify((await server.runs.get(RUN)).error));
+});
+
 test("a pane on a Mode 2 server asks for its sandbox with Archil's region, as every run's claim does, so an Archil computer can be made", { timeout: 120_000 }, async (t) => {
   const disk = new FakeArchilDisk();
   const control = archilControlFetch();
@@ -2331,6 +2342,7 @@ test("a Claude Code pane on its workspace's disk is told the workspace's and its
   const [, told] = await until(() => /TOLD (\[[^\]]*\])/.exec(screen.written), `what Claude Code was told, on its screen: ${JSON.stringify(screen.written)} ${said()}`);
   input(Buffer.from([0x1d]));
   await done;
+  assert.equal(await server.settings.get(`archil.run.${RUN}`), undefined, "a single-account pane keeps no extra workspace disk pin");
   assert.deepEqual(JSON.parse(told), ["MARK-BANANA", "MARK-CLAUDE-AGENT"], `the workspace's AGENTS.md, then the agent's: ${said()}`);
   assert.match(said(), /the instructions on the workspace disk at this pane's start: desk\/ \d+ bytes, agents\/[a-z0-9-]+\/ \d+ bytes/, "what was read is said in the log");
   assert.match(said(), /Claude Code is told \d+ bytes of instructions: workspace disk layers in/, "what the CLI is told is said in the log");

@@ -57,7 +57,7 @@
 // (releaseOlder), whatever the claim's epoch: one try, bounded as the computers' are, a failure said in the log. A later
 // claim that took the run keeps its sessions, as it keeps its computers; --faux opens no vendor's.
 import { type ComputerProvider, epochOf, ok, releaseOlder, RUN_START_LABEL, RUN_SERVER_LABEL } from "@parcha/agentrun-computer";
-import { archilBoxRegion, providerSettingsNow, runDiskKept } from "../archil-settings.js";
+import { archilBoxRegion, archilRegionsEnabled, providerSettingsNow, runDiskKept } from "../archil-settings.js";
 import type { ProviderSettings } from "../computer-keys.js";
 import { readLaunchBody } from "../run-launch.js";
 import { type Claim, type RunRow, type Store, StoreLaunchMissing } from "../store/index.js";
@@ -210,7 +210,7 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: Pick<Claim, 
     if (account.kind === "parked") {
       if (entry.id !== "archil") return undefined;
       region = account.region;
-    } else if (entry.id === "archil") {
+    } else if (entry.id === "archil" && archilRegionsEnabled(deps.env)) {
       region = (await runDiskKept(store, runId, launch))?.region;
       if (account.except) {
         // A stand-alone box or a legacy disk uses the current default. Compare its
@@ -416,7 +416,7 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: Pick<Claim, 
     };
     // Give both accounts the same deadline and independent retries. A missing key or a
     // stalled provider in one region must not hold up the other.
-    if (kept?.provider === "archil" && kept.region) {
+    if (kept?.provider === "archil" && kept.region && archilRegionsEnabled(deps.env)) {
       await Promise.all([endAccount({ kind: "parked", region: kept.region }), endAccount({ kind: "run", except: kept.region })]);
     } else {
       await endAccount({ kind: "run" });
