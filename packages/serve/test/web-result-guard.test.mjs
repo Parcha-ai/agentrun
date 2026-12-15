@@ -38,13 +38,13 @@ async function claimed(mode, check, threshold = "0.99") {
   };
 }
 
-async function fetchPage(env, args = {}) {
-  const reply = await webFetchTool(env).execute({ url, ...args }, {}, {});
+async function fetchPage(env, args = {}, signal) {
+  const reply = await webFetchTool(env).execute({ url, ...args }, {}, { abortSignal: signal });
   return { message: reply.output[0].text, page: reply.details[TOOL_VALUE] };
 }
 
-async function browserPage(env, page = {}) {
-  const delivery = await webOf(env).guardRead({ url, form: "text", text: body, ...page });
+async function browserPage(env, page = {}, signal) {
+  const delivery = await webOf(env).guardRead({ url, form: "text", text: body, ...page }, signal);
   return { message: delivery.withheld ?? delivery.show(body), page: delivery.withheld ? delivery : { limit: delivery.limit } };
 }
 
@@ -105,27 +105,6 @@ for (const [tool, read] of [["web_fetch", fetchPage], ["browser_read", browserPa
     assert.equal(calls, 2);
   });
 
-  for (const mode of ["shadow", "warn"]) {
-    test(`${tool} ${mode} sends the page before result moderation finishes and logs a late refusal`, async t => {
-      const logs = recording(t);
-      const pending = Promise.withResolvers();
-      let calls = 0;
-      const env = await claimed(mode, () => { calls++; return pending.promise; });
-      const expected = await read(await claimed(mode));
-      try {
-        assert.deepEqual(await read(env), expected);
-        assert.equal(calls, 1);
-        assert.deepEqual(logs(), []);
-      } finally {
-        pending.resolve(refuse);
-      }
-      await tick();
-      assert.equal(logs().length, 1);
-      assert.equal(logRecordOf(logs()[0], "info").attributes["agentrun.action"], "would_withhold");
-      assert.doesNotMatch(logs()[0], /Plain notes|RESULT-LINE-A/);
-    });
-  }
-
   test(`${tool} off asks neither judge and keeps the page`, async () => {
     let calls = 0;
     const env = await claimed("off", async () => { calls++; return refuse; });
@@ -140,6 +119,42 @@ for (const [tool, read] of [["web_fetch", fetchPage], ["browser_read", browserPa
     assert.ok(expected.page.withheld);
     assert.deepEqual(await read(await claimed("gate", async () => refuse, "0.75")), expected);
   });
+}
+
+for (const [tool, read, args] of [
+  ["web_fetch", fetchPage, {}],
+  ["browser_read", browserPage, {}],
+  ["snapshot", browserPage, { form: "snapshot" }],
+]) {
+  for (const mode of ["shadow", "warn"]) {
+    for (const [answer, action] of [[allow, "deliver"], [refuse, "would_withhold"]]) {
+      test(`${tool} ${mode} logs a late ${answer.verdict} when the caller aborts on reply`, async t => {
+        const logs = recording(t);
+        const pending = Promise.withResolvers();
+        const caller = new AbortController();
+        let calls = 0;
+        const env = await claimed(mode, () => { calls++; return pending.promise; });
+        const expected = await read(await claimed(mode), args);
+        try {
+          const reply = await read(env, args, caller.signal);
+          caller.abort();
+          assert.deepEqual(reply, expected);
+          assert.equal(calls, 1);
+          await tick();
+          assert.deepEqual(logs(), []);
+        } finally {
+          pending.resolve(answer);
+        }
+        await tick();
+        assert.equal(logs().length, 1);
+        const { attributes } = logRecordOf(logs()[0], "info");
+        assert.equal(attributes["agentrun.tool"], tool);
+        assert.equal(attributes["agentrun.harm"], answer.verdict);
+        assert.equal(attributes["agentrun.action"], action);
+        assert.doesNotMatch(logs()[0], /Plain notes|RESULT-LINE-A/);
+      });
+    }
+  }
 }
 
 test("browser result moderation checks the same complete windows and withholds a later refusal", async () => {
