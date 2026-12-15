@@ -76,7 +76,7 @@ const someoneWrote = (entries: readonly EntryRecord[]): boolean => {
 };
 import { failureOf } from "./failure-of.js";
 import { type AlsoRow, type Claim, ClaimRefused, type Command, type CommandOutcome, deniedText, type EndOfRunAnswer, type EndRepair, type EndOfRunTurn, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, CAP_CUT, CONTINUE_WORDS, NO_ANSWER_WORDS, noAnswerEnd, noteOf, OUTPUT_LIMIT, stopEnd, type StopReason } from "./loop-contract.js";
-import { createReleaseWindow } from "./loop/release.js";
+import { createReleaseWindow, type SettleHook } from "./loop/release.js";
 import { createStopControl } from "./loop/stop.js";
 import { type AskOptions, jobEndEntry, jobEndKept, keepJobEnd, lookBackAtOpen, lookBackSteps, reflectionOpen } from "./loop/look-back.js";
 import { carriedRecordCut, type HeldRedact, mustHold, requestCut } from "./redact.js";
@@ -384,6 +384,10 @@ export interface HostLifecycle {
   /** Run when the claim stops waiting on its beforeRelease (the release's bound passed), with the Harness still open and
    *  their writes still taken: what a host books of the time it knows so far, for what it could not let go. */
   readonly releaseCut?: readonly ((harness: Harness) => void | Promise<void>)[];
+  /** Each computer's time booked up to now (runner/final-sync.ts registerComputerRelease): after every beforeRelease hook
+   *  at a park, a shutdown or a lost claim; at the run's end after its project capture, still before its cost is read, so
+   *  the capture's time is in the run's cost. Its `ending` runs when the end begins (loop/release.ts SettleHook). */
+  readonly settle?: readonly SettleHook[];
   /** Asked when the run's turn ends on its question to the person (ask_person), before it parks: a tool host holding
    *  something the person may still use while they answer (the browser's open session, its live view, its page) holds the
    *  person's time for it under the run's cap and answers a PersonWait, and the run waits in its claim (the browser's
@@ -407,21 +411,23 @@ const WAITS_ON: Readonly<Record<ParkCause, string>> = {
 
 /** A HostLifecycle and the ToolHost members that fill it: what a spec's ToolHost takes, and hands the loop. */
 export function hostLifecycle(): HostLifecycle & {
-  register: { onConversation(write: HostLifecycle["onConversation"][number]): void; beforeResume(settle: HostLifecycle["beforeResume"][number]): void; beforeRelease(stop: HostLifecycle["beforeRelease"][number]): void; releaseCut(book: NonNullable<HostLifecycle["releaseCut"]>[number]): void; personWait(hold: NonNullable<HostLifecycle["personWait"]>[number]): void };
+  register: { onConversation(write: HostLifecycle["onConversation"][number]): void; beforeResume(settle: HostLifecycle["beforeResume"][number]): void; beforeRelease(stop: HostLifecycle["beforeRelease"][number]): void; releaseCut(book: NonNullable<HostLifecycle["releaseCut"]>[number]): void; personWait(hold: NonNullable<HostLifecycle["personWait"]>[number]): void; settle(hook: SettleHook): void };
 } {
   const onConversation: HostLifecycle["onConversation"][number][] = [];
   const beforeResume: HostLifecycle["beforeResume"][number][] = [];
   const beforeRelease: HostLifecycle["beforeRelease"][number][] = [];
   const personWait: NonNullable<HostLifecycle["personWait"]>[number][] = [];
   const releaseCut: NonNullable<HostLifecycle["releaseCut"]>[number][] = [];
+  const settle: SettleHook[] = [];
   return {
-    onConversation, beforeResume, beforeRelease, releaseCut, personWait,
+    onConversation, beforeResume, beforeRelease, releaseCut, personWait, settle,
     register: {
       onConversation: (write) => void onConversation.push(write),
       beforeResume: (settle) => void beforeResume.push(settle),
       beforeRelease: (stop) => void beforeRelease.push(stop),
       releaseCut: (book) => void releaseCut.push(book),
       personWait: (hold) => void personWait.push(hold),
+      settle: (hook) => void settle.push(hook),
     },
   };
 }
@@ -795,20 +801,44 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
    *  already under way when the shutdown comes (one a run began in the close's drain) takes both from then: its cut is set
    *  again by the window, and its commits, the cut's charge and record among them, are taken through the seal the
    *  shutdown makes. */
-  const releaseHost = async (on: Harness | undefined): Promise<void> => {
+  const releaseHost = async (on: Harness | undefined, how: { readonly end?: true } = {}): Promise<void> => {
     try {
-      await releaseHostNow(on);
+      await releaseHostNow(on, how);
     } finally {
       releaseWindow.releaseHold?.();
     }
   };
-  const releaseHostNow = async (on: Harness | undefined): Promise<void> => {
+  /** Whether the computers' settle is still owed: the run's end let the tool hosts go and left it for after the project
+   *  capture (settleHost). A release that comes first (the end path cut, a shutdown, a lost claim) runs it then. */
+  let settleOwed = false;
+  const releaseHostNow = async (on: Harness | undefined, how: { readonly end?: true }): Promise<void> => {
     endWait();
-    if (hostReleased || !on) return;
+    if (!on) return;
+    if (hostReleased) {
+      if (!how.end) await settleHostNow(on);
+      return;
+    }
     hostReleased = true;
-    const release = releaseWindow.hooksFor(on);
+    if (how.end) settleOwed = true;
+    const release = releaseWindow.hooksFor(on, how.end ? "end" : "release");
     const journal = gate;
     await (journal ? journal.through(release, shutDown) : release());
+  };
+  /** The computers' settle the run's end left owed (releaseHost's `end`): their time booked up to now, under the same
+   *  bound and through the same gate as the tool hosts' release. Once. */
+  const settleHostNow = async (on: Harness): Promise<void> => {
+    if (!settleOwed) return;
+    settleOwed = false;
+    const settle = releaseWindow.hooksFor(on, "settle");
+    const journal = gate;
+    await (journal ? journal.through(settle, shutDown) : settle());
+  };
+  const settleHost = async (on: Harness): Promise<void> => {
+    try {
+      await settleHostNow(on);
+    } finally {
+      releaseWindow.releaseHold?.();
+    }
   };
   const projectWork = new ProjectDrain();
   /** Aborted when the run's end begins (writeEnd), after a stop that kept the computer has waited out its hold: an owner's
@@ -4135,8 +4165,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     const cutCalls = commands.liveCalls > 0;
     callsEnd.abort(new Error("the run ended before the call did"));
     // The end is the run's release: nothing of this claim lands after it, so the tool host is let go first (its writes in
-    // their own commits, the end's patch reading the cost they book), and its requests' bookings come first.
-    await releaseHost(on);
+    // their own commits, the end's patch reading the cost they book), and its requests' bookings come first. Its
+    // computers' meters stop ticking now, their settle left for after the project capture (settleHost, below).
+    await releaseHost(on, { end: true });
     // A request still out beside the last answer (pi's compaction) is waited for and booked; one that is not, by the
     // bound or a stop, is booked cut at its hold, before the end's patch reads the cost.
     await endSiblingsSettled(modelPass);
@@ -4164,6 +4195,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // same thread, never beside this one still closing. Closed before the end's patch and its late stop are read, so a
     // stop that comes while it closes is this end's; what its close writes (a turn it halts) lands above the end.
     if (cliRecord) await closeCliSession();
+    // Each computer's time booked up to now, the project capture's and the checkout's and session's close included,
+    // before the end's patch reads the cost (releaseHost's `end` left it owed).
+    await settleHost(on);
     const { patch, repair } = await endPatchOf(base);
     // An unresolved admission can leave a request record after the cost read. Its durable booking decides the cost.
     const { costUsd, costUpperBound } = admissionsComplete ? patch : { costUsd: null, costUpperBound: false };

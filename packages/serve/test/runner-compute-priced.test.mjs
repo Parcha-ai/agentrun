@@ -341,3 +341,76 @@ test("the same run books the same seconds and the same money on the runner's own
   assert.ok(own.bookedMs >= STRETCH_MS, `the runner's own loop booked its stretch: ${own.bookedMs} ms`);
   assert.deepEqual(apart, own, "a run in a process of its own books what the runner's own loop books");
 });
+
+/** run-1 on a priced faux desktop that captures a moved project at its end, on the test's meter clock: the capture moves
+ *  the clock on `captureMs` (a capture that long, never waited for here), and `capUsd` caps the run when given. The
+ *  ended row, its interval, the cap's pauses and whether a pause was kept pending on its root. */
+async function captureRun(t, { captureMs, capUsd }) {
+  const { KINDS } = await import("../dist/runner/journal-kinds.js");
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-compute-capture-"));
+  const server = await openSqliteStore({ dataDir: dir, role: "server" });
+  const store = await openSqliteStore({ dataDir: dir, role: "runner" });
+  const clock = testClock();
+  const paused = [];
+  let runner;
+  t.after(async () => {
+    await runner?.close().catch(() => {});
+    await store.close().catch(() => {});
+    await server.close().catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  });
+  await server.agents.create({ id: "agent-1", name: "Desk" }, { id: "rev-1", kind: "agentic", body: { instructions: "Look.", computer: { kind: "desktop", provider: "faux-desktop" }, tools: ["read"] } });
+  await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Look." }, title: "t", place: { mode: "runner" }, harness: "pi", model: { provider: "anthropic", modelId: "claude-sonnet-5.5" }, ...(capUsd === undefined ? {} : { max_cost_usd: capUsd }) } });
+  await server.flush?.();
+  const route = { model: "faux-1", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => "not-a-secret" }, fetch: scriptedOrigin([{ say: "done" }], []), price: () => 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, outputCeiling: 100 };
+  const vendor = fauxVendor();
+  const computerDeps = { kinds: FAUX.kinds, keyTable: FAUX.keyTable, providers: { "faux-desktop": () => vendor.provider }, spec: () => ({ image: "faux", lifetimeMs: 600_000, network: "open", cpus: 2, memoryMb: 4096 }), check: { readBackOf } };
+  const metered = (launch, on, given) => {
+    const compute = given.compute && { ...given.compute, every: clock.every, ledger: { ...given.compute.ledger, pause: async (refusal) => { await given.compute.ledger.pause(refusal); paused.push(refusal); } } };
+    return claimComputer(launch, on, { ...given, now: clock.now, ...(compute ? { compute } : {}) });
+  };
+  const deps = { env: PRICES, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: metered, computerDeps };
+  // The run's spec as the runner builds it, with a moved project's capture at its end: `captureMs` of the computer's time.
+  const captured = async (claim, spec) => {
+    const project = { version: 1, sourceId: "src-1", runId: claim.runId, epoch: claim.epoch };
+    return { ...spec, projectCheckpoint: { capture: async () => (clock.pass(captureMs), { ...project, status: "discarded", reason: "auxiliary_project_changes_not_applied" }), uncertain: () => ({ ...project, status: "uncertain", reason: "project_not_settled" }), timeoutMs: 10_000 } };
+  };
+  runner = startRunner({
+    store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000,
+    createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (name, given) => (name === "pi" ? createAdapterLoop(async (claim, run) => captured(claim, await adapterRunSpecFromLaunch(given, run, deps, claim))) : undefined) }),
+  });
+  const row = await until(async () => {
+    const now = await server.runs.get(RUN);
+    return ["ended", "failed", "stopped", "parked"].includes(now.state) && now.runner === null && now;
+  }, "the run rests", 60_000);
+  const [interval] = await server.computerIntervals.forRun(RUN);
+  const { entries } = await journalRecords(server.journal({ runId: RUN, runner: "reader", epoch: row.epoch, until: 0, from: row.state }), ctx);
+  return { server, row, interval, paused, pending: entries.filter((entry) => entry.kind === KINDS.pausePending) };
+}
+
+for (const captureMs of [5_000, 20_000]) {
+  test(`a moved project's capture of ${captureMs / 1000} s at the run's end is the run's: its computer's time booked through it, in cost.usd, none of it unheld`, { timeout: 120_000 }, async (t) => {
+    const { server, row, interval } = await captureRun(t, { captureMs });
+    assert.equal(row.state, "ended", JSON.stringify(row));
+    // The settle comes after the capture: the interval's booked time holds it, and its life past it is the release's own
+    // instant on this clock (the clock moves only in the capture).
+    assert.ok(interval.bookedMs >= captureMs, `the capture's ${captureMs} ms booked: ${interval.bookedMs} ms`);
+    assert.ok(interval.endedAt - interval.startedAt - interval.bookedMs < 1_000, `no capture time unheld: life ${interval.endedAt - interval.startedAt} ms, booked ${interval.bookedMs} ms`);
+    // $0.024 a second (2 vCPUs at $0.01, 4 GiB at $0.001): the end's cost holds the capture's seconds.
+    assert.ok(row.costUsd >= 0.024 * (captureMs / 1000), `cost.usd ${row.costUsd} holds ${captureMs / 1000} s at $0.024`);
+    const usage = await runUsageOverStore(server, RUN);
+    const vcpu = usage.lines.find((line) => line.meter === "compute_time" && line.resource === "vcpu");
+    assert.ok(vcpu.unheld_quantity < 2, `under a second of 2 vCPUs unheld: ${JSON.stringify(vcpu)}`);
+  });
+}
+
+test("a stretch that passes during the capture at the run's end, with no room under the cap for the next: the run ends, never paused, the stretch booked", { timeout: 120_000 }, async (t) => {
+  // A stretch is $7.20 (300 s at $0.024): the first is held under the $10 cap, and a second would be refused. The capture
+  // passes a whole stretch: the end's meter has stopped ticking, so no next stretch is asked, and the settle books it owed.
+  const { row, interval, paused, pending } = await captureRun(t, { captureMs: STRETCH_MS, capUsd: 10 });
+  assert.equal(row.state, "ended", `the run ended, not parked: ${JSON.stringify(row)}`);
+  assert.deepEqual(paused, [], "no refusal reached the run's cap pause");
+  assert.deepEqual(pending, [], "no pause kept pending on its root for a later claim");
+  assert.ok(interval.bookedMs >= STRETCH_MS, `the capture's stretch booked: ${interval.bookedMs} ms`);
+  assert.ok(row.costUsd >= 0.024 * 300, `cost.usd ${row.costUsd} holds the stretch`);
+});

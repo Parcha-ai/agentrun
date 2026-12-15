@@ -28,12 +28,13 @@ async function ended(t, sync, deadlineMs) {
   let syncAt;
   const loop = createAdapterLoop(async (claim, run) => {
     const beforeRelease = [];
+    const settle = [];
     const computer = {
       finalSync: { provider: "daytona", sync: async () => { syncAt = Date.now(); order.push(["sync", (await opened.server.runs.get("run-1")).state]); return sync(); } },
       settle: async () => void order.push(["settle"]),
     };
-    registerComputerRelease((hook) => void beforeRelease.push(hook), computer, { runId: claim.runId, log: () => {}, ...(deadlineMs ? { deadlineMs } : {}) });
-    return { ...(await spec(claim, run)), lifecycle: { onConversation: [], beforeResume: [], beforeRelease } };
+    registerComputerRelease({ beforeRelease: (hook) => void beforeRelease.push(hook), settle: (hook) => void settle.push(hook) }, computer, { runId: claim.runId, log: () => {}, ...(deadlineMs ? { deadlineMs } : {}) });
+    return { ...(await spec(claim, run)), lifecycle: { onConversation: [], beforeResume: [], beforeRelease, settle } };
   }, { restartLimit: MAX_RESTARTS });
   const runner = startRunner({ store: opened.runners[0], createLoop: loop, name: "runner-a", ...TIMING });
   t.after(() => runner.close());
@@ -85,12 +86,13 @@ async function capturedEnd(t, final) {
   const project = { version: 1, sourceId: "src-1", runId: "run-1", epoch: 1 };
   const loop = createAdapterLoop(async (claim, run) => {
     const beforeRelease = [];
+    const settle = [];
     const computer = {
       finalSync: { provider: "daytona", sync: () => (asked.push("final"), guarded.final()) },
-      settle: async () => {},
+      settle: async () => void asked.push("settle"),
     };
     // As every run registers it now, a run that captures a moved project too.
-    registerComputerRelease((hook) => void beforeRelease.push(hook), computer, { runId: claim.runId, log: () => {}, deadlineMs: 100 });
+    registerComputerRelease({ beforeRelease: (hook) => void beforeRelease.push(hook), settle: (hook) => void settle.push(hook) }, computer, { runId: claim.runId, log: () => {}, deadlineMs: 100 });
     const projectCheckpoint = {
       capture: async () => {
         asked.push("capture");
@@ -101,7 +103,7 @@ async function capturedEnd(t, final) {
       uncertain: () => ({ ...project, status: "uncertain", reason: "project_not_settled" }),
       timeoutMs: 5_000,
     };
-    return { ...(await spec(claim, run)), projectCheckpoint, lifecycle: { onConversation: [], beforeResume: [], beforeRelease } };
+    return { ...(await spec(claim, run)), projectCheckpoint, lifecycle: { onConversation: [], beforeResume: [], beforeRelease, settle } };
   }, { restartLimit: MAX_RESTARTS });
   const runner = startRunner({ store: opened.runners[0], createLoop: loop, name: "runner-a", ...TIMING });
   t.after(() => runner.close());
@@ -117,7 +119,7 @@ async function capturedEnd(t, final) {
 test("a run that captures a moved project makes its final sync before its end too; when that sync hangs, the capture's own sync fails at once instead of queueing behind it, so the run ends, its project uncertain, the hung sync said", async (t) => {
   const started = Date.now();
   const hung = await capturedEnd(t, () => new Promise(() => {}));
-  assert.deepEqual(hung.asked, ["final", "capture"], "the final sync first, then the capture");
+  assert.deepEqual(hung.asked, ["final", "capture", "settle"], "the final sync first, then the capture, then the computer's time booked through it");
   assert.deepEqual(hung.states, ["running"], "the capture under the live claim, before the end");
   assert.equal(hung.receipt?.status, "uncertain", "the capture could not sync the folder, so its receipt is uncertain");
   assert.equal(hung.said.length, 1, "the hung final sync said once");
@@ -127,7 +129,7 @@ test("a run that captures a moved project makes its final sync before its end to
 
 test("a run that captures a moved project after a final sync that landed: the capture's sync runs as before, and its receipt is its own", async (t) => {
   const landed = await capturedEnd(t, () => ({ ok: true, value: { put: 0, mkdir: 0 } }));
-  assert.deepEqual(landed.asked, ["final", "capture"]);
+  assert.deepEqual(landed.asked, ["final", "capture", "settle"], "the settle after the capture, so its time is the run's");
   assert.equal(landed.receipt?.status, "discarded", "the capture's receipt, not an uncertain one");
   assert.deepEqual(landed.said, []);
 });

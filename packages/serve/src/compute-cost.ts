@@ -250,6 +250,10 @@ export interface ComputeMeter {
   stop(provider: string, providerId: string): Promise<void>;
   /** Every computer it holds let go as `stop` does (the claim's release). */
   stopAll(): Promise<void>;
+  /** The run is ending: no stretch is booked or held again by a timer, each computer's time since its last booking left
+   *  for its `stop` to book in one stretch (owed, so no cap refuses it). A refusal of a next stretch would pause the run,
+   *  and a run that is ending is never paused (the end's settle comes after its project capture: runner/final-sync.ts). */
+  ending(): void;
 }
 
 export type ComputeMeterOptions = {
@@ -310,6 +314,8 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
   type Held = { provider: string; providerId: string; priced: Priced[]; from: number; hold: Hold | undefined; cancel: () => void; ticking: Promise<void>; paused: boolean; stopped?: Promise<void> };
   const held = new Map<string, Held>();
   const key = (provider: string, providerId: string) => `${provider}\u0000${providerId}`;
+  /** Set once the run is ending (`ending`): a tick under way books what ran and holds nothing next. */
+  let endingNow = false;
 
   /** The time `one` ran since its last booking, up to `to`, booked on the ledger (bookStretch); then its interval's booked
    *  time, once every step of it landed. A stretch the ledger refused (the claim lost the run, a run's spec never built, a
@@ -340,6 +346,7 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
     const last = one.hold;
     one.hold = undefined;
     await last?.drop();
+    if (endingNow) return;
     const next = await holdOf(one.provider, stretchUsd(one.priced), basisOf(one.provider, one.priced));
     if ("hold" in next) {
       if (one.stopped) await next.hold.drop();
@@ -415,10 +422,15 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
         cancel();
         one.cancel = () => {};
       };
+      if (endingNow) one.cancel();
     },
     stop,
     async stopAll() {
       await Promise.all([...held.values()].map((one) => stop(one.provider, one.providerId)));
+    },
+    ending() {
+      endingNow = true;
+      for (const one of held.values()) one.cancel();
     },
   };
 }
@@ -452,5 +464,9 @@ export function teeMeter(own: ComputeMeter, run: ComputeMeter): ComputeMeter {
     },
     stop: async (provider, providerId) => void (await Promise.all([own.stop(provider, providerId), run.stop(provider, providerId)])),
     stopAll: async () => void (await Promise.all([own.stopAll(), run.stopAll()])),
+    ending: () => {
+      own.ending();
+      run.ending();
+    },
   };
 }

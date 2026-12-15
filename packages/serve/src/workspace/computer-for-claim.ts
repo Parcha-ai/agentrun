@@ -347,9 +347,14 @@ export interface ClaimComputer {
    *  does. */
   readonly keeps?: KeptKind;
   /** Books the time of every computer this claim holds up to now on the run's ledger, its holds let go, its meter
-   *  stopped (compute-cost.ts): run before the run's end or park is written (the spec's beforeRelease), so the end's
-   *  cost holds it. Absent where nothing is metered. */
+   *  stopped (compute-cost.ts): run before the run's end or park is written (the spec's lifecycle's settle,
+   *  runner/final-sync.ts), so the end's cost holds it; at the run's end, after its project capture. Absent where
+   *  nothing is metered. */
   settle?(): Promise<void>;
+  /** The run is ending (its settle comes after its project capture): the meter's stretches stop, so none is held again
+   *  and a refused one never pauses the run; the settle books the time since the last booking (ComputeMeter.ending).
+   *  Absent where nothing is metered, as `settle` is. */
+  ending?(): void;
   /** Strict durable folder sync for project checkpoints; distinct from metering settlement. */
   syncProject?(signal?: AbortSignal): Promise<void>;
   /** A synced folder's final sync (`provider`: the computer's), made once before the run's end or park is written (the
@@ -2421,7 +2426,7 @@ export async function computerForClaim(
     ...(meter ? { settle: async () => {
       await meter.stopAll();
       await bookOwedTime(false);
-    } } : {}),
+    }, ending: () => meter.ending() } : {}),
     // A computer this claim made, or took back, through its provider (keepable, once a lazy sandbox is made): that
     // provider's tunnel to its port. A browser, a paired computer and --faux's open none.
     ...(lazy || keepable ? { port: (port: number, signal?: AbortSignal): Promise<Result<PortOpen>> => portOf(keepable, outcome.reach, port, signal) } : {}),

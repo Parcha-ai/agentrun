@@ -8,6 +8,7 @@ import { type Harness, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { logLine } from "../print.js";
 import { FOLDER_SYNC_FAILED } from "../timeline/index.js";
 import type { ClaimComputer } from "../workspace/computer-for-claim.js";
+import type { SettleHook } from "./loop/release.js";
 
 /** How long the final sync has before the run's end or park goes on without it: well inside the release's bound
  *  (loop-contract.ts releaseBoundMs, 35 s by default), so the hooks after it (the computer's time booked, an MCP job's
@@ -55,11 +56,13 @@ export function finalSyncRelease(final: FinalSync, told: Told): ReleaseHook {
   };
 }
 
-/** A claim's computer's part of the run's release, registered on the spec's beforeRelease in order: its synced folder's
- *  final sync first, so the booking after it holds the sync's time, then its time booked up to now (`settle`,
- *  compute-cost.ts). A computer with no synced folder registers its booking alone, as before the final sync moved here. */
-export function registerComputerRelease(register: (hook: (harness: Harness) => void | Promise<void>) => void, computer: Pick<ClaimComputer, "finalSync" | "settle">, told: Told): void {
-  const { finalSync, settle } = computer;
-  if (finalSync) register(finalSyncRelease(finalSync, told));
-  if (settle) register(() => settle());
+/** A claim's computer's part of the run's release: its synced folder's final sync on the spec's beforeRelease, and its
+ *  time booked up to now on its settle (`settle`, compute-cost.ts), which the loop runs after every beforeRelease hook,
+ *  so the booking holds the sync's time. At the run's end the settle comes after the project capture, still before the
+ *  end's cost is read, so the capture's time is the run's too; the meter's stretches stop when the end begins
+ *  (`ending`), so a refused stretch never pauses a run that is ending (adapter-loop.ts HostLifecycle.settle). */
+export function registerComputerRelease(register: { beforeRelease(hook: (harness: Harness) => void | Promise<void>): void; settle(hook: SettleHook): void }, computer: Pick<ClaimComputer, "finalSync" | "settle" | "ending">, told: Told): void {
+  const { finalSync, settle, ending } = computer;
+  if (finalSync) register.beforeRelease(finalSyncRelease(finalSync, told));
+  if (settle) register.settle({ ending: () => ending?.(), settle: () => settle() });
 }
