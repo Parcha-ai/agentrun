@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { send } from "../http-reply.js";
+import { abortOnClose, send } from "../http-reply.js";
 import { capacityOverStore, capacityWindowOf } from "../capacity.js";
 import { ApiError } from "../errors.js";
 import { falModelOptions } from "../fal-catalog.js";
@@ -27,12 +27,6 @@ interface ServerReadDeps {
   runningViews(): (id: string) => Promise<Json | undefined>;
   byHost(req: IncomingMessage): boolean;
   bodyOf(req: IncomingMessage, max?: number, limit?: string): Promise<Json>;
-}
-
-function abortOnClose(target: IncomingMessage | ServerResponse) {
-  const controller = new AbortController();
-  target.once("close", () => controller.abort());
-  return controller;
 }
 
 export function serverReadRoutes({ store, ownershipIssues, readWrapped, wrappedWaitMs, runningViews, byHost, bodyOf }: ServerReadDeps) {

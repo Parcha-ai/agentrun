@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { send } from "../http-reply.js";
+import { abortOnClose, send } from "../http-reply.js";
 import { apiOnlyMcpPreview, apiOnlyMcpSave, apiOnlyRefusal } from "../api-only.js";
 import { type ComposioControl, composioServerId, composioToolkits, composioTools } from "../composio-preset.js";
 import type { ComposioTriggers } from "../composio-triggers.js";
@@ -23,14 +23,6 @@ interface McpReadDeps {
   scopedOffApiOnlyOrigins(name: unknown): Promise<boolean>;
   mayHoldSecrets(req: IncomingMessage): boolean;
   bodyOf(req: IncomingMessage): Promise<Json>;
-}
-
-// A listing stops at Composio when the console stops asking (Cancel, a key edit: the response closes), or the server
-// stops.
-function listingClose(res: ServerResponse) {
-  const done = new AbortController();
-  res.once("close", () => done.abort());
-  return done;
 }
 
 export function mcpReadRoutes({
@@ -84,13 +76,15 @@ export function mcpReadRoutes({
     return send(res, 200, await mcpServers.preview(body, stopping.signal, req.headers.authorization !== undefined && !mayHoldSecrets(req)));
   }
 
+  // A listing stops at Composio when the console stops asking (Cancel, a key edit: the response closes), or the server
+  // stops.
   async function listComposioTools(req: IncomingMessage, res: ServerResponse) {
-    const done = listingClose(res);
+    const done = abortOnClose(res);
     return send(res, 200, await composioTools(await bodyOf(req), control(), AbortSignal.any([stopping.signal, done.signal])), { "cache-control": "no-store" });
   }
 
   async function listComposioToolkits(req: IncomingMessage, res: ServerResponse) {
-    const done = listingClose(res);
+    const done = abortOnClose(res);
     // The project's connected accounts go only to the console's page (the owner's session, or the accounts-off console
     // session), never to an API token (one an API-only server lets list the toolkits), as every account of the
     // project may be someone else's.
