@@ -1,0 +1,224 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import * as dsl from "@parcha/agentrun-dsl";
+import { added, DRAFT_PATH, README_PATH, readme } from "./learn-format-support.mjs";
+
+const {
+  CAPS,
+  answerTierProblems,
+  checkDraft,
+  compactStateProblems,
+  hasStaticReferenceCalls,
+  quoteCheckProblems,
+  repickSiteOf,
+} = await import("../dist/learn/check.js");
+const { repickRewrite } = await import("../dist/learn/repick.js");
+const compile = await import("../dist/learn/compile.js");
+const { STATIC_REF_STATE_MAX_CHARS, runLearned } = await import("../dist/learned-workflow.js");
+
+const QUOTES_NESTED = { predicate: "quote_missing", path: "decision.answer.evidence", field: "quote", pages: ["page"] };
+
+function wrapperRefDraft({ refArgs = {}, padChars = 0 } = {}) {
+  const pad = padChars > 0 ? ` ${"x".repeat(padChars)}` : "";
+  return {
+    v: 2,
+    name: "classify-item",
+    schemas: {
+      Input: { type: "object", properties: { url: { type: "string" } }, required: ["url"] },
+      Page: { type: "object" },
+      Catalog: { type: "object" },
+      Facts: { type: "object", properties: { summary: { type: "string" }, quotes: { type: "array", items: { type: "object", properties: { url: { type: "string" }, quote: { type: "string" } }, required: ["url", "quote"] } } }, required: ["summary", "quotes"] },
+      Evidence: { type: "object", properties: { url: { type: "string" }, quote: { type: "string" } }, required: ["url", "quote"] },
+      Answer: { type: "object", properties: { category: { type: "string" }, evidence: { type: "array", items: { $ref: "#/definitions/Evidence" } } }, required: ["category", "evidence"] },
+      Decision: { type: "object", properties: { answer: { $ref: "#/definitions/Answer" }, escalate: { type: "boolean" }, escalate_reason: { type: "string" } }, required: ["answer", "escalate", "escalate_reason"] },
+    },
+    input: { schemaId: "Input" },
+    output: { schemaId: "Answer", path: "decision.answer" },
+    root: {
+      node: "chain",
+      steps: [
+        { node: "call", label: "fetch_page", via: "tool", tool: "web_fetch", args: { url: "{url}" }, out: "Page", as: "page", deadline_s: 30 },
+        { node: "call", label: "load_catalog", via: "tool", tool: "mcp:ref/list_codes", args: refArgs, out: "Catalog", as: "catalog", deadline_s: 30 },
+        { node: "extract", label: "facts", instructions: `Copy compact facts and verbatim quotes from the page.${pad}`, state: { page: "{page}" }, out: "Facts", as: "facts", tier: "fast" },
+        {
+          node: "loop",
+          label: "repick",
+          maxIters: 2,
+          until: { predicate: "not", of: QUOTES_NESTED },
+          body: {
+            node: "decide",
+            label: "answer",
+            instructions: "Choose category directly from catalog using facts; set escalate true if genuinely ambiguous. If draft is not null, fix quotes.",
+            state: { facts: "{facts}", catalog: "{catalog}", draft: "{decision?}" },
+            out: "Decision",
+            as: "decision",
+          },
+        },
+        { node: "escalate", label: "quotes", when: QUOTES_NESTED, kind: "quote_missing", stage: "answer", summary: "Quote not found in fetched page." },
+        { node: "escalate", label: "uncertain", when: { predicate: "field_true", path: "decision.escalate" }, kind: "needs_review", stage: "answer", summary: "Uncertain: {decision.escalate_reason}" },
+      ],
+    },
+  };
+}
+
+test("CAPS.file is 48 KB so rich workflows and host repick rewrites past 16 KB pass checks", () => {
+  assert.equal(CAPS.file, 49_152);
+  const doc = wrapperRefDraft({ padChars: 18_000 });
+  const text = JSON.stringify(doc);
+  assert.ok(Buffer.byteLength(text) > 16_384 && Buffer.byteLength(text) < CAPS.file);
+  const tools = ["web_fetch", "mcp:ref/list_codes"];
+  assert.deepEqual(checkDraft({ changes: [added(DRAFT_PATH, text), added(README_PATH, readme)], tools, dsl }), []);
+  const rewritten = repickRewrite(doc, repickSiteOf(doc), 150_000);
+  assert.ok(rewritten, "repickRewrite handles nested output.path decision.answer");
+  const rwText = JSON.stringify(rewritten);
+  assert.ok(Buffer.byteLength(rwText) > 16_384 && Buffer.byteLength(rwText) < CAPS.file);
+  assert.deepEqual(checkDraft({ changes: [added(DRAFT_PATH, rwText), added(README_PATH, readme)], tools, dsl, repick: true }), []);
+});
+
+test("compactStateProblems allows constant-argument static reference calls directly in off-fast-tier state maps while still refusing per-run, mapped, looped, or quoted calls", () => {
+  const doc = wrapperRefDraft({ refArgs: { version: "v1" } });
+  assert.equal(hasStaticReferenceCalls(doc), true);
+  assert.deepEqual(compactStateProblems(doc), []);
+  assert.deepEqual(answerTierProblems(doc), []);
+  assert.deepEqual(quoteCheckProblems(doc), []);
+
+  // Any placeholder in args makes it a per-run fetch -> refused off fast tier.
+  const dynamicRef = wrapperRefDraft({ refArgs: { group: "{url}" } });
+  assert.equal(hasStaticReferenceCalls(dynamicRef), false);
+  assert.equal(compactStateProblems(dynamicRef).length, 1);
+  assert.match(compactStateProblems(dynamicRef)[0], /"\{catalog\}"/);
+
+  // A constant-arg call named in quote_missing.pages is treated as a page -> refused off fast tier.
+  const quotedRef = wrapperRefDraft({ refArgs: {} });
+  quotedRef.root.steps[3].until.of.pages = ["page", "catalog"];
+  quotedRef.root.steps[4].when.pages = ["page", "catalog"];
+  assert.equal(hasStaticReferenceCalls(quotedRef), false);
+  assert.equal(compactStateProblems(quotedRef).length, 1);
+  assert.match(compactStateProblems(quotedRef)[0], /"\{catalog\}"/);
+
+  // A constant-arg call inside a map or loop is NOT a static reference call -> refused off fast tier.
+  const mappedRef = {
+    v: 2, name: "m", schemas: {}, output: { schemaId: "V", path: "verdict" },
+    root: {
+      node: "chain",
+      steps: [
+        { node: "map", label: "each", itemsPath: "items", as: "catalog", body: { node: "call", label: "c", via: "tool", tool: "mcp:ref/list_codes", args: {}, out: "C", as: "one", deadline_s: 30 } },
+        { node: "decide", label: "answer", instructions: "Decide.", state: { catalog: "{catalog}" }, out: "V", as: "verdict" },
+      ],
+    },
+  };
+  assert.equal(hasStaticReferenceCalls(mappedRef), false);
+  assert.equal(compactStateProblems(mappedRef).length, 1);
+
+  const loopedRef = {
+    v: 2, name: "l", schemas: {}, output: { schemaId: "V", path: "verdict" },
+    root: {
+      node: "chain",
+      steps: [
+        { node: "loop", label: "poll", maxIters: 2, until: { predicate: "field_true", path: "verdict.done" }, body: { node: "chain", steps: [
+          { node: "call", label: "c", via: "tool", tool: "mcp:ref/list_codes", args: {}, out: "C", as: "catalog", deadline_s: 30 },
+          { node: "decide", label: "answer", instructions: "Decide.", state: { catalog: "{catalog}" }, out: "V", as: "verdict" },
+        ] } },
+      ],
+    },
+  };
+  assert.equal(hasStaticReferenceCalls(loopedRef), false);
+  assert.equal(compactStateProblems(loopedRef).length, 1);
+
+  // Reading the whole state (no state map) while a real per-run page exists is still refused.
+  const noStateMap = wrapperRefDraft({ refArgs: {} });
+  delete noStateMap.root.steps[3].body.state;
+  assert.equal(compactStateProblems(noStateMap).length, 1);
+  assert.match(compactStateProblems(noStateMap)[0], /the whole run state/);
+});
+
+test("runtime defense-in-depth caps off-fast-tier state to STATIC_REF_STATE_MAX_CHARS when a workflow uses static reference calls", async () => {
+  assert.equal(STATIC_REF_STATE_MAX_CHARS, 64_000);
+  const flowDoc = {
+    v: 2, name: "ref-cap",
+    schemas: {
+      In: { type: "object", properties: { q: { type: "string" } }, required: ["q"] },
+      Ref: { type: "object", properties: { blob: { type: "string" } }, required: ["blob"] },
+      Out: { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] },
+    },
+    input: { schemaId: "In" },
+    output: { schemaId: "Out", path: "answer" },
+    root: {
+      node: "chain",
+      steps: [
+        { node: "call", label: "ref", via: "tool", tool: "mcp:ref/huge", args: {}, out: "Ref", as: "ref", deadline_s: 30 },
+        { node: "decide", label: "answer", instructions: "Return ok.", state: { q: "{q}", ref: "{ref}" }, out: "Out", as: "answer" },
+      ],
+    },
+  };
+  let seenUser = "";
+  const fakeModel = { id: "faux", provider: "faux", api: "anthropic-messages", name: "faux", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 100_000, maxTokens: 4096 };
+  const result = await runLearned(
+    {
+      work: process.cwd(),
+      granted: ["mcp:ref/huge"],
+      policy: () => "allow",
+      denyFrom: () => "default",
+      env: {},
+      redact: (t) => t,
+      workflows: [],
+      mcpTools: new Map([["mcp:ref/huge", "mcp:ref/huge"]]),
+      modelOf: () => ({ provider: "faux", modelId: "faux" }),
+      models: {
+        getModel: () => fakeModel,
+        getModels: () => [fakeModel],
+        completeSimple: async (_m, ctx) => {
+          const msg = ctx.messages.findLast((m) => m.role === "user") ?? ctx.messages.at(-1);
+          seenUser = typeof msg.content === "string" ? msg.content : msg.content.map((b) => b.text ?? "").join("");
+          return {
+            role: "assistant",
+            stopReason: "toolUse",
+            content: [{ type: "toolCall", id: "tc1", name: "submit", arguments: { value: { ok: true } } }],
+            usage: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 20, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+            timestamp: Date.now(),
+          };
+        },
+      },
+    },
+    { name: "ref-cap", description: "test", workflow: JSON.stringify(flowDoc) },
+    { q: "hello" },
+    undefined,
+    undefined,
+    [],
+    {
+      memo: async (_k, fn) => fn(),
+      call: async () => ({ fresh: true, text: JSON.stringify({ blob: "A".repeat(120_000) }) }),
+    },
+  );
+  assert.equal(result.ended, "complete", result.text);
+  assert.ok(seenUser.length <= STATIC_REF_STATE_MAX_CHARS + 500, `expected capped state, got ${seenUser.length} chars`);
+  assert.match(seenUser, /\[cut at \d+ of 120000 characters\]/);
+});
+
+test("compilePrompt teaches static reference lookups, calibrated uncertainty escalation, anti-overfitting revise, and preserves large current workflows", () => {
+  const ref = compile.compileReference(dsl, { tools: ["web_fetch"], judges: false });
+  assert.match(ref, /constant-argument call/i);
+  assert.match(ref, /uncertain\/ambiguous/i);
+  assert.match(ref, /adaptive follow-up/i);
+
+  const bigCurrent = JSON.stringify({ v: 2, pad: "p".repeat(36_000) });
+  const prompt = compile.compilePrompt({
+    mode: "revise",
+    workflow: "answer",
+    current: bigCurrent,
+    held: {
+      workflow: "answer",
+      digest: "0123456789abcdef",
+      reason: "held",
+      check: { n: 20, compile_after: 20, alone: 20, agreed: 14, alone_min: 0.7, agree_min: 0.8, attempt: 1, of: [] },
+    },
+    reference: ref,
+    traces: [],
+    tools: ["web_fetch"],
+    judges: false,
+  });
+  assert.match(prompt, /says the known answer/);
+  assert.match(prompt, /never add narrow example-specific override rules/i);
+  assert.doesNotMatch(prompt, /changed so it answers these inputs alone/);
+  assert.ok(prompt.includes("p".repeat(36_000)), "36 KB current workflow is not truncated at old 32 KB limit");
+});

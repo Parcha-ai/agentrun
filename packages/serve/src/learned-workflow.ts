@@ -31,7 +31,7 @@ import { defineTool, ROOT_CONVERSATION_ID, type ToolRegistration } from "@earend
 import { registerLabel, registerOutcome } from "./timeline/index.js";
 import { LEARNED_NODES, LEARNED_NODES_MAX, type LearnedEnded, type LearnedNode, type LoopRow } from "./learned-nodes.js";
 import { draftProblems, LEARNED_MAX_TURNS } from "./learn/index.js";
-import { repickLabels, repickSiteOf } from "./learn/check.js";
+import { hasStaticReferenceCalls, repickLabels, repickSiteOf } from "./learn/check.js";
 import { capState, REPICK_MARK, repickMarked } from "./learn/repick.js";
 import { decisionsAsked, deniedDecisionWords } from "./learn/workflow-draft.js";
 import { DEFAULT_DECISION_PROVIDER } from "./decisions.js";
@@ -419,6 +419,12 @@ const learnedRunsNoCode = async (node: { readonly label: string }): Promise<neve
   throw new Error(`a learned workflow runs no code node, so its step "${node.label}" did not run`);
 };
 
+/** Defense-in-depth character ceiling on an off-fast-tier node's serialized state when the workflow includes a static
+ *  reference call (check.ts hasStaticReferenceCalls): normal reference tables (~10–25 KB) pass untouched; a runaway
+ *  static payload is bounded via capState rather than blowing up strong-tier tokens. */
+export const STATIC_REF_STATE_MAX_CHARS = 64_000;
+const STATIC_REF_STATE_REFUSED = "learned workflow node state past static reference ceiling";
+
 export async function runLearned(run: LearnedWorkflowRun, flow: LearnedWorkflow, input: unknown, signal?: AbortSignal, ledger?: Ledger, nodes: LearnedNode[] = [], nested?: NestedCalls, loops: LoopRow[] = []): Promise<{ text: string; isError: boolean; nodes: LearnedNode[]; ended: LearnedEnded; refused?: true }> {
   const refuse = (why: string) => ({ text: `The learned workflow ${flow.name} was not run: ${why}`, isError: true, nodes, ended: "failed" as const, refused: true as const });
   if (!input || typeof input !== "object" || Array.isArray(input)) return refuse("its input must be a JSON object");
@@ -450,6 +456,7 @@ export async function runLearned(run: LearnedWorkflowRun, flow: LearnedWorkflow,
   // most characters of state it sends: its prompt state is cut to that (capState), its longest strings first; the
   // workflow's state, which the quote check after it reads, stays whole.
   const pages = repickMarked(repickSiteOf(doc));
+  const staticRefCap = hasStaticReferenceCalls(doc) ? STATIC_REF_STATE_MAX_CHARS : undefined;
   // The marker's key is the host's: an input holding it would pick the re-pick's pass (or fail its route), whatever the
   // input's schema says of it, so such an input is refused before anything runs.
   if (pages && Object.hasOwn(input as object, REPICK_MARK)) return refuse(`its input holds "${REPICK_MARK}", the key its quote re-pick keeps its pass under`);
@@ -518,10 +525,13 @@ export async function runLearned(run: LearnedWorkflowRun, flow: LearnedWorkflow,
     const ref = run.modelOf(tier);
     const model = !ref ? undefined : ref.provider === PORT_PROVIDER ? (run.modelName?.(tier) ?? undefined) : ref.modelId;
     if (model && typeof request.executionPath === "string") ranOn.set(request.executionPath, { model, ...(tier ? { tier } : {}) });
-    const cap = request.label === pages?.label ? pages.cap : undefined;
+    const isRepickClone = request.label === pages?.label;
+    const cap = isRepickClone ? pages!.cap : tier !== "fast" ? staticRefCap : undefined;
     const user = cap === undefined ? request.user : capState(request.user, cap);
-    // A state past the cap with every string cut to nothing is never sent: the node fails and the re-pick hands back.
-    if (user === undefined) throw new Error(`${REPICK_STATE_REFUSED}: its node "${request.label}" holds more than learning.repick_max_chars (${cap}) characters of state with every string cut`);
+    // A state past the cap with every string cut to nothing is never sent: the node fails and hands back cleanly.
+    if (user === undefined) throw new Error(isRepickClone
+      ? `${REPICK_STATE_REFUSED}: its node "${request.label}" holds more than learning.repick_max_chars (${cap}) characters of state with every string cut`
+      : `${STATIC_REF_STATE_REFUSED}: its node "${request.label}" holds more than ${cap} characters of state with every string cut`);
     const system = run.operatorSystem ? [run.operatorSystem, ...request.system] : request.system;
     const sent = { ...request, user, system };
     // Its own signal, which the DSL ties to the call's (a sibling's failure, a deadline, the call's stop).
