@@ -5,8 +5,8 @@ import { dirname, join, relative, sep } from "node:path";
 import type { AgentEntry } from "../agents-store.js";
 import { ApiError } from "../errors.js";
 import { homePath, hostOwnedOf, type OwnedReadAt } from "../home-path.js";
-import { entryAt, listFiles, sendFile as sendWorkspaceFile, viewOf } from "../run-files.js";
-import { FILE_LIST_CAP, listRunFiles as listRunFilesOverStore, readRunFile as readRunFileOverStore, type RunReadsDeps, type RunReadsStore } from "../run-reads-over-store.js";
+import { entryAt, FILE_LIST_CAP, fileListOf, listFiles, sendFile as sendWorkspaceFile, viewOf } from "../run-files.js";
+import { listRunFiles as listRunFilesOverStore, readRunFile as readRunFileOverStore, type RunReadsDeps, type RunReadsStore } from "../run-reads-over-store.js";
 import type { RunMoment } from "../run-view.js";
 import { syncDir } from "../server-fs.js";
 import { agentHomeFolder, isWorkspaceError, localWorkspace, type Workspace } from "../workspace/index.js";
@@ -79,7 +79,7 @@ export function fileRoutes({
     const { files, deep, owned } = home ? await listFiles(home, FILE_LIST_CAP, { owned: (name) => hostOwnedOf(name) !== undefined }) : { files: [], deep: false, owned: [] };
     // A host-owned path there is one entry by its name, and none of what is in it.
     const listed = [...files, ...owned.map((path) => ({ path, host_owned: true as const }))].sort((a, b) => a.path.localeCompare(b.path));
-    return send(res, 200, { agent_id: id, files: listed.slice(0, FILE_LIST_CAP), complete: true, truncated: deep || listed.length > FILE_LIST_CAP });
+    return send(res, 200, { agent_id: id, ...fileListOf(listed, deep) });
   }
 
   async function readHomeFile(req: IncomingMessage, res: ServerResponse, url: URL, id: string, second: string | undefined) {
