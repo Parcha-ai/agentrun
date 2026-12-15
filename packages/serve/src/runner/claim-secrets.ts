@@ -28,6 +28,7 @@ import { declaredFrom } from "../run-keys.js";
 import { type Claim, StoreLaunchMissing } from "../store/store.js";
 import { withRequestMetadata } from "../request-metadata.js";
 import { withFetchRun } from "../fetch-budget.js";
+import { withWebResult, type WebResult } from "../web-result.js";
 
 /** Every server secret a run might be handed (runs.ts RUN_SECRETS is the tool and model keys; the decision keys go beside
  *  them). Read from the store into a working environment, then scoped to the run below. */
@@ -36,6 +37,7 @@ const CANDIDATES: readonly string[] = [...new Set([...RUN_SECRETS, ...DECISION_K
 /** What claimSecrets reads the keys from: the one store (its sealed keys) and the runner's seal key, and the runner's base
  *  environment (its own, with no server secret in it: those are the store's). */
 export interface ClaimSecretsDeps {
+  readonly webResult?: WebResult;
   /** `put`, `replaceIf`, `removeIf` and `clock` for the ChatGPT sign-in alone, which a run renews and seals again under a
    *  lease on the store's clock (chatgpt-plan.ts). `runs.launch` for a claim given its run's id: its launch's sealed
    *  column, which holds the run's own tool keys. */
@@ -107,6 +109,7 @@ export async function claimSecrets(deps: ClaimSecretsDeps & PlanHandBack & { rea
   const env: NodeJS.ProcessEnv = { ...base };
   // The claim's run, named for web_fetch's budget where its tools run in this process (fetch-budget.ts withFetchRun).
   if (runId !== undefined) withFetchRun(env, runId);
+  if (runId !== undefined && deps.webResult) withWebResult(env, deps.webResult);
   // The key of a gateway saved in the console (model-gateway.ts) stays on the run environment its model routes read, never
   // on the tools': it is read there by name alone (claimModelEnv), as a run's own model key is.
   const savedGateway = savedGatewayIn(deps.env ?? {});

@@ -19,6 +19,7 @@ import { logLine } from "./print.js";
 import { fetchChainOf, planeOf, searchChainOf } from "./tool-plane.js";
 import { type HeldView, heldViewOf, webHoldOptions } from "./web-holds.js";
 import { admitFetchOf, fetchRunOf } from "./fetch-budget.js";
+import { webResultOf } from "./web-result.js";
 import { type Robots, robotsFor } from "./fetch-robots.js";
 
 /** pi-browser's guard and reader, loaded at the first fetch, so a run that never fetches never loads pi-browser. Its
@@ -270,10 +271,11 @@ export function webOf(env: NodeJS.ProcessEnv): Web {
   const jev = jevWebOf(env);
   const robots = robotsOf(env);
   const budget = admitFetchOf(fetchRunOf(env) ?? randomUUID());
+  const pageGuard = pageGuardFrom(env);
   const web = createWeb({
     order,
     // Jev's scores rank each search's results, the most relevant first (judge's default).
-    judge: { decider: jev?.decider ?? (() => undefined), pageGuard: pageGuardFrom(env) },
+    judge: { decider: jev?.decider ?? (() => undefined), pageGuard, checkResult: webResultOf(env, pageGuard.mode, serverLog) },
     ...(Object.keys(keys).length ? { keys } : {}),
     ...(ownerPaid ? { ownerPaid: ["firecrawl" as const] } : {}),
     client: clientOf(env),

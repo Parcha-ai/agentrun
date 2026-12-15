@@ -1,0 +1,31 @@
+// The trusted claim supplies the identity and result check. Like the fetch budget's run id, the symbol
+// follows a tool environment through object spreads and stays out of JSON and child process variables.
+import type { JudgeConfig } from "@parcha/agentrun-web";
+import type { pageGuardFrom } from "./env-switch.js";
+import { fetchRunOf } from "./fetch-budget.js";
+import { guardResult, type ResultGuardAsk, type ResultGuardDeps } from "./result-guard.js";
+
+export type WebResult = Pick<ResultGuardAsk, "agentId" | "labels"> & { check: NonNullable<ResultGuardDeps["check"]> };
+const WEB_RESULT = Symbol.for("agentrun.web.result");
+
+export function withWebResult(env: NodeJS.ProcessEnv, result: WebResult): void {
+  Object.defineProperty(env, WEB_RESULT, { value: result, enumerable: true });
+}
+
+export function webResultOf(env: NodeJS.ProcessEnv, mode: ReturnType<typeof pageGuardFrom>["mode"], log: (line: string) => void): JudgeConfig["checkResult"] {
+  const runId = fetchRunOf(env);
+  const host = (env as { [WEB_RESULT]?: WebResult })[WEB_RESULT];
+  if (!runId || !host || mode === "off") return undefined;
+  const { agentId, labels, check } = host;
+  return async ({ tool, url, text, signal }) => {
+    const target = URL.parse(url);
+    const args = target?.protocol === "http:" || target?.protocol === "https:"
+      ? { host: target.host, path: target.pathname } : {};
+    const result = await guardResult(
+      { surface: "web", tool, arguments: args, text, runId, agentId, labels },
+      { mode: mode === "warn" ? "shadow" : mode, check, log, signal },
+    );
+    if (result.action === "withhold") return { withheld: result.text, ...(result.retryable ? { retryable: true as const } : {}) };
+    return undefined;
+  };
+}

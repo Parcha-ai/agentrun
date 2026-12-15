@@ -387,7 +387,7 @@ function cameBy(page: { ok: boolean; via?: unknown }): string {
 /** A page as the tool `name` answers the model: its JSON, a line per provider ahead that gave none, and where this
  *  part sits in the page. */
 export function webFetchText(page: WebPage | Page | FoundPage, name: string = "web_fetch", save?: string): string {
-  if ("withheld" in page && page.withheld === true) return withheldLine(page.url, page.retryable);
+  if ("withheld" in page && page.withheld === true) return page.refused ?? withheldLine(page.url, page.retryable);
   const json = JSON.stringify(page);
   const { untrusted_start, untrusted_end } = fence(json);
   const lines = [page.ok ? JSON.stringify({ untrusted_start, ...page, untrusted_end }) : json];
