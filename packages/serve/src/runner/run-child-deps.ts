@@ -189,8 +189,8 @@ export function childDeps(init: ChildInit, store: Store, journal: Journal, held:
     toolCheck: (question) =>
       (channel.call("runner", "toolCheck", [{ tool: question.tool, arguments: question.arguments }]) as Promise<HostVerdict>).catch(() => ({ unjudged: "the run's runner did not answer its check" })),
     // An absent hook leaves the check disabled. Never consult the runner's relay rows through the child store.
-    resultCheck: init.resultCheck ? ({ tool, arguments: args, result_text }) =>
-      channel.call("runner", "resultCheck", [{ tool, arguments: args, result_text }]) as Promise<ConnectorResultAnswer> : undefined,
+    resultCheck: init.resultCheck ? ({ tool, arguments: args, result_text }, signal) =>
+      channel.call("runner", "resultCheck", [{ tool, arguments: args, result_text }, ...(signal ? [signal] : [])]) as Promise<ConnectorResultAnswer> : undefined,
     // And what the run is about to be given of what its agent learned (run-child-host.ts servedAskOf): a channel that fails
     // withholds it all.
     servedCheck: (question) =>

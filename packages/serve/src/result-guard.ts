@@ -21,7 +21,7 @@ export type ConnectorResultAnswer = {
   verdict: "allow" | "refuse" | "unjudged"; reason_class?: string; text?: string; retryable?: boolean;
 };
 export type ResultGuardDeps = {
-  mode: ResultGuardMode | "warn"; check?: (question: ConnectorResultQuestion) => Promise<ConnectorResultAnswer>;
+  mode: ResultGuardMode | "warn"; check?: (question: ConnectorResultQuestion, signal?: AbortSignal) => Promise<ConnectorResultAnswer>;
   decider?: WebDecider; log?: (line: string) => void; signal?: AbortSignal;
 };
 export type ResultGuardOutcome = {
@@ -48,7 +48,7 @@ async function harmOf(ask: ResultGuardAsk, text: string, check: NonNullable<Resu
   const missing = { verdict: "unjudged" } as const;
   if (signal.aborted) return missing;
   try {
-    const answer = await until(check(questionOf(ask, text)), signal);
+    const answer = await until(check(questionOf(ask, text), signal), signal);
     return answer?.verdict === "allow" || answer?.verdict === "refuse" || answer?.skipped === "busy" ? answer : missing;
   } catch {
     return missing;

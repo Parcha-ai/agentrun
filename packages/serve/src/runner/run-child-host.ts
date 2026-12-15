@@ -2354,7 +2354,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
               }
               case "resultCheck":
                 if (!resultCheck) throw new ClaimRefused("web result check unavailable");
-                return resultCheck(checkedResultOf(args[0], runRow, claim.runId));
+                return resultCheck(checkedResultOf(args[0], runRow, claim.runId), args[1] instanceof AbortSignal ? args[1] : undefined);
               case "toolCheck":
                 return toolCheckOf(deps.store.settings, deps.data)(checkedCallOf(args[0], runRow, claim.runId));
               case "servedCheck":
