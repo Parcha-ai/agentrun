@@ -1,14 +1,15 @@
 // A model gateway on loopback speaking Anthropic's Messages API, for a run's model requests (AGENT_MODEL_BASE_URL): a
-// model that makes one `write` call whose arguments nest `levels` levels below their `extra` field, then one ordinary
-// call, then its answer. The arguments are streamed as Anthropic streams them (input_json_delta pieces), their text built
+// model that makes one `write` call whose deepest value sits `levels` levels below its arguments (the arguments at 0,
+// every value one level below its container), then one ordinary call, then its answer. The arguments are streamed as Anthropic streams them (input_json_delta pieces), their text built
 // by hand: JSON.stringify itself cannot write a value thousands of levels deep. What each later request carried is kept
 // (`seen`): the tool results it held and the first call's arguments as it replayed them, the deep field named, not copied.
 import { createServer } from "node:http";
 
-/** The deep call's arguments as JSON text: `extra` nested `levels` objects deep, a number at the bottom, so the deepest
- *  value sits `levels + 1` levels below the arguments themselves. */
+/** The deep call's arguments as JSON text, their deepest value `levels` levels below them: `extra` (at 1) and the
+ *  objects nested in it, `levels - 1` of them, a number at the bottom. */
 export function deepArgumentsText(levels) {
-  return `{"path":"note.txt","content":"first call","extra":${'{"a":'.repeat(levels)}1${"}".repeat(levels)}}`;
+  const objects = levels - 1;
+  return `{"path":"note.txt","content":"first call","extra":${'{"a":'.repeat(objects)}1${"}".repeat(objects)}}`;
 }
 
 const sse = (events) => events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join("");

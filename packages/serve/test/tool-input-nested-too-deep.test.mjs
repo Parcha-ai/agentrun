@@ -104,13 +104,13 @@ async function deepRun(t, levels, own) {
   return { view, seen: gateway.seen, journal: JSON.stringify(entries) };
 }
 
-// Levels below `extra`: the deepest value sits one level further below the call's arguments, so 58 is the bound exactly
-// (59 below the arguments) and 59 the first past it. 990 and 1,010 sit each side of the store's own JSON limit (1,000),
-// 1,700 and 5,000 past what v8 serializes in one piece.
+// Each row is how far below the call's arguments its deepest value sits (the arguments at 0, every value one level below
+// its container), as the bound counts. 59 is the bound exactly, and 60 the first past it. 990 and 1,010 sit each side of
+// the store's own JSON limit (1,000); 1,700 and 5,000 are past what v8 serializes in one piece.
 for (const own of [true, false]) {
   for (const levels of [56, 58, 59, 60, 990, 1_010, 1_700, 5_000]) {
-    const past = levels + 1 > BOUND;
-    test(`a call nested ${levels} levels below its field, in a run ${own ? "with its own process" : "in its runner's process"}: ${past ? "that call fails alone, its arguments the marker in the history and the journal" : "runs, and the next request carries it through the proxy"}; the next call runs and the run completes`, { timeout: 150_000 }, async (t) => {
+    const past = levels > BOUND;
+    test(`a call whose arguments nest ${levels} levels deep, in a run ${own ? "with its own process" : "in its runner's process"}: ${past ? "that call fails alone, its arguments the marker in the history and the journal" : "runs, and the next request carries it through the proxy"}; the next call runs and the run completes`, { timeout: 150_000 }, async (t) => {
       const { view, seen, journal } = await deepRun(t, levels, own);
       assert.equal(view.status, "completed", JSON.stringify(view));
       assert.equal(view.result.final_answer, "Done: Successfully wrote to second.txt");
