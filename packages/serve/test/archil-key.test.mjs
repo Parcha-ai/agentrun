@@ -7,7 +7,7 @@ import { randomBytes } from "node:crypto";
 import { test } from "node:test";
 import { putSealedKey } from "../dist/server-keys.js";
 import { ARCHIL_API_KEY_ROW, ArchilClaimRefused, archilApiKey } from "../dist/workspace/index.js";
-import { archilAccount, saveArchilRegion } from "../dist/workspace/archil-key.js";
+import { archilAccount } from "../dist/workspace/archil-key.js";
 import { controlOf } from "../dist/workspace/archil-mount-credential.js";
 import { listOneDisk } from "../dist/workspace/archil-disks.js";
 import { archilControlFetch } from "./archil-control-fake.mjs";
@@ -15,7 +15,7 @@ import { storeOn } from "./store-helpers.mjs";
 
 const SAVED = "archil-saved-key-0001";
 const FROM_ENV = "archil-env-key-0002";
-const DEFAULTS = { region: "gcp-us-central1", s3Url: "https://s3.default.example" };
+const DEFAULTS = { region: "gcp-us-central1", s3Url: "https://s3.default.example", image: `example/exec@sha256:${"c".repeat(64)}` };
 const EAST = "aws-us-east-1";
 
 test("an extra region uses its own key, control plane, S3 and exec capability alongside the default", async (t) => {
@@ -23,6 +23,7 @@ test("an extra region uses its own key, control plane, S3 and exec capability al
   const options = { defaults: DEFAULTS, store, sealKey: undefined, env: { ARCHIL_API_KEY: SAVED, ARCHIL_API_KEY_AWS_US_EAST_1: ` ${FROM_ENV} ` } };
   const east = await archilAccount(EAST, options);
   const home = await archilAccount(DEFAULTS.region, options);
+  assert.equal(east.image, DEFAULTS.image, "the server's pinned exec image applies in every region");
   assert.deepEqual([east.region, east.s3Url, east.hasExec, controlOf(east.control)], [
     EAST, "https://s3.green.us-east-1.aws.prod.archil.com", true, "https://control.green.us-east-1.aws.prod.archil.com",
   ]);
@@ -36,39 +37,22 @@ test("an extra region uses its own key, control plane, S3 and exec capability al
   assert.deepEqual(await store.settings.all({ prefix: "archil" }), [], "environment settings never write a row");
 });
 
-test("a saved region keeps its own endpoint and sealed key across environment overrides and removal", async (t) => {
+test("an additional account requires its own environment key even when the server has saved keys", async (t) => {
   const { store } = await storeOn(t);
   const sealKey = randomBytes(32);
-  const options = { defaults: DEFAULTS, store, sealKey };
-  const settings = { region: EAST, s3Url: "https://s3.east.example", image: `example/exec@sha256:${"c".repeat(64)}` };
-  await putSealedKey(store, sealKey, ARCHIL_API_KEY_ROW, "fake-default-account");
-  await saveArchilRegion(store, sealKey, settings, SAVED);
-  const east = await archilAccount(EAST, options);
-  assert.deepEqual([east.s3Url, east.image, east.control.key()], [settings.s3Url, settings.image, SAVED]);
-  assert.equal((await archilAccount(DEFAULTS.region, options)).control.key(), "fake-default-account");
-  const from = async (key) => archilAccount(EAST, { ...options, env: { ARCHIL_API_KEY_AWS_US_EAST_1: key, ARCHIL_API_KEY: "fake-default-env" } });
-  assert.equal((await from(FROM_ENV)).control.key(), FROM_ENV);
-  assert.equal((await from("  ")).control.key(), SAVED);
-  assert.ok(!JSON.stringify(await store.settings.all({ prefix: "archil" })).includes(SAVED));
-  await saveArchilRegion(store, sealKey, settings, null);
-  await assert.rejects(from(""), (error) => error instanceof ArchilClaimRefused && /ARCHIL_API_KEY_AWS_US_EAST_1/.test(error.message) && !error.message.includes("fake-default"));
-  assert.equal((await archilAccount(DEFAULTS.region, options)).control.key(), "fake-default-account");
+  const options = { defaults: DEFAULTS, store, sealKey, env: { ARCHIL_API_KEY_AWS_US_EAST_1: "  " } };
+  await putSealedKey(store, sealKey, ARCHIL_API_KEY_ROW, SAVED);
+  await putSealedKey(store, sealKey, "archil.api_key.aws-us-east-1", "fake-unrelated");
+  assert.equal((await archilAccount(DEFAULTS.region, options)).control.key(), SAVED);
+  await assert.rejects(archilAccount(EAST, options), (error) =>
+    error instanceof ArchilClaimRefused && /ARCHIL_API_KEY_AWS_US_EAST_1/.test(error.message) && !error.message.includes(SAVED));
 });
 
-test("unknown regions, mismatched settings and keys sealed for another row are refused before any call", async (t) => {
+test("a key alone cannot select an unknown Archil control plane", async (t) => {
   const { store } = await storeOn(t);
-  const sealKey = randomBytes(32);
-  const options = { defaults: DEFAULTS, store, sealKey, env: { ARCHIL_API_KEY: FROM_ENV } };
-  await putSealedKey(store, sealKey, ARCHIL_API_KEY_ROW, SAVED);
-  const refused = (region, words) => assert.rejects(archilAccount(region, options), (error) =>
-    error instanceof ArchilClaimRefused && words.test(error.message) && ![FROM_ENV, SAVED].some((value) => error.message.includes(value)));
-  await refused("other-region", /Unknown Archil region/);
-  await refused(EAST, /ARCHIL_API_KEY_AWS_US_EAST_1/);
-  await store.sealedKeys.put("archil.api_key.aws-us-east-1", await store.sealedKeys.get(ARCHIL_API_KEY_ROW));
-  await refused(EAST, /does not open/);
-  await store.settings.put("archil.region.aws-us-east-1", DEFAULTS);
-  await refused(EAST, /Invalid Archil settings/);
-  await assert.rejects(saveArchilRegion(store, sealKey, { region: EAST, s3Url: "http://example.invalid" }, SAVED), /Invalid Archil settings/);
+  const options = { defaults: DEFAULTS, store, sealKey: undefined, env: { ARCHIL_API_KEY_OTHER_REGION: FROM_ENV } };
+  await assert.rejects(archilAccount("other-region", options), (error) =>
+    error instanceof ArchilClaimRefused && /Unknown Archil region/.test(error.message) && !error.message.includes(FROM_ENV));
 });
 
 test("the environment first, then the sealed row; an empty variable is not a key", async (t) => {

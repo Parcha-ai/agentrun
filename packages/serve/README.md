@@ -2013,8 +2013,8 @@ passes the binding's conformance cases (below) needs no change here.
 another account, set `ARCHIL_API_KEY_<REGION>` on each of them. Use a region listed by `GET /v2/workspace/archil`,
 in uppercase with dashes changed to underscores. For example, a server with `AGENTRUN_ARCHIL_REGION=gcp-us-central1`
 uses `ARCHIL_API_KEY` there and `ARCHIL_API_KEY_AWS_US_EAST_1` in `aws-us-east-1`. Each additional account uses its
-region's control plane and S3 endpoint. Its environment key takes precedence over the sealed key saved for that
-region. A missing regional key stops the operation. The default key is used only in the default region.
+region's control plane and S3 endpoint and the server's pinned exec image. Additional accounts require their own
+environment keys. A missing regional key stops the operation. The default key is used only in the default region.
 Additional keys alone leave Mode 1 unchanged. The workspace Archil settings API still manages the default account.
 
 **Archil disks: one per agent.** In Mode 2 every agent has its own disk. It is made on the agent's first run that uses
