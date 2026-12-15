@@ -156,6 +156,10 @@ test("a job held at the longest its OpenAPI takes, as its audio could not be rea
   const read = await falQuote(H3_LIPSYNC, { image_url: IMAGE, audio_url: VOICE, resolution: "1080P" }, price, { media, lengths: NO_RULES });
   atLeast(read, 10 * 0.16, "read audio");
   assert.ok(!read.words.startsWith("estimated:"), read.words);
+  // H3 relight never reads its video, so it is always held at its longest, as before: charged, not estimated.
+  const relight = await falQuote("minimax/h3-max/relight", { video_url: MP4 }, { unit: "units", unitPrice: 0.05 }, { media, lengths: NO_RULES });
+  atLeast(relight, 15 * 0.08, "relight");
+  assert.ok(!relight.words.startsWith("estimated:"), relight.words);
 });
 
 test("an audio off fal's media is not read on a server's own fal key: held at the longest, or refused where none is stated", async () => {

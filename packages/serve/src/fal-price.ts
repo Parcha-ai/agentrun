@@ -1893,8 +1893,9 @@ function byMediaLength({ unit = "units", base, at, heard, steps = {} }: { unit?:
           : `its ${heard}'s length, ${micro(read)} s as it plays, read before the call, ${video ? "to the next whole second past it (its video's last frame can run past the audio), " : ""}in ${whole}${least ? `, ${least} s at the least` : ""}`;
       const over = times === 1 ? "" : ` × ${times} past ${rate.over!.seconds} s`;
       const held = heldIn((rate.rate * seconds * times) / per, base, `$${rate.rate} ${each} for ${rate.words} × ${seconds} s${over}, ${how}`);
-      // Held at the longest its OpenAPI takes, not at this job's own length: a worst case (Held.estimated).
-      return read === undefined && !("why" in held) ? { ...held, estimated: true } : held;
+      // Held at the longest its OpenAPI takes because this job's audio could not be read: a worst case
+      // (Held.estimated). A bound that never reads its media (no `heard`, H3 relight) is unchanged.
+      return heard && read === undefined && !("why" in held) ? { ...held, estimated: true } : held;
     },
   };
 }
