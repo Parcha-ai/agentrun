@@ -70,14 +70,14 @@ async function moderate(ask: ResultGuardAsk, deps: ResultGuardDeps, started: num
   const harm = answer && { verdict: answer.verdict, ...(reason && /^[a-z0-9_]{1,64}$/.test(reason) ? { reason_class: reason } : {}) };
   const details = { sentChars: text.length, harm, injection } as const;
   let result: ResultGuardOutcome;
-  if (answer?.verdict === "refuse" && answer.text) {
-    result = { ...details, action: "withhold", text: answer.text, retryable: answer.retryable === true };
+  if (answer?.verdict === "refuse") {
+    result = { ...details, action: "withhold", text: answer.text || withheldLine(ask.tool), retryable: answer.retryable === true };
   } else if (page?.withheld) {
     result = { ...details, action: "withhold", text: withheldLine(ask.tool) };
   } else if ((answer && answer.verdict !== "allow") || injection === "unjudged") {
     result = { ...details, action: "withhold", retryable: true, text: withheldLine(ask.tool, true) };
   } else {
-    const note = text.length < ask.text.length ? "\nThe rest of the connector result was not read." : "";
+    const note = text.length < ask.text.length ? "\nThe rest of this result was not read." : "";
     result = { ...details, action: "deliver", text: text + note };
   }
   record(ask, deps, result, started);
@@ -100,10 +100,7 @@ function record(ask: ResultGuardAsk, deps: ResultGuardDeps, result: ResultGuardO
 export async function guardResult(ask: ResultGuardAsk, deps: ResultGuardDeps): Promise<ResultGuardOutcome> {
   const started = Date.now();
   const pass = { action: "deliver", text: ask.text, sentChars: 0 } as const;
-  if (deps.mode === "off" || (!deps.check && !deps.decider)) {
-    record(ask, { ...deps, mode: "off" }, pass, started);
-    return pass;
-  }
+  if (deps.mode === "off" || (!deps.check && !deps.decider)) return pass;
   const checked = moderate(ask, deps, started);
   if (deps.mode === "gate") return checked;
   void checked.catch(() => {});
