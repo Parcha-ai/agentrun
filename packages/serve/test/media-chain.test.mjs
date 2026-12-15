@@ -51,7 +51,7 @@ const chain = `
   return await media.save({file: last.files[0], path: "final.png"})
 `;
 
-function fixture(language = "javascript") {
+function fixture(language = "javascript", { result, guard, log } = {}) {
   let now = 100;
   const root = mkdtempSync(join(dir, "files-"));
   const work = localWorkspace(root);
@@ -66,7 +66,7 @@ function fixture(language = "javascript") {
       settle: async (id, usd) => { bookings.push(["settle", id, usd]); },
     },
     gateway: {
-      work, guard: web(), route: "gateway", base: "https://gateway.example", key: () => "run-key",
+      work, guard: guard ?? web(), ...(log ? { log } : {}), route: "gateway", base: "https://gateway.example", key: () => "run-key",
       now: () => now, models: [model.id, upscale.id], prices: { prices: new Map([[model.id, 0.25], [upscale.id, 0.25]]) },
       fetch: async (url, init) => {
         assert.equal(init.headers.authorization, "Bearer run-key");
@@ -93,13 +93,13 @@ function fixture(language = "javascript") {
           return Response.json({ request_id: "request-" + submits.length }, { headers: { "x-litellm-response-cost": "0.125" } });
         }
         const app = submits.length === 1 ? "demo/edit" : "demo/upscale";
-        const result = "/fal-requests/" + app + "/requests/request-" + submits.length;
-        if (pathname === result + "/status") {
+        const path = "/fal-requests/" + app + "/requests/request-" + submits.length;
+        if (pathname === path + "/status") {
           polls.push(pathname);
           return Response.json({ status: "COMPLETED" });
         }
-        assert.equal(pathname, result);
-        return Response.json({ images: [{ url: "https://cdn.example/files/cat.png", content_type: mime }] });
+        assert.equal(pathname, path);
+        return result ? result() : Response.json({ images: [{ url: "https://cdn.example/files/cat.png", content_type: mime }] });
       },
     },
   };
@@ -251,7 +251,7 @@ const twice = `
   return await media.run({model:"demo/edit",input:{prompt:first.data.text}})
 `;
 
-async function durable(t, maxCostUsd = 1, { charge = 0.125, lose = false, refuse = false } = {}) {
+async function durable(t, maxCostUsd = 1, { charge = 0.125, lose = false, refuse = false, log, unread = false } = {}) {
   const { store, dir, clock } = await storeOn(t);
   const id = "run-1", agentId = "agent-1", revisionId = "rev-1";
   const sealKey = randomBytes(32);
@@ -299,6 +299,7 @@ async function durable(t, maxCostUsd = 1, { charge = 0.125, lose = false, refuse
     }
     if (init.method === "PUT") return new Response(null, { status: 202 });
     if (pathname.endsWith("/status")) return Response.json({ status: queued ? "IN_QUEUE" : "COMPLETED" });
+    if (unread) return Response.json({ detail: "bad request" }, { status: 400 });
     return Response.json({ text: "two" });
   });
   let claim;
@@ -307,7 +308,7 @@ async function durable(t, maxCostUsd = 1, { charge = 0.125, lose = false, refuse
     claim = await store.claim(id, "runner-" + clock.now, { leaseMs: 60_000 });
     assert.ok(claim, "a fresh runner claimed the run");
     controller = new AbortController();
-    const loop = createMediaLoop(launch, launch.mediaProgram, { store, data: dir, sealKey, env })({
+    const loop = createMediaLoop(launch, launch.mediaProgram, { store, data: dir, sealKey, env, ...(log ? { log } : {}) })({
       redact: heldRedactor(keepText), journal: (claim) => store.journal(claim), flush: () => store.flush(),
       delivered: Promise.resolve(), signal: controller.signal,
     });
@@ -712,4 +713,45 @@ test("with no catalog row and no OpenAPI schema, a prompt is sent and a file fie
     // Only the program's own media.upload reaches fal's storage; staging the run's input uploads nothing.
     assert.deepEqual([file.sent, file.held, file.uploads.length], [[], [], code === staged ? 1 : 0], code);
   }
+});
+
+const once = `
+  const photo = await media.upload({file_id: "photo"})
+  const first = await media.run({model: "demo/edit", input: {frame: photo}})
+  return await media.save({file: first.files[0], path: "once.png"})
+`;
+
+test("an output that does not save is journaled and logged with its reason on each collection, never its URL", async () => {
+  const lines = [];
+  // The file host answers a page where fal named an image: refused on each collection.
+  const guard = { ...web(), fetchImpl: async () => new Response("<!doctype html><p>gone</p>", { status: 200, headers: { "content-type": "image/png" } }) };
+  const f = fixture("javascript", { guard, log: (line) => lines.push(line) });
+  let end = await f.claim(once);
+  assert.equal(end.state, "parked", "parked on its submit");
+  for (let n = 1; n <= 3; n++) {
+    end = await f.claim(once, end.wakeAt);
+    assert.equal(end.state, "parked", `collection ${n} parks`);
+  }
+  await assert.rejects(f.claim(once, end.wakeAt), /Some media outputs could not be saved/);
+  const jobs = f.history.filter((entry) => entry.type === "job" && entry.job.unsaved);
+  assert.deepEqual(jobs.map((entry) => entry.job.failures), [1, 2, 3, 3]);
+  for (const entry of jobs) assert.deepEqual(entry.job.unsaved, ["refused: refused: the host says image/png, but the bytes are not image/png"]);
+  assert.equal(lines.length, 4, JSON.stringify(lines));
+  assert.match(lines[0], /media run example job 2 collected again later \(1 of 3\): unsaved=\["refused: refused: the host says image\/png/);
+  assert.match(lines[3], /media run example job 2 not collected after 3 tries: unsaved=/);
+  assert.doesNotMatch(JSON.stringify([jobs, lines]), /https?:|cdn\.example/);
+});
+
+test("a media run that fails on an unexpected error says on the runner's log what threw and where, by its run id", async (t) => {
+  const lines = [];
+  // The job's result answers a refusal no later read changes: its collection throws, of no kind the host names.
+  const f = await durable(t, 1, { log: (line) => lines.push(line), unread: true });
+  await f.release(await f.start());
+  const result = await f.start();
+  assert.equal(result.state, "failed", JSON.stringify(result));
+  assert.equal(result.error.cause, "internal");
+  assert.doesNotMatch(result.error.message, /collection failed/, "the run's error says the host's sentence alone");
+  assert.equal(lines.length, 1, JSON.stringify(lines));
+  assert.match(lines[0], /^media run run-1 failed: cause=internal kind=none error=Error: Media collection failed\. The submitted job has a receipt and was not sent again\. at=.*driveMediaJob/);
+  assert.doesNotMatch(lines[0], /https?:/);
 });
