@@ -4,8 +4,9 @@ import { test } from "node:test";
 import { format } from "node:util";
 import { ApiError } from "../dist/errors.js";
 import { gradesOf } from "../dist/learn/promote.js";
+import { asCaller, callerNow, tokenCaller } from "../dist/run-caller.js";
 import { saveSignIn } from "../dist/sign-ins-store.js";
-import { LearningRecordRefused, openStore } from "../dist/store/index.js";
+import { openStore } from "../dist/store/index.js";
 import { checkedOf, landWorkflows } from "./learned-workflow-seed-support.mjs";
 import { call, serve, serverLog, withEnv } from "./support.mjs";
 
@@ -261,31 +262,51 @@ test("an audit failure logs once and an unreadable pointer masks the already kep
   assert.equal(lines.filter((line) => line.includes("the grade wrote no audit row (audit unavailable)")).length, 1);
 });
 
+// The lister and run notices read the same handle without a request caller.
+// Count only the grade's router, handler, write turn and possible refusal reread.
+function gradeReads(t, store, runId) {
+  let reads = 0;
+  const get = store.runs.get;
+  t.mock.method(store.runs, "get", function (id) {
+    if (id === runId && callerNow() === tokenCaller("reader")) reads++;
+    return get.call(this, id);
+  });
+  return () => reads;
+}
+
 for (const race of ["turn", "record"]) {
   test("a purge at the " + race + " check returns the tombstone and keeps no grade", async (t) => {
     const { store, seed, grade, grades } = await fixture(t);
     await seed("gone");
-    const get = store.runs.get.bind(store.runs);
-    let reads = 0;
+    const reads = gradeReads(t, store, "gone");
+    const purge = () => store.runs.purge("gone", { meters: null, spend: { usd: 0.5 }, learning: null });
+    if (race === "turn") {
+      // The write turn checks the agent before it checks the run.
+      const get = store.agents.get.bind(store.agents);
+      store.agents.get = async (id) => {
+        if (id === "reader" && callerNow() === tokenCaller("reader")) await purge();
+        return get(id);
+      };
+    }
     let writes = 0;
-    store.runs.get = async (id) => {
-      const row = await get(id);
-      if (id !== "gone") return row;
-      // The router and handler see an ended run. The turn checks again. A record refusal needs a fourth read.
-      return ++reads === (race === "turn" ? 3 : 4) ? { ...row, purgedAt: now } : row;
-    };
     const change = store.learning.changeRecords.bind(store.learning);
     store.learning.changeRecords = async (id, kind, ...args) => {
-      if (kind !== "grade" || race !== "record") return change(id, kind, ...args);
-      writes++;
-      throw new LearningRecordRefused(id, [{ runId: "gone" }], "purged");
+      if (kind === "grade") {
+        writes++;
+        if (race === "record") {
+          // An unrelated read can land between the turn check and the grade write.
+          await asCaller(() => undefined, () => store.runs.get("gone"));
+          await purge();
+        }
+      }
+      return change(id, kind, ...args);
     };
     const text = await grade("gone", { correct: false }, 410);
     assert.equal(text, refusal("purged", "The run gone was purged: what it was given and did is gone, and its cost stays in every total.", {
       details: { run_id: "gone", agent_id: "reader", state: "ended", started_at: "2026-06-01T11:59:59.000Z",
         ended_at: stamp, cost_usd: 0.5, cost_upper_bound: false, tools_usd: null, purged_at: stamp },
     }));
-    assert.equal(reads, race === "turn" ? 3 : 4);
+    assert.equal(reads(), race === "turn" ? 3 : 4);
     assert.equal(writes, race === "turn" ? 0 : 1);
     assert.deepEqual(await grades(), []);
   });
@@ -294,10 +315,10 @@ for (const race of ["turn", "record"]) {
 test("a different grade failure propagates without a purge reread", async (t) => {
   const { store, seed, grade, grades } = await fixture(t);
   await seed("other");
-  const get = t.mock.method(store.runs, "get");
+  const reads = gradeReads(t, store, "other");
   store.learning.changeRecords = async () => { throw new ApiError("unavailable", "grade unavailable"); };
   const reply = await grade("other", { correct: true }, 503);
   assert.equal(JSON.parse(reply).error.message, "grade unavailable");
-  assert.equal(get.mock.calls.filter((c) => c.arguments[0] === "other").length, 3);
+  assert.equal(reads(), 3);
   assert.deepEqual(await grades(), []);
 });
