@@ -6,7 +6,7 @@ import dns from "node:dns/promises";
 import net from "node:net";
 import type { Transform } from "node:stream";
 import zlib from "node:zlib";
-import { Agent, DecoratorHandler, type Dispatcher, fetch as undiciFetch } from "undici";
+import { Agent, type Dispatcher, fetch as undiciFetch } from "undici";
 import { BrowserFailureError, refusedError } from "./custody.js";
 import { browserFailure } from "./failures.js";
 
@@ -295,46 +295,52 @@ const STRICT_DECODERS = new Map<string, (first: number) => Transform>([
   ["deflate", (first) => ((first & 0x0f) === 0x08 ? zlib.createInflate() : zlib.createInflateRaw())],
 ]);
 
+/** A reply's headers as undici hands them to a handler: lower-case names, a repeated one's values in a list. */
+type ReplyHeaders = Record<string, string | string[] | undefined>;
+
 /** The one coding a 2xx reply delimited by its connection's close (no content-length, no transfer-encoding) names, when
  *  undici decodes it; else undefined. A reply naming more than one coding, or one undici does not decode, is not held. */
-function closeDelimitedCoding(status: number, headers: Buffer[]): string | undefined {
+function closeDelimitedCoding(status: number, headers: ReplyHeaders): string | undefined {
   if (status < 200 || status > 299 || status === 204 || status === 205) return undefined;
-  const codings: string[] = [];
-  for (let i = 0; i + 1 < headers.length; i += 2) {
-    const name = headers[i]!.toString("latin1").toLowerCase();
-    if (name === "content-length" || name === "transfer-encoding") return undefined;
-    if (name === "content-encoding") codings.push(...headers[i + 1]!.toString("latin1").toLowerCase().split(","));
-  }
+  if (headers["content-length"] !== undefined || headers["transfer-encoding"] !== undefined) return undefined;
+  const said = headers["content-encoding"];
+  if (said === undefined) return undefined;
+  const codings = (Array.isArray(said) ? said.join(",") : said).toLowerCase().split(",");
   const coding = codings.length === 1 ? codings[0]!.trim() : undefined;
   return coding && STRICT_DECODERS.has(coding) ? coding : undefined;
 }
-
-/** undici's DecoratorHandler (each call passed on to the handler it wraps), with the response calls EncodedEnding
- *  overrides typed: undici declares none of them on it. */
-interface ResponseHandlers extends Dispatcher.DispatchHandlers {
-  onHeaders(status: number, headers: Buffer[], resume: () => void, statusText: string): boolean;
-  onData(chunk: Buffer): boolean;
-  onComplete(trailers: string[] | null): void;
-  onError(error: Error): void;
-}
-const Decorated = DecoratorHandler as unknown as new (handler: Dispatcher.DispatchHandlers) => ResponseHandlers;
 
 /** A response handler that holds a close-delimited encoded reply (closeDelimitedCoding) to its coding's own end: the
  *  bytes on the wire go, as they come, to a strict decoder whose output is dropped too, and when the reply ends
  *  before that decoder's stream does, the body fails with EncodedBodyCut instead of ending. Any other error of that
  *  decoder leaves the reply as undici reads it. The decoder is destroyed when the reply errs, is aborted or cancelled
- *  (a read cut by its cap included), and once it has ended. A reply with no body byte is not held. */
-class EncodedEnding extends Decorated {
+ *  (a read cut by its cap included), and once it has ended. A reply with no body byte is not held. Every other call
+ *  goes on to the handler it wraps as it came. */
+class EncodedEnding implements Dispatcher.DispatchHandler {
   #coding: string | undefined;
   #decoder: Transform | undefined;
   #failed: (Error & { code?: unknown }) | undefined;
 
-  override onHeaders(status: number, headers: Buffer[], resume: () => void, statusText: string): boolean {
-    this.#coding = closeDelimitedCoding(status, headers);
-    return super.onHeaders(status, headers, resume, statusText);
+  constructor(private readonly handler: Dispatcher.DispatchHandler) {}
+
+  onRequestStart(controller: Dispatcher.DispatchController, context: unknown): void {
+    this.handler.onRequestStart?.(controller, context);
   }
 
-  override onData(chunk: Buffer): boolean {
+  onRequestUpgrade(controller: Dispatcher.DispatchController, status: number, headers: ReplyHeaders, socket: Parameters<NonNullable<Dispatcher.DispatchHandler["onRequestUpgrade"]>>[3]): void {
+    this.handler.onRequestUpgrade?.(controller, status, headers, socket);
+  }
+
+  onRequestSent(): void {
+    this.handler.onRequestSent?.();
+  }
+
+  onResponseStart(controller: Dispatcher.DispatchController, status: number, headers: ReplyHeaders, statusMessage?: string): void {
+    this.#coding = closeDelimitedCoding(status, headers);
+    this.handler.onResponseStart?.(controller, status, headers, statusMessage);
+  }
+
+  onResponseData(controller: Dispatcher.DispatchController, chunk: Buffer): void {
     if (this.#coding && !this.#failed && chunk.length) {
       if (!this.#decoder) {
         const decoder = STRICT_DECODERS.get(this.#coding)!(chunk[0]!);
@@ -344,16 +350,16 @@ class EncodedEnding extends Decorated {
       }
       this.#decoder.write(chunk);
     }
-    return super.onData(chunk);
+    this.handler.onResponseData?.(controller, chunk);
   }
 
-  override onComplete(trailers: string[] | null): void {
+  onResponseEnd(controller: Dispatcher.DispatchController, trailers: ReplyHeaders): void {
     const decoder = this.#decoder;
-    if (!decoder) return super.onComplete(trailers);
+    if (!decoder) return this.handler.onResponseEnd?.(controller, trailers);
     const settle = () => {
       decoder.destroy();
-      if (this.#failed?.code === "Z_BUF_ERROR") super.onError(new EncodedBodyCut(this.#coding!));
-      else super.onComplete(trailers);
+      if (this.#failed?.code === "Z_BUF_ERROR") this.handler.onResponseError?.(controller, new EncodedBodyCut(this.#coding!));
+      else this.handler.onResponseEnd?.(controller, trailers);
     };
     if (this.#failed) return settle();
     decoder.once("end", settle);
@@ -361,9 +367,9 @@ class EncodedEnding extends Decorated {
     decoder.end();
   }
 
-  override onError(error: Error): void {
+  onResponseError(controller: Dispatcher.DispatchController, error: Error): void {
     this.#decoder?.destroy();
-    return super.onError(error);
+    this.handler.onResponseError?.(controller, error);
   }
 }
 
