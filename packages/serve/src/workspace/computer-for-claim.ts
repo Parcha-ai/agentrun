@@ -2396,9 +2396,11 @@ export async function computerForClaim(
       // (its hook gave up at its deadline): the folder it would keep did not land, and a sync now would queue behind the
       // hung one (syncOf), so the park keeps nothing and lets the computer go, never waiting on it.
       if (finalTaken && finalTaken.answered !== "ok") return undefined;
-      // The keep's own sync (what was written since the final sync landed) has the final sync's bound (FINAL_SYNC_MS): one
-      // that has not landed by then keeps nothing, and the computer goes as at the run's end, never holding the park.
-      if (started.sync && !(await syncedWithin(started.sync, FINAL_SYNC_MS))) return undefined;
+      // A synced folder's own sync at the keep (what was written since its final sync landed; `final` is a synced
+      // folder's alone) has the final sync's bound (FINAL_SYNC_MS): one that has not landed by then keeps nothing, and the
+      // computer goes as at the run's end, never holding the park. An Archil mount's (its modes and links recorded,
+      // recordMeta) has its own bound (synced-folder.ts RECORD_MS) and is waited for as before.
+      if (started.sync && !(started.final ? await syncedWithin(started.sync, FINAL_SYNC_MS) : (await started.sync()).ok)) return undefined;
       try {
         const at = await storeClock();
         const stamped = now();

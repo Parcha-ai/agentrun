@@ -456,7 +456,10 @@ export const FINAL_SYNC_MS = 15_000;
  *  left; its caller goes on without it (a park's keep keeps nothing, and the release lets the computer go). */
 export async function syncedWithin(sync: () => Promise<Result<void>>, ms: number): Promise<boolean> {
   let timer: NodeJS.Timeout | undefined;
-  const late = new Promise<false>((resolve) => (timer = setTimeout(() => resolve(false), ms)));
+  const late = new Promise<false>((resolve) => {
+    timer = setTimeout(() => resolve(false), ms);
+    timer.unref?.();
+  });
   try {
     return await Promise.race([sync().then((synced) => synced.ok, () => false), late]);
   } finally {
