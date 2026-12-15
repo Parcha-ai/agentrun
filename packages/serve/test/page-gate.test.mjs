@@ -202,6 +202,10 @@ for (const [route, mode] of [["direct", "gate"], ["unavailable", "shadow"]]) {
     const { api } = await serve(t, { runner: false, log: (line) => lines.push(line) });
     const caps = (await api("GET", "/capabilities")).body;
     assert.deepEqual(caps.page_guard, { mode, route });
+    assert.deepEqual(caps.result_guard, { mode: "off", injection: "off" });
+    const resultStarts = lines.filter(line => line.includes("event=result_guard_config "));
+    assert.equal(resultStarts.length, 1);
+    assert.match(resultStarts[0], /mode=off .*hook=absent/);
     const starts = lines.filter((line) => line.includes("event=page_guard_config "));
     assert.equal(starts.length, 1);
     assert.ok(starts[0].includes("route=" + route) && starts[0].includes("mode=" + mode));
