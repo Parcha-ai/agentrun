@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -243,7 +244,7 @@ test("plan and commit warn about an omitted pin before the capped agent's unpric
   // The gateway model is absent from the catalog. No run starts or contacts the gateway.
   withEnv(t, {
     AGENT_MODEL_BASE_URL: "http://127.0.0.1:9", AGENT_MODEL: "not-a-catalog-model",
-    AGENT_MODEL_API_KEY: "not-a-secret-gateway",
+    AGENT_MODEL_API_KEY: randomUUID(),
   }, ["AGENT_MODEL_PRICE", "AGENT_MODEL_FAST", "AGENT_MODEL_STRONG", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"]);
   const { tool, planned, applied } = await monitorWithoutChannel(t, { faux: undefined });
   for (const [stage, warnings] of [["plan", planned], ["commit", applied]]) {
