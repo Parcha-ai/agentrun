@@ -619,6 +619,144 @@ for (const source of ["stand-alone", "legacy disk", "unchanged"]) {
   });
 }
 
+// The real provider pauses a run's mounted box at its park. Only the SDK and the disk are fake.
+async function pausedArchilAccount(t, placed, persisted) {
+  const { writeFileSync } = await import("node:fs");
+  const { ArchilProvider } = await import("@parcha/agentrun-computer/archil");
+  const { fakeArchil } = await import("../../computer/test/fake-archil-sandbox.mjs");
+  const region = "aws-us-east-1";
+  const key = "fake-paused-account";
+  const defaults = placed ? { region: "gcp-us-central1", s3Url: "https://s3.default.example" }
+    : { region, s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" };
+  const env = placed ? { AGENTRUN_ARCHIL_PLACEMENT: "agent=aws-us-east-1", ARCHIL_API_KEY_AWS_US_EAST_1: key } : {};
+  const control = archilControlFetch({ region, strict: true, disks: [{ id: DISK }] });
+  const account = fakeArchil({ region, host: { box: { reached: [] } } });
+  t.after(() => account.cleanup());
+  const daemonPath = join(scratch(), "computerd");
+  writeFileSync(daemonPath, "stand-in for the fake host's computerd");
+  const setting = { kind: "sandbox", provider: "archil" };
+  const defaultKey = placed ? "fake-unrelated-default" : key;
+  const one = await server({ mode: 2, setting, keys: { [ARCHIL_API_KEY_ROW]: defaultKey } });
+  const calls = [];
+  const providers = { archil: (options, { ledger }) => {
+    calls.push([options.region, options.apiKey]);
+    const provider = new ArchilProvider({ ...options, ledger, Archil: account.Archil, daemonPath });
+    // The SDK fake's daemon handles the mount, but lacks the files.list used to save its modes on park.
+    const connect = provider.connect.bind(provider);
+    provider.connect = async ref => {
+      const result = await connect(ref);
+      if (result.ok) {
+        const { client } = result.value;
+        result.value.client = { call: (method, ...args) => (method === "files.list" ? one.account.computer.client : client).call(method, ...args) };
+      }
+      return result;
+    };
+    return provider;
+  } };
+  const { sealKey } = one;
+  const store = persisted ?? one.store;
+  await saveArchilSettings(store, defaults);
+  await store.settings.put(agentDiskKey("agent-1"), placed ? { diskId: DISK, region, scope: { kind: "agent", id: "agent-1" } } : { diskId: DISK });
+  const computers = { kinds: KINDS, providers, keyOf: async name => name === "ARCHIL_API_KEY" ? defaultKey : undefined };
+  const deps = { store, env, computers, sealKey, mountControl: { fetch: control.fetch } };
+  return { one, account, calls, defaults, region, key, deps, setting, control };
+}
+
+for (const placed of [false, true]) {
+  for (const finish of ["at run end", "by the janitor"]) test(`a paused Archil run box resumes and is retired ${finish} in its ${placed ? "stored AWS" : "single"} account`, async t => {
+    const { withArchilRegion } = await import("../dist/archil-settings.js");
+    const { runEndComputers } = await import("../dist/workspace/run-end-computers.js");
+    const { one, account, calls, defaults, region, key, deps, setting, control } = await pausedArchilAccount(t, placed);
+    const { store, env, computers, sealKey, mountControl } = deps;
+    const park = async epoch => {
+      const disk = await archilClaim({ settings: defaults, keys: store.sealedKeys, sealKey, env, signal: new AbortController().signal,
+        run: { agentId: "agent-1", store }, mount: { runId: "run-1", epoch, ttlMs: MOUNT_TTL_MS },
+        control: mountControl, makeDisk: () => Object.assign(new FakeArchilDisk(), { id: DISK }) });
+      const opened = await openRunWorkspace({ mode: 2, agentId: "agent-1", runId: "run-1", archil: disk, redact: Object.assign(text => text, { heldValues: () => [] }) });
+      t.after(async () => { await opened.end(); disk.release(); });
+      const box = await one.claim(epoch, { ...computers, workspace: opened.workspace, startNow: true, hadComputer: async () => epoch > 3,
+        settings: withArchilRegion({}, disk, env), ...archilMount(disk), inheritMount: () => disk.inherit(), revokeMount: () => disk.revoke(),
+        archilCleanup: () => ({ env, mountControl }) });
+      assert.equal(await box.park("approval"), true);
+      const kept = await store.settings.get(keptKeyOf("run-1"));
+      assert.deepEqual(kept, { ...setting, id: kept.id, name: kept.name, disk: DISK, folder: "archil",
+        epoch: 3, until: T0 + KEEP_MS, started: STARTED, ...(placed ? { region } : {}) });
+      assert.equal(account.records.get(kept.id).status, "paused");
+      return kept;
+    };
+    const { id, name } = await park(3);
+    if (placed) env.AGENTRUN_ARCHIL_PLACEMENT = "agent=gcp-us-central1";
+    assert.equal((await park(5)).id, id);
+    assert.deepEqual(account.named("resume"), [["resume", id]]);
+    assert.deepEqual(account.named("pause"), [["pause", id], ["pause", id]]);
+    assert.equal(account.named("create").length, 1);
+    await store.settings.remove(agentDiskKey("agent-1"));
+    if (finish === "at run end") {
+      store.runs.end("run-1");
+      const run = await store.runs.get("run-1");
+      store.runs.get = async () => ({ ...run, revisionId: "rev", state: "stopped" });
+      store.agents.revision = async () => ({ body: { computer: setting } });
+      store.runs.launch = async () => ({ body: { input: {}, title: "Test", place: { mode: "runner" } } });
+      await runEndComputers({ ...deps, timeoutMs: 3_000, retryMs: 10 })({ runId: "run-1", epoch: 5, startedAt: STARTED });
+    } else {
+      one.clock.now += KEEP_MS + 1;
+      const swept = await sweepKeptComputers({ ...deps, leftStart: {} });
+      assert.deepEqual(swept.failed, []);
+      assert.deepEqual(swept.ended, [name]);
+    }
+    assert.deepEqual(account.named("delete"), [["delete", id]]);
+    assert.ok(calls.length >= 3, "each claim and the cleanup open the account");
+    for (const options of calls) assert.deepEqual(options, [region, key]);
+    assert.deepEqual([...new Set(control.requests.map(request => request.authorization))], [`Bearer ${key}`]);
+    assert.equal(control.users.size, 0);
+  });
+}
+
+// The provider also keeps an agent's unmounted sandbox across runs. Serve still rejects a
+// persistent run mount, so exercise that separate contract at the provider boundary.
+for (const placed of [false, true]) test(`a paused Archil agent box resumes, detaches on takeover and is swept in its ${placed ? "disk's stored AWS" : "single"} account`, async t => {
+  const { ownerFilter, releaseOlder, runLabels } = await import("@parcha/agentrun-computer");
+  const { agentDiskOf } = await import("../dist/archil-settings.js");
+  const { cleanupProviderOptions } = await import("../dist/workspace/computer-janitor.js");
+  const { storeLedger } = await import("../dist/workspace/index.js");
+  const { storeOn } = await import("./store-helpers.mjs");
+  // Each provider instance sees the same persisted ledger, including the janitor after restart.
+  const { store } = await storeOn(t);
+  const { deps, account, calls, defaults, key, region } = await pausedArchilAccount(t, placed, store);
+  const { env, computers } = deps;
+  const owner = { agent: "agent-1", server: await serverIdOf(store), idleTtlMs: 86_400_000 };
+  const value = result => {
+    assert.equal(result.ok, true, result.error?.message);
+    return result.value;
+  };
+  const provider = async () => {
+    const disk = await agentDiskOf(store, owner.agent, defaults.region, placed);
+    const chosen = await cleanupProviderOptions("archil", placed ? disk.region : undefined, deps, () => {});
+    assert.equal(chosen.ok, true);
+    return computers.providers.archil(chosen.options, { ledger: storeLedger(store.computerLedger, "archil") });
+  };
+  const first = await provider();
+  const ref = value(await first.create({ owner, image: SPEC().image, network: "none",
+    labels: runLabels("run-1", 3, owner.server, STARTED) }, { requestId: "first" }));
+  value(await first.release(ref, "detach"));
+  assert.equal(account.records.get(ref.id).status, "paused");
+  if (placed) env.AGENTRUN_ARCHIL_PLACEMENT = "agent=gcp-us-central1";
+  const next = await provider();
+  const back = value(await next.attach({ labels: ownerFilter(owner) }, { claim: { run: "run-2", epoch: 1 } }));
+  assert.equal(back.id, ref.id);
+  assert.deepEqual(account.named("resume"), [["resume", ref.id]]);
+  const retired = value(await releaseOlder(next, "run-2", 2, { serverId: owner.server }));
+  assert.deepEqual(retired.detached.map(box => box.id), [ref.id]);
+  assert.equal(account.records.get(ref.id).status, "paused");
+  assert.deepEqual(account.named("delete"), []);
+  // The agent is gone. Only the configured account and the persisted ledger remain.
+  await store.settings.remove(agentDiskKey(owner.agent));
+  const swept = await sweepServerComputers(deps);
+  assert.deepEqual(swept.map(row => [row.region, value(row.swept).deleted]), [[placed ? region : undefined, [ref.name]]]);
+  assert.deepEqual(account.named("delete"), [["delete", ref.id]]);
+  assert.deepEqual(calls, [[region, key], [region, key], [region, key]]);
+});
+
 async function parkedRegionalBox(t) {
   const { withArchilRegion } = await import("../dist/archil-settings.js");
   const region = "aws-us-east-1", key = "fake-regional-key";
