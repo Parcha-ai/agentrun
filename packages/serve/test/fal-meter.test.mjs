@@ -66,7 +66,7 @@ const reply = (args, { status = "completed", result, replayed = false } = {}) =>
  *  what the pin holds of the server beside its URL and tools. `run`: what a job answers. `pricing`: what get_pricing
  *  answers (a function of its arguments), by default PRICES. `gate`: the fake's own (a transport failure). `ends`: what
  *  wait_for_jobs and get_submission answer (a function of their arguments and the tool), by default no job.
- *  `settleRefusals`: how many of the first settles of each step the ledger refuses (its write failed), the later ones
+ *  `settleRefusals`: how many of the first settles of each step the ledger refuses (a number or a function of the settle options), the later ones
  *  booked. `turnWriteFailures`: how many of the ledger's first writes of a settled step (its runner.turn) its store
  *  refuses, inside the run's own ledger, the later ones written. */
 async function setup(t, { store = memorySessionStore(), capUsd = 1, entry = { meter: "fal" }, runId, run, pricing, gate, media, upload, put, now = () => T0, url, worstFor, ledger = true, ends, settleRefusals = 0, turnWriteFailures = 0 } = {}) {
@@ -120,7 +120,7 @@ async function setup(t, { store = memorySessionStore(), capUsd = 1, entry = { me
     admit: (request) => (admits.push(request), tools.admit(request)),
     settle: (id, usd, options) => {
       settles.push(id);
-      const left = refused.get(id) ?? settleRefusals;
+      const left = refused.get(id) ?? (typeof settleRefusals === "function" ? settleRefusals(options) : settleRefusals);
       if (left > 0) {
         refused.set(id, left - 1);
         return Promise.reject(new Error("the ledger could not write the settle"));
@@ -825,6 +825,14 @@ test("a batch reserves each unknown cent before priced items and keeps indices a
   }
 });
 
+async function batchUsage(run) {
+  const { usageLinesOf } = await import("../dist/run-usage.js");
+  const entries = (await run.records()).map((r, i) => ({ ...r, id: String(i + 1), conversationId: 9 }));
+  const { lines } = usageLinesOf([{ id: "0", kind: "agentrun.session.key", data: { key: "paid-tools", conversation: 9 } }, ...entries]);
+  assert.equal(lines.length, 1);
+  return lines[0];
+}
+
 test("a costly first item can be skipped, with one call, known subtotal and unknown count", async (t) => {
   const run = await setup(t, { capUsd: 0.05, run: submittedBatch });
   const requests = [{ endpoint_id: TTS, input: { text: "a".repeat(1000) } }, smallJob, unknownJob];
@@ -835,14 +843,11 @@ test("a costly first item can be skipped, with one call, known subtotal and unkn
   assert.equal(run.asked.jobs[0].args.requests.length, 2);
   assert.deepEqual(run.admits.filter((r) => !r.hold).map((r) => r.holdUsd), [0.03, 0.02]);
   await run.settleOpen();
-  const { usageLinesOf } = await import("../dist/run-usage.js");
-  const entries = (await run.records()).map((r, i) => ({ ...r, id: String(i + 1), conversationId: 9 }));
-  const { lines } = usageLinesOf([{ id: "0", kind: "agentrun.session.key", data: { key: "paid-tools", conversation: 9 } }, ...entries]);
-  assert.equal(lines.length, 1);
-  assert.equal(lines[0].quantity, 1);
-  assert.equal(lines[0].usd, null);
-  assert.equal(lines[0].so_far_usd, 0.03);
-  assert.equal(lines[0].unpriced, 1);
+  const usage = await batchUsage(run);
+  assert.equal(usage.quantity, 1);
+  assert.equal(usage.usd, null);
+  assert.equal(usage.so_far_usd, 0.03);
+  assert.equal(usage.unpriced, 1);
 });
 
 test("ambiguous indices fail before holding, and a declined subset returns every hold", async (t) => {
@@ -862,6 +867,36 @@ test("ambiguous indices fail before holding, and a declined subset returns every
   near(run.spent(), 0.03);
 });
 
+test("a batch validates even a key on a job that would be skipped", async (t) => {
+  const run = await setup(t, { capUsd: 0.01, runId: "key-check", url: "https://mcp.fal.ai/mcp" });
+  const answer = await run.call("submit_jobs", { requests: [unknownJob, { ...smallJob, submission_key: "k".repeat(112) }] });
+  assert.equal(answer.isError, true);
+  assert.match(textOf(answer), /submission_key/);
+  assert.equal(run.admits.length, 0);
+  assert.equal(run.received("submit_jobs"), 0);
+});
+
+test("a batch stops before approval if its temporary reservation cannot be released", async (t) => {
+  const run = await setup(t, { capUsd: 1, settleRefusals: 1 });
+  let approvals = 0;
+  const answer = await run.call("submit_jobs", { requests: [smallJob, smallJob] }, async () => { approvals++; });
+  assert.equal(answer.isError, true);
+  assert.equal(approvals, 0);
+  assert.equal(run.admits.length, 1);
+  assert.equal(run.received("submit_jobs"), 0);
+  near(run.spent(), 0);
+});
+
+test("a refused booking write for an immediate batch result is retried without another submit", async (t) => {
+  const run = await setup(t, {
+    settleRefusals: (options) => options?.givenBack ? 0 : 1,
+    run: () => asText({ results: [0, 1].map((index) => ({ index, status: "rejected", error: { type: "validation_error" } })) }),
+  });
+  await run.call("submit_jobs", { requests: [smallJob, smallJob] });
+  assert.equal(run.received("submit_jobs"), 1);
+  assert.deepEqual(await run.turns(), [0, 0]);
+});
+
 test("declining approval releases all admitted batch items before the next call", async (t) => {
   const run = await setup(t, { capUsd: 0.05, run: submittedBatch });
   const args = { requests: [smallJob, unknownJob, unknownJob] };
@@ -874,6 +909,10 @@ test("declining approval releases all admitted batch items before the next call"
   assert.deepEqual(run.asked.jobs[0].args.requests, args.requests);
   await run.settleOpen();
   near(run.spent(), 0.05);
+  const usage = await batchUsage(run);
+  assert.equal(usage.quantity, 1, "only the second call counts");
+  assert.equal(usage.unpriced, 2);
+  assert.equal(usage.so_far_usd, 0.03);
 });
 
 test("a batch at exact exhaustion submits nothing, and a batch at exactly the floors admits every unknown", async (t) => {
