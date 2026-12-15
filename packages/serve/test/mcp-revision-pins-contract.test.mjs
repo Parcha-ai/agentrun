@@ -64,8 +64,9 @@ async function fixture(t, { scoped = false } = {}) {
   }, workspace);
   const trace = [];
   const source = { list: listing };
-  t.mock.method(McpServersOverStore.prototype, "pinListing", async function (name, signal) {
+  t.mock.method(McpServersOverStore.prototype, "pinListing", async function (name, grants, signal) {
     assert.ok(this instanceof McpServersOverStore);
+    assert.ok(Array.isArray(grants));
     assert.equal(signal.aborted, false);
     trace.push([name, workspaceNow() ?? null]);
     return source.list(name);

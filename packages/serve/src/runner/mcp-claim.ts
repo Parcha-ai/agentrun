@@ -120,7 +120,7 @@ export interface McpClaimOptions {
   grants: readonly string[];
   /** A server's listing as a save lists it (mcp-pin-first.ts registryListing): how a claim of a run whose revision has no
    *  pin pins it. None: such a claim is refused in words. */
-  pinListing?: (server: string, stop?: AbortSignal) => Promise<PinListing>;
+  pinListing?: (server: string, grants: readonly string[], stop?: AbortSignal) => Promise<PinListing>;
   /** The runner's seal key (the server's): a runner never starts without one (seal-key.ts bootSealKey). */
   sealKey: Buffer;
   /** The claim's signal: aborted when the claim is lost or the runner stops. */
@@ -668,7 +668,7 @@ async function pinOf({ store, claim, grants, githubMcpOrigin = GITHUB_MCP_ORIGIN
   if (found === undefined && pinListing) {
     const run = await store.runs.get(claim.runId);
     const revision = run ? await store.agents.revision(run.revisionId) : undefined;
-    if (revision) found = await pinFirst(revision, { saved: async (server) => (await store.mcp.server(server)) !== undefined, pinListing: (server) => pinListing(server, signal), pinOnce: (id, pin) => store.agents.pinOnce(id, pin) });
+    if (revision) found = await pinFirst(revision, { saved: async (server) => (await store.mcp.server(server)) !== undefined, pinListing: (server, granted) => pinListing(server, granted, signal), pinOnce: (id, pin) => store.agents.pinOnce(id, pin) });
   }
   const saved = (found ?? {}) as McpPin;
   // A server's wildcard grants the tools of it the save pinned (mcp-gateway.ts expandMcpGrants); one the pin does not

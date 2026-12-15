@@ -138,7 +138,7 @@ test("a run in a workspace granted a github_app server's tools: its calls are re
   assert.equal(answer.isError, true);
   assert.equal(answer.content[0].text, `The MCP server gh's credential can't be used right now: ${IN_WORKSPACE}.`);
   const { registryListing } = await import("../dist/mcp-pin-first.js");
-  await assert.rejects(registryListing(store, KEY, { loopback: true, githubApp, appOrigin: new URL(fake.url).origin })("gh"), (error) => error.message === IN_WORKSPACE);
+  await assert.rejects(registryListing(store, KEY, { loopback: true, githubApp, appOrigin: new URL(fake.url).origin })("gh", []), (error) => error.message === IN_WORKSPACE);
   assert.deepEqual(github.asked, [], "GitHub was asked nothing");
 });
 
