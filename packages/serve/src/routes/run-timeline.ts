@@ -1,5 +1,6 @@
 // One timeline reader per server serves both JSON pages and the event stream.
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { send, sendJson } from "../http-reply.js";
 import { ApiError } from "../errors.js";
 import { driverPin } from "../graph-view.js";
 import { decidingNow, decisionPlaces, modelsInFlight, placesShown } from "../in-flight.js";
@@ -26,12 +27,10 @@ interface RunTimelineDeps extends Pick<TimelineDeps, "context" | "pollMs" | "tim
   readonly store: Store;
   readonly servedTimelineDeps: ServedTimelineDeps;
   readonly keptAnswers: Pick<KeptAnswers<ReadSources>, "read">;
-  send(res: ServerResponse, status: number, body: unknown): void;
-  sendJson(res: ServerResponse, status: number, json: Buffer): void;
 }
 
 export function runTimelineRoute({
-  store, servedTimelineDeps, keptAnswers, send, sendJson, context, pollMs, timelineRows, runView,
+  store, servedTimelineDeps, keptAnswers, context, pollMs, timelineRows, runView,
 }: RunTimelineDeps) {
   const timelines = runTimelines({
     context,

@@ -1,0 +1,10 @@
+import type { ServerResponse } from "node:http";
+
+export function send(res: ServerResponse, status: number, body: unknown, headers: Record<string, string | string[]> = {}): void {
+  sendJson(res, status, JSON.stringify(body), headers);
+}
+/** `json`, an answer already written as JSON. */
+export function sendJson(res: ServerResponse, status: number, json: string | Buffer, headers: Record<string, string | string[]> = {}): void {
+  res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store", "x-content-type-options": "nosniff", ...headers });
+  res.end(json);
+}

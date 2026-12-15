@@ -1,5 +1,6 @@
 // The run reads behind dispatch. Scope, purge and access checks stay in the router.
 import type { ServerResponse } from "node:http";
+import { send, sendJson } from "../http-reply.js";
 import type { Context } from "@earendil-works/chord/context";
 import { runComputerRead } from "../computer-held-routes.js";
 import { ApiError } from "../errors.js";
@@ -38,8 +39,6 @@ interface RunReadDeps {
   rolloutsOf(id: string, url: URL): Promise<Record<string, unknown>>;
   traceOf(id: string): Promise<RunTrace>;
   readonly log: ((line: string) => void) | undefined;
-  send(res: ServerResponse, status: number, body: unknown): void;
-  sendJson(res: ServerResponse, status: number, json: Buffer): void;
 }
 
 /** A list's `archived`: true lists only what is archived, false (the default) only what is not. */
@@ -99,7 +98,7 @@ export function runListFilters(url: URL, filter: { agent?: string; revision?: st
 
 export function runReadRoutes({
   readSources, keptAnswers, ctx, learning, learningShown, runReadDepsFor, needRun, graphOf,
-  usageOf, exportView, exportBundle, scopedRollouts, rolloutsOf, traceOf, log, send, sendJson,
+  usageOf, exportView, exportBundle, scopedRollouts, rolloutsOf, traceOf, log,
 }: RunReadDeps) {
   /** The run read's costs (A8, store-reads/learning.ts runAllInOverStore): `cost.usd` its own spend, the
    *  job's (its compile turn is learning's), null while unknown; what learning spent for it
@@ -219,8 +218,7 @@ export function runReadRoutes({
       res.writeHead(500, { "cache-control": "no-store", "content-length": "0" });
       return void res.end();
     }
-    res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store", "x-content-type-options": "nosniff", "content-length": String(Buffer.byteLength(bundle.body)) });
-    return void res.end(bundle.body);
+    return sendJson(res, 200, bundle.body, { "content-length": String(Buffer.byteLength(bundle.body)) });
   }
 
   async function listRollouts(res: ServerResponse, url: URL) {

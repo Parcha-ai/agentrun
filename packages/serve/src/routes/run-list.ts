@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { send } from "../http-reply.js";
 import type { Context } from "@earendil-works/chord/context";
 import type { AgentEntry } from "../agents-store.js";
 import { runComputerRead } from "../computer-held-routes.js";
@@ -26,11 +27,10 @@ interface RunListDeps {
   scopeOf(): { workspace?: string };
   needAgent(id: string): Promise<AgentEntry>;
   linkOrigin(req: IncomingMessage): string;
-  send(res: ServerResponse, status: number, body: unknown): void;
 }
 
 export function runListRoutes({
-  store, ctx, lister, viewDepsFor, serverSecrets, scopeOf, needAgent, linkOrigin, send,
+  store, ctx, lister, viewDepsFor, serverSecrets, scopeOf, needAgent, linkOrigin,
 }: RunListDeps) {
   /** A page of runs from the store, newest first: `agent`, `revision` and `status` narrow it. */
   async function runsPage(url: URL, filter: { agent?: string; revision?: string }, origin: string, only: Pick<ListedFilter, "source" | "startedFrom" | "startedBefore" | "model"> = {}) {

@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { send } from "../http-reply.js";
 import { apiOnlyMcpPreview, apiOnlyMcpSave, apiOnlyRefusal } from "../api-only.js";
 import { type ComposioControl, composioServerId, composioToolkits, composioTools } from "../composio-preset.js";
 import type { ComposioTriggers } from "../composio-triggers.js";
@@ -22,7 +23,6 @@ interface McpReadDeps {
   scopedOffApiOnlyOrigins(name: unknown): Promise<boolean>;
   mayHoldSecrets(req: IncomingMessage): boolean;
   bodyOf(req: IncomingMessage): Promise<Json>;
-  send(res: ServerResponse, status: number, body: unknown, headers?: Record<string, string>): void;
 }
 
 // A listing stops at Composio when the console stops asking (Cancel, a key edit: the response closes), or the server
@@ -35,7 +35,7 @@ function listingClose(res: ServerResponse) {
 
 export function mcpReadRoutes({
   mcpStore, mcpServers, composioTriggers, stopping, apiOnlyMcpOrigins, workspaceMcpPublicHttps,
-  apiOnly, control, scopedOffApiOnlyOrigins, mayHoldSecrets, bodyOf, send,
+  apiOnly, control, scopedOffApiOnlyOrigins, mayHoldSecrets, bodyOf,
 }: McpReadDeps) {
   // Never through `idempotent`: its record keeps the body, and a body may hold a credential.
   async function listServers(res: ServerResponse) {
