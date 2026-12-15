@@ -179,7 +179,10 @@ test("every host tool's largest result is within the host's result bound, which 
       const falWork = localWorkspace(join(dir, `fal-${kind}-${fill === wide ? "wide" : "quote"}`));
       const guard = {
         lookup: async () => [kind === "refused" ? PRIVATE_HOST : "93.184.216.34"],
-        fetchImpl: async () => new Response(Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), { status: 200, headers: { "content-type": "image/png" } }),
+        // "other": bytes of no media type, which no declared type saves.
+        fetchImpl: async () => kind === "other"
+          ? new Response("not media", { status: 200, headers: { "content-type": "model/gltf-binary" } })
+          : new Response(Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), { status: 200, headers: { "content-type": "image/png" } }),
       };
       const answer = await fal.falJob({ model: falModel, request_id: falRequest }, { base: "https://gw.example", key: () => "sk-k", models: [falModel], work: falWork, guard, fetch: gateway });
       assert.equal(answer.ok, true, JSON.stringify(answer).slice(0, 500));
