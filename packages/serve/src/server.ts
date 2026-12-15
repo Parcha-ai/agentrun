@@ -75,6 +75,7 @@ import { scriptRoute } from "./remote-script.js";
 import { opensFiles, unreadFilesWarning } from "./run-manifest.js";
 import { deref, explain } from "./explain.js";
 import { requestIssues } from "./request-issues.js";
+import { bytesOf, jsonBody, jsonObjectOf, MAX_BODY } from "./http-body.js";
 import { HOME_HOST_OWNED } from "./files.js";
 import { DATA_ENV, TOKEN_FILE, writeDurable } from "./server-fs.js";
 import type { OwnedReadAt } from "./home-path.js";
@@ -346,7 +347,6 @@ const IDEMPOTENCY_FILE = ".idempotency.json";
  *  computer kind; `browser`, the browser's own), then its page, files or WebSocket. Both are served by the same code. */
 // A run's live view's address (pre-routes.ts `live`), its run id, family and the path under it.
 const LIVE_PATH = /^\/v2\/runs\/([^/]+)\/(computer|browser)\/live(\/.*)$/;
-const MAX_BODY = 1 << 20;
 /** POST /v2/templates/import's body: an upload's files at the import's own limit, base64 (4/3) with room for the JSON
  *  around them. */
 const TEMPLATE_UPLOAD_BODY = Math.ceil((IMPORT_LIMITS.packageBytes * 4) / 3) + MAX_BODY;
@@ -3112,38 +3112,13 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
 
   // ---- helpers --------------------------------------------------------------------------------------------------------
 
-  /** The body's bytes, at most `max` of them. Past it, 413 naming `limit`: the capabilities' `limits` field that states
-   *  `max` (max_body_bytes, or a route's own, as the fal quote's fal_quote_max_body_bytes). */
-  async function bytesOf(req: IncomingMessage, max = MAX_BODY, limit = "max_body_bytes"): Promise<Buffer> {
-    const chunks: Buffer[] = [];
-    let size = 0;
-    // An oversized body is read to its end before the refusal, so the client gets the answer and not a reset; what was
-    // kept of it is let go once it is past `max`, so an oversized body holds no more than `max` at any point, then none.
-    for await (const chunk of req) {
-      size += (chunk as Buffer).length;
-      if (size <= max) chunks.push(chunk as Buffer);
-      else if (chunks.length > 0) chunks.length = 0;
-    }
-    if (size > max) throw new ApiError("payload_too_large", `the body is over ${max} bytes`, { details: { limit } });
-    return Buffer.concat(chunks);
-  }
-
-  /** Whether `req`'s body is JSON by its Content-Type: a media type's case is no part of it (RFC 9110 8.3.1). */
-  const jsonBody = (req: IncomingMessage): boolean => String(req.headers["content-type"] ?? "").trim().toLowerCase().startsWith("application/json");
-
   async function bodyOf(req: IncomingMessage, max = MAX_BODY, limit = "max_body_bytes"): Promise<Json> {
     // Read once: the secret-write check reads a registered operation's body before its route does (secret-writes.ts).
     const read = bodies.get(req);
     if (read !== undefined) return read;
     if (!jsonBody(req)) throw new ApiError("unsupported_media_type", "the body must be application/json");
     const bytes = await bytesOf(req, max, limit);
-    let value: unknown;
-    try {
-      value = JSON.parse(bytes.toString("utf8") || "null");
-    } catch {
-      throw new ApiError("bad_request", "the body is not JSON");
-    }
-    if (!isObject(value)) throw new ApiError("bad_request", "the body is not a JSON object");
+    const value = jsonObjectOf(bytes);
     bodies.set(req, value);
     return value;
   }
