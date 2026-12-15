@@ -120,8 +120,8 @@ const bare = (type: string | undefined): string => {
   return ALIASES.get(plain) ?? plain;
 };
 
-/** The ftyp major brands of ISO files that are not MP4 or M4A: HEIF and AVIF images and sequences, QuickTime, 3GPP and 3GPP2. */
-const NOT_MP4_BRAND = /^(?:hei[cxms]|hev[cxms]|mif1|msf1|avi[fs]|qt {2}|3g[p2])/;
+/** The ftyp major brands of ISO files that are not MP4 or M4A: HEIF and AVIF images and sequences, QuickTime, 3GPP (its extended, general, streaming and progressive-download brands too: 3ge, 3gg, 3gs, 3gr) and 3GPP2. */
+const NOT_MP4_BRAND = /^(?:hei[cxms]|hev[cxms]|mif1|msf1|avi[fs]|qt {2}|3g[p2egrs])/;
 
 /** Whether `bytes` are an ISO media file (an ftyp box first) of a brand that is not MP4 or M4A. */
 const notMp4 = (bytes: Uint8Array): boolean => ascii(bytes, 4, "ftyp") && NOT_MP4_BRAND.test(String.fromCharCode(...bytes.subarray(8, 12)));

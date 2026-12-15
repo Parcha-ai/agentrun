@@ -249,10 +249,12 @@ async function hopAddresses(target: URL, lookup: Lookup, signal: AbortSignal | u
   // Trailing dots name the same host (WHATWG keeps them): the name checks read the host without any.
   const name = host.replace(/\.+$/, "");
   if (name === "localhost" || name.endsWith(".localhost") || name.endsWith(".local") || name.endsWith(".internal")) throw refusedError(`refused: ${host} is not a public host`);
+  // The port before the name is looked up: a port no answer could make allowed is refused at once, never a read to make
+  // again because its name happened to resolve to nothing.
+  if (!PORTS.has(target.port)) throw refusedError(`refused: port ${target.port} is not 80 or 443`);
   const addresses = net.isIP(host) ? [host] : await untilAborted(() => lookup(host), signal);
   if (!addresses.length) throw unreadError(`${host} resolved to no address`);
   if (addresses.some(isPrivateAddress)) throw refusedError(`refused: ${host} is not a public host`);
-  if (!PORTS.has(target.port)) throw refusedError(`refused: port ${target.port} is not 80 or 443`);
   signal?.throwIfAborted();
   return addresses;
 }

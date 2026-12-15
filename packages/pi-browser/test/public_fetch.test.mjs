@@ -301,10 +301,15 @@ test("a feed is text: an atom, rss or ld+json reply is read as it came, and a bi
 test("a hostname that resolves to the owner's loopback is never dialled, and a pinned lookup answers the checked address whatever it is asked", async (t) => {
   const { port, marker, counted, control } = await markedServer(t, "secret", "text/plain");
   const resolved = [];
-  await assert.rejects(publicFetch(`http://rebind.example:${port}${marker}`, { lookup: async (host) => { resolved.push(host); return ["127.0.0.1"]; } }), /rebind\.example is not a public host/);
+  const lookup = async (host) => { resolved.push(host); return ["127.0.0.1"]; };
+  // On the loopback server's own port: the port is refused before the name is looked up.
+  await assert.rejects(publicFetch(`http://rebind.example:${port}${marker}`, { lookup }), /refused: port \d+ is not 80 or 443/);
+  assert.deepEqual(resolved, [], "not looked up: its port is refused first");
+  // On port 80: the name is looked up once, at the check, and its loopback answer refused.
+  await assert.rejects(publicFetch(`http://rebind.example${marker}`, { lookup }), /rebind\.example is not a public host/);
+  assert.deepEqual(resolved, ["rebind.example"], "resolved once, at the check");
   assert.equal(counted.hits, 0, "the loopback server was never dialled");
   await control();
-  assert.deepEqual(resolved, ["rebind.example"], "resolved once, at the check");
   const answer = (options) => new Promise((resolve) => pinnedLookup("93.184.216.34")("anything.example", options, (...args) => resolve(args)));
   assert.deepEqual(await answer({}), [null, "93.184.216.34", 4]);
   assert.deepEqual(await answer({ all: true }), [null, [{ address: "93.184.216.34", family: 4 }]]);

@@ -278,3 +278,22 @@ test("publicHead: a body over the cap is not refused: its first maxBytes come ba
   const answer = await publicHead("https://cdn.example/f", { ...whole, maxBytes: 16 });
   assert.deepEqual([[...answer.bytes], answer.cut], [[0, 1, 2, 3, 4, 5, 6], undefined]);
 });
+
+test("a name that resolves to nothing, then to a private address on the next try, is refused then, with nothing dialled", async () => {
+  // A retry after an empty answer looks the name up again: an answer that comes back private (rebinding between tries) is
+  // the guard's refusal, as on any first try, and no connection is made on either.
+  const answers = [[], [PRIVATE_A]];
+  const net = network();
+  const lookup = async (host) => { net.looked.push(host); return answers.shift() ?? [PUBLIC]; };
+  await assert.rejects(publicDownload("https://cdn.example/f", { ...net, lookup, maxBytes: MAX }), unread(/^cdn\.example resolved to no address$/));
+  await assert.rejects(publicDownload("https://cdn.example/f", { ...net, lookup, maxBytes: MAX }), refused(/^refused: cdn\.example is not a public host$/));
+  assert.deepEqual([net.looked, net.dialled], [["cdn.example", "cdn.example"], []]);
+});
+
+test("a port other than 80 or 443 is refused before its name is looked up, whatever the name resolves to", async () => {
+  for (const names of [{ "cdn.example": [] }, { "cdn.example": [PUBLIC] }]) {
+    const net = network({ names });
+    await assert.rejects(publicDownload("https://cdn.example:8443/f", { ...net, maxBytes: MAX }), refused(/^refused: port 8443 is not 80 or 443$/));
+    assert.deepEqual([net.looked, net.dialled], [[], []], JSON.stringify(names));
+  }
+});
