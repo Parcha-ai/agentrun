@@ -1,13 +1,14 @@
 // The public-host guard from the package's root: every hop's port, name and addresses are checked before it is dialled,
 // and the caller's signal bounds every hop, its name lookup included. The network is a table here: no socket.
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { spawn } from "node:child_process";
+import { randomBytes, randomUUID } from "node:crypto";
 import http from "node:http";
 import test from "node:test";
 import net from "node:net";
 import zlib, { brotliCompressSync, deflateRawSync, deflateSync, gzipSync } from "node:zlib";
 import { fetch as undiciFetch } from "undici";
-import { BrowserFailureError, isPrivateAddress, pinnedLookup, publicCheck, publicDownload, publicFetch, publicHead, readPage } from "../dist/index.js";
+import { BrowserFailureError, isPrivateAddress, pinnedLookup, PUBLIC_MAX_BYTES, publicCheck, publicDownload, publicFetch, publicHead, readPage } from "../dist/index.js";
 
 const PUBLIC = "93.184.216.34";
 const PAGE = '<html><head><title>Public</title></head><body><p>Hello.</p><a href="/next">Next</a></body></html>';
@@ -561,6 +562,8 @@ async function rawServed(t, headers, body, close) {
   const dials = { count: 0 };
   const server = net.createServer((socket) => {
     dials.count += 1;
+    // A reader that stops at its cap resets the connection under a reply still being sent.
+    socket.on("error", () => undefined);
     socket.once("data", (request) => {
       if (!request.toString("latin1").startsWith(`GET ${marker}/page `)) { socket.end("HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"); return; }
       socket.write(`HTTP/1.1 200 OK\r\ncontent-type: text/html\r\n${Object.entries(headers).map(([name, value]) => `${name}: ${value}\r\n`).join("")}\r\n`);
@@ -674,3 +677,128 @@ test("a body read that fails in the words of a cut coding but with another cause
     await assert.rejects(publicFetch(PUBLIC_PAGE, { ...failing, cut }), (error) => !(error instanceof BrowserFailureError) && error.cause === words, `cut ${cut}`);
   }
 });
+
+/** Reads `/page` in a child process, through `read` (publicFetch, publicDownload, publicHead or publicUpload), from a raw server in that child that
+ *  sends a 200 with `headers` and `body` (given on the child's stdin), then ends its connection by `how` (end, a FIN, or resetAndDestroy, a reset).
+ *  Answers the child's exit code (killed at a 60 s deadline), its stderr, and what the read answered: `ok` with the length read (null for an
+ *  upload, whose answer's body is not read) and the status, or `failed` with the failure's code and retryable flag (or the error's name). */
+function readInChild(read, headers, body, how) {
+  const dist = new URL("../dist/index.js", import.meta.url).href;
+  const code = `
+    import net from "node:net";
+    import { createRequire } from "node:module";
+    const { fetch: undiciFetch } = createRequire(${JSON.stringify(new URL("../package.json", import.meta.url).pathname)})("undici");
+    const { ${read} } = await import(${JSON.stringify(dist)});
+    const parts = [];
+    for await (const part of process.stdin) parts.push(part);
+    const body = Buffer.concat(parts);
+    const server = net.createServer((socket) => socket.on("error", () => undefined).once("data", () => {
+      socket.write("HTTP/1.1 200 OK\\r\\ncontent-type: text/html\\r\\n" + ${JSON.stringify(Object.entries(headers).map(([name, value]) => `${name}: ${value}\r\n`).join(""))} + "\\r\\n");
+      socket.write(body, () => (${JSON.stringify(how)} === "reset" ? socket.resetAndDestroy() : socket.end()));
+    }));
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const fetchImpl = (url, init) => undiciFetch("http://127.0.0.1:" + server.address().port + "/page", init);
+    let answer;
+    try {
+      const options = { lookup: async () => ["93.184.216.34"], fetchImpl };
+      const got = ${JSON.stringify(read)} === "publicUpload" ? await ${read}("https://public.example/page", new Uint8Array([1, 2, 3]), options) : await ${read}("http://public.example/page", options);
+      answer = { ok: true, length: (got.body ?? got.bytes)?.length ?? null, status: got.status };
+    } catch (error) {
+      answer = { ok: false, code: error.failure?.code ?? error.name, retryable: error.failure?.retryable ?? null };
+    }
+    server.close();
+    process.stdout.write(JSON.stringify(answer));
+  `;
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, ["--input-type=module", "-e", code]);
+    child.stdin.end(body);
+    let out = "";
+    let err = "";
+    child.stdout.on("data", (chunk) => { out += chunk; });
+    child.stderr.on("data", (chunk) => { err += chunk; });
+    // A child that never ends is killed at the deadline and reported as such, with what it wrote.
+    const deadline = setTimeout(() => { err += "\n[killed at the 60 s deadline]"; child.kill("SIGKILL"); }, 60_000);
+    child.on("close", (exit) => { clearTimeout(deadline); resolve({ exit, err, answer: out ? JSON.parse(out) : null }); });
+  });
+}
+/** A page of incompressible text, and its gzip bytes: read in more than one chunk. */
+const BULK_PAGE = `<html><body>${randomBytes(768 * 1024).toString("base64")}</body></html>`;
+const BULK_GZ = gzipSync(BULK_PAGE);
+
+test("the fetch path keeps its process running and answers the read: publicFetch, publicDownload, publicHead and publicUpload, the connection closed or reset", async () => {
+  for (const [read, headers, body, whole] of [
+    ["publicFetch", { "content-encoding": "gzip", connection: "close" }, BULK_GZ, BULK_PAGE.length],
+    ["publicFetch", { connection: "close" }, Buffer.from(BULK_PAGE), BULK_PAGE.length],
+    ["publicDownload", { "content-encoding": "gzip", connection: "close" }, BULK_GZ, BULK_PAGE.length],
+    ["publicDownload", { connection: "close" }, Buffer.from(BULK_PAGE), BULK_PAGE.length],
+    ["publicHead", { "content-encoding": "gzip", connection: "close" }, BULK_GZ, BULK_PAGE.length],
+    ["publicHead", { connection: "close" }, Buffer.from(BULK_PAGE), BULK_PAGE.length],
+    ["publicUpload", { "content-encoding": "gzip", connection: "close" }, BULK_GZ, null],
+    ["publicUpload", { connection: "close" }, Buffer.from(BULK_PAGE), null],
+  ]) {
+    // Closed after the last byte: the whole page, the process alive.
+    const closed = await readInChild(read, headers, body, "end");
+    assert.equal(closed.exit, 0, `${read} ${JSON.stringify(headers)} closed: ${closed.err.slice(0, 300)}`);
+    assert.deepEqual(closed.answer, { ok: true, length: whole, status: 200 }, `${read} ${JSON.stringify(headers)} closed`);
+    // Reset after the last byte: a reset may drop what was still on its way. The process lives, and the read is the page
+    // or, for an encoded page publicFetch reads, a read to make again; never anything else.
+    const reset = await readInChild(read, headers, body, "reset");
+    assert.equal(reset.exit, 0, `${read} ${JSON.stringify(headers)} reset: ${reset.err.slice(0, 300)}`);
+    assert.equal(reset.answer.ok ? reset.answer.length === null || reset.answer.length <= whole : reset.answer.code === "command_failed" && reset.answer.retryable === true, true, `${read} ${JSON.stringify(headers)} reset: ${JSON.stringify(reset.answer)}`);
+  }
+});
+
+test("a reply no reader takes is held back on the wire: what waits unread stays bounded", async (t) => {
+  // A server with far more to send than the cap, and a fetch whose body is left unread for a while: undici holds the reply back while
+  // its body waits, then the reader takes what came and refuses it over its cap.
+  const maxBytes = 64 * 1024;
+  const block = Buffer.alloc(64 * 1024, 0x61);
+  let written;
+  const done = new Promise((resolve) => { written = resolve; });
+  const server = net.createServer((socket) => {
+    socket.on("error", () => undefined);
+    socket.on("close", () => written(socket.bytesWritten));
+    socket.once("data", () => {
+      socket.write("HTTP/1.1 200 OK\r\ncontent-type: text/html\r\nconnection: close\r\n\r\n");
+      let left = 1024;
+      const pump = () => { while (left > 0 && !socket.destroyed) { left -= 1; if (!socket.write(block)) { socket.once("drain", pump); return; } } if (left === 0) socket.end(); };
+      pump();
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const fetchImpl = async (url, init) => {
+    const res = await undiciFetch(`http://127.0.0.1:${server.address().port}/page`, init);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    return res;
+  };
+  await assert.rejects(publicFetch(PUBLIC_PAGE, { lookup: async () => [PUBLIC], fetchImpl, maxBytes }), refused(/^refused: the page is over 65536 bytes$/));
+  const sent = await done;
+  // What the body's own buffer and the loopback's socket buffers held; never all the server had to send.
+  assert.equal(sent < 16 * 1024 * 1024, true, `sent ${sent}`);
+});
+
+test("a page over its cap from a fast host reads as its first bytes, cut, or a file over it is refused: each framing, encoded or not", async (t) => {
+  // The host sends the whole reply at once, faster than the reader takes it; the read is held to the default cap.
+  const page = `<html><body>${randomBytes(3 * PUBLIC_MAX_BYTES).toString("base64")}</body></html>`;
+  const gz = gzipSync(page);
+  const chunked = (bytes) => Buffer.concat([Buffer.from(`${bytes.length.toString(16)}\r\n`), bytes, Buffer.from("\r\n0\r\n\r\n")]);
+  for (const [name, headers, body] of [
+    ["gzip, its length stated", { "content-encoding": "gzip", "content-length": gz.length, connection: "close" }, gz],
+    ["gzip, chunked", { "content-encoding": "gzip", "transfer-encoding": "chunked", connection: "close" }, chunked(gz)],
+    ["gzip, ended by its connection", { "content-encoding": "gzip", ...CLOSE_DELIMITED }, gz],
+    ["plain, its length stated", { "content-length": Buffer.byteLength(page), connection: "close" }, Buffer.from(page)],
+    ["plain, ended by its connection", CLOSE_DELIMITED, Buffer.from(page)],
+  ]) {
+    const answer = await publicFetch(PUBLIC_PAGE, { ...(await rawServed(t, headers, body, (socket) => socket.end())), cut: true });
+    assert.equal(answer.cut, true, name);
+    assert.equal(answer.body.length, PUBLIC_MAX_BYTES, name);
+    assert.equal(answer.body === page.slice(0, PUBLIC_MAX_BYTES), true, `${name}: the page's first bytes`);
+    // publicHead: the file's first bytes, cut. publicDownload: the file refused over its cap.
+    const head = await publicHead(PUBLIC_PAGE, await rawServed(t, headers, body, (socket) => socket.end()));
+    assert.equal(head.cut, true, `publicHead, ${name}`);
+    assert.equal(Buffer.from(head.bytes).equals(Buffer.from(page).subarray(0, PUBLIC_MAX_BYTES)), true, `publicHead, ${name}: the file's first bytes`);
+    await assert.rejects(publicDownload(PUBLIC_PAGE, await rawServed(t, headers, body, (socket) => socket.end())), refused(/^refused: the file is over 5 MiB$/), `publicDownload, ${name}`);
+  }
+});
+
