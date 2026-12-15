@@ -308,14 +308,28 @@ export function createWeb(config: WebConfig): Web {
     // The check is the page's, not the caller's: no caller's stop ends it while another call waits on it (sharedGuard).
     const shared = sharedGuard(check);
     pageVerdicts.set(page, shared);
-    void shared.verdict.then((verdict) => (verdict.wall.error || verdict.injection === "unjudged" || verdict.refusal?.retryable) && pageVerdicts.get(page) === shared && pageVerdicts.delete(page));
+    const forget = () => {
+      if (pageVerdicts.get(page) === shared) pageVerdicts.delete(page);
+    };
+    void shared.verdict.then((verdict) => {
+      if (verdict.wall.error || verdict.injection === "unjudged" || verdict.refusal?.retryable) forget();
+    }, forget);
     return shared.wait(step.signal);
   };
   // Share both checks across readers. The page guard has priority over a host refusal, including on later windows.
   const checkRead = async (tool: string, url: string, parts: string[], signal: AbortSignal, verdict: GuardCheck): Promise<GuardCheck> => {
     if (!judge?.checkResult || verdict.withheld || (policy.mode === "gate" && verdict.injection === "unjudged")) return verdict;
     for (const text of parts.slice(0, verdict.coverage?.windows)) {
-      const refusal = await judge.checkResult({ tool, url, text, signal });
+      let refusal: PageGuard["refusal"];
+      try {
+        refusal = await judge.checkResult({ tool, url, text, signal });
+      } catch {
+        const mode = policy.mode;
+        try {
+          config.log?.("result_guard", { mode, surface: "web", tool, harm: "unjudged", action: mode === "gate" ? "withhold" : "would_withhold" });
+        } catch { /* A log failure cannot change delivery. */ }
+        refusal = { withheld: withheldLine(tool, true), retryable: true };
+      }
       if (policy.mode === "gate" && refusal) return { ...verdict, withheld: true, refusal };
     }
     return verdict;

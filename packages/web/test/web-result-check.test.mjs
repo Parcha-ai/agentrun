@@ -76,3 +76,16 @@ test("a rejected shared page check leaves no unhandled cleanup promise or cached
   await tick();
   assert.match((await web.guardRead(page)).show(text), /PAGE-A/);
 });
+
+test("a logging failure cannot release a gated page or interrupt shadow delivery", async t => {
+  watchRejections(t);
+  for (const pageGuard of ["gate", "shadow"]) {
+    const web = fakeWeb({
+      judge: { decider: decider(), pageGuard, checkResult() { throw new Error("CHECK-A"); } },
+      log(event) { if (event === "result_guard") throw new Error("LOG-A"); },
+    });
+    const reply = await web.guardRead(page);
+    if (pageGuard === "gate") assert.equal(reply.retryable, true);
+    else assert.match(reply.show(text), /PAGE-A/);
+  }
+});
