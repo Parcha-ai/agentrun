@@ -220,6 +220,7 @@ import { CLAUDE_LOGIN_ROUTES, LOGIN_REFUSES_API_KEYS, oneOwnerDeps, claudeLoginO
 import { claudeLoginRefresh } from "./claude-login-refresh.js";
 import { loginRoutes } from "./routes/login.js";
 import { falSaveWarnings, falStartWords } from "./fal-gateway.js";
+import { FAL_QUOTE_MAX_BODY } from "./fal-quote.js";
 import { ClaudeSignIns } from "./claude-sign-in.js";
 import { bootSealKey, parametersDigest, withSealKey } from "./seal-key.js";
 import { ServerLockHeldError, takeServerLock } from "./server-lock.js";
@@ -1127,6 +1128,8 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
     links: { openapi: "/v2/openapi.json" },
     limits: {
       max_body_bytes: MAX_BODY,
+      // The fal quote's own (fal-quote.ts): max_body_bytes stays every other route's.
+      fal_quote_max_body_bytes: FAL_QUOTE_MAX_BODY,
       max_upload_bytes: MAX_UPLOAD_BYTES,
       max_files_per_run: MAX_FILES_PER_RUN,
       max_message_chars: MAX_MESSAGE,
@@ -3134,10 +3137,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   async function bytesOf(req: IncomingMessage, max = MAX_BODY): Promise<Buffer> {
     const chunks: Buffer[] = [];
     let size = 0;
-    // An oversized body is read to its end before the refusal, so the client gets the answer and not a reset.
+    // An oversized body is read to its end before the refusal, so the client gets the answer and not a reset; what was
+    // kept of it is let go once it is past `max`, so an oversized body holds no more than `max` at any point, then none.
     for await (const chunk of req) {
       size += (chunk as Buffer).length;
       if (size <= max) chunks.push(chunk as Buffer);
+      else if (chunks.length > 0) chunks.length = 0;
     }
     if (size > max) throw new ApiError("payload_too_large", `the body is over ${max} bytes`, { details: { limit: "max_body_bytes" } });
     return Buffer.concat(chunks);
