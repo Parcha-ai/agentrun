@@ -3162,13 +3162,16 @@ shares the verdict for the same URL and checked prefix within a tool.
 **Web result moderation.** With a launch hook configured, the runner also sends a signed `connector_result`
 question for each checked window. It includes the run and agent IDs, labels, tool, URL host and path, and
 the redacted window text. The path is shortened to keep the location within 4,000 JSON characters.
-The question omits the URL query and fragment. The `result_guard` log records the verdict and reason class
-without the page text or location.
+The question omits the URL query and fragment. All windows of one read go to the host together under
+one 30-second deadline. A refusal on any window decides the read. The `result_guard` log records one
+decision per checked read, including the mode, verdict and reason class, without the page text or location.
 
 Web result checks follow `AGENTRUN_PAGE_GUARD`. In `gate`, the page guard takes precedence. If it clears
 the read, a host refusal replaces the result with the host's line. An unavailable host check withholds
 the result and allows a retry. In `shadow` and `warn`, the read continues while the host answers and a
-late refusal logs `would_withhold`. With `off` or no launch hook, the runner skips web result moderation.
+late refusal logs `would_withhold`. In all three modes, `web_fetch` checks the selected range or the
+chunks found for the objective and shares the result check across identical reads. With `off` or no
+launch hook, the runner skips web result moderation.
 
 For `run` with `code`, only `gate` sends the redacted result string or serialized JSON to the judge.
 In `shadow` and `warn`, each such result adds one `page_guard_read` record with only `form=run`,

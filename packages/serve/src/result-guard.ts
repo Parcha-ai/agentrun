@@ -21,7 +21,7 @@ export type ConnectorResultAnswer = {
   verdict: "allow" | "refuse" | "unjudged"; reason_class?: string; text?: string; retryable?: boolean;
 };
 export type ResultGuardDeps = {
-  mode: ResultGuardMode; check?: (question: ConnectorResultQuestion) => Promise<ConnectorResultAnswer>;
+  mode: ResultGuardMode | "warn"; check?: (question: ConnectorResultQuestion) => Promise<ConnectorResultAnswer>;
   decider?: WebDecider; log?: (line: string) => void; signal?: AbortSignal;
 };
 export type ResultGuardOutcome = {
@@ -65,15 +65,27 @@ function notice(ask: ResultGuardAsk, retryable = false): string {
     : `this tool result was withheld by result moderation ${tool}`;
 }
 
+// A web read has one outcome and deadline. Each host question carries just its own page window.
+async function webHarmOf(ask: ResultGuardAsk, check: NonNullable<ResultGuardDeps["check"]>, signal: AbortSignal, stop: AbortController): Promise<ConnectorResultAnswer> {
+  const answers = await Promise.all(guardWindows(ask.text).map(async text => {
+    const answer = await harmOf({ ...ask, text }, text, check, signal);
+    if (answer.verdict === "refuse") stop.abort();
+    return answer;
+  }));
+  return answers.find(a => a.verdict === "refuse") ?? answers.find(a => a.verdict !== "allow") ?? answers[0]!;
+}
+
 async function moderate(ask: ResultGuardAsk, deps: ResultGuardDeps, started: number): Promise<ResultGuardOutcome> {
   const text = prefix(ask.text, RESULT_CHARS);
   const deadline = AbortSignal.timeout(RESULT_CHECK_MS);
   const stop = new AbortController();
   const signal = AbortSignal.any([deadline, stop.signal, ...(deps.signal ? [deps.signal] : [])]);
-  const harmCheck = deps.check && harmOf(ask, text, deps.check, signal);
+  const harmCheck = deps.check && (ask.surface === "web"
+    ? webHarmOf(ask, deps.check, signal, stop)
+    : harmOf(ask, text, deps.check, signal));
   const pageCheck = deps.decider && guardParts(deps.decider, ask.tool, 200, guardWindows(text), { signal, ms: RESULT_CHECK_MS }, guardPolicy("gate")).catch(() => undefined);
   const answer = await harmCheck;
-  if (answer?.skipped && deps.mode === "shadow") {
+  if (answer?.skipped && deps.mode !== "gate") {
     stop.abort();
     return skipped(ask, deps, started);
   }
@@ -82,7 +94,7 @@ async function moderate(ask: ResultGuardAsk, deps: ResultGuardDeps, started: num
   const injection = !deps.decider && ask.surface === "web" ? undefined : typeof score === "number" && score >= 0 && score <= 1 ? score : "unjudged";
   const reason = answer?.reason_class;
   const harm = answer && { verdict: answer.verdict, ...(reason && /^[a-z0-9_]{1,64}$/.test(reason) ? { reason_class: reason } : {}) };
-  const details = { sentChars: text.length, harm, injection } as const;
+  const details = { sentChars: ask.surface === "web" ? ask.text.length : text.length, harm, injection } as const;
   let result: ResultGuardOutcome;
   if (answer?.verdict === "refuse") {
     result = { ...details, action: "withhold", text: answer.text || notice(ask, answer.retryable === true), retryable: answer.retryable === true };
@@ -109,7 +121,7 @@ function record(ask: ResultGuardAsk, deps: ResultGuardDeps, result: ResultGuardO
       ...(result.harm && { harm: result.harm.verdict }),
       ...(result.harm?.reason_class && { reason_class: result.harm.reason_class }),
       ...(skipped && { skipped }),
-      action: deps.mode === "shadow" && result.action === "withhold" ? "would_withhold" : result.action,
+      action: deps.mode !== "gate" && result.action === "withhold" ? "would_withhold" : result.action,
       latency_ms: Date.now() - started,
     }));
   } catch { /* A failed log cannot change delivery. */ }

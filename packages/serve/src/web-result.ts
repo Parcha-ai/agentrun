@@ -30,7 +30,7 @@ export function webResultOf(env: NodeJS.ProcessEnv, mode: ReturnType<typeof page
   return async ({ tool, url, text, signal }) => {
     const result = await guardResult(
       { surface: "web", tool, arguments: locationOf(url), text, runId, agentId, labels },
-      { mode: mode === "warn" ? "shadow" : mode, check, log, signal },
+      { mode, check, log, signal },
     );
     if (result.action === "withhold") return { withheld: result.text, ...(result.retryable ? { retryable: true as const } : {}) };
     return undefined;
