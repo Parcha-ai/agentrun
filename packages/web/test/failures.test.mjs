@@ -2,6 +2,8 @@
 // (the provider's own where it names one) and the message in our words. The model's answer is unchanged: the page and
 // the search error carry no `failure`.
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { createServer } from "node:http";
 import { test } from "node:test";
 import { publicCheck, publicFetch, readPage } from "@parcha/pi-browser";
 import * as web from "./fixtures/web-entries.mjs";
@@ -69,6 +71,44 @@ test("keyless Exa: a 429 is a rate limit, a 403 a refused connection", async () 
     const w = web.createWeb({ order: { search: ["exa-keyless"], fetch: ["direct"] }, send: { "exa-keyless": send }, guard: guardOf(network()), now: () => START });
     assert.deepEqual(typed((await w.search({ objective: "widgets" })).receipt.tries[0]), expected);
   }
+});
+
+test("the direct fetch: a page that ends short of the length its host stated is a failed read on the receipt, not the page", async () => {
+  const net = network();
+  const SHORT = "http://public.example/short";
+  const fetchImpl = async (url, init) => (url.href === SHORT ? new Response("<html><body>Half a pa", { status: 200, headers: { "content-type": "text/html", "content-length": "100" } }) : net.fetchImpl(url, init));
+  const w = web.createWeb({ order: { search: [], fetch: ["direct"] }, guard: guardOf({ ...net, fetchImpl }), now: () => START });
+  const page = await w.fetch(SHORT);
+  assert.equal(page.answer.ok, false, "never the cut page");
+  assert.equal(page.answer.error, "the page ended at 21 of the 100 bytes its host stated");
+  const [one] = page.receipt.tries;
+  assert.deepEqual([one.provider, one.outcome, one.failure.class, one.failure.code, one.failure.message], ["direct", "error", "infra", "CONNECT", page.answer.error]);
+  assert.equal("failure" in page.answer, false, "the page carries no failure");
+});
+
+test("the direct fetch over a socket: a kept-alive page reset before its stated length is that failed read; one with no stated length keeps undici's words, infra CONNECT as before", async (t) => {
+  const marker = `/${randomUUID()}`;
+  const server = createServer((req, res) => {
+    const stated = req.url === `${marker}/stated`;
+    if (!stated && req.url !== `${marker}/unstated`) { res.writeHead(404).end(); return; }
+    res.writeHead(200, { "content-type": "text/html", ...(stated ? { "content-length": "100" } : {}) });
+    res.write("x".repeat(40));
+    setImmediate(() => res.socket.destroy());
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const net = network();
+  // The guard refuses loopback: the request goes to the fixture through Node's own fetch (undici's), the guard's pinned
+  // dispatcher left out (it dials the public address it checked).
+  const fetchImpl = (url, { dispatcher: _pinned, ...init }) => fetch(`http://127.0.0.1:${server.address().port}${marker}${url.pathname}`, init);
+  const w = web.createWeb({ order: { search: [], fetch: ["direct"] }, guard: guardOf({ ...net, fetchImpl }), now: () => START });
+  const failureOf = async (path) => {
+    const page = await w.fetch(`http://public.example${path}`);
+    const [one] = page.receipt.tries;
+    return [page.answer.ok, page.answer.error, one.failure.class, one.failure.code];
+  };
+  assert.deepEqual(await failureOf("/stated"), [false, "the page ended short of the 100 bytes its host stated", "infra", "CONNECT"]);
+  assert.deepEqual(await failureOf("/unstated"), [false, "terminated", "infra", "CONNECT"]);
 });
 
 test("the direct fetch: a page's status, the guard's refusal and a page that is not text, typed on the receipt alone", async () => {

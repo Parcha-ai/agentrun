@@ -389,8 +389,9 @@ function statedLength(headers: Headers): number | undefined {
  * or 443; too many redirects (any, with `maxRedirects` 0); a 2xx body that is not text (NotTextError: a type that is
  * not text, or a PDF's bytes under a text type) or is over the cap. With `cut`, a
  * body over the cap is not refused: its first `maxBytes` are read and decoded (a character the cut splits dropped), the
- * rest is never read, and the answer says `cut`. `signal` ends the fetch at any point, a
- * hop's name lookup included (it rejects with the signal's reason), and an aborted hop is never dialled.
+ * rest is never read, and the answer says `cut`. A body that ends short of the content-length its host stated (unencoded)
+ * fails as a read to make again (`command_failed`, retryable), not a refusal and not the page. `signal` ends the fetch
+ * at any point, a hop's name lookup included (it rejects with the signal's reason), and an aborted hop is never dialled.
  */
 export async function publicFetch(url: string, options: PublicFetchOptions & { cut?: boolean } = {}): Promise<PublicAnswer> {
   const maxBytes = capOf(options);
@@ -400,13 +401,35 @@ export async function publicFetch(url: string, options: PublicFetchOptions & { c
     // A 2xx with no body at all (204, 205) is an empty page, whatever type it names.
     if (!res.body) return { url: target.href, status: res.status, contentType, body: "" };
     if (!TEXT_TYPE.test(contentType)) throw new NotTextError({ contentType, pdf: PDF_TYPE.test(contentType) }, `refused: ${contentType || "an unknown content type"} is not text`);
+    // A body that ends short of the length its host stated was cut on its way (a connection dropped): a read to make
+    // again (unreadError), never the page. undici's own fetch fails it as it reads, by its cause's code: a length
+    // mismatch (a reply that closes its connection, ended early), or a socket error once the headers came (a kept-alive
+    // connection that closed or was reset mid-body), the latter only when a length was stated, so the body is short of
+    // it. A fetch that hands such a body over whole is held to the length here. No stated length (none, or an encoded
+    // body's): nothing to hold, and any error keeps its own words.
+    const length = statedLength(res.headers);
+    const reading = <T>(read: Promise<T>): Promise<T> =>
+      read.catch((error: unknown) => {
+        const code = (error as { cause?: { code?: unknown } } | null)?.cause?.code;
+        if (code === "UND_ERR_RES_CONTENT_LENGTH_MISMATCH" || (code === "UND_ERR_SOCKET" && length !== undefined)) {
+          const said = length ?? res.headers.get("content-length")?.trim();
+          throw unreadError(`the page ended short of the ${said ? `${said} bytes` : "length"} its host stated`);
+        }
+        throw error;
+      });
+    const short = (read: number): void => {
+      if (length !== undefined && read < length) throw unreadError(`the page ended at ${read} of the ${length} bytes its host stated`);
+    };
     if (options.cut) {
-      const { bytes, cut } = await readUpTo(res.body, maxBytes);
+      const { bytes, cut } = await reading(readUpTo(res.body, maxBytes));
+      // Cut by its own cap, the rest left unread: no short body, whatever its stated length.
+      if (!cut) short(bytes.length);
       refusePdfBytes(bytes, contentType);
       if (!cut) return { url: target.href, status: res.status, contentType, body: pageText(bytes, contentType) };
       return { url: target.href, status: res.status, contentType, body: pageText(bytes, contentType, true), cut: true };
     }
-    const body = await readCapped(res.body, maxBytes, `refused: the page is over ${maxBytes === PUBLIC_MAX_BYTES ? "5 MiB" : `${maxBytes} bytes`}`);
+    const body = await reading(readCapped(res.body, maxBytes, `refused: the page is over ${maxBytes === PUBLIC_MAX_BYTES ? "5 MiB" : `${maxBytes} bytes`}`));
+    short(body.length);
     refusePdfBytes(body, contentType);
     return { url: target.href, status: res.status, contentType, body: pageText(body, contentType) };
   });

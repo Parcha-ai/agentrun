@@ -1,0 +1,5 @@
+---
+packages: @parcha/pi-browser
+kind: fix
+---
+A page whose connection drops before it has sent the length its host stated is now a failed read that can be tried again (`command_failed`, retryable), not the page cut short and not undici's bare `terminated`. `publicFetch`, and so `web_fetch`'s direct fetch, checks a body against an unencoded reply's stated `content-length`: `the page ended at 40 of the 100 bytes its host stated`. When undici's own fetch fails the body as it reads it, `publicFetch` maps two of its errors to the same failure, worded `the page ended short of the 100 bytes its host stated`. One is a length mismatch (`UND_ERR_RES_CONTENT_LENGTH_MISMATCH`, a reply that closes its connection). The other is a socket error during the body read when a length was stated (`UND_ERR_SOCKET`, a kept-alive connection closed or reset mid-body). Some cases are unchanged: a reply with no stated length, or an encoded one, and any other error, keep their own words. A page cut at the reader's own cap with `cut` is unchanged too.
