@@ -41,6 +41,7 @@ import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { fetch as undiciFetch } from "undici";
+import { RESULT_CHECK_MS, type ConnectorResultAnswer, type ConnectorResultQuestion, type ResultGuardDeps } from "./result-guard.js";
 import { LONE_SURROGATE } from "./run-labels.js";
 import { signedRequest } from "./standard-webhooks.js";
 import { EMAIL_SEND_MS, sendToEmailHost } from "./email-hook.js";
@@ -69,7 +70,7 @@ const CATEGORY = /^[a-z0-9_]{1,64}$/;
 /** The most characters of the host's words for a refusal that are kept. */
 export const MAX_HOST_WORDS = 500;
 /** The word the host answers yes with, by the ask's kind. */
-const YES: Readonly<Record<HostQuestion["kind"], string>> = { learning_correction: "keep", learning_workflow: "keep", tool_check: "allow", learning_served: "keep", email_send: "sent" };
+const YES: Readonly<Record<HostQuestion["kind"], string>> = { learning_correction: "keep", learning_workflow: "keep", tool_check: "allow", connector_result: "allow", learning_served: "keep", email_send: "sent" };
 /** The most items one `learning_served` answer is read for. */
 const SERVED_ITEMS_MAX = 256;
 
@@ -96,7 +97,7 @@ export type ServedQuestion = { readonly kind: "learning_served"; readonly agent_
  *  subject and text as the model made the call, and the Message-ID it answers (`in_reply_to`, null for none). */
 export type EmailSendQuestion = { readonly kind: "email_send"; readonly agent_id: string; readonly run_id: string; readonly to: readonly string[]; readonly cc: readonly string[]; readonly subject: string; readonly text: string; readonly in_reply_to: string | null };
 /** Any question the host is asked: a learning end's, a tool check's, what a run is about to be given, or a send. */
-export type HostQuestion = LearningQuestion | ToolCheckQuestion | ServedQuestion | EmailSendQuestion;
+export type HostQuestion = LearningQuestion | ToolCheckQuestion | ConnectorResultQuestion | ServedQuestion | EmailSendQuestion;
 /** One ask as it is sent: its question and `event_id`, which is its `webhook-id` too. */
 export type HostAsk = HostQuestion & { readonly event_id: string };
 export type LearningAsk = LearningQuestion & { readonly event_id: string };
@@ -107,7 +108,7 @@ export type EmailSendAsk = EmailSendQuestion & { readonly event_id: string };
  *  `message_id`, the host's, when it gave one); refused (`category`, the host's name for why, when it gave one in CATEGORY's shape; `message`, its words for
  *  it, on one line; `fix`, an `email_send` host's words for what would send it); or unjudged, in words that say why (no
  *  hook, a status, no answer in time). */
-export type HostVerdict = { readonly keep: true; readonly items?: readonly ItemVerdict[]; readonly message_id?: string } | { readonly refused: true; readonly category?: string; readonly message?: string; readonly fix?: string } | { readonly unjudged: string };
+export type HostVerdict = { readonly keep: true; readonly items?: readonly ItemVerdict[]; readonly message_id?: string } | { readonly refused: true; readonly category?: string; readonly message?: string; readonly fix?: string; readonly result?: ConnectorResultAnswer } | { readonly unjudged: string };
 /** The host's verdict on one item of a `learning_served` ask, by its id. */
 export type ItemVerdict = { readonly id: string; readonly verdict: "keep" | "refuse" };
 export type LearningVerdict = HostVerdict;
@@ -153,14 +154,26 @@ const LONE_SURROGATES = new RegExp(LONE_SURROGATE.source, "gu");
 /** The host's words for a refusal as a refusal says them: on one line, whole characters, at most MAX_HOST_WORDS of them;
  *  undefined for none (not text, or nothing left). */
 export function hostWordsOf(value: unknown): string | undefined {
+  return wordsOf(value, MAX_HOST_WORDS);
+}
+
+function wordsOf(value: unknown, max: number): string | undefined {
   if (typeof value !== "string") return undefined;
   const line = value.replace(LONE_SURROGATES, "").replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, " ").replace(/\s+/g, " ").trim();
   const characters = [...line];
-  return characters.length === 0 ? undefined : characters.length > MAX_HOST_WORDS ? `${characters.slice(0, MAX_HOST_WORDS - 1).join("")}…` : line;
+  return characters.length === 0 ? undefined : characters.length > max ? `${characters.slice(0, max - 1).join("")}…` : line;
 }
 
 /** A refusal's `category`, `message` and `fix` as the host gave them, each left out when it is not in its shape. */
-function refusedOf(one: { category?: unknown; message?: unknown; fix?: unknown }): HostVerdict {
+function refusedOf(one: { category?: unknown; message?: unknown; fix?: unknown; result?: unknown }): HostVerdict {
+  if (one.result && typeof one.result === "object") {
+    const value = one.result as Partial<ConnectorResultAnswer>;
+    const text = wordsOf(value.text, 1_000);
+    const reason = value.reason_class;
+    return { refused: true, result: { verdict: "refuse", ...(text ? { text } : {}),
+      ...(typeof reason === "string" && CATEGORY.test(reason) ? { reason_class: reason } : {}),
+      ...(value.retryable === true ? { retryable: true } : {}) } };
+  }
   const message = hostWordsOf(one.message);
   const fix = hostWordsOf(one.fix);
   return { refused: true, ...(typeof one.category === "string" && CATEGORY.test(one.category) ? { category: one.category } : {}), ...(message === undefined ? {} : { message }), ...(fix === undefined ? {} : { fix }) };
@@ -209,15 +222,17 @@ function answerVerdict(text: string, kind: HostQuestion["kind"]): HostVerdict {
   }
   const verdict = (body as { verdict?: unknown } | null)?.verdict;
   if (verdict === YES[kind]) return { keep: true };
+  if (kind === "connector_result" && verdict === "refuse") return refusedOf({ result: body });
   if (verdict === "refuse") return refusedOf(body as { category?: unknown; message?: unknown });
   return { unjudged: "the host's answer names no verdict" };
 }
 
-/** `ask` POSTed to `hook`, signed with its id, cut at `until` (ms on `now`'s clock, never past LAUNCH_HOOK_TIMEOUT_MS) or
+/** `ask` POSTed to `hook`, signed with its id, cut at `until` (ms on `now`'s clock, bounded by the question kind) or
  *  by `stop`. A redirect is not followed. Never throws. */
 export async function askHost(hook: LaunchHook, ask: HostAsk, until: number, stop?: AbortSignal, now: () => number = Date.now): Promise<HostVerdict> {
-  const left = Math.min(LAUNCH_HOOK_TIMEOUT_MS, until - now());
-  if (left <= 0) return { unjudged: `the host was not asked within ${LEARNING_JUDGE_MS / 1000} s` };
+  const budget = ask.kind === "connector_result" ? RESULT_CHECK_MS : LAUNCH_HOOK_TIMEOUT_MS;
+  const left = Math.min(budget, until - now());
+  if (left <= 0) return { unjudged: `the host was not asked within ${budget / 1000} s` };
   const body = JSON.stringify(ask);
   const headers = signedRequest(hook.secret, ask.event_id, String(Math.floor(now() / 1000)), body, ask.kind === "tool_check" ? "agentrun-serve-tool-check/1" : "agentrun-serve-learning-judge/1");
   const signal = AbortSignal.any([AbortSignal.timeout(left), ...(hook.bound ? [hook.bound(left)] : []), ...(stop ? [stop] : [])]);
@@ -241,7 +256,7 @@ export async function askHost(hook: LaunchHook, ask: HostAsk, until: number, sto
     return answerVerdict(Buffer.concat(chunks).toString("utf8"), ask.kind);
   } catch (error) {
     if (stop?.aborted) return { unjudged: "the server stopped before the host answered" };
-    if ((error as Error).name === "TimeoutError" || signal.aborted) return { unjudged: `the host did not answer within ${LEARNING_JUDGE_MS / 1000} s` };
+    if ((error as Error).name === "TimeoutError" || signal.aborted) return { unjudged: `the host did not answer within ${budget / 1000} s` };
     return { unjudged: "the host was not reached" };
   }
 }
@@ -449,6 +464,23 @@ const asked = (settings: Pick<Settings, "putIfAbsent" | "get" | "removeIf">, dat
   const here = data === undefined ? undefined : beside.get(dataKey(data));
   return here ? here(ask, until) : askThroughStore(settings, ask, until, clock);
 };
+
+/** One result check per delivery. Only the launch hook's host sees the question, through the same relay as tool checks. */
+export async function connectorResultCheckOf(
+  settings: Pick<Settings, "get" | "putIfAbsent" | "removeIf">, data?: string,
+  clock: { now?: () => number; sleep?: (ms: number) => Promise<void>; pollMs?: number } = {},
+): Promise<ResultGuardDeps["check"]> {
+  const row = await readLearningJudge(settings);
+  if (row === "unreadable") return async () => ({ verdict: "unjudged" });
+  if (!row?.relay) return undefined;
+  return async (question) => {
+    const until = (clock.now ?? Date.now)() + RESULT_CHECK_MS;
+    const answer = await asked(settings, data, { ...question, event_id: `res_${randomUUID().replaceAll("-", "")}` }, until, clock);
+    if ("keep" in answer) return { verdict: "allow" };
+    if ("refused" in answer) return answer.result ?? { verdict: "refuse" };
+    return { verdict: "unjudged" };
+  };
+}
 
 /** Asks the host about one call a tool quota checks. Never throws: a failure is unjudged, and so is a server with no
  *  hook to ask (or a row that can't be read): a checked call is never let through unasked. */
