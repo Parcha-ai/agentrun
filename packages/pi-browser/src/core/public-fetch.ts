@@ -403,7 +403,9 @@ export function endingOf(socket: net.Socket): SocketEnding {
  *  (pinnedLookup answers it whatever name the dial asks for), with undici's own connector defaults. Each socket it opens
  *  is tagged with its own ending (endingOf), never one shared by two sockets. `reply()` is the ending of the socket the
  *  hop's reply came on: the last one it opened, since a hop sends one request and holds one connection, and a socket that
- *  closed before its reply is never the one the reply came on. `onSocket`: each socket as it connects (tests). */
+ *  closed before its reply is never the one the reply came on. One request per dispatcher: one shared by several requests
+ *  would mix their connections' endings, and `reply()` could name another request's. `onSocket`: each socket as it
+ *  connects (tests). */
 export function hopDispatcher(address: string, onSocket?: (socket: net.Socket) => void): { agent: Agent; reply: () => SocketEnding | undefined } {
   const connector = buildConnector({ lookup: pinnedLookup(address) });
   let last: SocketEnding | undefined;

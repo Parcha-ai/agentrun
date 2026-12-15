@@ -79,7 +79,14 @@ test("a page whose connection was reset before its host closed it says, on every
   assert.equal(parts.map((part) => part.text).join(""), text, "what came is kept");
   const last = parts.at(-1);
   assert.equal(lastLine(webFetchText(last)), RESET);
-  assert.match(lastLine(webFetchText(last, "web_fetch", "web_save")), /^The host reset the connection before the page was closed, so the page may end early\. To keep the whole page, save it as a file with web_save/);
+  // A save reads the same reply the same way, so no part sends the agent to web_save for a reset alone.
+  for (const part of parts) assert.doesNotMatch(webFetchText(part, "web_fetch", "web_save"), /web_save/, "no part points at web_save");
+  assert.equal(lastLine(webFetchText(last, "web_fetch", "web_save")), RESET);
+});
+
+test("a page cut at the bytes the direct fetch reads keeps its save line when its connection was reset too", () => {
+  const page = { ok: true, url: "http://public.example/big", status: 200, title: "", text: "start", chars: 5, cut_bytes: 5 * 1024 * 1024, cut_reset: true, links: [], via: "direct" };
+  assert.match(lastLine(webFetchText(page, "web_fetch", "web_save")), /^The page is longer than the 5 MiB web_fetch reads, so its text here is only the start; the rest wasn't read\. To keep the whole page, save it as a file with web_save/);
 });
 
 test("the same page closed by its host reads whole, and nothing says it may end early", async (t) => {

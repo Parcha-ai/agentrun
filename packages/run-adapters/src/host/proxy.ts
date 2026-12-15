@@ -1474,7 +1474,11 @@ export function matchRoute(routes: readonly ProxyRoute[], method: string, path: 
   return { route, query };
 }
 
-/** Parse one JSON value, refusing a duplicate key at any depth and nesting past 64 levels. */
+/** The deepest a request body's JSON may nest, its root at 0 and every value (a scalar too) one below its container's:
+ *  parseStrict refuses a body past it. */
+export const STRICT_JSON_MAX_DEPTH = 64;
+
+/** Parse one JSON value, refusing a duplicate key at any depth and nesting past STRICT_JSON_MAX_DEPTH levels. */
 export function parseStrict(text: string): unknown {
   let i = 0;
   const fail = (why: string): never => { throw new ProxyRefusal(400, `the body is not strict JSON: ${why}`); };
@@ -1488,7 +1492,7 @@ export function parseStrict(text: string): unknown {
     return JSON.parse(text.slice(start, i)) as string;
   };
   const value = (depth: number): unknown => {
-    if (depth > 64) fail("nested too deep");
+    if (depth > STRICT_JSON_MAX_DEPTH) fail("nested too deep");
     ws();
     const c = text[i];
     if (c === "{") {

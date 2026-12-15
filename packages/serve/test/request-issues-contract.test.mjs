@@ -9,7 +9,14 @@ import { agent, call, flowAgent, scratch, serve } from "./support.mjs";
 
 const requestId = "issues";
 const privateText = "synthetic-unpublished-instruction";
+const storedName = "synthetic-workspace-display-name";
 const good = { name: "Unit", instructions: "Answer.", tools: [] };
+
+function checkLogs(lines) {
+  const text = lines.join("\n");
+  assert.ok(!text.includes(privateText));
+  assert.ok(!text.includes(storedName), "stored name in server logs or warnings");
+}
 
 beforeEach((t) => {
   t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 11, 1) });
@@ -19,7 +26,7 @@ beforeEach((t) => {
   t.mock.method(console, "warn", record);
   t.after(() => {
     process.off("warning", record);
-    assert.ok(!warnings.join("\n").includes(privateText));
+    checkLogs(warnings);
   });
 });
 
@@ -42,7 +49,7 @@ async function fixture(t, options = {}) {
     assert.ok(!JSON.stringify([reply.headers, reply.text]).includes(privateText));
     return reply;
   }
-  return { db, send, store: server.store };
+  return { db, send, store: server.store, lines };
 }
 
 function refusal(reply, status, code, message, extra = {}) {
@@ -153,6 +160,40 @@ test("wrapped and bare edits name the stored agent, even when its id differs", a
     const replay = await put({ ...sent, name: field.example });
     assert.deepEqual([replay.status, replay.json.revisions], [200, bare ? 2 : 1]);
   }
+});
+
+test("only the agent's workspace gets its stored name in a definition repair", async (t) => {
+  const options = { apiOnly: true, workspaceTokens: ["default"] };
+  const seeded = await fixture(t, options);
+  const empty = await fixture(t, options);
+  // Check after both servers close so a failed assertion cannot skip either shutdown.
+  t.after(() => checkLogs([...seeded.lines, ...empty.lines]));
+  const owner = { "agentrun-workspace": "org:owner" };
+  const outside = { "agentrun-workspace": "org:other" };
+  const path = "/agents/sample";
+  const created = await seeded.send("POST", "/agents", agent("sample", { name: storedName }), owner);
+  assert.equal(created.status, 201, created.text);
+  assert.ok(created.headers.etag);
+
+  async function edit(server, headers) {
+    const reply = await server.send("PUT", path + "/definition", { definition: { ...good, name: 5 } }, headers);
+    assert.equal(reply.json.error.request_id, requestId);
+    assert.equal(reply.headers["agentrun-workspace"], headers["agentrun-workspace"]);
+    assert.ok(!JSON.stringify(reply.headers).includes(storedName), "stored name in response headers");
+    return reply;
+  }
+
+  // Ask as the owner first so a suggestion left over from that request would be visible.
+  invalid(await edit(seeded, owner), [badName(storedName)]);
+  const hidden = await edit(seeded, outside);
+  const missing = await edit(empty, outside);
+  refusal(missing, 404, "not_found", "no agent sample");
+  assert.equal(hidden.status, missing.status);
+  assert.equal(hidden.text, missing.text, "another workspace must see the exact missing-agent response");
+  assert.ok(!hidden.text.includes(storedName));
+
+  const after = await seeded.send("GET", path, undefined, owner);
+  assert.deepEqual([after.status, after.headers.etag, after.json.revisions], [200, created.headers.etag, 1]);
 });
 
 test("wrapped version follows the current revision for a no-op and the count after a restore", async (t) => {

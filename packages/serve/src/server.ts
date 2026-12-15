@@ -75,6 +75,7 @@ import { ApiError, type InputIssue, invalid, unsupported } from "./errors.js";
 import { scriptRoute } from "./remote-script.js";
 import { deref, explain } from "./explain.js";
 import { requestIssues } from "./request-issues.js";
+import { bytesOf, jsonBody, jsonObjectOf, MAX_BODY } from "./http-body.js";
 import { HOME_HOST_OWNED } from "./files.js";
 import { DATA_ENV, TOKEN_FILE, writeDurable } from "./server-fs.js";
 import type { OwnedReadAt } from "./home-path.js";
@@ -107,10 +108,8 @@ import { answerLlms, mcpEndpoint } from "./mcp.js";
 import type { McpTiming } from "./mcp-tool.js";
 import { callComputer } from "./computer-channel.js";
 import { unavailableHere, workspaceHeldProviders } from "./workspace-held-providers.js";
-import { COMPUTER_LABEL, computerEnd, type ComputersDeps, execStarted, heldComputersRoute, heldMaxSeconds, heldRunOf, refusePastCap, runOverIn, sizedOf, sizeEnv, startedProcesses, waitForExit } from "./computers-held.js";
-import { MAX_PUSH_BYTES, pushAnswer } from "./computers-push.js";
-import { execRoute, sizedCall, valueOf } from "./computer-exec.js";
-import { portRoute } from "./computer-ports.js";
+import { COMPUTER_LABEL, computerEnd, type ComputersDeps, heldMaxSeconds, runOverIn, startedProcesses, waitForExit } from "./computers-held.js";
+import { valueOf } from "./computer-exec.js";
 import { inProcess, routeCall } from "./in-process.js";
 import { openapiDocument, servedOpenapi, UNSUPPORTED } from "./openapi.js";
 import { boxAvailability, boxesLine, defaultPlaceOf, NEW_AGENT_TOOLS, newAgentPlace, noBoxReason, noBoxRefusal, type NoExecAsker, type Place, placesOf, resolvePlace, type RunnerShell } from "./place.js";
@@ -196,23 +195,22 @@ import { listRuns as listRunsOverStore, readRun as readRunOverStore, runOfOrigin
 import { runEntries } from "./store-reads/journal.js";
 import { metersOverStore, spendOverStore } from "./store-reads/cap.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { type AgenticBody, type AgentRow, LearningRecordRefused, type McpCredentialMark, type MonidPinBody, type NewRevision, openStore, type RevisionPlace, type RevisionRow, type RunRow, type Store, StoreLaunchMissing, StoreOwned, storeTarget, type TemplatePackage, type WorkflowBody } from "./store/index.js";
+import { type AgenticBody, type AgentRow, type McpCredentialMark, type MonidPinBody, type NewRevision, openStore, type RevisionPlace, type RevisionRow, type RunRow, type Store, StoreLaunchMissing, StoreOwned, storeTarget, type TemplatePackage, type WorkflowBody } from "./store/index.js";
 import { agentDeleting, answerOf, clientGone, logged, purgedAgent } from "./agents.js";
 import { captureFault, routeTag } from "./sentry.js";
 import { keepGrade } from "./runner/feedback-round.js";
 import { gradeRow } from "./runner/audit.js";
-import { isShadowRun, readAudits, shadowRunId } from "./learn/audit.js";
-import { holdsReservedKey, RESERVED_SEGMENT, runLearningIssues } from "./learning-setting.js";
+import { readAudits, shadowRunId } from "./learn/audit.js";
+import { runLearningIssues } from "./learning-setting.js";
 import { askedLearningOf, forgetRunLearning, learningOfAgentNow } from "./agent-run-learning.js";
 import { FINAL_STATES } from "./store/store.js";
-import { forgetRunCopies, type Grade, GRADE_SOURCES, GRADES_KEPT, type GradeSource, gradeView, LABEL_MAX } from "./learn/promote.js";
+import { forgetRunCopies } from "./learn/promote.js";
 import { deleteLearning } from "./learn/delete.js";
 import { forgetLegacyRunLearning, legacyLearningRemovals } from "./learn/legacy/scrub.js";
 import { runModelRef } from "./model.js";
 import { localModelRoutes, savedSettingsRoutes } from "./routes/settings.js";
 import type { Machine } from "./local-model.js";
 import { ollamaHostOf, ollamaHostRefused, ollamaListing, ollamaModels, ollamaReading } from "./ollama-provider.js";
-import { REDACTED } from "./secret-cut.js";
 import { type BoxOffer, boxesByDefault, boxesLog, type ContainerFacts, DOCKER_NO_SOCKET, enabledBoxes, LOCAL_BOXES, placeOffers, withNetworks } from "./place-offers.js";
 import { dockerComputerRefusal, type DockerPaths, dockerPathsOf, FAUX_MOUNTINFO_ENV, remoteDockerOnce } from "./box-paths.js";
 import { dockerDaemonCheck, type DockerDaemon } from "./docker-daemon.js";
@@ -237,7 +235,6 @@ import { recordRunEnv, runFacingNames, STORE_URL_ENV } from "./runner/runner-che
 import { DRAIN_TIMEOUT } from "./runner/beside.js";
 import { runnerName } from "./runner/runner.js";
 import { runLearningEnd } from "./store-reads/learning.js";
-import { RUN_PATHS } from "./learning-cost.js";
 import { keyOf, SEAL_KEY_ENV, TOOL_FIELDS } from "./tool-keys.js";
 import { toolKeysOverStore } from "./tool-keys-store.js";
 import { keyRoutes } from "./routes/keys.js";
@@ -303,7 +300,7 @@ import { archilUploads, UPLOAD_RETENTION_ENV, uploadRetentionMs } from "./upload
 import { recordingsOf, recordingsWorkspace } from "./run-recordings.js";
 import { keptRecordingsReader, recordingsOnBoth } from "./recordings-disk.js";
 import { recordingsFolder } from "./workspace/paths.js";
-import { heldRoute, holdIssues, runComputerRead } from "./computer-held-routes.js";
+import { holdIssues, runComputerRead } from "./computer-held-routes.js";
 import { COMPUTER_ROUTES, computerHoldOf, runComputerKind } from "./computer-routes.js";
 import { entriesOf, runOver } from "./computer-commands.js";
 import { heldIn } from "./computer-held.js";
@@ -350,7 +347,6 @@ const IDEMPOTENCY_FILE = ".idempotency.json";
  *  computer kind; `browser`, the browser's own), then its page, files or WebSocket. Both are served by the same code. */
 // A run's live view's address (pre-routes.ts `live`), its run id, family and the path under it.
 const LIVE_PATH = /^\/v2\/runs\/([^/]+)\/(computer|browser)\/live(\/.*)$/;
-const MAX_BODY = 1 << 20;
 /** POST /v2/templates/import's body: an upload's files at the import's own limit, base64 (4/3) with room for the JSON
  *  around them. */
 const TEMPLATE_UPLOAD_BODY = Math.ceil((IMPORT_LIMITS.packageBytes * 4) / 3) + MAX_BODY;
@@ -3034,38 +3030,13 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
 
   // ---- helpers --------------------------------------------------------------------------------------------------------
 
-  /** The body's bytes, at most `max` of them. Past it, 413 naming `limit`: the capabilities' `limits` field that states
-   *  `max` (max_body_bytes, or a route's own, as the fal quote's fal_quote_max_body_bytes). */
-  async function bytesOf(req: IncomingMessage, max = MAX_BODY, limit = "max_body_bytes"): Promise<Buffer> {
-    const chunks: Buffer[] = [];
-    let size = 0;
-    // An oversized body is read to its end before the refusal, so the client gets the answer and not a reset; what was
-    // kept of it is let go once it is past `max`, so an oversized body holds no more than `max` at any point, then none.
-    for await (const chunk of req) {
-      size += (chunk as Buffer).length;
-      if (size <= max) chunks.push(chunk as Buffer);
-      else if (chunks.length > 0) chunks.length = 0;
-    }
-    if (size > max) throw new ApiError("payload_too_large", `the body is over ${max} bytes`, { details: { limit } });
-    return Buffer.concat(chunks);
-  }
-
-  /** Whether `req`'s body is JSON by its Content-Type: a media type's case is no part of it (RFC 9110 8.3.1). */
-  const jsonBody = (req: IncomingMessage): boolean => String(req.headers["content-type"] ?? "").trim().toLowerCase().startsWith("application/json");
-
   async function bodyOf(req: IncomingMessage, max = MAX_BODY, limit = "max_body_bytes"): Promise<Json> {
     // Read once: the secret-write check reads a registered operation's body before its route does (secret-writes.ts).
     const read = bodies.get(req);
     if (read !== undefined) return read;
     if (!jsonBody(req)) throw new ApiError("unsupported_media_type", "the body must be application/json");
     const bytes = await bytesOf(req, max, limit);
-    let value: unknown;
-    try {
-      value = JSON.parse(bytes.toString("utf8") || "null");
-    } catch {
-      throw new ApiError("bad_request", "the body is not JSON");
-    }
-    if (!isObject(value)) throw new ApiError("bad_request", "the body is not a JSON object");
+    const value = jsonObjectOf(bytes);
     bodies.set(req, value);
     return value;
   }
@@ -3902,7 +3873,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     packageNow: () => options.triggerClock?.now() ?? Date.now(),
   });
   const runComputers = runComputerRoutes({
-    store, ctx, needRun, bodyOf, send,
+    store, ctx, needRun, bodyOf, send, refuseHarness, bytesOf, watchProcess,
+    get heldComputers() { return heldComputers; },
+    callFor: (req, requestId) => inProcess(route, req, requestId, "request"),
     get apiOnly() { return options.apiOnly; },
     get publicUrl() { return options.publicUrl; },
     entriesFor: (id) => runEntries(store, id, ctx) as unknown as Promise<readonly JournalEntry[]>,
@@ -3960,6 +3933,13 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   });
   const learningWrites = learningWriteRoutes({
     store, lister, MAX_BODY, needAgent, learningShown, learningValues, agentWrite, learnedDraftToolsOf, send,
+    bodyOf, runWrite,
+    lookingBack: (row) => lookingBackEnd(store, row),
+    saveGrade: (agentId, grade, label) => keepGrade(store, agentId, grade, label, (launch) => !serverKeyMissing(env, { kind: "agentic", model: launch.model, native: Boolean(launch.native) })),
+    auditGrade: (row, grade) => {
+      const said = (line: string, level?: "error") => log?.(logLine("audit", { run: row.id, said: line, ...(level ? { level } : {}) }));
+      return gradeRow({ store, agentId: row.agentId, revisionId: row.revisionId, context: ctx, shown: () => learningShown(row.agentId), log: said }, row, grade.correct, grade.expected).catch((error) => said(`the grade wrote no audit row (${(error as Error)?.message ?? error})`, "error"));
+    },
     reset: (id) => resetLearning(learningResetHost, id),
   });
   const runCommands = runCommandRoutes({
@@ -3968,6 +3948,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     bodyOf, refuseHarness, handedBy, handedLaunchSecrets, byHost, messageSeal,
     triggers, targets, runWrite, cutHeld,
     beforeSubmit: () => options.beforeSubmit,
+    purgeInTurn: (agentId, id) => deleteInTurn(agentId, () => purgeRun(agentDeleteHost, id)),
     readView: (req, id) => viewOverStore(store, id, runReadDepsFor(linkOrigin(req))),
   });
 
@@ -4003,7 +3984,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     cutRelease: (text) => redacted(text, serverSecrets(), RELEASE_WORDS_MAX),
   });
   const files = fileRoutes({
-    data, store, runReadsDeps, homeWrites, ownedReadAt, needRun, needAgent, agentWrite, bytesOf,
+    data, store, runReadsDeps, homeWrites, ownedReadAt, needAgent, agentWrite, bytesOf,
+    // Files need a scoped run row. Computing the run's live moment would replay its journal for each file.
+    needRun: async (id) => {
+      if (!ID.test(id) || await runOutOfScope(id) || !(await store.runs.get(id))) throw new ApiError("not_found", `no run ${id}`);
+    },
   });
 
   const workspaceDisks = workspaceRoutes({
@@ -4420,74 +4405,16 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const { status, state } = await runStatusState(run.id);
         return send(res, 200, { run_id: run.id, max_cost_usd: cap, resumed, ...(messageId ? { message_id: messageId } : {}), ...(note ? { note } : {}), status, state });
       }
-      case "deleteRun": {
-        // In its agent's delete turn (an agent's delete or purge, or another purge of one of its runs, finishes first), the
-        // run read in that turn, so a DELETE after one that finished is 204 again (purgeRun: a purged run's only work is
-        // its learning rows' delete, again).
-        const row = ID.test(id) ? await store.runs.get(id) : undefined;
-        if (!row) throw new ApiError("not_found", `no run ${id}`);
-        // API-only (api-only.ts) purges a run wherever its token may delete the run's whole agent, which is any agent:
-        // another system's, and one made here once archived. One run is less than all of them, so it is served alike.
-        await deleteInTurn(row.agentId, () => purgeRun(agentDeleteHost, id));
-        res.writeHead(204, { "cache-control": "no-store", "x-content-type-options": "nosniff" });
-        return void res.end();
-      }
+      case "deleteRun":
+        return await runCommands.deleteRun(res, id);
       case "stopRun":
         return await runCommands.stop(res, id);
-      case "cancelRun": {
-        const run = await needRun(id);
-        const requested = await cancel(store, run);
-        return send(res, 202, { run_id: run.id, cancel_requested: requested, already_terminal: !requested, status: (await runStatusState(run.id)).status });
-      }
+      case "cancelRun":
+        return await runCommands.cancelRun(res, id);
       case "answerApproval":
         return await runCommands.answerApproval(req, res, id, second);
-      case "gradeRun": {
-        const row = ID.test(id) ? await store.runs.get(id) : undefined;
-        if (!row) throw new ApiError("not_found", `no run ${id}`);
-        const body = await bodyOf(req);
-        const extra = unknownFields(body, BODY_FIELDS.gradeRun);
-        if (extra.length) throw invalid(extra);
-        if (typeof body.correct !== "boolean") throw invalid([{ field: "correct", reason: body.correct === undefined ? "missing" : "wrong_type", message: "correct is true or false: whether the run's answer was right" }]);
-        if (body.expected !== undefined && !isObject(body.expected)) throw invalid([{ field: "expected", reason: "wrong_type", message: "expected is an object: the fields a right answer's JSON holds" }]);
-        if (holdsReservedKey(body.expected)) throw invalid([{ field: "expected", reason: "not_allowed", message: `expected holds no key named ${RESERVED_SEGMENT}, at any depth` }]);
-        if (body.source !== undefined && !GRADE_SOURCES.includes(body.source as never)) throw invalid([{ field: "source", reason: "not_an_option", message: `source is one of ${GRADE_SOURCES.join(", ")}` }]);
-        if (body.label !== undefined && (typeof body.label !== "string" || body.label.length > LABEL_MAX)) throw invalid([{ field: "label", reason: "wrong_type", message: `label is a string of at most ${LABEL_MAX} characters: the grade's words` }]);
-        // A run that reads ended while it still learns from that end (its look-back: store-view.ts lookingBackEnd) is graded
-        // once that ends: its row is not ended yet, and the round a grade opens reopens only an ended run.
-        if (!FINAL_STATES.includes(row.state) && (await lookingBackEnd(store, row))) throw new ApiError("run_learning", "The run is still learning from its answer: grade it once that ends.");
-        if (!FINAL_STATES.includes(row.state)) throw invalid([{ field: "run_id", reason: "not_allowed", message: "A run is graded once it has ended." }]);
-        const m = (isObject(row.metrics as Json) ? row.metrics : {}) as { path?: unknown; workflow?: unknown; workflow_digest?: unknown; workflow_promotion?: unknown };
-        if (m.path === "replay") throw invalid([{ field: "run_id", reason: "not_allowed", message: "A replay run is never graded: its answer is scored against the run it replays." }]);
-        if (m.path === "audit" || isShadowRun(row.id)) throw invalid([{ field: "run_id", reason: "not_allowed", message: "An audit's shadow run is never graded: grade the run it audits." }]);
-        const path = RUN_PATHS.includes(m.path as never) ? (m.path as Grade["path"]) : "agent";
-        const grade: Grade = {
-          run: row.id, correct: body.correct, ...(body.expected !== undefined ? { expected: body.expected as Record<string, unknown> } : {}), source: (body.source as GradeSource | undefined) ?? "feedback", at: new Date().toISOString(), path,
-          ...(typeof m.workflow === "string" ? { workflow: m.workflow } : {}), ...(typeof m.workflow_digest === "string" ? { digest: m.workflow_digest } : {}),
-          ...(typeof m.workflow_promotion === "number" ? { promotion: m.workflow_promotion } : {}),
-        };
-        // The grade and its audit row are written to the agent's learning in its delete turn (agentWrite): a grade whose body
-        // came in while a DELETE ran waits for it and finds the agent gone, so nothing is written after its learning went.
-        const kept = await runWrite(row.agentId, row.id, async () => {
-          // Kept with what it asks of the run's learning (runner/feedback-round.ts): nothing, or a look-back.
-          // Its feedback round is a turn with no caller's model key: on the server's key for the run's route, else not opened
-          // (never for a run that asked to learn: it spends its own key alone, feedback-round.ts openFeedbackRound).
-          // A purge of the run from another process, past the check above: the grade's write refuses it in its own
-          // transaction (Store.learning changeRecords), nothing written, and it answers as a purged run's grade does.
-          const graded = gradeView(await keepGrade(store, row.agentId, grade, typeof body.label === "string" ? body.label : undefined, (launch) => !serverKeyMissing(env, { kind: "agentic", model: launch.model, native: Boolean(launch.native) })).catch(async (error) => {
-            const now = error instanceof LearningRecordRefused ? await store.runs.get(row.id) : undefined;
-            throw now && now.purgedAt !== null ? purgedRun(now) : error;
-          }));
-          // A grade of a run its learned workflow answered alone is an audit row too (runner/audit.ts gradeRow): the hold rule
-          // reads it with the shadows'. A row not written now is logged, never the grade refused.
-          const said = (line: string, level?: "error") => log?.(logLine("audit", { run: row.id, said: line, ...(level ? { level } : {}) }));
-          await gradeRow({ store, agentId: row.agentId, revisionId: row.revisionId, context: ctx, shown: () => learningShown(row.agentId), log: said }, row, grade.correct, grade.expected).catch((error) => said(`the grade wrote no audit row (${(error as Error)?.message ?? error})`, "error"));
-          return graded;
-        });
-        // Its workflow's name cut as GET /runs/{id}/learning cuts it (learningShown); withheld whole when that cut can't be
-        // read (the grade is kept by then: never a shorter cut, never a refusal of a grade it kept).
-        const shown = await learningShown(row.agentId).catch(() => undefined);
-        return send(res, 200, { ...kept, workflow: kept.workflow === null ? null : shown ? shown.name(kept.workflow) : REDACTED });
-      }
+      case "gradeRun":
+        return await learningWrites.gradeRun(req, res, id);
       case "archiveRun":
       case "unarchiveRun":
         return await runCommands.archive(req, res, id, found.name);
@@ -4549,12 +4476,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "startRun":
       case "callRunComputer":
       case "releaseRunComputer": {
-        // A call on a run's computer (the computer call channel) and a held computer's start and release
-        // (computer-held-routes.ts), over the store: each a command row the run's runner applies.
-        const run = await needRun(id);
-        // A held run's agent on a harness this server does not offer (harness-allow.ts) is not started.
-        if (found.name === "startRun") await refuseHarness(run.harness ?? DEFAULT_HARNESS);
-        return send(res, 200, await heldRoute(found.name, run.id, await bodyOf(req), store, { context: ctx }), { "cache-control": "no-store" });
+        return await runComputers.heldRun(req, res, id, found.name);
       }
       case "listComputerProviders":
       case "startHeldComputer":
@@ -4568,59 +4490,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "openHeldComputerPort":
       case "listComputerVolumes":
       case "deleteComputerVolume": {
-        // The held computers (computers-held.ts): each the routes above, called in process as this caller.
-        const call = inProcess(route, req, String(res.getHeader("x-request-id") ?? ""), "request");
-        // A protocol call on computer `runId` through POST /runs/{id}/computer/call's own handler, as the owner's: its value.
-        const callsOn = (runId: string) => async (method: string, params: Json): Promise<Json> => valueOf(method, await heldRoute("callRunComputer", runId, { method, params }, store, { context: ctx }));
-        if (found.name === "openHeldComputerPort") {
-          // A port through the computer's provider (computer-ports.ts), over the run's computer call channel. Its answer
-          // carries the provider's token: never stored by a cache. Past the computer's cap, refused as a call is.
-          const run = await heldRunOf(call, id);
-          refusePastCap(run, Date.now());
-          return send(res, 200, await portRoute(store, id, run.run_id, await bodyOf(req)), { "cache-control": "no-store" });
-        }
-        if (found.name === "callHeldComputer") {
-          // Only a computer POST /computers/held started; its call is POST /runs/{id}/computer/call's own handler, an
-          // exec.run or process.start with the size the computer got as its env (computer-exec.ts sizedCall), as /exec's.
-          const run = await heldRunOf(call, id);
-          refusePastCap(run, Date.now());
-          const asked = await bodyOf(req);
-          const answer = await heldRoute("callRunComputer", run.run_id, sizedCall(asked, sizeEnv(sizedOf(run))), store, { context: ctx });
-          // A process.start is kept as started as /exec's is, so the computer's release keeps its end (computers-held.ts
-          // execStarted): killed and refused when that release began first.
-          const started = isObject(asked) && asked.method === "process.start" && isObject(answer) && answer.ok === true && isObject(answer.value) ? answer.value.id : undefined;
-          if (typeof started === "string") await execStarted(heldComputers, run, started, callsOn(run.run_id));
-          return send(res, 200, answer, { "cache-control": "no-store" });
-        }
-        if (found.name === "execHeldComputer") {
-          // A command in the background (computer-exec.ts): its process.start sent through that same handler, as the owner's,
-          // with the size the computer got as its env (computers-held.ts sizeEnv).
-          const run = await heldRunOf(call, id);
-          refusePastCap(run, Date.now());
-          const onComputer = callsOn(run.run_id);
-          const started = await execRoute(onComputer, run.run_id, await bodyOf(req), sizeEnv(sizedOf(run)));
-          // Kept as started, so the computer's release keeps its end for its task and GET; killed and refused when that
-          // release began first (computers-held.ts execStarted).
-          if (typeof started.process_id === "string") {
-            await execStarted(heldComputers, run, started.process_id, onComputer);
-            watchProcess(run.run_id, run.labels ?? {}, started.process_id);
-          }
-          return send(res, 200, started, { "cache-control": "no-store" });
-        }
-        if (found.name === "pushHeldComputer") {
-          // A tar unpacked by the computer's tar.push (computers-push.ts), each protocol call through that same handler.
-          // Past its limits.max_seconds it is refused as a call is, unchanged or not.
-          const run = await heldRunOf(call, id);
-          refusePastCap(run, Date.now());
-          const bytes = await bytesOf(req, MAX_PUSH_BYTES);
-          const client = { call: (method: string, params: Json) => heldRoute("callRunComputer", run.run_id, { method, params }, store, { context: ctx }) };
-          return send(res, 200, await pushAnswer(client, store.settings, run.run_id, bytes, url.searchParams), { "cache-control": "no-store" });
-        }
-        const body = found.name === "startHeldComputer" ? await bodyOf(req) : undefined;
-        const key = req.headers["idempotency-key"];
-        const processId = found.name === "getHeldComputerExec" && second ? decodeURIComponent(second) : undefined;
-        const answer = await heldComputersRoute(found.name, call, heldComputers, { id, query: url.searchParams, ...(processId === undefined ? {} : { processId }), ...(body ? { body } : {}), ...(typeof key === "string" ? { key } : {}) });
-        return send(res, answer.status, answer.body, { "cache-control": "no-store", ...answer.headers });
+        return await runComputers.held(req, res, url, id, second, found.name);
       }
       case "createPairing":
         return await computerHttp.createPairing(res);
