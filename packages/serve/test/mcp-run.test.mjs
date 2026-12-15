@@ -641,3 +641,46 @@ test("the runner uses the direct operator judge on a host-allowed MCP result", {
   const { withheldLine } = await import("@parcha/agentrun-web/server");
   assert.equal((await api("GET", "/runs/" + runId)).body.result.final_answer, "The tool said: " + withheldLine("mcp:fake/add"));
 });
+
+for (const source of ["withSecrets", "sealed store"]) test("an MCP result uses the operator judge saved only in " + source, async t => {
+  const checkLocal = localResultChecks(t);
+  withEnv(t, {}, ["TYPESAFE_API_KEY"]);
+  const { CANARY } = await import("./fixtures/faux-jev.mjs");
+  const { savedIn, withSecrets } = await import("../dist/secrets.js");
+  const { putSealedKey } = await import("../dist/server-keys.js");
+  const { besideLearningJudge, writeLearningJudge } = await import("../dist/learning-judge.js");
+  const { mintSecret } = await import("../dist/standard-webhooks.js");
+  const { mcpForClaim } = await import("../dist/runner/mcp-run.js");
+  const { heldRedactor, keepText } = await import("../dist/runner/redact.js");
+  const { withheldLine } = await import("@parcha/agentrun-web/server");
+  const { hookServer } = await import("./trigger-support.mjs");
+  const { queued, storeOn } = await import("./store-helpers.mjs");
+  const { store, dir } = await storeOn(t);
+  const sealKey = randomBytes(32);
+  const env = withSecrets({
+    AGENTRUN_RESULT_GUARD: "gate", AGENTRUN_SERVE_FAUX: FAUX_MCP,
+    AGENTRUN_SERVE_FAUX_JEV: new URL("./fixtures/faux-jev.mjs", import.meta.url).pathname,
+  }, "all", name => source === "withSecrets" && name === "TYPESAFE_API_KEY" ? CANARY : undefined);
+  if (source === "sealed store") await putSealedKey(store, sealKey, "TYPESAFE_API_KEY", CANARY);
+  assert.equal(savedIn(env).has("TYPESAFE_API_KEY"), source === "withSecrets");
+  assert.equal(Object.keys(env).includes("TYPESAFE_API_KEY"), false);
+
+  const hook = await hookServer(t, res => res.writeHead(200).end(JSON.stringify({ verdict: "allow" })));
+  await writeLearningJudge(store.settings, { judged: false, relay: true });
+  t.after(besideLearningJudge(dir, { url: hook.url, secret: mintSecret() }));
+  const fake = await startFakeMcp({ token: TOKEN });
+  t.after(() => fake.close());
+  const url = fake.url;
+  const sealed = sealMcpCredential(sealKey, "fake", { type: "headers", headers: { authorization: `Bearer ${TOKEN}` } }, url);
+  await store.mcp.put({ name: "fake", url, auth: "bearer", sealed, tools: [{ name: "add", input_schema: { type: "object" } }] });
+  await queued(store, "run-1", { mcpPin: { fake: { url, tools: [{ name: "add", inputSchema: { type: "object" } }] } } });
+  const claim = await store.claim("run-1", "runner-a", { leaseMs: 60_000 });
+  const mcp = await mcpForClaim({ data: dir, claim, store, sealKey, media: { env }, loopback: true, grants: ["mcp:fake/add"],
+    harness: { commit: async () => undefined }, work: () => dir, redact: heldRedactor(keepText) });
+  t.after(() => mcp.release());
+  const result = await mcp.tools[0].call({ a: 2, b: 3 }, { callId: "call-1", signal: new AbortController().signal });
+  checkLocal();
+  assert.equal(result.text, withheldLine("mcp:fake/add"));
+  assert.equal(hook.got.length, 1);
+  assert.equal(Object.hasOwn(env, "TYPESAFE_API_KEY"), source === "withSecrets", "the claim's environment stays unchanged");
+});

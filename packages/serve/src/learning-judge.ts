@@ -26,7 +26,7 @@
 //
 // The secret is the server's alone (runner/runner-check.ts SERVER_ONLY), so a runner never signs the ask itself:
 //   - a runner beside the server, in its process, asks the server's judge directly (besideLearningJudge);
-//   - a runner apart writes the ask as a settings row (LEARNING_ASK_PREFIX) and waits for its answer there, which the
+//   - a runner apart writes the ask as a settings row under its pool's prefix and waits for its answer there, which the
 //     server's relay (startLearningRelay) writes once the host answered.
 // The same relay carries the email hook's sends (email-hook.ts), kind `email_send`, to that hook's own URL under its own
 // secret: a run's email_send on a server with an email hook is put to the relay by emailSendOf, as a tool check is, and
@@ -41,7 +41,7 @@ import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { fetch as undiciFetch } from "undici";
-import { RESULT_CHECK_MS, type ConnectorResultAnswer, type ConnectorResultQuestion, type ResultGuardDeps } from "./result-guard.js";
+import type { ConnectorResultAnswer, ConnectorResultQuestion, ResultGuardDeps } from "./result-guard.js";
 import { LONE_SURROGATE } from "./run-labels.js";
 import { signedRequest } from "./standard-webhooks.js";
 import { EMAIL_SEND_MS, sendToEmailHost } from "./email-hook.js";
@@ -50,7 +50,7 @@ import type { Settings } from "./store/index.js";
 
 /** The store.settings key of whether this server judges what its agents learn: `{ v: 1, judged, relay }`. */
 export const LEARNING_JUDGE_KEY = "learning_judge";
-/** The store.settings prefix of a runner apart's asks, each `learning_ask:<event_id>`. */
+/** The store.settings prefix of a runner apart's non-result asks, each `learning_ask:<event_id>`. */
 export const LEARNING_ASK_PREFIX = "learning_ask:";
 /** The whole ask's bound, from its write to its answer: past it, the learned text is unjudged. */
 export const LEARNING_JUDGE_MS = 10_000;
@@ -61,8 +61,15 @@ export const LEARNING_ASK_SWEEP_MS = 60_000;
 /** How often the relay reads the asks waiting, and how often a runner apart reads its own ask's answer. */
 export const LEARNING_RELAY_POLL_MS = 500;
 export const LEARNING_ANSWER_POLL_MS = 200;
-/** The most asks the relay has at the host at once. */
+/** The most non-result asks the relay has at the host at once. */
 const RELAY_IN_FLIGHT_MAX = 8;
+/** Separate row and request limits keep result checks out of the slots for calls waiting to run. */
+export const RESULT_CHECK_MS = 30_000;
+export const RESULT_SLOTS = 8;
+const RESULT_POOL = { prefix: "result_ask:", limit: RESULT_SLOTS };
+const HOST_POOL = { prefix: LEARNING_ASK_PREFIX, limit: LEARNING_ASKS_MAX };
+const poolFor = (ask: HostAsk) => ask.kind === "connector_result" ? RESULT_POOL : HOST_POOL;
+const RESULT_BUSY = "the result check pool is full";
 /** The most bytes of the host's answer read. */
 const ANSWER_MAX_BYTES = 16 * 1024;
 /** A category as the host may name it: lower case, digits and underscores; any other is left out. */
@@ -300,7 +307,7 @@ type AskMove =
 async function moveAsk(key: string, ...move: AskMove): Promise<boolean | TakenAsk> {
   switch (move[0]) {
     case "reserve":
-      return (await move[1].putIfAbsent(key, move[2], { prefix: LEARNING_ASK_PREFIX, limit: LEARNING_ASKS_MAX })) !== undefined;
+      return (await move[1].putIfAbsent(key, move[2], poolFor(move[2].ask))) !== undefined;
     case "take": {
       const [, settings, was] = move;
       if (was.state !== "asked") return false;
@@ -323,12 +330,12 @@ async function moveAsk(key: string, ...move: AskMove): Promise<boolean | TakenAs
 export async function askThroughStore(settings: Pick<Settings, "putIfAbsent" | "get" | "removeIf">, ask: HostAsk, until: number, clock: { now?: () => number; sleep?: (ms: number) => Promise<void>; pollMs?: number } = {}): Promise<HostVerdict> {
   const now = clock.now ?? Date.now;
   const sleep = clock.sleep ?? ((ms: number) => new Promise<void>((done) => setTimeout(done, ms)));
-  const key = `${LEARNING_ASK_PREFIX}${ask.event_id}`;
+  const key = poolFor(ask).prefix + ask.event_id;
   // The bound as words say it: the whole ask's, from now.
   const bound = `${Math.max(1, Math.round((until - now()) / 1000))} s`;
   const asked: AskIn<"asked"> = { v: 1, state: "asked", until, ask };
   try {
-    if (!(await moveAsk(key, "reserve", settings, asked))) return { unjudged: `${LEARNING_ASKS_MAX} asks are already waiting for the host` };
+    if (!(await moveAsk(key, "reserve", settings, asked))) return { unjudged: ask.kind === "connector_result" ? RESULT_BUSY : `${LEARNING_ASKS_MAX} asks are already waiting for the host` };
   } catch {
     return { unjudged: "the ask could not be written" };
   }
@@ -368,6 +375,13 @@ const hostAnswer = (hooks: { readonly hook?: LaunchHook | undefined; readonly em
  *  runner never took back is removed LEARNING_ASK_SWEEP_MS past its bound. A read or write that fails is tried at the
  *  next poll; close() stops it and cuts the asks in flight. */
 export function startLearningRelay(deps: { readonly settings: Pick<Settings, "all" | "replaceIf" | "removeIf">; readonly hook?: LaunchHook | undefined; readonly emailHook?: LaunchHook | undefined; readonly log?: (line: string, level?: "error") => void; readonly pollMs?: number; readonly now?: () => number }): { close(): Promise<void> } {
+  const calls = startPool(deps, LEARNING_ASK_PREFIX, RELAY_IN_FLIGHT_MAX);
+  const results = deps.hook && startPool(deps, RESULT_POOL.prefix, RESULT_SLOTS);
+  return { close: async () => { await Promise.all([calls.close(), results?.close()]); } };
+}
+
+// Poll independently so even a slow read of result rows cannot hold up a call.
+function startPool(deps: Parameters<typeof startLearningRelay>[0], prefix: string, slots: number) {
   const now = deps.now ?? Date.now;
   const stopped = new AbortController();
   const inFlight = new Set<Promise<void>>();
@@ -382,7 +396,7 @@ export function startLearningRelay(deps: { readonly settings: Pick<Settings, "al
   const pass = async (): Promise<void> => {
     let rows: Awaited<ReturnType<Settings["all"]>>;
     try {
-      rows = await deps.settings.all({ prefix: LEARNING_ASK_PREFIX });
+      rows = await deps.settings.all({ prefix });
       if (failing) deps.log?.("learning judge: the relay reads its asks again");
       failing = false;
     } catch (error) {
@@ -398,7 +412,7 @@ export function startLearningRelay(deps: { readonly settings: Pick<Settings, "al
         await moveAsk(key, "remove", deps.settings, value).catch(() => false);
         continue;
       }
-      if (row.state !== "asked" || at >= row.until || inFlight.size >= RELAY_IN_FLIGHT_MAX) continue;
+      if (row.state !== "asked" || at >= row.until || inFlight.size >= slots) continue;
       const taken = await moveAsk(key, "take", deps.settings, row).catch(() => false);
       if (typeof taken !== "object") continue;
       const one = answer(key, taken).finally(() => inFlight.delete(one));
@@ -479,7 +493,7 @@ export async function connectorResultCheckOf(
     const answer = await asked(settings, data, { ...question, event_id: `res_${randomUUID().replaceAll("-", "")}` }, until, clock);
     if ("keep" in answer) return { verdict: "allow" };
     if ("refused" in answer) return answer.result ?? { verdict: "refuse" };
-    return { verdict: "unjudged" };
+    return answer.unjudged === RESULT_BUSY ? { verdict: "unjudged", skipped: "busy" } : { verdict: "unjudged" };
   };
 }
 
