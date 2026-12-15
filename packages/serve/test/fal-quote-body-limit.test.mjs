@@ -102,3 +102,20 @@ test("a quote body far past its limit is drained, not kept, and the server goes 
   const next = await post(server, "/fal/quote", JSON.stringify(job({ images: [png(1_600_000)] })));
   assert.equal(next.status, 200);
 });
+
+test("a quote body past 1 MiB nested thousands of levels deep is priced, not 413, and the server goes on", { timeout: 120_000 }, async (t) => {
+  const server = await hosted(t);
+  // A job input whose inline media sits 5,000 objects down (a keyframe's bare url), far past the depth a recursive walk
+  // of it can take: the body is read and priced whole, never cut. Written out by hand, as JSON.stringify recurses too.
+  const depth = 5_000;
+  const nested = `${'{"frame":'.repeat(depth)}{"url":"${png(1_100_000)}"}${"}".repeat(depth)}`;
+  const body = `{"endpoint":"fal-ai/nano-banana-pro/edit","input":{"prompt":"a zebra","keyframes":${nested},"images":["${png(200_000)}"]},"price":{"unit":"images","unit_price":0.15}}`;
+  assert.ok(Buffer.byteLength(body) > 1.4 * MiB && Buffer.byteLength(body) < FAL_QUOTE_MAX_BODY);
+  const answer = await post(server, "/fal/quote", body);
+  assert.equal(answer.status, 200, JSON.stringify(answer.json).slice(0, 300));
+  assert.equal(answer.json.usd, 0.15);
+  // The same nesting past the quote's limit is 413, as any body is, and the next quote is priced.
+  const over = await post(server, "/fal/quote", body + " ".repeat(FAL_QUOTE_MAX_BODY - Buffer.byteLength(body) + 1));
+  assert.deepEqual([over.status, over.json.error.code], [413, "payload_too_large"]);
+  assert.equal((await post(server, "/fal/quote", JSON.stringify(job({ images: [png(1_600_000)] })))).status, 200);
+});
