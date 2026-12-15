@@ -314,11 +314,25 @@ export function rangeOf(header: string | undefined, size: number): [number, numb
   return end < start ? undefined : [start, end];
 }
 
+/** Only the current chunk waits for the socket. Remove the other listener whichever event wins. */
+function drained(res: ServerResponse): Promise<void> {
+  return new Promise((resolve) => {
+    const done = () => {
+      res.off("drain", done);
+      res.off("close", done);
+      resolve();
+    };
+    res.once("drain", done);
+    res.once("close", done);
+  });
+}
+
 /** File `rel` of `workspace`, raw, in reads of SEND_CHUNK, whole or the one byte range its Range header asks (206): its
  *  length from the listing, so HEAD reads no byte. `who` names who makes a file private, in the words of a 403. */
 export async function sendFile(req: IncomingMessage, res: ServerResponse, url: URL, workspace: Workspace, rel: string, who: string): Promise<void> {
   const unreadable = () => new ApiError("system_file_forbidden", `This file was created private by ${who}: this server cannot read it.`, { details: { reason: "unreadable" } });
   const entry = await fileEntry(workspace, rel);
+  if (res.destroyed) return;
   if (!entry) throw new ApiError("not_found", "no such file");
   if (entry.unreadable) throw unreadable();
   const range = rangeOf(req.headers?.range, entry.size);
@@ -332,6 +346,7 @@ export async function sendFile(req: IncomingMessage, res: ServerResponse, url: U
     if (skipped(error)) throw new ApiError("not_found", "no such file");
     throw error;
   });
+  if (res.destroyed) return;
   const type = typeOf(rel) ?? "application/octet-stream";
   const download = url.searchParams.get("download") === "1" || !INLINE_TYPES.has(type);
   res.writeHead(range ? 206 : 200, {
@@ -349,8 +364,10 @@ export async function sendFile(req: IncomingMessage, res: ServerResponse, url: U
   try {
     let sent = 0;
     for (let chunk = first; ; chunk = await workspace.read(rel, { offset: start + sent, length: Math.min(SEND_CHUNK, length - sent) })) {
-      if (chunk.length === 0 || res.destroyed) break;
-      if (!res.write(chunk)) await new Promise<void>((resolve) => { res.once("drain", resolve); res.once("close", resolve); });
+      if (res.destroyed) return;
+      if (chunk.length === 0) break;
+      if (!res.write(chunk)) await drained(res);
+      if (res.destroyed) return;
       sent += chunk.length;
       if (sent >= length) break;
     }

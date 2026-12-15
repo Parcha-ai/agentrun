@@ -123,6 +123,7 @@ export function fileRoutes({
 
   async function readRunFile(req: IncomingMessage, res: ServerResponse, url: URL, id: string, second: string | undefined) {
     await needRun(id);
+    if (res.destroyed) return;
     // One of a run's files through the server's read-only Workspace, streamed as the file route streams it; a withheld
     // run refuses (403, as filesShown did), the path check and 404 words are the reader's own.
     return readRunFileOverStore(store, id, second!, req, res, url, runReadsDeps);

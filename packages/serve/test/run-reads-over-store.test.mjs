@@ -2,6 +2,7 @@
 // state from its launch, revision and (the seam) its runner's live viewer. Over a real store in a temp dir and a real local
 // Workspace, each answers the shape the route answers today.
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -106,6 +107,35 @@ test("listRunFiles with cut run names no file once the run's cut is its census's
 });
 
 // ---- readRunFile ----------------------------------------------------------------------------------------------------
+
+test("readRunFile stops before opening storage when the client leaves during visibility checks", async () => {
+  const res = { destroyed: false };
+  await readRunFile({}, "r", "a.txt", {}, res, new URL("http://x/"), deps({
+    withheld: async () => { res.destroyed = true; return false; },
+    runWorkspace: async () => assert.fail("opened storage after close"),
+  }));
+});
+
+test("readRunFile drops drain listeners and never requests the next range after close", async () => {
+  let reads = 0;
+  const workspace = {
+    list: async () => [{ name: "a.txt", kind: "file", size: 3 }],
+    read: async () => { reads++; return Uint8Array.of(1); },
+  };
+  const res = Object.assign(new EventEmitter(), {
+    writeHead() {}, end() {},
+    write() {
+      queueMicrotask(() => {
+        this.destroyed = reads === 2;
+        this.emit(this.destroyed ? "close" : "drain");
+      });
+      return false;
+    },
+  });
+  await readRunFile({}, "r", "a.txt", {}, res, new URL("http://x/"), deps({ runWorkspace: async () => workspace }));
+  assert.equal(reads, 2);
+  assert.deepEqual(res.eventNames(), []);
+});
 
 test("readRunFile is 404 for a run with no folder", async () => {
   const store = await freshStore();

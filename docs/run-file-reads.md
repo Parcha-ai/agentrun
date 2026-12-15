@@ -37,6 +37,9 @@ either dependency requires publishing the same redaction inputs at write time.
 
 On Archil, look up the complete object key under the run root. Accept only an exact
 match. A directory, a similarly named object or a missing path cannot supply bytes.
+The disk lists by prefix, so a miss can still page through longer names with that
+prefix. The workspace root check is separate. For ten distinct images in a wide
+folder, expect ten root checks and ten full-key listings when each fits one page.
 Use the size for HEAD and range validation. A raw GET reads the first chunk before
 committing headers. Keep the local permission check and recording filters.
 Explicit list requests retain their own traversal, ordering and truncation rules.
@@ -78,6 +81,9 @@ time, cancellations and control request latency without logging paths or file da
 Build serve and run `node --expose-gc packages/serve/load-test/run-files.mjs`.
 Use an environment with no store URL. The fixture uses SQLite, a loopback HTTP
 client in another process and an in-memory Archil disk. It checks every response.
+Allow two seconds for the background end notice after seeding an ended run.
+That notice can still affect process-wide samples on a slow host. Only the
+journal and render counters are scoped to the requests.
 The 64 KiB images stay the same while the journal grows from five to 9,999 tool
 pairs or the folder grows from 64 to 10,000 files. Compare one and ten readers
 after warmup, using the median of three trials per case.

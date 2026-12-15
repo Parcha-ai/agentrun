@@ -89,6 +89,9 @@ if (process.send) {
       ["wide", 5, 10000, false], ["live", 9999, 64, true],
     ]) {
       await seedRun(store, shape, { agentId, pairs, live });
+      // The change feed polls every 250 ms and builds the ended run's notice in this process.
+      // Leave time for it to finish before sampling process-wide heap and CPU.
+      if (!live) await wait(2_000);
       const root = runKey(agentId, shape);
       const folder = root + "/images";
       disk.dirs.add(root);
