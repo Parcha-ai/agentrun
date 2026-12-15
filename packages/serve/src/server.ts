@@ -117,7 +117,7 @@ import { dockerLimitsOf } from "./workspace/computer-deps.js";
 import { Owner, passwordProblem, SESSION_MS } from "./owner.js";
 import { API_KEYS_LIMIT, ApiKeys } from "./api-keys.js";
 import { acceptedTokens, type ApiToken, bearerCheck, tokenProblem } from "./api-token.js";
-import { asCaller, CALLER, CALLER_HEADER, CALLER_NAME, callerNow, keyCaller, tokenCaller } from "./run-caller.js";
+import { asCaller, CALLER, CALLER_HEADER, CALLER_NAME, keyCaller, tokenCaller } from "./run-caller.js";
 import { answerPage, byConsoleSession, byOwnerSession, ConsoleSessions, consoleEntry, isJson, ownerCookie, ownerCookieName, ownOrigin, sessionsAtEveryPort, sendHostRefused, sendMoved, sendMovedPage, signedIn } from "./page.js";
 import { hostFix, hostName, loopbackNames, movedFix } from "./host-check.js";
 import { movedAddress, publicAddressChanged, readPublicAddress } from "./public-address.js";
@@ -167,8 +167,8 @@ import { servedRunTrace } from "./run-trace.js";
 import { keptRunUsage, purgedRunUsage, servedRunUsage } from "./run-usage.js";
 import { KeptAnswers } from "./kept-answers.js";
 import { createIdempotency, type Kept, replayed } from "./idempotency.js";
-import { servedRunDiff, servedRunLearning } from "./run-learning-served.js";
-import { agentPointers, cutHanded, launchOf, launchValuesOf, WITHHELD_LEARNING, WITHHELD_MESSAGE } from "./handed-values.js";
+import { learningViews } from "./run-learning-served.js";
+import { cutHanded, launchOf, launchValuesOf, WITHHELD_MESSAGE } from "./handed-values.js";
 import { listRollouts, runRollouts } from "./rollouts.js";
 import { runCutValues } from "./run-cut.js";
 import { mediaLaunch, readLaunchBody, type StartCheck } from "./run-launch.js";
@@ -227,8 +227,6 @@ import { recordDataRoot } from "./runner/disk-free.js";
 import { recordRunEnv, runFacingNames, STORE_URL_ENV } from "./runner/runner-check.js";
 import { DRAIN_TIMEOUT } from "./runner/beside.js";
 import { runnerName } from "./runner/runner.js";
-import { agentLoopOverStore } from "./store-reads/loop.js";
-import { printable } from "./learn/index.js";
 import { runLearningEnd } from "./store-reads/learning.js";
 import { RUN_PATHS } from "./learning-cost.js";
 import { keyOf, SEAL_KEY_ENV, TOOL_FIELDS } from "./tool-keys.js";
@@ -2578,14 +2576,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // console, the secrets are cut live, and the sign-ins give the handed-pointer cut. Trigger and background reads (no
   // request) use the server's public address, else its own.
   // The run's key read from this server's environment with the keys a person saved, as its Timeline reads it (keyEnv below).
-  // The learning routes' cut: the server's secrets and agent `agentId`'s own sign-in pointers, live and forgotten; 403 when
-  // one of them can't be read here (agentPointers), never a shorter cut.
-  const learningValues = async (agentId: string, from: ReadSources = readSources): Promise<string[]> => {
-    const pointers = await agentPointers(from.signIns, agentId);
-    if (pointers === "unreadable") throw new ApiError("forbidden", WITHHELD_LEARNING);
-    return [...from.serverSecrets(), ...pointers];
-  };
-  const learningShown = async (agentId: string, from?: ReadSources) => secretsShown(await learningValues(agentId, from));
   // The agent's audit ledger (learn/audit.ts), oldest first.
   const auditsOfAgent = (agentId: string) => readAudits(store.learning, agentId);
   // What a run held for its owner's OK reads as it stands in its agent's learning (statusesOf).
@@ -2614,6 +2604,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const runWorkspaceOf = (runId: string) => serverRunWorkspace(store, runId, { data, sealKey, env: withSecrets(process.env, "own"), ...(options.archilControl?.makeDisk ? { makeDisk: options.archilControl.makeDisk } : {}) });
   const artifactFile = async (runId: string, path: string) => (await runWorkspaceOf(runId))?.stat(path);
   const readSources: ReadSources = { store, serverSecrets, signIns, keyEnv, statuses, recordings, artifactFile };
+  const { learningValues, learningShown, getLearningLoop, readRunLearning, readRunDiff } = learningViews({
+    store, data, sealKey, readSources, needAgent, send,
+  });
   // By the store an answer is built over, what it is built with: a timeline's page is handed its store alone.
   const sourcesBy = new WeakMap<Store, ReadSources>();
   const sourcesOf = (from: Store): ReadSources => sourcesBy.get(from) ?? readSources;
@@ -4128,26 +4121,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     triggers, registry, metaPackaged,
     packageNow: () => options.triggerClock?.now() ?? Date.now(),
   });
-  async function getLearningLoop(res: ServerResponse, id: string) {
-    await needAgent(id);
-    // The loop's own record over the one store (store-reads/loop.ts): compile turns, aggregates only.
-    // Names cut as the other learning reads cut them; a compile's error texts cut by its run's own cut as its run's
-    // learning read cuts them (run-learning-served.ts), and left out when that run's handed values can't be read.
-    const shown = await learningShown(id);
-    const values = await learningValues(id);
-    // "N of compile_after" for the one who reads it: a run of theirs compiles on their own runs (run-caller.ts).
-    const read = await agentLoopOverStore(store, id, callerNow() ?? null);
-    const compiles = await Promise.all(read.compiles.map(async (one) => {
-      const cut = await runCutValues({ serverSecrets, signIns, sealKey }, store, one.run_id).catch(() => "unreadable" as const);
-      const workflow = one.workflow === null ? null : shown.name(one.workflow);
-      if (cut === "unreadable") return { ...one, workflow, attempts: one.attempts.map(({ ok }) => ({ ok, errors: [] })), draft_errors: [], withheld: true };
-      const all = [...values, ...cut.values];
-      const said = (error: string) => shown.text(printable({ rule: "workflow", detail: error }, all).detail);
-      return { ...one, workflow, attempts: one.attempts.map(({ ok, errors }) => ({ ok, errors: errors.map(said) })), draft_errors: one.draft_errors.map(said), withheld: false };
-    }));
-    return send(res, 200, { agent: id, completed_runs: read.completed_runs, compiles });
-  }
-
   const runComputers = runComputerRoutes({
     store, ctx, needRun, bodyOf, send,
     get apiOnly() { return options.apiOnly; },
@@ -4163,7 +4136,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     getEnv: () => env, fallbackPlace, auditsOfAgent,
     needRun,
     readRunLearning,
-    readRunDiff: (runId) => servedRunDiff({ serverSecrets, signIns, sealKey }, store, data, runId),
+    readRunDiff,
   });
   const { runRead, getRun, getRunGraph, getRunUsage, getRunExport, listRollouts: getRollouts, listRunRollouts, getRunTrace } = runReadRoutes({
     readSources, keptAnswers, ctx, learning, learningShown, runReadDepsFor, needRun,
@@ -4218,9 +4191,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     readView: (req, id) => viewOverStore(store, id, runReadDepsFor(linkOrigin(req))),
   });
 
-  function readRunLearning(runId: string) {
-    return servedRunLearning({ serverSecrets, signIns, sealKey, statuses }, store, runId);
-  }
   const connections = () => new CliLearningConnections(store, sdkSecret);
   const observations = () => new Observations(store, Date.now, new ObservationLearning(store, connections(), learning !== "off"));
   const sdkOwner = sdkRoutes({
