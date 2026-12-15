@@ -13,7 +13,7 @@ const { watch } = await import(shared);
 const observers = new Map(Object.entries({
   "template-apply": "templateApply",
   "source-sync/skill-edits": "prepareProjectSkillEdit",
-  "agent-delete": "oneAtATime",
+  "agent-delete": "agentWriteTurns",
   "workspace/index": "reconcileAgentComputer",
   "mcp-catalog": "mcpCatalog",
   place: "defaultPlaceOf",
@@ -64,12 +64,21 @@ async function fixture(t, options = {}) {
       return prepare(...rows);
     };
   };
-  watch.oneAtATime = (real, ...args) => {
-    const turn = real(...args);
-    return (id, work) => turn(id, async () => {
-      trace.push("enter " + id);
-      try { return await work(); } finally { trace.push("leave " + id); }
+  watch.agentWriteTurns = (real, deps) => {
+    // The first read is inside the acquired turn. A queued edit hasn't entered yet.
+    const turns = real({
+      ...deps,
+      needAgent(id) {
+        trace.push("enter " + id);
+        return deps.needAgent(id);
+      },
     });
+    return {
+      ...turns,
+      agentWrite: (id, work) => turns.agentWrite(id, async () => {
+        try { return await work(); } finally { trace.push("leave " + id); }
+      }),
+    };
   };
   watch.reconcileAgentComputer = (real, store, id, lookup) => {
     trace.push("reconcile " + id);
