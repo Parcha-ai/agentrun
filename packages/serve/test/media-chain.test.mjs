@@ -745,7 +745,7 @@ test("an output refused on collection ends the run there as a typed failure, its
   assert.deepEqual(error.detail, ["refused: the host says image/png, but the bytes are not image/png"]);
   assert.equal(downloads, 1, "one collection, one download");
   const jobs = f.history.filter((entry) => entry.type === "job" && entry.job.unsaved);
-  assert.deepEqual(jobs.map((entry) => [entry.job.failures, entry.job.unsaved]), [[1, error.detail]]);
+  assert.deepEqual(jobs.map((entry) => [entry.job.saveFailures, entry.job.unsaved]), [[1, error.detail]]);
   assert.deepEqual(lines, [], "nothing parked");
   assert.doesNotMatch(JSON.stringify([jobs, error.detail]), /https?:|cdn\.example/);
 });
@@ -760,7 +760,7 @@ test("an output whose download failed is collected again on a later claim, and i
   assert.equal(end.state, "parked", "parked on its submit");
   end = await f.claim(once, end.wakeAt);
   assert.equal(end.state, "parked", "parked again: its download failed");
-  assert.deepEqual(f.history.filter((entry) => entry.type === "job" && entry.job.unsaved).map((entry) => [entry.job.failures, entry.job.unsaved]), [[1, ["error: the host answered 503"]]]);
+  assert.deepEqual(f.history.filter((entry) => entry.type === "job" && entry.job.unsaved).map((entry) => [entry.job.saveFailures, entry.job.unsaved]), [[1, ["error: the host answered 503"]]]);
   assert.match(lines[0], /media run example job 2 collected again later \(1 of 3\): unsaved=\["error: the host answered 503"\]/);
   assert.deepEqual(await f.claim(once, end.wakeAt), { state: "ended", output: { run_id: "example", path: "media/once.png", mime, bytes: PNG.length } });
   assert.deepEqual(new Uint8Array(await f.work.read("media/once.png")), PNG);
@@ -776,8 +776,42 @@ test("an output whose download keeps failing ends the run as a typed failure on 
     assert.equal(end.state, "parked", `collection ${n} parks`);
   }
   await assert.rejects(f.claim(once, end.wakeAt), (error) => error.reason?.kind === "output_unsaved");
-  assert.deepEqual(f.history.filter((entry) => entry.type === "job" && entry.job.unsaved).map((entry) => entry.job.failures), [1, 2, 3, 4]);
+  assert.deepEqual(f.history.filter((entry) => entry.type === "job" && entry.job.unsaved).map((entry) => entry.job.saveFailures), [1, 2, 3, 4]);
   assert.equal(f.submits.length, 1);
+});
+
+test("failed result reads and failed saves are counted apart: four reads made again leave all three saves", async () => {
+  // fal's result reads 503 four times (each made again, failures 1 to 4 of at most 5), then answers; its output's download
+  // then fails every time. The saves get their own three tries: the run ends output_unsaved on the fourth save.
+  let reads = 0;
+  const result = () => (++reads <= 4 ? new Response("busy", { status: 503 }) : Response.json({ images: [{ url: "https://cdn.example/files/cat.png", content_type: mime }] }));
+  const guard = { ...web(), fetchImpl: async () => new Response("busy", { status: 503, headers: { "content-type": "text/plain" } }) };
+  const f = fixture("javascript", { result, guard });
+  let end = await f.claim(once);
+  for (let n = 1; n <= 7; n++) {
+    end = await f.claim(once, end.wakeAt);
+    assert.equal(end.state, "parked", `claim ${n} parks`);
+  }
+  await assert.rejects(f.claim(once, end.wakeAt), (error) => error.reason?.kind === "output_unsaved");
+  const jobs = f.history.filter((entry) => entry.type === "job" && entry.job.request_id);
+  assert.deepEqual(jobs.map((entry) => [entry.job.failures ?? 0, entry.job.saveFailures ?? 0]).slice(-8),
+    [[1, 0], [2, 0], [3, 0], [4, 0], [4, 1], [4, 2], [4, 3], [4, 4]]);
+  assert.equal(reads, 8, "four failed reads, then one read for each of the four saves");
+  assert.equal(f.submits.length, 1);
+});
+
+test("a failed result read after a failed save keeps the save's count", async () => {
+  // A save fails, then the next collection's read fails: the read's park carries the save's count on, so the saves left
+  // are two, not three again.
+  let reads = 0;
+  const result = () => (++reads === 2 ? new Response("busy", { status: 503 }) : Response.json({ images: [{ url: "https://cdn.example/files/cat.png", content_type: mime }] }));
+  const guard = { ...web(), fetchImpl: async () => new Response("busy", { status: 503, headers: { "content-type": "text/plain" } }) };
+  const f = fixture("javascript", { result, guard });
+  let end = await f.claim(once);
+  for (let n = 1; n <= 4; n++) end = await f.claim(once, end.wakeAt);
+  await assert.rejects(f.claim(once, end.wakeAt), (error) => error.reason?.kind === "output_unsaved");
+  const jobs = f.history.filter((entry) => entry.type === "job" && entry.job.request_id);
+  assert.deepEqual(jobs.map((entry) => [entry.job.failures ?? 0, entry.job.saveFailures ?? 0]).slice(-5), [[0, 1], [1, 1], [1, 2], [1, 3], [1, 4]]);
 });
 
 test("a PNG fal calls image/jpeg lands under its bytes' type across separate claims, and the program saves it", async () => {
