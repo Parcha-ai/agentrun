@@ -472,24 +472,26 @@ const creatingFor = (state) => ({ method, path }) => {
   return { status: 200, body: { success: true, data: { id: path.split("/").pop(), name: "n", region: REGION, status: "creating" } } };
 };
 
-test("first claims in two regions delete only the newly made losing agent disk, even with identical ids", async (t) => {
+for (const same of [true, false]) test(`first claims in two regions ${same ? "keep both disks with matching ids" : "delete only the losing agent disk with a different id"}`, async (t) => {
   const { store, control } = await setup(t, { disks: [] });
   const region = "aws-us-west-2";
   const winner = archilControlFetch({ region, strict: true });
+  const west = { region, key: () => "fake-west", fetch: winner.fetch };
+  if (!same) await runDiskOf({ store, agentId: "agent-b", control: west });
   let kept;
   const fetch = async (url, init) => {
     const response = await control.fetch(url, init);
     if (init.method === "POST" && new URL(url).pathname === "/api/disks") {
-      kept = await runDiskOf({ store, agentId: "agent-a", runId: "run-west", defaultRegion: REGION,
-        control: { region, key: () => "fake-west", fetch: winner.fetch } });
-      assert.ok(control.disks.has(kept.diskId), "both regions issued the same id");
+      kept = await runDiskOf({ store, agentId: "agent-a", runId: "run-west", defaultRegion: REGION, control: west });
+      assert.equal(control.disks.has(kept.diskId), same);
     }
     return response;
   };
   await assert.rejects(claimOf({ store, control: { ...control, fetch } }, { agentId: "agent-a" }), /another disk/);
   assert.deepEqual(await agentDiskOf(store, "agent-a"), { ...agentA(kept.diskId), region });
   assert.ok(winner.disks.has(kept.diskId));
-  assert.equal(control.disks.size, 0, "the losing disk is removed before the claim returns");
+  assert.equal(control.disks.size, same ? 1 : 0);
+  assert.deepEqual(await store.settings.all({ prefix: "archil.unused-disk." }), []);
 });
 
 test("a first claim accepts the same pending disk from an older runner and records its scope before waiting", async (t) => {

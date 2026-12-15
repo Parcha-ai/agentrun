@@ -2025,7 +2025,8 @@ Each kind may appear once. Unknown kinds or regions and malformed rules stop sta
 
 The first creation records the disk's region and scope. A retry uses that region even if the rule changes.
 Existing disks stay in place. Older records without a region use the default region, with no migration.
-If two accounts race to create the first disk, the losing caller removes the disk it just made. If Archil
+If two accounts race to create the first disk, the losing caller removes its new disk only when the IDs differ.
+If the IDs match but the regions disagree, Serve reports a conflict and leaves both accounts untouched. If Archil
 doesn't confirm removal, the error names a settings row `archil.unused-disk.<region>.<disk-id>` with the
 disk's scope. Check that the disk is still unused in that account before retrying removal.
 Keep the key for each region with disks in use. Uploads always use the default account and files copied into a run

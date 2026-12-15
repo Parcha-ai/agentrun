@@ -287,7 +287,9 @@ export async function storePendingDisk(
     const region = kept?.region === undefined ? defaultRegion : kept.region;
     if (typeof kept?.diskId !== "string" || !ARCHIL_DISK_ID.test(kept.diskId) || !nonEmpty(region) ||
         (kept.scope !== undefined && (kept.scope?.kind !== scope.kind || kept.scope.id !== scope.id))) throw new Error(conflict);
-    const other = kept.diskId !== disk.diskId || region !== disk.region;
+    // Writers can disagree on a legacy row's default region. An equal id may already
+    // be published in this very account, so a region mismatch alone forbids deletion.
+    const other = kept.diskId !== disk.diskId;
     if (other && discardNew) {
       try {
         await discardNew();
@@ -299,7 +301,7 @@ export async function storePendingDisk(
         throw new Error(`The ${scope.kind} already has another disk. Check ${unused} before retrying cleanup: ${(error as Error).message}`, { cause: error });
       }
     }
-    if (other || kept.removing) throw new Error(conflict);
+    if (other || region !== disk.region || kept.removing) throw new Error(conflict);
     if (kept.region !== undefined && kept.scope !== undefined) return;
     // An older runner has already published this disk. Losing the metadata update cannot undo that.
     discardNew = undefined;

@@ -162,8 +162,8 @@ test("losing the reply to the workspace disk write leaves the published disk ava
   assert.equal((await routes.ensureWorkspaceDisk("team-a", [])).workspace_disk.disk_id, diskId);
 });
 
-test("a concurrent legacy workspace row belongs to the default region even if the placed disk has the same id", async (t) => {
-  const { store, control } = await setup(t);
+test("a concurrent legacy workspace writer can finish its published disk when the other writer has a different default region", async (t) => {
+  const { store, control, routes: original } = await setup(t);
   const key = workspaceDiskKey(null);
   let first;
   const fetch = async (url, init) => {
@@ -179,7 +179,9 @@ test("a concurrent legacy workspace row belongs to the default region even if th
     env: { AGENTRUN_ARCHIL_REGION: "gcp-us-central1", AGENTRUN_ARCHIL_PLACEMENT: "workspace=aws-us-east-1", ARCHIL_API_KEY_AWS_US_EAST_1: API } });
   await assert.rejects(routes.ensureWorkspaceDisk(null, []), /another disk/);
   assert.deepEqual(await store.settings.get(key), first);
-  assert.equal(control.disks.size, 0, "the same id in the losing region is a different disk");
+  assert.ok(control.disks.has(first.diskId), "the legacy writer already published this disk in its own default region");
+  assert.deepEqual(await store.settings.all({ prefix: "archil.unused-disk." }), []);
+  assert.equal((await original.ensureWorkspaceDisk(null, [])).workspace_disk.disk_id, first.diskId);
 });
 
 test("a workspace's disk is none until it is asked for, then made once, named for the server and the workspace, and laid out", async (t) => {
