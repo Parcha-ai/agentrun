@@ -3494,7 +3494,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const refused: InputIssue[] = [];
     await Promise.all([...new Set(granted.map((tool) => mcpServerOf(tool)!))].map(async (server) => {
       try {
-        const listing = await pinListingOf(server, stopping.signal, workspace);
+        const listing = await pinListingOf(server, stopping.signal, workspace, granted);
         if (listing) listings.set(server, listing);
       } catch (error) {
         if (!(error instanceof ApiError)) throw error;
@@ -3535,7 +3535,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   async function pinFirst(revision: Revision, agent: string): Promise<Revision> {
     if (((revision as { mcpPin?: unknown }).mcpPin ?? null) !== null) return revision;
     const workspace = (await store.agents.workspace(agent)) ?? null;
-    const pin = await pinFirstOf(revision, { saved: (server) => metaOf(server, workspace) !== undefined, pinListing: (server) => pinListingOf(server, stopping.signal, workspace), pinOnce: (id, made) => store.agents.pinOnce(id, made), leaveOut: retypedBy(revision) });
+    const pin = await pinFirstOf(revision, { saved: (server) => metaOf(server, workspace) !== undefined, pinListing: (server, grants) => pinListingOf(server, stopping.signal, workspace, grants), pinOnce: (id, made) => store.agents.pinOnce(id, made), leaveOut: retypedBy(revision) });
     return pin ? ({ ...revision, mcpPin: pin } as unknown as Revision) : revision;
   }
 
