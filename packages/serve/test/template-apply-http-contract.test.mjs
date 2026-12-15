@@ -172,9 +172,41 @@ test("a dry run ignores a bad key and spends no valid key, then a keyed update r
   assert.equal((await server.store.agents.revisions(body.agent_id)).length, 1);
 });
 
-test("plan and commit give the same warning for an omitted destination after the missing toolkit", async (t) => {
+for (const dry_run of ["true", 1]) {
+  test(`a non-boolean dry_run of ${JSON.stringify(dry_run)} is refused and leaves the key free for a corrected apply`, async (t) => {
+    fixture(t);
+    const server = await serve(t, { runner: false });
+    await upload(server, "notes", "tools: []");
+    const invalid = await post(server, "create", { dry_run });
+    assert.equal(invalid.status, 422);
+    assert.equal(invalid.json.error.code, "input_invalid");
+    assert.deepEqual(invalid.json.error.fields.map(({ field, reason }) => [field, reason]), [["dry_run", "wrong_type"]]);
+    assert.equal((await server.store.agents.list()).length, 0);
+
+    const body = { dry_run: false };
+    const first = await post(server, "create", body);
+    assert.equal(first.status, 201);
+    assert.equal(first.headers["idempotent-replayed"], undefined);
+    assert.deepEqual((await server.store.agents.list()).map((one) => one.id), [first.json.agent_id]);
+    const entries = new Map(JSON.parse(kept(server.data)).entries);
+    assert.deepEqual(entries.get(path + "\ncreate").answer.body, first.json);
+
+    // Only literal true skips the key check. A different body under the spent key
+    // fails before the package can reject dry_run again.
+    const mismatch = await post(server, "create", { dry_run });
+    assert.equal(mismatch.status, 409);
+    assert.equal(mismatch.json.error.code, "idempotency_mismatch");
+    const replay = await post(server, "create", body);
+    assert.equal(replay.status, 201);
+    assert.equal(replay.headers["idempotent-replayed"], "true");
+    assert.equal(replay.text, first.text);
+    assert.deepEqual((await server.store.agents.list()).map((one) => one.id), [first.json.agent_id]);
+  });
+}
+
+async function monitorWithoutChannel(t, options = {}) {
   fixture(t);
-  const { api } = await serve(t, { runner: false, mcpStandIns: true });
+  const { api } = await serve(t, { runner: false, mcpStandIns: true, ...options });
   const slack = await startFakeMcp({ name: "slack" });
   t.after(() => slack.close());
   slack.tools.SLACK_SEND_MESSAGE = {
@@ -192,7 +224,12 @@ test("plan and commit give the same warning for an omitted destination after the
   const plan = await apply({ ...body, dry_run: true });
   const commit = await apply(body);
   assert.deepEqual([plan.status, commit.status], [200, 201]);
-  for (const warnings of [plan.body.plan.warnings, commit.body.warnings]) {
+  return { tool, planned: plan.body.plan.warnings, applied: commit.body.warnings };
+}
+
+test("plan and commit give the same warning for an omitted destination after the missing toolkit", async (t) => {
+  const { tool, planned, applied } = await monitorWithoutChannel(t);
+  for (const warnings of [planned, applied]) {
     assert.deepEqual(warnings.slice(0, 2).map((one) => one.field), ["mcp.gmail", "pins." + tool]);
     assert.deepEqual(warnings[1], {
       field: "pins." + tool, reason: "not_set_up_here",
@@ -200,6 +237,43 @@ test("plan and commit give the same warning for an omitted destination after the
         tool + " set to deny: it can't call it at all. Apply again with channel set to let it.",
     });
   }
+});
+
+test("plan and commit warn about an omitted pin before the capped agent's unpriced model", async (t) => {
+  // The gateway model is absent from the catalog. No run starts or contacts the gateway.
+  withEnv(t, {
+    AGENT_MODEL_BASE_URL: "http://127.0.0.1:9", AGENT_MODEL: "not-a-catalog-model",
+    AGENT_MODEL_API_KEY: "not-a-secret-gateway",
+  }, ["AGENT_MODEL_PRICE", "AGENT_MODEL_FAST", "AGENT_MODEL_STRONG", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"]);
+  const { tool, planned, applied } = await monitorWithoutChannel(t, { faux: undefined });
+  for (const [stage, warnings] of [["plan", planned], ["commit", applied]]) {
+    const fields = warnings.map((one) => one.field);
+    const pin = fields.indexOf("pins." + tool);
+    const model = warnings.findIndex((one) => one.field === "definition.model" && one.message.includes("has no price here"));
+    assert.ok(pin >= 0 && pin < model, `${stage}: expected pin before model warning, got ${fields.join(", ")}`);
+  }
+});
+
+test("a mixed listing waits for the regular shell before asking for a sandbox", async () => {
+  const { templateCatalogRoutes } = await import("../dist/routes/template-catalog.js");
+  const shell = { name: "reader", computer: ["shell"], mcp: [], skills: {} };
+  const film = { ...shell, name: "film", needs: ["ffmpeg"] };
+  const calls = [];
+  const catalog = templateCatalogRoutes({
+    registry: { list: () => [film, shell] },
+    async shellHere(...args) {
+      calls.push(args);
+      await Promise.resolve();
+      calls.push("answered");
+      return { none: "no shell" };
+    },
+    tiersHere: async () => () => null,
+    send: (_, status, body) => ({ status, body }),
+  });
+  const reply = await catalog.listTemplates();
+  assert.equal(reply.status, 200);
+  assert.deepEqual(reply.body.templates.map((one) => one.name), ["film", "reader"]);
+  assert.deepEqual(calls, [[], "answered", [{ sandbox: true }], "answered"]);
 });
 
 test("import, detail and a mixed list agree on no box, shell fallback and a sandbox requirement", async (t) => {
