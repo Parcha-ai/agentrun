@@ -1,7 +1,8 @@
 // The caller selects and locks the runs, reads the clock and owns the transaction.
-import { claimFence, type StoreNow } from "./fence.js";
+import { claimFence, storeNow, type StoreNow } from "./fence.js";
 import { HAND_BACKS_KEPT_MS } from "./schema.js";
 import type { SqliteValue, Statement, Tx } from "./sqlite/connection.js";
+import { recordLedger, refuseLeftovers, REOPEN_SET, reopenableWhere, RUN_COLUMNS, runOf, type RunRecord } from "./sqlite/run-patch.js";
 import type { Claim, ReleasedState, RunState } from "./store.js";
 
 type ClaimPicked = {
@@ -24,6 +25,10 @@ type Release = {
   backoffUntil: number | null;
 };
 
+type Reopen = { kind: "reopen"; runId: string; endedAt?: number; epoch?: number };
+
+type FailUnclaimed = { kind: "failUnclaimed"; id: string; summary: string; at: number };
+
 /** What a claim sets: the next epoch, the runner and its lease (from `n`, the deadlines' clock, plus a lease in ms), running,
  *  no backoff. Binds the runner, `n`'s parameters, then the lease. */
 const claimSet = (n: StoreNow): string => `epoch = epoch + 1, runner = ?, claimed_until = ${n.sql} + ?, state = 'running', backoff_until = NULL`;
@@ -33,11 +38,35 @@ export function fenced(claim: Claim, sql: string, params: readonly SqliteValue[]
   return { sql, params, expect: { kind: "fenced", runId: claim.runId, epoch: claim.epoch } };
 }
 
-/** Move ownership in the transaction that also records the attempt or its cut.
+/** Change a run in the transaction that also writes its attempt, command or ledger.
  *  A batch returns the rows in database order. The caller restores pick order. */
 export function transitionRunIn(tx: Tx, change: ClaimPicked): Promise<ClaimedRow[]>;
 export function transitionRunIn(tx: Tx, change: Release): Promise<void>;
-export async function transitionRunIn(tx: Tx, change: ClaimPicked | Release): Promise<ClaimedRow[] | void> {
+export function transitionRunIn(tx: Tx, change: Reopen): Promise<number>;
+export function transitionRunIn(tx: Tx, change: FailUnclaimed): Promise<boolean>;
+export async function transitionRunIn(tx: Tx, change: ClaimPicked | Release | Reopen | FailUnclaimed): Promise<ClaimedRow[] | void | number | boolean> {
+  if (change.kind === "reopen") {
+    const { runId, endedAt, epoch } = change;
+    // Back to running, released: the epoch, the journal, cost_usd and metrics stay (its next turn is booked on what it
+    // spent); the end's own fields go. Only an agentic run that ended completed, not imported, not a learning run.
+    const at = endedAt === undefined ? { sql: "", params: [] } : { sql: " AND ended_at = ?", params: [endedAt] };
+    const turn = epoch === undefined ? "" : " AND epoch = ? AND state = 'ended'";
+    return tx.runCounted(`UPDATE runs SET ${REOPEN_SET} WHERE id = ? AND ${reopenableWhere(tx.dialect)}${at.sql}${turn}`, runId, ...at.params, ...(epoch === undefined ? [] : [epoch]));
+  }
+  if (change.kind === "failUnclaimed") {
+    const { id, summary, at } = change;
+    const n = storeNow(tx.dialect, () => at);
+    const row = await tx.get<RunRecord>(
+      `UPDATE runs SET state = 'failed', summary = ?, ended_at = ?, left_running_at = ${n.sql}, epoch = epoch + 1 WHERE id = ? AND state = 'queued' AND epoch = 0 AND runner IS NULL RETURNING ${RUN_COLUMNS}`,
+      summary, at, ...n.params, id,
+    );
+    if (!row) return false;
+    // Its ledger row, as an end writes one (applyRunPatch).
+    await recordLedger(tx, runOf(row), at);
+    // As an end does: its untaken commands refused, its launch's secrets erased, in this same commit.
+    await refuseLeftovers(tx, id, "failed", at, tx.dialect);
+    return true;
+  }
   if (change.kind === "claim") {
     const { picked, runner, stamp, leaseMs } = change;
     const rows = await tx.all<ClaimedRow>(
