@@ -6114,11 +6114,18 @@ harness this server does not run yet saves with a warning on `definition.harness
 `409 agent_not_runnable` with `details.harness`; it never runs on pi instead. This server runs pi always, and
 `claude-agent`, `codex` and `opencode` when each adapter's package, pins and provider endpoint check out; the harness's
 `reason` says what is missing. With a ChatGPT plan signed in, pi and codex need no key
-([on a ChatGPT plan](#on-a-chatgpt-plan)); claude-agent and opencode still do. `claude-agent` and `codex` install themselves on first use: AgentRun never ships the
-Claude Agent SDK or the Codex CLI, and the first run on each (or the first agent saved on it) installs the version AgentRun
+([on a ChatGPT plan](#on-a-chatgpt-plan)); claude-agent and opencode still do.
+
+An image built with `AGENTRUN_BAKE_HARNESSES` can supply `claude-agent` and `codex` directly. A verified install at
+the pin needs no link in the data and no fetch. Each claim checks it again. A refused install blocks that harness
+even if a copy exists in the data. On upgrade, stop older writers and check for `harness_links_clean` for each
+harness. If a volume mount already changed image permissions, start a fresh container after cleanup.
+See [install checks, pending cleanup and rollback](src/harness-install-SPEC.md).
+
+Without the image's install, the first run on each harness (or the first agent saved on it) installs the version AgentRun
 pins (`@anthropic-ai/claude-agent-sdk@0.3.286`, `@openai/codex@0.174.0`) from npm into `<data>/harnesses/claude-agent`
-or `<data>/harnesses/codex`, with the npm that runs the server, once. Each install is pinned by the lock the server
-ships, `harnesses/claude-agent/` or `harnesses/codex/` (a package.json that names the package at the pin, and npm's lock
+or `<data>/harnesses/codex`, with the npm that runs the server, once. An API-only server never fetches a harness.
+Each install is pinned by the lock the server ships, `harnesses/claude-agent/` or `harnesses/codex/` (a package.json that names the package at the pin, and npm's lock
 for it: every package of the tree, the platform packages that hold the Claude CLI or the Codex binary and the peers'
 dependencies included, by sha512), which `npm ci --ignore-scripts --include=optional` holds every tarball to, from
 whichever registry the person's npm config names; a config that omits optional packages still gets this platform's CLI.

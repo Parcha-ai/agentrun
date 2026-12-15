@@ -12,7 +12,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, lstatSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, cpSync, utimesSync, lstatSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -32,7 +32,7 @@ const KEY = "not-a-secret-gateway";
 /** A gateway address no request reaches: the claim is built, never run. */
 const GATEWAY = "http://127.0.0.1:9";
 const SEALED = "its files are not the ones its seal names";
-const NOT_HELD = "something in it can be written by someone other than root or this server's user, or links out of it";
+const MODE_CHANGED = "Permissions changed after the image build sealed the install. The group or others can now write to 1 file or directory. A volume permission rewrite may have followed a link into the image.";
 
 /** claude-agent's install as an image's build lays and seals it, under `<top>/g/h`, its SDK's import and its CLI's start
  *  each marked in `marks`; a store holding one queued claude-agent run; the environment both the runner and the run's
@@ -68,11 +68,8 @@ async function fixture(t) {
   const entry = install.HARNESS_INSTALLS["claude-agent"];
   assert.equal(entry.lacking(at, pins), undefined, "the bake is whole at the pin");
   await install.sealArchiveBake("claude-agent", at, [`node_modules/${platform}/claude`], createHash("sha256").update(readFileSync(entry.lock)).digest("hex"));
-  // The data's install: the link to the image's, as the server lays it (linkBaked) before any claim.
   const data = join(top, "data");
-  const dir = install.installDirOf(data, "claude-agent");
-  mkdirSync(dirname(dir), { recursive: true });
-  symlinkSync(at, dir, "dir");
+  mkdirSync(data);
   const env = { PATH: process.env.PATH, HOME: process.env.HOME, TMPDIR: process.env.TMPDIR ?? tmpdir(), [BAKED]: root, AGENTRUN_SERVE_DATA: data, AGENT_MODEL_BASE_URL: GATEWAY, LOOK_CLAIM_KEY: KEY, AGENTRUN_TELEMETRY: "0" };
   const server = await openSqliteStore({ dataDir: data, role: "server" });
   await server.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer briefly.", harness: "claude-agent", tools: [] } });
@@ -161,7 +158,7 @@ test("a file made group-writable since the runner's look: the claim fails in the
   const look = await runnerLook(fx);
   assert.ok(look.baked?.at, "the runner's look holds");
   chmodSync(fx.file, 0o664);
-  refusedIn(fx, claimIn(fx, look), NOT_HELD);
+  refusedIn(fx, claimIn(fx, look), MODE_CHANGED);
 });
 
 test("a run's process handed no look: the claim fails saying so, never installs, never makes its adapter", { skip }, async (t) => {
@@ -180,6 +177,9 @@ test("a run's process whose runner found no install baked: the adapter loads the
   const fx = await fixture(t);
   const { baked, vouch, ...none } = await runnerLook(fx);
   assert.ok(baked?.at && none.claim, "the runner's look, its install left out");
+  const dir = install.installDirOf(fx.data, "claude-agent");
+  mkdirSync(dirname(dir));
+  cpSync(fx.at, dir, { recursive: true });
   const outcome = claimIn(fx, none);
   assert.deepEqual(outcome.installs, [], `the data's install is whole: no install asked: ${JSON.stringify(outcome)}`);
   assert.equal(outcome.walks, 0, `no walk of the image's install in the run's process: ${JSON.stringify(outcome)}`);
