@@ -48,7 +48,7 @@ async function fetchPage(env, args = {}, signal) {
 
 async function browserPage(env, page = {}, signal) {
   const delivery = await webOf(env).guardRead({ url, form: "text", text: body, ...page }, signal);
-  return { message: delivery.withheld ?? delivery.show(body), page: delivery.withheld ? delivery : { limit: delivery.limit } };
+  return { message: delivery.withheld ?? delivery.show(page.text ?? body), page: delivery.withheld ? delivery : { limit: delivery.limit } };
 }
 
 function recording(t) {
@@ -248,6 +248,33 @@ test("a gated browser read starts all four result windows before any host answer
   assert.ok((await read).message.includes(parts.join("")));
   assert.equal(logs().length, 1);
   assert.equal(logRecordOf(logs()[0], "info").attributes["agentrun.action"], "deliver");
+});
+
+test("a gated read can return a refusal while another window is still pending", async () => {
+  const waiting = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const env = await claimed("gate", async q => {
+    started.resolve();
+    return q.result_text === "B" ? refuse : waiting.promise;
+  });
+  const read = browserPage(env, { text: "A".repeat(16000) + "B" });
+  try {
+    await Promise.race([started.promise, read]);
+    const reply = await Promise.race([read, tick()]);
+    assert.equal(reply?.message, refusal);
+  } finally {
+    waiting.resolve(allow);
+    await read;
+  }
+});
+
+test("a shadow fetch shares an identical result check even without a page judge", async () => {
+  let calls = 0;
+  const env = await claimed("shadow", async () => { calls++; return allow; });
+  delete env.TYPESAFE_API_KEY;
+  const first = await fetchPage(env);
+  assert.deepEqual(await fetchPage(env), first);
+  assert.equal(calls, 1);
 });
 
 test("a refusal in another window decides the read even when one check fails", async t => {
