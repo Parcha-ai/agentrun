@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { format } from "node:util";
 import { ApiError } from "../dist/errors.js";
+import { asCaller, callerNow, tokenCaller } from "../dist/run-caller.js";
 import { openStore } from "../dist/store/index.js";
 import { toolSettingsOverStore } from "../dist/tool-settings-store.js";
 import { agent, call, flowAgent, scratch, serve, withEnv } from "./support.mjs";
@@ -57,12 +58,20 @@ function fixture(t, day, harnessTable) {
     return server;
   }
 
+  let trace;
+  function observe(overrides) {
+    trace = observeReads(t, store, overrides);
+    return trace.events;
+  }
+
   async function post(server, path, body, key, replay = false) {
+    trace?.begin(tokenCaller(server.tokenIds[0], body.run_id));
     const reply = await call(server.port, {
       method: "POST", path: "/v2" + path, body,
       headers: {
         host: "127.0.0.1:7340", authorization: "Bearer " + server.token,
         "content-type": "application/json", "x-request-id": "create-answer",
+        ...(trace && { "agentrun-caller": body.run_id }),
         ...(key ? { "idempotency-key": key } : {}),
       },
     }).catch((error) => {
@@ -78,7 +87,7 @@ function fixture(t, day, harnessTable) {
     return reply;
   }
 
-  return { start, post, get store() { return store; } };
+  return { start, post, observe, get store() { return store; } };
 }
 
 async function attach(server) {
@@ -155,36 +164,53 @@ for (const [path, day, hash] of [
   });
 }
 
-// Observe the server's own store. The test client's store is a different handle.
-function observe(t, store, overrides = {}) {
+// The lister reads the same store before and after the response. Record and
+// override only this POST's reads, including across awaits in the handler.
+function observeReads(t, store, overrides = {}) {
   const events = [];
+  let caller;
+  const ours = () => caller !== undefined && callerNow() === caller;
   const settings = Object.getPrototypeOf(toolSettingsOverStore(store));
   const get = settings.get;
   t.mock.method(settings, "get", function () {
     const result = get.call(this);
-    events.push(result.read?.permission === "deny" ? "deny" : "settings");
+    if (ours()) events.push(result.read?.permission === "deny" ? "deny" : "settings");
     return result;
   });
   for (const [receiver, method] of [[store.runs, "get"], [store.agents, "revision"], [store.runs, "launch"]]) {
-    const original = overrides[method] ?? receiver[method];
+    const original = receiver[method];
     t.mock.method(receiver, method, function (...args) {
+      if (!ours()) return original.apply(this, args);
       events.push(method);
-      return original.apply(this, args);
+      return (overrides[method] ?? original).apply(this, args);
     });
   }
-  return events;
+  return {
+    events,
+    begin(tag) {
+      caller = tag;
+      events.length = 0;
+    },
+  };
+}
+
+// The run view has earlier reads of its own. The warning looks up the run
+// immediately before its revision, then the input reads its own launch.
+function warningReads(trace) {
+  const revision = trace.indexOf("revision");
+  assert.ok(revision > 0);
+  return trace.slice(revision - 1);
 }
 
 test("the warning reads the revision and launch before settings, then the input reads its own launch", async (t) => {
   const f = fixture(t, 5);
   const server = await f.start();
   const file_ids = await attach(server);
-  const trace = observe(t, f.store);
+  const trace = f.observe();
   for (const [n, files] of [[5, file_ids], [6, []], [7, undefined]]) {
-    trace.length = 0;
     const out = await f.post(server, named, { run_id: id(n), file_ids: files, input });
     if (files?.length) {
-      assert.deepEqual(trace.slice(-5), ["get", "revision", "launch", "settings", "launch"]);
+      assert.deepEqual(warningReads(trace), ["get", "revision", "launch", "settings", "launch"]);
     } else {
       assert.ok(!trace.includes("revision"));
       assert.equal(trace.at(-1), "launch");
@@ -198,11 +224,16 @@ test("the settings read still happens when the warning cannot find the revision"
   const f = fixture(t, 8);
   const server = await f.start();
   const file_ids = await attach(server);
-  // Simulate a missing revision just on the server handle. The run view
-  // still reads its own snapshot and the caller's input still has a launch.
-  const trace = observe(t, f.store, { revision: async () => undefined });
+  // Exercise the lister's two reads without a caller, both during the
+  // missing revision lookup and after the response, on the same handle.
+  async function backgroundReads() {
+    await f.store.runs.get(id(10));
+    await f.store.runs.launch(id(10));
+  }
+  const trace = f.observe({ revision: () => asCaller(() => undefined, backgroundReads) });
   const out = await f.post(server, named, { run_id: id(10), input, file_ids });
-  assert.deepEqual(trace.slice(-4), ["get", "revision", "settings", "launch"]);
+  await backgroundReads();
+  assert.deepEqual(warningReads(trace), ["get", "revision", "settings", "launch"]);
   assert.equal(out.json.warnings, undefined);
   assert.deepEqual(out.json.input, input);
 });
@@ -212,7 +243,7 @@ test("a settings change while the revision read is pending affects this warning"
   const server = await f.start();
   const file_ids = await attach(server);
   const original = f.store.agents.revision;
-  const trace = observe(t, f.store, {
+  const trace = f.observe({
     async revision(key) {
       const row = await original.call(this, key);
       // Hold the result until the replacement snapshot has been published.
@@ -223,7 +254,7 @@ test("a settings change while the revision read is pending affects this warning"
     },
   });
   const out = await f.post(server, named, { run_id: id(11), input, file_ids });
-  assert.deepEqual(trace.slice(-4), ["published", "launch", "deny", "launch"]);
+  assert.deepEqual(warningReads(trace), ["get", "revision", "published", "launch", "deny", "launch"]);
   assert.deepEqual(out.json.warnings, warning);
   assert.deepEqual(out.json.input, input);
 });
@@ -233,7 +264,7 @@ test("an unreadable input launch withholds the input even if the warning read su
   const server = await f.start();
   const file_ids = await attach(server);
   const original = f.store.runs.launch;
-  const trace = observe(t, f.store, {
+  const trace = f.observe({
     launch(key) {
       // The second projection starts just after the settings read.
       if (trace.at(-2) === "settings") return Promise.reject(new Error("missing input launch"));
@@ -241,7 +272,7 @@ test("an unreadable input launch withholds the input even if the warning read su
     },
   });
   const out = await f.post(server, named, { run_id: id(12), input, file_ids });
-  assert.deepEqual(trace.slice(-5), ["get", "revision", "launch", "settings", "launch"]);
+  assert.deepEqual(warningReads(trace), ["get", "revision", "launch", "settings", "launch"]);
   assert.equal(out.json.warnings, undefined);
   assert.equal(out.json.input, null);
 });
