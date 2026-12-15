@@ -74,6 +74,7 @@ import { ApiError, type InputIssue, invalid, sentence, unsupported } from "./err
 import { scriptRoute } from "./remote-script.js";
 import { opensFiles, unreadFilesWarning } from "./run-manifest.js";
 import { deref, explain } from "./explain.js";
+import { requestIssues } from "./request-issues.js";
 import { HOME_HOST_OWNED } from "./files.js";
 import { DATA_ENV, TOKEN_FILE, writeDurable } from "./server-fs.js";
 import type { OwnedReadAt } from "./home-path.js";
@@ -284,7 +285,7 @@ import { Marketplace, marketplaceUrlOf } from "./marketplace.js";
 import { GITHUB_HOSTS, IMPORT_LIMITS } from "./template-source.js";
 import { inputIssuesOf, runRevisionSelector, workflowInputIssues } from "./routes/run-input.js";
 import { runCreateRoutes } from "./routes/run-create.js";
-import { checkDefinitionBody, DEFAULT_INPUT_SCHEMA, type DefinitionBody, definitionBodyIssues, ID, IDEMPOTENCY_TTL_S, inputIssues, inputSchemaOf, isObject, type Json, runIdIssues, stable, unknownFields } from "./validate.js";
+import { checkDefinitionBody, DEFAULT_INPUT_SCHEMA, type DefinitionBody, ID, IDEMPOTENCY_TTL_S, inputIssues, inputSchemaOf, isObject, type Json, runIdIssues, stable, unknownFields } from "./validate.js";
 import { BROWSER_VENDOR_IDS, browserKeyRow, webKeyRow, DEFAULT_BROWSER_VENDOR, isUnavailable, keptVendor, loadToolSettings, type Plane, recheckPlane, type ToolSettingsMap, whyUnavailable } from "./tool-plane.js";
 import { wakeAnsweredBySetting } from "./settings-wake.js";
 import { toolSettingsOverStore } from "./tool-settings-store.js";
@@ -1996,6 +1997,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         }).catch(() => undefined);
   const adapters = options.triggerAdapters ?? TRIGGER_ADAPTERS;
   const openapi = openapiDocument((operationId) => ROUTES.find((r) => r.name === operationId)?.capability, adapters);
+  const { bodies, told, examplesOf, rethrow } = requestIssues(openapi, harnesses);
   // Each operation's template (`/runs/{run_id}`), a request span's route: never the path, which holds ids.
   const routeTemplates = templatesOf(openapi.paths as Record<string, unknown>);
   const fixedOperations = fixedOperationsOf(openapi.paths as Record<string, unknown>);
@@ -2470,9 +2472,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     pinnedOf,
     inputIssuesOf,
     explainRun,
-    // told and fallbackPlace are const arrows declared later in startHolding; wrap them so startDeps captures the binding
-    // (called at request time, after they are assigned) rather than reading them before their declaration.
-    told: (error) => told(error),
+    // fallbackPlace is declared later in startHolding. Its wrapper reads it only at request time.
+    told,
     runnable,
     // A capped run of a harness that sends each request with room for a least output its model budget cannot pay for
     // once (cap-short.ts shareShortOf: agy's), or a Claude Code pane's that cannot pay for its first prompt: refused at its
@@ -3936,7 +3937,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
 
   const applyTemplate = templateApply({
     prepareApply, twinsOf, updateDefinition, becameAgentic, createAgentOf, reviseAgentOf, triggers,
-    told: (error) => told(error), log, givenSecret, withSecretOf,
+    told, log, givenSecret, withSecretOf,
     onGitHubApp: (server, workspace) => metaOf(server, workspace)?.auth === "github_app",
     installationPermissions: () => githubConnect.installationPermissions(stopping.signal),
   });
@@ -4415,51 +4416,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       return await routeOf(req, res, url, path);
     } catch (error) {
       const name = ROUTES.find((r) => r.pattern.test(path) && r.method === req.method)?.name;
-      if (!(error instanceof ApiError) || error.code !== "input_invalid" || !error.extra.fields?.length || !name || explained.has(error)) throw error;
-      const body = bodies.get(req);
-      const fields = explain(error.extra.fields, openapi, bodySchemaOf(name), { examples: examplesOf(name), body, check: body && BODY_CHECKS[name]?.(body) });
-      throw new ApiError(error.code, error.message === error.extra.fields[0]!.message ? fields[0]!.message : error.message, { ...error.extra, fields }, error.headers);
+      rethrow(req, name, error);
     }
-  }
-
-  /** The 422s already told where they were thrown, with the checks only that place has (a run's, its agent's input). */
-  const explained = new WeakSet<ApiError>();
-  const told = (error: ApiError) => (explained.add(error), error);
-  /** Each request's body as bodyOf read it, for the 422's suggestions to be checked against. */
-  const bodies = new WeakMap<IncomingMessage, Json>();
-  /** The check of a whole body a route makes before anything else, by operation, for the body sent: what a suggested
-   *  value must pass. PUT .../definition's contract body (the definition itself) has none here. */
-  const definitionCheck = (creating: boolean) => (body: unknown) => definitionBodyIssues(isObject(body) ? body : {}, { creating, harnesses });
-  const BODY_CHECKS: Record<string, (sent: Json) => ((body: unknown) => readonly InputIssue[]) | undefined> = {
-    createAgent: () => definitionCheck(true),
-    updateDefinition: (sent) => ("definition" in sent ? definitionCheck(false) : undefined),
-    // POST /runs' agent, given inline, is POST /agents' body inside its own: checked as that one is.
-    createInlineRun: () => (body: unknown) => {
-      const { definition, skills, note } = isObject(body) ? body : {};
-      return definitionBodyIssues({ definition, ...(skills !== undefined ? { skills } : {}), ...(note !== undefined ? { note } : {}) }, { harnesses });
-    },
-  };
-
-  /** An operation's documented request bodies (its JSON media type's examples), each its value. */
-  function examplesOf(operationId: string): unknown[] {
-    for (const item of Object.values(openapi.paths as Record<string, Record<string, Json>>)) {
-      for (const op of Object.values(item)) {
-        if (op.operationId !== operationId) continue;
-        const media = (((op.requestBody as Json | undefined)?.content as Json | undefined)?.["application/json"] as Json | undefined) ?? {};
-        return Object.values((media.examples as Record<string, Json> | undefined) ?? {}).map((example) => example.value);
-      }
-    }
-    return [];
-  }
-
-  /** An operation's JSON request body schema in the served document, if it has one. */
-  function bodySchemaOf(operationId: string): Json | undefined {
-    for (const item of Object.values(openapi.paths as Record<string, Record<string, Json>>)) {
-      for (const op of Object.values(item)) {
-        if (op.operationId === operationId) return deref(openapi, (((op.requestBody as Json | undefined)?.content as Json | undefined)?.["application/json"] as Json | undefined)?.schema);
-      }
-    }
-    return undefined;
   }
 
   /** Whose a read is, for load shedding (load-shed.ts), from the credential the token check took: the console's session,

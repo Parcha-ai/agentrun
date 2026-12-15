@@ -189,3 +189,27 @@ test("errors without field suggestions keep their original responses", async (t)
   refusal(await send("POST", "/agents", {}, { "content-type": "text/plain" }), 415, "unsupported_media_type", "the body must be application/json");
   refusal(await send("GET", "/agents/none"), 404, "not_found", "no agent none");
 });
+
+test("a bodyless first match and an unknown operation both leave the issue without an example", async () => {
+  const { requestIssues } = await import("../dist/request-issues.js");
+  const operationId = "lookup";
+  const media = {
+    schema: { type: "object", properties: { name: { type: "string" } } },
+    examples: { one: { value: { name: "Later" } } },
+  };
+  const paths = {
+    "/first": { get: { operationId } },
+    "/later": { post: { operationId, requestBody: { content: { "application/json": media } } } },
+  };
+  const { examplesOf, rethrow } = requestIssues({ paths }, []);
+  const issue = { field: "name", reason: "missing", message: "Supply a name." };
+  for (const name of [operationId, "missing"]) {
+    assert.deepEqual(examplesOf(name), []);
+    const failure = new ApiError("input_invalid", issue.message, { fields: [issue] });
+    assert.throws(() => rethrow({}, name, failure), (error) => {
+      assert.notEqual(error, failure);
+      assert.deepEqual(error.extra.fields, [issue]);
+      return true;
+    });
+  }
+});
