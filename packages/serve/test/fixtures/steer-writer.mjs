@@ -6,7 +6,8 @@ const store = await openPostgresStore({ url: process.env.AGENTRUN_TEST_PG_URL, s
 process.on("message", async (receipt) => {
   const body = receipt.answer.body;
   try {
-    await store.command("same", { kind: "steer", body }, { receipt });
+    if (body.mode === "follow_up") await store.runs.reopen("same", { kind: "steer", body }, { epoch: 4, endedAt: 12345, receipt });
+    else await store.command("same", { kind: "steer", body }, { receipt });
     process.send(body.message_id);
   } catch (error) {
     if (!(error instanceof AlreadyCommitted)) throw error;

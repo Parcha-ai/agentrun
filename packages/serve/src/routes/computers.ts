@@ -1,4 +1,5 @@
 import { readFile } from "node:fs/promises";
+import { abortOnClose, send } from "../http-reply.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { ATTACH_PATH } from "@parcha/agentrun-computer";
 import type { AttachRoutes } from "../computer-attach.js";
@@ -12,7 +13,6 @@ interface ComputerRouteDeps {
   bodyOf(req: IncomingMessage): Promise<Json>;
   clientOf(req: IncomingMessage): string;
   authFailed(route: string, reason: string): void;
-  send(res: ServerResponse, status: number, body: unknown, headers: Record<string, string>): void;
   computersOf(): ComputerRoutes;
   boxesAgain(): Promise<void>;
   linkOrigin(req: IncomingMessage): string;
@@ -20,7 +20,7 @@ interface ComputerRouteDeps {
 }
 
 export function computerHttpRoutes({
-  attach, bodyOf, clientOf, authFailed, send, computersOf, boxesAgain, linkOrigin, running,
+  attach, bodyOf, clientOf, authFailed, computersOf, boxesAgain, linkOrigin, running,
 }: ComputerRouteDeps) {
   return {
     async pairComputer(req: IncomingMessage, res: ServerResponse) {
@@ -61,8 +61,7 @@ export function computerHttpRoutes({
       // Settings → Computers (computers.ts): the rules are the handler's; this sends its answer.
       const provider = name === "listComputers" ? undefined : id;
       const body = name === "saveComputerKeys" ? await bodyOf(req) : undefined;
-      const controller = new AbortController();
-      req.once("close", () => controller.abort());
+      const controller = abortOnClose(req);
       // A key save or removal reads the vendors' boxes again before it answers (boxesAgain), even one that failed part way.
       const answer = await settingsComputerRoute(computersOf(), name, { ...(provider !== undefined ? { provider } : {}), ...(body !== undefined ? { body } : {}), signal: controller.signal, scoped: workspaceNow() !== undefined }).finally(() => (name === "saveComputerKeys" ? boxesAgain() : undefined));
       return send(res, 200, answer, { "cache-control": "no-store" });

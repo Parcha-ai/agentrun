@@ -238,10 +238,11 @@ test("fal listing closes with the request and quotes with the response, with liv
   await read(quote, 403, "6b9156348f3fe9222f882bad755967dbd8a219e5403fc1e27978a60e5d7d540d", { body: "bad", headers: { "AgentRun-Caller": "user:1" } });
   await read(quote, 400, "ab6c2d31e9e44451c7d7bf2f84602ac48225e3d967f757ed9b1c00aeaa3550d2", { body: "bad" });
   assert.deepEqual(calls, []);
-  await read(listing, 200, "abb67745dca84dcf149574ee74d2aa17bff2cfb958e0b92c8858caa60fa1f235");
+  await read(listing, 200, "22b2b7ee7ebd65a19e429d0ec6a70115bec2be212700a6f912b85c7bf62bc316");
   process.env.AGENT_FAL_PRICES = price(0.005);
-  const list = await read(listing, 200, "8a6d8712d11c807ed3ecfa4f5656a7ea5282f0b47ca2534feb62743d118083dc");
+  const list = await read(listing, 200, "4905b018120ad11536b6072f4ec51cfe8bb12f699737c2f506cb96e45edaacde");
   assert.equal(list.models[0].price_usd, 0.005);
+  assert.match(list.pricing, /a job without a quote runs at the charge the gateway states/);
   const flux = {
     endpoint: model, input: { prompt: privateText, image_size: "square_hd", num_images: 2 },
     price: { unit: "megapixels", unit_price: 0.003 },
