@@ -271,12 +271,12 @@ export const runDiskKey = (runId: string): string => `${ARCHIL_SETTINGS_KEY}.run
 
 /** Publish a new disk before waiting for availability. Concurrent creators normally get the same
  *  disk by name. An older writer can win with just the id and pending flag. Fill in its metadata
- *  only while it still names the same disk and has not started removing it. Discard a new disk
+ *  only while it still names the same disk and has not started removing it. Discard a disk
  *  only on a confirmed loss to a different disk. A failed write may have committed. */
 export async function storePendingDisk(
   store: { settings: Pick<Settings, "get" | "putIfAbsent" | "replaceIf"> },
   disk: ArchilDiskRecord<"agent"> | ArchilDiskRecord<"workspace">, defaultRegion = disk.region,
-  discardNew?: () => Promise<void>,
+  discard?: () => Promise<void>,
 ): Promise<void> {
   const { scope } = disk;
   const key = scope.kind === "agent" ? agentDiskKey(scope.id) : workspaceDiskKey(scope.id);
@@ -290,21 +290,26 @@ export async function storePendingDisk(
     // Writers can disagree on a legacy row's default region. An equal id may already
     // be published in this very account, so a region mismatch alone forbids deletion.
     const other = kept.diskId !== disk.diskId;
-    if (other && discardNew) {
+    if (other && discard) {
       try {
-        await discardNew();
+        await discard();
       } catch (error) {
         // A retry of the original request will only see the winner. Leave the losing account and
         // id for the operator to check before retrying a delete whose outcome may be unknown.
         const unused = `${ARCHIL_SETTINGS_KEY}.unused-disk.${disk.region}.${disk.diskId}`;
-        await store.settings.putIfAbsent(unused, disk);
-        throw new Error(`The ${scope.kind} already has another disk. Check ${unused} before retrying cleanup: ${(error as Error).message}`, { cause: error });
+        const failed = `The ${scope.kind} already has another disk. Cleanup of ${unused} failed: ${(error as Error).message}`;
+        try {
+          await store.settings.putIfAbsent(unused, disk);
+        } catch (writeError) {
+          throw new Error(`${failed}. Could not record it for cleanup: ${(writeError as Error).message}`, { cause: error });
+        }
+        throw new Error(failed, { cause: error });
       }
     }
     if (other || region !== disk.region || kept.removing) throw new Error(conflict);
     if (kept.region !== undefined && kept.scope !== undefined) return;
     // An older runner has already published this disk. Losing the metadata update cannot undo that.
-    discardNew = undefined;
+    discard = undefined;
     if (await store.settings.replaceIf(key, kept, { ...kept, region: disk.region, scope })) return;
     row = await store.settings.get(key);
   }

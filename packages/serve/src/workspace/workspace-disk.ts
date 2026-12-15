@@ -144,7 +144,7 @@ export async function ensureWorkspaceDisk(options: EnsureWorkspaceDiskOptions): 
       made = ensured.made;
       // Stored before the wait, as pending, so a disk that never becomes available is still the workspace's.
       await storePendingDisk(store, { diskId, region: control.region, scope: { kind: "workspace", id: workspace } },
-        options.defaultRegion, ensured.discardNew);
+        options.defaultRegion, ensured.discard);
     }
     const disk = await availableDisk(control, diskId, { ...(options.availableMs !== undefined ? { timeoutMs: options.availableMs } : {}), ...context });
     if (disk.region !== "" && disk.region !== control.region) throw new WorkspaceDiskRefused(`The workspace's Archil disk ${diskId} is in region ${disk.region}, and this server's Archil key is for region ${control.region}.`);

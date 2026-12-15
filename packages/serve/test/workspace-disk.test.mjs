@@ -108,24 +108,35 @@ test("a concurrent first ensure in another region cannot replace the first works
   assert.equal(control.disks.size, 0, "the losing account gets its disk slot back");
 });
 
-test("a workspace ensure that loses placement leaves a disk it found by name alone", async (t) => {
-  const { store, control } = await setup(t);
-  const id = "dsk-1234567890abcdef";
-  const name = workspaceDiskNameOf(await serverIdOf(store), "team-a");
-  control.disks.set(id, { id, name, region: REGION, status: "available" });
-  const winner = { diskId: "dsk-abcdef1234567890", region: "aws-us-west-2", scope: { kind: "workspace", id: "team-a" } };
-  const fetch = async (url, init) => {
-    const response = await control.fetch(url, init);
-    if (init.method === "POST") await store.settings.put(workspaceDiskKey("team-a"), winner);
-    return response;
-  };
-  await assert.rejects(ensureWorkspaceDisk({ store, workspace: "team-a", agents: [], defaultRegion: REGION,
-    control: { region: REGION, key: () => API, fetch }, disk: () => new FakeArchilDisk(),
-  }), /another disk/);
-  assert.deepEqual(await workspaceDiskOf(store, "team-a"), winner);
-  assert.ok(control.disks.has(id));
-  assert.ok(!control.requests.some(r => r.method === "DELETE"));
-});
+for (const [status, same] of [[200, false], [409, false], [409, true]]) {
+  test(`a workspace ensure that loses placement after an interrupted create (${status}, ${same ? "matching" : "different"} id)`, async (t) => {
+    let winner;
+    const { store, control } = await setup(t, { answer: ({ method, path }) => {
+      if (!winner && method === "DELETE" && path.endsWith("/users/token")) return { status: 503, body: { error: "try later" } };
+      if (winner && method === "POST" && status === 409) return { status, body: {} };
+    } });
+    const fetch = async (url, init) => {
+      const response = await control.fetch(url, init);
+      if (winner && init.method === "POST") {
+        assert.equal(response.status, status);
+        await store.settings.put(workspaceDiskKey("team-a"), winner);
+      }
+      return response;
+    };
+    const ensure = () => ensureWorkspaceDisk({ store, workspace: "team-a", agents: [], defaultRegion: REGION,
+      control: { region: REGION, key: () => API, fetch }, disk: () => new FakeArchilDisk(),
+    });
+    await assert.rejects(ensure(), /try later/);
+    const [id] = control.disks.keys();
+    assert.ok(id);
+    assert.equal(await workspaceDiskOf(store, "team-a"), undefined);
+    winner = { diskId: same ? id : "dsk-abcdef1234567890", region: "aws-us-west-2", scope: { kind: "workspace", id: "team-a" } };
+    await assert.rejects(ensure(), /another disk/);
+    assert.deepEqual(await workspaceDiskOf(store, "team-a"), winner);
+    assert.equal(control.disks.has(id), same);
+    assert.equal(control.requests.some(r => r.method === "DELETE" && r.path === `/api/disks/${id}`), !same);
+  });
+}
 
 test("when Archil refuses to remove a losing disk the store keeps its account and scope for cleanup", async (t) => {
   const { store, control } = await setup(t, { answer: ({ method, path }) =>
@@ -144,6 +155,24 @@ test("when Archil refuses to remove a losing disk the store keeps its account an
   const [diskId] = control.disks.keys();
   assert.ok(diskId);
   assert.deepEqual(await store.settings.get(`archil.unused-disk.${REGION}.${diskId}`), { diskId, region: REGION, scope });
+});
+
+test("a failed cleanup record preserves the original Archil delete error", async (t) => {
+  const { store, control } = await setup(t, { answer: ({ method, path }) =>
+    method === "DELETE" && /^\/api\/disks\/dsk-[a-f0-9]+$/.test(path) ? { status: 503, body: { error: "try later" } } : undefined });
+  const settings = { ...store.settings, putIfAbsent: async (name, value) => {
+    if (name.startsWith("archil.unused-disk.")) throw new Error("store offline");
+    if (name === workspaceDiskKey(null)) await store.settings.put(name, { diskId: "dsk-1234567890abcdef" });
+    return store.settings.putIfAbsent(name, value);
+  } };
+  await assert.rejects(ensureWorkspaceDisk({ store: { settings }, workspace: null, agents: [],
+    control: { region: REGION, key: () => API, fetch: control.fetch }, disk: () => new FakeArchilDisk(),
+  }), (error) => {
+    assert.match(error.message, /store offline/);
+    assert.equal(error.cause.cause?.status, 503);
+    assert.match(error.cause.cause.message, /try later/);
+    return true;
+  });
 });
 
 test("losing the reply to the workspace disk write leaves the published disk available for retry", async (t) => {
