@@ -3,7 +3,8 @@ import { createHash, randomBytes } from "node:crypto";
 import { IncomingMessage, ServerResponse } from "node:http";
 import { test } from "node:test";
 import { format } from "node:util";
-import { saveArchilSettings, storeAgentDisk } from "../dist/archil-settings.js";
+import { ARCHIL_S3_URLS, saveArchilSettings, storeAgentDisk } from "../dist/archil-settings.js";
+import { archilKeyEnv } from "../dist/workspace/archil-key.js";
 import { ApiError } from "../dist/errors.js";
 import { openStore } from "../dist/store/index.js";
 import { archilWorkspace } from "../dist/workspace/archil.js";
@@ -177,6 +178,7 @@ test("each Archil request closes its own controller", async (t) => {
 });
 
 test("workspace layout excludes archived and foreign agents and preserves edits on another ensure", async (t) => {
+  withEnv(t, {}, ["AGENTRUN_ARCHIL_PLACEMENT", ...Object.keys(ARCHIL_S3_URLS).map(archilKeyEnv)]);
   const { request, agent, store } = await fixture(t, { scoped: true });
   await agent("local");
   await agent("archived");
@@ -188,6 +190,8 @@ test("workspace layout excludes archived and foreign agents and preserves edits 
   const local = await request("POST", disk, 200, "7fc42b9a0cf03e49a9031ebb847f01cc3ae83b461433504b26cfabf6e2ed4415");
   assert.deepEqual(local.json.workspace_disk.agents.map((row) => row.agent_id), ["local"]);
   const first = await request("POST", disk, 200, "8e2622ee75fd9184908f8f913a3b1b488f816d36e9dfa410a3871deba226eb0f", undefined, a);
+  assert.ok(!Object.hasOwn(first.json.workspace_disk, "region"));
+  await request("GET", disk, 200, hash(JSON.stringify({ on: true, workspace_disk: first.json.workspace_disk })), undefined, a);
   const other = await request("POST", disk, 200, "b6286def8a028a027fa67d6152bb79d818723c5f04653796cd372758418a184d", undefined, b);
   assert.notEqual(first.json.workspace_disk.disk_id, other.json.workspace_disk.disk_id);
   assert.deepEqual(first.json.workspace_disk.agents.map((row) => row.agent_id), ["alpha"]);

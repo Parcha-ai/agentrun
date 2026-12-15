@@ -2035,6 +2035,8 @@ disk. Keep its regional key available for access and for the janitor to finish o
 
 With placement enabled, the first creation records the disk's region and scope. A retry uses that region even if the rule changes.
 Existing disks stay in place. Older records without a region use the default region, with no migration.
+With a placement rule configured, `GET /v2/workspace/disk` and `POST /v2/workspace/disk` return that
+region in `workspace_disk.region`. Without a placement rule, the field is absent.
 If two accounts race to create the first disk, the losing caller removes its disk only when the IDs differ.
 This includes a disk found by name on retry after an interrupted creation.
 If the IDs match but the regions disagree, Serve reports a conflict and keeps the disk. If Archil doesn't

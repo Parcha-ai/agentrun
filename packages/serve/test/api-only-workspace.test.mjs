@@ -480,16 +480,32 @@ test("a scoped API-only request uses its workspace disk's saved account and anot
     AGENTRUN_ARCHIL_PLACEMENT: "workspace=aws-us-east-1", ARCHIL_API_KEY_AWS_US_EAST_1: workspaceKey });
   const control = archilControlFetch({ region: "aws-us-east-1", strict: true });
   const disk = new FakeArchilDisk();
-  const server = await scopedServer(t, { archilControl: { fetch: control.fetch, makeDisk(options) {
+  const archilControl = { fetch: control.fetch, makeDisk(options) {
     assert.equal(options.region, "aws-us-east-1");
     assert.equal(options.key(), workspaceKey);
     return disk;
-  } } });
+  } };
+  const initial = await scopedServer(t, { archilControl });
   const path = "/v2/workspace/disk";
-  const made = await inW1(server, "POST", path);
+  const made = await inW1(initial, "POST", path);
   assert.equal(made.status, 200, made.text);
-  delete process.env.AGENTRUN_ARCHIL_PLACEMENT;
-  assert.equal((await inW1(server, "GET", path)).body.workspace_disk.disk_id, made.body.workspace_disk.disk_id);
+  assert.equal(made.body.workspace_disk.region, "aws-us-east-1");
+  await initial.stop();
+  process.env.AGENTRUN_ARCHIL_PLACEMENT = "workspace=gcp-us-central1";
+  const server = await scopedServer(t, { data: initial.data, archilControl });
+  const doc = (await inW1(server, "GET", "/v2/openapi.json")).body;
+  for (const method of ["GET", "POST"]) {
+    const reply = await inW1(server, method, path);
+    assert.equal(reply.status, 200, reply.text);
+    assert.deepEqual(reply.body.workspace_disk, made.body.workspace_disk, method);
+    if (method === "POST") assert.equal(reply.body.made, false);
+    const schema = doc.paths["/workspace/disk"][method.toLowerCase()].responses["200"].content["application/json"].schema;
+    assert.deepEqual(schemaProblems(doc, schema, reply.body), [], method);
+    const { region, ...legacy } = reply.body.workspace_disk;
+    assert.equal(region, "aws-us-east-1", method);
+    assert.deepEqual(schemaProblems(doc, schema, { ...reply.body, workspace_disk: legacy }), [], "region is optional");
+    assert.ok(!reply.text.includes(defaultKey) && !reply.text.includes(workspaceKey));
+  }
   assert.equal((await inW2(server, "GET", path)).body.workspace_disk, null);
   assert.equal((await inW1(server, "GET", path + "/files/desk/AGENTS.md")).status, 200);
   assert.equal((await inW2(server, "GET", path + "/files/desk/AGENTS.md")).status, 404);

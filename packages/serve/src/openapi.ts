@@ -1842,12 +1842,14 @@ const ATTACH_MARK = { "x-agentrun-serve": "attach/1" };
 const WORKSPACE_DISK_VIEW = closed({
   on: { type: "boolean", description: "Whether this server is in Archil mode (Mode 2). Off, no workspace has a disk here." },
   workspace_disk: {
-    oneOf: [closed({
+    oneOf: [closedWith({
       disk_id: { type: "string", pattern: "^dsk-[0-9a-f]{16}$" },
       pending: { type: "boolean", description: "Made, and not yet read available at Archil: POST again to wait for it." },
       folders: { type: "array", items: { type: "string" }, description: "The folders at the disk's root: `wt/` (a folder per pane, each written by its own pane alone), `repos/` (the server's bare mirrors), `desk/` (what every agent of the workspace reads) and `agents/` (a folder per agent, with its AGENTS.md)." },
       desk: { type: "string", description: "The workspace's instructions file, from the disk's root: `desk/AGENTS.md`." },
       agents: { type: "array", description: "Each of the workspace's unarchived agents, by id: its folder on the disk and its instructions file there.", items: closed({ agent_id: { type: "string" }, folder: { type: "string" }, instructions: { type: "string" } }) },
+    }, {
+      region: { type: "string", minLength: 1, readOnly: true, description: "The disk's stored Archil region, or the default for older records. Returned when the server has a placement rule. Changing placement leaves existing disks in their regions." },
     }), { type: "null" }],
     description: "The workspace's own disk, which every pane of the workspace mounts whole: null until POST /workspace/disk makes it.",
   },

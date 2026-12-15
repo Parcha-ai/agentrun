@@ -18,7 +18,7 @@
 //                                     forgotten, with no live run of any agent on it; a disk a launch named is a
 //                                     customer's and never touched here
 //   GET    /v2/workspace/disk         EXPERIMENTAL: the request's workspace's own disk (workspace/workspace-disk.ts):
-//                                     its id, or none yet
+//                                     its id and, with placement enabled, its region, or none yet
 //   POST   /v2/workspace/disk         EXPERIMENTAL: that disk made when there is none, and laid out (wt/, repos/,
 //                                     desk/AGENTS.md, agents/<agent>/AGENTS.md), keeping every file already there
 //   GET    /v2/workspace/disk/files   EXPERIMENTAL: its files (workspace-disk-files.ts), read anywhere on it, and
@@ -84,7 +84,7 @@ export type AgentArchilView = { on: boolean; archil_disk: { disk_id: string } | 
 type LaunchDiskScope = { readonly owner?: string; readonly unseen?: boolean; readonly launch?: { readonly workspace: string | undefined } };
 /** A workspace's own disk as GET /v2/workspace/disk answers it: its id, whether Archil has yet to read it available, its
  *  root folders and the workspace's instructions file; null until POST /v2/workspace/disk makes it. */
-export type WorkspaceDiskView = { on: boolean; workspace_disk: { disk_id: string; pending: boolean; folders: readonly string[]; desk: string; agents: readonly { agent_id: string; folder: string; instructions: string }[] } | null };
+export type WorkspaceDiskView = { on: boolean; workspace_disk: { disk_id: string; region?: string; pending: boolean; folders: readonly string[]; desk: string; agents: readonly { agent_id: string; folder: string; instructions: string }[] } | null };
 /** The agent an agent's Archil route acts on, as the dispatch reads it: whether it is archived, whether its source
  *  manages it (an inline run's agent), and how many live runs, of any agent, are on a disk (liveRunsOnDisk). */
 export type RemovingAgent = { readonly id: string; readonly archived: boolean; readonly external: boolean; readonly liveOn: (diskId: string) => Promise<number> };
@@ -414,9 +414,14 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
    *  `agents`, each agent's folder and instructions file on it, by the agent's id. */
   async function workspaceDiskView(workspace: string | null, agents: readonly string[] = []): Promise<WorkspaceDiskView> {
     const settings = await loadArchilSettings(store, env);
-    const disk = settings && await workspaceDiskOf(store, workspace, settings.region, archilPlacementEnabled(env));
+    const showRegion = archilPlacementEnabled(env);
+    const disk = settings && await workspaceDiskOf(store, workspace, settings.region, showRegion);
+    if (!disk) return { on: settings !== undefined, workspace_disk: null };
     const folders = [...new Set(agents)].sort().map((agentId) => ({ agent_id: agentId, folder: `${agentFolderKey(agentId)}/`, instructions: agentInstructionsKey(agentId) }));
-    return { on: settings !== undefined, workspace_disk: disk ? { disk_id: disk.diskId, pending: disk.pending === true, folders: WORKSPACE_FOLDERS.map((folder) => `${folder}/`), desk: DESK_INSTRUCTIONS, agents: folders } : null };
+    return { on: true, workspace_disk: {
+      disk_id: disk.diskId, ...(showRegion ? { region: disk.region } : {}), pending: disk.pending === true,
+      folders: WORKSPACE_FOLDERS.map((folder) => `${folder}/`), desk: DESK_INSTRUCTIONS, agents: folders,
+    } };
   }
 
   /** Resolve one disk and account per request, even when listing several folders. A missing disk

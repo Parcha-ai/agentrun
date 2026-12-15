@@ -3915,6 +3915,7 @@ export type GetWorkspaceDiskResponse = {
       folder: string;
       instructions: string;
     }>;
+    region?: string;
   } | null;
 };
 
@@ -3949,6 +3950,7 @@ export type EnsureWorkspaceDiskResponse = {
       folder: string;
       instructions: string;
     }>;
+    region?: string;
   } | null;
   made: boolean;
   created: Array<string>;
