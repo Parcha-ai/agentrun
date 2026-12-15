@@ -2,6 +2,93 @@
 
 ## Unreleased
 
+## 0.1.0-beta.849 (2026-12-15)
+
+- An encoded page with no `content-length` whose connection closes before its encoding has ended is now a failed read that can be tried again (`command_failed`, retryable), worded `the page ended before its gzip stream did`. Before, it came back as the page cut short, with no error. This applies to `publicFetch`, and so to `web_fetch`'s direct fetch. <!-- changes/public-fetch-cut-encoded-page-retried.md -->
+
+  undici's fetch decodes leniently, as cURL does, and it takes the close of a reply with no `content-length` or `transfer-encoding` for the body's end. So a compressed page cut by a closed or reset connection read as a short page.
+
+  - Held: a 2xx reply with no `content-length` and no `transfer-encoding` whose one content coding is `gzip`, `x-gzip`, `br` or `deflate`. Its bytes also go through a strict decoder, whose output is dropped. When the reply ends before that decoder's stream does, the read fails. `deflate` is read as undici reads it: zlib-wrapped or raw by its first byte.
+  - Unchanged: a reply with a `content-length` (the stated-length rule) or `transfer-encoding`; a reply naming more than one coding, or none; a reply with no body byte; any other decoder error; and `publicDownload` and `publicHead`.
+  - The page is fetched once. The failure only says the read can be made again.
+
+## 0.1.0-beta.848 (2026-12-15)
+
+- A media job's failed result reads and its failed saves are now counted apart. A result read that fails is made again up to five times, and a collection whose output could not be saved up to three times, so a job that used read retries keeps all three save retries. Two related fixes: ISO files of the 3GPP extended, general, streaming and progressive-download brands (`3ge`, `3gg`, `3gs`, `3gr`) are refused on collection like other 3GPP files, never saved as an `.mp4`; and a job whose run ended `output_unsaved` reads `failed` with reason `output_unsaved` in the run's media jobs, not `unknown`. <!-- changes/media-save-retries-own-count.md -->
+
+  The public-host guard (`publicFetch`, `publicDownload`, `publicCheck`) now checks a URL's port before it looks the host name up: a port other than 80 or 443 is refused at once and the name is never resolved, so an empty DNS answer on such a port is a refusal, not a read to make again.
+
+## 0.1.0-beta.847 (2026-12-15)
+
+- A page whose connection drops before it has sent the length its host stated is now a failed read that can be tried again (`command_failed`, retryable). Before, it came back as the page cut short or as undici's bare `terminated`. This applies to `publicFetch`, and so to `web_fetch`'s direct fetch. <!-- changes/public-fetch-short-page-retried.md -->
+
+  - A body that a fetch hands over whole is checked against an unencoded reply's stated `content-length`: `the page ended at 40 of the 100 bytes its host stated`.
+  - When undici's own fetch fails the body as it reads it, three of its error codes map to the same failure, worded `the page ended short of the 100 bytes its host stated`:
+    - `UND_ERR_RES_CONTENT_LENGTH_MISMATCH`, always. undici gives it when a reply that closes its connection ends early.
+    - `UND_ERR_SOCKET`, a connection closed mid-body, when the reply carried a `content-length` header, encoded or not.
+    - `ECONNRESET`, a connection reset mid-body, under the same condition.
+  - Unchanged: any other code, a drop of a reply with no `content-length`, and a page that `cut` stops at the reader's own cap all keep their own words.
+
+## 0.1.0-beta.843 (2026-12-15)
+
+- A download that fails on its way is no longer reported as a refusal. Two cases: a body that ends short of the length its host stated, and a host name that resolves to no address. `publicDownload`, `publicFetch` and `publicCheck` now throw these as a retryable `command_failed` failure (`the file ended at 6 of the 10 bytes its host stated`, `cdn.example resolved to no address`), not a `refused` one, and still dial nothing for the second. A media job's output that meets either one is collected again, as after any failed download, and the run ends `output_unsaved` only after the fourth try. A private address, a port other than 80 or 443, a body longer than stated, and bytes of a type the run's files don't take are still refused, and a media run still ends at once on those. <!-- changes/media-download-short-retried.md -->
+
+## 0.1.0-beta.749 (2026-12-13)
+
+- The browser page guard checks strings and serialized JSON returned by `run` with `code` only in gate mode. Shadow and warn log only form, size and count without calling the judge. Gate withholds flagged results, limits long results to the checked prefix and reports a failed check as retryable. The script has already run. Check its effects before repeating it. Host notices remain visible even when the result is withheld. A withheld snapshot or read keeps the hold on repeating an interrupted action. <!-- changes/browser-run-page-guard.md -->
+
+  In gate mode, `web_fetch` checks the title and all returned text and links or selected chunks in successive windows. A clean verdict covers only the checked selection. Ranked receipts omit the unchecked page copy.
+
+## 0.1.0-beta.734 (2026-12-13)
+
+- Serve marks fetched pages, browser reads and snapshots as untrusted content. The run redacts URLs and content before page guard requests and their logs. With a direct TypeSafe key available, the default shadow mode checks the first 16,000 characters of each fetch and up to four such windows of a redacted browser read, warns on likely instructions to an AI reader and logs what it would withhold. The operator pays for guard requests. The startup log and `GET /capabilities` report the guard mode and route. Gateway-only servers log unavailable checks. Set `AGENTRUN_PAGE_GUARD=gate` to withhold at or above `AGENTRUN_PAGE_GUARD_THRESHOLD` (default 0.75), or `off` to skip the check. In gate mode, a failed or unavailable fetch or browser check withholds the read for retry. Longer browser reads keep only the checked prefix in gate mode. Shadow and warn modes keep pages readable on judge failure. Successful `webFetchText` JSON gains `untrusted_start` and `untrusted_end` fields. Withheld browser reads preserve notices about previous actions. <!-- changes/page-guard.md -->
+
+## 0.1.0-beta.644 (2026-12-12)
+
+- A `run` goto that Chrome answers as a download (`Page.navigate`'s `isDownload`) now fails as the typed `not_content` failure, with `retryable: false` and `next: other_source`, naming the URL and `web_fetch`. This covers a PDF in headless Chrome, which downloads it instead of showing it in a viewer. Before, it was a generic `code_error` ("Navigation failed: net::ERR_ABORTED") marked retryable, and an agent sent the same goto again. The page stays where it was. A `net::ERR_ABORTED` that is not a download keeps its own words and `code_error`. This applies to the raw-CDP driver of an agent's browser computer (Browserbase, Kernel, Local Chrome). <!-- changes/goto-download-is-a-file.md -->
+
+## 0.1.0-beta.566 (2026-12-10)
+
+- A page fetched directly that is not text now says so with a code, not only words: the refused page carries `refused_code` (`"pdf"` for a PDF, `"not_text"` for any other type, its receipt code `NOT_TEXT`), and a body that starts `%PDF-` under a text type is refused the same way. Where the run grants a tool that saves a URL whole, the `web_fetch` result names it and how to keep the file (a PDF as a `.pdf`). The content-type check itself is unchanged; `publicFetch` throws `NotTextError`, a `BrowserFailureError` whose `notText` holds the content type and whether it is a PDF. <!-- changes/web-fetch-not-text-code.md -->
+
+  `web_save` saves a PDF by its bytes (they start `%PDF-`) to a `.pdf` path as `application/pdf` whatever type its host gives it other than an image, audio or video, so the save the refusal names works for a PDF its host labels text.
+
+## 0.1.0-beta.553 (2026-12-10)
+
+- `browser_read` of a page that shows a PDF (`what` markdown, text or html) is the typed `not_content` failure with `next: other_source`, naming the PDF's URL and `web_fetch`, instead of a blank page: Chrome's PDF viewer holds none of the document's text in its page. A document typed `application/pdf` is the PDF itself; `PageDriver.page()` may report the document's `contentType`, and the Stagehand and CDP drivers do. A page with no text that shows a live `<embed>` or `<object>` typed `application/pdf` names that element's http(s) source, resolved against the page's base, so an HTML wrapper sends the agent to the PDF and not to itself; markup in a comment, script or template, or an element the page hides, does not count, and an HTML page whose PDF element has no fetchable source is read as before. A `url` or `title` read, and a page with its own text, are unchanged. <!-- changes/browser-read-pdf-viewer.md -->
+
+  A page read (`readPage`, which `web_fetch` and `browser_read` share) now keeps the text of a class the page hides at the top level of its style when a rule inside an at-rule (`@media`, `@supports`) may show it: the class is in doubt, and a class in doubt hides nothing. Before, such text was left out whenever the condition held.
+
+## 0.1.0-beta.523 (2026-12-09)
+
+- A full-page `screenshot` of a page over the 2,000 px long edge is captured as tiles instead of a shrunk viewport, and `save_as` saves every tile. Before, a long landing page with `fullPage` and `save_as: "page.png"` came back as a small viewport JPEG, so no `page.png` was written. <!-- changes/browser-full-page-tiles.md -->
+  - Tiles are consecutive regions of the whole page from its top, each the page's full width and within the 2,000 px long edge (scaled to it when the page is wider). At most 16 are taken: a longer page is cut off, and the answer says at which y. Every tile is filed as evidence, and the model is shown tile 1.
+  - With `save_as: "page.png"`, one tile is saved as `page.png`, and several as `page-1.png` ... `page-N.png` in the same folder. Every saved path is listed as a `saved: <path>` line, and the details list each tile with its own `save_as` outcome.
+  - A file saved by `save_as` is held to the long edge but no longer to the size budget of an image the model is shown, so a `.png` name keeps its PNG. When the saved capture is over that budget, the model is shown the same region taken again as a JPEG within it, and that is filed too.
+  - A screenshot without `save_as` ends with `Not saved to your files: pass save_as to save it.`, or, on a host that gives the browser no workspace, says that instead. A `save_as` on such a host is still refused before any capture, in plain words.
+  - A driver tiles a full page when its `locate()` reports the page's size (`Located.page`: CSS width and height, device pixels per CSS pixel) and it takes `ScreenshotOptions.pageClip`, a region of the document captured beyond the viewport. The raw-CDP driver and the testing backend do both. The Stagehand driver does neither, so a full page there is shrunk as before.
+
+## 0.1.0-beta.522 (2026-12-09)
+
+- Every run now counts its browser sends, and an operator can hold a run to a send limit. A send is an agent's browser action (a click, a key press, typing, a fill, a select) followed, while it runs or within 3 seconds, by a request that is not a GET (a form's POST, an XHR or a fetch) to any site, the page's own site included; one action counts once however many requests it starts. A page's requests no action started (a timer, background polling), beacons and GETs are not sends. `GET /runs/{run_id}/usage` reads `browser_sends: {count, refused}`, and the server logs one `browser_sends` line per run that sent anything with its id, the counts and each host's count (hosts only). A run's start from a server token can name limits in `AgentRun-Browser-Sends` (`run=10; day=50`): `run` per run, `day` per UTC day across the account's runs (its workspace or fetch group), counted in one store row per account and day so every runner shares it. A send past a limit is failed in the browser before it leaves, the agent is told "This account's browser send limit is reached (N per run, M per day). The send was not made. Continue without sending, or tell the user." plus the operator's own words from `AgentRun-Browser-Sends-Note`, and the run goes on; GETs and background traffic still go. Without the header nothing is refused. `capabilities.features.browser_sends` says the server takes the headers. In pi-browser, `createBrowserExtension` takes a `sends` meter, and the raw-CDP driver marks each input action for the send watch (`SendWatch`). <!-- changes/browser-sends.md -->
+
+## 0.1.0-beta.519 (2026-12-09)
+
+- Codex and Claude Agents runs with the browser now get the browser's prompt section, the same text pi gets from pi-browser's extension. Before, only pi was told about the browser. A Codex agent granted the browser and asked to check a site's design read the page as text with `web_fetch`, called the design unverified, and asked the person for a screenshot. The runner now adds the section to the CLI system prompt when the browser's tools are in the session. A run whose revision names the browser but never gets it bound gets nothing. pi still renders the section once, from its extension. <!-- changes/browser-prompt-every-harness.md -->
+  - The section, `browserSection`, now covers which tool to use and how to use it on every harness. `web_fetch` reads a page's text. The browser is for a page's look, layout, images or behavior, or a page that needs a sign-in or an earlier page. A page opens with a `run` goto action and is read with `browser_read`; there is no navigate or extract tool. A screenshot is filed as evidence, and `save_as` keeps a named image in the workspace. That file is what to cite. The agent is told never to ask the user for a screenshot or a description of a page it can open, and that a harness may show the tools under a prefix.
+  - The `# Web` line in the system prompt tells a run that has the browser to use it when a page's look or behavior matters. A run without the browser gets the line as before.
+  - A run the browser is bound to (granted, or its computer is a browser) gets a `browser` skill in `.agents/skills/` beside its own, next to the desktop and phone kind skills: a short recipe for checking a site's design (goto, screenshot with `save_as`, `browser_read`, cite the file). An agent skill named `browser` takes its place.
+  - pi-browser: `BrowserExtensionHandle.section(tools, policy?)` returns the text the extension's prompt section renders, for a host that gives the browser's tools to another harness and writes that harness's system prompt.
+
+## 0.1.0-beta.475 (2026-12-08)
+
+- An agent's browser takes three more `run` actions, and its agent is no longer offered JavaScript, which that browser always refused. <!-- changes/browser-scroll-wait-back.md -->
+  - `scroll` goes `down` or `up` about one screen, or to the `top` or `bottom`; an `id` scrolls the panel that holds that element. It answers where it ended and whether the page grew.
+  - `wait` takes `seconds`, at most 30 in all in one call. Stopping the run, or taking the browser over, ends it within about a second.
+  - `back` goes back one page in the tab, in a single-page app too. With no earlier page it is refused and the page stays where it is.
+  - `cdpDriver()` marks its factory `actionsOnly`: `run`'s schema, its description and the prompt section then leave `code` out. A driver without the mark, `stagehandDriver()` among them, keeps the text, the inputs and the behavior it had.
+  - In a run's timeline, a `goto` action reads "Opened" and the site, and scroll, wait and back each say what they did.
+
 ## 0.1.0-beta.430 (2026-12-07)
 
 **Breaking:**
