@@ -2017,8 +2017,19 @@ region's control plane and S3 endpoint and the server's pinned exec image. Addit
 environment keys. A missing regional key stops the operation. The default key is used only in the default region.
 Additional keys alone leave Mode 1 unchanged. The workspace Archil settings API still manages the default account.
 
+**Disk placement.** Set `AGENTRUN_ARCHIL_PLACEMENT` on the server and its runners to choose a region for new disks.
+For example, `workspace=aws-us-east-1` puts new workspace disks in that region. Agent disks and uploads stay in
+the default region. Use a comma to add another rule, as in `workspace=aws-us-east-1,agent=aws-us-west-2`.
+Each kind may appear once. Unknown kinds or regions and malformed rules stop startup. The parser also accepts
+`user` and `team` for future use. Serve currently creates only workspace and agent disks under these rules.
+
+The first creation records the disk's region and scope. A retry uses that region even if the rule changes.
+Existing disks stay in place. Older records without a region use the default region, with no migration.
+Keep the key for each region with disks in use. Uploads always use the default account and files copied into a run
+use the destination disk's account. A caller-supplied disk id that Serve does not manage uses the default account.
+
 **Archil disks: one per agent.** In Mode 2 every agent has its own disk. It is made on the agent's first run that uses
-it, never when the agent is made, in the account key's region, named `agentrun-<server id>-i-<agent id>` (an id with
+it, in the agent's selected region, named `agentrun-<server id>-i-<agent id>` (an id with
 characters Archil doesn't take, or past 46 of them, is `h-` with its first 21 safe characters and 24 hex digits of its
 SHA-256, so no agent's disk name is another's); making it is
 idempotent by that name, and `GET /v2/agents/{agent_id}/archil` says which disk it is. A run's mount credential is minted

@@ -226,11 +226,13 @@ export interface Replay {
 export interface LaunchDisk {
   readonly diskId: string;
   readonly kind: "launch" | "agent";
+  /** Kept by the server for a managed disk. A caller supplies only a disk id. */
+  readonly region?: string;
 }
 
 /** The disk a launch body names, as read back, or undefined. */
 const readDisk = (value: unknown): LaunchDisk | undefined =>
-  isObject(value) && typeof value.disk_id === "string" && (value.kind === "launch" || value.kind === "agent") ? { diskId: value.disk_id, kind: value.kind } : undefined;
+  isObject(value) && typeof value.disk_id === "string" && (value.kind === "launch" || value.kind === "agent") ? { diskId: value.disk_id, kind: value.kind, ...(typeof value.region === "string" ? { region: value.region } : {}) } : undefined;
 
 /** Loop numbers a launch body keeps (a learning start's, an audit's), as read back: `{ settings }` kept only as a
  *  definition's `learning` object would be, else `{}`. */
@@ -323,7 +325,7 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.caller !== undefined ? { caller: launch.caller } : {}),
     ...(launch.inputOrigin ? { input_origin: launch.inputOrigin } : {}),
     ...(launch.followUp ? { follow_up: true } : {}),
-    ...(launch.archilDisk ? { archil_disk: { disk_id: launch.archilDisk.diskId, kind: launch.archilDisk.kind } } : {}),
+    ...(launch.archilDisk ? { archil_disk: { disk_id: launch.archilDisk.diskId, kind: launch.archilDisk.kind, ...(launch.archilDisk.region ? { region: launch.archilDisk.region } : {}) } } : {}),
     ...(launch.hold ? { hold: { minutes: launch.hold.minutes, ...(launch.hold.refused ? { refused: launch.hold.refused } : {}), ...(launch.hold.agent === false ? { agent: false } : {}), ...(launch.hold.cap ? { cap: { at: launch.hold.cap.at, seconds: launch.hold.cap.seconds } } : {}) } } : {}),
     ...(launch.operatorSystem ? { operator_system: launch.operatorSystem } : {}),
     ...(launch.toolQuotas?.length ? { tool_quotas: launch.toolQuotas.map((quota) => ({ ...quota, tools: [...quota.tools] })) as unknown as Json } : {}),

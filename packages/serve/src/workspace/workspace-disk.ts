@@ -13,7 +13,7 @@
 // lands where nothing is), so an ensure run again on a workspace whose people edited desk/AGENTS.md keeps their words.
 // The plan's disk limit refuses in words. Neither the key nor a token is in any error.
 import { createHash } from "node:crypto";
-import { ARCHIL_DISK_ID, serverIdOf, workspaceDiskKey } from "../archil-settings.js";
+import { type ArchilDiskRecord, serverIdOf, storedDiskOf, storePendingDisk, workspaceDiskKey } from "../archil-settings.js";
 import type { Settings } from "../store/index.js";
 import type { ArchilDisk } from "./archil-disk.js";
 import { ArchilDiskLimit, availableDisk, ensureDisk } from "./archil-disks.js";
@@ -50,23 +50,17 @@ export const agentSeed = (agentId: string): string => [
 ].join("\n");
 
 /** The disk stored on a workspace. `pending`: made, and not yet read available at Archil. */
-export interface WorkspaceDisk {
-  readonly diskId: string;
-  readonly pending?: true;
-}
+export type WorkspaceDisk = ArchilDiskRecord<"workspace">;
 
 export { workspaceDiskKey };
 
 /** The disk stored on `workspace`, or undefined when it has none yet. */
-export async function workspaceDiskOf(store: { settings: Pick<Settings, "get"> }, workspace: string | null): Promise<WorkspaceDisk | undefined> {
-  const read = await store.settings.get(workspaceDiskKey(workspace));
-  const row = typeof read === "object" && read !== null ? (read as Record<string, unknown>) : {};
-  if (typeof row.diskId !== "string" || !ARCHIL_DISK_ID.test(row.diskId)) return undefined;
-  return { diskId: row.diskId, ...(row.pending === true ? { pending: true as const } : {}) };
+export function workspaceDiskOf(store: { settings: Pick<Settings, "get"> }, workspace: string | null, defaultRegion?: string): Promise<WorkspaceDisk | undefined> {
+  return storedDiskOf(store, workspaceDiskKey(workspace), { kind: "workspace", id: workspace }, defaultRegion);
 }
 
-async function storeWorkspaceDisk(store: { settings: Pick<Settings, "put"> }, workspace: string | null, disk: WorkspaceDisk): Promise<void> {
-  await store.settings.put(workspaceDiskKey(workspace), { diskId: disk.diskId, ...(disk.pending ? { pending: true } : {}) });
+async function storeWorkspaceDisk(store: { settings: Pick<Settings, "put"> }, workspace: string | null, disk: Omit<WorkspaceDisk, "scope">): Promise<void> {
+  await store.settings.put(workspaceDiskKey(workspace), { ...disk, scope: { kind: "workspace", id: workspace } });
 }
 
 /** The name of `workspace`'s disk on server `serverId`: agentrun-<server id>-<part>. The requests with no workspace share
@@ -138,19 +132,20 @@ export async function ensureWorkspaceDisk(options: EnsureWorkspaceDiskOptions): 
   let diskId: string;
   let made = false;
   try {
-    const stored = await workspaceDiskOf(store, workspace);
+    const stored = await workspaceDiskOf(store, workspace, control.region);
     if (stored !== undefined) {
       diskId = stored.diskId;
+      if (stored.region !== control.region) throw new WorkspaceDiskRefused(`The workspace's disk ${diskId} needs the Archil account in ${stored.region}.`);
     } else {
       const ensured = await ensureDisk(control, name, context);
       diskId = ensured.id;
       made = ensured.made;
       // Stored before the wait, as pending, so a disk that never becomes available is still the workspace's.
-      await storeWorkspaceDisk(store, workspace, { diskId, pending: true });
+      await storePendingDisk(store, { diskId, region: control.region, scope: { kind: "workspace", id: workspace } });
     }
     const disk = await availableDisk(control, diskId, { ...(options.availableMs !== undefined ? { timeoutMs: options.availableMs } : {}), ...context });
     if (disk.region !== "" && disk.region !== control.region) throw new WorkspaceDiskRefused(`The workspace's Archil disk ${diskId} is in region ${disk.region}, and this server's Archil key is for region ${control.region}.`);
-    if (stored === undefined || stored.pending) await storeWorkspaceDisk(store, workspace, { diskId });
+    if (stored === undefined || stored.pending) await storeWorkspaceDisk(store, workspace, { diskId, region: control.region });
   } catch (error) {
     if (error instanceof WorkspaceDiskRefused) throw error;
     if (error instanceof ArchilDiskLimit) throw new WorkspaceDiskRefused(`The workspace's Archil disk can't be made: ${error.limit === undefined ? "your Archil plan's disk limit is reached" : `your Archil plan allows ${error.limit} disks`}; upgrade or delete a disk.`, { cause: error, limit: true });

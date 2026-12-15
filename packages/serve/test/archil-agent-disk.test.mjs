@@ -19,7 +19,9 @@ import { storeOn } from "./store-helpers.mjs";
 import { serve, withEnv } from "./support.mjs";
 
 const API = "fake-archil-account-key-0001";
+const DEFAULT_KEY = "fake-default-account";
 const REGION = "aws-us-east-1";
+const agentA = (diskId) => ({ diskId, region: REGION, scope: { kind: "agent", id: "agent-a" } });
 const SETTINGS = { region: REGION, s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" };
 /** A customer's disk a launch names, in the key's region, and one in another region. */
 const CUSTOMER = "dsk-c0570000000000c1";
@@ -54,6 +56,40 @@ async function claimOf({ store, control }, { agentId, runId = `run-${agentId}`, 
 
 const posts = (control, path) => control.requests.filter((one) => one.method === "POST" && one.path === path);
 
+test("an agent placement survives a new placement rule, a refused deletion and a later successful deletion", async (t) => {
+  const { store } = await storeOn(t);
+  const settings = { region: "gcp-us-central1", s3Url: "https://s3.default.example" };
+  await saveArchilSettings(store, settings);
+  const env = { ARCHIL_API_KEY: DEFAULT_KEY, ARCHIL_API_KEY_AWS_US_EAST_1: API, AGENTRUN_ARCHIL_PLACEMENT: "agent=aws-us-east-1" };
+  const fake = archilControlFetch({ region: REGION, strict: true });
+  const hosts = [];
+  const control = { fetch: (url, init) => { hosts.push(new URL(url).host); return fake.fetch(url, init); } };
+  const agentId = "notes";
+  const claim = (runId) => archilClaim({
+    settings, keys: store.sealedKeys, sealKey: undefined, env, control, signal: new AbortController().signal,
+    makeDisk: (options) => ({ id: options.disk, s3: options.s3BaseUrl, key: options.key }),
+    mount: { runId, epoch: 1, ttlMs: 60_000 }, run: { agentId, store },
+  });
+  const first = await claim("run-a");
+  const diskId = first.disk.id;
+  const record = { diskId, region: REGION, scope: { kind: "agent", id: agentId } };
+  assert.deepEqual(await store.settings.get("archil.agent.notes"), record);
+  assert.deepEqual([first.region, first.disk.s3, first.disk.key()], [REGION, SETTINGS.s3Url, API]);
+  first.release();
+  env.AGENTRUN_ARCHIL_PLACEMENT = "agent=gcp-us-central1";
+  const second = await claim("run-b");
+  assert.equal(second.disk.id, diskId);
+  second.release();
+  const routes = createArchilRoutes({ store, env, control, sealKey: Buffer.alloc(32) });
+  const agent = { id: agentId, archived: true, external: false, liveOn: async () => 1 };
+  await assert.rejects(routes.removeAgentDisk(agent), (error) => error.code === "precondition_failed");
+  assert.deepEqual(await store.settings.get("archil.agent.notes"), record);
+  await routes.removeAgentDisk({ ...agent, liveOn: async () => 0 });
+  assert.equal(await agentDiskOf(store, agentId), undefined);
+  assert.deepEqual([...new Set(hosts)], ["control.green.us-east-1.aws.prod.archil.com"]);
+  assert.deepEqual([...new Set(fake.requests.map((request) => request.authorization))], [`Bearer ${API}`]);
+});
+
 test("two agents get two disks, each made on its agent's first run and named for the server and the agent; no default token stands", async (t) => {
   const env = await setup(t);
   const a = await claimOf(env, { agentId: "agent-a" });
@@ -61,7 +97,7 @@ test("two agents get two disks, each made on its agent's first run and named for
   assert.notEqual(a.disk, b.disk, "one disk per agent");
   const server = await serverIdOf(env.store);
   assert.deepEqual([...env.control.disks.values()].filter((disk) => disk.name.startsWith("agentrun-")).map((disk) => disk.name).sort(), [diskNameOf(server, "agent-a"), diskNameOf(server, "agent-b")]);
-  assert.deepEqual(await agentDiskOf(env.store, "agent-a"), { diskId: a.disk }, "stored on the agent");
+  assert.deepEqual(await agentDiskOf(env.store, "agent-a"), agentA(a.disk), "stored on the agent");
   assert.deepEqual([a.claim.diskKind, b.claim.diskKind], ["agent", "agent"]);
   assert.deepEqual([...env.control.users.values()].filter((user) => user.nickname === "default"), [], "Archil's default token user of each made disk is removed at once");
   // A second run of agent A uses the disk it has: nothing is made.
@@ -328,7 +364,7 @@ test("the launch names a disk on POST /runs (inline) and POST /agents/{id}/runs:
   assert.equal(await recordOf(plain.body.run_id), undefined, "no disk yet: the claim makes the agent's");
   await storeAgentDisk(store, agentId, { diskId: "dsk-000000000000aaaa" });
   const later = await api("POST", `/agents/${agentId}/runs`, { input: { content: "Hi" } });
-  assert.deepEqual(await recordOf(later.body.run_id), { diskId: "dsk-000000000000aaaa", kind: "agent" }, "the agent's disk, kept as the agent's");
+  assert.deepEqual(await recordOf(later.body.run_id), { diskId: "dsk-000000000000aaaa", region: REGION, kind: "agent" }, "the agent's disk, kept as the agent's");
   for (const bad of [{ disk_id: "nope" }, { disk_id: "acme/customer-1" }, { disk_id: CUSTOMER, region: "aws-eu-west-1" }, { disk_id: CUSTOMER, key: API }]) {
     const refused = await api("POST", `/agents/${agentId}/runs`, { input: { content: "Hi" }, archil_disk: bad });
     assert.equal(refused.status, 422, JSON.stringify(bad));
@@ -354,8 +390,8 @@ test("a removal marks the disk removing before it counts the live runs, and a re
   const seen = [];
   const counting = { ...agentOf("agent-a", { archived: true }), liveOn: async () => (seen.push(await agentDiskOf(env.store, "agent-a")), 1) };
   await assert.rejects(archilRoute(routes, "deleteAgentArchil", { agent: counting }), (error) => error instanceof ApiError && error.code === "precondition_failed");
-  assert.deepEqual(seen, [{ diskId: own.disk, removing: true }], "marked removing while the runs are counted");
-  assert.deepEqual(await agentDiskOf(env.store, "agent-a"), { diskId: own.disk }, "the refusal gives it back");
+  assert.deepEqual(seen, [{ ...agentA(own.disk), removing: true }], "marked removing while the runs are counted");
+  assert.deepEqual(await agentDiskOf(env.store, "agent-a"), agentA(own.disk), "the refusal gives it back");
 
   // A removal under way (or one whose server stopped mid-way): a claim of a run whose launch recorded the agent's disk,
   // or of one that recorded none, is refused.
@@ -395,11 +431,11 @@ test("one agent's disk removals are taken in turn, and each touches the stored r
   const again = await claimOf(env, { agentId: "agent-a", runId: "run-2" });
   const replacing = { ...agentOf("agent-a", { archived: true }), liveOn: async () => (await storeAgentDisk(env.store, "agent-a", { diskId: NEWER }), 1) };
   await assert.rejects(archilRoute(routes, "deleteAgentArchil", { agent: replacing }), (error) => error instanceof ApiError && error.code === "precondition_failed");
-  assert.deepEqual(await agentDiskOf(env.store, "agent-a"), { diskId: NEWER }, "the newer disk kept, not overwritten");
+  assert.deepEqual(await agentDiskOf(env.store, "agent-a"), agentA(NEWER), "the newer disk kept, not overwritten");
   assert.ok(env.control.disks.has(again.disk), "nothing deleted on the refusal");
   // forgetAgentDisk forgets only the disk it names.
   await forgetAgentDisk(env.store, "agent-a", again.disk);
-  assert.deepEqual(await agentDiskOf(env.store, "agent-a"), { diskId: NEWER });
+  assert.deepEqual(await agentDiskOf(env.store, "agent-a"), agentA(NEWER));
   await forgetAgentDisk(env.store, "agent-a", NEWER);
   assert.equal(await agentDiskOf(env.store, "agent-a"), undefined);
 });
@@ -426,15 +462,15 @@ test("a disk just made is stored on the agent as pending before the wait for it,
   state.left = 1;
   const reads = () => env.control.requests.filter((one) => one.method === "GET" && one.path === `/api/disks/${left.diskId}`).length;
   const before = reads();
-  assert.deepEqual(await diskFor(env, { agentId: "agent-a", runId: "run-2" }), { diskId: left.diskId, kind: "agent" });
+  assert.deepEqual(await diskFor(env, { agentId: "agent-a", runId: "run-2" }), { diskId: left.diskId, region: REGION, kind: "agent" });
   assert.ok(reads() - before >= 2, "it waited: the creating read, then an available one");
-  assert.deepEqual(await agentDiskOf(env.store, "agent-a"), { diskId: left.diskId }, "pending cleared");
+  assert.deepEqual(await agentDiskOf(env.store, "agent-a"), agentA(left.diskId), "pending cleared");
   assert.equal(posts(env.control, "/api/disks").length, 1, "no second disk");
   // A ready disk costs one read per claim: is it still there.
   const settled = reads();
   await diskFor(env, { agentId: "agent-a", runId: "run-3" });
   assert.equal(reads(), settled + 1, "a disk not pending costs one read");
-  assert.deepEqual(await agentDiskOf(env.store, "agent-a"), { diskId: left.diskId }, "and no write");
+  assert.deepEqual(await agentDiskOf(env.store, "agent-a"), agentA(left.diskId), "and no write");
 });
 
 test("a stored agent disk Archil no longer has refuses the claim before any file call, naming the disk, its region and the way out; no disk is made in its place", async (t) => {
@@ -447,7 +483,7 @@ test("a stored agent disk Archil no longer has refuses the claim before any file
   // The whole claim: refused before its disk's client is made, so no file call is ever sent to the disk.
   await assert.rejects(claimOf(env, { agentId: "agent-a" }), gone);
   assert.equal(posts(env.control, "/api/disks").length, 0, "no disk made in its place: what was on it is not silently lost");
-  assert.deepEqual(await agentDiskOf(env.store, "agent-a"), { diskId: MISSING }, "the agent keeps its disk row until its owner drops it");
+  assert.deepEqual(await agentDiskOf(env.store, "agent-a"), agentA(MISSING), "the agent keeps its disk row until its owner drops it");
 });
 
 test("a stored agent disk in another region than the server's key refuses the claim naming both regions", async (t) => {
@@ -460,7 +496,7 @@ test("a run with no launch disk keeps its agent's disk on its first claim: a reo
   const env = await setup(t);
   const routes = createArchilRoutes({ store: env.store, sealKey: Buffer.alloc(32), env: { ARCHIL_API_KEY: API }, control: { baseUrl: env.control.baseUrl, fetch: env.control.fetch } });
   const first = await diskFor(env, { agentId: "agent-a", runId: "run-r" });
-  assert.deepEqual(await env.store.settings.get(`${ARCHIL_SETTINGS_KEY}.run.run-r`), { diskId: first.diskId }, "kept for the run");
+  assert.deepEqual(await env.store.settings.get(`${ARCHIL_SETTINGS_KEY}.run.run-r`), { diskId: first.diskId, region: REGION }, "kept for the run");
   assert.deepEqual(await diskFor(env, { agentId: "agent-a", runId: "run-r" }), first, "the reopened run mounts it");
   // The disk is removed and the agent's next run makes another; the reopened run is refused, the new run mounts the new one.
   await archilRoute(routes, "deleteAgentArchil", { agent: agentOf("agent-a", { archived: true }) });
@@ -477,6 +513,6 @@ test("the remove route keeps a pending disk's mark while it counts the live runs
   const seen = [];
   const counting = { ...agentOf("agent-a", { archived: true }), liveOn: async () => (seen.push(await agentDiskOf(env.store, "agent-a")), 1) };
   await assert.rejects(archilRoute(routes, "deleteAgentArchil", { agent: counting }), (error) => error instanceof ApiError && error.code === "precondition_failed");
-  assert.deepEqual(seen, [{ diskId: CUSTOMER, removing: true, pending: true }], "removing, still pending");
-  assert.deepEqual(await agentDiskOf(env.store, "agent-a"), { diskId: CUSTOMER, pending: true }, "restored with its mark");
+  assert.deepEqual(seen, [{ ...agentA(CUSTOMER), removing: true, pending: true }], "removing, still pending");
+  assert.deepEqual(await agentDiskOf(env.store, "agent-a"), { ...agentA(CUSTOMER), pending: true }, "restored with its mark");
 });

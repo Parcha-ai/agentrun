@@ -2,12 +2,12 @@
 // A claim only verifies the completed receipt. It never invokes this preparer or re-seeds a running project.
 import { constants } from "node:fs";
 import { randomUUID } from "node:crypto";
-import { agentDiskOf, loadArchilSettings, DEFAULT_ARCHIL_EXEC_IMAGE } from "../archil-settings.js";
+import { agentDiskOf, loadArchilSettings, runDiskRegion, DEFAULT_ARCHIL_EXEC_IMAGE } from "../archil-settings.js";
 import type { KeyEnv } from "../key-meta.js";
 import type { LaunchDisk, RunLaunch } from "../run-launch.js";
 import type { Store } from "../store/store.js";
 import { archilDisk, type ArchilDiskOptions, type ArchilDisk } from "../workspace/archil-disk.js";
-import { archilApiKey } from "../workspace/archil-key.js";
+import { archilAccount } from "../workspace/archil-key.js";
 import { archilWorkspace } from "../workspace/archil.js";
 import { openBeneath } from "../workspace/beneath.js";
 import { localWorkspace } from "../workspace/local.js";
@@ -78,22 +78,23 @@ function localFolder(data: string, key: string): Workspace {
 async function backend(store: SourceStore, agentId: string, options: SourceWorkspaceOptions, target: RunTarget) {
   // Validate IDs even when no filesystem call is made (including a malformed Mode 2 target).
   sourceSnapshotsKey(agentId); if (target.runId !== undefined) runKey(agentId, target.runId);
-  const settings = await loadArchilSettings(store, options.env);
-  if (!settings) {
+  const defaults = await loadArchilSettings(store, options.env);
+  if (!defaults) {
     if (target.launch?.archilDisk) throw new SnapshotError("prerequisite", "Restore this run's Archil configuration before opening its pinned project.");
     return { mode: "local" as const, open: (key: string) => localFolder(options.data, key), end: async () => {}, launchDisk: undefined };
   }
   if (target.requirePinned && !target.launch?.archilDisk) throw new SnapshotError("prerequisite", "An admitted source project must name its original Archil disk.");
-  const { value } = await archilApiKey({ env: options.env ?? {}, keys: store.sealedKeys, sealKey: options.sealKey });
-  const control = { region: settings.region, key: () => value, ...options.control };
+  const region = await runDiskRegion(store, agentId, target.launch?.archilDisk, defaults, options.env);
+  const settings = await archilAccount(region, { defaults, store, env: options.env, sealKey: options.sealKey, control: options.control });
+  const { control } = settings;
   let launchDisk: LaunchDisk;
   if (target.readOnly) {
     // Source status and placement's snapshot reads are not writers. In particular, a concurrent purge may have
     // removed the stored disk after their first metadata read; never allocate a replacement or clear pending here.
-    const stored = await agentDiskOf(store, agentId), pinned = target.launch?.archilDisk;
-    if (pinned?.kind !== "launch" && (!stored || stored.removing || stored.pending || pinned && pinned.diskId !== stored.diskId))
+    const stored = await agentDiskOf(store, agentId, defaults.region), pinned = target.launch?.archilDisk;
+    if (pinned?.kind !== "launch" && (!stored || stored.removing || stored.pending || pinned && (pinned.diskId !== stored.diskId || pinned.region !== undefined && pinned.region !== stored.region)))
       throw new SnapshotError("prerequisite", "The retained source disk is unavailable or being removed; a read cannot create or replace it.");
-    launchDisk = pinned ?? { diskId: stored!.diskId, kind: "agent" };
+    launchDisk = pinned ?? { diskId: stored!.diskId, region, kind: "agent" };
     const problem = await launchDiskProblem(control, launchDisk.diskId, options.signal ? { signal: options.signal } : {});
     if (problem) throw new SnapshotError("prerequisite", problem);
   } else {
@@ -101,10 +102,10 @@ async function backend(store: SourceStore, agentId: string, options: SourceWorks
       ...(target.launch?.archilDisk ? { launch: target.launch.archilDisk } : {}), ...(options.signal ? { signal: options.signal } : {}) });
   }
   const disk = (options.control?.makeDisk ?? archilDisk)({ disk: launchDisk.diskId, region: settings.region, s3BaseUrl: settings.s3Url,
-    key: () => value, ...(options.control?.baseUrl ? { baseUrl: options.control.baseUrl } : {}) });
+    key: control.key, ...(options.control?.baseUrl ? { baseUrl: options.control.baseUrl } : {}) });
   const opened: ReturnType<typeof archilWorkspace>[] = [];
   const open = (key: string): Workspace => {
-    const work = archilWorkspace(disk, key, { image: { baseImage: settings.image ?? DEFAULT_ARCHIL_EXEC_IMAGE } }); opened.push(work); return work;
+    const work = archilWorkspace(disk, key, { region, image: { baseImage: settings.image ?? DEFAULT_ARCHIL_EXEC_IMAGE } }); opened.push(work); return work;
   };
   let ended: Promise<void> | undefined;
   return { mode: "archil" as const, launchDisk, open, end: () => ended ??= (async () => { if (!target.readOnly) for (const work of opened) await work.sweep(); })() };

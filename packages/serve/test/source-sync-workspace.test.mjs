@@ -62,6 +62,29 @@ test("Mode 2 keeps snapshot bytes only on the selected agent disk and respects a
   await opened.end();
 });
 
+test("source preparation and snapshot reads follow the saved agent disk across placement changes", async t => {
+  const p = await fixture(t), disk = new FakeArchilDisk(), region = "aws-us-east-1";
+  const control = archilControlFetch({ region, strict: true });
+  const defaultKey = "fake-default-key", sourceKey = "fake-source-key";
+  const env = { AGENTRUN_ARCHIL_REGION: "gcp-us-central1", ARCHIL_API_KEY: defaultKey,
+    AGENTRUN_ARCHIL_PLACEMENT: "agent=aws-us-east-1", ARCHIL_API_KEY_AWS_US_EAST_1: sourceKey };
+  const options = { ...p, env, control: { ...control, makeDisk: options => {
+    assert.equal(options.region, region);
+    assert.equal(options.key(), sourceKey);
+    return disk;
+  } } };
+  const writer = await sourceWorkspace(p.store, "agent-one", options);
+  assert.equal(writer.launchDisk.region, region);
+  await writer.workspace.write("blobs/x", "retained");
+  await writer.end();
+  delete env.AGENTRUN_ARCHIL_PLACEMENT;
+  const reader = await sourceSnapshotReader(p.store, "agent-one", options);
+  assert.deepEqual(reader.launchDisk, writer.launchDisk);
+  assert.equal(Buffer.from(await reader.workspace.read("blobs/x")).toString(), "retained");
+  await reader.end();
+  assert.deepEqual([...new Set(control.requests.map(r => r.authorization))], [`Bearer ${sourceKey}`]);
+});
+
 test("Mode 2 with unavailable destination credentials refuses rather than writing a local fallback", async t => {
   const p = await fixture(t); await saveArchilSettings(p.store, { region: "aws-us-east-1", s3Url: "https://s3.us-east-1.aws.archil.com" });
   await assert.rejects(sourceWorkspace(p.store, "agent-one", p));
@@ -87,7 +110,7 @@ test("source-cache reads preserve pending metadata and never write or sweep a re
   for (const mark of [{ pending: true }, { removing: true }]) {
     await storeAgentDisk(p.store, "agent-one", { diskId, ...mark });
     await assert.rejects(sourceWorkspace(p.store, "agent-one", options, { readOnly: true }), error => error.code === "prerequisite");
-    assert.deepEqual(await agentDiskOf(p.store, "agent-one"), { diskId, ...mark });
+    assert.deepEqual(await agentDiskOf(p.store, "agent-one"), { diskId, region: "aws-us-east-1", scope: { kind: "agent", id: "agent-one" }, ...mark });
   }
   await storeAgentDisk(p.store, "agent-one", { diskId });
   disk.files.set(`${sourceSnapshotsKey("agent-one")}/kept`, Buffer.from("retained source"));

@@ -18,13 +18,13 @@
 // refused. A row that is missing, or that does not open under the seal key (sealed under another key, or for another
 // row), refuses in words that name the row and never hold a value. Nothing here reads the environment: the settings,
 // the store's sealed keys and the seal key are handed in.
-import { ARCHIL_API_KEY_ROW, type ArchilSettings, DEFAULT_ARCHIL_EXEC_IMAGE } from "../archil-settings.js";
+import { ARCHIL_API_KEY_ROW, type ArchilSettings, DEFAULT_ARCHIL_EXEC_IMAGE, runDiskRegion } from "../archil-settings.js";
 import type { KeyEnv } from "../key-meta.js";
 import type { SealedKeys, Settings } from "../store/store.js";
 import { type FolderTakeover, takeOverFolder } from "./folder-takeover.js";
 import { leaveMountRevoke } from "./mount-revoke-left.js";
 import { stderrLog } from "./computer-intervals.js";
-import { archilApiKey } from "./archil-key.js";
+import { archilAccount } from "./archil-key.js";
 import { type ArchilDisk, type ArchilDiskOptions, type ArchilImage, archilDisk, pinnedImage } from "./archil-disk.js";
 import { type ArchilMountCredentialOptions, type MountCredential, mintMountToken, nicknameOf, removeMountToken, removeOlderMountTokens, removeRunMountTokens } from "./archil-mount-credential.js";
 import { COMPUTER_LIFETIME_MS } from "./computer-deps.js";
@@ -158,25 +158,30 @@ export async function archilWhereHeld(options: ArchilClaimOptions): Promise<Arch
 }
 
 export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilClaim> {
-  const { settings, sealKey } = options;
-  if (settings === undefined) {
+  const { settings: defaults, sealKey, run, env } = options;
+  if (defaults === undefined) {
     throw new ArchilClaimRefused("This server's Archil disk is not set up (its key's region and S3 endpoint): Mode 2 keeps a run's folder on an Archil disk, so the run can't start.");
   }
-  let image: ArchilImage;
-  try {
-    image = pinnedImage({ baseImage: settings.image ?? DEFAULT_ARCHIL_EXEC_IMAGE });
-  } catch (error) {
-    throw new ArchilClaimRefused(`This server's Archil exec image ${JSON.stringify(settings.image)} can't be used: ${(error as Error).message}`, { cause: error });
+  const region = await runDiskRegion(run.store, run.agentId, run.launch, defaults, env);
+  // Validate the default's image before opening its key. The regional resolver checks an extra row's
+  // image when it reads that row, also before opening the key.
+  let image: ArchilImage | undefined;
+  if (region === defaults.region) {
+    try {
+      image = pinnedImage({ baseImage: defaults.image ?? DEFAULT_ARCHIL_EXEC_IMAGE });
+    } catch (error) {
+      throw new ArchilClaimRefused(`This server's Archil exec image ${JSON.stringify(defaults.image)} can't be used: ${(error as Error).message}`, { cause: error });
+    }
   }
-  // The account key by the one resolver (archil-key.ts): the server's ARCHIL_API_KEY variable first, else the sealed
-  // row, for the disk and for the run's mount credential alike.
+  const settings = await archilAccount(region, { defaults, store: { settings: run.store.settings, sealedKeys: options.keys }, env, sealKey, control: options.control });
+  image ??= pinnedImage({ baseImage: settings.image ?? DEFAULT_ARCHIL_EXEC_IMAGE });
   const held = new Set<string>();
   let released = false;
-  const apiKey = (await archilApiKey({ ...(options.env ? { env: options.env } : {}), keys: options.keys, sealKey })).value;
+  const { control } = settings;
+  const apiKey = control.key();
   held.add(apiKey);
   // The run's disk first (run-disk.ts): its launch's, else its agent's, made now when it has none; every call below is on
   // it alone, the run's mount credential minted, revoked and reclaimed there.
-  const control = { region: settings.region, key: () => apiKey, ...(options.control?.baseUrl ? { baseUrl: options.control.baseUrl } : {}), ...(options.control?.fetch ? { fetch: options.control.fetch } : {}) };
   let chosen: RunDisk;
   try {
     chosen = await runDiskOf({ store: options.run.store, agentId: options.run.agentId, ...(options.mount ? { runId: options.mount.runId } : {}), ...(options.run.launch ? { launch: options.run.launch } : {}), control, signal: options.signal, ...(options.beforeDiskUse ? { beforeDiskUse: options.beforeDiskUse } : {}) });

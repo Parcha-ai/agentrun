@@ -1090,7 +1090,10 @@ test("a pane that names an archil_disk while its workspace keeps panes on anothe
   const deps = (workspaceDisk) => startDeps({
     pinnedOf: async () => ({ revision: revisionOf(sandbox), version: 1 }),
     launchDiskOf: async (_agentId, named) => (named === undefined ? undefined : { diskId: named, kind: "launch" }),
-    paneDiskOf: async (agentId) => (asked.push(agentId), workspaceDisk),
+    paneDiskOf: async (agentId) => {
+      asked.push(agentId);
+      return workspaceDisk && { diskId: workspaceDisk, region: "aws-us-east-1", scope: { kind: "workspace", id: null } };
+    },
   });
   const named = { disk_id: "dsk-00000000000000bb" };
   await assert.rejects(
@@ -1099,6 +1102,9 @@ test("a pane that names an archil_disk while its workspace keeps panes on anothe
   );
   assert.deepEqual(asked, ["a1"], "the workspace's disk was read for the pane's agent");
   assert.deepEqual((await store.runs.list({ agentId: "a1" })).map((run) => run.id), [], "no run made");
+  const pane = await startRun(store, deps("dsk-00000000000000aa"), entryOf(), { input: { content: "" }, pane: "codex" });
+  const pinned = readLaunchBody((await store.runs.launch(pane.id)).body);
+  assert.deepEqual(pinned.archilDisk, { diskId: "dsk-00000000000000aa", region: "aws-us-east-1", kind: "launch" });
   // The workspace's own disk named, no workspace disk, or a run that is no pane: started as before.
   assert.ok(await startRun(await freshStore(), deps("dsk-00000000000000bb"), entryOf(), { input: { content: "" }, pane: "codex", archil_disk: named }));
   assert.ok(await startRun(await freshStore(), deps(undefined), entryOf(), { input: { content: "" }, pane: "codex", archil_disk: named }));

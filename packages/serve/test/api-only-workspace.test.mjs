@@ -474,6 +474,28 @@ test("a scoped request reads the marketplace's list with the package here only w
   assert.equal((await unscoped(server, "GET", "/v2/marketplace/templates")).status, 404, "unscoped, an API-only server serves it no more than before");
 });
 
+test("a scoped API-only request uses its workspace disk's saved account and another workspace gets no disk", async (t) => {
+  const defaultKey = "fake-default-key", workspaceKey = "fake-workspace-key";
+  withEnv(t, { AGENTRUN_ARCHIL_REGION: "gcp-us-central1", ARCHIL_API_KEY: defaultKey,
+    AGENTRUN_ARCHIL_PLACEMENT: "workspace=aws-us-east-1", ARCHIL_API_KEY_AWS_US_EAST_1: workspaceKey });
+  const control = archilControlFetch({ region: "aws-us-east-1", strict: true });
+  const disk = new FakeArchilDisk();
+  const server = await scopedServer(t, { archilControl: { fetch: control.fetch, makeDisk(options) {
+    assert.equal(options.region, "aws-us-east-1");
+    assert.equal(options.key(), workspaceKey);
+    return disk;
+  } } });
+  const path = "/v2/workspace/disk";
+  const made = await inW1(server, "POST", path);
+  assert.equal(made.status, 200, made.text);
+  delete process.env.AGENTRUN_ARCHIL_PLACEMENT;
+  assert.equal((await inW1(server, "GET", path)).body.workspace_disk.disk_id, made.body.workspace_disk.disk_id);
+  assert.equal((await inW2(server, "GET", path)).body.workspace_disk, null);
+  assert.equal((await inW1(server, "GET", path + "/files/desk/AGENTS.md")).status, 200);
+  assert.equal((await inW2(server, "GET", path + "/files/desk/AGENTS.md")).status, 404);
+  assert.deepEqual([...new Set(control.requests.map(r => r.authorization))], [`Bearer ${workspaceKey}`]);
+});
+
 test("a workspace reads and removes its own agent's Archil disk: on a server keeping run folders on its own disk, none", { timeout: 120_000 }, async (t) => {
   const server = await scopedServer(t);
   const { agent } = await seedW1(server);
