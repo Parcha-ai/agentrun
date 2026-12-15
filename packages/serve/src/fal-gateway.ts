@@ -50,7 +50,8 @@ import { FAL_PRICES_ENV, FAL_TOOL, falModelIdIssue, falModelsOf, falModelsPriced
 import { ApiError, type InputIssue } from "./errors.js";
 import { FAL_LENGTH_RULES, type FalInputFields, type FalLengthRules } from "./fal-length-rule.js";
 import { falEstimating, falHidden, falMeter, falSafeInput, PRICE_TTL_MS, priceIn, publicMedia } from "./fal-price.js";
-import { FAL_INPUT_TOO_DEEP, jsonKey } from "./fal-shown.js";
+import { FAL_INPUT_TOO_DEEP } from "./fal-shown.js";
+import { sendableJson } from "./json-sendable.js";
 import { type GatewayRunKeyReader, gatewayRunKeyOf } from "./gateway-run-key.js";
 import { carriedLedger, paidStep, unbookedRefusal } from "./paid-calls.js";
 import { gatewayBase } from "./provider.js";
@@ -501,13 +502,13 @@ const overWords = `larger than ${FAL_ANSWER_MAX_BYTES / (1024 * 1024)} MiB, more
 
 /** One request on the job's key (the gateway's on the run's key as a bearer, fal's own on the server's key as fal names
  *  it): its status and text, read only to FAL_ANSWER_MAX_BYTES (`over` past that). A redirect is an error, never followed
- *  with the key. */
-async function ask(deps: FalJobDeps, key: string, method: "GET" | "POST", url: string, body?: unknown, ms = FAL_REQUEST_MS): Promise<{ status: number; text: string; over?: true; callId?: string; cost?: number; billableUnits: number | null; retryAfterS?: number }> {
+ *  with the key. `body` is JSON text already written (falJob writes a submit's before its hold), sent as it is. */
+async function ask(deps: FalJobDeps, key: string, method: "GET" | "POST", url: string, body?: string, ms = FAL_REQUEST_MS): Promise<{ status: number; text: string; over?: true; callId?: string; cost?: number; billableUnits: number | null; retryAfterS?: number }> {
   const signal = AbortSignal.any([AbortSignal.timeout(ms), ...(deps.signal ? [deps.signal] : [])]);
   const response = await (deps.fetch ?? fetch)(url, {
     method,
     headers: { authorization: deps.route === "direct" ? `Key ${key}` : `Bearer ${key}`, accept: "application/json", ...(body === undefined ? {} : { "content-type": "application/json" }) },
-    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    ...(body === undefined ? {} : { body }),
     redirect: "error",
     signal,
   });
@@ -764,7 +765,7 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
   if (fieldIssue) return inputRefusal({ ok: false, model, refused: fieldIssue });
   // Before any hold or charge, too: an input nested too deeply to write as JSON (a body of a few kB can nest thousands of
   // levels, in a field the pricer never reads) can't be sent to fal, so it is refused as the caller's, never thrown.
-  if (jsonKey(sent) === undefined) return inputRefusal({ ok: false, model, refused: FAL_INPUT_TOO_DEEP });
+  if (sendableJson(sent, 0) === undefined) return inputRefusal({ ok: false, model, refused: FAL_INPUT_TOO_DEEP });
 
   const ledger = carriedLedger();
   if (!ledger?.paid) return { ok: false, model, refused: unbookedRefusal(`fal ${model}`) };
@@ -809,6 +810,11 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
       ({ holdUsd: hold, basis } = quoted);
     }
   }
+  // The submit's body, written once here, before the hold, and sent as this exact text (so none spared): written again
+  // inside the paid step, a few frames deeper, an input just shallow enough to be written here could run out of stack
+  // after the hold, and be booked at its hold with nothing sent.
+  const body = sendableJson(sent, 0);
+  if (body === undefined) return inputRefusal({ ok: false, model, refused: FAL_INPUT_TOO_DEEP });
   /** What a submit the gateway took is settled at: what its answer says the gateway charged the key, else the hold; an
    *  unpriced job's at $0, never its hold. */
   const takenAt = (result: { cost?: number }): number => (deps.route !== "direct" && result.cost !== undefined ? result.cost : unpriced ? 0 : hold);
@@ -827,9 +833,9 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
       // A 404 makes no job and charges nothing, so the one paid step covers both.
       async () => {
         const suffix = step === undefined ? "" : `?media_step=${step}`;
-        const answer = await ask(deps, key, "POST", `${submitOf(deps, "current")}/${model}${suffix}`, sent, FAL_SUBMIT_MS);
+        const answer = await ask(deps, key, "POST", `${submitOf(deps, "current")}/${model}${suffix}`, body, FAL_SUBMIT_MS);
         if (step !== undefined || deps.route === "direct" || answer.status !== 404) return { ...answer, routes: "current" as const };
-        return { ...(await ask(deps, key, "POST", `${submitOf(deps, "legacy")}/${model}`, sent, FAL_SUBMIT_MS)), routes: "legacy" as const };
+        return { ...(await ask(deps, key, "POST", `${submitOf(deps, "legacy")}/${model}`, body, FAL_SUBMIT_MS)), routes: "legacy" as const };
       },
       // Taken: what the gateway says it charged the key (FAL_COST_HEADER), else its price (direct: fal states none).
       // Refused (a 4xx: the gateway's budget or route check, or fal's own check of the input; or the gateway's pricer

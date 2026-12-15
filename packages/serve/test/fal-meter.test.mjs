@@ -1196,3 +1196,14 @@ test("fal safety preserves object identity unless a job changes", async () => {
   assert.equal(sent.requests[1].input.safety_tolerance, 2);
   assert.equal(changed.input.safety_tolerance, 4);
 });
+
+test("a fal job whose input carries a field fal never reads nested 5,000 levels deep is refused as the caller's: no price read, nothing held, sent or booked", async (t) => {
+  const run = await setup(t);
+  let extra = "x";
+  for (let i = 0; i < 5_000; i++) extra = { a: extra };
+  const result = await run.call("run_model", { endpoint_id: "fal-ai/flux/schnell", input: { prompt: "a cat", image_size: "square_hd", extra } });
+  assert.match(textOf(result), /^mcp:fal\/run_model was not sent: its arguments are nested too deeply to send as JSON\./);
+  assert.equal(result.isError, true);
+  assert.deepEqual([run.asked.pricing, run.admits, run.settles, run.received("run_model")], [[], [], [], 0], "no price read, nothing held, booked or received");
+  assert.equal(run.spent(), 0);
+});

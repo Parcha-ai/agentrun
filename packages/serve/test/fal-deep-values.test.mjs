@@ -70,7 +70,8 @@ test("a value too deep to write matches no option a rate table lists: unpriceabl
 });
 
 test("a shown value is its JSON cut at the most characters a quote shows, and a too-deep one is named by its kind", () => {
-  assert.equal(shownJson("a".repeat(5_000)).length, FAL_SHOWN_MAX_CHARS);
+  assert.equal(FAL_SHOWN_MAX_CHARS, 200, "a quote shows at most 200 characters of a value");
+  assert.equal(shownJson("a".repeat(5_000)).length, 200);
   assert.equal(shownJson({ width: 512, height: 512 }), '{"width":512,"height":512}');
   assert.equal(shownJson([1, 2, 3], 4), "[1,2");
   assert.equal(shownJson(undefined), "undefined");
@@ -133,4 +134,50 @@ test("a job whose input can't be written as JSON (a field the pricer never reads
   assert.deepEqual(calls, [], "nothing sent to fal or the gateway");
   assert.deepEqual(admits, [], "nothing held");
   assert.deepEqual(settles, [], "nothing booked");
+});
+
+test("the deepest input a job's check lets through is sent as the text written before its hold; one level deeper is refused as the caller's, unheld", async () => {
+  const model = "fal-ai/flux/schnell";
+  const job = async (levels) => {
+    const dials = [];
+    const admits = [];
+    const settles = [];
+    const paid = { admit: async (request) => (admits.push(request), {}), settle: async (id, usd) => void settles.push(usd) };
+    // fal refuses the submit (a 400 makes no job), so a submit that left is booked at $0, never at its hold.
+    const fetch = async (input, init = {}) => (dials.push({ method: init.method ?? "GET", body: init.body }), new Response("{}", { status: 400 }));
+    const deps = {
+      base: "https://gw.example",
+      key: () => "sk-run-key-deepest",
+      wait: async () => {},
+      fetch,
+      models: [model],
+      prices: { prices: new Map([[model, 0.01]]) },
+      lengths: { ruleFor: async () => ({ why: "is not read in this test" }) },
+      work: localWorkspace(mkdtempSync(join(tmpdir(), "fal-deepest-"))),
+    };
+    const answer = await bookedIn({ call: `call-${levels}`, paid }, () => falJob({ model, input: { prompt: "a cat", image_size: "square_hd", extra: deepObject(levels) } }, deps));
+    return { answer, dials, admits, settles };
+  };
+  const refused = (done) => done.answer.refused === FAL_INPUT_TOO_DEEP;
+  // The deepest input the check lets through moves with the stack, so it is found here, never written down.
+  let most = 1;
+  let least = 1 << 16;
+  assert.equal(refused(await job(most)), false, "a shallow input is sent");
+  assert.equal(refused(await job(least)), true, "an input 65,536 levels deep is refused");
+  while (least - most > 1) {
+    const levels = (most + least) >> 1;
+    if (refused(await job(levels))) least = levels;
+    else most = levels;
+  }
+  const deepest = await job(most);
+  const posts = deepest.dials.filter((dial) => dial.method === "POST");
+  assert.equal(posts.length, 1, `the deepest input passed (${most} levels) is sent: ${JSON.stringify(deepest.answer).slice(0, 300)}`);
+  assert.equal(typeof posts[0].body, "string", "as the text written before its hold");
+  assert.equal(posts[0].body.split('{"a":').length - 1, most, "every level of it");
+  assert.equal(deepest.admits.length, 1, "held once");
+  assert.deepEqual(deepest.settles, [0], "fal refused it: booked at $0, never at its hold");
+  const deeper = await job(most + 1);
+  assert.deepEqual(deeper.answer, { ok: false, model, refused: FAL_INPUT_TOO_DEEP });
+  assert.equal(refusedForInput(deeper.answer), true, "the caller's input");
+  assert.deepEqual([deeper.dials, deeper.admits, deeper.settles], [[], [], []], "one level deeper: nothing sent, held or booked");
 });
