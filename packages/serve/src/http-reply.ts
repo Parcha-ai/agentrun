@@ -1,4 +1,11 @@
-import type { ServerResponse } from "node:http";
+import type { IncomingMessage, ServerResponse } from "node:http";
+
+/** A fresh controller for this reply. It aborts when this request or response closes. */
+export function abortOnClose(target: IncomingMessage | ServerResponse) {
+  const controller = new AbortController();
+  target.once("close", () => controller.abort());
+  return controller;
+}
 
 export function send(res: ServerResponse, status: number, body: unknown, headers: Record<string, string | string[]> = {}): void {
   sendJson(res, status, JSON.stringify(body), headers);
