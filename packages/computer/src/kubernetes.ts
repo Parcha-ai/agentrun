@@ -1,0 +1,216 @@
+import { readFileSync } from "node:fs";
+import { CreateRequests } from "./create-requests.js";
+import { COMPUTER_LABEL, DAEMON_IN_COMPUTER, WORK, helloDrift } from "./drift.js";
+import type { Machine } from "./host.js";
+import { hostCall, openBridge, runToExit } from "./hosted/process.js";
+import { KubernetesHost, type KubernetesOptions } from "./kubernetes-host.js";
+import { epochOf } from "./labels.js";
+import { checkMount, readBackOf } from "./mount.js";
+import {
+	checkGpu,
+	checkTenure,
+	checkVolumes,
+	runLifetimeMs,
+	type ComputerProvider,
+	type ComputerRef,
+	type ComputerCapabilities,
+	type ComputerInfo,
+	type ComputerSpec,
+	type CreateContext,
+	type CallContext,
+	type ReleaseHow,
+	type NetworkSpec,
+	type Refusal,
+} from "./provider.js";
+import { failFor, ok } from "./result.js";
+
+const VERSION: string = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
+const SYNC = "agentrun.kubernetes.sync";
+const MAX = 86400000;
+const fail = failFor("kubernetes");
+const daemon = ["env", "AGENTRUN_COMPUTERD_SOCKET=/run/agentrun/daemon.sock", DAEMON_IN_COMPUTER];
+const init = `set -eu
+test "$(id -u)" = 1000
+cd /work
+if mkdir /run/agentrun/started 2>/dev/null; then
+  nohup env AGENTRUN_COMPUTERD_SOCKET=/run/agentrun/daemon.sock /opt/agentrun/computerd init --deadline "$1" --max-deadline "$2" </dev/null >/dev/null 2>&1 &
+fi
+for i in $(seq 1 100); do test ! -S /run/agentrun/daemon.sock || exit 0; sleep .1; done
+exit 1`;
+
+function info(machine: Machine): ComputerInfo {
+	const { id, labels, endsAt: deadline, createdAt } = machine;
+	const epoch = epochOf(labels);
+	const name = labels[COMPUTER_LABEL];
+	if (!name) throw new Error("Missing computer name");
+	return {
+		ref: { id, name },
+		labels,
+		deadline,
+		...(createdAt && { createdAt }),
+		network: "none",
+		state: machine.state === "running" ? "running" : "stopped",
+		...(labels[SYNC] && { mount: readBackOf({ kind: "sync" }, epoch.ok ? epoch.value : undefined) }),
+	};
+}
+
+class KubernetesProvider implements ComputerProvider {
+	readonly id = "kubernetes";
+	readonly version = VERSION;
+	readonly #requests = new CreateRequests();
+	readonly #host: KubernetesHost;
+	constructor(options: KubernetesOptions) {
+		this.#host = new KubernetesHost(options);
+	}
+	capabilities(): ComputerCapabilities {
+		return {
+			kind: "linux",
+			os: "linux",
+			isolation: "gvisor",
+			network: ["none"],
+			daemon: "child",
+			groups: ["exec", "files", "processes"],
+			lifetime: "vendor",
+			maxLifetimeMs: MAX,
+			release: ["delete"],
+			mount: ["sync"],
+			listing: "bulk",
+		};
+	}
+	check(spec: ComputerSpec): Refusal[] {
+		const caps = this.capabilities();
+		const errors = [
+			...checkTenure(spec, caps, this.id),
+			...checkGpu(spec.gpu, caps),
+			...checkMount(spec.mount, caps.mount),
+			...checkVolumes(spec.volumes, caps, WORK),
+		];
+		for (const [key, value] of Object.entries({
+			image: "default",
+			network: "none",
+			user: "1000",
+			workdir: WORK,
+			cpus: 2,
+			memoryMb: 4096,
+			pids: undefined,
+			browser: undefined,
+		})) {
+			const asked = spec[key as keyof ComputerSpec];
+			if ((asked !== undefined || key === "network" || key === "image") && asked !== value)
+				errors.push({ field: key, message: "The computer pool requires " + key + " " + (value ?? "unset") });
+		}
+		if (spec.mount?.kind === "sync" && !epochOf(spec.labels).ok) errors.push({ field: "labels", message: "A synced folder requires a run epoch" });
+		if (spec.labels && (SYNC in spec.labels || COMPUTER_LABEL in spec.labels || Object.values(spec.labels).some((v) => typeof v !== "string")))
+			errors.push({ field: "labels", message: "Invalid or reserved computer labels" });
+		return errors;
+	}
+	create(spec: ComputerSpec, context: CreateContext) {
+		const refused = this.check(spec)
+			.map((r) => r.message)
+			.join(", ");
+		return this.#requests.create(spec, context, {
+			refuse: fail,
+			...(refused && { refused }),
+			make: async (name) => {
+				const lifetimeMs = runLifetimeMs(spec);
+				const labels = { ...spec.labels, [COMPUTER_LABEL]: name, ...(spec.mount && { [SYNC]: "1" }) };
+				const made = await hostCall(
+					this.#host,
+					"create",
+					(ctx) =>
+						this.#host.create({ name, labels, lifetimeMs, image: spec.image, egress: false, backstopAt: new Date(Date.now() + lifetimeMs).toISOString() }, ctx),
+					120000,
+					context.signal,
+				);
+				if (!made.ok) return made;
+				const { id, machine } = made.value;
+				const started = await runToExit(
+					this.#host,
+					id,
+					["sh", "-c", init, "init", machine.endsAt!.toISOString(), new Date(machine.createdAt!.getTime() + MAX).toISOString()],
+					{ what: "start daemon", ms: 20000, ...(context.signal && { signal: context.signal }) },
+				);
+				if (!started.ok) return started;
+				if (started.value.exitCode !== 0) return fail("no_daemon", "The non-root computer daemon did not start");
+				const connection = await this.connect({ id, name });
+				if (!connection.ok) return connection;
+				await connection.value.close();
+				return ok({ id, name, ...(machine.resources && { resources: machine.resources }) });
+			},
+		});
+	}
+	list(labels: Record<string, string>, context: CallContext = {}) {
+		return hostCall(this.#host, "list", async (ctx) => (await this.#host.list(labels, ctx)).map(info), 20000, context.signal);
+	}
+	async attach(ref: { id: string } | { labels: Record<string, string> }, context: CallContext = {}) {
+		const found = await hostCall(
+			this.#host,
+			"attach",
+			async (ctx) => {
+				const matches = "id" in ref ? [await this.#host.get(ref.id, ctx)] : await this.#host.list(ref.labels, ctx);
+				const machine = matches[0];
+				if (matches.length !== 1 || !machine || machine.state !== "running") return undefined;
+				await this.#host.pod(machine.id, ctx);
+				return info(machine);
+			},
+			20000,
+			context.signal,
+		);
+		if (!found.ok) return found;
+		if (!found.value) return fail("not_found", "Expected one running computer");
+		const { ref: computer, deadline, mount } = found.value;
+		return ok({
+			...computer,
+			spec: {
+				image: "default",
+				network: "none" as const,
+				user: "1000",
+				workdir: WORK,
+				cpus: 2,
+				memoryMb: 4096,
+				...(deadline && { deadline }),
+				...(mount && { mount }),
+			},
+		});
+	}
+	async network(ref: ComputerRef, policy?: NetworkSpec, context?: CallContext) {
+		if (policy !== undefined && policy !== "none") return fail("unsupported", "The pool has fixed network policy");
+		const attached = await this.attach(ref, context);
+		return attached.ok ? ok("none" as const) : attached;
+	}
+	async connect({ id, name }: ComputerRef) {
+		const opened = await openBridge(this.#host, id, { argv: [...daemon, "stdio"], name, version: this.version, requestMs: 20000, helloMs: 10000 });
+		if (!opened.ok) return opened;
+		const drift = helloDrift(opened.value.hello, { kind: "linux", version: this.version, groups: this.capabilities().groups, arch: "amd64" });
+		if (!drift.length) return opened;
+		await opened.value.close();
+		return fail("daemon_mismatch", drift.join(", "));
+	}
+	async release({ id, name }: ComputerRef, how: ReleaseHow, context: CallContext = {}) {
+		if (how !== "delete") return fail("unsupported", "This pool only supports deletion");
+		const released = await hostCall(this.#host, "delete", (ctx) => this.#host.delete(id, ctx), 60000, context.signal);
+		if (released.ok) this.#requests.end(name);
+		return released;
+	}
+	async extend(ref: ComputerRef, ttlMs: number, context: CallContext = {}) {
+		if (!Number.isSafeInteger(ttlMs) || ttlMs <= 0 || ttlMs > MAX) return fail("invalid", "Invalid lifetime");
+		const found = await hostCall(this.#host, "read deadline", (ctx) => this.#host.get(ref.id, ctx), 10000, context.signal);
+		if (!found.ok) return found;
+		const machine = found.value;
+		if (!machine?.createdAt || !machine.endsAt || machine.endsAt.getTime() <= Date.now()) return fail("gone", "Computer expired");
+		const deadline = new Date(Math.max(Date.now() + ttlMs, machine.endsAt.getTime()));
+		if (deadline.getTime() > machine.createdAt.getTime() + MAX) return fail("limit", "Lifetime exceeds pool limit");
+		const connection = await this.connect(ref);
+		if (!connection.ok) return connection;
+		try {
+			const moved = await connection.value.client.call("deadline.extend", { at: deadline.toISOString() }, context);
+			if (!moved.ok) return moved;
+			const patched = await hostCall(this.#host, "extend", (ctx) => this.#host.extend(ref.id, deadline, ctx), 10000, context.signal);
+			return patched.ok ? ok({ deadline }) : patched;
+		} finally {
+			await connection.value.close();
+		}
+	}
+}
+export const create = (options: KubernetesOptions): ComputerProvider => new KubernetesProvider(options);
+export const conformance = () => import("./conformance/kubernetes.js");

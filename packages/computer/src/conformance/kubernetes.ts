@@ -1,0 +1,34 @@
+import { create } from "../kubernetes.js";
+import { KubernetesHost, type KubernetesOptions } from "../kubernetes-host.js";
+import { requireLive, type Env } from "./module-kit.js";
+
+export const ENV = {
+	live: "AGENTRUN_COMPUTER_LIVE_KUBERNETES",
+	pool: "COMPUTER_KUBERNETES_POOL",
+	server: "COMPUTER_KUBERNETES_SERVER",
+	namespace: "COMPUTER_KUBERNETES_NAMESPACE",
+	owner: "COMPUTER_KUBERNETES_OWNER",
+	image: "COMPUTER_KUBERNETES_IMAGE",
+	labels: "COMPUTER_KUBERNETES_LABELS",
+};
+export function settingsFromEnv(env: Env = process.env): KubernetesOptions {
+	const pool = env[ENV.pool] ?? "";
+	return {
+		pool,
+		env: {
+			AGENTRUN_KUBERNETES_ALLOWED_POOL: pool,
+			AGENTRUN_KUBERNETES_SERVER: env[ENV.server],
+			AGENTRUN_KUBERNETES_NAMESPACE: env[ENV.namespace],
+			AGENTRUN_KUBERNETES_OWNER: env[ENV.owner],
+			AGENTRUN_KUBERNETES_IMAGE: env[ENV.image],
+			AGENTRUN_KUBERNETES_LABELS: env[ENV.labels],
+		},
+	};
+}
+function liveSettings() {
+	requireLive(process.env, ENV.live, "Kubernetes conformance creates real computers");
+	return settingsFromEnv();
+}
+export const createProvider = () => create(liveSettings());
+export const createHost = () => new KubernetesHost(liveSettings());
+export const conformanceImage = () => "default";

@@ -1049,3 +1049,33 @@ still there, and 2 on a usage error. It reaches your API through the conformance
 reads the same settings as the run and needs no live switch. If one account holds more than one place to list, such as
 an app and a server, the module also exports `sweepScope({ env })`, and `--after` refuses a file recorded for another
 place.
+
+### Kubernetes
+
+The opt-in provider takes a pool name and a server-owned environment. Set
+`AGENTRUN_KUBERNETES_POOL` and the matching `AGENTRUN_KUBERNETES_ALLOWED_POOL`,
+`AGENTRUN_KUBERNETES_SERVER` (HTTPS), `AGENTRUN_KUBERNETES_NAMESPACE`,
+`AGENTRUN_KUBERNETES_OWNER` (unique per server generation) and
+`AGENTRUN_KUBERNETES_IMAGE` (pull reference by digest). Optional
+`AGENTRUN_KUBERNETES_LABELS` contains operator labels as a JSON object.
+The server must have kubectl and a network-authenticated API proxy that binds
+each machine to its own claims. Do not enable this on an anonymous API or a
+shared namespace without enforced per-owner admission and exec isolation.
+
+A dedicated gVisor SandboxWarmPool must enforce no networking for the lifetime
+of each pod. Make the network policy effective before provisioning. Only its
+trusted template may set the pod annotation `agentrun.ai/network: none`.
+Provide one Linux amd64 container with two CPUs, 4 GiB memory, 10 GiB ephemeral
+storage, token automount and privilege escalation disabled, UID 1000, a read-only
+matching /opt/agentrun/computerd, writable /work and /workspace, and a private
+/run/agentrun owned by that UID. Run a persistent idle command. No kubeconfig
+enters the pod. The controller must honor claim shutdownTime and Delete.
+After a failed or interrupted create, reconcile by owner and request labels,
+then sweep failed claims by ID. The shutdown time is the final backstop.
+
+Run conformance with a fresh scope. Its environment uses COMPUTER_KUBERNETES_
+followed by SERVER, NAMESPACE, OWNER, POOL, IMAGE and optional LABELS. Only set
+AGENTRUN_COMPUTER_LIVE_KUBERNETES=1 on a disposable pool. Test the exec stream
+first, then the whole suite. This provider supports timed Linux computers with
+synchronized folders. Persistent agent ownership, desktop, GPU, custom images
+and direct mounts are unavailable.
