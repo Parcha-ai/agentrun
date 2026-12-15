@@ -1021,7 +1021,7 @@ The package README's [Conformance](README.md#conformance) section has the JSON s
 - **A proxy for your vendor calls.** Behind a corporate proxy or a gateway that holds one allowlist, set the standard
   `HTTPS_PROXY` (or `HTTP_PROXY`) and `NO_PROXY` where the server and the runner start. `agentrun-serve` installs them
   once for the process: Node's `http.setGlobalProxyFromEnv` for `https.request`, and its own undici as the global
-  dispatcher for `fetch` and Node's global `WebSocket`, reading `NO_PROXY` as Node does; gRPC (Modal's and boxd's SDKs) gets the same values as its own `grpc_proxy` and `no_grpc_proxy`; E2B's
+  dispatcher for `fetch` and Node's global `WebSocket`. Each reads the variables as its Node counterpart does: `https.request` as Node's `https.request` (an empty lowercase value passed over, a `*` anywhere in `NO_PROXY` sending every host direct), `fetch` and `WebSocket` as Node's `fetch` (an empty lowercase value kept, `*` sending every host direct only as the whole of `NO_PROXY`); gRPC (Modal's and boxd's SDKs) gets the same values as its own `grpc_proxy` and `no_grpc_proxy`; E2B's
   SDK, whose fetch is its own undici Agent, is handed the proxy as its `proxy` option, one for all its hosts, so only an
   entry covering the whole domain (`.e2b.app`) sends E2B direct; Morph's SSH gateway goes through
   the proxy's CONNECT tunnel (the proxy must allow CONNECT to port 22). Loopback and the server's own public address
