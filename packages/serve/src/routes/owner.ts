@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { send } from "../http-reply.js";
 import type { OpenViewers } from "../browser-live.js";
 import { ApiError, invalid } from "../errors.js";
 import { MAX_CANDIDATES } from "../import.js";
@@ -20,11 +21,10 @@ interface OwnerRouteDeps {
   sayForwarded(req: IncomingMessage): void;
   authFailed(route: string, reason: string): void;
   bodyOf(req: IncomingMessage): Promise<Json>;
-  send(res: ServerResponse, status: number, body: unknown, headers?: Record<string, string | string[]>): void;
 }
 
 export function ownerRoutes(deps: OwnerRouteDeps) {
-  const { startToken, bodyOf, offersImport, viewers, clientOf, authFailed, sayForwarded, send } = deps;
+  const { startToken, bodyOf, offersImport, viewers, clientOf, authFailed, sayForwarded } = deps;
 
   /** A read only this server's page makes: the browser says so (Sec-Fetch-Site), or its Origin is this server's. A
    *  same-origin GET carries no Origin and no body, so fromPage's checks would refuse the page itself. */

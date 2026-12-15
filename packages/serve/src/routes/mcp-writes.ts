@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { send } from "../http-reply.js";
 import { apiOnlyMcpSave, apiOnlyRefusal } from "../api-only.js";
 import { isComposioKeyEnv } from "../composio-made.js";
 import { COMPOSIO_PER_RUN, type ComposioControl, composioForget, composioNote, composioSave, composioTokenUser } from "../composio-preset.js";
@@ -27,12 +28,11 @@ interface McpWriteDeps {
   scopedOffApiOnlyOrigins(name: unknown): Promise<boolean>;
   refreshMcpMeta(): Promise<void>;
   bodyOf(req: IncomingMessage): Promise<Json>;
-  send(res: ServerResponse, status: number, body: unknown, headers?: Record<string, string>): void;
 }
 
 export function mcpWriteRoutes({
   mcpServers, composioTriggers, mcp, stopping, apiOnlyMcpOrigins, workspaceMcpPublicHttps,
-  apiOnly, control, scopedOffApiOnlyOrigins, refreshMcpMeta, bodyOf, send,
+  apiOnly, control, scopedOffApiOnlyOrigins, refreshMcpMeta, bodyOf,
 }: McpWriteDeps) {
   /** What a save refused while Composio triggers use the server says to do once they are gone (composio-triggers.ts inUse). */
   const SAVE_AFTER_TRIGGERS = "then save the server again";

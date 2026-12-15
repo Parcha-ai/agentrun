@@ -156,7 +156,7 @@ export interface AllowanceRoom {
 }
 
 /** How a step ended, for settle: a model request's as booking.ts reads it; a paid call's charge (null: it did not say). */
-export type Settled = Ended | { end: "charged"; usd: number | null };
+export type Settled = Ended | { end: "charged"; usd: number | null; receiptKey?: string };
 
 export interface CapOptions {
   /** The run's cap, read before every paid check, so a raise holds from the next one. Undefined: no cap. */
@@ -178,6 +178,8 @@ export interface Cap {
   /** Books a step that ended, its hold let go: a model request by how it ended, a paid call at its charge (its hold when
    *  it said none). Answers its figure. */
   settle(id: string, ended: Settled): Promise<number | null>;
+  /** Replace one unknown tool charge. Returns undefined for a stale or already priced receipt. */
+  amend(id: string, receiptKey: string, usd: number): Promise<number | undefined>;
   /** A request's least admission: its input and least output at its price, the figure admit refuses it below. */
   leastUsd(request: ModelCapRequest): number;
   spentUsd(): number | null;
