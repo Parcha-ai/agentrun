@@ -59,7 +59,7 @@ const completed = (index, request_id, result, endpoint = VOICE) => ({
 
 /** One run's gateway pinned to fal's address (the fake answering), whose wait_for_jobs answers `answer()` as one text
  *  block, the JSON text fal sends. `work`: the run's files. `paid`: every hold and settlement the call booked. */
-async function runOn(t, answer, { wrap } = {}) {
+async function runOn(t, answer, { wrap, resultGuard } = {}) {
   const fake = await startFakeMcp({ token: TOKEN });
   t.after(() => fake.close());
   const said = [];
@@ -83,6 +83,7 @@ async function runOn(t, answer, { wrap } = {}) {
     settle: (id, usd, options) => (booked.push({ settle: id, usd }), tools.settle(id, usd, options)),
   };
   const gateway = mcpGateway({
+    resultGuard,
     redact: keepText,
     pin: { fal: { url: FAL, tools: [{ name: "wait_for_jobs", inputSchema: { type: "object" } }], meter: "fal" } },
     credentials: { fal: { url: FAL, headers: { authorization: `Bearer ${TOKEN}` } } },
@@ -97,9 +98,10 @@ async function runOn(t, answer, { wrap } = {}) {
     booked,
     said,
     /** wait_for_jobs, checked to work: not an error, and its text fal's byte for byte. */
-    async wait() {
+    async wait(refused) {
       const callId = `c${(calls += 1)}`;
       const result = await bookedIn({ call: callId, paid }, () => gateway.call("fal", "wait_for_jobs", { requests: [{ index: 0, request_id: "any" }] }, { signal: new AbortController().signal, callId }));
+      if (refused) return result;
       assert.equal(result.isError, undefined, `the call works: ${textOf(result)}`);
       assert.equal(textOf(result), said.at(-1), "the model reads fal's answer byte for byte");
       return result;
@@ -336,4 +338,21 @@ test("on a run's files attached in a computer (a Docker box), a completed job is
   assert.ok(computer.calls.some(([method, params]) => method === "files.move" && params.to === `/workspace/evidence/fal/${sibling}.json`), "by its files.move");
   assert.equal(await readFile(join(run.work, at), "utf8"), "RACED IN", "the file that landed first is kept, never replaced");
   assert.deepEqual((await tree(run.work)).filter((path) => path.endsWith(".tmp")), [], "no temporary file is left");
+});
+
+test("result moderation precedes the meter's own result file", async t => {
+  const id = "01a1fae4-8bd3-74a0-a095-67c75220bb80";
+  const value = { note: "RESULT-A" };
+  let verdict = "refuse";
+  const resultGuard = {
+    mode: "gate", runId: "run-a", agentId: "agent-a",
+    check: async () => ({ verdict, text: "LINE-A" }),
+    decider: { guard: async () => ({ wall: null, injection: 0 }) },
+  };
+  const run = await runOn(t, () => ({ jobs: [completed(0, id, value)] }), { resultGuard });
+  assert.equal(textOf(await run.wait(true)), "LINE-A");
+  assert.deepEqual(await tree(run.work), []);
+  verdict = "allow";
+  await run.wait();
+  assert.deepEqual(await filed(run.work, id), value);
 });

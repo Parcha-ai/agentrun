@@ -1514,6 +1514,10 @@ export type Capabilities = {
   features: Features;
   regions: Array<Region>;
   limits: Limits;
+  result_guard: {
+    mode: "off" | "shadow" | "gate";
+    injection: "off" | "direct" | "unavailable";
+  };
   page_guard: {
     mode: "off" | "warn" | "shadow" | "gate";
     route: "direct" | "unavailable";

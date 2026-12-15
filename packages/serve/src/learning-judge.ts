@@ -164,16 +164,16 @@ function wordsOf(value: unknown, max: number): string | undefined {
   return characters.length === 0 ? undefined : characters.length > max ? `${characters.slice(0, max - 1).join("")}…` : line;
 }
 
+function refusedResult(value: Partial<ConnectorResultAnswer>): HostVerdict {
+  const text = wordsOf(value.text, 1_000);
+  const reason = value.reason_class;
+  return { refused: true, result: { verdict: "refuse", ...(text ? { text } : {}),
+    ...(typeof reason === "string" && CATEGORY.test(reason) ? { reason_class: reason } : {}),
+    ...(value.retryable === true ? { retryable: true } : {}) } };
+}
+
 /** A refusal's `category`, `message` and `fix` as the host gave them, each left out when it is not in its shape. */
-function refusedOf(one: { category?: unknown; message?: unknown; fix?: unknown; result?: unknown }): HostVerdict {
-  if (one.result && typeof one.result === "object") {
-    const value = one.result as Partial<ConnectorResultAnswer>;
-    const text = wordsOf(value.text, 1_000);
-    const reason = value.reason_class;
-    return { refused: true, result: { verdict: "refuse", ...(text ? { text } : {}),
-      ...(typeof reason === "string" && CATEGORY.test(reason) ? { reason_class: reason } : {}),
-      ...(value.retryable === true ? { retryable: true } : {}) } };
-  }
+function refusedOf(one: { category?: unknown; message?: unknown; fix?: unknown }): HostVerdict {
   const message = hostWordsOf(one.message);
   const fix = hostWordsOf(one.fix);
   return { refused: true, ...(typeof one.category === "string" && CATEGORY.test(one.category) ? { category: one.category } : {}), ...(message === undefined ? {} : { message }), ...(fix === undefined ? {} : { fix }) };
@@ -196,12 +196,13 @@ function itemVerdictsOf(value: unknown): ItemVerdict[] | undefined {
 /** A verdict as a row or an answer holds it, or undefined when it is none. */
 export function verdictOf(value: unknown): HostVerdict | undefined {
   if (typeof value !== "object" || value === null) return undefined;
-  const one = value as { keep?: unknown; message_id?: unknown; refused?: unknown; category?: unknown; message?: unknown; fix?: unknown; unjudged?: unknown; items?: unknown };
+  const one = value as { keep?: unknown; message_id?: unknown; refused?: unknown; category?: unknown; message?: unknown; fix?: unknown; unjudged?: unknown; items?: unknown; result?: unknown };
   if (one.keep === true) {
     const items = itemVerdictsOf(one.items);
     if (items) return { keep: true, items };
     return typeof one.message_id === "string" && one.message_id ? { keep: true, message_id: one.message_id } : { keep: true };
   }
+  if (one.refused === true && one.result && typeof one.result === "object") return refusedResult(one.result);
   if (one.refused === true) return refusedOf(one);
   if (typeof one.unjudged === "string") return { unjudged: one.unjudged.slice(0, 300) };
   return undefined;
@@ -222,7 +223,7 @@ function answerVerdict(text: string, kind: HostQuestion["kind"]): HostVerdict {
   }
   const verdict = (body as { verdict?: unknown } | null)?.verdict;
   if (verdict === YES[kind]) return { keep: true };
-  if (kind === "connector_result" && verdict === "refuse") return refusedOf({ result: body });
+  if (kind === "connector_result" && verdict === "refuse") return refusedResult(body as ConnectorResultAnswer);
   if (verdict === "refuse") return refusedOf(body as { category?: unknown; message?: unknown });
   return { unjudged: "the host's answer names no verdict" };
 }

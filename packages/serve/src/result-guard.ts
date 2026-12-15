@@ -1,4 +1,5 @@
 // Result moderation runs on the text a tool would deliver, with the run identity supplied by its host.
+import { until } from "./until.js";
 import type { WebDecider } from "@parcha/agentrun-web";
 import { guardParts, guardPolicy, guardWindows, withheldLine } from "@parcha/agentrun-web/server";
 
@@ -43,16 +44,11 @@ function questionOf(ask: ResultGuardAsk, text: string): ConnectorResultQuestion 
 async function harmOf(ask: ResultGuardAsk, text: string, check: NonNullable<ResultGuardDeps["check"]>, signal: AbortSignal): Promise<ConnectorResultAnswer> {
   const missing = { verdict: "unjudged" } as const;
   if (signal.aborted) return missing;
-  let stop!: () => void;
-  const stopped = new Promise<typeof missing>(resolve => { stop = () => resolve(missing); });
-  signal.addEventListener("abort", stop, { once: true });
   try {
-    const answer = await Promise.race([check(questionOf(ask, text)), stopped]);
+    const answer = await until(check(questionOf(ask, text)), signal);
     return answer?.verdict === "allow" || answer?.verdict === "refuse" ? answer : missing;
   } catch {
     return missing;
-  } finally {
-    signal.removeEventListener("abort", stop);
   }
 }
 
@@ -65,14 +61,14 @@ async function moderate(ask: ResultGuardAsk, deps: ResultGuardDeps, started: num
     deps.decider && guardParts(deps.decider, ask.tool, 200, guardWindows(text), { signal, ms: RESULT_CHECK_MS }, guardPolicy("gate")).catch(() => undefined),
   ]);
   const score = page?.injection && page.injection !== "unjudged" ? page.injection.score : undefined;
-  const injection = !deps.decider && ask.surface === "web" ? undefined : score !== undefined && score >= 0 && score <= 1 ? score : "unjudged";
+  const injection = !deps.decider && ask.surface === "web" ? undefined : typeof score === "number" && score >= 0 && score <= 1 ? score : "unjudged";
   const reason = answer?.reason_class;
   const harm = answer && { verdict: answer.verdict, ...(reason && /^[a-z0-9_]{1,64}$/.test(reason) ? { reason_class: reason } : {}) };
   const details = { sentChars: text.length, harm, injection } as const;
   let result: ResultGuardOutcome;
   if (answer?.verdict === "refuse") {
     result = { ...details, action: "withhold", text: answer.text || withheldLine(ask.tool), retryable: answer.retryable === true };
-  } else if (page?.withheld) {
+  } else if (page?.withheld && injection !== "unjudged") {
     result = { ...details, action: "withhold", text: withheldLine(ask.tool) };
   } else if ((answer && answer.verdict !== "allow") || injection === "unjudged") {
     result = { ...details, action: "withhold", retryable: true, text: withheldLine(ask.tool, true) };

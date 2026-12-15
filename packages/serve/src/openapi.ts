@@ -5066,7 +5066,7 @@ const CONSOLE_URL = (what: string): Json => ({ type: "string", format: "uri", de
 /** The RUN_FIELDS every run's view and summary hold (runs.ts): required, beside the contract's. */
 export const RUN_FIELDS_SENT = ["revision", "kind", "archived_at"];
 /** The capabilities every answer carries beside the contract's required ones (server.ts capabilitiesWith). */
-export const CAPABILITIES_SENT = ["learning_model", "models", "places", "tools", "learning", "switches", "harnesses", "budgets", "page_guard"];
+export const CAPABILITIES_SENT = ["learning_model", "models", "places", "tools", "learning", "switches", "harnesses", "budgets", "page_guard", "result_guard"];
 /** This server's own agent fields every agent answer carries (agents-store.ts agentView): required, beside the contract's. */
 export const AGENT_FIELDS_SENT = ["kind", "revision", "revisions", "archived_at"];
 /** The field every saved sign-in is sent with beside the contract's, required: `secret`, its one secret's metadata
@@ -5932,6 +5932,11 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     warnings: { type: "array", items: ref("schemas/InputIssue"), description: "What this host still lacks for the agent to run, and a workflow agent's own warnings as POST /workflows/validate gives them for its tools (each at its pointer under `definition.workflow`, with its `code`), as a create (POST /agents) or a commit (PUT .../definition) answers them, the same shape apply's warnings take. Absent from every other answer (GET and list never send it).", "x-agentrun-serve": "warnings/1" },
   },
   Capabilities: {
+    result_guard: {
+      ...closed({ mode: { enum: ["off", "shadow", "gate"] }, injection: { enum: ["off", "direct", "unavailable"] } }),
+      description: "Effective result moderation mode and operator page judge. With no launch hook the mode is off.",
+      "x-agentrun-serve": "resultguard/1",
+    },
     page_guard: {
       ...closed({ mode: { enum: ["off", "warn", "shadow", "gate"] }, route: { enum: ["direct", "unavailable"] } }),
       description: "Configured page guard mode and operator route. Direct means a TypeSafe key is configured and web Jev is enabled. No probe is sent.",

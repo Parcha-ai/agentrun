@@ -138,3 +138,26 @@ test("the operator result mode defaults to shadow, rejects unknown values and re
   }
   assert.throws(() => resultGuardFrom({ AGENTRUN_RESULT_GUARD: "warn" }), /AGENTRUN_RESULT_GUARD/);
 });
+
+test("a missing MCP page judge only records would_withhold in shadow", async () => {
+  const logged = Promise.withResolvers();
+  const result = await guardResult(ask, { mode: "shadow", check: allow, log: logged.resolve });
+  assert.equal(result.text, ask.text);
+  assert.equal(JSON.parse(await logged.promise).action, "would_withhold");
+});
+
+test("a stop bounds both pending checks and an unavailable host cannot pass on a good page score", async () => {
+  const stop = new AbortController();
+  const pending = () => new Promise(() => {});
+  const checking = guardResult(ask, { mode: "gate", signal: stop.signal, check: pending, decider: { guard: pending } });
+  stop.abort();
+  const result = await checking;
+  assert.equal(result.harm.verdict, "unjudged");
+  assert.equal(result.injection, "unjudged");
+  assert.equal(result.retryable, true);
+  for (const deps of [{ check: async () => ({ verdict: "unjudged" }), decider: score(0) }, { check: allow, decider: score("0") }]) {
+    const answer = await guardResult(ask, { mode: "gate", ...deps });
+    assert.equal(answer.action, "withhold");
+    assert.equal(answer.retryable, true);
+  }
+});
