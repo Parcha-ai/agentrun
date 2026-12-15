@@ -396,20 +396,22 @@ test("a trigger's registration upstream goes before its row: a Composio failure 
 });
 
 test("an agent's stored Archil disk with Archil off keeps the delete from finishing: 503, the agent kept and refusing runs; with Archil on again the next DELETE deletes the disk there, then 204", { timeout: 120_000 }, async (t) => {
-  const disk = "dsk-a9de1e7e00000001";
-  const control = archilControlFetch({ region: "aws-us-east-1", strict: true, disks: [{ id: disk, name: "its-disk" }] });
+  const disk = "dsk-a9de1e7e00000001", region = "aws-us-east-1";
+  const control = archilControlFetch({ region, strict: true, disks: [{ id: disk, name: "its-disk" }] });
   const FAKE_ARCHIL_KEY = "fake-test-key-archil-a9-0001";
   withEnv(t, { ARCHIL_API_KEY: FAKE_ARCHIL_KEY },["ARCHIL_API_KEY", "AGENTRUN_ARCHIL_REGION", "AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE"]);
   const { api, store } = await serve(t, { archilControl: { baseUrl: control.baseUrl, fetch: control.fetch } });
   const { agentId, runId } = await finishedAgent(api);
-  // A row from before placement, with no scope or region. Turning Archil off left it stored on the agent.
-  await store.settings.put(agentDiskKey(agentId), { diskId: disk });
+  // Turning Archil off leaves the disk and its placement stored on the agent.
+  await storeAgentDisk(store, agentId, { diskId: disk, region });
 
   await notYet(api, agentId, runId, /Archil is off/);
   assert.ok(control.disks.has(disk), "the disk is still at Archil");
-  assert.deepEqual(await store.settings.get(agentDiskKey(agentId)), { diskId: disk }, "and stored on the agent");
+  assert.deepEqual(await store.settings.get(agentDiskKey(agentId)), {
+    diskId: disk, region, scope: { kind: "agent", id: agentId },
+  }, "the failed delete preserves the agent's disk and placement");
 
-  await saveArchilSettings(store, { region: "aws-us-east-1", s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" });
+  await saveArchilSettings(store, { region, s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" });
   const done = await api("DELETE", `/agents/${agentId}`);
   assert.equal(done.status, 204, JSON.stringify(done.body));
   assert.equal(control.disks.has(disk), false, "its disk deleted at Archil");
