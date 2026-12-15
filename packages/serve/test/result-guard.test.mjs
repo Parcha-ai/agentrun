@@ -78,7 +78,9 @@ for (const verdict of ["refuse", "timeout"]) test(`shadow returns before the ${v
   const waiting = Promise.withResolvers(), recorded = Promise.withResolvers();
   let calls = 0;
   const text = "d".repeat(64001);
-  const answer = await guardResult({ ...ask, text }, { mode: "shadow", check() { calls++; return waiting.promise; }, log: recorded.resolve });
+  const checking = guardResult({ ...ask, text }, { mode: "shadow", check() { calls++; return waiting.promise; }, log: recorded.resolve });
+  const answer = await Promise.race([checking, new Promise(resolve => setImmediate(resolve))]);
+  assert.ok(answer, "delivery completes while the judge is still pending");
   assert.equal(calls, 1);
   assert.equal(answer.action, "deliver");
   assert.equal(answer.text, text);
@@ -104,6 +106,7 @@ test("disabled or unconfigured result checks stay silent", async () => {
   for (const deps of [{ mode: "off", check: allow }, { mode: "shadow" }]) {
     await guardResult(ask, { ...deps, log: line => logs.push(line) });
   }
+  await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(logs, []);
 });
 
@@ -130,9 +133,10 @@ test("a configured MCP host still needs an operator page judge to deliver in gat
 
 test("the operator result mode defaults to shadow, rejects unknown values and reaches children", async () => {
   const { resultGuardFrom } = await import("../dist/env-switch.js");
-  const { runEnv } = await import("../dist/runner/run-env.js");
+  const { forRun, runEnv } = await import("../dist/runner/run-env.js");
   assert.equal(resultGuardFrom({}), "shadow");
   for (const mode of ["gate", "off", "shadow"]) {
+    assert.equal(forRun("AGENTRUN_RESULT_GUARD", mode), true);
     const env = runEnv({ AGENTRUN_RESULT_GUARD: " " + mode + " " });
     assert.equal(resultGuardFrom(env), mode);
   }
@@ -151,7 +155,8 @@ test("a stop bounds both pending checks and an unavailable host cannot pass on a
   const pending = () => new Promise(() => {});
   const checking = guardResult(ask, { mode: "gate", signal: stop.signal, check: pending, decider: { guard: pending } });
   stop.abort();
-  const result = await checking;
+  const result = await Promise.race([checking, new Promise(resolve => setImmediate(resolve))]);
+  assert.ok(result, "a stopped check releases delivery without waiting for either judge");
   assert.equal(result.harm.verdict, "unjudged");
   assert.equal(result.injection, "unjudged");
   assert.equal(result.retryable, true);
