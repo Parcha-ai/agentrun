@@ -157,9 +157,9 @@ async function setup(t, { capUsd = 1, entry = { meter: "fal" }, runId, run, pric
     } }),
   });
   let calls = 0;
-  const call = (tool, args) => {
+  const call = (tool, args, sending) => {
     const callId = `c${(calls += 1)}`;
-    const send = () => gateway.call("fal", tool, args, { signal: new AbortController().signal, callId });
+    const send = () => gateway.call("fal", tool, args, { signal: new AbortController().signal, callId, sending });
     return ledger ? bookedIn({ call: callId, paid }, send) : send();
   };
   const records = async () => store.read(cap.TOOL_SESSION);
@@ -716,6 +716,22 @@ test("submit_jobs is held at the sum of its jobs; a mixed batch holds the priced
   assert.equal(refused.isError, true);
   assert.equal(short.received("submit_jobs"), 0, "priced job beyond the cap");
   assert.deepEqual(lines, ["event=fal_unpriced run=unknown route=mcp jobs=1"]);
+});
+
+test("an unpriced MCP job logs after approval and before the server answers", async (t) => {
+  const lines = safetyLog(t);
+  const job = { endpoint_id: "fal-ai/whisper", input: { audio_url: "https://media.example/voice.mp3" } };
+  let atServer;
+  const run = await setup(t, { runId: "kite-run", run: (args) => {
+    atServer = lines.slice();
+    return reply(args);
+  } });
+  await run.call("run_model", job, async () => "approval declined");
+  assert.equal(run.received("run_model"), 0);
+  assert.deepEqual(lines, []);
+  await run.call("run_model", job);
+  assert.deepEqual(atServer, ["event=fal_unpriced run=kite-run route=mcp jobs=1"]);
+  assert.deepEqual(lines, atServer);
 });
 
 test("an unpriced job cannot hide an excluded model in the same batch", async (t) => {

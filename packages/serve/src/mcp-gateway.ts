@@ -861,7 +861,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     // Fixed prices skip the quote. Both paths prepare the same input, then scope keys as the call leaves.
     const meter = serverMeter?.bills(tool) ? serverMeter : undefined;
     let leaving = meter?.prepare?.(tool, args, options.run) ?? args;
-    const call = async (mark: () => Promise<string | undefined> = sending ?? (async () => undefined)) => {
+    const call = async (unpricedJobs?: number) => {
       const outcome: { unsent?: true; raw?: Record<string, unknown>; waitedMs?: number } = {};
       // Gives back the count its host's room took, for a call admitted that never left.
       let release: (() => void) | undefined;
@@ -882,9 +882,10 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
         }
         outcome.waitedMs = admitted.waitedMs;
         // Refused here (its approval not given, or not saved): unsent, and the count it took given back.
-        const refused = await mark();
+        const refused = await sending?.();
         went = refused === undefined;
         if (!went) release?.();
+        else if (unpricedJobs) logUnpricedFal(options.run, "mcp", unpricedJobs);
         return refused;
       }, outcome, keys?.back);
       // The request's own address check refused it after the mark: it never left, so nothing is booked and its count is
@@ -932,9 +933,8 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     // reply that leaves a job running (fal's submit) is no charge yet: the step is left open, admitted pending, and
     // settled by the answers that say how its jobs ended (settleFrom), or at their holds when the claim ends (settleOpen).
     let jobs: McpOpenJob[] | undefined;
-    const stepped = await paidStep(onLedger, callId ?? name, { name, holdUsd: quote.holdUsd, basis: quote.basis, by: label.charged_by, ...(quote.openOf ? { pending: true as const } : {}) }, () => call(), () => {
+    const stepped = await paidStep(onLedger, callId ?? name, { name, holdUsd: quote.holdUsd, basis: quote.basis, by: label.charged_by, ...(quote.openOf ? { pending: true as const } : {}) }, () => call(quote.unpricedJobs), () => {
       if (!went) return 0;
-      if (quote.unpricedJobs) logUnpricedFal(options.run, "mcp", quote.unpricedJobs);
       jobs = quote.openOf?.(raw);
       return jobs ? LEFT_OPEN : quote.chargeOf(raw);
     });
