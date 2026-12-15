@@ -5,8 +5,12 @@
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { gzipSync } from "node:zlib";
 import { test } from "node:test";
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
 import { mcpGateway, mcpPinOf } from "../dist/mcp-gateway.js";
@@ -697,6 +701,32 @@ test("a talking head whose voice can't be read, or whose rate get_pricing doesn'
   assert.deepEqual(await open.turns(), [null], "an unknown charge");
 });
 
+test("a talking head whose voice comes cut, gzip with no content-length, is sent unpriced through the real media read, never priced at the part that came", async (t) => {
+  // The voice's host sends it gzip-encoded and delimited by its connection's close, then closes the connection halfway
+  // through: the read is a read to make again, so the voice is unread and the job goes on as one whose voice can't be read.
+  const { publicMedia } = await import("../dist/fal-price.js");
+  const { fetch: undiciFetch } = createRequire(fileURLToPath(import.meta.resolve("@parcha/pi-browser")))("undici");
+  const gz = gzipSync(SAMPLES.mp3Info.bytes);
+  const voiceFrom = async (body) => {
+    const server = net.createServer((socket) => {
+      socket.on("error", () => undefined);
+      socket.once("data", () => socket.end(Buffer.concat([Buffer.from("HTTP/1.1 200 OK\r\ncontent-type: audio/mpeg\r\ncontent-encoding: gzip\r\nconnection: close\r\n\r\n"), body])));
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    t.after(() => server.close());
+    const read = publicMedia(async () => ({ lookup: async () => ["93.184.216.34"], fetchImpl: (url, init) => undiciFetch(`http://127.0.0.1:${server.address().port}${new URL(url).pathname}`, init) }));
+    const box = {};
+    box.run = await setup(t, { capUsd: 50, media: { ...TALKING_MEDIA, "https://v3.fal.media/files/voice.mp3": () => read("https://v3.fal.media/files/voice.mp3", new AbortController().signal, box.run.asked.reads.at(-1)) } });
+    return box.run;
+  };
+  // Whole: held at its 3.096 s, to the next whole second past it.
+  const whole = await voiceFrom(gz);
+  await whole.call("run_model", head(FABRIC, { resolution: "480p" }));
+  near(whole.admits[0].holdUsd, 4 * 0.08, "the whole voice, read through the real media read");
+  // Cut halfway: unread, sent unpriced; never held at the part of the voice that came.
+  await sentUnpriced(await voiceFrom(gz.subarray(0, gz.length >> 1)), "run_model", head(FABRIC, { resolution: "480p" }), "a cut voice");
+});
+
 test("submit_jobs is held at the sum of its jobs; a mixed batch holds the priced jobs under a cap", async (t) => {
   const run = await setup(t, { run: (args) => ({ content: [{ type: "text", text: JSON.stringify({ results: args.requests.map((one) => ({ index: one.index, endpoint_id: one.endpoint_id, status: "submitted", request_id: `r${one.index}`, submission_replayed: false })) }) }] }) });
   const requests = [
@@ -1305,4 +1335,15 @@ test("fal safety preserves object identity unless a job changes", async () => {
   assert.equal(sent.requests[0], imageJob);
   assert.equal(sent.requests[1].input.safety_tolerance, 2);
   assert.equal(changed.input.safety_tolerance, 4);
+});
+
+test("a fal job whose input carries a field fal never reads nested 5,000 levels deep is refused as the caller's: no price read, nothing held, sent or booked", async (t) => {
+  const run = await setup(t);
+  let extra = "x";
+  for (let i = 0; i < 5_000; i++) extra = { a: extra };
+  const result = await run.call("run_model", { endpoint_id: "fal-ai/flux/schnell", input: { prompt: "a cat", image_size: "square_hd", extra } });
+  assert.match(textOf(result), /^mcp:fal\/run_model was not sent: its arguments are nested too deeply to send as JSON\./);
+  assert.equal(result.isError, true);
+  assert.deepEqual([run.asked.pricing, run.admits, run.settles, run.received("run_model")], [[], [], [], 0], "no price read, nothing held, booked or received");
+  assert.equal(run.spent(), 0);
 });

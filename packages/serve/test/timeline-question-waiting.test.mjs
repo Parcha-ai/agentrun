@@ -9,7 +9,7 @@ import { follow, serve, withEnv } from "./support.mjs";
 
 const FAUX_ASK_GATE = new URL("./fixtures/faux-ask-gate.mjs", import.meta.url).pathname;
 
-test("a run waiting on the agent's question serves its waiting row on the Timeline, with the question's words, the run's own pending question", { timeout: 90_000 }, async (t) => {
+test("the timeline shows the pending question and delivers one cancellation phase to a follower waiting there", { timeout: 90_000 }, async (t) => {
   const server = await serve(t, { faux: FAUX_ASK_GATE });
   assert.equal((await server.api("POST", "/agents", { definition: { id: "asker", name: "asker", instructions: "Ask.", tools: ["ask_person"] } })).status, 201);
   const started = await server.api("POST", "/agents/asker/runs", { input: { content: "Ask: Shall I go on?" } });
@@ -18,12 +18,23 @@ test("a run waiting on the agent's question serves its waiting row on the Timeli
   await follow(server.api, runId, ["input_required"]);
   const view = (await server.api("GET", `/runs/${runId}`)).body;
   assert.deepEqual([view.status, view.state, view.pending?.kind, view.pending?.question], ["input_required", "waiting", "question", "Shall I go on?"], JSON.stringify(view.pending));
-  const rows = (await server.api("GET", `/runs/${runId}/timeline`)).body.rows;
+  const { rows, next_after } = (await server.api("GET", `/runs/${runId}/timeline`)).body;
   const waiting = rows.filter((row) => row.kind === "waiting");
   assert.equal(waiting.length, 1, `one waiting row: ${JSON.stringify(rows.map((row) => [row.kind, row.summary]))}`);
   assert.equal(waiting[0].summary, "Waiting for you: Shall I go on?");
   assert.equal(waiting[0].text, "Shall I go on?", "its text, the question the box shows");
   assert.equal(rows.at(-1)?.kind === "waiting" || rows.findLastIndex((row) => row.kind === "waiting") > rows.findLastIndex((row) => row.kind === "tool_result"), true, "after the call's result");
+
+  const cancel = await server.api("POST", `/runs/${runId}/cancel`, {});
+  assert.equal(cancel.status, 202, JSON.stringify(cancel.body));
+  const ended = await follow(server.api, runId, ["cancelled"], { after: next_after });
+  const cancelled = (row) => row.kind === "phase" && row.summary === "Run cancelled";
+  const phases = ended.rows.filter(cancelled);
+  assert.equal(phases.length, 1, "a follower at the question sees the cancellation");
+  const replay = (await server.api("GET", `/runs/${runId}/timeline`)).body.rows;
+  assert.deepEqual(replay.filter(cancelled), phases);
+  assert.ok(phases[0].seq > waiting[0].seq);
+  assert.equal(phases[0].created_at, (await server.api("GET", `/runs/${runId}`)).body.ended_at);
 });
 
 test("a question that echoes a value the server holds as a key shows it cut in its waiting row, never in the clear, as every row of the run is", { timeout: 90_000 }, async (t) => {

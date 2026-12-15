@@ -62,7 +62,7 @@ import { existsSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import type { Revision } from "./agent-rows.js";
-import { pinFirst as pinFirstOf } from "./mcp-pin-first.js";
+import { mcpRevisionPins } from "./mcp-revision-pins.js";
 import { uuidv7 } from "./ids.js";
 import { type AgentEntry, type AgentLearningView, type InTurn, agentRevision, agentView, commitAgent, createAgent, etagOf, getAgent, listAgents, makeRevision, ownedElsewhere, type SaveCheck, type SavePrepare, type SaveStamp, setAgentArchived } from "./agents-store.js";
 import { WORKFLOW_ADAPTERS } from "./runner/workflow-adapters.js";
@@ -71,7 +71,7 @@ import { DECISION_ADAPTER, type DecisionOffer, decisionsOf, pageGuardStatus, FAU
 import { FAUX_EXA_ENV, FAUX_FIRECRAWL_ENV, FAUX_FIRECRAWL_KEYED_ENV, FAUX_WEB_ENV, withHeld } from "./web-run.js";
 import { FAUX_MONID_ENV, MONID_KEY_ENV, monidReads, pinMonid, PRICED_BY_USAGE } from "./monid.js";
 import { FAUX_BROWSER_ENV, grantedTools, NODE_TOOLS, shellTools, toolOf, toolsView } from "./tools.js";
-import { ApiError, type InputIssue, invalid, sentence, unsupported } from "./errors.js";
+import { ApiError, type InputIssue, invalid, unsupported } from "./errors.js";
 import { scriptRoute } from "./remote-script.js";
 import { deref, explain } from "./explain.js";
 import { requestIssues } from "./request-issues.js";
@@ -245,7 +245,7 @@ import { HarnessKeysOverStore, harnessKeysSavedHere } from "./harness-keys.js";
 import { SIGN_INS_DIR, vendorsOver } from "./sign-ins.js";
 import { signInsOverStore } from "./sign-ins-store.js";
 import { mcpWriteRoutes } from "./routes/mcp-writes.js";
-import { boundTool, MCP_AUTH_TYPES } from "./mcp-probe.js";
+import { MCP_AUTH_TYPES } from "./mcp-probe.js";
 import { COMPOSIO_KEY_ENVS, type ComposioKeyEnv, composioEnvKey } from "./composio-made.js";
 import { COMPOSIO_MAX_TOOLS, type ComposioControl } from "./composio-preset.js";
 import { ComposioTriggers } from "./composio-triggers.js";
@@ -257,7 +257,7 @@ import { getMcpServer } from "./mcp-store.js";
 import { saveServerOwn } from "./mcp-private-hosts.js";
 import { secretGrantsRoute } from "./onepassword/grants.js";
 import { metaToolOf } from "./mcp-meta.js";
-import { carriedTools, expandMcpGrants, type McpPin, mcpPinOf } from "./mcp-gateway.js";
+import { expandMcpGrants, type McpPin } from "./mcp-gateway.js";
 import { LOOPBACK } from "./mcp-oauth.js";
 import { type EnvWebhook, WEBHOOK_EVENTS, WEBHOOK_FILE, Webhooks } from "./webhooks.js";
 import { SLACK_EVENTS, SlackPosts } from "./slack.js";
@@ -1991,7 +1991,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         }).catch(() => undefined);
   const adapters = options.triggerAdapters ?? TRIGGER_ADAPTERS;
   const openapi = openapiDocument((operationId) => ROUTES.find((r) => r.name === operationId)?.capability, adapters);
-  const { bodies, told, examplesOf, rethrow } = requestIssues(openapi, harnesses);
+  const { bodies, editing, told, examplesOf, rethrow } = requestIssues(openapi, harnesses);
   // Each operation's template (`/runs/{run_id}`), a request span's route: never the path, which holds ids.
   const routeTemplates = templatesOf(openapi.paths as Record<string, unknown>);
   const fixedOperations = fixedOperationsOf(openapi.paths as Record<string, unknown>);
@@ -2407,6 +2407,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     localSync.cancel();
     await localSync.current;
   });
+  const { mcpListingOf, pinFirst } = mcpRevisionPins({
+    store, stopping, metaOf, pinListingOf, mcpTools,
+    dropsFor: (revision) => harnessDrops(env, harnessOfBody(revision.body as { harness?: string })),
+  });
   const pinnedOf = runRevisionSelector(agents.revision);
   const startDeps: StartDeps = {
     project: { ...sourceProjects, place: async given => {
@@ -2447,7 +2451,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       }
       return shareShortOf(env, shape.harness ?? DEFAULT_HARNESS, shape, modelUsd, typeof input === "string" ? input : JSON.stringify(input ?? ""), rateOf, pane, launched);
     },
-    pinFirst: (revision, agent) => pinFirst(revision, agent),
+    pinFirst,
     readyFiles: async (ids) => (await uploadsHere()).readyFiles(ids as string[]),
     files: { hold: (runId, ids) => uploads.hold(runId, ids), release: (runId) => uploads.release(runId), place: (runId, agentId, launch) => archilFiles.place(runId, agentId, launch) },
     fallbackPlace: (kind, tools) => fallbackPlace(kind, tools),
@@ -3462,84 +3466,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  shell tools are refused there, runnerShellNow). */
   const fallbackPlace = async (kind: "agentic" | "workflow", tools: readonly unknown[]): Promise<Place> => defaultPlaceOf(kind, tools, boxOffers, toolOf, await runnerShellNow());
 
-  /** What a wildcard of `revision` leaves out besides (mcpPinOf's leaveOut): a tool whose input its harness would drop or
-   *  retype (runnable.ts harnessDrops), as its save's check leaves it out. None for a workflow, whose nodes bind none. */
-  const retypedBy = (revision: { readonly kind: string; readonly body: unknown }): Parameters<typeof mcpPinOf>[2] => {
-    if (revision.kind !== "agentic") return undefined;
-    const drops = harnessDrops(env, harnessOfBody(revision.body as { harness?: string }));
-    return (server, tool) => drops(server, tool).length > 0;
-  };
-  /** What a save of `revision` pins of the MCP tools it grants (an agentic revision's: a workflow's nodes bind none): each
-   *  granted server listed once, now, with its saved credential (McpServersOverStore.pinListing), as `tools` each server's
-   *  listing in the harnesses' shape for the save's checks (blockersOf's `mcp`), and `pin` making the pin from them. A server
-   *  that cannot be listed keeps the agent's `previous` pin for it when every tool the save grants from it is already
-   *  there (an edit that grants nothing new from it, its instructions say); else the save is refused (422) in words naming
-   *  it: nothing is saved, and saving again once it answers pins it. Each server is the one `workspace` (the revision's
-   *  agent's, whoever asks) means by its name (metaOf). */
-  async function mcpListingOf(revision: NewRevision, previous: unknown, workspace: string | null): Promise<{ tools: (server: string) => ReturnType<typeof mcpTools>; url: (server: string) => string | undefined; pin: () => McpPin | undefined }> {
-    const tools = revision.kind === "agentic" ? ((revision.body as { tools?: readonly string[] }).tools ?? []) : [];
-    // Each MCP grant: one tool's (mcp:<server>/<tool>) or a server's wildcard (mcp:<server>/*), whose server is listed too.
-    const granted = tools.filter((tool) => mcpServerOf(tool) !== undefined);
-    const listings = new Map<string, NonNullable<Awaited<ReturnType<typeof mcpServers.pinListing>>>>();
-    // A server carried from the previous pin, as that pin holds it (its tools already in the harnesses' shape).
-    const carried = new Map<string, McpPin[string]>();
-    const before = (previous && typeof previous === "object" ? previous : {}) as McpPin;
-    const carry = (server: string) => {
-      const kept = Object.hasOwn(before, server) ? before[server] : undefined;
-      // A wildcard of it is carried as the server's tools the previous save pinned, its listing then.
-      const all = kept && granted.every((tool) => { const named = mcpToolOf(tool); return mcpServerOf(tool) !== server || named === undefined || kept.tools.some((one) => one.name === named.tool); });
-      if (all) carried.set(server, kept);
-      return all;
-    };
-    const refused: InputIssue[] = [];
-    await Promise.all([...new Set(granted.map((tool) => mcpServerOf(tool)!))].map(async (server) => {
-      try {
-        const listing = await pinListingOf(server, stopping.signal, workspace, granted);
-        if (listing) listings.set(server, listing);
-      } catch (error) {
-        if (!(error instanceof ApiError)) throw error;
-        if (carry(server)) return;
-        const why = (error.extra.fields as InputIssue[] | undefined)?.[0]?.message ?? error.message;
-        refused.push({ field: `definition.tools[${tools.findIndex((tool) => mcpServerOf(tool) === server)}]`, reason: "unavailable", message: `${sentence(`The MCP server ${server} could not be listed to pin its tools: ${why}`)} Nothing was saved: save again once it answers.` });
-      }
-    }));
-    if (refused.length) throw invalid(refused.sort((a, b) => a.field.localeCompare(b.field)));
-    const bound = (server: string) => {
-      const kept = carried.get(server);
-      // A carried server's tools are checked as pinned, a meta tool marked at its URL then or now (as runnable does).
-      if (kept) return carriedTools(kept, metaOf(server, workspace)?.url);
-      return listings.get(server)?.tools.map((tool) => ({ ...boundTool(tool), ...(tool.grantable === false ? { grantable: false as const, reason: tool.reason! } : {}) }));
-    };
-    return {
-      // A workflow's grants are checked on the registry's listing, as before: its nodes bind no MCP tool, so the save refuses them.
-      tools: revision.kind === "agentic" ? bound : mcpTools,
-      // The address each server's tools are judged at (a meta tool of its host): the pin's carried, else the listing's.
-      url: (server) => carried.get(server)?.url ?? listings.get(server)?.url,
-      pin: () => {
-        if (!granted.length) return undefined;
-        try {
-          // A wildcard leaves out a tool the revision's harness would drop or retype, as the save's check does (runnable.ts).
-          // A carried server's wildcard pins from its tools as the check read them: a meta tool of its host now is left out.
-          return mcpPinOf(granted, { server: (name) => { const kept = carried.get(name); if (kept) return { ...kept, tools: carriedTools(kept, metaOf(name, workspace)?.url) }; const listing = listings.get(name); return listing && { url: listing.url, tools: listing.tools.map(boundTool), prices: listing.prices, toolkit: listing.toolkit }; } }, retypedBy(revision));
-        } catch (error) {
-          throw invalid([{ field: "definition.tools", reason: "not_an_option", message: (error as Error).message }]);
-        }
-      },
-    };
-  }
-
-  /** The revision a run starts on, its MCP tools pinned: one saved with no pin that grants a tool of a server saved here is
-   *  pinned at this, its first run (mcp-pin-first.ts pinFirst, the claim's path too). One that can't be (a server that
-   *  can't be listed, or no longer lists a granted tool) is left unpinned, and runnable refuses it (409) as before. Its
-   *  servers are its agent's (`agent`) workspace's, as runnable and the run's claim read them, whoever starts it. */
-  async function pinFirst(revision: Revision, agent: string): Promise<Revision> {
-    if (((revision as { mcpPin?: unknown }).mcpPin ?? null) !== null) return revision;
-    const workspace = (await store.agents.workspace(agent)) ?? null;
-    const pin = await pinFirstOf(revision, { saved: (server) => metaOf(server, workspace) !== undefined, pinListing: (server, grants) => pinListingOf(server, stopping.signal, workspace, grants), pinOnce: (id, made) => store.agents.pinOnce(id, made), leaveOut: retypedBy(revision) });
-    return pin ? ({ ...revision, mcpPin: pin } as unknown as Revision) : revision;
-  }
-
-
   /** A definition being saved: refused (422 by field) when it can never run here (saveRefusals); else what this host
    *  still lacks, and its pins (mcpListingOf, monidPinOf), each carrying from `previous` what its grants did not change.
    *  `toolsUnnamed`, `workspace` and `asker` are saveRefusals'. */
@@ -4020,7 +3946,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const agentWrites = agentWriteRoutes({
     store, triggers, revisionOf: agents.revision,
     restoreTriggers: () => Boolean(options.apiOnly && options.launchHook),
-    needAgent, agentWrite, createAgentOf, reviseAgentOf, reconcileComputer, refuseHarness,
+    editing, needAgent, agentWrite, createAgentOf, reviseAgentOf, reconcileComputer, refuseHarness,
     bodyOf, linkOrigin, agentExtra, idempotent, send,
     signIns,
     deleteAgentInTurn: (id) => deleteInTurn(id, async () => {

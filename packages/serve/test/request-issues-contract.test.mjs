@@ -111,23 +111,178 @@ test("wrapped and bare edits use their own bodies even when one edit waits for a
   assert.equal(fixed.status, 200, fixed.text);
 });
 
-test("current behaviour: the suggested name on an edit is refused as immutable", async (t) => {
+const badName = (name) => ({
+  field: "definition.name", reason: "wrong_type",
+  message: `definition.name is not a non-empty string, e.g. ${JSON.stringify(name)}`, example: name,
+});
+const badVersion = (version) => ({
+  field: "definition.version", reason: "wrong_type",
+  message: `definition.version is not a positive integer, e.g. ${version}`, example: version,
+});
+
+test("repairing the name on an unchanged edit also gives the version it keeps", async (t) => {
   const { send } = await fixture(t);
   assert.equal((await send("POST", "/agents", agent("original"))).status, 201);
   const etag = (await send("GET", "/agents/original")).headers.etag;
   assert.ok(etag);
   const path = "/agents/original/definition";
   const edit = { ...good, version: 2, name: 5 };
-  const [field] = invalid(await send("PUT", path, { definition: edit }), [{
-    field: "definition.name", reason: "wrong_type", message: 'definition.name is not a non-empty string, e.g. "…"', example: "…",
-  }]);
-  // The suggested string passes the field check. Saving the edit still refuses a change of name.
-  const replay = await send("PUT", path, { definition: { ...edit, name: field.example } });
-  invalid(replay, [{
+  const [name, version] = invalid(await send("PUT", path, { definition: edit }), [
+    badName("original"),
+    { field: "definition.version", reason: "not_an_option", message: "definition.version is 1 here: the number of the revision this definition leaves current",
+      fix: "Send 1, or leave definition.version out.", example: 1 },
+  ]);
+  const replay = await send("PUT", path, { definition: { ...edit, name: name.example, version: version.example } });
+  assert.deepEqual([replay.status, replay.headers.etag, replay.json.revisions], [200, etag, 1]);
+  invalid(await send("PUT", path, { definition: good }), [{
     field: "definition.name", reason: "not_allowed",
     message: "An agent keeps the name it was created with; an edit does not change it.", fix: "Remove definition.name.",
   }]);
   assert.equal((await send("GET", "/agents/original")).headers.etag, etag);
+});
+
+test("wrapped and bare edits name the stored agent, even when its id differs", async (t) => {
+  const { send } = await fixture(t);
+  const created = await send("POST", "/agents", agent("label", { name: "Custom" }));
+  const path = "/agents/label/definition";
+  const headers = { "if-match": created.headers.etag };
+  for (const bare of [false, true]) {
+    const sent = { ...good, name: 5, ...(bare ? { version: 2 } : {}) };
+    const put = (body) => send("PUT", path, bare ? body : { definition: body }, headers);
+    const [field] = invalid(await put(sent), [badName("Custom")]);
+    const replay = await put({ ...sent, name: field.example });
+    assert.deepEqual([replay.status, replay.json.revisions], [200, bare ? 2 : 1]);
+  }
+});
+
+test("wrapped version follows the current revision for a no-op and the count after a restore", async (t) => {
+  const { send } = await fixture(t);
+  const first = await send("POST", "/agents", agent("edit"));
+  const path = "/agents/edit/definition";
+  const put = (definition) => send("PUT", path, { definition });
+  for (const instructions of ["Second.", "Third."]) assert.equal((await put({ instructions, tools: [] })).status, 200);
+  async function repair(edit, expected) {
+    const before = await send("GET", "/agents/edit");
+    const [version] = invalid(await put({ ...edit, version: "two" }), [badVersion(expected)]);
+    assert.equal((await send("GET", "/agents/edit")).headers.etag, before.headers.etag);
+    const replay = await put({ ...edit, version: version.example });
+    assert.deepEqual([replay.status, replay.json.definition?.version, replay.json.revisions], [200, expected, expected]);
+    assert.equal(replay.headers.etag === before.headers.etag, expected === 3);
+  }
+  await repair({ instructions: "Third.", tools: [] }, 3);
+  assert.equal((await send("POST", "/agents/edit/current", { revision: first.json.revision })).status, 200);
+  await repair({ instructions: "Fourth.", tools: [] }, 4);
+  await repair({ instructions: "Fourth.", tools: [], description: "Changed." }, 5);
+});
+
+test("a bare edit suggests a version past the current one and still accepts a later number", async (t) => {
+  const { send } = await fixture(t);
+  const path = "/agents/bare/definition";
+  const created = await send("POST", "/agents", agent("bare"));
+  const put = (version, etag) => send("PUT", path, { instructions: "Again.", tools: [], version }, { "if-match": etag });
+  const [field] = invalid(await put("two", created.headers.etag), [badVersion(2)]);
+  const second = await put(field.example, created.headers.etag);
+  assert.deepEqual([second.status, second.json.definition?.version], [200, 2]);
+  const third = await put(20, second.headers.etag);
+  assert.deepEqual([third.status, third.json.definition?.version], [200, 3]);
+});
+
+test("overlapping requests each use their authorized agent's version", async (t) => {
+  const { send, db } = await fixture(t);
+  for (const id of ["one", "two"]) assert.equal((await send("POST", "/agents", agent(id))).status, 201);
+  const put = (id, instructions, version) => send("PUT", "/agents/" + id + "/definition", { definition: { instructions, tools: [], version } });
+  assert.equal((await put("two", "Changed.", 2)).status, 200);
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const workspace = db.agents.workspace;
+  t.mock.method(db.agents, "workspace", async function (...args) {
+    entered.resolve();
+    await release.promise;
+    return workspace.apply(this, args);
+  }, { times: 1 });
+  const first = put("one", privateText, "two");
+  try {
+    assert.equal(await Promise.race([entered.promise, first]), undefined);
+    invalid(await put("two", privateText, "two"), [badVersion(3)]);
+  } finally {
+    release.resolve();
+  }
+  invalid(await first, [badVersion(2)]);
+});
+
+test("inline runs take the external version and still suggest a usable name", async (t) => {
+  const { send, store } = await fixture(t);
+  const post = (id, definition) => send("POST", "/runs", {
+    external: { source: "acme", kind: "agent", id, version: 8 }, definition, input: { content: "Go." },
+  });
+  invalid(await post("one", { ...good, version: "two" }), [
+    { field: "definition.version", reason: "wrong_type", message: "definition.version is not a positive integer" },
+    { field: "definition.version", reason: "not_allowed", message: "An inline agent's version is its external reference's: the definition names none.", fix: "Remove definition.version." },
+  ]);
+  assert.deepEqual(await store.runs.list({ purged: true }), []);
+  assert.equal((await post("one", good)).status, 202);
+  assert.equal((await store.runs.list({ purged: true })).length, 1);
+  const [field] = invalid(await post("two", { ...good, name: 5 }), [badName("Due diligence")]);
+  assert.equal((await post("two", { ...good, name: field.example })).status, 202);
+});
+
+test("only a possible tool pin difference makes an otherwise equal edit's version uncertain", async (t) => {
+  const { db, send } = await fixture(t);
+  const { createAgent } = await import("../dist/agents-store.js");
+  const path = "/agents/pinned/definition";
+  const tools = ["mcp:fake/add"];
+  await createAgent(db, agent("pinned", { tools }));
+  const put = (changes) => send("PUT", path, { definition: { instructions: "Answer.", tools, version: "two", ...changes } });
+  invalid(await put({}), [{
+    field: "definition.version", reason: "wrong_type", message: "definition.version is not a positive integer",
+    fix: "Leave definition.version out. The server determines it when saving the edit.",
+  }]);
+  invalid(await put({ instructions: "Different." }), [badVersion(2)]);
+  invalid(await put({ description: "Updated." }), [badVersion(2)]);
+});
+
+test("previewing a version does not read the clock or allocate a revision id", async (t) => {
+  const { db } = await fixture(t);
+  const { createAgent } = await import("../dist/agents-store.js");
+  const { requestIssues } = await import("../dist/request-issues.js");
+  const entry = await createAgent(db, agent("preview"));
+  const issues = requestIssues({ paths: {} }, []);
+  const req = {};
+  issues.bodies.set(req, { definition: { instructions: "Next.", tools: [], version: "two" } });
+  issues.editing.set(req, entry);
+  const issue = { field: "definition.version", reason: "wrong_type", message: "definition.version is not a positive integer" };
+  const failure = new ApiError("input_invalid", issue.message, { fields: [issue] });
+  const now = t.mock.method(Date, "now", () => assert.fail("preview read the clock"));
+  try {
+    assert.throws(() => issues.rethrow(req, "updateDefinition", failure), (error) => {
+      assert.deepEqual(error.extra?.fields, [badVersion(2)]);
+      return true;
+    });
+    assert.equal(now.mock.callCount(), 0);
+  } finally {
+    now.mock.restore();
+  }
+});
+
+test("a version repair also reports an attempted rename, and a broken definition gets no guess", async (t) => {
+  const { send } = await fixture(t);
+  await send("POST", "/agents", agent("saved"));
+  const put = (body) => send("PUT", "/agents/saved/definition", body);
+  const [version] = invalid(await put({ definition: { ...good, version: "two" } }), [
+    badVersion(1),
+    { field: "definition.name", reason: "not_allowed",
+      message: "An agent keeps the name it was created with; an edit does not change it.", fix: "Remove definition.name." },
+  ]);
+  const fixed = await put({ definition: { instructions: "Answer.", tools: [], version: version.example } });
+  assert.deepEqual([fixed.status, fixed.json.revisions], [200, 1]);
+  invalid(await put({ definition: { instructions: "Answer.", skills: ["missing"], version: "two" } }), [{
+    field: "definition.version", reason: "wrong_type", message: "definition.version is not a positive integer",
+    fix: "Leave definition.version out. The server determines it when saving the edit.",
+  }]);
+  invalid(await put({ definition: 3 }), [{ field: "definition", reason: "wrong_type", message: "definition is not an object" }]);
+  invalid(await put({ definition: good, name: "Misplaced", version: 1 }), [
+    { field: "name", reason: "not_allowed", message: "The body keeps no field name.", fix: "Remove name." },
+    { field: "version", reason: "not_allowed", message: "The body keeps no field version.", fix: "Remove version." },
+  ]);
 });
 
 test("an inline definition is checked apart from its run fields", async (t) => {

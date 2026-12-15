@@ -1,7 +1,7 @@
 // Read-only factory pages over the ordinary run store. Scope is selected in SQL before any journal is read; the
 // keyset cursor is bound to its filters so rows ending or new runs starting cannot shift an offset page.
 import { ApiError } from "./errors.js";
-import { limitOf } from "./http-pagination.js";
+import { limitOf } from "./http-list-params.js";
 import type { RunRow, Store } from "./store/store.js";
 import { ID } from "./validate.js";
 
