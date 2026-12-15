@@ -122,12 +122,15 @@ test("a lost reply after the child commit reconciles the runner once, including 
   }
 });
 
-test("a different child amount cannot replace the runner's own report", async (t) => {
-  const { own, logs, open } = await reportedJob(t, () => 0);
-  const wrong = own.over({ amend: async (_, price) => { await price(9); return 0.1; } });
+for (const other of [true, false]) test(`a different child ${other ? "receipt" : "amount"} cannot replace the runner's report`, async (t) => {
+  const { own, paid, logs, open } = await reportedJob(t, () => 0);
+  await paid.admit({ id: "second", name: "render", holdUsd: 0, basis: "estimate" });
+  await paid.settle("second", null, { awaitingCharge: { key: "second" } });
+  const wrong = own.over({ amend: (key, price) => other ? paid.amend("second", price) : paid.amend(key, () => price(9).then(() => 0.1)) });
   await wrong.amend("receipt", (rate) => rate * 3);
+  await assert.rejects(own.over(paid).admit({ id: "next", name: "render", holdUsd: 1.5, basis: "estimate" }), { code: "spend_cap_reached" });
   assert.equal(await open(3).spentUsd(), 0.75);
-  assert.match(logs[0], /charge_mismatch.*step=\w+ receipt=\w+ runner_usd=0.75 child_usd=0.1/);
+  assert.match(logs[0], /charge_mismatch.*step=\w+ receipt=\w+ child_receipt=\w+ runner_usd=0.75 child_usd=/);
 });
 
 test("a collected charge reaches the original booking across the channel only once", async (t) => {

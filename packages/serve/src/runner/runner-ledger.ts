@@ -214,13 +214,13 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
           const held = at.awaiting?.[key];
           if (!held) return;
           let live = true;
-          let started = false;
+          let matched: string | undefined;
           let usd: number | undefined;
           let writing: Promise<void> | undefined;
           try {
-            const accepted = await chargeWithin(child.amend(key, async () => {
-              if (!live || started) return;
-              started = true;
+            const accepted = await chargeWithin(child.amend(key, async (_, receipt) => {
+              if (!live || matched !== undefined) return;
+              matched = typeof receipt === "string" ? receipt : key;
               // Commit before delivery. If the acknowledgement is lost, the
               // next claim can deliver this same amount without another delta.
               if (held.reported !== undefined) return (usd = held.reported);
@@ -233,7 +233,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
               if (live) return (usd = amount);
             }));
             if (usd === undefined || accepted === undefined || !row?.awaiting) return;
-            if (usd !== accepted) log(`level=error event=charge_mismatch step=${held.step} receipt=${digest(key)} runner_usd=${usd} child_usd=${Number.isFinite(accepted) ? accepted : "unknown"}`);
+            if (usd !== accepted || matched !== key) log(`level=error event=charge_mismatch step=${held.step} receipt=${digest(key)} child_receipt=${digest(matched ?? key)} runner_usd=${usd} child_usd=${Number.isFinite(accepted) ? accepted : "unknown"}`);
             const { [key]: _done, ...awaiting } = row.awaiting;
             row = { ...row, awaiting };
             await persist(row);

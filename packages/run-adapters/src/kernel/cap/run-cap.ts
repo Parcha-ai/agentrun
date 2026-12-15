@@ -327,7 +327,7 @@ export async function paidCalls(writer: SessionWriter, before: BeforeRequest, op
       if (options.stopped?.aborted) return;
       return reports.track(() => steps.amend(key, async (unitUsd) => {
         if (options.stopped?.aborted) return;
-        const amount = await chargeWithin(Promise.resolve(price(unitUsd)));
+        const amount = await chargeWithin(Promise.resolve(price(unitUsd, key)));
         return options.stopped?.aborted ? undefined : amount;
       }));
     },
