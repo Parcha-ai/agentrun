@@ -14,7 +14,7 @@
 // The plan's disk limit refuses in words. Neither the key nor a token is in any error.
 import { createHash } from "node:crypto";
 import { type ArchilDiskRecord, serverIdOf, storedDiskOf, storePendingDisk, workspaceDiskKey } from "../archil-settings.js";
-import type { Settings } from "../store/index.js";
+import type { Runs, Settings } from "../store/index.js";
 import type { ArchilDisk } from "./archil-disk.js";
 import { ArchilDiskLimit, availableDisk, ensureDisk } from "./archil-disks.js";
 import type { ArchilControlOptions } from "./archil-mount-credential.js";
@@ -86,7 +86,7 @@ export class WorkspaceDiskRefused extends Error {
 }
 
 export interface EnsureWorkspaceDiskOptions {
-  readonly store: { readonly settings: Pick<Settings, "get" | "put" | "putIfAbsent" | "replaceIf"> };
+  readonly store: { readonly settings: Pick<Settings, "get" | "put" | "putIfAbsent" | "replaceIf">; readonly runs: Pick<Runs, "list"> };
   /** The region of a disk made before placement. */
   readonly defaultRegion: string;
   /** The request's workspace; null for a request that carries none. */

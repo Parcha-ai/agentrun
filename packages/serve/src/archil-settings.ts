@@ -272,15 +272,23 @@ export const runDiskKey = (runId: string): string => `${ARCHIL_SETTINGS_KEY}.run
 export const UNUSED_DISK_PREFIX = `${ARCHIL_SETTINGS_KEY}.unused-disk.`;
 const unusedDiskKey = (region: string, diskId: string) => `${UNUSED_DISK_PREFIX}${region}.${diskId}`;
 
+/** A launch can claim a disk by id before its creator finishes placement. As in launchDiskHolder,
+ *  runs from before bindings were recorded count too, including purged runs. Never bind a disk here. */
+async function launchUsesDisk(store: { settings: Pick<Settings, "get">; runs: Pick<Runs, "list"> }, diskId: string): Promise<boolean> {
+  return await store.settings.get(launchDiskKey(diskId)) !== undefined ||
+    (await store.runs.list({ disk: diskId, purged: true, limit: 1 })).length > 0;
+}
+
 /** Recheck a failed delete against the scope's current record. A later writer may have
  *  published this very id, even in a legacy row. That cancels the cleanup. */
-export async function unusedDiskOf(settings: Pick<Settings, "get">, key: string, value: unknown, defaultRegion: string) {
+export async function unusedDiskOf(store: { settings: Pick<Settings, "get">; runs: Pick<Runs, "list"> }, key: string, value: unknown, defaultRegion: string) {
   const { diskId, region, scope } = (value ?? {}) as Partial<ArchilDiskRecord>;
   const owner = scope?.kind === "agent" && nonEmpty(scope.id) ? agentDiskKey(scope.id)
     : scope?.kind === "workspace" && (scope.id === null || nonEmpty(scope.id)) ? workspaceDiskKey(scope.id) : undefined;
   if (!owner || !scope || !nonEmpty(diskId) || !ARCHIL_DISK_ID.test(diskId) || !nonEmpty(region) ||
       key !== unusedDiskKey(region, diskId)) throw new Error("invalid unused disk record");
-  const current = await storedDiskOf({ settings }, owner, scope, defaultRegion);
+  if (await launchUsesDisk(store, diskId)) return undefined;
+  const current = await storedDiskOf(store, owner, scope, defaultRegion);
   if (!current) throw new Error(`cannot confirm a different disk in ${owner}`);
   return current.diskId === diskId ? undefined : { diskId, region };
 }
@@ -290,7 +298,7 @@ export async function unusedDiskOf(settings: Pick<Settings, "get">, key: string,
  *  only while it still names the same disk and has not started removing it. Discard a disk
  *  only on a confirmed loss to a different disk. A failed write may have committed. */
 export async function storePendingDisk(
-  store: { settings: Pick<Settings, "get" | "putIfAbsent" | "replaceIf"> },
+  store: { settings: Pick<Settings, "get" | "putIfAbsent" | "replaceIf">; runs: Pick<Runs, "list"> },
   disk: ArchilDiskRecord<"agent"> | ArchilDiskRecord<"workspace">, defaultRegion = disk.region,
   discard?: () => Promise<void>,
 ): Promise<void> {
@@ -308,7 +316,7 @@ export async function storePendingDisk(
     const other = kept.diskId !== disk.diskId;
     if (other && discard) {
       try {
-        await discard();
+        if (!await launchUsesDisk(store, disk.diskId)) await discard();
       } catch (error) {
         // A retry of the original request sees the winner. Leave the losing disk for the janitor.
         const unused = unusedDiskKey(disk.region, disk.diskId);

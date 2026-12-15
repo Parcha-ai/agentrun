@@ -138,6 +138,25 @@ for (const [status, same] of [[200, false], [409, false], [409, true]]) {
   });
 }
 
+test("a workspace ensure leaves a losing disk that another workspace has bound for launches", async t => {
+  const { store, control } = await setup(t);
+  let bound;
+  const fetch = async (url, init) => {
+    const response = await control.fetch(url, init);
+    if (init.method === "POST" && new URL(url).pathname === "/api/disks") {
+      bound = (await response.clone().json()).data.diskId;
+      assert.equal(await launchDiskHolder(store, bound, "team-b"), "yours");
+      await store.settings.put(workspaceDiskKey("team-a"), { diskId: "dsk-1234567890abcdef" });
+    }
+    return response;
+  };
+  await assert.rejects(ensureWorkspaceDisk({ store, workspace: "team-a", agents: [], defaultRegion: REGION,
+    control: { region: REGION, key: () => API, fetch }, disk: () => new FakeArchilDisk(),
+  }), /another disk/);
+  assert.ok(control.disks.has(bound));
+  assert.deepEqual(await store.settings.all({ prefix: "archil.unused-disk." }), []);
+});
+
 test("when Archil refuses to remove a losing disk the store keeps its account and scope for cleanup", async (t) => {
   const { store, control } = await setup(t, { answer: ({ method, path }) =>
     method === "DELETE" && /^\/api\/disks\/dsk-[a-f0-9]+$/.test(path) ? { status: 503, body: { error: "try later" } } : undefined });
@@ -165,7 +184,7 @@ test("a failed cleanup record preserves the original Archil delete error", async
     if (name === workspaceDiskKey(null)) await store.settings.put(name, { diskId: "dsk-1234567890abcdef" });
     return store.settings.putIfAbsent(name, value);
   } };
-  await assert.rejects(ensureWorkspaceDisk({ store: { settings }, workspace: null, agents: [],
+  await assert.rejects(ensureWorkspaceDisk({ store: { settings, runs: store.runs }, workspace: null, agents: [],
     control: { region: REGION, key: () => API, fetch: control.fetch }, disk: () => new FakeArchilDisk(),
   }), (error) => {
     assert.match(error.message, /store offline/);

@@ -14,6 +14,7 @@ import { BrowserbaseProvider } from "@parcha/agentrun-computer/browserbase";
 import { KernelProvider } from "@parcha/agentrun-computer/kernel";
 import { RenderProvider } from "@parcha/agentrun-computer/render";
 import { openSqliteStore } from "../dist/store/index.js";
+import { launchBody } from "../dist/run-launch.js";
 import { SERVER_ID_KEY, serverIdOf } from "../dist/workspace/agent-computer.js";
 import { startJanitor, sweepServerComputers } from "../dist/workspace/computer-janitor.js";
 import { releaseBoundMs } from "../dist/runner/loop-contract.js";
@@ -784,6 +785,29 @@ test("the janitor leaves a published Archil disk alone and preserves a cleanup r
   assert.deepEqual([...control.disks.keys()], [published]);
   assert.equal(await db.settings.get(obsolete), undefined, "a later publish cancels the stale cleanup");
   assert.deepEqual(await db.settings.get(key), replacement);
+});
+
+test("the janitor cancels unused disk cleanup for a launch binding or a run that named the disk", async t => {
+  const db = await sweptStore(t);
+  const bound = "dsk-1000000000000001", named = "dsk-2000000000000002", purged = "dsk-3000000000000003";
+  const ids = [bound, named, purged];
+  await db.settings.put("archil.agent.agent-1", { diskId: "dsk-4000000000000004" });
+  for (const id of ids) await unusedDisk(db.settings, id);
+  await db.settings.put(`archil.launch.${bound}`, { workspace: "team-b" });
+  for (const [id, diskId] of [["using", named], ["past", purged]]) {
+    const body = launchBody({ input: { content: "Work." }, title: "t", place: { mode: "runner" }, archilDisk: { kind: "launch", diskId } });
+    await db.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, { body });
+  }
+  await db.runs.update(await db.claim("past", "runner-a"), { state: "ended", costUsd: 0 });
+  await db.runs.purge("past", { meters: null, spend: { usd: 0 }, learning: null });
+  const control = archilControlFetch({ region: east, strict: true, disks: ids.map(id => ({ id })) });
+  const janitor = startJanitor({ store: db, computers: computers([], {}), env: diskEnv, mountControl: { fetch: control.fetch }, log: () => {} });
+  await janitor.first;
+  await janitor.close();
+  assert.deepEqual([...control.disks.keys()], ids);
+  assert.deepEqual(control.requests, []);
+  assert.deepEqual(await db.settings.all({ prefix: "archil.unused-disk." }), []);
+  assert.deepEqual(await db.settings.get(`archil.launch.${bound}`), { workspace: "team-b" });
 });
 
 test("the janitor limits unused disk retries and never substitutes a default key for a missing region", async t => {

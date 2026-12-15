@@ -7,5 +7,6 @@ region. Agent disks can have their own rule. Each disk keeps its region and scop
 changes. Older records and uploads use the default region. Invalid rules stop startup, and a missing regional
 key prevents access to disks there. A missing upload destination key or an inconsistent disk record returns 503.
 When two regions race to create a disk with different IDs, Serve removes the unused disk and the janitor
-retries any unconfirmed deletion. A region conflict with matching IDs leaves the disk in place.
+retries any unconfirmed deletion. Matching IDs and disks bound to a workspace or named by a launch
+are protected from cleanup.
 Panes on workspace disks keep the agent's learning. Deleting a run there removes only that run's folder.

@@ -616,7 +616,7 @@ async function sweepUnusedDisks(deps: JanitorDeps, cursor: { after?: string }, s
       const { key, value } = rows[(first + i) % rows.length]!;
       cursor.after = key;
       try {
-        const disk = await unusedDiskOf(settings, key, value, defaults.region);
+        const disk = await unusedDiskOf({ settings, runs: store.runs }, key, value, defaults.region);
         if (disk) {
           const account = await archilAccount(disk.region, { defaults, store, env, sealKey, ...(mountControl ? { control: mountControl } : {}) });
           if (cut.aborted) break;

@@ -2030,7 +2030,8 @@ This includes a disk found by name on retry after an interrupted creation.
 If the IDs match but the regions disagree, Serve reports a conflict and keeps the disk. If Archil doesn't
 confirm removal, Serve records the disk's scope at `archil.unused-disk.<region>.<disk-id>`. The janitor retries
 in that region only while the scope names a different disk. It clears the record when Archil confirms the disk
-is gone or the scope now names that disk.
+is gone or the scope now names that disk. A workspace launch binding or a run that named the disk
+(even a purged run) cancels both immediate cleanup and janitor retries.
 Keep the key for each region with disks in use. Uploads always use the default account and files copied into a run
 use the destination disk's account. A caller-supplied disk id that Serve does not manage uses the default account.
 
