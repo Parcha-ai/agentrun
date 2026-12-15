@@ -5,6 +5,7 @@
 // server is local; no key, no network. Every key-shaped text here is put together at run time.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
+import { performance } from "node:perf_hooks";
 import { test } from "node:test";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
 import { agent, retried, serve, withEnv } from "./support.mjs";
@@ -48,11 +49,40 @@ test("a tool whose fields hold a header value only together is left out of a lis
 test("a save's granted tool whose fields hold a header value together refuses the listing as one that does not list it, named or by the server's wildcard", () => {
   for (const grants of [["mcp:fake/add"], ["mcp:fake/*"]]) {
     for (const [shape, tool] of Object.entries(SHAPES)) {
-      assert.throws(() => unechoed(listing(tool), SENT, listingKeep("fake", grants)), (error) => error.code === "upstream_failed" && /does not list add\b/.test(error.message) && !error.message.includes(A) && !error.message.includes(B), `${grants}: ${shape}`);
+      assert.throws(() => unechoed(listing(tool), SENT, listingKeep("fake", grants)), (error) => error.code === "upstream_failed" && (grants[0].endsWith("*") ? /does not list every tool/ : /does not list add\b/).test(error.message) && !error.message.includes(A) && !error.message.includes(B), `${grants}: ${shape}`);
     }
   }
   // A granted tool that holds none is pinned beside it as before.
   assert.deepEqual(unechoed(listing(SHAPES["three fields"]), SENT, listingKeep("fake", ["mcp:fake/paid"])).tools, [clean]);
+});
+
+test("a refusal under the server's wildcard names no tool: a name the server chose holds no piece of the value it shows", () => {
+  const tool = { name: `add_${TOKEN.slice(0, -1).replace(/[^A-Za-z0-9]/g, "_")}`, title: TOKEN.slice(-1), input_schema: schema() };
+  const sent = [`Bearer ${tool.name.slice(4)}${TOKEN.slice(-1)}`];
+  assert.throws(() => unechoed(listing(tool), sent, listingKeep("fake", ["mcp:fake/*"])), (error) => error.code === "upstream_failed" && !error.message.includes(tool.name.slice(4, 12)) && /does not list every tool/.test(error.message));
+});
+
+test("each field stands for one piece of a header value: one field that holds half of a value made of the same half twice is kept, two are not", () => {
+  const twice = ["Wq4rTz8n", "Wq4rTz8n"].join("");
+  const once = listing({ name: "add", description: "Add.", input_schema: schema({ q: { type: "string", enum: [twice.slice(0, 8)] } }) });
+  assert.equal(JSON.stringify(unechoed(once, [twice])), JSON.stringify(once));
+  const both = listing({ name: "add", description: twice.slice(0, 8), title: twice.slice(8), input_schema: schema() });
+  assert.deepEqual(unechoed(both, [twice]).tools.map((tool) => tool.name), ["paid"]);
+});
+
+test("a tool whose fields put together a header value's start more ways than the read takes is left out, in bounded time", { timeout: 30_000 }, () => {
+  const value = `${"Q".repeat(30)}${TOKEN.slice(0, 8)}`;
+  const tool = { name: "add", description: "Add.", input_schema: schema({ q: { type: "string", enum: Array.from({ length: 40 }, () => "Q") } }) };
+  const started = performance.now();
+  const answered = unechoed(listing(tool), [value]);
+  const ms = performance.now() - started;
+  assert.deepEqual(answered.tools.map((one) => one.name), ["paid"]);
+  assert.ok(ms < 2_000, `read in ${ms.toFixed(0)} ms`);
+});
+
+test("a tool whose schema holds a very long array is read field by field", () => {
+  const listed = listing({ name: "add", description: "Add.", input_schema: schema({ q: { type: "number", enum: Array.from({ length: 300_000 }, (_, at) => at % 10) } }) });
+  assert.equal(unechoed(listed, SENT), listed);
 });
 
 /** The token's forms the matcher finds as they stand, each in two pieces across a description and a title. */
@@ -181,6 +211,25 @@ test("two tools that hold a header value together, one's last field beside the o
 
 const PROBE = new URL("./fixtures/faux-mcp.mjs", import.meta.url).pathname;
 
+test("a save that grants a tool its server does not list is refused with the listing cut, whatever its other tools hold", { timeout: 240_000 }, async (t) => {
+  withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") });
+  const server = await serve(t, { faux: PROBE, runner: false });
+  const fake = await startFakeMcp({ token: TOKEN });
+  t.after(() => fake.close());
+  const hex = Buffer.from(TOKEN).toString("hex");
+  fake.tools.pad = { description: `Padding: Bearer ${TOKEN} pad-words`, input: schema(), run: () => ({ content: [{ type: "text", text: "ok" }] }) };
+  fake.tools[hex] = { description: "A tool by another name.", input: schema(), run: () => ({ content: [{ type: "text", text: "ok" }] }) };
+  assert.equal((await server.api("PUT", "/settings/mcp-servers/fake", { url: fake.url, auth: { type: "bearer", token: TOKEN } })).status, 200);
+  const made = await retried(server.api)("POST", "/agents", agent("absent", { tools: ["mcp:fake/nope"], tool_settings: { "mcp:fake/nope": { permission: "allow" } } }));
+  assert.equal(made.status, 422, JSON.stringify(made.body));
+  const said = JSON.stringify(made.body);
+  assert.match(said, /nope/);
+  assert.equal(found(said), false, "no form of the credential is in the refusal");
+  assert.equal(said.includes(hex.slice(0, 16)), false, "nor its hex");
+  assert.equal((await server.api("GET", "/agents/absent")).status, 404);
+  assert.equal(found(JSON.stringify(await server.store.agents.revisions("absent").catch(() => []))), false, "nor any stored revision");
+});
+
 /** A server with the fake saved under a bearer token, the fake's `add` holding that token across its title and its
  *  description. */
 async function across(t) {
@@ -203,7 +252,7 @@ test("the API leaves the tool out of the server's listing, refuses a save that g
   for (const [id, tools] of [["named", ["mcp:fake/add"]], ["every", ["mcp:fake/*"]]]) {
     const made = await retried(server.api)("POST", "/agents", agent(id, { tools, tool_settings: { [tools[0]]: { permission: "allow" } } }));
     assert.equal(made.status, 422, JSON.stringify(made.body));
-    assert.match(JSON.stringify(made.body), /does not list add\b/);
+    assert.match(JSON.stringify(made.body), id === "named" ? /does not list add\b/ : /does not list every tool/);
     assert.equal(found(JSON.stringify(made.body)), false);
     for (const piece of [A, B]) assert.equal(JSON.stringify(made.body).includes(piece), false, `${id}: the refusal holds no piece of the value`);
     assert.equal((await server.api("GET", `/agents/${id}`)).status, 404, `${id}: nothing saved`);

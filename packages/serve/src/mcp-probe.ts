@@ -572,7 +572,8 @@ export function unechoed(whole: Listed, values: readonly string[], keep?: Keep):
   if (echoed(server)) throw new ApiError("upstream_failed", "The MCP server's info holds a header value the listing sent, so its listing is not kept.");
   const left = tools.filter((tool) => echoed(tool));
   const granted = keep ? left.filter((tool) => keep(tool.name)) : [];
-  if (granted.length) throw new ApiError("upstream_failed", `The MCP server does not list ${granted.map((tool) => tool.name).join(", ")} in a form that can be pinned: the tool holds a header value the listing sent.`);
+  // Named by the grant's own name alone: a name the server chose (a wildcard's) may hold a piece of the value.
+  if (granted.length) throw new ApiError("upstream_failed", keep!.named ? `The MCP server does not list ${granted.map((tool) => tool.name).join(", ")} in a form that can be pinned: the tool holds a header value the listing sent.` : "The MCP server does not list every tool in a form that can be pinned: a tool holds a header value the listing sent.");
   const shown = left.length ? { ...out, tools: tools.filter((tool) => !left.includes(tool)) } : out;
   if (found && valueMatcher([...new Set(sent.flatMap((value) => [value, bareToken(value)]))].filter((value) => value.length >= MIN_SECRET))(JSON.stringify(shown))) throw new ApiError("upstream_failed", "The MCP server's listing holds a header value it was sent, so it is not kept.");
   return shown;

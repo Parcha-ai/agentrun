@@ -2537,34 +2537,38 @@ export function holds(text: string, needles: Needles, { fold = true, cuts, separ
   }
 }
 
-/** The views holds reads a text through, of `texts` read together, each apart from the others: for each view (VIEWS)
- *  holds would read of their text (its `when`, of their families together), its readings (a join's, and main's reading
- *  of it where that pairs its quotes otherwise, as holds reads them) of the texts written one after another with a
- *  SEPARATOR between two, cut at each SEPARATOR, in no order. `join`: the view reads a join, where the `joined` needles
- *  are read too. So a caller can read a held value whose pieces stand in several texts in each view holds reads one text
- *  in (mcp-wire.ts echoedIn), at the cost of one read of their text a view. */
-export function viewsOfTexts(texts: readonly string[], needles: Needles): { index: number; join: boolean; pieces: string[] }[] {
+/** The views holds reads a text through, of each of `texts`: for each view (VIEWS) holds would read of their text
+ *  together (its `when`, of their families together), each text's readings in it (a join's, and main's reading of it
+ *  where that pairs its quotes otherwise, as holds reads them; textOf first, as holds reads it, and as a terminal shows
+ *  it where a terminal control is in it), each cut at each SEPARATOR: `fields[i]`, the pieces of `texts[i]`, any one of
+ *  which may stand for it. `join`: the view reads a join, where the `joined` needles are read too. So a caller can read
+ *  a held value whose pieces stand in several of the texts in each view holds reads one text in (mcp-wire.ts echoedIn). */
+export function viewsOfTexts(texts: readonly string[], needles: Needles): { index: number; join: boolean; fields: string[][] }[] {
   if (!texts.length) return [];
-  const text = texts.map((one) => (one.includes(SEPARATOR) ? one.replaceAll(SEPARATOR, "\u0000") : one)).join(SEPARATOR);
-  const has = familiesOf(text, needles);
-  const joins = new Map<string, Join>();
-  const joinFor = (kind: JoinKind, main = false): Join => {
+  const sources = texts.map((text) => (text.includes(SEPARATOR) ? text.replaceAll(SEPARATOR, "\u0000") : text));
+  const families = sources.map((text) => familiesOf(text, needles));
+  const has = Object.fromEntries((Object.keys(families[0]!) as (keyof Families)[]).map((key) => [key, families.some((one) => one[key])])) as Families;
+  // Each text's joins, built once whatever views read them, as holds builds them once per text.
+  const joins = sources.map(() => new Map<string, Join>());
+  const joinFor = (at: number, kind: JoinKind, main = false): Join => {
     const key = main ? `${kind} main` : kind;
-    let join = joins.get(key);
-    if (!join) joins.set(key, (join = kind === "both" ? bothOf(joinFor("quoted", main), joinFor("again", main)) : joinOf(text, kind, undefined, main)));
+    let join = joins[at]!.get(key);
+    if (!join) joins[at]!.set(key, (join = kind === "both" ? bothOf(joinFor(at, "quoted", main), joinFor(at, "again", main)) : joinOf(sources[at]!, kind, undefined, main)));
     return join;
   };
-  const out: { index: number; join: boolean; pieces: string[] }[] = [];
+  const out: { index: number; join: boolean; fields: string[][] }[] = [];
   VIEWS.forEach((spec, index) => {
     if (!spec.when(has)) return;
-    const reads = !spec.join ? [text] : [joinFor(spec.join).text, ...(spec.join === "both" ? (["quoted", "again"] as const) : [spec.join]).filter((kind) => joinFor(kind).differs & PAIRS).map((kind) => joinFor(kind, true).text)];
-    const pieces: string[] = [];
-    // Each read as holds reads it first (textOf), and as a terminal shows it where a terminal control is in it.
-    for (const read of reads) {
-      const shown = textOf(read, spec, true);
-      for (const view of shown !== undefined ? [shown] : readingsOf(read, spec, undefined, true).map((one) => one.text)) for (const piece of view.split(SEPARATOR)) if (piece.length > 0) pieces.push(piece);
-    }
-    out.push({ index, join: spec.join !== undefined, pieces });
+    const fields = sources.map((text, at) => {
+      const reads = !spec.join ? [text] : [joinFor(at, spec.join).text, ...(spec.join === "both" ? (["quoted", "again"] as const) : [spec.join]).filter((kind) => joinFor(at, kind).differs & PAIRS).map((kind) => joinFor(at, kind, true).text)];
+      const pieces = new Set<string>();
+      for (const read of reads) {
+        const shown = textOf(read, spec, spec.join !== undefined);
+        for (const view of shown !== undefined ? [shown] : readingsOf(read, spec, undefined, spec.join !== undefined).map((one) => one.text)) for (const piece of view.split(SEPARATOR)) if (piece.length > 0) pieces.add(piece);
+      }
+      return [...pieces];
+    });
+    out.push({ index, join: spec.join !== undefined, fields });
   });
   return out;
 }

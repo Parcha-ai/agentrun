@@ -29,7 +29,7 @@ export function textsOf(value: unknown, out: string[] = []): string[] {
   const stack = [value];
   for (let next = stack.pop(); next !== undefined || stack.length; next = stack.pop()) {
     if (typeof next === "string") out.push(next);
-    else if (Array.isArray(next)) stack.push(...next);
+    else if (Array.isArray(next)) for (const item of next) stack.push(item);
     else if (next !== null && typeof next === "object") for (const [key, inner] of Object.entries(next)) (out.push(key), stack.push(inner));
   }
   return out;
@@ -55,13 +55,14 @@ export function echoedIn(values: Iterable<string>, { whole = true }: { whole?: b
 export function spelledAcross(texts: readonly string[], needles: Needles): boolean {
   const shown = texts.filter((text) => text.length > 0);
   if (shown.length < 2) return false;
-  for (const { join, pieces } of viewsOfTexts(shown, needles)) {
-    if (needles.plain.some((needle) => spells(needle, pieces))) return true;
-    if (join && needles.joined?.some((needle) => spells(needle, pieces))) return true;
+  const budget = { left: SPELL_STEPS };
+  for (const { join, fields } of viewsOfTexts(shown, needles)) {
+    if (needles.plain.some((needle) => spells(needle, fields, budget))) return true;
+    if (join && needles.joined?.some((needle) => spells(needle, fields, budget))) return true;
     if (!needles.hexes.length && !needles.folds.length) continue;
-    const lower = pieces.map(asciiLower);
-    if (needles.hexes.some((needle) => spells(needle, lower))) return true;
-    if (needles.folds.length && needles.folds.some((needle) => spells(needle, lower.map((piece) => piece.replace(FOLD_SEPARATORS, ""))))) return true;
+    const lower = fields.map((pieces) => pieces.map(asciiLower));
+    if (needles.hexes.some((needle) => spells(needle, lower, budget))) return true;
+    if (needles.folds.length && needles.folds.some((needle) => spells(needle, lower.map((pieces) => pieces.map((piece) => piece.replace(FOLD_SEPARATORS, ""))), budget))) return true;
   }
   return false;
 }
@@ -69,27 +70,51 @@ export function spelledAcross(texts: readonly string[], needles: Needles): boole
 /** A hex identifier's separators, gone from a view as holds flattens one (redact/match.ts flatOf). */
 const FOLD_SEPARATORS = /[-_:.]+/g;
 
-/** Whether `needle` is the end of one of `texts`, then any whole ones, then the start of one: reach[i] says its first i
- *  characters are spelled so far. Each text is read once per needle, at the places its first or last character stands. */
-function spells(needle: string, texts: readonly string[]): boolean {
+/** The most pieces spells puts in a needle for one tool (or a server's info), over every needle and view: past them it answers
+ *  that a value is spelled, the side a scrub errs on (the tool left out), so a tool's read is bounded whatever it holds.
+ *  Reached only by fields made of a needle's own pieces many times over. */
+const SPELL_STEPS = 50_000;
+
+/** Whether `needle` is the end of a piece of one field, then whole pieces of other fields, then the start of a piece of
+ *  another, each field (`fields[i]`, the pieces any one of which may stand for it) used once, in any order. Each piece
+ *  that starts a needle or follows one takes one of `budget`'s steps; with none left, it is spelled (SPELL_STEPS). */
+function spells(needle: string, fields: readonly (readonly string[])[], budget: { left: number }): boolean {
   const n = needle.length;
   if (n < 2) return false;
-  const reach = new Uint8Array(n + 1);
-  let any = false;
-  for (const text of texts) {
-    const last = text[text.length - 1]!;
-    for (let at = needle.indexOf(last); at >= 0 && at < n - 1; at = needle.indexOf(last, at + 1)) {
-      if (at + 1 <= text.length && text.endsWith(needle.slice(0, at + 1))) (reach[at + 1] = 1), (any = true);
+  // Where each piece can follow: by the first character it starts with.
+  const byFirst = new Map<string, { field: number; piece: string }[]>();
+  fields.forEach((pieces, field) => {
+    for (const piece of pieces) {
+      const list = byFirst.get(piece[0]!) ?? [];
+      list.push({ field, piece });
+      byFirst.set(piece[0]!, list);
     }
-  }
-  if (!any) return false;
-  for (let from = 1; from < n; from++) {
-    if (!reach[from]) continue;
-    for (const text of texts) {
-      if (needle[from] !== text[0]) continue;
-      if (from + text.length >= n ? needle.slice(from) === text.slice(0, n - from) : needle.startsWith(text, from)) {
-        if (from + text.length >= n) return true;
-        reach[from + text.length] = 1;
+  });
+  const used = new Uint8Array(fields.length);
+  const from = (at: number): boolean => {
+    for (const { field, piece } of byFirst.get(needle[at]!) ?? []) {
+      if (used[field]) continue;
+      if (--budget.left < 0) return true;
+      if (at + piece.length >= n) {
+        if (needle.endsWith(piece.slice(0, n - at))) return true;
+        continue;
+      }
+      if (!needle.startsWith(piece, at)) continue;
+      used[field] = 1;
+      if (from(at + piece.length)) return true;
+      used[field] = 0;
+    }
+    return false;
+  };
+  for (let field = 0; field < fields.length; field++) {
+    for (const piece of fields[field]!) {
+      const last = piece[piece.length - 1]!;
+      for (let at = needle.indexOf(last); at >= 0 && at < n - 1; at = needle.indexOf(last, at + 1)) {
+        if (at + 1 > piece.length || !piece.endsWith(needle.slice(0, at + 1))) continue;
+        if (--budget.left < 0) return true;
+        used[field] = 1;
+        if (from(at + 1)) return true;
+        used[field] = 0;
       }
     }
   }
