@@ -3,6 +3,7 @@ import type { Duplex } from "node:stream";
 import type { AttachHandover, attachRoute } from "../agent-attach.js";
 import type { OpenViewers } from "../browser-live.js";
 import { type AttachRoutes, denyAttach } from "../computer-attach.js";
+import { abortOnClose } from "../http-reply.js";
 import { ID } from "../validate.js";
 import { WORKSPACE_HEADER } from "../workspace-scope.js";
 
@@ -35,8 +36,7 @@ export function attachUpgradeRoutes(deps: AttachUpgradeDeps) {
       void (async () => {
         // A parked pane is woken, and its session waited for, while the socket stays open: not past the client's end (its
         // FIN alone leaves the socket half open, never closed) or the server's stop.
-        const gone = new AbortController();
-        socket.once("close", () => gone.abort());
+        const gone = abortOnClose(socket);
         socket.once("end", () => gone.abort());
         const handover = await pane(runId, agentAttach[2], AbortSignal.any([gone.signal, stopping.signal]));
         if (!handover) return deny("404 Not Found");
