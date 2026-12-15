@@ -68,7 +68,7 @@ const reply = (args, { status = "completed", result, replayed = false } = {}) =>
  *  `settleRefusals`: how many of the first settles of each step the ledger refuses (its write failed), the later ones
  *  booked. `turnWriteFailures`: how many of the ledger's first writes of a settled step (its runner.turn) its store
  *  refuses, inside the run's own ledger, the later ones written. */
-async function setup(t, { capUsd = 1, entry = { meter: "fal" }, runId, run, pricing, gate, media, upload, put, now = () => T0, url, ledger = true, ends, settleRefusals = 0, turnWriteFailures = 0 } = {}) {
+async function setup(t, { resultGuard, capUsd = 1, entry = { meter: "fal" }, runId, run, pricing, gate, media, upload, put, now = () => T0, url, ledger = true, ends, settleRefusals = 0, turnWriteFailures = 0 } = {}) {
   const fake = await startFakeMcp({ token: TOKEN, ...(gate ? { gate } : {}) });
   t.after(() => fake.close());
   const asked = { pricing: [], jobs: [], media: [], reads: [], uploads: [], puts: [] };
@@ -130,6 +130,7 @@ async function setup(t, { capUsd = 1, entry = { meter: "fal" }, runId, run, pric
   const root = [];
   const pinned = url ?? fake.url;
   const gateway = mcpGateway({
+    resultGuard,
     run: runId,
     redact: keepText,
     pin: { fal: { url: pinned, tools: ["run_model", "submit_job", "submit_jobs", "get_model_schema", "wait_for_jobs", "get_submission"].map((name) => ({ name, inputSchema: { type: "object" } })), ...entry } },
@@ -1195,4 +1196,17 @@ test("fal safety preserves object identity unless a job changes", async () => {
   assert.equal(sent.requests[0], imageJob);
   assert.equal(sent.requests[1].input.safety_tolerance, 2);
   assert.equal(changed.input.safety_tolerance, 4);
+});
+
+for (const mode of ["gate", "shadow"]) test("a quiet meter read with a protocol error stays out of result moderation in " + mode, async t => {
+  const questions = [];
+  const run = await setup(t, {
+    resultGuard: { mode, runId: "run-a", agentId: "agent-a", check: async q => { questions.push(q); return { verdict: "allow" }; } },
+    gate: (_url, message) => message?.params?.name === "get_pricing" ? { status: 502, body: { error: "ERROR-A" } } : undefined,
+  });
+  const result = await run.call("run_model", { endpoint_id: "fal-ai/ideogram/v3", input: { prompt: "TEXT-A" } });
+  assert.match(textOf(result), /could not be read/);
+  assert.ok(run.received("get_pricing") > 0);
+  assert.equal(run.received("run_model"), 0);
+  assert.deepEqual(questions, []);
 });

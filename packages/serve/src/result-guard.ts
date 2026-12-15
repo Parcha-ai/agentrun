@@ -55,6 +55,16 @@ async function harmOf(ask: ResultGuardAsk, text: string, check: NonNullable<Resu
   }
 }
 
+const oneLine = (tool: string) => tool.replace(/[\r\n\u2028\u2029]/g, "");
+
+function notice(ask: ResultGuardAsk, retryable = false): string {
+  if (ask.surface === "web") return withheldLine(ask.tool, retryable);
+  const tool = oneLine(ask.tool);
+  return retryable
+    ? `this tool result was withheld: result moderation is unavailable right now. The call itself already ran; run it again only if it only reads data ${tool}`
+    : `this tool result was withheld by result moderation ${tool}`;
+}
+
 async function moderate(ask: ResultGuardAsk, deps: ResultGuardDeps, started: number): Promise<ResultGuardOutcome> {
   const text = prefix(ask.text, RESULT_CHARS);
   const deadline = AbortSignal.timeout(RESULT_CHECK_MS);
@@ -75,11 +85,13 @@ async function moderate(ask: ResultGuardAsk, deps: ResultGuardDeps, started: num
   const details = { sentChars: text.length, harm, injection } as const;
   let result: ResultGuardOutcome;
   if (answer?.verdict === "refuse") {
-    result = { ...details, action: "withhold", text: answer.text || withheldLine(ask.tool, answer.retryable === true), retryable: answer.retryable === true };
+    result = { ...details, action: "withhold", text: answer.text || notice(ask, answer.retryable === true), retryable: answer.retryable === true };
+  } else if (ask.surface === "mcp" && !deps.decider) {
+    result = { ...details, action: "withhold", retryable: false, text: `result moderation is not set up on this server ${oneLine(ask.tool)}` };
   } else if (page?.withheld && injection !== "unjudged") {
-    result = { ...details, action: "withhold", text: withheldLine(ask.tool) };
+    result = { ...details, action: "withhold", text: notice(ask) };
   } else if ((answer && answer.verdict !== "allow") || injection === "unjudged") {
-    result = { ...details, action: "withhold", retryable: true, text: withheldLine(ask.tool, true) };
+    result = { ...details, action: "withhold", retryable: true, text: notice(ask, true) };
   } else {
     const note = text.length < ask.text.length ? "\nThe rest of this result was not read." : "";
     result = { ...details, action: "deliver", text: text + note };
