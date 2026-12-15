@@ -3,7 +3,7 @@
 // only fal key, charges the key for the job, and bills it beside the run's model requests; this server holds no fal key
 // and sends none.
 //
-// One call: the model's own route takes the submit (POST <gateway>/fal-submit/<model>, the input as given), its app's
+// One call: the model's own route takes the submit (POST <gateway>/fal-submit/<model>, the input after falSafeInput), its app's
 // request routes answer its status and its result (GET <gateway>/fal-requests/<app>/requests/<id>/status, then
 // .../requests/<id>, the app being the model's first two segments, as fal's queue serves them), built here from the model
 // and the request id, never from the URLs fal's answer names (they name fal's own queue). For one release, a gateway
@@ -49,7 +49,7 @@ import { extensionOf, typeOf } from "./file-types.js";
 import { FAL_PRICES_ENV, FAL_TOOL, falModelIdIssue, falModelsOf, falModelsPriced, falOperatorPrices } from "./fal-gateway-models.js";
 import { ApiError, type InputIssue } from "./errors.js";
 import { FAL_LENGTH_RULES, type FalInputFields, type FalLengthRules } from "./fal-length-rule.js";
-import { falEstimating, falHidden, falMeter, PRICE_TTL_MS, priceIn, publicMedia } from "./fal-price.js";
+import { falEstimating, falHidden, falMeter, falSafeInput, PRICE_TTL_MS, priceIn, publicMedia } from "./fal-price.js";
 import { type GatewayRunKeyReader, gatewayRunKeyOf } from "./gateway-run-key.js";
 import { carriedLedger, paidStep, unbookedRefusal } from "./paid-calls.js";
 import { gatewayBase } from "./provider.js";
@@ -148,6 +148,7 @@ export type FalRoute = "gateway" | "direct";
  *  run's own model key on the gateway, the server's fal key direct), the agent's models, the run's folder and web_save's
  *  guard for the outputs, and (tests) the fetch, the wait between polls, the deadline and the clock. */
 export type FalJobDeps = {
+  runId?: string;
   route?: FalRoute;
   base: string | undefined;
   key: GatewayRunKeyReader | undefined;
@@ -743,7 +744,8 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
   if (typeof operator === "object") return { ok: false, model, refused: operator.refused };
   // Before any hold or charge: a field the model does not take is dropped by fal unread, and a job missing the input it
   // needs fails at fal after it is paid for (a reference-to-video job sent image_urls, not reference_image_urls).
-  const fieldIssue = await inputFieldIssue(deps, model, input as Record<string, unknown>);
+  let sent = falSafeInput(input as Record<string, unknown>, model, deps.runId);
+  const fieldIssue = await inputFieldIssue(deps, model, sent);
   if (fieldIssue) return inputRefusal({ ok: false, model, refused: fieldIssue });
 
   const ledger = carriedLedger();
@@ -751,8 +753,6 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
   // The operator's price for one job where its list names the model; else fal's list price for this input (liveQuote).
   let hold: number;
   let basis: string;
-  // The input sent: the job's own, or (sizedByDefault) the same with fal's default image_size named.
-  let sent = input as Record<string, unknown>;
   let sized: string | undefined;
   // Sent with no price this server could work out (unpricedOn): held at FAL_UNPRICED_HOLD_USD, booked at the gateway's charge.
   let unpriced = false;
@@ -1151,7 +1151,7 @@ export function falSaveWarnings(toolSettings: unknown, env: NodeJS.ProcessEnv, t
  *  laid there (claim-secrets.ts layGatewayRunKey), the agent's models (its tool settings' fal.models, ids alone), the
  *  operator's prices on the gateway where it sets them (AGENT_FAL_PRICES in `env`), the run's
  *  Workspace and web_save's guard and slots for the outputs. */
-export function falToolOf(host: { env: NodeJS.ProcessEnv; toolSettings?: unknown; saveSlots?: SaveSlots }, work: () => Workspace, guard: () => Promise<Omit<PublicFetchOptions, "maxBytes" | "signal">>): ToolRegistration<TSchema, JsonValue> {
+export function falToolOf(host: { env: NodeJS.ProcessEnv; where?: { ref: { id: string } }; toolSettings?: unknown; saveSlots?: SaveSlots }, work: () => Workspace, guard: () => Promise<Omit<PublicFetchOptions, "maxBytes" | "signal">>): ToolRegistration<TSchema, JsonValue> {
   const settings = (host.toolSettings as { fal?: { models?: unknown; only_listed?: unknown } } | undefined)?.fal;
   const models = falModelsOf(settings?.models);
   // only_listed: the agent's own models alone make jobs, on the gateway too (no catalog lookup of another model), so a
@@ -1171,7 +1171,7 @@ export function falToolOf(host: { env: NodeJS.ProcessEnv; toolSettings?: unknown
   const find = route === "gateway" && !onlyListed ? (model: string, signal?: AbortSignal) => falFind(model, signal, estimate) : undefined;
   // Each job's input is checked against its model's input fields, read from the OpenAPI the pricer reads and kept with it.
   const inputs = (model: string, signal: AbortSignal) => FAL_LENGTH_RULES.inputFor!(model, signal);
-  return falTool(async () => ({ route, base, key, models, prices, work: work(), guard: await guard(), estimate, inputs, ...(find ? { find } : {}), ...(host.saveSlots ? { slots: host.saveSlots } : {}) }), models, route, prices, search, onlyListed, estimate);
+  return falTool(async () => ({ runId: host.where?.ref.id, route, base, key, models, prices, work: work(), guard: await guard(), estimate, inputs, ...(find ? { find } : {}), ...(host.saveSlots ? { slots: host.saveSlots } : {}) }), models, route, prices, search, onlyListed, estimate);
 }
 
 /** Whether fal's catalog has `model` as one this server can price (fal-catalog.ts falCatalogModel and offerOf, read with

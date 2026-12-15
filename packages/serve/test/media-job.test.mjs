@@ -225,3 +225,22 @@ test("a changed program or another run cannot resume a receipt", async () => {
   }
   assert.equal(f.events.length, 6);
 });
+
+test("fal safety on a durable submission logs the run once across wakes", async (t) => {
+  const lines = [];
+  t.mock.method(console, "error", (line) => lines.push(line.replace(/^at=\S+ /, "")));
+  const f = fixture();
+  f.job.input = async () => ({ prompt: "a pine tree", disable_safety_checker: true });
+  const posts = [];
+  const fetch = f.job.gateway.fetch;
+  f.job.gateway.fetch = async (url, init) => {
+    if (init.method !== "POST") return fetch(url, init);
+    posts.push(JSON.parse(init.body));
+    return Response.json({ request_id });
+  };
+  const first = await f.claim();
+  assert.equal(first.state, "parked");
+  assert.equal((await f.claim(7000)).state, "complete");
+  assert.deepEqual(posts, [{ prompt: "a pine tree" }]);
+  assert.deepEqual(lines, ["event=moderation_safety_override_stripped run=example endpoint=fal-ai/flux/schnell keys=disable_safety_checker"]);
+});

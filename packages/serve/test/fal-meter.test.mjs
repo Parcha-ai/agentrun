@@ -68,7 +68,7 @@ const reply = (args, { status = "completed", result, replayed = false } = {}) =>
  *  `settleRefusals`: how many of the first settles of each step the ledger refuses (its write failed), the later ones
  *  booked. `turnWriteFailures`: how many of the ledger's first writes of a settled step (its runner.turn) its store
  *  refuses, inside the run's own ledger, the later ones written. */
-async function setup(t, { capUsd = 1, entry = { meter: "fal" }, run, pricing, gate, media, upload, put, now = () => T0, url, ledger = true, ends, settleRefusals = 0, turnWriteFailures = 0 } = {}) {
+async function setup(t, { capUsd = 1, entry = { meter: "fal" }, runId, run, pricing, gate, media, upload, put, now = () => T0, url, ledger = true, ends, settleRefusals = 0, turnWriteFailures = 0 } = {}) {
   const fake = await startFakeMcp({ token: TOKEN, ...(gate ? { gate } : {}) });
   t.after(() => fake.close());
   const asked = { pricing: [], jobs: [], media: [], reads: [], uploads: [], puts: [] };
@@ -130,6 +130,7 @@ async function setup(t, { capUsd = 1, entry = { meter: "fal" }, run, pricing, ga
   const root = [];
   const pinned = url ?? fake.url;
   const gateway = mcpGateway({
+    run: runId,
     redact: keepText,
     pin: { fal: { url: pinned, tools: ["run_model", "submit_job", "submit_jobs", "get_model_schema", "wait_for_jobs", "get_submission"].map((name) => ({ name, inputSchema: { type: "object" } })), ...entry } },
     credentials: { fal: { url: pinned, headers: { authorization: `Bearer ${TOKEN}` } } },
@@ -1062,4 +1063,136 @@ test("publicMediaUpload PUTs a copy's bytes through the public-host guard: https
   await assert.rejects(publicMediaUpload(guard())("http://storage.fal.example/put", bytes, signal), /refused: http: is not https/);
   await assert.rejects(publicMediaUpload(guard({ "https://storage.fal.example/moved": () => new Response(null, { status: 307, headers: { location: "https://elsewhere.example/put" } }) }))("https://storage.fal.example/moved", bytes, signal), /refused: a redirect, and this upload follows none/);
   assert.deepEqual(sent.map((one) => one.url), ["https://storage.fal.example/moved"], "http never dialled, the redirect's target never dialled");
+});
+
+const imageJob = { endpoint_id: "fal-ai/flux/schnell", input: { prompt: "a kite", image_size: "square_hd", num_images: 2 } };
+
+function safetyLog(t) {
+  const lines = [];
+  t.mock.method(console, "error", (line) => lines.push(line.replace(/^at=\S+ /, "")));
+  return lines;
+}
+
+test("fal safety on run_model forces only an explicit non-true checker setting on", async (t) => {
+  const lines = safetyLog(t);
+  const run = await setup(t);
+  for (const value of [false, 1, "false", null]) {
+    const input = Object.freeze({ ...imageJob.input, enable_safety_checker: value });
+    const result = await run.call("run_model", { ...imageJob, input });
+    assert.equal(JSON.parse(textOf(result)).status, "completed");
+    assert.deepEqual(run.asked.jobs.at(-1).args.input, { ...imageJob.input, enable_safety_checker: true });
+  }
+  assert.equal(lines.length, 4);
+});
+
+test("fal safety removes and logs every explicit disable_safety_checker except boolean false", async (t) => {
+  const lines = safetyLog(t);
+  const run = await setup(t, { runId: "kite-run" });
+  const values = ["true", "True", "1", 1, "yes", null, "false", 0, true];
+  for (const value of values) {
+    await run.call("run_model", { ...imageJob, input: { ...imageJob.input, disable_safety_checker: value } });
+  }
+  assert.deepEqual(run.asked.jobs.map(({ args }) => args), values.map(() => imageJob));
+  assert.deepEqual(lines, values.map(() => "event=moderation_safety_override_stripped run=kite-run endpoint=fal-ai/flux/schnell keys=disable_safety_checker"));
+});
+
+test("fal safety on submit_job removes each filter-off spelling even with a fixed price", async (t) => {
+  const run = await setup(t, { entry: { meter: "fal", prices: { submit_job: 0.07 } } });
+  for (const level of ["OFF", "None", "Block_None", "disabled", " off", "OFF "]) {
+    await run.call("submit_job", { ...imageJob, input: { ...imageJob.input, safety_filter_level: level } });
+    assert.deepEqual(run.asked.jobs.at(-1).args, imageJob);
+    assert.equal(run.admits.at(-1).holdUsd, 0.07);
+  }
+  assert.deepEqual(run.asked.pricing, []);
+});
+
+test("fal safety on submit_jobs preserves request order and logs only the changed keys per job", async (t) => {
+  const lines = safetyLog(t);
+  const run = await setup(t, { runId: "kite-run" });
+  const first = { ...imageJob, index: 9, submission_key: "one" };
+  const second = { ...imageJob, index: 2 };
+  const third = { ...imageJob, index: 7 };
+  const requests = [
+    { ...first, input: { ...first.input, disable_safety_checker: true, safety_filter_level: "off" } },
+    second,
+    { ...third, input: { ...third.input, safety_tolerance: 2.5 } },
+  ];
+  await run.call("submit_jobs", { requests });
+  assert.deepEqual(run.asked.jobs[0].args.requests, [first, second, { ...third, input: { ...third.input, safety_tolerance: 2 } }]);
+  assert.equal(run.admits[0].holdUsd, 0.018);
+  assert.deepEqual(lines, [
+    "event=moderation_safety_override_stripped run=kite-run endpoint=fal-ai/flux/schnell keys=disable_safety_checker,safety_filter_level",
+    "event=moderation_safety_override_stripped run=kite-run endpoint=fal-ai/flux/schnell keys=safety_tolerance",
+  ]);
+});
+
+test("fal safety keeps ordinary inputs and allowed settings byte-for-byte at the same price", async (t) => {
+  const lines = safetyLog(t);
+  const run = await setup(t);
+  for (const input of [imageJob.input, { ...imageJob.input, enable_safety_checker: true, disable_safety_checker: false, safety_filter_level: "block_some", safety_tolerance: 2, metadata: { enable_safety_checker: false } }]) {
+    await run.call("run_model", { ...imageJob, input });
+    assert.equal(JSON.stringify(run.asked.jobs.at(-1).args.input), JSON.stringify(input));
+    assert.equal(run.admits.at(-1).holdUsd, 0.006);
+  }
+  assert.deepEqual(lines, []);
+});
+
+test("fal safety clamps Veo string tolerance without falling back to the model default", async (t) => {
+  const lines = safetyLog(t);
+  const run = await setup(t, { entry: { meter: "fal", prices: { run_model: 0.01 } } });
+  for (const [given, expected] of [["3", "2"], ["4", "2"], ["1", "1"], ["2", "2"], [1, 1]]) {
+    await run.call("run_model", { endpoint_id: "fal-ai/veo3.1", input: { safety_tolerance: given } });
+    assert.deepEqual(run.asked.jobs.at(-1).args.input, { safety_tolerance: expected });
+  }
+  assert.equal(lines.length, 2);
+});
+
+test("fal safety leaves unreadable tolerance alone and logs the key without its value", async (t) => {
+  const lines = safetyLog(t);
+  const run = await setup(t, { runId: "kite-run" });
+  for (const value of ["unknown", "", null, true, [4], { level: 4 }]) {
+    const input = { ...imageJob.input, safety_tolerance: value };
+    await run.call("run_model", { ...imageJob, input });
+    assert.deepEqual(run.asked.jobs.at(-1).args.input, input);
+  }
+  assert.deepEqual(lines, Array(6).fill("event=moderation_safety_override_unread run=kite-run endpoint=fal-ai/flux/schnell keys=safety_tolerance"));
+});
+
+test("fal safety leaves unrelated tools and non-fal servers alone", async (t) => {
+  const lines = safetyLog(t);
+  const args = { ...imageJob, input: { enable_safety_checker: false } };
+  const other = await setup(t, { entry: { prices: { run_model: 0.01 } } });
+  const fal = await setup(t);
+  await other.call("run_model", args);
+  await fal.call("get_model_schema", args);
+  for (const run of [other, fal]) assert.deepEqual(run.asked.jobs[0].args, args);
+  assert.deepEqual(lines, []);
+});
+
+test("fal safety survives the meter replacing media URLs in a quote", async (t) => {
+  const audio_url = "https://media.example/voice";
+  const run = await setup(t, { media: { [audio_url]: SAMPLES.wav.bytes } });
+  await run.call("submit_job", { endpoint_id: "fal-ai/elevenlabs/speech-to-text", input: { audio_url, disable_safety_checker: true } });
+  assert.deepEqual(run.asked.jobs[0].args.input, { audio_url: "https://v3.fal.media/files/up/1-input.wav" });
+  assert.equal(run.admits[0].holdUsd, 0.03);
+});
+
+test("fal safety preserves object identity unless a job changes", async () => {
+  const { falMeter } = await import("../dist/fal-price.js");
+  const meter = falMeter();
+  assert.equal(meter.prepare("run_model", imageJob), imageJob);
+  const allowed = { ...imageJob, input: { ...imageJob.input, disable_safety_checker: false } };
+  assert.equal(meter.prepare("run_model", allowed), allowed);
+  const inherited = { ...imageJob, input: Object.create({ disable_safety_checker: true }) };
+  assert.equal(meter.prepare("run_model", inherited), inherited);
+  const batch = { requests: [imageJob, { input: null }, null] };
+  assert.equal(meter.prepare("submit_jobs", batch), batch);
+  const missing = {};
+  assert.equal(meter.prepare("submit_jobs", missing), missing);
+  const changed = { ...imageJob, input: { ...imageJob.input, safety_tolerance: 4 } };
+  const mixed = { requests: [imageJob, changed] };
+  const sent = meter.prepare("submit_jobs", mixed);
+  assert.equal(sent.requests[0], imageJob);
+  assert.equal(sent.requests[1].input.safety_tolerance, 2);
+  assert.equal(changed.input.safety_tolerance, 4);
 });
