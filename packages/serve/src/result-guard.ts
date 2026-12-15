@@ -108,7 +108,7 @@ async function moderate(ask: ResultGuardAsk, deps: ResultGuardDeps, started: num
     const note = text.length < ask.text.length ? "\nThe rest of this result was not read." : "";
     result = { ...details, action: "deliver", text: text + note };
   }
-  record(ask, deps, result, started);
+  record(ask, deps, result, started, answer?.skipped);
   return result;
 }
 

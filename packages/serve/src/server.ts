@@ -5714,7 +5714,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   attachLog("page_guard_config", caps.page_guard);
   attachLog("result_guard_config", {
     ...caps.result_guard, hook: options.launchHook ? "configured" : "absent",
-    ...(caps.result_guard.mode === "gate" && caps.result_guard.injection === "unavailable" ? { level: "warn" } : {}),
+    ...(caps.result_guard.injection === "unavailable" ? { level: "warn" } : {}),
   });
   // The tool keys the server is started with, each checked once against its provider, in the background, once it
   // listens: a start that fails sends no check, and the start never waits on one. Capabilities are made again as each
