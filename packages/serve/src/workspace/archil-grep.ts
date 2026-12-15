@@ -67,7 +67,7 @@ export function grepCommand(request: GrepExec): string {
   ];
   return [
     `t=$(mktemp -d 2>/dev/null) || { echo rg-exit:3 >&2; exit 0; }`,
-    `cd /mnt/archil/${GREP_MOUNT} || { echo rg-exit:3 >&2; exit 0; }`,
+    `cd ${quote(`/mnt/archil/${GREP_MOUNT}`)} || { echo rg-exit:3 >&2; exit 0; }`,
     ...into,
     `{ timeout -s KILL ${Math.max(1, Math.ceil(request.maxDurationSeconds))} ${args.map(quote).join(" ")} 2>"$t/err"; echo "$?" >"$t/code"; } | cut -b 1-${GREP_LINE_BYTES} | head -n ${request.maxResults + 1}`,
     `tail -c ${GREP_STDERR_BYTES} "$t/err" >&2 2>/dev/null`,
@@ -103,12 +103,14 @@ export function grepAnswer(request: GrepExec, stdout: string, stderr: string): G
   }
   // 2 is read as a search that ran when every line ripgrep said is a file's own error ("rg: ./<path>: ... (os error
   // N)": a file it could not read is skipped). The search starts at "." (the path is gone into), so the start can't
-  // have that shape. Anything else (a flag it does not know, the start gone) is not a clean answer. The first line
-  // of a cut tail may be cut, so it is not read.
+  // have that shape. Anything else (a flag it does not know, the start gone) is not a clean answer. A cut tail's first
+  // line lost its start, never its end: it is a file's when it ends as one does, so a file's error longer than the tail
+  // (a path over PATH_MAX) still reads as a search that ran.
   const told = said.split("\n");
-  if (said.length >= GREP_STDERR_BYTES) told.shift();
+  const cut = said.length >= GREP_STDERR_BYTES ? (told.shift() ?? "").trimEnd() : "";
   const errors = told.map((line) => line.trimEnd()).filter((line) => line !== "");
-  const filesOnly = errors.length > 0 && errors.every((line) => /^rg: \.\/.+: .*\(os error \d+\)$/.test(line));
+  const filesOnly = (cut === "" || /\(os error \d+\)$/.test(cut)) && (errors.length > 0 || cut !== "")
+    && errors.every((line) => /^rg: \.\/.+: .*\(os error \d+\)$/.test(line));
   const lines = stdout.split("\n");
   if (lines.at(-1) === "") lines.pop();
   const matches: { file: string; line: number; text: string }[] = [];

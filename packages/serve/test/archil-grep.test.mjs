@@ -41,6 +41,12 @@ test("archil grep: ripgrep's lines are read as matches under the folder; its exi
   const tail = `ied (os error 13)\n${full.repeat(Math.ceil(2048 / full.length))}`.slice(-2048);
   assert.equal(grepAnswer(REQUEST, "", `${tail}\nrg-exit:2\n`).stoppedReason, "completed", "the cut first line is not read");
   assert.equal(grepAnswer(REQUEST, "", `${full}`.repeat(2) + "rg-exit:2\n").stoppedReason, "completed");
+  // One file's error longer than the tail (a path over PATH_MAX): the tail is that line's end alone, and it is a file's.
+  const long = `rg: ./${"d/".repeat(2150)}f.txt: File name too long (os error 36)\n`;
+  assert.ok(long.length > 4096);
+  assert.equal(grepAnswer(REQUEST, "", `${long.slice(-2048)}\nrg-exit:2\n`).stoppedReason, "completed", "a cut file line alone: a search that ran");
+  // A cut first line whose end is not a file's error's: not clean, whatever follows.
+  assert.equal(grepAnswer(REQUEST, "", `${"x".repeat(2000)} not a file line\n${full}\nrg-exit:2\n`.slice(-2060)).stoppedReason, "incomplete");
   assert.equal(grepAnswer(REQUEST, "./a\u00001:needle\n", "").stoppedReason, "incomplete", "no status said: not taken as completed");
   assert.equal(grepAnswer(REQUEST, "./a\u00001:needle\n", "\nrg-exit:\n").stoppedReason, "incomplete", "a status that could not be read back");
   assert.equal(grepAnswer(REQUEST, "", "rg-exit:3\n").stoppedReason, "incomplete", "the mount was not there to go into");
@@ -67,7 +73,7 @@ test("archil grep: the command searches ./<within> in the mounted root, quotes t
   const command = grepCommand({ ...REQUEST, within: "sub dir/x", pattern: "it's $(x) `y`", globs: ["*.md", "!a'b"], recursive: false });
   assert.match(command, /^t=\$\(mktemp -d 2>\/dev\/null\) \|\| \{ echo rg-exit:3 >&2; exit 0; \}\n/, "a folder of this call's own for ripgrep's stderr and status");
   assert.ok(!command.includes("/tmp/"), "no fixed name two searches could share");
-  assert.ok(command.includes(`\ncd /mnt/archil/${GREP_MOUNT} || `));
+  assert.ok(command.includes(`\ncd '/mnt/archil/${GREP_MOUNT}' || `), "the mount's path, quoted");
   assert.ok(command.includes(`'-e' 'it'\\''s $(x) \`y\`' '--' '.' `), command);
   assert.ok(command.includes(`\nroot=$(pwd -P) && cd -P -- './sub dir/x' 2>/dev/null || { echo rg-exit:4 >&2; exit 0; }\ncase "$(pwd -P)/" in "$root"/*) ;; *) echo rg-exit:4 >&2; exit 0 ;; esac\n`), "the path gone into, and held under the root");
   assert.ok(command.includes(`'-g' '*.md' '-g' '!a'\\''b' '-g' '!*\n*'`), "the caller's globs, then the line-break names left out, last");
