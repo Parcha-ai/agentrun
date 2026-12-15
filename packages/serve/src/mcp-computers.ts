@@ -623,8 +623,11 @@ const publicArchive: Download = async (url, signal) => {
   return file.bytes;
 };
 
-/** computers_push's archive: tar_base64's bytes, or url's downloaded (one of the two). */
-async function archiveOf(args: Json, download: Download, signal: AbortSignal | undefined): Promise<Buffer> {
+/** computers_push's archive: tar_base64's bytes, or url's downloaded (one of the two). A download that failed as a read
+ *  to make again (pi-browser's BrowserFailureError, retryable: the archive cut on its way) is not the archive's fault:
+ *  it comes back as the tool's answer (`again`), unavailable and retryable, with `requestId`. Any other failure is a
+ *  refusal on url. */
+async function archiveOf(args: Json, download: Download, signal: AbortSignal | undefined, requestId: string): Promise<Buffer | { again: Json }> {
   const { tar_base64: given, url } = args;
   if ((given === undefined) === (url === undefined)) throw new ArgumentError(given === undefined ? "tar_base64" : "url", given === undefined ? "missing" : "wrong_type", "give the archive as tar_base64 or as url, one of the two");
   if (given !== undefined) {
@@ -636,7 +639,12 @@ async function archiveOf(args: Json, download: Download, signal: AbortSignal | u
     return Buffer.from(await download(url, signal));
   } catch (error) {
     if (error instanceof ArgumentError) throw error;
-    throw new ArgumentError("url", "wrong_type", `the archive at url was not downloaded: ${error instanceof Error ? error.message : String(error)}`);
+    const words = error instanceof Error ? error.message : String(error);
+    const { BrowserFailureError } = await import("@parcha/pi-browser");
+    if (error instanceof BrowserFailureError && error.failure.retryable === true) {
+      return { again: ownResult({ error: { code: "unavailable", message: `the archive at ${url} was not downloaded: ${words}; call computers_push again`, retryable: true, request_id: requestId } }, true) };
+    }
+    throw new ArgumentError("url", "wrong_type", `the archive at url was not downloaded: ${words}`);
   }
 }
 
@@ -758,7 +766,8 @@ function routeTools(download: Download): Tool[] {
       run: async (args, context) => {
         const computerId = text(args, "id");
         const to = text(args, "to");
-        const bytes = await archiveOf(args, download, context.signal);
+        const bytes = await archiveOf(args, download, context.signal, context.requestId);
+        if (!Buffer.isBuffer(bytes)) return bytes.again;
         if (args.ignore !== undefined && (!Array.isArray(args.ignore) || !args.ignore.every((one) => typeof one === "string" && one !== "" && !one.includes(",")))) throw new ArgumentError("ignore", "wrong_type", "ignore is a list of name patterns, none with a comma");
         if (args.force !== undefined && typeof args.force !== "boolean") throw new ArgumentError("force", "wrong_type", "force is true or false");
         const query = { to, ...(args.ignore === undefined || args.ignore.length === 0 ? {} : { ignore: args.ignore.join(",") }),...(args.force === true ? { force: "true" } : {}) };
