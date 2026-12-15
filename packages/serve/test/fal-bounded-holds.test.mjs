@@ -276,12 +276,12 @@ test("a bounded job billed per second is booked at its hold, not its output's le
   assert.equal(quote.chargeOf(done), 1.4, "5 s at 1080p, not 5 s at $0.05");
 });
 
-test("a Nano Banana 3 job whose output reports no cost, or a cost over its hold, is booked at its hold", async () => {
+test("a Nano Banana 3 job keeps its hold only when there is no valid cost", async () => {
   const { falMeter } = await load();
   const quote = await falMeter().quote("run_model", nb3, pricing(1, "units"), signal);
   assert.equal(quote.chargeOf(nb3Done()), quote.holdUsd, "no usage: the hold");
   assert.equal(quote.chargeOf(nb3Done({ cost: "0.01" })), quote.holdUsd, "a cost that is not a number: the hold");
-  assert.equal(quote.chargeOf(nb3Done({ cost: quote.holdUsd + 1 })), quote.holdUsd, "over the hold: the hold, never more");
+  assert.equal(quote.chargeOf(nb3Done({ cost: 2 })), 2, "the full reported amount");
 });
 
 test("a bounded video model is offered in the catalog, priced by the most its input lets it cost", async () => {

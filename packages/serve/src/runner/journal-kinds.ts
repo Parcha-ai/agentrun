@@ -492,6 +492,9 @@ export function withdrawnAnswers(entries: readonly { readonly kind: string; read
 }
 
 export interface EndData {
+  /** Show the cancellation on the timeline if this end's committed outcome is cancelled, including a later
+   *  cancel of a stopped turn. Older ends keep their original timeline. */
+  readonly cancelPhase?: true;
   readonly mediaFailure?: import("./media-failure.js").MediaFailure;
   /** Immutable moved-project candidate or explicit uncertainty, committed atomically with this run end. */
   readonly projectCheckpoint?: import("../source-sync/checkpoints.js").ProjectCheckpoint;

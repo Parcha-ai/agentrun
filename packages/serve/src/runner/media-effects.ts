@@ -297,7 +297,7 @@ export async function mediaEffects(program: MediaProgram, host: MediaHost, histo
             return staged;
           },
         });
-        if (!prior) await checkCap();
+        if (!prior || job.state === "complete") await checkCap();
         if (job.state === "parked") return job;
         receipt = job.receipt;
         const unsaved = job.answer.unsaved;

@@ -86,7 +86,7 @@ test("the direct fetch: a page that ends short of the length its host stated is 
   assert.equal("failure" in page.answer, false, "the page carries no failure");
 });
 
-test("the direct fetch over a socket: a kept-alive page reset (a TCP reset) before its content-length is that failed read; one sent with no content-length keeps undici's words, infra CONNECT as before", async (t) => {
+test("the direct fetch over a socket: a kept-alive page reset (a TCP reset) before its content-length, or before the last chunk of one sent with none, is that failed read, infra CONNECT as before", async (t) => {
   const marker = `/${randomUUID()}`;
   const server = createServer((req, res) => {
     const stated = req.url === `${marker}/stated`;
@@ -109,7 +109,8 @@ test("the direct fetch over a socket: a kept-alive page reset (a TCP reset) befo
     return [page.answer.ok, page.answer.error, one.failure.class, one.failure.code];
   };
   assert.deepEqual(await failureOf("/stated"), [false, "the page ended short of the 100 bytes its host stated", "infra", "CONNECT"]);
-  assert.deepEqual(await failureOf("/unstated"), [false, "terminated", "infra", "CONNECT"]);
+  // Node's server sends a body with no content-length chunked: reset before its last chunk.
+  assert.deepEqual(await failureOf("/unstated"), [false, "the page ended before its last chunk", "infra", "CONNECT"]);
 });
 
 test("the direct fetch: a page's status, the guard's refusal and a page that is not text, typed on the receipt alone", async () => {

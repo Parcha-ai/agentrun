@@ -74,8 +74,8 @@ export function webFixtureOf(value: unknown, at: string, bad: (message: string) 
 }
 
 /** `args` searched in `fake`, as the run's web_search answers: `provider`, the one the run's plane names. An answer's
- *  `query` pattern matches the search's objective or any of its queries; its results are kept to the search's after as
- *  a provider's are (resultsAfter), then cut at n. */
+ *  `query` pattern matches the search's objective or any of its queries; its results are cut at n, as a provider gives
+ *  them, then kept to the search's after as a provider's are (resultsAfter). */
 export function fakeSearch(fake: WebFake, args: Record<string, unknown>, provider: Exclude<Search, { error: string }>["provider"]): Search {
   const { objective, queries, n, after } = searchArgs(args);
   if (!objective) return { error: "web_search needs an objective" };
@@ -84,8 +84,7 @@ export function fakeSearch(fake: WebFake, args: Record<string, unknown>, provide
   const answer = fake.search.answers.find((one) => asked.some((text) => new RegExp(one.query, "i").test(text))) ?? fake.search.default;
   if ("error" in answer) return { error: answer.error };
   const results = answer.results.map((hit) => ({ url: hit.url, title: clip(hit.title, TITLE_CAP), snippet: snippetOf(hit.snippet), ...(hit.published === undefined ? {} : { published: hit.published }) }));
-  const kept = resultsAfter({ provider, objective, queries, results }, after);
-  return "error" in kept ? kept : { ...kept, results: kept.results.slice(0, n) };
+  return resultsAfter({ provider, objective, queries, results: results.slice(0, n) }, after);
 }
 
 /** The part `part` names of the page at `url` in `fake`, as the run's web_fetch answers, through the guarded direct

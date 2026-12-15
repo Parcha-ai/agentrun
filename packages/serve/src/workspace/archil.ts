@@ -528,14 +528,28 @@ class ArchilWorkspace implements Workspace {
     }
   }
 
-  /** The size of file `rel` from its folder's listing (0 when it is not there yet). */
+  /** The size before or after an append (0 when the file is not there yet). */
   async #sizeOf(rel: string): Promise<number> {
+    return (await this.#fileAt(rel))?.size ?? 0;
+  }
+
+  /** A key prefix can also match longer names. Only the exact key supplies file metadata. */
+  async #fileAt(rel: string): Promise<Entry | undefined> {
     const key = this.#key(rel);
     for await (const page of this.#pages(key, false)) {
       const found = page.objects.find((o) => o.key === key);
-      if (found !== undefined) return found.size;
+      if (found !== undefined) return { name: rel.slice(rel.lastIndexOf("/") + 1), kind: "file", size: found.size, mtimeMs: found.mtimeMs ?? 0 };
     }
-    return 0;
+    return undefined;
+  }
+
+  async fileEntry(path: string): Promise<Entry | undefined> {
+    const rel = ArchilWorkspace.#below(path, "a file").join("/");
+    try {
+      return await this.#fileAt(rel);
+    } catch (error) {
+      throw this.#failed(error, rel, "list");
+    }
   }
 
   /** What is at `path`, from its folder's listing: a file (its size, and its time when the listing gives one, else 0),

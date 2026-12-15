@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { abortOnClose, send } from "../http-reply.js";
 import { capacityOverStore, capacityWindowOf } from "../capacity.js";
 import { ApiError } from "../errors.js";
 import { falModelOptions } from "../fal-catalog.js";
@@ -26,16 +27,9 @@ interface ServerReadDeps {
   runningViews(): (id: string) => Promise<Json | undefined>;
   byHost(req: IncomingMessage): boolean;
   bodyOf(req: IncomingMessage, max?: number, limit?: string): Promise<Json>;
-  send(res: ServerResponse, status: number, body: unknown, headers?: Record<string, string>): void;
 }
 
-function abortOnClose(target: IncomingMessage | ServerResponse) {
-  const controller = new AbortController();
-  target.once("close", () => controller.abort());
-  return controller;
-}
-
-export function serverReadRoutes({ store, ownershipIssues, readWrapped, wrappedWaitMs, runningViews, byHost, bodyOf, send }: ServerReadDeps) {
+export function serverReadRoutes({ store, ownershipIssues, readWrapped, wrappedWaitMs, runningViews, byHost, bodyOf }: ServerReadDeps) {
   async function getCapacity(res: ServerResponse, url: URL) {
     return send(res, 200, await capacityOverStore(store.runners, capacityWindowOf(url)));
   }
