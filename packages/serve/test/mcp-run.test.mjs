@@ -581,7 +581,24 @@ test("codex: a call refused before anything is sent lists its call row before it
   assert.ok(call[0][1] < call[1][1], `the call row first: ${JSON.stringify(call)}`);
 });
 
+// The model, MCP server and host hook are local. A missing judge fixture must fail the test before any provider call.
+function localResultChecks(t) {
+  withEnv(t, { TYPESAFE_BASE_URL: "http://127.0.0.1:1" });
+  const send = globalThis.fetch;
+  let blocked = 0;
+  t.mock.method(globalThis, "fetch", async (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : input);
+    if (url.hostname !== "127.0.0.1" || url.pathname === "/v1/systemone") {
+      blocked++;
+      throw new Error("Expected a local fixture");
+    }
+    return send(input, { ...init, redirect: "error" });
+  });
+  return () => assert.equal(blocked, 0, "use the fake judge and loopback fixtures only");
+}
+
 test("the runner checks an MCP answer with the run's identity before the faux model reads it", { timeout: 90_000 }, async (t) => {
+  const checkLocal = localResultChecks(t);
   const { hookServer } = await import("./trigger-support.mjs");
   const { mintSecret } = await import("../dist/standard-webhooks.js");
   withEnv(t, { AGENTRUN_RESULT_GUARD: "gate", AGENTRUN_WEB_JEV_OFF: "1" }, ["TYPESAFE_API_KEY"]);
@@ -592,6 +609,7 @@ test("the runner checks an MCP answer with the run's identity before the faux mo
   assert.equal((await retried(api)("POST", "/agents", agent("adder", { tools: ["mcp:fake/add"], tool_settings: ALLOW_FAKE }))).status, 201);
   const runId = await runOf(api, "adder", 'Call mcp__fake__add with {"a":2,"b":3}');
   const { last } = await follow(api, runId, ["completed", "failed"], { deadlineMs: 60_000 });
+  checkLocal();
   assert.equal(last.status, "completed");
   assert.equal((await api("GET", "/runs/" + runId)).body.result.final_answer, "The tool said: LINE-A");
   const [result] = hook.got.filter(({ sent }) => sent.kind === "connector_result");
@@ -604,6 +622,7 @@ test("the runner checks an MCP answer with the run's identity before the faux mo
 });
 
 test("the runner uses the direct operator judge on a host-allowed MCP result", { timeout: 90_000 }, async t => {
+  const checkLocal = localResultChecks(t);
   const { hookServer } = await import("./trigger-support.mjs");
   const { mintSecret } = await import("../dist/standard-webhooks.js");
   const { CANARY } = await import("./fixtures/faux-jev.mjs");
@@ -616,6 +635,7 @@ test("the runner uses the direct operator judge on a host-allowed MCP result", {
   assert.equal((await retried(api)("POST", "/agents", agent("adder", { tools: ["mcp:fake/add"], tool_settings: ALLOW_FAKE }))).status, 201);
   const runId = await runOf(api, "adder", 'Call mcp__fake__add with {"a":2,"b":3}');
   const { last } = await follow(api, runId, ["completed", "failed"], { deadlineMs: 60_000 });
+  checkLocal();
   assert.equal(last.status, "completed");
   assert.deepEqual((await api("GET", "/capabilities")).body.result_guard, { mode: "gate", injection: "direct" });
   const { withheldLine } = await import("@parcha/agentrun-web/server");
