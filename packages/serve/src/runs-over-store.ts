@@ -1352,7 +1352,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   if (workspaceDisk && chosen?.kind === "launch" && workspaceDisk.diskId !== chosen.diskId) {
     throw invalid([{ field: "archil_disk", reason: "not_an_option", message: paneDiskRefusal(chosen.diskId, workspaceDisk.diskId), fix: "Remove archil_disk." }]);
   }
-  const archilDisk: LaunchDisk | undefined = workspaceDisk ? { kind: "launch", diskId: workspaceDisk.diskId, region: workspaceDisk.region } : chosen;
+  const archilDisk: LaunchDisk | undefined = workspaceDisk ? { kind: "workspace", diskId: workspaceDisk.diskId, region: workspaceDisk.region } : chosen;
   // The run's learning start, decided here: a run learns when the server's learning is on and its revision says so; then
   // its seed is read now and its # Learned text pinned in the launch for the runner to put in the prompt. A seed that
   // cannot be read starts it with nothing (seed null); the end state is the runner's. Its learning is its disk's: a run on

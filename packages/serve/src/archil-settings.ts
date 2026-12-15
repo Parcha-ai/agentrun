@@ -249,7 +249,7 @@ export function agentDiskOf(store: { settings: Pick<Settings, "get"> }, agentId:
 /** A pinned launch keeps its region. Only a new agent disk consults placement. An external disk
  *  named by id alone belongs to the default account. */
 export async function runDiskRegion(store: { settings: Pick<Settings, "get"> }, agentId: string, launch: LaunchDisk | undefined, defaults: ArchilSettings, env: KeyEnv = {}): Promise<string> {
-  if (launch?.kind === "launch") return launch.region ?? defaults.region;
+  if (launch && launch.kind !== "agent") return launch.region ?? defaults.region;
   const stored = await agentDiskOf(store, agentId, defaults.region);
   return stored?.region ?? launch?.region ?? archilPlacement(env).agent ?? defaults.region;
 }

@@ -91,10 +91,14 @@ async function backend(store: SourceStore, agentId: string, options: SourceWorks
   if (target.readOnly) {
     // Source status and placement's snapshot reads are not writers. In particular, a concurrent purge may have
     // removed the stored disk after their first metadata read; never allocate a replacement or clear pending here.
-    const stored = await agentDiskOf(store, agentId, defaults.region), pinned = target.launch?.archilDisk;
-    if (pinned?.kind !== "launch" && (!stored || stored.removing || stored.pending || pinned && (pinned.diskId !== stored.diskId || pinned.region !== undefined && pinned.region !== stored.region)))
-      throw new SnapshotError("prerequisite", "The retained source disk is unavailable or being removed; a read cannot create or replace it.");
-    launchDisk = pinned ?? { diskId: stored!.diskId, region, kind: "agent" };
+    const pinned = target.launch?.archilDisk;
+    if (pinned && pinned.kind !== "agent") launchDisk = pinned;
+    else {
+      const stored = await agentDiskOf(store, agentId, defaults.region);
+      if (!stored || stored.removing || stored.pending || pinned && (pinned.diskId !== stored.diskId || pinned.region !== undefined && pinned.region !== stored.region))
+        throw new SnapshotError("prerequisite", "The retained source disk is unavailable or being removed; a read cannot create or replace it.");
+      launchDisk = pinned ?? { diskId: stored.diskId, region, kind: "agent" };
+    }
     const problem = await launchDiskProblem(control, launchDisk.diskId, options.signal ? { signal: options.signal } : {});
     if (problem) throw new SnapshotError("prerequisite", problem);
   } else {

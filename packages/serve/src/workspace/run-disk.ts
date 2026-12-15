@@ -1,5 +1,5 @@
-// The disk a run keeps its folder on, in Archil mode: the one its launch names (a disk per customer, run-launch.ts
-// archilDisk kind "launch"), else its agent's own. The claim resolves it before its mount credential is minted, so the
+// The disk a run keeps its folder on in Archil mode can belong to the caller, the workspace or the agent.
+// The claim resolves it before its mount credential is minted, so the
 // token is minted, mounted, revoked and reclaimed on that disk alone, and Archil refuses it on any other.
 // - A launch's disk is not agentrun's: it is read (GET /api/disks/{id}) to check it is in the account key's region, and
 //   never made, renamed or removed. The server reads it at the launch (a 422 before any run is made) and the claim
@@ -18,10 +18,8 @@ import { ArchilClaimRefused } from "./archil-claim.js";
 import { ArchilDiskError, type ArchilDiskInfo, ArchilDiskLimit, availableDisk, ensureDisk, getDisk } from "./archil-disks.js";
 import type { ArchilControlOptions } from "./archil-mount-credential.js";
 
-/** The disk a run uses, and whose it is: the launch's (a customer's) or its agent's. */
-export interface RunDisk {
-  readonly diskId: string;
-  readonly kind: "launch" | "agent";
+/** Every disk resolved for a run has a region, including a disk named by an older launch. */
+export interface RunDisk extends LaunchDisk {
   readonly region: string;
 }
 
@@ -71,7 +69,7 @@ export async function runDiskOf(options: RunDiskOptions): Promise<RunDisk> {
   const { launch, control, signal, beforeDiskUse } = options;
   const region = control.region;
   if (launch?.region !== undefined && launch.region !== region) throw new ArchilClaimRefused(`The run's Archil disk ${launch.diskId} is pinned in ${launch.region}, not ${region}.`);
-  if (launch?.kind === "launch") {
+  if (launch && launch.kind !== "agent") {
     const problem = await launchDiskProblem(control, launch.diskId, signal ? { signal } : {}).catch((error: unknown) => {
       throw new ArchilClaimRefused(`This run's Archil disk ${launch.diskId} could not be read: ${(error as Error).message}`, { cause: error });
     });
@@ -87,7 +85,7 @@ export async function runDiskOf(options: RunDiskOptions): Promise<RunDisk> {
       if (hold === "shared") throw new ArchilClaimRefused(sharedLaunchDiskWords(launch.diskId));
       if (hold === "theirs") throw new ArchilClaimRefused(noDiskWords(launch.diskId, region));
     }
-    return { diskId: launch.diskId, region, kind: "launch" };
+    return { diskId: launch.diskId, region, kind: launch.kind };
   }
   const stored = await agentDiskOf(options.store, options.agentId, options.defaultRegion);
   if (stored && stored.region !== region) throw new ArchilClaimRefused(`The agent's Archil disk ${stored.diskId} needs the account in ${stored.region}.`);

@@ -14,7 +14,7 @@ const { sendCommand } = await import("../dist/runner/commands.js");
 const { momentOverStore, refusedMessagesOf: refusedOf } = await import("../dist/store-view.js");
 /** The messages run `id` refused, as the run read lists them (its words uncut: no secret in these). */
 const refusedMessagesOf = async (store, id) => refusedOf(await store.refusedMessages(id), (text) => text);
-const { readLaunchBody, learningStartOf } = await import("../dist/run-launch.js");
+const { launchOnItsDisk, readLaunchBody, learningStartOf } = await import("../dist/run-launch.js");
 const { learnedSection } = await import("../dist/learning.js");
 const { agentRunLearningKey, askedLearningOf, noteRunLearning, runLearningNamesOf } = await import("../dist/agent-run-learning.js");
 
@@ -1083,6 +1083,23 @@ test("a learning run on a disk its start names starts from nothing the server's 
   assert.equal(own.disk, null);
 });
 
+test("a pane on its workspace disk keeps the agent's learning at admission and dispatch", async () => {
+  const store = await freshStore();
+  const diskId = "dsk-00000000000000aa", region = "aws-us-east-1";
+  const deps = learningDeps({
+    pinnedOf: async () => ({ revision: revisionOf({ learning: true, tools: ["read"], computer: { kind: "sandbox", provider: "archil" } }), version: 1 }),
+    paneDiskOf: async () => ({ diskId, region, scope: { kind: "workspace", id: null } }),
+    launchDiskOf: async (_agentId, named) => named && { diskId: named, kind: "launch", region },
+  });
+  for (const extra of [{}, { archil_disk: { disk_id: diskId } }]) {
+    const run = await startRun(store, deps, entryOf(), { input: { content: "" }, pane: "codex", ...extra });
+    const launch = readLaunchBody((await store.runs.launch(run.id)).body);
+    assert.equal(launch.learning.seed, "seed-abc");
+    assert.equal(launchOnItsDisk(launch).learning.section, "Convert every amount to one unit first.");
+    assert.equal(run.disk, null, "the store includes this pane in the agent's own learning history");
+  }
+});
+
 test("a pane that names an archil_disk while its workspace keeps panes on another disk is refused at its start, at archil_disk, never moved to the workspace's disk; nothing is made", async () => {
   const store = await freshStore();
   const sandbox = { computer: { kind: "sandbox", provider: "e2b" } };
@@ -1104,7 +1121,7 @@ test("a pane that names an archil_disk while its workspace keeps panes on anothe
   assert.deepEqual((await store.runs.list({ agentId: "a1" })).map((run) => run.id), [], "no run made");
   const pane = await startRun(store, deps("dsk-00000000000000aa"), entryOf(), { input: { content: "" }, pane: "codex" });
   const pinned = readLaunchBody((await store.runs.launch(pane.id)).body);
-  assert.deepEqual(pinned.archilDisk, { diskId: "dsk-00000000000000aa", region: "aws-us-east-1", kind: "launch" });
+  assert.deepEqual(pinned.archilDisk, { diskId: "dsk-00000000000000aa", region: "aws-us-east-1", kind: "workspace" });
   // The workspace's own disk named, no workspace disk, or a run that is no pane: started as before.
   assert.ok(await startRun(await freshStore(), deps("dsk-00000000000000bb"), entryOf(), { input: { content: "" }, pane: "codex", archil_disk: named }));
   assert.ok(await startRun(await freshStore(), deps(undefined), entryOf(), { input: { content: "" }, pane: "codex", archil_disk: named }));

@@ -30,7 +30,7 @@
 // key_set_by_server: they are changed where the server is started, as a tool key its launcher sets is, never saved here
 // to no effect.
 // archilRoute holds the routes' rules, so serve's dispatch only calls it and sends the answer, or the ApiError's status.
-import { type AgentDisk, agentDiskOf, ARCHIL_API_KEY_ROW, ARCHIL_S3_URLS, ARCHIL_SETTINGS_ENV, type ArchilSettings, archilPlacement, archilSettingsFromEnv, archilSettingsIssues, archilSettingsOf, clearArchilSettings, forgetAgentDisk, launchDiskHolder, loadArchilSettings, s3UrlFromOf, saveArchilSettings, sharedLaunchDiskWords, storeAgentDisk } from "./archil-settings.js";
+import { type AgentDisk, agentDiskOf, ARCHIL_API_KEY_ROW, ARCHIL_S3_URLS, ARCHIL_SETTINGS_ENV, type ArchilSettings, archilPlacement, archilSettingsFromEnv, archilSettingsIssues, archilSettingsOf, clearArchilSettings, forgetAgentDisk, launchDiskHolder, loadArchilSettings, s3UrlFromOf, saveArchilSettings, sharedLaunchDiskWords, storeAgentDisk, workspaceOfDisk } from "./archil-settings.js";
 import { ApiError, type InputIssue, invalid } from "./errors.js";
 import { envValue, type KeyEnv, type KeyMeta, keyMetaOf } from "./key-meta.js";
 import { registerNotSecretWrite, registerSecretPage, registerSecretWrite, secretName } from "./secret-writes.js";
@@ -310,18 +310,13 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
     return region;
   }
 
-  /** Run `runId`'s own folder on disk `diskId`, a disk its launch named (the caller's: never made, renamed or removed
-   *  here), deleted over the disk's file API for agent `agentId`, which is being deleted: agents/<agent>/runs/<run> and
-   *  everything under it (its work folder and its exec spill folder, paths.ts runKey and archil.ts spillFolderOf), then
-   *  the agent's runs folder and its own folder there once nothing else is in them, since their names carry the agent's
-   *  id. Nothing outside the agent's own folder is touched. Done again, it does nothing: a folder not there is gone, and
-   *  so is the folder of a disk Archil says is gone, which has nothing left to delete (one the caller deleted, or the
-   *  agent's own disk named in the launch, which the agent's delete removed whole before its runs' folders).
-   *  Archil off, or no account key, is 503 unavailable; a delete Archil refuses (a computer that still holds the folder,
-   *  Archil not reached) is 424 upstream_failed, what was not deleted left for the next call. `whose` "agent": the run is
-   *  deleted alone (DELETE /runs/{id}), its folder on its agent's own disk, which stays. */
-  async function removeRunFolder(agentId: string, runId: string, { diskId, region }: Pick<LaunchDisk, "diskId" | "region">, whose: "launch" | "agent" = "launch"): Promise<void> {
-    const what = `The run ${runId}'s folder on the Archil disk ${diskId}, ${whose === "launch" ? "which its launch named" : "its agent's own"},`;
+  /** Delete agents/<agent>/runs/<run> and everything under it (the work folder and exec spill).
+   *  On a workspace disk the rest belongs to the users. Elsewhere remove empty parent folders too,
+   *  and on a caller's disk scrub legacy learning. A missing folder or a disk Archil confirms
+   *  is gone needs no more work. Archil off or a missing key gives 503. An upstream failure
+   *  gives 424 so the next DELETE can finish the job. */
+  async function removeRunFolder(agentId: string, runId: string, { diskId, region }: Pick<LaunchDisk, "diskId" | "region">, whose: LaunchDisk["kind"] = "launch"): Promise<void> {
+    const what = `The run ${runId}'s folder on the Archil disk ${diskId}, ${whose === "agent" ? "its agent's own" : "which its launch named"},`;
     const settings = await loadArchilSettings(store, env);
     if (settings === undefined) throw new ApiError("unavailable", `${what} is not deleted yet: Archil is off on this server, so it can't be reached. Turn Archil on again (PUT /v2/workspace/archil)`);
     const account = await accountFor(settings, region ?? settings.region, `${what} can't be deleted`);
@@ -331,6 +326,10 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
     const on = (root: string) => archilWorkspace(disk, root, { queueMs: 5_000 });
     try {
       await on(`agents/${dir}/runs`).remove(runId, { recursive: true, force: true });
+      // A caller can also name the workspace's disk explicitly. Its agent folders are user-visible,
+      // including any files named like the learning folders on older launch disks.
+      if (whose === "workspace" || (whose === "launch" && await workspaceOfDisk(store, diskId) !== undefined)) return;
+      if (whose === "launch") await removeLearningFolder(on(`agents/${dir}`));
       for (const [root, name] of [[`agents/${dir}`, "runs"], ["agents", dir]] as const) {
         try {
           await on(root).remove(name, { force: true });
@@ -346,28 +345,9 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
     }
   }
 
-  /** Agent `agentId`'s learning folder on disk `diskId` deleted over the disk's file API: agents/<agent>/learning and
-   *  everything under it, which a Mode 2 run's end wrote, before learning moved to the store's rows, on the disk its
-   *  claim mounted, the agent's own or one its launch named (the caller's: never made, renamed or removed here), and the
-   *  folder a learning exec spilled beside it (workspace/archil.ts spillFolderOf). Nothing reads it any more; a run's
-   *  purge removes it from a disk the run's launch named, as it did before (server.ts forgetRun). Nothing else on the
-   *  disk is touched: the agent's runs' folders stay. Done again, it does nothing: a folder not there is gone, and so is
-   *  the folder of a disk Archil says is gone. Archil off, or no account key, is 503 unavailable; a delete Archil refuses
-   *  (a computer that still holds the folder, Archil not reached) is 424 upstream_failed, what was not deleted left for
-   *  the next call. */
-  async function removeLearningFolder(agentId: string, { diskId, region }: Pick<LaunchDisk, "diskId" | "region">): Promise<void> {
-    const what = `The agent ${agentId}'s learning folder on the Archil disk ${diskId}`;
-    const settings = await loadArchilSettings(store, env);
-    if (settings === undefined) throw new ApiError("unavailable", `${what} is not deleted yet: Archil is off on this server, so it can't be reached. Turn Archil on again (PUT /v2/workspace/archil)`);
-    const account = await accountFor(settings, region ?? settings.region, `${what} can't be deleted`);
-    const disk = (options.control?.makeDisk ?? archilDisk)({ disk: diskId, region: account.region, s3BaseUrl: account.s3Url, key: account.control.key });
-    try {
-      const agent = archilWorkspace(disk, `agents/${agentDirName(agentId)}`, { queueMs: 5_000 });
-      for (const name of ["learning", spillFolderOf("learning")]) await agent.remove(name, { recursive: true, force: true });
-    } catch (error) {
-      if (await diskGone(account.control, diskId)) return;
-      throw new ApiError("upstream_failed", `${what} is not deleted there yet: ${describe(error).split(account.control.key()).join("[the key]")}`);
-    }
+  /** Before learning moved to the store, a run on a caller's disk wrote its correction and exec spill here. */
+  async function removeLearningFolder(agent: Workspace): Promise<void> {
+    for (const name of ["learning", spillFolderOf("learning")]) await agent.remove(name, { recursive: true, force: true });
   }
 
   /** Whether Archil's control plane says disk `diskId` is gone: its read answers that the account has no such disk (404,
@@ -425,7 +405,7 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
     return { ...(await workspaceDiskView(workspace, agents)), made: ensured.made, created: ensured.created };
   }
 
-  return { view, save, off, test, agentView, removeAgentDisk, checkLaunchDisk, removeRunFolder, removeLearningFolder, workspaceDiskView, ensureWorkspaceDisk: ensureWorkspaceDiskNow, workspaceDiskFiles };
+  return { view, save, off, test, agentView, removeAgentDisk, checkLaunchDisk, removeRunFolder, workspaceDiskView, ensureWorkspaceDisk: ensureWorkspaceDiskNow, workspaceDiskFiles };
 }
 
 export type ArchilRoutes = ReturnType<typeof createArchilRoutes>;

@@ -142,8 +142,8 @@ export interface RunLaunch {
   readonly inputOrigin?: MessageOrigin;
   /** A run that re-asks its agent after it ends (a trigger's follow-up). */
   readonly followUp?: boolean;
-  /** The Archil disk the run keeps its folder on (Archil mode), chosen at its start: the one its launch named (`launch`, a
-   *  customer's disk agentrun never makes or removes), or its agent's when the agent had one then (`agent`). Absent, the
+  /** The Archil disk chosen at the start. A pane on its workspace's disk (`workspace`) keeps its agent's learning
+   *  like a run on the agent's own disk (`agent`). A caller's separate disk (`launch`) has its own history. Absent, the
    *  run uses its agent's disk, made at its claim when the agent has none (workspace/run-disk.ts). Kept here so every
    *  claim, revoke and reclaim of the run, after a restart too, acts on that one disk. */
   readonly archilDisk?: LaunchDisk;
@@ -225,14 +225,18 @@ export interface Replay {
 /** The disk a launch record names, and whose it is. */
 export interface LaunchDisk {
   readonly diskId: string;
-  readonly kind: "launch" | "agent";
+  readonly kind: "launch" | "agent" | "workspace";
   /** Kept by the server for a managed disk. A caller supplies only a disk id. */
   readonly region?: string;
 }
 
 /** The disk a launch body names, as read back, or undefined. */
-const readDisk = (value: unknown): LaunchDisk | undefined =>
-  isObject(value) && typeof value.disk_id === "string" && (value.kind === "launch" || value.kind === "agent") ? { diskId: value.disk_id, kind: value.kind, ...(typeof value.region === "string" ? { region: value.region } : {}) } : undefined;
+function readDisk(value: unknown): LaunchDisk | undefined {
+  if (!isObject(value) || typeof value.disk_id !== "string") return undefined;
+  const { kind, region } = value;
+  if (kind !== "launch" && kind !== "agent" && kind !== "workspace") return undefined;
+  return { diskId: value.disk_id, kind, ...(typeof region === "string" ? { region } : {}) };
+}
 
 /** Loop numbers a launch body keeps (a learning start's, an audit's), as read back: `{ settings }` kept only as a
  *  definition's `learning` object would be, else `{}`. */

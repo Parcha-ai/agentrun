@@ -3181,11 +3181,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // DELETE. A run on its agent's own disk: with its agent's delete that disk went whole (removeDisk), its folder with
       // it; deleted alone, its folder there is deleted, the disk kept, read from its disk setting, which goes after.
       const launched = await store.runs.launch(runId).then((row) => readLaunchBody(row.body)?.archilDisk, (error: unknown) => (error instanceof StoreLaunchMissing ? undefined : Promise.reject(error)));
-      // The agent's learning folder there too, kept from before learning moved to the store's rows: a Mode 2 end wrote
-      // the run's diff and correction in it, and nothing reads it (learn/legacy/scrub.ts).
-      if (launched?.kind === "launch") {
-        await notYetWith(() => archil.removeRunFolder(agentId, runId, launched), ["unavailable", "upstream_failed"], again);
-        await notYetWith(() => archil.removeLearningFolder(agentId, launched), ["unavailable", "upstream_failed"], again);
+      if (launched && launched.kind !== "agent") {
+        await notYetWith(() => archil.removeRunFolder(agentId, runId, launched, launched.kind), ["unavailable", "upstream_failed"], again);
       } else if (alone) {
         const own = launched ?? (await runDiskKept(store, runId));
         if (own) await notYetWith(() => archil.removeRunFolder(agentId, runId, own, "agent"), ["unavailable", "upstream_failed"], again);

@@ -78,13 +78,15 @@ test("placement creates the workspace disk in its own account, and retries and f
   assert.equal(again.workspace_disk.disk_id, diskId);
   const region = await routes.checkLaunchDisk(diskId, { launch: { workspace: "team-a" } });
   assert.equal(region, REGION, "a named workspace disk pins its region for the claim and cleanup");
+  const note = `${agentFolderKey("notes")}/learning/notes.md`;
+  await disk.putObject(note, Buffer.from("keep"));
   await routes.removeRunFolder("notes", "run-a", { diskId, region });
-  await routes.removeLearningFolder("notes", { diskId, region });
+  assert.equal(text(disk, note), "keep", "the workspace's learning directory is user content");
   const folder = (await routes.workspaceDiskFiles("team-a"))("desk");
   assert.equal(Buffer.from(await folder.read("AGENTS.md")).toString(), DESK_SEED);
   assert.deepEqual([...new Set(hosts)], ["control.green.us-east-1.aws.prod.archil.com"]);
   assert.deepEqual([...new Set(fake.requests.map((request) => request.authorization))], [`Bearer ${API}`]);
-  assert.deepEqual(files, Array(5).fill([REGION, SETTINGS.s3Url, API]));
+  assert.deepEqual(files, Array(4).fill([REGION, SETTINGS.s3Url, API]));
   delete env.ARCHIL_API_KEY_AWS_US_EAST_1;
   const before = hosts.length;
   await assert.rejects(routes.ensureWorkspaceDisk("team-a", []), (error) => error.code === "unavailable" && /ARCHIL_API_KEY_AWS_US_EAST_1/.test(error.message));

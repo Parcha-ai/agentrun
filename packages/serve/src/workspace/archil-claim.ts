@@ -87,7 +87,7 @@ export interface ArchilClaimOptions {
 export interface ArchilClaim {
   /** The claim's disk: its key is this step's, asked for on every call. */
   readonly disk: ArchilDisk;
-  /** Whose disk it is: the run's launch named it (a customer's), or it is the run's agent's. */
+  /** Whether the disk belongs to the caller, the agent or the workspace. */
   readonly diskKind: RunDisk["kind"];
   /** The disk's region (a computer's mount names it). */
   readonly region: string;
