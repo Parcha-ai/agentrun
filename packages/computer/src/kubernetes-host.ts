@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 import type { HostCall, HostDescriptor, HostFacts, Machine, MachineHost, MachineRequest } from "./host.js";
 import { KUBERNETES } from "./descriptors/kubernetes.js";
 import { execPod } from "./kubernetes-exec.js";
-import { bounded, until } from "./hosted/process.js";
+import { bounded, pause, until } from "./hosted/process.js";
 
 export type KubernetesOptions = { pool: string; env: Record<string, string | undefined> };
 const OWNER = "agentrun.ai/owner";
@@ -85,21 +85,26 @@ export class KubernetesHost implements MachineHost {
 		this.#scope[OWNER] = owner;
 		this.#namespace = namespace;
 		this.#pool = pool;
-		this.#args = ["--kubeconfig=/dev/null", "--server=" + server, "--namespace=" + namespace];
+		// The authenticating proxy strips the placeholder. An empty user makes kubectl prompt on stdin.
+		this.#args = ["--kubeconfig=/dev/null", "--token=unused", "--server=" + server, "--namespace=" + namespace];
 	}
 
 	async #call(args: string[], ctx: HostCall, input?: unknown): Promise<string> {
 		const signal = bounded(ctx.timeoutMs, ctx.signal);
 		signal.throwIfAborted();
 		return new Promise((resolve, reject) => {
-			const cmd = spawn("kubectl", [...this.#args, ...args], { signal, stdio: ["pipe", "pipe", "ignore"] });
+			const cmd = spawn("kubectl", [...this.#args, ...args], { signal, stdio: ["pipe", "pipe", "pipe"] });
 			let out = "";
+			let reason = "";
+			cmd.stderr.setEncoding("utf8").on("data", (text: string) => {
+				reason = text.match(/Forbidden|Unauthorized|AlreadyExists|Conflict|NotFound|Too Many Requests|timeout|connection reset|EOF|ServiceUnavailable/i)?.[0] ?? reason;
+			});
 			cmd.stdout.setEncoding("utf8").on("data", (chunk: string) => {
 				out += chunk;
 				if (out.length > 8388608) cmd.kill();
 			});
 			cmd.once("error", reject);
-			cmd.once("close", (code) => (code === 0 ? resolve(out) : reject(new Error("Kubernetes " + args[0] + " failed"))));
+			cmd.once("close", (code) => (code === 0 ? resolve(out) : reject(new Error("Kubernetes " + args[0] + " failed " + (reason || code)))));
 			cmd.stdin.on("error", () => {});
 			cmd.stdin.end(input === undefined ? "" : JSON.stringify(input));
 		});
@@ -107,8 +112,17 @@ export class KubernetesHost implements MachineHost {
 
 	async #read(resource: string, name: string, ctx: HostCall): Promise<ObjectRecord | undefined> {
 		if (!NAME.test(name)) throw new Error("Invalid object name");
-		const text = await this.#call(["get", resource, name, "--ignore-not-found", "-o", "json"], ctx);
-		return text ? JSON.parse(text) : undefined;
+		const signal = bounded(ctx.timeoutMs, ctx.signal);
+		for (let attempt = 0; ; attempt++) {
+			try {
+				const text = await this.#call(["get", resource, name, "--ignore-not-found", "-o", "json"], { ...ctx, signal });
+				return text ? JSON.parse(text) : undefined;
+			} catch (error) {
+				if (attempt >= 2 || signal.aborted || !(error instanceof Error) ||
+					!/timeout|connection reset|EOF|ServiceUnavailable|Too Many Requests/i.test(error.message)) throw error;
+				await pause(250 * (attempt + 1), signal);
+			}
+		}
 	}
 
 	#owns(o: ObjectRecord): boolean {
