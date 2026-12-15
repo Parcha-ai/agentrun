@@ -1,4 +1,4 @@
-// A model gateway on loopback speaking Anthropic's Messages API, for a run's model requests (AGENT_MODEL_BASE_URL): a
+// A model gateway on loopback speaking Anthropic's Messages API (and OpenAI's Responses API), for a run's model requests (AGENT_MODEL_BASE_URL): a
 // model that makes one `write` call whose deepest value sits `levels` levels below its arguments (the arguments at 0,
 // every value one level below its container), then one ordinary call, then its answer. The arguments are streamed as Anthropic streams them (input_json_delta pieces), their text built
 // by hand: JSON.stringify itself cannot write a value thousands of levels deep. What each later request carried is kept
@@ -40,17 +40,49 @@ function answer(body, levels, seen) {
   return sse([start, { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }, { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: said } }, { type: "content_block_stop", index: 0 }, ...end("end_turn")]);
 }
 
-/** The gateway, closed after `t`: its base URL, and what each request after the first carried. */
+const responseSse = (events) => events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("");
+
+/** The same model on OpenAI's Responses API, which carries a call's arguments as a string, at any depth. */
+function responsesAnswer(body, levels, seen) {
+  const items = Array.isArray(body.input) ? body.input : [];
+  const outputs = items.filter((item) => item.type === "function_call_output");
+  const first = items.find((item) => item.type === "function_call");
+  const outputText = (output) => (typeof output === "string" ? output : (output ?? []).map((part) => part.text ?? "").join(""));
+  if (outputs.length > 0) seen.push({ results: outputs.map((output) => outputText(output.output)), first: first.arguments.includes('"extra"') ? { extra: "nested" } : JSON.parse(first.arguments) });
+  const n = outputs.length;
+  const usage = { input_tokens: 10, output_tokens: 5, total_tokens: 15 };
+  const done = (item) => [
+    { type: "response.created", response: { id: `resp_deep_${n}`, status: "in_progress", output: [] } },
+    { type: "response.output_item.added", output_index: 0, item: item.type === "function_call" ? { ...item, arguments: "" } : { ...item, content: [] } },
+    ...(item.type === "function_call"
+      ? [{ type: "response.function_call_arguments.done", output_index: 0, item_id: item.id, arguments: item.arguments }]
+      : [{ type: "response.output_text.delta", output_index: 0, content_index: 0, item_id: item.id, delta: item.content[0].text }]),
+    { type: "response.output_item.done", output_index: 0, item },
+    { type: "response.completed", response: { id: `resp_deep_${n}`, status: "completed", output: [item], usage } },
+  ];
+  const call = (arguments_) => ({ type: "function_call", id: `fc_deep_${n}`, call_id: `call_deep_${n}`, name: "write", arguments: arguments_, status: "completed" });
+  if (n === 0) return responseSse(done(call(deepArgumentsText(levels))));
+  if (n === 1) return responseSse(done(call('{"path":"second.txt","content":"next call"}')));
+  const said = `Done: ${outputText(outputs.at(-1).output)}`;
+  return responseSse(done({ type: "message", id: "msg_deep", role: "assistant", status: "completed", content: [{ type: "output_text", text: said, annotations: [] }] }));
+}
+
+/** The gateway, closed after `t`: its base URL, what each request after the first carried, and each request's path. It answers Anthropic's
+ *  Messages API at /v1/messages and OpenAI's Responses API at /v1/responses. */
 export async function deepToolGateway(t, levels) {
   const seen = [];
+  const paths = [];
   const server = createServer(async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
-    if (new URL(req.url, "http://gateway.invalid").pathname !== "/v1/messages") return void res.writeHead(404).end("not here");
+    const path = new URL(req.url, "http://gateway.invalid").pathname;
+    paths.push(path);
+    const reply = path === "/v1/messages" ? answer : path === "/v1/responses" ? responsesAnswer : undefined;
+    if (!reply) return void res.writeHead(404).end("not here");
     res.writeHead(200, { "content-type": "text/event-stream" });
-    res.end(answer(JSON.parse(Buffer.concat(chunks).toString("utf8")), levels, seen));
+    res.end(reply(JSON.parse(Buffer.concat(chunks).toString("utf8")), levels, seen));
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() => new Promise((resolve) => (server.close(resolve), server.closeAllConnections())));
-  return { base: `http://127.0.0.1:${server.address().port}`, seen };
+  return { base: `http://127.0.0.1:${server.address().port}`, seen, paths };
 }

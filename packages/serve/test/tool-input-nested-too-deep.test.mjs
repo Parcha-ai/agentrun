@@ -90,18 +90,18 @@ test("pi never runs a call whose arguments nested too deeply, even a tool whose 
 
 /** One run of an agent with the write tool on `gateway`, in a process of its own or in its runner's: its view, what the
  *  gateway saw, and its journal's entries as JSON text. */
-async function deepRun(t, levels, own) {
+async function deepRun(t, levels, own, model = "anthropic/claude-sonnet-5-5") {
   const gateway = await deepToolGateway(t, levels);
   withEnv(t, { AGENT_MODEL_BASE_URL: gateway.base, AGENT_MODEL_API_KEY: "not-a-secret" });
   const server = await serve(t, { faux: undefined, harnesses: false, ...(own ? { childRuns: {} } : {}) });
-  const id = `deep-${levels}-${own ? "own" : "runner"}`;
-  const made = await whenFree(() => server.api("POST", "/agents", agent(id, { tools: ["write"], learning: false, model: "anthropic/claude-sonnet-5-5" })));
+  const id = `deep-${levels}-${own ? "own" : "runner"}-${model.split("/")[0]}`;
+  const made = await whenFree(() => server.api("POST", "/agents", agent(id, { tools: ["write"], learning: false, model })));
   assert.equal(made.status, 201, JSON.stringify(made.body));
   const run = await whenFree(() => server.api("POST", `/agents/${id}/runs`, { input: { content: "Write the note." } }));
   assert.equal(run.status, 202, JSON.stringify(run.body));
   const view = await ended(server.api, run.body.run_id, 120_000);
   const { entries } = await journalRecords(server.store.readJournal(run.body.run_id), BACKGROUND_CONTEXT);
-  return { view, seen: gateway.seen, journal: JSON.stringify(entries) };
+  return { view, seen: gateway.seen, paths: gateway.paths, journal: JSON.stringify(entries) };
 }
 
 // Each row is how far below the call's arguments its deepest value sits (the arguments at 0, every value one level below
@@ -129,3 +129,19 @@ for (const own of [true, false]) {
     });
   }
 }
+
+// The Responses API carries a call's arguments as a string, so the proxy takes them at any depth. The bound holds there
+// all the same, on purpose: a run's history must replay on any model, and a later request on Anthropic's Messages (a
+// fallback, a model changed mid-run) would carry a deeper call into the 64-level proxy and fail the whole run.
+test("on the Responses API, a call whose arguments nest 60 levels deep fails alone as on every wire, its arguments the marker in the history and the journal; the next call runs and the run completes", { timeout: 150_000 }, async (t) => {
+  const { view, seen, paths, journal } = await deepRun(t, BOUND + 1, true, "openai/gpt-6.1-sol");
+  assert.deepEqual(paths, ["/v1/responses", "/v1/responses", "/v1/responses"], "every request went on the Responses API");
+  assert.equal(view.status, "completed", JSON.stringify(view));
+  assert.equal(view.result.final_answer, "Done: Successfully wrote to second.txt");
+  assert.equal(seen.length, 2, "both later requests passed the proxy and reached the model");
+  const [after] = seen;
+  assert.deepEqual(after.results, [NESTED_TOO_DEEPLY], "the call's result: the words alone");
+  assert.deepEqual(after.first, { omitted: "arguments nested too deeply" }, "the history replays the marker");
+  assert.ok(journal.includes('"omitted":"arguments nested too deeply"'), "the journal keeps the marker");
+  assert.ok(!journal.includes('"extra"'), "and nothing of the arguments");
+});
