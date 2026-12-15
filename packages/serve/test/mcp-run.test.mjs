@@ -684,3 +684,15 @@ for (const source of ["withSecrets", "sealed store"]) test("an MCP result uses t
   assert.equal(hook.got.length, 1);
   assert.equal(Object.hasOwn(env, "TYPESAFE_API_KEY"), source === "withSecrets", "the claim's environment stays unchanged");
 });
+
+test("shadow startup warns when the MCP result judge is unavailable", async t => {
+  const { hookServer } = await import("./trigger-support.mjs");
+  const { mintSecret } = await import("../dist/standard-webhooks.js");
+  withEnv(t, { AGENTRUN_RESULT_GUARD: "shadow", AGENTRUN_WEB_JEV_OFF: "1" }, ["TYPESAFE_API_KEY"]);
+  const hook = await hookServer(t);
+  const logs = [];
+  await serve(t, { runner: false, launchHook: { url: hook.url, secret: mintSecret() }, log: line => logs.push(line) });
+  const starts = logs.filter(line => line.includes("event=result_guard_config "));
+  assert.equal(starts.length, 1);
+  assert.match(starts[0], /mode=shadow injection=unavailable .*level=warn/);
+});

@@ -70,6 +70,9 @@ test("a child only asks for enabled web result checks and sends no identity", as
   const answer = await deps.resultCheck({ ...page, run_id: "other", agent_id: "other", labels: { batch: "other" } });
   assert.deepEqual(answer, { verdict: "allow" });
   assert.deepEqual(calls, [["runner", "resultCheck", [page]]]);
+  const controller = new AbortController();
+  await deps.resultCheck(page, controller.signal);
+  assert.equal(calls[1][2][1], controller.signal, "the runner receives the check's cancellation signal");
 });
 
 test("the runner takes web result identity from its claim even when a child supplies other ids", async () => {

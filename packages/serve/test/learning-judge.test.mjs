@@ -12,10 +12,10 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { openSqliteStore } from "../dist/store/index.js";
 import { serve } from "./support.mjs";
-import { hookServer } from "./trigger-support.mjs";
+import { hookServer, until } from "./trigger-support.mjs";
 
 const { mintSecret, verify } = await import("../dist/standard-webhooks.js");
-const { askHost, askThroughStore, besideLearningJudge, LEARNING_ASK_PREFIX, LEARNING_ASKS_MAX, LEARNING_JUDGE_KEY, LEARNING_JUDGE_MS, learningJudgeOf, servedCheckOf, startLearningRelay, toolCheckOf, writeLearningJudge } = await import("../dist/learning-judge.js");
+const { askHost, askThroughStore, besideLearningJudge, connectorResultCheckOf, LEARNING_ASK_PREFIX, LEARNING_ASKS_MAX, LEARNING_JUDGE_KEY, LEARNING_JUDGE_MS, learningJudgeOf, servedCheckOf, startLearningRelay, toolCheckOf, writeLearningJudge } = await import("../dist/learning-judge.js");
 
 const QUESTION = { kind: "learning_correction", agent_id: "agent-1", run_id: "run-1", round: 1, correction: { line: "- Use metric units.", file: "- Always cite sources.\n- Use metric units.\n" } };
 const ask = (id = "lrn_1") => ({ ...QUESTION, event_id: id });
@@ -326,7 +326,6 @@ test("result moderation has a separate 30 second budget and the signed result fi
 
 test("result moderation through the relay preserves refusal words, class and retryability", async (t) => {
   const { server, runner } = await stores(t);
-  const { connectorResultCheckOf } = await import("../dist/learning-judge.js");
   const apart = await runner();
   assert.equal(await connectorResultCheckOf(apart.settings), undefined);
   await writeLearningJudge(server.settings, { judged: false, relay: false });
@@ -349,7 +348,6 @@ test("result moderation through the relay preserves refusal words, class and ret
 
 test("eight slow result checks leave the tool check relay free and the next shadow result skips a full pool", { timeout: 25_000 }, async t => {
   const { server, runner, dir } = await stores(t);
-  const { connectorResultCheckOf } = await import("../dist/learning-judge.js");
   const { guardResult } = await import("../dist/result-guard.js");
   const { logRecordOf } = await import("../dist/otel/logs.js");
   const apart = await runner();
@@ -376,5 +374,190 @@ test("eight slow result checks leave the tool check relay free and the next shad
     for (const res of pending) answerWith(200, { verdict: "allow" })(res);
     await Promise.all(jobs);
     await relay.close();
+  }
+});
+
+const resultRows = settings => settings.all({ prefix: "result_ask:" });
+const readPage = { surface: "web", tool: "web_fetch", runId: "run-a", agentId: "agent-a",
+  text: ["A", "B", "C", "D"].map(letter => letter.repeat(16_000)).join("") };
+
+// Hold the next result scan before it reads the store. Other relay traffic keeps moving.
+function scans(settings) {
+  let pause;
+  return {
+    async all(filter) {
+      if (filter.prefix === "result_ask:" && pause) {
+        pause.entered.resolve();
+        await pause.resume.promise;
+      }
+      return settings.all(filter);
+    },
+    hold() {
+      const previous = pause;
+      pause = { entered: Promise.withResolvers(), resume: Promise.withResolvers() };
+      previous?.resume.resolve();
+      return pause.entered.promise;
+    },
+    resume() { pause?.resume.resolve(); pause = undefined; },
+  };
+}
+
+for (const cause of ["first window refuses", "caller stops two reads"]) {
+  test("one relay poll frees result slots when the " + cause + " and leaves a tool check alone", { timeout: 20_000 }, async t => {
+    const { guardResult } = await import("../dist/result-guard.js");
+    const { server, runner } = await stores(t);
+    const apart = await runner();
+    const settings = server.settings;
+    await writeLearningJudge(settings, { judged: false, relay: true });
+    const pending = [], logs = [], jobs = [], signals = [];
+    let tool;
+    const hook = await hookServer(t, (res, sent) => {
+      if (sent.kind === "tool_check") tool = res;
+      else pending.push({ res, part: sent.result_text[0] });
+    });
+    const scan = scans(settings);
+    const relay = startLearningRelay({ settings: { ...settings, all: scan.all }, hook: { url: hook.url, secret: mintSecret() }, pollMs: 5 });
+    const stop = new AbortController();
+    const check = await connectorResultCheckOf(apart.settings, undefined, { pollMs: 5 });
+    const read = () => guardResult(readPage, {
+      mode: "gate", signal: stop.signal, log: line => logs.push(line),
+      check(q, signal) { signals.push(signal); const job = check(q, signal); jobs.push(job); return job; },
+    });
+    const call = toolCheckOf(apart.settings, undefined, { pollMs: 5 })(CHECK);
+    const refuse = cause === "first window refuses";
+    const count = refuse ? 4 : 8;
+    const reads = refuse ? [read()] : [read(), read()];
+    const allow = answerWith(200, { verdict: "allow" });
+    try {
+      await until(() => tool && pending.length === count, 5000, "all windows reached the host together");
+      await scan.hold();
+      if (refuse) answerWith(200, { verdict: "refuse", text: "LINE-A" })(pending.find(one => one.part === "A").res);
+      else stop.abort();
+      for (const result of await Promise.all(reads)) {
+        assert.equal(result.action, "withhold");
+        if (refuse) assert.equal(result.text, "LINE-A");
+        else assert.equal(result.retryable, true);
+      }
+      assert.equal(signals.filter(signal => signal?.aborted).length, count, "the combined signal stops each outstanding check");
+      await Promise.all(jobs);
+      const cancelled = await resultRows(settings);
+      assert.equal(cancelled.length, refuse ? 3 : 8);
+      assert.ok(cancelled.every(row => row.value.state === "cancelled"));
+      await scan.hold();
+      assert.equal((await resultRows(settings)).length, 0, "one poll collected every cancelled row");
+      await until(() => pending.every(one => one.res.destroyed), 5000, "every pending HTTP request closed");
+      assert.equal(tool.destroyed, false);
+      assert.equal(await asksIn(server), 1);
+      allow(tool);
+      assert.deepEqual(await call, { keep: true });
+      for (const { res } of pending) if (!res.writableEnded) allow(res);
+      assert.equal(logs.length, reads.length, "a late answer cannot log another decision");
+      scan.resume();
+      const clean = () => guardResult(readPage, { mode: "gate", check });
+      const next = [clean(), clean()];
+      await until(() => pending.length === count + 8, 5000, "both new reads have all four slots");
+      for (const { res } of pending.slice(count)) allow(res);
+      for (const result of await Promise.all(next)) assert.equal(result.action, "deliver");
+      assert.equal((await resultRows(settings)).length, 0);
+      assert.equal(logs.length, reads.length);
+    } finally {
+      scan.resume();
+      stop.abort();
+      for (const { res } of pending) if (!res.destroyed && !res.writableEnded) allow(res);
+      if (tool && !tool.writableEnded) allow(tool);
+      await relay.close();
+    }
+  });
+}
+
+test("a result cancelled between the relay's take and send never reaches the host", { timeout: 15_000 }, async t => {
+  const { server, runner } = await stores(t);
+  const apart = await runner();
+  const settings = server.settings;
+  const taken = Promise.withResolvers(), release = Promise.withResolvers();
+  const hook = await hookServer(t, answerWith(200, { verdict: "allow" }));
+  const relay = startLearningRelay({ settings: { ...settings, async replaceIf(key, old, next) {
+    const changed = await settings.replaceIf(key, old, next);
+    if (changed && next.state === "taken") { taken.resolve(); await release.promise; }
+    return changed;
+  } }, hook: { url: hook.url, secret: mintSecret() }, pollMs: 5 });
+  const stop = new AbortController();
+  await writeLearningJudge(settings, { judged: false, relay: true });
+  const check = await connectorResultCheckOf(apart.settings, undefined, { pollMs: 5 });
+  const job = check(RESULT, stop.signal);
+  try {
+    await taken.promise;
+    stop.abort();
+    await until(async () => (await resultRows(settings))[0]?.value.state === "cancelled", 3000, "the runner marked the take cancelled");
+    release.resolve();
+    await until(async () => !(await resultRows(settings)).length, 3000, "the relay removed the marker");
+    assert.deepEqual(await job, { verdict: "unjudged" });
+    assert.equal(hook.got.length, 0);
+  } finally {
+    release.resolve();
+    await relay.close();
+  }
+});
+
+for (const replaced of [false, true]) test("stopping an unclaimed result " + (replaced ? "preserves a replacement ask" : "removes its own row"), async t => {
+  const { server } = await stores(t);
+  const settings = server.settings;
+  const stop = new AbortController(), sleeping = Promise.withResolvers(), wake = Promise.withResolvers();
+  await writeLearningJudge(settings, { judged: false, relay: true });
+  let now = 0;
+  const check = await connectorResultCheckOf(settings, undefined, { now: () => now, sleep: () => { sleeping.resolve(); return wake.promise; } });
+  const job = check(RESULT, stop.signal);
+  try {
+    await sleeping.promise;
+    const [{ key, value }] = await resultRows(settings);
+    const other = { ...value, ask: { ...value.ask, event_id: "res_other" } };
+    if (replaced) await settings.put(key, other);
+    stop.abort();
+    assert.deepEqual(await Promise.race([job, new Promise(resolve => setImmediate(resolve))]), { verdict: "unjudged" }, "abort interrupts the held poll");
+    assert.deepEqual(await settings.get(key), replaced ? other : undefined);
+  } finally {
+    now = 30_001;
+    wake.resolve();
+    await job;
+  }
+});
+
+test("deleting an active result row closes its host request on the next poll", async t => {
+  const { server, runner } = await stores(t);
+  const apart = await runner();
+  const { settings } = server;
+  let held;
+  const hook = await hookServer(t, res => { held = res; });
+  const relay = startLearningRelay({ settings, hook: { url: hook.url, secret: mintSecret() }, pollMs: 5 });
+  await writeLearningJudge(settings, { judged: false, relay: true });
+  const check = await connectorResultCheckOf(apart.settings, undefined, { pollMs: 5 });
+  const job = check(RESULT);
+  try {
+    await until(() => held, 3000, "host took the result");
+    const [{ key, value }] = await resultRows(settings);
+    assert.ok(await settings.removeIf(key, value));
+    assert.deepEqual(await job, { verdict: "unjudged" });
+    await until(() => held.destroyed, 3000, "the deleted ask's HTTP request closed");
+  } finally {
+    await relay.close();
+  }
+});
+
+test("stopping a result beside the server closes the direct host request", async t => {
+  const { server, dir } = await stores(t);
+  const stop = new AbortController();
+  let held;
+  const hook = await hookServer(t, res => { held = res; });
+  t.after(besideLearningJudge(dir, { url: hook.url, secret: mintSecret() }));
+  await writeLearningJudge(server.settings, { judged: false, relay: true });
+  const check = await connectorResultCheckOf(server.settings, dir);
+  const job = check(RESULT, stop.signal);
+  try {
+    await until(() => held, 3000, "the direct check reached the host");
+    stop.abort();
+    await until(() => held.destroyed, 3000, "the direct request closed");
+    assert.deepEqual(await job, { verdict: "unjudged" });
+  } finally {
+    if (held && !held.destroyed) answerWith(200, { verdict: "allow" })(held);
   }
 });

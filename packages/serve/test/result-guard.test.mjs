@@ -212,7 +212,11 @@ test("a busy relay releases a pending shadow page check and gate withholds retry
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(lines.length, 1);
   assert.equal(logRecordOf(lines[0], "info").attributes["agentrun.skipped"], "busy");
-  const result = await guardResult(ask, { mode: "gate", check, decider: score(0) });
+  const result = await guardResult(ask, { mode: "gate", check, decider: score(0), log: line => lines.push(line) });
   assert.equal(result.action, "withhold");
   assert.equal(result.retryable, true);
+  const { attributes } = logRecordOf(lines[1], "info");
+  assert.equal(attributes["agentrun.action"], "withhold");
+  assert.equal(attributes["agentrun.harm"], "unjudged");
+  assert.equal(attributes["agentrun.skipped"], "busy");
 });
