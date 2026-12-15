@@ -50,6 +50,7 @@ import { FAL_PRICES_ENV, FAL_TOOL, falModelIdIssue, falModelsOf, falModelsPriced
 import { ApiError, type InputIssue } from "./errors.js";
 import { FAL_LENGTH_RULES, type FalInputFields, type FalLengthRules } from "./fal-length-rule.js";
 import { falEstimating, falHidden, falMeter, falSafeInput, PRICE_TTL_MS, priceIn, publicMedia } from "./fal-price.js";
+import { FAL_INPUT_TOO_DEEP, jsonKey } from "./fal-shown.js";
 import { type GatewayRunKeyReader, gatewayRunKeyOf } from "./gateway-run-key.js";
 import { carriedLedger, paidStep, unbookedRefusal } from "./paid-calls.js";
 import { gatewayBase } from "./provider.js";
@@ -761,6 +762,9 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
   let sent = falSafeInput(input as Record<string, unknown>, model, deps.runId);
   const fieldIssue = await inputFieldIssue(deps, model, sent);
   if (fieldIssue) return inputRefusal({ ok: false, model, refused: fieldIssue });
+  // Before any hold or charge, too: an input nested too deeply to write as JSON (a body of a few kB can nest thousands of
+  // levels, in a field the pricer never reads) can't be sent to fal, so it is refused as the caller's, never thrown.
+  if (jsonKey(sent) === undefined) return inputRefusal({ ok: false, model, refused: FAL_INPUT_TOO_DEEP });
 
   const ledger = carriedLedger();
   if (!ledger?.paid) return { ok: false, model, refused: unbookedRefusal(`fal ${model}`) };
