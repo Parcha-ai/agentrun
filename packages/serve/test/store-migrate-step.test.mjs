@@ -343,7 +343,13 @@ test("only the applying release knows a new required check, which must exist and
   await validateChecks(sql, schema);
   const check = { table: "runs", name: "run_id_present" };
   const file = migration(KNOWN + 1, "run_id_present", `-- rollback: compatible
-ALTER TABLE runs ADD CONSTRAINT run_id_present CHECK (id IS NOT NULL) NOT VALID;
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'runs'::regclass AND conname = 'run_id_present') THEN
+    ALTER TABLE runs ADD CONSTRAINT run_id_present CHECK (id IS NOT NULL) NOT VALID;
+  END IF;
+END
+$$;
 UPDATE store_meta SET schema_version = ${KNOWN + 1} WHERE singleton = 1;`,
     "SELECT 'missing run id' AS refusal FROM runs WHERE id IS NULL LIMIT 1");
   // Model the newer release's registration only during apply. The planner runs with its own older registry.
@@ -384,14 +390,16 @@ ALTER TABLE runs DROP COLUMN IF EXISTS later_note_${first.version};`);
 
 test("an explicit review only covers registered constraints, never arbitrary SQL or rewrites", () => {
   const header = "-- rollback: compatible\n";
-  const check = "ALTER TABLE runners ADD CONSTRAINT runners_relay_pair CHECK (host IS NULL) NOT VALID";
+  const check = SHIPPED.find(m => m.version === 46).sql.replace(/UPDATE store_meta[^;]+;/, "");
   const evidence = (sql, preflight) => {
     const file = migration(KNOWN + 1, "example", sql, preflight);
     return rollbackEvidence(file, [...SHIPPED, file], VALIDATED_AT_OPEN);
   };
   assert.ok(evidence(header + check));
   assert.equal(evidence(check), null);
-  assert.equal(evidence(header + check.replace("runners_relay_pair", "other")), null);
+  assert.equal(evidence(header + check.replaceAll("runners_relay_pair", "other")), null);
+  assert.equal(evidence(header + check.replace("END IF", "DELETE FROM runs; END IF")), null);
+  assert.equal(evidence(header + check.replace("NOT VALID;", "NOT VALID, DROP COLUMN host;")), null);
   assert.equal(evidence(header + check, "SELECT 1; DELETE FROM runs"), null);
   for (const sql of ["UPDATE settings SET value = 'new'", "DELETE FROM runs", "TRUNCATE runs",
     "DO $$ BEGIN DELETE FROM runs; END $$", "ALTER TABLE runs ADD note INT, DROP COLUMN state",

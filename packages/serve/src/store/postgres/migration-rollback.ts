@@ -11,6 +11,21 @@ export function digest(files: readonly AppliedRow[]): string {
   return sha256(JSON.stringify(files.map(({ version, name, sha256 }) => [Number(version), name, sha256])));
 }
 
+// Only the replay guard used by 0046. The named table and check must match the guard and the
+// applying build's registry. No other statement, action or procedural code can share the declaration.
+function guardedCheck(body: string, checks: readonly Check[]): boolean {
+  const parts = statements(body);
+  if (parts.length !== 3 || parts[1].words.join(" ").toLowerCase() !== "end if" || parts[2].words.join(" ").toLowerCase() !== "end") return false;
+  const [table, name] = parts[0].strings;
+  if (!checks.some(c => c.table === table && c.name === name)) return false;
+  const words = parts[0].words.map(word => word.toLowerCase());
+  const alter = words.indexOf("alter");
+  if (words.slice(0, alter).join(" ") !== "begin if not exists ( select 1 from pg_constraint where conrelid = '' : : regclass and conname = '' ) then") return false;
+  const ddl = words.slice(alter);
+  return ddl.slice(0, 6).join(" ") === `alter table ${table} add constraint ${name}` &&
+    ["check", "foreign"].includes(ddl[6]) && ddl.slice(-2).join(" ") === "not valid" && alterTable(ddl).actions.length === 1;
+}
+
 // Passing the forward migration policy alone is insufficient: it allows retiring objects and bounded rewrites.
 // Recognize only additions and the exact bookkeeping update. A review can cover a registered constraint's
 // effect on older writes, never an arbitrary statement or procedural body.
@@ -29,21 +44,16 @@ function expansion(m: Migration, checks: readonly Check[]): boolean {
     if (breakingIn(statement).length) return false;
     const words = statement.words.map(word => word.startsWith('"') ? word : word.toLowerCase());
     if (words.join(" ") === `update store_meta set schema_version = ${m.version} where singleton = 1`) return true;
+    if (words.join(" ") === "do ''") return reviewed && guardedCheck(statement.strings[0], checks);
     if (words[0] === "create" && words[1] === "table") {
       const table = words[2] === "if" ? 5 : 2;
       return words[table + 1] === "(" && words.at(-1) === ")" &&
         !words.some(word => ["as", "inherits", "references", "partition"].includes(word));
     }
     if (words[0] !== "alter" || words[1] !== "table") return false;
-    const { table, qualified, actions } = alterTable(words);
-    return !qualified && actions.every(action => {
-      if (action[0] !== "add") return false;
-      if (action[1] === "constraint") {
-        return reviewed && ["check", "foreign"].includes(action[3]) &&
-          checks.some(c => c.table === table && c.name === action[2]);
-      }
-      return !action.some(word => ["constraint", "check", "references", "unique", "primary", "exclude", "generated"].includes(word));
-    });
+    const { qualified, actions } = alterTable(words);
+    return !qualified && actions.every(action => action[0] === "add" &&
+      !action.some(word => ["constraint", "check", "references", "unique", "primary", "exclude", "generated"].includes(word)));
   });
 }
 

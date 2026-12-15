@@ -62,11 +62,11 @@ including ones the target build has never seen. The checksum detects accidental 
 hashes, this assumes a trusted ledger writer.
 
 Plain table and column additions need no declaration. The exact `store_meta` version update can accompany
-them. For a registered `CHECK` or foreign key added directly with `ALTER TABLE ... NOT VALID`, or a companion
+them. For a registered `CHECK` or foreign key added `NOT VALID` with the replay guard from 0046, or a companion
 preflight consisting of a single read-only `SELECT`, put `-- rollback: compatible` on the first nonblank line
 of the migration only after reviewing the preflight and every older writer allowed by the runner floor.
 Leave it out when that guarantee is unavailable. No declaration can authorize a contract, data rewrite,
-procedural block or other unrecognized statement. Such a file interrupts the proof even if later changes
+arbitrary procedural code or other unrecognized statement. Such a file interrupts the proof even if later changes
 are additive. The usual forward migration policy still applies.
 
 ## Review each file
