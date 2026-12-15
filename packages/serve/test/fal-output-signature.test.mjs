@@ -158,7 +158,7 @@ test("the web_save tool never takes the collection's signature rule: bytes its p
 test("an unsaved output's journaled reason carries no URL, and a refusal says refused once", async () => {
   const { unsavedReasons } = await import("../dist/runner/media-effects.js");
   assert.deepEqual(unsavedReasons([
-    { url: "https://cdn.example/a.png", error: "not saved: fetch failed for https://cdn.example/files/a.png?sig=s3cret then http://other.example/x" },
+    { url: "https://cdn.example/a.png", error: "not saved: fetch failed for https://cdn.example/files/a.png?n=1 then http://other.example/x" },
     { url: "https://cdn.example/b.png", refused: "refused: the host says image/png, but the bytes are not image/png" },
     { url: "https://cdn.example/c.bin", refused: "not saved: fal says it is a .bin file" },
   ]), [
