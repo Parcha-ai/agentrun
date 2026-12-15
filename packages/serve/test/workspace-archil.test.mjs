@@ -642,45 +642,6 @@ test("archil: a glob tested here (a file's name, a path glob under a path) costs
   assert.deepEqual((await workspace.grep("needle", { path: "notes", glob: `notes/${"*".repeat(250)}` })).matches.map((m) => m.path), [`notes/${name}`], "256 and under are taken");
 });
 
-test("archil: grep drops a match the disk's grep found through a link an exec made, to another folder's file on the disk", async () => {
-  // Archil's grep follows a link to a file from the disk's root, and its listing shows the link with 0 bytes (measured on
-  // aws-us-east-1); the fake does the same here. The other folder's file must not reach the run.
-  const { disk, workspace } = fresh();
-  disk.linksAsArchil = true;
-  disk.files.set("agents/other-0123456789abcdef/secret.txt", Buffer.from("needle secret\n"));
-  await workspace.write("own.txt", "needle own\n");
-  await workspace.write("sub/empty.txt", "");
-  await workspace.exec(["ln", "-s", "/mnt/archil/agents/other-0123456789abcdef/secret.txt", "abs-link"], { env: ENV, timeoutMs: 10_000 });
-  await workspace.exec(["ln", "-s", "../../../../../other-0123456789abcdef/secret.txt", "sub/rel-link"], { env: ENV, timeoutMs: 10_000 });
-  const answers = [];
-  const grep = disk.grep.bind(disk);
-  disk.grep = async (request) => { const answer = await grep(request); answers.push(answer); return answer; };
-  assert.deepEqual((await workspace.grep("needle")).matches, [{ path: "own.txt", line: 1, text: "needle own" }]);
-  assert.deepEqual(answers[0].matches.map((m) => m.file).sort(), [`${ROOT}/abs-link`, `${ROOT}/own.txt`, `${ROOT}/sub/rel-link`], "the disk's grep did follow both links");
-  assert.deepEqual((await workspace.grep("needle", { path: "abs-link" })).matches, [], "a link named as the path");
-  assert.deepEqual((await workspace.grep("secret", { glob: "**/*link" })).matches, [], "a glob that picks the links");
-});
-
-test("archil: a link the disk's grep followed and that is swapped for a file of the run's own before the check still drops the other folder's line", async () => {
-  const { disk, workspace } = fresh();
-  disk.linksAsArchil = true;
-  disk.files.set("agents/other-0123456789abcdef/secret.txt", Buffer.from("needle secret\n"));
-  await workspace.write("own.txt", "needle own\n");
-  await workspace.exec(["ln", "-s", "/mnt/archil/agents/other-0123456789abcdef/secret.txt", "swap"], { env: ENV, timeoutMs: 10_000 });
-  const grep = disk.grep.bind(disk);
-  let followed;
-  // Between the disk's grep and the folder's listing, the link becomes a regular file with bytes: the listing alone passes it.
-  disk.grep = async (request) => {
-    const answer = await grep(request);
-    followed = answer.matches.map((m) => `${m.file}:${m.text.trim()}`).sort();
-    disk.links.delete(`${ROOT}/swap`);
-    disk.files.set(`${ROOT}/swap`, Buffer.from("needle mine\n"));
-    return answer;
-  };
-  assert.deepEqual((await workspace.grep("needle")).matches, [{ path: "own.txt", line: 1, text: "needle own" }]);
-  assert.deepEqual(followed, [`${ROOT}/own.txt:needle own`, `${ROOT}/swap:needle secret`], "the disk's grep did return the other folder's line");
-});
-
 test("archil: a grep's glob tests of many matched files leave serve's event loop turning", async () => {
   // A long glob with a "/" under a path, against 900 files with long paths: each test takes milliseconds, and they once
   // ran one per match, back to back.

@@ -45,6 +45,8 @@
 //   DEFAULT_ARCHIL_EXEC_IMAGE unless the owner saved another (archil-settings.ts).
 import { ARCHIL_TOOL_UID } from "@parcha/agentrun-computer";
 import type { Archil as ArchilClient, Disk as SdkDisk } from "disk";
+import { type GrepExec, grepAnswer, grepCommand, GREP_MOUNT } from "./archil-grep.js";
+import { GREP_FILE_MAX } from "./workspace.js";
 
 /** One object of a listing: its whole key, its size in bytes, and its time (S3's lastModified, in ms) when the listing
  *  gives one. */
@@ -629,9 +631,19 @@ class SdkArchilDisk implements ArchilDisk {
     };
   }
 
+  /**
+   * The folder's grep as ripgrep in one exec that mounts that folder alone, read-only (archil-grep.ts): Archil's grep
+   * endpoint follows a link to a file from the disk's root, so a run's link to another folder's file was searched, and
+   * counted, as if it were the run's. The exec's image is Archil's default, which has ripgrep, whatever image the
+   * workspace's commands run in.
+   */
   async grep(request: ArchilGrepRequest): Promise<ArchilGrepAnswer> {
-    const answer = await this.#call(({ disk }) => disk.grep({ ...request, globs: request.globs === undefined ? undefined : [...request.globs] }));
-    return { matches: answer.matches.map(({ file, line, text }) => ({ file, line, text })), stoppedReason: answer.stoppedReason };
+    const exec: GrepExec = { ...request, fileMax: GREP_FILE_MAX };
+    const answer = await this.#call(({ client }) => client.exec({
+      command: grepCommand(exec),
+      disks: { [GREP_MOUNT]: { disk: this.id, subdirectory: request.directory, readOnly: true } },
+    }));
+    return grepAnswer(exec, answer.stdout, answer.stderr);
   }
 
   async exec(request: ArchilExecRequest): Promise<ArchilExecAnswer> {

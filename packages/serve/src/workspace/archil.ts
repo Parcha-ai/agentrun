@@ -237,14 +237,9 @@ const ripgrepGlob = (glob: string): string => glob.replace(/[\\[\]{}!]/g, "\\$&"
  *  run's ".../runs/<run>/work" spills to ".../runs/<run>/exec-out"; any other root to "<root>.exec-out". */
 export const spillFolderOf = (root: string): string => (root.endsWith("/work") ? `${root.slice(0, -"/work".length)}/exec-out` : `${root}.exec-out`);
 
-/** A JavaScript regex that ripgrep's engine cannot run: lookaround or a backreference. */
 /** How long the glob's tests of a grep's matched files run on serve's thread before it lets the event loop turn. */
 const GREP_SLICE_MS = 5;
-/** The bytes one grep reads back to check its matches' lines (GREP_READ_CHUNK at a time, GREP_READ_BACK_AT_ONCE files at
- *  once); past it, the matches not checked are left out and the answer is truncated "max". */
-const GREP_READ_BACK_MAX = 64 * 1024 * 1024;
-const GREP_READ_CHUNK = 1024 * 1024;
-const GREP_READ_BACK_AT_ONCE = 8;
+/** A JavaScript regex that ripgrep's engine cannot run: lookaround or a backreference. */
 const NOT_RIPGREP = /\(\?<?[=!]|\\[1-9]|\\k</;
 
 class ArchilWorkspace implements Workspace {
@@ -739,19 +734,12 @@ class ArchilWorkspace implements Workspace {
     }
     const base = `${this.#root}/`;
     const found = answer.matches.filter(({ file }) => file.startsWith(base));
-    // A match counts only from a regular file of the run's folder whose line, read back through the file API, is the
-    // line the disk's grep returned, all under the same deadline (a match not checked by then is left out, and the
-    // answer is truncated "time"):
-    // - the disk's grep follows a symbolic link to a file, resolved from the disk's root, not the run's folder: a link an
-    //   exec made to another folder's file is searched as if it were here, and the link can be swapped for a file of the
-    //   run's own after the grep. The file API reads no link (it answers 501), and the run cannot write the other
-    //   file's line without already holding it. A hard link is a regular file and reads back: none can be made while no
-    //   mount the run can write to holds two folders of the disk, or its root (an exec mounts the run's folder and its
-    //   spill, each its own device; a computer the run's folder). A mount like that would need a check of its own here;
-    // - a file over GREP_FILE_MAX is skipped, as Local skips it: the disk's grep has no size option, so the sizes are
-    //   read from the matched folders' listings (one per folder), which show a link with 0 bytes.
-    // Each matched folder is listed, its files' paths tested against the glob (once a file, on serve's own thread, in
-    // slices of GREP_SLICE_MS between turns of the event loop) and read back, apart from the others.
+    // The disk's grep searches the folder alone (archil-grep.ts: ripgrep in an exec that mounts it, read-only, so a
+    // link's target outside it is not there); here, a file over GREP_FILE_MAX is skipped too, as Local skips it, its size
+    // read from the matched folder's listing (one per folder, under the same deadline: a match whose folder was not
+    // listed by then is left out, and the answer is truncated "time"). Each folder is listed, and its files' paths
+    // tested against the glob (once a file, on serve's own thread, in slices of GREP_SLICE_MS between turns of the event
+    // loop), apart from the others.
     let pastDeadline = false;
     void late.then(() => { pastDeadline = true; });
     let slice = performance.now();
@@ -760,81 +748,33 @@ class ArchilWorkspace implements Workspace {
       await new Promise((resolve) => setImmediate(resolve));
       slice = performance.now();
     };
-    let reading = 0;
-    const waiting: (() => void)[] = [];
-    const slot = async (): Promise<void> => {
-      if (reading < GREP_READ_BACK_AT_ONCE) { reading++; return; }
-      await new Promise<void>((resolve) => waiting.push(resolve));
-    };
-    const free = (): void => { const next = waiting.shift(); if (next) next(); else reading--; };
-    let budget = GREP_READ_BACK_MAX;
-    let short = false;
-    const read = new Map<string, Map<number, string>>();
-    const readOne = async (file: string, lines: ReadonlySet<number>): Promise<void> => {
-      const last = Math.max(...lines);
-      const chunks: Uint8Array[] = [];
-      let at = 0;
-      let breaks = 0;
-      while (breaks < last && at < GREP_FILE_MAX) {
-        if (pastDeadline) return;
-        if (budget <= 0) { short = true; return; }
-        const size = Math.min(GREP_READ_CHUNK, GREP_FILE_MAX - at, budget);
-        budget -= size;
-        let got;
-        try {
-          got = await this.#disk.getRange(file, `bytes=${at}-${at + size - 1}`);
-        } catch (error) {
-          // A link (501), or a file gone since (404): nothing of it counts.
-          if (statusOf(error) === 501 || statusOf(error) === 404) return;
-          throw error;
-        }
-        if (got.status === 416 || got.body.length === 0) break;
-        chunks.push(got.body);
-        for (let cut = got.body.indexOf(0x0a); cut !== -1; cut = got.body.indexOf(0x0a, cut + 1)) breaks++;
-        at += got.body.length;
-        if (got.body.length < size) break;
-      }
-      const text = Buffer.concat(chunks).toString("utf8").split("\n");
-      read.set(file, new Map([...lines].map((line) => [line, (text[line - 1] ?? "").replace(/\r$/, "")])));
-    };
     const folderOf = (file: string): string => file.slice(0, file.lastIndexOf("/") + 1);
-    const byFolder = new Map<string, Map<string, Set<number>>>();
-    for (const { file, line } of found) {
-      const folder = folderOf(file);
-      const files = byFolder.get(folder) ?? new Map<string, Set<number>>();
-      byFolder.set(folder, files);
-      const lines = files.get(file) ?? new Set<number>();
-      files.set(file, lines);
-      lines.add(line);
+    const byFolder = new Map<string, Set<string>>();
+    for (const { file } of found) {
+      const files = byFolder.get(folderOf(file)) ?? new Set<string>();
+      byFolder.set(folderOf(file), files.add(file));
     }
-    const checkFolder = async (folder: string, files: Map<string, Set<number>>): Promise<void> => {
+    const kept = new Set<string>();
+    const checkFolder = async (folder: string, files: ReadonlySet<string>): Promise<void> => {
       const sized = new Set<string>();
-      for await (const page of this.#pages(folder, false)) for (const { key, size } of page.objects) if (size > 0 && size <= GREP_FILE_MAX) sized.add(key);
-      for (const [file, lines] of files) {
+      for await (const page of this.#pages(folder, false)) for (const { key, size } of page.objects) if (size <= GREP_FILE_MAX) sized.add(key);
+      for (const file of files) {
         if (pastDeadline) return;
         if (!sized.has(file)) continue;
         await turn();
-        if (only !== undefined && !only(file.slice(base.length))) continue;
-        await slot();
-        try {
-          await readOne(file, lines);
-        } finally {
-          free();
-        }
+        if (only === undefined || only(file.slice(base.length))) kept.add(file);
       }
     };
     const checked = await Promise.race([quiet(Promise.all([...byFolder].map(([folder, files]) => checkFolder(folder, files)))), late])
       .catch((error: unknown) => { throw this.#failed(error, from, "grep"); });
     const matches: GrepMatch[] = [];
     for (const { file, line, text } of found) {
-      const said = text.replace(/\r?\n$/, "");
-      if (read.get(file)?.get(line) !== said) continue;
-      matches.push({ path: file.slice(base.length), line, text: said.slice(0, GREP_LINE_MAX) });
+      if (!kept.has(file)) continue;
+      matches.push({ path: file.slice(base.length), line, text: text.replace(/\r?\n$/, "").slice(0, GREP_LINE_MAX) });
     }
     matches.sort((a, b) => byName(a.path, b.path) || a.line - b.line);
     if (checked === "late") return { matches: matches.slice(0, max), truncated: "time" };
     if (matches.length > max) return { matches: matches.slice(0, max), truncated: "max" };
-    if (short) return { matches, truncated: "max" };
     return { matches, truncated: truncatedBy };
   }
 
