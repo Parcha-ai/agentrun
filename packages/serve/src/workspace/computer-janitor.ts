@@ -54,12 +54,13 @@ import { createHash } from "node:crypto";
 import { type ComputerInfo, type ComputerProvider, DEADLINE_LABEL, epochOf, fail, ok, ownerOf, RUN_HASH_LABEL, RUN_LABEL, RUN_START_LABEL, type Result, runHashOf, RUN_SERVER_LABEL, sweep, type Swept } from "@parcha/agentrun-computer";
 import { ARCHIL_S3_URLS, archilBoxRegion, archilRegionsEnabled, checkDeletedDisk, loadArchilSettings, providerSettingsNow, UNUSED_DISK_PREFIX, unusedDiskOf, withArchilRegion } from "../archil-settings.js";
 import { KEY_TABLE, type KeyTable, type ProviderSettings, providerOptions } from "../computer-keys.js";
+import { envValue } from "../key-meta.js";
 import { FAUX_ENV } from "../model.js";
 import { FINAL_STATES, type RunRow, type RunState, type Store } from "../store/index.js";
 import type { keeperImporter } from "../store/lease-import.js";
 import { deleteUnderHold, ownerGoneOf, SERVER_ID_KEY, serverIdOf, wantsOn } from "./agent-computer.js";
 import { deleteDisk } from "./archil-disks.js";
-import { archilAccount, hasRegionalKey, withArchilKey } from "./archil-key.js";
+import { archilAccount, archilKeyEnv, withArchilKey } from "./archil-key.js";
 import { archilHasExec, removeRunMountTokens } from "./archil-mount-credential.js";
 import type { ComputerDeps } from "./computer-deps.js";
 import { endingKeptMachine, finishedKept, type Kept, KEPT_DELETE_MS, keptKeyOf, type KeptHolder, type KeptMountRevoke, keptOf, type KeptSweep, sweepKept } from "./computer-kept.js";
@@ -462,8 +463,8 @@ export async function cleanupProviderOptions(id: string, region: string | undefi
   let settings = current ?? await providerSettingsNow(computers.settings, store, env);
   if (id === "archil" && region !== undefined) {
     const defaults = store.settings && await loadArchilSettings({ settings: store.settings }, env);
-    if (defaults && store.settings) {
-      const account = await archilAccount(region, { defaults, store: { settings: store.settings, sealedKeys: store.sealedKeys }, env, sealKey });
+    if (defaults) {
+      const account = await archilAccount(region, { defaults, store, env, sealKey });
       keyOf = withArchilKey(keyOf, account.control.key);
       settings = withArchilRegion(computers.settings, account, env);
     } else if (region !== archilBoxRegion(settings)) {
@@ -534,7 +535,7 @@ export async function sweepServerComputers(deps: Pick<JanitorDeps, "store" | "co
     for (const region of regions) {
       if (signal?.aborted) break;
       try {
-        if (region && !await hasRegionalKey(region, store.sealedKeys, deps.env)) continue;
+        if (region && envValue(deps.env ?? {}, archilKeyEnv(region)) === undefined) continue;
         const options = await cleanupProviderOptions(entry.id, region, deps, key => secrets?.add(key), providerSettings);
         if (!options.ok) continue;
         const provider = await make(options.options, { ledger: storeLedger(store.computerLedger, entry.id) });

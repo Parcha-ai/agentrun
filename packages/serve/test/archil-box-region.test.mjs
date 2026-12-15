@@ -76,12 +76,13 @@ test("pane admission requires its placed workspace disk and checks the box again
   const started = await start();
   assert.equal(started.status, 202, JSON.stringify(started.body));
   const launch = await store.runs.launch(started.body.run_id);
-  assert.deepEqual(launch.body.archil_disk, { disk_id: disk.body.workspace_disk.disk_id, kind: "launch", region: "aws-us-east-1" });
+  assert.deepEqual(launch.body.archil_disk, { disk_id: disk.body.workspace_disk.disk_id, kind: "workspace", region: "aws-us-east-1" });
   const headless = await api("POST", "/agents/notes/runs", { input: { content: "Answer." } });
   assert.equal(headless.body.error?.code, "agent_not_runnable", "a GCP headless run cannot start an AWS box");
   const named = await api("POST", "/agents/notes/runs", { input: { content: "Answer." },
     archil_disk: { disk_id: disk.body.workspace_disk.disk_id } });
   assert.equal(named.status, 202, JSON.stringify(named.body));
-  assert.deepEqual((await store.runs.launch(named.body.run_id)).body.archil_disk, launch.body.archil_disk,
-    "an explicit managed disk has the same region at admission and launch");
+  assert.deepEqual((await store.runs.launch(named.body.run_id)).body.archil_disk,
+    { disk_id: disk.body.workspace_disk.disk_id, kind: "launch", region: "aws-us-east-1" },
+    "a headless run names the same regional disk explicitly");
 });

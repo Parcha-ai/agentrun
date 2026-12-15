@@ -428,7 +428,6 @@ test("Mode 2, a claim whose desktop is off finds its park's kept desktop ended: 
 });
 
 test("a regional Archil box and its mount are made and ended in the same account even after its disk row is gone", async t => {
-  const { saveArchilRegion } = await import("../dist/workspace/archil-key.js");
   const { withArchilRegion } = await import("../dist/archil-settings.js");
   const region = "aws-us-east-1", key = "fake-regional-key";
   const defaults = { region: "gcp-us-central1", s3Url: "https://s3.default.example" };
@@ -436,9 +435,9 @@ test("a regional Archil box and its mount are made and ended in the same account
   const one = await server({ mode: 2, setting: { provider: "archil", kind: "sandbox" }, groups: ["exec", "files", "processes"], keys: { ARCHIL_API_KEY: DEFAULT_KEY } });
   const { store, sealKey } = one;
   await saveArchilSettings(store, defaults);
-  await saveArchilRegion(store, sealKey, { region, s3Url: "https://s3.second.example" }, key);
+  const env = { ARCHIL_API_KEY_AWS_US_EAST_1: key };
   await store.settings.put(agentDiskKey("agent-1"), { diskId: DISK, region, scope: { kind: "agent", id: "agent-1" } });
-  const claim = await archilClaim({ settings: defaults, keys: store.sealedKeys, sealKey, signal: new AbortController().signal,
+  const claim = await archilClaim({ settings: defaults, keys: store.sealedKeys, sealKey, env, signal: new AbortController().signal,
     run: { agentId: "agent-1", store }, mount: { runId: "run-1", epoch: 3, ttlMs: MOUNT_TTL_MS },
     control: { fetch: control.fetch }, makeDisk: options => Object.assign(new FakeArchilDisk(), { id: options.disk }) });
   const opened = await openRunWorkspace({ mode: 2, agentId: "agent-1", runId: "run-1", archil: claim, redact: Object.assign(text => text, { heldValues: () => [] }) });
@@ -461,15 +460,13 @@ test("a regional Archil box and its mount are made and ended in the same account
   assert.equal(made.length, 1, "the wrong account is never opened");
   await store.settings.remove(agentDiskKey("agent-1"));
   store.runs.set("run-1", "stopped");
-  const sweep = () => sweepKeptComputers({ store, computers: { kinds: KINDS, providers, keyOf: async () => "fake-default" },
-    env: {}, sealKey, leftStart: {}, mountControl: { fetch: control.fetch } });
-  await store.sealedKeys.remove(`archil.api_key.${region}`);
-  assert.equal((await sweep()).failed.length, 1);
+  const sweep = (env) => sweepKeptComputers({ store, computers: { kinds: KINDS, providers, keyOf: async () => "fake-default" },
+    env, sealKey, leftStart: {}, mountControl: { fetch: control.fetch } });
+  assert.equal((await sweep({})).failed.length, 1);
   assert.equal(made.length, 1, "a missing regional key never falls back to the default");
   assert.equal((await readKept(store.settings, "run-1")).region, region);
   assert.ok(control.users.size > 0, "the mount is still due");
-  await saveArchilRegion(store, sealKey, { region, s3Url: "https://s3.second.example" }, key);
-  const swept = await sweep();
+  const swept = await sweep(env);
   assert.deepEqual(swept.failed, []);
   assert.deepEqual(swept.ended, ["c1"]);
   assert.deepEqual(made, [[region, key], [region, key]]);
@@ -536,26 +533,24 @@ test("the Archil sweep leaves a replacement keep in another region even when the
 });
 
 test("the provider sweep reaches each configured Archil box account once, including a region removed from placement", async () => {
-  const { saveArchilRegion } = await import("../dist/workspace/archil-key.js");
   const { store, sealKey } = await server();
-  await saveArchilRegion(store, sealKey, { region: "aws-us-west-2", s3Url: "https://s3.second.example" }, "fake-west-key");
   const providers = {}, made = [];
   const computers = { kinds: KINDS, keyOf: async () => "fake-default", providers: { archil: options => {
+    if (options.apiKey === "fake-broken") throw new Error("regional account refused");
     made.push([options.region, options.apiKey]);
     const account = vendor(scratch(), ["exec", "files", "processes"]);
     providers[options.region] = account;
     return account.provider;
   } } };
-  const env = { AGENTRUN_ARCHIL_REGION: "gcp-us-central1", ARCHIL_API_KEY_AWS_US_EAST_1: "fake-east-key" };
+  const env = { AGENTRUN_ARCHIL_REGION: "gcp-us-central1", ARCHIL_API_KEY_AWS_US_EAST_1: "fake-east-key", ARCHIL_API_KEY_AWS_US_WEST_2: "fake-west-key" };
   const result = await sweepServerComputers({ store, computers, env, sealKey });
   assert.deepEqual(made.sort(), [["aws-us-east-1", "fake-east-key"], ["aws-us-west-2", "fake-west-key"]]);
   assert.ok(result.every(entry => entry.swept.ok));
   assert.deepEqual(result.map(entry => entry.region).sort(), ["aws-us-east-1", "aws-us-west-2"]);
   for (const account of Object.values(providers)) assert.equal(account.calls.filter(([action]) => action === "list").length, 1);
   // Even a broken regional key must leave the next account's cleanup running.
-  await saveArchilRegion(store, randomBytes(32), { region: "aws-us-east-1", s3Url: "https://s3.first.example" }, "fake-broken");
   made.length = 0;
-  const retry = await sweepServerComputers({ store, computers, env: { AGENTRUN_ARCHIL_REGION: env.AGENTRUN_ARCHIL_REGION }, sealKey });
+  const retry = await sweepServerComputers({ store, computers, env: { ...env, ARCHIL_API_KEY_AWS_US_EAST_1: "fake-broken" }, sealKey });
   assert.deepEqual(retry.map(({ region, swept }) => [region, swept.ok]).sort(), [["aws-us-east-1", false], ["aws-us-west-2", true]]);
   assert.deepEqual(made, [["aws-us-west-2", "fake-west-key"]]);
   assert.doesNotMatch(JSON.stringify(retry), /fake-broken|fake-west-key|fake-default/);
