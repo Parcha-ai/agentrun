@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { send } from "../http-reply.js";
 import { type AgentEntry, ownedElsewhere } from "../agents-store.js";
 import { archilRoute, type ArchilRoutes, liveRunsOnDisk } from "../archil-routes.js";
 import { BODY_FIELDS } from "../body-fields.js";
@@ -20,7 +21,6 @@ interface WorkspaceRouteDeps {
   jsonBody(req: IncomingMessage): boolean;
   bodyOf(req: IncomingMessage): Promise<Json>;
   bytesOf(req: IncomingMessage): Promise<Buffer>;
-  send(res: ServerResponse, status: number, body: unknown, headers?: Record<string, string>): void;
 }
 
 function workspaceSignal(req: IncomingMessage): AbortSignal {
@@ -35,7 +35,7 @@ function writablePath(first: string, verb: "written" | "removed") {
 }
 
 export function workspaceRoutes({
-  archil, store, needAgent, listAgents, boxesAgain, jsonBody, bodyOf, bytesOf, send,
+  archil, store, needAgent, listAgents, boxesAgain, jsonBody, bodyOf, bytesOf,
 }: WorkspaceRouteDeps) {
   async function agentDisk(req: IncomingMessage, res: ServerResponse, name: "getAgentArchil" | "deleteAgentArchil", id: string) {
     // The agent's Archil disk (archil-routes.ts): its rules are the handler's; the dispatch reads the agent (archived, or

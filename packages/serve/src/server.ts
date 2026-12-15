@@ -22,6 +22,7 @@ import { observationHttp } from './observation/http.js';
 import { preRouteOf } from './pre-routes.js';
 import { ROUTES, takesBytes } from "./http-routes.js";
 export { ROUTES, takesBytes, type Route } from "./http-routes.js";
+import { send } from "./http-reply.js";
 import { answerFileContent, type ContentOpener } from "./file-content.js";
 import { forgetSdkCopies, SDK_MAX_OPEN_MS, SdkRuns, sdkOf, sdkRunSecret } from "./sdk/runs.js";
 import { learningModelOf, servedLearningModel, serverLearningModelOf, type ServerLearningModel } from "./learning-model.js";
@@ -1833,10 +1834,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   };
   const localModels = localModelRoutes({
     env: () => env, notOwn, machine: () => options.machine, pullStallMs: options.pullStallMs,
-    log, stopping, ollamaNow, bodyOf, send,
+    log, stopping, ollamaNow, bodyOf,
   });
   const keyOwner = keyRoutes({
-    toolKeys, harnessKeys, bodyOf, send, getOffers: () => offers, checkFetch, signal: stopping.signal,
+    toolKeys, harnessKeys, bodyOf, getOffers: () => offers, checkFetch, signal: stopping.signal,
     readSetting: (name) => store.settings.get(name), keysChanged, relist: () => lister.keysChanged(), probe,
     apiKeys, apiKeysRefused, keyIdFor: (req) => keyUsed.get(req), tokenIdFor: (req) => tokenUsed.get(req),
   });
@@ -1892,7 +1893,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       signOut: () => signOutClaudeLogin(deps),
     };
   };
-  const login = loginRoutes({ plan, planNow, bodyOf, send, loginActions });
+  const login = loginRoutes({ plan, planNow, bodyOf, loginActions });
   // The boxes a place may name, read from the computers runs execute on (place-offers.ts): AGENTRUN_BOXES lists
   // them, the local box (Docker's) alone when it is not set; the local box by Docker's probe, a vendor's by its
   // provider's required keys, read as a run's claim reads them. Under --faux, `fauxDocker` stands in for Docker's
@@ -2211,7 +2212,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   await heldCalendar();
   secretStores.add("calendar", calendarValues);
   const savedSettings = savedSettingsRoutes({
-    bodyOf, send, stopping, mcpServers, heldEmailPassword, heldCalendar,
+    bodyOf, stopping, mcpServers, heldEmailPassword, heldCalendar,
     settings, recompose, log,
     readTools: () => loadToolSettings(store),
     wake: (read, before) => wakeAnsweredBySetting(store, read, before),
@@ -2591,7 +2592,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const artifactFile = async (runId: string, path: string) => (await runWorkspaceOf(runId))?.stat(path);
   const readSources: ReadSources = { store, serverSecrets, signIns, keyEnv, statuses, recordings, artifactFile };
   const { learningValues, learningShown, getLearningLoop, readRunLearning, readRunDiff } = learningViews({
-    store, data, sealKey, readSources, needAgent, send,
+    store, data, sealKey, readSources, needAgent,
   });
   // By the store an answer is built over, what it is built with: a timeline's page is handed its store alone.
   const sourcesBy = new WeakMap<Store, ReadSources>();
@@ -2633,7 +2634,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const timelineDepsFor = (from: ReadSources): ServedTimelineDeps => ({ serverSecrets: from.serverSecrets, signIns: from.signIns, sealKey, keyEnv: from.keyEnv, statuses: from.statuses, ...(options.noCostWords ? { costWords: false } : {}) });
   const servedTimelineDeps = timelineDepsFor(readSources);
   const timeline = runTimelineRoute({
-    store, servedTimelineDeps, keptAnswers, send, sendJson,
+    store, servedTimelineDeps, keptAnswers,
     context: ctx,
     ...(options.timelinePollMs !== undefined ? { pollMs: options.timelinePollMs } : {}),
     // The run's rows as served (run-timeline-served.ts), by its one cut (run-cut.ts, read for each page: a secret rotated
@@ -2873,7 +2874,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     },
   };
   const githubRoutes = githubSuggestionRoutes({
-    settings: store.settings, github, githubConnect, listAgents: agents.list, registry, log, bodyOf, send, stopping,
+    settings: store.settings, github, githubConnect, listAgents: agents.list, registry, log, bodyOf, stopping,
     applyTemplate: (pkg, args) => applyTemplate(pkg, args),
     startScan: async (agentId, content) => (await startRunOf(await needRunnableAgent(agentId), { input: { content } })).id,
     readView: (runId) => viewOverStore(store, runId, viewDepsFor(ownOriginOf())),
@@ -3016,7 +3017,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     apiOnlyMcpOrigins, workspaceMcpPublicHttps,
     apiOnly: () => options.apiOnly,
     control: () => options.composioControl ?? {},
-    scopedOffApiOnlyOrigins, refreshMcpMeta, bodyOf, send,
+    scopedOffApiOnlyOrigins, refreshMcpMeta, bodyOf,
   });
   // A repair of the GitHub installations (below) stops before the triggers close, in a start that fails as in close.
   stops.push(() => githubConnect.close());
@@ -4037,7 +4038,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const agentReads = agentReadRoutes({
     store, list: agents.list, settings,
     getEnv: () => env, getCaps: () => caps, needAgent, linkOrigin,
-    agentExtra, metaSeen, shellOfRevision, runBlockersOf, send,
+    agentExtra, metaSeen, shellOfRevision, runBlockersOf,
     triggers, registry, metaPackaged,
     packageNow: () => options.triggerClock?.now() ?? Date.now(),
   });
@@ -4052,7 +4053,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   });
   const learningReads = learningReadRoutes({
     store, needAgent, needRunnableAgent, bodyOf,
-    agentWrite, learningShown, replayAskOf, send,
+    agentWrite, learningShown, replayAskOf,
     getEnv: () => env, fallbackPlace, auditsOfAgent,
     needRun,
     readRunLearning,
@@ -4070,17 +4071,17 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     scopedRollouts: (url) => listRollouts(store, url, scopeOf()),
     rolloutsOf: (id, url) => runRollouts(servedTimelineDeps, store, id, url, ctx),
     traceOf: (id) => servedRunTrace(servedTimelineDeps, store, id, ctx),
-    log, send, sendJson,
+    log,
   });
   const { listRuns, listAllRuns } = runListRoutes({
-    store, ctx, lister, viewDepsFor, serverSecrets, scopeOf, needAgent, linkOrigin, send,
+    store, ctx, lister, viewDepsFor, serverSecrets, scopeOf, needAgent, linkOrigin,
   });
   const computerHttp = computerHttpRoutes({
-    attach, bodyOf, clientOf, authFailed, send, computersOf, boxesAgain, linkOrigin,
+    attach, bodyOf, clientOf, authFailed, computersOf, boxesAgain, linkOrigin,
     running: (origin) => runningComputers(store, (runId) => runRead(runId, origin), scopeOf()),
   });
   const validateWorkflow = workflowValidation({
-    bodyOf, send, getEnv: () => env, getSettings: () => settings.get(),
+    bodyOf, getEnv: () => env, getSettings: () => settings.get(),
     blockersOf: (env, shape, settings) => blockersOf(env, shape, settings, { offers, mcp: mcpTools }),
   });
   const agentWrites = agentWriteRoutes({
@@ -4114,7 +4115,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const connections = () => new CliLearningConnections(store, sdkSecret);
   const observations = () => new Observations(store, Date.now, new ObservationLearning(store, connections(), learning !== "off"));
   const sdkOwner = sdkRoutes({
-    bodyOf, send, needAgent, linkOrigin, servesOthers: () => servesOthers, learning, pinnedOf, idempotent,
+    bodyOf, needAgent, linkOrigin, servesOthers: () => servesOthers, learning, pinnedOf, idempotent,
     learningModel: () => learningModelOf.bind(undefined, env), readLaunch: (id) => store.runs.launch(id),
     connections, observations, readRunLearning, sweepLocalSources,
     cliAuth: () => new SdkRuns(store, data, sdkSecret, serverSecrets, [], "cli"),
@@ -4125,7 +4126,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     grantSync: (id) => sources.sync.grant(id),
   });
   const nativeOwner = nativeRoutes({
-    store, bodyOf, send, needAgent, linkOrigin, agentExtra, servesOthers: () => servesOthers,
+    store, bodyOf, needAgent, linkOrigin, agentExtra, servesOthers: () => servesOthers,
     MAX_BODY, tokens, sdkSecret, sources, agentWrite,
     mayCapture: () => localSources.mayCapture(), grantLocal: (id, consent) => localSources.grant(id, consent),
     grantSync: (id) => sources.sync.grant(id), revokeLocal: (id) => localSources.revoke(id), sweepLocalSources,
@@ -4133,7 +4134,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const mcpReads = mcpReadRoutes({
     mcpStore: { mcp: mcpStore.mcp }, mcpServers, composioTriggers, stopping, apiOnlyMcpOrigins, workspaceMcpPublicHttps,
     apiOnly: () => options.apiOnly, control: () => options.composioControl ?? {},
-    scopedOffApiOnlyOrigins, mayHoldSecrets, bodyOf, send,
+    scopedOffApiOnlyOrigins, mayHoldSecrets, bodyOf,
   });
   const triggerApi = triggerRoutes({
     triggers, agents: store.agents, bodyOf, send, idempotent, mayHoldSecrets, withSecretOf,
@@ -4143,12 +4144,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     cutRelease: (text) => redacted(text, serverSecrets(), RELEASE_WORDS_MAX),
   });
   const files = fileRoutes({
-    data, store, runReadsDeps, homeWrites, ownedReadAt, needRun, needAgent, agentWrite, bytesOf, send,
+    data, store, runReadsDeps, homeWrites, ownedReadAt, needRun, needAgent, agentWrite, bytesOf,
   });
 
   const workspaceDisks = workspaceRoutes({
     archil, store, needAgent, listAgents: agents.list, boxesAgain,
-    jsonBody, bodyOf, bytesOf, send,
+    jsonBody, bodyOf, bytesOf,
   });
 
   const { applyRoute, listTemplates, listMarketplaceTemplates, getTemplate, getTemplateSample, importRoute, deleteRoute } = templateCatalogRoutes({
@@ -4162,7 +4163,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     saveWarnings, triggerUnavailable, twinsOf, linkOrigin, send,
   });
   const serverReads = serverReadRoutes({
-    store, send, bodyOf, byHost, readWrapped: setup.readWrapped, wrappedWaitMs: () => options.wrappedWaitMs,
+    store, bodyOf, byHost, readWrapped: setup.readWrapped, wrappedWaitMs: () => options.wrappedWaitMs,
     ownershipIssues: () => whyNotOwnersServer(options, data, options.apiOnly === true || options.harnessSignIn === true ? 0 : apiKeys.count),
     runningViews: () => {
       const vd = viewDepsFor(ownOriginOf());
@@ -4170,7 +4171,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     },
   });
   const outbound = outboundRoutes({
-    webhooks, slack, bodyOf, send, mayHoldSecrets,
+    webhooks, slack, bodyOf, mayHoldSecrets,
     watchRunning: () => {
       // The setting is saved. A failed read must not cost the owner the one response carrying the secret.
       void store.runs.list({ state: "running" }).then(watchStartedProcesses)
@@ -4178,16 +4179,16 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     },
   });
   const usage = usageRoute({ store, ctx, agents });
-  const uploadFiles = uploadRoutes({ uploadsHere, bodyOf, idempotent, send, log });
+  const uploadFiles = uploadRoutes({ uploadsHere, bodyOf, idempotent, log });
   const sourceRoutes = sourceSyncRoutes({
-    sources, bodyOf, needAgent, agentWrite, agentExtra, linkOrigin, send,
+    sources, bodyOf, needAgent, agentWrite, agentExtra, linkOrigin,
     reconcileProjectCheckpoints: (id) => reconcileProjectCheckpoints(store, id),
     acknowledgeProjects: (id, receipts) => acknowledgeProjects(store, id, receipts),
     bindSourceTool: (id, requirement, server) => bindSourceTool(store, id, requirement, server),
   });
 
   const ownerRoute = ownerRoutes({
-    startToken, bodyOf, offersImport, setup, viewers, clientOf, authFailed, sayForwarded, send,
+    startToken, bodyOf, offersImport, setup, viewers, clientOf, authFailed, sayForwarded,
     get boundLoopback() { return boundLoopback; },
   });
 
@@ -5216,15 +5217,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // The MCP endpoint's tools are the routes above, called in process with the caller's token (mcp.ts); its computer tools
   // are the held computers' routes.
   const mcp = mcpEndpoint({ route, authorized: (header, req) => bearer(header, req), authFailed, version: VERSION, ...(options.mcpTiming ? { timing: options.mcpTiming } : {}) });
-
-  function send(res: ServerResponse, status: number, body: unknown, headers: Record<string, string | string[]> = {}): void {
-    sendJson(res, status, JSON.stringify(body), headers);
-  }
-  /** `json`, an answer already written as JSON. */
-  function sendJson(res: ServerResponse, status: number, json: string | Buffer, headers: Record<string, string | string[]> = {}): void {
-    res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store", "x-content-type-options": "nosniff", ...headers });
-    res.end(json);
-  }
 
   const { liveRoute, upgradeViewer } = liveViewRoutes({
     authFailed, needRun, viewers,
