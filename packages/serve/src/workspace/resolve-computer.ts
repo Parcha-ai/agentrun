@@ -169,8 +169,9 @@ export type ClaimBrowser = {
   close(id: string): Promise<void>;
   /** Where the agent's setting asks for it (computer.record), records session `id`'s screen through `watch` (its live
    *  view's, computer-record.ts browserWatch) until the caller stops it at the session's release, or the claim's release
-   *  stops it. Absent: nothing is recorded. */
-  readonly record?: (id: string, watch: RecordWatch) => Recording;
+   *  stops it. Absent: nothing is recorded. Only its stop is the caller's: a run's process gets it across the channel,
+   *  where record answers a promise (run-child-deps.ts recordHere makes a stop of it), and the claim keeps the rest. */
+  readonly record?: (id: string, watch: RecordWatch) => Pick<Recording, "stop">;
   /** The run's sessions of a lower claim epoch that this claim's sweep released as it opened (the janitor's releaseOlder:
    *  releaseOlderBrowsers, or a browser computer's releaseOlderClaims), by id, each with when that sweep answered (an ISO
    *  time): such a session ran until then at the latest. Absent where the sweep released none. */
