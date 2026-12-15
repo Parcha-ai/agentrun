@@ -38,7 +38,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { Duplex } from "node:stream";
 import type { AddressInfo } from "node:net";
 import proxyaddr from "proxy-addr";
-import { API_ONLY_ROUTES, WORKSPACE_ROUTES, apiOnlyRefusal, apiOnlyTurnsOn, servedApiOnly, servedScoped, servesConnectedLearning } from "./api-only.js";
+import { API_ONLY_ROUTES, WORKSPACE_ROUTES, apiOnlyRefusal, servedApiOnly, servedScoped, servesConnectedLearning } from "./api-only.js";
 import { launchHookOffLine } from "./launch-hook-off.js";
 import { scrubberCheckLine } from "./scrubber-check.js";
 import { triggerRoutes } from "./routes/triggers.js";
@@ -267,7 +267,7 @@ import type { UsageEventName } from "./telemetry.js";
 import { FAUX_GITHUB, FAUX_GITHUB_FILE, startFauxGitHub } from "./github-faux.js";
 import { GITHUB_API } from "./github.js";
 import { bindingOf, REPO_NAME } from "./run-repo.js";
-import { HookCut, receivePush } from "./push-handler.js";
+import { HookCut } from "./push-handler.js";
 import type { Source, TriggerAdapter } from "./trigger-adapter.js";
 import { shownTrigger, TRIGGER_ADAPTERS } from "./trigger-adapters.js";
 import { SEALED_FIELD, SEALED_MASK } from "./trigger-composio.js";
@@ -2213,7 +2213,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     },
     close: () => store.close(),
   };
-  ({ secrets: secretStores, settings: triggerSettings } = await openServerSecretsOverStore(store, data, env, adapters, (fields) => (log ? log(logLine("trigger", fields)) : void process.stderr.write(`agentrun-serve: ${logLine("trigger", fields)}\n`))));
+  const sayTrigger = (fields: Record<string, string | number>) => (log ? log(logLine("trigger", fields)) : void process.stderr.write(`agentrun-serve: ${logLine("trigger", fields)}\n`));
+  ({ secrets: secretStores, settings: triggerSettings } = await openServerSecretsOverStore(store, data, env, adapters, sayTrigger));
   secretStores.add("server", () => tokens.map((entry) => entry.token));
   // The model gateway's key saved in the console (model-gateway.ts): cut from everything shown, as every saved key is.
   secretStores.add("model-gateway", () => (savedGateway?.key ? [savedGateway.key] : []));
@@ -2935,7 +2936,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // A feed trigger's reach: where its reads may go, as an MCP server's requests may (mcp-oauth.ts feedAt), and a test's
     // or an eval's route to its fake feeds (feedsAt).
     credentials: async (kind) => (kind === "email" ? openAccount(store, sealKey) : kind === "feed" ? { ...(await mcpServers.outboundReach()), ...(options.feedsAt ? { route: options.feedsAt } : {}) } : undefined),
-    say: (fields) => (log ? log(logLine("trigger", fields)) : void process.stderr.write(`agentrun-serve: ${logLine("trigger", fields)}\n`)),
+    say: sayTrigger,
     // The trigger target policy (what a trigger may start or message, and in what words it is refused) is the one store's
     // (trigger-targets.ts, over the run write half and the run view): targetIssues, start, message, statusOf, runOf. The
     // queue a firing takes — how many of a trigger's messages wait for a busy run — is route-1's store.triggers.
@@ -2959,7 +2960,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     credential: (name, refusal) => mcpServers.composioOf(name, refusal),
     holders: () => triggers.ofKind("composio"),
     signal: stopping.signal,
-    say: (fields) => (log ? log(logLine("trigger", fields)) : void process.stderr.write(`agentrun-serve: ${logLine("trigger", fields)}\n`)),
+    say: sayTrigger,
   });
   // A composio trigger kept with a credential of its config in the clear (saved before the config was sealed) is sealed
   // before the first request: no answer shows it from this start on.
@@ -4249,6 +4250,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     triggers, agents: store.agents, bodyOf, send, idempotent, mayHoldSecrets, withSecretOf,
     apiOnly: () => options.apiOnly, hasLaunchHook: () => options.launchHook !== undefined,
     givenFor: (source) => adapters.find((a) => a.id === source.kind)?.givenSecret?.(source),
+    push: {
+      adapters, get bodyMs() { return options.hookBodyMs; }, refused: authFailed, say: sayTrigger,
+      notice: async (adapterId, event, body) => (adapterId === "github" && event === "installation" ? githubConnect.installationEvent(body, (detail) => triggers.turnOff("github", detail)) : undefined),
+      setting: (adapterId, scope, field) => triggerSettings.get(adapterId)?.get(scope, field),
+    },
     maskCachedGone: (id) => maskCachedGone(id).length, keep, idempotencySaid,
     cutRelease: (text) => redacted(text, serverSecrets(), RELEASE_WORDS_MAX),
   });
@@ -4608,15 +4614,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     if (found.name === "getAuthSession") return send(res, 200, { accounts: false, ...secretsWritableFields(secretWriterFacts(req, { accounts: false, loopbackBound: boundLoopback })) });
     // The one route with no token: a pushed trigger source's request, checked by its source before anything else is
     // read (push-handler.ts).
-    if (found.name === "receiveHook") {
-      // An API-only server takes a trigger's own hook alone (no source's whose key is the server's, as GitHub's is), for a
-      // trigger it would turn on, so the firing goes to the backend (api-only.ts).
-      const hookAdapters = options.apiOnly ? adapters.filter((adapter) => adapter.settings?.scope === "trigger") : adapters;
-      const takes = options.apiOnly ? (source: string, target: string) => apiOnlyTurnsOn(source, target, options.launchHook !== undefined) : undefined;
-      // A body cut at its cap or its time is answered, then its socket closed: never read to its end.
-      const answer = await receivePush({ adapters: hookAdapters, hooked: (id) => triggers.pushedSource(id, takes), ...(options.hookBodyMs !== undefined ? { bodyMs: options.hookBodyMs } : {}), ignored: (id, eventId) => triggers.ignored(id, eventId), listening: (kind) => triggers.listening(kind), notice: async (adapterId, event, body) => (adapterId === "github" && event === "installation" ? githubConnect.installationEvent(body, (detail) => triggers.turnOff("github", detail)) : undefined), receive: (id, eventId, payload, attrs, conversation) => triggers.receive(id, eventId, payload, attrs, conversation), scoped: (kind, scope) => triggers.scoped(kind, scope), setting: (adapterId, scope, field) => triggerSettings.get(adapterId)?.get(scope, field), refused: authFailed, say: (fields) => (log ? log(logLine("trigger", fields)) : void process.stderr.write(`agentrun-serve: ${logLine("trigger", fields)}\n`)) }, req, ...((([, segment, sub]) => [segment!, sub] as const)(/^\/hooks\/([^/]+)(?:\/([^/]+))?$/.exec(path)!)));
-      return send(res, answer.status, answer.body, answer.headers ?? {});
-    }
+    if (found.name === "receiveHook") return await triggerApi.receiveHook(req, res, found.pattern, path);
     // A paired computer's driver trading its pairing code for its token: the code is its credential (computer-attach.ts),
     // limited by source address before anything in the body is checked.
     if (found.name === "pairComputer") return await computerHttp.pairComputer(req, res);
