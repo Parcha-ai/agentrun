@@ -2015,7 +2015,9 @@ in uppercase with dashes changed to underscores. For example, a server with `AGE
 uses `ARCHIL_API_KEY` there and `ARCHIL_API_KEY_AWS_US_EAST_1` in `aws-us-east-1`. Each additional account uses its
 region's control plane and S3 endpoint and the server's pinned exec image. Additional accounts require their own
 environment keys. A missing regional key stops the operation. The default key is used only in the default region.
-Additional keys alone leave Mode 1 unchanged. The workspace Archil settings API still manages the default account.
+Additional keys alone keep Mode 1 folders local. In both modes, the janitor checks every configured account
+that supports boxes, including a previous stand-alone region where a runner stopped before parking its box.
+The workspace Archil settings API still manages the default account.
 
 **Disk placement.** Set `AGENTRUN_ARCHIL_PLACEMENT` on the server and its runners to choose a region for new disks.
 For example, `workspace=aws-us-east-1` puts new workspace disks in that region. New agent disks use the default

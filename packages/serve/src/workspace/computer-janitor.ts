@@ -528,18 +528,17 @@ export async function sweepServerComputers(deps: Pick<JanitorDeps, "store" | "co
     const make = Object.hasOwn(computers.providers, entry.id) ? computers.providers[entry.id] : undefined;
     if (!make) continue;
     const regions: (string | undefined)[] = [undefined];
-    if (entry.id === "archil" && settings) {
-      try {
-        const defaults = await loadArchilSettings({ settings }, deps.env);
-        if (defaults) regions.push(...Object.keys(ARCHIL_S3_URLS).filter(region => region !== defaults.region && archilHasExec(region)));
-      } catch (error) {
-        failed(entry.id, error);
+    if (entry.id === "archil") {
+      // A runner can die before parking a box. Sweep configured accounts even after a change
+      // of stand-alone region or disk placement. The first pass already covers the current one.
+      const current = archilBoxRegion(providerSettings);
+      for (const region of Object.keys(ARCHIL_S3_URLS)) {
+        if (region !== current && archilHasExec(region) && envValue(deps.env ?? {}, archilKeyEnv(region))) regions.push(region);
       }
     }
     for (const region of regions) {
       if (signal?.aborted) break;
       try {
-        if (region && envValue(deps.env ?? {}, archilKeyEnv(region)) === undefined) continue;
         const options = await cleanupProviderOptions(entry.id, region, deps, key => secrets?.add(key), providerSettings);
         if (!options.ok) continue;
         const provider = await make(options.options, { ledger: storeLedger(store.computerLedger, entry.id) });
