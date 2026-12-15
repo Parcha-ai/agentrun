@@ -7,6 +7,8 @@ import { ApiError } from "./errors.js";
 import { attachment, INLINE_TYPES, typeOf } from "./file-types.js";
 import { type Entry, isWorkspaceError, type Workspace } from "./workspace/index.js";
 
+/** The most files returned in a run, home or workspace disk listing. */
+export const FILE_LIST_CAP = 2_000;
 /** How many folders deep the list goes: a folder below it is not entered, and the list says it is not whole. */
 export const WALK_DEPTH = 16;
 /** How much one read of a file being sent takes. */
@@ -26,6 +28,11 @@ export const RUN_FILE_CUT_MAX = 256 * 1024;
 export const cutsAsText = (type: string | undefined): boolean => type === undefined || type.startsWith("text/") || type === "application/json" || type === "application/x-ndjson";
 
 export type FileView = { path: string; size_bytes: number; modified_at: string; content_type: string | null; unreadable?: true };
+
+/** Apply the limit after the caller has ordered the entries. A complete listing can still be truncated by depth or count. */
+export function fileListOf<T extends { path: string }>(files: readonly T[], deep: boolean) {
+  return { files: files.slice(0, FILE_LIST_CAP), complete: true as const, truncated: deep || files.length > FILE_LIST_CAP };
+}
 
 /** File `path` as the API lists it, from its Workspace listing entry. */
 export const viewOf = (path: string, entry: Entry): FileView => ({
