@@ -198,7 +198,18 @@ function persistenceIssues(kind: Exclude<ComputerKind, "none">, provider: string
   const entry = PROVIDERS.find((one) => one.id === provider);
   if (!entry) return [];
   const configuration = configurationOf(entry.capabilities.filter((one) => serves(one, kind)), image, entry.defaultImage?.[kind]);
-  if (!configuration || configuration.persistence !== undefined) return [];
+  if (!configuration) return [];
+  // A sandbox's shell works in the run's folder, mounted for that run alone, and an agent's own computer outlives the run:
+  // a kept sandbox would have no folder of the run it serves. Refused until a sandbox can take each run's folder in turn.
+  if (configuration.persistence !== undefined && kind === "sandbox") {
+    return [{
+      field,
+      reason: "not_allowed",
+      message: `${entry.label}'s ${kind} is not kept for an agent here yet: each run's folder is mounted on a sandbox for that run alone`,
+      fix: `Remove ${field}: the run gets its own ${kind}, parked while it waits.`,
+    }];
+  }
+  if (configuration.persistence !== undefined) return [];
   return [{
     field,
     reason: "not_allowed",
