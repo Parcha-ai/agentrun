@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setImmediate } from "node:timers/promises";
+import { closeStoreAfter } from "../dist/chatgpt-plan.js";
 import { Connection } from "../dist/store/sqlite/connection.js";
 import { PgConnection } from "../dist/store/postgres/connection.js";
 import { RUNNER_STALE_MS } from "../dist/store/index.js";
@@ -239,4 +240,53 @@ test("the janitor reports only changed failure counts and never includes the fai
     "the computer janitor could not copy all kept leases: invalid=2 conflict=0 failed=0",
     "the computer janitor could not copy all kept leases: invalid=4 conflict=0 failed=0",
   ]);
+});
+
+test("an empty import skips busy ticks and finishes before the runner closes its store", async t => {
+  const { store } = await storeOn(t);
+  const trace = [];
+  const passes = t.mock.method(store.sealedKeys, "clock");
+  const gate = () => ({ entered: Promise.withResolvers(), resume: Promise.withResolvers() });
+  let page = gate();
+  const all = connection.all;
+  t.mock.method(connection, "all", async function (sql, ...params) {
+    const rows = await all.call(this, sql, ...params);
+    if (sql.startsWith("SELECT key FROM settings WHERE") && params.at(-1) === 32) {
+      const current = page;
+      trace.push("read");
+      current.entered.resolve();
+      await current.resume.promise;
+      trace.push("done");
+    }
+    return rows;
+  });
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const janitor = startJanitor({ store, computers, env: {}, log: line => trace.push(line), everyMs: 1 });
+  try {
+    await Promise.race([page.entered.promise, janitor.first]);
+    assert.deepEqual(trace, ["read"]);
+    const starts = passes.mock.callCount();
+    assert.ok(starts > 0);
+    t.mock.timers.tick(3);
+    page.resume.resolve();
+    await janitor.first;
+    await setImmediate();
+    assert.equal(passes.mock.callCount(), starts, "a busy interval queues no further pass");
+    assert.deepEqual(trace, ["read", "done"]);
+
+    page = gate();
+    t.mock.timers.tick(1);
+    await page.entered.promise;
+    const closing = closeStoreAfter(() => janitor.close(), async () => { trace.push("drain"); }, {
+      async close() { trace.push("close store"); await store.close(); },
+    });
+    await setImmediate();
+    assert.deepEqual(trace, ["read", "done", "read"]);
+    page.resume.resolve();
+    await closing;
+    assert.deepEqual(trace, ["read", "done", "read", "done", "drain", "close store"]);
+  } finally {
+    page.resume.resolve();
+    await janitor.close();
+  }
 });
