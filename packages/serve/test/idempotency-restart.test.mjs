@@ -8,7 +8,7 @@ import { existsSync } from "node:fs";
 import { mkdir, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { agent, client, scratch, serve } from "./support.mjs";
+import { agent, client, follow, scratch, serve } from "./support.mjs";
 
 test("a run create retried after a restart that came before its key's answer was saved answers the run it made: one run, marked replayed; another body under the key is idempotency_mismatch", { timeout: 120_000 }, async (t) => {
   const data = join(await scratch(t), "agents");
@@ -123,3 +123,38 @@ for (const guardedFirst of [true, false]) {
     assert.equal((await store.commands(id, 0)).length, 1);
   });
 }
+
+test("a paid follow-up only reopens its completed turn, including after a lost reply and a later completion", { timeout: 90000 }, async (t) => {
+  const data = join(await scratch(t), "agents");
+  const first = await serve(t, { data });
+  const { api } = first;
+  assert.equal((await api("POST", "/agents", agent("continue"))).status, 201);
+  const start = await api("POST", "/agents/continue/runs", { input: { content: "Say hello." } });
+  const id = start.body.run_id;
+  const path = `/runs/${id}`;
+  const completed = async () => {
+    await follow(api, id, ["completed"]);
+    const view = await api("GET", path);
+    assert.ok(view.body.completed_turn);
+    return view.body.completed_turn;
+  };
+  const body = { content: "Say goodbye.", expect_mode: "follow_up", follow_up_after: await completed() };
+  const send = (key, input = body) => api("POST", path + "/messages", input, { "idempotency-key": key });
+  assert.equal((await send("paid", { ...body, expect_mode: "steer" })).status, 422);
+  assert.equal((await send("blocked", { ...body, resolve_only: true })).status, 412);
+  assert.equal((await send("blocked")).status, 412);
+  const [one, two] = await Promise.all([send("paid"), send("paid")]);
+  assert.equal(one.status, 202, JSON.stringify(one.body));
+  assert.deepEqual(two.body, one.body);
+  assert.equal(one.body.mode, "follow_up");
+  assert.equal((await send("later")).status, 412);
+  assert.notEqual(await completed(), body.follow_up_after);
+  await first.close();
+  await rm(join(data, ".idempotency.json"), { force: true });
+  const next = await serve(t, { data, runner: false });
+  const post = (key, input) => next.api("POST", path + "/messages", input, { "idempotency-key": key });
+  assert.deepEqual((await post("paid", body)).body, one.body);
+  assert.equal((await post("paid", { ...body, content: "Changed." })).status, 409);
+  assert.equal((await post("late", body)).status, 412);
+  assert.equal((await next.api("GET", path)).body.status, "completed");
+});

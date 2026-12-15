@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { abortOnClose, send } from "../http-reply.js";
 import { type AgentEntry, ownedElsewhere } from "../agents-store.js";
 import { archilRoute, type ArchilRoutes, liveRunsOnDisk } from "../archil-routes.js";
 import { BODY_FIELDS } from "../body-fields.js";
@@ -20,13 +21,6 @@ interface WorkspaceRouteDeps {
   jsonBody(req: IncomingMessage): boolean;
   bodyOf(req: IncomingMessage): Promise<Json>;
   bytesOf(req: IncomingMessage): Promise<Buffer>;
-  send(res: ServerResponse, status: number, body: unknown, headers?: Record<string, string>): void;
-}
-
-function workspaceSignal(req: IncomingMessage): AbortSignal {
-  const controller = new AbortController();
-  req.once("close", () => controller.abort());
-  return controller.signal;
 }
 
 function writablePath(first: string, verb: "written" | "removed") {
@@ -35,13 +29,13 @@ function writablePath(first: string, verb: "written" | "removed") {
 }
 
 export function workspaceRoutes({
-  archil, store, needAgent, listAgents, boxesAgain, jsonBody, bodyOf, bytesOf, send,
+  archil, store, needAgent, listAgents, boxesAgain, jsonBody, bodyOf, bytesOf,
 }: WorkspaceRouteDeps) {
   async function agentDisk(req: IncomingMessage, res: ServerResponse, name: "getAgentArchil" | "deleteAgentArchil", id: string) {
     // The agent's Archil disk (archil-routes.ts): its rules are the handler's; the dispatch reads the agent (archived, or
     // managed by its source) and how to count the live runs on a disk.
     const entry = await needAgent(id);
-    const signal = workspaceSignal(req);
+    const signal = abortOnClose(req).signal;
     const agent = { id, archived: entry.agent.archivedAt != null, external: ownedElsewhere(entry.agent), liveOn: (diskId: string) => liveRunsOnDisk(store.runs, id, diskId) };
     return send(res, 200, await archilRoute(archil, name, { agent, signal }), { "cache-control": "no-store" });
   }
@@ -49,7 +43,7 @@ export function workspaceRoutes({
   async function settings(req: IncomingMessage, res: ServerResponse, name: "getWorkspaceArchil" | "putWorkspaceArchil" | "deleteWorkspaceArchil" | "testWorkspaceArchil") {
     // The owner's Archil settings, Mode 2 on and off (archil-routes.ts): the rules are the handler's.
     const body = name === "putWorkspaceArchil" ? await bodyOf(req) : undefined;
-    const signal = workspaceSignal(req);
+    const signal = abortOnClose(req).signal;
     // Archil's settings saved or turned off read the boxes again before the answer (boxesAgain): Archil's box needs its
     // account key and its region.
     const answer = await archilRoute(archil, name, { ...(body !== undefined ? { body } : {}), signal }).finally(() => (name === "putWorkspaceArchil" || name === "deleteWorkspaceArchil" ? boxesAgain() : undefined));
@@ -61,7 +55,7 @@ export function workspaceRoutes({
     // the dispatch names the workspace (none for a request with no header) and its agents, unarchived ones, each of
     // which gets its folder. A request with no workspace lays out the agents that are in none.
     const workspace = workspaceNow() ?? null;
-    const signal = workspaceSignal(req);
+    const signal = abortOnClose(req).signal;
     const agentsOf = async (): Promise<string[]> => {
       const ids: string[] = [];
       for (const entry of await listAgents({ archived: false })) if (workspace !== null || ((await store.agents.workspace(entry.agent.id)) ?? null) === null) ids.push(entry.agent.id);
