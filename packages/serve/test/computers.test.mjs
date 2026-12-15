@@ -322,7 +322,7 @@ test("the folder mode reads the Archil settings in the server's environment too:
 });
 
 test("each choice says where its runs have their shell, the host tools that gives (the kernel registry's own list) and what it leaves out: no computer in each mode, a sandbox, and a desktop whose provider does not mount", async (t) => {
-  const names = (shell) => hostToolDefs({ maxExecS: 600, shell }).map((def) => def.name);
+  const names = (shell, grep = false) => hostToolDefs({ maxExecS: 600, shell, grep }).map((def) => def.name);
   assert.deepEqual([names("none"), names("local"), names("computer")], [["read", "write", "edit"], ["read", "write", "edit", "bash"], ["read", "write", "edit", "bash", "bash_background", "bash_output", "bash_input", "bash_signal", "bash_list"]]);
   const choice = (one) => ({ shell: one.shell, host_tools: one.host_tools, shell_note: one.shell_note });
   // Mode 1: the run folders are this server's own.
@@ -333,13 +333,13 @@ test("each choice says where its runs have their shell, the host tools that give
   assert.deepEqual(choice(providerOf(local, "desktop", "docker")), { shell: "computer", host_tools: names("computer"), shell_note: undefined }, "Docker's desktop binds it");
   // Mode 2: the run folders are on the owner's disk.
   const disk = await (await setup(t, { mode: "disk", kinds: KINDS })).routes.view();
-  assert.deepEqual(choice(kindOf(disk, "none")), { shell: "local", host_tools: names("local"), shell_note: "No computer: bash runs in a fresh container on the folder's own storage; background commands need a computer." });
-  assert.deepEqual(choice(providerOf(disk, "sandbox", "e2b")), { shell: "computer", host_tools: names("computer"), shell_note: undefined });
-  assert.deepEqual(choice(providerOf(disk, "desktop", "orgo")), { shell: "local", host_tools: names("local"), shell_note: APART_LOCAL }, "Orgo's desktop does not mount the disk: a computer all the same, never \"no computer\"");
-  assert.deepEqual(choice(providerOf(disk, "desktop", "e2b")), { shell: "computer", host_tools: names("computer"), shell_note: undefined }, "E2B's desktop mounts it");
+  assert.deepEqual(choice(kindOf(disk, "none")), { shell: "local", host_tools: names("local", true), shell_note: "No computer: bash runs in a fresh container on the folder's own storage; background commands need a computer." });
+  assert.deepEqual(choice(providerOf(disk, "sandbox", "e2b")), { shell: "computer", host_tools: names("computer", true), shell_note: undefined });
+  assert.deepEqual(choice(providerOf(disk, "desktop", "orgo")), { shell: "local", host_tools: names("local", true), shell_note: APART_LOCAL }, "Orgo's desktop does not mount the disk: a computer all the same, never \"no computer\"");
+  assert.deepEqual(choice(providerOf(disk, "desktop", "e2b")), { shell: "computer", host_tools: names("computer", true), shell_note: undefined }, "E2B's desktop mounts it");
   for (const view of [local, disk]) {
     for (const kind of view.kinds) {
-      for (const one of kind.kind === "none" ? [kind] : kind.providers) assert.deepEqual(one.host_tools, names(one.shell), `${kind.kind} ${one.id ?? ""}`);
+      for (const one of kind.kind === "none" ? [kind] : kind.providers) assert.deepEqual(one.host_tools, names(one.shell, view === disk), `${kind.kind} ${one.id ?? ""}`);
     }
   }
 });

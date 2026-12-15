@@ -59,11 +59,15 @@ export type ShellWhere = { readonly computer?: boolean };
 
 const isBuiltin = (name: string): boolean => isToolRow(name) || SERVE_OWN_TOOLS.includes(name) || KIND_KEYS.includes(name) || DECISION_PROVIDER_KEYS.includes(name);
 
+/** Every file tool the registry can offer, by its settings key. On Archil read brings grep under the same key. */
+const FILE_KEYS: ReadonlyMap<string, string> = new Map(hostToolDefs({ maxExecS: 600, shell: "none", grep: true }).map((def) => [def.name, def.settingsKey]));
+
 /** The owner's defaults: a built-in of this server (a row of the tool list, its own tools, a computer kind's key, a
  *  decision provider's) allows; anything else asks, so a new source never defaults to allow. On a run with no computer,
  *  the kernel's ruled rule (defaultPermissionOf): bash asks first, and the background tools, which need a computer, are
  *  refused. */
-export const defaultPermission = (name: string, where: ShellWhere = {}): Permission => {
+export const defaultPermission = (tool: string, where: ShellWhere = {}): Permission => {
+  const name = FILE_KEYS.get(tool) ?? tool;
   if (isCatalogName(name) || !isBuiltin(name) || asksByDefault(name)) return "ask";
   return where.computer === false ? defaultPermissionOf(name, { computer: false }) : "allow";
 };
@@ -72,9 +76,10 @@ export const defaultPermission = (name: string, where: ShellWhere = {}): Permiss
 // is the kernel registry's, read here.
 export { SHELL_FAMILY, SHELL_WATCHERS, shellToolOf };
 
-/** The settings keys that may set `name`'s permission, most specific first: the tool's own name, then, for an MCP
+/** The settings keys that may set `tool`'s permission, most specific first: the tool's own key, then, for an MCP
  *  tool, its server's wildcard `mcp:<server>/*`, and for a monid endpoint, its provider's `monid:<provider>/*`. */
-export function permissionKeys(name: string): string[] {
+export function permissionKeys(tool: string): string[] {
+  const name = FILE_KEYS.get(tool) ?? tool;
   const mcp = mcpNameOf(name);
   if (mcp) return [name, formatToolName({ kind: "mcp-server", server: mcp.server })];
   const monid = monidNameOf(name);
@@ -148,9 +153,8 @@ const notGivenText = (what: string, tool: string, instead: string, ran: "no" | "
   `${DENIED_OPENING}${what} needs ${tool} among this agent's tools, and this agent is not given ${tool}.${instead ? ` ${instead}` : ""} ${ran === "no" ? NOT_RUN : RAN_UNKNOWN}`;
 /** What a screenshot's save_as does, and what to do instead, in a not-given refusal. */
 const savedAsWrites = (name: string): [string, string] => [`${name} with save_as (it writes a file into the run's files)`, "Take the screenshot without save_as."];
-/** The settings keys of the agent's own file tools, and the arguments their calls name a file by (pi's and the kernel's
+/** The arguments a file tool names a file by (pi's and the kernel's
  *  `path`, claude-agent's `file_path` and `notebook_path`), which filedRefusal reads. */
-const FILE_KEYS: ReadonlySet<string> = new Set(["read", "write", "edit"]);
 const PATH_ARGS = ["path", "file_path", "notebook_path"] as const;
 /** The browser's registration that reads a file of the run's files (its `path`) into a page's file input. */
 const BROWSER_UPLOAD = "browser_upload";
@@ -168,6 +172,8 @@ type NamedFiles = { tool: string; paths: string[]; opens?: (given: string) => st
 function runFilePaths(key: string, name: string, args: unknown): NamedFiles | undefined {
   if (args === null || typeof args !== "object") return undefined;
   const given = args as Record<string, unknown>;
+  // grep takes a Workspace path as it stands, relative to the root. An omitted path searches the whole folder.
+  if (name === "grep") return { tool: name, paths: [typeof given.path === "string" ? given.path : "."], opens: (path) => [path === "." ? "" : path] };
   // A screenshot's save_as, held as write (the save_as branch of decide asks it as write's), as the kernel saves it: its
   // own savePathOf, the one function its executor calls. A save_as it refuses (absolute, leaving the folder, no .png)
   // names no file here: the kernel's own refusal.
@@ -214,7 +220,7 @@ const STRICTNESS: Readonly<Record<Permission, number>> = { allow: 0, ask: 1, den
 export type NameMap = ReadonlyMap<string, string>;
 
 /** Every name a session on `harness` gives its tools, to the settings key each is held to: the shell family (bash's),
- *  table, own and decision tools, read_skill_file (`read`), the kinds' tools (a shared one by its first kind), nativeTools,
+ *  table, own and decision tools, grep and read_skill_file (`read`), the kinds' tools (a shared one by its first kind), nativeTools,
  *  the browser's registrations. The names are the host's own: each adapter maps its CLI's names to them (its facts'
  *  hostName). The first named wins. `facts`: the adapter's, as the owner's table has them (harness-table.ts factsOf: a
  *  module's harness's too); undefined for a harness with none (pi). */
@@ -223,6 +229,7 @@ export function nameMapOf(harness: string, facts: AdapterFacts | undefined): Nam
   const name = (own: string, key: string): void => void (names.has(own) || names.set(own, key));
   for (const [own, key] of Object.entries(SHELL_FAMILY)) name(own, key);
   for (const own of [...tableTools(), ...SERVE_OWN_TOOLS, ...DECISION_PROVIDER_KEYS]) name(own, own);
+  for (const [own, key] of FILE_KEYS) name(own, key);
   name(READ_SKILL_FILE, "read");
   for (const [own, keys] of KIND_TOOLS) name(own, keys[0]!);
   for (const [own, key] of Object.entries(facts?.nativeTools ?? {})) if (key) name(own, key);
@@ -805,8 +812,8 @@ export class RunGate {
    *  folder by every name of it (`work`, the computer's root and the names its file tools take: RunTools.names, a CLI's
    *  scratch folder among them; `..` and ./ resolved), as given and as pi's file tools take it (a leading `@` dropped), or,
    *  for a tool with a rule of its own (pdf_pages, a screenshot's save_as), as that rule opens it, each segment folded as a disk that folds names
-   *  takes it. An ancestor, a sibling and a path outside the run's folder are not refused; bash is not gated
-   *  by path. */
+   *  takes it. Only grep reads an ancestor recursively, so it is refused there too. A sibling and a path outside the
+   *  run's folder are not refused. The gate does not check paths in bash commands. */
   private filedRefusal(key: string, name: string, args: unknown, ran: "no" | "unknown"): string | undefined {
     const named = runFilePaths(key, name, args);
     if (!named?.paths.length) return undefined;
@@ -815,6 +822,10 @@ export class RunGate {
     const names = [this.where.work, COMPUTER_ROOT, ...(this.where.names ?? [])];
     for (const given of named.paths) {
       const rels = named.opens ? named.opens(given) : inRunFolder(names, given);
+      if (named.tool === "grep") {
+        const inside = folders.find(({ folder }) => rels.some((rel) => rel === "" || inFolder(folder, rel)));
+        if (inside) return `grep${CANT_BE_CALLED}the search includes ${inside.folder}/, where this agent's setting for ${inside.key} files its answers. Search a folder outside it. ${ran === "no" ? NOT_RUN : RAN_UNKNOWN}`;
+      }
       const hit = folders.find(({ folder }) => rels.some((rel) => inFolder(rel, folder)));
       if (hit) return `${named.tool}${CANT_BE_CALLED}${given} is in ${hit.folder}/, the folder this agent's setting for ${hit.key} files that tool's answers in (its file setting), so the agent's own file tools are refused there. ${ran === "no" ? NOT_RUN : RAN_UNKNOWN}`;
     }
