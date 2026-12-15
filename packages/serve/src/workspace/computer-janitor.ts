@@ -334,14 +334,22 @@ function thisServers(provider: ComputerProvider, store: JanitorDeps["store"], ou
   const { settings, agents } = store;
   const leftovers = provider.sweepLeftovers?.bind(provider);
   const candidates = new Map<string, TerminalComputer>();
-  const rememberKept = async (info: ComputerInfo, runId: string) => {
+  const rememberKept = async (info: ComputerInfo, run: RunRow) => {
     if (!keeps) return;
+    const runId = run.id;
     try {
       const value = await keeps.settings.get(keptKeyOf(runId));
       const row = keptOf(value);
       if (!row || row.ended || row.provider !== keeps.entry || row.id !== info.ref.id) return;
-      // A machine id is local to its account. Rows written before regions belong to the default.
-      if (keeps.account && (row.region === undefined ? !keeps.account.byDefault : row.region !== keeps.account.region)) return;
+      if (keeps.account && row.region === undefined) {
+        // A legacy stand-alone park can predate a change of default. Its run start and
+        // creating claim distinguish it from a box with the same id in the new account.
+        const epoch = epochOf(info.labels);
+        const matches = row.folder !== "archil" && row.disk === undefined && row.started !== undefined && epoch.ok
+          ? row.started === run.startedAt && row.epoch === epoch.value
+          : keeps.account.byDefault;
+        if (!matches) return;
+      } else if (keeps.account && row.region !== keeps.account.region) return;
       keptRun.set(info.ref.id, { runId, value });
     } catch (error) {
       unread.set(info.ref.id, error instanceof Error ? error.message : String(error));
@@ -357,7 +365,7 @@ function thisServers(provider: ComputerProvider, store: JanitorDeps["store"], ou
     const runId = run.id;
     const candidate = { runId, epoch: epoch.value, startedAt: run.startedAt, endedBefore: releasedBy(at) };
     if (!(await stillTerminal(store, candidate))) return false;
-    await rememberKept(info, runId);
+    await rememberKept(info, run);
     candidates.set(info.ref.id, candidate);
     return true;
   } : undefined;
@@ -420,8 +428,8 @@ function thisServers(provider: ComputerProvider, store: JanitorDeps["store"], ou
         const mine = await sweepable(store, info, ours, ownerServer, at);
         if (!mine) continue;
         // Its run's kept row, read before any delete: whether it keeps this machine.
-        const runId = keeps ? (await runOf(store, info.labels, ours))?.id : undefined;
-        if (runId !== undefined) await rememberKept(info, runId);
+        const run = keeps && await runOf(store, info.labels, ours);
+        if (run) await rememberKept(info, run);
         const label = ownerOf(info.labels);
         const owner = info.owner ?? (label.ok ? label.value : undefined);
         if (owner !== undefined) ownedBy.set(info.ref.id, owner.agent);

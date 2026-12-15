@@ -752,6 +752,36 @@ test("a run end finds the box account from its kept computer, launch or first cl
   }
 });
 
+for (const taking of [false, true]) {
+  test(`the Archil sweep matches a legacy stand-alone park in the previous region by claim (${taking ? "being reclaimed" : "idle"})`, async () => {
+    const { runLabels } = await import("@parcha/agentrun-computer");
+    const { store, account: old, whose, sealKey } = await server();
+    const current = vendor(scratch(), ["exec", "files", "processes"]);
+    store.runs.set("run-1", "stopped");
+    const { value: box } = await old.provider.create({ labels: runLabels("run-1", 3, whose.server, STARTED) });
+    const { value: fresh } = await current.provider.create({ labels: runLabels("run-1", 5, whose.server, STARTED) });
+    assert.equal(box.id, fresh.id);
+    const key = keptKeyOf("run-1");
+    const legacy = { provider: "archil", kind: "sandbox", ...box, epoch: 3, until: T0 + KEEP_MS, started: STARTED, ...(taking ? { taking: 5 } : {}) };
+    await store.settings.put(key, legacy);
+    const marked = [];
+    const providers = { archil: ({ region }) => {
+      const { provider } = region === "aws-us-east-1" ? old : current;
+      return { ...provider, release: async (...args) => {
+        const row = await readKept(store.settings, "run-1");
+        if (row.ending) marked.push(region);
+        return provider.release(...args);
+      } };
+    } };
+    const env = { AGENTRUN_COMPUTER_ARCHIL_REGION: "aws-us-west-2", ARCHIL_API_KEY_AWS_US_EAST_1: "fake-east" };
+    await sweepServerComputers({ store, computers: { kinds: KINDS, providers, keyOf: async () => "fake-west" }, env, sealKey });
+    assert.deepEqual(marked, taking ? [] : ["aws-us-east-1"]);
+    assert.deepEqual(deletes(old), taking ? [] : [box.id]);
+    assert.deepEqual(deletes(current), [fresh.id]);
+    assert.deepEqual(await store.settings.get(key), taking ? legacy : { ...legacy, ended: true });
+  });
+}
+
 test("the Archil sweep leaves a replacement keep in another region even when the box id is the same", async () => {
   const { store, account, whose, sealKey } = await server();
   store.runs.set("run-1", "stopped");
