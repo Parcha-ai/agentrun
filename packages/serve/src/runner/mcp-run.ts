@@ -93,8 +93,7 @@ export interface McpForClaimOptions {
   readonly fetch?: typeof fetch;
   readonly callBounds?: { callMs?: number; connectMs?: number };
   readonly githubTimer?: GithubTimer;
-  /** Whether the run has a spend cap (its launch's max_cost_usd): under one, a metered job that can't be priced is refused
-   *  unsent. None: it has. */
+  /** Whether the run has a spend cap, for unpriced admission holds. */
   readonly capped?: boolean;
   /** Where a metered job's input media are read from, through the guard web_save downloads by: an eval's web fake `web`,
    *  else the faux module or the public network by `env`, in web_save's `slots`. None: such a job can't be priced. */

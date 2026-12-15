@@ -311,8 +311,9 @@ export const reopenableWhere = (d: Dialect): string =>
  *  An end that keeps its job's end (`keepsEnd`: a look-back's, RunPatch.keepsEnd) is that end, which every reader served
  *  while the run looked back: a cancel at it cut the look-back alone and is refused with the rest. Only with a person's
  *  message waiting (the run read as going on from it, as a completed run a message opens again) is a cancel, waiting or
- *  taken in this commit, that message's run's: it ends cancelled, at this commit's time. */
-export async function refuseLeftovers(tx: Pick<SqliteExecutor, "run" | "get">, runId: string, state: RunState | undefined, now: number, dialect: Dialect = SQLITE, keepsEnd = false, census?: RunPatch["census"]): Promise<void> {
+ *  taken in this commit, that message's run's: it ends cancelled, at this commit's time. Returns `cancelled` when a
+ *  cancel changed the staged end, so its journal commit can record that decision. */
+export async function refuseLeftovers(tx: Pick<SqliteExecutor, "run" | "get">, runId: string, state: RunState | undefined, now: number, dialect: Dialect = SQLITE, keepsEnd = false, census?: RunPatch["census"]): Promise<"cancelled" | void> {
   if (!isFinalRunState(state)) return;
   // A cancel the API accepted (202, not refused) promised a cancelled run, and the view reads cancelled from that 202 on.
   // A normal end that commits with it still waiting is the cancel's: the run is stopped with outcome 'cancelled' (stopEnd's
@@ -333,7 +334,7 @@ export async function refuseLeftovers(tx: Pick<SqliteExecutor, "run" | "get">, r
       await tx.run("UPDATE commands SET taken_at = ? WHERE run_id = ? AND taken_at IS NULL AND refused IS NULL AND kind = 'cancel'", now, runId);
       await tx.run("UPDATE commands SET taken_at = ?, refused = ? WHERE run_id = ? AND taken_at IS NULL", now, endedReason("stopped"), runId);
       await eraseLaunchSecrets(tx, runId, census);
-      return;
+      return "cancelled";
     }
   }
   // A steer sent as one alone (`reopens: false`: its host held no turn for it) never opens the run again: it is refused

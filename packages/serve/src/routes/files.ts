@@ -1,12 +1,12 @@
 import { lstat, mkdir } from "node:fs/promises";
+import { send } from "../http-reply.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { dirname, join, relative, sep } from "node:path";
 import type { AgentEntry } from "../agents-store.js";
 import { ApiError } from "../errors.js";
 import { homePath, hostOwnedOf, type OwnedReadAt } from "../home-path.js";
-import { entryAt, listFiles, sendFile as sendWorkspaceFile, viewOf } from "../run-files.js";
-import { FILE_LIST_CAP, listRunFiles as listRunFilesOverStore, readRunFile as readRunFileOverStore, type RunReadsDeps, type RunReadsStore } from "../run-reads-over-store.js";
-import type { RunMoment } from "../run-view.js";
+import { entryAt, FILE_LIST_CAP, fileListOf, listFiles, sendFile as sendWorkspaceFile, viewOf } from "../run-files.js";
+import { listRunFiles as listRunFilesOverStore, readRunFile as readRunFileOverStore, type RunReadsDeps, type RunReadsStore } from "../run-reads-over-store.js";
 import { syncDir } from "../server-fs.js";
 import { agentHomeFolder, isWorkspaceError, localWorkspace, type Workspace } from "../workspace/index.js";
 
@@ -21,15 +21,14 @@ interface FileRouteDeps {
   readonly runReadsDeps: RunReadsDeps;
   readonly homeWrites: boolean;
   ownedReadAt(id: string): OwnedReadAt;
-  needRun(id: string): Promise<RunMoment>;
+  needRun(id: string): Promise<void>;
   needAgent(id: string): Promise<AgentEntry>;
   agentWrite<T>(id: string, work: () => Promise<T>): Promise<T>;
   bytesOf(req: IncomingMessage): Promise<Buffer>;
-  send(res: ServerResponse, status: number, body: unknown): void;
 }
 
 export function fileRoutes({
-  data, store, runReadsDeps, homeWrites, ownedReadAt, needRun, needAgent, agentWrite, bytesOf, send,
+  data, store, runReadsDeps, homeWrites, ownedReadAt, needRun, needAgent, agentWrite, bytesOf,
 }: FileRouteDeps) {
   /** Agent `agentId`'s home as its Workspace (paths.ts agentHomeFolder): null while nothing was ever written to it. With
    *  `make`, its folder and each above it under the data directory are made (0700) where absent, each one made synced
@@ -79,7 +78,7 @@ export function fileRoutes({
     const { files, deep, owned } = home ? await listFiles(home, FILE_LIST_CAP, { owned: (name) => hostOwnedOf(name) !== undefined }) : { files: [], deep: false, owned: [] };
     // A host-owned path there is one entry by its name, and none of what is in it.
     const listed = [...files, ...owned.map((path) => ({ path, host_owned: true as const }))].sort((a, b) => a.path.localeCompare(b.path));
-    return send(res, 200, { agent_id: id, files: listed.slice(0, FILE_LIST_CAP), complete: true, truncated: deep || listed.length > FILE_LIST_CAP });
+    return send(res, 200, { agent_id: id, ...fileListOf(listed, deep) });
   }
 
   async function readHomeFile(req: IncomingMessage, res: ServerResponse, url: URL, id: string, second: string | undefined) {
@@ -124,6 +123,7 @@ export function fileRoutes({
 
   async function readRunFile(req: IncomingMessage, res: ServerResponse, url: URL, id: string, second: string | undefined) {
     await needRun(id);
+    if (res.destroyed) return;
     // One of a run's files through the server's read-only Workspace, streamed as the file route streams it; a withheld
     // run refuses (403, as filesShown did), the path check and 404 words are the reader's own.
     return readRunFileOverStore(store, id, second!, req, res, url, runReadsDeps);

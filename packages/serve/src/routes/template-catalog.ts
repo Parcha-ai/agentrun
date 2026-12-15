@@ -5,6 +5,7 @@ import { composioNoPublicUrl } from "../composio-triggers.js";
 import { templateInstallLink, templateLink, templatesLink } from "../console-links.js";
 import { ApiError, type InputIssue } from "../errors.js";
 import { attachment, typeOf } from "../file-types.js";
+import { abortOnClose } from "../http-reply.js";
 import { hereOf, type Marketplace } from "../marketplace.js";
 import { MONID_KEY_ENV, pinMonid } from "../monid.js";
 import { NOT_SET_UP } from "../runnable.js";
@@ -206,8 +207,7 @@ export function templateCatalogRoutes({
     // before they apply it. An upload's body carries the package's bytes (base64 among them), up to the import's own
     // limit (TEMPLATE_UPLOAD_BODY).
     const body = await uploadBody(req);
-    const done = new AbortController();
-    res.once("close", () => done.abort());
+    const done = abortOnClose(res);
     const imported = await importPackage(body, done.signal);
     const uploaded = imported.pkg.id.startsWith(UPLOAD_PREFIX);
     return send(res, imported.status, { ...packageDetail(imported.pkg, await computerHere([imported.pkg]), await tiersHere([imported.pkg])), publisher_trusted: imported.trusted, stored: imported.status === 201, replaced: imported.replaced, console_url: imported.status === 201 ? templateLink(linkOrigin(req), imported.pkg.id) : uploaded ? templatesLink(linkOrigin(req)) : templateInstallLink(linkOrigin(req), imported.pkg.origin?.source ?? imported.pkg.id) });

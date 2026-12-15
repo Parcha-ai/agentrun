@@ -1,12 +1,14 @@
 // The public-host guard from the package's root: every hop's port, name and addresses are checked before it is dialled,
 // and the caller's signal bounds every hop, its name lookup included. The network is a table here: no socket.
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { spawn } from "node:child_process";
+import { randomBytes, randomUUID } from "node:crypto";
 import http from "node:http";
 import test from "node:test";
-import { gzipSync } from "node:zlib";
+import net from "node:net";
+import zlib, { brotliCompressSync, deflateRawSync, deflateSync, gzipSync, zstdCompressSync } from "node:zlib";
 import { fetch as undiciFetch } from "undici";
-import { BrowserFailureError, isPrivateAddress, pinnedLookup, publicCheck, publicDownload, publicFetch, readPage } from "../dist/index.js";
+import { BrowserFailureError, isPrivateAddress, pinnedLookup, PUBLIC_MAX_BYTES, publicCheck, publicDownload, publicFetch, publicHead, readPage } from "../dist/index.js";
 
 const PUBLIC = "93.184.216.34";
 const PAGE = '<html><head><title>Public</title></head><body><p>Hello.</p><a href="/next">Next</a></body></html>';
@@ -301,10 +303,15 @@ test("a feed is text: an atom, rss or ld+json reply is read as it came, and a bi
 test("a hostname that resolves to the owner's loopback is never dialled, and a pinned lookup answers the checked address whatever it is asked", async (t) => {
   const { port, marker, counted, control } = await markedServer(t, "secret", "text/plain");
   const resolved = [];
-  await assert.rejects(publicFetch(`http://rebind.example:${port}${marker}`, { lookup: async (host) => { resolved.push(host); return ["127.0.0.1"]; } }), /rebind\.example is not a public host/);
+  const lookup = async (host) => { resolved.push(host); return ["127.0.0.1"]; };
+  // On the loopback server's own port: the port is refused before the name is looked up.
+  await assert.rejects(publicFetch(`http://rebind.example:${port}${marker}`, { lookup }), /refused: port \d+ is not 80 or 443/);
+  assert.deepEqual(resolved, [], "not looked up: its port is refused first");
+  // On port 80: the name is looked up once, at the check, and its loopback answer refused.
+  await assert.rejects(publicFetch(`http://rebind.example${marker}`, { lookup }), /rebind\.example is not a public host/);
+  assert.deepEqual(resolved, ["rebind.example"], "resolved once, at the check");
   assert.equal(counted.hits, 0, "the loopback server was never dialled");
   await control();
-  assert.deepEqual(resolved, ["rebind.example"], "resolved once, at the check");
   const answer = (options) => new Promise((resolve) => pinnedLookup("93.184.216.34")("anything.example", options, (...args) => resolve(args)));
   assert.deepEqual(await answer({}), [null, "93.184.216.34", 4]);
   assert.deepEqual(await answer({ all: true }), [null, [{ address: "93.184.216.34", family: 4 }]]);
@@ -532,12 +539,6 @@ test("a page whose connection drops before the content-length it was sent with, 
   }
 });
 
-test("a kept-alive page sent with no content-length whose connection drops keeps undici's own error, closed or reset: nothing to hold it to", async (t) => {
-  for (const [close, code] of [[closed, "UND_ERR_SOCKET"], [destroyed, "UND_ERR_SOCKET"], [reset, "ECONNRESET"]]) {
-    await assert.rejects(publicFetch(PUBLIC_PAGE, await dropping(t, {}, close)), (error) => !(error instanceof BrowserFailureError) && error instanceof TypeError && error.message === "terminated" && error.cause?.code === code, code);
-  }
-});
-
 test("a body read that fails with undici's words but another cause keeps its own error, a content-length stated or not: the code decides, never the message", async () => {
   // A "terminated" whose cause is not a dropped connection (an abort here): never taken for a short page.
   const failing = (headers) => network({ answers: { [PUBLIC_PAGE]: () => new Response(new ReadableStream({ pull(controller) { controller.error(new TypeError("terminated", { cause: Object.assign(new Error("aborted"), { code: "UND_ERR_ABORTED" }) })); } }), { status: 200, headers: { "content-type": "text/html", ...headers } }) } });
@@ -547,3 +548,422 @@ test("a body read that fails with undici's words but another cause keeps its own
     }
   }
 });
+
+/** A raw HTTP/1.1 server whose `/page` answers 200 with `headers` (a header given a list sent once per value), then `body`,
+ *  then ends its connection by `close`. A reply with no content-length or transfer-encoding is delimited by that close.
+ *  `dials` counts the connections made to it. Its connections are destroyed when the test ends. */
+async function rawServed(t, headers, body, close) {
+  const marker = `/${randomUUID()}`;
+  const dials = { count: 0 };
+  const sockets = new Set();
+  const server = net.createServer((socket) => {
+    dials.count += 1;
+    sockets.add(socket);
+    // A reader that stops reading resets the connection under a write still flushing: not this server's failure.
+    socket.on("error", () => undefined);
+    socket.once("data", (request) => {
+      if (!request.toString("latin1").startsWith(`GET ${marker}/page `)) { socket.end("HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"); return; }
+      socket.write(`HTTP/1.1 200 OK\r\ncontent-type: text/html\r\n${Object.entries(headers).flatMap(([name, value]) => [value].flat().map((one) => `${name}: ${one}\r\n`)).join("")}\r\n`);
+      socket.write(body, () => setImmediate(() => close(socket)));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  // A body its reader stopped reading (a head's cut, a refusal at the cap) may never finish flushing: its connection goes.
+  t.after(() => { for (const socket of sockets) socket.destroy(); server.close(); });
+  return { dials, lookup: async () => [PUBLIC], fetchImpl: (url, init) => undiciFetch(`http://127.0.0.1:${server.address().port}${marker}${new URL(url).pathname}`, init) };
+}
+/** A page of 20026 characters, and its bytes under each coding undici's fetch decodes: deflate both zlib-wrapped and raw. */
+const LONG_PAGE = `<html><body>${"word ".repeat(4000)}</body></html>`;
+const ENCODED = [
+  ["gzip", "gzip", gzipSync(LONG_PAGE)],
+  ["x-gzip", "x-gzip", gzipSync(LONG_PAGE)],
+  ["br", "br", brotliCompressSync(LONG_PAGE)],
+  ["deflate (zlib-wrapped)", "deflate", deflateSync(LONG_PAGE)],
+  ["deflate (raw)", "deflate", deflateRawSync(LONG_PAGE)],
+  ["zstd", "zstd", zstdCompressSync(LONG_PAGE)],
+];
+const CLOSE_DELIMITED = { connection: "close" };
+/** Runs `work` with the strict decoders publicFetch makes (each made with no flush option; undici's own lenient ones name
+ *  theirs) kept in `made`, each with the options it was made with (`madeWith`). */
+async function strictDecoders(work) {
+  const made = [];
+  const kept = {};
+  // zlib's own are read-only but configurable: each is redefined, then put back as it was.
+  for (const name of ["createGunzip", "createBrotliDecompress", "createInflate", "createInflateRaw", "createZstdDecompress"]) {
+    kept[name] = Object.getOwnPropertyDescriptor(zlib, name);
+    Object.defineProperty(zlib, name, { ...kept[name], value: (options) => { const decoder = kept[name].value(options); if (options?.flush === undefined) made.push(Object.assign(decoder, { madeWith: options })); return decoder; } });
+  }
+  try { return await work(made); } finally { for (const [name, descriptor] of Object.entries(kept)) Object.defineProperty(zlib, name, descriptor); }
+}
+
+test("an encoded page with no content-length whose connection closes before its coding's end fails as a read to make again, dialled once: every coding undici decodes, closed or reset, with cut and without", async (t) => {
+  for (const [what, coding, encoded] of ENCODED) {
+    for (const [ended, close, sent] of [["closed halfway", closed, encoded.subarray(0, encoded.length >> 1)], ["reset halfway", reset, encoded.subarray(0, encoded.length >> 1)], ["closed one byte short", closed, encoded.subarray(0, encoded.length - 1)]]) {
+      for (const cut of [false, true]) {
+        const served = await rawServed(t, { "content-encoding": coding, ...CLOSE_DELIMITED }, sent, close);
+        await assert.rejects(publicFetch(PUBLIC_PAGE, { ...served, cut }), unread(new RegExp(`^the page ended before its ${coding} stream did$`)), `${what}, ${ended}, cut ${cut}`);
+        // A classification, not a retry: the page is dialled once.
+        assert.equal(served.dials.count, 1, `${what}, ${ended}, cut ${cut}: dials`);
+      }
+    }
+  }
+});
+
+test("a whole encoded page with no content-length reads whole, each coding, and its strict decoder is closed once it ends", async (t) => {
+  for (const [what, coding, encoded] of ENCODED) {
+    await strictDecoders(async (made) => {
+      const answer = await publicFetch(PUBLIC_PAGE, await rawServed(t, { "content-encoding": coding, ...CLOSE_DELIMITED }, encoded, closed));
+      assert.equal(answer.body, LONG_PAGE, what);
+      assert.equal(made.length, 1, `${what}: one strict decoder`);
+      assert.equal(made[0].destroyed, true, `${what}: closed`);
+      // zstd's window held to undici's own limit: no more set aside for a frame than undici's decoder would.
+      if (coding === "zstd") assert.equal(made[0].madeWith?.params?.[zlib.constants.ZSTD_d_windowLogMax], 23, `${what}: window`);
+    });
+  }
+});
+
+test("a page cut by its own cap leaves the rest unread and its strict decoder closed: no work after the cut", async (t) => {
+  // The connection held open, its reply never ended: the cap's cut, not the reply's end, closes the decoder.
+  const held = () => undefined;
+  await strictDecoders(async (made) => {
+    const answer = await publicFetch(PUBLIC_PAGE, { ...(await rawServed(t, { "content-encoding": "gzip", ...CLOSE_DELIMITED }, gzipSync(LONG_PAGE), held)), cut: true, maxBytes: 1000 });
+    assert.equal(answer.cut, true);
+    assert.equal(answer.body.length <= 1000, true);
+    assert.equal(made.length, 1);
+    assert.equal(made[0].destroyed, true);
+  });
+});
+
+test("a page that reached its cap before its connection was reset answers cut: each coding", async (t) => {
+  // Far more than the cap on the wire, the connection held open until the reader has cut the page and let it go, then
+  // reset: the reset always comes after the cut, which stays the answer.
+  const page = `<html><body>${randomBytes(192 * 1024).toString("base64")}</body></html>`;
+  const resetAfterTheCut = (socket) => {
+    if (socket.destroyed) return;
+    if (socket.readableEnded) socket.resetAndDestroy();
+    else socket.once("end", () => socket.resetAndDestroy());
+  };
+  for (const [what, coding, encode] of [["gzip", "gzip", gzipSync], ["br", "br", brotliCompressSync], ["deflate", "deflate", deflateSync], ["zstd", "zstd", zstdCompressSync]]) {
+    const answer = await publicFetch(PUBLIC_PAGE, { ...(await rawServed(t, { "content-encoding": coding, ...CLOSE_DELIMITED }, encode(page), resetAfterTheCut)), cut: true, maxBytes: 1000 });
+    assert.equal(answer.cut, true, what);
+    assert.equal(answer.body, page.slice(0, 1000), what);
+  }
+});
+
+test("an encoded page not delimited by its connection's close, or naming more than one coding, or none, reads as before", async (t) => {
+  const gz = gzipSync(LONG_PAGE);
+  const half = gz.subarray(0, gz.length >> 1);
+  // A content-length: the 6628 rule's. Stated as the cut's own length, the wire is whole and the gzip is not: undici's
+  // lenient read, the page cut short, as before.
+  const stated = await publicFetch(PUBLIC_PAGE, await rawServed(t, { "content-encoding": "gzip", "content-length": String(half.length), ...CLOSE_DELIMITED }, half, closed));
+  assert.equal(stated.body.length < LONG_PAGE.length, true, "content-length");
+  // Chunked, cut mid-chunk: undici's own error, as before.
+  const chunked = Buffer.concat([Buffer.from(`${gz.length.toString(16)}\r\n`), half]);
+  await assert.rejects(publicFetch(PUBLIC_PAGE, await rawServed(t, { "content-encoding": "gzip", "transfer-encoding": "chunked", ...CLOSE_DELIMITED }, chunked, closed)), (error) => !(error instanceof BrowserFailureError) && error instanceof TypeError && error.message === "terminated", "chunked");
+  // Chunked, its chunks whole and their last one sent, the gzip in them cut: the chunks are its end, not the connection's
+  // close. undici's lenient read, the page cut short, as before.
+  const whole = Buffer.from(`${half.length.toString(16)}\r\n${half.toString("latin1")}\r\n0\r\n\r\n`, "latin1");
+  const framed = await publicFetch(PUBLIC_PAGE, await rawServed(t, { "content-encoding": "gzip", "transfer-encoding": "chunked", ...CLOSE_DELIMITED }, whole, closed));
+  assert.equal(framed.body.length < LONG_PAGE.length, true, "chunked, its chunks whole");
+  // Two codings (gzip, then br over it): undici's lenient read, as before.
+  const twice = brotliCompressSync(gz);
+  const both = await publicFetch(PUBLIC_PAGE, await rawServed(t, { "content-encoding": "gzip, br", ...CLOSE_DELIMITED }, twice.subarray(0, twice.length >> 1), closed));
+  assert.equal(both.body.length < LONG_PAGE.length, true, "two codings");
+  // gzip named on two header lines: two codings (gzip twice), read as undici reads them, whole or cut.
+  const gzTwice = gzipSync(gz);
+  const twiceWhole = await publicFetch(PUBLIC_PAGE, await rawServed(t, { "content-encoding": ["gzip", "gzip"], ...CLOSE_DELIMITED }, gzTwice, closed));
+  assert.equal(twiceWhole.body, LONG_PAGE, "gzip on two lines, whole");
+  const twiceCut = await publicFetch(PUBLIC_PAGE, await rawServed(t, { "content-encoding": ["gzip", "gzip"], ...CLOSE_DELIMITED }, gzTwice.subarray(0, gzTwice.length >> 1), closed));
+  assert.equal(twiceCut.body.length < LONG_PAGE.length, true, "gzip on two lines, cut");
+  // No coding: no end of its own to hold it to.
+  const plain = await publicFetch(PUBLIC_PAGE, await rawServed(t, CLOSE_DELIMITED, LONG_PAGE.slice(0, 1000), closed));
+  assert.equal(plain.body, LONG_PAGE.slice(0, 1000), "identity");
+  // No body byte at all: an empty page, as before.
+  const empty = await publicFetch(PUBLIC_PAGE, await rawServed(t, { "content-encoding": "gzip", ...CLOSE_DELIMITED }, Buffer.alloc(0), closed));
+  assert.equal(empty.body, "", "empty");
+});
+
+test("an encoded page with no content-length whose bytes are not its coding's keeps undici's own error: only a cut maps", async (t) => {
+  await assert.rejects(publicFetch(PUBLIC_PAGE, await rawServed(t, { "content-encoding": "gzip", ...CLOSE_DELIMITED }, Buffer.from("not gzip at all, the whole of it"), closed)), (error) => !(error instanceof BrowserFailureError) && error.cause?.code === "Z_DATA_ERROR");
+});
+
+test("a body read that fails in the words of a cut coding but with another cause keeps its own error: the cause's class decides, never its words", async () => {
+  const words = new Error("the gzip stream ended before its end");
+  const failing = network({ answers: { [PUBLIC_PAGE]: () => new Response(new ReadableStream({ pull(controller) { controller.error(new TypeError("terminated", { cause: Object.assign(words, { coding: "gzip" }) })); } }), { status: 200, headers: { "content-type": "text/html", "content-encoding": "gzip" } }) } });
+  // Every reader: a download's and a head's body is held to its coding's end as a page's is (READERS, below).
+  for (const [reader, , read] of READERS) {
+    await assert.rejects(read(PUBLIC_PAGE, failing), (error) => !(error instanceof BrowserFailureError) && error.cause === words, reader);
+  }
+});
+
+// Every guarded read, one answer for a cut body ---------------------------------------------------------------------------
+
+/** Each reader that reads a body: publicFetch (with `cut` and without), publicDownload and publicHead, with the noun its
+ *  answer names the body by. */
+const READERS = [
+  ["publicFetch", "page", (url, options) => publicFetch(url, options)],
+  ["publicFetch cut", "page", (url, options) => publicFetch(url, { ...options, cut: true })],
+  ["publicDownload", "file", (url, options) => publicDownload(url, options)],
+  ["publicHead", "file", (url, options) => publicHead(url, options)],
+];
+const MIB_BYTES = 1024 * 1024;
+/** The bytes a reader answered: a page's text or a file's bytes, as a string. */
+const readOf = (answer) => (typeof answer.body === "string" ? answer.body : Buffer.from(answer.bytes).toString("latin1"));
+
+test("a chunked body whose connection drops before its last chunk fails as a read to make again, in our words, from every reader: closed, destroyed or reset, plain or gzip", async (t) => {
+  // Node's server sends a body with no content-length chunked: its last chunk, never sent here, is its end.
+  for (const [reader, noun, read] of READERS) {
+    for (const [what, headers, body] of [["plain", {}, "x".repeat(40)], ["gzip", { "content-encoding": "gzip" }, GZ_CUT]]) {
+      for (const [ended, close] of [["closed", closed], ["destroyed", destroyed], ["reset", reset]]) {
+        await assert.rejects(read(PUBLIC_PAGE, await dropping(t, headers, close, body)), unread(new RegExp(`^the ${noun} ended before its last chunk$`)), `${reader}, ${what}, ${ended}`);
+      }
+    }
+  }
+});
+
+test("a chunked body that undici's parser ends before its last chunk (HPE_INVALID_EOF_STATE) fails as the same read to make again, whatever the error's words", async () => {
+  const eof = (message) => network({ answers: { [PUBLIC_PAGE]: () => new Response(new ReadableStream({ pull(controller) { controller.error(new TypeError(message, { cause: Object.assign(new Error("Invalid EOF state"), { code: "HPE_INVALID_EOF_STATE" }) })); } }), { status: 200, headers: { "content-type": "text/html", "transfer-encoding": "chunked" } }) } });
+  for (const [reader, noun, read] of READERS) {
+    for (const message of ["terminated", "anything else"]) {
+      await assert.rejects(read(PUBLIC_PAGE, eof(message)), unread(new RegExp(`^the ${noun} ended before its last chunk$`)), `${reader}, ${message}`);
+    }
+  }
+});
+
+test("a download or a head whose connection drops before its stated content-length fails as a read to make again, as a page does: closed, destroyed or reset, encoded or not", async (t) => {
+  const cases = [
+    ["connection: close, closed", { "content-length": "100", connection: "close" }, closed, "100"],
+    ["kept alive, closed", { "content-length": "100" }, closed, "100"],
+    ["kept alive, destroyed", { "content-length": "100" }, destroyed, "100"],
+    ["kept alive, reset", { "content-length": "100" }, reset, "100"],
+    ["gzip, kept alive, closed", { "content-encoding": "gzip", "content-length": String(GZ.length) }, closed, String(GZ.length), GZ_CUT],
+    ["gzip, kept alive, reset", { "content-encoding": "gzip", "content-length": String(GZ.length) }, reset, String(GZ.length), GZ_CUT],
+  ];
+  for (const [reader, , read] of READERS.filter(([name]) => name === "publicDownload" || name === "publicHead")) {
+    for (const [what, headers, close, stated, body] of cases) {
+      await assert.rejects(read(PUBLIC_PAGE, await dropping(t, headers, close, body)), unread(new RegExp(`^the file ended short of the ${stated} bytes its host stated$`)), `${reader}, ${what}`);
+    }
+  }
+});
+
+test("a download or a head of an encoded file with no content-length whose connection closes before its coding's end fails as a read to make again, dialled once: every coding, closed or reset", async (t) => {
+  for (const [reader, , read] of READERS.filter(([name]) => name === "publicDownload" || name === "publicHead")) {
+    for (const [what, coding, encoded] of ENCODED) {
+      for (const [ended, close, sent] of [["closed halfway", closed, encoded.subarray(0, encoded.length >> 1)], ["reset halfway", reset, encoded.subarray(0, encoded.length >> 1)], ["closed one byte short", closed, encoded.subarray(0, encoded.length - 1)]]) {
+        const served = await rawServed(t, { "content-encoding": coding, ...CLOSE_DELIMITED }, sent, close);
+        await assert.rejects(read(PUBLIC_PAGE, served), unread(new RegExp(`^the file ended before its ${coding} stream did$`)), `${reader}, ${what}, ${ended}`);
+        assert.equal(served.dials.count, 1, `${reader}, ${what}, ${ended}: dials`);
+      }
+    }
+  }
+});
+
+test("a whole body reads whole from every reader: chunked, plain or gzip, and an encoded one with no content-length, each coding", async (t) => {
+  const chunked = async (body, headers) => {
+    const marker = `/${randomUUID()}`;
+    const server = await listen((req, res) => {
+      if (req.url !== `${marker}/page`) { res.writeHead(404).end(); return; }
+      res.writeHead(200, { "content-type": "text/html", ...headers });
+      res.end(body);
+    });
+    t.after(() => server.close());
+    return { lookup: async () => [PUBLIC], fetchImpl: (url, init) => undiciFetch(`http://127.0.0.1:${server.address().port}${marker}${new URL(url).pathname}`, init) };
+  };
+  for (const [reader, , read] of READERS) {
+    assert.equal(readOf(await read(PUBLIC_PAGE, await chunked(LONG_PAGE, {}))), LONG_PAGE, `${reader}, chunked`);
+    assert.equal(readOf(await read(PUBLIC_PAGE, await chunked(gzipSync(LONG_PAGE), { "content-encoding": "gzip" }))), LONG_PAGE, `${reader}, chunked gzip`);
+    for (const [what, coding, encoded] of ENCODED) {
+      assert.equal(readOf(await read(PUBLIC_PAGE, await rawServed(t, { "content-encoding": coding, ...CLOSE_DELIMITED }, encoded, closed))), LONG_PAGE, `${reader}, ${what}`);
+    }
+  }
+});
+
+test("a head's own cut of a whole encoded file is the file's head, never a cut body: each coding, with no content-length and with one, closed after it", async (t) => {
+  const head = 1000;
+  for (const [what, coding, encoded] of ENCODED) {
+    for (const [framing, headers] of [["no content-length", CLOSE_DELIMITED], ["content-length", { "content-length": String(encoded.length) }]]) {
+      const answer = await publicHead(PUBLIC_PAGE, { ...(await rawServed(t, { "content-encoding": coding, ...headers }, encoded, closed)), maxBytes: head });
+      assert.equal(answer.cut, true, `${what}, ${framing}: cut`);
+      assert.equal(readOf(answer), LONG_PAGE.slice(0, head), `${what}, ${framing}: its first ${head} bytes`);
+    }
+  }
+});
+
+test("a fast host's 40 MiB gzip file: a head reads its first bytes and stops, a download over the cap is refused, neither taken for a cut body", { timeout: 60_000 }, async (t) => {
+  // Bytes that do not compress, so the wire carries all 40 MiB, sent at once.
+  const file = Buffer.alloc(40 * MIB_BYTES);
+  for (let at = 0; at < file.length; at += 4) file.writeUInt32LE((Math.imul(at, 2654435761) ^ 0x9e3779b9) >>> 0, at);
+  const encoded = gzipSync(file, { level: 1 });
+  for (const [framing, headers] of [["no content-length", CLOSE_DELIMITED], ["content-length", { "content-length": String(encoded.length) }]]) {
+    const answer = await publicHead(PUBLIC_PAGE, { ...(await rawServed(t, { "content-encoding": "gzip", ...headers }, encoded, closed)), maxBytes: 2 * MIB_BYTES });
+    assert.equal(answer.cut, true, `${framing}: cut`);
+    assert.ok(Buffer.from(answer.bytes).equals(file.subarray(0, 2 * MIB_BYTES)), `${framing}: its first 2 MiB`);
+    await assert.rejects(publicDownload(PUBLIC_PAGE, await rawServed(t, { "content-encoding": "gzip", ...headers }, encoded, closed)), refused(/^refused: the file is over 5 MiB$/), `${framing}: download`);
+  }
+});
+
+test("a body read that fails with undici's words but another cause keeps its own error from every reader, chunked or not: the code decides, never the message", async () => {
+  const failing = (headers) => network({ answers: { [PUBLIC_PAGE]: () => new Response(new ReadableStream({ pull(controller) { controller.error(new TypeError("terminated", { cause: Object.assign(new Error("other side closed"), { code: "UND_ERR_ABORTED" }) })); } }), { status: 200, headers: { "content-type": "text/html", ...headers } }) } });
+  for (const [reader, , read] of READERS) {
+    for (const headers of [{ "transfer-encoding": "chunked" }, { "content-length": "100" }, {}]) {
+      await assert.rejects(read(PUBLIC_PAGE, failing(headers)), (error) => !(error instanceof BrowserFailureError) && error.message === "terminated" && error.cause?.code === "UND_ERR_ABORTED", `${reader}, ${JSON.stringify(headers)}`);
+    }
+  }
+});
+
+test("a body with no content-length or transfer-encoding ends where its connection closes, closed or reset, from every reader: nothing to hold it to", async (t) => {
+  // HTTP/1.1 gives such a reply no end of its own: its cut is its end, as in any client. Pinned so a change is seen.
+  for (const [reader, , read] of READERS) {
+    for (const [ended, close] of [["closed", closed], ["reset", reset]]) {
+      assert.equal(readOf(await read(PUBLIC_PAGE, await rawServed(t, CLOSE_DELIMITED, LONG_PAGE.slice(0, 500), close))), LONG_PAGE.slice(0, 500), `${reader}, ${ended}`);
+    }
+  }
+});
+
+test("a body with no stated length whose connection drops before it ends fails as a read to make again, from every reader, whatever the error's words: the code decides", async () => {
+  // undici fails such a read with a dropped connection when the reader is behind its socket; a stated length or a chunked body keep their own words.
+  const dropped = (code, message) => network({ answers: { [PUBLIC_PAGE]: () => new Response(new ReadableStream({ pull(controller) { controller.error(new TypeError(message, { cause: Object.assign(new Error("closed"), { code }) })); } }), { status: 200, headers: { "content-type": "text/html" } }) } });
+  for (const [reader, noun, read] of READERS) {
+    for (const code of ["UND_ERR_SOCKET", "ECONNRESET"]) {
+      for (const message of ["terminated", "anything else"]) {
+        await assert.rejects(read(PUBLIC_PAGE, dropped(code, message)), unread(new RegExp(`^the ${noun}'s connection was cut before the ${noun} ended$`)), `${reader}, ${code}, ${message}`);
+      }
+    }
+  }
+});
+
+test("a large encoded body with no content-length whose connection is reset after its last byte, read behind its socket, fails as a read to make again from every reader", { timeout: 60_000 }, async (t) => {
+  // 4 MiB of incompressible text, gzip, close-delimited: the reset lands while the reader still holds bytes unread, and the read is cut
+  // either as a dropped connection or as a coding that never ended; both are a read to make again.
+  const page = `<html><body>${randomBytes(3 * MIB_BYTES).toString("base64")}</body></html>`;
+  const gz = gzipSync(page);
+  for (const [reader, noun, read] of READERS) {
+    const words = new RegExp(`^the ${noun}(?:'s connection was cut before the ${noun} ended| ended before its gzip stream did)$`);
+    await assert.rejects(read(PUBLIC_PAGE, await rawServed(t, { "content-encoding": "gzip", ...CLOSE_DELIMITED }, gz, reset)), unread(words), reader);
+  }
+});
+
+/** Reads `/page` in a child process, through `read` (publicFetch, publicDownload, publicHead or publicUpload), from a raw server in that child that
+ *  sends a 200 with `headers` and `body` (given on the child's stdin), then ends its connection by `how` (end, a FIN, or resetAndDestroy, a reset).
+ *  Answers the child's exit code (killed at a 60 s deadline), its stderr, and what the read answered: `ok` with the length read (null for an
+ *  upload, whose answer's body is not read) and the status, or `failed` with the failure's code and retryable flag (or the error's name). */
+function readInChild(read, headers, body, how) {
+  const dist = new URL("../dist/index.js", import.meta.url).href;
+  const code = `
+    import net from "node:net";
+    import { createRequire } from "node:module";
+    const { fetch: undiciFetch } = createRequire(new URL(${JSON.stringify(new URL("../package.json", import.meta.url).href)}))("undici");
+    const { ${read} } = await import(${JSON.stringify(dist)});
+    const parts = [];
+    for await (const part of process.stdin) parts.push(part);
+    const body = Buffer.concat(parts);
+    const server = net.createServer((socket) => socket.on("error", () => undefined).once("data", () => {
+      socket.write("HTTP/1.1 200 OK\\r\\ncontent-type: text/html\\r\\n" + ${JSON.stringify(Object.entries(headers).map(([name, value]) => `${name}: ${value}\r\n`).join(""))} + "\\r\\n");
+      socket.write(body, () => (${JSON.stringify(how)} === "reset" ? socket.resetAndDestroy() : socket.end()));
+    }));
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const fetchImpl = (url, init) => undiciFetch("http://127.0.0.1:" + server.address().port + "/page", init);
+    let answer;
+    try {
+      const options = { lookup: async () => ["93.184.216.34"], fetchImpl };
+      const got = ${JSON.stringify(read)} === "publicUpload" ? await ${read}("https://public.example/page", new Uint8Array([1, 2, 3]), options) : await ${read}("http://public.example/page", options);
+      answer = { ok: true, length: (got.body ?? got.bytes)?.length ?? null, status: got.status };
+    } catch (error) {
+      answer = { ok: false, code: error.failure?.code ?? error.name, retryable: error.failure?.retryable ?? null };
+    }
+    server.close();
+    process.stdout.write(JSON.stringify(answer));
+  `;
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, ["--input-type=module", "-e", code]);
+    child.stdin.end(body);
+    let out = "";
+    let err = "";
+    child.stdout.on("data", (chunk) => { out += chunk; });
+    child.stderr.on("data", (chunk) => { err += chunk; });
+    // A child that never ends is killed at the deadline and reported as such, with what it wrote.
+    const deadline = setTimeout(() => { err += "\n[killed at the 60 s deadline]"; child.kill("SIGKILL"); }, 60_000);
+    child.on("close", (exit) => { clearTimeout(deadline); resolve({ exit, err, answer: out ? JSON.parse(out) : null }); });
+  });
+}
+/** A page of incompressible text, and its gzip bytes: read in more than one chunk. */
+const BULK_PAGE = `<html><body>${randomBytes(768 * 1024).toString("base64")}</body></html>`;
+const BULK_GZ = gzipSync(BULK_PAGE);
+
+test("the fetch path keeps its process running and answers the read: publicFetch, publicDownload, publicHead and publicUpload, the connection closed or reset", async () => {
+  for (const [read, headers, body, whole] of [
+    ["publicFetch", { "content-encoding": "gzip", connection: "close" }, BULK_GZ, BULK_PAGE.length],
+    ["publicFetch", { connection: "close" }, Buffer.from(BULK_PAGE), BULK_PAGE.length],
+    ["publicDownload", { "content-encoding": "gzip", connection: "close" }, BULK_GZ, BULK_PAGE.length],
+    ["publicDownload", { connection: "close" }, Buffer.from(BULK_PAGE), BULK_PAGE.length],
+    ["publicHead", { "content-encoding": "gzip", connection: "close" }, BULK_GZ, BULK_PAGE.length],
+    ["publicHead", { connection: "close" }, Buffer.from(BULK_PAGE), BULK_PAGE.length],
+    ["publicUpload", { "content-encoding": "gzip", connection: "close" }, BULK_GZ, null],
+    ["publicUpload", { connection: "close" }, Buffer.from(BULK_PAGE), null],
+  ]) {
+    // Closed after the last byte: the whole page, the process alive.
+    const closed = await readInChild(read, headers, body, "end");
+    assert.equal(closed.exit, 0, `${read} ${JSON.stringify(headers)} closed: ${closed.err.slice(0, 300)}`);
+    assert.deepEqual(closed.answer, { ok: true, length: whole, status: 200 }, `${read} ${JSON.stringify(headers)} closed`);
+    // Reset after the last byte: a reset may drop what was still on its way. The process lives, and the read is the page
+    // or, for an encoded page publicFetch reads, a read to make again; never anything else.
+    const reset = await readInChild(read, headers, body, "reset");
+    assert.equal(reset.exit, 0, `${read} ${JSON.stringify(headers)} reset: ${reset.err.slice(0, 300)}`);
+    assert.equal(reset.answer.ok ? reset.answer.length === null || reset.answer.length <= whole : reset.answer.code === "command_failed" && reset.answer.retryable === true, true, `${read} ${JSON.stringify(headers)} reset: ${JSON.stringify(reset.answer)}`);
+  }
+});
+
+test("a reply no reader takes is held back on the wire: what waits unread stays bounded", async (t) => {
+  // A server with far more to send than the cap, and a fetch whose body is left unread for a while: undici holds the reply back while
+  // its body waits, then the reader takes what came and refuses it over its cap.
+  const maxBytes = 64 * 1024;
+  const block = Buffer.alloc(64 * 1024, 0x61);
+  let written;
+  const done = new Promise((resolve) => { written = resolve; });
+  const server = net.createServer((socket) => {
+    socket.on("error", () => undefined);
+    socket.on("close", () => written(socket.bytesWritten));
+    socket.once("data", () => {
+      socket.write("HTTP/1.1 200 OK\r\ncontent-type: text/html\r\nconnection: close\r\n\r\n");
+      let left = 1024;
+      const pump = () => { while (left > 0 && !socket.destroyed) { left -= 1; if (!socket.write(block)) { socket.once("drain", pump); return; } } if (left === 0) socket.end(); };
+      pump();
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const fetchImpl = async (url, init) => {
+    const res = await undiciFetch(`http://127.0.0.1:${server.address().port}/page`, init);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    return res;
+  };
+  await assert.rejects(publicFetch(PUBLIC_PAGE, { lookup: async () => [PUBLIC], fetchImpl, maxBytes }), refused(/^refused: the page is over 65536 bytes$/));
+  const sent = await done;
+  // What the body's own buffer and the loopback's socket buffers held; never all the server had to send.
+  assert.equal(sent < 16 * 1024 * 1024, true, `sent ${sent}`);
+});
+
+test("a page over its cap from a fast host reads as its first bytes, cut, or a file over it is refused: each framing, encoded or not", async (t) => {
+  // The host sends the whole reply at once, faster than the reader takes it; the read is held to the default cap.
+  const page = `<html><body>${randomBytes(3 * PUBLIC_MAX_BYTES).toString("base64")}</body></html>`;
+  const gz = gzipSync(page);
+  const chunked = (bytes) => Buffer.concat([Buffer.from(`${bytes.length.toString(16)}\r\n`), bytes, Buffer.from("\r\n0\r\n\r\n")]);
+  for (const [name, headers, body] of [
+    ["gzip, its length stated", { "content-encoding": "gzip", "content-length": gz.length, connection: "close" }, gz],
+    ["gzip, chunked", { "content-encoding": "gzip", "transfer-encoding": "chunked", connection: "close" }, chunked(gz)],
+    ["gzip, ended by its connection", { "content-encoding": "gzip", ...CLOSE_DELIMITED }, gz],
+    ["plain, its length stated", { "content-length": Buffer.byteLength(page), connection: "close" }, Buffer.from(page)],
+    ["plain, ended by its connection", CLOSE_DELIMITED, Buffer.from(page)],
+  ]) {
+    const answer = await publicFetch(PUBLIC_PAGE, { ...(await rawServed(t, headers, body, (socket) => socket.end())), cut: true });
+    assert.equal(answer.cut, true, name);
+    assert.equal(answer.body.length, PUBLIC_MAX_BYTES, name);
+    assert.equal(answer.body === page.slice(0, PUBLIC_MAX_BYTES), true, `${name}: the page's first bytes`);
+    // publicHead: the file's first bytes, cut. publicDownload: the file refused over its cap.
+    const head = await publicHead(PUBLIC_PAGE, await rawServed(t, headers, body, (socket) => socket.end()));
+    assert.equal(head.cut, true, `publicHead, ${name}`);
+    assert.equal(Buffer.from(head.bytes).equals(Buffer.from(page).subarray(0, PUBLIC_MAX_BYTES)), true, `publicHead, ${name}: the file's first bytes`);
+    await assert.rejects(publicDownload(PUBLIC_PAGE, await rawServed(t, headers, body, (socket) => socket.end())), refused(/^refused: the file is over 5 MiB$/), `publicDownload, ${name}`);
+  }
+});
+

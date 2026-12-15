@@ -421,8 +421,8 @@ export class RunStorage implements Journal {
     const staged = this.#staged;
     // The takes this commit writes: those whose effect a stored batch of it holds.
     const taking: number[] = [];
-    // Whether a stored batch of this commit writes the staged patch's effect: only then does the patch land.
-    let patching = false;
+    // The stored batch that writes the staged patch's effect: only then does the patch land.
+    let patching: readonly StorageWrite[] | undefined;
     // A commit of journal rows alone is lazy (TransactionOptions.lazy): the run's own at once, on the disk at the next
     // flush, which comes before every call that must not run twice and every model request (side-effects.ts, Store.flush),
     // as SQLite's every commit is. One that may land a staged run patch or take a command (what other processes act on:
@@ -499,7 +499,7 @@ export class RunStorage implements Journal {
         candidateNextId = Math.max(candidateNextId, this.#candidateNextId(writes));
         // A take whose effect this stored batch newly writes is this commit's, and so is the staged patch.
         for (const [command, { effect }] of this.#takes) if (fresh.has(effect) && !taking.includes(command)) taking.push(command);
-        if (staged?.effect !== undefined && fresh.has(staged.effect)) patching = true;
+        if (staged?.effect !== undefined && fresh.has(staged.effect)) patching = writes;
       }
       landedSeq = next;
       if (seqs.length > 0) {
@@ -523,7 +523,21 @@ export class RunStorage implements Journal {
         }
         // A run patch that made the run final: its other untaken rows are refused in this commit, after its own takes.
         // A person's message that came while it was ending opens a completed run again instead (refuseLeftovers).
-        if (patching) await refuseLeftovers(tx, this.#runId, staged?.run?.state, now, this.#dialect, staged?.run?.keepsEnd === true, staged?.run?.census);
+        if (patching && staged?.run) {
+          const won = await refuseLeftovers(tx, this.#runId, staged.run.state, now, this.#dialect, staged.run.keepsEnd === true, staged.run.census);
+          // Only here is the outcome settled: a cancel can win a normal end. A stopped turn can also be cancelled
+          // in place later. Mark only the fresh AgentRun end that landed this patch, before the transaction commits.
+          if (won === "cancelled" || staged.run.state === "stopped") {
+            const effect = patching.find((write) => writeId(write) === staged.effect);
+            if (effect?.type === "entry" && effect.value.kind === "agentrun.end") {
+              const { data } = effect.value;
+              if (data && typeof data === "object" && !Array.isArray(data)) {
+                const record = { ...effect.value, data: { ...data, cancelPhase: true } };
+                await tx.run(`UPDATE ${T.entries} SET record = ? WHERE run_id = ? AND id = ?`, encodeJson(record), this.#runId, effect.value.id);
+              }
+            }
+          }
+        }
         // A take staged while this commit was on its way, and taken by it: the commit is durable after all.
         if (lazy && (patching || taking.length > 0) && this.#dialect.name === "postgres") await tx.run("SET LOCAL synchronous_commit = on");
       }

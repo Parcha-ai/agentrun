@@ -453,6 +453,7 @@ export function fakeHost({
 				if (m.box.probe === "no-gate") for (const key of ["routes", "routesError", "nameservers", "dns"]) delete report[key];
 				return result({ exitCode: 0, stdout: Buffer.from(`${JSON.stringify(report)}\n`).toString("base64"), stderr: "", timedOut: false, truncated: false });
 			}
+			if (argv[0] === "env") return result({ exitCode: 0, stdout: Buffer.from(`HOME=${m.box.cwd}\n`).toString("base64"), stderr: "", timedOut: false, truncated: false });
 			// A command still running: its answer comes once it ends, which a test never lets it.
 			if (argv[0] === "sleep") return undefined;
 			return result({ exitCode: 0, stdout: Buffer.from(`${argv.join(" ")}\n`).toString("base64"), stderr: "", timedOut: false, truncated: false });
