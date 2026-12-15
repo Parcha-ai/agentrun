@@ -10,7 +10,7 @@ import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { gzipSync } from "node:zlib";
+import zlib, { gzipSync } from "node:zlib";
 import { test } from "node:test";
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
 import { mcpGateway, mcpPinOf } from "../dist/mcp-gateway.js";
@@ -725,6 +725,36 @@ test("a talking head whose voice comes cut, gzip with no content-length, is sent
   near(whole.admits[0].holdUsd, 4 * 0.08, "the whole voice, read through the real media read");
   // Cut halfway: unread, sent unpriced; never held at the part of the voice that came.
   await sentUnpriced(await voiceFrom(gz.subarray(0, gz.length >> 1)), "run_model", head(FABRIC, { resolution: "480p" }), "a cut voice");
+});
+
+test("a talking head whose voice comes zstd with a window over 8 MiB is sent unpriced through the real media read, never refused for it", async (t) => {
+  // The voice's host sends it zstd-encoded, its frame declaring a window of 2^24 bytes: the media read refuses it (the
+  // window is over undici's limit), and that refusal is the voice's alone, never the job's. The voice is unread, so the
+  // job goes on as one whose voice can't be read. A window of exactly 2^23 reads, and the job is held at its voice.
+  const { publicMedia } = await import("../dist/fal-price.js");
+  const { fetch: undiciFetch } = createRequire(fileURLToPath(import.meta.resolve("@parcha/pi-browser")))("undici");
+  const windowed = (log) => new Promise((resolve, reject) => {
+    const out = [];
+    const encoder = zlib.createZstdCompress({ params: { [zlib.constants.ZSTD_c_windowLog]: log } });
+    encoder.on("data", (bytes) => out.push(bytes)).on("end", () => resolve(Buffer.concat(out))).on("error", reject);
+    encoder.end(SAMPLES.mp3Info.bytes);
+  });
+  const voiceFrom = async (body) => {
+    const server = net.createServer((socket) => {
+      socket.on("error", () => undefined);
+      socket.once("data", () => socket.end(Buffer.concat([Buffer.from(`HTTP/1.1 200 OK\r\ncontent-type: audio/mpeg\r\ncontent-encoding: zstd\r\ncontent-length: ${body.length}\r\nconnection: close\r\n\r\n`), body])));
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    t.after(() => server.close());
+    const read = publicMedia(async () => ({ lookup: async () => ["93.184.216.34"], fetchImpl: (url, init) => undiciFetch(`http://127.0.0.1:${server.address().port}${new URL(url).pathname}`, init) }));
+    const box = {};
+    box.run = await setup(t, { capUsd: 50, media: { ...TALKING_MEDIA, "https://v3.fal.media/files/voice.mp3": () => read("https://v3.fal.media/files/voice.mp3", new AbortController().signal, box.run.asked.reads.at(-1)) } });
+    return box.run;
+  };
+  const within = await voiceFrom(await windowed(23));
+  await within.call("run_model", head(FABRIC, { resolution: "480p" }));
+  near(within.admits[0].holdUsd, 4 * 0.08, "a window of 2^23: the voice read, held at its 3.096 s to the next whole second");
+  await sentUnpriced(await voiceFrom(await windowed(24)), "run_model", head(FABRIC, { resolution: "480p" }), "a window over 8 MiB: the voice unread, the job sent unpriced");
 });
 
 test("submit_jobs is held at the sum of its jobs; a mixed batch holds the priced jobs under a cap", async (t) => {

@@ -968,3 +968,51 @@ test("a page over its cap from a fast host reads as its first bytes, cut, or a f
   }
 });
 
+// A zstd frame's window ------------------------------------------------------------------------------------------------
+
+/** LONG_PAGE (20026 bytes) zstd-encoded as a stream, its frame declaring a window of 2^`log` bytes whatever the page's
+ *  size: a stream's frame states no content size, so its window is not shrunk to it. */
+const zstdWindowed = (log) => new Promise((resolve, reject) => {
+  const out = [];
+  const encoder = zlib.createZstdCompress({ params: { [zlib.constants.ZSTD_c_windowLog]: log } });
+  encoder.on("data", (bytes) => out.push(bytes)).on("end", () => resolve(Buffer.concat(out))).on("error", reject);
+  encoder.end(LONG_PAGE);
+});
+/** `encoded` under each framing: its length stated, chunked, and delimited by its connection's close. */
+const zstdFramings = (encoded) => [
+  ["content-length", { "content-encoding": "zstd", "content-length": String(encoded.length), connection: "close" }, encoded],
+  ["chunked", { "content-encoding": "zstd", "transfer-encoding": "chunked", connection: "close" }, Buffer.concat([Buffer.from(`${encoded.length.toString(16)}\r\n`), encoded, Buffer.from("\r\n0\r\n\r\n")])],
+  ["no content-length", { "content-encoding": "zstd", ...CLOSE_DELIMITED }, encoded],
+];
+/** A refusal that is not retryable, and not undici's raw TypeError. */
+const refusedOnce = (pattern) => (error) => refused(pattern)(error) && error.failure.retryable !== true && !(error instanceof TypeError);
+
+test("a zstd body whose frame declares a window over 8 MiB is refused, never retried, from every reader and framing, however small the body", async (t) => {
+  const encoded = await zstdWindowed(24);
+  assert.equal(encoded.length < 20_000, true, `a small body: ${encoded.length} bytes`);
+  for (const [reader, noun, read] of READERS) {
+    for (const [framing, headers, body] of zstdFramings(encoded)) {
+      await assert.rejects(read(PUBLIC_PAGE, await rawServed(t, headers, body, closed)), refusedOnce(new RegExp(`^refused: the ${noun}'s zstd window is over 8 MiB$`)), `${reader}, ${framing}`);
+    }
+  }
+});
+
+test("a zstd body whose frame declares a window of exactly 8 MiB reads whole from every reader and framing, as an ordinary zstd body does", async (t) => {
+  for (const [what, encoded] of [["a window of 2^23", await zstdWindowed(23)], ["zstd's own window", zstdCompressSync(LONG_PAGE)]]) {
+    for (const [reader, , read] of READERS) {
+      for (const [framing, headers, body] of zstdFramings(encoded)) {
+        assert.equal(readOf(await read(PUBLIC_PAGE, await rawServed(t, headers, body, closed))), LONG_PAGE, `${what}, ${reader}, ${framing}`);
+      }
+    }
+  }
+});
+
+test("a zstd window is refused by its decoder's code alone: its words with another code keep their error, its code with other words is refused", async () => {
+  const failing = (cause) => network({ answers: { [PUBLIC_PAGE]: () => new Response(new ReadableStream({ pull(controller) { controller.error(new TypeError("terminated", { cause })); } }), { status: 200, headers: { "content-type": "text/html", "content-encoding": "zstd" } }) } });
+  for (const [reader, noun, read] of READERS) {
+    const words = Object.assign(new Error("Frame requires too much memory for decoding (windowTooLarge)"), { code: "ZSTD_error_corruption_detected" });
+    await assert.rejects(read(PUBLIC_PAGE, failing(words)), (error) => error instanceof TypeError && error.cause === words, `${reader}: the words alone`);
+    const code = Object.assign(new Error("a decoder's own words"), { code: "ZSTD_error_frameParameter_windowTooLarge" });
+    await assert.rejects(read(PUBLIC_PAGE, failing(code)), refusedOnce(new RegExp(`^refused: the ${noun}'s zstd window is over 8 MiB$`)), `${reader}: the code alone`);
+  }
+});
