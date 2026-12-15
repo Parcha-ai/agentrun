@@ -291,15 +291,41 @@ export function publishedDay(published: string | undefined): string | undefined 
   return ms === undefined ? undefined : new Date(ms).toISOString().slice(0, 10);
 }
 
-/** `answer` kept to `after`, the one filter every provider's results pass: a result whose publish day is known and
- *  earlier is dropped, an undated one kept, and the answer says the date it kept to and how many it dropped, where it
+/** The hosts an X status is served from, and its path: /<user>/status/<id>, any tail after the id. */
+const STATUS_HOSTS = new Set(["x.com", "www.x.com", "mobile.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com"]);
+const STATUS_PATH = /^\/[^/]+\/status\/(\d{1,20})(?:\/|$)/;
+/** The ms epoch of X's snowflake ids, and the first status id made as one: an id below it was a counter, not a time. */
+const SNOWFLAKE_EPOCH_MS = 1_288_834_974_657n;
+const FIRST_SNOWFLAKE_ID = 29_700_859_247n;
+
+/** The UTC day an X or Twitter status at `url` was made, from its snowflake id: ms = (id >> 22) + the snowflake epoch.
+ *  Undefined for a URL that is not a status, or an id from before snowflakes. */
+function statusDay(url: string): string | undefined {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return undefined;
+  }
+  if (!STATUS_HOSTS.has(parsed.hostname.toLowerCase())) return undefined;
+  const id = STATUS_PATH.exec(parsed.pathname)?.[1];
+  if (!id || BigInt(id) < FIRST_SNOWFLAKE_ID) return undefined;
+  return new Date(Number((BigInt(id) >> 22n) + SNOWFLAKE_EPOCH_MS)).toISOString().slice(0, 10);
+}
+
+/** The day a result was published, as resultsAfter reads it: its publish date (publishedDay), else, for an X status,
+ *  the day its id was made (statusDay). The id's day is the filter's alone, never written into the result. */
+const resultDay = (hit: Hit): string | undefined => publishedDay(hit.published) ?? statusDay(hit.url);
+
+/** `answer` kept to `after`, the one filter every provider's results pass: a result whose publish day is known
+ *  (resultDay) and earlier is dropped, an undated one kept, and the answer says the date it kept to and how many it dropped, where it
  *  dropped any (`dropped`). The provider's short answer (`text`) was written from every result it found, so it goes when
  *  any is dropped: an answer of earlier results alone then holds nothing, and the call goes on. No after, or an error:
  *  as it is. */
 export function resultsAfter(answer: Search, after: string | undefined): Search {
   if (!after || "error" in answer) return answer;
   const { provider, objective, queries, results, after: _asked, dropped: _counted, text, ...rest } = answer;
-  const kept = results.filter((hit) => (publishedDay(hit.published) ?? after) >= after);
+  const kept = results.filter((hit) => (resultDay(hit) ?? after) >= after);
   const dropped = results.length - kept.length;
   return { provider, objective, queries, after, ...(dropped ? { dropped } : {}), results: kept, ...(text !== undefined && !dropped ? { text } : {}), ...rest };
 }
