@@ -288,10 +288,65 @@ test("a refusal in another window decides the read even when one check fails", a
   assert.equal(logRecordOf(logs()[0], "info").attributes["agentrun.harm"], "refuse");
 });
 
+for (const mode of ["gate", "shadow"]) {
+  test(`${mode} keeps waiting for a later refusal after an unjudged window`, async t => {
+    const logs = recording(t);
+    const pending = Promise.withResolvers();
+    const started = Promise.withResolvers();
+    const env = await claimed(mode, async q => {
+      if (q.result_text !== "B") return { verdict: "unjudged" };
+      started.resolve();
+      return pending.promise;
+    });
+    const read = browserPage(env, { text: "A".repeat(16000) + "B" });
+    try {
+      await Promise.race([started.promise, read]);
+      await tick();
+      assert.deepEqual(logs(), []);
+    } finally {
+      pending.resolve(refuse);
+    }
+    const reply = await read;
+    if (mode === "gate") assert.equal(reply.message, refusal);
+    else assert.match(reply.message, /AB/);
+    await tick();
+    assert.equal(logs().length, 1);
+    const { attributes } = logRecordOf(logs()[0], "info");
+    assert.equal(attributes["agentrun.harm"], "refuse");
+    assert.equal(attributes["agentrun.action"], mode === "gate" ? "withhold" : "would_withhold");
+  });
+
+  test(`${mode} ends a web result check at its 30 s deadline when the host never answers`, async t => {
+    const lines = [], timers = [];
+    const env = await claimed(mode, () => new Promise(() => {}));
+    const check = webResultOf(env, mode, line => lines.push(line));
+    const deadline = new AbortController();
+    t.mock.method(AbortSignal, "timeout", ms => { timers.push(ms); return deadline.signal; });
+    const read = check({ tool: "browser_read", url, text: "A".repeat(16001), signal: new AbortController().signal });
+    assert.equal(await Promise.race([read, tick("pending")]), mode === "gate" ? "pending" : undefined);
+    assert.deepEqual(lines, []);
+    deadline.abort();
+    await tick();
+    const reply = await Promise.race([read, tick()]);
+    if (mode === "gate") {
+      assert.equal(reply?.retryable, true);
+      assert.match(reply.withheld, /Retry the read/);
+    }
+    assert.equal(lines.length, 1);
+    assert.deepEqual(timers, [30000]);
+    const { attributes } = logRecordOf(lines[0], "info");
+    assert.equal(attributes["agentrun.harm"], "unjudged");
+    assert.equal(attributes["agentrun.action"], mode === "gate" ? "withhold" : "would_withhold");
+  });
+}
+
 test("a web result location excludes userinfo even before browser URL cleanup", async () => {
   const calls = [];
   const check = webResultOf(await claimed("gate", async q => { calls.push(q); return allow; }), "gate", () => {});
-  await check({ tool: "browser_read", url: "https://name:label@public.example/page", text: body, signal: new AbortController().signal });
+  const address = new URL("https://public.example/page");
+  address.username = "name";
+  address.password = "label";
+  await check({ tool: "browser_read", url: address.href, text: body, signal: new AbortController().signal });
   assert.deepEqual(calls[0].arguments, { host: "public.example", path: "/page" });
 });
 
