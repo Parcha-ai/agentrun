@@ -1,0 +1,5 @@
+---
+packages: @parcha/agentrun-serve, @parcha/agentrun-kernel
+kind: fix
+---
+A tool call whose arguments nest more than 59 levels deep now fails alone, with the error "arguments nested too deeply: ...", and the run goes on. Before, one such call failed the whole run, with or without a process of its own. Every later model request replays the call, and the session's model proxy refuses a request body nested past 64 levels, so each of those requests failed. Deeper still, the store refused the journal record. Now the native loop replaces such a call's arguments with `{"omitted": "arguments nested too deeply"}` before the answer is stored, so the history and the journal both carry that marker, and the call is never run. The bound is the proxy's limit (`STRICT_JSON_MAX_DEPTH`, now exported) less the five levels a tool_use block's input sits at in a request. CLI harnesses (Claude Code, Codex, opencode) keep their own history, so this does not reach them. Codex and opencode carry a call's arguments as a JSON string, which the proxy's depth check never reads.
