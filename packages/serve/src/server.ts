@@ -108,10 +108,8 @@ import { answerLlms, mcpEndpoint } from "./mcp.js";
 import type { McpTiming } from "./mcp-tool.js";
 import { callComputer } from "./computer-channel.js";
 import { unavailableHere, workspaceHeldProviders } from "./workspace-held-providers.js";
-import { COMPUTER_LABEL, computerEnd, type ComputersDeps, execStarted, heldComputersRoute, heldMaxSeconds, heldRunOf, refusePastCap, runOverIn, sizedOf, sizeEnv, startedProcesses, waitForExit } from "./computers-held.js";
-import { MAX_PUSH_BYTES, pushAnswer } from "./computers-push.js";
-import { execRoute, sizedCall, valueOf } from "./computer-exec.js";
-import { portRoute } from "./computer-ports.js";
+import { COMPUTER_LABEL, computerEnd, type ComputersDeps, heldMaxSeconds, runOverIn, startedProcesses, waitForExit } from "./computers-held.js";
+import { valueOf } from "./computer-exec.js";
 import { inProcess, routeCall } from "./in-process.js";
 import { openapiDocument, servedOpenapi, UNSUPPORTED } from "./openapi.js";
 import { boxAvailability, boxesLine, defaultPlaceOf, NEW_AGENT_TOOLS, newAgentPlace, noBoxReason, noBoxRefusal, type NoExecAsker, type Place, placesOf, resolvePlace, type RunnerShell } from "./place.js";
@@ -302,7 +300,7 @@ import { archilUploads, UPLOAD_RETENTION_ENV, uploadRetentionMs } from "./upload
 import { recordingsOf, recordingsWorkspace } from "./run-recordings.js";
 import { keptRecordingsReader, recordingsOnBoth } from "./recordings-disk.js";
 import { recordingsFolder } from "./workspace/paths.js";
-import { heldRoute, holdIssues, runComputerRead } from "./computer-held-routes.js";
+import { holdIssues, runComputerRead } from "./computer-held-routes.js";
 import { COMPUTER_ROUTES, computerHoldOf, runComputerKind } from "./computer-routes.js";
 import { entriesOf, runOver } from "./computer-commands.js";
 import { heldIn } from "./computer-held.js";
@@ -3875,7 +3873,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     packageNow: () => options.triggerClock?.now() ?? Date.now(),
   });
   const runComputers = runComputerRoutes({
-    store, ctx, needRun, bodyOf, send,
+    store, ctx, needRun, bodyOf, send, refuseHarness, bytesOf, watchProcess,
+    get heldComputers() { return heldComputers; },
+    callFor: (req, requestId) => inProcess(route, req, requestId, "request"),
     get apiOnly() { return options.apiOnly; },
     get publicUrl() { return options.publicUrl; },
     entriesFor: (id) => runEntries(store, id, ctx) as unknown as Promise<readonly JournalEntry[]>,
@@ -4488,12 +4488,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "startRun":
       case "callRunComputer":
       case "releaseRunComputer": {
-        // A call on a run's computer (the computer call channel) and a held computer's start and release
-        // (computer-held-routes.ts), over the store: each a command row the run's runner applies.
-        const run = await needRun(id);
-        // A held run's agent on a harness this server does not offer (harness-allow.ts) is not started.
-        if (found.name === "startRun") await refuseHarness(run.harness ?? DEFAULT_HARNESS);
-        return send(res, 200, await heldRoute(found.name, run.id, await bodyOf(req), store, { context: ctx }), { "cache-control": "no-store" });
+        return await runComputers.heldRun(req, res, id, found.name);
       }
       case "listComputerProviders":
       case "startHeldComputer":
@@ -4507,59 +4502,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "openHeldComputerPort":
       case "listComputerVolumes":
       case "deleteComputerVolume": {
-        // The held computers (computers-held.ts): each the routes above, called in process as this caller.
-        const call = inProcess(route, req, String(res.getHeader("x-request-id") ?? ""), "request");
-        // A protocol call on computer `runId` through POST /runs/{id}/computer/call's own handler, as the owner's: its value.
-        const callsOn = (runId: string) => async (method: string, params: Json): Promise<Json> => valueOf(method, await heldRoute("callRunComputer", runId, { method, params }, store, { context: ctx }));
-        if (found.name === "openHeldComputerPort") {
-          // A port through the computer's provider (computer-ports.ts), over the run's computer call channel. Its answer
-          // carries the provider's token: never stored by a cache. Past the computer's cap, refused as a call is.
-          const run = await heldRunOf(call, id);
-          refusePastCap(run, Date.now());
-          return send(res, 200, await portRoute(store, id, run.run_id, await bodyOf(req)), { "cache-control": "no-store" });
-        }
-        if (found.name === "callHeldComputer") {
-          // Only a computer POST /computers/held started; its call is POST /runs/{id}/computer/call's own handler, an
-          // exec.run or process.start with the size the computer got as its env (computer-exec.ts sizedCall), as /exec's.
-          const run = await heldRunOf(call, id);
-          refusePastCap(run, Date.now());
-          const asked = await bodyOf(req);
-          const answer = await heldRoute("callRunComputer", run.run_id, sizedCall(asked, sizeEnv(sizedOf(run))), store, { context: ctx });
-          // A process.start is kept as started as /exec's is, so the computer's release keeps its end (computers-held.ts
-          // execStarted): killed and refused when that release began first.
-          const started = isObject(asked) && asked.method === "process.start" && isObject(answer) && answer.ok === true && isObject(answer.value) ? answer.value.id : undefined;
-          if (typeof started === "string") await execStarted(heldComputers, run, started, callsOn(run.run_id));
-          return send(res, 200, answer, { "cache-control": "no-store" });
-        }
-        if (found.name === "execHeldComputer") {
-          // A command in the background (computer-exec.ts): its process.start sent through that same handler, as the owner's,
-          // with the size the computer got as its env (computers-held.ts sizeEnv).
-          const run = await heldRunOf(call, id);
-          refusePastCap(run, Date.now());
-          const onComputer = callsOn(run.run_id);
-          const started = await execRoute(onComputer, run.run_id, await bodyOf(req), sizeEnv(sizedOf(run)));
-          // Kept as started, so the computer's release keeps its end for its task and GET; killed and refused when that
-          // release began first (computers-held.ts execStarted).
-          if (typeof started.process_id === "string") {
-            await execStarted(heldComputers, run, started.process_id, onComputer);
-            watchProcess(run.run_id, run.labels ?? {}, started.process_id);
-          }
-          return send(res, 200, started, { "cache-control": "no-store" });
-        }
-        if (found.name === "pushHeldComputer") {
-          // A tar unpacked by the computer's tar.push (computers-push.ts), each protocol call through that same handler.
-          // Past its limits.max_seconds it is refused as a call is, unchanged or not.
-          const run = await heldRunOf(call, id);
-          refusePastCap(run, Date.now());
-          const bytes = await bytesOf(req, MAX_PUSH_BYTES);
-          const client = { call: (method: string, params: Json) => heldRoute("callRunComputer", run.run_id, { method, params }, store, { context: ctx }) };
-          return send(res, 200, await pushAnswer(client, store.settings, run.run_id, bytes, url.searchParams), { "cache-control": "no-store" });
-        }
-        const body = found.name === "startHeldComputer" ? await bodyOf(req) : undefined;
-        const key = req.headers["idempotency-key"];
-        const processId = found.name === "getHeldComputerExec" && second ? decodeURIComponent(second) : undefined;
-        const answer = await heldComputersRoute(found.name, call, heldComputers, { id, query: url.searchParams, ...(processId === undefined ? {} : { processId }), ...(body ? { body } : {}), ...(typeof key === "string" ? { key } : {}) });
-        return send(res, answer.status, answer.body, { "cache-control": "no-store", ...answer.headers });
+        return await runComputers.held(req, res, url, id, second, found.name);
       }
       case "createPairing":
         return await computerHttp.createPairing(res);
