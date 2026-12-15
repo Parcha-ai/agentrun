@@ -2034,6 +2034,32 @@ test("a park after a final sync that landed keeps the computer as before", async
   assert.equal((await readKept(one.store.settings, "run-1")).folder, "sync");
 });
 
+test("a park after a final sync that landed, whose keep's own sync never answers, keeps nothing once the final sync's bound passes: the computer goes as at the run's end, the park never held", async (t) => {
+  const { FINAL_SYNC_MS } = await import("../dist/workspace/synced-folder.js");
+  const one = await syncedServer();
+  const a = await one.claim(3);
+  assert.equal((await a.finalSync.sync()).ok, true, "the final sync landed");
+  // Written after it: the keep's sync has a delta to land, and the disk never answers it.
+  one.account.computer.plant.file("/workspace/after-final.log", "x");
+  one.disk.putObject = () => new Promise(() => {});
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let parked;
+  try {
+    const parking = a.park("approval").then((kept) => (parked = { kept }));
+    // The bound's timer is set once the keep's sync is asked: the clock is moved on past it, a turn of the loop at a time.
+    for (let turn = 0; turn < 200 && parked === undefined; turn++) {
+      await new Promise((resolve) => setImmediate(resolve));
+      t.mock.timers.tick(FINAL_SYNC_MS);
+    }
+    void parking;
+  } finally {
+    t.mock.timers.reset();
+  }
+  assert.deepEqual(parked, { kept: false }, "the park answered at the bound, keeping nothing");
+  assert.equal(await readKept(one.store.settings, "run-1"), undefined, "no row");
+  assert.deepEqual(deletes(one.account), ["c1"], "the computer went");
+});
+
 test("a claim whose computer holds no synced folder has no final sync", async () => {
   const plain = await server();
   assert.equal((await plain.claim(3)).finalSync, undefined, "a desktop with no synced folder");

@@ -89,7 +89,7 @@ import { ClaimRelease, type Reservation } from "./claim-release.js";
 import { loadToolSettings } from "../tool-plane.js";
 import { computerDeniedWords, computerStillOffWords } from "../refusal-words.js";
 import type { LazySandbox, RunComputer, RunHold } from "./run-tools.js";
-import { claimHolds, fencedStore, type FolderStore, type HeldFolder, holdSynced, type StoredFolder, storedFolder } from "./synced-folder.js";
+import { claimHolds, FINAL_SYNC_MS, fencedStore, type FolderStore, type HeldFolder, holdSynced, type StoredFolder, storedFolder, syncedWithin } from "./synced-folder.js";
 import { asOwnWords, downAnswered, isOwnWords, isProviderError, ownWords, providerError, type ProviderAt, providerErrorClass, providerErrorWords, providerFailed, type ProviderTell, reworded } from "./provider-error-words.js";
 import { stepFrom, stepLine, stepMarks, stepNow } from "../step-marks.js";
 import { redactSecrets } from "../redact/secrets.js";
@@ -2396,7 +2396,9 @@ export async function computerForClaim(
       // (its hook gave up at its deadline): the folder it would keep did not land, and a sync now would queue behind the
       // hung one (syncOf), so the park keeps nothing and lets the computer go, never waiting on it.
       if (finalTaken && finalTaken.answered !== "ok") return undefined;
-      if (started.sync && !(await started.sync()).ok) return undefined;
+      // The keep's own sync (what was written since the final sync landed) has the final sync's bound (FINAL_SYNC_MS): one
+      // that has not landed by then keeps nothing, and the computer goes as at the run's end, never holding the park.
+      if (started.sync && !(await syncedWithin(started.sync, FINAL_SYNC_MS))) return undefined;
       try {
         const at = await storeClock();
         const stamped = now();

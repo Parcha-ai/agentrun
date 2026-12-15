@@ -446,5 +446,23 @@ export function finalGuarded(sync: (asked?: SyncAsked) => Promise<Result<void>>)
   };
 }
 
+/** How long the final sync has before the run's end or park goes on without it (runner/final-sync.ts): well inside the
+ *  release's bound (loop-contract.ts releaseBoundMs, 35 s by default), so the hooks after it (the computer's time booked,
+ *  an MCP job's hold, a browser's release) keep their room. A sync still running then is left; the release lets the
+ *  computer go. A park's keep bounds its own sync by it too (computer-for-claim.ts keepRow). */
+export const FINAL_SYNC_MS = 15_000;
+
+/** Whether `sync` landed within `ms`: false when it failed or had not answered by then. A sync still running then is
+ *  left; its caller goes on without it (a park's keep keeps nothing, and the release lets the computer go). */
+export async function syncedWithin(sync: () => Promise<Result<void>>, ms: number): Promise<boolean> {
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<false>((resolve) => (timer = setTimeout(() => resolve(false), ms)));
+  try {
+    return await Promise.race([sync().then((synced) => synced.ok, () => false), late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** A failed final sync at release, in archilRelease's words. */
 export const finalSyncWords = (why: string): string => `the run's folder was not let go cleanly: the final sync failed (${why}), so writes since the last sync may be lost`;
