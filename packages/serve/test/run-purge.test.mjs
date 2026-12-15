@@ -745,6 +745,29 @@ test("an old launch can purge its run folder in the recorded region after the di
   assert.notEqual((await next.store.runs.get(run)).purgedAt, null);
 });
 
+test("without regional accounts deleting a pane uses its launch disk even if a workspace pin remains", async t => {
+  const region = "aws-us-east-1", own = "dsk-a9e0d15c00000001";
+  withEnv(t, { AGENTRUN_ARCHIL_REGION: region, ARCHIL_API_KEY: "fake-test-key" },
+    ["AGENTRUN_ARCHIL_PLACEMENT", ...Object.getOwnPropertyNames(process.env).filter(name => name.startsWith("ARCHIL_API_KEY_"))]);
+  const control = archilControlFetch({ region, strict: true, disks: [{ id: own }] });
+  const disk = new FakeArchilDisk();
+  const opened = [];
+  const { api, store } = await serve(t, { runner: false, archilControl: { fetch: control.fetch,
+    makeDisk: options => { opened.push([options.disk, options.region]); return disk; } } });
+  assert.equal((await api("POST", "/agents", agent("notes"))).status, 201);
+  await storeAgentDisk(store, "notes", { diskId: own });
+  const run = "pane-1";
+  await storedRun(store, "notes", run, { state: "ended" }, { input: {}, title: "Test", place: { mode: "runner" },
+    pane: "codex", archil_disk: { kind: "agent", disk_id: own } });
+  await store.settings.put(runDiskKey(run), { kind: "workspace", diskId: "dsk-0000000000000fab", region: "aws-us-west-2" });
+  const work = `agents/${agentDirOf("notes")}/runs/${run}/work/result.txt`;
+  await disk.putObject(work, Buffer.from("private"));
+  const gone = await api("DELETE", `/runs/${run}`);
+  assert.equal(gone.status, 204, JSON.stringify(gone.body));
+  assert.deepEqual(opened, [[own, region]]);
+  assert.equal(disk.files.has(work), false);
+});
+
 test("a run on its agent's own Archil disk: its folder there is deleted, the disk, the agent's folder and its sibling's folder kept; while Archil refuses, 503 with the run not purged, and the next DELETE finishes", { timeout: 120_000 }, async (t) => {
   const own = "dsk-a9e0d15c00000001";
   const control = archilControlFetch({ region: "aws-us-east-1", strict: true, disks: [{ id: own, name: "its-agents-disk" }] });

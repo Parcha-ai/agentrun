@@ -3203,7 +3203,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // DELETE. A run on its agent's own disk: with its agent's delete that disk went whole (removeDisk), its folder with
       // it; deleted alone, its folder there is deleted, the disk kept, read from its disk setting, which goes after.
       const launch = await store.runs.launch(runId).then((row) => readLaunchBody(row.body), (error: unknown) => (error instanceof StoreLaunchMissing ? undefined : Promise.reject(error)));
-      const disk = await runDiskKept(store, runId, launch);
+      // Only a regional pane can supersede its launch's disk at claim time.
+      const disk = launch?.pane && archilRegionsEnabled(process.env)
+        ? await runDiskKept(store, runId, launch)
+        : launch?.archilDisk ?? (alone ? await runDiskKept(store, runId) : undefined);
       if (disk && (alone || disk.kind !== "agent")) {
         await notYetWith(() => archil.removeRunFolder(agentId, runId, disk, disk.kind), ["unavailable", "upstream_failed"], again);
       }

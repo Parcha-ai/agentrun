@@ -126,6 +126,21 @@ test("with placement run files and recordings use the stored account of the firs
   assert.deepEqual(made.map(one => [one.disk, one.region, one.key()]), [[diskId, region, key], [diskId, region, key]]);
 });
 
+test("a pane's file reads follow a later workspace pin only with regional accounts enabled", async t => {
+  const { store, made, options } = await mode2(t);
+  const diskId = "dsk-0000000000000fab", region = "aws-us-west-2", key = "fake-workspace-account";
+  const body = { input: {}, title: "Test", place: { mode: "runner" }, pane: "codex", archil_disk: { kind: "agent", disk_id: DISK } };
+  const pane = { ...store, runs: { ...store.runs, launch: async () => ({ body }) } };
+  await store.settings.put("archil.run.run-1", { diskId, region, kind: "workspace" });
+  await reads(await serverRunWorkspace(pane, "run-1", { ...options, env: {} }));
+  assert.equal(made.at(-1).disk, DISK);
+  // Placement was removed after admission. Its account key still opens the disk the pane mounted.
+  const env = { ARCHIL_API_KEY_AWS_US_WEST_2: key };
+  await reads(await serverRunWorkspace(pane, "run-1", { ...options, env }));
+  await serverRecordingsWorkspace(pane, "run-1", { ...options, env });
+  assert.deepEqual(made.slice(1).map(one => [one.disk, one.region, one.key()]), [[diskId, region, key], [diskId, region, key]]);
+});
+
 test("the server reads run files and recordings with the agent disk's saved region after placement changes", async (t) => {
   const { store, made, options } = await mode2(t);
   await storeAgentDisk(store, "agent-1", { diskId: DISK, region: "gcp-us-central1" }, true);
