@@ -22,7 +22,7 @@ import { widestForm } from "./held-form.js";
 import { runCutValues, runErrorWordsOf, underCut } from "./run-cut.js";
 import { answersOf, asksOf, type SignInReader, shownOf, stopAsked, withApprovalRows, withAsks, withBudgetRows, withOverCap } from "./run-view.js";
 import { launchOf } from "./handed-values.js";
-import { capNowOf } from "./runner/journal-kinds.js";
+import { capNowOf, type EndData, KINDS } from "./runner/journal-kinds.js";
 import { journalRecords } from "./runner/journal-reader.js";
 import { decisionsOverStore } from "./store-reads/decisions.js";
 import { runKindAndState } from "./store-reads/runs.js";
@@ -100,8 +100,10 @@ export async function servedTimelineRows(deps: ServedTimelineDeps, store: Store,
       const decisionShown = { redact, hold: widestForm(values) };
       const own = receipts === null || receipts.length ? withDecisions(rows, receipts, decisionShown, { ended, costWords }) : rows;
       // Cancelling at a question can end the run without another journal entry. Give followers a new row at the
-      // committed end. A person's stop of a turn still reads running, so it leaves no cancellation row.
-      if (view?.state === "stopped" && run && run.endedAt !== null) {
+      // committed end. A stop can later become a cancellation in place (cancelStopped). Only new ends record
+      // the phase, so reading an older journal after upgrade leaves its timeline unchanged.
+      const stopped = run?.outcome === "cancelled" ? records.entries.findLast((entry) => entry.kind === KINDS.end)?.data as EndData | undefined : undefined;
+      if (stopped?.cancelPhase && run && run.endedAt !== null) {
         const timestamp = new Date(run.endedAt).toISOString();
         own.push({
           id: "run:cancelled", timestamp, created_at: timestamp, kind: "phase", origin: "server", summary: "Run cancelled",
