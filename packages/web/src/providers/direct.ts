@@ -41,6 +41,10 @@ async function readTyped(url: unknown, guard: Guard | undefined, options: GuardO
     const page = read ?? { title: "", text: answer.body, links: linksOf(answer.body) };
     // The guard's cap, which the direct fetch never lowers: pi-browser's PUBLIC_MAX_BYTES, PAGE_MAX_BYTES here.
     const cut = answer.cut ? { cut_bytes: PAGE_MAX_BYTES } : {};
+    // A body whose host reset the connection before closing it, with nothing else to say where it ends: what came is
+    // kept, and the page says it may end early. Its length is not known to be the page's.
+    const reset = answer.reset ? { cut_reset: true as const } : {};
+    const whole = !answer.cut && !answer.reset;
     return {
       ok: true,
       url: clip(withoutCredentials(answer.url), URL_MAX),
@@ -48,9 +52,10 @@ async function readTyped(url: unknown, guard: Guard | undefined, options: GuardO
       title: clip(page.title, TITLE_CAP),
       // A body cut at the cap: its text is the page's start, its length not the page's, and readPage's html_chars, the
       // length of what it was handed, not the page's either.
-      ...textOf(page.text, !read?.truncated && !answer.cut),
-      ...(read?.truncated && !answer.cut ? { html_chars: read.html_chars! } : {}),
+      ...textOf(page.text, !read?.truncated && whole),
+      ...(read?.truncated && whole ? { html_chars: read.html_chars! } : {}),
       ...cut,
+      ...reset,
       ...(read?.converted === "text" ? { converted: "text" as const } : {}),
       ...linksWithin(page.links),
       // The reader resolved only the page's first links (pi-browser's readPage caps): links_omitted counts within those.

@@ -1,0 +1,77 @@
+// A page whose host reset the connection before closing it, with no length, chunking or coding to say where it ends:
+// the guarded direct fetch keeps what came, and web_fetch says on every part that the page may end early (cut_reset)
+// and on the last part's line why, never a size it doesn't know. The same page closed by its host reads whole. A real
+// loopback socket, reached as a checked public host.
+import assert from "node:assert/strict";
+import net from "node:net";
+import test from "node:test";
+import { fetch as undiciFetch } from "undici";
+import { createWeb, webFetchText } from "../dist/index.js";
+import { guard } from "./support.mjs";
+
+const lookup = async () => ["93.184.216.34"];
+const web = () => createWeb({ order: { search: [], fetch: ["direct"] }, guard });
+const lastLine = (text) => text.split("\n").at(-1);
+const RESET = "The host reset the connection before the page was closed, so the page may end early.";
+
+/** `n` characters of numbered lines. */
+function lines(n) {
+  let out = "";
+  for (let i = 0; out.length < n; i += 1) out += `line ${String(i).padStart(8, "0")} of a public text page.\n`;
+  return out.slice(0, n);
+}
+
+/** A raw server answering `text` as text/plain with no length, chunking or coding, then ending its connection by `end`. */
+async function served(t, text, end) {
+  const sockets = new Set();
+  const server = net.createServer((socket) => {
+    sockets.add(socket);
+    socket.on("error", () => undefined);
+    socket.once("data", () => {
+      socket.write("HTTP/1.1 200 OK\r\ncontent-type: text/plain; charset=utf-8\r\n\r\n");
+      socket.write(text, () => setImmediate(() => end(socket)));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => {
+    for (const socket of sockets) socket.destroy();
+    server.close();
+  });
+  const port = server.address().port;
+  return (url, init) => undiciFetch(`http://127.0.0.1:${port}${new URL(url).pathname}`, init);
+}
+
+test("a page whose connection was reset before its host closed it says, on every part, that it may end early, and its last part's line says why", async (t) => {
+  const text = lines(120_000);
+  const fetchImpl = await served(t, text, (socket) => socket.resetAndDestroy());
+  const w = web();
+  const parts = [];
+  for (let offset = 0; parts.length < 10; ) {
+    const { answer } = await w.fetch("http://public.example/reset", { lookup, fetchImpl, part: { maxChars: 50_000, ...(offset ? { offset } : {}) } });
+    parts.push(answer);
+    if (answer.next_offset === undefined) break;
+    offset = answer.next_offset;
+  }
+  assert.ok(parts.length > 1, `in parts: ${parts.length}`);
+  for (const part of parts) {
+    assert.equal(part.ok, true, webFetchText(part).slice(0, 300));
+    assert.equal(part.cut_reset, true, "every part says it");
+    assert.equal(part.cut_bytes, undefined, "never a size cut");
+    assert.equal(part.original_chars, undefined, "the page's length is not known");
+  }
+  assert.equal(parts.map((part) => part.text).join(""), text, "what came is kept");
+  const last = parts.at(-1);
+  assert.equal(lastLine(webFetchText(last)), RESET);
+  assert.match(lastLine(webFetchText(last, "web_fetch", "web_save")), /^The host reset the connection before the page was closed, so the page may end early\. To keep the whole page, save it as a file with web_save/);
+});
+
+test("the same page closed by its host reads whole, and nothing says it may end early", async (t) => {
+  const text = lines(20_000);
+  const fetchImpl = await served(t, text, (socket) => socket.end());
+  const { answer } = await web().fetch("http://public.example/closed", { lookup, fetchImpl, part: { maxChars: 50_000 } });
+  assert.equal(answer.ok, true, webFetchText(answer).slice(0, 300));
+  assert.equal(answer.cut_reset, undefined);
+  assert.equal(answer.text, text);
+  assert.equal(answer.truncated, undefined, "one part, the whole page");
+  assert.doesNotMatch(webFetchText(answer), /reset|may end early/, "no line says it may end early");
+});

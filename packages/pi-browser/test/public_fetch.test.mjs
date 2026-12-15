@@ -657,9 +657,10 @@ test("an encoded page not delimited by its connection's close, or naming more th
   // lenient read, the page cut short, as before.
   const stated = await publicFetch(PUBLIC_PAGE, await rawServed(t, { "content-encoding": "gzip", "content-length": String(half.length), ...CLOSE_DELIMITED }, half, closed));
   assert.equal(stated.body.length < LONG_PAGE.length, true, "content-length");
-  // Chunked, cut mid-chunk: undici's own error, as before.
+  // Chunked, cut mid-chunk: its chunks' end never came, so it fails as a read to make again (readFailure's chunked rule),
+  // whatever its coding.
   const chunked = Buffer.concat([Buffer.from(`${gz.length.toString(16)}\r\n`), half]);
-  await assert.rejects(publicFetch(PUBLIC_PAGE, await rawServed(t, { "content-encoding": "gzip", "transfer-encoding": "chunked", ...CLOSE_DELIMITED }, chunked, closed)), (error) => !(error instanceof BrowserFailureError) && error instanceof TypeError && error.message === "terminated", "chunked");
+  await assert.rejects(publicFetch(PUBLIC_PAGE, await rawServed(t, { "content-encoding": "gzip", "transfer-encoding": "chunked", ...CLOSE_DELIMITED }, chunked, closed)), unread(/^the page ended before its last chunk$/), "chunked");
   // Chunked, its chunks whole and their last one sent, the gzip in them cut: the chunks are its end, not the connection's
   // close. undici's lenient read, the page cut short, as before.
   const whole = Buffer.from(`${half.length.toString(16)}\r\n${half.toString("latin1")}\r\n0\r\n\r\n`, "latin1");
