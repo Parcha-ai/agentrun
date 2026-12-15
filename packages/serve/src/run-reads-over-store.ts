@@ -202,13 +202,17 @@ async function cutRunFile(store: RunReadsStore, runId: string, workspace: Worksp
   const late = new Promise<never>((_, reject) => {
     deadline = setTimeout(() => reject(unmade(lateRead)), timeMs);
   });
-  const made = underCut(() => deps.cutValues(store, runId), async (cut): Promise<{ withheld: string } | { text: string }> => {
+  // Once the reader leaves, let underCut settle on a closed result without another store read.
+  const readCut = async (): Promise<RunCut> => res.destroyed ? "unreadable" : deps.cutValues(store, runId);
+  const made = underCut(readCut, async (cut): Promise<{ withheld: string } | { text: string } | undefined> => {
+    if (res.destroyed) return;
     if (cut === "unreadable") return { withheld: WITHHELD_SIGN_IN };
     if (cut.censusDigest === undefined) return { text: await cutText(cut.values) };
     // The run's end erased what its caller handed it: where those sat in this file is its census's to say. Read here, the
     // one read that cuts by it; the cut names it by digest, so a census written since withholds this answer and the cut
     // read again after it (underCut) builds it anew.
     const census = await store.runs.launch(runId).then((row) => row.census, () => null);
+    if (res.destroyed) return;
     if (census === null || censusDigest(census) !== cut.censusDigest) return { withheld: WITHHELD_UNCOUNTED };
     const held = censusCut(census, rel, bytes, text, deps.sealKey);
     if (held === "unreadable") return { withheld: WITHHELD_UNCOUNTED };
@@ -216,7 +220,7 @@ async function cutRunFile(store: RunReadsStore, runId: string, workspace: Worksp
   });
   // Whichever settles first. A read refused at its deadline leaves underCut to finish on its own, its answer dropped.
   const shown = await Promise.race([made, late]).finally(() => clearTimeout(deadline));
-  if (res.destroyed) return;
+  if (res.destroyed || shown === undefined) return;
   if ("withheld" in shown) throw new ApiError("forbidden", shown.withheld);
   const body = Buffer.from(shown.text);
   res.writeHead(200, {

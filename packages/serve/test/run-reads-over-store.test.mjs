@@ -116,6 +116,32 @@ test("readRunFile stops before opening storage when the client leaves during vis
   }));
 });
 
+test("readRunFile starts no further cut, census or worker reads after disconnect", async () => {
+  const workspace = {
+    list: async () => [{ name: "a.txt", kind: "file", size: 1 }],
+    read: async () => Buffer.from("a"),
+  };
+  for (const stage of ["values", "before census", "census", "worker"]) {
+    const res = { destroyed: false };
+    const calls = [];
+    const store = { runs: { launch: async () => {
+      calls.push("census");
+      res.destroyed = true;
+      return { census: null };
+    } } };
+    await readRunFile(store, "r", "a.txt", {}, res, new URL("http://x/?cut=run"), deps({
+      runWorkspace: async () => workspace,
+      cutValues: async () => {
+        calls.push("values");
+        if (stage === "values" || stage === "before census") res.destroyed = true;
+        return stage.includes("census") ? { values: [], censusDigest: "a".repeat(64) } : { values: [] };
+      },
+      cut: async () => { calls.push("worker"); res.destroyed = true; return "a"; },
+    }));
+    assert.deepEqual(calls, stage === "worker" || stage === "census" ? ["values", stage] : ["values"], stage);
+  }
+});
+
 test("readRunFile drops drain listeners and never requests the next range after close", async () => {
   let reads = 0;
   const workspace = {
