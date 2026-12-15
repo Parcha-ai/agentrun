@@ -814,6 +814,64 @@ test("a failed result read after a failed save keeps the save's count", async ()
   assert.deepEqual(jobs.map((entry) => [entry.job.failures ?? 0, entry.job.saveFailures ?? 0]).slice(-5), [[0, 1], [1, 1], [1, 2], [1, 3], [1, 4]]);
 });
 
+// A read that failed on its way (pi-browser public-fetch.ts unreadError) is no refusal: the same file may read whole on a
+// later collection, so the job is collected again, as after any failed download, and the run ends output_unsaved (the
+// platform's, media-loop.ts) on the fourth. A refusal (a private address) still ends the run on the first.
+const short = PNG.subarray(0, 100);
+const unreadReads = [
+  ["a body that ends short of its stated length", () => ({ ...web(), fetchImpl: async () => new Response(short, { status: 200, headers: { "content-type": "image/png", "content-length": String(PNG.length) } }) }),
+    `error: the file ended at ${short.length} of the ${PNG.length} bytes its host stated`],
+  ["a name that resolves to no address", () => ({ ...web(), lookup: async () => [] }), "error: cdn.example resolved to no address"],
+];
+for (const [what, guardOf, reason] of unreadReads) {
+  test(`an output whose download meets ${what} is collected again three times, then ends the run output_unsaved`, async () => {
+    const lines = [];
+    const served = guardOf();
+    let reads = 0;
+    const guard = { ...served, lookup: async (host) => (reads++, served.lookup(host)) };
+    const f = fixture("javascript", { guard, log: (line) => lines.push(line) });
+    let end = await f.claim(once);
+    assert.equal(end.state, "parked", "parked on its submit");
+    for (let n = 1; n <= 3; n++) {
+      end = await f.claim(once, end.wakeAt);
+      assert.equal(end.state, "parked", `collection ${n} parks`);
+    }
+    const error = await f.claim(once, end.wakeAt).then(() => assert.fail("ended"), (thrown) => thrown);
+    assert.deepEqual(error.reason, { kind: "output_unsaved" });
+    assert.deepEqual(error.detail, [reason]);
+    assert.equal(reads, 4, "four collections, four downloads");
+    assert.deepEqual(f.history.filter((entry) => entry.type === "job" && entry.job.unsaved).map((entry) => entry.job.saveFailures), [1, 2, 3, 4]);
+    assert.deepEqual(lines.map((line) => line.match(/collected again later \((\d) of 3\)/)?.[1]), ["1", "2", "3"]);
+    assert.equal(f.submits.length, 1, "collected, never sent again");
+  });
+
+  test(`an output whose download meets ${what} once lands on the next collection`, async () => {
+    const failing = guardOf();
+    const served = web();
+    // Each collection looks its host up once: the first meets the failure, every later one the file whole.
+    let lookups = 0;
+    const guard = { lookup: (host) => (++lookups === 1 ? failing : served).lookup(host), fetchImpl: (url, init) => (lookups === 1 ? failing : served).fetchImpl(url, init) };
+    const f = fixture("javascript", { guard });
+    let end = await f.claim(once);
+    end = await f.claim(once, end.wakeAt);
+    assert.equal(end.state, "parked", "parked again: its download failed");
+    assert.deepEqual(f.history.filter((entry) => entry.type === "job" && entry.job.unsaved).map((entry) => [entry.job.saveFailures, entry.job.unsaved]), [[1, [reason]]]);
+    assert.deepEqual(await f.claim(once, end.wakeAt), { state: "ended", output: { run_id: "example", path: "media/once.png", mime, bytes: PNG.length } });
+    assert.deepEqual(new Uint8Array(await f.work.read("media/once.png")), PNG);
+  });
+}
+
+test("an output on a host that resolves to a private address is refused on the first collection, never collected again", async () => {
+  let reads = 0;
+  const PRIVATE = "10.0.0.5"; // key-gate: denylist the private address a name resolves to, which the guard must refuse
+  const guard = { ...web(), lookup: async () => (reads++, [PRIVATE]) };
+  const f = fixture("javascript", { guard });
+  const end = await f.claim(once);
+  const error = await f.claim(once, end.wakeAt).then(() => assert.fail("ended"), (thrown) => thrown);
+  assert.deepEqual([error.reason, error.detail], [{ kind: "output_unsaved" }, ["refused: cdn.example is not a public host"]]);
+  assert.equal(reads, 1);
+});
+
 test("a PNG fal calls image/jpeg lands under its bytes' type across separate claims, and the program saves it", async () => {
   const f = fixture("javascript", { result: () => Response.json({ images: [{ url: "https://cdn.example/files/cat.png", content_type: "image/jpeg" }] }) });
   // Each claim starts from the journal alone, as a new runner's would.

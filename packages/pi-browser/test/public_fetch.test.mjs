@@ -116,6 +116,8 @@ const withUserinfo = (url, username, password) => Object.assign(new URL(url), { 
 /** URLs holding a user name, a password or both, on the same host and on another. */
 const WITH_USERINFO = [withUserinfo("http://public.example/next", "alice", "s3cr3t-pw"), "https://alice@public.example/next", ["http", "://:s3cr3t-pw@public.example/next"].join(""), "//alice:s3cr3t-pw@other.example/next"];
 /** `pattern`'s refusal, which names neither the user name nor the password, in its message or its failure. */
+/** A read that failed on its way, to be made again (public-fetch.ts unreadError): no refusal. */
+const unread = (pattern) => (error) => error instanceof BrowserFailureError && error.failure.code === "command_failed" && error.failure.retryable === true && pattern.test(error.message);
 const refusedClean = (pattern) => (error) => refused(pattern)(error) && !/alice|s3cr3t/.test(`${error.message} ${JSON.stringify(error.failure)}`);
 
 test("a redirect to a URL holding a user name or password is refused by the guard itself, before that hop is resolved or dialled, and never names them", async () => {
@@ -298,10 +300,15 @@ test("a feed is text: an atom, rss or ld+json reply is read as it came, and a bi
 test("a hostname that resolves to the owner's loopback is never dialled, and a pinned lookup answers the checked address whatever it is asked", async (t) => {
   const { port, marker, counted, control } = await markedServer(t, "secret", "text/plain");
   const resolved = [];
-  await assert.rejects(publicFetch(`http://rebind.example:${port}${marker}`, { lookup: async (host) => { resolved.push(host); return ["127.0.0.1"]; } }), /rebind\.example is not a public host/);
+  const lookup = async (host) => { resolved.push(host); return ["127.0.0.1"]; };
+  // On the loopback server's own port: the port is refused before the name is looked up.
+  await assert.rejects(publicFetch(`http://rebind.example:${port}${marker}`, { lookup }), /refused: port \d+ is not 80 or 443/);
+  assert.deepEqual(resolved, [], "not looked up: its port is refused first");
+  // On port 80: the name is looked up once, at the check, and its loopback answer refused.
+  await assert.rejects(publicFetch(`http://rebind.example${marker}`, { lookup }), /rebind\.example is not a public host/);
+  assert.deepEqual(resolved, ["rebind.example"], "resolved once, at the check");
   assert.equal(counted.hits, 0, "the loopback server was never dialled");
   await control();
-  assert.deepEqual(resolved, ["rebind.example"], "resolved once, at the check");
   const answer = (options) => new Promise((resolve) => pinnedLookup("93.184.216.34")("anything.example", options, (...args) => resolve(args)));
   assert.deepEqual(await answer({}), [null, "93.184.216.34", 4]);
   assert.deepEqual(await answer({ all: true }), [null, [{ address: "93.184.216.34", family: 4 }]]);
@@ -405,7 +412,9 @@ test("publicCheck refuses exactly the first hops publicFetch refuses, in the sam
     const fetched = network({ names });
     const checked = network({ names });
     const fetchWords = await publicFetch(url, fetched).then(() => "passed", (error) => error.message);
-    const checkWords = await publicCheck(url, { lookup: checked.lookup }).then(() => "passed", (error) => (assert.ok(refused(/^refused: /)(error), `${url}: a refusal`), error.message));
+    // A name that resolves to no address is no refusal: it fails as a read to make again (unread), and is still not dialled.
+    const failed = url === "http://none.example/" ? unread(/^none\.example resolved to no address$/) : refused(/^refused: /);
+    const checkWords = await publicCheck(url, { lookup: checked.lookup }).then(() => "passed", (error) => (assert.ok(failed(error), `${url}: ${url.includes("none") ? "unread" : "a refusal"}`), error.message));
     assert.equal(checkWords, fetchWords, url);
     assert.deepEqual(checked.dialled, [], `${url}: the check dials nothing`);
     assert.deepEqual(checked.looked, fetched.looked, `${url}: the same names looked up`);
