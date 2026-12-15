@@ -63,7 +63,7 @@ import { absorbedUsdOf, holdsAbsorbed, withoutAbsorbed, withoutModelKeyed } from
 import { overCapMessage, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
 import { booksDecisions, decisionsOverStore, parallelChargedDecisions } from "./store-reads/decisions.js";
 import { type BookedSpend, bookedDecisionsOf, bookedSpend, cliModelWorked, type CostBasis, costBasisOf, costWordsOf, endCostOf, endCutsOf, type RunCost, runCostOf, storedBasisOf } from "./runner/metrics.js";
-import { journalRecords, recordOf, sessionEntriesOf } from "./runner/journal-reader.js";
+import { journalEmpty, journalRecords, recordOf, sessionEntriesOf } from "./runner/journal-reader.js";
 import { capNowOf, type EndData, KINDS, PANE_TURN, toolCalls } from "./runner/journal-kinds.js";
 import { type FailureCause, isFailureCause } from "./runner/failure-cause.js";
 import { agentEntriesOf } from "./runner/loop.js";
@@ -1072,22 +1072,21 @@ export async function viewOverStore(store: Store, runId: string, deps: ViewDeps)
   return run && viewOfRun(store, runId, deps, run);
 }
 
-/** Lightweight status-only read for GET /v2/stats: avoids secret-cut redaction, full view formatting, and
- *  extra store round-trips when the run's status is determined from its row, revision, launch and journal alone.
- *  Falls back to viewOverStore for any non-trivial active run so every edge case matches viewOverStore identically. */
+/** A run's status alone, for GET /v2/stats: what viewOverStore's `status` reads for the same run. An agentic run not ended
+ *  (or stopped by a person, which a message continues), with nothing in its journal and no command row, reads queued
+ *  without its view being built. Every other run is its view's:
+ *  one with a cancel asked before its first claim reads cancelled from the cancel's 202 on, with its journal still empty. */
 export async function statusOverStore(store: Store, runId: string, deps: ViewDeps): Promise<Status | undefined> {
   const stored = await store.runs.get(runId);
   if (!stored) return undefined;
-  const revision = await store.agents.revision(stored.revisionId);
-  const kind = revision?.kind === "workflow" ? "workflow" : "agentic";
-  if (kind === "agentic" && !FINAL_STATES.includes(stored.state) || (kind === "agentic" && stored.state === "stopped")) {
-    const [launch, records] = await Promise.all([
+  const kind = (await store.agents.revision(stored.revisionId))?.kind === "workflow" ? "workflow" : "agentic";
+  if (kind === "agentic" && (!FINAL_STATES.includes(stored.state) || stoppedByPerson(stored, kind))) {
+    const [launch, empty, commands] = await Promise.all([
       launchOf(store, runId),
-      journalRecords(store.readJournal(runId), BACKGROUND_CONTEXT),
+      journalEmpty(store.readJournal(runId), BACKGROUND_CONTEXT),
+      store.commands(runId, 0),
     ]);
-    if (!launch?.mediaProgram && !launch?.pane && records.entries.length === 0) {
-      return "queued";
-    }
+    if (empty && commands.length === 0 && !launch?.mediaProgram && !launch?.pane) return "queued";
   }
   const view = await viewOverStore(store, runId, deps);
   return typeof view?.status === "string" ? (view.status as Status) : undefined;

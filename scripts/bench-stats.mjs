@@ -14,42 +14,47 @@ const REPO = path.resolve(__dirname, "..");
 const SERVE_CLI = path.join(REPO, "packages/serve/dist/cli.js");
 const RUNS = 7;
 
+const READY_MS = 60_000;
+
+/** Starts the server and waits until it answers healthy. A server that exits first, or is not healthy within READY_MS,
+ *  is stopped and the start fails with what it printed. */
 async function startServer(dataDir) {
   const proc = spawn("node", [SERVE_CLI, "--data", dataDir, "--port", "0", "--no-runner"], {
     stdio: ["ignore", "pipe", "pipe"],
   });
-  let url = null;
   let logs = "";
-  await new Promise((resolve, reject) => {
-    const onData = (d) => {
-      logs += d.toString();
-      const m = logs.match(/http:\/\/127\.0\.0\.1:\d+/);
-      if (m && !url) {
-        url = m[0];
-        resolve();
+  let failed = null;
+  const onData = (d) => { logs += d.toString(); };
+  proc.stdout.on("data", onData);
+  proc.stderr.on("data", onData);
+  proc.on("error", (error) => { failed = `could not start: ${error.message}`; });
+  proc.on("exit", (code, signal) => { failed ??= `exited before it was ready (${signal ?? code})`; });
+
+  const deadline = performance.now() + READY_MS;
+  try {
+    while (true) {
+      if (failed) throw new Error(`Server ${failed}: ${logs}`);
+      const left = deadline - performance.now();
+      if (left <= 0) throw new Error(`Server not ready after ${READY_MS / 1000} s: ${logs}`);
+      const url = logs.match(/http:\/\/127\.0\.0\.1:\d+/)?.[0];
+      if (url) {
+        const res = await fetch(`${url}/v2/health`, { signal: AbortSignal.timeout(Math.max(1, Math.ceil(left))) }).catch(() => null);
+        await res?.arrayBuffer().catch(() => {});
+        if (res?.status === 200) return { proc, url, token: fs.readFileSync(path.join(dataDir, ".token"), "utf8").trim() };
       }
-    };
-    proc.stdout.on("data", onData);
-    proc.stderr.on("data", onData);
-    proc.on("exit", (code) => {
-      if (!url) reject(new Error(`Server exited early (${code}): ${logs}`));
-    });
-  });
-  while (true) {
-    try {
-      const res = await fetch(`${url}/v2/health`);
-      if (res.status === 200) break;
-    } catch {}
-    await new Promise((r) => setTimeout(r, 10));
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  } catch (error) {
+    await stopServer(proc);
+    throw error;
   }
-  const token = fs.readFileSync(path.join(dataDir, ".token"), "utf8").trim();
-  return { proc, url, token };
 }
 
 async function stopServer(proc) {
-  if (!proc || proc.killed) return;
+  if (proc.pid === undefined || proc.exitCode !== null || proc.signalCode !== null) return;
+  const exited = new Promise((r) => proc.once("exit", r));
   proc.kill("SIGTERM");
-  await new Promise((r) => proc.on("exit", r));
+  await exited;
 }
 
 function seedStore(dataDir) {
