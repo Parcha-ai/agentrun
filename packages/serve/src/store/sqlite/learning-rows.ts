@@ -6,12 +6,13 @@
 // its own (the host's, kind `purged`), so a save computed before it is stale.
 import { randomBytes } from "node:crypto";
 import { type Learning, type LearningAt, type LearningChangeKind, type LearningDiff, type LearningItem, type LearningItemKind, type LearningRecord, type LearningRecordKind, LearningRecordRefused, type LearningRecordWrite, type LearningSave, type LearningSaveBy } from "../store.js";
-import { learnedStatus, restoredLearned, retiredLearned, workflowRunOf, WORKFLOWS_DIR } from "../../learn/workflow-draft.js";
+import { learnedStatus, restoredLearned, retiredLearned, WORKFLOW_NAME, workflowRunOf, WORKFLOWS_DIR } from "../../learn/workflow-draft.js";
 import { forgetRunIn, runsNamedIn } from "../../learn/forget-run.js";
 import type { PromotionRecord } from "../../learn/promote.js";
-import { resetLedgerKey, type ResetRevision, resetRevisionKey, withKept } from "../../learn/reset-ledger.js";
+import { mergeResetRevision, resetLedgerKey, type ResetRevision, resetRevisionKey } from "../../learn/reset-ledger.js";
 import { nativeCommandOwner } from "../native-command-owner.js";
 import type { SqliteExecutor, SqliteValue, StoreConnection, Tx } from "./connection.js";
+import { readableJson } from "./run-launch.js";
 
 type SaveKind = "init" | "run" | "person" | "purged";
 type SaveRow = { version: number | string; id: string; at: number | string; kind: SaveKind; by_run: string | null; merge_key: string | null; change: string };
@@ -213,12 +214,13 @@ async function forgetRunRecords(tx: Tx, agentId: string, runId: string): Promise
  *  or when no run but `runId` is billed against it (billedElsewhere). A gone workflow's name is the purged run's words
  *  (dropRunLearning scrubs it from other saves' reasons): the ledger keeps it only where another run's own ledger row,
  *  spend row or metrics name it already, so it names nothing the purge would take. */
-async function keptRevision(tx: Tx, agentId: string, runId: string, name: string, digest: string, unledgered: () => Promise<ReadonlySet<string>>): Promise<ResetRevision | undefined> {
+async function keptRevision(tx: Tx, agentId: string, runId: string, name: string, digest: string, unledgered: () => Promise<ReadonlySet<string>>, seededFor: (key: string) => readonly string[]): Promise<ResetRevision | undefined> {
   const records = await tx.all<{ data: string }>("SELECT data FROM learning_records WHERE agent_id = ? AND kind = 'promotion' AND workflow = ? AND digest = ? ORDER BY seq", agentId, name, digest);
   if (!records.length) return undefined;
   if (!(await billedElsewhere(tx, agentId, runId, name, digest, unledgered))) return undefined;
   const k = (JSON.parse(records.at(-1)!.data) as Partial<PromotionRecord> | null)?.check?.compile_after;
-  return { workflow: name, digest, k: typeof k === "number" ? k : null };
+  const runs = seededFor(resetRevisionKey({ workflow: name, digest }));
+  return { workflow: name, digest, k: typeof k === "number" ? k : null, ...(runs.length ? { runs } : {}) };
 }
 
 /** Whether a run of agent `agentId` other than `runId` is billed against revision `name` at `digest` (learn/ledger.ts
@@ -226,8 +228,8 @@ async function keptRevision(tx: Tx, agentId: string, runId: string, name: string
  *  run `runId`'s own ledger and spend rows left out (its purge drops them after this, or keeps one on another run's
  *  account naming no revision, dropLedger): a ledger row names it
  *  (a run it served), a spend row names it (a compile turn, a check's replay, an audit's shadow), or, for an unpurged run
- *  with no ledger row (`unledgered`: one that ended before the ledger, whose reader records it from its metrics), its
- *  metrics name it. */
+ *  with no ledger row (`unledgered`: one that ended before the ledger, whose reader records it from its metrics, or a
+ *  run whose seed offered it before its first turn's metrics), its metrics or launch seed name it. */
 async function billedElsewhere(tx: Tx, agentId: string, runId: string, name: string, digest: string, unledgered: () => Promise<ReadonlySet<string>>): Promise<boolean> {
   if (await tx.get("SELECT 1 AS one FROM learning_ledger WHERE agent_id = ? AND run_id <> ? AND workflow = ? AND digest = ?", agentId, runId, name, digest)) return true;
   if (await tx.get("SELECT 1 AS one FROM learning_spend WHERE agent_id = ? AND run_id <> ? AND (of_run IS NULL OR of_run <> ?) AND workflow = ? AND digest = ?", agentId, runId, runId, name, digest)) return true;
@@ -272,20 +274,89 @@ async function unledgeredRevisions(tx: Tx, agentId: string, runId: string): Prom
   return out;
 }
 
+/** Revisions an unpurged run other than `runId` of agent `agentId` was offered by its launch seed, read before any
+ *  workflow version is rewritten (a run still serving a revision whose first turn has not written metrics yet). Every
+ *  unpurged run counts, whatever its state or lease: a run may already have laid its seed, a claim may have read it
+ *  just before this purge, and a parked or expired run may still resume from it. Each revision names every run whose
+ *  seed offers it so the reset ledger keeps that evidence after the workflow is rewritten. */
+async function seededRevisions(tx: Tx, agentId: string, runId: string): Promise<Map<string, { workflow: string; digest: string; runs: Set<string> }>> {
+  const d = tx.dialect;
+  const body = readableJson(d, "l.body");
+  const seed = d.jsonText(body, ["learning", "seed"]);
+  const rows = await tx.all<{ run_id: string; name: string; digest: string; body: string; workflows: string | null; no_workflows: string | null }>(
+    `SELECT r.id AS run_id, i.name, i.digest, i.body,
+            ${d.jsonValue(body, ["learning", "workflows"])} AS workflows,
+            ${d.jsonValue(body, ["learning", "noWorkflows"])} AS no_workflows
+       FROM runs r
+       JOIN run_launch l ON l.run_id = r.id
+       JOIN learning_saves s ON s.agent_id = r.agent_id AND s.id = ${seed}
+       JOIN learning_items i ON i.agent_id = s.agent_id AND i.kind = 'workflow'
+        AND i.version = (SELECT MAX(j.version) FROM learning_items j
+                           WHERE j.agent_id = i.agent_id AND j.kind = 'workflow' AND j.name = i.name AND j.version <= s.version)
+      WHERE r.agent_id = ? AND r.id <> ? AND r.purged_at IS NULL
+        AND ${seed} IS NOT NULL
+        AND i.body IS NOT NULL AND i.digest IS NOT NULL`,
+    agentId, runId,
+  );
+  const out = new Map<string, { workflow: string; digest: string; runs: Set<string> }>();
+  for (const row of rows) {
+    if (row.workflows === null || !WORKFLOW_NAME.test(row.name)) continue;
+    if (row.no_workflows !== null && JSON.parse(row.no_workflows) === true) continue;
+    const workflows: unknown = JSON.parse(row.workflows);
+    if (!Array.isArray(workflows) || !workflows.includes(row.name)) continue;
+    const files = filesIn(row.body);
+    const readme = files[`${WORKFLOWS_DIR}/${row.name}/README.md`];
+    if (readme === undefined || files[`${WORKFLOWS_DIR}/${row.name}/workflow.json`] === undefined) continue;
+    if (learnedStatus(readme) !== "active") continue;
+    const key = resetRevisionKey({ workflow: row.name, digest: row.digest });
+    const found = out.get(key) ?? { workflow: row.name, digest: row.digest, runs: new Set<string>() };
+    found.runs.add(row.run_id);
+    out.set(key, found);
+  }
+  return out;
+}
+
+/** The reset ledger's items of agent `agentId`, read inside the caller's transaction. */
+async function resetLedgerItems(tx: Tx, agentId: string): Promise<ResetRevision[]> {
+  const row = await tx.get<{ value: string }>("SELECT value FROM settings WHERE key = ?", resetLedgerKey(agentId));
+  if (row === undefined) return [];
+  const parsed = JSON.parse(row.value) as { items?: unknown } | null;
+  return Array.isArray(parsed?.items) ? parsed.items as ResetRevision[] : [];
+}
+
+/** The ids among `ids` naming unpurged runs of agent `agentId`, sorted. */
+async function unpurgedRuns(tx: Tx, agentId: string, ids: readonly string[]): Promise<string[]> {
+  const unique = [...new Set(ids)];
+  if (!unique.length) return [];
+  const rows = await tx.all<{ id: string }>(`SELECT id FROM runs WHERE agent_id = ? AND purged_at IS NULL AND id IN (${unique.map(() => "?").join(", ")})`, agentId, ...unique);
+  return rows.map((row) => row.id).sort();
+}
+
 /** Agent `agentId`'s reset ledger changed inside the caller's transaction (a run's purge): the revisions `kept` added by
  *  the rule keepResetLedger adds a reset's by (withKept), and the ones `dropped` (by resetRevisionKey: no run is billed
- *  against them after the purge) taken out. Compare and set on the row as read, so a ledger write that lands between
- *  the read and the write (keepResetLedger's own compare and set) is read again, never lost. The loop is Postgres's: its
- *  UPDATE waits out a concurrent keepResetLedger and then matches 0 rows, and the next read in this READ COMMITTED
- *  transaction sees that write. On SQLite the purge's BEGIN IMMEDIATE holds the write lock from its start, so the first
- *  try always matches. The loop stays in the transaction: the purge's rows and the ledger change commit together. */
-async function changeResetLedger(tx: Tx, agentId: string, kept: ReadonlyMap<string, ResetRevision>, dropped: ReadonlySet<string>, at: number): Promise<void> {
+ *  against them after the purge) taken out. `pins` is the remaining unpurged seed-backed runs of each existing entry
+ *  after purging `runId`. Compare and set on the row as read, so a ledger write that lands between the read and the
+ *  write (keepResetLedger's own compare and set) is read again, never lost. The loop is Postgres's: its UPDATE waits
+ *  out a concurrent keepResetLedger and then matches 0 rows, and the next read in this READ COMMITTED transaction sees
+ *  that write. On SQLite the purge's BEGIN IMMEDIATE holds the write lock from its start, so the first try always
+ *  matches. The loop stays in the transaction: the purge's rows and the ledger change commit together. */
+async function changeResetLedger(tx: Tx, agentId: string, kept: ReadonlyMap<string, ResetRevision>, dropped: ReadonlySet<string>, pins: ReadonlyMap<string, readonly string[]>, runId: string, at: number): Promise<void> {
   const key = resetLedgerKey(agentId);
   for (let tries = 0; tries < 20; tries++) {
     const row = await tx.get<{ value: string }>("SELECT value FROM settings WHERE key = ?", key);
     const was = row === undefined ? undefined : (JSON.parse(row.value) as { items?: unknown } | null);
     const items = Array.isArray(was?.items) ? (was.items as ResetRevision[]) : [];
-    const next = withKept(items, kept).filter((one) => !dropped.has(resetRevisionKey(one)));
+    const held = new Map<string, ResetRevision>();
+    for (const one of items) {
+      const oneKey = resetRevisionKey(one);
+      const { runs: _, ...base } = one;
+      const remaining = pins.has(oneKey) ? pins.get(oneKey)! : (one.runs ?? []).filter((id) => id !== runId);
+      const current: ResetRevision = remaining.length ? { ...base, runs: [...remaining].sort() } : base;
+      const update = kept.get(oneKey);
+      held.set(oneKey, update ? mergeResetRevision(current, update) : current);
+    }
+    for (const [oneKey, one] of kept) if (!held.has(oneKey)) held.set(oneKey, one);
+    const next = [...held.values()].filter((one) => !dropped.has(resetRevisionKey(one)) || kept.has(resetRevisionKey(one)));
     if (row === undefined ? !next.length : JSON.stringify(next) === JSON.stringify(items)) return;
     const encoded = JSON.stringify({ v: 1, items: next });
     const done = row === undefined
@@ -299,9 +370,10 @@ async function changeResetLedger(tx: Tx, agentId: string, kept: ReadonlyMap<stri
 /** Run `runId`'s learning rows gone from its agent `agentId`'s, inside the caller's transaction (its purge, its
  *  delete), every statement scoped to that agent: each workflow it wrote a file of rewritten without its files
  *  (rewriteWorkflow), with the promotions and audits of each digest no version holds then (each such revision another
- *  run is still billed against kept first in the agent's reset ledger, its workflow, digest and K alone: keptRevision,
- *  so the runs that carry its spend read the same share after; and each revision the ledger holds that the run was
- *  billed against and no other run is after it, taken out of the ledger: changeResetLedger); its notes; its records (its
+ *  run is still billed against kept first in the agent's reset ledger, its workflow, digest and K alone (and, when
+ *  kept for runs whose launch seeds offered it, their ids): keptRevision, so the runs that carry its spend read the
+ *  same share after; and each revision the ledger holds that the run was billed against and no other run is after it,
+ *  taken out of the ledger: changeResetLedger); its notes; its records (its
  *  grades and audits, a failed draft's hold); every other promotion's copies of it (forgetRunIn); and its saves' words (each save's version, id and merge key stay), a person's save left with no item (an
  *  approve of its draft, a removal of its line) with them: that save's words name what the run wrote. Every other save
  *  names none of the paths only it wrote, nor a workflow gone with it. When any row changed, the purge is a save of its
@@ -325,15 +397,38 @@ export async function dropRunLearning(tx: Tx, agentId: string, runId: string, at
   // The revisions whose promotions go here that another run is still billed against, each with its K, for the agent's
   // reset ledger: the cost read splits their spend at it (store-reads/learning.ts revisionsOf), as after a reset.
   const kept = new Map<string, ResetRevision>();
+  // A run may serve a revision its seed offered without having written the first turn's metrics yet: read that seed
+  // before rewriting the workflow versions below takes the revision out of it. A revision already kept in the ledger
+  // also names the unpurged runs whose seeds it was kept for, because their stored seeds no longer hold it.
+  const seeded = await seededRevisions(tx, agentId, runId);
+  const ledgerBefore = await resetLedgerItems(tx, agentId);
+  const pins = new Map<string, string[]>();
+  const addSeeded = (revision: Revision, runs: readonly string[]) => {
+    if (!runs.length) return;
+    const key = resetRevisionKey(revision);
+    const found = seeded.get(key) ?? { workflow: revision.workflow, digest: revision.digest, runs: new Set<string>() };
+    for (const one of runs) found.runs.add(one);
+    seeded.set(key, found);
+  };
+  for (const one of ledgerBefore) {
+    if (one.runs === undefined) continue;
+    const alive = await unpurgedRuns(tx, agentId, one.runs.filter((id) => id !== runId));
+    pins.set(resetRevisionKey(one), alive);
+    addSeeded(one, alive);
+  }
+  const seededFor = (key: string): readonly string[] => [...(seeded.get(key)?.runs ?? [])].sort();
   let unledgered: Promise<Set<string>> | undefined;
-  const unledgeredOnce = () => (unledgered ??= unledgeredRevisions(tx, agentId, runId));
+  const unledgeredOnce = () => (unledgered ??= unledgeredRevisions(tx, agentId, runId).then((found) => {
+    for (const one of seeded.keys()) found.add(one);
+    return found;
+  }));
   // The revisions the run is billed against, read before its rows go: one the ledger kept that no other run is billed
   // against after this purge leaves the ledger with it (its name was carried by purged runs alone).
   const billed = await billedRevisions(tx, agentId, runId);
   for (const name of names) {
     const rewritten = await rewriteWorkflow(tx, agentId, runId, name);
     for (const digest of rewritten.lost) {
-      const revision = await keptRevision(tx, agentId, runId, name, digest, unledgeredOnce);
+      const revision = await keptRevision(tx, agentId, runId, name, digest, unledgeredOnce, seededFor);
       if (revision) kept.set(resetRevisionKey(revision), revision);
       await tx.run("DELETE FROM learning_records WHERE agent_id = ? AND kind IN ('promotion', 'audit') AND workflow = ? AND digest = ?", agentId, name, digest);
     }
@@ -374,7 +469,12 @@ export async function dropRunLearning(tx: Tx, agentId: string, runId: string, at
   for (const [one, { workflow, digest }] of billed) {
     if (!kept.has(one) && !(await billedElsewhere(tx, agentId, runId, workflow, digest, unledgeredOnce))) dropped.add(one);
   }
-  if (kept.size || dropped.size) await changeResetLedger(tx, agentId, kept, dropped, at);
+  for (const item of ledgerBefore) {
+    const one = resetRevisionKey(item);
+    if (kept.has(one) || dropped.has(one) || !item.runs?.length || pins.get(one)?.length) continue;
+    if (!(await billedElsewhere(tx, agentId, runId, item.workflow, item.digest, unledgeredOnce))) dropped.add(one);
+  }
+  if (kept.size || dropped.size || pins.size) await changeResetLedger(tx, agentId, kept, dropped, pins, runId, at);
   if (!changed) return;
   const head = Number((await tx.get<{ v: number | string | null }>("SELECT MAX(version) AS v FROM learning_saves WHERE agent_id = ?", agentId))?.v ?? 0);
   await tx.run("INSERT INTO learning_saves (agent_id, version, id, at, kind, by_run, merge_key, change) VALUES (?, ?, ?, ?, 'purged', NULL, NULL, '{}')", agentId, head + 1, versionId(), at);
