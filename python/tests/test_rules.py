@@ -378,7 +378,7 @@ class Rules(unittest.TestCase):
             if request.url.startswith("/v2/runs/r1/timeline"):
                 return json_answer(200, page(status="completed", final=True))
             reads += 1
-            settled = {"poll_after_ms": 0, "completed_turn": "4.1234"} if reads > 1 else {"poll_after_ms": 1}
+            settled = {"poll_after_ms": 0, "completed_turn": "4.1234"} if reads > 1 else {"poll_after_ms": 10000}
             return json_answer(200, {"run_id": "r1", "status": "completed", **settled})
 
         client = AgentRun(base_url=Listener(self, answer).base, api_key=KEY)
