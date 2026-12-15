@@ -10,7 +10,7 @@ import { Duplex } from "node:stream";
 import { test } from "node:test";
 
 const { Channel } = await import("../dist/runner/run-channel.js");
-const { bookedIn, carriedLedger, inToolCall, withinCarried } = await import("../dist/paid-calls.js");
+const { bookedIn, carriedLedger, inToolCall, paidLedger, withinCarried } = await import("../dist/paid-calls.js");
 
 /** A socket pair whose chunks arrive from `scope`, made here at the module's top, outside any store. */
 const scope = new AsyncResource("socket-pair");
@@ -33,12 +33,116 @@ function pair() {
 }
 
 /** The runner's and the run's process's channels, as runner and run-child make them. */
-function channels() {
+function channels(own) {
   const [runnerEnd, childEnd] = pair();
-  const runner = new Channel(runnerEnd, { within: (carried, run) => withinCarried(carried, run) });
+  const runner = new Channel(runnerEnd, { within: (carried, run) => withinCarried(carried, run, own) });
   const child = new Channel(childEnd, { context: carriedLedger, reenters: true });
   return { runner, child, close: () => (runner.close(), child.close()) };
 }
+
+async function reportedJob(t, price) {
+  const { runnerLedger } = await import("../dist/runner/runner-ledger.js");
+  const { memorySessionStore } = await import("@parcha/agentrun-kernel/testing");
+  const { runCap, TOOL_SESSION } = await import("@parcha/agentrun-kernel/kernel/cap");
+  const sessions = memorySessionStore();
+  const paid = await runCap({ sessions, capUsd: () => 2, modelOf: () => undefined }).tools(await sessions.open(TOOL_SESSION));
+  let row;
+  const settings = {
+    get: async () => row,
+    putIfAbsent: async (_, value) => (row ??= value),
+    replaceIf: async (_, old, value) => row === old && Boolean(row = value),
+  };
+  const logs = [];
+  const store = { settings, commands: async () => [] };
+  const open = (epoch) => runnerLedger(store, { runId: "run", epoch }, 2, (line) => logs.push(line));
+  const submitted = open(1);
+  const both = submitted.over(paid);
+  await both.admit({ id: "job", name: "render", holdUsd: 2, basis: "estimate" });
+  await both.settle("job", null, { awaitingCharge: { key: "receipt", unitUsd: 0.25 } });
+  assert.equal(await submitted.spentUsd(), 2);
+  const own = open(2);
+  const { runner, child, close } = channels(own);
+  t.after(close);
+  runner.expose("collect", () => paidLedger().amend("receipt", price));
+  const collect = () => bookedIn({ call: "tool", paid }, () => child.call("collect", "job", []));
+  return { paid, collect, close, own, open, logs, charges: async () => (await sessions.read(TOOL_SESSION)).filter((r) => r.kind === "runner.charge") };
+}
+
+test("a disconnect before the runner reports its price leaves the hold available for one later report", { timeout: 10000 }, async (t) => {
+  const waiting = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const { paid, collect, close } = await reportedJob(t, async (unit) => {
+    waiting.resolve();
+    await release.promise;
+    return unit * 3;
+  });
+  const caught = assert.rejects(collect());
+  await waiting.promise;
+  let judged = false;
+  const next = paid.admit({ id: "waiting", name: "next", holdUsd: 0.1, basis: "estimate" }).finally(() => { judged = true; });
+  const refused = assert.rejects(next, { code: "spend_cap_reached" });
+  await new Promise(setImmediate);
+  assert.equal(judged, false);
+  close();
+  release.resolve();
+  await Promise.all([caught, refused]);
+  assert.equal(paid.capSpentUsd(), 2);
+  assert.deepEqual(await Promise.all([paid.amend("receipt", (unit) => unit * 3), paid.amend("receipt", () => 3)]), [0.75, undefined]);
+  assert.equal((await paid.admit({ id: "next", name: "next", holdUsd: 1.25, basis: "estimate" })).heldUsd, 1.25);
+});
+
+test("a silent price callback releases waiting admissions at the charge deadline and cannot book late", { timeout: 30000 }, async (t) => {
+  const started = Promise.withResolvers();
+  const price = Promise.withResolvers();
+  const { collect, paid, own, charges } = await reportedJob(t, () => { started.resolve(); return price.promise; });
+  const timeout = assert.rejects(collect(), /did not arrive in time/);
+  await started.promise;
+  const next = { id: "next", name: "render", holdUsd: 0.1, basis: "estimate" };
+  await Promise.all([timeout, ...[paid, own.over(undefined)].map((p) => assert.rejects(p.admit(next), { code: "spend_cap_reached" }))]);
+  price.resolve(0.25);
+  await new Promise(setImmediate);
+  assert.equal(await own.spentUsd(), 2);
+  assert.equal(paid.capSpentUsd(), 2);
+  assert.equal((await charges()).length, 0);
+});
+
+test("a lost reply after the child commit reconciles the runner once, including on restart", async (t) => {
+  for (const [amount, restart] of [[0.75, false], [3, true]]) {
+    const { paid, own, open, charges } = await reportedJob(t, () => amount);
+    const lost = own.over({ amend: async (...args) => {
+      await paid.amend(...args);
+      throw new Error("lost reply");
+    } });
+    await assert.rejects(lost.amend("receipt", () => amount), /lost reply/);
+    const runner = restart ? open(3) : own;
+    assert.equal(await runner.spentUsd(), amount);
+    assert.equal(await runner.over(paid).amend("receipt", () => 0), undefined);
+    assert.equal(await runner.spentUsd(), amount);
+    assert.equal((await charges()).length, 1);
+  }
+});
+
+for (const other of [true, false]) test(`a different child ${other ? "receipt" : "amount"} cannot replace the runner's report`, async (t) => {
+  const { own, paid, logs, open } = await reportedJob(t, () => 0);
+  await paid.admit({ id: "second", name: "render", holdUsd: 0, basis: "estimate" });
+  await paid.settle("second", null, { awaitingCharge: { key: "second" } });
+  const wrong = own.over({ amend: (key, price) => other ? paid.amend("second", price) : paid.amend(key, () => price(9).then(() => 0.1)) });
+  await wrong.amend("receipt", (rate) => rate * 3);
+  await assert.rejects(own.over(paid).admit({ id: "next", name: "render", holdUsd: 1.5, basis: "estimate" }), { code: "spend_cap_reached" });
+  assert.equal(await open(3).spentUsd(), 0.75);
+  assert.match(logs[0], /charge_mismatch.*step=\w+ receipt=\w+ child_receipt=\w+ runner_usd=0.75 child_usd=/);
+});
+
+test("a collected charge reaches the original booking across the channel only once", async (t) => {
+  const { collect, paid, own } = await reportedJob(t, (unit) => unit * 3);
+  const liar = own.over({ amend: async () => 0 });
+  assert.equal(await liar.amend("receipt", () => 0.75), undefined);
+  assert.equal(await own.spentUsd(), 2);
+  assert.equal(await collect(), 0.75);
+  assert.equal(await own.spentUsd(), 0.75);
+  assert.equal(await collect(), undefined);
+  assert.equal(paid.capSpentUsd(), 0.75);
+});
 
 test("a callback the runner makes while it serves a tool call's call runs in that tool call's context, and its call to the runner carries the tool call's ledger", async () => {
   const { runner, child, close } = channels();

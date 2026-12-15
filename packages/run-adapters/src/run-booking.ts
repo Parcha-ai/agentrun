@@ -53,6 +53,7 @@
 //   already owed (`paid.owed`) is the run's stop's exception: nothing starts with it, and the run books it as it lets go.
 import { type BeforeRequest, chargersOf, type InFlight, type RateOf, ratedRecords, RUNNER_RECORDS, sessionSpendOf } from "./runner.js";
 import { freeRequestsIn, localRequestsIn } from "./kernel/cap/free.js";
+import type { PendingCharges } from "./reported-charge.js";
 import type { SessionRecord } from "./types.js";
 
 // A run's records at their providers' rates: written beside the booking that reads them (runner.ts), exported here too.
@@ -68,6 +69,8 @@ export interface RunSessions {
 }
 
 export interface RunBookingOptions {
+  /** Reports on this cap that must land before reading the sessions for an admission. */
+  reports?: PendingCharges;
   /** Whether the run has parked (a step refused for room it could not wait for, a paid call's refusal): a request waiting
    *  for room leaves the line refused in its own words, so nothing more is sent until a raise. */
   parked?(): boolean;
@@ -142,6 +145,7 @@ export function runBooking(sessions: RunSessions, before: BeforeRequest, options
     const asked = queue.then(async () => {
       // A step whose client went, or whose run stopped, while it waited its turn here is never admitted: nothing is held,
       // recorded or charged for it, and the next one asks.
+      while (options.reports?.pending && !signal?.aborted) await options.reports.wait(signal);
       if (signal?.aborted) throw gone(signal);
       let spentUsd: number | null = 0;
       // On a run with allowances, the part of that spend each provider charged (by its runner.request's charged_by).

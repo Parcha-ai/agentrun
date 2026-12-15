@@ -923,10 +923,10 @@ export function callHoldOf(tool: string, input: Record<string, unknown>, env: No
  *  cap (the model booking's beforeRequest). */
 type Reservation = { readonly id: string; readonly call: string; readonly hold: CallHold; readonly paid: RunTools; taken: boolean; settled: boolean };
 const reservations = new AsyncLocalStorage<Reservation>();
-const settleReservation = async (held: Reservation, usd: number | null): Promise<void> => {
+const settleReservation = async (held: Reservation, usd: number | null, options?: Parameters<PaidBooking["settle"]>[2]): Promise<void> => {
   if (held.settled) return;
   held.settled = true;
-  await held.paid.settle(held.id, usd).catch(() => undefined);
+  await held.paid.settle(held.id, usd, options).catch(() => undefined);
 };
 /** The hold let go unused: nothing was sent under it and nothing charged. Settled marked given back (RunTools.settle's
  *  `givenBack`), so its record is never read as a $0 charge or an unpriced one: the run's timeline shows no row for it. */
@@ -954,7 +954,8 @@ function reservedBooking(held: Reservation): PaidBooking {
       held.taken = true;
       return undefined;
     },
-    settle: async (_id, usd) => settleReservation(held, usd),
+    settle: async (_id, usd, options) => settleReservation(held, usd, options),
+    amend: async (key, price) => held.paid.amend?.(key, price),
   };
 }
 
