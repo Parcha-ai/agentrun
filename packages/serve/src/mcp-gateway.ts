@@ -36,6 +36,7 @@ import type { FalLengthRules } from "./fal-length-rule.js";
 import { filedAnswer } from "./filed-answer.js";
 import { type ErrorFacts, type FileSetting, filedSummary, retryAfterHeader, UNREADABLE, unfiledSummary } from "./filed-tool.js";
 import { saveOnce } from "./save-once.js";
+import { MCP_ARGS_TOO_DEEP, sendableJson } from "./json-sendable.js";
 import { LEFT_OPEN, paidLedger, paidStep, trackOverage, type PaidBooking } from "./paid-calls.js";
 import { budgetHost } from "./fetch-budget.js";
 import { META_REASON, metaToolOf } from "./mcp-meta.js";
@@ -927,6 +928,11 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     // price once it left (nothing when it never left), in place of this process's spend and the root's marks.
     const onLedger = paidLedger();
     if (!onLedger) return said(`${name} was not sent: this call has no run to book its price under.`, true);
+    // Before its hold: arguments nested too deeply to write as JSON would throw in the SDK's send, after the call is
+    // marked as sending, and be booked with nothing sent. Refused here instead, unsent and unbooked, as the caller's.
+    const tooDeep = () => (sendableJson(leaving) === undefined ? said(`${name} was not sent: ${MCP_ARGS_TOO_DEEP}`, true) : undefined);
+    const deep = tooDeep();
+    if (deep) return deep;
     if (price !== undefined) {
       const stepped = await paidStep(onLedger, callId ?? name, { name, holdUsd: price, basis: `the price its owner set for ${name}`, by: label.charged_by }, () => call(), () => (went ? price : 0));
       await readEndings();
@@ -939,7 +945,11 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       return outcome.raw;
     };
     const quote = await meter!.quote(tool, leaving, ask, signal);
-    if (quote.args) leaving = quote.args;
+    if (quote.args) {
+      leaving = quote.args;
+      const deepQuoted = tooDeep();
+      if (deepQuoted) return deepQuoted;
+    }
     // Settled by the server's reply; one that left and brought none back, at the meter's word for it (fal: its hold). A
     // reply that leaves a job running (fal's submit) is no charge yet: the step is left open, admitted pending, and
     // settled by the answers that say how its jobs ended (settleFrom), or at their holds when the claim ends (settleOpen).

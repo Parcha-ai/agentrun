@@ -25,6 +25,7 @@
 // cap and a deadline, and each endpoint's reading (a rule, or why none) is kept FAL_SCHEMA_TTL_MS. A read that fails is
 // kept for no time: that job is unpriceable, and the next one reads again.
 import { FETCH_USER_AGENT } from "./fetch-user-agent.js";
+import { shownJson } from "./fal-shown.js";
 import { falModelIdIssue } from "./fal-gateway-models.js";
 
 /** fal's public queue OpenAPI, by endpoint (`?endpoint_id=<id>`). */
@@ -182,7 +183,7 @@ export function falImageSizeDefaultOf(document: unknown, endpoint: string): FalS
   if (typeof given === "string" && given.trim() !== "") return { size: given };
   const whole = (value: unknown): value is number => typeof value === "number" && Number.isInteger(value) && value > 0;
   if (isObject(given) && whole(given.width) && whole(given.height)) return { size: { width: given.width, height: given.height } };
-  return { why: given === undefined ? `states no default for its input's ${SIZE_FIELD}` : `states ${SIZE_FIELD}'s default as ${quoted(JSON.stringify(given))}, neither a preset's name nor a width and height in whole pixels` };
+  return { why: given === undefined ? `states no default for its input's ${SIZE_FIELD}` : `states ${SIZE_FIELD}'s default as ${quoted(shownJson(given))}, neither a preset's name nor a width and height in whole pixels` };
 }
 
 /** The length rule fal's OpenAPI `document` for `endpoint` gives, or why it gives none. Pure: the document is read as
@@ -217,10 +218,10 @@ export function falLengthRuleOf(document: unknown, endpoint: string): FalDerived
   if (type === "string") {
     if (!values?.length) return { why: `types ${LENGTH_FIELD} as a string with no enum of seconds` };
     const odd = values.find((value) => typeof value !== "string" || !SECONDS.test(value.trim()) || !(Number.parseFloat(value) > 0));
-    if (odd !== undefined) return { why: `lets ${LENGTH_FIELD} be ${JSON.stringify(odd)}, which is not a count of seconds` };
+    if (odd !== undefined) return { why: `lets ${LENGTH_FIELD} be ${shownJson(odd)}, which is not a count of seconds` };
   } else if (values) {
     const odd = values.find((value) => typeof value !== "number" || !Number.isFinite(value) || value <= 0);
-    if (odd !== undefined) return { why: `lets ${LENGTH_FIELD} be ${JSON.stringify(odd)}, which is not a count of seconds above 0` };
+    if (odd !== undefined) return { why: `lets ${LENGTH_FIELD} be ${shownJson(odd)}, which is not a count of seconds above 0` };
   }
   const bound = (value: unknown) => (typeof value === "number" && Number.isFinite(value) ? value : undefined);
   const minimum = bound(field.minimum);
@@ -319,7 +320,7 @@ function largestOf(branches: (Json | undefined)[], schemas: Json): { pixels: num
       if (!Array.isArray(branch.enum)) return { why: `lets ${SIZE_FIELD} be any string` };
       for (const value of branch.enum) {
         const size = typeof value === "string" && Object.hasOwn(PRESETS, value) ? PRESETS[value] : undefined;
-        if (!size) return { why: `lets ${SIZE_FIELD} be ${JSON.stringify(value)}, a size whose pixels fal does not state` };
+        if (!size) return { why: `lets ${SIZE_FIELD} be ${shownJson(value)}, a size whose pixels fal does not state` };
         take(size[0] * size[1], `${SIZE_FIELD} ${value}`);
       }
       continue;
@@ -403,17 +404,17 @@ export function falWorstOf(document: unknown, endpoint: string): FalWorst {
 export function derivedSeconds(input: Json, rule: FalLengthRule): { seconds: number; from: string } | { why: string } {
   const given = input[rule.field];
   if (given === undefined) return { why: `names no length (its ${rule.field}; the model's default is not priced)` };
-  if (rule.values && !rule.values.includes(given as string | number)) return { why: `names ${rule.field} ${JSON.stringify(given)}, not one of the values fal's OpenAPI lists (${rule.values.map((value) => JSON.stringify(value)).join(", ")})` };
+  if (rule.values && !rule.values.includes(given as string | number)) return { why: `names ${rule.field} ${shownJson(given)}, not one of the values fal's OpenAPI lists (${rule.values.map((value) => shownJson(value)).join(", ")})` };
   let seconds: number;
   if (rule.type === "string") {
-    if (typeof given !== "string" || !SECONDS.test(given.trim())) return { why: `names ${rule.field} ${JSON.stringify(given)}, not a string of seconds as fal's OpenAPI types it` };
+    if (typeof given !== "string" || !SECONDS.test(given.trim())) return { why: `names ${rule.field} ${shownJson(given)}, not a string of seconds as fal's OpenAPI types it` };
     seconds = Number.parseFloat(given);
   } else {
-    if (typeof given !== "number" || !Number.isFinite(given)) return { why: `names ${rule.field} ${JSON.stringify(given)}, not a number as fal's OpenAPI types it` };
+    if (typeof given !== "number" || !Number.isFinite(given)) return { why: `names ${rule.field} ${shownJson(given)}, not a number as fal's OpenAPI types it` };
     if (rule.type === "integer" && !Number.isInteger(given)) return { why: `names ${rule.field} ${given}, and fal's OpenAPI takes whole seconds` };
     seconds = given;
   }
-  if (!(seconds > 0)) return { why: `names ${rule.field} ${JSON.stringify(given)}, not a length above 0` };
+  if (!(seconds > 0)) return { why: `names ${rule.field} ${shownJson(given)}, not a length above 0` };
   if ((rule.minimum !== undefined && seconds < rule.minimum) || (rule.maximum !== undefined && seconds > rule.maximum)) return { why: `names ${rule.field} ${seconds}, outside the ${rule.minimum ?? "-"} to ${rule.maximum ?? "-"} seconds fal's OpenAPI takes (fal could bill another length)` };
   return { seconds, from: `${rule.field}, the length field fal's OpenAPI names` };
 }
