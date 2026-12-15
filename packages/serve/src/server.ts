@@ -255,7 +255,7 @@ import { LOOPBACK } from "./mcp-oauth.js";
 import { type EnvWebhook, WEBHOOK_EVENTS, WEBHOOK_FILE, Webhooks } from "./webhooks.js";
 import { SLACK_EVENTS, SlackPosts } from "./slack.js";
 import { templateApply } from "./template-apply.js";
-import { templateApplied, withTriggerSecret } from "./trigger-secrets-shown.js";
+import { withTriggerSecret } from "./trigger-secrets-shown.js";
 import { outboundRoutes } from "./routes/outbound.js";
 import { type SealedSettingsOverStore } from "./sealed-settings-store.js";
 import { type ServerSecrets } from "./server-secrets.js";
@@ -279,7 +279,7 @@ import { CATCHUP_WINDOW_S, FAILURES_TO_PAUSE, HISTORY_KEPT, MIN_EVERY_S, RELEASE
 import { LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_URL_ENV, type LaunchHook } from "./trigger-launch-hook.js";
 import { emailHookTools } from "./email-hook.js";
 import { PAYLOAD_KEPT_BYTES } from "./trigger-adapter.js";
-import { checkWorkflowPackage, choiceUnrunnable, type Package, packageModel, packageTiers, pickComputer, readPackages, type ShellHere, TEMPLATES_DIR, TemplateRegistry, type TemplatesDeps } from "./templates.js";
+import { checkWorkflowPackage, choiceUnrunnable, type Package, packageModel, packageTiers, readPackages, type ShellHere, TEMPLATES_DIR, TemplateRegistry, type TemplatesDeps } from "./templates.js";
 import { templatePreparation } from "./template-prepare.js";
 import { applyImported, deleteTemplate, dropRemovedUploads, importTemplate, loadImported, type TemplateImportDeps } from "./template-import.js";
 import { Marketplace, marketplaceUrlOf } from "./marketplace.js";
@@ -2154,19 +2154,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     })));
     return (pkg: Package) => read.get(pkg)!;
   };
-  /** Each package's computer list read against this server now, as a listing shows it (`computer_here`): what an apply
-   *  here would pick (pickComputer), the shell asked for once for them all. */
-  const computerHere = async (packages: readonly Package[]) => {
-    const here = packages.some((one) => one.computer && !one.needs) ? await shellHere() : undefined;
-    const sandbox = packages.some((one) => one.computer && one.needs) ? await shellHere({ sandbox: true }) : undefined;
-    return (pkg: Package) => {
-      const shell = pkg.needs ? sandbox : here;
-      const pick = shell && pickComputer(pkg, shell);
-      if (!pick) return null;
-      if ("refused" in pick) return { entry: null, computer: null, shell: null, dropped: [], note: pick.refused };
-      return { entry: pick.entry, computer: pick.computer, shell: pick.shell, dropped: pick.dropped, note: pick.note };
-    };
-  };
   // ARCHIL_API_KEY set where the server starts is one of its secrets, held off process.env (secrets.ts): read by name.
   const archil = createArchilRoutes({ store, sealKey, env: withSecrets(process.env, "own"), ...(options.archilControl ? { control: options.archilControl } : {}) });
   /** Where a run of `revision` has its shell (shellOf): its computer setting as the claim reads it (computer-for-claim.ts
@@ -3923,9 +3910,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   /** A fresh apply's twins: the live agents here made from the package `pkgId` with the parameters `digest` digests. The
    *  apply still makes another and warns of each (applyWith); its plan names them first (planTemplate). None for an
    *  apply onto an agent (`onto`). */
-  /** A pinned send whose destination parameter was not given: the apply makes it denied, and says so by its gate name. */
-  const unpinnedWarnings = (unpinned: readonly { tool: string; parameters: readonly string[] }[]): InputIssue[] =>
-    unpinned.map(({ tool, parameters: named }) => ({ field: `pins.${tool}`, reason: NOT_SET_UP, message: `${tool}'s arguments are fixed by ${named.map((one) => `the ${one} parameter`).join(" and ")}, which was not given, so the agent was made with ${tool} set to deny: it can't call it at all. Apply again with ${named.join(" and ")} set to let it.` }));
   const twinsOf = async (onto: unknown, pkgId: string, digest: string): Promise<string[]> =>
     onto ? [] : (await agents.list()).filter((one) => one.template?.id === pkgId && one.template.parameters_digest === digest).map((one) => one.agent.id);
   const prepareApply = templatePreparation({
@@ -3953,7 +3937,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
 
   const applyTemplate = templateApply({
     prepareApply, twinsOf, updateDefinition, becameAgentic, createAgentOf, reviseAgentOf, triggers,
-    told: (error) => told(error), log, unpinnedWarnings, givenSecret, withSecretOf,
+    told: (error) => told(error), log, givenSecret, withSecretOf,
     onGitHubApp: (server, workspace) => metaOf(server, workspace)?.auth === "github_app",
     installationPermissions: () => githubConnect.installationPermissions(stopping.signal),
   });
@@ -4255,14 +4239,15 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     jsonBody, bodyOf, bytesOf, send,
   });
 
-  const { needTemplate, planTemplate, listTemplates, listMarketplaceTemplates, getTemplate, getTemplateSample, importRoute, deleteRoute } = templateCatalogRoutes({
+  const { applyRoute, listTemplates, listMarketplaceTemplates, getTemplate, getTemplateSample, importRoute, deleteRoute } = templateCatalogRoutes({
+    bodyOf, idempotent, applyTemplate, mayHoldSecrets,
     uploadBody: (req) => bodyOf(req, TEMPLATE_UPLOAD_BODY),
     importPackage: (body, signal) => importTemplate(importDeps, body, signal),
     deletePackage: (id, sha) => deleteTemplate(importDeps, id, sha),
-    registry, marketplace, harnesses, computerHere, tiersHere, prepareApply,
+    registry, marketplace, harnesses, shellHere, tiersHere, prepareApply,
     hasMonidKey: () => Boolean(env[MONID_KEY_ENV]?.trim()), hasPublicUrl: () => Boolean(options.publicUrl),
     updateDefinition, editToolsUnnamed, becameAgentic, agentWorkspace: (id) => store.agents.workspace(id),
-    saveWarnings, triggerUnavailable, twinsOf, unpinnedWarnings, linkOrigin, send,
+    saveWarnings, triggerUnavailable, twinsOf, linkOrigin, send,
   });
   const serverReads = serverReadRoutes({
     store, send, bodyOf, byHost, readWrapped: setup.readWrapped, wrappedWaitMs: () => options.wrappedWaitMs,
@@ -5410,24 +5395,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "deleteTemplate":
         return await deleteRoute(res, id, url);
       case "applyTemplate": {
-        const pkg = needTemplate(id);
-        const body = await bodyOf(req);
-        // A dry run writes nothing, so it keeps no Idempotency-Key record either: a retry reads the plan again.
-        if (body.dry_run === true) return send(res, 200, await planTemplate(pkg, body));
-        // The Idempotency-Key's record keeps the agent and triggers, so a retry under the key gets the same apply; it never
-        // keeps a webhook trigger's secret (below).
-        let minted = new Map<string, string>();
-        const answer = await idempotent(req, `/templates/${encodeURIComponent(pkg.id)}/apply`, body, async () => {
-          const made = await applyTemplate(pkg, body);
-          minted = made.minted;
-          // 200 for an update of the agent agent_id named, 201 for an agent made.
-          return { status: made.updated ? 200 : 201, body: made.applied, headers: { location: `/v2/agents/${made.applied.agent_id}` } };
-        });
-        // Each webhook trigger's secret, to the owner's session in this first answer alone (trigger-secrets-shown.ts
-        // templateApplied): the record above never held it, so a replay under the key shows none.
-        const replayed = answer.headers?.["idempotent-replayed"] === "true";
-        const shown = replayed ? "replay" : mayHoldSecrets(req) ? "first" : "token";
-        return send(res, answer.status, answer.status === 201 || answer.status === 200 ? templateApplied(answer.body as Json, minted, shown) : answer.body, answer.headers);
+        return await applyRoute(req, res, id);
       }
       case "rotateTriggerSecret": {
         return await triggerApi.rotateTriggerSecret(req, res, id);

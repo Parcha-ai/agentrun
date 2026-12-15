@@ -23,6 +23,10 @@ import type { TriggerClock } from "./triggers.js";
 import { isObject, type Json } from "./validate.js";
 import { workspaceNow } from "./workspace-scope.js";
 
+/** A pinned send whose destination parameter was not given: the apply makes it denied, and says so by its gate name. */
+export const unpinnedWarnings = (unpinned: readonly { tool: string; parameters: readonly string[] }[]): InputIssue[] =>
+  unpinned.map(({ tool, parameters: named }) => ({ field: `pins.${tool}`, reason: NOT_SET_UP, message: `${tool}'s arguments are fixed by ${named.map((one) => `the ${one} parameter`).join(" and ")}, which was not given, so the agent was made with ${tool} set to deny: it can't call it at all. Apply again with ${named.join(" and ")} set to let it.` }));
+
 /** Compare the package's triggers with the agent's before any write. */
 type ReconcileTriggers = (input: {
   pkg: Pick<Package, "id" | "name">;
