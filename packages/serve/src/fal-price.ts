@@ -1626,11 +1626,9 @@ function refusedBy(rules: readonly FieldRule[], input: Record<string, unknown>):
   }
   return undefined;
 }
-/** A job of `table` held at the rate of the settings it names, each it leaves out at its OpenAPI default (or, with none
- *  stated, at its dearest value), times its count or its length in whole seconds, plus its extras and fixed charge; or
- *  why it can't be held: a setting its page names no rate for, a count or length out of range, or an input that leaves
- *  the price to what the job makes (refuse_when). */
-function tableHeld(table: RateTable, input: Record<string, unknown>): Dollars {
+/** Pick the rate before multiplying by duration or count. Only admission can use the dearest
+ *  alternative for a setting without a stated default. */
+function tableRate(table: RateTable, input: Record<string, unknown>): { rate: number; words: string[] } | { why: string } {
   const refused = refusedBy(table.refuse_when, input);
   if (refused) return refused;
   const words: string[] = [];
@@ -1665,7 +1663,15 @@ function tableHeld(table: RateTable, input: Record<string, unknown>): Dollars {
   }
   const rates = keys.map((key) => table.rates[key.join("|")]).filter((rate): rate is number => typeof rate === "number");
   if (!rates.length) return { why: `names settings together (${words.join(", ")}) that fal's model page names no rate for` };
-  const rate = Math.max(...rates);
+  return { rate: Math.max(...rates), words };
+}
+
+/** A job of `table` held at its settings' rate times its count or length in whole seconds,
+ *  plus its extras and fixed charge. */
+function tableHeld(table: RateTable, input: Record<string, unknown>): Dollars {
+  const selected = tableRate(table, input);
+  if ("why" in selected) return selected;
+  const { rate, words } = selected;
   let count = 1;
   if (table.count) {
     const asked = input[table.count.field] ?? table.count.default;
@@ -1723,6 +1729,34 @@ function tableHeld(table: RateTable, input: Record<string, unknown>): Dollars {
 }
 /** A rate table's bound, in fal's unit for it (`base` USD each), rounded up so the hold is never a hair under. */
 const tableBound = (table: RateTable): Bound => byDollars(table.unit, table.base, (input) => tableHeld(table, input));
+
+// A count of billed seconds can replace a duration estimate only when it measures
+// the table's entire charge. Frame counts, minimums and composite fees need more.
+const SECOND_RATES = new Map(RATE_TABLES.filter((table) =>
+  table.unit === "seconds" && table.per === "second" && table.seconds?.field === "duration" &&
+  !table.seconds.least && !table.count && !table.per_length && !table.fixed_usd && !table.extras.length &&
+  table.settings.length && new Set(Object.values(table.rates)).size > 1
+).map((table) => [table.id, table]));
+
+/** Keep the same increase over the table's base for both admission and collection. */
+const boundScale = (live: number, base: number) => Math.max(1, live / base);
+
+function reportedSecondRate(endpoint: string, price: { unit: string; unitPrice: number }, input: unknown): number | undefined {
+  const table = SECOND_RATES.get(endpoint);
+  if (!table || price.unit !== table.unit || !isObject(input)) return;
+  for (const setting of table.settings) {
+    const value = input[setting.field];
+    if (value === null || (value === undefined && setting.default_unknown)) return;
+    // Voice control is selected by the presence of a list of voice IDs.
+    if (setting.present && value !== undefined) {
+      if (setting.field !== "voice_ids" || !Array.isArray(value) || !value.every((id) => typeof id === "string" && id.trim())) return;
+    }
+  }
+  const selected = tableRate(table, input);
+  if ("why" in selected) return;
+  const rate = selected.rate * boundScale(price.unitPrice, table.base);
+  return positive(rate) ? rate : undefined;
+}
 
 /** fal's smart-resize (its model page and OpenAPI, read 2026-12-10; billing unit "images" at $0.15): "$0.15 per output
  *  image (charged double for 4K outputs), plus a $0.05 minimum vision analysis fee per request", and
@@ -3288,7 +3322,7 @@ async function boundedJob(job: FalJob, endpoint: string, bound: Bound, price: { 
   }
   const held = bound.of(job.input, heard);
   if ("why" in held) return refused(held.why);
-  const scale = Math.max(1, price.unitPrice / bound.base);
+  const scale = boundScale(price.unitPrice, bound.base);
   const unitPrice = held.rate * scale;
   const raised = scale > 1 ? ` × ${shown(scale)} (get_pricing states $${price.unitPrice}, over the $${bound.base} its bound was decided at)` : "";
   const words = `fal's model page for ${endpoint}: $${held.rate} per ${oneOf(bound.unit)}${raised} × ${shown(held.units)} at most (${held.words})`;
@@ -3440,10 +3474,15 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
     if ("why" in quoted || quoted.admissionOnly) {
       // Preserve a genuine rate separately from any estimated settings. A highest-tier
       // bound for an unknown setting is never a rate for settlement.
-      const rate = rateOf(job.endpoint, price.unit, job.input);
-      if (!("unknown" in rate) && !BOUNDED.has(job.endpoint)) {
-        const { rated } = ratedOf(job.endpoint, price, rate);
-        if (positive(rated)) quoted.unitUsd = rated;
+      if (BOUNDED.has(job.endpoint)) {
+        const rate = reportedSecondRate(job.endpoint, price, job.input);
+        if (rate !== undefined) quoted.unitUsd = rate;
+      } else {
+        const rate = rateOf(job.endpoint, price.unit, job.input);
+        if (!("unknown" in rate)) {
+          const { rated } = ratedOf(job.endpoint, price, rate);
+          if (positive(rated)) quoted.unitUsd = rated;
+        }
       }
     }
     if (!price.omitted || "why" in quoted) return quoted;

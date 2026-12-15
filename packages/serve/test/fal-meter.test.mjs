@@ -1149,6 +1149,32 @@ test("a later wait prices a closed unknown job once, including on a fresh claim"
   }
 });
 
+test("a batch keeps each setting rate across claims, even when its results arrive in reverse order", async (t) => {
+  const endpoint_id = "fal-ai/kling-video/v2.6/pro/text-to-video";
+  const store = memorySessionStore();
+  const requests = [true, false].map((generate_audio, index) => ({
+    index, endpoint_id, input: { duration: "abc", generate_audio },
+  }));
+  const open = () => setup(t, {
+    store, runId: "by-setting", capUsd: 5,
+    pricing: () => asText({ prices: [{ endpoint_id, unit: "seconds", unit_price: 0.07, currency: "USD" }] }),
+    run: submittedBatch,
+    ends: () => waitedReply(...[1, 0].map((i) => ({
+      ...completedEntry("batch-" + i, 0, i), endpoint_id, billable_units: 5, result: { seed: 7 },
+    }))),
+  });
+  const first = await open();
+  await first.call("submit_jobs", { requests });
+  await first.settleOpen();
+  assert.deepEqual(await first.turns(), [null, null]);
+  near(first.spent(), 2.1, "the maximum durations");
+  const next = await open();
+  for (let i = 0; i < 2; i++) await next.call("wait_for_jobs", { request_ids: ["batch-1", "batch-0"] });
+  near(next.spent(), 1.05, "the two reported durations");
+  const charges = (await next.records()).filter((r) => r.kind === "runner.charge");
+  assert.deepEqual(charges.map((r) => r.data.usd).sort(), [0.35, 0.7]);
+});
+
 test("a wait settles the original unknown job once, from reported cost or known billable units", async (t) => {
   const endpoint_id = "fal-ai/whisper";
   for (const [result, expected] of [[{ usage: { cost: 0.2 } }, 0.2], [{ usage: { cost: 1.25 } }, 1.25], [{ billable_units: 9 }, 0.01], [{ usage: { cost: "0.2" } }, null]]) {
