@@ -295,19 +295,23 @@ export async function mediaEffects(program: MediaProgram, host: MediaHost, histo
         if (job.state === "parked") return job;
         receipt = job.receipt;
         const unsaved = job.answer.unsaved;
-        if (unsaved?.length && prior && "request_id" in prior) {
-          // Each collection's reasons journaled with the job and said on the runner's log, so its run's history says why
-          // no file landed. Collected again, at most three times; then collect ends the run.
+        if (unsaved?.length) {
+          // Each collection's reasons journaled with the job and said on the runner's log, so its run's history says why no
+          // file landed. An output refused (bytes of no type the run's files take, a type fal names that none holds) is
+          // refused the same on every collection: the run ends here. One whose download or write failed is collected
+          // again, at most three times. Either end is the program's typed failure, never an unexpected error.
           const reasons = unsavedReasons(unsaved);
-          if ((prior.failures ?? 0) < 3) {
-            const wakeAt = now() + 10_000;
+          if (prior && "request_id" in prior) {
             const failures = (prior.failures ?? 0) + 1;
-            await host.persist({ type: "job", job: { ...prior, wakeAt, failures, unsaved: reasons } });
-            host.gateway.log?.(`media run ${host.runId} job ${index} collected again later (${failures} of 3): unsaved=${JSON.stringify(reasons)}`);
-            return { state: "parked", wakeAt };
+            if (!unsaved.some((one) => one.refused !== undefined) && failures <= 3) {
+              const wakeAt = now() + 10_000;
+              await host.persist({ type: "job", job: { ...prior, wakeAt, failures, unsaved: reasons } });
+              host.gateway.log?.(`media run ${host.runId} job ${index} collected again later (${failures} of 3): unsaved=${JSON.stringify(reasons)}`);
+              return { state: "parked", wakeAt };
+            }
+            await host.persist({ type: "job", job: { ...prior, failures, unsaved: reasons } });
           }
-          await host.persist({ type: "job", job: { ...prior, unsaved: reasons } });
-          host.gateway.log?.(`media run ${host.runId} job ${index} not collected after 3 tries: unsaved=${JSON.stringify(reasons)}`);
+          throw new MediaProblem({ kind: "output_unsaved" }, reasons);
         }
         result = await assets.collect(job.answer);
         break;
