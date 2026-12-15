@@ -90,7 +90,7 @@ test("no default stated: the job goes unpriced with no invented size", async () 
   assert.ok(answer.ok);
   assert.match(book.admits[0].basis, /names no image_size/);
   assert.equal(gw.submits().length, 1);
-  assert.equal(answer.usd, 0);
+  assert.equal(answer.usd, undefined);
 });
 
 test("with estimates on, a job its default size prices is priced at that size, never estimated", async () => {

@@ -31,7 +31,7 @@ import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import type { McpCallResult, McpTool } from "@parcha/agentrun-kernel";
 import { TOOL_UNMETERED } from "./timeline/index.js";
 import { until } from "./until.js";
-import { type FalMeterName, logUnpricedFal, type MediaReader, type MediaUploader, meterFor, meterNamed } from "./fal-price.js";
+import { falAdmission, type FalMeterName, logUnpricedFal, type MediaReader, type MediaUploader, meterFor, meterNamed } from "./fal-price.js";
 import type { FalLengthRules } from "./fal-length-rule.js";
 import { filedAnswer } from "./filed-answer.js";
 import { type ErrorFacts, type FileSetting, filedSummary, retryAfterHeader, UNREADABLE, unfiledSummary } from "./filed-tool.js";
@@ -77,6 +77,8 @@ export type McpQuote = {
   basis: string;
   unpriceable?: string;
   unpricedJobs?: number;
+  /** Holds based on estimated settings. A final charge still needs a report. */
+  estimates?: number;
   /** The call's arguments as they leave, when the meter changed what the agent sent (fal's meter names its copy of a
    *  job's media on fal's storage, fal-price.ts falMeter): sent in place of the agent's, the server's keys scoped after
    *  (McpKeys.out). None: they leave as the agent made them. */
@@ -112,7 +114,7 @@ export interface McpMeter {
    *  settles the job a submit of this claim left open (McpQuote.openOf) at its entry's charge, once. */
   ended?(tool: string, reply: Record<string, unknown>): McpEnded[];
   bills(tool: string): boolean;
-  /** Explicit exclusions for a capped call, independent of the price read. */
+  /** Explicit exclusions for a metered call, independent of the price read. */
   refused?(tool: string, args: Record<string, unknown>): string | undefined;
   /** The arguments to price and forward for a billed call, including one with a fixed price. */
   prepare?(tool: string, args: Record<string, unknown>, run?: string): Record<string, unknown>;
@@ -341,7 +343,7 @@ export interface McpGatewayOptions {
    *  admitted here, nor a server's listing. A call that waited is checked again (beforeCall, then what refuses a call
    *  unsent) before it leaves: one refused then gives its count back (`release`). */
   admit?: (host: string, options: { mostMs: number; signal: AbortSignal }) => Promise<{ readonly waitedMs: number; readonly refused?: string; readonly release?: () => void }>;
-  /** Whether the run has a spend cap, for the meter's explicit exclusions. */
+  /** Whether the run has a spend cap, for unpriced admission holds. */
   capped?: boolean;
   /** Reads a metered job's input media, for one priced by its length. None: such a job cannot be priced. */
   media?: MediaReader;
@@ -903,6 +905,8 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     const name = mcpToolName(server, tool);
     const label = { tool: name, charged_by: server, call: callId };
     const commit = options.commit?.();
+    const excluded = meter?.refused?.(tool, leaving);
+    if (excluded) return said(`${name} was not sent: ${excluded}. Nothing was sent.`, true);
     const price = prices && Object.hasOwn(prices, tool) ? prices[tool] : undefined;
     if (price === undefined && !meter) {
       const result = await call();
@@ -925,15 +929,15 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       await forward(server, url, credentials.get(server)?.headers ?? {}, { name: asked, inputSchema: { type: "object" } }, input, signal, undefined, outcome);
       return outcome.raw;
     };
-    const excluded = (options.capped ?? true) && meter!.refused?.(tool, leaving);
-    if (excluded) return said(`${name} was not sent: ${excluded}. Nothing was sent.`, true);
     const quote = await meter!.quote(tool, leaving, ask, signal);
     if (quote.args) leaving = quote.args;
     // Settled by the server's reply; one that left and brought none back, at the meter's word for it (fal: its hold). A
     // reply that leaves a job running (fal's submit) is no charge yet: the step is left open, admitted pending, and
     // settled by the answers that say how its jobs ended (settleFrom), or at their holds when the claim ends (settleOpen).
     let jobs: McpOpenJob[] | undefined;
-    const stepped = await paidStep(onLedger, callId ?? name, { name, holdUsd: quote.holdUsd, basis: quote.basis, by: label.charged_by, ...(quote.openOf ? { pending: true as const } : {}) }, () => call(quote.unpricedJobs), () => {
+    const fee = falAdmission(quote.holdUsd, quote.basis, options.capped === false ? 0 : quote.unpricedJobs);
+    const unknown = (quote.unpricedJobs ?? 0) + (quote.estimates ?? 0);
+    const stepped = await paidStep(onLedger, callId ?? name, { name, ...fee, by: label.charged_by, ...(quote.openOf ? { pending: true as const } : {}) }, () => call(unknown), () => {
       if (!went) return 0;
       jobs = quote.openOf?.(raw);
       return jobs ? LEFT_OPEN : quote.chargeOf(raw);

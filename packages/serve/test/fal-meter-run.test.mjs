@@ -295,7 +295,7 @@ async function mediaOnLoopback(t, { cap, childRuns } = {}) {
   const job = { endpoint_id: "fal-ai/elevenlabs/speech-to-text", input: { audio_url: audioUrl } };
   const run = await api("POST", "/agents/listen/runs", { input: { content: `Call mcp__fal__run_model with ${JSON.stringify(job)}` }, ...(cap === undefined ? {} : { max_cost_usd: cap }) });
   assert.equal(run.status, 202, JSON.stringify(run.body));
-  const { rows } = await follow(api, run.body.run_id, ["completed", "failed"], { deadlineMs: 60_000 });
+  const { rows } = await follow(api, run.body.run_id, ["completed", "failed", "input_required"], { deadlineMs: 60_000 });
   const view = (await api("GET", `/runs/${run.body.run_id}`)).body;
   const sent = fake.log.filter((entry) => entry.method === "tools/call" && entry.tool === "run_model").length;
   return { rows, view, sent, asked, audioUrl };
@@ -308,6 +308,8 @@ for (const childRuns of [undefined, {}]) {
     assert.deepEqual(asked, [], "the guard refused the read before it connected");
     assert.equal(sent, 1);
     assert.equal(view.cost.tools_usd, null);
+    assert.equal(view.status, "input_required");
+    assert.equal(view.pending.kind, "budget", "the hold counts toward the next step");
   });
 
   test(`a fal job priced by its input media's length whose media the guard refuses runs with no cap, booked as an unknown charge, never $0${where}`, { timeout: 120_000 }, async (t) => {

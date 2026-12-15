@@ -1,7 +1,7 @@
 // fal on the model gateway with a price this server can't work out: the job is sent, never refused. fal's price could not
 // be read through the gateway (an error, no answer), fal states none for the model, or the job's units are not set by its
 // input: it is held at up to FAL_UNPRICED_HOLD_USD on the run's cap and booked at the charge the gateway states for it
-// (x-litellm-response-cost), else at $0, never at the hold. Turning estimates off skips the bound. The two video routers remain excluded.
+// (x-litellm-response-cost), else as unknown, never at the hold. Turning estimates off skips the bound. The two video routers remain excluded.
 import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -73,33 +73,48 @@ test("a price the gateway can't give is no refusal: the job is sent, held at up 
   }
 });
 
-test("an unpriced job the gateway states no charge for is booked at $0, never at its hold", async () => {
+test("an unpriced job the gateway states no charge for is booked as unknown, never at its hold", async () => {
   const base = baseOf();
   const gw = gateway({ [`GET ${pricing(base)}`]: REFUSED_403, ...taken(base, MODEL) });
   const book = ledger();
   const answer = await job(book, base, gw.fetch);
   assert.equal(answer.ok, true, JSON.stringify(answer));
-  assert.deepEqual(book.settles, [0]);
+  assert.deepEqual(book.settles, [null]);
 });
 
-test("an unpriced job whose submit answer is a 5xx (it may have run) is booked at $0, not its hold", async () => {
+test("an unpriced job whose submit answer is a 5xx (it may have run) is booked as unknown, not its hold", async () => {
   const base = baseOf();
   const gw = gateway({ [`GET ${pricing(base)}`]: REFUSED_403, [`POST ${base}/fal-submit/${MODEL}`]: json({ error: { message: "bad gateway" } }, 502) });
   const book = ledger();
   await job(book, base, gw.fetch);
-  assert.deepEqual(book.settles, [0]);
+  assert.deepEqual(book.settles, [null]);
 });
 
 test("with estimates off the gateway can still state a charge", async () => {
-  for (const cost of [undefined, "0.42"]) {
+  for (const cost of [undefined, "0", "0.42", "4.20"]) {
     const base = baseOf();
     const gw = gateway({ [`GET ${pricing(base)}`]: REFUSED_403, ...taken(base, MODEL, cost ? { [FAL_COST_HEADER]: cost } : {}) });
     const book = ledger();
     const answer = await job(book, base, gw.fetch, { estimate: false });
     assert.ok(answer.ok);
-    assert.deepEqual(book.settles, [Number(cost ?? 0)]);
+    assert.deepEqual(book.settles, [Number(cost) || null]);
     assert.equal(gw.calls.filter((c) => c.method === "POST").length, 1);
     assert.match(book.admits[0].basis, /its get_pricing answered 403: key not allowed to access this route/);
+  }
+});
+
+test("a settings estimate is never a bill and a gateway's reported charge is never multiplied", async () => {
+  const model = "fal-ai/ideogram/v3";
+  for (const cost of [undefined, "0.21"]) {
+    const base = baseOf();
+    const gw = gateway({
+      [`GET ${pricing(base, model)}`]: json({ prices: [{ endpoint_id: model, unit_price: 0.03, unit: "images", currency: "USD" }] }),
+      [`POST ${base}/fal-submit/${model}`]: json({ request_id: REQ }, 200, cost ? { [FAL_COST_HEADER]: cost } : {}),
+    });
+    const book = ledger();
+    await job(book, base, gw.fetch, { model, input: { rendering_speed: "turbo" }, estimate: false });
+    assert.equal(book.admits[0].holdUsd, 0.09);
+    assert.deepEqual(book.settles, [cost ? Number(cost) : null]);
   }
 });
 

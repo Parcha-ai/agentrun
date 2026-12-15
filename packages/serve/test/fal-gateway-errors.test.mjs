@@ -87,7 +87,7 @@ test("another model's operator price does not apply when a job runs unpriced", a
   const out = await bookedIn({ call: "call-1", paid: book.paid }, () => falJob({ model: FLUX, input: { prompt: "x" } }, deps));
   assert.equal(out.ok, false, "the submitted job returned no request id");
   assert.equal(sent.filter((method) => method === "POST").length, 1);
-  assert.deepEqual(book.settles, [0]);
+  assert.deepEqual(book.settles, [null]);
 });
 
 test("direct: fal answers 404 for a model it does not serve: named, nothing charged, the other models listed", async () => {

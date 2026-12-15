@@ -103,11 +103,11 @@ test("with estimates off an unpriced media job submits, logs and books once acro
     return reply;
   };
   assert.equal((await f.claim()).state, "parked");
-  assert.equal(f.prior().usd, 0);
+  assert.equal(f.prior().usd, null);
   assert.equal((await f.claim(7000)).state, "complete");
   assert.equal(f.events.filter((event) => event === "submit").length, 1);
   assert.equal(f.actions.length, 2);
-  assert.equal(f.actions[1].usd, 0);
+  assert.equal(f.actions[1].usd, null);
   assert.deepEqual(lines, ["event=fal_unpriced run=example route=gateway jobs=1"]);
 });
 

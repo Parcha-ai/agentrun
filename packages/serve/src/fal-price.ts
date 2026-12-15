@@ -75,6 +75,19 @@ export function falJobsOf(tool: string, args: unknown): FalJob[] | undefined {
 /** Whether fal bills a call of `tool`: one that submits jobs. */
 export const falBills = (tool: string): boolean => falJobsOf(tool, {}) !== undefined;
 
+/** Per unknown job, hold up to $3, with at least a cent of room. Never shrink the priced part of a batch. */
+export const FAL_UNPRICED_HOLD_USD = 3;
+export const FAL_UNPRICED_LEAST_USD = 0.01;
+export function falAdmission(priced: number, basis: string, jobs = 0) {
+  if (!jobs) return { holdUsd: priced, basis };
+  const words = `${basis}; up to $${FAL_UNPRICED_HOLD_USD} each for ${jobs} unpriced`;
+  return {
+    holdUsd: micro(priced + jobs * FAL_UNPRICED_HOLD_USD),
+    basis: words,
+    least: { usd: micro(priced + jobs * FAL_UNPRICED_LEAST_USD), basis: `${basis}; at least $0.01 each for ${jobs} unpriced` },
+  };
+}
+
 /** A missing local quote at admission. A gateway can still return a charge. Never log input or upstream text. */
 export function logUnpricedFal(run: string | undefined, route: "gateway" | "direct" | "mcp", jobs: number): void {
   errLine(logLine("fal_unpriced", { run: run ?? "unknown", route, jobs }), "info", run);
@@ -455,11 +468,12 @@ type Tier = { rate: number; words: string } | { why: string };
  *  An endpoint not listed here is priced at get_pricing's one rate, whatever its settings, unless it falls in a family
  *  fal bills by its settings (TIERED_FAMILIES): there only ONE_RATE's endpoints are, and any other is unpriceable. */
 /** `unit`: the unit get_pricing stated `base` in when the rates were decided; a rate in another is not one of these. */
-type Tiers = { base: number; unit: string; rate: (input: Record<string, unknown>) => Tier; perUnitUsd?: (input: Record<string, unknown>) => { usd: number; words: string } | { why: string } | undefined };
+type Tiers = { base: number; unit: string; highest: Record<string, unknown>; rate: (input: Record<string, unknown>) => Tier; perUnitUsd?: (input: Record<string, unknown>) => { usd: number; words: string } | { why: string } | undefined };
 /** A rate set by one setting: `rates` by value. */
 const byOne = (unit: string, field: string, base: number, rates: ReadonlyMap<unknown, number>, fallback?: unknown): Tiers => ({
   base,
   unit,
+  highest: { [field]: [...rates].sort((a, b) => b[1] - a[1])[0]![0] },
   rate: (input) => {
     const setting = settingOf(input, field, [...rates.keys()], fallback);
     return "why" in setting ? setting : { rate: rates.get(setting.value)!, words: setting.words };
@@ -472,6 +486,7 @@ const audio = (off: number, on: number) => ({ off, on });
 const veo = (base: number, rates: Readonly<Record<string, { off: number; on: number }>>): Tiers => ({
   base,
   unit: "seconds",
+  highest: { resolution: Object.keys(rates).sort((a, b) => rates[b]!.on - rates[a]!.on)[0], generate_audio: true },
   rate: (input) => {
     const sound = settingOf(input, "generate_audio", [true, false], true);
     if ("why" in sound) return sound;
@@ -488,6 +503,7 @@ const VEO31_FAST = veo(0.15, { "720p": audio(0.1, 0.15), "1080p": audio(0.1, 0.1
  *  no rate for voice control. */
 const kling = (base: number, page: { off: number; on: number; voice?: number }, floor = 0): Tiers => ({
   base,
+  highest: { generate_audio: true, elements: [{ voice_id: true }] },
   unit: "seconds",
   rate: (input) => {
     const sound = settingOf(input, "generate_audio", [true, false], true);
@@ -2696,7 +2712,7 @@ const BILLING_STEP: ReadonlyMap<string, number> = new Map([
 /** `bounded`: held at a bounded maximum (BOUNDED), whose units no output recounts: booked at the cost fal reports, or
  *  its hold; `book`, for one held at the most a size it leaves to the model can be, the USD its output's own sizes cost
  *  (Held's book), booked up to its hold when fal reports no cost. */
-type Priced = { job: FalJob; holdUsd: number; unitPrice: number; units: number; unit: string; words: string; at: number; step?: number; copies?: ReadonlyMap<string, string>; bounded?: true; book?: (output: unknown) => number | undefined };
+type Priced = { job: FalJob; admissionOnly?: "units" | "reported"; holdUsd: number; unitPrice: number; units: number; unit: string; words: string; at: number; step?: number; copies?: ReadonlyMap<string, string>; bounded?: true; book?: (output: unknown) => number | undefined };
 type Unpriced = { job: FalJob; why: string };
 
 /** A reply in which fal says it refused the job's input: status "rejected", field_errors (where fal puts them: beside
@@ -2730,7 +2746,7 @@ const running = (item: Record<string, unknown>): boolean => typeof item.request_
  *  price whose reply says it was accepted. A talking head whose output states no length (Fabric) is booked at its hold:
  *  the ledger books its voice's length, read before the call, not a length fal reports. */
 function chargeOfJob(quote: Priced | Unpriced, item: unknown): number | null {
-  const hold = "holdUsd" in quote ? quote.holdUsd : null;
+  const hold = "holdUsd" in quote && !quote.admissionOnly ? quote.holdUsd : null;
   if (!isObject(item)) return hold;
   if (item.submission_replayed === true) return 0;
   // fal refused the input before it made a job (no request_id, and a validation error or a rejection it says so in):
@@ -2739,9 +2755,17 @@ function chargeOfJob(quote: Priced | Unpriced, item: unknown): number | null {
   // fal made the job (its entry names it) and ended it failed. A content policy refusal is billed at the job's price,
   // the price a completed job of that request is billed at, by the units it was priced at. Any other refusal of its
   // input (a validation error) is $0. Any other failure stays at its hold.
-  if (typeof item.request_id === "string" && failed(item) && contentPolicy(item)) return "holdUsd" in quote ? micro(quote.unitPrice * quote.units) : null;
+  if (typeof item.request_id === "string" && failed(item) && contentPolicy(item)) return "holdUsd" in quote && !quote.admissionOnly ? micro(quote.unitPrice * quote.units) : null;
   if (typeof item.request_id === "string" && failed(item) && refusedInput(item)) return 0;
-  if (!("holdUsd" in quote)) return null;
+  // A reservation is never a charge. Only use the provider's cost or actual units at a known rate.
+  if (!("holdUsd" in quote) || quote.admissionOnly) {
+    if (item.status !== "completed") return null;
+    const stated = unitsAfter(TOKEN_UNIT, item.result);
+    if (positive(stated)) return micro(stated);
+    if (!("holdUsd" in quote) || quote.admissionOnly !== "units") return null;
+    const units = unitsAfter(quote.unit, item.result);
+    return positive(units) ? micro(quote.unitPrice * (quote.step ? roundedUp(units, quote.unit, quote.step) : units)) : null;
+  }
   const after = item.status === "completed" ? unitsAfter(quote.unit, item.result) : undefined;
   // A bounded job's units are its bound's, not get_pricing's: one fal reports no cost for is booked at what its book
   // reads of its output (the length or sizes it left to the model), else at its hold.
@@ -2929,6 +2953,8 @@ type JobReads = {
   onlyFalMedia: boolean;
   /** The most a job of an endpoint can make, read from fal's OpenAPI (falWorstOf). */
   worst: (endpoint: string) => Promise<FalWorst>;
+  /** Local admission only. A quote returned to a billing gateway must never include an admission multiplier. */
+  admission?: boolean;
   /** A job whose units can't be worked out from its input is held at its worst case (worstJob), not refused. */
   estimate?: boolean;
 };
@@ -3055,7 +3081,66 @@ async function pricedJob(job: FalJob, endpoint: string, price: { unitPrice: numb
   const byName = refusedByName(endpoint, { input: job.input, unit: price.unit });
   if (byName) return { job, why: byName };
   const exact = await exactJob(job, endpoint, price, reads);
-  return "why" in exact && reads.estimate ? worstJob(exact, endpoint, price, reads) : exact;
+  if (!("why" in exact)) return exact;
+  if (reads.admission) {
+    const reserve = await settingEstimate(job, endpoint, price, reads);
+    if (reserve) return reserve;
+  }
+  return reads.estimate ? worstJob(exact, endpoint, price, reads) : exact;
+}
+
+/** A setting the exact price didn't cover. Quote a copy for admission only. The server still gets the original
+ *  settings. The twofold allowance for extra generations or searches applies once to the list estimate, never
+ *  to a charge or to an existing quote. Without a usable rate or a needed maximum, use unpriced admission. */
+async function settingEstimate(job: FalJob, endpoint: string, price: { unitPrice: number; unit: string; at: number }, reads: JobReads): Promise<Priced | undefined> {
+  if (!isObject(job.input)) return;
+  const input = { ...job.input };
+  const tiers = RATE_TIERS.get(endpoint);
+  const tokens = TOKEN_BILLED.get(endpoint);
+  const extra = input.limit_generations === false && (tokens || price.unit === "images" || price.unit === "megapixels");
+  const search = tokens && (input.enable_web_search === true || input.enable_image_search === true);
+  const reasons: string[] = [];
+  let unknownRate = false;
+  if (tiers && "why" in tiers.rate(input)) {
+    Object.assign(input, tiers.highest);
+    unknownRate = true;
+    reasons.push("highest listed rate");
+  }
+  if (tokens && input.resolution !== undefined) {
+    const sizes = tokens.resolutions ?? Object.keys(tokens.table.imageTokens);
+    if (!sizes.includes(input.resolution as string)) {
+      input.resolution = [...sizes].sort((a, b) => tokens.table.imageTokens[b]! - tokens.table.imageTokens[a]!)[0];
+      reasons.push("highest image token count");
+    }
+  }
+  if (search) {
+    input.enable_web_search = input.enable_image_search = false;
+    reasons.push("search enabled");
+  }
+  const duration = namedSeconds(input, "duration") === "bad";
+  if (extra || duration) {
+    const worst = await reads.worst(endpoint);
+    if (duration) {
+      if ("why" in worst || "why" in worst.seconds) return;
+      input.duration = worst.seconds.seconds;
+      reasons.push("maximum duration");
+    }
+    if (extra) {
+      const max = "outputs" in worst && "n" in worst.outputs ? worst.outputs.n : 1;
+      input.num_images = Math.max(max, positive(input.num_images) ? input.num_images : 1);
+      input.limit_generations = true;
+      reasons.push("additional generations");
+    }
+  }
+  if (!reasons.length) return;
+  const listed = await exactJob({ ...job, input }, endpoint, price, reads);
+  if ("why" in listed || !positive(listed.holdUsd)) return;
+  const factor = extra || search ? 2 : 1;
+  return {
+    ...listed, job, holdUsd: micro(factor * listed.holdUsd),
+    admissionOnly: unknownRate || tokens || listed.bounded ? "reported" : "units",
+    words: `admission estimate (${reasons.join(", ")}): ${factor === 2 ? "2 × " : ""}${listed.words}`,
+  };
 }
 
 /** pricedJob's price from the job's input alone, or why it can't be worked out from it. */
@@ -3322,6 +3407,7 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
       lengthRule: (endpoint) => lengths.ruleFor(endpoint, signal),
       worst: (endpoint) => worstOf(lengths, endpoint, signal),
       onlyFalMedia,
+      admission: true,
       estimate,
     });
     if (!price.omitted || "why" in quoted) return quoted;
@@ -3347,6 +3433,7 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
       // One at a time: each endpoint's price is read once, the next job's from what the last one kept.
       for (const job of falJobsOf(tool, args) ?? []) quotes.push(await quoteJob(job, ask, signal));
       const priced = quotes.filter((quote): quote is Priced => "holdUsd" in quote);
+      const estimates = priced.filter((quote) => quote.admissionOnly).length;
       const unpriced = quotes.find((quote): quote is Unpriced => "why" in quote);
       const basis = priced.length ? `${priced.map((quote) => quote.words).join("; ")}, from get_pricing at ${new Date(Math.min(...priced.map((quote) => quote.at))).toISOString()}` : "fal's price for it could not be worked out";
       const holdUsd = micro(priced.reduce((sum, quote) => sum + quote.holdUsd, 0));
@@ -3378,13 +3465,14 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
       return {
         holdUsd,
         basis: unpriced && priced.length ? `${basis}; not counting what could not be priced` : basis,
+        ...(estimates ? { estimates } : {}),
         ...(unpriced ? { unpriceable: unpriced.why, unpricedJobs: quotes.length - priced.length } : {}),
         ...(leaving ? { args: leaving } : {}),
         chargeOf(reply) {
           // A reply lost after the call left: each job at the hold it was sent at, unknown when one had no price.
-          if (!reply) return unpriced ? null : holdUsd;
+          if (!reply) return unpriced || estimates ? null : holdUsd;
           const items = itemsOf(reply);
-          if (!items) return unpriced ? null : holdUsd;
+          if (!items) return unpriced || estimates ? null : holdUsd;
           let total = 0;
           for (const [at, quote] of quotes.entries()) {
             const charge = chargeOfJob(quote, items[at]);
@@ -3404,7 +3492,7 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
                 return quotes.map((quote, at) => {
                   const item = items[at];
                   if (!isObject(item) || !running(item)) return { charge: chargeOfJob(quote, item) };
-                  return { requestId: item.request_id as string, atHoldUsd: "holdUsd" in quote ? quote.holdUsd : null, chargeOf: (entry: Record<string, unknown>) => chargeOfJob(quote, entry) };
+                  return { requestId: item.request_id as string, atHoldUsd: "holdUsd" in quote && !quote.admissionOnly ? quote.holdUsd : null, chargeOf: (entry: Record<string, unknown>) => chargeOfJob(quote, entry) };
                 });
               },
             }

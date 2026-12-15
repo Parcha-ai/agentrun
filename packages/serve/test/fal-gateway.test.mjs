@@ -431,7 +431,7 @@ test("direct: a job its input asks more of is held at what fal bills for it, nev
   assert.ok(near(book.settles[0]?.[1], 0.006), "booked at it");
 });
 
-test("direct: unknown units send one job and book zero on the server's own key", async () => {
+test("direct: unknown units send one job and record unknown cost on the server's own key", async () => {
   const fal = gateway(completesDirect());
   const book = ledger();
   const answer = await run(book, { model: MODEL, input: { prompt: "a zebra" } }, deps({ route: "direct", base: DIRECT, key: () => FAL_KEY, fetch: fal.fetch, work: work().ws, guard: png().guard }));
@@ -439,19 +439,20 @@ test("direct: unknown units send one job and book zero on the server's own key",
   assert.equal(fal.calls.filter((c) => c.method === "POST").length, 1);
   assert.equal(book.admits.length, 1);
   assert.ok(!book.admits[0].onModelKey);
+  assert.equal(book.settles[0][1], null);
   assert.match(book.admits[0].basis, /image_size/);
   assert.ok(!book.admits[0].basis.includes(FAL_KEY));
-  assert.equal(answer.usd, 0);
+  assert.equal(answer.usd, undefined);
 });
 
-test("direct: no USD price still sends the job once and books zero", async () => {
+test("direct: no USD price still sends the job once and records unknown cost", async () => {
   for (const pricing of [priceList(500), json({ prices: [] }), json({ prices: [{ endpoint_id: MODEL, unit_price: 0, unit: "megapixels", currency: "USD" }] })]) {
     const fal = gateway(completesDirect(pricing));
     const book = ledger();
     const answer = await run(book, { model: MODEL, input: SIZED }, deps({ route: "direct", base: DIRECT, key: () => FAL_KEY, fetch: fal.fetch, work: work().ws, guard: png().guard }));
     assert.ok(answer.ok);
     assert.equal(fal.calls.filter((c) => c.method === "POST").length, 1);
-    assert.equal(answer.usd, 0);
+    assert.equal(answer.usd, undefined);
     assert.equal(book.admits.length, 1);
   }
 });
@@ -494,14 +495,14 @@ test("direct: a job fal bills by its input media's length is priced from that me
   const iso = gateway(routes);
   const clip = await run(ledger(), { model: STT, input: { audio_url: CLIP } }, deps({ models: { ...MODELS, [STT]: 0.01 }, route: "direct", base: DIRECT, key: () => FAL_KEY, fetch: iso.fetch, work: work().ws, guard: network({ [CLIP]: () => new Response(SAMPLES.mp4.bytes, { status: 200, headers: { "content-type": "video/mp4" } }) }).guard }));
   assert.ok(clip.ok);
-  assert.equal(clip.usd, 0);
+  assert.equal(clip.usd, undefined);
   assert.equal(iso.calls.filter((c) => c.method === "POST").length, 1);
 
   // Audio that isn't there: its length can't be read.
   const lost = gateway(routes);
   const missing = await run(ledger(), { model: STT, input: { audio_url: "https://v3.fal.media/files/gone.wav" } }, deps({ models: { ...MODELS, [STT]: 0.01 }, route: "direct", base: DIRECT, key: () => FAL_KEY, fetch: lost.fetch, work: work().ws, guard: network({}).guard }));
   assert.ok(missing.ok);
-  assert.equal(missing.usd, 0);
+  assert.equal(missing.usd, undefined);
   assert.equal(lost.calls.filter((c) => c.method === "POST").length, 1);
 
   // Audio on a host of the caller's choosing: it could be read short here and fetched long by fal, on this server's key.
@@ -512,7 +513,7 @@ test("direct: a job fal bills by its input media's length is priced from that me
     const book = ledger();
     const answer = await run(book, { model: STT, input: { audio_url } }, deps({ models: { ...MODELS, [STT]: 0.01 }, route: "direct", base: DIRECT, key: () => FAL_KEY, fetch: off.fetch, work: work().ws, guard: elsewhere.guard }));
     assert.ok(answer.ok, audio_url);
-    assert.equal(answer.usd, 0);
+    assert.equal(answer.usd, undefined);
     assert.deepEqual(elsewhere.dialled, [], `${audio_url} never read`);
     assert.equal(off.calls.filter((c) => c.method === "POST").length, 1);
     assert.equal(book.admits.length, 1);

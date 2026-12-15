@@ -26,6 +26,7 @@ const near = (actual, expected, what) => assert.ok(typeof actual === "number" &&
 
 /** fal's get_pricing answers, by endpoint: [unit_price, unit]. */
 const PRICES = {
+  "google/nano-banana-3": [1, "units"],
   "fal-ai/ideogram/v3": [0.03, "images"],
   "fal-ai/flux/schnell": [0.003, "megapixels"],
   "fal-ai/elevenlabs/tts/eleven-v3": [0.1, "1000 characters"],
@@ -68,7 +69,7 @@ const reply = (args, { status = "completed", result, replayed = false } = {}) =>
  *  `settleRefusals`: how many of the first settles of each step the ledger refuses (its write failed), the later ones
  *  booked. `turnWriteFailures`: how many of the ledger's first writes of a settled step (its runner.turn) its store
  *  refuses, inside the run's own ledger, the later ones written. */
-async function setup(t, { capUsd = 1, entry = { meter: "fal" }, runId, run, pricing, gate, media, upload, put, now = () => T0, url, ledger = true, ends, settleRefusals = 0, turnWriteFailures = 0 } = {}) {
+async function setup(t, { capUsd = 1, entry = { meter: "fal" }, runId, run, pricing, gate, media, upload, put, now = () => T0, url, worstFor, ledger = true, ends, settleRefusals = 0, turnWriteFailures = 0 } = {}) {
   const fake = await startFakeMcp({ token: TOKEN, ...(gate ? { gate } : {}) });
   t.after(() => fake.close());
   const asked = { pricing: [], jobs: [], media: [], reads: [], uploads: [], puts: [] };
@@ -139,7 +140,7 @@ async function setup(t, { capUsd = 1, entry = { meter: "fal" }, runId, run, pric
     capped: capUsd !== null,
     now,
     // fal's OpenAPI, as recorded (fixtures/fal-openapi.json): an endpoint with none recorded can't be read.
-    falLengths: falLengthRules({ read: async (endpoint) => { if (!Object.hasOwn(OPENAPI, endpoint)) throw new Error("fal's OpenAPI answered 404"); return OPENAPI[endpoint]; } }),
+    falLengths: worstFor ? { worstFor, ruleFor: async () => ({ why: "no rule" }) } : falLengthRules({ read: async (endpoint) => { if (!Object.hasOwn(OPENAPI, endpoint)) throw new Error("fal's OpenAPI answered 404"); return OPENAPI[endpoint]; } }),
     // A pin at fal's own address is sent to the fake.
     ...(url ? { fetch: (input, init) => fetch(String(input instanceof Request ? input.url : input).replace(url, fake.url), init) } : {}),
     media: async (at, _signal, read) => {
@@ -177,7 +178,8 @@ async function sentUnpriced(run, tool, job, why) {
   await run.call(tool, job);
   assert.equal(run.received(tool), before + 1, why);
   assert.deepEqual(run.asked.jobs.at(-1).args.input, JSON.parse(JSON.stringify(job.input)), why);
-  assert.equal(run.admits.at(-1).holdUsd, 0, why);
+  assert.equal(run.admits.at(-1).holdUsd, 3, why);
+  assert.equal(run.admits.at(-1).least.usd, 0.01, why);
   if (tool === "submit_job") await run.settleOpen();
   assert.equal((await run.turns()).at(-1), null, why);
 }
@@ -248,11 +250,13 @@ test("a job is held and booked at the rate its settings are billed at: get_prici
   near(run.admits[6].holdUsd, 4 * (0.3 + 0.015), "4 images at 4K, each with the web search's $0.015");
   await run.call("run_model", head(FABRIC, { resolution: "720p" }));
   near(run.admits[7].holdUsd, 0.15 * 4, "Fabric at 720p, the 4 s voice");
-  await sentUnpriced(run, "run_model", { endpoint_id: "fal-ai/ideogram/v3", input: { prompt: "a logo", rendering_speed: "turbo" } });
+  await run.call("run_model", { endpoint_id: "fal-ai/ideogram/v3", input: { prompt: "a logo", rendering_speed: "turbo" } });
+  near(run.admits[8].holdUsd, 0.09, "no rate for this spelling, held at the highest tier");
+  assert.equal((await run.turns())[8], null);
   // The variants: Nano Banana Pro edit at Nano Banana Pro's rates; Ideogram character at its page's rates, $0.15 an image
   // at BALANCED (its default) against get_pricing's $0.05; a variant of a family billed by its settings that is not
   // decided here has no known charge.
-  const variants = await setup(t, { capUsd: 5, run: (args) => reply(args, { status: "processing" }) });
+  const variants = await setup(t, { capUsd: 20, run: (args) => reply(args, { status: "processing" }) });
   await variants.call("run_model", { endpoint_id: "fal-ai/nano-banana-pro/edit", input: { prompt: "a poster", image_urls: ["https://v3.fal.media/files/i.png"], num_images: 4, resolution: "4K", enable_web_search: true } });
   near(variants.admits[0].holdUsd, 4 * (0.3 + 0.015), "edit: 4 images at 4K, each with the web search's $0.015");
   await variants.call("run_model", { endpoint_id: "fal-ai/ideogram/character", input: { prompt: "a mascot", reference_image_urls: ["https://v3.fal.media/files/r.png"] } });
@@ -266,7 +270,9 @@ test("a job is held and booked at the rate its settings are billed at: get_prici
   near(variants.admits[4].holdUsd, 0.16, "Nano Banana 2: 1 image at 4K, double its $0.08");
   await variants.call("run_model", { endpoint_id: "ideogram/v4/tiling", input: { prompt: "a pattern", expansion_model: "None" } });
   near(variants.admits[5].holdUsd, 0.24, "Ideogram v4 tiling: square_hd, its default, held at 4 megapixels at BALANCED's $0.06");
-  await sentUnpriced(variants, "run_model", { endpoint_id: "fal-ai/nano-banana-pro", input: { prompt: "4 separate variations", num_images: 1, limit_generations: false } });
+  await variants.call("run_model", { endpoint_id: "fal-ai/nano-banana-pro", input: { prompt: "4 separate variations", num_images: 1, limit_generations: false } });
+  assert.match(variants.admits[6].basis, /additional generations/);
+  assert.equal((await variants.turns())[6], null);
   // Settled at the images returned, at the same rate, the web search's charge per image.
   const done = await setup(t, { capUsd: 5, run: (args) => reply(args, { result: { images: [{ url: "https://v3.fal.media/1.png" }, { url: "https://v3.fal.media/2.png" }] } }) });
   await done.call("run_model", { endpoint_id: "fal-ai/ideogram/v3", input: { prompt: "a logo", num_images: 2 } });
@@ -365,7 +371,9 @@ test("a job with unknown units runs under a cap and without one, with unknown ch
   assert.equal(capped.received("run_model"), 1);
   assert.deepEqual(await capped.turns(), [null]);
   assert.equal((await capped.cost()).usd, null);
-  assert.equal(capped.admits[0].holdUsd, 0);
+  assert.equal(capped.admits[0].holdUsd, 3);
+  assert.equal(capped.admits[0].least.usd, 0.01);
+  assert.equal(capped.spent(), 1, "counts the room it held toward the cap");
   assert.match(capped.admits[0].basis, /could not be worked out/);
 
   const open = await setup(t, { capUsd: null, run: (args) => reply(args, { result: { text: "hello" } }) });
@@ -558,7 +566,7 @@ test("calls that copy the same bytes at once share one copy, and a copy that fai
   assert.deepEqual(run.asked.jobs.map((sent) => sent.args.input.audio_url), ["https://v3.fal.media/files/up/1-input.wav", "https://v3.fal.media/files/up/1-input.wav"], "both leave naming the one copy");
   // A copy that failed is not kept: the next call of the same bytes copies them again.
   let fails = 1;
-  const flaky = await setup(t, { media, upload: () => (fails-- > 0 ? { isError: true, content: [{ type: "text", text: "upload failed" }] } : { content: [{ type: "text", text: JSON.stringify({ cdn_url: "https://v3.fal.media/files/up/again.wav" }) }] }), run: (args) => reply(args, { result: { text: "hello" } }) });
+  const flaky = await setup(t, { capUsd: 4, media, upload: () => (fails-- > 0 ? { isError: true, content: [{ type: "text", text: "upload failed" }] } : { content: [{ type: "text", text: JSON.stringify({ cdn_url: "https://v3.fal.media/files/up/again.wav" }) }] }), run: (args) => reply(args, { result: { text: "hello" } }) });
   await sentUnpriced(flaky, "run_model", stt("https://media.example/a.wav"));
   await flaky.call("run_model", stt("https://media.example/a.wav"));
   assert.equal(flaky.asked.uploads.length, 2, "a failed copy is tried again");
@@ -574,7 +582,7 @@ test("only an endpoint fal bills by the length of the media it is given is price
   assert.equal(dub.admits[0].basis, "fal's price for fal-ai/elevenlabs/dubbing: $0.6 per minute × 1 (its input media's length, 3.096 s read before the call, in whole minutes), from get_pricing at 2026-11-20T12:00:00.000Z");
   // LatentSync bills per second of its output video, with a minimum up to 40 s that get_pricing does not state;
   // infinitalk and merge-audio-video bill an output no input states either.
-  const capped = await setup(t, { media });
+  const capped = await setup(t, { media, capUsd: 20 });
   for (const [endpoint_id, input] of [
     ["fal-ai/latentsync", { video_url: "https://media.example/clip.mp4", audio_url: "https://media.example/voice.mp3" }],
     ["fal-ai/infinitalk", { image_url: "https://media.example/face.png", audio_url: "https://media.example/voice.mp3", prompt: "a host speaks" }],
@@ -653,13 +661,14 @@ test("a talking head is held at the next whole second past its voice's length, r
 });
 
 test("a talking head whose voice can't be read, or whose rate get_pricing doesn't state, runs unpriced under a cap", async (t) => {
-  const run = await setup(t, { media: TALKING_MEDIA });
-  // Fabric's resolution sets its rate and has no default (its OpenAPI), so a job that sends none, or one fal's model page
-  // names no rate for, is not priced.
+  // No named rate for this resolution. Hold the highest at the voice's measured length.
   for (const resolution of [undefined, "480", "1080p"]) {
-    await sentUnpriced(run, "run_model", head(FABRIC, resolution === undefined ? {} : { resolution }));
+    const tier = await setup(t, { media: TALKING_MEDIA });
+    await tier.call("run_model", head(FABRIC, resolution === undefined ? {} : { resolution }));
+    near(tier.admits[0].holdUsd, 4 * 0.15, "highest rate for the measured voice");
+    assert.deepEqual(await tier.turns(), [null]);
   }
-  assert.deepEqual(run.asked.media, [], "no voice was read for a rate that can't be priced");
+  const run = await setup(t, { media: TALKING_MEDIA, capUsd: 50 });
   // A voice that is not at an https URL is never read.
   for (const audio_url of ["http://media.example/voice.mp3", "ftp://media.example/voice.mp3", "", 3, undefined]) {
     await sentUnpriced(run, "run_model", head(OMNIHUMAN, { audio_url }));
@@ -708,7 +717,8 @@ test("submit_jobs is held at the sum of its jobs; a mixed batch holds the priced
   await run.call("submit_jobs", { requests: mixed });
   assert.equal(run.received("submit_jobs"), 2);
   assert.deepEqual(run.asked.jobs[1].args.requests, mixed);
-  near(run.admits[1].holdUsd, 0.03, "only the priced job");
+  near(run.admits[1].holdUsd, 3.03, "priced job plus room for one unknown");
+  near(run.admits[1].least.usd, 0.04, "never shrink the priced part");
   await run.settleOpen();
   assert.equal((await run.turns())[1], null, "as for an uncapped batch");
   const short = await setup(t, { capUsd: 0.02 });
@@ -734,14 +744,66 @@ test("an unpriced MCP job logs after approval and before the server answers", as
   assert.deepEqual(lines, atServer);
 });
 
+test("estimates for settings reserve room without changing the request or billing the estimate", async (t) => {
+  const worstFor = async () => ({ seconds: { seconds: 10, from: "duration" }, outputs: { n: 4, from: "num_images" } });
+  for (const [endpoint_id, input, expected] of [
+    ["fal-ai/ideogram/v3", { rendering_speed: "turbo", num_images: 2 }, 0.18],
+    ["fal-ai/nano-banana-pro", { limit_generations: false, num_images: 1 }, 2 * 4 * 0.15],
+    [KLING, { duration: "long" }, 0.7],
+  ]) {
+    const meter = await setup(t, { capUsd: 10, worstFor });
+    await meter.call("run_model", { endpoint_id, input });
+    assert.deepEqual(meter.asked.jobs[0].args.input, input);
+    near(meter.admits[0].holdUsd, expected, endpoint_id);
+    assert.deepEqual(await meter.turns(), [null]);
+    assert.equal((await meter.cost()).usd, null);
+    const short = await setup(t, { capUsd: expected - 0.001, worstFor });
+    assert.equal((await short.call("run_model", { endpoint_id, input })).isError, true);
+    assert.equal(short.received("run_model"), 0);
+  }
+});
+
+test("search on a token-priced image uses twice the list estimate only at admission and books the full reported cost", async (t) => {
+  const run = await setup(t, { capUsd: 20, run: (args) => reply(args, { result: { usage: { cost: 5 } } }) });
+  const endpoint_id = "google/nano-banana-3";
+  const input = { prompt: "a kite" };
+  await run.call("run_model", { endpoint_id, input });
+  await run.call("run_model", { endpoint_id, input: { ...input, enable_web_search: true } });
+  near(run.admits[1].holdUsd, run.admits[0].holdUsd * 2, "search estimate");
+  assert.equal(run.asked.jobs[1].args.input.enable_web_search, true);
+  assert.equal((await run.turns())[1], 5, "no clamp to the estimate");
+});
+
+test("a capped unpriced call needs one cent of room for each job, even at exact exhaustion", async (t) => {
+  const job = { endpoint_id: "fal-ai/whisper", input: { audio_url: "https://media.example/a.mp3" } };
+  const full = await setup(t, { capUsd: 0.03 });
+  await full.call("run_model", { endpoint_id: "fal-ai/ideogram/v3", input: { prompt: "kite", rendering_speed: "TURBO" } });
+  assert.equal(full.spent(), 0.03);
+  assert.equal((await full.call("run_model", job)).isError, true);
+  assert.equal(full.received("run_model"), 1);
+  const requests = [0, 1].map((index) => ({ index, ...job }));
+  for (const capUsd of [0.019, 0.02, 7]) {
+    const pair = await setup(t, { capUsd });
+    await pair.call("submit_jobs", { requests });
+    assert.equal(pair.received("submit_jobs"), capUsd < 0.02 ? 0 : 1);
+    if (capUsd < 0.02) continue;
+    await pair.settleOpen();
+    assert.equal(pair.spent(), Math.min(capUsd, 6));
+    assert.equal((await pair.cost()).usd, null);
+    assert.deepEqual(await pair.turns(), [null]);
+  }
+});
+
 test("an unpriced job cannot hide an excluded model in the same batch", async (t) => {
   for (const endpoint_id of ["openrouter/router/video", "openrouter/router/video/enterprise", "bria/video/background-removal/realtime"]) {
-    const run = await setup(t);
-    const requests = [{ index: 0, endpoint_id: "fal-ai/whisper", input: {} }, { index: 1, endpoint_id, input: {} }];
-    const answer = await run.call("submit_jobs", { requests });
-    assert.equal(answer.isError, true);
-    assert.equal(run.received("submit_jobs"), 0);
-    assert.deepEqual(await run.records(), []);
+    for (const capUsd of [1, null]) {
+      const run = await setup(t, { capUsd });
+      const requests = [{ index: 0, endpoint_id: "fal-ai/whisper", input: {} }, { index: 1, endpoint_id, input: {} }];
+      const answer = await run.call("submit_jobs", { requests });
+      assert.equal(answer.isError, true);
+      assert.equal(run.received("submit_jobs"), 0);
+      assert.deepEqual(await run.records(), []);
+    }
   }
 });
 

@@ -238,9 +238,9 @@ test("fal listing closes with the request and quotes with the response, with liv
   await read(quote, 403, "6b9156348f3fe9222f882bad755967dbd8a219e5403fc1e27978a60e5d7d540d", { body: "bad", headers: { "AgentRun-Caller": "user:1" } });
   await read(quote, 400, "ab6c2d31e9e44451c7d7bf2f84602ac48225e3d967f757ed9b1c00aeaa3550d2", { body: "bad" });
   assert.deepEqual(calls, []);
-  await read(listing, 200, "ba1091f806f5d7ce8664e47c09d89e93d2f22e8a777546482149474fae40dba1");
+  await read(listing, 200, "22b2b7ee7ebd65a19e429d0ec6a70115bec2be212700a6f912b85c7bf62bc316");
   process.env.AGENT_FAL_PRICES = price(0.005);
-  const list = await read(listing, 200, "139a91434a4444bfa3cee2c42735789c13167bcaddb19937cefd826171ce1b60");
+  const list = await read(listing, 200, "4905b018120ad11536b6072f4ec51cfe8bb12f699737c2f506cb96e45edaacde");
   assert.equal(list.models[0].price_usd, 0.005);
   assert.match(list.pricing, /a job without a quote runs at the charge the gateway states/);
   const flux = {

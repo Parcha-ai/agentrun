@@ -2932,12 +2932,16 @@ is used in its place.
   the most outputs. Its words start `estimated:` and name that worst case.
   `AGENT_FAL_ESTIMATE=off` skips this bound. If no quote is available, the job still goes through the usual
   budget check. It holds up to $3 while running and needs at least $0.01 of room under a cap. The gateway can
-  still state a charge. With no stated charge the run books $0, including on a server using its own key, where
-  fal bills the server separately. The runner logs `fal_unpriced`. Session endpoints and the two OpenRouter
+  still state a charge. With no quoted or reported price, usage shows an unknown cost and the cap counts
+  the hold. On a server using its own key, fal bills the server separately. The runner logs `fal_unpriced`.
+  Session endpoints and the two OpenRouter
   video routers remain excluded from unpriced submission. A model fal bills by its token usage (its pricing API
   states it in "units" at $1, a dollar of usage known only after the job; Nano Banana 3) is quoted before it is sent
   from the per-token rates fal publishes on its page: per image, its resolution's image tokens, a cap on its thinking
-  for its thinking level and its input, times its images. That quote is its hold and its charge. Web and image searches can leave that quote unknown. For one more release the operator may still set
+  for its thinking level and its input, times its images. Where search or extra generations leave the
+  exact price unknown, the admission estimate is twice the list estimate. An unlisted tier uses the highest
+  known rate and an unreadable duration uses the model's maximum when available. These estimates reserve
+  room only. A reported charge stands in full. For one more release the operator may still set
   `AGENT_FAL_PRICES`, a JSON object of fal model id to the USD of one job (`{"fal-ai/flux/schnell": 0.003}`), each above
   0 and at most 100: a model it names is held at that price, and a list that does not read refuses every job.
 - **The price of a job, for a backend.** `POST /v2/fal/quote` (`{endpoint, input, price: {unit, unit_price}}`) answers
@@ -7495,8 +7499,9 @@ character, Nano Banana Pro and 2, each also served as a Gemini image preview, Ve
 Fabric 1.0) are each decided: priced by their settings or at one rate. Some of their video endpoints have no reader for
 the length fal bills (the changelog lists them). A missing price or unit count leaves a job's charge unknown.
 That includes a length that cannot be measured, a rate that depends on an unknown setting, or an image count the
-prompt can change. With or without a spend cap, fal MCP sends the job and keeps its charge unknown. A mixed
-`submit_jobs` batch holds the sum of the priced jobs and still has to fit the run's budget. A price saved for a fal
+prompt can change. For a capped run, a mixed `submit_jobs` batch holds the priced jobs in full, plus up to $3
+per unknown job with a minimum of $0.01 each. The cap counts that hold when the charge stays unknown.
+Usage shows an unknown cost. A price saved for a fal
 tool takes the place of this. A request costs its input, plus the output it
 is sent with at the output price, plus any fee its tokens do not show (below). Its input is priced at its worst case:
 every input token at the higher of the input and cache-write prices, since the provider may bill any of it as a cache
