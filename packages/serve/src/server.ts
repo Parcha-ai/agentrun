@@ -60,7 +60,7 @@ import { pathToFileURL } from "node:url";
 import { Worker } from "node:worker_threads";
 import { existsSync } from "node:fs";
 import { rm } from "node:fs/promises";
-import { homedir, hostname, tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import type { Revision } from "./agent-rows.js";
 import { pinFirst as pinFirstOf } from "./mcp-pin-first.js";
 import { uuidv7 } from "./ids.js";
@@ -149,7 +149,7 @@ import { MAX_WAIT_MS, PAGE_ROWS, runTimelineRoute } from "./routes/run-timeline.
 import { workspaceRoutes } from "./routes/workspace.js";
 import { uploadRoutes } from "./routes/uploads.js";
 import { usageRoute } from "./routes/usage.js";
-import { harnessBehind, keepPresence, mediaRunnersReady, messageFieldsKnown, offersRunnersRun, operatorSystemKnown, type Presence, refusedEnd, refuseRunToolDeniesWhileEarlierRunner, runnersRefused, runToolDeniesKnown } from "./runner/presence.js";
+import { harnessBehind, mediaRunnersReady, messageFieldsKnown, offersRunnersRun, operatorSystemKnown, refuseRunToolDeniesWhileEarlierRunner, runnersRefused, runToolDeniesKnown } from "./runner/presence.js";
 import { openRoundsOf } from "./learning-rounds.js";
 import { archiveRun, cancel, prepareLaunch, raiseBudgets, raiseCap, runExists, type StartDeps, type StartedRun, type StartOptions, startRun } from "./runs-over-store.js";
 import { capOfBody, ceilingIssues, type KnownProviders, limitsBody, limitsIssues } from "./run-limits.js";
@@ -165,6 +165,10 @@ import { createLister, listerTimesOf } from "./run-listing.js";
 import { heldWaitRereadMsOf } from "./held-waits.js";
 import { createRunChangeFeed } from "./jobs/run-change-feed.js";
 import { createRunNotices } from "./jobs/run-notices.js";
+import { startAttachTicks } from "./jobs/attach-ticks.js";
+import { startLocalSync } from "./jobs/local-sync.js";
+import { startRefusedSweep } from "./jobs/refused-sweep.js";
+import { startUploadRetention } from "./jobs/upload-retention.js";
 import { type ServedTimelineDeps, servedTimelineRows } from "./run-timeline-served.js";
 import { servedRunTrace } from "./run-trace.js";
 import { keptRunUsage, purgedRunUsage, servedRunUsage } from "./run-usage.js";
@@ -295,7 +299,7 @@ import { readApprovers, writeApprovers } from "./server-approvers.js";
 import { listedEffect, noApproverWarnings, shellDecides, wildcardListed } from "./no-approver-warnings.js";
 import { besideLearningJudge, learningKeptOf, startLearningRelay, writeLearningJudge } from "./learning-judge.js";
 import { MAX_FILES_PER_RUN, MAX_UPLOAD_BYTES, Uploads, UPLOADS_DIR, type UploadStore } from "./uploads.js";
-import { archilUploads, runKeepsUploads, UPLOAD_RETENTION_ENV, UPLOAD_SWEEP_EVERY_MS, uploadRetentionMs } from "./uploads-archil.js";
+import { archilUploads, UPLOAD_RETENTION_ENV, uploadRetentionMs } from "./uploads-archil.js";
 import { recordingsOf, recordingsWorkspace } from "./run-recordings.js";
 import { keptRecordingsReader, recordingsOnBoth } from "./recordings-disk.js";
 import { recordingsFolder } from "./workspace/paths.js";
@@ -308,7 +312,7 @@ import { ATTACH_PATH, AttachHub, type CallerImage, containerSigns, type HostedDi
 import { dockerDaemonOf } from "@parcha/agentrun-computer/docker";
 import { type AttachTiming, createAttachRoutes, liveRelays, pairedView } from "./computer-attach.js";
 import { namesPaired, pairedRefusal, scopedPairedWords, withPaired } from "./workspace/attached-computers.js";
-import { PAIRED_ROUTE_MS, readRoute } from "./workspace/paired-route.js";
+import { readRoute } from "./workspace/paired-route.js";
 import { COMPUTER_TOOLS, hostToolDefs } from "@parcha/agentrun-kernel/kernel";
 import { freeModelRequestsOf } from "@parcha/agentrun-kernel/kernel/cap";
 import { type ArchilRoutesOptions, createArchilRoutes, liveRunsOnDisk } from "./archil-routes.js";
@@ -324,7 +328,7 @@ import { computerHttpRoutes } from "./routes/computers.js";
 import { runningComputers } from "./computers-running.js";
 import { type FauxComputers, fauxComputers } from "./faux-computers.js";
 import { writesHeld } from "./workspace.js";
-import { type AgentDeleteHost, type AgentDeleteStep, type DeleteLearning, deleteExternalAgent, oneAtATime, purgeAgent, purgeBegun, purgeRun, purgingKey } from "./agent-delete.js";
+import { type AgentDeleteHost, type AgentDeleteStep, type DeleteLearning, agentWriteTurns, deleteExternalAgent, purgeAgent, purgeBegun, purgeRun } from "./agent-delete.js";
 import { type LearningResetHost, resetLearning } from "./learning-reset.js";
 import { agentComputerEvents } from "./workspace/agent-computer-event.js";
 import { forgetSdkInbox } from "./sdk/runs.js";
@@ -1495,28 +1499,13 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     ...(options.attachTiming ? { timing: options.attachTiming } : {}),
     log: attachLog,
   });
-  // A paired computer's socket goes where its route says (workspace/paired-route.ts): the tick moves a socket in the
-  // wrong place, every PAIRED_ROUTE_MS. A runner apart takes a route whether this server's own runner runs beside it or
-  // not (its runners on other hosts, AGENTRUN_RUNNER_HOSTS), so the tick runs on both. It does nothing while no computer
-  // is paired; with a runner beside it, nothing past its one read of the routes while no route row is there and no box
-  // is relayed (computer-attach.ts tick).
-  // The ticks still running, so a failed start and close() wait them out before the store closes.
-  const routeTicks = new Set<Promise<void>>();
-  const routeTick = options.apiOnly !== true
-    ? setInterval(() => {
-      const ticked: Promise<void> = attach.tick()
-        .catch((error: unknown) => attachLog("computer_route_tick_failed", { error: error instanceof Error ? error.message : String(error), level: "error" }))
-        .finally(() => void routeTicks.delete(ticked));
-      routeTicks.add(ticked);
-    }, PAIRED_ROUTE_MS)
-    : undefined;
-  routeTick?.unref();
+  const attachTicks = startAttachTicks(attach, options.apiOnly, attachLog);
   // A start that fails after this point clears it as the close does. Each timer's stop goes first (unshift), ahead of
   // the store's close: a failed start stops its timers and waits out their ticks and sweeps, then closes the store, so
   // no tick or sweep ever reads a store that is closing.
   stops.unshift(async () => {
-    clearInterval(routeTick);
-    await Promise.all(routeTicks);
+    attachTicks.cancel();
+    await Promise.all(attachTicks.ticks);
   });
   // This server's own key on every environment it reads its secrets from, so a reader opens what this store holds with the
   // key checked against it, never another data directory's that this process booted too (secrets.ts holds one made key).
@@ -2280,25 +2269,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  which makes the uploads disk when there is none. */
   const uploadsHere = async (make = false): Promise<UploadStore> => (await archilFiles.here(make)) ?? uploads;
   const uploadRetention = uploadRetentionMs(options.uploadRetention ?? process.env[UPLOAD_RETENTION_ENV]);
-  let stopUploadRetention: (() => Promise<void>) | undefined;
-  if (uploadRetention !== undefined) {
-    // An uploaded file no run names, older than the retention, is deleted from the uploads disk (Mode 2 only): once an
-    // hour, each sweep after the last one ends.
-    let sweeping: Promise<void> = Promise.resolve();
-    const sweepUploads = () => {
-      sweeping = sweeping.then(async () => {
-        const removed = await archilFiles.sweep(uploadRetention, runKeepsUploads(store));
-        if (removed.length) log?.(logLine("uploads_expired", { removed: removed.length }));
-      }).catch((error: Error) => void log?.(logLine("uploads_sweep_failed", { why: String(error?.message ?? error).slice(0, 300), level: "error" })));
-    };
-    const uploadsTimer = setInterval(sweepUploads, UPLOAD_SWEEP_EVERY_MS);
-    uploadsTimer.unref();
-    stopUploadRetention = async () => {
-      clearInterval(uploadsTimer);
-      await sweeping;
-    };
-    stops.unshift(stopUploadRetention);
-  }
+  const stopUploadRetention = startUploadRetention(archilFiles, store, uploadRetention, log);
+  if (stopUploadRetention) stops.unshift(stopUploadRetention);
   const documents = options.documents ?? process.env[DOCUMENTS_ENV];
   if (documents !== undefined && !(await stat(documents).then((info) => info.isDirectory(), () => false))) throw new Error(`the documents directory ${documents} is not a directory`);
   // The CLI harnesses, each installed on first use into the data's harnesses directory (harness-install.ts): one install
@@ -2385,27 +2357,13 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const refusedNow = () => runnersRefused(store.runners);
   // While it holds, the runs still queued fail in those words (Runs.failUnclaimed), every REFUSED_SWEEP_MS: a run queued
   // before the refusal was known never waits for good. A run a runner claimed is not one of them.
-  let refusedSweep: Promise<void> = Promise.resolve();
-  let refusedStopped = false;
-  const sweepRefused = () => {
-    refusedSweep = refusedSweep.then(async () => {
-      if (refusedStopped) return;
-      const words = await refusedNow();
-      if (words !== undefined && !refusedStopped) await store.runs.failUnclaimed(refusedEnd(words));
-    }).catch((error: Error) => void process.stderr.write(`agentrun-serve: the runs queued while no runner here can take them could not be failed: ${error.message}\n`));
-    return refusedSweep;
-  };
-  const refusedTimer = setInterval(() => void sweepRefused(), REFUSED_SWEEP_MS);
-  refusedTimer.unref();
+  const refusal = startRefusedSweep(store, refusedNow, REFUSED_SWEEP_MS);
   stops.unshift(async () => {
-    refusedStopped = true;
-    clearInterval(refusedTimer);
-    await refusedSweep;
+    refusal.cancel();
+    await refusal.current;
   });
   const stopRerecord = startLedgerRerecord(store);
   stops.unshift(stopRerecord);
-  // The runner beside this server, when its run isolation was refused (cli.ts): its word, kept in this store until the stop.
-  let refusedBeside: Presence | undefined;
   const sourceWorkspaces = { data, sealKey, env: withSecrets(process.env, "own"), ...(options.archilControl ? { control: options.archilControl } : {}) };
   // What the server knows of whom it serves, its environment with it: a capture runs only where it serves no one else.
   const localSources = new LocalSources(store, { serverFacts: () => ({ env: process.env, ...serverFacts() }), secrets: () => [...serverSecrets(), sdkSecret, ...tokens.map(entry => entry.token)] });
@@ -2441,24 +2399,13 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       await uploads.release(runId);
     } });
   const localSourcePublisher = localSources.publisher(sources.sync, { agentWrite: (id, call) => agentWrite(id, call) });
-  let localSourceSweep: Promise<void> = Promise.resolve(), localSourceBusy = false;
-  const sweepLocalSources = () => {
-    if (localSourceBusy || stopping.signal.aborted) return localSourceSweep;
-    localSourceBusy = true;
-    localSourceSweep = localSourcePublisher.tick(stopping.signal).then(() => undefined).catch(() => {
-      if (!stopping.signal.aborted) process.stderr.write("agentrun-serve: source setup sync could not finish; the last complete snapshot is retained. Check the source status and connection.\n");
-    }).finally(() => { localSourceBusy = false; });
-    return localSourceSweep;
-  };
-  // A share host publishes no agent's sources: a reused folder's agent with source sync on would get new revisions there,
-  // and the host answers none of the routes that show or stop that sync.
-  const localSourceTimer = options.shareHost ? undefined : setInterval(() => void sweepLocalSources(), 30_000);
-  localSourceTimer?.unref();
+  const localSync = startLocalSync(localSourcePublisher, stopping.signal, options.shareHost);
+  const { sweepLocalSources } = localSync;
   // As close() does: aborted first, so a sync in flight stops instead of being waited out.
   stops.unshift(async () => {
     stopping.abort();
-    clearInterval(localSourceTimer);
-    await localSourceSweep;
+    localSync.cancel();
+    await localSync.current;
   });
   const pinnedOf = runRevisionSelector(agents.revision);
   const startDeps: StartDeps = {
@@ -3188,33 +3135,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       .then((done) => (done ? log?.(logLine("agent_computer", { agent: agentId, ...("deleted" in done ? { deleted: done.deleted } : { failed: done.failed, level: "error" }) })) : undefined))
       .catch((error: unknown) => log?.(logLine("agent_computer", { agent: agentId, failed: error instanceof Error ? error.message : String(error), level: "error" })));
   };
-  const deleteInTurn = oneAtATime(options.deleteTurnQueued);
-  /** `work`, a write to agent `id`'s home or learning (files a delete removes with the agent's folders, settings it leaves
-   *  to deleteLearning, answers kept under its path), done in the agent's delete turn, the agent read there: a write sent
-   *  while a DELETE runs waits for it, then finds the agent gone (404) or still being deleted (409 agent_not_runnable),
-   *  so nothing is written after the delete passed over it. The request's body is read before, outside the turn. */
-  const agentWrite = <T>(id: string, work: () => Promise<T>): Promise<T> =>
-    deleteInTurn(id, async () => {
-      const entry = await needAgent(id);
-      // A purged agent's row stays as its tombstone: a write that waited on its purge is 410, never a folder made again.
-      if (entry.agent.purgedAt !== null) throw purgedAgent(entry.agent);
-      if (entry.agent.archivedAt && ownedElsewhere(entry.agent)) throw agentDeleting(id);
-      // A purge stopped part way (its mark still there): nothing of the agent is written, nor is it unarchived, until a
-      // DELETE finishes it.
-      if (entry.agent.archivedAt && (await store.settings.get(purgingKey(id))) !== undefined) throw agentDeleting(id);
-      return work();
-    });
-  /** `work`, a write that names run `runId` of agent `agentId` (a message, which may open it again; a grade, which keeps its
-   *  id and expected answer), done in the agent's delete turn, the agent and the run read there: a purge of the run (or of
-   *  its agent) holds that turn from its live check to its tombstone, so such a write waits for it and is then 410, never
-   *  a run opened again under a purge nor a grade saved after one. */
-  const runWrite = <T>(agentId: string, runId: string, work: () => Promise<T>): Promise<T> =>
-    agentWrite(agentId, async () => {
-      const row = await store.runs.get(runId);
-      if (!row) throw new ApiError("not_found", `no run ${runId}`);
-      if (row.purgedAt !== null) throw purgedRun(row);
-      return work();
-    });
+  const { deleteInTurn, agentWrite, runWrite } = agentWriteTurns({ store, needAgent, queued: options.deleteTurnQueued });
   const AGAIN = "It starts no run meanwhile: send the DELETE again to finish it.";
   const RUN_AGAIN = "The run is kept: send the DELETE again to finish it.";
   /** `work`, a thing a deleted agent or run owns elsewhere deleted there: a refusal of one of `codes` (it is not deleted
@@ -5453,7 +5374,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // the store closes last.
     closing = true;
     stopping.abort();
-    clearInterval(localSourceTimer);
+    localSync.cancel();
     loopWatch.stop();
     diagnostics.stopGauge();
     const uploadRetentionStopped = stopUploadRetention?.();
@@ -5485,16 +5406,16 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     await signInStopped;
     await planStopped;
     await observationStopped;
-    await localSourceSweep;
+    await localSync.current;
     // The ends' follower stops before the webhooks it feeds and the store it reads.
     await feed.stop();
     await webhooks.close();
     await slack.close();
     // An upgraded socket is no connection closeAllConnections ends, and server.close waits for it.
     viewers.close();
-    clearInterval(routeTick);
+    attachTicks.cancel();
     // A tick already running reads the store: waited out here, before the store closes below.
-    await Promise.all(routeTicks);
+    await Promise.all(attachTicks.ticks);
     await attach.close();
     await new Promise((done) => (server.close(done), server.closeAllConnections()));
     // No request is left to use a key: its last-use writes end before the store they write to closes.
@@ -5509,10 +5430,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     await lister.stop();
     // No more sweeps of the runs no runner can take, and the refused word of the runner beside it goes with it: a start
     // whose runner can claim finds no refusal of this one.
-    refusedStopped = true;
-    clearInterval(refusedTimer);
-    await refusedSweep;
-    await refusedBeside?.close();
+    refusal.cancel();
+    await refusal.current;
+    await refusal.beside?.close();
     // The learning judge's relay ends its pass and cuts the asks in flight (their runners read them unjudged) before the
     // store closes.
     await learningJudgeStop?.();
@@ -5557,11 +5477,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     stopping: () => ({ runs: 0, boundMs: plan.state === "signed_in" ? PLAN_STOP_BOUND_MS : 0 }),
     listingSettled: () => lister.settled(),
     saveable: (revision, previous, options) => saveable(revision, previous, options),
-    refuseRuns: (words) => {
-      if (refusedBeside || refusedStopped) return;
-      refusedBeside = keepPresence(store.runners, `${hostname()}:${process.pid}:beside`, words, { warn: (line) => void process.stderr.write(`agentrun-serve: ${line}\n`) });
-      // The runs it left queued fail now, not at the next sweep.
-      void sweepRefused();
-    },
+    refuseRuns: refusal.refuseRuns,
   };
 }

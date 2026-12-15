@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { rawPathOf } from "./http-request.js";
 import { requestSpans, type RequestSpans } from "./otel/request-spans.js";
 import { logLine, requestLevel } from "./print.js";
 
@@ -36,7 +37,7 @@ export function requestReporting({ log, quiet, stopping, identity }: ReportingDe
     if (log && !quiet) {
       const started = performance.now();
       const method = req.method ?? "GET";
-      const path = (req.url ?? "/").split("?")[0]!;
+      const path = rawPathOf(req);
       // Who the request was answered for: the owner's or the console's session, the id of the API token it carried
       // (api-token.ts), or the id of the key made in the console (api-keys.ts): never a secret. A request opened by none
       // has no such field.

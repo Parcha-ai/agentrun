@@ -11,6 +11,7 @@ import { extname, join, sep } from "node:path";
 import type { Owner } from "./owner.js";
 import { fileURLToPath } from "node:url";
 import { ApiError } from "./errors.js";
+import { acceptsHtml, rawPathOf } from "./http-request.js";
 import { CONSOLE_MOVED, preRouteOf } from "./pre-routes.js";
 import { hostFix, hostName, hostPort, hostRefusedPage, movedFix, movedPage } from "./host-check.js";
 import { serveFile } from "./serve-file.js";
@@ -149,8 +150,6 @@ const sendMoved = (res: ServerResponse, to: string) => (res.writeHead(308, { ...
 /** A browser's answer for any other page under the earlier public address: 403, a fixed page that links to `to`. */
 const sendMovedPage = (req: IncomingMessage, res: ServerResponse, to: string) => send(req, res, 403, HTML, movedPage(to));
 
-const acceptsHtml = (req: IncomingMessage): boolean => /\btext\/html\b/i.test(String(req.headers.accept ?? ""));
-
 /** The same loopback name check precedes HTTP routes and upgrades. */
 export const refusesHost = (req: IncomingMessage, names: ReadonlySet<string> | undefined) =>
   names && !names.has(hostName(req.headers.host) ?? "");
@@ -169,7 +168,7 @@ export function answerHost(
   // the request but its path: it is a name this server's operator set before, and a page that rebound it reads no data.
   if (moved !== undefined && hostName(req.headers.host) === moved.from) {
     const browser = acceptsHtml(req);
-    if (browser && (req.method === "GET" || req.method === "HEAD") && consoleEntry((req.url ?? "/").split("?")[0]!)) {
+    if (browser && (req.method === "GET" || req.method === "HEAD") && consoleEntry(rawPathOf(req))) {
       sendMoved(res, moved.to);
       return true;
     }

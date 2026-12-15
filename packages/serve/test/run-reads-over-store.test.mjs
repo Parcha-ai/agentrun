@@ -338,6 +338,31 @@ test("a page never reads working without the message row the view read it from: 
   assert.ok(page.status !== "working" || page.rows.some((one) => one.kind === "user_message"), `a working page holds the message row: ${page.status} ${JSON.stringify(page.rows.map((one) => one.kind))}`);
 });
 
+test("an active follower never consumes the cancellation phase under the previous question's waiting status", async () => {
+  const question = { ...row("q", "Continue?"), kind: "question" };
+  const phase = { ...row("run:cancelled", "Run cancelled"), kind: "phase" };
+  let view = { ...working, status: "input_required", state: "idle" };
+  let cancel = false;
+  const tl = runTimelines({
+    context: BACKGROUND_CONTEXT, pollMs: 5,
+    runView: async () => view,
+    timelineRows: async () => {
+      if (!cancel) return [question];
+      // The cancel commits after the view read but before the rows. No further journal entry follows.
+      view = { ...view, status: "cancelled", poll_after_ms: 0 };
+      return [question, phase];
+    },
+  });
+  const first = await tl.page({}, "run-1", 0, 0, 100);
+  assert.equal(first.status, "input_required");
+  cancel = true;
+  const follow = await tl.page({}, "run-1", first.next_after, 1000, 100);
+  assert.equal(follow.status, "cancelled");
+  assert.deepEqual(follow.rows.map((r) => r.id), ["run:cancelled"]);
+  assert.equal(follow.final, true);
+  assert.deepEqual((await tl.page({}, "run-1", follow.next_after, 0, 100)).rows, []);
+});
+
 test("more changed rows than the limit sets has_more and returns the limit", async () => {
   const tl = timeline({ rows: [row("e1", "a"), row("e2", "b"), row("e3", "c")], view: working });
   const page = await tl.page({}, "run-1", 0, 0, 2);
