@@ -18,7 +18,7 @@
 import { createHash } from "node:crypto";
 import { packageSha256 } from "./agent-package.js";
 import { ApiError } from "./errors.js";
-import { type Cut, SCRUB_BUDGET_MS, SCRUB_RULES, scrubFailure, ScrubOverBudget, scrubWith, type ScrubLimits, type ScrubOptions, type ScrubResult } from "./secret-cut.js";
+import { type Cut, type ScrubCount, SCRUB_BUDGET_MS, SCRUB_RULES, scrubFailure, ScrubOverBudget, scrubWith, type ScrubLimits, type ScrubOptions, type ScrubResult } from "./secret-cut.js";
 import { type CommandFacts, commandFacts, isPlaceholder } from "./secret-rules.js";
 import { type CallContext, callContexts, effectContext, rowOutput } from "./share-context.js";
 import { WITHHELD_SIGN_IN } from "./run-view.js";
@@ -515,13 +515,14 @@ async function saidOutside(pieces: readonly string[], values: readonly string[],
 /** The bundle read back as a host reads it: the scrubber's count over its whole text, each restored value masked again
  *  (maskedOf). Any find fails the export: the cut pass left a value. */
 async function readBack(body: string, held: readonly string[], limits: ScrubLimits): Promise<void> {
-  let found: Cut[];
+  let result: ScrubCount;
   try {
-    found = (await scrubWith(SCRUB_RULES, body, { mode: "count", held }, limits)).cuts;
+    result = await scrubWith(SCRUB_RULES, body, { mode: "count", held }, limits);
   } catch (error) {
     throw failedOn("its read-back threw", error);
   }
-  if (found.length) throw new ExportFailed("its read-back found a value the cut pass left");
+  if (result.blocked !== false) throw new ExportFailed("its read-back did not clear the bundle");
+  if (result.cuts.length) throw new ExportFailed("its read-back found a value the cut pass left");
 }
 
 /** What the export reads of a run, each through the function that serves it (the switch wires the server's own). */
