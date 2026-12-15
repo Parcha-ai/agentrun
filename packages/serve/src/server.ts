@@ -328,7 +328,7 @@ import { computerHttpRoutes } from "./routes/computers.js";
 import { runningComputers } from "./computers-running.js";
 import { type FauxComputers, fauxComputers } from "./faux-computers.js";
 import { writesHeld } from "./workspace.js";
-import { type AgentDeleteHost, type AgentDeleteStep, type DeleteLearning, deleteExternalAgent, oneAtATime, purgeAgent, purgeBegun, purgeRun, purgingKey } from "./agent-delete.js";
+import { type AgentDeleteHost, type AgentDeleteStep, type DeleteLearning, agentWriteTurns, deleteExternalAgent, purgeAgent, purgeBegun, purgeRun } from "./agent-delete.js";
 import { type LearningResetHost, resetLearning } from "./learning-reset.js";
 import { agentComputerEvents } from "./workspace/agent-computer-event.js";
 import { forgetSdkInbox } from "./sdk/runs.js";
@@ -3135,33 +3135,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       .then((done) => (done ? log?.(logLine("agent_computer", { agent: agentId, ...("deleted" in done ? { deleted: done.deleted } : { failed: done.failed, level: "error" }) })) : undefined))
       .catch((error: unknown) => log?.(logLine("agent_computer", { agent: agentId, failed: error instanceof Error ? error.message : String(error), level: "error" })));
   };
-  const deleteInTurn = oneAtATime(options.deleteTurnQueued);
-  /** `work`, a write to agent `id`'s home or learning (files a delete removes with the agent's folders, settings it leaves
-   *  to deleteLearning, answers kept under its path), done in the agent's delete turn, the agent read there: a write sent
-   *  while a DELETE runs waits for it, then finds the agent gone (404) or still being deleted (409 agent_not_runnable),
-   *  so nothing is written after the delete passed over it. The request's body is read before, outside the turn. */
-  const agentWrite = <T>(id: string, work: () => Promise<T>): Promise<T> =>
-    deleteInTurn(id, async () => {
-      const entry = await needAgent(id);
-      // A purged agent's row stays as its tombstone: a write that waited on its purge is 410, never a folder made again.
-      if (entry.agent.purgedAt !== null) throw purgedAgent(entry.agent);
-      if (entry.agent.archivedAt && ownedElsewhere(entry.agent)) throw agentDeleting(id);
-      // A purge stopped part way (its mark still there): nothing of the agent is written, nor is it unarchived, until a
-      // DELETE finishes it.
-      if (entry.agent.archivedAt && (await store.settings.get(purgingKey(id))) !== undefined) throw agentDeleting(id);
-      return work();
-    });
-  /** `work`, a write that names run `runId` of agent `agentId` (a message, which may open it again; a grade, which keeps its
-   *  id and expected answer), done in the agent's delete turn, the agent and the run read there: a purge of the run (or of
-   *  its agent) holds that turn from its live check to its tombstone, so such a write waits for it and is then 410, never
-   *  a run opened again under a purge nor a grade saved after one. */
-  const runWrite = <T>(agentId: string, runId: string, work: () => Promise<T>): Promise<T> =>
-    agentWrite(agentId, async () => {
-      const row = await store.runs.get(runId);
-      if (!row) throw new ApiError("not_found", `no run ${runId}`);
-      if (row.purgedAt !== null) throw purgedRun(row);
-      return work();
-    });
+  const { deleteInTurn, agentWrite, runWrite } = agentWriteTurns({ store, needAgent, queued: options.deleteTurnQueued });
   const AGAIN = "It starts no run meanwhile: send the DELETE again to finish it.";
   const RUN_AGAIN = "The run is kept: send the DELETE again to finish it.";
   /** `work`, a thing a deleted agent or run owns elsewhere deleted there: a refusal of one of `codes` (it is not deleted
