@@ -212,3 +212,46 @@ test("an answer is not kept when its build wrote, read what is never asked again
   await store.settings.put("kept.test", 2);
   assert.equal(await read("run-0", "setting", 10), true, "a setting it was built from moved");
 });
+
+test("a live timeline reads its journal once for the view and once for the rows, including outstanding requests", async (t) => {
+  const { api, store } = await served(t, { runner: false, listerIdleMs: Infinity });
+  for (const id of ["no-such-run", "invalid%20id"]) {
+    for (const suffix of ["", "?limit=0"]) assert.equal((await api("GET", `/runs/${id}/timeline${suffix}`)).status, 404);
+  }
+  const append = await endedRun(store, "live-page", { live: true, bigBytes: 200_000 });
+  for (const suffix of ["", "?calls=whole"]) {
+    const work = await workOf(store, async () => {
+      const page = JSON.parse(await get(api, "/runs/live-page/timeline" + suffix));
+      assert.equal(page.final, false);
+      assert.deepEqual(page.in_flight, []);
+      assert.ok(page.rows.some((row) => row.kind === "tool_result"));
+    });
+    assert.equal(work.journals, 2);
+    await append();
+  }
+});
+
+test("a model answer committed while the timeline renders is reflected in the page's in-flight list", async (t) => {
+  const { api, store } = await served(t, { runner: false, listerIdleMs: Infinity });
+  await endedRun(store, "other-run");
+  const id = "live-booking";
+  await store.runs.create({ id, agentId: "kept-agent", revisionId: "rev-kept-agent" }, { body: { input: { message: "Go." }, title: "Live", place: { mode: "runner" } } });
+  const journal = store.journal(await store.claim(id, "runner-a", { leaseMs: 600_000 }));
+  const entry = async (kind) => ({ type: "entry", value: { id: await journal.mintId(), conversationId: ROOT, kind, data: { turn: 1, model: "waiting-model" } } });
+  await commitWrites(journal, [{ type: "conversation", value: { id: ROOT } }, await entry("runner.request")], BACKGROUND_CONTEXT);
+  const page = async () => JSON.parse(await get(api, `/runs/${id}/timeline`));
+  assert.deepEqual((await page()).in_flight.map((item) => item.name), ["waiting-model"]);
+
+  // Commit after the rows' snapshot, before the page checks for outstanding requests.
+  const { RowLog } = await import("../dist/rows.js");
+  const prepare = RowLog.prepare;
+  let answered = false;
+  t.mock.method(RowLog, "prepare", async (...args) => {
+    await commitWrites(journal, [await entry("runner.turn")], BACKGROUND_CONTEXT);
+    answered = true;
+    return prepare(...args);
+  }, { times: 1 });
+  const work = await workOf(store, async () => assert.deepEqual((await page()).in_flight, []));
+  assert.ok(answered);
+  assert.equal(work.journals, 3, "the changed head required a fresh scan");
+});

@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { send } from "../http-reply.js";
 import type { CalendarRouteDeps } from "../calendar/routes.js";
 import { ApiError, invalid } from "../errors.js";
 import { fullTag, type LocalModelDeps, localModelView, localPulls, type Machine, pullLocalModel, pullThrough, readMachine } from "../local-model.js";
@@ -12,7 +13,6 @@ import type { Json } from "../validate.js";
 
 type SettingsHttp = {
   bodyOf(req: IncomingMessage): Promise<Json>;
-  send(res: ServerResponse, status: number, body: unknown, headers?: Record<string, string>): void;
   stopping: Pick<AbortController, "signal">;
 };
 
@@ -25,7 +25,7 @@ type LocalModels = SettingsHttp & {
   ollamaNow(): Promise<void>;
 };
 
-export function localModelRoutes({ env, notOwn, machine, pullStallMs, log, ollamaNow, stopping, bodyOf, send }: LocalModels) {
+export function localModelRoutes({ env, notOwn, machine, pullStallMs, log, ollamaNow, stopping, bodyOf }: LocalModels) {
   /** How many times a pull's end reads the Ollama listing for its tag before it fails (ollamaPulled). */
   const PULL_LISTED_TRIES = 6;
   /** After a pull of `tag` here ends (local-model.ts): the kept listing dropped and read again at once until it lists
@@ -76,7 +76,7 @@ type SavedSettings = SettingsHttp & {
 };
 
 export function savedSettingsRoutes({
-  bodyOf, send, stopping, mcpServers, heldEmailPassword, heldCalendar, email, calendar, gateway,
+  bodyOf, stopping, mcpServers, heldEmailPassword, heldCalendar, email, calendar, gateway,
   settings, recompose, readTools, wake, log, grants,
 }: SavedSettings) {
   function accountAnswer(res: ServerResponse, answer: unknown) {

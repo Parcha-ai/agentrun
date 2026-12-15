@@ -51,7 +51,7 @@ const chain = `
   return await media.save({file: last.files[0], path: "final.png"})
 `;
 
-function fixture(language = "javascript", { result, guard, log } = {}) {
+function fixture(language = "javascript", { result, status, guard, log } = {}) {
   let now = 100;
   const root = mkdtempSync(join(dir, "files-"));
   const work = localWorkspace(root);
@@ -96,7 +96,7 @@ function fixture(language = "javascript", { result, guard, log } = {}) {
         const path = "/fal-requests/" + app + "/requests/request-" + submits.length;
         if (pathname === path + "/status") {
           polls.push(pathname);
-          return Response.json({ status: "COMPLETED" });
+          return Response.json({ status: status ? status() : "COMPLETED" });
         }
         assert.equal(pathname, path);
         return result ? result() : Response.json({ images: [{ url: "https://cdn.example/files/cat.png", content_type: mime }] });
@@ -251,7 +251,7 @@ const twice = `
   return await media.run({model:"demo/edit",input:{prompt:first.data.text}})
 `;
 
-async function durable(t, maxCostUsd = 1, { charge = 0.125, lose = false, refuse = false, log, unread = false } = {}) {
+async function durable(t, maxCostUsd = 1, { charge = 0.125, lose = false, refuse = false, log, unread = false, untyped = false } = {}) {
   const { store, dir, clock } = await storeOn(t);
   const id = "run-1", agentId = "agent-1", revisionId = "rev-1";
   const sealKey = randomBytes(32);
@@ -300,6 +300,7 @@ async function durable(t, maxCostUsd = 1, { charge = 0.125, lose = false, refuse
     if (init.method === "PUT") return new Response(null, { status: 202 });
     if (pathname.endsWith("/status")) return Response.json({ status: queued ? "IN_QUEUE" : "COMPLETED" });
     if (unread) return Response.json({ detail: "bad request" }, { status: 400 });
+    if (untyped) return Response.json({ file: { url: "https://cdn.example/files/out.bin", content_type: "application/x-unknown" } });
     return Response.json({ text: "two" });
   });
   let claim;
@@ -513,8 +514,8 @@ test("a named model with no catalog row and no operator price is held at fal's l
 });
 
 // No operator price and no price fal's pricing gives: held at the unpriced hold, booked at the charge the model gateway
-// states for the job (what it bills the run's key), else absorbed at $0.
-for (const [stated, usd] of [["states its charge", 0.125], ["states none", 0]]) {
+// states for the job (what it bills the run's key), else recorded as unknown.
+for (const [stated, usd] of [["states its charge", 0.125], ["states none", null]]) {
   test(`an unpriced named model with no catalog row is sent and booked at the gateway's charge where it ${stated}`, async () => {
     const f = named({
       catalog: misses["holds no row for it"],
@@ -730,25 +731,177 @@ const once = `
   return await media.save({file: first.files[0], path: "once.png"})
 `;
 
-test("an output that does not save is journaled and logged with its reason on each collection, never its URL", async () => {
+test("an output refused on collection ends the run there as a typed failure, its reason journaled, never collected again", async () => {
   const lines = [];
-  // The file host answers a page where fal named an image: refused on each collection.
-  const guard = { ...web(), fetchImpl: async () => new Response("<!doctype html><p>gone</p>", { status: 200, headers: { "content-type": "image/png" } }) };
+  // The file host answers a page where fal named an image: refused, and refused the same on any later collection.
+  let downloads = 0;
+  const guard = { ...web(), fetchImpl: async () => (downloads++, new Response("<!doctype html><p>gone</p>", { status: 200, headers: { "content-type": "image/png" } })) };
+  const f = fixture("javascript", { guard, log: (line) => lines.push(line) });
+  const end = await f.claim(once);
+  assert.equal(end.state, "parked", "parked on its submit");
+  const error = await f.claim(once, end.wakeAt).then(() => assert.fail("ended"), (thrown) => thrown);
+  assert.deepEqual(error.reason, { kind: "output_unsaved" });
+  assert.equal(error.message, mediaRunError({ kind: "output_unsaved" }).message);
+  assert.deepEqual(error.detail, ["refused: the host says image/png, but the bytes are not image/png"]);
+  assert.equal(downloads, 1, "one collection, one download");
+  const jobs = f.history.filter((entry) => entry.type === "job" && entry.job.unsaved);
+  assert.deepEqual(jobs.map((entry) => [entry.job.saveFailures, entry.job.unsaved]), [[1, error.detail]]);
+  assert.deepEqual(lines, [], "nothing parked");
+  assert.doesNotMatch(JSON.stringify([jobs, error.detail]), /https?:|cdn\.example/);
+});
+
+test("an output whose download failed is collected again on a later claim, and its file lands", async () => {
+  const lines = [];
+  let downloads = 0;
+  const served = web();
+  const guard = { ...served, fetchImpl: async (url) => (++downloads === 1 ? new Response("busy", { status: 503, headers: { "content-type": "text/plain" } }) : served.fetchImpl(url)) };
   const f = fixture("javascript", { guard, log: (line) => lines.push(line) });
   let end = await f.claim(once);
   assert.equal(end.state, "parked", "parked on its submit");
+  end = await f.claim(once, end.wakeAt);
+  assert.equal(end.state, "parked", "parked again: its download failed");
+  assert.deepEqual(f.history.filter((entry) => entry.type === "job" && entry.job.unsaved).map((entry) => [entry.job.saveFailures, entry.job.unsaved]), [[1, ["error: the host answered 503"]]]);
+  assert.match(lines[0], /media run example job 2 collected again later \(1 of 3\): unsaved=\["error: the host answered 503"\]/);
+  assert.deepEqual(await f.claim(once, end.wakeAt), { state: "ended", output: { run_id: "example", path: "media/once.png", mime, bytes: PNG.length } });
+  assert.deepEqual(new Uint8Array(await f.work.read("media/once.png")), PNG);
+  assert.equal(f.submits.length, 1, "collected, never sent again");
+});
+
+test("an output whose download keeps failing ends the run as a typed failure on its fourth collection", async () => {
+  const guard = { ...web(), fetchImpl: async () => new Response("busy", { status: 503, headers: { "content-type": "text/plain" } }) };
+  const f = fixture("javascript", { guard });
+  let end = await f.claim(once);
   for (let n = 1; n <= 3; n++) {
     end = await f.claim(once, end.wakeAt);
     assert.equal(end.state, "parked", `collection ${n} parks`);
   }
-  await assert.rejects(f.claim(once, end.wakeAt), /Some media outputs could not be saved/);
-  const jobs = f.history.filter((entry) => entry.type === "job" && entry.job.unsaved);
-  assert.deepEqual(jobs.map((entry) => entry.job.failures), [1, 2, 3, 3]);
-  for (const entry of jobs) assert.deepEqual(entry.job.unsaved, ["refused: refused: the host says image/png, but the bytes are not image/png"]);
-  assert.equal(lines.length, 4, JSON.stringify(lines));
-  assert.match(lines[0], /media run example job 2 collected again later \(1 of 3\): unsaved=\["refused: refused: the host says image\/png/);
-  assert.match(lines[3], /media run example job 2 not collected after 3 tries: unsaved=/);
-  assert.doesNotMatch(JSON.stringify([jobs, lines]), /https?:|cdn\.example/);
+  await assert.rejects(f.claim(once, end.wakeAt), (error) => error.reason?.kind === "output_unsaved");
+  assert.deepEqual(f.history.filter((entry) => entry.type === "job" && entry.job.unsaved).map((entry) => entry.job.saveFailures), [1, 2, 3, 4]);
+  assert.equal(f.submits.length, 1);
+});
+
+test("failed result reads and failed saves are counted apart: four reads made again leave all three saves", async () => {
+  // fal's result reads 503 four times (each made again, failures 1 to 4 of at most 5), then answers; its output's download
+  // then fails every time. The saves get their own three tries: the run ends output_unsaved on the fourth save.
+  let reads = 0;
+  const result = () => (++reads <= 4 ? new Response("busy", { status: 503 }) : Response.json({ images: [{ url: "https://cdn.example/files/cat.png", content_type: mime }] }));
+  const guard = { ...web(), fetchImpl: async () => new Response("busy", { status: 503, headers: { "content-type": "text/plain" } }) };
+  const f = fixture("javascript", { result, guard });
+  let end = await f.claim(once);
+  for (let n = 1; n <= 7; n++) {
+    end = await f.claim(once, end.wakeAt);
+    assert.equal(end.state, "parked", `claim ${n} parks`);
+  }
+  await assert.rejects(f.claim(once, end.wakeAt), (error) => error.reason?.kind === "output_unsaved");
+  const jobs = f.history.filter((entry) => entry.type === "job" && entry.job.request_id);
+  assert.deepEqual(jobs.map((entry) => [entry.job.failures ?? 0, entry.job.saveFailures ?? 0]).slice(-8),
+    [[1, 0], [2, 0], [3, 0], [4, 0], [4, 1], [4, 2], [4, 3], [4, 4]]);
+  assert.equal(reads, 8, "four failed reads, then one read for each of the four saves");
+  assert.equal(f.submits.length, 1);
+});
+
+test("a failed result read after a failed save keeps the save's count", async () => {
+  // A save fails, then the next collection's read fails: the read's park carries the save's count on, so the saves left
+  // are two, not three again.
+  let reads = 0;
+  const result = () => (++reads === 2 ? new Response("busy", { status: 503 }) : Response.json({ images: [{ url: "https://cdn.example/files/cat.png", content_type: mime }] }));
+  const guard = { ...web(), fetchImpl: async () => new Response("busy", { status: 503, headers: { "content-type": "text/plain" } }) };
+  const f = fixture("javascript", { result, guard });
+  let end = await f.claim(once);
+  for (let n = 1; n <= 4; n++) end = await f.claim(once, end.wakeAt);
+  await assert.rejects(f.claim(once, end.wakeAt), (error) => error.reason?.kind === "output_unsaved");
+  const jobs = f.history.filter((entry) => entry.type === "job" && entry.job.request_id);
+  assert.deepEqual(jobs.map((entry) => [entry.job.failures ?? 0, entry.job.saveFailures ?? 0]).slice(-5), [[0, 1], [1, 1], [1, 2], [1, 3], [1, 4]]);
+});
+
+// A read that failed on its way (pi-browser public-fetch.ts unreadError) is no refusal: the same file may read whole on a
+// later collection, so the job is collected again, as after any failed download, and the run ends output_unsaved (the
+// platform's, media-loop.ts) on the fourth. A refusal (a private address) still ends the run on the first.
+const short = PNG.subarray(0, 100);
+const unreadReads = [
+  ["a body that ends short of its stated length", () => ({ ...web(), fetchImpl: async () => new Response(short, { status: 200, headers: { "content-type": "image/png", "content-length": String(PNG.length) } }) }),
+    `error: the file ended at ${short.length} of the ${PNG.length} bytes its host stated`],
+  ["a name that resolves to no address", () => ({ ...web(), lookup: async () => [] }), "error: cdn.example resolved to no address"],
+];
+for (const [what, guardOf, reason] of unreadReads) {
+  test(`an output whose download meets ${what} is collected again three times, then ends the run output_unsaved`, async () => {
+    const lines = [];
+    const served = guardOf();
+    let reads = 0;
+    const guard = { ...served, lookup: async (host) => (reads++, served.lookup(host)) };
+    const f = fixture("javascript", { guard, log: (line) => lines.push(line) });
+    let end = await f.claim(once);
+    assert.equal(end.state, "parked", "parked on its submit");
+    for (let n = 1; n <= 3; n++) {
+      end = await f.claim(once, end.wakeAt);
+      assert.equal(end.state, "parked", `collection ${n} parks`);
+    }
+    const error = await f.claim(once, end.wakeAt).then(() => assert.fail("ended"), (thrown) => thrown);
+    assert.deepEqual(error.reason, { kind: "output_unsaved" });
+    assert.deepEqual(error.detail, [reason]);
+    assert.equal(reads, 4, "four collections, four downloads");
+    assert.deepEqual(f.history.filter((entry) => entry.type === "job" && entry.job.unsaved).map((entry) => entry.job.saveFailures), [1, 2, 3, 4]);
+    assert.deepEqual(lines.map((line) => line.match(/collected again later \((\d) of 3\)/)?.[1]), ["1", "2", "3"]);
+    assert.equal(f.submits.length, 1, "collected, never sent again");
+  });
+
+  test(`an output whose download meets ${what} once lands on the next collection`, async () => {
+    const failing = guardOf();
+    const served = web();
+    // Each collection looks its host up once: the first meets the failure, every later one the file whole.
+    let lookups = 0;
+    const guard = { lookup: (host) => (++lookups === 1 ? failing : served).lookup(host), fetchImpl: (url, init) => (lookups === 1 ? failing : served).fetchImpl(url, init) };
+    const f = fixture("javascript", { guard });
+    let end = await f.claim(once);
+    end = await f.claim(once, end.wakeAt);
+    assert.equal(end.state, "parked", "parked again: its download failed");
+    assert.deepEqual(f.history.filter((entry) => entry.type === "job" && entry.job.unsaved).map((entry) => [entry.job.saveFailures, entry.job.unsaved]), [[1, [reason]]]);
+    assert.deepEqual(await f.claim(once, end.wakeAt), { state: "ended", output: { run_id: "example", path: "media/once.png", mime, bytes: PNG.length } });
+    assert.deepEqual(new Uint8Array(await f.work.read("media/once.png")), PNG);
+  });
+}
+
+test("an output on a host that resolves to a private address is refused on the first collection, never collected again", async () => {
+  let reads = 0;
+  const PRIVATE = "10.0.0.5"; // key-gate: denylist the private address a name resolves to, which the guard must refuse
+  const guard = { ...web(), lookup: async () => (reads++, [PRIVATE]) };
+  const f = fixture("javascript", { guard });
+  const end = await f.claim(once);
+  const error = await f.claim(once, end.wakeAt).then(() => assert.fail("ended"), (thrown) => thrown);
+  assert.deepEqual([error.reason, error.detail], [{ kind: "output_unsaved" }, ["refused: cdn.example is not a public host"]]);
+  assert.equal(reads, 1);
+});
+
+test("a failed save, then a pending answer, then a failed save, ... ends the run on the fourth save, the save count kept through each pending park", async () => {
+  // fal's status alternates: COMPLETED (the result is read and its output's download fails), then IN_PROGRESS (pending).
+  // The pending park starts the read count again, never the save count: four downloads in all, then output_unsaved.
+  let statuses = 0, downloads = 0;
+  const status = () => (++statuses % 2 === 1 ? "COMPLETED" : "IN_PROGRESS");
+  const guard = { ...web(), fetchImpl: async () => (downloads++, new Response("busy", { status: 503, headers: { "content-type": "text/plain" } })) };
+  const f = fixture("javascript", { status, guard });
+  let end = await f.claim(once);
+  let error;
+  for (let n = 0; n < 20 && !error; n++) {
+    end = await f.claim(once, end.wakeAt).catch((thrown) => (error = thrown, end));
+  }
+  assert.equal(error?.reason?.kind, "output_unsaved", "the run ends");
+  assert.equal(downloads, 4, "four saves made, never more");
+  const jobs = f.history.filter((entry) => entry.type === "job" && entry.job.request_id);
+  assert.deepEqual(jobs.map((entry) => entry.job.saveFailures ?? 0).filter((count, i, all) => count !== all[i - 1]), [0, 1, 2, 3, 4]);
+  // The pending parks (no unsaved words: made from the intent) between the saves carry the count on.
+  assert.deepEqual(jobs.filter((entry) => entry.job.unsaved === undefined && entry.job.saveFailures !== undefined).map((entry) => entry.job.saveFailures), [1, 2, 3]);
+  assert.equal(f.submits.length, 1);
+});
+
+test("a PNG fal calls image/jpeg lands under its bytes' type across separate claims, and the program saves it", async () => {
+  const f = fixture("javascript", { result: () => Response.json({ images: [{ url: "https://cdn.example/files/cat.png", content_type: "image/jpeg" }] }) });
+  // Each claim starts from the journal alone, as a new runner's would.
+  let end = await f.claim(once);
+  assert.equal(end.state, "parked");
+  end = await f.claim(once, end.wakeAt);
+  assert.deepEqual(end, { state: "ended", output: { run_id: "example", path: "media/once.png", mime, bytes: PNG.length } });
+  assert.deepEqual(new Uint8Array(await f.work.read("media/once.png")), PNG);
+  assert.equal(f.history.some((entry) => entry.type === "job" && entry.job.unsaved), false);
 });
 
 test("a media run that fails on an unexpected error says on the runner's log what threw and where, by its run id", async (t) => {
@@ -763,4 +916,17 @@ test("a media run that fails on an unexpected error says on the runner's log wha
   assert.equal(lines.length, 1, JSON.stringify(lines));
   assert.match(lines[0], /^media run run-1 failed: cause=internal kind=none error=Error: Media collection failed\. The submitted job has a receipt and was not sent again\. at=.*driveMediaJob/);
   assert.doesNotMatch(lines[0], /https?:/);
+});
+
+test("a media run whose output is refused fails as the platform's, its run error typed and its reason on the runner's log", async (t) => {
+  const lines = [];
+  const f = await durable(t, 1, { log: (line) => lines.push(line), untyped: true });
+  await f.release(await f.start());
+  const result = await f.start();
+  assert.equal(result.state, "failed", JSON.stringify(result));
+  assert.equal(result.error.cause, "platform");
+  assert.equal(result.error.message, mediaRunError({ kind: "output_unsaved" }).message);
+  assert.equal(lines.length, 1, JSON.stringify(lines));
+  assert.match(lines[0], /^media run run-1 failed: cause=platform kind=output_unsaved error=Error: fal finished this media job.* unsaved=\["refused: not saved: fal says it is application\/x-unknown/);
+  assert.doesNotMatch(lines[0], /https?:|cdn\.example| at=/);
 });

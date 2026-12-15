@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { send } from "../http-reply.js";
 import type { AgentEntry } from "../agents-store.js";
 import { ApiError } from "../errors.js";
 import { type GitHubConnect, type GitHubConnection, INSTALLED_PATH, startedHere as gitHubStartedHere, stateCookie } from "../github-connection.js";
@@ -22,11 +23,10 @@ interface GitHubRouteDeps extends Pick<SuggestionsDeps, "settings" | "startScan"
   hostStarts(): boolean;
   turnOff(detail: string): Promise<number>;
   bodyOf(req: IncomingMessage): Promise<Json>;
-  send(res: ServerResponse, status: number, body: unknown, headers?: Record<string, string>): void;
 }
 
 export function githubSuggestionRoutes({
-  settings, github, githubConnect, listAgents, registry, log, bodyOf, send, stopping,
+  settings, github, githubConnect, listAgents, registry, log, bodyOf, stopping,
   applyTemplate, startScan, readView, cancelScan, turnOff, hostStarts, needRun, makeAgent, publicUrl, used,
 }: GitHubRouteDeps) {
   // Suggested agents (suggestions.ts): scans run the bundled agent-scout, applied once and reused (one apply at a time
