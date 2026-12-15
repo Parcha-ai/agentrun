@@ -45,7 +45,7 @@ import { forgottenSignIns, handedSignInReadsBack, peekSignIn, runSignIn, signInR
 import { planeBrowserKeys, type PlaneBrowsers, planeBrowsersOn } from "./plane-browser.js";
 import { runRevision } from "../default-tools.js";
 import type { Revision } from "../agent-rows.js";
-import { decisionProvidersIn } from "../decisions.js";
+import { runnableDecisionProvidersIn } from "../decisions.js";
 import { DECISION_PROVIDER_KEYS } from "../tool-plane.js";
 import { learningEndOfRun } from "./learning-end.js";
 import { answersCutOf, CARRIED_NAMES_ENV, carriedNamesOf, cutCarriedWrites, cutDeep, headCut, type HeldRedact, mustHold, oneLine, type Redact, requestCut, runnerSecrets, SHOWN_HEAD_CHARS, stagedCut } from "./redact.js";
@@ -1622,7 +1622,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
         handed: runnerSecrets(claimed),
         stored: () => storeSecrets(store, sealKey, deps.data),
         log,
-        decisionProviders: async () => decisionProvidersIn({ ...(deps.env ?? {}), ...(await hostDecisionKeys(keys, DECISION_PROVIDER_KEYS)) }),
+        decisionProviders: async () => runnableDecisionProvidersIn({ ...(deps.env ?? {}), ...(await hostDecisionKeys(keys, DECISION_PROVIDER_KEYS)) }, keyedNow(runKey)()),
       }), { store, agentId: run.agentId, revisionId: run.revisionId, context: BACKGROUND_CONTEXT, shown, log, sealKey, spendOff, keyed: keyedNow(runKey), atEnd, launch, redact: cut, admitAuxiliary });
       if (!step) return undefined;
       // keptOf is the run's process's, asked over the channel: read once, for the round learningEndOfRun reads (the

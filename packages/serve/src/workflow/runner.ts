@@ -131,7 +131,12 @@ export function createPiRunner(options: PiRunnerOptions): PiRunner {
       const resourceLoader = new DefaultResourceLoader({
         cwd, agentDir: cwd, settingsManager,
         noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
-        systemPrompt: [...request.system, 'Only a successful submit tool call delivers the result. Call submit with {"value": YOUR_RESULT}. The schema below describes value, not the envelope.', `Required JSON Schema: ${JSON.stringify(request.schema)}`].join("\n\n"),
+        systemPrompt: [
+          ...request.system,
+          ...(requested.length === 0 ? ['You have no external tools in this step: `submit` is your only tool. Never invoke any other tool name mentioned in the instructions or schema; return all values as data in `submit`.'] : []),
+          'Only a successful submit tool call delivers the result. Call submit with {"value": YOUR_RESULT}. The schema below describes value, not the envelope.',
+          `Required JSON Schema: ${JSON.stringify(request.schema)}`,
+        ].join("\n\n"),
         appendSystemPromptOverride: () => [], agentsFilesOverride: () => ({ agentsFiles: [] }),
       });
       await bounded(resourceLoader.reload());
@@ -192,7 +197,9 @@ export function createPiRunner(options: PiRunnerOptions): PiRunner {
         await bounded(session.prompt(prompt, { expandPromptTemplates: false }));
 
         if (turns === before) turns++;
-        prompt = "You finished without an accepted submission. Call submit with the complete result; plain text does not deliver it.";
+        prompt = requested.length === 0
+          ? 'You finished without an accepted submission. You have no other tools — call `submit` with {"value": YOUR_RESULT} now; plain text and other tool names do not deliver it.'
+          : "You finished without an accepted submission. Call submit with the complete result; plain text does not deliver it.";
       }
       if (fatal) throw fatal;
       if (stopped) throw failure(stopped);

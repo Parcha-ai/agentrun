@@ -15,6 +15,7 @@ const {
 const { repickRewrite } = await import("../dist/learn/repick.js");
 const compile = await import("../dist/learn/compile.js");
 const { STATIC_REF_STATE_MAX_CHARS, runLearned } = await import("../dist/learned-workflow.js");
+const { runnableDecisionProvidersIn } = await import("../dist/decisions.js");
 
 const QUOTES_NESTED = { predicate: "quote_missing", path: "decision.answer.evidence", field: "quote", pages: ["page"] };
 
@@ -221,4 +222,73 @@ test("compilePrompt teaches static reference lookups, calibrated uncertainty esc
   assert.match(prompt, /never add narrow example-specific override rules/i);
   assert.doesNotMatch(prompt, /changed so it answers these inputs alone/);
   assert.ok(prompt.includes("p".repeat(36_000)), "36 KB current workflow is not truncated at old 32 KB limit");
+});
+
+test("runnableDecisionProvidersIn omits gateway-only Jev when the run carries no per-run model_key, keeping keyed and direct routes", async () => {
+  const gwEnv = { AGENT_MODEL_BASE_URL: "http://127.0.0.1:9421/v1" };
+  assert.equal(await runnableDecisionProvidersIn(gwEnv, false), undefined, "gateway Jev with no run key is not advertised to compile");
+  const keyed = await runnableDecisionProvidersIn(gwEnv, true);
+  assert.ok(keyed?.providers.jev, "gateway Jev with a per-run model_key is advertised");
+  const direct = await runnableDecisionProvidersIn({ ...gwEnv, TYPESAFE_API_KEY: "ts-test-key" }, false);
+  assert.ok(direct?.providers.jev, "direct TYPESAFE_API_KEY Jev works without a per-run model_key");
+  const parallel = await runnableDecisionProvidersIn({ ...gwEnv, PARALLEL_API_KEY: "par-test-key" }, false);
+  assert.equal(parallel?.providers.jev, undefined, "gateway Jev omitted when unkeyed");
+  assert.ok(parallel?.providers.parallel, "direct Parallel provider preserved");
+});
+
+test("tool-free learned workflow nodes tell the model submit is its only tool and run fast-tier nodes at low thinking by default", async () => {
+  const flowDoc = {
+    v: 2, name: "tier-thinking",
+    schemas: {
+      In: { type: "object", properties: { q: { type: "string" } }, required: ["q"] },
+      Mid: { type: "object", properties: { x: { type: "string" } }, required: ["x"] },
+      Out: { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] },
+    },
+    input: { schemaId: "In" },
+    output: { schemaId: "Out", path: "answer" },
+    root: {
+      node: "chain",
+      steps: [
+        { node: "extract", label: "fast_step", instructions: "Extract x.", state: { q: "{q}" }, out: "Mid", as: "mid", tier: "fast" },
+        { node: "decide", label: "strong_step", instructions: "Return ok.", state: { mid: "{mid}" }, out: "Out", as: "answer" },
+      ],
+    },
+  };
+  const seen = [];
+  const fakeModel = { id: "faux", provider: "faux", api: "anthropic-messages", name: "faux", reasoning: true, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 100_000, maxTokens: 4096 };
+  const result = await runLearned(
+    {
+      work: process.cwd(),
+      granted: [],
+      policy: () => "allow",
+      denyFrom: () => "default",
+      env: {},
+      redact: (t) => t,
+      workflows: [],
+      modelOf: () => ({ provider: "faux", modelId: "faux" }),
+      models: {
+        getModel: () => fakeModel,
+        getModels: () => [fakeModel],
+        completeSimple: async (_m, ctx, opts) => {
+          const allText = `${String(ctx.systemPrompt ?? "")}\n${(ctx.messages ?? []).map((m) => (typeof m.content === "string" ? m.content : (m.content ?? []).map((b) => b.text ?? "").join(""))).join("\n")}`;
+          seen.push({ system: allText, reasoning: opts?.reasoning });
+          const val = seen.length === 1 ? { x: "ok" } : { ok: true };
+          return {
+            role: "assistant",
+            stopReason: "toolUse",
+            content: [{ type: "toolCall", id: `tc${seen.length}`, name: "submit", arguments: { value: val } }],
+            usage: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 20, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+            timestamp: Date.now(),
+          };
+        },
+      },
+    },
+    { name: "tier-thinking", description: "test", workflow: JSON.stringify(flowDoc) },
+    { q: "hello" },
+  );
+  assert.equal(result.ended, "complete", result.text);
+  assert.equal(seen.length, 2);
+  assert.match(seen[0].system, /`submit` is your only tool/);
+  assert.equal(seen[0].reasoning, "low", "fast-tier legwork defaults to low thinking");
+  assert.equal(seen[1].reasoning, "medium", "strong-tier answering defaults to medium thinking");
 });

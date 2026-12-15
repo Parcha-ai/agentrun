@@ -377,6 +377,20 @@ export async function decisionProvidersIn(env: NodeJS.ProcessEnv): Promise<Decis
   return decisionProvidersFrom(decisionKeysOf(env), env);
 }
 
+/** The decision providers a run on `env` can actually invoke during compile/replay: identical to `decisionProvidersIn`,
+ *  except when Jev is only reachable via the model-gateway pass-through (`jevRoute(env) === "gateway"`) and the run
+ *  carries no per-run model key (`!hasRunKey`). In that case gateway Jev rejects every decision node at runtime
+ *  (`jevNoRunKey`), so omitting it keeps run-end compilation from authoring dead-on-arrival decision nodes. */
+export async function runnableDecisionProvidersIn(env: NodeJS.ProcessEnv, hasRunKey: boolean): Promise<DecisionRegistry | undefined> {
+  const handed = decisionKeysOf(env);
+  if (jevRoute(env) === "gateway" && !hasRunKey) {
+    const withoutGateway = { ...env };
+    delete withoutGateway.AGENT_MODEL_BASE_URL;
+    return decisionProvidersFrom(handed, withoutGateway);
+  }
+  return decisionProvidersFrom(handed, env);
+}
+
 /** A run's decision providers by id, the one a node that names none is asked, and who each one's requests are charged to
  *  (`chargedBy`, by provider id): the account whose key its route sends them on, the name a run's allowance for it is kept
  *  under, so a decision draws that allowance before the pool. */

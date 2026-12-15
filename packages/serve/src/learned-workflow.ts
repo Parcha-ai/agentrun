@@ -512,7 +512,10 @@ export async function runLearned(run: LearnedWorkflowRun, flow: LearnedWorkflow,
     const model = run.models.getModel(ref.provider, ref.modelId);
     if (!model) throw new Error(`the model ${ref.provider}/${ref.modelId} is not known here`);
     const registry = { getAll: () => run.models.getModels() as never, streamSimple: (m: unknown, ctx: object, options?: object) => sideStream(run.models, m, ctx, options) as never };
-    const runner = createPiHostRunner({ cwd: run.work, model: model as never, modelRegistry: registry as never }, { tools: [], maxTurns: LEARNED_MAX_TURNS });
+    const runner = createPiHostRunner(
+      { cwd: run.work, model: model as never, modelRegistry: registry as never },
+      { tools: [], maxTurns: LEARNED_MAX_TURNS, ...(tier === "fast" ? { thinkingLevel: "low" } : {}) },
+    );
     runners.set(tier ?? "default", runner);
     return runner;
   };
