@@ -7,7 +7,8 @@ import { roomLeftUsd } from "@parcha/agentrun-kernel/kernel/cap";
 import { bookedIn, type PaidBooking, roomOf } from "../paid-calls.js";
 import { MediaProblem } from "./media-failure.js";
 
-type Intent = { step: string; index: number; digest: string; model: string; failures?: number };
+// `unsaved`: why the job's last collection saved no output (unsavedReasons), the host's bounded words alone.
+type Intent = { step: string; index: number; digest: string; model: string; failures?: number; unsaved?: readonly string[] };
 export type MediaReceipt = Intent & { request_id: string; usd: number; app?: string };
 export type MediaJobState = Intent | (MediaReceipt & { wakeAt: number; polls: number });
 type Collected = Extract<FalAnswer, { ok: true }>;

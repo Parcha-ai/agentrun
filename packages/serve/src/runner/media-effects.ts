@@ -163,6 +163,17 @@ async function cancelAccepted(host: MediaHost, receipt: MediaReceipt) {
   if (response?.ok) await host.persist({ type: "requested", step: receipt.step });
 }
 
+const UNSAVED_SHOWN = 4;
+const UNSAVED_WORDS = 200;
+/** Why outputs went unsaved, as the host's own words (fal-gateway.ts unsaved: refused or error), each with any URL taken
+ *  out and at most UNSAVED_WORDS characters, the first UNSAVED_SHOWN alone: for the run's journal and its runner's log. */
+export function unsavedReasons(unsaved: readonly { refused?: string; error?: string }[]): string[] {
+  return unsaved.slice(0, UNSAVED_SHOWN).map((one) => {
+    const words = (one.refused ?? one.error ?? "not saved").replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, "<url>");
+    return `${one.refused !== undefined ? "refused" : "error"}: ${words.length > UNSAVED_WORDS ? `${words.slice(0, UNSAVED_WORDS - 1)}…` : words}`;
+  });
+}
+
 export type MediaOutcome = { state: "parked"; wakeAt: number } | { state: "ended"; output: JsonValue };
 
 export async function mediaEffects(program: MediaProgram, host: MediaHost, history: readonly MediaEntry[]): Promise<MediaOutcome> {
@@ -288,10 +299,20 @@ export async function mediaEffects(program: MediaProgram, host: MediaHost, histo
         if (!prior) await checkCap();
         if (job.state === "parked") return job;
         receipt = job.receipt;
-        if (job.answer.unsaved?.length && prior && "request_id" in prior && (prior.failures ?? 0) < 3) {
-          const wakeAt = now() + 10_000;
-          await host.persist({ type: "job", job: { ...prior, wakeAt, failures: (prior.failures ?? 0) + 1 } });
-          return { state: "parked", wakeAt };
+        const unsaved = job.answer.unsaved;
+        if (unsaved?.length && prior && "request_id" in prior) {
+          // Each collection's reasons journaled with the job and said on the runner's log, so its run's history says why
+          // no file landed. Collected again, at most three times; then collect ends the run.
+          const reasons = unsavedReasons(unsaved);
+          if ((prior.failures ?? 0) < 3) {
+            const wakeAt = now() + 10_000;
+            const failures = (prior.failures ?? 0) + 1;
+            await host.persist({ type: "job", job: { ...prior, wakeAt, failures, unsaved: reasons } });
+            host.gateway.log?.(`media run ${host.runId} job ${index} collected again later (${failures} of 3): unsaved=${JSON.stringify(reasons)}`);
+            return { state: "parked", wakeAt };
+          }
+          await host.persist({ type: "job", job: { ...prior, unsaved: reasons } });
+          host.gateway.log?.(`media run ${host.runId} job ${index} not collected after 3 tries: unsaved=${JSON.stringify(reasons)}`);
         }
         result = await assets.collect(job.answer);
         break;
