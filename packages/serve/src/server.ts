@@ -271,7 +271,6 @@ import { bindingOf, REPO_NAME } from "./run-repo.js";
 import { HookCut, receivePush } from "./push-handler.js";
 import type { Source, TriggerAdapter } from "./trigger-adapter.js";
 import { shownTrigger, TRIGGER_ADAPTERS } from "./trigger-adapters.js";
-import { SEALED_FIELD, SEALED_MASK } from "./trigger-composio.js";
 import { webhook } from "./trigger-webhook.js";
 import { SCHEME_NAMES } from "./trigger-signatures.js";
 import { permissionFrom } from "./tool-gate.js";
@@ -2771,7 +2770,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   /** How many entries the file held that the start did not keep (expired, or never answered): the file is written again
    *  without them at the start, so no body an older server kept stays on disk past it. */
   const keptDropped = (kept?.entries?.length ?? 0) - idempotency.size;
-  const { keep, forgetKept, idempotent, keyedCreate, keyedMessage } = createIdempotency({
+  const { keep, forgetKept, idempotent, keyedCreate, keyedMessage, maskCached, maskCachedGone, cachedMasked } = createIdempotency({
     idempotency, keptFile, fingerprintOf, settings: store.settings,
     beforeKeep: (path, answer) => options.beforeKeep?.(path, answer),
     keyAtWorkAt: (step, mark) => options.keyAtWorkAt?.(step, mark),
@@ -2959,45 +2958,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     .catch((error: Error) => void process.stderr.write(`agentrun-serve: sealing the composio triggers' config: ${error.message}\n`));
   // Then, not waited on: a trigger kept with a value in the clear in a field only its event's schema marks, sealed once
   // the schemas are read from Composio (composio-triggers.ts sealMarked). Drained by stop before the store closes.
-  /** Trigger `id`'s create answer kept under an Idempotency-Key, its fields `source` now seals (sealed_config) masked: the
-   *  after-start seal by the events' schemas finds fields the name rule (shownTrigger, at the start's rewrite of the
-   *  records) does not, and a replay must not hand one back. The file is written again when one changed. */
-  const cachedMasked = async (id: string, source: Record<string, unknown>) => {
-    if (maskCached(id, source).length) await keep();
-  };
-  /** The records kept under an Idempotency-Key (their slots) that answered trigger `id`'s create with a field `source`
-   *  keeps sealed still in the clear, each masked in the map now (not saved: the caller saves). */
-  function maskCached(id: string, source: Record<string, unknown>): string[] {
-    const fields = Array.isArray(source[SEALED_FIELD]) ? (source[SEALED_FIELD] as unknown[]).filter((name): name is string => typeof name === "string") : [];
-    const changed: string[] = [];
-    for (const [slot, v] of idempotency) {
-      const body = v.answer?.body;
-      if (!v.answer || !isObject(body) || body.id !== id || !isObject(body.source) || !isObject(body.source.config)) continue;
-      const config: Record<string, unknown> = { ...body.source.config };
-      const hit = fields.filter((name) => Object.hasOwn(config, name) && config[name] !== SEALED_MASK);
-      if (!hit.length) continue;
-      for (const name of hit) config[name] = SEALED_MASK;
-      idempotency.set(slot, { ...v, answer: { ...v.answer, body: { ...body, source: { ...body.source, config, [SEALED_FIELD]: fields } } } });
-      changed.push(slot);
-    }
-    return changed;
-  }
-  /** The records answering trigger `id`'s create once the trigger is gone (deleted, or not read): no trigger is left to
-   *  say which of its fields are sealed, so every field of each answer's config is masked in the map (not saved: the
-   *  caller saves). A replay of a deleted trigger's create needs none of its values. */
-  function maskCachedGone(id: string): string[] {
-    const changed: string[] = [];
-    for (const [slot, v] of idempotency) {
-      const body = v.answer?.body;
-      if (!v.answer || !isObject(body) || body.id !== id || !isObject(body.source) || !isObject(body.source.config)) continue;
-      const names = Object.keys(body.source.config);
-      if (names.every((name) => (body.source as { config: Record<string, unknown> }).config[name] === SEALED_MASK)) continue;
-      const config = Object.fromEntries(names.map((name) => [name, SEALED_MASK]));
-      idempotency.set(slot, { ...v, answer: { ...v.answer, body: { ...body, source: { ...body.source, config, [SEALED_FIELD]: names } } } });
-      changed.push(slot);
-    }
-    return changed;
-  }
   const idempotencySaid = (fields: Record<string, string>) => {
     const line = logLine("idempotency", fields);
     if (log) log(line);
