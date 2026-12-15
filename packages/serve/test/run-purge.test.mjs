@@ -571,37 +571,49 @@ test("a console session that is no owner's (accounts off on a server bound off l
   assert.equal((await server.store.runs.get(run)).purgedAt, null, "nothing purged");
 });
 
-test("deleting a pane run or a run naming the workspace disk keeps the user's learning files and agent folder", async (t) => {
-  const region = "aws-us-east-1";
-  const workspaceKey = "fake-workspace-key";
-  withEnv(t, { AGENTRUN_EXPERIMENTAL_CODEX_TUI: "1", AGENTRUN_ARCHIL_REGION: region, ARCHIL_API_KEY: workspaceKey });
-  const control = archilControlFetch({ region, strict: true });
-  const disk = new FakeArchilDisk();
-  const { api, store } = await serve(t, { runner: false, archilControl: { fetch: control.fetch, makeDisk: () => disk } });
-  const setup = await api("POST", "/workspace/disk");
-  assert.equal(setup.status, 200, JSON.stringify(setup.body));
-  const diskId = setup.body.workspace_disk.disk_id;
-  for (const id of ["notes", "empty"]) {
-    assert.equal((await api("POST", "/agents", agent(id, { computer: { kind: "sandbox", provider: "archil" } }))).status, 201);
-    const dir = `agents/${agentDirOf(id)}`;
-    const paths = id === "notes" ? ["learning/notes.md", "learning.exec-out/plan.txt", "workspace/report.md"] : [];
-    for (const path of paths) await disk.putObject(`${dir}/${path}`, Buffer.from("keep"));
-    for (const start of [{ pane: "codex" }, { archil_disk: { disk_id: diskId } }]) {
+for (const [pane, placement] of [[false, false], [false, true], [true, true]]) {
+  const label = pane ? "a pane" : "a non-pane run naming the workspace disk";
+  test(`deleting ${label} ${placement ? "with placement keeps shared files" : "without placement removes legacy learning and empty folders"}`, async (t) => {
+    const region = "aws-us-east-1";
+    const workspaceKey = "fake-workspace-key";
+    withEnv(t, { AGENTRUN_ARCHIL_REGION: region, ARCHIL_API_KEY: workspaceKey,
+      ...(pane ? { AGENTRUN_EXPERIMENTAL_CODEX_TUI: "1" } : {}),
+      ...(placement ? { AGENTRUN_ARCHIL_PLACEMENT: `workspace=${region}` } : {}),
+    }, ["AGENTRUN_EXPERIMENTAL_CODEX_TUI", "AGENTRUN_ARCHIL_PLACEMENT", ...Object.getOwnPropertyNames(process.env).filter(name => name.startsWith("ARCHIL_API_KEY_"))]);
+    const control = archilControlFetch({ region, strict: true });
+    const disk = new FakeArchilDisk();
+    const { api, store } = await serve(t, { runner: false, archilControl: { fetch: control.fetch, makeDisk: () => disk } });
+    const setup = await api("POST", "/workspace/disk");
+    assert.equal(setup.status, 200, JSON.stringify(setup.body));
+    const diskId = setup.body.workspace_disk.disk_id;
+    for (const id of ["notes", "empty"]) {
+      assert.equal((await api("POST", "/agents", agent(id, { computer: { kind: "sandbox", provider: "archil" } }))).status, 201);
+      const dir = `agents/${agentDirOf(id)}`;
+      const paths = id === "notes" ? ["learning/notes.md", "learning.exec-out/plan.txt", "workspace/report.md"] : [];
+      for (const path of paths) await disk.putObject(`${dir}/${path}`, Buffer.from("keep"));
+      const start = pane ? { pane: "codex" } : { archil_disk: { disk_id: diskId } };
       const run = await api("POST", `/agents/${id}/runs`, { input: { content: "Hi" }, ...start });
       assert.equal(run.status, 202, JSON.stringify(run.body));
       const runId = run.body.run_id;
-      assert.equal((await store.runs.launch(runId)).body.archil_disk.disk_id, diskId);
+      const launched = (await store.runs.launch(runId)).body.archil_disk;
       await store.runs.update(await store.claim(runId, "runner-test", { leaseMs: 60_000 }), { state: "ended" });
       const work = `${dir}/runs/${runId}/work/result.txt`;
       await disk.putObject(work, Buffer.from("private"));
       const gone = await api("DELETE", `/runs/${runId}`);
       assert.equal(gone.status, 204, JSON.stringify(gone.body));
       assert.equal(disk.files.has(work), false, "the deleted run's files are gone");
-      for (const path of paths) assert.equal(Buffer.from(disk.files.get(`${dir}/${path}`)).toString(), "keep", path);
-      assert.ok(disk.dirs.has(dir), "the shared disk keeps even an empty agent folder");
+      for (const path of paths) {
+        if (placement || path === "workspace/report.md") assert.equal(Buffer.from(disk.files.get(`${dir}/${path}`)).toString(), "keep", path);
+        else assert.equal(disk.files.has(`${dir}/${path}`), false, path);
+      }
+      assert.equal(disk.dirs.has(`${dir}/runs`), placement);
+      assert.equal(disk.dirs.has(dir), placement || id === "notes");
+      assert.deepEqual(launched, {
+        disk_id: diskId, kind: pane ? "workspace" : "launch", ...(placement ? { region } : {}),
+      });
     }
-  }
-});
+  });
+}
 
 test("a run on its agent's own Archil disk: its folder there is deleted, the disk, the agent's folder and its sibling's folder kept; while Archil refuses, 503 with the run not purged, and the next DELETE finishes", { timeout: 120_000 }, async (t) => {
   const own = "dsk-a9e0d15c00000001";

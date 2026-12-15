@@ -28,7 +28,7 @@
 //   starting now, its row not yet written.
 //
 // Mode 1 is uploads.ts alone, unchanged.
-import { type ArchilSettings, loadArchilSettings, runDiskRegion, serverIdOf } from "./archil-settings.js";
+import { archilPlacementEnabled, type ArchilSettings, loadArchilSettings, runDiskRegion, serverIdOf } from "./archil-settings.js";
 import { ApiError, invalid } from "./errors.js";
 import type { KeyEnv } from "./key-meta.js";
 import type { RunLaunch } from "./run-launch.js";
@@ -573,7 +573,7 @@ export function archilUploads(options: ArchilUploadsOptions) {
         uploads.readyFiles(ids),
         // The claim's resolver, without the run (its row is not written yet): the disk then rides the launch, so every
         // claim of the run mounts this one.
-        runDiskOf({ store, agentId, ...(launch.archilDisk ? { launch: launch.archilDisk } : {}), ...(startedIn !== undefined ? { workspace: startedIn } : {}), control: destination.control, defaultRegion: open.region, signal, availableMs: timeoutMs }),
+        runDiskOf({ store, agentId, ...(launch.archilDisk ? { launch: launch.archilDisk } : {}), ...(startedIn !== undefined ? { workspace: startedIn } : {}), control: destination.control, defaultRegion: open.region, placement: archilPlacementEnabled(env), signal, availableMs: timeoutMs }),
       ]);
       if (records.status === "rejected") throw records.reason;
       if (resolved.status === "rejected") {

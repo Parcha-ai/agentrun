@@ -55,12 +55,12 @@ export type WorkspaceDisk = ArchilDiskRecord<"workspace">;
 export { workspaceDiskKey };
 
 /** The disk stored on `workspace`, or undefined when it has none yet. */
-export function workspaceDiskOf(store: { settings: Pick<Settings, "get"> }, workspace: string | null, defaultRegion?: string): Promise<WorkspaceDisk | undefined> {
-  return storedDiskOf(store, workspaceDiskKey(workspace), { kind: "workspace", id: workspace }, defaultRegion);
+export function workspaceDiskOf(store: { settings: Pick<Settings, "get"> }, workspace: string | null, defaultRegion?: string, placement = false): Promise<WorkspaceDisk | undefined> {
+  return storedDiskOf(store, workspaceDiskKey(workspace), { kind: "workspace", id: workspace }, defaultRegion, placement);
 }
 
-async function storeWorkspaceDisk(store: { settings: Pick<Settings, "put"> }, workspace: string | null, disk: Omit<WorkspaceDisk, "scope">): Promise<void> {
-  await store.settings.put(workspaceDiskKey(workspace), { ...disk, scope: { kind: "workspace", id: workspace } });
+async function storeWorkspaceDisk(store: { settings: Pick<Settings, "put"> }, workspace: string | null, disk: Omit<WorkspaceDisk, "scope" | "region">, region?: string): Promise<void> {
+  await store.settings.put(workspaceDiskKey(workspace), { ...disk, ...(region ? { region, scope: { kind: "workspace", id: workspace } } : {}) });
 }
 
 /** The name of `workspace`'s disk on server `serverId`: agentrun-<server id>-<part>. The requests with no workspace share
@@ -89,6 +89,8 @@ export interface EnsureWorkspaceDiskOptions {
   readonly store: { readonly settings: Pick<Settings, "get" | "put" | "putIfAbsent" | "replaceIf">; readonly runs: Pick<Runs, "list"> };
   /** The region of a disk made before placement. */
   readonly defaultRegion: string;
+  /** Only placement writers race accounts for a disk and publish its region and scope. */
+  readonly placement?: boolean;
   /** The request's workspace; null for a request that carries none. */
   readonly workspace: string | null;
   /** The workspace's agents: each gets its folder and an AGENTS.md where it has none. */
@@ -134,7 +136,7 @@ export async function ensureWorkspaceDisk(options: EnsureWorkspaceDiskOptions): 
   let diskId: string;
   let made = false;
   try {
-    const stored = await workspaceDiskOf(store, workspace, options.defaultRegion);
+    const stored = await workspaceDiskOf(store, workspace, options.defaultRegion, options.placement);
     if (stored !== undefined) {
       diskId = stored.diskId;
       if (stored.region !== control.region) throw new WorkspaceDiskRefused(`The workspace's disk ${diskId} needs the Archil account in ${stored.region}.`);
@@ -143,12 +145,16 @@ export async function ensureWorkspaceDisk(options: EnsureWorkspaceDiskOptions): 
       diskId = ensured.id;
       made = ensured.made;
       // Stored before the wait, as pending, so a disk that never becomes available is still the workspace's.
-      await storePendingDisk(store, { diskId, region: control.region, scope: { kind: "workspace", id: workspace } },
-        options.defaultRegion, ensured.discard);
+      if (options.placement) {
+        await storePendingDisk(store, { diskId, region: control.region, scope: { kind: "workspace", id: workspace } },
+          options.defaultRegion, ensured.discard);
+      } else {
+        await storeWorkspaceDisk(store, workspace, { diskId, pending: true });
+      }
     }
     const disk = await availableDisk(control, diskId, { ...(options.availableMs !== undefined ? { timeoutMs: options.availableMs } : {}), ...context });
     if (disk.region !== "" && disk.region !== control.region) throw new WorkspaceDiskRefused(`The workspace's Archil disk ${diskId} is in region ${disk.region}, and this server's Archil key is for region ${control.region}.`);
-    if (stored === undefined || stored.pending) await storeWorkspaceDisk(store, workspace, { diskId, region: control.region });
+    if (stored === undefined || stored.pending) await storeWorkspaceDisk(store, workspace, { diskId }, options.placement ? control.region : undefined);
   } catch (error) {
     if (error instanceof WorkspaceDiskRefused) throw error;
     if (error instanceof ArchilDiskLimit) throw new WorkspaceDiskRefused(`The workspace's Archil disk can't be made: ${error.limit === undefined ? "your Archil plan's disk limit is reached" : `your Archil plan allows ${error.limit} disks`}; upgrade or delete a disk.`, { cause: error, limit: true });

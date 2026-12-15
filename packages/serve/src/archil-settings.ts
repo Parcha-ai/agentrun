@@ -60,6 +60,8 @@ const KNOWN_REGIONS = Object.keys(ARCHIL_S3_URLS).join(", ").replace(/, ([^,]+)$
  *  (regionS3Url), and one given for a known region is used over the region's; the image is optional. */
 export const ARCHIL_SETTINGS_ENV = { region: "AGENTRUN_ARCHIL_REGION", s3Url: "AGENTRUN_ARCHIL_S3_URL", image: "AGENTRUN_ARCHIL_IMAGE" } as const;
 export const ARCHIL_PLACEMENT_ENV = "AGENTRUN_ARCHIL_PLACEMENT";
+/** Placement opts the server and runner into writing regional disk records. A default account alone doesn't. */
+export const archilPlacementEnabled = (env: KeyEnv = {}): boolean => envValue(env, ARCHIL_PLACEMENT_ENV) !== undefined;
 
 /** The Archil settings in the server's environment are not whole or not right: the start stops, in these words. */
 export class ArchilSettingsEnvInvalid extends Error {
@@ -222,14 +224,14 @@ export interface ArchilDiskRecord<K extends DiskKind = DiskKind> {
 /** The settings key determines ownership. Older rows have neither scope nor region. Never apply the
  *  placement rule to an existing row, even if its first wait for availability was interrupted. */
 export async function storedDiskOf<K extends DiskKind>(
-  store: { settings: Pick<Settings, "get"> }, key: string, scope: ArchilDiskRecord<K>["scope"], defaultRegion?: string,
+  store: { settings: Pick<Settings, "get"> }, key: string, scope: ArchilDiskRecord<K>["scope"], defaultRegion?: string, placement = false,
 ): Promise<(ArchilDiskRecord<K> & { readonly removing?: true }) | undefined> {
   const read = await store.settings.get(key);
   const row = typeof read === "object" && read !== null ? read as Record<string, unknown> : {};
   if (typeof row.diskId !== "string" || !ARCHIL_DISK_ID.test(row.diskId)) return undefined;
   const saved = row.scope as { kind?: unknown; id?: unknown } | undefined;
-  if (saved !== undefined && (saved?.kind !== scope.kind || saved.id !== scope.id)) throw new ApiError("unavailable", `The saved Archil disk has a different scope from its settings row ${key}.`);
-  const region = row.region === undefined ? defaultRegion ?? (await loadArchilSettings(store))?.region : row.region;
+  if (placement && saved !== undefined && (saved?.kind !== scope.kind || saved.id !== scope.id)) throw new ApiError("unavailable", `The saved Archil disk has a different scope from its settings row ${key}.`);
+  const region = row.region === undefined || (!placement && !nonEmpty(row.region)) ? defaultRegion ?? (await loadArchilSettings(store))?.region : row.region;
   if (!nonEmpty(region)) throw new ApiError("unavailable", `The Archil disk in settings row ${key} has no usable region.`);
   return { diskId: row.diskId, region, scope, ...(row.pending === true ? { pending: true } : {}), ...(scope.kind === "agent" && row.removing === true ? { removing: true } : {}) };
 }
@@ -244,15 +246,15 @@ export interface AgentDisk extends ArchilDiskRecord<"agent"> {
 export const agentDiskKey = (agentId: string): string => `${ARCHIL_SETTINGS_KEY}.agent.${agentId}`;
 
 /** The disk stored on agent `agentId`, or undefined when it has none yet (made on its first run that uses it). */
-export function agentDiskOf(store: { settings: Pick<Settings, "get"> }, agentId: string, defaultRegion?: string): Promise<AgentDisk | undefined> {
-  return storedDiskOf(store, agentDiskKey(agentId), { kind: "agent", id: agentId }, defaultRegion);
+export function agentDiskOf(store: { settings: Pick<Settings, "get"> }, agentId: string, defaultRegion?: string, placement = false): Promise<AgentDisk | undefined> {
+  return storedDiskOf(store, agentDiskKey(agentId), { kind: "agent", id: agentId }, defaultRegion, placement);
 }
 
 /** A pinned launch keeps its region. Only a new agent disk consults placement. An external disk
  *  named by id alone belongs to the default account. */
 export async function runDiskRegion(store: { settings: Pick<Settings, "get"> }, agentId: string, launch: LaunchDisk | undefined, defaults: ArchilSettings, env: KeyEnv = {}): Promise<string> {
   if (launch && launch.kind !== "agent") return launch.region ?? defaults.region;
-  const stored = await agentDiskOf(store, agentId, defaults.region);
+  const stored = await agentDiskOf(store, agentId, defaults.region, archilPlacementEnabled(env));
   return stored?.region ?? launch?.region ?? archilPlacement(env).agent ?? defaults.region;
 }
 
@@ -264,8 +266,11 @@ export async function agentsOnDisk(store: { settings: Pick<Settings, "all"> }, d
 }
 
 /** Stores `disk` on agent `agentId`, as removing when it says so. */
-export async function storeAgentDisk(store: { settings: Pick<Settings, "put"> }, agentId: string, disk: Omit<AgentDisk, "scope">): Promise<void> {
-  await store.settings.put(agentDiskKey(agentId), { diskId: disk.diskId, region: disk.region, scope: { kind: "agent", id: agentId }, ...(disk.removing ? { removing: true } : {}), ...(disk.pending ? { pending: true } : {}) });
+export async function storeAgentDisk(store: { settings: Pick<Settings, "put"> }, agentId: string, disk: Omit<AgentDisk, "scope">, placement = false): Promise<void> {
+  await store.settings.put(agentDiskKey(agentId), {
+    diskId: disk.diskId, ...(placement ? { region: disk.region, scope: { kind: "agent", id: agentId } } : {}),
+    ...(disk.removing ? { removing: true } : {}), ...(disk.pending ? { pending: true } : {}),
+  });
 }
 
 /** The settings key of the agent disk run `runId` first resolved to (its launch record is written once, before any disk). */
@@ -290,7 +295,7 @@ export async function unusedDiskOf(store: { settings: Pick<Settings, "get">; run
   if (!owner || !scope || !nonEmpty(diskId) || !ARCHIL_DISK_ID.test(diskId) || !nonEmpty(region) ||
       key !== unusedDiskKey(region, diskId)) throw new Error("invalid unused disk record");
   if (await launchUsesDisk(store, diskId)) return undefined;
-  const current = await storedDiskOf(store, owner, scope, defaultRegion);
+  const current = await storedDiskOf(store, owner, scope, defaultRegion, true);
   if (!current) {
     // storedDiskOf also returns undefined for an unreadable id. Keep that record for repair.
     if (await store.settings.get(owner) === undefined) return "missing" as const;
@@ -458,8 +463,8 @@ export const sharedLaunchDiskWords = (diskId: string): string =>
 
 /** Forgets agent `agentId`'s disk `diskId`, only while the agent's stored disk is still that one: its next run that uses
  *  it makes a new one, and a disk stored since (a run's, after an earlier removal) is kept. */
-export async function forgetAgentDisk(store: { settings: Pick<Settings, "get" | "remove"> }, agentId: string, diskId: string, region?: string): Promise<void> {
-  const stored = await agentDiskOf(store, agentId, region);
+export async function forgetAgentDisk(store: { settings: Pick<Settings, "get" | "remove"> }, agentId: string, diskId: string, region?: string, placement = false): Promise<void> {
+  const stored = await agentDiskOf(store, agentId, region, placement);
   if (stored?.diskId === diskId && (region === undefined || stored.region === region)) await store.settings.remove(agentDiskKey(agentId));
 }
 

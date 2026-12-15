@@ -658,6 +658,8 @@ export interface StartDeps {
    *  its agent's when it has one now; undefined for neither, or in Mode 1. A disk named in Mode 1 is refused. Absent, no
    *  disk is kept. */
   launchDiskOf?(agentId: string, named: string | undefined): Promise<LaunchDisk | undefined>;
+  /** Pin the workspace disk at admission only when the operator enabled placement. */
+  readonly archilPlacement?: boolean;
   /** EXPERIMENTAL: the disk a pane of agent `agentId` started now keeps its work on (workspace/pane-folder.ts
    *  paneDiskOf): its workspace's, made and available; undefined when there is none, or the server is in Mode 1. */
   paneDiskOf?(agentId: string): Promise<WorkspaceDisk | undefined>;
@@ -1347,10 +1349,13 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // A computer held with no agent keeps no run's folder, so it is on no disk.
   // Pin a pane's workspace disk before placing any files. A disk named explicitly still goes
   // through the caller's scope and availability checks and must match the workspace's disk.
-  const workspaceDisk = pane !== undefined && !agentless ? await deps.paneDiskOf?.(entry.agent.id) : undefined;
+  const pinWorkspace = deps.archilPlacement && pane !== undefined && !agentless;
+  const workspaceDisk = pinWorkspace ? await deps.paneDiskOf?.(entry.agent.id) : undefined;
   const chosen = !agentless && (named !== undefined || !workspaceDisk) ? await deps.launchDiskOf?.(entry.agent.id, named) : undefined;
-  if (workspaceDisk && chosen?.kind === "launch" && workspaceDisk.diskId !== chosen.diskId) {
-    throw invalid([{ field: "archil_disk", reason: "not_an_option", message: paneDiskRefusal(chosen.diskId, workspaceDisk.diskId), fix: "Remove archil_disk." }]);
+  if (pane !== undefined && chosen?.kind === "launch") {
+    // Without placement, only a named disk needs the workspace check. Keep the launch as named.
+    const required = pinWorkspace ? workspaceDisk : await deps.paneDiskOf?.(entry.agent.id);
+    if (required && required.diskId !== chosen.diskId) throw invalid([{ field: "archil_disk", reason: "not_an_option", message: paneDiskRefusal(chosen.diskId, required.diskId), fix: "Remove archil_disk." }]);
   }
   const archilDisk: LaunchDisk | undefined = workspaceDisk ? { kind: "workspace", diskId: workspaceDisk.diskId, region: workspaceDisk.region } : chosen;
   // The run's learning start, decided here: a run learns when the server's learning is on and its revision says so; then

@@ -18,7 +18,7 @@
 // refused. A row that is missing, or that does not open under the seal key (sealed under another key, or for another
 // row), refuses in words that name the row and never hold a value. Nothing here reads the environment: the settings,
 // the store's sealed keys and the seal key are handed in.
-import { ARCHIL_API_KEY_ROW, type ArchilSettings, DEFAULT_ARCHIL_EXEC_IMAGE, runDiskRegion } from "../archil-settings.js";
+import { ARCHIL_API_KEY_ROW, archilPlacementEnabled, type ArchilSettings, DEFAULT_ARCHIL_EXEC_IMAGE, runDiskRegion } from "../archil-settings.js";
 import type { KeyEnv } from "../key-meta.js";
 import type { SealedKeys } from "../store/store.js";
 import { type FolderTakeover, takeOverFolder } from "./folder-takeover.js";
@@ -179,7 +179,7 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
   // it alone, the run's mount credential minted, revoked and reclaimed there.
   let chosen: RunDisk;
   try {
-    chosen = await runDiskOf({ ...run, defaultRegion: defaults.region, ...(options.mount ? { runId: options.mount.runId } : {}), control, signal: options.signal, ...(options.beforeDiskUse ? { beforeDiskUse: options.beforeDiskUse } : {}) });
+    chosen = await runDiskOf({ ...run, defaultRegion: defaults.region, placement: archilPlacementEnabled(env), ...(options.mount ? { runId: options.mount.runId } : {}), control, signal: options.signal, ...(options.beforeDiskUse ? { beforeDiskUse: options.beforeDiskUse } : {}) });
   } catch (error) {
     held.clear();
     throw error;

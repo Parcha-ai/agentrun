@@ -2,7 +2,7 @@
 // A claim only verifies the completed receipt. It never invokes this preparer or re-seeds a running project.
 import { constants } from "node:fs";
 import { randomUUID } from "node:crypto";
-import { agentDiskOf, loadArchilSettings, runDiskRegion, DEFAULT_ARCHIL_EXEC_IMAGE } from "../archil-settings.js";
+import { agentDiskOf, archilPlacementEnabled, loadArchilSettings, runDiskRegion, DEFAULT_ARCHIL_EXEC_IMAGE } from "../archil-settings.js";
 import type { KeyEnv } from "../key-meta.js";
 import type { LaunchDisk, RunLaunch } from "../run-launch.js";
 import type { Store } from "../store/store.js";
@@ -84,6 +84,7 @@ async function backend(store: SourceStore, agentId: string, options: SourceWorks
     return { mode: "local" as const, open: (key: string) => localFolder(options.data, key), end: async () => {}, launchDisk: undefined };
   }
   if (target.requirePinned && !target.launch?.archilDisk) throw new SnapshotError("prerequisite", "An admitted source project must name its original Archil disk.");
+  const placement = archilPlacementEnabled(options.env);
   const region = await runDiskRegion(store, agentId, target.launch?.archilDisk, defaults, options.env);
   const settings = await archilAccount(region, { defaults, store, env: options.env, sealKey: options.sealKey, control: options.control });
   const { control } = settings;
@@ -94,15 +95,15 @@ async function backend(store: SourceStore, agentId: string, options: SourceWorks
     const pinned = target.launch?.archilDisk;
     if (pinned && pinned.kind !== "agent") launchDisk = pinned;
     else {
-      const stored = await agentDiskOf(store, agentId, defaults.region);
+      const stored = await agentDiskOf(store, agentId, defaults.region, placement);
       if (!stored || stored.removing || stored.pending || pinned && (pinned.diskId !== stored.diskId || pinned.region !== undefined && pinned.region !== stored.region))
         throw new SnapshotError("prerequisite", "The retained source disk is unavailable or being removed; a read cannot create or replace it.");
-      launchDisk = pinned ?? { diskId: stored.diskId, region, kind: "agent" };
+      launchDisk = pinned ?? { diskId: stored.diskId, kind: "agent", ...(placement || region !== defaults.region ? { region } : {}) };
     }
     const problem = await launchDiskProblem(control, launchDisk.diskId, options.signal ? { signal: options.signal } : {});
     if (problem) throw new SnapshotError("prerequisite", problem);
   } else {
-    launchDisk = await runDiskOf({ store, agentId, control, defaultRegion: defaults.region, ...(target.runId ? { runId: target.runId } : {}),
+    launchDisk = await runDiskOf({ store, agentId, control, placement, defaultRegion: defaults.region, ...(target.runId ? { runId: target.runId } : {}),
       ...(target.launch?.archilDisk ? { launch: target.launch.archilDisk } : {}), ...(options.signal ? { signal: options.signal } : {}) });
   }
   const disk = (options.control?.makeDisk ?? archilDisk)({ disk: launchDisk.diskId, region: settings.region, s3BaseUrl: settings.s3Url,

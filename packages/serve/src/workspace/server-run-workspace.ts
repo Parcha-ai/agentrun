@@ -12,7 +12,7 @@
 // followed). Every call that would change the folder, run something in it, or put it in a computer is refused with
 // REFUSED in plain words: only the run's runner writes its folder.
 import { lstat } from "node:fs/promises";
-import { agentDiskOf, type ArchilSettings, loadArchilSettings, runDiskKept } from "../archil-settings.js";
+import { archilPlacementEnabled, agentDiskOf, type ArchilSettings, loadArchilSettings, runDiskKept } from "../archil-settings.js";
 import { readLaunchBody } from "../run-launch.js";
 import { type Store, StoreLaunchMissing } from "../store/index.js";
 import type { KeyEnv } from "../key-meta.js";
@@ -75,11 +75,11 @@ export function readOnlyWorkspace(workspace: Pick<Workspace, "read" | "list" | "
 
 /** The disk run `runId` keeps its folder on: its launch record's, else its agent's, or undefined when it has none yet. */
 type DiskLocation = { diskId: string; region: string };
-async function diskForRead(store: Pick<Store, "runs" | "settings">, runId: string, agentId: string, defaults: ArchilSettings): Promise<DiskLocation | undefined> {
+async function diskForRead(store: Pick<Store, "runs" | "settings">, runId: string, agentId: string, defaults: ArchilSettings, placement: boolean): Promise<DiskLocation | undefined> {
   const named = await store.runs.launch(runId).then((row) => readLaunchBody(row.body)?.archilDisk, (error: unknown) => (error instanceof StoreLaunchMissing ? undefined : Promise.reject(error)));
   const pin = named ?? await runDiskKept(store, runId);
   if (pin) return { diskId: pin.diskId, region: pin.region ?? defaults.region };
-  return agentDiskOf(store, agentId, defaults.region);
+  return agentDiskOf(store, agentId, defaults.region, placement);
 }
 
 /**
@@ -93,7 +93,7 @@ export async function serverRunWorkspace(store: Pick<Store, "runs" | "settings" 
   const settings = await loadArchilSettings(store, options.env);
   // The run's disk (Mode 2): the one its launch record names, else its agent's; none yet when its agent has no disk (its
   // first run was not claimed), so it has no folder.
-  const location = settings && await diskForRead(store, runId, run.agentId, settings);
+  const location = settings && await diskForRead(store, runId, run.agentId, settings, archilPlacementEnabled(options.env));
   if (settings !== undefined && location === undefined) return null;
   let workspace: Workspace;
   if (settings === undefined) {
@@ -140,7 +140,7 @@ export async function serverRecordingsWorkspace(store: Pick<Store, "runs" | "set
   if (settings === undefined) return null;
   const run = await store.runs.get(runId);
   if (run === undefined) return null;
-  const location = await diskForRead(store, runId, run.agentId, settings);
+  const location = await diskForRead(store, runId, run.agentId, settings, archilPlacementEnabled(options.env));
   if (location === undefined) return null;
   const { disk, tell } = await serverDiskOf(store, runId, location, settings, options);
   return readOnlyWorkspace(archilWorkspace(disk, recordingsKey(run.agentId, runId), { tell }));

@@ -17,9 +17,9 @@ import { agentFolderKey, type WorkspaceDisk, workspaceDiskOf } from "./workspace
 
 /** The disk run `runId` of agent `agentId` keeps its pane on: its workspace's (the run's own, else its agent's), when that
  *  workspace has one made and available; undefined otherwise (the pane stays on the agent's own disk). */
-export async function paneDiskOf(store: { readonly settings: Pick<Settings, "get">; readonly runs: Pick<Runs, "workspace">; readonly agents: Pick<Agents, "workspace"> }, runId: string, agentId: string, defaultRegion: string): Promise<WorkspaceDisk | undefined> {
+export async function paneDiskOf(store: { readonly settings: Pick<Settings, "get">; readonly runs: Pick<Runs, "workspace">; readonly agents: Pick<Agents, "workspace"> }, runId: string, agentId: string, defaultRegion: string, placement = false): Promise<WorkspaceDisk | undefined> {
   const workspace = (await store.runs.workspace(runId)) ?? (await store.agents.workspace(agentId)) ?? null;
-  const disk = await workspaceDiskOf(store, workspace, defaultRegion);
+  const disk = await workspaceDiskOf(store, workspace, defaultRegion, placement);
   return disk?.pending ? undefined : disk;
 }
 

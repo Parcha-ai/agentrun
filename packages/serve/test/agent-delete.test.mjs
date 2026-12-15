@@ -403,7 +403,7 @@ test("an agent's stored Archil disk with Archil off keeps the delete from finish
   const { api, store } = await serve(t, { archilControl: { baseUrl: control.baseUrl, fetch: control.fetch } });
   const { agentId, runId } = await finishedAgent(api);
   // Turning Archil off leaves the disk and its placement stored on the agent.
-  await storeAgentDisk(store, agentId, { diskId: disk, region });
+  await storeAgentDisk(store, agentId, { diskId: disk, region }, true);
 
   await notYet(api, agentId, runId, /Archil is off/);
   assert.ok(control.disks.has(disk), "the disk is still at Archil");
@@ -435,7 +435,7 @@ async function launchOnDisk(data, runId, diskId) {
 test("a run's folder on the Archil disk its launch named (the caller's) is deleted there, the agent's own folder only and never the disk; while Archil refuses, 503 with the agent kept and refusing runs, and the next DELETE finishes", { timeout: 120_000 }, async (t) => {
   const customer = "dsk-c0570e4e00000001";
   const control = archilControlFetch({ region: "aws-us-east-1", strict: true, disks: [{ id: customer, name: "a-customers-disk" }] });
-  withEnv(t, { ARCHIL_API_KEY: "fake-test-key" }, ["ARCHIL_API_KEY", "AGENTRUN_ARCHIL_REGION", "AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE"]);
+  withEnv(t, { ARCHIL_API_KEY: "fake-test-key", AGENTRUN_ARCHIL_PLACEMENT: "agent=aws-us-east-1" }, ["ARCHIL_API_KEY", "AGENTRUN_ARCHIL_REGION", "AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE"]);
   // The caller's disk, as the server's file API reaches it (archil-disk.ts): every disk the server makes is this one.
   const disk = new FakeArchilDisk();
   disk.id = customer;

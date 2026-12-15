@@ -108,7 +108,7 @@ test("Mode 2: the run's folder on its agent's Archil disk, its key opened from t
 
 test("the server reads run files and recordings with the agent disk's saved region after placement changes", async (t) => {
   const { store, made, options } = await mode2(t);
-  await storeAgentDisk(store, "agent-1", { diskId: DISK, region: "gcp-us-central1" });
+  await storeAgentDisk(store, "agent-1", { diskId: DISK, region: "gcp-us-central1" }, true);
   const env = { ARCHIL_API_KEY_GCP_US_CENTRAL1: "fake-regional-account", AGENTRUN_ARCHIL_PLACEMENT: "agent=aws-us-east-1" };
   await reads(await serverRunWorkspace(store, "run-1", { ...options, env }));
   await serverRecordingsWorkspace(store, "run-1", { ...options, env });

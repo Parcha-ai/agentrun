@@ -3,11 +3,13 @@ packages: @parcha/agentrun-serve
 kind: feature
 ---
 Set `AGENTRUN_ARCHIL_PLACEMENT=workspace=aws-us-east-1` to create new workspace disks in a separate Archil
-region. Agent disks can have their own rule. Each disk keeps its region and scope across retries and placement
+region. Agent disks can have their own rule. With placement enabled, each disk keeps its region and scope across retries and placement
 changes. Older records and uploads use the default region. Invalid rules stop startup, and a missing regional
 key prevents access to disks there. A missing upload destination key or an inconsistent disk record returns 503.
 When two regions race to create a disk with different IDs, Serve removes the unused disk and the janitor
 retries any unconfirmed deletion. Matching IDs and disks bound to a workspace or named by a launch
 are protected from cleanup. If the owner row is missing, the janitor drops the cleanup record after
 seven days and keeps the disk. Serve logs an error if the owner names a disk when its deletion finishes.
-Panes on workspace disks keep the agent's learning. Deleting a run there removes only that run's folder.
+With placement enabled, panes on workspace disks keep the agent's learning. Deleting a run there
+removes only that run's folder. With placement unset, disk writes and run deletion keep their previous
+behavior and the janitor skips unused disk cleanup.

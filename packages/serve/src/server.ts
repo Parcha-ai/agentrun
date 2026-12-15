@@ -315,7 +315,7 @@ import { noAccount, openAccount } from "./email/account.js";
 import { emailRoute } from "./email/routes.js";
 import { calendarRoute } from "./calendar/routes.js";
 import { settingOptions } from "./computer-keys.js";
-import { agentDiskKey, agentDiskOf, agentsOnDisk, ARCHIL_DISK_ID, archilProviderSettings, archilSettingsFromEnv, forgetRunDisk, inArchilMode, loadArchilSettings, NO_SHELL_WORDS, noExecRegionOf, runDiskKept } from "./archil-settings.js";
+import { agentDiskKey, agentDiskOf, agentsOnDisk, ARCHIL_DISK_ID, archilPlacementEnabled, archilProviderSettings, archilSettingsFromEnv, forgetRunDisk, inArchilMode, loadArchilSettings, NO_SHELL_WORDS, noExecRegionOf, runDiskKept } from "./archil-settings.js";
 import { forgetLearningWork } from "./learning-work.js";
 import { computerOfPlace, type ComputerKind, type ComputerSetting, type PlaceView, settingOfDefinition } from "./computer-setting.js";
 import { computerCapabilities, type ComputerRoutes, createComputerRoutes, folderModeOf, hostCommandRefusals } from "./computers.js";
@@ -2455,11 +2455,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // has bound and binds none; an agent's own disk it names as before. Each claim checks it again (run-disk.ts).
     // EXPERIMENTAL: a pane's disk where its workspace has one (workspace/pane-folder.ts): the start's workspace, else its
     // agent's, as the run's row reads it after (Runs.workspace).
+    archilPlacement: archilPlacementEnabled(process.env),
     paneDiskOf: async (agentId) => {
       const settings = await loadArchilSettings(store, process.env);
       if (!settings) return undefined;
       const { workspaceDiskOf } = await import("./workspace/workspace-disk.js");
-      const disk = await workspaceDiskOf(store, workspaceNow() ?? (await store.agents.workspace(agentId)) ?? null, settings.region);
+      const disk = await workspaceDiskOf(store, workspaceNow() ?? (await store.agents.workspace(agentId)) ?? null, settings.region, archilPlacementEnabled(process.env));
       return disk?.pending ? undefined : disk;
     },
     launchDiskOf: async (agentId, named) => {
@@ -2472,9 +2473,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       }
       const settings = await loadArchilSettings(store, process.env);
       if (!settings) return undefined;
-      const own = await agentDiskOf(store, agentId, settings.region);
+      const placement = archilPlacementEnabled(process.env);
+      const own = await agentDiskOf(store, agentId, settings.region, placement);
       if (own?.removing) throw new ApiError("agent_not_runnable", `The agent ${agentId}'s Archil disk ${own.diskId} is being removed (DELETE /v2/agents/${agentId}/archil): start the run once that is done, and it gets a new disk.`);
-      return own ? { diskId: own.diskId, region: own.region, kind: "agent" } : undefined;
+      return own ? { diskId: own.diskId, kind: "agent", ...(placement ? { region: own.region } : {}) } : undefined;
     },
     workflowTitle,
     serverSecrets,

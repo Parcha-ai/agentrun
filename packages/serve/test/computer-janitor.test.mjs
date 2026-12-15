@@ -728,13 +728,27 @@ test("the vendor sweep leaves a replacement keep for the same computer untouched
 
 const east = "aws-us-east-1", west = "aws-us-west-2";
 const eastKey = "fake-east", westKey = "fake-west";
-const diskEnv = { AGENTRUN_ARCHIL_REGION: west, ARCHIL_API_KEY: westKey, ARCHIL_API_KEY_AWS_US_EAST_1: eastKey };
+const diskEnv = { AGENTRUN_ARCHIL_PLACEMENT: `agent=${east}`, AGENTRUN_ARCHIL_REGION: west, ARCHIL_API_KEY: westKey, ARCHIL_API_KEY_AWS_US_EAST_1: eastKey };
 
 async function unusedDisk(settings, diskId, region = east, scope = { kind: "agent", id: "agent-1" }) {
   const key = `archil.unused-disk.${region}.${diskId}`;
   await settings.put(key, { diskId, region, scope });
   return key;
 }
+
+test("without placement the janitor never scans unused Archil disks", async t => {
+  const db = await sweptStore(t);
+  const prefixes = [];
+  const settings = over(db.settings, { all: options => {
+    prefixes.push(options?.prefix);
+    return db.settings.all(options);
+  } });
+  const janitor = startJanitor({ store: { ...db, settings }, computers: computers([], {}),
+    env: { AGENTRUN_ARCHIL_REGION: west, ARCHIL_API_KEY: westKey }, log: assert.fail });
+  await janitor.first;
+  await janitor.close();
+  assert.ok(!prefixes.includes("archil.unused-disk."));
+});
 
 test("the janitor retries unused Archil disks in their own accounts and clears only confirmed deletes and 404s", async t => {
   const db = await sweptStore(t);
@@ -890,7 +904,7 @@ test("an already expired cleanup record with no owner is dropped once even with 
   const now = (await db.sealedKeys.clock()) + 8 * 24 * 60 * 60_000;
   const store = over(db, { sealedKeys: over(db.sealedKeys, { clock: async () => now }) });
   const log = [];
-  const janitor = startJanitor({ store, computers: computers([], {}), env: {}, log: line => log.push(line) });
+  const janitor = startJanitor({ store, computers: computers([], {}), env: { AGENTRUN_ARCHIL_PLACEMENT: `agent=${east}` }, log: line => log.push(line) });
   await janitor.first;
   await janitor.close();
   assert.equal(await db.settings.get(key), undefined);
@@ -931,7 +945,7 @@ test("the janitor limits unused disk retries and never substitutes a default key
   for (let i = 1; i <= 20; i++) await unusedDisk(db.settings, `dsk-${String(i).padStart(16, "0")}`, west);
   const control = archilControlFetch({ region: west, strict: true });
   const log = [];
-  const janitor = startJanitor({ store: db, computers: computers([], {}), env: { AGENTRUN_ARCHIL_REGION: west, ARCHIL_API_KEY: westKey },
+  const janitor = startJanitor({ store: db, computers: computers([], {}), env: { AGENTRUN_ARCHIL_REGION: west, ARCHIL_API_KEY: westKey, AGENTRUN_ARCHIL_PLACEMENT: `agent=${east}` },
     mountControl: { fetch: control.fetch }, log: line => log.push(line) });
   await janitor.first;
   await janitor.close();
