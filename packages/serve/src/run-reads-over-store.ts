@@ -21,7 +21,7 @@ import { type RunCut, underCut } from "./run-cut.js";
 import { graphPaused } from "./run-pause-state.js";
 import { usageWordsOf, WITHHELD_SIGN_IN } from "./run-view.js";
 import { ChangeClock, type Page, RowLog } from "./rows.js";
-import { cutsAsText, entryAt, listFiles, RUN_FILE_CUT_MAX, sendFile, type FileView } from "./run-files.js";
+import { cutsAsText, entryAt, FILE_LIST_CAP, fileListOf, listFiles, RUN_FILE_CUT_MAX, sendFile, type FileView } from "./run-files.js";
 import { typeOf } from "./file-types.js";
 import { readLaunchBody } from "./run-launch.js";
 import { costIsBooked } from "./runner/metrics.js";
@@ -31,9 +31,6 @@ import { StoreLaunchMissing, type Store } from "./store/index.js";
 import { isUnavailable, type Plane, recheckPlane, whyUnavailable } from "./tool-plane.js";
 import { isWorkspaceError, type Workspace } from "./workspace/index.js";
 import { RECORDINGS } from "./workspace/paths.js";
-
-/** The most files a list answers with (server.ts FILE_LIST_CAP). */
-export const FILE_LIST_CAP = 2_000;
 
 /** The store slice these reads need. */
 export type RunReadsStore = Pick<Store, "runs" | "agents">;
@@ -95,15 +92,14 @@ export async function listRunFiles(store: RunReadsStore, runId: string, deps: Ru
     return workspace ? await listFiles(workspace, FILE_LIST_CAP, { owned: (name) => name === RECORDINGS }) : { files: [] as FileView[], deep: false };
   });
   files.sort((a, b) => a.path.localeCompare(b.path));
-  const listed = files.slice(0, FILE_LIST_CAP);
-  const truncated = deep || files.length > FILE_LIST_CAP;
-  if (cut === null) return { run_id: runId, files: listed, complete: true, truncated };
+  const { files: listed, complete, truncated } = fileListOf(files, deep);
+  if (cut === null) return { run_id: runId, files: listed, complete, truncated };
   // Once the run's end erased what its caller handed it (censusDigest), its cut no longer holds those values: its census
   // says where they sat in each file's text, never in a name, so no file is named (a grader counts them, as from a server
   // that doesn't know `cut`).
   const named = await underCut(() => deps.cutValues(store, runId), async (held) => (held === "unreadable" ? undefined : held.censusDigest !== undefined ? listed : listed.map((file) => ({ ...file, name: cutFileText(file.path, held.values) }))));
   if (named === undefined) throw new ApiError("forbidden", WITHHELD_SIGN_IN);
-  return { run_id: runId, files: named, complete: true, truncated };
+  return { run_id: runId, files: named, complete, truncated };
 }
 
 
