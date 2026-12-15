@@ -2276,7 +2276,7 @@ it starts:
 - What no setting of this host fixes refuses the save, `422 input_invalid` by field, and nothing is written: a tool
   this host does not bind (`definition.tools[i]`), `bash` on an agent whose place is not a sandbox (in Mode 1), a model pi-ai does
   not know when no gateway is set (`definition.model`, saying why), empty instructions (`definition.instructions`), and a workflow that needs a tool
-  call this host does not run, code, or a node tool other than `read`, `write` and `edit` (`definition.workflow`, one
+  call this host does not run, code, or a model node tool outside `workflows.node_tools` in `GET /capabilities` (`definition.workflow`, one
   field per need).
 - What a setting of this host fixes saves, and the `201` or `200` carries it in `warnings` (`[{field, reason:
   "not_set_up_here", message}]`, empty when there is none): no key for the model's provider, no default model for a
@@ -2806,9 +2806,9 @@ agent_not_runnable`, with `details.unbound` and `details.missing`).
 
 | Tool | What it does | Needs | A workflow's model node may name it, a call node run it |
 | --- | --- | --- | --- |
-| `read` | Read a file in the run's `work/`; in a box, also an image (png, jpg, gif, webp, by its bytes) at any absolute path in the box, such as one rendered to `/tmp`, read through the box and never from the host | nothing | yes, no |
-| `write` | Write a file in the run's `work/` | nothing | yes, no |
-| `edit` | Edit a file in the run's `work/` | nothing | yes, no |
+| `read` | Read UTF-8 text in the run's `work/` on a workflow model node (see below). An agentic run can read a file in `work/` and, in a box, also an image (png, jpg, gif, webp, by its bytes) at any absolute path in the box, such as one rendered to `/tmp`, read through the box and never from the host | nothing | yes, no |
+| `write` | Write a file in the run's `work/` | nothing | no, no |
+| `edit` | Edit a file in the run's `work/` | nothing | no, no |
 | `bash` | Run a shell command in the run's box, from its `work/`: pi's `{command, timeout?}`, 120 s when the call names no timeout and at most 600 s (a longer one runs at 600 s and says so; longer work is `bash_background`) | an agentic definition whose place is a sandbox ([Sandbox](#sandbox)), or one on the runner in Mode 2 (Archil's serverless exec, at most 295 s) | no, no |
 | `bash_background` | Start a shell command in the background in the run's box, from its `work/`, and answer its id at once: `{command, tty?}` in, `tty: true` for a terminal. Its stdout and stderr go to `work/background/<id>/output.log`, the first 16 MiB; at most 8 run at once ([background processes](#background-processes)) | an agentic definition whose place is a sandbox | no, no |
 | `bash_output` | Read a background process's output from a byte offset: `{id, offset?, max_bytes?}` in (at most 48 KiB a call), its state, exit code, the log's size and the next offset out | an agentic definition whose place is a sandbox | no, no |
@@ -2820,7 +2820,7 @@ agent_not_runnable`, with `details.unbound` and `details.missing`).
 | `web_search` | The built-in web search. Its engine is Firecrawl where the server holds its key (the default, `auto`), else Parallel where it holds that key, else keyless through Firecrawl (keyless Exa behind it), or through the provider picked ([search and fetch](#search-and-fetch)): `{objective, queries?, n?, after?}` in (`query` is deprecated: a model's call must give `objective`, which the schema requires; a workflow call node's `{query}` alone is still searched as the objective and its one query; `after`, `YYYY-MM-DD` in UTC, keeps only results published on or after that day, a result with no known date kept), `{provider, objective, queries, after?, results: [{url, title, snippet, published?}], text?}` or `{error}` out | nothing (`FIRECRAWL_API_KEY` for Firecrawl, `PARALLEL_API_KEY` for Parallel) | yes, yes |
 | `web_save` | Download one file from a public URL into the run's `work/` and keep it there, for a link that expires (a generated image, audio or video): `{url, path}` in, `path` relative to `work/` and a bare name under `media/`; `{ok: true, path, bytes, content_type, duration_s?, url}` or `{ok: false, url, refused \| error}` out, `duration_s` its length in seconds when it is audio or video whose bytes give it (below). Never overwrites | nothing | no, no |
 | `fal` | Make one fal job (an image, a video, audio) through the model gateway at `AGENT_MODEL_BASE_URL` on the run's own model key, or, on a server that names no gateway, on fal with the server's own `FAL_KEY`, on one of the agent's models (`tool_settings.fal.models`, ids alone), at the operator's price for it on the gateway (`AGENT_FAL_PRICES`) or fal's list price for its input on `FAL_KEY`: `{model, input}` or `{model, request_id}` in; `{ok: true, request_id, usd, files: [{path, bytes, content_type, duration_s?, url}], result}` (`usd`: the price this server booked for the job, the gateway's stated charge or else the price it held it at, 0 for a job whose price could not be worked out and whose charge the gateway did not state; the run's bill for it can be higher where a margin is added), `{ok: false, pending: true, request_id}` or `{ok: false, refused \| error}` out, each output saved under `media/` as `web_save` saves ([fal on the model gateway](#fal-on-the-model-gateway)) | `AGENT_MODEL_BASE_URL` or `FAL_KEY` | no, no |
-| `browser` | A hosted browser, Browserbase's or Kernel's, on pi-browser's durable adapter: `snapshot`, `run`, `screenshot`, `browser_read`, `browser_release`, `browser_relaunch`, `browser_downloads` and `browser_upload` (into and from the run's `work/`); Kernel keeps no downloads, so a run on Kernel has no `browser_downloads` | `BROWSERBASE_API_KEY` and `BROWSERBASE_PROJECT_ID`, or `KERNEL_API_KEY` | yes, no |
+| `browser` | A hosted browser, Browserbase's or Kernel's, on pi-browser's durable adapter: `snapshot`, `run`, `screenshot`, `browser_read`, `browser_release`, `browser_relaunch`, `browser_downloads` and `browser_upload` (into and from the run's `work/`); Kernel keeps no downloads, so a run on Kernel has no `browser_downloads` | `BROWSERBASE_API_KEY` and `BROWSERBASE_PROJECT_ID`, or `KERNEL_API_KEY` | no, no |
 | `monid:<provider>/<endpoint>`, `monid:<provider>/*` | One monid endpoint, or every endpoint monid lists for a provider (at most 50), each pinned at the save and run as a tool of its own, paid per call from the monid wallet: `{body?, queryParams?, pathParams?}` in, the run's `output`, `price` and `cost` out ([monid](#monid)) | `MONID_API_KEY` | no, no |
 | `pdf_pages` | A workflow call only: `{path, maxPages?, dpi?}` in, `{name, pageCount, dpi, pages: [{page, image}], text}` out. Draws a document's first pages (3 by default, at 110 dpi) as PNGs under the run's `work/pages/<stem>/<dpi>/` (`<stem>`: the document's path below its directory made one name, with a short hash, so two documents of one file name never share pages), the dpi lowered so a page's long side is at most 1568 px, with its text (`pdftotext`, cut at 20,000 characters). A PNG or JPEG passes through as one page, scaled down to 1568 px. `path` is under `--documents` or the run's `work/`, never outside | `pdftoppm`, `pdftotext` | no, yes |
 | `llm` | A workflow call only: `{prompt, system?, maxTokens?, tier?}` in, `{text, model, usage, cost_usd}` out. One completion on the run's model of the tier (`default`; a tier the state fills in, such as `"{requestedTier}"`, may be any of the three, and a tier with no model fails the call), no tools and no loop; `cost_usd` is null when the model has no price, never 0 | a model | no, yes |
@@ -2828,6 +2828,14 @@ agent_not_runnable`, with `details.unbound` and `details.missing`).
 
 `bash` and the background tools run only in a box: a runner agent, and a workflow, get no shell on this machine (see [Safety](#safety)). In a
 sandbox place `read`, `write` and `edit` run in the box too.
+
+**Reading an attachment in a workflow.** Add `"tools": ["read"]` to the model node that needs the file.
+Attach it with `file_ids` when starting the run and pass its path in the node's state. For example, the model
+calls `read` with `{"path":"inputs/notes.txt"}`. A grant on another node or the definition alone gives it no access.
+The tool can read any UTF-8 text file up to 65,536 bytes in this run's local or remote work folder. It cannot
+write, follow symlinks or read from the server's documents folder. Absolute paths, `..`, missing files, binary data
+and larger files return errors without partial text. The read's timeline and trace show the path and byte count.
+The model receives the text and can quote it in its answer.
 
 **The web and the browser are on by default.** Every agentic run gets `web_search`, `web_fetch` and `browser` whether
 its definition names them or not, on every harness (pi, codex, claude-agent), existing agents included, at their next
@@ -2913,7 +2921,7 @@ is used in its place.
 
 - **The agent's models.** An agent lists its models in its own tool settings,
   `definition.tool_settings.fal.models`, as ids (`["fal-ai/flux/schnell"]`). On the gateway, a model not listed makes a
-  job when fal's catalog has it as one this server can price; anything else is refused unsent. An agent that sets
+  job when fal's catalog has it, even if the job has no quote. An agent that sets
   `definition.tool_settings.fal.only_listed: true` holds its fal tool to the listed models alone, on the gateway too: a
   model it does not list is refused unsent and fal's catalog is never asked. A save keeps it, and an export writes it
   as the package's `tool_policy.fal.only_listed`. On a server's own `FAL_KEY` the listed models are the only ones either
@@ -2921,22 +2929,27 @@ is used in its place.
   trailing slash is refused.
 - **fal's prices.** An agent never prices a job. On the gateway, each job is held at fal's list price for its own input,
   as on a server's own `FAL_KEY` (below): the unit price read at `GET <gateway>/fal-pricing?endpoint_id=<model>` on the
-  run's key (fal's pricing API's answer) and kept 5 minutes, the units read from the input. A job whose price can't be
-  read is refused unsent. A job whose units can't be worked out from its input is held and booked at its worst case:
+  run's key (fal's pricing API's answer) and kept 5 minutes, the units read from the input.
+  When estimates are enabled, a job whose input leaves its units unknown can use a worst-case price.
+  The bound is
   fal's unit price for the model times the most its own input schema (fal's OpenAPI for it) lets one job make. Billed by
   a length of output (seconds, minutes, hours, "5 seconds"), the longest its `duration` takes (its enum's largest, or its
   maximum; with shots, as Kling v3's `multi_prompt`, their sum where it is longer), in whole units; per image, video,
   audio, generation or request, the most outputs its count fields allow (`num_images`, `num_samples`, `max_images`, ...,
   multiplied; 1 where it has none); per megapixel, that many images at the largest `image_size` it takes. Each times
-  the most outputs. Its words start `estimated:` and name that worst case. Never one unit or a fixed length: a job is
-  still refused unsent where fal bills it in a unit no schema bounds ("units", tokens, compute or input seconds,
-  characters), where its schema states no most for what it is billed by (a lip-sync's length is its input video's),
-  where a setting such as audio or resolution may change its rate and no rate here names it, and with
-  `AGENT_FAL_ESTIMATE=off`. A model fal bills by its token usage (its pricing API
+  the most outputs. Its words start `estimated:` and name that worst case.
+  `AGENT_FAL_ESTIMATE=off` skips this bound. If no quote is available, the job still goes through the usual
+  budget check. It holds up to $3 while running and needs at least $0.01 of room under a cap. The gateway can
+  still state a charge. With no quoted or reported price, usage shows an unknown cost and the cap counts
+  the hold. On a server using its own key, fal bills the server separately. The runner logs `fal_unpriced`.
+  Session endpoints and the two OpenRouter
+  video routers remain excluded from unpriced submission. A model fal bills by its token usage (its pricing API
   states it in "units" at $1, a dollar of usage known only after the job; Nano Banana 3) is quoted before it is sent
   from the per-token rates fal publishes on its page: per image, its resolution's image tokens, a cap on its thinking
-  for its thinking level and its input, times its images. That quote is its hold and its charge; a job that turns on
-  web or image search is refused unsent, as its searches can't be counted first. For one more release the operator may still set
+  for its thinking level and its input, times its images. Where search or extra generations leave the
+  exact price unknown, the admission estimate is twice the list estimate. An unlisted tier uses the highest
+  known rate and an unreadable duration uses the model's maximum when available. These estimates reserve
+  room only. A reported charge stands in full. For one more release the operator may still set
   `AGENT_FAL_PRICES`, a JSON object of fal model id to the USD of one job (`{"fal-ai/flux/schnell": 0.003}`), each above
   0 and at most 100: a model it names is held at that price, and a list that does not read refuses every job.
 - **The price of a job, for a backend.** `POST /v2/fal/quote` (`{endpoint, input, price: {unit, unit_price}}`) answers
@@ -2970,7 +2983,7 @@ is used in its place.
 - **Long jobs.** A job still running after 10 minutes answers `{ok: false, pending: true, request_id}`. A call with
   `{model, request_id}` collects it with no new submit and no new charge.
 - **Booked once.** The submit is a paid step on the run's ledger. The run's cap holds the job's price before it is sent
-  and refuses it unsent in the cap's words when it does not fit. It settles, when the gateway takes the job, at what the
+  and refuses it unsent in the cap's words when it does not fit. For a priced job it settles, when the gateway takes the job, at what the
   gateway's answer says it charged the key (`x-litellm-response-cost`), else at the hold; at nothing when the gateway or fal refuses it (a 4xx, such as a spent key budget, which also ends the call in
   words), and at its hold when its answer is lost, in which case it is never sent again. A submit waits up to 190 s,
   past the gateway's own wait on fal. A gateway that sent the job but lost fal's answer says so (202, error type
@@ -6114,11 +6127,18 @@ harness this server does not run yet saves with a warning on `definition.harness
 `409 agent_not_runnable` with `details.harness`; it never runs on pi instead. This server runs pi always, and
 `claude-agent`, `codex` and `opencode` when each adapter's package, pins and provider endpoint check out; the harness's
 `reason` says what is missing. With a ChatGPT plan signed in, pi and codex need no key
-([on a ChatGPT plan](#on-a-chatgpt-plan)); claude-agent and opencode still do. `claude-agent` and `codex` install themselves on first use: AgentRun never ships the
-Claude Agent SDK or the Codex CLI, and the first run on each (or the first agent saved on it) installs the version AgentRun
+([on a ChatGPT plan](#on-a-chatgpt-plan)); claude-agent and opencode still do.
+
+An image built with `AGENTRUN_BAKE_HARNESSES` can supply `claude-agent` and `codex` directly. A verified install at
+the pin needs no link in the data and no fetch. Each claim checks it again. A refused install blocks that harness
+even if a copy exists in the data. On upgrade, stop older writers and check for `harness_links_clean` for each
+harness. If a volume mount already changed image permissions, start a fresh container after cleanup.
+See [install checks, pending cleanup and rollback](src/harness-install-SPEC.md).
+
+Without the image's install, the first run on each harness (or the first agent saved on it) installs the version AgentRun
 pins (`@anthropic-ai/claude-agent-sdk@0.3.286`, `@openai/codex@0.174.0`) from npm into `<data>/harnesses/claude-agent`
-or `<data>/harnesses/codex`, with the npm that runs the server, once. Each install is pinned by the lock the server
-ships, `harnesses/claude-agent/` or `harnesses/codex/` (a package.json that names the package at the pin, and npm's lock
+or `<data>/harnesses/codex`, with the npm that runs the server, once. An API-only server never fetches a harness.
+Each install is pinned by the lock the server ships, `harnesses/claude-agent/` or `harnesses/codex/` (a package.json that names the package at the pin, and npm's lock
 for it: every package of the tree, the platform packages that hold the Claude CLI or the Codex binary and the peers'
 dependencies included, by sha512), which `npm ci --ignore-scripts --include=optional` holds every tarball to, from
 whichever registry the person's npm config names; a config that omits optional packages still gets this platform's CLI.
@@ -7258,7 +7278,9 @@ were reached. Nothing is priced here, and nothing is rounded to a billing increm
   and it ends again later. `ended_at` is the end the lines cover: keep it with them, and read again at `run.ended`, which
   fires at each end. A later read with another `ended_at`, or null, means the run moved since.
 - `lines` and `total` are null, with `reason`, while the run is at work (`running`), for a run whose figure is not its
-  booking's (`not_booked`: an imported, native or SDK run, or a CLI run whose model requests went past its proxy). A
+  booking's (`not_booked`: an imported, native or SDK run). A CLI run whose model requests went past its proxy has lines
+  (`runusage/11`; before, `not_booked` and none): what it booked, its paid calls and its browser and computers' time, as
+  any run's, and one `tokens` line for its model with `usd` null (`so_far_usd` 0, `unpriced` 1), so `total.usd` is null. A
   host that bills in credits answers `credits` (`credits/1`) for a run it billed that way, with `credits_charged`,
   `credits_held` and `charge_state` beside it, as on the run's `cost`; this server bills in dollars and never does. A
   host whose booking settles after the run ends answers `settling` (`runusage/10`) for an ended run until it does, with
@@ -7485,15 +7507,15 @@ settings, a setting it leaves out at its default, plus any charge the page adds 
 Where the page and `get_pricing` disagree, the higher is held. The endpoints of those families (Ideogram v3 and
 character, Nano Banana Pro and 2, each also served as a Gemini image preview, Veo 3 and 3.1, Kling v3, sync-lipsync v2,
 Fabric 1.0) are each decided: priced by their settings or at one rate. Some of their video endpoints have no reader for
-the length fal bills (the changelog lists them). These endpoints' rates are decided, but their holds aren't yet: under a cap, a job on one is refused until its length can be read. Ideogram v4, v4.5 and v4.6 and Nano Banana
-2.1 are such families with no rate decided, so all of them are refused under a cap. An image job whose `limit_generations` is anything but `true` or
-left out is refused under a cap too: `false` lets its prompt ask for more images than it names, each billed. A variant fal adds to one of them is refused under a cap until it is decided, in words that
-name it, never held at `get_pricing`'s one rate. Any other endpoint is priced at `get_pricing`'s one rate, whatever its
-settings. A job whose units can't be known before it runs (one billed by compute time or tokens,
-one that names no size or length, media whose length can't be read, an endpoint with no listed price, a setting value
-the model page names no rate for, a variant whose rate is not decided) is refused under a cap,
-in words that say why; with no cap it runs, booked as an unknown charge. A price saved for a fal tool takes the place
-of this. A request costs its input, plus the output it
+the length fal bills (the changelog lists them). A missing price or unit count leaves a job's charge unknown.
+That includes a length that cannot be measured, a rate that depends on an unknown setting, or an image count the
+prompt can change. For a capped run, a mixed `submit_jobs` batch holds the priced jobs in full, plus up to $3
+per unknown job with a minimum of $0.01 each. The cap counts that hold when the charge stays unknown.
+Usage shows an unknown cost until fal reports a charge. A completed result can supply its `usage.cost` or
+billable units at an established unit price. The first report replaces the unknown amount on the original
+job, even if the job resumed on a new runner. A result read's own fee never changes the job's charge.
+A price saved for a fal
+tool takes the place of this. A request costs its input, plus the output it
 is sent with at the output price, plus any fee its tokens do not show (below). Its input is priced at its worst case:
 every input token at the higher of the input and cache-write prices, since the provider may bill any of it as a cache
 write and a cache can miss at any request. So no request passes the cap, a cache miss included: a request costs at most

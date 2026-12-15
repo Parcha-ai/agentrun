@@ -27,8 +27,9 @@ export const mediaCallId = (step: string): string => `media-${step}`;
 // its submit): the cap's room (budget), the gateway's refusal of its input (submission), and the gateway's answer that fal
 // does not serve the model (model_unserved). Each says no job was made.
 const REFUSED_AFTER_INTENT: ReadonlySet<string> = new Set(["budget", "submission", "model_unserved"]);
-// The failure a job with a receipt can meet while it is collected: fal's refusal of its input (422).
-const FAILED_AFTER_RECEIPT: ReadonlySet<string> = new Set(["model_input"]);
+// The failures a job with a receipt can meet while it is collected: fal's refusal of its input (422), and an output fal
+// made that could not be saved to the run's files (output_unsaved, media-effects.ts).
+const FAILED_AFTER_RECEIPT: ReadonlySet<string> = new Set(["model_input", "output_unsaved"]);
 
 const STEP = /^[a-f0-9]{64}$/;
 const isIndex = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
@@ -48,11 +49,15 @@ type Job = {
   closedAt?: EntryLike;
 };
 
+/** For tests: called once each time a run's media jobs are read (mediaJobsOf). */
+export const mediaJobReads: { seen?: () => void } = {};
+
 /** The run's media jobs in the order it made them, each as its row says it, and where each row's entries go. The history
  *  is read as the runner replays it (media-effects.ts): a job's index follows the calls answered before it, and an answer
  *  closes the job it names by its index, its digest and its newest receipt. The first entry that breaks that order ends the
  *  read: a run whose history the runner itself would refuse shows the jobs before it, never a guess past it. */
 export function mediaJobsOf(entries: readonly EntryLike[]): Job[] {
+  mediaJobReads.seen?.();
   const jobs: Job[] = [];
   let answered = 0;
   let open: Job | undefined;
@@ -102,7 +107,8 @@ function close(job: Job, entry: EntryLike, ended: Pick<MediaJobRow, "status" | "
 
 /** How a job the run's end found open ended, from what the end persisted alone. A stop or a cancel is the run's own: the
  *  job stopped with it, which says nothing of fal's charge. A job with no receipt is refused only where the end names a
- *  refusal that comes after an intent; one with a receipt failed only where the end names fal's refusal of its input. Any
+ *  refusal that comes after an intent; one with a receipt failed only where the end names fal's refusal of its input or
+ *  an output that could not be saved. Any
  *  other end (a fault, a lost answer, a time out) says nothing of this job: its outcome is unknown. */
 function endOf(end: EndData | undefined, job: Job, cancelled: boolean): Pick<MediaJobRow, "status" | "reason"> {
   if (end?.state === "stopped" || cancelled) return { status: "stopped" };

@@ -268,8 +268,6 @@ export async function runTimeline(store: Store, runId: string, context: Context,
   // message of the job's (feedbackMarked).
   // Rendered once per journal, cut and options (rendersKept): an unchanged run read again (a Timeline's one-second tick,
   // its view's) takes the rows it rendered last, never renders them again.
-  // A media program's jobs, each read as one call from what its run journals (media-jobs.ts): none on any other run.
-  const jobs = mediaJobsOf(shown);
   const render = async (catalog?: ReadonlyMap<string, string>) => {
     const asked = catalog ? { ...read, catalog } : read;
     // Rows rendered from a light read (a call's long input strings cut) are kept apart from a whole read's, and from one
@@ -280,7 +278,12 @@ export async function runTimeline(store: Store, runId: string, context: Context,
     if (kept && kept.at === at) return [...kept.rows];
     const make = async () => {
       timelineRenders.seen?.(runId);
-      return feedbackMarked(await timelineOfYielding(withPaidCosts(withFeedback(joinedAnswers(piShaped(mediaShaped(shown, jobs))))), asked), entries);
+      // A media program's jobs, each read as one call from what its run journals (media-jobs.ts): none on any other run.
+      // Read here, once a render, so the rows kept carry them: what they're read from (the journal, its meters and its end)
+      // and the cut their model goes through are the memo's key, and a read that takes kept rows reads no job again.
+      const jobs = mediaJobsOf(shown);
+      const made = feedbackMarked(await timelineOfYielding(withPaidCosts(withFeedback(joinedAnswers(piShaped(mediaShaped(shown, jobs))))), asked), entries);
+      return withMediaJobs(made, shown, jobs, asked.redact);
     };
     if (!slot || at === undefined) return make();
     // Join only work eligible for the same memo entry, including the purge generation. Later passes
@@ -315,7 +318,7 @@ export async function runTimeline(store: Store, runId: string, context: Context,
   // An imported run's usage row says the cost its run reads (costOfRun), never a sum of its transcript's unpriced requests.
   const run = await store.runs.get(runId);
   const rows = run?.importedFrom ? importedUsage(priced, run, options) : priced;
-  return labelled(reflect, withMediaJobs(withComputerCalls(withLearnedNodes(await datedRows(store, runId, catalogNamed(rows, catalog)), entries, options.redact), entries, options.redact), shown, jobs, options.redact));
+  return labelled(reflect, withComputerCalls(withLearnedNodes(await datedRows(store, runId, catalogNamed(rows, catalog)), entries, options.redact), entries, options.redact));
 }
 
 /** The CLI of run `runId`'s pane, as its launch names it; undefined for a run that is no pane, or whose launch is gone. */

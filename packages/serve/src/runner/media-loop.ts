@@ -98,6 +98,7 @@ async function mediaHost(host: AdapterSpecDeps, deps: LoopDeps, claim: Claim, la
     ...route, work, models: falModelsOf(settings?.models), prices: falOperatorPrices(env), estimate: falEstimating(env),
     inputs: FAL_LENGTH_RULES.inputFor!, guard: await fetchOptions(env, FAUX_ENV),
     ...(host.saveSlots ? { slots: host.saveSlots } : {}),
+    ...(host.log ? { log: host.log } : {}),
     // Only a model matched by the host's authenticated exact lookup can be submitted.
     ...(settings?.only_listed ? {} : { find: async () => ({ found: true as const }) }),
   };
@@ -127,6 +128,22 @@ async function mediaHost(host: AdapterSpecDeps, deps: LoopDeps, claim: Claim, la
       await deps.flush();
     },
   };
+}
+
+const LINE_WORDS = 300;
+/** The runner's log line for media run `runId` ending failed on `error` (cause `cause`): the error's name and words, any URL
+ *  taken out, at most LINE_WORDS characters; the host's bounded reasons (MediaProblem detail) for an output left unsaved;
+ *  and, for an error of no kind the host names, where it was thrown. */
+export function mediaFailureLine(runId: string, cause: string, error: unknown): string {
+  const bounded = (text: string) => {
+    const words = text.replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, "<url>").replace(/\s+/g, " ").trim();
+    return words.length > LINE_WORDS ? `${words.slice(0, LINE_WORDS - 1)}…` : words;
+  };
+  const name = error instanceof Error ? error.name : typeof error;
+  const words = bounded(error instanceof Error ? error.message : String(error));
+  const detail = error instanceof MediaProblem && error.detail?.length ? ` unsaved=${JSON.stringify(error.detail)}` : "";
+  const at = !(error instanceof MediaProblem) && error instanceof Error ? error.stack?.split("\n").slice(1, 3).map((frame) => bounded(frame)).join(" < ") : undefined;
+  return `media run ${runId} failed: cause=${cause} kind=${error instanceof MediaProblem ? error.reason.kind : "none"} error=${name}: ${words || "(no message)"}${detail}${at ? ` at=${at}` : ""}`;
 }
 
 export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { version: number }, host: AdapterSpecDeps): LoopFactory {
@@ -180,10 +197,15 @@ export function createMediaLoop(launch: RunLaunch, program: MediaProgram & { ver
           ? "Media submit outcome unknown. No job was sent again."
           : "The media program could not complete. Check its calls, file permissions and budget.";
         const problem = error instanceof MediaProblem ? error.reason : undefined;
+        // An output fal made that this host could not save is no fault of the program's or its input: not `refused`.
         const cause = problem?.kind === "jail" ? "setup"
+          : problem?.kind === "output_unsaved" ? "platform"
           : problem?.kind === "budget" || message === "Media cap exceeded." ? "limit"
           : problem || message.startsWith("Media submission refused") ? "refused" : "internal";
         end = { state: "failed", summary, cause, ...(problem ? { mediaFailure: problem } : {}) };
+        // The run's error says only its class and the host's sentence; what failed is said here, on the runner's log, by
+        // run id, so a reader of the run's error (and any ref a host shows with it) can find its cause.
+        host.log?.(mediaFailureLine(claim.runId, cause, error));
       } finally {
         await harness?.close(ctx).catch(() => {});
         await holds.release();

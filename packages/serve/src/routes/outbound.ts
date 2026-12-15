@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { send } from "../http-reply.js";
 import { invalid } from "../errors.js";
 import type { SlackPosts } from "../slack.js";
 import { webhookRotated, webhookSaved } from "../trigger-secrets-shown.js";
@@ -11,12 +12,11 @@ interface OutboundDeps {
   webhooks: DeliveryChannel & Pick<Webhooks, "view" | "hears" | "save" | "rotate">;
   slack: DeliveryChannel & Pick<SlackPosts, "slackView" | "saveSlack">;
   bodyOf(req: IncomingMessage): Promise<Json>;
-  send(res: ServerResponse, status: number, body: unknown, headers?: Record<string, string>): void;
   mayHoldSecrets(req: IncomingMessage): boolean;
   watchRunning(): void;
 }
 
-export function outboundRoutes({ webhooks, slack, bodyOf, send, mayHoldSecrets, watchRunning }: OutboundDeps) {
+export function outboundRoutes({ webhooks, slack, bodyOf, mayHoldSecrets, watchRunning }: OutboundDeps) {
   // Slack and webhooks use the same outbox operations, each on its own channel.
   function deliveries(channel: DeliveryChannel) {
     return {

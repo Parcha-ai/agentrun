@@ -264,14 +264,17 @@ test("the served contract and run reads stay stable with accounts and in API-onl
   // Capture the first start. Another call to openapiDocument in this process
   // currently appends default_place again to the shared places.required.
   const document = await response(accounts, "/openapi.json", 200, { authenticated: false });
-  assert.equal(document.length, 2_019_447);
-  assert.equal(digest(document), "f99e9273ac57c29ad0d3966406afd60a8d532f2158f7dc75eaa50cbd686c90f6");
+  assert.equal(document.length, 2_020_951);
+  assert.equal(digest(document), "6720180ad5c81c793561c9b4a2a0b9803f0bcccc74913b30964d685afd4adb2c");
   const { schemas, securitySchemes } = JSON.parse(document).components;
   assert.ok(schemas.Capabilities.required.includes("page_guard"));
   assert.deepEqual(schemas.Capabilities.properties.page_guard.properties.route.enum, ["direct", "unavailable"]);
   assert.ok(schemas.RunErrorCode.enum.includes("media_failed"));
   assert.equal(schemas.Features.properties.operator_system.type, "boolean");
   assert.equal(schemas.Features.properties.messages.properties.durable_steer.type, "boolean");
+  assert.equal(schemas.Features.properties.messages.properties.durable_follow_up.type, "boolean");
+  assert.equal(schemas.MessageCreate.properties.follow_up_after.type, "string");
+  assert.equal(schemas.Run.properties.completed_turn.type, "string");
   assert.equal(schemas.MessageCreate.properties.resolve_only.const, true);
   assert.equal(schemas.RunCreate.properties.operator_system.type, "string");
   assert.equal(schemas.RunCreateInline.properties.operator_system.type, "string");

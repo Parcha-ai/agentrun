@@ -132,3 +132,20 @@ test("a person's message waiting when a person's stop ends the run opens it agai
   assert.deepEqual([(await store.runs.get("run-2")).state, (await store.runs.get("run-2")).outcome], ["stopped", "cancelled"], "a cancel stays final");
   assert.equal((await store.commands("run-2", 0)).find((one) => one.id === late.id).refused, endedReason("stopped"), "its waiting message is refused");
 });
+
+test("a follow-up aimed at a completed turn is refused at a run a person stopped, even at the stop's own epoch and end, with no receipt kept and no row written; a person's message still reopens it", async (t) => {
+  const { store } = await storeOn(t);
+  const stopped = await endedWith(store, "run-1", STOPPED);
+  assert.equal(typeof stopped.endedAt, "number");
+  const receipt = { scope: "messages.run-1", key: "turn", fingerprint: "v1:run-1", lifetimeMs: 86_400_000, answer: { status: 202, body: { message_id: "turn", mode: "follow_up" } } };
+
+  // A person's stop is not a completed turn: matching its epoch and end does not make it one.
+  await assert.rejects(store.runs.reopen("run-1", { kind: "steer", body: { message_id: "turn" } }, { epoch: stopped.epoch, endedAt: stopped.endedAt, receipt }), (e) => e instanceof RunFinal, "a stopped run is not the completed turn a follow-up is for");
+  assert.deepEqual(await store.runs.get("run-1"), stopped, "the row is as it was");
+  assert.equal(await store.mutationReceipt(receipt), undefined, "a refused follow-up keeps no receipt");
+  assert.equal((await store.commands("run-1", 0)).length, 0, "and writes no row");
+
+  // A person's message, which names no turn, reopens it as before: the refusal above was the follow-up's alone.
+  await store.runs.reopen("run-1", { kind: "steer", body: { text: "Go on, then." } });
+  assert.equal((await store.runs.get("run-1")).state, "running");
+});

@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { send } from "../http-reply.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { AgentEntry } from "../agents-store.js";
 import type { CliConnection, CliLearningConnections } from "../cli-learning/connections.js";
@@ -24,7 +25,6 @@ type Start = Parameters<SdkRuns["start"]>;
 
 interface SdkDeps<Broker extends Connections> {
   bodyOf(req: IncomingMessage): Promise<Json>;
-  send(res: ServerResponse, status: number, body: unknown, headers?: Record<string, string>): void;
   needAgent(id: string): Promise<AgentEntry>;
   servesOthers(): boolean;
   linkOrigin(req: IncomingMessage): string;
@@ -47,7 +47,7 @@ interface SdkDeps<Broker extends Connections> {
 }
 
 export function sdkRoutes<Broker extends Connections>({
-  bodyOf, send, needAgent, servesOthers, linkOrigin, learning, learningModel, pinnedOf, idempotent,
+  bodyOf, needAgent, servesOthers, linkOrigin, learning, learningModel, pinnedOf, idempotent,
   connections, cliAuth, cliRuns, sdkRuns, start, readLaunch, readRunLearning, observations,
   mayCapture, grantLocal, grantSync, sweepLocalSources,
 }: SdkDeps<Broker>) {

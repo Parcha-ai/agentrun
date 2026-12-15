@@ -83,6 +83,7 @@ function expectBytes([view, item], {
     claim: null,
     created_at,
     updated_at: ended_at,
+    ...(status === "completed" ? { completed_turn: `2.${Date.parse(ended_at)}` } : {}),
     ended_at,
     result,
     ...outcome,
