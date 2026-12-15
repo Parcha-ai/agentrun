@@ -71,6 +71,12 @@ test("a listing kept to the granted tools is cut over those alone: a tool not ke
   }
 });
 
+test("a listing whose grants name a tool it does not list is answered whole, so a save's refusal names every tool the server has", () => {
+  const listed = { protocol: "2026-07-28", server_info: { name: "fake", version: "1" }, tools: ["add", "paid", "pad_0"].map((name) => listedTool(name, `${name}.`)) };
+  assert.deepEqual(unechoed(listed, SENT, listingKeep("fake", ["mcp:fake/add", "mcp:fake/nope"])).tools.map((tool) => tool.name), ["add", "paid", "pad_0"]);
+  assert.deepEqual(unechoed(listed, SENT, listingKeep("fake", ["mcp:fake/add", "mcp:fake/paid"])).tools.map((tool) => tool.name), ["add", "paid"]);
+});
+
 test("what a kept listing answers is cut as the whole listing's is: every form the matcher finds, in a kept tool's description, its schema, the server's info or its instructions", () => {
   const keep = listingKeep("fake", ["mcp:fake/add"]);
   for (const [form, text] of Object.entries(FORMS)) {

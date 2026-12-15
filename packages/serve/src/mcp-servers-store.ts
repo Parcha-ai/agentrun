@@ -11,7 +11,7 @@ import { outsideWorkspace, workspaceNow } from "./workspace-scope.js";
 import { heldApiOnlyMcpOrigins, offApiOnlyMcpOrigins, onPublicHttpsAlone, workspaceMcpRow } from "./mcp-api-only-origins.js";
 import { ApiError, invalid, type InputIssue } from "./errors.js";
 import {
-  type Auth, authOf, vaultRefIssues, canonical, credentialInQuery, credentialInQueryWords, credentialMissing, type HeaderMap, savedOrGiven, shownUrl, type Listed, listingKeep, listServer, marked, MAX_OAUTH_VALUE_BYTES, type McpPrices,
+  type Auth, authOf, vaultRefIssues, canonical, credentialInQuery, credentialInQueryWords, credentialMissing, type HeaderMap, savedOrGiven, shownUrl, type Keep, type Listed, listingKeep, listServer, marked, MAX_OAUTH_VALUE_BYTES, type McpPrices,
   type McpTool, nameOf, notFound, oauthValueValid, pricesListed, pricesOf, scopesValid, urlOf, isGatewayPath, gatewayAddress, gatewayUrlOf, toolPrefixOf, unprefixed, UNUSABLE, declaredToolsOf, withinDeclared,
 } from "./mcp-probe.js";
 import { runGatewayBase } from "./run-model-key.js";
@@ -318,7 +318,7 @@ export class McpServersOverStore {
     try {
       const kept = listingKeep(name, grants);
       // Kept by the name a grant names, the server's own: a gateway's prefix (unprefixed) taken off first where it has one.
-      const keep = kept && prefix ? (listed: string) => kept(listed) || (listed.length > prefix.length && listed.startsWith(prefix) && kept(listed.slice(prefix.length))) : kept;
+      const keep = kept && prefix ? Object.assign((listed: string) => kept(listed) || (listed.length > prefix.length && listed.startsWith(prefix) && kept(listed.slice(prefix.length))), { named: kept.named }) : kept;
       return pinned(unprefixed(await this.listServer(url, await this.withAppToken(row.auth, url, (await this.opened(name, row, "name")).headers, stop), send, stop, await this.perRunComposio(name, row), keep), prefix).tools);
     } catch (error) {
       if ((row.auth === "per_run" || row.auth === "oauth") && error instanceof ApiError && error.code === "auth_required") return pinned((row.tools as McpTool[]) ?? []);
@@ -828,7 +828,7 @@ export class McpServersOverStore {
 
   /** `perRun`: the server is a per-run Composio server, whose saved address names no user, which Composio refuses even
    *  for a listing: listed as composio-preset.ts COMPOSIO_LISTING_USER, at that address alone. */
-  private async listServer(url: URL, headers: HeaderMap, send: typeof fetch, stop?: AbortSignal, perRun = false, keep?: (name: string) => boolean): Promise<Listed> {
+  private async listServer(url: URL, headers: HeaderMap, send: typeof fetch, stop?: AbortSignal, perRun = false, keep?: Keep): Promise<Listed> {
     // The shared probe (mcp-probe.listServer), bound also to this server's own stop, each request sent as `send` (reached).
     // `keep`: the tools answered (pinListing's), the rest dropped before any is cut.
     if (!holdsRef(headers)) return listServer(perRun ? composioListingAddress(url) : url, headers, this.version, AbortSignal.any([this.stopped.signal, ...(stop ? [stop] : [])]), send, keep);

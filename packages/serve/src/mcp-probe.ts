@@ -465,15 +465,19 @@ type Seen = { status: number; headers: globalThis.Headers; rpc: Promise<boolean>
  *  ones it names, matched by the whole name; undefined (every tool) where it grants the server's wildcard or names none of
  *  its tools. A listing kept to these is cut of the headers it sent over them alone (unechoed), so a big server's listing
  *  of tools no grant names is never matched on the event loop for a save that pins two of them. */
-export function listingKeep(server: string, grants: readonly string[]): ((name: string) => boolean) | undefined {
+export function listingKeep(server: string, grants: readonly string[]): Keep | undefined {
   const named = new Set<string>();
   for (const grant of grants) {
     const parsed = parseToolName(grant);
     if (parsed?.kind === "mcp-server" && parsed.server === server) return undefined;
     if (parsed?.kind === "mcp" && parsed.server === server) named.add(parsed.tool);
   }
-  return named.size ? (name) => named.has(name) : undefined;
+  return named.size ? Object.assign((name: string) => named.has(name), { named: named.size }) : undefined;
 }
+
+/** Which listed tools a listing answers (listingKeep), and how many tools its grants name: a listing that keeps fewer
+ *  lacks one of them, and is answered whole (unechoed), so the save's refusal names every tool the server has. */
+export type Keep = ((name: string) => boolean) & { readonly named: number };
 
 /** Connect to `url`, agree a protocol revision, and list every tool (all pages), each request held to REQUEST_MS and
  *  MAX_RESPONSE and the whole to PREVIEW_MS. A failure is an ApiError: 422 auth_required (with the auth the
@@ -481,7 +485,7 @@ export function listingKeep(server: string, grants: readonly string[]): ((name: 
  *  goes, the store-backed registry's dialled at the address its check let through (mcp-oauth.ts mcpServerAt, dialAt).
  *  `keep` (listingKeep): the tools answered, of those listed; every tool is still held to the caps and the reserved names
  *  as listed, and only those kept are cut of the headers sent and answered (unechoed). */
-export async function listServer(url: URL, headers: HeaderMap, version: string, stop?: AbortSignal, send: typeof fetch = fetch, keep?: (name: string) => boolean): Promise<Listed> {
+export async function listServer(url: URL, headers: HeaderMap, version: string, stop?: AbortSignal, send: typeof fetch = fetch, keep?: Keep): Promise<Listed> {
   const sdk = await import("@modelcontextprotocol/client");
   const deadline = AbortSignal.any([AbortSignal.timeout(PREVIEW_MS), ...(stop ? [stop] : [])]);
   const seen: Seen[] = [];
@@ -546,9 +550,11 @@ export async function listServer(url: URL, headers: HeaderMap, version: string, 
  *  bareToken) is MIN_SECRET characters or more is cut: a shorter one (a static header's `add` or `eu`) is as likely a
  *  tool's name or a word of its description, which a cut would garble, as a credential. An error cuts every value.
  *  `keep` (listingKeep): only the tools it keeps are answered, and those are dropped before anything is cut, so a tool
- *  not kept is never read past its name: what is answered is cut as a whole listing is, and nothing else leaves. */
-export function unechoed(whole: Listed, values: readonly string[], keep?: (name: string) => boolean): Listed {
-  const listed = keep ? { ...whole, tools: whole.tools.filter((tool) => keep(tool.name)) } : whole;
+ *  not kept is never read past its name: what is answered is cut as a whole listing is, and nothing else leaves. A listing
+ *  that keeps fewer tools than the grants name lacks one the save then refuses: it is answered whole, as before. */
+export function unechoed(whole: Listed, values: readonly string[], keep?: Keep): Listed {
+  const kept = keep && whole.tools.filter((tool) => keep(tool.name));
+  const listed = kept && kept.length >= keep.named ? { ...whole, tools: kept } : whole;
   const sent = values.filter((value) => [...bareToken(value)].length >= MIN_SECRET);
   if (!sent.length || scrub(JSON.stringify(listed), sent) === JSON.stringify(listed)) return listed;
   const cut = (value: unknown): unknown => (typeof value === "string" ? scrub(value, sent) : Array.isArray(value) ? value.map(cut) : isObject(value) ? Object.fromEntries(Object.entries(value).map(([key, inner]) => [scrub(key, sent), cut(inner)])) : value);
