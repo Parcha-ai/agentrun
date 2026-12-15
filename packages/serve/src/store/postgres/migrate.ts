@@ -414,6 +414,10 @@ async function migrateOnce(client: pg.ClientBase, schema: string, at: number, mi
       committed.push(...batch.files);
       if (!batch.build) return batch.version;
       const { index, migration, rest } = batch.build;
+      // The prefix has released its table locks, but we still hold the migration lock. Validate now
+      // so an interrupted build need not leave checks alongside pending SQL. The usual final pass
+      // still retries and reports any deferred checks.
+      if (batch.files.length) await validateChecks(client, schema, VALIDATED_AT_OPEN, limits);
       await buildIndex(client, schema, index, limits, step);
       await transaction(async () => {
         if (await indexState(client, schema, index) !== "valid") throw new Error(`${step}: expected a valid matching index in ${schema}`);

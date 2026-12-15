@@ -60,8 +60,10 @@ The runner updates that version together with the ledger after it verifies the i
 `.check.sql` still runs in the preceding transaction. Ordinary index builds block writers and are refused.
 
 Use a direct connection or session pooling. The migration lock spans the whole run. Each concurrent build
-commits the preceding batch and runs alone under the same lock and statement timeouts. A later failure
-leaves committed batches in place. Run `agentrun-serve migrate --plan` again before retrying.
+commits the preceding batch, attempts validation of registered checks after releasing table locks, then
+runs alone under the same lock and statement timeouts. A later failure leaves committed batches in place.
+A crash before validation or a deferred check can leave both pending SQL and outstanding validations.
+Run `agentrun-serve migrate --plan` again before retrying.
 The runner reuses a matching valid index and drops a matching invalid index concurrently before rebuilding it.
 A different definition under the same name stops the migration. Resolve the conflict before retrying.
 Keep other schema changes under the migration lock so they cannot replace an index during repair.

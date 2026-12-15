@@ -661,3 +661,36 @@ test("lint and preflight precede a concurrent build, and a failed ordinary suffi
   await migrate(conn, schema, at, [...indexed, first, later], undefined, undefined, (files) => told.push(files));
   assert.deepEqual(told, [[first, later]]);
 });
+
+test("committed checks are validated before a concurrent index can fail and leave pending SQL", pgOnly, async (t) => {
+  const { schema, conn, connect } = await setup(t);
+  const observer = await connect();
+  await migrate(conn, schema, at, shipped.slice(0, 45));
+  await validateChecks(conn, schema);
+  const index = migration(47, "runs_by_epoch", "-- index: concurrent\nCREATE INDEX CONCURRENTLY IF NOT EXISTS runs_by_epoch ON runs (epoch)");
+  const files = [...shipped.slice(0, 46), index];
+  await observer.query("BEGIN");
+  await observer.query("LOCK TABLE runs IN SHARE UPDATE EXCLUSIVE MODE");
+  const seen = track(conn, async (sql, params) => {
+    if (sql.includes('VALIDATE CONSTRAINT "runners_relay_pair"')) {
+      // Another session can write runners after the prefix commits, but cannot take over migration.
+      await observer.query("LOCK TABLE runners IN ROW EXCLUSIVE MODE NOWAIT");
+      assert.equal((await observer.query("SELECT pg_try_advisory_xact_lock(hashtext($1), hashtext('migrate')) AS free", [schema])).rows[0].free, false);
+    }
+    return conn.query(sql, params);
+  });
+  setEnv(t, lockEnv, "250");
+  try {
+    await assert.rejects(migrate(seen, schema, at, files), /runs_by_epoch.*lock timeout/);
+  } finally {
+    await observer.query("ROLLBACK");
+  }
+  const plan = await planMigrations(observer, schema, files);
+  assert.equal(plan.version, 46);
+  assert.deepEqual(plan.pending, ["0047_runs_by_epoch.sql"]);
+  assert.deepEqual(plan.validationPending, []);
+  const applied = [];
+  await migrate(conn, schema, at, files, undefined, undefined, (batch) => applied.push(...batch));
+  assert.deepEqual(applied, [index]);
+  assert.equal((await planMigrations(observer, schema, files)).ledgerSha256, plan.buildSha256);
+});
