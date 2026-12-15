@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { ApiError } from "./errors.js";
+import { acceptsEventStream } from "./http-request.js";
 import { type LoadShed, type ShedLane, WAITING_READS } from "./load-shed.js";
 import { byConsoleSession, byOwnerSession } from "./page.js";
 import type { keyRoutes } from "./routes/keys.js";
@@ -29,7 +30,7 @@ const shedLaneOf = (req: IncomingMessage, operation: string, url: URL, ids: Requ
 export function shedRead(shed: Pick<LoadShed, "admit">, req: IncomingMessage, res: ServerResponse, operation: string, url: URL, ids: RequestIds): void {
   // Only a read that waits is not counted: the timeline's event stream or long poll. Any other read that names a wait
   // or a stream is read at once, so it is counted as any read.
-  const waits = WAITING_READS.has(operation) && (String(req.headers.accept ?? "").includes("text/event-stream") || Number(url.searchParams.get("wait_ms") ?? 0) > 0);
+  const waits = WAITING_READS.has(operation) && (acceptsEventStream(req) || Number(url.searchParams.get("wait_ms") ?? 0) > 0);
   const verdict = shed.admit(shedLaneOf(req, operation, url, ids), !waits);
   if ("release" in verdict) return void res.once("close", verdict.release);
   const seconds = verdict.retryAfterMs / 1000;
