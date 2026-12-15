@@ -331,28 +331,41 @@ test("failure counts combine only at wrap and a failed agent scan still allows t
   assert.deepEqual(logs, [prefix + "1", prefix + "0", prefix + "0"]);
 });
 
-test("one bad hold is counted once even when the record range takes several pages", async t => {
-  const { store } = await fixture(t);
-  await store.settings.put("agent_computer_hold:bad", { ...hold, extra: failed.why });
-  for (let i = 0; i < 17; i++) await store.settings.put("agent_computer:" + i, record);
-  const logs = [];
-  const end = Promise.withResolvers();
-  let initial = true;
-  const read = store.importKeptLeases;
-  t.mock.method(store, "importKeptLeases", (...args) => {
-    const result = read(...args);
-    if (!initial) end.resolve(result);
-    return result;
+for (const [order, holds, records] of [
+  ["hold alone", "", "z"],
+  ["hold first", "z", "a"],
+  ["record first", "a", "z"],
+  ["both on the first page", "", "z"],
+]) {
+  test(`one invalid owner counts once across two pages: ${order}`, async t => {
+    const { store } = await fixture(t);
+    await store.settings.put("agent_computer_hold:m", { ...hold, extra: failed.why });
+    if (order !== "hold alone") await store.settings.put("agent_computer:m", record);
+    // Sixteen neighbours before m push that side of the pair onto page two.
+    // With just one hold, that range wraps before the record range.
+    for (let i = 0; i < (order === "hold alone" ? 17 : 16); i++) {
+      if (holds) await store.settings.put("agent_computer_hold:" + holds + i, hold);
+      await store.settings.put("agent_computer:" + records + i, record);
+    }
+    const logs = [];
+    const end = Promise.withResolvers();
+    let initial = true;
+    const read = store.importKeptLeases;
+    t.mock.method(store, "importKeptLeases", (...args) => {
+      const result = read(...args);
+      if (!initial) end.resolve(result);
+      return result;
+    });
+    t.mock.timers.enable({ apis: ["setInterval"] });
+    const job = startJanitor({ store, computers, env: {}, log: line => logs.push(line), everyMs: 1 });
+    try {
+      await job.first;
+      assert.deepEqual(logs, []);
+      initial = false;
+      t.mock.timers.tick(1);
+      await end.promise;
+      await setImmediate();
+      assert.deepEqual(logs, ["the computer janitor could not copy all kept leases: invalid=1 conflict=0 failed=0"]);
+    } finally { await job.close(); }
   });
-  t.mock.timers.enable({ apis: ["setInterval"] });
-  const job = startJanitor({ store, computers, env: {}, log: line => logs.push(line), everyMs: 1 });
-  try {
-    await job.first;
-    assert.deepEqual(logs, []);
-    initial = false;
-    t.mock.timers.tick(1);
-    await end.promise;
-    await setImmediate();
-    assert.deepEqual(logs, ["the computer janitor could not copy all kept leases: invalid=1 conflict=0 failed=0"]);
-  } finally { await job.close(); }
-});
+}

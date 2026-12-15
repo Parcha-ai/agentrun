@@ -54,12 +54,16 @@ async function copyKeeper(tx: Tx, key: string, serverKey: string, identity: stri
 type Project = (hold: string | null, record: string | null) =>
   { state: string; deadlineMs: number | null; record: Record<string, unknown> } | undefined;
 
-async function copyAgent(tx: Tx, ownerId: string, serverKey: string, identity: string, serverId: string, project: Project) {
+type AgentVisit = { hold?: Counts; record?: Counts; hasHold?: boolean };
+
+async function copyAgent(tx: Tx, ownerId: string, serverKey: string, identity: string, serverId: string, project: Project,
+  visit: AgentVisit) {
   if (!ownerId) return "invalid";
   const lock = tx.dialect.claimOneLock;
   const h = agentComputerHoldKey(ownerId), r = agentComputerRecordKey(ownerId);
   const hold = await tx.get<Value>(`SELECT value FROM settings WHERE key = ?${lock}`, h);
   const record = await tx.get<Value>(`SELECT value FROM settings WHERE key = ?${lock}`, r);
+  visit.hasHold = hold !== undefined;
   // Postgres cannot lock an absent sibling. Check the pair in one snapshot after
   // waiting for either lock. A later insert will be seen on the next scan.
   const pair = await tx.all<Value & { key: string }>("SELECT key, value FROM settings WHERE key IN (?, ?)", h, r);
@@ -93,26 +97,28 @@ type Counts = { written: number; invalid: number; conflict: number; failed: numb
 const empty = (): Counts => ({ written: 0, invalid: 0, conflict: 0, failed: 0 });
 
 async function copyRows(db: StoreConnection, keys: string[], signal: AbortSignal, serverKey: string, copy: Copy,
-  tally: (key: string) => Counts) {
+  tally: (key: string, written?: boolean) => Counts | undefined) {
   if (!keys.length) return "";
   const identity = await db.get<Value>("SELECT value FROM settings WHERE key = ?", serverKey);
   const serverId = identity && (parse(identity.value) as { id?: unknown } | null)?.id;
   if (!identity || typeof serverId !== "string" || !/^[0-9a-f]{12}$/.test(serverId)) {
-    for (const key of keys) tally(key).invalid++;
+    for (const key of keys) tally(key)!.invalid++;
     return "";
   }
   let last = "";
   for (const key of keys) {
     if (signal.aborted) break;
-    const counts = tally(key);
+    let result: string;
     try {
-      const result = await db.transaction(tx => copy(tx, key, identity.value, serverId));
-      if (result === "written" || result === "invalid" || result === "conflict") counts[result]++;
-      else if (result !== "unchanged") counts.failed++;
+      result = await db.transaction(tx => copy(tx, key, identity.value, serverId));
     } catch (error) {
       // A unique-index failure must leave the transaction before it can be counted.
-      if (keeperConflict(error)) counts.conflict++;
-      else counts.failed++;
+      result = keeperConflict(error) ? "conflict" : "failed";
+    }
+    const counts = tally(key, result === "written");
+    if (counts) {
+      if (result === "written" || result === "invalid" || result === "conflict") counts[result]++;
+      else if (result !== "unchanged") counts.failed++;
     }
     last = key;
   }
@@ -141,18 +147,28 @@ export function agentImporter(db: StoreConnection, range: (prefix: string) => Ra
   return async (after: { hold: string; record: string }, signal: AbortSignal, serverKey: string, project: Project) => {
     const keys = signal.aborted ? [] : await db.all<{ key: string }>(sql,
       ...holds.params, after.hold, PER_FAMILY, ...records.params, after.record, PER_FAMILY);
-    // If both ranges name an agent on this page, import it once and count
-    // the result with the record. Each range still advances its own cursor.
-    const owners = new Map<string, Counts>();
-    function family(prefix: string) {
+    const owners = new Map<string, AgentVisit>();
+    function family(prefix: string, name: "hold" | "record") {
       const counts = empty();
       const found = keys.filter(row => row.key.startsWith(prefix));
-      for (const { key } of found) owners.set(key.slice(prefix.length), counts);
+      for (const { key } of found) {
+        const id = key.slice(prefix.length);
+        const visit = owners.get(id) ?? {};
+        visit[name] = counts;
+        owners.set(id, visit);
+      }
       return { counts, after: found.length === PER_FAMILY ? found.at(-1)!.key : "" };
     }
-    const hold = family(h), record = family(r);
+    const hold = family(h, "hold"), record = family(r, "record");
     await copyRows(db, [...owners.keys()], signal, serverKey,
-      (tx, key, identity, id) => copyAgent(tx, key, serverKey, identity, id, project), key => owners.get(key)!);
+      (tx, key, identity, id) => copyAgent(tx, key, serverKey, identity, id, project, owners.get(key)!),
+      (key, written) => {
+        // A pair can straddle pages. Always copy it, but only its hold scan
+        // reports failures. The record scan reports owners without a hold.
+        const visit = owners.get(key)!;
+        if (written || visit.hasHold === undefined) return visit.hold ?? visit.record;
+        return visit.hasHold ? visit.hold : visit.record;
+      });
     return { hold: hold.counts, record: record.counts, after: signal.aborted ? after : { hold: hold.after, record: record.after } };
   };
 }
