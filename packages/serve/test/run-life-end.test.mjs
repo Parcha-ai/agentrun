@@ -1,0 +1,254 @@
+// Reopening a completed turn and failing a queued run each publish their
+// commands only after the transaction that changed the run has committed.
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { test } from "node:test";
+import { watchCommandsAt } from "../dist/store/command-wake.js";
+import { PgConnection, RunFinal, SQLITE } from "../dist/store/index.js";
+import { postgresDialect } from "../dist/store/postgres/dialect.js";
+import { Connection } from "../dist/store/sqlite/connection.js";
+import { storeOver } from "../dist/store/sqlite/store.js";
+import { agentWithRevision, storeOn, T0 } from "./store-helpers.mjs";
+import { PG_URL, raw, schemaOf } from "./store-target.mjs";
+
+const runId = "run-1";
+const message = { kind: "steer", body: { text: "one more" } };
+const summary = "no runner";
+const digest = (calls) => createHash("sha256").update(JSON.stringify(calls)).digest("hex");
+
+// Exercise the two real dialects, including the production Postgres clock.
+// Log the lock call even on SQLite where the transaction already holds it.
+async function record(d) {
+  const calls = [];
+  const where = `end-${d.name}`;
+  const dialect = {
+    ...d,
+    async lockRow(tx, ...args) {
+      calls.push(["lock", ...args]);
+      await d.lockRow(tx, ...args);
+    },
+  };
+  const tx = {
+    dialect,
+    async get(sql, ...params) {
+      calls.push(["get", sql, ...params]);
+      if (sql.startsWith("SELECT agent_id")) return { agent_id: "agent-1" };
+      if (sql.startsWith("INSERT INTO commands")) {
+        return { id: 1, run_id: runId, kind: message.kind, body: params[2], created_at: params[3] };
+      }
+      if (sql.startsWith("UPDATE runs SET state = 'failed'") && params.at(-1) === runId) {
+        return {
+          id: runId, agent_id: "agent-1", revision_id: "rev-1", state: "failed", epoch: 1,
+          started_at: T0, ended_at: params[1], summary, cost_usd: 0.25, metrics: null,
+          imported_from: null, sign_in_handed: null, labels: null,
+        };
+      }
+    },
+    async runCounted(...args) {
+      calls.push(["counted", ...args]);
+      return args.at(-1) === T0 - 1 ? 0 : 1;
+    },
+    async run(...args) { calls.push(["run", ...args]); },
+    async all(...args) { calls.push(["all", ...args]); return []; },
+  };
+  const store = storeOver({
+    where, dialect,
+    async all(...args) {
+      calls.push(["select", ...args]);
+      return [{ id: "claimed" }, { id: runId }];
+    },
+    async transaction(work, options) {
+      calls.push(["begin", options]);
+      try {
+        const result = await work(tx);
+        calls.push(["commit"]);
+        return result;
+      } catch (error) {
+        calls.push(["rollback"]);
+        throw error;
+      }
+    },
+  }, () => {
+    calls.push(["clock"]);
+    return T0 + 1;
+  }, 19);
+
+  const stop = watchCommandsAt(where, (event) => calls.push(["wake", event]));
+  try {
+    await store.runs.reopen(runId, message);
+    await store.runs.reopen(runId, message, { endedAt: T0, launchSealed: Uint8Array.of(42) });
+    await assert.rejects(store.runs.reopen(runId, message, { endedAt: T0 - 1 }), RunFinal);
+    assert.deepEqual(await store.runs.failUnclaimed(summary), [runId]);
+    return calls;
+  } finally {
+    stop();
+  }
+}
+
+// Digests of the original calls, including SQL whitespace, ordered binds,
+// the two end-time conditions, a lost claim race and transaction boundaries.
+for (const [dialect, expected] of [
+  [SQLITE, "060d16deb5e7250a6cbf9042cc99308c113be14dad05262f9150d4043771ec39"],
+  [postgresDialect("ends"), "1bc0d84f070f0f81da88b4117ad37656ca476b95fe0feb4433883cf37decb08f"],
+]) {
+  test(`${dialect.name} preserves locks, clock, SQL, binds and wakes for reopen and failure`, async () => {
+    const calls = await record(dialect);
+    const writes = calls.filter(([, sql]) => typeof sql === "string");
+    const ledger = writes.findIndex(([, sql]) => sql.startsWith("INSERT INTO learning_ledger"));
+    const refusal = writes.findIndex(([, sql]) => sql.startsWith("UPDATE commands"));
+    assert.ok(ledger >= 0 && ledger < refusal, "record the ledger before refusing commands");
+    for (const id of [runId, "claimed"]) {
+      const lock = calls.findIndex(([op, table, , key]) => op === "lock" && table === "runs" && key === id);
+      assert.ok(lock >= 0);
+      const i = lock + (dialect.name === "postgres" ? 2 : 1);
+      assert.deepEqual(calls[i], ["clock"]);
+      assert.match(calls[i + 1][1], /^UPDATE runs SET state = 'failed'/);
+      assert.equal(calls[i + 1][3], T0 + 1, "stamp the end with the caller's clock");
+    }
+    assert.deepEqual(calls.filter(([op]) => ["begin", "commit", "rollback", "wake"].includes(op)).map(([op]) => op), [
+      "begin", "commit", "wake", "begin", "commit", "wake", "begin", "rollback",
+      "begin", "commit", "begin", "commit", "wake",
+    ]);
+    assert.equal(digest(calls), expected, JSON.stringify(calls, null, 2));
+  });
+}
+
+const lease = { leaseMs: 30_000 };
+
+async function fixture(t) {
+  const { store, file, clock } = await storeOn(t);
+  await agentWithRevision(store);
+  await store.runs.create({
+    id: runId, agentId: "agent-1", revisionId: "rev-1",
+  }, { body: {}, sealed: Uint8Array.of(1, 2) });
+  const db = await raw(file);
+  t.after(() => db.close());
+  const wakes = [];
+  t.after(store.watchCommands((event) => wakes.push(event)));
+  const read = async () => {
+    const rows = {};
+    for (const table of ["runs", "commands", "run_launch", "learning_ledger", "learning_spend"]) {
+      rows[table] = await db.all(`SELECT * FROM ${table} ORDER BY 1, 2`);
+    }
+    return { ...rows, wakes: [...wakes] };
+  };
+  return { store, db, read, clock, file };
+}
+
+test("only the requested end reopens and its ledger survives the follow-up", async (t) => {
+  const { store, read, clock } = await fixture(t);
+  const claim = await store.claim(runId, "owner", lease);
+  await store.runs.update(claim, { state: "ended", costUsd: 1.25, summary: "done" });
+  const before = await read();
+  assert.equal(before.learning_ledger.length, 1);
+  const launchSealed = Uint8Array.of(3);
+  const reopen = (endedAt) => store.runs.reopen(runId, message, { launchSealed, endedAt });
+  clock.now += 100;
+  await assert.rejects(reopen(T0 - 1), RunFinal);
+  assert.deepEqual(await read(), before);
+
+  const command = await reopen(T0);
+  const after = await read();
+  const [run] = before.runs;
+  // The state change and the command each advance the listing mark.
+  assert.deepEqual(after, {
+    ...before,
+    runs: [{
+      ...run, state: "running", summary: null, ended_at: null, outcome: null,
+      list_mark: run.list_mark + 2, list_status: null,
+    }],
+    commands: [{
+      id: command.id, run_id: runId, kind: "steer", body: JSON.stringify(message.body),
+      created_at: clock.now, taken_at: null, refused: null, tries: 0, answer: null,
+    }],
+    run_launch: [{ ...before.run_launch[0], sealed: launchSealed }],
+    wakes: [...before.wakes, { runId, what: "written" }],
+  });
+});
+
+test("unclaimed failure writes one ledger row, refuses the steer and erases launch secrets once", async (t) => {
+  const { store, clock, read } = await fixture(t);
+  await store.command(runId, message);
+  const before = await read();
+  clock.now += 100;
+  assert.deepEqual(await store.runs.failUnclaimed(summary), [runId]);
+  const after = await read();
+  const [run] = before.runs;
+  assert.deepEqual(after, {
+    ...before,
+    runs: [{
+      ...run, state: "failed", epoch: 1, summary, ended_at: clock.now, left_running_at: clock.now,
+      list_mark: run.list_mark + 2, list_status: "failed",
+    }],
+    commands: [{
+      ...before.commands[0], taken_at: clock.now, refused: "the run failed before this command was taken",
+    }],
+    run_launch: [{ ...before.run_launch[0], sealed: null, census: '"unscanned"' }],
+    learning_ledger: [{
+      run_id: runId, agent_id: "agent-1", started_at: T0, path: "agent", workflow: null,
+      digest: null, not_served: null, job_usd: null, look_back_usd: 0, cost: "unknown", workflow_calls: "[]",
+    }],
+    wakes: [...before.wakes, { runId, what: "answered" }],
+  });
+  assert.deepEqual(await store.runs.failUnclaimed(summary), []);
+  assert.deepEqual(await read(), after);
+});
+
+test("a claim between selection and the failure transaction keeps its run and commands", async (t) => {
+  const { store, read, file, clock } = await fixture(t);
+  await store.command(runId, message);
+  const schema = schemaOf(file);
+  const db = schema === undefined
+    ? await Connection.open(file)
+    : await PgConnection.open({ url: PG_URL, schema, testClock: true });
+  t.after(() => db.close());
+  let claimed;
+  // Hand the caller its already selected IDs only once another connection
+  // has committed the claim. Neither connection has to race a timer.
+  const other = storeOver({
+    where: store.where, dialect: db.dialect,
+    async all(...args) {
+      const selected = await db.all(...args);
+      assert.deepEqual(selected, [{ id: runId }]);
+      assert.ok(await store.claim(runId, "winner", lease));
+      claimed = await read();
+      return selected;
+    },
+    transaction: (work, options) => db.transaction(work, options),
+  }, () => clock.now, 19);
+  assert.deepEqual(await other.runs.failUnclaimed(summary), []);
+  assert.ok(claimed);
+  assert.deepEqual(await read(), claimed);
+});
+
+test("refusal after the ledger insert rolls back the end, ledger and command together", async (t) => {
+  const { store, db, read } = await fixture(t);
+  await store.command(runId, message);
+  const before = await read();
+  const postgres = db.kind === "postgres";
+  const written = "EXISTS (SELECT 1 FROM learning_ledger WHERE run_id = NEW.run_id)";
+  try {
+    if (postgres) {
+      await db.exec(`CREATE FUNCTION refuse_after_ledger() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+          IF ${written} THEN RAISE EXCEPTION 'refuse_after_ledger'; END IF;
+          RETURN NEW;
+        END $$`);
+      await db.exec(`CREATE TRIGGER refuse_after_ledger BEFORE UPDATE OF taken_at ON commands
+        FOR EACH ROW EXECUTE FUNCTION refuse_after_ledger()`);
+    } else {
+      await db.exec(`CREATE TRIGGER refuse_after_ledger BEFORE UPDATE OF taken_at ON commands
+        WHEN ${written} BEGIN SELECT RAISE(ABORT, 'refuse_after_ledger'); END`);
+    }
+    await assert.rejects(store.runs.failUnclaimed(summary), /refuse_after_ledger/);
+    assert.deepEqual(await read(), before);
+  } finally {
+    try {
+      await db.exec(`DROP TRIGGER IF EXISTS refuse_after_ledger${postgres ? " ON commands" : ""}`);
+    } finally {
+      if (postgres) await db.exec("DROP FUNCTION IF EXISTS refuse_after_ledger()");
+    }
+  }
+  assert.deepEqual(await store.runs.failUnclaimed(summary), [runId]);
+  assert.equal((await read()).learning_ledger.length, 1);
+});
