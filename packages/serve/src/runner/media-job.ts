@@ -76,6 +76,8 @@ async function reconcile(job: Pick<MediaJob, "gateway" | "signal">, intent: Inte
   }
 }
 
+const awaiting = (r: MediaReceipt) => ({ awaitingCharge: { key: falChargeKey(r.model, r.request_id, r.step) } });
+
 /** Before opening the cap (which books cut requests), finish an interrupted submit on
  *  its original tool turn. An already answered turn can never be settled a second time. */
 export async function recoverMediaTurn(writer: SessionWriter, job: Pick<MediaJob, "gateway" | "signal">, state: MediaJobState): Promise<MediaReceipt | undefined> {
@@ -88,7 +90,7 @@ export async function recoverMediaTurn(writer: SessionWriter, job: Pick<MediaJob
   const receipt = "request_id" in state ? receiptOf(state, state) : await reconcile(job, state);
   const booking = await modelPortFor(writer, { key: writer.key, label: writer.key, records });
   await booking.models.afterRequest({ input: 0, output: 0, cacheRead: 0, usd: receipt.usd,
-    ...(receipt.usd === null ? { awaitingCharge: { key: falChargeKey(receipt.model, receipt.request_id, receipt.step) } } : {}),
+    ...(receipt.usd === null ? awaiting(receipt) : {}),
   }, { turn });
   await writer.sync();
   return receipt;
@@ -169,9 +171,14 @@ export async function driveMediaJob(job: MediaJob): Promise<JobResult> {
         : new Error("Media submission refused. No job was made for that step."));
     }
     receipt = !answer.ok && "pending" in answer ? receiptOf(intent, { ...answer, step }) : await reconcile(job, intent);
+    // A cut submit can still give a charge in its headers. Otherwise only reconciliation may know the job id.
+    if (receipt.usd === null && settlement) {
+      receipt.usd = settlement[1];
+      if (receipt.usd === null && !settlement[2]?.awaitingCharge) settlement[2] = { ...settlement[2], ...awaiting(receipt) };
+    }
   } finally {
     // Leave an interrupted claim's still-open turn for recovery on its successor.
-    if (settlement && !signal.aborted) await job.paid.settle(settlement[0], receipt ? receipt.usd : settlement[1], settlement[2]);
+    if (settlement && !signal.aborted) await job.paid.settle(settlement[0], receipt?.usd ?? settlement[1], settlement[2]);
   }
   return park(receipt, 0);
 }
