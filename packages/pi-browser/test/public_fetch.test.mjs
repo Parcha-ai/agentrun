@@ -6,7 +6,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import http from "node:http";
 import test from "node:test";
 import net from "node:net";
-import zlib, { brotliCompressSync, deflateRawSync, deflateSync, gzipSync } from "node:zlib";
+import zlib, { brotliCompressSync, deflateRawSync, deflateSync, gzipSync, zstdCompressSync } from "node:zlib";
 import { fetch as undiciFetch } from "undici";
 import { BrowserFailureError, isPrivateAddress, pinnedLookup, PUBLIC_MAX_BYTES, publicCheck, publicDownload, publicFetch, publicHead, readPage } from "../dist/index.js";
 
@@ -555,8 +555,9 @@ test("a body read that fails with undici's words but another cause keeps its own
   }
 });
 
-/** A raw HTTP/1.1 server whose `/page` answers 200 with `headers`, then `body`, then ends its connection by `close`. A reply
- *  with no content-length or transfer-encoding is delimited by that close. `dials` counts the connections made to it. */
+/** A raw HTTP/1.1 server whose `/page` answers 200 with `headers` (a header given a list sent once per value), then `body`,
+ *  then ends its connection by `close`. A reply with no content-length or transfer-encoding is delimited by that close.
+ *  `dials` counts the connections made to it. */
 async function rawServed(t, headers, body, close) {
   const marker = `/${randomUUID()}`;
   const dials = { count: 0 };
@@ -566,7 +567,7 @@ async function rawServed(t, headers, body, close) {
     socket.on("error", () => undefined);
     socket.once("data", (request) => {
       if (!request.toString("latin1").startsWith(`GET ${marker}/page `)) { socket.end("HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"); return; }
-      socket.write(`HTTP/1.1 200 OK\r\ncontent-type: text/html\r\n${Object.entries(headers).map(([name, value]) => `${name}: ${value}\r\n`).join("")}\r\n`);
+      socket.write(`HTTP/1.1 200 OK\r\ncontent-type: text/html\r\n${Object.entries(headers).flatMap(([name, value]) => [value].flat().map((one) => `${name}: ${one}\r\n`)).join("")}\r\n`);
       socket.write(body, () => setImmediate(() => close(socket)));
     });
   });
@@ -582,17 +583,18 @@ const ENCODED = [
   ["br", "br", brotliCompressSync(LONG_PAGE)],
   ["deflate (zlib-wrapped)", "deflate", deflateSync(LONG_PAGE)],
   ["deflate (raw)", "deflate", deflateRawSync(LONG_PAGE)],
+  ["zstd", "zstd", zstdCompressSync(LONG_PAGE)],
 ];
 const CLOSE_DELIMITED = { connection: "close" };
-/** Runs `work` with the strict decoders publicFetch makes (each made with no options; undici's own lenient ones name
- *  theirs) kept in `made`. */
+/** Runs `work` with the strict decoders publicFetch makes (each made with no flush option; undici's own lenient ones name
+ *  theirs) kept in `made`, each with the options it was made with (`madeWith`). */
 async function strictDecoders(work) {
   const made = [];
   const kept = {};
   // zlib's own are read-only but configurable: each is redefined, then put back as it was.
-  for (const name of ["createGunzip", "createBrotliDecompress", "createInflate", "createInflateRaw"]) {
+  for (const name of ["createGunzip", "createBrotliDecompress", "createInflate", "createInflateRaw", "createZstdDecompress"]) {
     kept[name] = Object.getOwnPropertyDescriptor(zlib, name);
-    Object.defineProperty(zlib, name, { ...kept[name], value: (options) => { const decoder = kept[name].value(options); if (options === undefined) made.push(decoder); return decoder; } });
+    Object.defineProperty(zlib, name, { ...kept[name], value: (options) => { const decoder = kept[name].value(options); if (options?.flush === undefined) made.push(Object.assign(decoder, { madeWith: options })); return decoder; } });
   }
   try { return await work(made); } finally { for (const [name, descriptor] of Object.entries(kept)) Object.defineProperty(zlib, name, descriptor); }
 }
@@ -617,6 +619,8 @@ test("a whole encoded page with no content-length reads whole, each coding, and 
       assert.equal(answer.body, LONG_PAGE, what);
       assert.equal(made.length, 1, `${what}: one strict decoder`);
       assert.equal(made[0].destroyed, true, `${what}: closed`);
+      // zstd's window held to undici's own limit: no more set aside for a frame than undici's decoder would.
+      if (coding === "zstd") assert.equal(made[0].madeWith?.params?.[zlib.constants.ZSTD_d_windowLogMax], 23, `${what}: window`);
     });
   }
 });
@@ -633,6 +637,18 @@ test("a page cut by its own cap leaves the rest unread and its strict decoder cl
   });
 });
 
+test("a page that reached its cap before its connection was reset answers cut: each coding", async (t) => {
+  // Far more than the cap on the wire, then a reset: the cap's cut comes first, and is the answer. A zstd frame gives up
+  // its bytes once it is whole, so zstd goes in small frames: its first bytes come out early, as the others' do.
+  const page = `<html><body>${randomBytes(192 * 1024).toString("base64")}</body></html>`;
+  const zstdFrames = (text) => Buffer.concat(Array.from({ length: Math.ceil(text.length / 16384) }, (_, i) => zstdCompressSync(text.slice(i * 16384, (i + 1) * 16384))));
+  for (const [what, coding, encode] of [["gzip", "gzip", gzipSync], ["br", "br", brotliCompressSync], ["deflate", "deflate", deflateSync], ["zstd", "zstd", zstdFrames]]) {
+    const answer = await publicFetch(PUBLIC_PAGE, { ...(await rawServed(t, { "content-encoding": coding, ...CLOSE_DELIMITED }, encode(page), reset)), cut: true, maxBytes: 1000 });
+    assert.equal(answer.cut, true, what);
+    assert.equal(answer.body, page.slice(0, 1000), what);
+  }
+});
+
 test("an encoded page not delimited by its connection's close, or naming more than one coding, or none, reads as before", async (t) => {
   const gz = gzipSync(LONG_PAGE);
   const half = gz.subarray(0, gz.length >> 1);
@@ -643,10 +659,21 @@ test("an encoded page not delimited by its connection's close, or naming more th
   // Chunked, cut mid-chunk: undici's own error, as before.
   const chunked = Buffer.concat([Buffer.from(`${gz.length.toString(16)}\r\n`), half]);
   await assert.rejects(publicFetch(PUBLIC_PAGE, await rawServed(t, { "content-encoding": "gzip", "transfer-encoding": "chunked", ...CLOSE_DELIMITED }, chunked, closed)), (error) => !(error instanceof BrowserFailureError) && error instanceof TypeError && error.message === "terminated", "chunked");
+  // Chunked, its chunks whole and their last one sent, the gzip in them cut: the chunks are its end, not the connection's
+  // close. undici's lenient read, the page cut short, as before.
+  const whole = Buffer.from(`${half.length.toString(16)}\r\n${half.toString("latin1")}\r\n0\r\n\r\n`, "latin1");
+  const framed = await publicFetch(PUBLIC_PAGE, await rawServed(t, { "content-encoding": "gzip", "transfer-encoding": "chunked", ...CLOSE_DELIMITED }, whole, closed));
+  assert.equal(framed.body.length < LONG_PAGE.length, true, "chunked, its chunks whole");
   // Two codings (gzip, then br over it): undici's lenient read, as before.
   const twice = brotliCompressSync(gz);
   const both = await publicFetch(PUBLIC_PAGE, await rawServed(t, { "content-encoding": "gzip, br", ...CLOSE_DELIMITED }, twice.subarray(0, twice.length >> 1), closed));
   assert.equal(both.body.length < LONG_PAGE.length, true, "two codings");
+  // gzip named on two header lines: two codings (gzip twice), read as undici reads them, whole or cut.
+  const gzTwice = gzipSync(gz);
+  const twiceWhole = await publicFetch(PUBLIC_PAGE, await rawServed(t, { "content-encoding": ["gzip", "gzip"], ...CLOSE_DELIMITED }, gzTwice, closed));
+  assert.equal(twiceWhole.body, LONG_PAGE, "gzip on two lines, whole");
+  const twiceCut = await publicFetch(PUBLIC_PAGE, await rawServed(t, { "content-encoding": ["gzip", "gzip"], ...CLOSE_DELIMITED }, gzTwice.subarray(0, gzTwice.length >> 1), closed));
+  assert.equal(twiceCut.body.length < LONG_PAGE.length, true, "gzip on two lines, cut");
   // No coding: no end of its own to hold it to.
   const plain = await publicFetch(PUBLIC_PAGE, await rawServed(t, CLOSE_DELIMITED, LONG_PAGE.slice(0, 1000), closed));
   assert.equal(plain.body, LONG_PAGE.slice(0, 1000), "identity");

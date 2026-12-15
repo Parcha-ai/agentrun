@@ -277,7 +277,7 @@ export async function publicCheck(url: string, options: { lookup?: Lookup; signa
   await hopAddresses(target, options.lookup ?? systemLookup, options.signal);
 }
 
-/** An encoded body that ended before its coding's own end (gzip's trailer, the last block of a deflate or brotli stream):
+/** An encoded body that ended before its coding's own end (gzip's trailer, the last block of a deflate, brotli or zstd stream):
  *  the connection that delimited it closed partway, which undici's fetch takes for the body's end, since it decodes
  *  leniently, as cURL does. */
 class EncodedBodyCut extends Error {
@@ -287,12 +287,14 @@ class EncodedBodyCut extends Error {
 }
 
 /** A strict decoder (its stream's end required) for each single coding undici's fetch decodes. deflate is read as
- *  undici reads it: zlib-wrapped when its first byte's low four bits are 8, raw otherwise. */
+ *  undici reads it: zlib-wrapped when its first byte's low four bits are 8, raw otherwise. zstd's window is held to
+ *  undici's own limit (2^23 bytes, RFC 9659's), so this decoder never sets aside more for a frame than undici's would. */
 const STRICT_DECODERS = new Map<string, (first: number) => Transform>([
   ["gzip", () => zlib.createGunzip()],
   ["x-gzip", () => zlib.createGunzip()],
   ["br", () => zlib.createBrotliDecompress()],
   ["deflate", (first) => ((first & 0x0f) === 0x08 ? zlib.createInflate() : zlib.createInflateRaw())],
+  ["zstd", () => zlib.createZstdDecompress({ params: { [zlib.constants.ZSTD_d_windowLogMax]: 23 } })],
 ]);
 
 /** A reply's headers as undici hands them to a handler: lower-case names, a repeated one's values in a list. */
@@ -498,7 +500,7 @@ function statedLength(headers: Headers): number | undefined {
  * rest is never read, and the answer says `cut`. A body that ends short of the content-length its host stated (unencoded)
  * fails as a read to make again (`command_failed`, retryable), not a refusal and not the page; so does an encoded body
  * with no content-length or transfer-encoding (its connection's close its end) that ends before its coding's own end
- * (gzip, x-gzip, br or deflate, the reply's one coding: EncodedEnding). Nothing is fetched again. `signal` ends the fetch
+ * (gzip, x-gzip, br, deflate or zstd, the reply's one coding: EncodedEnding). Nothing is fetched again. `signal` ends the fetch
  * at any point, a hop's name lookup included (it rejects with the signal's reason), and an aborted hop is never dialled.
  */
 export async function publicFetch(url: string, options: PublicFetchOptions & { cut?: boolean } = {}): Promise<PublicAnswer> {
