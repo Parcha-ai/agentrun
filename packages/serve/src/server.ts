@@ -43,8 +43,9 @@ import { API_ONLY_ROUTES, WORKSPACE_ROUTES, apiOnlyRefusal, apiOnlyTurnsOn, serv
 import { launchHookOffLine } from "./launch-hook-off.js";
 import { scrubberCheckLine } from "./scrubber-check.js";
 import { triggerRoutes } from "./routes/triggers.js";
-import { FETCH_GROUP_HEADER, FETCH_GROUP_NAME, fetchGroupOf, fetchGroupRefusal } from "./fetch-group.js";
-import { BROWSER_SENDS_HEADER, BROWSER_SENDS_NAME, BROWSER_SENDS_NOTE_HEADER, BROWSER_SENDS_NOTE_NAME, type BrowserSendLimits, browserSendsOf, browserSendsRefusal } from "./browser-sends.js";
+import { FETCH_GROUP_NAME, fetchGroupOf } from "./fetch-group.js";
+import { BROWSER_SENDS_NAME, BROWSER_SENDS_NOTE_NAME, type BrowserSendLimits, browserSendsOf } from "./browser-sends.js";
+import { requestHeaderRefusal } from "./request-headers.js";
 import { inWorkspace, outOfScope, outsideWorkspace, slotPath, WORKSPACE, WORKSPACE_HEADER, WORKSPACE_NAME, WORKSPACE_TOKENS_ENV, workspaceNow, workspaceTokensFrom } from "./workspace-scope.js";
 import { mcpView, requestNames } from "./mcp-workspace.js";
 import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, RUN_KEYS_ENV } from "./env-switch.js";
@@ -119,7 +120,7 @@ import { Owner } from "./owner.js";
 import { ownerRoutes } from "./routes/owner.js";
 import { API_KEYS_LIMIT, ApiKeys } from "./api-keys.js";
 import { acceptedTokens, type ApiToken, bearerCheck, tokenProblem } from "./api-token.js";
-import { asCaller, CALLER, CALLER_HEADER, CALLER_NAME, keyCaller, tokenCaller } from "./run-caller.js";
+import { asCaller, CALLER_HEADER, keyCaller, tokenCaller } from "./run-caller.js";
 import { answerHost, answerPage, byConsoleSession, byOwnerSession, ConsoleSessions, ownerCookieName, ownOrigin, refusesHost, signedIn } from "./page.js";
 import { loopbackNames } from "./host-check.js";
 import { movedAddress, publicAddressChanged, readPublicAddress } from "./public-address.js";
@@ -2717,6 +2718,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     if (key !== undefined && req) keyUsed.set(req, key);
     return started || key !== undefined;
   };
+  /** Checks for a server token and logs a wrong bearer if neither a token nor an API key matches. */
+  const serverTokenOrLog = (req: IncomingMessage, raw: string): boolean => {
+    const serverToken = bearerOf(req.headers.authorization) !== undefined;
+    if (!serverToken && req.headers.authorization !== undefined && !bearer(req.headers.authorization, req)) authFailed(raw, "wrong_token");
+    return serverToken;
+  };
   /** A ready upload's bytes (file-content.ts), for the host's server token alone (byHost): a key made in the console, the
    *  console's page session (whose cookie answerPage made the token's Bearer) and a server token sent for a person
    *  (AgentRun-Caller) are refused there, and a credential that opens nothing is logged as any route's is. */
@@ -5267,36 +5274,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     if (answerHost(req, res, moved, names, fail)) return;
     // Routed on the path as sent: a parsed URL folds `..` and `%2E%2E` segments away, and a file path must see them.
     const raw = (req.url ?? "/").split("?")[0]!;
-    // The person a backend serves this request for (run-caller.ts), the caller a run it starts is learned for: taken only
-    // from a request a server token opened, as a workspace is.
-    const person = req.headers[CALLER_HEADER];
-    if (person !== undefined) {
-      if (typeof person !== "string" || !CALLER.test(person)) return fail(new ApiError("bad_request", `The ${CALLER_NAME} header is 1 to 128 letters, digits, ':', '.', '_', '@' or '-', sent once.`));
-      if (bearerOf(req.headers.authorization) === undefined) {
-        if (req.headers.authorization !== undefined && !bearer(req.headers.authorization, req)) authFailed(raw, "wrong_token");
-        return fail(new ApiError("bad_request", `The ${CALLER_NAME} header is taken only on a request a server token (AGENTRUN_TOKENS) opens.`));
-      }
-    }
-    // A run's fetch group (fetch-group.ts): taken on a run's start alone, from a request a server token opened that names no
-    // workspace, on any server; it scopes nothing, so the request goes on as one without it, and its start writes it.
-    if (req.headers[FETCH_GROUP_HEADER] !== undefined) {
-      const path = raw.startsWith("/v2/") ? raw.slice(3) : undefined;
-      const operation = path === undefined ? undefined : ROUTES.find((route) => route.method === req.method && route.pattern.test(path))?.name;
-      const serverToken = bearerOf(req.headers.authorization) !== undefined;
-      if (!serverToken && req.headers.authorization !== undefined && !bearer(req.headers.authorization, req)) authFailed(raw, "wrong_token");
-      const refused = fetchGroupRefusal(req, operation, serverToken);
-      if (refused) return fail(new ApiError("bad_request", refused));
-    }
-    // A run's browser send limits (browser-sends.ts): the operator's, taken as the fetch group is, on a run's start alone
-    // from a request a server token opened; malformed, or anywhere else, the request is refused before it is served.
-    if (req.headers[BROWSER_SENDS_HEADER] !== undefined || req.headers[BROWSER_SENDS_NOTE_HEADER] !== undefined) {
-      const path = raw.startsWith("/v2/") ? raw.slice(3) : undefined;
-      const operation = path === undefined ? undefined : ROUTES.find((route) => route.method === req.method && route.pattern.test(path))?.name;
-      const serverToken = bearerOf(req.headers.authorization) !== undefined;
-      if (!serverToken && req.headers.authorization !== undefined && !bearer(req.headers.authorization, req)) authFailed(raw, "wrong_token");
-      const refused = browserSendsRefusal(req, operation, serverToken);
-      if (refused) return fail(new ApiError("bad_request", refused));
-    }
+    const denied = requestHeaderRefusal(req, raw, serverTokenOrLog);
+    if (denied) return fail(denied);
     // A request's workspace (workspace-scope.ts): taken on an API-only server alone, from a request a server token opened,
     // and then served only for WORKSPACE_ROUTES, under the workspace for its every lookup, list and write.
     const named = req.headers[WORKSPACE_HEADER];
