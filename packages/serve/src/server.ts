@@ -3948,6 +3948,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     bodyOf, refuseHarness, handedBy, handedLaunchSecrets, byHost, messageSeal,
     triggers, targets, runWrite, cutHeld,
     beforeSubmit: () => options.beforeSubmit,
+    purgeInTurn: (agentId, id) => deleteInTurn(agentId, () => purgeRun(agentDeleteHost, id)),
     readView: (req, id) => viewOverStore(store, id, runReadDepsFor(linkOrigin(req))),
   });
 
@@ -4404,25 +4405,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const { status, state } = await runStatusState(run.id);
         return send(res, 200, { run_id: run.id, max_cost_usd: cap, resumed, ...(messageId ? { message_id: messageId } : {}), ...(note ? { note } : {}), status, state });
       }
-      case "deleteRun": {
-        // In its agent's delete turn (an agent's delete or purge, or another purge of one of its runs, finishes first), the
-        // run read in that turn, so a DELETE after one that finished is 204 again (purgeRun: a purged run's only work is
-        // its learning rows' delete, again).
-        const row = ID.test(id) ? await store.runs.get(id) : undefined;
-        if (!row) throw new ApiError("not_found", `no run ${id}`);
-        // API-only (api-only.ts) purges a run wherever its token may delete the run's whole agent, which is any agent:
-        // another system's, and one made here once archived. One run is less than all of them, so it is served alike.
-        await deleteInTurn(row.agentId, () => purgeRun(agentDeleteHost, id));
-        res.writeHead(204, { "cache-control": "no-store", "x-content-type-options": "nosniff" });
-        return void res.end();
-      }
+      case "deleteRun":
+        return await runCommands.deleteRun(res, id);
       case "stopRun":
         return await runCommands.stop(res, id);
-      case "cancelRun": {
-        const run = await needRun(id);
-        const requested = await cancel(store, run);
-        return send(res, 202, { run_id: run.id, cancel_requested: requested, already_terminal: !requested, status: (await runStatusState(run.id)).status });
-      }
+      case "cancelRun":
+        return await runCommands.cancelRun(res, id);
       case "answerApproval":
         return await runCommands.answerApproval(req, res, id, second);
       case "gradeRun":
