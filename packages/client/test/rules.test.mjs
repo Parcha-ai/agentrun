@@ -263,6 +263,17 @@ test("a server that cannot be reached is named by its failure's code, after one 
 
 const page = (fields) => ({ run_id: "r1", status: "working", state: "working", reset: false, rows: [], drop: [], next_after: 1, unchanged: true, has_more: false, final: false, cost: { usd: 0 }, poll_after_ms: 50, ...fields });
 
+test("runs.wait rechecks a completed run still looking back after the final page", async (t) => {
+  let reads = 0;
+  const server = await listener(t, (req) => {
+    if (req.url.startsWith("/v2/runs/r1/timeline")) return json(200, page({ status: "completed", final: true }));
+    return json(200, { run_id: "r1", status: "completed", ...(reads++ ? { poll_after_ms: 0, completed_turn: "4.1234" } : { poll_after_ms: 1 }) });
+  });
+  const client = new AgentRun({ baseUrl: server.base, apiKey: KEY });
+  assert.equal((await client.runs.wait("r1", { timeoutMs: 5000 })).completed_turn, "4.1234");
+  assert.equal(reads, 2);
+});
+
 test("runs.wait long-polls the timeline, tries a gateway's 502 again, returns a run waiting on a person, and past its timeout throws with the run as it is", async (t) => {
   let asked = 0;
   const server = await listener(t, (req) => {

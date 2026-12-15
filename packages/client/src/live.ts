@@ -74,6 +74,11 @@ export async function waitRun(send: Send, runId: string, options: WaitOptions = 
         const run = await getJson<Run>(send, `/runs/${id}`, RUN, deadline, signal);
         last = run;
         // A message can reopen the run between the two reads: then it is waited for again.
+        // Feedback can start a look-back after the final page. Its completion token is still provisional.
+        if (run.status === "completed" && run.poll_after_ms > 0) {
+          await pause(Math.min(run.poll_after_ms, Math.max(1, deadline - Date.now())), signal);
+          continue;
+        }
         if (ended(run.status, true)) return run;
       }
       if (page.unchanged && !page.has_more) await pause(Math.min(page.poll_after_ms ?? 1000, Math.max(1, deadline - Date.now())), signal);

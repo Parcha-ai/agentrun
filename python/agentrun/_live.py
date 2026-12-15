@@ -80,6 +80,11 @@ def wait_run(send: Send, run_id: str, timeout: Optional[float]) -> Run:
             if says_ended:
                 last = cast(Run, _get_json(send, f"/runs/{run_path}", RUN, deadline))
                 # A message can reopen the run between the two reads: then it is waited for again.
+                # Feedback can start a look-back between the final page and the run read.
+                poll = last.get("poll_after_ms")
+                if last.get("status") == "completed" and isinstance(poll, (int, float)) and not isinstance(poll, bool) and poll > 0:
+                    pause(min(poll / 1000, max(0.001, deadline - time.monotonic())))
+                    continue
                 if ended(last.get("status"), True):
                     return last
             if every is not None:
