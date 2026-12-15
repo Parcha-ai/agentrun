@@ -1313,7 +1313,7 @@ for (const mode of ["gate", "shadow"]) test("a failed price read stays private a
   const endpoint_id = "fal-ai/ideogram/v3";
   const entry = { ...completedEntry("req-1", 0), endpoint_id, result: {} };
   const run = await setup(t, {
-    resultGuard: { mode, runId: "run-a", agentId: "agent-a", check: async q => { questions.push(q.tool); return { verdict: "refuse" }; } },
+    resultGuard: { mode, runId: "run-a", agentId: "agent-a", check: async q => { questions.push(q); return { verdict: "refuse" }; } },
     gate: (_url, message) => message?.params?.name === "get_pricing" ? { status: 502, body: { error: "ERROR-A" } } : undefined,
     run: () => asText(entry),
     ends: () => waitedReply({ ...entry, result: { usage: { cost: 0.2 } } }),
@@ -1324,13 +1324,15 @@ for (const mode of ["gate", "shadow"]) test("a failed price read stays private a
   assert.deepEqual(await run.turns(), [null]);
   const wait = () => run.call("wait_for_jobs", { request_ids: ["req-1"] });
   for (const result of [job, await wait(), await wait()]) {
+    assert.doesNotMatch(textOf(result), /ERROR-A/);
     if (mode === "gate") {
       assert.equal(result.isError, true);
       assert.match(textOf(result), /withheld by result moderation/);
       assert.doesNotMatch(textOf(result), /req-1/);
     } else assert.match(textOf(result), /req-1/);
   }
-  assert.deepEqual(questions, ["mcp:fal/run_model", "mcp:fal/wait_for_jobs", "mcp:fal/wait_for_jobs"]);
+  for (const question of questions) assert.doesNotMatch(question.result_text, /ERROR-A/);
+  assert.deepEqual(questions.map(q => q.tool), ["mcp:fal/run_model", "mcp:fal/wait_for_jobs", "mcp:fal/wait_for_jobs"]);
   assert.equal(run.settles.length, 1);
   assert.equal((await run.records()).filter(r => r.kind === "runner.charge").length, 1);
   near(run.spent(), 0.2, "the first completion report prices the job once");
