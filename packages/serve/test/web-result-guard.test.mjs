@@ -190,3 +190,32 @@ for (const via of ["workflow", "pane"]) {
     assert.deepEqual(calls[0].arguments, { host: "public.example", path: "/page" });
   });
 }
+
+test("a later fetch window can withhold an entire page including a different range on a cached read", async () => {
+  const calls = [];
+  const env = await claimed("gate", async q => { calls.push(q.result_text); return calls.length === 2 ? refuse : allow; });
+  const long = url.replace("notes", "long");
+  pages.length = 0;
+  const first = await fetchPage(env, { url: long });
+  assert.equal(first.message, refusal);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].length, 16000);
+  assert.deepEqual(calls, pages.map(p => p.text));
+  assert.equal((await fetchPage(env, { url: long, offset: 5, max_chars: 200 })).message, refusal);
+  assert.equal(calls.length, 2);
+});
+
+test("the same URL and text can have different result checks for different browser tools", async () => {
+  const env = await claimed("gate", async q => q.tool === "snapshot" ? refuse : allow);
+  assert.match((await browserPage(env)).message, /Plain notes/);
+  assert.equal((await browserPage(env, { form: "snapshot" })).message, refusal);
+});
+
+test("a retryable host refusal preserves its words and leaves the fetch available to retry", async () => {
+  let calls = 0;
+  const env = await claimed("gate", async () => ++calls === 1 ? { ...refuse, retryable: true } : allow);
+  const first = await fetchPage(env);
+  assert.equal(first.message, refusal);
+  assert.equal(first.page.retryable, true);
+  assert.match((await fetchPage(env)).message, /Plain notes/);
+});
