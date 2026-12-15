@@ -67,6 +67,8 @@ import { capacityEndMessage, createRefusal, startRefusedEnd, startRefusedEndMess
 import { LOST_RECREATES, lostEnd, lostInCallWords, lostRecreatedWords } from "../computer-lost.js";
 import { missingNeeds, needsNoSandboxWords, needsWords } from "../computer-needs.js";
 import { inToolCall, stopRun } from "../paid-calls.js";
+import { archilBoxRegion } from "../archil-settings.js";
+import { withArchilKey } from "./archil-key.js";
 import { getSealedKey } from "../server-keys.js";
 import type { Claim, Store } from "../store/index.js";
 import { type AgentComputerHold, agentComputerOf, type AgentComputerSize, agentComputerSize, holdAgentComputer, liveHolderOf, prepareAgentComputerForget, reconcileAgentComputer, serverIdOf } from "./agent-computer.js";
@@ -220,6 +222,9 @@ export interface ComputerForClaimDeps {
    *  there with no run lookup (computer-kept.ts Kept.disk). A computer taken back keeps the disk its row named. Absent:
    *  nothing was minted (Mode 1). */
   readonly mountDisk?: () => string;
+  /** The mounted disk's account. Only the runner can open its key for the Archil provider. */
+  readonly mountRegion?: string;
+  readonly archilKey?: () => string;
   /** EXPERIMENTAL. A pane's folder on its workspace disk found held at the mount: the server's takeover of a dead box's
    *  hold (pane-folder.ts paneTakeOver), given to each create of the claim's sandbox. */
   readonly archilTakeOver?: ArchilTakeOver;
@@ -1563,7 +1568,10 @@ export async function computerForClaim(
   const table = deps.keyTable ?? KEY_TABLE;
   // The paired computers, each one more provider of the registry (attached-computers.ts): a setting names one by its id.
   const paired = deps.attached ? await deps.attached.rows() : [];
-  const keyOf = deps.keyOf ?? (async (name: string) => (deps.sealKey ? await getSealedKey(store, deps.sealKey, name) : undefined));
+  const readKey = deps.keyOf ?? (async (name: string) => (deps.sealKey ? await getSealedKey(store, deps.sealKey, name) : undefined));
+  const keyOf = withArchilKey(readKey, deps.archilKey);
+  const regionOf = (provider: string, folder?: string) => provider === "archil" ? deps.mountRegion ?? archilBoxRegion(deps.settings)
+    : folder === "archil" ? deps.mountRegion : undefined;
   // Each provider as this server has it (registryHere: the mounts its keys turn on, whether the operator names its
   // image, and no Archil mount where its settings make its machines dial this server), as a run's start reads it, so the
   // claim holds the folder the start said it would.
@@ -1632,6 +1640,9 @@ export async function computerForClaim(
    *  is none. A run's first claim follows no park. */
   let kept = store.settings && launch.epoch > 1 ? await readKept(store.settings, launch.runId).catch(() => undefined) : undefined;
   if (kept?.started !== launch.startedAt) kept = undefined;
+  if (kept?.region !== undefined && !kept.ended && !kept.ending && kept.region !== regionOf(kept.provider, kept.folder)) {
+    throw new Error(`This run's kept computer is in Archil region ${kept.region}. It cannot be resumed from another account.`);
+  }
   /** The kept computer's time passed before this claim: the new one says so (Replaced.lapsed). */
   const expiredAt = (record: Kept) => (at: number) => at >= record.until;
   let keptResult: KeptResult = noKeptReason;
@@ -1992,7 +2003,7 @@ export async function computerForClaim(
     // this runner under the same incarnation, of this setting's provider and kind, holding the run's folder the same way.
     async reattach(entry, { kind, keys, configuration, image, folder, gpu, size, volumes, persistent, signal }) {
       const ours = !persistent && !paired.some((row) => row.id === entry.id) && !(deps.launch && (deps.launches?.(entry.id) ?? true));
-      const back = ours ? takeLeft(launch, launch.holder, { provider: entry.id, kind, ...(folder ? { folder } : {}) }) : undefined;
+      const back = ours ? takeLeft(launch, launch.holder, { provider: entry.id, kind, region: regionOf(entry.id, folder), ...(folder ? { folder } : {}) }) : undefined;
       if (back) {
         const again = await leftBack(entry, back, { kind, keys, configuration, ...(image === undefined ? {} : { image }), folder, gpu, size, ...(volumes ? { volumes } : {}), signal });
         if (again) return again;
@@ -2407,7 +2418,8 @@ export async function computerForClaim(
         const ref = keeps.computer.ref;
         const fence = (launch.claim ?? { runId: launch.runId, epoch: launch.epoch }) as Claim;
         const disk = resolved.folder === "archil" ? keeps.disk ?? deps.mountDisk?.() : undefined;
-        const row = await keepKept(settings, launch.runId, { provider: keeps.entry, kind: keeps.kind, id: ref.id, name: ref.name, epoch: keeps.epoch, until: at + KEEP_MS, ...(resolved.folder ? { folder: resolved.folder } : {}), ...(disk ? { disk } : {}), ...(keeps.pinned && launch.holder ? { runner: launch.holder.runner, incarnation: launch.holder.incarnation } : {}), started: launch.startedAt }, { ...(store.runners ? { runners: store.runners } : {}), ...(launch.holder ? { self: launch.holder } : {}) }, fence);
+        const region = regionOf(keeps.entry, resolved.folder);
+        const row = await keepKept(settings, launch.runId, { provider: keeps.entry, kind: keeps.kind, id: ref.id, name: ref.name, epoch: keeps.epoch, until: at + KEEP_MS, ...(resolved.folder ? { folder: resolved.folder } : {}), ...(disk ? { disk } : {}), ...(region ? { region } : {}), ...(keeps.pinned && launch.holder ? { runner: launch.holder.runner, incarnation: launch.holder.incarnation } : {}), started: launch.startedAt }, { ...(store.runners ? { runners: store.runners } : {}), ...(launch.holder ? { self: launch.holder } : {}) }, fence);
         return row ? { row, stamped } : undefined;
       } catch {
         return undefined;
@@ -2461,6 +2473,7 @@ export async function computerForClaim(
       }
       const ref = keeps.computer.ref;
       const disk = resolved.folder === "archil" ? keeps.disk ?? deps.mountDisk?.() : undefined;
+      const region = regionOf(keeps.entry, resolved.folder);
       const close = closing.publish((async () => {
         // A park row written ahead of a park that never followed (keepRow) is taken off, as the release does.
         const reserved = await closing.reserved();
@@ -2483,7 +2496,7 @@ export async function computerForClaim(
           await revoke();
         }
       };
-      leaveComputer({ runId: launch.runId, server: launch.server, startedAt: launch.startedAt, holder, epoch: keeps.epoch, provider: keeps.entry, kind: keeps.kind, id: ref.id, name: ref.name, ...(resolved.folder ? { folder: resolved.folder } : {}), ...(disk ? { disk } : {}), drop }, undefined, deps.log ?? stderrLog);
+      leaveComputer({ runId: launch.runId, server: launch.server, startedAt: launch.startedAt, holder, epoch: keeps.epoch, provider: keeps.entry, kind: keeps.kind, id: ref.id, name: ref.name, ...(resolved.folder ? { folder: resolved.folder } : {}), ...(disk ? { disk } : {}), ...(region ? { region } : {}), drop }, undefined, deps.log ?? stderrLog);
       return true;
     },
     async park(cause: ParkCause): Promise<boolean> {

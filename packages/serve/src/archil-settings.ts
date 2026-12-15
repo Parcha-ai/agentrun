@@ -189,8 +189,15 @@ export function archilProviderSettings(archil: { readonly region: string } | und
 
 /** The server's provider settings `given` with Archil's region over them (archilProviderSettings): what every maker of
  *  a provider passes providerOptions, so a sandbox can be ended the way it was made. */
-export const withArchilRegion = (given: Readonly<Record<string, string | undefined>> | undefined, archil: { readonly region: string } | undefined, env: KeyEnv = process.env): Readonly<Record<string, string | undefined>> =>
-  ({ ...given, ...archilProviderSettings(archil, env) });
+export function withArchilRegion(given: Readonly<Record<string, string | undefined>> | undefined, disk: { readonly region: string } | undefined, env: KeyEnv = process.env): Readonly<Record<string, string | undefined>> {
+  const settings = { ...given };
+  // An exec-less disk must also cancel a region carried over from the server's offers.
+  if (disk) delete settings.archilRegion;
+  return { ...settings, ...archilProviderSettings(disk, env) };
+}
+
+/** A stand-alone Archil box also needs its own region kept across a change to the server's settings. */
+export const archilBoxRegion = (settings?: Readonly<Record<string, string | undefined>>): string | undefined => settings?.archilRegion;
 
 /** The server's provider settings `given` with Archil's region over them (withArchilRegion), read now from the
  *  store's row or the environment (loadArchilSettings): what every maker of a provider outside a claim (the janitor's

@@ -1,21 +1,20 @@
-// A pane's box runs in its workspace disk's region (decision 1b, met by construction, not by placement code): the Archil
-// box provider's one region setting, archilRegion, has one source in serve, archilProviderSettings
-// (archil-settings.ts), which names the server's Archil region, the region of the account key every disk is made with.
-// So an Archil box is in the disk's region, or, in a region with no serverless exec, the provider is given no region and
-// is not set up at all (its descriptor requires one): no Archil box ever runs in another region than its disk's. A far
-// box was measured 3 to 10 times slower on a whole-tree rg (301-449 s against 45-105 s), so these tests pin that.
+// A pane's Archil box runs in its workspace disk's region. Each disk carries its own region.
+// A disk without exec cannot use an Archil box, even on a server with an AWS default.
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { PROVIDERS } from "@parcha/agentrun-computer";
+import { agent, serve, withEnv } from "./support.mjs";
+import { archilControlFetch } from "./archil-control-fake.mjs";
+import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 
 const { archilProviderSettings, withArchilRegion, noExecRegionOf } = await import("../dist/archil-settings.js");
 
 const SRC = new URL("../src/", import.meta.url).pathname;
 const sources = (dir = SRC) => readdirSync(dir, { withFileTypes: true }).flatMap((entry) => (entry.isDirectory() ? sources(join(dir, entry.name)) : entry.name.endsWith(".ts") ? [join(dir, entry.name)] : []));
 
-test("(a) where the region runs exec, the Archil provider is handed exactly the server's Archil region, over any region given", () => {
+test("(a) where the region runs exec, the Archil provider is handed exactly the disk's Archil region, over any region given", () => {
   for (const region of ["aws-us-east-1", "aws-us-west-2", "aws-eu-west-1"]) {
     assert.equal(noExecRegionOf({ region }), undefined, `${region} runs exec`);
     assert.deepEqual(archilProviderSettings({ region }), { archilRegion: region });
@@ -27,15 +26,62 @@ test("(b) where the region runs no exec, the Archil provider is handed no region
   const region = "gcp-us-central1";
   assert.equal(noExecRegionOf({ region }), region);
   assert.deepEqual(archilProviderSettings({ region }), {});
+  assert.deepEqual(withArchilRegion({ archilRegion: "aws-us-east-1", other: "kept" }, { region }), { other: "kept" });
   assert.deepEqual(archilProviderSettings(undefined), {}, "Mode 1: none");
   const setting = PROVIDERS.find((one) => one.id === "archil")?.settings?.find((one) => one.option === "region");
   assert.equal(setting?.name, "archilRegion");
   assert.equal(setting?.required, true, "a provider with no region is not set up: no Archil box in another region");
 });
 
-test("archilProviderSettings is the one source of archilRegion in serve, and a pane's claim puts it last, over the deps' settings", () => {
+test("two workspace disks on one server select different providers after a placement change", async () => {
+  const { workspaceDiskOf, workspaceDiskKey } = await import("../dist/workspace/workspace-disk.js");
+  const rows = {
+    [workspaceDiskKey("notes")]: { diskId: "dsk-aaaaaaaaaaaaaaaa", region: "aws-us-west-2", scope: { kind: "workspace", id: "notes" } },
+    [workspaceDiskKey("photos")]: { diskId: "dsk-bbbbbbbbbbbbbbbb" },
+  };
+  const store = { settings: { get: async key => rows[key] } };
+  const region = "gcp-us-central1";
+  const env = { AGENTRUN_ARCHIL_PLACEMENT: "workspace=aws-us-east-1", AGENTRUN_COMPUTER_ARCHIL_REGION: "aws-eu-west-1" };
+  const notes = await workspaceDiskOf(store, "notes", region);
+  const photos = await workspaceDiskOf(store, "photos", region);
+  assert.deepEqual(archilProviderSettings(notes, env), { archilRegion: "aws-us-west-2" });
+  assert.deepEqual(archilProviderSettings(photos, env), {});
+  assert.equal(noExecRegionOf(notes), undefined);
+  assert.equal(noExecRegionOf(photos), region);
+});
+
+test("archilProviderSettings is the one source of archilRegion in serve, and a pane uses the claimed disk to override the provider settings", () => {
   const naming = sources().filter((file) => /\barchilRegion\b/.test(readFileSync(file, "utf8")));
   assert.deepEqual(naming.map((file) => file.slice(SRC.length)), ["archil-settings.ts"]);
   const pane = readFileSync(join(SRC, "runner/pane-loop.ts"), "utf8");
-  assert.match(pane, /settings: \{ \.\.\.host\.computerDeps\?\.settings, \.\.\.archilProviderSettings\(archilSettings\) \}/);
+  assert.match(pane, /settings: withArchilRegion\(host\.computerDeps\?\.settings, archil, host\.env\)/);
+  assert.match(pane, /const noExec = noExecRegionOf\(archil\)/);
+});
+
+test("pane admission requires its placed workspace disk and checks the box against that account", async t => {
+  withEnv(t, { AGENTRUN_EXPERIMENTAL_CODEX_TUI: "1", AGENTRUN_ARCHIL_REGION: "gcp-us-central1",
+    AGENTRUN_ARCHIL_PLACEMENT: "workspace=aws-us-east-1", ARCHIL_API_KEY_AWS_US_EAST_1: "fake-placement-key" },
+  ["ARCHIL_API_KEY", "AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE"]);
+  const fake = archilControlFetch({ region: "aws-us-east-1", strict: true });
+  const { api, store } = await serve(t, { runner: false, archilControl: { fetch: fake.fetch, makeDisk: () => new FakeArchilDisk() } });
+  const made = await api("POST", "/agents", agent("notes", { computer: { kind: "sandbox", provider: "archil" } }));
+  assert.equal(made.status, 201, JSON.stringify(made.body));
+  const start = () => api("POST", "/agents/notes/runs", { input: { content: "" }, pane: "codex" });
+  const missing = await start();
+  assert.match(missing.body.error?.message ?? "", /workspace disk.*POST .*workspace\/disk/, JSON.stringify(missing.body));
+  assert.equal((await store.runs.list({})).length, 0);
+  assert.equal(fake.requests.length, 0);
+  const disk = await api("POST", "/workspace/disk");
+  assert.equal(disk.status, 200, JSON.stringify(disk.body));
+  const started = await start();
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  const launch = await store.runs.launch(started.body.run_id);
+  assert.deepEqual(launch.body.archil_disk, { disk_id: disk.body.workspace_disk.disk_id, kind: "launch", region: "aws-us-east-1" });
+  const headless = await api("POST", "/agents/notes/runs", { input: { content: "Answer." } });
+  assert.equal(headless.body.error?.code, "agent_not_runnable", "a GCP headless run cannot start an AWS box");
+  const named = await api("POST", "/agents/notes/runs", { input: { content: "Answer." },
+    archil_disk: { disk_id: disk.body.workspace_disk.disk_id } });
+  assert.equal(named.status, 202, JSON.stringify(named.body));
+  assert.deepEqual((await store.runs.launch(named.body.run_id)).body.archil_disk, launch.body.archil_disk,
+    "an explicit managed disk has the same region at admission and launch");
 });

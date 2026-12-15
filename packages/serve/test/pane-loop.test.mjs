@@ -84,6 +84,7 @@ const FAKE_AGY = fileURLToPath(new URL("./fixtures/fake-agy.mjs", import.meta.ur
 const FAKE_AGY_GROWS = fileURLToPath(new URL("./fixtures/fake-agy-grows.mjs", import.meta.url));
 const FAKE_AGY_GROWS_PAST = fileURLToPath(new URL("./fixtures/fake-agy-grows-past.mjs", import.meta.url));
 const SEAL_KEY = Buffer.alloc(32, 7);
+const DEFAULT_ARCHIL_KEY = "fake-default-key";
 const RUN = "run-pane";
 
 const scratch = (t, name) => {
@@ -2209,6 +2210,46 @@ test("a pane on a Mode 2 server asks for its sandbox with Archil's region, as ev
   await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${logged.join("\n")}`);
   await until(() => sandbox.made.count === 1, `the session's eager connection made its sandbox: ${logged.join("\n")}`);
   assert.equal(sandbox.made.settings[0]?.archilRegion, "aws-us-east-1", `the claim named Archil's region: ${JSON.stringify(sandbox.made.settings)}`);
+});
+
+test("a pane uses the saved AWS disk for its box, file API and mirror on a GCP default", { timeout: 60_000 }, async (t) => {
+  const { workspaceDiskKey } = await import("../dist/workspace/workspace-disk.js");
+  const disk = new FakeArchilDisk(), region = "aws-us-east-1", opened = [];
+  const control = archilControlFetch({ region, strict: true, disks: [{ id: disk.id }] });
+  const setup = async (server) => server.settings.put(workspaceDiskKey(null), { diskId: disk.id, region, scope: { kind: "workspace", id: null } });
+  const paneKey = "fake-pane-key";
+  const hostEnv = { AGENTRUN_ARCHIL_REGION: "gcp-us-central1", ARCHIL_API_KEY: DEFAULT_ARCHIL_KEY,
+    AGENTRUN_ARCHIL_PLACEMENT: "workspace=aws-us-west-2", ARCHIL_API_KEY_AWS_US_EAST_1: paneKey };
+  const { server, sandbox, logged } = await paneRun(t, { setup, hostEnv, launched: { repo: "example/notes" }, hosted: {
+    makeArchilDisk: (options) => { opened.push([options.disk, options.region, options.key()]); return disk; },
+    mountControl: { fetch: control.fetch }, githubWeb: "http://127.0.0.1:9",
+  } });
+  await until(async () => sandbox.made.count || (await server.runs.get(RUN)).state === "failed", "a box requested or a failed pane");
+  assert.deepEqual(opened, [[disk.id, region, paneKey]]);
+  assert.deepEqual(sandbox.made.settings[0], { archilRegion: region });
+  assert.deepEqual([...new Set(control.requests.map(request => request.authorization))], [`Bearer ${paneKey}`]);
+  assert.ok(disk.calls.some(call => call.op === "exec"), "the disk runs the checkout");
+  assert.match(logged.join("\n"), /repos\/example\/notes\.git not kept: this server has no GitHub App/, "the mirror ran and reported its missing prerequisite");
+  assert.doesNotMatch(logged.join("\n"), /fake-pane-key|fake-default-key/);
+});
+
+for (const pending of [false, true]) test(`workspace placement refuses a pane with a ${pending ? "pending" : "missing"} workspace disk before touching its agent disk`, { timeout: 60_000 }, async t => {
+  const { workspaceDiskKey } = await import("../dist/workspace/workspace-disk.js");
+  const control = archilControlFetch({ region: "gcp-us-central1" });
+  const setup = async server => {
+    if (pending) await server.settings.put(workspaceDiskKey(null), { diskId: "dsk-aaaaaaaaaaaaaaaa", region: "aws-us-east-1", pending: true });
+    await server.settings.put("archil.agent.agent-1", { diskId: "dsk-bbbbbbbbbbbbbbbb", region: "gcp-us-central1" });
+  };
+  const hostEnv = { AGENTRUN_ARCHIL_REGION: "gcp-us-central1", ARCHIL_API_KEY: DEFAULT_ARCHIL_KEY, AGENTRUN_ARCHIL_PLACEMENT: "workspace=aws-us-east-1" };
+  const { server, sandbox } = await paneRun(t, { setup, hostEnv, hosted: { makeArchilDisk: () => new FakeArchilDisk(), mountControl: { fetch: control.fetch } } });
+  const run = await until(async () => {
+    const row = await server.runs.get(RUN);
+    return row.state === "failed" || sandbox.made.count ? row : undefined;
+  }, "a failed pane or a box requested");
+  assert.equal(run.state, "failed");
+  assert.match(JSON.stringify(run.error ?? run), /workspace disk.*POST .*workspace\/disk/);
+  assert.equal(control.requests.length, 0);
+  assert.equal(sandbox.made.count, 0);
 });
 
 test("a Claude Code pane on its workspace's disk is told the workspace's and its agent's AGENTS.md, even when the disk's first reads are slow (a cold disk: a key minted, the gateway reached)", { timeout: 120_000 }, async (t) => {

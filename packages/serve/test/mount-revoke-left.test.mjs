@@ -21,6 +21,14 @@ function memorySettings() {
 
 const row = (epoch, until = 1_000) => ({ epoch, disk: "disk-1", until });
 
+test("a retry to remove a mount keeps its region, even when the same disk id occurs in two accounts", async () => {
+  const settings = memorySettings(), seen = [];
+  for (const region of ["aws-us-east-1", "gcp-us-central1"]) await leaveMountRevoke(settings, "run-1", { ...row(3), region });
+  const swept = await sweepMountRevokes({ settings, revoke: async (run, left) => { seen.push([run, left.region, left.disk]); }, start: {} });
+  assert.deepEqual(swept.failed, []);
+  assert.deepEqual(seen.sort(), [["run-1", "aws-us-east-1", "disk-1"], ["run-1", "gcp-us-central1", "disk-1"]]);
+});
+
 test("a pass over left removes whose Archil never answers ends at one bound, not one per row: the rest are left for the next pass, said, and the call asked is cut", { timeout: 10_000 }, async () => {
   const settings = memorySettings();
   const runs = ["run-1", "run-2", "run-3", "run-4", "run-5"];

@@ -57,17 +57,17 @@
 // (releaseOlder), whatever the claim's epoch: one try, bounded as the computers' are, a failure said in the log. A later
 // claim that took the run keeps its sessions, as it keeps its computers; --faux opens no vendor's.
 import { type ComputerProvider, epochOf, ok, releaseOlder, RUN_START_LABEL, RUN_SERVER_LABEL } from "@parcha/agentrun-computer";
-import { providerSettingsNow } from "../archil-settings.js";
-import { KEY_TABLE, providerOptions } from "../computer-keys.js";
+import { runDiskKept } from "../archil-settings.js";
 import { readLaunchBody } from "../run-launch.js";
 import { type Claim, type RunRow, type Store, StoreLaunchMissing } from "../store/index.js";
 import { settingOf } from "./computer-for-claim.js";
 import { serverIdOf } from "./agent-computer.js";
+import { ArchilClaimRefused } from "./archil-claim.js";
 import type { ComputerDeps } from "./computer-deps.js";
-import { keptMountRevoke } from "./computer-janitor.js";
+import { cleanupProviderOptions, keptMountRevoke } from "./computer-janitor.js";
 import { endingKept, finishedKept, forgetEnded, type KeptMountRevoke } from "./computer-kept.js";
 import { storeLedger } from "./computer-ledger.js";
-import { type ComputerSetting, providerKeys } from "./resolve-computer.js";
+import type { ComputerSetting } from "./resolve-computer.js";
 import { endingDeletes, intervalWrites } from "./computer-intervals.js";
 import { redactedProviderText } from "./provider-error-words.js";
 
@@ -187,7 +187,7 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: Pick<Claim, 
   /** The provider the run's computers are on, by the agent's setting, and the labels beside the run's they carry (this
    *  server's and the run's start, RUN_SERVER_LABEL and RUN_START_LABEL, a browser's sessions as well); undefined where none
    *  of them is this end's to let go (none, the agent's own, a paired computer, --faux's). */
-  const providerOf = async (runId: string, startedAt: number, secrets: string[]): Promise<{ readonly provider: ComputerProvider; readonly labels: Record<string, string> } | undefined> => {
+  const providerOf = async (runId: string, startedAt: number, secrets: string[], keptRegion?: string): Promise<{ readonly provider: ComputerProvider; readonly labels: Record<string, string> } | undefined> => {
     const run = await store.runs.get(runId);
     if (!run || run.startedAt !== startedAt) return undefined;
     // A run with no launch row was never claimed: a claim builds its spec from that row, so none made a computer.
@@ -202,9 +202,10 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: Pick<Claim, 
     if (computers.launch && (computers.launches?.(entry.id) ?? true)) return undefined;
     const make = Object.hasOwn(computers.providers, entry.id) ? computers.providers[entry.id] : undefined;
     if (!make) return undefined;
-    const keys = await providerKeys(computers.kinds, computers.keyOf ?? (async () => undefined))(entry.id);
-    secrets.push(...Object.values(keys));
-    const options = providerOptions(entry.id, keys, await providerSettingsNow(computers.settings, store, deps.env), computers.keyTable ?? KEY_TABLE);
+    // A box kept at a park names its own account. Without a park use the disk pinned at
+    // admission or on the first claim. Placement may have changed since then.
+    const region = entry.id === "archil" ? keptRegion ?? launch?.archilDisk?.region ?? (await runDiskKept(store, runId))?.region : undefined;
+    const options = await cleanupProviderOptions(entry.id, region, deps, key => secrets.push(key));
     if (!options.ok) throw new NoProviderHere(options.error.message);
     const labels: Record<string, string> = { [RUN_SERVER_LABEL]: await serverIdOf(store), [RUN_START_LABEL]: String(run.startedAt) };
     // A throw from here on is the vendor's or the daemon's (Docker's architecture asked): asked again.
@@ -358,7 +359,7 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: Pick<Claim, 
       for (;;) {
         const secrets: string[] = [];
         try {
-          const found = await providerOf(runId, startedAt, secrets);
+          const found = await providerOf(runId, startedAt, secrets, kept?.region);
           if (!found) return;
           const provider = spared !== undefined ? sparing(found.provider, spared, epoch) : kept ? finishing(found.provider, kept.id, seen, gone) : found.provider;
           // Every claim's at or below this one's: a computer of a later epoch fences the call (a later claim holds the run).
@@ -374,7 +375,7 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: Pick<Claim, 
           if (FINAL_CODES.has(released.error.code)) return failed(why());
         } catch (error) {
           why = () => redactedProviderText(error instanceof Error ? error : String(error), secrets);
-          if (error instanceof NoProviderHere) return failed(why());
+          if (error instanceof NoProviderHere || error instanceof ArchilClaimRefused) return failed(why());
         }
         if (!(await pause(deps.retryMs ?? RUN_END_RETRY_MS, signal))) return failed(`${why()} (asked until its bound)`);
       }

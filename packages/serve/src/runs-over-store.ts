@@ -619,7 +619,7 @@ export interface StartDeps {
    *  is returned for its launch instead of thrown (computer-held.ts). `noFolder`: a computer held with no agent
    *  (StartOptions.agentless), its computer checked as one that holds no run's folder. Answers, where it does not refuse
    *  it, the tools the revision names that its run starts without (`leftOut`) and that held run's refusal (`refused`). */
-  runnable(revision: Revision, place: Place, options: { capped: boolean; carried?: readonly string[]; held?: boolean; noFolder?: boolean; agent?: string; pane?: AttachCli }): Promise<StartCheck | undefined>;
+  runnable(revision: Revision, place: Place, options: { capped: boolean; carried?: readonly string[]; held?: boolean; noFolder?: boolean; agent?: string; pane?: AttachCli; diskRegion?: string; namedDisk?: string }): Promise<StartCheck | undefined>;
   /** Why an agentic revision's run cannot start under `capUsd` (and its own model key's budget under `limits`, when it
    *  brings one) with `input`: its
    *  harness sends each request with room for an output its model budget cannot pay for once (cap-short.ts
@@ -1309,8 +1309,13 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     const details = { reason: MODEL_BUDGET_SHORT, model_budget_usd: short.modelUsd, least_usd: short.leastUsd };
     throw new ApiError("input_invalid", short.message, { fields: [{ field: body.limits === undefined ? "max_cost_usd" : "limits", reason: "invalid", message: short.message }], details });
   }
+  // The readiness check needs the same disk as the claim. Checking an explicit disk with Archil
+  // and binding it to this workspace still wait until the run has passed its other checks.
+  const named = isObject(body.archil_disk) && typeof body.archil_disk.disk_id === "string" ? body.archil_disk.disk_id : undefined;
+  const pinWorkspace = deps.archilPlacement && pane !== undefined && !agentless;
+  const workspaceDisk = pinWorkspace ? await deps.paneDiskOf?.(entry.agent.id) : undefined;
   // A computer held with no agent is checked as one that holds no run's folder (computer-held.ts NO_AGENT).
-  const checked = await deps.runnable(asRun(deps.pinFirst ? await deps.pinFirst(revision, entry.agent.id) : revision), place, { capped: cap !== undefined, carried, held: hold !== undefined, ...(agentless ? { noFolder: true } : {}), agent: entry.agent.id, ...(pane !== undefined ? { pane } : {}) });
+  const checked = await deps.runnable(asRun(deps.pinFirst ? await deps.pinFirst(revision, entry.agent.id) : revision), place, { capped: cap !== undefined, carried, held: hold !== undefined, ...(agentless ? { noFolder: true } : {}), agent: entry.agent.id, ...(pane !== undefined ? { pane } : {}), ...(workspaceDisk ? { diskRegion: workspaceDisk.region } : {}), ...(named !== undefined ? { namedDisk: named } : {}) });
   // The title shows on the run's page, the runs list and Mission Control: built from its input as shown, each held value
   // redacted before a long one is cut (a cut key could no longer be found). Read whole first (redactedOutputWhole): an input
   // a held value is split across two fields of is "[redacted]", so a workflow's title is made of none of it. Only that
@@ -1344,13 +1349,10 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   const model = modelRefused || agentless ? undefined : await deps.modelOf(entry, revision, pane);
   // The run's Archil disk, chosen now and kept in its launch (run-launch.ts archilDisk): the one the body names (a disk per
   // customer), else its agent's when it has one; with neither, its claim makes the agent's.
-  const named = isObject(body.archil_disk) && typeof body.archil_disk.disk_id === "string" ? body.archil_disk.disk_id : undefined;
   if (named !== undefined && !deps.launchDiskOf) throw invalid([{ field: "archil_disk", reason: "not_allowed", message: "This server keeps no run on an Archil disk." }]);
   // A computer held with no agent keeps no run's folder, so it is on no disk.
   // Pin a pane's workspace disk before placing any files. A disk named explicitly still goes
   // through the caller's scope and availability checks and must match the workspace's disk.
-  const pinWorkspace = deps.archilPlacement && pane !== undefined && !agentless;
-  const workspaceDisk = pinWorkspace ? await deps.paneDiskOf?.(entry.agent.id) : undefined;
   const chosen = !agentless && (named !== undefined || !workspaceDisk) ? await deps.launchDiskOf?.(entry.agent.id, named) : undefined;
   if (pane !== undefined && chosen?.kind === "launch") {
     // Without placement, only a named disk needs the workspace check. Keep the launch as named.

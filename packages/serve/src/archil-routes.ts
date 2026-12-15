@@ -81,6 +81,7 @@ export type ArchilTest = { ok: true; detail: string } | { ok: false; why: string
 /** An agent's disk as GET /v2/agents/{id}/archil answers it: the one agentrun made for it (diskNameOf:
  *  agentrun-<server id>-i-<agent id>), or none until its first run that uses it. */
 export type AgentArchilView = { on: boolean; archil_disk: { disk_id: string } | null };
+type LaunchDiskScope = { readonly owner?: string; readonly unseen?: boolean; readonly launch?: { readonly workspace: string | undefined } };
 /** A workspace's own disk as GET /v2/workspace/disk answers it: its id, whether Archil has yet to read it available, its
  *  root folders and the workspace's instructions file; null until POST /v2/workspace/disk makes it. */
 export type WorkspaceDiskView = { on: boolean; workspace_disk: { disk_id: string; pending: boolean; folders: readonly string[]; desk: string; agents: readonly { agent_id: string; folder: string; instructions: string }[] } | null };
@@ -274,6 +275,15 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
     return { ...(await agentView(agent.id)), removed: { disk_id: disk.diskId } };
   }
 
+  /** Resolve a managed id within the caller's scope, without contacting Archil or binding a
+   *  launch disk. Readiness and the later availability check must select the same account. */
+  async function launchDiskRegion(diskId: string, defaultRegion: string, { unseen, owner, launch }: LaunchDiskScope): Promise<string | undefined> {
+    if (unseen || !archilRegionsEnabled(env)) return undefined;
+    const managed = owner !== undefined ? await agentDiskOf(store, owner, defaultRegion, true)
+      : launch && await workspaceDiskOf(store, launch.workspace ?? null, defaultRegion, true);
+    return managed?.diskId === diskId ? managed.region : undefined;
+  }
+
   /** A launch's `archil_disk`, read once at Archil before the run is made (run-disk.ts launchDiskProblem): a disk that is
    *  not there, or not in the key's region, is 422 at `archil_disk.disk_id` in words naming the region; Mode 1, or no key,
    *  is 422 at `archil_disk`; Archil not reached (or refusing the key) is 503. The claim reads it again, for a disk
@@ -283,14 +293,11 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
    *  with no workspace binds none and names only one no workspace has; any other is unseen too. One runs of two
    *  workspaces used is 422 at `archil_disk.disk_id`, reason `disk_shared`, to every caller. This is before the run is
    *  made, so before any mount credential is minted on it. */
-  async function checkLaunchDisk(diskId: string, { signal, unseen = false, owner, launch }: { readonly owner?: string; readonly signal?: AbortSignal; readonly unseen?: boolean; readonly launch?: { readonly workspace: string | undefined } } = {}): Promise<string | undefined> {
+  async function checkLaunchDisk(diskId: string, scope: LaunchDiskScope & { readonly signal?: AbortSignal } = {}): Promise<string | undefined> {
+    const { signal, unseen = false, launch } = scope;
     const settings = await loadArchilSettings(store, env);
     if (settings === undefined) throw invalid([{ field: "archil_disk", reason: "not_allowed", message: "This server keeps run folders on its own disk (Mode 1): a run names an Archil disk only in Archil mode (PUT /v2/workspace/archil).", fix: "Remove archil_disk." }]);
-    // A caller supplies only an id. Resolve a managed disk within the caller's scope. An external
-    // disk or one hidden from this caller is checked in the default account as before.
-    const managed = unseen || !archilRegionsEnabled(env) ? undefined : owner !== undefined ? await agentDiskOf(store, owner, settings.region, true)
-      : launch && await workspaceDiskOf(store, launch.workspace ?? null, settings.region, true);
-    const region = managed?.diskId === diskId ? managed.region : undefined;
+    const region = await launchDiskRegion(diskId, settings.region, scope);
     let on: ArchilAccount["control"];
     try {
       on = (await archilAccount(region ?? settings.region, { defaults: settings, store, env, sealKey, control: options.control })).control;
@@ -446,7 +453,7 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
     return { ...(await workspaceDiskView(workspace, agents)), made: ensured.made, created: ensured.created };
   }
 
-  return { view, save, off, test, agentView, removeAgentDisk, checkLaunchDisk, removeRunFolder, workspaceDiskView, ensureWorkspaceDisk: ensureWorkspaceDiskNow, workspaceDiskFiles };
+  return { view, save, off, test, agentView, removeAgentDisk, launchDiskRegion, checkLaunchDisk, removeRunFolder, workspaceDiskView, ensureWorkspaceDisk: ensureWorkspaceDiskNow, workspaceDiskFiles };
 }
 
 export type ArchilRoutes = ReturnType<typeof createArchilRoutes>;

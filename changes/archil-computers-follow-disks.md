@@ -1,0 +1,8 @@
+---
+packages: @parcha/agentrun-serve
+kind: feature
+---
+Archil boxes, mounts, file access, serverless commands and pane repository mirrors use the disk's region.
+With an explicit workspace placement rule, a pane needs a ready workspace disk. Create it with
+`POST /v2/workspace/disk` before starting the pane. Cleanup uses the recorded region and retries when
+its key is unavailable.

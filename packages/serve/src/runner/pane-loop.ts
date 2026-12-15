@@ -34,15 +34,15 @@ import { checkRaise, planCapModel, runCap, type RunTools, TOOL_SESSION } from "@
 import { putAgentAttach } from "../agent-attach.js";
 import { warnNoUsage } from "../print.js";
 import { composePaneInstructions, generatedSections, LAYERS_LEAD } from "./pane-instructions.js";
-import { archilPlacementEnabled, archilProviderSettings, loadArchilSettings, noExecRegionOf } from "../archil-settings.js";
+import { archilPlacementEnabled, loadArchilSettings, noExecRegionOf, withArchilRegion } from "../archil-settings.js";
 import { paneMessageRefusal } from "../attach-clis.js";
 import { planBeforeRun, PLAN_PROVIDER } from "../chatgpt-plan.js";
 import { runRevision } from "../default-tools.js";
 import type { RunLaunch } from "../run-launch.js";
 import type { RunPatch } from "../store/store.js";
-import { archilWhereHeld, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
+import { archilWhereHeld, archilMount, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
 import { scratchFolder } from "../workspace/paths.js";
-import { instructionLayers, paneDiskOf, paneDiskRefusal, paneTakeOver } from "../workspace/pane-folder.js";
+import { instructionLayers, paneDiskOf, paneDiskRefusal, panePlacementRefusal, paneTakeOver } from "../workspace/pane-folder.js";
 import { deskWriter } from "../workspace/desk-write.js";
 import { openRunWorkspace } from "../workspace/run-workspace.js";
 import { archilWorkspace } from "../workspace/archil.js";
@@ -428,11 +428,12 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // The agent's disk: its Archil disk where the server keeps one (Mode 2), else this machine.
             const archilSettings = await loadArchilSettings(host.store, host.env);
             const mode: 1 | 2 = archilSettings === undefined ? 1 : 2;
-            const noExec = noExecRegionOf(archilSettings);
             // EXPERIMENTAL: the workspace's disk, where the run's workspace has one (pane-folder.ts): the agent's workspace
             // is there, with the whole disk read-only at /ws beside it, in place of the agent's own disk.
             const placement = archilPlacementEnabled(host.env);
             const paneDisk = archilSettings === undefined ? undefined : await paneDiskOf(host.store, claim.runId, run.agentId, archilSettings.region, placement);
+            const missing = panePlacementRefusal(paneDisk, host.env);
+            if (missing) throw new Error(missing);
             // A disk the launch names (kind launch) where the workspace keeps its panes on another: refused, never swapped
             // for the workspace's (the start refuses it too; this is for a workspace disk made after the start).
             if (paneDisk && launch.archilDisk && launch.archilDisk.kind !== "agent" && launch.archilDisk.diskId !== paneDisk.diskId) throw new Error(paneDiskRefusal(launch.archilDisk.diskId, paneDisk.diskId));
@@ -443,6 +444,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               ? undefined
               : await archilWhereHeld({ settings: archilSettings, keys: host.store.sealedKeys, sealKey: host.sealKey, signal: held.signal, env: host.env, mount: { runId: claim.runId, epoch: claim.epoch, ttlMs: MOUNT_TTL_MS }, ...(host.mountControl ? { control: host.mountControl } : {}), run: { agentId: run.agentId, ...diskOfRun, store: host.store }, ...(host.makeArchilDisk ? { makeDisk: host.makeArchilDisk } : {}) });
             holds.hold({ archil, keys: archil });
+            const noExec = noExecRegionOf(archil);
             // The workspace's and the agent's AGENTS.md on the workspace disk, read from here on, beside the pane's setup (its
             // first read on a cold disk takes seconds), and awaited where its instructions are put together.
             const layersRead = paneDisk !== undefined && archil !== undefined
@@ -467,7 +469,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               const computer = await host.computerForClaim(
                 { runId: claim.runId, epoch: claim.epoch, claim, agentId: run.agentId, revisionId: run.revisionId, ...(launch.toolSettings ? { toolSettings: launch.toolSettings } : {}), place: launch.place, ...(again ? { again } : {}), ...(deps.incarnation ? { holder: { runner: claim.runner, incarnation: deps.incarnation } } : {}) } as never,
                 host.store,
-                { ...host.computerDeps, mode, noExec, settings: { ...host.computerDeps?.settings, ...archilProviderSettings(archilSettings) }, workspace: ws.workspace, sealKey: host.sealKey, hadComputer: async () => false, startNow: true, signal: held.signal, compute: { ledger: boxPaid.ledger, env: host.env }, ...(archil ? { mountDisk: () => archil.disk.id } : {}), ...(archilTakeOver ? { archilTakeOver } : {}), ...(lost ? { onLost: lost } : {}) } as never,
+                { ...host.computerDeps, mode, noExec, settings: withArchilRegion(host.computerDeps?.settings, archil, host.env), workspace: ws.workspace, sealKey: host.sealKey, hadComputer: async () => false, startNow: true, signal: held.signal, compute: { ledger: boxPaid.ledger, env: host.env }, ...(archil ? archilMount(archil) : {}), ...(archilTakeOver ? { archilTakeOver } : {}), ...(lost ? { onLost: lost } : {}) } as never,
               );
               boxClaims.push(computer);
               const box = computer.computer;

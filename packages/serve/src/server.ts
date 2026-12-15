@@ -315,7 +315,10 @@ import { noAccount, openAccount } from "./email/account.js";
 import { emailRoute } from "./email/routes.js";
 import { calendarRoute } from "./calendar/routes.js";
 import { settingOptions } from "./computer-keys.js";
-import { agentDiskKey, agentDiskRow, agentsOnDisk, ARCHIL_DISK_ID, archilPlacementEnabled, archilProviderSettings, archilRegionsEnabled, archilSettingsFromEnv, forgetRunDisk, inArchilMode, loadArchilSettings, NO_SHELL_WORDS, noExecRegionOf, runDiskKept } from "./archil-settings.js";
+import { archilAccount, withArchilKey } from "./workspace/archil-key.js";
+import { panePlacementRefusal } from "./workspace/pane-folder.js";
+import { workspaceDiskOf } from "./workspace/workspace-disk.js";
+import { agentDiskKey, agentDiskRow, runDiskRegion, agentsOnDisk, ARCHIL_DISK_ID, archilPlacementEnabled, archilProviderSettings, archilRegionsEnabled, archilSettingsFromEnv, forgetRunDisk, inArchilMode, loadArchilSettings, NO_SHELL_WORDS, noExecRegionOf, runDiskKept } from "./archil-settings.js";
 import { forgetLearningWork } from "./learning-work.js";
 import { computerOfPlace, type ComputerKind, type ComputerSetting, type PlaceView, settingOfDefinition } from "./computer-setting.js";
 import { computerCapabilities, type ComputerRoutes, createComputerRoutes, folderModeOf, hostCommandRefusals } from "./computers.js";
@@ -2071,19 +2074,29 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // A paired computer is one more provider of the registry (workspace/attached-computers.ts), ready while its driver is
   // attached: to this process's hub, or relayed to the runner that holds a run of it. `noFolder`: a computer held with no
   // agent (POST /v2/computers/held), which holds no run's folder in either mode (resolve-computer.ts resolveComputer).
-  const computerReady = async (setting: { kind: string; provider?: string; image?: CallerImage; gpu?: { type: string; count: number } }, { noFolder = false }: { noFolder?: boolean } = {}) => {
+  const computerReady = async (setting: { kind: string; provider?: string; image?: CallerImage; gpu?: { type: string; count: number } }, { noFolder = false, disk }: { noFolder?: boolean; disk?: { region: string } } = {}) => {
     const paired = await store.pairedComputers.list();
     const row = paired.find((one) => one.id === setting.provider);
     const offline = row ? pairedRefusal(row, { online: (id) => attachHub.online(id) || attach.relayedTo(id) !== undefined }) : undefined;
     if (offline) return { refused: offline };
-    return computerReadiness(setting, await modeNow(), withPaired(claimRegistry(), paired), runnerKeys(), dockerAnswers, boxAllow, (provider) => (Object.hasOwn(hostWhy, provider) ? hostWhy[provider] : undefined), archilProviderSettings(await loadArchilSettings(store, process.env)), { noFolder });
+    const defaults = await loadArchilSettings(store, process.env);
+    let keys = runnerKeys();
+    if (setting.provider === "archil" && defaults && disk && disk.region !== defaults.region) {
+      try {
+        const account = await archilAccount(disk.region, { defaults, store, sealKey, env: withSecrets(process.env, "own") });
+        keys = withArchilKey(keys, account.control.key);
+      } catch (error) {
+        return { refused: (error as Error).message };
+      }
+    }
+    return computerReadiness(setting, await modeNow(), withPaired(claimRegistry(), paired), keys, dockerAnswers, boxAllow, (provider) => (Object.hasOwn(hostWhy, provider) ? hostWhy[provider] : undefined), archilProviderSettings(disk ?? defaults), { noFolder });
   };
   /** Where a run of an agent with computer `setting` has its shell here now (resolve-computer.ts runShellOf, in the
    *  folder mode of now, over the registry the claim reads): what runnable.ts lets a sandbox-only tool on the runner by,
    *  and capabilities show bash by. In Mode 2 a run with no computer has bash on Archil's serverless exec, where the
    *  server's Archil region has it (noExecNow). */
-  const shellOf = async (setting: { kind: string; provider?: string; image?: CallerImage }) =>
-    runShellOf(setting, await modeNow(), await registryHere(setting.provider === undefined ? claimRegistry() : withPaired(claimRegistry(), await store.pairedComputers.list()), runnerKeys()), await noExecNow());
+  const shellOf = async (setting: { kind: string; provider?: string; image?: CallerImage }, disk?: { region: string }) =>
+    runShellOf(setting, await modeNow(), await registryHere(setting.provider === undefined ? claimRegistry() : withPaired(claimRegistry(), await store.pairedComputers.list()), runnerKeys()), disk ? noExecRegionOf(disk) : await noExecNow());
   /** Where a revision that names no place has a shell now, besides a box (place.ts RunnerShell): on the runner where a
    *  run with no computer has one here (shellOf); else, in Mode 2 on a region with no exec, nowhere (Docker's box can't
    *  mount Archil), naming the region; else (Mode 1) in Docker's box. */
@@ -2159,6 +2172,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   /** Whether the agent or run `id` is in another workspace than the scoped request's, or in none: read as missing. */
   const agentOutOfScope = async (id: string) => workspaceNow() !== undefined && outOfScope(await store.agents.workspace(id));
   const runOutOfScope = async (id: string) => workspaceNow() !== undefined && outOfScope(await store.runs.workspace(id));
+  const launchDiskScope = async (diskId: string) => {
+    const owners = await agentsOnDisk(store, diskId);
+    if (owners.length === 0) return { launch: { workspace: workspaceNow() } };
+    const unseen = (await Promise.all(owners.map(agentOutOfScope))).some(Boolean);
+    return { unseen, owner: owners[0]! };
+  };
   // A trigger is its agent's: it is in a workspace when its agent is (an unknown one goes on to its own 404).
   const triggerOutOfScope = async (id: string) => {
     if (workspaceNow() === undefined) return false;
@@ -2458,17 +2477,14 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     archilPlacement: archilPlacementEnabled(process.env),
     paneDiskOf: async (agentId) => {
       const settings = await loadArchilSettings(store, process.env);
-      if (!settings) return undefined;
-      const { workspaceDiskOf } = await import("./workspace/workspace-disk.js");
-      const disk = await workspaceDiskOf(store, workspaceNow() ?? (await store.agents.workspace(agentId)) ?? null, settings.region, archilPlacementEnabled(process.env));
+      const disk = settings && await workspaceDiskOf(store, workspaceNow() ?? (await store.agents.workspace(agentId)) ?? null, settings.region, archilPlacementEnabled(process.env));
+      const missing = panePlacementRefusal(disk, process.env);
+      if (missing) throw new ApiError("agent_not_runnable", missing);
       return disk?.pending ? undefined : disk;
     },
     launchDiskOf: async (agentId, named) => {
       if (named !== undefined) {
-        const workspace = workspaceNow();
-        const owners = await agentsOnDisk(store, named);
-        const unseen = (await Promise.all(owners.map((owner) => agentOutOfScope(owner)))).some(Boolean);
-        const region = await archil.checkLaunchDisk(named, { unseen, ...(owners.length === 0 ? { launch: { workspace } } : { owner: owners[0] }) });
+        const region = await archil.checkLaunchDisk(named, await launchDiskScope(named));
         return { diskId: named, kind: "launch", ...(region ? { region } : {}) };
       }
       const settings = await loadArchilSettings(store, process.env);
@@ -3318,7 +3334,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  /v2/computers/held), its computer checked as one that holds no run's folder (computerReady). Answers the tools the
    *  revision names that its run starts without (`leftOut`, runnable.ts Blocker.leftOut: never a refusal), checked in the
    *  env of every other check here, and a held run's refusal (`refused`). */
-  async function runnable(revision: Revision, place: Place, { capped = false, price = decisionPrice, carried = [], held = false, noFolder = false, agent, pane }: { capped?: boolean; price?: (model: string) => Promise<unknown>; carried?: readonly string[]; held?: boolean; noFolder?: boolean; agent?: string; pane?: AttachCli } = {}): Promise<StartCheck | undefined> {
+  async function runnable(revision: Revision, place: Place, { capped = false, price = decisionPrice, carried = [], held = false, noFolder = false, agent, pane, diskRegion, namedDisk }: { capped?: boolean; price?: (model: string) => Promise<unknown>; carried?: readonly string[]; held?: boolean; noFolder?: boolean; agent?: string; pane?: AttachCli; diskRegion?: string; namedDisk?: string } = {}): Promise<StartCheck | undefined> {
     if (cliLearningOf(revision.body)) throw new ApiError("agent_not_runnable", "Continue in the original CLI session; this connection records learning without launching its tools.");
     if (sdkOf(revision.body)) throw new ApiError("agent_not_runnable", "This agent runs in its backend SDK. Call its SDK wrapper to start a task; AgentRun does not launch its tools or credentials.");
     const native = nativeOf(revision.body);
@@ -3392,7 +3408,16 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // paneModelRevision): its model is checked, and priced under a cap, as the one its launch pins.
     const paneRevision = pane === undefined ? revision : paneModelRevision(revision, pane);
     const modelHarness = paneRevision !== revision && paneRevision.kind === "agentic" ? paneRevision.body.harness : undefined;
-    const found = await blockersOf(withCarried(envAtPlace(env, shape.place), carried), shape, settings.get(), { capped, boxes: boxOffers, computerReady: (setting) => computerReady(setting, { noFolder }), shellOf, noExec: await noExecNow(), offers, mcp: revision.kind === "agentic" ? pinnedTools : mcpTools, ...(revision.kind === "agentic" ? { mcpUrl: (server: string) => (Object.hasOwn(pin, server) ? pin[server]!.url : undefined), mcpPinned: true } : {}), monid, decisionPrice: price, ...(modelHarness ? { modelHarness } : {}) });
+    const defaults = await loadArchilSettings(store, process.env);
+    if (defaults && agent && !noFolder && !diskRegion) {
+      if (namedDisk) {
+        diskRegion = await archil.launchDiskRegion(namedDisk, defaults.region, await launchDiskScope(namedDisk));
+      } else {
+        diskRegion = await runDiskRegion(store, agent, undefined, defaults, process.env);
+      }
+    }
+    const disk = diskRegion ? { region: diskRegion } : defaults;
+    const found = await blockersOf(withCarried(envAtPlace(env, shape.place), carried), shape, settings.get(), { capped, boxes: boxOffers, computerReady: (setting) => computerReady(setting, { noFolder, disk }), shellOf: (setting) => shellOf(setting, disk), noExec: noExecRegionOf(disk), offers, mcp: revision.kind === "agentic" ? pinnedTools : mcpTools, ...(revision.kind === "agentic" ? { mcpUrl: (server: string) => (Object.hasOwn(pin, server) ? pin[server]!.url : undefined), mcpPinned: true } : {}), monid, decisionPrice: price, ...(modelHarness ? { modelHarness } : {}) });
     // A tool the run starts without is no refusal: its launch says why (tools_left_out), each tool once.
     const leftOut = found.flatMap((b) => (b.leftOut ? [b.leftOut] : [])).filter((one, index, all) => all.findIndex((other) => other.tool === one.tool) === index);
     const kept = leftOut.length ? { leftOut } : undefined;

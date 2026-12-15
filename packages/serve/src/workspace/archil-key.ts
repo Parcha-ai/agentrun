@@ -9,6 +9,12 @@ import { type ArchilControlOptions, archilHasExec } from "./archil-mount-credent
 
 export { ARCHIL_API_KEY_ENV, archilKeyEnv };
 
+/** Only a provider asking for the Archil account key gets the disk account. All other
+ *  provider keys continue through their own reader. */
+export function withArchilKey(read: (name: string) => Promise<string | undefined>, key: (() => string) | undefined) {
+  return key === undefined ? read : async (name: string) => name === ARCHIL_API_KEY_ENV ? key() : read(name);
+}
+
 export interface ArchilKeyOptions {
   /** The server's environment. */
   readonly env?: KeyEnv;

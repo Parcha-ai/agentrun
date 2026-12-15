@@ -91,6 +91,8 @@ export interface ArchilClaim {
   readonly diskKind: RunDisk["kind"];
   /** The disk's region (a computer's mount names it). */
   readonly region: string;
+  /** Only the runner's claim holds the provider key. The channel to a run carries the region alone. */
+  readonly providerKey?: () => string;
   /** The exec image, pinned by digest: the saved one, else DEFAULT_ARCHIL_EXEC_IMAGE. */
   readonly image: ArchilImage;
   /** The run's mount credential's token, minted the first time a mount asks (once per claim), held in memory only. */
@@ -120,6 +122,12 @@ export interface ArchilClaim {
   release(): void;
 }
 
+/** What the computer composer needs for an Archil mount. The account key stays in the runner,
+ *  behind the claim's lifetime check. Only the separately minted mount tokens reach a computer. */
+export function archilMount(claim: ArchilClaim) {
+  return { mountDisk: () => claim.disk.id, mountRegion: claim.region, ...(claim.providerKey ? { archilKey: claim.providerKey } : {}) };
+}
+
 const RELEASED = "the run's Archil keys were released (its loop ended or its claim was lost)";
 /** How long a revoke waits to read the users list again for a mint it never heard of: past Archil's list lag (mint-4). */
 const LOST_MINT_REREAD_MS = 2_000;
@@ -141,7 +149,7 @@ export async function archilWhereHeld(options: ArchilClaimOptions): Promise<Arch
   const claim = {
     get disk(): never { return none("disk"); },
     get diskKind(): never { return none("disk"); },
-    get region(): never { return none("region"); },
+    region: given.region,
     get image(): never { return none("image"); },
     token: async (): Promise<never> => none("mount credential"),
     revoke: () => given.revoke(),
@@ -222,7 +230,7 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
   const leave = (): Promise<void> => {
     const mount = options.mount;
     if (!owed || mount === undefined) return Promise.resolve();
-    const writing = (left ??= options.keys.clock().then((until) => leaveMountRevoke(options.run.store.settings, mount.runId, { epoch: mount.epoch, disk: chosen.diskId, until })));
+    const writing = (left ??= options.keys.clock().then((until) => leaveMountRevoke(options.run.store.settings, mount.runId, { epoch: mount.epoch, disk: chosen.diskId, region: chosen.region, until })));
     void writing.catch(() => {
       if (left === writing) left = undefined;
     });
@@ -313,6 +321,7 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
     disk,
     diskKind: chosen.kind,
     region: settings.region,
+    providerKey: takeOverControl.key,
     image,
     secrets: held,
     token: async () => {
