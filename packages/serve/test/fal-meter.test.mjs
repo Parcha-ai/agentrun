@@ -5,8 +5,12 @@
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { gzipSync } from "node:zlib";
 import { test } from "node:test";
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
 import { mcpGateway, mcpPinOf } from "../dist/mcp-gateway.js";
@@ -695,6 +699,32 @@ test("a talking head whose voice can't be read, or whose rate get_pricing doesn'
   await open.call("run_model", head(FABRIC));
   assert.equal(open.received("run_model"), 1, "with no cap it runs");
   assert.deepEqual(await open.turns(), [null], "an unknown charge");
+});
+
+test("a talking head whose voice comes cut, gzip with no content-length, is sent unpriced through the real media read, never priced at the part that came", async (t) => {
+  // The voice's host sends it gzip-encoded and delimited by its connection's close, then closes the connection halfway
+  // through: the read is a read to make again, so the voice is unread and the job goes on as one whose voice can't be read.
+  const { publicMedia } = await import("../dist/fal-price.js");
+  const { fetch: undiciFetch } = createRequire(fileURLToPath(import.meta.resolve("@parcha/pi-browser")))("undici");
+  const gz = gzipSync(SAMPLES.mp3Info.bytes);
+  const voiceFrom = async (body) => {
+    const server = net.createServer((socket) => {
+      socket.on("error", () => undefined);
+      socket.once("data", () => socket.end(Buffer.concat([Buffer.from("HTTP/1.1 200 OK\r\ncontent-type: audio/mpeg\r\ncontent-encoding: gzip\r\nconnection: close\r\n\r\n"), body])));
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    t.after(() => server.close());
+    const read = publicMedia(async () => ({ lookup: async () => ["93.184.216.34"], fetchImpl: (url, init) => undiciFetch(`http://127.0.0.1:${server.address().port}${new URL(url).pathname}`, init) }));
+    const box = {};
+    box.run = await setup(t, { capUsd: 50, media: { ...TALKING_MEDIA, "https://v3.fal.media/files/voice.mp3": () => read("https://v3.fal.media/files/voice.mp3", new AbortController().signal, box.run.asked.reads.at(-1)) } });
+    return box.run;
+  };
+  // Whole: held at its 3.096 s, to the next whole second past it.
+  const whole = await voiceFrom(gz);
+  await whole.call("run_model", head(FABRIC, { resolution: "480p" }));
+  near(whole.admits[0].holdUsd, 4 * 0.08, "the whole voice, read through the real media read");
+  // Cut halfway: unread, sent unpriced; never held at the part of the voice that came.
+  await sentUnpriced(await voiceFrom(gz.subarray(0, gz.length >> 1)), "run_model", head(FABRIC, { resolution: "480p" }), "a cut voice");
 });
 
 test("submit_jobs is held at the sum of its jobs; a mixed batch holds the priced jobs under a cap", async (t) => {
