@@ -57,7 +57,7 @@ export function finalSyncRelease(final: FinalSync, told: Told): ReleaseHook {
 }
 
 /** A claim's computer's part of the run's release: its synced folder's final sync on the spec's beforeRelease, and its
- *  time booked up to now on its settle (`settle`, compute-cost.ts), which the loop runs after every beforeRelease hook,
+ *  time booked up to now on its settle (`settle`, compute-cost.ts), registered after the final sync and run after it,
  *  so the booking holds the sync's time. At the run's end the settle comes after the project capture, still before the
  *  end's cost is read, so the capture's time is the run's too; the meter's stretches stop when the end begins
  *  (`ending`), so a refused stretch never pauses a run that is ending (adapter-loop.ts HostLifecycle.settle). */

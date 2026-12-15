@@ -7,14 +7,14 @@ import type { Gate } from "../loop.js";
 
 type PassRelease = (how: { readonly parked?: ParkCause }) => Promise<void>;
 type ReleaseHook = (harness: Harness) => void | Promise<void>;
-/** A computer's settle (runner/final-sync.ts registerComputerRelease): its time booked up to now, run after every
- *  beforeRelease hook; at the run's end after its project capture, still before its cost is read. `ending`, when the run's
- *  end begins: the meter's stretches stop then, so none is held again and a refused one never pauses a run that is
- *  ending. */
+/** A computer's settle (runner/final-sync.ts registerComputerRelease): its time booked up to now. At a park, a shutdown
+ *  or a lost claim it runs among the beforeRelease hooks, where it was registered (hostLifecycle); at the run's end it is
+ *  skipped there and runs after the project capture, still before the cost is read. `ending`, when the run's end begins:
+ *  the meter's stretches stop then, so none is held again and a refused one never pauses a run that is ending. */
 export type SettleHook = { ending(): void; settle(): Promise<void> };
-/** Which of a claim's release hooks run: `release`, the tool hosts' beforeRelease then each computer's settle (a park, a
- *  shutdown, a lost claim); `end`, the run's end: each meter's `ending`, then the beforeRelease hooks, the settle left for
- *  after the project capture; `settle`, that settle. */
+/** Which of a claim's release hooks run: `release`, the beforeRelease hooks, each computer's settle among them (a park,
+ *  a shutdown, a lost claim); `end`, the run's end: each settle's `ending`, then the beforeRelease hooks, whose settles
+ *  skip, left for after the project capture; `settle`, those settles. */
 export type ReleasePhase = "release" | "end" | "settle";
 
 /** An end, a host hook and a shutdown hold share a default bound. Each
@@ -111,7 +111,6 @@ export function createReleaseWindow(deps: Pick<LoopDeps, "releaseBy" | "releaseB
 
     return async function release(): Promise<void> {
       const lifecycle = live.specNow?.lifecycle;
-      const settles = (lifecycle?.settle ?? []).map((one): ReleaseHook => () => one.settle());
       if (phase === "end") {
         for (const one of lifecycle?.settle ?? []) {
           try {
@@ -121,7 +120,7 @@ export function createReleaseWindow(deps: Pick<LoopDeps, "releaseBy" | "releaseB
           }
         }
       }
-      const hooks = phase === "settle" ? settles : phase === "end" ? lifecycle?.beforeRelease ?? [] : [...(lifecycle?.beforeRelease ?? []), ...settles];
+      const hooks: readonly ReleaseHook[] = phase === "settle" ? (lifecycle?.settle ?? []).map((one): ReleaseHook => () => one.settle()) : lifecycle?.beforeRelease ?? [];
       if (hooks.length === 0) return;
       const began = Date.now();
       let finished = 0;
@@ -143,7 +142,7 @@ export function createReleaseWindow(deps: Pick<LoopDeps, "releaseBy" | "releaseB
       console.warn(`[runner] the run's tool hosts did not let it go within ${bound} ms (${finished} of ${hooks.length} finished): the loop goes on without them`);
       // A settle cut at its bound books nothing more here: the tool hosts let go already, and each computer's time is
       // booked by the claim's release (its meter's stop) when it goes.
-      const books = phase === "settle" ? [] : lifecycle?.releaseCut ?? [];
+      const books = phase === "settle" ? [] : live.specNow?.lifecycle?.releaseCut ?? [];
       if (books.length > 0) {
         let bookTimer: NodeJS.Timeout | undefined;
         const booking = Promise.all(books.map((book) => invoke(book, "releaseCut")));

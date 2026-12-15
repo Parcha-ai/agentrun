@@ -8,7 +8,7 @@ import { closeOpenSessions, piAdapterSpec } from "./conformance-pi-adapter.mjs";
 import { queue, stores, until } from "./runner-support.mjs";
 
 const { startRunner } = await import("../dist/runner/runner.js");
-const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
+const { createAdapterLoop, hostLifecycle } = await import("../dist/runner/adapter-loop.js");
 const { suiteTools, MAX_RESTARTS } = await import("../dist/runner/conformance/harness.js");
 const { journalRecords } = await import("../dist/runner/journal-reader.js");
 const { registerComputerRelease } = await import("../dist/runner/final-sync.js");
@@ -27,14 +27,13 @@ async function ended(t, sync, deadlineMs) {
   const order = [];
   let syncAt;
   const loop = createAdapterLoop(async (claim, run) => {
-    const beforeRelease = [];
-    const settle = [];
+    const life = hostLifecycle();
     const computer = {
       finalSync: { provider: "daytona", sync: async () => { syncAt = Date.now(); order.push(["sync", (await opened.server.runs.get("run-1")).state]); return sync(); } },
       settle: async () => void order.push(["settle"]),
     };
-    registerComputerRelease({ beforeRelease: (hook) => void beforeRelease.push(hook), settle: (hook) => void settle.push(hook) }, computer, { runId: claim.runId, log: () => {}, ...(deadlineMs ? { deadlineMs } : {}) });
-    return { ...(await spec(claim, run)), lifecycle: { onConversation: [], beforeResume: [], beforeRelease, settle } };
+    registerComputerRelease(life.register, computer, { runId: claim.runId, log: () => {}, ...(deadlineMs ? { deadlineMs } : {}) });
+    return { ...(await spec(claim, run)), lifecycle: life };
   }, { restartLimit: MAX_RESTARTS });
   const runner = startRunner({ store: opened.runners[0], createLoop: loop, name: "runner-a", ...TIMING });
   t.after(() => runner.close());
@@ -85,14 +84,13 @@ async function capturedEnd(t, final) {
   const states = [];
   const project = { version: 1, sourceId: "src-1", runId: "run-1", epoch: 1 };
   const loop = createAdapterLoop(async (claim, run) => {
-    const beforeRelease = [];
-    const settle = [];
+    const life = hostLifecycle();
     const computer = {
       finalSync: { provider: "daytona", sync: () => (asked.push("final"), guarded.final()) },
       settle: async () => void asked.push("settle"),
     };
     // As every run registers it now, a run that captures a moved project too.
-    registerComputerRelease({ beforeRelease: (hook) => void beforeRelease.push(hook), settle: (hook) => void settle.push(hook) }, computer, { runId: claim.runId, log: () => {}, deadlineMs: 100 });
+    registerComputerRelease(life.register, computer, { runId: claim.runId, log: () => {}, deadlineMs: 100 });
     const projectCheckpoint = {
       capture: async () => {
         asked.push("capture");
@@ -103,7 +101,7 @@ async function capturedEnd(t, final) {
       uncertain: () => ({ ...project, status: "uncertain", reason: "project_not_settled" }),
       timeoutMs: 5_000,
     };
-    return { ...(await spec(claim, run)), projectCheckpoint, lifecycle: { onConversation: [], beforeResume: [], beforeRelease, settle } };
+    return { ...(await spec(claim, run)), projectCheckpoint, lifecycle: life };
   }, { restartLimit: MAX_RESTARTS });
   const runner = startRunner({ store: opened.runners[0], createLoop: loop, name: "runner-a", ...TIMING });
   t.after(() => runner.close());

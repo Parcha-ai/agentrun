@@ -348,6 +348,11 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
     await last?.drop();
     if (endingNow) return;
     const next = await holdOf(one.provider, stretchUsd(one.priced), basisOf(one.provider, one.priced));
+    // The end began while the ledger answered: a hold given then is let go, and a refusal pauses nothing.
+    if (endingNow) {
+      if ("hold" in next) await next.hold.drop();
+      return;
+    }
     if ("hold" in next) {
       if (one.stopped) await next.hold.drop();
       else one.hold = next.hold;

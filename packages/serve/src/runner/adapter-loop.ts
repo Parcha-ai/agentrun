@@ -384,9 +384,10 @@ export interface HostLifecycle {
   /** Run when the claim stops waiting on its beforeRelease (the release's bound passed), with the Harness still open and
    *  their writes still taken: what a host books of the time it knows so far, for what it could not let go. */
   readonly releaseCut?: readonly ((harness: Harness) => void | Promise<void>)[];
-  /** Each computer's time booked up to now (runner/final-sync.ts registerComputerRelease): after every beforeRelease hook
-   *  at a park, a shutdown or a lost claim; at the run's end after its project capture, still before its cost is read, so
-   *  the capture's time is in the run's cost. Its `ending` runs when the end begins (loop/release.ts SettleHook). */
+  /** Each computer's time booked up to now (runner/final-sync.ts registerComputerRelease): among the beforeRelease hooks
+   *  at a park, a shutdown or a lost claim (register.settle places it there too); at the run's end after its project
+   *  capture, still before its cost is read, so the capture's time is in the run's cost. Its `ending` runs when the end
+   *  begins (loop/release.ts SettleHook). */
   readonly settle?: readonly SettleHook[];
   /** Asked when the run's turn ends on its question to the person (ask_person), before it parks: a tool host holding
    *  something the person may still use while they answer (the browser's open session, its live view, its page) holds the
@@ -427,7 +428,14 @@ export function hostLifecycle(): HostLifecycle & {
       beforeRelease: (stop) => void beforeRelease.push(stop),
       releaseCut: (book) => void releaseCut.push(book),
       personWait: (hold) => void personWait.push(hold),
-      settle: (hook) => void settle.push(hook),
+      // A computer's settle runs among the beforeRelease hooks, where it was registered (after its final sync, before
+      // the tool hosts registered later), at a park, a shutdown or a lost claim; once the run's end began (its `ending`),
+      // it is skipped there and runs after the project capture (loop/release.ts hooksFor "settle").
+      settle: (hook) => {
+        let ending = false;
+        settle.push({ ending: () => ((ending = true), hook.ending()), settle: () => hook.settle() });
+        beforeRelease.push(() => (ending ? undefined : hook.settle()));
+      },
     },
   };
 }
