@@ -1046,15 +1046,18 @@ const { archilWhereHeld } = await import("../dist/workspace/archil-claim.js");
 const { openRunWorkspace } = await import("../dist/workspace/run-workspace.js");
 const bigWrites = await import("../dist/runner/big-writes.js").catch(() => ({}));
 
-test("a Mode 2 run's process writes a file bigger than its channel's frame through its held Workspace: its runner pulls the pieces and writes it once, byte for byte", async (t) => {
+for (const regional of [false, true]) test(`a Mode 2 run's process writes a file bigger than its channel's frame through its held Workspace: its runner pulls the pieces and writes it once, byte for byte (${regional ? "regional" : "single account"})`, async (t) => {
   const { store } = await storeOn(t);
   const DISK = { diskId: "dsk-0000000000000001", region: "aws-us-east-1", s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" };
-  await saveArchilSettings(store, { region: "gcp-us-central1", s3Url: "https://s3.default.example" });
-  await storeAgentDisk(store, "agent-own", { diskId: DISK.diskId, region: DISK.region });
+  const settings = regional ? { region: "gcp-us-central1", s3Url: "https://s3.default.example" } : DISK;
+  await saveArchilSettings(store, settings);
+  await storeAgentDisk(store, "agent-own", { diskId: DISK.diskId, region: DISK.region }, regional);
   await store.sealedKeys.put(ARCHIL_API_KEY_ROW, sealColumn(KEY, sealedAt.sealedKey(ARCHIL_API_KEY_ROW), "fake-test-key-api-0001"));
   const disk = new FakeArchilDisk();
   const control = archilControlFetch();
-  const deps = { store, sealKey: KEY, env: { ARCHIL_API_KEY_AWS_US_EAST_1: "fake-held-key" }, data: "/nonexistent-data", makeArchilDisk: () => disk, mountControl: { baseUrl: control.baseUrl, fetch: control.fetch } };
+  const eastKey = "fake-held-key";
+  const env = regional ? { ARCHIL_API_KEY_AWS_US_EAST_1: eastKey } : {};
+  const deps = { store, sealKey: KEY, env, data: "/nonexistent-data", makeArchilDisk: () => disk, mountControl: { baseUrl: control.baseUrl, fetch: control.fetch } };
   const reads = { claim: { runId: "run-own", epoch: 1 }, run: { agentId: "agent-own", revisionId: "rev-own", signInHanded: null }, launch: { input: { content: "Hello." } }, revision: { kind: "agentic", body: {} }, claimed: {} };
   // A channel of 1 MiB frames, its runner's side as the runner wires it (runChannel, heldFor's answers as "held"), the
   // pieces a quarter of a frame.
@@ -1068,10 +1071,16 @@ test("a Mode 2 run's process writes a file bigger than its channel's frame throu
   t.after(async () => { setHeld(undefined); child.close(); runner.close(); await side.release(); });
   // The run's process opens its folder as a Mode 2 claim's does: the Workspace its runner opened on the disk.
   setHeld(child.remote("held"));
-  const claim = await archilWhereHeld({ signal: new AbortController().signal });
+  const claim = await archilWhereHeld({ settings, signal: new AbortController().signal });
+  const held = await side.held.archil();
+  assert.deepEqual(Object.keys(held), [...(regional ? ["region"] : []), "workspace", "pieces", "revoke", "inherit", "release"]);
   assert.equal(claim.region, DISK.region, "the child can decide whether the claimed disk has exec");
+  if (!regional) {
+    const bare = await archilWhereHeld({ signal: new AbortController().signal });
+    assert.throws(() => bare.region, /region is its runner/);
+  }
   assert.equal(claim.providerKey, undefined);
-  assert.equal((await side.held.archil()).providerKey, undefined, "the runner keeps the account key");
+  assert.equal(held.providerKey, undefined, "the runner keeps the account key");
   const ws = (await openRunWorkspace({ mode: 2, redact: KEEP_FILES, agentId: "agent-own", runId: "run-own", archil: claim, log: () => {} })).workspace;
   const bytes = randomBytes(3 * FRAME + 123);
   await ws.write("media/big.bin", bytes);

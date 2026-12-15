@@ -205,8 +205,9 @@ export interface Held {
   /** The bound writer for this browser binding's ended waits. */
   browserWait(): Promise<BrowserWaitWriter>;
   /** A Mode 2 claim: the run's folder on its Archil disk, as the runner opens it; its mount credential's revoke. `pieces`:
-   *  the runner's pieced write on that Workspace (big-writes.ts), what a write bigger than a piece goes through. */
-  archil(): Promise<{ readonly region: string; readonly workspace: Workspace; readonly pieces?: Pieces; revoke(): Promise<void>; inherit(): Promise<void>; release(): Promise<void> } | undefined>;
+   *  the runner's pieced write on that Workspace (big-writes.ts), what a write bigger than a piece goes through.
+   *  Only a runner with regional accounts supplies the disk's region. */
+  archil(): Promise<{ readonly region?: string; readonly workspace: Workspace; readonly pieces?: Pieces; revoke(): Promise<void>; inherit(): Promise<void>; release(): Promise<void> } | undefined>;
   /** The claim's end-of-run step (learning-end.ts learningEndOfRun), run by the runner over its own reads of the claim:
    *  what the run's learning must never keep is every secret the runner holds, which no run's process is given. Its
    *  turns are asked through `input.ask`, the run's own session; `input.keptOf` is read once, for the round the runner

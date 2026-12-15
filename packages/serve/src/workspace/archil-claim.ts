@@ -149,7 +149,9 @@ export async function archilWhereHeld(options: ArchilClaimOptions): Promise<Arch
   const claim = {
     get disk(): never { return none("disk"); },
     get diskKind(): never { return none("disk"); },
-    region: given.region,
+    // A single-account runner sends the original handle. The run already has the server's
+    // settings for deciding whether its disk has exec.
+    get region(): string { return given.region ?? options.settings?.region ?? none("region"); },
     get image(): never { return none("image"); },
     token: async (): Promise<never> => none("mount credential"),
     revoke: () => given.revoke(),
