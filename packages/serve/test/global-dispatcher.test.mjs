@@ -71,7 +71,7 @@ console.log(JSON.stringify({ kind: installed.constructor.name, ours: installed i
 	}
 	assert.deepEqual(kinds, {
 		"no proxy": { kind: "Agent", ours: true, legacyOurs: true },
-		"a proxy": { kind: "EnvHttpProxyAgent", ours: true, legacyOurs: true },
+		"a proxy": { kind: "NodeEnvProxyAgent", ours: true, legacyOurs: true },
 		"every host direct": { kind: "Agent", ours: true, legacyOurs: true },
 	});
 });
@@ -160,9 +160,129 @@ console.log(JSON.stringify({ kind: installed.constructor.name, ours: installed i
 		}
 		assert.deepEqual(routes.ours, routes.node, name);
 	}
-	const proxied = { kind: "EnvHttpProxyAgent", ours: true };
+	const proxied = { kind: "NodeEnvProxyAgent", ours: true };
 	const direct = { kind: "Agent", ours: true };
 	assert.deepEqual(kinds, { "HTTP_PROXY": proxied, "https_proxy, no_proxy": proxied, "both, NO_PROXY": proxied, "every host direct": proxied, "switch in NODE_OPTIONS": proxied, "switch quoted in NODE_OPTIONS": proxied, "switch off": direct, "switch not 1": direct });
+});
+
+/** A proxy on loopback that logs each request it is sent (a CONNECT's target, or a request's method and URL) and refuses it. */
+async function loggingProxy(t) {
+	const seen = [];
+	const proxy = createHttpServer((req, res) => {
+		seen.push(`${req.method} ${req.url}`);
+		res.writeHead(502).end();
+	});
+	proxy.on("connect", (req, socket) => {
+		seen.push(`CONNECT ${req.url}`);
+		socket.end("HTTP/1.1 502 Bad Gateway\r\n\r\n");
+	});
+	await new Promise((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+	t.after(() => {
+		proxy.closeAllConnections();
+		return new Promise((resolve) => proxy.close(resolve));
+	});
+	return { seen, url: `http://127.0.0.1:${proxy.address().port}` };
+}
+
+// no_proxy forms this package's undici reads otherwise than Node's does: a "*." wildcard (Node: the apex too), a "*" in a
+// list (Node: no host), a trailing dot, a bare IPv6 address, "*" with a port; and forms both read alike.
+const NO_PROXY_FORMS = ["*.a.test", "*.A.TEST", ".a.test", "a.test", "a.test.", "c.test,*", "c.test *", "::1", "*:80", "a.test:443"];
+const NO_PROXY_TARGETS = ["http://a.test/", "https://a.test/", "http://sub.a.test/", "https://sub.a.test/", "http://a.test./", "http://c.test/", "https://other.test/", "http://[::1]:9/"];
+
+test("no_proxy reads as Node reads it, in the server's process and in a run's: every form, apex, subdomain, port, IPv6 and trailing dot", async (t) => {
+	const { seen, url } = await loggingProxy(t);
+	const calls = `
+for (const target of ${JSON.stringify(NO_PROXY_TARGETS)}) await fetch(target, { signal: AbortSignal.timeout(5000) }).catch(() => undefined);
+console.log("done");
+`;
+	const differ = [];
+	for (const noProxy of NO_PROXY_FORMS) {
+		const env = { HTTP_PROXY: url, HTTPS_PROXY: url, NO_PROXY: noProxy };
+		const installs = {
+			// The server's process: Node's install as the server made it (no_proxy's entries, then this machine's loopback),
+			// against the server's own. A "*" entry sends every host direct before either installs a proxy, so that row is a
+			// run's alone.
+			...(noProxy.split(",").map((entry) => entry.trim()).includes("*")
+				? {}
+				: { server: { node: [env, `(await import("node:http")).setGlobalProxyFromEnv(${JSON.stringify({ ...env, NO_PROXY: `${noProxy},localhost,127.0.0.1,::1,[::1]` })});`], ours: [env, `(await import(${JSON.stringify(INSTALL)})).installEnvProxy();`] } }),
+			// A run's process: Node's env proxy switch on, Node's own install against the run's.
+			run: { node: [{ ...env, NODE_USE_ENV_PROXY: "1" }, ""], ours: [{ ...env, NODE_USE_ENV_PROXY: "1" }, `await import(${JSON.stringify(RUN_INSTALL)});`] },
+		};
+		for (const [mode, sides] of Object.entries(installs)) {
+			const routes = {};
+			for (const [who, [childEnv, install]] of Object.entries(sides)) {
+				seen.length = 0;
+				const ran = await inChild(install + calls, childEnv);
+				assert.equal(ran.code, 0, `${noProxy}, ${mode}, ${who}: ${ran.err}`);
+				routes[who] = [...seen].sort();
+			}
+			if (JSON.stringify(routes.ours) !== JSON.stringify(routes.node)) differ.push({ noProxy, mode, ...routes });
+		}
+	}
+	assert.deepEqual(differ, []);
+});
+
+test("directByNode reads a no_proxy list as Node's own undici does", async () => {
+	const { directByNode } = await import(INSTALL);
+	const direct = (list, host, port) => directByNode(list)(host, port);
+	// "*." keeps the apex; "*" goes direct only as the whole list; a trailing dot is a different name; "::1" bare is a port.
+	assert.deepEqual([direct("*.a.test", "a.test", 80), direct("*.a.test", "sub.a.test", 443), direct("*.a.test", "xa.test", 80)], [true, true, false]);
+	assert.deepEqual([direct("*", "any.test", 80), direct("c.test,*", "any.test", 80), direct("c.test,*", "c.test", 80), direct(" *", "any.test", 80)], [true, false, true, false]);
+	assert.deepEqual([direct("a.test.", "a.test", 80), direct("a.test", "a.test.", 80)], [false, false]);
+	assert.deepEqual([direct("::1", "[::1]", 1), direct("::1", "[::1]", 80), direct("[::1]", "[::1]", 80)], [false, false, true]);
+	assert.deepEqual([direct("a.test:443", "a.test", 443), direct("a.test:443", "a.test", 80), direct("*:80", "any.test", 80)], [true, false, false]);
+	assert.deepEqual([direct("A.Test", "a.test", 80), direct("", "a.test", 80)], [true, false]);
+});
+
+/** A proxy on loopback that takes CONNECT for each host `origins` names (host:port to a server on loopback) and opens the
+ *  tunnel there, as a gateway reaching a host on the network would; it logs each CONNECT's target and refuses any other. */
+async function tunnelProxy(t, origins) {
+	const seen = [];
+	const proxy = createHttpServer((req, res) => res.writeHead(502).end());
+	proxy.on("connect", (req, socket, head) => {
+		seen.push(`CONNECT ${req.url}`);
+		socket.on("error", () => {});
+		const origin = origins[req.url];
+		if (!origin) return void socket.end("HTTP/1.1 502 Bad Gateway\r\n\r\n");
+		const upstream = net.connect(Number(new URL(origin).port), "127.0.0.1", () => {
+			socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+			if (head.length) upstream.write(head);
+			upstream.pipe(socket);
+			socket.pipe(upstream);
+		});
+		upstream.on("error", () => socket.destroy());
+	});
+	await new Promise((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+	t.after(() => {
+		proxy.closeAllConnections();
+		return new Promise((resolve) => proxy.close(resolve));
+	});
+	return { seen, url: `http://127.0.0.1:${proxy.address().port}` };
+}
+
+test("through a CONNECT tunnel to a host named on the network, a model's stream and a webhook's answer arrive whole and the process ends by itself: the server's process and a run's", async (t) => {
+	const { text, events } = modelStream(20_000);
+	const page = randomBytes(768 * 1024).toString("base64");
+	const streamOrigin = await rawServer(t, "content-type: text/event-stream\r\ncontent-encoding: gzip\r\n", gzipSync(events));
+	const hookOrigin = await rawServer(t, "content-type: text/plain\r\ncontent-encoding: gzip\r\n", gzipSync(page));
+	const reads = `
+const { complete } = await import("@earendil-works/pi-ai/compat");
+const model = { id: "m", name: "m", api: "openai-completions", provider: "custom", baseUrl: "http://model.test/v1", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 100000, maxTokens: 1000 };
+const answer = await complete(model, { messages: [{ role: "user", content: "hi", timestamp: Date.now() }] }, { apiKey: "fake-test-key" });
+const said = answer.content.filter((part) => part.type === "text").map((part) => part.text).join("");
+const { createHash } = await import("node:crypto");
+const { fetch } = await import("undici");
+const res = await fetch("http://hook.test/hook", { method: "POST", redirect: "manual", signal: AbortSignal.timeout(15000), headers: { "content-type": "application/json" }, body: "{}" });
+const hook = await res.text().catch(() => "");
+console.log(JSON.stringify({ stop: answer.stopReason, whole: createHash("sha256").update(said).digest("hex") === ${JSON.stringify(createHash("sha256").update(text).digest("hex"))}, hook: hook.length }));
+`;
+	for (const [mode, install, extra] of [["server", `(await import(${JSON.stringify(INSTALL)})).installEnvProxy();`, {}], ["run", `await import(${JSON.stringify(RUN_INSTALL)});`, { NODE_USE_ENV_PROXY: "1" }]]) {
+		const proxy = await tunnelProxy(t, { "model.test:80": streamOrigin, "hook.test:80": hookOrigin });
+		const ran = await inChild(`${install}\n${reads}`, { HTTP_PROXY: proxy.url, ...extra });
+		assert.equal(ran.code, 0, `${mode}: ${ran.err}`);
+		assert.deepEqual(JSON.parse(ran.last), { stop: "stop", whole: true, hook: page.length }, mode);
+		assert.deepEqual(proxy.seen, ["CONNECT model.test:80", "CONNECT hook.test:80"], `${mode}: each read went through the tunnel`);
+	}
 });
 
 /** A model's streamed answer: `frames` chunk events of incompressible text, its finish and [DONE]. */
