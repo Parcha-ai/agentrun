@@ -52,15 +52,15 @@ function text(snapshot, path) {
 test("a skill edit uses the configured region and saved key to update the retained project disk", { timeout: 30_000 }, async t => {
   // Only the environment selects the disk backend. Only the sealed row supplies the account key.
   const seal = randomBytes(32), account = randomBytes(32).toString("hex");
-  const region = "aws-us-east-1", diskId = "dsk-1111111111111111";
+  const region = "aws-us-east-1", endpoint = "https://s3.storage.example", diskId = "dsk-1111111111111111";
   withEnv(t, {
     AGENTRUN_SEAL_KEY: seal.toString("base64"), AGENTRUN_ARCHIL_REGION: region,
-    AGENTRUN_ARCHIL_S3_URL: "https://s3.storage.example",
+    AGENTRUN_ARCHIL_S3_URL: endpoint,
   }, ["ARCHIL_API_KEY", "AGENTRUN_ARCHIL_IMAGE"]);
   const disk = new FakeArchilDisk(), opened = [];
   const control = archilControlFetch({ strict: true, region, disks: [{ id: diskId }] });
   const archilControl = { ...control, makeDisk: options => {
-    opened.push([options.disk, options.region, options.key() === account]);
+    opened.push([options.disk, options.region, options.s3BaseUrl, options.key() === account]);
     return disk;
   } };
   const { store, data, api, port, token } = await serve(t, { runner: false, archilControl });
@@ -94,7 +94,7 @@ test("a skill edit uses the configured region and saved key to update the retain
   const history = await store.agents.revisions(id);
   assert.equal(outside.mock.callCount(), 0, "the edit must use the supplied disk control");
   assert.equal(saved.status, 200, "the edit must open the retained project and save its successor");
-  assert.deepEqual(opened, [[diskId, region, true], [diskId, region, true]]);
+  assert.deepEqual(opened, [[diskId, region, endpoint, true], [diskId, region, endpoint, true]]);
   const lookup = ["GET", "/api/disks/" + diskId, true];
   assert.deepEqual(control.requests.map(r => [r.method, r.path, r.authorization === "Bearer " + account]), [lookup, lookup]);
   assert.deepEqual([history.length, current.parent, current.id], [3, before, saved.json.revision]);
