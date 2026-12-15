@@ -41,9 +41,10 @@ const INPUT_BYTES = 50 * 1024 * 1024;
 
 // A media service failure that says whether the same call may go through in a moment (a 5xx, a timeout or rate limit
 // answer, a page with no body) or fails the same way again (no key or no gateway route, a 401/403 or other refusal, an
-// answer larger than the call takes). The message is the same either way: no service text crosses into it.
+// answer larger than the call takes). The message is the same either way: no service text crosses into it. A non-OK
+// answer keeps its status, so a catalog read can tell a query it rejected (400/422) from a refusal of the run.
 class BrokerFault extends Error {
-  constructor(message: string, readonly transient: boolean) {
+  constructor(message: string, readonly transient: boolean, readonly status?: number) {
     super(message);
   }
 }
@@ -62,7 +63,8 @@ async function broker(host: MediaHost, path: string, limit: number, body?: unkno
   if (!response.ok || !response.body || Number(response.headers.get("content-length")) > limit) {
     void response.body?.cancel().catch(() => {});
     const transient = response.ok ? !response.body : TRANSIENT_STATUS(response.status);
-    throw new BrokerFault("The media service could not read this model or file.", transient);
+    throw new BrokerFault("The media service could not read this model or file.", transient,
+      response.ok ? undefined : response.status);
   }
   const chunks: Uint8Array[] = [];
   let size = 0;
@@ -100,15 +102,18 @@ const retired = (host: MediaHost, row: Record<string, JsonValue>) =>
 // A catalog that does not answer for now (no connection or a timeout, a 5xx or rate limit answer, an unreadable page)
 // ends it as catalog_unavailable, retryable: the same call may go through once it answers. One that refuses the call (no
 // key or gateway route for the run, a 401/403 or other refusal, a page larger than a call takes) ends it as
-// catalog_refused: the same call fails the same way again.
+// catalog_refused: the same call fails the same way again. One that rejects the query itself (a 400/422: a paging cursor
+// it no longer takes, a search field or id it does not accept) ends it as catalog_query: the program's arguments, not the
+// run's access, so the same call fails again until the program changes them.
 async function answered(host: MediaHost, args: Record<string, string>): Promise<Catalog> {
   try {
     return await catalog(host, args);
   } catch (error) {
     host.signal.throwIfAborted();
     // Anything but a broker refusal is the connection or the page: fetch's network error or timeout, an unparsable page.
-    const transient = error instanceof BrokerFault ? error.transient : true;
-    throw new MediaProblem({ kind: transient ? "catalog_unavailable" : "catalog_refused" });
+    const fault = error instanceof BrokerFault ? error : undefined;
+    if (fault?.status === 400 || fault?.status === 422) throw new MediaProblem({ kind: "catalog_query" });
+    throw new MediaProblem({ kind: (fault?.transient ?? true) ? "catalog_unavailable" : "catalog_refused" });
   }
 }
 

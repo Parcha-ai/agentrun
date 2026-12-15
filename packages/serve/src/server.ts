@@ -20,6 +20,8 @@ import { cliLearningOf, learningSettingForBody } from "./store/agent-body.js";
 import { maintainObservations, Observations } from './observation/observer.js';
 import { observationHttp } from './observation/http.js';
 import { preRouteOf } from './pre-routes.js';
+import { ROUTES, takesBytes } from "./http-routes.js";
+export { ROUTES, takesBytes, type Route } from "./http-routes.js";
 import { answerFileContent, type ContentOpener } from "./file-content.js";
 import { forgetSdkCopies, SDK_MAX_OPEN_MS, SdkRuns, sdkOf, sdkRunSecret } from "./sdk/runs.js";
 import { learningModelOf, servedLearningModel, serverLearningModelOf, type ServerLearningModel } from "./learning-model.js";
@@ -81,7 +83,7 @@ import { allowedOnly, type HarnessAllow, harnessAllow, HARNESS_NOT_ALLOWED, harn
 import { readsRemedies, withoutRemedies, withoutServerNames } from "./capability-words.js";
 import { type Lookup, loopbackBind, loopbackBound, servesOthers as servesOthersOf, type ServesOthersFacts, systemLookup } from "./serves-others.js";
 import { HARNESS_MODULES_ENV, HARNESS_MODULES_SETTING, HARNESS_RECIPES_ENV, HARNESS_RECIPES_SETTING, HARNESS_TABLE_ENV, harnessIds, harnessModulesEnv, harnessOf, harnessRecipesEnv, harnessTable, planRecipesOf, recipeHarness, tableIds } from "./harness-table.js";
-import { claudeCliOf, HarnessInstall, type HarnessInstaller, installDirOf, NPM_STOP_GRACE_MS, npmInstall } from "./harness-install.js";
+import { claudeCliOf, cleanInstallLinks, HARNESS_INSTALLS, HarnessInstall, type HarnessInstaller, installDirOf, NPM_STOP_GRACE_MS, npmInstall } from "./harness-install.js";
 import { DEFAULT_PORT, type Health, healthOf, hostMemory, maxRunsOf, runsThatFit } from "./host.js";
 import { readAheadFallbacks } from "./read-ahead.js";
 import { liveStallMsOf, LoopWatch } from "./liveness.js";
@@ -93,7 +95,7 @@ import { IMPORT_HEAP_MB, MAX_CANDIDATES } from "./import.js";
 import type { ImportTask } from "./import-worker.js";
 import { answerStoreCall } from "./import-proxy.js";
 import { setupImport } from "./jobs/setup-import.js";
-import { inLearningQueue, SAID_MAX, secretsShown, type LearningMode, learningOf, learnsOf, RUN_LEARNING_USE, seedOf } from "./learning.js";
+import { inLearningQueue, secretsShown, type LearningMode, learningOf, learnsOf, RUN_LEARNING_USE, seedOf } from "./learning.js";
 import type { ReplayAsk } from "./runner/promotion.js";
 import { pendingCount, statusesOf } from "./learning-routes.js";
 import type { DraftDecisions } from "./learn/workflow-draft.js";
@@ -135,7 +137,7 @@ import { fileRoutes } from "./routes/files.js";
 import { agentReadRoutes } from "./routes/agents.js";
 import { learningReadRoutes } from "./routes/learning-reads.js";
 import { workflowValidation } from "./routes/workflow-validation.js";
-import { runCommandRoutes } from "./routes/run-commands.js";
+import { MAX_MESSAGE, runCommandRoutes } from "./routes/run-commands.js";
 import { serverReadRoutes } from "./routes/server-reads.js";
 import { runListRoutes } from "./routes/run-list.js";
 import { type ReadSources, runReadRoutes } from "./routes/run-read.js";
@@ -146,7 +148,7 @@ import { uploadRoutes } from "./routes/uploads.js";
 import { usageRoute } from "./routes/usage.js";
 import { harnessBehind, keepPresence, mediaRunnersReady, messageFieldsKnown, offersRunnersRun, operatorSystemKnown, type Presence, refusedEnd, refuseRunToolDeniesWhileEarlierRunner, runnersRefused, runToolDeniesKnown } from "./runner/presence.js";
 import { openRoundsOf } from "./learning-rounds.js";
-import { approve, archiveRun, cancel, message, MESSAGE_MODES, type MessageMode, modeNotExpected, modeOf, takesAs, prepareLaunch, raiseBudgets, raiseCap, runExists, type StartDeps, type StartedRun, type StartOptions, startRun } from "./runs-over-store.js";
+import { archiveRun, cancel, prepareLaunch, raiseBudgets, raiseCap, runExists, type StartDeps, type StartedRun, type StartOptions, startRun } from "./runs-over-store.js";
 import { capOfBody, ceilingIssues, type KnownProviders, limitsBody, limitsIssues } from "./run-limits.js";
 import { warnSchemaUnread } from "./store-schema-warning.js";
 import { factsOverStore, lookingBackEnd, momentOverStore, summaryOverStore, timelineOverStore, type ViewDeps, viewOverStore, withheldOverStore } from "./store-view.js";
@@ -166,7 +168,7 @@ import { keptRunUsage, purgedRunUsage, servedRunUsage } from "./run-usage.js";
 import { KeptAnswers } from "./kept-answers.js";
 import { createIdempotency, type Kept, replayed } from "./idempotency.js";
 import { servedRunDiff, servedRunLearning } from "./run-learning-served.js";
-import { agentPointers, cutHanded, handedSecretValues, launchOf, launchValuesOf, WITHHELD_LEARNING, WITHHELD_MESSAGE } from "./handed-values.js";
+import { agentPointers, cutHanded, launchOf, launchValuesOf, WITHHELD_LEARNING, WITHHELD_MESSAGE } from "./handed-values.js";
 import { listRollouts, runRollouts } from "./rollouts.js";
 import { runCutValues } from "./run-cut.js";
 import { mediaLaunch, readLaunchBody, type StartCheck } from "./run-launch.js";
@@ -329,7 +331,7 @@ import { agentComputerOf, agentComputerView, agentDirName, agentFolder, claimKin
 import { keyReader } from "./key-meta.js";
 import { redacted } from "./key-refusal.js";
 import { serveFile } from "./serve-file.js";
-import { BODY_FIELDS, MESSAGE_FIELDS, RUN_FIELDS } from "./body-fields.js";
+import { BODY_FIELDS, RUN_FIELDS } from "./body-fields.js";
 
 export const CONTRACT = "agentrun.v2/0";
 
@@ -347,9 +349,6 @@ const MAX_BODY = 1 << 20;
 /** POST /v2/templates/import's body: an upload's files at the import's own limit, base64 (4/3) with room for the JSON
  *  around them. */
 const TEMPLATE_UPLOAD_BODY = Math.ceil((IMPORT_LIMITS.packageBytes * 4) / 3) + MAX_BODY;
-const MAX_MESSAGE = 20_000;
-/** Why MessageCreate's `trigger_firing` is refused from any caller but the launch hook's host (403 forbidden). */
-export const HOST_FIRING_ONLY = "trigger_firing is taken only from the launch hook's host: a request a server token (AGENTRUN_TOKENS) opened, naming no person (no AgentRun-Caller). A key made in the console, a console or owner session, or a server token sent for a person can't deliver a trigger's message.";
 /** How often the server fails the runs still queued while no runner here can take them (runner/presence.ts). */
 const REFUSED_SWEEP_MS = 2_000;
 /** How long the server's stop waits for a ChatGPT sign-in it cancelled to end (ChatGPTPlan.close): one past its code's
@@ -793,334 +792,6 @@ async function tokenIn(file: string): Promise<{ token: string; made: boolean }> 
 
 const SESSION_S = SESSION_MS / 1000;
 
-/** A route: `name` is its operationId in the OpenAPI document (openapi.ts); `capability`, when this server turns it off;
- *  `raw`, a route whose body is bytes and not JSON, which the page's session may send with any content type, still only
- *  with the page's own Origin (page.ts). Only a PUT or a POST carries it. The Origin is the lock: a browser sends it with
- *  every cross-origin request and every POST and PUT, and a page cannot set it, so a page of another origin, even on this
- *  host's other ports (which the cookie's SameSite does not tell apart), never gets the session for a raw write. A PUT
- *  from another origin needs a preflight besides, which this server never answers; a raw POST does not, so a raw POST
- *  route only stores bytes (`POST /files`): nothing runs until a JSON request names them. */
-export type Route =
-  | { method: string; pattern: RegExp; name: string; capability?: string; raw?: never }
-  | { method: "PUT" | "POST"; pattern: RegExp; name: string; capability?: string; raw: true };
-export const ROUTES: readonly Route[] = [
-  {method:"GET",pattern:/^\/observations$/,name:"getObservations"},
-  {method:"GET",pattern:/^\/connectors$/,name:"listRemoteConnectors"},
-  {method:"POST",pattern:/^\/connectors\/enrollment$/,name:"enrollRemoteConnector"},
-  {method:"POST",pattern:/^\/connectors$/,name:"registerRemoteConnector"},
-  {method:"DELETE",pattern:/^\/connectors\/([^/]+)$/,name:"revokeRemoteConnector"},
-  {method:"POST",pattern:/^\/connectors\/([^/]+)\/import$/,name:"importRemoteTarget"},
-  {method:"POST",pattern:/^\/connectors\/([^/]+)\/targets\/([^/]+)\/history$/,name:"importRemoteHistory"},
-  {method:"POST",pattern:/^\/connectors\/([^/]+)\/targets\/([^/]+)\/sync\/grant$/,name:"grantSourceSync"},
-  {method:"POST",pattern:/^\/connectors\/([^/]+)\/targets\/([^/]+)\/sync$/,name:"publishSourceSync"},
-  {method:"POST",pattern:/^\/connectors\/([^/]+)\/targets\/([^/]+)\/sync\/status$/,name:"sourceSyncFailure"},
-  {method:"GET",pattern:/^\/agents\/([^/]+)\/source$/,name:"getSourceSync"},
-  {method:"PATCH",pattern:/^\/agents\/([^/]+)\/source$/,name:"setSourceSync"},
-  {method:"POST",pattern:/^\/agents\/([^/]+)\/source\/move$/,name:"moveSourceAgent"},
-  {method:"POST",pattern:/^\/agents\/([^/]+)\/source\/tools$/,name:"bindSourceTool"},
-  {method:"POST",pattern:/^\/agents\/([^/]+)\/source\/resolve$/,name:"resolveSourceSync"},
-  {method:"POST",pattern:/^\/agents\/([^/]+)\/source\/project-review$/,name:"reviewSourceProject"},
-  {method:"POST",pattern:/^\/connectors\/([^/]+)\/poll$/,name:"pollRemoteConnector"},
-  {method:"POST",pattern:/^\/connectors\/([^/]+)\/commands\/([^/]+)\/events$/,name:"remoteCommandEvents"},
-  {method:"POST",pattern:/^\/connectors\/([^/]+)\/commands\/([^/]+)\/complete$/,name:"completeRemoteCommand"},
-  {method:"POST",pattern:/^\/cli-learning\/connections$/,name:"enrollCliLearning"},
-  {method:"GET",pattern:/^\/cli-learning\/connections$/,name:"listCliLearning"},
-  {method:"DELETE",pattern:/^\/cli-learning\/connections\/([^/]+)$/,name:"revokeCliLearning"},
-  {method:"POST",pattern:/^\/cli-learning\/connections\/([^/]+)\/runs$/,name:"startCliLearningRun"},
-  {method:"GET",pattern:/^\/cli-learning\/runs\/([^/]+)$/,name:"getCliLearningRun"},
-  {method:"POST",pattern:/^\/cli-learning\/runs\/([^/]+)\/events$/,name:"cliLearningEvents"},
-  {method:"POST",pattern:/^\/cli-learning\/runs\/([^/]+)\/complete$/,name:"completeCliLearningRun"},
-  {method:"POST",pattern:/^\/agents\/([^/]+)\/sdk-runs$/,name:"startSdkRun"},
-  {method:"GET",pattern:/^\/sdk-runs\/([^/]+)$/,name:"getSdkRun"},
-  {method:"POST",pattern:/^\/sdk-runs\/([^/]+)\/events$/,name:"sdkRunEvents"},
-  {method:"POST",pattern:/^\/sdk-runs\/([^/]+)\/complete$/,name:"completeSdkRun"},
-  {method:"POST",pattern:/^\/native\/discover$/,name:"discoverNative"},
-  {method:"POST",pattern:/^\/native\/connect$/,name:"connectNative"},
-  {method:"GET",pattern:/^\/agents\/([^/]+)\/native$/,name:"getNative"},
-  {method:"POST",pattern:/^\/agents\/([^/]+)\/native\/verify$/,name:"verifyNative"},
-  {method:"POST",pattern:/^\/agents\/([^/]+)\/native\/disconnect$/,name:"disconnectNative"},
-  { method: "GET", pattern: /^\/capabilities$/, name: "getCapabilities" },
-  { method: "GET", pattern: /^\/openapi\.json$/, name: "getOpenapi" },
-  // Answered here only with accounts off: with accounts on, the owner's routes answer it before any route (ownerRoute).
-  { method: "GET", pattern: /^\/auth\/session$/, name: "getAuthSession" },
-  { method: "GET", pattern: /^\/health$/, name: "getHealth" },
-  { method: "GET", pattern: /^\/live$/, name: "getLive" },
-  { method: "POST", pattern: /^\/agents$/, name: "createAgent" },
-  { method: "GET", pattern: /^\/agents$/, name: "listAgents" },
-  { method: "GET", pattern: /^\/agents\/([^/]+)$/, name: "getAgent" },
-  { method: "DELETE", pattern: /^\/agents\/([^/]+)$/, name: "deleteAgent" },
-  { method: "PUT", pattern: /^\/agents\/([^/]+)\/definition$/, name: "updateDefinition" },
-  { method: "GET", pattern: /^\/agents\/([^/]+)\/revisions$/, name: "listRevisions" },
-  { method: "GET", pattern: /^\/agents\/([^/]+)\/package$/, name: "getAgentPackage" },
-  { method: "GET", pattern: /^\/agents\/([^/]+)\/revisions\/([^/]+)\/skills$/, name: "getRevisionSkills" },
-  { method: "POST", pattern: /^\/agents\/([^/]+)\/current$/, name: "setCurrent" },
-  { method: "POST", pattern: /^\/agents\/([^/]+)\/archive$/, name: "archiveAgent" },
-  { method: "POST", pattern: /^\/agents\/([^/]+)\/unarchive$/, name: "unarchiveAgent" },
-  { method: "DELETE", pattern: /^\/agents\/([^/]+)\/sign-ins\/([^/]+)$/, name: "forgetSignIn" },
-  // The agent's Archil disk (archil-routes.ts): read, and removed for an archived agent.
-  { method: "GET", pattern: /^\/agents\/([^/]+)\/archil$/, name: "getAgentArchil" },
-  { method: "DELETE", pattern: /^\/agents\/([^/]+)\/archil$/, name: "deleteAgentArchil" },
-  { method: "POST", pattern: /^\/agents\/([^/]+)\/runs$/, name: "createRun" },
-  { method: "GET", pattern: /^\/agents\/([^/]+)\/runs$/, name: "listRuns" },
-  { method: "GET", pattern: /^\/agents\/([^/]+)\/home\/files$/, name: "listHomeFiles" },
-  { method: "GET", pattern: /^\/agents\/([^/]+)\/home\/files\/(.+)$/, name: "readHomeFile" },
-  { method: "PUT", pattern: /^\/agents\/([^/]+)\/home\/files\/(.+)$/, name: "writeHomeFile" },
-  { method: "DELETE", pattern: /^\/agents\/([^/]+)\/home\/files\/(.+)$/, name: "deleteHomeFile" },
-  // The contract's packed home and a run's kill: never served here (openapi.ts NOT_SERVED), so each answers 501 naming its
-  // capability (UNSUPPORTED), as quotes do, before any lookup.
-  { method: "GET", pattern: /^\/agents\/([^/]+)\/home$/, name: "exportHome", capability: "home.export" },
-  { method: "PUT", pattern: /^\/agents\/([^/]+)\/home$/, name: "importHome", capability: "home.import" },
-  { method: "POST", pattern: /^\/runs\/([^/]+)\/kill$/, name: "killRun", capability: "runs.kill" },
-  { method: "GET", pattern: /^\/runs$/, name: "listAllRuns" },
-  { method: "POST", pattern: /^\/runs$/, name: "createInlineRun" },
-  { method: "GET", pattern: /^\/runs\/([^/]+)$/, name: "getRun" },
-  { method: "PATCH", pattern: /^\/runs\/([^/]+)$/, name: "raiseRunCap" },
-  // A run purged, its cost kept, with the runs made from it (agent-delete.ts purgeRun).
-  { method: "DELETE", pattern: /^\/runs\/([^/]+)$/, name: "deleteRun" },
-  { method: "GET", pattern: /^\/runs\/([^/]+)\/timeline$/, name: "getTimeline" },
-  { method: "POST", pattern: /^\/runs\/([^/]+)\/messages$/, name: "sendMessage" },
-  { method: "POST", pattern: /^\/runs\/([^/]+)\/stop$/, name: "stopRun" },
-  { method: "POST", pattern: /^\/runs\/([^/]+)\/cancel$/, name: "cancelRun" },
-  { method: "POST", pattern: /^\/runs\/([^/]+)\/approvals\/([^/]+)$/, name: "answerApproval" },
-  { method: "POST", pattern: /^\/runs\/([^/]+)\/archive$/, name: "archiveRun" },
-  // A person's or an eval's grade of an ended run (learn/promote.ts): what promotion by replay reads.
-  { method: "PUT", pattern: /^\/runs\/([^/]+)\/grade$/, name: "gradeRun" },
-  { method: "POST", pattern: /^\/runs\/([^/]+)\/unarchive$/, name: "unarchiveRun" },
-  { method: "GET", pattern: /^\/runs\/([^/]+)\/graph$/, name: "getRunGraph" },
-  // A run's trace (run-trace.ts): each model request and tool call as a span, with its time, tokens and cost.
-  { method: "GET", pattern: /^\/runs\/([^/]+)\/trace$/, name: "getRunTrace" },
-  { method: "GET", pattern: /^\/runs\/([^/]+)\/rollouts$/, name: "listRunRollouts" },
-  { method: "GET", pattern: /^\/rollouts$/, name: "listRollouts" },
-  // A run's usage lines (run-usage.ts): by meter, model, charger and provider, each with its quantity and its cost.
-  { method: "GET", pattern: /^\/runs\/([^/]+)\/usage$/, name: "getRunUsage" },
-  // A run's share bundle (run-export.ts): an ended run as one agentrun.share/1 document, every string cut by the scrubber.
-  { method: "GET", pattern: /^\/runs\/([^/]+)\/export$/, name: "getRunExport" },
-  { method: "POST", pattern: /^\/workflows\/validate$/, name: "validateWorkflow" },
-  { method: "POST", pattern: /^\/runs\/([^/]+)\/pause$/, name: "pauseRun" },
-  { method: "POST", pattern: /^\/runs\/([^/]+)\/resume$/, name: "resumeRun" },
-  { method: "GET", pattern: /^\/runs\/([^/]+)\/files$/, name: "listRunFiles" },
-  { method: "GET", pattern: /^\/runs\/([^/]+)\/browser$/, name: "getRunBrowser" },
-  { method: "POST", pattern: /^\/runs\/([^/]+)\/browser\/hand-back$/, name: "handBackRunBrowser" },
-  // The run's live computer view (GET: getRunComputer), and its owner's take-over and hand-back (the named 501 until the
-  // store-backed take-over lands). The run routes stay together.
-  { method: "GET", pattern: /^\/runs\/([^/]+)\/computer$/, name: "getRunComputer" },
-  { method: "POST", pattern: /^\/runs\/([^/]+)\/computer\/take-over$/, name: "takeOverRunComputer" },
-  // An API-only server's viewer credential for a run's live view (viewer-credential.ts), minted for its backend.
-  { method: "POST", pattern: /^\/runs\/([^/]+)\/computer\/viewer$/, name: "createRunComputerViewer" },
-  { method: "POST", pattern: /^\/runs\/([^/]+)\/computer\/hand-back$/, name: "handBackRunComputer" },
-  // A held computer's (computer-held-routes.ts): a run started with hold: true waits for its start, takes its owner's
-  // protocol calls, and keeps its computer after its agent's end until released.
-  { method: "POST", pattern: /^\/runs\/([^/]+)\/start$/, name: "startRun" },
-  { method: "POST", pattern: /^\/runs\/([^/]+)\/computer\/call$/, name: "callRunComputer" },
-  { method: "POST", pattern: /^\/runs\/([^/]+)\/computer\/release$/, name: "releaseRunComputer" },
-  // The held computers (computers-held.ts): a computer from the best provider here, held for its caller. Before
-  // Settings' /computers/{provider}/... routes, so a held computer's id is never taken for a provider's.
-  { method: "GET", pattern: /^\/computers\/providers$/, name: "listComputerProviders" },
-  { method: "POST", pattern: /^\/computers\/held$/, name: "startHeldComputer" },
-  { method: "GET", pattern: /^\/computers\/held$/, name: "listHeldComputers" },
-  { method: "GET", pattern: /^\/computers\/held\/([^/]+)$/, name: "getHeldComputer" },
-  { method: "DELETE", pattern: /^\/computers\/held\/([^/]+)$/, name: "releaseHeldComputer" },
-  { method: "POST", pattern: /^\/computers\/held\/([^/]+)\/call$/, name: "callHeldComputer" },
-  { method: "POST", pattern: /^\/computers\/held\/([^/]+)\/exec$/, name: "execHeldComputer" },
-  { method: "GET", pattern: /^\/computers\/held\/([^/]+)\/exec\/([^/]+)$/, name: "getHeldComputerExec" },
-  { method: "POST", pattern: /^\/computers\/held\/([^/]+)\/push$/, name: "pushHeldComputer" },
-  { method: "POST", pattern: /^\/computers\/held\/([^/]+)\/ports$/, name: "openHeldComputerPort" },
-  { method: "GET", pattern: /^\/computers\/volumes$/, name: "listComputerVolumes" },
-  { method: "DELETE", pattern: /^\/computers\/volumes\/([^/]+)$/, name: "deleteComputerVolume" },
-  // Settings → Computers (computers.ts settingsComputerRoute) and the owner's Archil settings (archil-routes.ts
-  // archilRoute): the server switch dispatches them, once the server opens its store.
-  { method: "GET", pattern: /^\/computers$/, name: "listComputers" },
-  { method: "GET", pattern: /^\/computers\/running$/, name: "listRunningComputers" },
-  { method: "PUT", pattern: /^\/computers\/([^/]+)\/keys$/, name: "saveComputerKeys" },
-  { method: "POST", pattern: /^\/computers\/([^/]+)\/test$/, name: "testComputer" },
-  { method: "GET", pattern: /^\/computers\/([^/]+)\/choices$/, name: "listComputerChoices" },
-  // A person's own computer paired with this server (computer-attach.ts): the owner's code, the driver's trade of it for
-  // its token (no token of the server's: the code is the credential), the attach socket (a WebSocket: the server's
-  // upgrade takes it; a plain GET is told so), and a computer's removal.
-  { method: "POST", pattern: /^\/computers\/pairings$/, name: "createPairing" },
-  { method: "POST", pattern: /^\/computers\/pair$/, name: "pairComputer" },
-  { method: "GET", pattern: /^\/computers\/attach$/, name: "attachComputer" },
-  // A hosted machine's computerd build, fetched at its boot with the token its create minted (computer-attach.ts daemon).
-  { method: "GET", pattern: /^\/computers\/daemon$/, name: "getComputerDaemon" },
-  { method: "DELETE", pattern: /^\/computers\/([^/]+)$/, name: "deleteComputer" },
-  { method: "GET", pattern: /^\/workspace\/archil$/, name: "getWorkspaceArchil" },
-  { method: "PUT", pattern: /^\/workspace\/archil$/, name: "putWorkspaceArchil" },
-  { method: "DELETE", pattern: /^\/workspace\/archil$/, name: "deleteWorkspaceArchil" },
-  { method: "POST", pattern: /^\/workspace\/archil\/test$/, name: "testWorkspaceArchil" },
-  { method: "GET", pattern: /^\/workspace\/disk$/, name: "getWorkspaceDisk" },
-  { method: "POST", pattern: /^\/workspace\/disk$/, name: "ensureWorkspaceDisk" },
-  { method: "GET", pattern: /^\/workspace\/disk\/files$/, name: "listWorkspaceDiskFiles" },
-  { method: "GET", pattern: /^\/workspace\/disk\/files\/(.+)$/, name: "readWorkspaceDiskFile" },
-  { method: "PUT", pattern: /^\/workspace\/disk\/files\/(.+)$/, name: "writeWorkspaceDiskFile" },
-  { method: "DELETE", pattern: /^\/workspace\/disk\/files\/(.+)$/, name: "deleteWorkspaceDiskFile" },
-  { method: "GET", pattern: /^\/runs\/([^/]+)\/files\/(.+)$/, name: "readRunFile" },
-  { method: "POST", pattern: /^\/files$/, name: "createFile", raw: true },
-  { method: "GET", pattern: /^\/files$/, name: "listFiles" },
-  { method: "GET", pattern: /^\/files\/([^/]+)$/, name: "getFile" },
-  { method: "PUT", pattern: /^\/files\/([^/]+)$/, name: "uploadFile", raw: true },
-  { method: "DELETE", pattern: /^\/files\/([^/]+)$/, name: "deleteFile" },
-  { method: "POST", pattern: /^\/quotes$/, name: "createQuote", capability: "quotes" },
-  { method: "GET", pattern: /^\/usage$/, name: "getUsage" },
-  { method: "GET", pattern: /^\/stats$/, name: "getStats" },
-  // Who opened this request (caller/1): read from its credential each time, never kept.
-  { method: "GET", pattern: /^\/caller$/, name: "getCaller" },
-  // The credential that carries this request revoked (caller/1): a key made in the console opens nothing from then on.
-  { method: "DELETE", pattern: /^\/caller$/, name: "revokeCaller" },
-  // The runs waiting and held, the live runners and their free slots, and the recent hand-backs (capacity.ts).
-  { method: "GET", pattern: /^\/capacity$/, name: "getCapacity" },
-  // A year of the work under this machine's home (wrapped.ts), on a server on the person's own machine alone.
-  { method: "GET", pattern: /^\/wrapped$/, name: "getWrapped" },
-  // The prices this server meters computer and browser time at, as its meters read them (prices.ts).
-  { method: "GET", pattern: /^\/settings\/prices$/, name: "getPrices" },
-  { method: "GET", pattern: /^\/settings\/tool-keys$/, name: "listToolKeys" },
-  // The fal models an agent can pick, priced models alone (fal-catalog.ts): the operator's list, or fal's catalog on a server's own key.
-  { method: "GET", pattern: /^\/settings\/fal\/models$/, name: "listFalModels" },
-  // The price of one fal job at a fal unit price its caller read, by serve's pricer (fal-quote.ts): the operator's alone.
-  { method: "POST", pattern: /^\/fal\/quote$/, name: "quoteFalJob" },
-  // A backend's script, run here jailed, each call it makes answered by the backend (remote-script.ts): its start, whose
-  // answer is its stream, a call's answer, and its stop.
-  { method: "POST", pattern: /^\/scripts$/, name: "startScript" },
-  { method: "POST", pattern: /^\/scripts\/([^/]+)\/answers$/, name: "answerScript" },
-  { method: "DELETE", pattern: /^\/scripts\/([^/]+)$/, name: "stopScript" },
-  { method: "PUT", pattern: /^\/settings\/tool-keys\/([^/]+)$/, name: "saveToolKey" },
-  { method: "DELETE", pattern: /^\/settings\/tool-keys\/([^/]+)$/, name: "deleteToolKey" },
-  // The keys a plan-billed harness recipe runs on, saved for that harness alone (harness-keys.ts): the owner's session's.
-  { method: "GET", pattern: /^\/settings\/harness-keys$/, name: "listHarnessKeys" },
-  { method: "PUT", pattern: /^\/settings\/harness-keys\/([^/]+)\/([^/]+)$/, name: "saveHarnessKey" },
-  { method: "DELETE", pattern: /^\/settings\/harness-keys\/([^/]+)\/([^/]+)$/, name: "deleteHarnessKey" },
-  // The server's email account (email/routes.ts): the owner's session's alone, its password in no answer.
-  { method: "GET", pattern: /^\/settings\/email$/, name: "getEmailAccount" },
-  { method: "PUT", pattern: /^\/settings\/email$/, name: "saveEmailAccount" },
-  { method: "DELETE", pattern: /^\/settings\/email$/, name: "deleteEmailAccount" },
-  { method: "POST", pattern: /^\/settings\/email\/test$/, name: "testEmailAccount" },
-  // The server's calendar (calendar/routes.ts): the owner's session's alone, its address in no answer.
-  { method: "GET", pattern: /^\/settings\/calendar$/, name: "getCalendar" },
-  { method: "PUT", pattern: /^\/settings\/calendar$/, name: "saveCalendar" },
-  { method: "DELETE", pattern: /^\/settings\/calendar$/, name: "deleteCalendar" },
-  { method: "POST", pattern: /^\/settings\/calendar\/test$/, name: "testCalendar" },
-  { method: "GET", pattern: /^\/settings\/chatgpt$/, name: "getChatGPTSignIn" },
-  { method: "DELETE", pattern: /^\/settings\/chatgpt$/, name: "signOutChatGPT" },
-  { method: "POST", pattern: /^\/settings\/chatgpt\/sign-in$/, name: "startChatGPTSignIn" },
-  { method: "POST", pattern: /^\/settings\/chatgpt\/sign-in\/finish$/, name: "finishChatGPTSignIn" },
-  // Claude Code's login on this machine (claude-login.ts): the owner's session's alone; 404 by name while switched off.
-  { method: "GET", pattern: /^\/settings\/claude-login$/, name: "getClaudeLogin" },
-  { method: "PUT", pattern: /^\/settings\/claude-login$/, name: "turnOnClaudeLogin" },
-  { method: "DELETE", pattern: /^\/settings\/claude-login$/, name: "turnOffClaudeLogin" },
-  { method: "POST", pattern: /^\/settings\/claude-login\/login$/, name: "startClaudeLogin" },
-  { method: "POST", pattern: /^\/settings\/claude-login\/sign-out$/, name: "signOutClaudeLogin" },
-  // The model gateway saved in the console (model-gateway.ts): its save, removal and test the owner's session's alone.
-  { method: "GET", pattern: /^\/settings\/model-gateway$/, name: "getModelGateway" },
-  { method: "PUT", pattern: /^\/settings\/model-gateway$/, name: "saveModelGateway" },
-  { method: "DELETE", pattern: /^\/settings\/model-gateway$/, name: "deleteModelGateway" },
-  { method: "POST", pattern: /^\/settings\/model-gateway\/test$/, name: "testModelGateway" },
-  // A free local model (local-model.ts): this machine and its recommended model, and one pull of it, the owner's alone.
-  { method: "GET", pattern: /^\/settings\/local-model$/, name: "getLocalModel" },
-  { method: "POST", pattern: /^\/settings\/local-model\/pull$/, name: "pullLocalModel" },
-  { method: "GET", pattern: /^\/settings\/mcp-servers$/, name: "listMcpServers" },
-  { method: "GET", pattern: /^\/settings\/mcp-server-names$/, name: "listMcpServerNames" },
-  { method: "GET", pattern: /^\/settings\/mcp-servers\/([^/]+)\/composio-id$/, name: "getMcpServerComposioId" },
-  { method: "POST", pattern: /^\/settings\/mcp-servers\/preview$/, name: "previewMcpServer" },
-  { method: "POST", pattern: /^\/settings\/mcp-servers\/composio\/tools$/, name: "listComposioTools" },
-  { method: "POST", pattern: /^\/settings\/mcp-servers\/composio\/toolkits$/, name: "listComposioToolkits" },
-  { method: "GET", pattern: /^\/settings\/mcp-servers\/([^/]+)$/, name: "getMcpServer" },
-  { method: "PUT", pattern: /^\/settings\/mcp-servers\/([^/]+)$/, name: "saveMcpServer" },
-  { method: "PUT", pattern: /^\/settings\/mcp-servers\/([^/]+)\/composio$/, name: "saveComposioServer" },
-  // A saved Composio server's triggers (composio-triggers.ts): its toolkit's events, its triggers and their state on
-  // Composio, and the project's webhook subscription (its secret rotated, or the subscription deleted: secret writes).
-  { method: "GET", pattern: /^\/settings\/mcp-servers\/([^/]+)\/composio\/events$/, name: "listComposioEvents" },
-  { method: "GET", pattern: /^\/settings\/mcp-servers\/([^/]+)\/composio\/triggers$/, name: "listComposioTriggers" },
-  { method: "POST", pattern: /^\/settings\/mcp-servers\/([^/]+)\/composio\/rotate-secret$/, name: "rotateComposioSecret" },
-  { method: "DELETE", pattern: /^\/settings\/mcp-servers\/([^/]+)\/composio\/subscription$/, name: "deleteComposioSubscription" },
-  { method: "DELETE", pattern: /^\/settings\/mcp-servers\/([^/]+)$/, name: "deleteMcpServer" },
-  { method: "POST", pattern: /^\/settings\/mcp-servers\/([^/]+)\/refresh$/, name: "refreshMcpServer" },
-  { method: "POST", pattern: /^\/settings\/mcp-servers\/([^/]+)\/oauth\/start$/, name: "startMcpOAuth" },
-  { method: "GET", pattern: /^\/settings\/mcp-servers\/oauth\/callback$/, name: "mcpOAuthCallback" },
-  { method: "GET", pattern: /^\/settings\/mcp-servers\/oauth\/client\.json$/, name: "mcpOAuthClient" },
-  // Over the store-backed registry (mcp-private-hosts.ts privateHostsRoute); the PUT is a secret write as a whole, so the
-  // one secret-write check takes it from the owner's session alone.
-  { method: "GET", pattern: /^\/settings\/mcp-servers\/oauth\/private-hosts$/, name: "getMcpPrivateHosts" },
-  { method: "PUT", pattern: /^\/settings\/mcp-servers\/oauth\/private-hosts$/, name: "putMcpPrivateHosts" },
-  // The owner's grants of 1Password keys to agents' panes (onepassword/grants.ts); the PUT is a secret write as a whole.
-  { method: "GET", pattern: /^\/settings\/secret-grants$/, name: "getSecretGrants" },
-  { method: "PUT", pattern: /^\/settings\/secret-grants$/, name: "putSecretGrants" },
-  { method: "GET", pattern: /^\/settings\/tools$/, name: "getToolSettings" },
-  { method: "PUT", pattern: /^\/settings\/tools$/, name: "putToolSettings" },
-  // The API keys a person makes for their apps (api-keys.ts): a read with any token; making and revoking one are secret
-  // writes, so the one secret-write check takes them from the owner's session alone.
-  { method: "GET", pattern: /^\/settings\/api-keys$/, name: "listApiKeys" },
-  { method: "POST", pattern: /^\/settings\/api-keys$/, name: "createApiKey" },
-  { method: "DELETE", pattern: /^\/settings\/api-keys\/([^/]+)$/, name: "revokeApiKey" },
-  { method: "GET", pattern: /^\/settings\/webhook$/, name: "getWebhook" },
-  { method: "PUT", pattern: /^\/settings\/webhook$/, name: "saveWebhook" },
-  { method: "DELETE", pattern: /^\/settings\/webhook$/, name: "deleteWebhook" },
-  { method: "POST", pattern: /^\/settings\/webhook\/secret$/, name: "rotateWebhookSecret" },
-  { method: "POST", pattern: /^\/settings\/webhook\/test$/, name: "testWebhook" },
-  { method: "GET", pattern: /^\/settings\/webhook\/deliveries$/, name: "listWebhookDeliveries" },
-  { method: "POST", pattern: /^\/settings\/webhook\/deliveries\/([^/]+)\/redeliver$/, name: "redeliverWebhook" },
-  { method: "GET", pattern: /^\/settings\/slack$/, name: "getSlack" },
-  { method: "PUT", pattern: /^\/settings\/slack$/, name: "saveSlack" },
-  { method: "DELETE", pattern: /^\/settings\/slack$/, name: "deleteSlack" },
-  { method: "POST", pattern: /^\/settings\/slack\/test$/, name: "testSlack" },
-  { method: "GET", pattern: /^\/settings\/slack\/deliveries$/, name: "listSlackDeliveries" },
-  { method: "POST", pattern: /^\/settings\/slack\/deliveries\/([^/]+)\/redeliver$/, name: "redeliverSlack" },
-  { method: "GET", pattern: /^\/triggers$/, name: "listTriggers" },
-  { method: "POST", pattern: /^\/triggers$/, name: "createTrigger" },
-  { method: "GET", pattern: /^\/triggers\/([^/]+)$/, name: "getTrigger" },
-  { method: "PATCH", pattern: /^\/triggers\/([^/]+)$/, name: "updateTrigger" },
-  { method: "DELETE", pattern: /^\/triggers\/([^/]+)$/, name: "deleteTrigger" },
-  { method: "POST", pattern: /^\/triggers\/([^/]+)\/fire$/, name: "fireTrigger" },
-  { method: "GET", pattern: /^\/triggers\/([^/]+)\/firings$/, name: "listTriggerFirings" },
-  { method: "GET", pattern: /^\/triggers\/([^/]+)\/firings\/([^/]+)$/, name: "getTriggerFiring" },
-  { method: "GET", pattern: /^\/triggers\/([^/]+)\/conversations\/([^/]+)$/, name: "getTriggerConversation" },
-  { method: "POST", pattern: /^\/triggers\/([^/]+)\/firings\/([^/]+)\/release$/, name: "releaseTriggerFiring" },
-  { method: "POST", pattern: /^\/triggers\/([^/]+)\/secret$/, name: "rotateTriggerSecret" },
-  { method: "PUT", pattern: /^\/triggers\/([^/]+)\/secret$/, name: "setTriggerSecret" },
-  { method: "GET", pattern: /^\/templates$/, name: "listTemplates" },
-  { method: "POST", pattern: /^\/templates\/import$/, name: "importTemplate" },
-  { method: "GET", pattern: /^\/marketplace\/templates$/, name: "listMarketplaceTemplates" },
-  { method: "GET", pattern: /^\/templates\/([^/]+)$/, name: "getTemplate" },
-  { method: "GET", pattern: /^\/templates\/([^/]+)\/samples\/([^/]+)$/, name: "getTemplateSample" },
-  { method: "DELETE", pattern: /^\/templates\/([^/]+)$/, name: "deleteTemplate" },
-  { method: "POST", pattern: /^\/templates\/([^/]+)\/apply$/, name: "applyTemplate" },
-  // Answered before the bearer check: the request's signature is its credential.
-  // A source that keeps its key per scope (Composio's projects) is served at /hooks/{source}/{scope}.
-  { method: "POST", pattern: /^\/hooks\/([^/]+)(?:\/([^/]+))?$/, name: "receiveHook" },
-  { method: "GET", pattern: /^\/integrations\/github$/, name: "getGitHubConnection" },
-  { method: "DELETE", pattern: /^\/integrations\/github$/, name: "disconnectGitHub" },
-  { method: "POST", pattern: /^\/integrations\/github\/connect$/, name: "connectGitHub" },
-  { method: "GET", pattern: /^\/integrations\/github\/callback$/, name: "gitHubCallback" },
-  { method: "GET", pattern: /^\/integrations\/github\/installed$/, name: "gitHubInstalled" },
-  { method: "GET", pattern: /^\/integrations\/github\/repositories$/, name: "listGitHubRepositories" },
-  // Suggested agents (suggestions.ts): what the agent-scout template finds in a repository, and what a person decides.
-  { method: "GET", pattern: /^\/suggestions$/, name: "listSuggestions" },
-  { method: "POST", pattern: /^\/suggestions\/scans$/, name: "scanForSuggestions" },
-  { method: "GET", pattern: /^\/suggestions\/([^/]+)$/, name: "getSuggestion" },
-  { method: "POST", pattern: /^\/suggestions\/([^/]+)\/discard$/, name: "discardSuggestion" },
-  { method: "POST", pattern: /^\/suggestions\/([^/]+)\/restore$/, name: "restoreSuggestion" },
-  { method: "POST", pattern: /^\/suggestions\/([^/]+)\/create$/, name: "createSuggestedAgent" },
-  // Answered before routing (mcp.ts), with the token only: listed here for the document.
-  { method: "POST", pattern: /^\/mcp$/, name: "callMcp" },
-  { method: "GET", pattern: /^\/agents\/([^/]+)\/learning$/, name: "getAgentLearning" },
-  // The agent's learning reset, the agent and its runs kept (learning-reset.ts).
-  { method: "DELETE", pattern: /^\/agents\/([^/]+)\/learning$/, name: "deleteAgentLearning" },
-  { method: "GET", pattern: /^\/agents\/([^/]+)\/learning\/cost$/, name: "getLearningCost" },
-  { method: "GET", pattern: /^\/agents\/([^/]+)\/learning\/promotions$/, name: "listLearningPromotions" },
-  { method: "GET", pattern: /^\/agents\/([^/]+)\/learning\/audits$/, name: "listLearningAudits" },
-  { method: "GET", pattern: /^\/agents\/([^/]+)\/learning\/loop$/, name: "getLearningLoop" },
-  { method: "GET", pattern: /^\/agents\/([^/]+)\/learning\/log$/, name: "listLearningLog" },
-  { method: "GET", pattern: /^\/agents\/([^/]+)\/learning\/corrections$/, name: "getLearningCorrections" },
-  { method: "PUT", pattern: /^\/agents\/([^/]+)\/learning\/corrections$/, name: "putLearningCorrections" },
-  { method: "GET", pattern: /^\/agents\/([^/]+)\/learning\/files\/([^/]+)$/, name: "readLearningFile" },
-  { method: "POST", pattern: /^\/agents\/([^/]+)\/learning\/files\/([^/]+)\/retire$/, name: "retireLearningFile" },
-  { method: "POST", pattern: /^\/agents\/([^/]+)\/learning\/files\/([^/]+)\/approve$/, name: "approveLearningFile" },
-  { method: "POST", pattern: /^\/agents\/([^/]+)\/learning\/files\/([^/]+)\/restore$/, name: "restoreLearningFile" },
-  { method: "GET", pattern: /^\/agents\/([^/]+)\/learning\/workflows\/([^/]+)\/revisions$/, name: "listLearnedWorkflowRevisions" },
-  { method: "POST", pattern: /^\/agents\/([^/]+)\/learning\/workflows\/([^/]+)\/revisions\/([^/]+)\/replays$/, name: "startLearnedWorkflowReplay" },
-  { method: "GET", pattern: /^\/agents\/([^/]+)\/learning\/workflows\/([^/]+)\/revisions\/([^/]+)\/replays\/([^/]+)$/, name: "getLearnedWorkflowReplay" },
-  { method: "GET", pattern: /^\/runs\/([^/]+)\/learning$/, name: "getRunLearning" },
-  { method: "GET", pattern: /^\/runs\/([^/]+)\/learning\/diff$/, name: "getRunLearningDiff" },
-];
-
 /** Where agent `agentId`'s host-owned path is read on this server: its route, when ROUTES has one (the learning API, for
  *  learning/); sign-ins/ only as the agent's `sign_ins`, never a pointer. */
 /** A run's computer as GET /computer reads it with no viewer open: kind browser where its agent has the browser tool, its
@@ -1171,9 +842,6 @@ const ON_COMPUTER = Symbol("the agent's browser computer");
 type KeptBrowser = Plane["browser"] | typeof ON_COMPUTER;
 
 const ownedReadAt = (agentId: string): OwnedReadAt => (owned) => (owned === SIGN_INS_DIR ? `/v2/agents/${agentId}` : ROUTES.some((r) => r.method === "GET" && r.pattern.test(`/agents/${agentId}/${owned}`)) ? `/v2/agents/${agentId}/${owned}` : undefined);
-
-/** Whether the request to `path` (under /v2) is a PUT of a route marked `raw`. */
-export const takesBytes = (method: string | undefined, path: string): boolean => (method === "PUT" || method === "POST") && ROUTES.some((r) => r.raw === true && r.method === method && r.pattern.test(path));
 
 /** What this server offers. Every flag is present; an off one answers 501 naming it. */
 /** A workflow run's title: its agent's name and a few words of its input, never the input's JSON ("Batch review: 20
@@ -2658,10 +2326,16 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       void probe(`${entry.id}_installed`).catch(() => undefined);
     })];
   }));
-  // Each harness found installed as this server starts has what earlier installs left beside it swept (HarnessInstall
-  // needed): the point sure to come after an install that could not remove one (a crashed server's npm still writing in
-  // it), since no install runs again until the pin changes. Not waited for; the close waits for it (install.stop).
-  for (const install of Object.values(installs)) void install.needed().catch(() => undefined);
+  // Older volumes can point into an already refused image. Clean every pin's links even then, before
+  // the best-effort npm sweep (needed) can compete for its hold. A claim never waits for this retry loop.
+  const linkCleanup = Promise.all(Object.keys(HARNESS_INSTALLS).map(async (harness) => {
+    await cleanInstallLinks(installDirOf(data, harness), stopping.signal, (reason) => {
+      const line = logLine(reason ? "harness_links_pending" : "harness_links_clean", { harness, ...(reason ? { reason, level: "warn" } : {}) });
+      log ? log(line) : void process.stderr.write(`agentrun-serve: ${line}\n`);
+    });
+    if (!stopping.signal.aborted) void installs[harness]?.needed().catch(() => undefined);
+  }));
+  stops.unshift(async () => { stopping.abort(); await linkCleanup; });
   // A capped start prices each OpenRouter Decisions model a workflow pins (runnable.ts) from OpenRouter's public catalog,
   // read once for this server (and again after a read that failed), through the faux one under --faux. The same read
   // lists openrouter's models in capabilities (listedDecisionModels).
@@ -3082,7 +2756,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   };
   /** Whether the launch hook's host sent this request: a server token (AGENTRUN_TOKENS) opened it, and it names no person
    *  (no AgentRun-Caller). A key made in the console, the owner's or the console's session, or a server token sent for a
-   *  person is not the host. MessageCreate's `trigger_firing` is taken only from it (HOST_FIRING_ONLY). */
+   *  person is not the host. MessageCreate's `trigger_firing` is taken only from it (HOST_FIRING_ONLY in routes/run-commands.ts). */
   const byHost = (req: IncomingMessage): boolean => byServerToken(req) && req.headers[CALLER_HEADER] === undefined;
   const byServerToken = (req: IncomingMessage): boolean =>
     tokenUsed.has(req) && !keyUsed.has(req) && !byOwnerSession(req) && !byConsoleSession(req);
@@ -4536,7 +4210,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     reset: (id) => resetLearning(learningResetHost, id),
   });
   const runCommands = runCommandRoutes({
-    store, needRun, runStatusState, idempotent, send,
+    store, needRun, runStatusState, idempotent, keyedMessage, send,
+    apiOnly: () => options.apiOnly,
+    bodyOf, refuseHarness, handedBy, handedLaunchSecrets, byHost, messageSeal,
+    triggers, targets, runWrite, cutHeld,
+    beforeSubmit: () => options.beforeSubmit,
     readView: (req, id) => viewOverStore(store, id, runReadDepsFor(linkOrigin(req))),
   });
 
@@ -5182,92 +4860,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // Awaited, not dropped: a throw from the timeline (a run gone mid-stream, a bad page) reaches the router's catch,
         // which answers; a floated rejection would hang the request with no answer.
         return await timeline(req, res, url, id, ended);
-      case "sendMessage": {
-        const run = await needRun(id);
-        if (run.kind === "workflow") throw unsupported("messages.steer_workflow_runs", "A workflow run takes no messages here: its workflow runs to its end, or a cancel ends it.");
-        // A run on a harness this server does not offer (harness-allow.ts) takes no message: it would start a turn.
-        await refuseHarness(run.harness ?? DEFAULT_HARNESS);
-        const { body, handed } = handedLaunchSecrets(await bodyOf(req), handedBy(req));
-        // The host's message for a firing the launch hook handed it (triggers.ts handedMessage): the firing is its key, so
-        // it takes no Idempotency-Key, and it is the trigger's, so it carries no person's words for learning.
-        const hostFiring = body.trigger_firing !== undefined;
-        // Only the host's own request carries it (byHost): the message is written as the trigger's, into a run the caller
-        // need not own, so a key a person made, their session, or a token sent for a person never does.
-        if (hostFiring && !byHost(req)) throw new ApiError("forbidden", HOST_FIRING_ONLY, { fields: [{ field: "trigger_firing", reason: "forbidden", message: HOST_FIRING_ONLY }] });
-        if (hostFiring && req.headers["idempotency-key"] !== undefined) throw invalid([{ field: "trigger_firing", reason: "not_allowed", message: "A message for a trigger firing is keyed by the firing, and a second delivery answers its message: send it without Idempotency-Key." }]);
-        // Resolution may fence an absent key without entering the write callback. Check the
-        // message shape first, leaving turn eligibility and launch secrets to a fresh write.
-        const extra = [...unknownFields(body, [...MESSAGE_FIELDS, "trigger_firing"]), ...(hostFiring ? (["said", "learn"] as const).filter((field) => body[field] !== undefined).map((field) => ({ field, reason: "not_allowed", message: `A message for a trigger firing is the trigger's, and learning keeps it as the trigger's: send it without ${field}.` })) : [])];
-        if (extra.length) throw invalid(extra);
-        const given = body.content;
-        if (typeof given !== "string" || !/\S/.test(given)) throw invalid([{ field: "content", reason: given === undefined ? "missing" : "wrong_type", message: "content is a non-empty string" }]);
-        if (given.length > MAX_MESSAGE) throw invalid([{ field: "content", reason: "too_long", message: `content is at most ${MAX_MESSAGE} characters` }]);
-        // The person's own words, when `content` is a host's text around them: what the run's learning keeps of the
-        // message (runner/learning-end.ts ownerWords); the model gets `content`. It need not be inside `content`; text
-        // shaped like a secret is the learning checker's to refuse, as any correction's is.
-        const words = body.said;
-        if (words !== undefined && typeof words !== "string") throw invalid([{ field: "said", reason: "wrong_type", message: "said is a string when sent: the person's own words" }]);
-        if (typeof words === "string" && !words.trim()) throw invalid([{ field: "said", reason: "empty", message: "said is not empty when sent: the person's own words" }]);
-        // Counted in code points, as its schema's maxLength and a host's len() count it: an emoji is one, not two.
-        if (typeof words === "string" && [...words].length > SAID_MAX) throw invalid([{ field: "said", reason: "too_long", message: `said is at most ${SAID_MAX} characters (code points)` }]);
-        // `learn: false`: the run's learning keeps nothing of the message, for a host that cannot send `said` (the
-        // person's words past SAID_MAX); the model still gets `content`. `said` is what learning keeps, so the two
-        // exclude each other. `true` is as absent.
-        const learn = body.learn;
-        if (learn !== undefined && typeof learn !== "boolean") throw invalid([{ field: "learn", reason: "wrong_type", message: "learn is a boolean when sent: false keeps nothing of this message in the run's learning" }]);
-        if (learn === false && words !== undefined) throw invalid([{ field: "learn", reason: "not_allowed", message: "learn: false and said exclude each other: said is what learning keeps of the message, learn: false keeps nothing; send one" }]);
-        // `question_asked_at`: the message is the answer to the question the run asked then (pending.asked_at), or
-        // nothing. Checked in the write's turn below, against the run read there.
-        const asked = body.question_asked_at;
-        if (asked !== undefined && (typeof asked !== "string" || !asked)) throw invalid([{ field: "question_asked_at", reason: "wrong_type", message: "question_asked_at is a non-empty string when sent: the asked_at of the question the run waits on" }]);
-        if (asked !== undefined && hostFiring) throw invalid([{ field: "question_asked_at", reason: "not_allowed", message: "A message for a trigger firing is the trigger's, never a person's answer: send it without question_asked_at." }]);
-        // `expect_mode`: the message is written only as that mode (steer, answer, follow_up), read again in the write's
-        // turn below; a steer or an answer never reopens a run that ended meanwhile (message's steerOnly).
-        const expected = body.expect_mode;
-        if (expected !== undefined && !MESSAGE_MODES.has(expected as string)) throw invalid([{ field: "expect_mode", reason: "not_an_option", message: "expect_mode is steer, answer or follow_up when sent: the mode the message is written as" }]);
-        const answer = await keyedMessage(store, req, id, body, Boolean(options.apiOnly), async (key) => {
-          // Checked against the servers the run calls: its workspace's (its own, else its agent's), whoever sends it.
-          const secrets = await handed((await store.runs.workspace(run.id)) ?? null);
-          const seal = await messageSeal(run, secrets);
-          if (hostFiring) {
-            // Written by the trigger's own door (trigger-targets.ts message) as the trigger's (its origin, its bound, its
-            // conversation), never the caller's, the firing marked sent in the same write; a repeat writes nothing and
-            // answers the same id, the firing's. Its launch secrets ride as a message's do.
-            const mode = modeOf(run);
-            const { key, replayed } = await triggers.handedMessage(body.trigger_firing, run.id, (firing) =>
-              targets.message({ kind: "message_run", run_id: run.id, input: {} }, { content: given }, firing.key, firing.from, firing.bound, { ...(firing.conversation !== undefined ? { conversation: firing.conversation } : {}), handed: { admittedAt: firing.admittedAt, ...(seal ? { sealed: seal } : {}), values: handedSecretValues(secrets) }, ...(expected !== undefined ? { expectMode: expected as MessageMode } : {}) }),
-            );
-            const { status, state } = await runStatusState(run.id);
-            return { status: 202, body: { run_id: run.id, message_id: key, mode, status, state, poll_after_ms: 1000 }, ...(replayed ? { headers: { "idempotent-replayed": "true" } } : {}) };
-          }
-          // Its mcp_auth and model_key replace the run's in the steer's own write, so the turn it starts uses them.
-          // In its agent's delete turn (runWrite): a message that may open the run again never lands under its purge.
-          // Its text is cut of what it hands and of what the run holds, read in that turn (cutHeld).
-          // An answer to a named question reads the run again in that turn: an answer written before it (this route's,
-          // or a console's) makes the run read going on, so the question is answered once and a late answer is refused
-          // (412), never sent as a steer or a follow-up.
-          // A keyed steer never opens another turn. Record its acknowledgement with the
-          // command, before the runner can move on or the connection can lose the reply.
-          const snapshot = key && expected === "steer" ? await runStatusState(run.id) : undefined;
-          const acknowledge = (mode: MessageMode, messageId: string, view: { status: Status; state: State }) =>
-            ({ status: 202, body: { run_id: run.id, message_id: messageId, mode, ...view, poll_after_ms: 1000 } });
-          const { mode, messageId } = await runWrite(run.agentId, run.id, async () => {
-            const now = asked === undefined && expected === undefined ? run : await needRun(run.id);
-            if (expected !== undefined && !takesAs(now, expected as MessageMode)) throw modeNotExpected(modeOf(now));
-            if (asked !== undefined && now.questionAskedAt !== asked) {
-              const why = now.questionAskedAt === undefined ? "the run waits on no question now (answered meanwhile, or it went on)" : `the run waits on another question, asked at ${now.questionAskedAt}`;
-              throw new ApiError("precondition_failed", `Not sent: ${why}. Read the run again.`, { details: { reason: "question_not_pending", question_asked_at: now.questionAskedAt ?? null } });
-            }
-            const content = await cutHeld(run.id, given, handedSecretValues(secrets));
-            const said = typeof words === "string" ? await cutHeld(run.id, words, handedSecretValues(secrets)) : undefined;
-            return message(store, now, content, {
-              ...(key && snapshot ? { receipt: (mode: MessageMode, messageId: string) => ({ ...key, answer: acknowledge(mode, messageId, snapshot) }) } : {}),
-              ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}), ...(seal ? { launchSealed: seal } : {}), ...(options.beforeSubmit ? { beforeSubmit: options.beforeSubmit } : {}), ...(expected === "steer" || expected === "answer" ? { steerOnly: true } : {}) });
-          });
-          return acknowledge(mode, messageId, snapshot ?? await runStatusState(run.id));
-        });
-        return send(res, answer.status, answer.body, answer.headers);
-      }
+      case "sendMessage":
+        return await runCommands.sendMessage(req, res, id);
       case "raiseRunCap": {
         // The run is read once its body is in, right before the raise row is written: the pause the answer names
         // (raiseFollowUpId) is the one the run stands at when its runner takes that row, never one an earlier raise ended
@@ -5316,21 +4910,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const requested = await cancel(store, run);
         return send(res, 202, { run_id: run.id, cancel_requested: requested, already_terminal: !requested, status: (await runStatusState(run.id)).status });
       }
-      case "answerApproval": {
-        // The owner's answer to a tool call that waits for approval (tool-gate.ts): the first answer wins.
-        const run = await needRun(id);
-        const body = await bodyOf(req);
-        const issues: InputIssue[] = unknownFields(body, BODY_FIELDS.answerApproval);
-        if (body.confirm_destructive !== undefined && body.confirm_destructive !== true) issues.push({ field: "confirm_destructive", reason: "wrong_type", message: "confirm_destructive is true when sent: the second confirm of a destructive call's allow" });
-        if (body.decision !== "allow" && body.decision !== "deny") issues.push({ field: "decision", reason: body.decision === undefined ? "missing" : "not_an_option", message: "decision is allow or deny" });
-        if (body.note !== undefined && (typeof body.note !== "string" || body.note.length > 2000)) issues.push({ field: "note", reason: "wrong_type", message: "note is a string of at most 2000 characters" });
-        if (issues.length) throw invalid(issues);
-        // A note is cut as a message is, in the turn that writes it (cutHeld): refused when the seal does not open here.
-        const note = typeof body.note === "string" && body.note.trim() ? body.note.trim() : undefined;
-        await runWrite(run.agentId, run.id, async () => approve(store, run, decodeURIComponent(second!), body.decision as "allow" | "deny", note === undefined ? undefined : await cutHeld(run.id, note), body.confirm_destructive === true));
-        res.writeHead(204, { "cache-control": "no-store", "x-content-type-options": "nosniff" });
-        return void res.end();
-      }
+      case "answerApproval":
+        return await runCommands.answerApproval(req, res, id, second);
       case "gradeRun": {
         const row = ID.test(id) ? await store.runs.get(id) : undefined;
         if (!row) throw new ApiError("not_found", `no run ${id}`);
@@ -6311,6 +5892,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     await Promise.all(workerExits);
     await setup.importing;
     await schemaSealed;
+    await linkCleanup;
     await installStopped;
     await signInStopped;
     await planStopped;
