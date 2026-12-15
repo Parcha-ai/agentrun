@@ -69,6 +69,7 @@ export function dispatcherOf(proxy: ReturnType<typeof envProxyOf>): Dispatcher {
   return new NodeEnvProxyAgent({ httpProxy: proxy.plain ?? "", httpsProxy: proxy.https ?? "", noProxy: proxy.direct.join(",") });
 }
 
+// Follows undici 7.30.2's lib/dispatcher/env-http-proxy-agent.js; see NOTICE.
 /** The hosts a no_proxy list sends direct, read as Node reads it. Node's setGlobalProxyFromEnv and its --use-env-proxy
  *  route fetch with the undici Node bundles, which splits the list on commas and whitespace and reads each entry as a
  *  host with an optional ":port", a leading "." or "*." dropped: a host goes direct when it equals an entry or ends with
