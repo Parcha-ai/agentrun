@@ -237,8 +237,10 @@ export function createIdempotency({
     const path = `/runs/${runId}/messages`;
     const key = keyOf(req);
     const { resolve_only: resolveOnly, ...input } = body;
-    if (resolveOnly !== undefined && (!key || resolveOnly !== true || body.expect_mode !== "steer")) {
-      throw new ApiError("bad_request", "resolve_only requires a keyed steer and must be true when supplied");
+    const guarded = body.expect_mode === "steer" || body.follow_up_after !== undefined;
+    if (body.follow_up_after !== undefined && !key) throw new ApiError("bad_request", "follow_up_after requires an Idempotency-Key");
+    if (resolveOnly !== undefined && (!key || resolveOnly !== true || !guarded)) {
+      throw new ApiError("bad_request", "resolve_only requires a keyed steer or guarded follow-up and must be true when supplied");
     }
     if (!key) return write();
     const identity: MutationKey = {
@@ -247,7 +249,7 @@ export function createIdempotency({
       fingerprint: "v1:" + fingerprintOf(stable(input)),
       lifetimeMs: (hosted ? 7 : 1) * IDEMPOTENCY_TTL_S * 1000,
     };
-    const refused = () => new ApiError("precondition_failed", "The steer was not admitted for this turn.", { details: { reason: "mode_not_expected" } });
+    const refused = () => new ApiError("precondition_failed", "The message was not admitted for this turn.", { details: { reason: "mode_not_expected" } });
     const replay = (saved: MutationResult) => {
       if (saved.fingerprint !== identity.fingerprint) throw mismatch();
       if (saved.commandId === null) throw refused();
@@ -272,13 +274,13 @@ export function createIdempotency({
       const saved = await store.mutationReceipt(identity);
       if (saved) return replay(saved);
       try {
-        // A guarded steer is entirely store-backed. The local file remains only for unconverted modes.
-        if (body.expect_mode === "steer") return await write(identity);
+        // A guarded message is entirely store-backed. The local file remains only for unconverted modes.
+        if (guarded) return await write(identity);
         return await idempotent(req, path, body, () => write());
       } catch (error) {
         if (error instanceof AlreadyCommitted) return replay(error.result);
         // The other request may have finished the turn before this one checked its mode.
-        const raced = body.expect_mode === "steer" && error instanceof ApiError && error.extra.details?.reason === "mode_not_expected"
+        const raced = guarded && error instanceof ApiError && error.extra.details?.reason === "mode_not_expected"
           ? await store.fenceMessage(runId, identity)
           : await store.mutationReceipt(identity);
         if (raced) return replay(raced);
