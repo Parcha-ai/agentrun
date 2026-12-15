@@ -2018,8 +2018,8 @@ environment keys. A missing regional key stops the operation. The default key is
 Additional keys alone leave Mode 1 unchanged. The workspace Archil settings API still manages the default account.
 
 **Disk placement.** Set `AGENTRUN_ARCHIL_PLACEMENT` on the server and its runners to choose a region for new disks.
-For example, `workspace=aws-us-east-1` puts new workspace disks in that region. Agent disks and uploads stay in
-the default region. Use a comma to add another rule, as in `workspace=aws-us-east-1,agent=aws-us-west-2`.
+For example, `workspace=aws-us-east-1` puts new workspace disks in that region. New agent disks use the default
+region unless you add an `agent=` rule, as in `workspace=aws-us-east-1,agent=aws-us-west-2`.
 Each kind may appear once. Unknown kinds or regions and malformed rules stop startup. The parser also accepts
 `user` and `team` for future use. Serve currently creates only workspace and agent disks under these rules.
 

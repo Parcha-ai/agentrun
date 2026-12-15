@@ -58,19 +58,22 @@ const posts = (control, path) => control.requests.filter((one) => one.method ===
 
 test("an agent placement survives a new placement rule, a refused deletion and a later successful deletion", async (t) => {
   const { store } = await storeOn(t);
-  const settings = { region: "gcp-us-central1", s3Url: "https://s3.default.example" };
+  const settings = { region: "gcp-us-central1", s3Url: "https://s3.default.example", image: `example/exec@sha256:${"c".repeat(64)}` };
   await saveArchilSettings(store, settings);
   const env = { ARCHIL_API_KEY: DEFAULT_KEY, ARCHIL_API_KEY_AWS_US_EAST_1: API, AGENTRUN_ARCHIL_PLACEMENT: "agent=aws-us-east-1" };
   const fake = archilControlFetch({ region: REGION, strict: true });
   const hosts = [];
   const control = { fetch: (url, init) => { hosts.push(new URL(url).host); return fake.fetch(url, init); } };
   const agentId = "notes";
-  const claim = (runId) => archilClaim({
-    settings, keys: store.sealedKeys, sealKey: undefined, env, control, signal: new AbortController().signal,
+  const claim = (runId, image = settings.image) => archilClaim({
+    settings: { ...settings, image }, keys: store.sealedKeys, sealKey: undefined, env, control, signal: new AbortController().signal,
     makeDisk: (options) => ({ id: options.disk, s3: options.s3BaseUrl, key: options.key }),
     mount: { runId, epoch: 1, ttlMs: 60_000 }, run: { agentId, store },
   });
+  await assert.rejects(claim("bad-image", "example/exec:latest"), (error) => error instanceof ArchilClaimRefused && /pinned by digest/.test(error.message));
+  assert.equal(fake.requests.length, 0);
   const first = await claim("run-a");
+  assert.deepEqual(first.image, { baseImage: settings.image });
   const diskId = first.disk.id;
   const record = { diskId, region: REGION, scope: { kind: "agent", id: agentId } };
   assert.deepEqual(await store.settings.get("archil.agent.notes"), record);

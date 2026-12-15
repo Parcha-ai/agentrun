@@ -488,9 +488,12 @@ export function archilUploads(options: ArchilUploadsOptions) {
    *  save, never a value. */
   async function opened(): Promise<ArchilAccount | undefined> {
     const defaults = await loadArchilSettings(store, env);
-    if (!defaults) return undefined;
+    return defaults && accountFor(defaults, defaults.region);
+  }
+
+  async function accountFor(defaults: ArchilSettings, region: string): Promise<ArchilAccount> {
     try {
-      return await archilAccount(defaults.region, { defaults, store, env, sealKey, control: options.control });
+      return await archilAccount(region, { defaults, store, env, sealKey, control: options.control });
     } catch (error) {
       throw new ApiError("unavailable", `This server keeps uploads on Archil, and its Archil key can't be read: ${(error as Error).message}`);
     }
@@ -525,24 +528,30 @@ export function archilUploads(options: ArchilUploadsOptions) {
    *  otherwise, with none, a store of no files. */
   async function here(make: boolean): Promise<WorkspaceUploads | undefined> {
     const open = await opened();
-    if (open === undefined) return undefined;
+    return open && uploadsOn(open, make);
+  }
+
+  async function uploadsOn(open: ArchilAccount, make: boolean): Promise<WorkspaceUploads> {
     const diskId = await uploadsDiskId(open, open.control.key(), open.control, make);
     return diskId === undefined ? new WorkspaceUploads(emptyWorkspace) : new WorkspaceUploads(archilWorkspace(diskOf(open, diskId), UPLOADS_KEY), turnsOf(diskId), { ...(options.backoff ?? ARCHIL_BACKOFF), budgetMs: options.uploadWriteBudgetMs ?? UPLOAD_WRITE_BUDGET_MS });
   }
 
   /** In Mode 2, run `runId`'s files (`launch.files`, checked ready) copied into its folder before its row is written: its
    *  disk resolved as its claim resolves it, then each file at work/inputs/<path>, and each marked as the run's. Undefined
-   *  in Mode 1 (the claim copies them, uploads.ts). A disk that can't be had, a file that can't be read or written, or a
+   *  in Mode 1 (the claim copies them, uploads.ts). A missing account key refuses the start before any copy (503).
+   *  A disk that can't be had, a file that can't be read or written, or a
    *  copy past the time allowed refuses the start in words (424), what it wrote removed. */
   async function place(runId: string, agentId: string, launch: RunLaunch): Promise<Placed | undefined> {
     const ids = launch.files ?? [];
     if (!ids.length) return undefined;
     const open = await opened();
     if (open === undefined) return undefined;
+    const region = await runDiskRegion(store, agentId, launch.archilDisk, open, env);
+    const destination = region === open.region ? open : await accountFor(open, region);
     const timeoutMs = options.placeTimeoutMs ?? PLACE_TIMEOUT_MS;
     const signal = AbortSignal.timeout(timeoutMs);
     const deadlineAt = Date.now() + timeoutMs;
-    const secrets = [open.control.key()];
+    const secrets = destination === open ? [open.control.key()] : [open.control.key(), destination.control.key()];
     const refused = (why: string): ApiError => new ApiError("upstream_failed", `The run's files could not be copied into its folder on Archil, so it was not started: ${secrets.reduce((text, key) => text.split(key).join("[the key]"), why)}`);
     const late = `it took longer than ${timeoutMs / 1000} s`;
     /** The run's folder's parent on its disk, once the disk is resolved: what undo removes the run's folder from. */
@@ -556,10 +565,7 @@ export function archilUploads(options: ArchilUploadsOptions) {
     // The start's workspace, read in its request: neither row says it before the start writes them.
     const startedIn = workspaceNow();
     const work = (async () => {
-      const uploads = (await here(false))!;
-      const region = await runDiskRegion(store, agentId, launch.archilDisk, open, env);
-      const destination = region === open.region ? open : await archilAccount(region, { defaults: open, store, env, sealKey, control: options.control });
-      if (destination !== open) secrets.push(destination.control.key());
+      const uploads = await uploadsOn(open, false);
       // The records and the run's disk are read side by side: neither needs the other. Both settle before either's failure
       // is told, the records' first, so nothing of a refused start is still being made.
       const diskAt = stepNow();

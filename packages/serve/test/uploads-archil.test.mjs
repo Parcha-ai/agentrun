@@ -196,6 +196,15 @@ async function mode2(t, { wrap = (disk) => disk, placeTimeoutMs, log } = {}) {
   return { files, disks, store, env, control };
 }
 
+test("a missing destination key refuses file placement with 503 before contacting either disk", async (t) => {
+  const { files, env, control } = await mode2(t);
+  env.AGENTRUN_ARCHIL_PLACEMENT = "agent=aws-us-west-2";
+  await assert.rejects(files.place("run-a", "agent-a", { files: ["file-a"] }), (error) =>
+    error instanceof ApiError && error.status === 503 && error.code === "unavailable" &&
+    /ARCHIL_API_KEY_AWS_US_WEST_2/.test(error.message) && !error.message.includes(FAKE_ARCHIL));
+  assert.deepEqual(control.requests, []);
+});
+
 test("uploads remain in the default account while the run copy and its undo use the saved agent disk", async (t) => {
   const { files, disks, store, env, control } = await mode2(t);
   const uploads = await files.here(true);

@@ -1,7 +1,7 @@
 // The Archil claim step: once per claim in Mode 2, before the run's loop starts, the claim's Archil disk is made from the
 // server's Archil settings (archil-settings.ts, the store's one settings row) on the run's own disk (run-disk.ts: the one
-// its launch names, else its agent's, made on its first run), and its keys come from the store's
-// sealed_keys rows under archil-settings.ts's names, opened with the runner's seal key. A saved exec image must be pinned
+// its launch names, else its agent's, made on its first run). Its account key comes from that region's environment
+// variable or, for the default account, the saved key. A saved exec image must be pinned
 // by digest (`<name>@sha256:<64 hex>`): any other refuses the claim before a key is read. With none saved, the exec runs
 // in DEFAULT_ARCHIL_EXEC_IMAGE, never Archil's own default (its git is older than a bash policy's floor).
 //
@@ -162,19 +162,14 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
   if (defaults === undefined) {
     throw new ArchilClaimRefused("This server's Archil disk is not set up (its key's region and S3 endpoint): Mode 2 keeps a run's folder on an Archil disk, so the run can't start.");
   }
-  const region = await runDiskRegion(run.store, run.agentId, run.launch, defaults, env);
-  // Validate the default's image before opening its key. The regional resolver checks an extra row's
-  // image when it reads that row, also before opening the key.
-  let image: ArchilImage | undefined;
-  if (region === defaults.region) {
-    try {
-      image = pinnedImage({ baseImage: defaults.image ?? DEFAULT_ARCHIL_EXEC_IMAGE });
-    } catch (error) {
-      throw new ArchilClaimRefused(`This server's Archil exec image ${JSON.stringify(defaults.image)} can't be used: ${(error as Error).message}`, { cause: error });
-    }
+  let image: ArchilImage;
+  try {
+    image = pinnedImage({ baseImage: defaults.image ?? DEFAULT_ARCHIL_EXEC_IMAGE });
+  } catch (error) {
+    throw new ArchilClaimRefused(`This server's Archil exec image ${JSON.stringify(defaults.image)} can't be used: ${(error as Error).message}`, { cause: error });
   }
-  const settings = await archilAccount(region, { defaults, store: { settings: run.store.settings, sealedKeys: options.keys }, env, sealKey, control: options.control });
-  image ??= pinnedImage({ baseImage: settings.image ?? DEFAULT_ARCHIL_EXEC_IMAGE });
+  const region = await runDiskRegion(run.store, run.agentId, run.launch, defaults, env);
+  const settings = await archilAccount(region, { defaults, store: { sealedKeys: options.keys }, env, sealKey, control: options.control });
   const held = new Set<string>();
   let released = false;
   const { control } = settings;
