@@ -518,6 +518,49 @@ test("reclaim after a stand-alone Archil region change ends the old box there an
   assert.equal((await readKept(one.store.settings, "run-1")).region, "aws-us-west-2");
 });
 
+for (const source of ["stand-alone", "legacy disk", "unchanged"]) {
+  test(`run end checks the default Archil account when no disk region was recorded (${source})`, async () => {
+    const { archilProviderSettings } = await import("../dist/archil-settings.js");
+    const { runEndComputers } = await import("../dist/workspace/run-end-computers.js");
+    const setting = { provider: "archil", kind: "sandbox" };
+    const groups = ["exec", "files", "processes"];
+    const one = await server({ setting, groups });
+    const { store, sealKey, account: east } = one;
+    const west = vendor(scratch(), groups);
+    const made = [], logged = [];
+    const providers = { archil: options => {
+      made.push([options.region, options.apiKey]);
+      return options.region === "aws-us-east-1" ? east.provider : west.provider;
+    } };
+    const claim = (epoch, env) => one.claim(epoch, { providers, noFolder: true, startNow: true, log: line => logged.push(line),
+      keyOf: async name => env[name], archilCleanup: () => ({ env }), settings: archilProviderSettings(undefined, env) });
+    const first = await claim(3, { AGENTRUN_COMPUTER_ARCHIL_REGION: "aws-us-east-1", ARCHIL_API_KEY: EAST_KEY });
+    assert.equal(await first.park("approval"), true);
+    const moved = source !== "unchanged";
+    if (moved) {
+      // The old key is unavailable on resume. The new runner dies before parking its own box.
+      await claim(5, { AGENTRUN_COMPUTER_ARCHIL_REGION: "aws-us-west-2", ARCHIL_API_KEY: WEST_KEY });
+      assert.equal((await readKept(store.settings, "run-1")).ending, true);
+      assert.ok(west.computers.has("c1"));
+    }
+    if (source === "legacy disk") await store.settings.put("archil.run.run-1", { diskId: DISK });
+    store.runs.end("run-1");
+    const run = await store.runs.get("run-1");
+    store.runs.get = async () => ({ ...run, state: "stopped", revisionId: "rev" });
+    store.agents.revision = async () => ({ body: { computer: setting } });
+    store.runs.launch = async () => ({ body: { input: {}, title: "Test", place: { mode: "runner" } } });
+    made.length = 0;
+    const env = source === "legacy disk" ? { AGENTRUN_ARCHIL_REGION: "aws-us-west-2", ARCHIL_API_KEY_AWS_US_EAST_1: EAST_KEY }
+      : { AGENTRUN_COMPUTER_ARCHIL_REGION: moved ? "aws-us-west-2" : "aws-us-east-1", ARCHIL_API_KEY_AWS_US_EAST_1: EAST_KEY };
+    await runEndComputers({ store, computers: { kinds: KINDS, providers, keyOf: async () => moved ? WEST_KEY : EAST_KEY },
+      env, sealKey, log: line => logged.push(line), timeoutMs: 1_000, retryMs: 5 })({ runId: "run-1", epoch: moved ? 5 : 3, startedAt: STARTED });
+    assert.deepEqual(deletes(east), ["c1"]);
+    assert.deepEqual(deletes(west), moved ? ["c1"] : [], logged.join("\n"));
+    assert.equal(await readKept(store.settings, "run-1"), undefined);
+    assert.deepEqual(made.sort(), moved ? [["aws-us-east-1", EAST_KEY], ["aws-us-west-2", WEST_KEY]] : [["aws-us-east-1", EAST_KEY]]);
+  });
+}
+
 async function parkedRegionalBox(t) {
   const { withArchilRegion } = await import("../dist/archil-settings.js");
   const region = "aws-us-east-1", key = "fake-regional-key";

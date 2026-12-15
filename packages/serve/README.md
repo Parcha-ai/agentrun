@@ -2062,8 +2062,9 @@ GCP. A GCP disk has neither serverless exec nor an Archil box, even when the ser
 Keep the regional key available until all boxes and mount credentials there have been cleaned up. A parked
 computer records its region. The janitor can end it and revoke its mount even after its disk record is removed.
 If a run resumes in a different region, it starts a fresh box and releases the old one in the original account.
-If the old box is still parked when the run ends, Serve checks both accounts. It can remove the new box even
-when the old account's key is missing.
+If the old box is still parked when the run ends, Serve checks both accounts. For a stand-alone box or a disk
+without a recorded region, Serve checks the current default as well as the old box's region. It can remove
+the new box even when the old account's key is missing.
 Keep the original region's key in its regional environment variable when changing the default or stand-alone
 box region. If that key is missing, cleanup stays pending for a later sweep. A credential also expires at its own TTL.
 

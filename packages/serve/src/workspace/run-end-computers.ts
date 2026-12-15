@@ -57,7 +57,8 @@
 // (releaseOlder), whatever the claim's epoch: one try, bounded as the computers' are, a failure said in the log. A later
 // claim that took the run keeps its sessions, as it keeps its computers; --faux opens no vendor's.
 import { type ComputerProvider, epochOf, ok, releaseOlder, RUN_START_LABEL, RUN_SERVER_LABEL } from "@parcha/agentrun-computer";
-import { runDiskKept } from "../archil-settings.js";
+import { archilBoxRegion, providerSettingsNow, runDiskKept } from "../archil-settings.js";
+import type { ProviderSettings } from "../computer-keys.js";
 import { readLaunchBody } from "../run-launch.js";
 import { type Claim, type RunRow, type Store, StoreLaunchMissing } from "../store/index.js";
 import { settingOf } from "./computer-for-claim.js";
@@ -203,17 +204,22 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: Pick<Claim, 
     if (computers.launch && (computers.launches?.(entry.id) ?? true)) return undefined;
     const make = Object.hasOwn(computers.providers, entry.id) ? computers.providers[entry.id] : undefined;
     if (!make) return undefined;
-    // A resumed run can have a new box before its old park is cleaned up. The parked
-    // account already covers an unchanged disk region and a park with no later disk.
+    // A resumed run can have a new box before its old park is cleaned up.
     let region: string | undefined;
+    let current: ProviderSettings | undefined;
     if (account.kind === "parked") {
       if (entry.id !== "archil") return undefined;
       region = account.region;
     } else if (entry.id === "archil") {
       region = (await runDiskKept(store, runId, launch))?.region;
-      if (account.except && (!region || region === account.except)) return undefined;
+      if (account.except) {
+        // A stand-alone box or a legacy disk uses the current default. Compare its
+        // region but leave the disk region unset so cleanup still uses the default key.
+        if (!region) current = await providerSettingsNow(computers.settings, store, deps.env);
+        if ((region ?? archilBoxRegion(current)) === account.except) return undefined;
+      }
     }
-    const options = await cleanupProviderOptions(entry.id, region, deps, key => secrets.push(key));
+    const options = await cleanupProviderOptions(entry.id, region, deps, key => secrets.push(key), current);
     if (!options.ok) throw new NoProviderHere(options.error.message);
     const labels: Record<string, string> = { [RUN_SERVER_LABEL]: await serverIdOf(store), [RUN_START_LABEL]: String(run.startedAt) };
     // A throw from here on is the vendor's or the daemon's (Docker's architecture asked): asked again.
