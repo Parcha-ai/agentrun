@@ -579,19 +579,34 @@ test("detaching a page ends its unanswered decision without reporting a denial",
   assert.equal(browser.commands.some(c => c.params.requestId === "F1"), false);
 });
 
-test("closing while an approval is being saved leaves the outcome uncertain", { timeout: 5000 }, async (t) => {
-  const { browser, observer } = await rig(t, effectDecider("allow"));
-  const rows = [];
-  const closed = Promise.withResolvers();
-  observer.record(row => {
-    rows.push(row.held);
-    if (row.held === "allowed") { observer.close(); closed.resolve(); }
+for (const stage of ["pending", "allowed"]) {
+  test(`closing during a stalled ${stage} save leaves the outcome uncertain`, { timeout: 5000 }, async (t) => {
+    const { browser, observer } = await rig(t, effectDecider("allow"));
+    const rows = [];
+    const saving = Promise.withResolvers();
+    observer.record(row => {
+      rows.push(row.held);
+      if (row.held === stage) { saving.resolve(); return new Promise(() => {}); }
+    });
+    browser.pause("F1", "R1");
+    await saving.promise;
+    await browser.close();
+    await observer.flush(undefined, 100);
+    assert.equal(observer.closed, true);
+    assert.equal(rows.at(-1), stage);
+    assert.equal(browser.commands.some(c => c.params.requestId === "F1"), false);
   });
-  browser.pause("F1", "R1");
-  await closed.promise;
-  await observer.flush(undefined, 100);
-  assert.deepEqual(rows, ["pending", "allowed"]);
-});
+
+  test(`a rejected ${stage} save refuses the request`, { timeout: 5000 }, async (t) => {
+    const { browser, observer } = await rig(t, effectDecider("allow"));
+    observer.record(async row => {
+      if (row.held === stage) throw new Error("The browser action is no longer active");
+    });
+    browser.pause("F1", "R1");
+    await observer.flush();
+    assert.deepEqual(browser.commands.filter(c => c.params.requestId === "F1").map(c => c.method), ["Fetch.failRequest"]);
+  });
+}
 
 test("two pages can decide the same Fetch id independently without network ids", { timeout: 5000 }, async (t) => {
   const first = Promise.withResolvers();
