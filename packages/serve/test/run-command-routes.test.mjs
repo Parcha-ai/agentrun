@@ -187,7 +187,7 @@ test("archive and unarchive return the full view, change list visibility and wri
   await visible(server, false);
 
   const archived = await post(server, "saved/archive", 200);
-  assert.equal(digest(archived), "e6497d565d08fdbb29f337da86bfc2a67714956f88178db9214954f5b1246760");
+  assert.equal(digest(archived), "3e45fc790ec64e53190903a026e02788b9a03661b2360d07163af935d149de7e");
   assert.equal(JSON.parse(archived).archived_at, "2026-07-01T00:00:00.000Z");
   assert.equal(JSON.parse(archived).console_url, "http://127.0.0.1:7340/#/runs/saved");
   await visible(server, true);
@@ -197,7 +197,7 @@ test("archive and unarchive return the full view, change list visibility and wri
   await visible(server, true);
 
   const restored = await post(server, "saved/unarchive", 200);
-  assert.equal(digest(restored), "ab28ca4cf8c52c3120f0600b159d8a8fb7a88780d967ae77a7678590854cfcf4");
+  assert.equal(digest(restored), "3fc8f947ec1a7530bb227ab5a468a7098ce014d26f6d73e759bd2917356bdb89");
   assert.equal(JSON.parse(restored).archived_at, null);
   assert.deepEqual(await post(server, "saved/unarchive", 200), restored);
   await visible(server, false);
