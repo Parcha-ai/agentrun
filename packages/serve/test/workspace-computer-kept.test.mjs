@@ -624,7 +624,62 @@ test("a regional Archil box and its mount are made and ended in the same account
   assert.deepEqual([...new Set(control.requests.map(r => r.authorization))], [`Bearer ${key}`]);
 });
 
-test("a run end finds the box account from its kept computer, launch or first claim in that order", async () => {
+for (const old of ["available", "missing key", "not listed", "retry", "same region"]) {
+  test(`run end sweeps the current disk account and the parked account independently (old account: ${old})`, async t => {
+    const { runLabels } = await import("@parcha/agentrun-computer");
+    const { keepPaneDisk } = await import("../dist/archil-settings.js");
+    const { endingKept } = await import("../dist/workspace/computer-kept.js");
+    const { runEndComputers } = await import("../dist/workspace/run-end-computers.js");
+    const { one, store, sealKey, region, key, control } = await parkedRegionalBox(t);
+    const current = old === "same region" ? region : "aws-us-west-2";
+    const next = current === region ? one.account : vendor(scratch(), ["exec", "files", "processes"]);
+    const claim = { runId: "run-1", epoch: 5, startedAt: STARTED };
+    store.runs.take(claim.runId, claim.epoch);
+    await keepPaneDisk(store.settings, claim, { diskId: "dsk-0000000000000002", region: current, scope: { kind: "workspace", id: null } });
+    await endingKept(store.settings, claim.runId, claim.epoch, STARTED);
+    // The new runner made its box and died before parking it. In different accounts both boxes are c1.
+    const fresh = await next.provider.create({ labels: runLabels(claim.runId, claim.epoch, one.whose.server, STARTED) });
+    store.runs.end(claim.runId);
+    const run = await store.runs.get(claim.runId);
+    store.runs.get = async () => ({ ...run, revisionId: "rev", state: "stopped" });
+    store.agents.revision = async () => ({ body: { computer: { kind: "sandbox", provider: "archil" } } });
+    store.runs.launch = async () => ({ body: { input: {}, title: "Test", place: { mode: "runner" }, pane: "codex",
+      archil_disk: { disk_id: DISK, kind: "agent", region } } });
+    if (old === "not listed") one.account.provider.list = async () => ({ ok: true, value: [] });
+    if (old === "retry") {
+      const list = one.account.provider.list;
+      one.account.provider.list = async () => {
+        one.account.provider.list = list;
+        return { ok: false, error: { code: "unreachable", message: "try later" } };
+      };
+    }
+    const made = [], logged = [];
+    const providers = { archil: options => {
+      made.push([options.region, options.apiKey]);
+      return options.region === region ? one.account.provider : next.provider;
+    } };
+    const env = { ARCHIL_API_KEY_AWS_US_WEST_2: "fake-west", ...(old === "missing key" ? {} : { ARCHIL_API_KEY_AWS_US_EAST_1: key }) };
+    await runEndComputers({ store, computers: { kinds: KINDS, providers, keyOf: async () => "fake-default" },
+      env, sealKey, mountControl: { fetch: control.fetch }, log: line => logged.push(line), timeoutMs: 1_000, retryMs: 5 })(claim);
+    assert.ok(!next.computers.has(fresh.value.id), "the current box is deleted even when the previous account is unavailable");
+    const expected = old === "missing key" ? [] : [[region, key]];
+    if (old === "retry") expected.push([region, key]);
+    if (current !== region) expected.push([current, "fake-west"]);
+    assert.deepEqual(made.sort(), expected);
+    if (old === "missing key" || old === "not listed") {
+      if (old === "missing key") assert.match(logged.join("\n"), /ARCHIL_API_KEY_AWS_US_EAST_1/);
+      assert.ok(one.account.computers.has("c1"));
+      assert.equal((await readKept(store.settings, claim.runId)).ending, true);
+      assert.ok(control.users.size > 0, "a matching id in the new account cannot finish the old mount");
+    } else {
+      assert.ok(!one.account.computers.has("c1"));
+      assert.equal(await readKept(store.settings, claim.runId), undefined);
+      assert.equal(control.users.size, 0);
+    }
+  });
+}
+
+test("a run end finds the box account from its kept computer, launch or first claim when only that account is available", async () => {
   const { runEndComputers } = await import("../dist/workspace/run-end-computers.js");
   for (const source of ["kept", "launch", "first claim"]) {
     const one = await server(), { store } = one;
@@ -649,6 +704,7 @@ test("a run end finds the box account from its kept computer, launch or first cl
     }
     await end(env, 500);
     assert.deepEqual(made, [[region, "fake-end-key"]], `${source} ${logged.join("\n")}`);
+    if (source === "kept") assert.match(logged.join("\n"), /ARCHIL_API_KEY_AWS_US_WEST_2/);
     assert.ok(one.account.calls.some(([action]) => action === "list"));
   }
 });

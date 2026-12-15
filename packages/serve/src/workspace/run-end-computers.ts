@@ -81,6 +81,7 @@ export const RUN_END_RETRY_MS = 5_000;
 class NoProviderHere extends Error {}
 
 type EndingRun = Pick<RunRow, "revisionId" | "epoch" | "startedAt">;
+type EndAccount = { kind: "parked"; region: string } | { kind: "run"; except?: string };
 
 /** A releaseOlder answer no later try changes: fenced by a later claim's computer (refused), asked wrongly, or cut. */
 const FINAL_CODES: ReadonlySet<string> = new Set(["refused", "invalid", "aborted"]);
@@ -187,7 +188,7 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: Pick<Claim, 
   /** The provider the run's computers are on, by the agent's setting, and the labels beside the run's they carry (this
    *  server's and the run's start, RUN_SERVER_LABEL and RUN_START_LABEL, a browser's sessions as well); undefined where none
    *  of them is this end's to let go (none, the agent's own, a paired computer, --faux's). */
-  const providerOf = async (runId: string, startedAt: number, secrets: string[], keptRegion?: string): Promise<{ readonly provider: ComputerProvider; readonly labels: Record<string, string> } | undefined> => {
+  const providerOf = async (runId: string, startedAt: number, secrets: string[], account: EndAccount): Promise<{ readonly provider: ComputerProvider; readonly labels: Record<string, string> } | undefined> => {
     const run = await store.runs.get(runId);
     if (!run || run.startedAt !== startedAt) return undefined;
     // A run with no launch row was never claimed: a claim builds its spec from that row, so none made a computer.
@@ -202,8 +203,16 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: Pick<Claim, 
     if (computers.launch && (computers.launches?.(entry.id) ?? true)) return undefined;
     const make = Object.hasOwn(computers.providers, entry.id) ? computers.providers[entry.id] : undefined;
     if (!make) return undefined;
-    // A parked box names its own account. Otherwise use the disk the run actually mounted.
-    const region = entry.id === "archil" ? keptRegion ?? (await runDiskKept(store, runId, launch))?.region : undefined;
+    // A resumed run can have a new box before its old park is cleaned up. The parked
+    // account already covers an unchanged disk region and a park with no later disk.
+    let region: string | undefined;
+    if (account.kind === "parked") {
+      if (entry.id !== "archil") return undefined;
+      region = account.region;
+    } else if (entry.id === "archil") {
+      region = (await runDiskKept(store, runId, launch))?.region;
+      if (account.except && (!region || region === account.except)) return undefined;
+    }
     const options = await cleanupProviderOptions(entry.id, region, deps, key => secrets.push(key));
     if (!options.ok) throw new NoProviderHere(options.error.message);
     const labels: Record<string, string> = { [RUN_SERVER_LABEL]: await serverIdOf(store), [RUN_START_LABEL]: String(run.startedAt) };
@@ -310,12 +319,6 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: Pick<Claim, 
   async function endComputers(runId: string, epoch: number, startedAt: number, movedOnNow: () => void, readRun: (run: EndingRun) => void): Promise<void> {
     const bound = deps.timeoutMs ?? RUN_END_COMPUTERS_MS;
     const signal = AbortSignal.timeout(bound);
-    let said = false;
-    const failed = (why: string) => {
-      if (said) return;
-      said = true;
-      log(`run ${runId} is over, but its computers could not be let go: ${why}`);
-    };
     // Its kept row, where its park kept one, marked ending before any delete: no claim takes that machine back now. A
     // later claim's keep is left as it stands, its machine with it (endingKept). A mark the store fails is tried again;
     // a machine whose row no try marked is not deleted, since a claim could still take the row and attach it mid-delete:
@@ -352,47 +355,65 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: Pick<Claim, 
       finished = true;
       await finishedKept(store.settings, runId, kept, revoked);
     };
-    /** The last try's failure, for the line said at the bound. */
-    let why = () => `its provider did not answer within ${bound / 1000} s`;
-    const tries = async () => {
-      for (;;) {
-        const secrets: string[] = [];
-        try {
-          const found = await providerOf(runId, startedAt, secrets, kept?.region);
-          if (!found) return;
-          const provider = spared !== undefined ? sparing(found.provider, spared, epoch) : kept ? finishing(found.provider, kept.id, seen, gone) : found.provider;
-          // Every claim's at or below this one's: a computer of a later epoch fences the call (a later claim holds the run).
-          const released = await releaseOlder(provider, runId, epoch + 1, { signal, labels: found.labels });
-          if (released.ok) {
-            const names = released.value.released.map((ref) => ref.name);
-            if (names.length > 0) log(`run ${runId} is over: let go of ${names.length === 1 ? "the computer" : "the computers"} an earlier claim left on ${provider.id}, ${names.join(", ")}`);
-            const { leftovers } = released.value;
-            if (leftovers.length > 0) log(`run ${runId} is over: removed what its claims left with no computer on ${provider.id}, ${leftovers.join(", ")}`);
-            return;
+    const endAccount = async (account: EndAccount) => {
+      // Box ids are local to an account. Deleting a namesake in the new region cannot
+      // finish the park or revoke its mount.
+      const park = account.kind === "run" && account.except ? undefined : kept;
+      let said = false;
+      const failed = (why: string) => {
+        if (said) return;
+        said = true;
+        log(`run ${runId} is over, but its computers could not be let go: ${why}`);
+      };
+      /** The last try's failure, for the line said at the bound. */
+      let why = () => `its provider did not answer within ${bound / 1000} s`;
+      const tries = async () => {
+        for (;;) {
+          const secrets: string[] = [];
+          try {
+            const found = await providerOf(runId, startedAt, secrets, account);
+            if (!found) return;
+            const provider = spared !== undefined ? sparing(found.provider, spared, epoch) : park ? finishing(found.provider, park.id, seen, gone) : found.provider;
+            // Every claim's at or below this one's: a computer of a later epoch fences the call (a later claim holds the run).
+            const released = await releaseOlder(provider, runId, epoch + 1, { signal, labels: found.labels });
+            if (released.ok) {
+              const names = released.value.released.map((ref) => ref.name);
+              if (names.length > 0) log(`run ${runId} is over: let go of ${names.length === 1 ? "the computer" : "the computers"} an earlier claim left on ${provider.id}, ${names.join(", ")}`);
+              const { leftovers } = released.value;
+              if (leftovers.length > 0) log(`run ${runId} is over: removed what its claims left with no computer on ${provider.id}, ${leftovers.join(", ")}`);
+              return;
+            }
+            why = () => `on ${provider.id}, ${redactedProviderText(released.error, secrets)}`;
+            if (FINAL_CODES.has(released.error.code)) return failed(why());
+          } catch (error) {
+            why = () => redactedProviderText(error instanceof Error ? error : String(error), secrets);
+            if (error instanceof NoProviderHere || error instanceof ArchilClaimRefused) return failed(why());
           }
-          why = () => `on ${provider.id}, ${redactedProviderText(released.error, secrets)}`;
-          if (FINAL_CODES.has(released.error.code)) return failed(why());
-        } catch (error) {
-          why = () => redactedProviderText(error instanceof Error ? error : String(error), secrets);
-          if (error instanceof NoProviderHere || error instanceof ArchilClaimRefused) return failed(why());
+          if (!(await pause(deps.retryMs ?? RUN_END_RETRY_MS, signal))) return failed(`${why()} (asked until its bound)`);
         }
-        if (!(await pause(deps.retryMs ?? RUN_END_RETRY_MS, signal))) return failed(`${why()} (asked until its bound)`);
+      };
+      // A release takes no signal, and a Docker delete has no timeout of its own: at the bound the run's end is answered
+      // whatever the provider is doing (its call is left to finish on its own), so a hung delete never holds the runner.
+      let stop = () => {};
+      const cut = new Promise<void>((resolve) => {
+        stop = () => {
+          failed(`${why()} (asked until its bound)`);
+          resolve();
+        };
+        signal.addEventListener("abort", stop, { once: true });
+      });
+      try {
+        await Promise.race([tries(), cut]);
+      } finally {
+        signal.removeEventListener("abort", stop);
       }
     };
-    // A release takes no signal, and a Docker delete has no timeout of its own: at the bound the run's end is answered
-    // whatever the provider is doing (its call is left to finish on its own), so a hung delete never holds the runner.
-    let stop = () => {};
-    const cut = new Promise<void>((resolve) => {
-      stop = () => {
-        failed(`${why()} (asked until its bound)`);
-        resolve();
-      };
-      signal.addEventListener("abort", stop, { once: true });
-    });
-    try {
-      await Promise.race([tries(), cut]);
-    } finally {
-      signal.removeEventListener("abort", stop);
+    // Give both accounts the same deadline and independent retries. A missing key or a
+    // stalled provider in one region must not hold up the other.
+    if (kept?.provider === "archil" && kept.region) {
+      await Promise.all([endAccount({ kind: "parked", region: kept.region }), endAccount({ kind: "run", except: kept.region })]);
+    } else {
+      await endAccount({ kind: "run" });
     }
     // Its row, where it reads ended now (this end finished it, or it was ended before): the run's no more.
     await forgetEnded(store.settings, runId, epoch, startedAt);
