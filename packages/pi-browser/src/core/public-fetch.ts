@@ -371,11 +371,34 @@ class EncodedEnding extends Decorated {
  *  the request and its dial pass through as they are. */
 const encodedEndings: Dispatcher.DispatcherComposeInterceptor = (dispatch) => (opts, handler) => dispatch(opts, new EncodedEnding(handler));
 
+/** A response handler that never asks undici to pause its HTTP/1 parser: it answers true to onHeaders and onData,
+ *  whatever the handler it wraps answered. undici 6's HTTP/1 client asserts its parser is not paused at points outside
+ *  any request's error path, where a failed assertion is thrown in a socket's listener; a parser these hops never
+ *  pause never reaches them. The body still comes as it came: the hops' own readers take it as it arrives, hold it to
+ *  their cap and cancel the rest. */
+class NeverPaused extends Decorated {
+  override onHeaders(status: number, headers: Buffer[], resume: () => void, statusText: string): boolean {
+    super.onHeaders(status, headers, resume, statusText);
+    return true;
+  }
+
+  override onData(chunk: Buffer): boolean {
+    super.onData(chunk);
+    return true;
+  }
+}
+
+/** The interceptor every hop composes first onto the Agent that dials it: nearest undici's client, so NeverPaused's
+ *  answer is the one undici sees, whatever the handlers it wraps answer. The request and its dial pass through as
+ *  they are. */
+const neverPaused: Dispatcher.DispatcherComposeInterceptor = (dispatch) => (opts, handler) => dispatch(opts, new NeverPaused(handler));
+
 /**
  * The hop loop both answers share: `url` fetched from a public host, following at most 5 redirects, each hop, the first
  * and every redirect's alike, checked (hopUrl, then hopAddresses) and dialled at the address checked (a redirect's once
  * `beforeRedirect` lets it), asking for `accept`. The answer that ends the redirects goes to `answer`, which reads what
  * it needs of it; whatever it leaves unread is cancelled, and the hop's connection closed, once it returns or throws.
+ * Every hop's reply is read without pausing undici's parser (NeverPaused).
  * With `encodedEnding` (publicFetch's), a close-delimited encoded reply is held to its coding's own end (EncodedEnding).
  */
 async function publicHops<T>(url: string, options: PublicFetchOptions, accept: string, answer: (res: Response, target: URL) => Promise<T>, send: { method: string; body: Uint8Array; headers: Record<string, string> } | undefined = undefined, encodedEnding = false): Promise<T> {
@@ -391,7 +414,7 @@ async function publicHops<T>(url: string, options: PublicFetchOptions, accept: s
     const ask = options.beforeRedirect;
     if (hop > 0 && ask) await untilAborted(async () => ask(target.href), options.signal);
     const dispatcher = new Agent({ connect: { lookup: pinnedLookup(addresses[0]!) } });
-    const reader = encodedEnding ? dispatcher.compose(encodedEndings) : dispatcher;
+    const reader = dispatcher.compose(encodedEnding ? [neverPaused, encodedEndings] : [neverPaused]);
     let res: Response | undefined;
     try {
       res = await request(target, { redirect: "manual", signal: options.signal, dispatcher: reader, ...(send ? { method: send.method, body: send.body } : {}), headers: { accept, "user-agent": options.userAgent ?? "pi-browser", ...send?.headers } });

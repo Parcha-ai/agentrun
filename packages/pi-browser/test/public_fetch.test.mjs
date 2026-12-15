@@ -1,7 +1,8 @@
 // The public-host guard from the package's root: every hop's port, name and addresses are checked before it is dialled,
 // and the caller's signal bounds every hop, its name lookup included. The network is a table here: no socket.
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { spawn } from "node:child_process";
+import { randomBytes, randomUUID } from "node:crypto";
 import http from "node:http";
 import test from "node:test";
 import net from "node:net";
@@ -672,5 +673,67 @@ test("a body read that fails in the words of a cut coding but with another cause
   const failing = network({ answers: { [PUBLIC_PAGE]: () => new Response(new ReadableStream({ pull(controller) { controller.error(new TypeError("terminated", { cause: Object.assign(words, { coding: "gzip" }) })); } }), { status: 200, headers: { "content-type": "text/html", "content-encoding": "gzip" } }) } });
   for (const cut of [false, true]) {
     await assert.rejects(publicFetch(PUBLIC_PAGE, { ...failing, cut }), (error) => !(error instanceof BrowserFailureError) && error.cause === words, `cut ${cut}`);
+  }
+});
+
+/** Reads `/page` in a child process, through `read` (publicFetch or publicDownload), from a raw server in that child that
+ *  sends a 200 with `headers` and `body` (given on the child's stdin), then ends its connection by `how` (end, a FIN, or resetAndDestroy, a reset).
+ *  Answers the child's exit code, its stderr, and what the read answered: `ok` with the length read, or `failed` with
+ *  the failure's code and retryable flag (or the error's name). */
+function readInChild(read, headers, body, how) {
+  const dist = new URL("../dist/index.js", import.meta.url).href;
+  const code = `
+    import net from "node:net";
+    import { createRequire } from "node:module";
+    const { fetch: undiciFetch } = createRequire(${JSON.stringify(new URL("../package.json", import.meta.url).pathname)})("undici");
+    const { ${read} } = await import(${JSON.stringify(dist)});
+    const parts = [];
+    for await (const part of process.stdin) parts.push(part);
+    const body = Buffer.concat(parts);
+    const server = net.createServer((socket) => socket.once("data", () => {
+      socket.write("HTTP/1.1 200 OK\\r\\ncontent-type: text/html\\r\\n" + ${JSON.stringify(Object.entries(headers).map(([name, value]) => `${name}: ${value}\r\n`).join(""))} + "\\r\\n");
+      socket.write(body, () => (${JSON.stringify(how)} === "reset" ? socket.resetAndDestroy() : socket.end()));
+    }));
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const fetchImpl = (url, init) => undiciFetch("http://127.0.0.1:" + server.address().port + "/page", init);
+    let answer;
+    try {
+      const got = await ${read}("http://public.example/page", { lookup: async () => ["93.184.216.34"], fetchImpl });
+      answer = { ok: true, length: (got.body ?? got.bytes).length };
+    } catch (error) {
+      answer = { ok: false, code: error.failure?.code ?? error.name, retryable: error.failure?.retryable ?? null };
+    }
+    server.close();
+    process.stdout.write(JSON.stringify(answer));
+  `;
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, ["--input-type=module", "-e", code]);
+    child.stdin.end(body);
+    let out = "";
+    let err = "";
+    child.stdout.on("data", (chunk) => { out += chunk; });
+    child.stderr.on("data", (chunk) => { err += chunk; });
+    child.on("close", (exit) => resolve({ exit, err, answer: out ? JSON.parse(out) : null }));
+  });
+}
+/** A page of incompressible text, and its gzip bytes: read in more than one chunk. */
+const BULK_PAGE = `<html><body>${randomBytes(768 * 1024).toString("base64")}</body></html>`;
+const BULK_GZ = gzipSync(BULK_PAGE);
+
+test("the fetch path keeps its process running and answers the read: publicFetch and publicDownload, the connection closed or reset", async () => {
+  for (const [read, headers, body, whole] of [
+    ["publicFetch", { "content-encoding": "gzip", connection: "close" }, BULK_GZ, BULK_PAGE.length],
+    ["publicFetch", { connection: "close" }, Buffer.from(BULK_PAGE), BULK_PAGE.length],
+    ["publicDownload", { "content-encoding": "gzip", connection: "close" }, BULK_GZ, BULK_PAGE.length],
+  ]) {
+    // Closed after the last byte: the whole page, the process alive.
+    const closed = await readInChild(read, headers, body, "end");
+    assert.equal(closed.exit, 0, `${read} ${JSON.stringify(headers)} closed: ${closed.err.slice(0, 300)}`);
+    assert.deepEqual(closed.answer, { ok: true, length: whole }, `${read} ${JSON.stringify(headers)} closed`);
+    // Reset after the last byte: a reset may drop what was still on its way. The process lives, and the read is the page
+    // or, for an encoded page publicFetch reads, a read to make again; never anything else.
+    const reset = await readInChild(read, headers, body, "reset");
+    assert.equal(reset.exit, 0, `${read} ${JSON.stringify(headers)} reset: ${reset.err.slice(0, 300)}`);
+    assert.equal(reset.answer.ok ? reset.answer.length <= whole : reset.answer.code === "command_failed" && reset.answer.retryable === true, true, `${read} ${JSON.stringify(headers)} reset: ${JSON.stringify(reset.answer)}`);
   }
 });
