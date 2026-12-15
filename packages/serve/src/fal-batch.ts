@@ -61,7 +61,13 @@ function batchReply(raw: Row, held: Held[], items: readonly FalBatchItem[], shar
     const index = items[i]!.index;
     return replies.get(index) ?? { index, status: "unknown" };
   });
-  const merged = matched && list && object(body) ? { ...body, [list[0]]: results } : { results };
+  // An MCP error can be plain text, with no list to merge. Keep the original explanation
+  // and local rejections together through the gateway's normal scrub and size checks.
+  const errorText = () => (Array.isArray(raw.content) ? raw.content : [])
+    .flatMap((block) => object(block) && block.type === "text" && typeof block.text === "string" ? [block.text] : []).join("\n");
+  const merged = matched && list && object(body) ? { ...body, [list[0]]: results }
+    : raw.isError === true ? { results, server_error: body ?? errorText() }
+    : { results };
   return { ...raw, ...(raw.structuredContent ? { structuredContent: merged } : {}), content: [{ type: "text", text: JSON.stringify(merged) }] };
 }
 

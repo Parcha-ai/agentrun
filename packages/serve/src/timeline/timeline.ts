@@ -441,7 +441,7 @@ function createMeter() {
   // Paid tool calls whose charges are in the cost (TOOL_COST), each once however many it booked (paidCallOf), and calls
   // with no price, run outside it (TOOL_UNMETERED).
   const paidCalls = new Set<string>();
-  // Of those, the calls with a charge whose cost is unknown: each one charge not priced, however many it booked.
+  // Group unknown charges by call except for independently booked jobs in a batch.
   const unpricedCalls = new Set<string>();
   // The call each browser session was last charged under (BROWSER_CHARGE's `tag`): a charge of it with no call of its
   // own, a release after the run's last call, is that call's.
@@ -569,7 +569,7 @@ function createMeter() {
       }
       case REQUEST_COST: return { kind: "side_cost", usd: costFigure(data?.usd), tokens: tokensOf(data?.usage, data?.failed === true) };
       case TOOL_STARTED: return { kind: "paid_hold", call: str(data?.call) };
-      case TOOL_COST: return { kind: "paid_cost", call: str(data?.call), tag: data?.tool === BROWSER_CHARGE ? str(data.tag) : undefined, usd: costFigure(data?.usd) };
+      case TOOL_COST: return { kind: "paid_cost", call: str(data?.call), tag: data?.tool === BROWSER_CHARGE ? str(data.tag) : undefined, usd: costFigure(data?.usd), perJob: data?.tool === "fal.submit_jobs" };
       case TOOL_UNMETERED: return { kind: "unmetered_tool" };
       case REQUEST_COST_PENDING: return { kind: "pending_price" };
       case REQUEST_COST_LATE: return { kind: "late_price", usd: costFigure(data?.usd), tokens: tokensOf(data?.usage) };
@@ -641,6 +641,7 @@ function createMeter() {
         const call = paidCallOf(event.call, event.tag);
         paidCalls.add(call);
         if (event.usd !== undefined) known += event.usd;
+        else if (event.perJob) unknown += 1;
         else if (!unpricedCalls.has(call)) {
           unpricedCalls.add(call);
           unknown += 1;

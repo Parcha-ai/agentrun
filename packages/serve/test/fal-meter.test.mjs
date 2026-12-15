@@ -910,6 +910,18 @@ test("a split batch keeps scoped keys and distinguishes compacted positions from
   await run.settleOpen();
 });
 
+test("a partial batch keeps the server's unindexed error alongside the local budget rejection", async (t) => {
+  const gate = (_url, msg) => msg?.params?.name === "submit_jobs" ? { toolError: "Invalid arguments for this model" } : undefined;
+  const run = await setup(t, { capUsd: 0.02, gate });
+  const answer = await run.call("submit_jobs", { requests: [smallJob, unknownJob] });
+  assert.equal(answer.isError, true);
+  assert.match(textOf(answer), /Invalid arguments for this model/);
+  assert.match(textOf(answer), /budget_exceeded/);
+  assert.match(textOf(answer), /"index":1,"status":"unknown"/);
+  assert.equal(run.received("submit_jobs"), 1);
+  assert.deepEqual(await run.turns(), [null]);
+});
+
 test("a lost or ambiguous batch answer never causes another send or a guessed charge", async (t) => {
   for (const capUsd of [null, 1]) {
     for (const lost of [true, false]) {
