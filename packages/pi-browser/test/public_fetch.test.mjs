@@ -687,7 +687,7 @@ function readInChild(read, headers, body, how) {
   const code = `
     import net from "node:net";
     import { createRequire } from "node:module";
-    const { fetch: undiciFetch } = createRequire(${JSON.stringify(new URL("../package.json", import.meta.url).pathname)})("undici");
+    const { fetch: undiciFetch } = createRequire(new URL(${JSON.stringify(new URL("../package.json", import.meta.url).href)}))("undici");
     const { ${read} } = await import(${JSON.stringify(dist)});
     const parts = [];
     for await (const part of process.stdin) parts.push(part);
