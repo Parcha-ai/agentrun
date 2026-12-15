@@ -52,7 +52,7 @@
 import { createHash } from "node:crypto";
 // Without the store's settings this server has no id, so no run's computer is this server's either: only the exception's.
 import { type ComputerInfo, type ComputerProvider, DEADLINE_LABEL, epochOf, fail, ok, ownerOf, RUN_HASH_LABEL, RUN_LABEL, RUN_START_LABEL, type Result, runHashOf, RUN_SERVER_LABEL, sweep, type Swept } from "@parcha/agentrun-computer";
-import { loadArchilSettings, providerSettingsNow, UNUSED_DISK_PREFIX, unusedDiskOf } from "../archil-settings.js";
+import { checkDeletedDisk, loadArchilSettings, providerSettingsNow, UNUSED_DISK_PREFIX, unusedDiskOf } from "../archil-settings.js";
 import { KEY_TABLE, type KeyTable, type ProviderSettings, providerOptions } from "../computer-keys.js";
 import { FAUX_ENV } from "../model.js";
 import { FINAL_STATES, type RunRow, type RunState, type Store } from "../store/index.js";
@@ -622,6 +622,7 @@ async function sweepUnusedDisks(deps: JanitorDeps, cursor: { after?: string }, s
           if (cut.aborted) break;
           secrets.add(account.control.key());
           await deleteDisk(account.control, disk.diskId, { signal: cut });
+          await checkDeletedDisk(settings, disk, deps.log);
         }
         if (!cut.aborted) await settings.removeIf(key, value);
       } catch (error) {

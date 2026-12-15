@@ -157,6 +157,29 @@ test("a workspace ensure leaves a losing disk that another workspace has bound f
   assert.deepEqual(await store.settings.all({ prefix: "archil.unused-disk." }), []);
 });
 
+test("immediate cleanup reports an error if the workspace publishes the disk during its deletion", async t => {
+  const { store, control } = await setup(t);
+  const key = workspaceDiskKey("team-a");
+  const log = [];
+  t.mock.method(console, "error", line => log.push(line));
+  let id;
+  const fetch = async (url, init) => {
+    if (init.method === "DELETE" && url.endsWith(`/disks/${id}`)) await store.settings.put(key, { diskId: id, pending: true });
+    const response = await control.fetch(url, init);
+    if (init.method === "POST" && new URL(url).pathname === "/api/disks") {
+      id = (await response.clone().json()).data.diskId;
+      await store.settings.put(key, { diskId: "dsk-1234567890abcdef" });
+    }
+    return response;
+  };
+  await assert.rejects(ensureWorkspaceDisk({ store, workspace: "team-a", agents: [], defaultRegion: REGION,
+    control: { region: REGION, key: () => API, fetch }, disk: () => new FakeArchilDisk(),
+  }), /another disk/);
+  assert.equal(control.disks.size, 0);
+  assert.deepEqual(await store.settings.get(key), { diskId: id, pending: true });
+  assert.deepEqual(log.map(line => line.replace(/^at=\S+ /, "")), [`event=archil_published_disk_deleted diskId=${id} region=${REGION} level=error`]);
+});
+
 test("when Archil refuses to remove a losing disk the store keeps its account and scope for cleanup", async (t) => {
   const { store, control } = await setup(t, { answer: ({ method, path }) =>
     method === "DELETE" && /^\/api\/disks\/dsk-[a-f0-9]+$/.test(path) ? { status: 503, body: { error: "try later" } } : undefined });

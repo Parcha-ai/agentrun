@@ -14,6 +14,8 @@
 import { createHash, randomBytes } from "node:crypto";
 import { ApiError, type InputIssue } from "./errors.js";
 import { ARCHIL_API_KEY_ROW, envValue, type KeyEnv } from "./key-meta.js";
+import { errLine } from "./line-out.js";
+import { logLine } from "./print.js";
 import type { Runs, Settings } from "./store/index.js";
 import type { LaunchDisk } from "./run-launch.js";
 import { pinnedImage } from "./workspace/archil-disk.js";
@@ -279,7 +281,7 @@ async function launchUsesDisk(store: { settings: Pick<Settings, "get">; runs: Pi
     (await store.runs.list({ disk: diskId, purged: true, limit: 1 })).length > 0;
 }
 
-/** Recheck a failed delete against the scope's current record. A later writer may have
+/** Recheck a placement loss against the scope's current record. A later writer may have
  *  published this very id, even in a legacy row. That cancels the cleanup. */
 export async function unusedDiskOf(store: { settings: Pick<Settings, "get">; runs: Pick<Runs, "list"> }, key: string, value: unknown, defaultRegion: string) {
   const { diskId, region, scope } = (value ?? {}) as Partial<ArchilDiskRecord>;
@@ -290,7 +292,25 @@ export async function unusedDiskOf(store: { settings: Pick<Settings, "get">; run
   if (await launchUsesDisk(store, diskId)) return undefined;
   const current = await storedDiskOf(store, owner, scope, defaultRegion);
   if (!current) throw new Error(`cannot confirm a different disk in ${owner}`);
-  return current.diskId === diskId ? undefined : { diskId, region };
+  return current.diskId === diskId ? undefined : { diskId, region, owner };
+}
+
+/** Archil's delete and the settings read cannot be atomic. Flag an owner that now points at the
+ *  deleted disk, even if the new row has no region. A read failure cannot undo a confirmed delete. */
+export async function checkDeletedDisk(
+  settings: Pick<Settings, "get">, { diskId, region, owner }: { diskId: string; region: string; owner: string },
+  log: (line: string) => void = line => errLine(line, "error"),
+): Promise<void> {
+  let row: unknown;
+  try {
+    row = await settings.get(owner);
+  } catch {
+    log(logLine("archil_disk_delete_check_failed", { diskId, region, level: "error" }));
+    return;
+  }
+  if ((row as { diskId?: unknown } | undefined)?.diskId === diskId) {
+    log(logLine("archil_published_disk_deleted", { diskId, region, level: "error" }));
+  }
 }
 
 /** Publish a new disk before waiting for availability. Concurrent creators normally get the same
@@ -315,11 +335,15 @@ export async function storePendingDisk(
     // be published in this very account, so a region mismatch alone forbids deletion.
     const other = kept.diskId !== disk.diskId;
     if (other && discard) {
+      const unused = unusedDiskKey(disk.region, disk.diskId);
       try {
-        if (!await launchUsesDisk(store, disk.diskId)) await discard();
+        const loser = await unusedDiskOf(store, unused, disk, defaultRegion);
+        if (loser) {
+          await discard();
+          await checkDeletedDisk(store.settings, loser);
+        }
       } catch (error) {
         // A retry of the original request sees the winner. Leave the losing disk for the janitor.
-        const unused = unusedDiskKey(disk.region, disk.diskId);
         const failed = `The ${scope.kind} already has another disk. Cleanup of ${unused} failed: ${(error as Error).message}`;
         try {
           await store.settings.putIfAbsent(unused, disk);

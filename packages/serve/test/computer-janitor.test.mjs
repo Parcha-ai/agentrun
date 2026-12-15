@@ -810,6 +810,47 @@ test("the janitor cancels unused disk cleanup for a launch binding or a run that
   assert.deepEqual(await db.settings.get(`archil.launch.${bound}`), { workspace: "team-b" });
 });
 
+test("the janitor reports an error if an agent publishes the disk during its deletion", async t => {
+  const db = await sweptStore(t);
+  const id = "dsk-1000000000000001", other = "dsk-2000000000000002";
+  await db.settings.put("archil.agent.agent-1", { diskId: "dsk-3000000000000003" });
+  await unusedDisk(db.settings, id);
+  await unusedDisk(db.settings, other);
+  const control = archilControlFetch({ region: east, strict: true, disks: [{ id }, { id: other }] });
+  const fetch = async (url, init) => {
+    if (init.method === "DELETE" && url.endsWith(id)) await db.settings.put("archil.agent.agent-1", { diskId: id });
+    return control.fetch(url, init);
+  };
+  const log = [];
+  const janitor = startJanitor({ store: db, computers: computers([], {}), env: diskEnv, mountControl: { fetch }, log: line => log.push(line) });
+  await janitor.first;
+  await janitor.close();
+  assert.equal(control.disks.size, 0);
+  assert.deepEqual(await db.settings.get("archil.agent.agent-1"), { diskId: id });
+  assert.deepEqual(await db.settings.all({ prefix: "archil.unused-disk." }), []);
+  assert.deepEqual(log.map(line => line.replace(/^at=\S+ /, "")), [`event=archil_published_disk_deleted diskId=${id} region=${east} level=error`]);
+});
+
+test("a failed owner read after deletion is reported without scheduling the disk for deletion again", async t => {
+  const db = await sweptStore(t);
+  const id = "dsk-1000000000000001";
+  const key = await unusedDisk(db.settings, id);
+  await db.settings.put("archil.agent.agent-1", { diskId: "dsk-2000000000000002" });
+  const control = archilControlFetch({ region: east, strict: true, disks: [{ id }] });
+  const settings = over(db.settings, { get: async name => {
+    if (name === "archil.agent.agent-1" && !control.disks.has(id)) throw new Error("store offline");
+    return db.settings.get(name);
+  } });
+  const log = [];
+  const janitor = startJanitor({ store: over(db, { settings }), computers: computers([], {}), env: diskEnv,
+    mountControl: { fetch: control.fetch }, log: line => log.push(line) });
+  await janitor.first;
+  await janitor.close();
+  assert.equal(control.disks.size, 0);
+  assert.equal(await db.settings.get(key), undefined);
+  assert.deepEqual(log.map(line => line.replace(/^at=\S+ /, "")), [`event=archil_disk_delete_check_failed diskId=${id} region=${east} level=error`]);
+});
+
 test("the janitor limits unused disk retries and never substitutes a default key for a missing region", async t => {
   const db = await sweptStore(t);
   const missing = await unusedDisk(db.settings, "dsk-0000000000000000");
