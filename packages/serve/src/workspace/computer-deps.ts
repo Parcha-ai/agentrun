@@ -446,7 +446,11 @@ export function computerDepsFrom(options: ComputerDepsOptions): { computerForCla
     // Under --faux, its launch makes a faux provider's computer, its keys beside the package's: any other provider's is
     // made as without it.
     ...(faux ? {
-      keyTable: { keys: { ...KEY_TABLE.keys, ...faux.keyTable.keys }, labels: { ...KEY_TABLE.labels, ...faux.keyTable.labels } },
+      keyTable: {
+        keys: { ...KEY_TABLE.keys, ...faux.keyTable.keys },
+        labels: { ...KEY_TABLE.labels, ...faux.keyTable.labels },
+        settings: { ...KEY_TABLE.settings, ...faux.keyTable.settings },
+      },
       launch: (entry, spec) => faux.launch(entry as never, spec, options.dial ? { dial: options.dial } : {}),
       launches: (provider) => faux.owns(provider),
     } satisfies Pick<ComputerDeps, "keyTable" | "launch" | "launches"> : {}),

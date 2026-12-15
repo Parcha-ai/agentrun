@@ -429,6 +429,70 @@ test("Mode 2, a claim whose desktop is off finds its park's kept desktop ended: 
   assert.deepEqual(one.mounts.steps, [], "no credential to take on");
 });
 
+test("a headless run naming an AWS workspace disk on a GCP default uses AWS for runner exec, its box and janitor cleanup", { timeout: 60_000 }, async t => {
+  const { agent, follow, serve, withEnv } = await import("./support.mjs");
+  const { claimComputer } = await import("../dist/workspace/computer-deps.js");
+  const region = "aws-us-east-1", key = "fake-headless-east", image = `docker.io/library/debian@sha256:${"9e".repeat(32)}`;
+  const env = { AGENTRUN_ARCHIL_REGION: "gcp-us-central1", ARCHIL_API_KEY: DEFAULT_KEY,
+    AGENTRUN_ARCHIL_PLACEMENT: `workspace=${region}`, ARCHIL_API_KEY_AWS_US_EAST_1: key, AGENTRUN_ARCHIL_IMAGE: image };
+  withEnv(t, env, ["AGENTRUN_ARCHIL_S3_URL"]);
+  const control = archilControlFetch({ region, strict: true });
+  const disk = new FakeArchilDisk(), opened = [], boxes = [];
+  const account = vendor(scratch(), ["exec", "files", "processes"]);
+  const providers = { archil: options => { boxes.push([options.region, options.apiKey]); return account.provider; } };
+  const makeDisk = options => Object.assign(disk, { id: options.disk });
+  // Run an actual shell command through the runner's workspace before the sandbox mounts it.
+  // Start the sandbox eagerly so the scripted question parks the run with a box to clean up.
+  let shell;
+  const { api, store } = await serve(t, {
+    computers: { load: async (id, options) => {
+      assert.equal(id, "archil");
+      return providers.archil(options);
+    } },
+    archilControl: { fetch: control.fetch, makeDisk },
+    archil: { control: { fetch: control.fetch }, makeDisk: options => {
+      opened.push([options.disk, options.region, options.key()]);
+      return makeDisk(options);
+    } },
+    computerForClaim: async (launch, held, deps) => {
+      const answer = await deps.workspace.exec(["printf", "hello"], { env: { PATH: "/usr/bin:/bin" }, timeoutMs: 10_000 });
+      shell = [deps.noExec, answer.code, Buffer.from(answer.stdout).toString()];
+      return claimComputer(launch, held, { ...deps, startNow: true });
+    },
+  });
+  const placed = await api("POST", "/workspace/disk");
+  assert.equal(placed.status, 200, JSON.stringify(placed.body));
+  const diskId = placed.body.workspace_disk.disk_id;
+  const created = await api("POST", "/agents", agent("notes", { tools: ["ask_person"], computer: { kind: "sandbox", provider: "archil" } }));
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  const started = await api("POST", "/agents/notes/runs", { input: { content: "Pick a region." }, archil_disk: { disk_id: diskId } });
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  const runId = started.body.run_id;
+  const { last } = await follow(api, runId, ["input_required", "failed", "completed"]);
+  assert.equal(last.status, "input_required", JSON.stringify(last));
+  const { body } = await store.runs.launch(runId);
+  assert.equal(body.pane, undefined);
+  assert.deepEqual(body.archil_disk, { disk_id: diskId, kind: "launch", region });
+  assert.deepEqual(opened, [[diskId, region, key]]);
+  assert.deepEqual(shell, [undefined, 0, "hello"]);
+  assert.deepEqual(disk.calls.find(call => call.op === "exec").image, { baseImage: image });
+  const kept = await readKept(store.settings, runId);
+  assert.deepEqual([kept.disk, kept.region], [diskId, region]);
+  assert.deepEqual(boxes, [[region, key]]);
+  const mount = account.computers.get(kept.id).mount;
+  assert.deepEqual([mount.disk, mount.region], [diskId, region]);
+  assert.ok(control.users.size > 0);
+  // Advance only the janitor's clock past the keep, with the real parked row and provider.
+  const swept = await sweepKeptComputers({ store: { ...store, sealedKeys: { ...store.sealedKeys, clock: async () => kept.until + 1 } },
+    computers: { kinds: KINDS, providers, keyOf: async name => env[name] }, env, leftStart: {}, mountControl: { fetch: control.fetch } });
+  assert.deepEqual(swept.failed, []);
+  assert.deepEqual(swept.ended, [kept.id]);
+  assert.deepEqual(boxes, [[region, key], [region, key]]);
+  assert.deepEqual(deletes(account), [kept.id]);
+  assert.equal(control.users.size, 0);
+  assert.deepEqual([...new Set(control.requests.map(request => request.authorization))], [`Bearer ${key}`]);
+});
+
 test("reclaim after a stand-alone Archil region change ends the old box there and makes a fresh box here", async () => {
   const { archilProviderSettings } = await import("../dist/archil-settings.js");
   const groups = ["exec", "files", "processes"];
