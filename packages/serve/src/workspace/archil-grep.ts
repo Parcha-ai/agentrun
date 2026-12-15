@@ -43,20 +43,35 @@ export const GREP_STDERR_BYTES = 2048;
  * then its exit status, as the last line `rg-exit:<status>`.
  */
 export function grepCommand(request: GrepExec): string {
+  // The caller's path is a workspace path already (relativeSegments); this holds even for a caller that skipped it.
+  const within = request.within ?? "";
+  if (within !== "" && within.split("/").some((segment) => segment === "" || segment === "." || segment === ".." || /[\0\n]/.test(segment))) {
+    throw new Error(`grep's path ${JSON.stringify(within)} is not a plain relative path`);
+  }
   const args = [
     "rg", "--no-config", "--no-heading", "--with-filename", "--line-number", "--null", "--color", "never",
     "--hidden", "--no-ignore", "--max-filesize", String(request.fileMax),
     ...(request.recursive ? [] : ["--max-depth", "1"]),
     ...(request.globs ?? []).flatMap((glob) => ["-g", glob]), "-g", LINE_BREAK_NAMES,
-    "-e", request.pattern, "--", request.within === undefined || request.within === "" ? "." : `./${request.within}`,
+    "-e", request.pattern, "--", ".",
   ];
   // POSIX sh. ripgrep's status is written from inside the group, after it ends, and said after the pipe's other ends
-  // have: a container with no /tmp to write says no status, which is read as incomplete.
+  // have, in a folder of this call's own (mktemp), so two searches in one container never read each other's. No
+  // folder to make, or no mount to go into, says status 3: incomplete.
+  // The path is gone into, not given to ripgrep: ripgrep follows a link named as its path, and a link could name a
+  // file of the container's own. Once in, the folder is held whatever its name later becomes, and it must be the
+  // mount's root or below it, or nothing is searched (status 4: incomplete).
+  const into = within === "" ? [] : [
+    `root=$(pwd -P) && cd -P -- ${quote(`./${within}`)} 2>/dev/null || { echo rg-exit:4 >&2; exit 0; }`,
+    `case "$(pwd -P)/" in "$root"/*) ;; *) echo rg-exit:4 >&2; exit 0 ;; esac`,
+  ];
   return [
+    `t=$(mktemp -d 2>/dev/null) || { echo rg-exit:3 >&2; exit 0; }`,
     `cd /mnt/archil/${GREP_MOUNT} || { echo rg-exit:3 >&2; exit 0; }`,
-    `{ timeout -s KILL ${Math.max(1, Math.ceil(request.maxDurationSeconds))} ${args.map(quote).join(" ")} 2>/tmp/agentrun-rg.err; echo "$?" >/tmp/agentrun-rg.code; } | cut -b 1-${GREP_LINE_BYTES} | head -n ${request.maxResults + 1}`,
-    `tail -c ${GREP_STDERR_BYTES} /tmp/agentrun-rg.err >&2 2>/dev/null`,
-    `echo "" >&2; echo "rg-exit:$(cat /tmp/agentrun-rg.code 2>/dev/null)" >&2`,
+    ...into,
+    `{ timeout -s KILL ${Math.max(1, Math.ceil(request.maxDurationSeconds))} ${args.map(quote).join(" ")} 2>"$t/err"; echo "$?" >"$t/code"; } | cut -b 1-${GREP_LINE_BYTES} | head -n ${request.maxResults + 1}`,
+    `tail -c ${GREP_STDERR_BYTES} "$t/err" >&2 2>/dev/null`,
+    `echo "" >&2; echo "rg-exit:$(cat "$t/code" 2>/dev/null)" >&2`,
   ].join("\n");
 }
 
@@ -81,11 +96,19 @@ export class GrepPatternRefused extends Error {
 export function grepAnswer(request: GrepExec, stdout: string, stderr: string): GrepAnswer {
   const status = /(?:^|\n)rg-exit:(\d+)\s*$/.exec(stderr)?.[1];
   const said = stderr.replace(/(?:^|\n)rg-exit:\d*\s*$/, "");
-  // ripgrep's own refusal: a line it starts itself ("rg: regex parse error", "rg: error parsing glob"); a file's error
-  // line starts "rg: ./<path>".
-  if (status === "2" && /(?:^|\n)rg: (?:regex parse error|error parsing glob)/.test(said)) {
+  // ripgrep's own refusal: a line it starts itself ("rg: regex parse error", "rg: error parsing glob", a regex over
+  // its size limit); a file's error line starts "rg: ./<path>".
+  if (status === "2" && /(?:^|\n)rg: (?:regex parse error|error parsing glob|compiled regex exceeds size limit)/.test(said)) {
     throw new GrepPatternRefused(`ripgrep refused it: ${said.replace(/\s+/g, " ").trim().slice(0, 300)}`);
   }
+  // 2 is read as a search that ran when every line ripgrep said is a file's own error ("rg: ./<path>: ... (os error
+  // N)": a file it could not read is skipped). The search starts at "." (the path is gone into), so the start can't
+  // have that shape. Anything else (a flag it does not know, the start gone) is not a clean answer. The first line
+  // of a cut tail may be cut, so it is not read.
+  const told = said.split("\n");
+  if (said.length >= GREP_STDERR_BYTES) told.shift();
+  const errors = told.map((line) => line.trimEnd()).filter((line) => line !== "");
+  const filesOnly = errors.length > 0 && errors.every((line) => /^rg: \.\/.+: .*\(os error \d+\)$/.test(line));
   const lines = stdout.split("\n");
   if (lines.at(-1) === "") lines.pop();
   const matches: { file: string; line: number; text: string }[] = [];
@@ -95,12 +118,12 @@ export function grepAnswer(request: GrepExec, stdout: string, stderr: string): G
     const path = raw.slice(0, cut).replace(/^\.\//, "");
     const rest = /^(\d+):([\s\S]*)$/.exec(raw.slice(cut + 1));
     if (rest === null || path.split("/").some((segment) => segment === "" || segment === "." || segment === "..")) continue;
-    matches.push({ file: `${request.directory}/${path}`, line: Number(rest[1]), text: rest[2]!.replace(/\r$/, "") });
+    matches.push({ file: `${request.directory}/${request.within ? `${request.within}/` : ""}${path}`, line: Number(rest[1]), text: rest[2]!.replace(/\r$/, "") });
   }
   if (matches.length > request.maxResults) return { matches: matches.slice(0, request.maxResults), stoppedReason: "max_results" };
   // timeout -s KILL: the shell reports 128 + 9. A broken pipe (141, or ripgrep's own quiet exit) comes only after head
   // had all its lines, which is max_results above.
-  const stoppedReason = status === "0" || status === "1" || status === "2" ? "completed"
+  const stoppedReason = status === "0" || status === "1" || (status === "2" && filesOnly) ? "completed"
     : status === "137" || status === "124" ? "deadline"
     : "incomplete";
   return { matches, stoppedReason };

@@ -670,6 +670,8 @@ class ArchilWorkspace implements Workspace {
     const timeMs = options.timeMs ?? GREP_TIME_MS;
     if (!Number.isFinite(timeMs) || timeMs <= 0) throw new WorkspaceError("REFUSED", "grep's timeMs is a number above 0");
     const from = relativeSegments(options.path ?? "").join("/");
+    // ripgrep's lines are split at line breaks: a path holding one would name made-up files (archil-grep.ts).
+    if (from.includes("\n")) throw new WorkspaceError("REFUSED", `grep's path ${JSON.stringify(from)} holds a line break`, { path: from });
     const skip = options.skip === undefined ? undefined : skipSegments(options.skip);
     // ONE deadline for all of it, from now: the path's check, the disk's grep, and the size checks' listings. Past it,
     // grep returns what it has (truncated "time"), whatever the disk is still doing.

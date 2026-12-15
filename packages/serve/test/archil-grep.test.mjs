@@ -29,10 +29,22 @@ test("archil grep: ripgrep's lines are read as matches under the folder; its exi
   assert.deepEqual(grepAnswer(REQUEST, "./a\u00001:needle\n", "rg: ./gone.txt: No such file or directory (os error 2)\n\nrg-exit:2\n"), {
     matches: [{ file: "agents/a/runs/r/work/a", line: 1, text: "needle" }], stoppedReason: "completed",
   });
+  assert.deepEqual(grepAnswer(REQUEST, "", "rg: ./locked.txt: Permission denied (os error 13)\n\nrg-exit:2\n"), { matches: [], stoppedReason: "completed" }, "files it could not read alone: a clean none");
+  // 2 with any line not a file's own error: not a clean answer, matches or none.
+  assert.equal(grepAnswer(REQUEST, "", "rg: unrecognized flag --bogus\n\nrg-exit:2\n").stoppedReason, "incomplete", "another ripgrep's flags: not 'no matches' on every grep");
+  assert.equal(grepAnswer(REQUEST, "", "rg: .: No such file or directory (os error 2)\n\nrg-exit:2\n").stoppedReason, "incomplete", "the start gone");
+  assert.equal(grepAnswer(REQUEST, "./a\u00001:needle\n", "rg: ./a.txt: Permission denied (os error 13)\nsomething else\n\nrg-exit:2\n").stoppedReason, "incomplete");
+  assert.equal(grepAnswer(REQUEST, "", "\nrg-exit:2\n").stoppedReason, "incomplete", "2 with nothing said");
+  assert.equal(grepAnswer(REQUEST, "", "rg-exit:4\n").stoppedReason, "incomplete", "the path not gone into: not there, or not under the root");
+  // A tail cut at 2048 bytes: its first line may be a cut file line, and is not read.
+  const full = "rg: ./f.txt: Permission denied (os error 13)\n";
+  const tail = `ied (os error 13)\n${full.repeat(Math.ceil(2048 / full.length))}`.slice(-2048);
+  assert.equal(grepAnswer(REQUEST, "", `${tail}\nrg-exit:2\n`).stoppedReason, "completed", "the cut first line is not read");
+  assert.equal(grepAnswer(REQUEST, "", `${full}`.repeat(2) + "rg-exit:2\n").stoppedReason, "completed");
   assert.equal(grepAnswer(REQUEST, "./a\u00001:needle\n", "").stoppedReason, "incomplete", "no status said: not taken as completed");
   assert.equal(grepAnswer(REQUEST, "./a\u00001:needle\n", "\nrg-exit:\n").stoppedReason, "incomplete", "a status that could not be read back");
   assert.equal(grepAnswer(REQUEST, "", "rg-exit:3\n").stoppedReason, "incomplete", "the mount was not there to go into");
-  for (const refusal of ["rg: regex parse error:\n    (?<x\n    ^\nerror: unclosed group\n", "rg: error parsing glob '[a': unclosed character class\n"]) {
+  for (const refusal of ["rg: regex parse error:\n    (?<x\n    ^\nerror: unclosed group\n", "rg: error parsing glob '[a': unclosed character class\n", "rg: compiled regex exceeds size limit of 104857600\n"]) {
     assert.throws(() => grepAnswer(REQUEST, "", `${refusal}\nrg-exit:2\n`), (error) => {
       assert.equal(error.status, 400);
       assert.match(error.message, /^ripgrep refused it: rg: /);
@@ -40,25 +52,32 @@ test("archil grep: ripgrep's lines are read as matches under the folder; its exi
     });
   }
   // A file's own error line names it after "rg: ./": a file named like a refusal is still a file's error, and the
-  // status the shell said last is the one read, whatever a file's name put before it.
-  assert.equal(grepAnswer(REQUEST, "", "rg: ./regex parse error: Permission denied (os error 13)\nrg-exit:0\n\nrg-exit:2\n").stoppedReason, "completed");
+  // status the shell said last is the one read; a status line before it is not a file's error, so not clean.
+  assert.equal(grepAnswer(REQUEST, "./a\u00001:needle\n", "rg: ./regex parse error: Permission denied (os error 13)\n\nrg-exit:2\n").stoppedReason, "completed");
+  assert.equal(grepAnswer(REQUEST, "./a\u00001:needle\n", "rg: ./regex parse error: Permission denied (os error 13)\nrg-exit:0\n\nrg-exit:2\n").stoppedReason, "incomplete");
   // A path with an empty, "." or ".." segment (ripgrep never prints one; a name with a line break could make one up) is dropped.
   assert.deepEqual(grepAnswer(REQUEST, "./x\u00001:a\n./x/../../evil/f.txt\u00001:needle\n./a//b\u00001:needle\n./a/./b\u00001:needle\n../up\u00001:needle\n", "rg-exit:0\n").matches.map((m) => m.file), ["agents/a/runs/r/work/x"]);
 });
 
 test("archil grep: the command searches ./<within> in the mounted root, quotes the pattern and globs, leaves out names with a line break, cuts its lines and bounds stderr", () => {
-  assert.ok(grepCommand(REQUEST).includes("'--' '.' 2>/tmp/agentrun-rg.err"), "no within: the whole mount");
+  assert.ok(grepCommand(REQUEST).includes(`'--' '.' 2>"$t/err"`), "no within: the whole mount");
+  for (const within of ["..", "a/../b", "a//b", "./a", "a/", "a\nb", "a\0b"]) assert.throws(() => grepCommand({ ...REQUEST, within }), /not a plain relative path/, within);
+  assert.ok(grepCommand({ ...REQUEST, within: "-rf" }).includes("cd -P -- './-rf' "), "a name starting with - is a path, never an option");
+  assert.ok(!grepCommand(REQUEST).includes("pwd -P"), "no path: the mount's root itself");
   const command = grepCommand({ ...REQUEST, within: "sub dir/x", pattern: "it's $(x) `y`", globs: ["*.md", "!a'b"], recursive: false });
-  assert.match(command, new RegExp(`^cd /mnt/archil/${GREP_MOUNT} \\|\\| `));
-  assert.ok(command.includes(`'-e' 'it'\\''s $(x) \`y\`' '--' './sub dir/x'`), command);
+  assert.match(command, /^t=\$\(mktemp -d 2>\/dev\/null\) \|\| \{ echo rg-exit:3 >&2; exit 0; \}\n/, "a folder of this call's own for ripgrep's stderr and status");
+  assert.ok(!command.includes("/tmp/"), "no fixed name two searches could share");
+  assert.ok(command.includes(`\ncd /mnt/archil/${GREP_MOUNT} || `));
+  assert.ok(command.includes(`'-e' 'it'\\''s $(x) \`y\`' '--' '.' `), command);
+  assert.ok(command.includes(`\nroot=$(pwd -P) && cd -P -- './sub dir/x' 2>/dev/null || { echo rg-exit:4 >&2; exit 0; }\ncase "$(pwd -P)/" in "$root"/*) ;; *) echo rg-exit:4 >&2; exit 0 ;; esac\n`), "the path gone into, and held under the root");
   assert.ok(command.includes(`'-g' '*.md' '-g' '!a'\\''b' '-g' '!*\n*'`), "the caller's globs, then the line-break names left out, last");
   assert.ok(command.includes("'--max-depth' '1'"), "not recursive: the folder's own files");
   assert.ok(command.includes("'--hidden' '--no-ignore'"), "every file of the folder");
   assert.ok(!command.includes("'-L'") && !command.includes("--follow"), "links are never followed");
   assert.ok(command.includes("timeout -s KILL 5 "));
   assert.ok(command.includes("| cut -b 1-4096 | head -n 4\n"), command);
-  assert.ok(command.includes("tail -c 2048 /tmp/agentrun-rg.err >&2"), "ripgrep's stderr, its end alone");
-  assert.ok(command.endsWith(`echo "rg-exit:$(cat /tmp/agentrun-rg.code 2>/dev/null)" >&2`), "the status, last");
+  assert.ok(command.includes(`tail -c 2048 "$t/err" >&2`), "ripgrep's stderr, its end alone");
+  assert.ok(command.endsWith(`echo "rg-exit:$(cat "$t/code" 2>/dev/null)" >&2`), "the status, last");
 });
 
 test("archil-disk grep: one exec that mounts the run's root alone, read-only (no queue), searches within it, and never calls Archil's grep endpoint", async () => {
@@ -85,13 +104,13 @@ test("archil-disk grep: one exec that mounts the run's root alone, read-only (no
     const base = `http://127.0.0.1:${server.address().port}`;
     const disk = archilDisk({ disk: "dsk-0000000000000001", region: "aws-us-east-1", key: () => "loopback-dummy", baseUrl: base, s3BaseUrl: `${base}/` });
     const answer = await disk.grep({ directory: "agents/a/runs/r/work", within: "sub", pattern: "needle", recursive: true, maxResults: 5, maxDurationSeconds: 3, globs: ["*.txt"] });
-    assert.deepEqual(answer, { matches: [{ file: "agents/a/runs/r/work/a.txt", line: 2, text: "needle" }], stoppedReason: "completed" });
+    assert.deepEqual(answer, { matches: [{ file: "agents/a/runs/r/work/sub/a.txt", line: 2, text: "needle" }], stoppedReason: "completed" }, "ripgrep's ./a.txt, under the path gone into");
     const execs = seen.filter((call) => call.url === "/api/exec");
     assert.equal(execs.length, 1);
     const body = JSON.parse(execs[0].body);
     assert.deepEqual(Object.keys(body.disks), [GREP_MOUNT], "one mount");
     assert.equal(body.disks[GREP_MOUNT].subdirectory, "agents/a/runs/r/work", "the root, not the path searched");
-    assert.ok(body.command.includes("'--' './sub'"), "the path searched, inside the container");
+    assert.ok(body.command.includes("cd -P -- './sub' "), "the path searched, inside the container");
     assert.equal(body.disks[GREP_MOUNT].readOnly, true);
     assert.equal(body.disks[GREP_MOUNT].queueMs, undefined, "a read-only mount waits in no queue");
     assert.equal(body.imageId, undefined);
@@ -140,11 +159,20 @@ test("archil grep, with this machine's ripgrep: the folder's own files alone; a 
     ], "hidden and ignored files searched; a binary file, one over fileMax and every link left out");
     assert.equal(all.stoppedReason, "completed");
     // The count: with the links' target a match, one match asked for, the answer's stop reason is the folder's own.
-    const one = run({ ...request, pattern: "secret", maxResults: 1 });
+    const one = run({ ...request, pattern: "secret", maxResults: 1, globs: ["!locked.txt"] });
     assert.deepEqual(one, { matches: [], stoppedReason: "completed" }, "nothing through a link, and no max_results from it");
     assert.equal(run({ ...request, maxResults: 1 }).stoppedReason, "max_results");
     assert.deepEqual(run({ ...request, maxResults: 4 }).stoppedReason, "completed", "the four real matches fit: no line-break name took a line");
-    assert.deepEqual(run({ ...request, within: "sub" }).matches.map((m) => m.file), [`${request.directory}/sub/in.txt`], "within: that folder alone, its paths from the root");
+    assert.deepEqual(run({ ...request, pattern: "absent" }), { matches: [], stoppedReason: "completed" }, "no match, and a file it could not read (skipped): a clean none");
+    assert.throws(() => run({ ...request, pattern: "\\w{100000}" }), (error) => error.status === 400 && /size limit/.test(error.message), "a regex over ripgrep's size limit is refused, not 'no matches'");
+    assert.equal(run({ ...request, within: "gone" }).stoppedReason, "incomplete", "a path not there: not a clean none");
+    assert.deepEqual(run({ ...request, within: "dir-link" }), { matches: [], stoppedReason: "incomplete" }, "a link out as the path: nothing searched");
+    mkdirSync(join(folder, "sub", "deeper"));
+    writeFileSync(join(folder, "sub", "deeper", "d.txt"), "needle deeper\n");
+    symlinkSync("deeper", join(folder, "sub", "own-dir-link"));
+    assert.deepEqual(run({ ...request, within: "sub/own-dir-link" }).matches.map((m) => m.text), ["needle deeper"], "a link to a folder of the run's own is its own");
+    assert.deepEqual(run({ ...request, within: "sub/deeper" }).matches.map((m) => m.file), [`${request.directory}/sub/deeper/d.txt`], "a path's matches are named from the root");
+    assert.deepEqual(run({ ...request, within: "sub" }).matches.map((m) => m.file).sort(), [`${request.directory}/sub/deeper/d.txt`, `${request.directory}/sub/in.txt`], "within: that folder alone, its paths from the root, a link in it not walked");
     assert.deepEqual(run({ ...request, recursive: false, globs: ["*.txt"] }).matches.map((m) => m.file.slice(request.directory.length + 1)).sort(), ["ignored.txt", "own.txt"]);
     assert.throws(() => run({ ...request, pattern: "(unclosed" }), (error) => error.status === 400);
   } finally {

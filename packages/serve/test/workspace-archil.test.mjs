@@ -640,6 +640,8 @@ test("archil: a glob tested here (a file's name, a path glob under a path) costs
     return true;
   });
   assert.equal(disk.calls.length, calls, "refused before the disk is called");
+  await assert.rejects(workspace.grep("needle", { path: "d\ne" }), (error) => error.code === "REFUSED" && /holds a line break/.test(error.message));
+  assert.equal(disk.calls.length, calls, "a path with a line break is refused before the disk is called");
   assert.deepEqual((await workspace.grep("needle", { path: "notes", glob: `notes/${"*".repeat(250)}` })).matches.map((m) => m.path), [`notes/${name}`], "256 and under are taken");
 });
 
