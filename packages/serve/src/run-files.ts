@@ -291,10 +291,15 @@ export async function entryAt(workspace: Workspace, rel: string): Promise<Entry 
 }
 
 /** The listing entry of file `rel`, or undefined when there is none: not there, a link (never listed), a folder. */
-const fileEntry = async (workspace: Workspace, rel: string): Promise<Entry | undefined> => {
-  const entry = await entryAt(workspace, rel);
-  return entry?.kind === "file" ? entry : undefined;
-};
+export async function fileEntry(workspace: Workspace, rel: string): Promise<Entry | undefined> {
+  try {
+    const entry = workspace.fileEntry ? await workspace.fileEntry(rel) : await entryAt(workspace, rel);
+    return entry?.kind === "file" ? entry : undefined;
+  } catch (error) {
+    if (skipped(error)) return undefined;
+    throw error;
+  }
+}
 
 /** The one byte range a Range header asks of a file of `size` bytes, first and last byte; undefined for the whole file (no
  *  Range, or one this server does not take: another unit, several ranges, or a last byte before the first);
