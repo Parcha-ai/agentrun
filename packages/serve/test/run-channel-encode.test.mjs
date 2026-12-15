@@ -3,10 +3,11 @@
 // lastResort) and a run's own process (no handler). The channel goes on: the next call on it answers. A post's caller
 // still learns it (a journal's stage must), and a sender with no caller to tell (a timer's, a listener's) skips it.
 import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
 import { Duplex } from "node:stream";
 import { test } from "node:test";
 
-const { Channel } = await import("../dist/runner/run-channel.js");
+const { Channel, ABORT_UNCARRIED } = await import("../dist/runner/run-channel.js");
 const { liveTick } = await import("../dist/runner/run-child-live.js");
 
 /** Two sockets, each delivering what the other writes, a chunk at a time. */
@@ -28,10 +29,10 @@ function pair() {
   return ends;
 }
 
-function channels() {
+function channels(options = {}) {
   const [a, b] = pair();
-  const runner = new Channel(a);
-  const child = new Channel(b);
+  const runner = new Channel(a, options);
+  const child = new Channel(b, options);
   return { runner, child, close: () => (runner.close(), child.close()) };
 }
 
@@ -160,7 +161,7 @@ test("post throws args it cannot encode to its caller, sending nothing; tryPost 
   close();
 });
 
-test("a handed signal aborted with a reason the channel cannot encode aborts the other side's signal, the process untouched", async () => {
+test("a handed signal aborted with a reason the channel cannot encode aborts the other side's signal with a reason in fixed words, the process untouched", async () => {
   const { runner, child, close } = channels();
   let held;
   runner.expose("target", (method, [signal]) => void (method === "hold" && (held = signal)));
@@ -173,7 +174,7 @@ test("a handed signal aborted with a reason the channel cannot encode aborts the
   });
   assert.deepEqual(faults, []);
   assert.equal(held.aborted, true);
-  assert.equal(held.reason?.name, "AbortError");
+  assert.equal(held.reason?.message, ABORT_UNCARRIED);
   close();
 });
 
@@ -210,5 +211,188 @@ test("the run's process's live poll skips a state the channel cannot encode, and
   });
   assert.deepEqual(faults, []);
   assert.deepEqual(lives, [[{ held: { ready: {} } }, false], [{ held: "browser" }, false]]);
+  close();
+});
+
+/** What each call to `method` of target "target" answered: its value, or its error. */
+const settled = (channel, method, args = []) => channel.call("target", method, args).then((value) => ({ value }), (error) => ({ error }));
+
+test("a thrown revoked Proxy, or one whose getPrototypeOf trap throws, fails that call in plain words, the process untouched", async () => {
+  const { runner, child, close } = channels();
+  const revoked = () => {
+    const { proxy, revoke } = Proxy.revocable({}, {});
+    revoke();
+    return proxy;
+  };
+  const trapped = () => new Proxy({}, { getPrototypeOf: () => { throw new Error("no prototype"); } });
+  runner.expose("target", async (method) => {
+    if (method === "revoked") throw revoked();
+    if (method === "trapped") throw trapped();
+    if (method === "rejected") return Promise.reject(revoked());
+    return "fine";
+  });
+  const { answer, faults } = await processFaults(async () => ({
+    revoked: await settled(child, "revoked"),
+    trapped: await settled(child, "trapped"),
+    rejected: await settled(child, "rejected"),
+    next: await settled(child, "plain"),
+  }));
+  assert.deepEqual(faults, []);
+  for (const { error } of [answer.revoked, answer.trapped, answer.rejected]) {
+    assert.ok(error instanceof Error, String(error));
+    assert.equal(error.name, "TypeError");
+    assert.match(error.message, /^an answer cannot cross to the other process: /);
+  }
+  assert.deepEqual(answer.next, { value: "fine" });
+  assert.equal(child.waiting, 0);
+  close();
+});
+
+test("an answer whose getter throws an error whose words cannot be read, or a revoked Proxy, fails that call in plain words, the process untouched", async () => {
+  const { runner, child, close } = channels();
+  runner.expose("target", (method) => {
+    const thrown = method === "unreadable" ? unreadable(new Error("hidden")) : Proxy.revocable({}, {});
+    if (method !== "unreadable") thrown.revoke();
+    return { get field() { throw method === "unreadable" ? thrown : thrown.proxy; } };
+  });
+  const { answer, faults } = await processFaults(async () => ({
+    unreadable: await settled(child, "unreadable"),
+    revoked: await settled(child, "revoked"),
+  }));
+  assert.deepEqual(faults, []);
+  for (const { error } of [answer.unreadable, answer.revoked]) {
+    assert.ok(error instanceof Error, String(error));
+    assert.equal(error.message, "an answer cannot cross to the other process: it cannot be read");
+  }
+  close();
+});
+
+test("an error field the channel cannot clone is left out, its other fields and its words crossing", async () => {
+  const { runner, child, close } = channels();
+  runner.expose("target", () => {
+    throw Object.assign(new RangeError("the reason"), { code: "E_REASON", handler: { run() {} } });
+  });
+  const { answer, faults } = await processFaults(() => settled(child, "m"));
+  assert.deepEqual(faults, []);
+  assert.equal(answer.error.name, "RangeError");
+  assert.equal(answer.error.message, "the reason");
+  assert.equal(answer.error.code, "E_REASON");
+  assert.equal(answer.error.handler, undefined);
+  close();
+});
+
+test("a handed signal aborted with a reason that cannot be cloned aborts the other side's signal, the process untouched", async () => {
+  const { runner, child, close } = channels();
+  let held;
+  runner.expose("target", (method, [signal]) => void (method === "hold" && (held = signal)));
+  const controller = new AbortController();
+  const { faults } = await processFaults(async () => {
+    await child.call("target", "hold", [controller.signal]);
+    controller.abort({ run() {} });
+    await child.call("target", "after", []);
+  });
+  assert.deepEqual(faults, []);
+  assert.equal(held.aborted, true);
+  close();
+});
+
+const FRAME = 64 * 1024;
+
+// Bounded: before, such an answer was dropped and the call waited for ever.
+test("a thrown error past the frame (its message, a field) or one V8 cannot serialize (a message that is a function) fails that call in fixed words, nothing left waiting", { timeout: 10_000 }, async () => {
+  const { runner, child, close } = channels({ maxFrame: FRAME });
+  runner.expose("target", (method) => {
+    // Its message crosses twice, as its message and in its stack: past the frame at well under it.
+    if (method === "long") throw new Error("x".repeat(FRAME * 0.6));
+    if (method === "field") throw Object.assign(new Error("short"), { output: "y".repeat(FRAME * 2) });
+    if (method === "function") throw Object.defineProperty(new Error("short"), "message", { value: () => "words" });
+    return "fine";
+  });
+  const { answer, faults } = await processFaults(async () => ({
+    long: await settled(child, "long"),
+    field: await settled(child, "field"),
+    function: await settled(child, "function"),
+    next: await settled(child, "plain"),
+  }));
+  assert.deepEqual(faults, []);
+  for (const key of ["long", "field"]) {
+    assert.equal(answer[key].error?.name, "FrameTooLarge", key);
+    assert.match(answer[key].error.message, new RegExp(`^an error of \\d+ bytes is past the channel's ${FRAME}$`));
+  }
+  assert.equal(answer.function.error?.name, "TypeError");
+  assert.equal(answer.function.error.message, "an error cannot cross to the other process: a value in it cannot be cloned");
+  assert.deepEqual(answer.next, { value: "fine" });
+  assert.equal(child.waiting, 0);
+  close();
+});
+
+test("a post past the frame, or one V8 cannot serialize, throws to its caller, sending nothing; tryPost answers false; the next post crosses", async () => {
+  const { runner, child, close } = channels({ maxFrame: FRAME });
+  const heard = [];
+  runner.expose("sink", (method, args) => void heard.push([method, ...args]));
+  const { answer, faults } = await processFaults(async () => {
+    assert.throws(() => child.post("sink", "stage", ["s".repeat(FRAME * 2)]), (error) => error.name === "FrameTooLarge" && /^a post of stage is \d+ bytes, past the channel's /.test(error.message));
+    assert.throws(() => child.post("sink", "stage", [Object.defineProperty(new Error("e"), "message", { value: () => 1 })]), (error) => error.name === "TypeError" && /^a value of stage cannot cross to the other process: /.test(error.message));
+    const tried = child.tryPost("sink", "live", ["l".repeat(FRAME * 2)]);
+    child.post("sink", "stage", ["small"]);
+    await child.call("sink", "after", []);
+    return { tried };
+  });
+  assert.deepEqual(faults, []);
+  assert.deepEqual(answer, { tried: false });
+  assert.deepEqual(heard, [["stage", "small"], ["after"]]);
+  close();
+});
+
+test("a handed signal aborted with a reason past the frame aborts the other side's signal with a reason in fixed words", async () => {
+  const { runner, child, close } = channels({ maxFrame: FRAME });
+  let held;
+  runner.expose("target", (method, [signal]) => void (method === "hold" && (held = signal)));
+  const controller = new AbortController();
+  const { faults } = await processFaults(async () => {
+    await child.call("target", "hold", [controller.signal]);
+    controller.abort("r".repeat(FRAME * 2));
+    await child.call("target", "after", []);
+  });
+  assert.deepEqual(faults, []);
+  assert.equal(held.aborted, true);
+  assert.equal(held.reason?.message, ABORT_UNCARRIED);
+  close();
+});
+
+test("a call, post or answer that fails to cross lets go of the functions, objects and signals it handed: a thousand leave nothing kept", async () => {
+  const { runner, child, close } = channels({ maxFrame: FRAME });
+  const controller = new AbortController();
+  class Tool {
+    run() {
+      return 1;
+    }
+  }
+  runner.expose("target", (method) => {
+    if (method === "cyclic") return { done: () => 1, tool: new Tool(), loop: cyclic() };
+    if (method === "past") return { done: () => 1, big: "p".repeat(FRAME * 2) };
+    return "fine";
+  });
+  const { faults } = await processFaults(async () => {
+    for (let i = 0; i < 1000; i++) {
+      await child.call("target", "m", [() => i, new Tool(), controller.signal, cyclic()]).catch(() => undefined);
+      await child.call("target", "m", [() => i, controller.signal, "c".repeat(FRAME * 2)]).catch(() => undefined);
+      assert.throws(() => child.post("target", "m", [() => i, controller.signal, { ready: Promise.resolve() }]));
+      assert.throws(() => child.post("target", "m", [() => i, controller.signal, "q".repeat(FRAME * 2)]));
+    }
+    for (let i = 0; i < 100; i++) {
+      await settled(child, "cyclic");
+      await settled(child, "past");
+    }
+  });
+  assert.deepEqual(faults, []);
+  assert.equal(child.handed, 0);
+  assert.equal(runner.handed, 0);
+  assert.equal(getEventListeners(controller.signal, "abort").length, 0);
+  assert.equal(child.waiting, 0);
+  // What crosses is still kept: the count is of what failed alone.
+  await child.call("target", "m", [() => 1, controller.signal]);
+  assert.equal(child.handed, 2);
+  assert.equal(getEventListeners(controller.signal, "abort").length, 1);
   close();
 });
