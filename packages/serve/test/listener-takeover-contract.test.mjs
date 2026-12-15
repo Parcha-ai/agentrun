@@ -8,9 +8,11 @@ import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { test } from "node:test";
 import { listenFirst, takeOver } from "../dist/listen-first.js";
+import { within } from "./runner-support.mjs";
 import { serve } from "./support.mjs";
 
 const host = "127.0.0.1";
+const REPLY_MS = 15_000;
 
 async function warming(t) {
   const listener = await listenFirst({ host, port: 0, data: tmpdir(), env: {} });
@@ -37,7 +39,7 @@ async function warming(t) {
 function client(t, port) {
   const agent = new Agent({ keepAlive: true, maxSockets: 1 });
   t.after(() => agent.destroy());
-  return (path, id) => new Promise((resolve, reject) => {
+  return (path, id) => within(new Promise((resolve, reject) => {
     const req = get({ host, port, agent, path, headers: { "x-request-id": id } }, (res) => {
       const socket = res.socket;
       let text = "";
@@ -47,10 +49,10 @@ function client(t, port) {
       res.once("end", () => resolve({ socket, status: res.statusCode, headers: res.headers, text }));
     });
     req.once("error", reject);
-  });
+  }), `GET ${path} (${id}) response end`, REPLY_MS);
 }
 
-test("takeover during the disk read lets the original health answer finish once", async (t) => {
+test("takeover during the disk read lets the original health answer finish once", { timeout: 120_000 }, async (t) => {
   const { listener, port } = await warming(t);
   const read = client(t, port);
   const events = [];
@@ -87,7 +89,7 @@ test("takeover during the disk read lets the original health answer finish once"
       }
     });
   });
-  const [answer] = await Promise.all([read("/v2/health", "starting"), swapped]);
+  const [answer] = await Promise.all([read("/v2/health", "starting"), within(swapped, "health takeover", REPLY_MS)]);
   assert.deepEqual(events, ["statfs started", "takeover", "statfs settled", "finish"]);
   assert.equal(answer.status, 503);
   assert.equal(answer.headers["retry-after"], "2");
@@ -97,7 +99,7 @@ test("takeover during the disk read lets the original health answer finish once"
   assert.equal(body.checks.store, "opening");
 });
 
-test("takeover replaces both handlers and keeps the connection for the next request", async (t) => {
+test("takeover replaces both handlers and keeps the connection for the next request", { timeout: 120_000 }, async (t) => {
   const { listener, port } = await warming(t);
   const read = client(t, port);
   const first = await read("/v2/agents", "first");
@@ -122,7 +124,7 @@ test("takeover replaces both handlers and keeps the connection for the next requ
   assert.equal(next.text, "ready");
 });
 
-test("the host takes over the supplied listener and answers like a fresh server", async (t) => {
+test("the host takes over the supplied listener and answers like a fresh server", { timeout: 120_000 }, async (t) => {
   const { listener, port, start } = await warming(t);
   const read = client(t, port);
   const [request] = listener.listeners("request");
@@ -152,10 +154,10 @@ test("the host takes over the supplied listener and answers like a fresh server"
   }
 });
 
-function upgradeReply(t, port) {
+function upgradeReply(t, port, phase) {
   const socket = connect({ host, port });
   t.after(() => socket.destroy());
-  return new Promise((resolve, reject) => {
+  return within(new Promise((resolve, reject) => {
     let reply = "";
     socket.setEncoding("latin1");
     socket.on("data", (chunk) => { reply += chunk; });
@@ -164,16 +166,16 @@ function upgradeReply(t, port) {
     socket.once("connect", () => socket.write(
       "GET /unmatched HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
     ));
-  });
+  }), `${phase} upgrade EOF`, REPLY_MS);
 }
 
-test("the same upgrade changes from a warming refusal to the host's ordinary miss", async (t) => {
+test("the same upgrade changes from a warming refusal to the host's ordinary miss", { timeout: 120_000 }, async (t) => {
   const { listener, port, start } = await warming(t);
   assert.equal(listener.listenerCount("upgrade"), 1);
-  assert.equal(await upgradeReply(t, port),
+  assert.equal(await upgradeReply(t, port, "warming"),
     "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nRetry-After: 2\r\nContent-Length: 0\r\n\r\n");
   await start();
   assert.equal(listener.listenerCount("upgrade"), 1);
-  assert.equal(await upgradeReply(t, port),
+  assert.equal(await upgradeReply(t, port, "ready"),
     "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
 });
