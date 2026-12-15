@@ -97,3 +97,36 @@ test("a cancel of a run a person stopped ends it cancelled: it leaves the active
   const row = await store.runs.get(runId);
   assert.deepEqual([row.state, row.outcome], ["stopped", "cancelled"], "stored as a cancel that wins a stop is");
 });
+
+test("a paid follow-up aimed at a turn is refused at a run a person stopped before its message reaches the run, even naming the stop's own epoch and end", { timeout: 150_000 }, async (t) => {
+  withEnv(t, { FAUX_WEB_LOG: join(await scratch(t), "dialled.txt") });
+  const submitted = [];
+  const { api, store } = await serve(t, { ...GATE, beforeSubmit: (runId) => void submitted.push(runId) });
+  assert.equal((await api("PUT", "/settings/tools", { web_fetch: { permission: "ask" } })).status, 200);
+  const ask = `Fetch ${PAGE} once.`;
+  assert.equal((await retried(api)("POST", "/agents", agent("stopped-follow-up", { harness: "pi", instructions: ask, tools: ["web_fetch"] }))).status, 201);
+  const run = await retried(api)("POST", "/agents/stopped-follow-up/runs", { input: { content: ask } });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  const runId = run.body.run_id;
+  await follow(api, runId, ["input_required"], { deadlineMs: 55_000 });
+  await until(api, runId, ({ one }) => one[2]?.kind === "approval", "parked on its approval");
+  assert.equal((await api("POST", `/runs/${runId}/stop`, {})).body.stopped, true);
+  await until(api, runId, ({ one }) => one[1] === "idle" && one[2]?.kind === "stopped", "stopped");
+  let stopped;
+  for (const end = Date.now() + 30_000; ; await sleep(100)) {
+    stopped = await store.runs.get(runId);
+    if (stopped.state === "stopped" && stopped.outcome === "stopped") break;
+    assert.ok(Date.now() < end, `the stop is taken: the row is ${stopped.state}, ${stopped.outcome}`);
+  }
+  assert.equal((await api("GET", `/runs/${runId}`)).body.completed_turn, undefined, "a person's stop is no completed turn");
+  const rows = (await store.commands(runId, 0)).length;
+
+  // The stop's own epoch and end, as a client that read them elsewhere would send: refused as no completed turn, at the
+  // route, before the message reaches the run's write.
+  const sent = await api("POST", `/runs/${runId}/messages`, { content: "Go on.", expect_mode: "follow_up", follow_up_after: `${stopped.epoch}.${stopped.endedAt}` }, { "idempotency-key": "stopped-turn" });
+  assert.equal(sent.status, 412, JSON.stringify(sent.body));
+  assert.equal(sent.body.error?.details?.reason, "mode_not_expected");
+  assert.deepEqual(submitted, [], "the message never reached the run's write");
+  assert.equal((await store.commands(runId, 0)).length, rows, "no row written");
+  assert.deepEqual(await store.runs.get(runId), stopped, "the run is as it was");
+});
