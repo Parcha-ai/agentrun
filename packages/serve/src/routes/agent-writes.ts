@@ -21,6 +21,7 @@ interface AgentWriteDeps {
   readonly triggers: Pick<Triggers, "agentArchived" | "agentUnarchived">;
   revisionOf(id: string, revision: string): ReturnType<typeof agentRevision>;
   restoreTriggers(): boolean;
+  readonly editing: WeakMap<IncomingMessage, AgentEntry>;
   needAgent(id: string): Promise<AgentEntry>;
   signIns: Pick<ReturnType<typeof signInsOverStore>, "forget">;
   agentWrite<T>(id: string, work: () => Promise<T>): Promise<T>;
@@ -39,7 +40,7 @@ interface AgentWriteDeps {
 
 export function agentWriteRoutes({
   store, triggers, revisionOf, restoreTriggers,
-  needAgent, agentWrite, deleteAgentInTurn, dropRemovedUploads, createAgentOf, reviseAgentOf,
+  editing, needAgent, agentWrite, deleteAgentInTurn, dropRemovedUploads, createAgentOf, reviseAgentOf,
   signIns,
   reconcileComputer, refuseHarness, bodyOf, linkOrigin, agentExtra, idempotent, send,
 }: AgentWriteDeps) {
@@ -56,6 +57,7 @@ export function agentWriteRoutes({
 
   async function updateDefinition(req: IncomingMessage, res: ServerResponse, id: string) {
     const entry = await needAgent(id);
+    editing.set(req, entry);
     const match = req.headers["if-match"];
     if (match !== undefined && match !== etagOf(entry)) throw new ApiError("precondition_failed", `If-Match is ${match}, and the agent's current revision is ${etagOf(entry)}`);
     const body = await bodyOf(req);

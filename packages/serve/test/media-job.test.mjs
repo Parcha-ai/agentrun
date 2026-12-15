@@ -2,6 +2,10 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { driveMediaJob, recoverMediaTurn } from "../dist/runner/media-job.js";
 
+import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
+import { sessionSpendOf } from "@parcha/agentrun-kernel";
+import { runCap, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
+
 const model = "fal-ai/flux/schnell";
 const request_id = "request-12345";
 
@@ -86,6 +90,116 @@ test("an endpoint can return a different queue app for live and recovered receip
   }
 });
 
+
+for (const [version, mode, settings, hold, charge] of [
+  ["v2.6", "text", {}, 1.4, 0.7],
+  ["v2.6", "text", { generate_audio: true }, 1.4, 0.7],
+  ["v2.6", "text", { generate_audio: false }, 0.7, 0.35],
+  ["v2.6", "image", { generate_audio: true, voice_ids: ["voice"] }, 3, 0.84],
+  ["v2.6", "image", { generate_audio: false, voice_ids: ["voice"] }, 3, null],
+  ["v2.5-turbo", "text", {}, 3, 0.35],
+]) {
+  test(`Kling ${version} ${mode} ${JSON.stringify(settings)} uses the sent settings on collection and after a wake`, async () => {
+    const { falJob } = await import("../dist/fal-gateway.js");
+    const { bookedIn } = await import("../dist/paid-calls.js");
+    const { falLengthRules } = await import("../dist/fal-length-rule.js");
+    const { readFileSync } = await import("node:fs");
+    const docs = JSON.parse(readFileSync(new URL("./fixtures/fal-openapi.json", import.meta.url), "utf8"));
+    const f = fixture();
+    const endpoint = `fal-ai/kling-video/${version}/pro/${mode}-to-video`;
+    const input = { duration: "abc", ...settings };
+    const store = memorySessionStore();
+    const open = async () => runCap({ sessions: store, capUsd: () => 5, modelOf: () => undefined }).tools(await store.open(TOOL_SESSION));
+    f.job.model = endpoint;
+    f.job.input = async () => input;
+    Object.assign(f.job.gateway, {
+      prices: undefined, estimate: false, models: [endpoint],
+      lengths: falLengthRules({ read: async (id) => docs[id] }),
+      fetch: async (url, init) => {
+        const headers = { "x-litellm-response-cost": "0" };
+        if (new URL(url).pathname === "/fal-pricing") return Response.json({ prices: [{ endpoint_id: endpoint, unit: "seconds", unit_price: 0.07, currency: "USD" }] });
+        if (init.method === "POST") return Response.json({ request_id }, { headers });
+        if (url.endsWith("/status")) return Response.json({ status: "COMPLETED" });
+        assert.ok(url.endsWith(request_id));
+        return Response.json({ duration: 5 }, { headers: { ...headers, "x-fal-billable-units": "5" } });
+      },
+    });
+    const expected = charge ?? hold;
+    f.job.paid = await open();
+    assert.equal((await f.claim()).state, "parked");
+    assert.equal(f.job.paid.spentUsd(), hold);
+    f.job.paid = await open();
+    assert.equal((await f.claim(7000)).state, "complete");
+    assert.equal(sessionSpendOf(await store.read(TOOL_SESSION)).spentUsd, expected);
+    assert.equal((await store.read(TOOL_SESSION)).some((r) => r.kind === "runner.charge"), charge !== null);
+
+    const sessions = memorySessionStore();
+    const paid = await runCap({ sessions, capUsd: () => 5, modelOf: () => undefined }).tools(await sessions.open(TOOL_SESSION));
+    const answer = await bookedIn({ call: "render", paid }, () => falJob({ model: endpoint, input }, f.job.gateway));
+    assert.ok(answer.ok);
+    assert.equal(sessionSpendOf(await sessions.read(TOOL_SESSION)).spentUsd, expected);
+  });
+}
+
+for (const [body, stated, expected, replyKind = "intact"] of [
+  [{ usage: { cost: 0.125 } }, undefined, 0.125],
+  [{ usage: { cost: 1.25 } }, undefined, 1.25],
+  [{ usage: { cost: "0.125" } }, undefined, null],
+  [{}, undefined, null],
+  [{ usage: { cost: 0.125 } }, "0.4", 0.4],
+  [{ usage: { cost: 0.9 } }, "0.42", 0.42, "cut"],
+  [{ usage: { cost: 0.9 } }, undefined, 0.9, "cut"],
+  [{ usage: { cost: 4.2 } }, undefined, 4.2, "cut"],
+  [{ usage: { cost: "bad" } }, "0.42", 0.42, "cut"],
+  [{ usage: { cost: "bad" } }, undefined, null, "cut"],
+  [{ usage: { cost: 0.9 } }, undefined, 0.9, "lost"],
+]) {
+  test(`wake after ${replyKind} submit (${stated ?? "unknown"}) with ${JSON.stringify(body)} books once across claims`, async (t) => {
+    const lines = [];
+    t.mock.method(console, "error", (line) => lines.push(line.replace(/^at=\S+ /, "")));
+    const f = fixture();
+    const store = memorySessionStore();
+    const cap = replyKind === "intact" ? 1 : 3;
+    const open = async () => runCap({ sessions: store, capUsd: () => cap, modelOf: () => undefined }).tools(await store.open(TOOL_SESSION));
+    const gateway = f.job.gateway;
+    delete gateway.prices;
+    gateway.estimate = false;
+    gateway.lengths = { sizeFor: async () => ({ why: "no default" }) };
+    const fetch = gateway.fetch;
+    gateway.fetch = async (url, init) => {
+      if (new URL(url).pathname === "/fal-pricing") return Response.json({ prices: [], has_more: false });
+      if (url.endsWith(request_id)) return Response.json(body, { headers: { "x-litellm-response-cost": "0", "x-fal-billable-units": "3" } });
+      const reply = await fetch(url, init);
+      if (url.includes("/media-receipts/")) return Response.json({ ...await reply.json(), usd: null });
+      if (init.method !== "POST") return reply;
+      if (replyKind === "lost") throw new Error("connection lost");
+      if (replyKind === "cut") return new Response(new ReadableStream({ pull(c) { c.error(new Error("cut")); } }),
+        { headers: stated ? { "x-litellm-response-cost": stated } : {} });
+      if (!stated && !body.usage) reply.headers.delete("x-litellm-response-cost");
+      else reply.headers.set("x-litellm-response-cost", stated ?? "0");
+      return reply;
+    };
+    f.job.paid = await open();
+    assert.equal((await f.claim()).state, "parked");
+    assert.equal(f.job.paid.spentUsd(), stated ? Number(stated) : cap);
+    assert.equal((await store.read(TOOL_SESSION)).find((e) => e.kind === "runner.turn").data.usd, stated ? Number(stated) : null);
+    for (const at of [7000, 9500, 12000]) {
+      f.job.paid = await open();
+      assert.equal((await f.claim(at)).state, "complete");
+      assert.ok(Math.abs(f.job.paid.spentUsd() - (expected ?? cap)) < 1e-12);
+      body.usage = { cost: expected === null ? null : 9 };
+    }
+    const records = await store.read(TOOL_SESSION);
+    assert.equal(sessionSpendOf(records).spentUsd, expected ?? cap);
+    assert.equal(records.filter((e) => e.kind === "runner.turn").length, 1);
+    const charges = records.filter((e) => e.kind === "runner.charge");
+    assert.equal(charges.length, stated || expected === null ? 0 : 1);
+    if (charges.length) assert.equal(charges[0].data.usd, expected);
+    if (expected > cap) assert.ok(Math.abs(charges[0].data.overHoldUsd - (expected - cap)) < 1e-12);
+    assert.equal(f.events.filter((e) => e === "submit").length, 1);
+    assert.deepEqual(lines, ["event=fal_unpriced run=example route=gateway jobs=1"]);
+  });
+}
 
 test("one admission and receipt, then each wake uses only the recorded request", async () => {
   const f = fixture();

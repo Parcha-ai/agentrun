@@ -84,17 +84,13 @@ test("owed is set only in the OWED tables of browser-cost.ts and compute-cost.ts
   assert.deepEqual(passes.filter(({ passedOn }) => !passedOn), [], "every other `owed: true as const` only passes on the owed it was given");
 });
 
-// `hold` (kernel/cap run-cap.ts) gives a step back on a lost claim: money reserved, never booked as cut. So only the
-// browser's holds set it, in browser-cost.ts: its ledger holds (holdOf: a session's reserve, a reopen's, a delayed
-// release, a person's time) and a browser call's hold. Every other `hold: true` only passes on the one it was given; the
-// recorder's credential `hold` (pi-browser, which reaches no ledger), computer-bench's `hold` (a serve run's create
-// body, asking for a held computer) and the held computers' one create body (computers-held.ts attemptBody, the same
-// ask) are other words for other things. Words in a string (a held computer's "a run
-// started with hold: true", computer-held.ts) set nothing: strings are read as empty.
+// A lost claim gives back a hold-only step. These reservations cover the browser's ledger and call holds,
+// a computer's next stretch of time and the temporary reservation that sizes a fal batch. The batch returns
+// that reservation before it admits individual jobs, whose pending steps can incur charges.
+// Other ledger sites only pass on the flag. The recorder's credential hold and requests to create a held
+// computer use the same word outside the ledger. Ignore occurrences inside string literals.
 const STRINGS = /"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`/g;
-// And a computer's stretch ahead (compute-cost.ts holdOf, #3338): money reserved for time it may run, given back at each
-// stretch's booking and at its settle, never booked.
-test("hold is set in exactly two places in browser-cost.ts and one in compute-cost.ts, on hold-only steps; elsewhere only passed on", () => {
+test("hold is set only for two browser reservations, one compute reservation and the fal batch sizing step", () => {
   const setters = [];
   const passes = [];
   for (const file of sources()) {
@@ -113,7 +109,10 @@ test("hold is set in exactly two places in browser-cost.ts and one in compute-co
   setters.splice(setters.indexOf(createBody[0]), 1);
   const browser = setters.filter(({ where }) => where.startsWith("serve/src/browser-cost.ts:"));
   const compute = setters.filter(({ where }) => where.startsWith("serve/src/compute-cost.ts:"));
-  assert.equal(browser.length + compute.length, setters.length, `hold is set only in browser-cost.ts and compute-cost.ts: ${JSON.stringify(setters.map(({ where }) => where))}`);
+  const batch = setters.filter(({ where }) => where.startsWith("serve/src/fal-batch.ts:"));
+  assert.equal(browser.length + compute.length + batch.length, setters.length, `unexpected hold setter among ${JSON.stringify(setters.map(({ where }) => where))}`);
+  assert.equal(batch.length, 1, "exactly one hold-only step in fal-batch.ts");
+  assert.match(batch[0].line, /const fit = await paidStep\(paid, call, \{ \.\.\.fee, name, by, hold: true, least:/, "only the sizing step can be given back on a lost claim");
   assert.equal(browser.length, 2, `exactly two setters in browser-cost.ts: ${JSON.stringify(browser.map(({ where }) => where))}`);
   assert.equal(browser.filter(({ line }) => /booking\.admit\(\{ id, name, holdUsd: usd/.test(line)).length, 1, "one in holdOf, the ledger's holds");
   assert.equal(browser.filter(({ line }) => /name: "this browser call"/.test(line)).length, 1, "one on a browser call's hold");

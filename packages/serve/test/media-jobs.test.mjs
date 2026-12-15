@@ -182,6 +182,9 @@ test("a job open at the run's end reads only what the end persisted", () => {
     [{ state: "failed", cause: "refused", mediaFailure: { kind: "submission" } }, true, ["unknown", undefined]],
     [{ state: "failed", cause: "refused", mediaFailure: { kind: "model_input" } }, false, ["unknown", undefined]],
     [{ state: "failed", cause: "refused", mediaFailure: { kind: "model_input" } }, true, ["failed", "model_input"]],
+    // An output fal made that could not be saved: the job ran at fal, so it failed, named, only where it has a receipt.
+    [{ state: "failed", cause: "platform", mediaFailure: { kind: "output_unsaved" } }, true, ["failed", "output_unsaved"]],
+    [{ state: "failed", cause: "platform", mediaFailure: { kind: "output_unsaved" } }, false, ["unknown", undefined]],
     // A stop or a cancel is the run's: the job stopped with it.
     [{ state: "stopped", outcome: "cancelled" }, true, ["stopped", undefined]],
     [{ state: "stopped", outcome: "stopped" }, false, ["stopped", undefined]],

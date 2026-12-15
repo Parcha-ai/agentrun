@@ -25,6 +25,7 @@ import type { PublicFetchOptions } from "@parcha/pi-browser";
 import type { McpEnded, McpKeys, McpMeter, McpOpenJob, McpQuote, McpResults } from "./mcp-gateway.js";
 import { FETCH_USER_AGENT } from "./fetch-user-agent.js";
 import { derivedSeconds, FAL_LENGTH_RULES, type FalDerived, type FalLengthRules, type FalWorst } from "./fal-length-rule.js";
+import { jsonKey, shownJson } from "./fal-shown.js";
 import { voiceSeconds } from "./media-duration.js";
 import { imageFileName, imageSize, type ImagePixels } from "./image-size.js";
 import { SAVE_MAX_BYTES, type SaveSlots, SERVER_SLOTS } from "./web-save.js";
@@ -56,6 +57,16 @@ const onFalHost = (url: string): boolean => URL.parse(url)?.hostname === FAL_MCP
  *  `fal` or its URL is on fal's MCP host; the `meter` a save pins (mcp-gateway.ts mcpPinOf). */
 export const meterNamed = (url: string, named?: string | null): FalMeterName | undefined => (named === FAL_METER || onFalHost(url) ? FAL_METER : undefined);
 
+/** A single job's admission and settlement rules, including the index before any budget split. */
+export type FalBatchItem = {
+  index: number;
+  holdUsd: number | null;
+  basis: string;
+  unitUsd?: number;
+  estimate: boolean;
+  result(item: unknown): McpOpenJob;
+};
+
 /** One job a call submits: its endpoint and input as the call gives them, and its index in a submit_jobs call. */
 export type FalJob = { endpoint: string | undefined; input: unknown; index?: number };
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
@@ -74,6 +85,24 @@ export function falJobsOf(tool: string, args: unknown): FalJob[] | undefined {
 
 /** Whether fal bills a call of `tool`: one that submits jobs. */
 export const falBills = (tool: string): boolean => falJobsOf(tool, {}) !== undefined;
+
+/** Per unknown job, hold up to $3, with at least a cent of room. Never shrink the priced part of a batch. */
+export const FAL_UNPRICED_HOLD_USD = 3;
+export const FAL_UNPRICED_LEAST_USD = 0.01;
+export function falAdmission(priced: number, basis: string, jobs = 0) {
+  if (!jobs) return { holdUsd: priced, basis };
+  const words = `${basis}; up to $${FAL_UNPRICED_HOLD_USD} each for ${jobs} unpriced`;
+  return {
+    holdUsd: micro(priced + jobs * FAL_UNPRICED_HOLD_USD),
+    basis: words,
+    least: { usd: micro(priced + jobs * FAL_UNPRICED_LEAST_USD), basis: `${basis}; at least $0.01 each for ${jobs} unpriced` },
+  };
+}
+
+/** A missing local quote at admission. A gateway can still return a charge. Never log input or upstream text. */
+export function logUnpricedFal(run: string | undefined, route: "gateway" | "direct" | "mcp", jobs: number): void {
+  errLine(logLine("fal_unpriced", { run: run ?? "unknown", route, jobs }), "info", run);
+}
 
 /** The top-level settings of one job, shared by the MCP and built-in fal tools. Keep the original input
  *  unless a setting changes. Some models take tolerance as a string and default to more than 2. */
@@ -183,7 +212,7 @@ function perGeneration(endpoint: string, input: Record<string, unknown>): { n: n
   if (!each) return undefined;
   const given = input[each.field];
   if (given === undefined || given === null) return { n: each.fallback ?? 1, from: `${each.field} ${each.fallback ?? 1}, its default` };
-  if (!Number.isInteger(given) || (given as number) < 1 || (given as number) > each.max) return { why: `${each.field} ${JSON.stringify(given)} is not a whole number from 1 to ${each.max} (the images each generation returns, multiplying its num_images)` };
+  if (!Number.isInteger(given) || (given as number) < 1 || (given as number) > each.max) return { why: `${each.field} ${shownJson(given)} is not a whole number from 1 to ${each.max} (the images each generation returns, multiplying its num_images)` };
   return { n: given as number, from: `${each.field} ${given}` };
 }
 
@@ -225,7 +254,7 @@ function namedSeconds(input: Record<string, unknown>, field: "duration" | "music
 function planSeconds(input: Record<string, unknown>): { seconds: number; from: string } | "bad" | { why: string } | undefined {
   if (input.music_length_ms !== undefined) return { why: "names both music_length_ms and a composition_plan: a plan sets the song's length and music_length_ms goes only with a prompt (fal's OpenAPI), so send one of them" };
   const keep = input.respect_sections_durations;
-  if (keep !== undefined && keep !== true) return { why: `has a composition_plan with respect_sections_durations ${JSON.stringify(keep)}, so the model may change its sections' lengths: they are read only when it is true or left out (fal's OpenAPI default is true)` };
+  if (keep !== undefined && keep !== true) return { why: `has a composition_plan with respect_sections_durations ${shownJson(keep)}, so the model may change its sections' lengths: they are read only when it is true or left out (fal's OpenAPI default is true)` };
   const sections = isObject(input.composition_plan) ? input.composition_plan.sections : undefined;
   if (!Array.isArray(sections) || !sections.length) return undefined;
   const each = sections.map((section) => (isObject(section) ? section.duration_ms : undefined));
@@ -257,8 +286,12 @@ const mediaOf = (input: Record<string, unknown>): string[] => [input.audio_url, 
  *  2026-11-23) bills it per second at $0.16, with no rate by resolution or turbo_mode. */
 const TALKING_HEADS: ReadonlySet<string> = new Set(["veed/fabric-1.0", "fal-ai/bytedance/omnihuman/v1.5"]);
 
+/** These video routers can select another model. They are excluded even where other jobs may run unpriced. */
+const VIDEO_ROUTERS = ["openrouter/router/video", "openrouter/router/video/enterprise"];
+export const falVideoRouter = (endpoint: string): boolean => VIDEO_ROUTERS.includes(endpoint);
+
 /** The endpoints whose input and OpenAPI give fal's price for a job no bound, each with why, in words that complete
- *  "fal bills <endpoint> ...". Every job of one is refused by name (refusedByName), and never held at a count, a length
+ *  "fal bills <endpoint> ...". Every job of one is unpriceable by name (refusedByName), and never held at a count, a length
  *  rule or its OpenAPI's worst case: none of those is a bound for it, and a hold under fal's cost could miss it by a
  *  whole job. Each is billed by the video it is given (its length, frame rate and resolution, or the frames, pixels or
  *  tokens made of it), and a video's length is never read here: its only length is its header's, which whoever sends
@@ -319,7 +352,7 @@ const NO_BOUND: ReadonlyMap<string, string> = new Map([
   ["minimax/h3-max/3d-to-video", "per second of its output and for the reference tokens of its input video and images past 4,096, at $0.02 per 1,000, and its page states no tokens a second of video or an image counts (and the reference images it generates at \"about $0.02-$0.04 each\"), so its reference tokens have no bound"],
   // OpenRouter's video routers (fal's model pages and OpenAPI, read 2026-12-10; "units" at $1): the job names the model
   // it routes to, "Charged based on actual token usage" of that model, plus any web searches it makes.
-  ...["openrouter/router/video", "openrouter/router/video/enterprise"].map(
+  ...VIDEO_ROUTERS.map(
     (endpoint) => [endpoint, "at the price of the model its `model` field routes to (\"charged based on actual token usage\", its OpenAPI), in fal's generic units: no rate here is that model's, and no field bounds the tokens it reads from the videos it is given or writes"] as const,
   ),
   // FILM and RIFE interpolate frames between two images, DWPose draws the pose in one image (fal's model pages, read
@@ -399,8 +432,8 @@ function settingOf(input: Record<string, unknown>, field: string, named: readonl
   const given = input[field];
   if (given === undefined && fallback === undefined) return { why: `its ${field} sets, and ${field} has no default and this job sets none` };
   const value = given === undefined ? fallback : given;
-  if (!named.includes(value)) return { why: `its ${field} sets, and fal's model page names no rate for ${field} ${JSON.stringify(given)}` };
-  return { value, words: `${field} ${JSON.stringify(value)}${given === undefined ? ", its default" : ""}` };
+  if (!named.includes(value)) return { why: `its ${field} sets, and fal's model page names no rate for ${field} ${shownJson(given)}` };
+  return { value, words: `${field} ${shownJson(value)}${given === undefined ? ", its default" : ""}` };
 }
 type Tier = { rate: number; words: string } | { why: string };
 /** The endpoints fal bills at a rate a setting sets, while get_pricing states one rate. Each has `base`, the rate
@@ -446,11 +479,12 @@ type Tier = { rate: number; words: string } | { why: string };
  *  An endpoint not listed here is priced at get_pricing's one rate, whatever its settings, unless it falls in a family
  *  fal bills by its settings (TIERED_FAMILIES): there only ONE_RATE's endpoints are, and any other is unpriceable. */
 /** `unit`: the unit get_pricing stated `base` in when the rates were decided; a rate in another is not one of these. */
-type Tiers = { base: number; unit: string; rate: (input: Record<string, unknown>) => Tier; perUnitUsd?: (input: Record<string, unknown>) => { usd: number; words: string } | { why: string } | undefined };
+type Tiers = { base: number; unit: string; highest: Record<string, unknown>; rate: (input: Record<string, unknown>) => Tier; perUnitUsd?: (input: Record<string, unknown>) => { usd: number; words: string } | { why: string } | undefined };
 /** A rate set by one setting: `rates` by value. */
 const byOne = (unit: string, field: string, base: number, rates: ReadonlyMap<unknown, number>, fallback?: unknown): Tiers => ({
   base,
   unit,
+  highest: { [field]: [...rates].sort((a, b) => b[1] - a[1])[0]![0] },
   rate: (input) => {
     const setting = settingOf(input, field, [...rates.keys()], fallback);
     return "why" in setting ? setting : { rate: rates.get(setting.value)!, words: setting.words };
@@ -463,6 +497,7 @@ const audio = (off: number, on: number) => ({ off, on });
 const veo = (base: number, rates: Readonly<Record<string, { off: number; on: number }>>): Tiers => ({
   base,
   unit: "seconds",
+  highest: { resolution: Object.keys(rates).sort((a, b) => rates[b]!.on - rates[a]!.on)[0], generate_audio: true },
   rate: (input) => {
     const sound = settingOf(input, "generate_audio", [true, false], true);
     if ("why" in sound) return sound;
@@ -479,6 +514,7 @@ const VEO31_FAST = veo(0.15, { "720p": audio(0.1, 0.15), "1080p": audio(0.1, 0.1
  *  no rate for voice control. */
 const kling = (base: number, page: { off: number; on: number; voice?: number }, floor = 0): Tiers => ({
   base,
+  highest: { generate_audio: true, elements: [{ voice_id: true }] },
   unit: "seconds",
   rate: (input) => {
     const sound = settingOf(input, "generate_audio", [true, false], true);
@@ -574,7 +610,7 @@ const perMillion = (usd: number): number => usd / 1e6;
  *  image anywhere, and no level caps it: a request's text and thinking are held at the rest of its output token limit,
  *  65,536 (Google's model page, read 2026-12-10), at the output text rate. The input beyond the prompt (its
  *  instructions and fal's own framing) is held at 4,000 tokens. The quote is the job's hold. A completed job whose output
- *  reports fal's cost (usage.cost, its list price) is booked at that cost, up to the hold; one that reports none is booked
+ *  reports fal's cost (usage.cost, its list price) is booked at that cost. One that reports none is booked
  *  at the hold (unitsAfter, chargeOfJob). */
 const NANO_BANANA_3: TokenBilled = {
   rates: { input: perMillion(1.764), output: perMillion(8.823), image: perMillion(35.294) },
@@ -592,7 +628,7 @@ const NANO_BANANA_3: TokenBilled = {
  *  2026-12-10). Its text and thinking are held at the rest of its output token limit, 32,768 (Google's model page, read
  *  2026-12-10), and the input beyond the prompt as Nano Banana 3's. "Each image is billed separately": with num_images
  *  above 1 each image is its own generation, its prompt and, on the edit, every input image counted once per output
- *  image. Held at that and booked at the cost fal reports, up to the hold (unitsAfter, chargeOfJob). */
+ *  image. Held at that and booked at the cost fal reports (unitsAfter, chargeOfJob). */
 const NANO_BANANA_21: TokenBilled = { ...NANO_BANANA_3, imageTokens: { "1K": 1120, "2K": 1680, "4K": 3780 }, outputLimit: 32768 };
 /** Nano Banana Lite (google/nano-banana-lite and its edit; Google's Gemini 3.1 Flash Lite Image), fal's model pages read
  *  2026-12-10: "Text tokens (per 1M): $0.3125 input, $1.875 output. Image tokens (per 1M): $0.3125 input, $37.50
@@ -634,7 +670,7 @@ const imagesIn = (lists: readonly string[], singles: readonly string[]) => (inpu
 function boundedOf(input: Record<string, unknown>, field: string, min: number, max: number, fallback: number): Counted {
   const given = input[field];
   if (given === undefined || given === null) return { n: fallback, from: `${field} ${fallback}, its default` };
-  return Number.isInteger(given) && (given as number) >= min && (given as number) <= max ? { n: given as number, from: `${field} ${given}` } : { why: `its ${field} ${JSON.stringify(given)} is not a whole number from ${min} to ${max}` };
+  return Number.isInteger(given) && (given as number) >= min && (given as number) <= max ? { n: given as number, from: `${field} ${given}` } : { why: `its ${field} ${shownJson(given)} is not a whole number from ${min} to ${max}` };
 }
 /** A field that sends media whose tokens grow with its length (a video's frames, a PDF's pages), which can't be
  *  counted before the job runs: a job naming one is refused. */
@@ -661,7 +697,7 @@ const imagesAsked = (input: Record<string, unknown>): Counted => {
   const count = countOf(input, "images");
   if (count) return { n: count.n, from: plural(count.n, "image") };
   const field = input.num_images !== undefined ? "num_images" : "num_outputs";
-  return { why: `asks for ${field} ${JSON.stringify(input[field])}, not a whole number above 0` };
+  return { why: `asks for ${field} ${shownJson(input[field])}, not a whole number above 0` };
 };
 const TOKEN_BILLED: ReadonlyMap<string, TokenEndpoint> = new Map<string, TokenEndpoint>([
   [NB3, { table: NANO_BANANA_3, outputs: imagesAsked, inputImages: () => NONE, texts: ["prompt", "system_prompt"] }],
@@ -691,7 +727,7 @@ const TOKEN_BILLED: ReadonlyMap<string, TokenEndpoint> = new Map<string, TokenEn
     outputs: (input) => {
       const objects = input.objects;
       if (!named(objects)) return { n: 1, from: "the cutouts of the objects it finds (it names no objects)" };
-      if (!Array.isArray(objects) || !objects.every((one) => typeof one === "string" && one !== "")) return { why: `names objects ${jsonOf(objects).slice(0, 200)}, not a list of descriptions` };
+      if (!Array.isArray(objects) || !objects.every((one) => typeof one === "string" && one !== "")) return { why: `names objects ${shownJson(objects, 200)}, not a list of descriptions` };
       return { n: objects.length, from: plural(objects.length, "cutout") };
     },
     inputImages: imagesIn([], ["image_url", "marked_image_url"]),
@@ -767,9 +803,9 @@ function tokenQuote(endpoint: TokenEndpoint, input: Record<string, unknown>): { 
   const { table } = endpoint;
   const defaults = { ...table.defaults, ...endpoint.defaults };
   for (const search of ["enable_web_search", "enable_image_search"]) {
-    if (input[search] !== undefined && input[search] !== false) return { why: `its ${search} ${JSON.stringify(input[search])} bills each search it makes, and how many it makes can't be known before it runs: it is priced only with ${search} false or left out` };
+    if (input[search] !== undefined && input[search] !== false) return { why: `its ${search} ${shownJson(input[search])} bills each search it makes, and how many it makes can't be known before it runs: it is priced only with ${search} false or left out` };
   }
-  if (input.limit_generations !== undefined && input.limit_generations !== true) return { why: `its limit_generations ${JSON.stringify(input.limit_generations)} lets its prompt ask for more images than num_images, each one billed: it is priced only with limit_generations true or left out (its default is true)` };
+  if (input.limit_generations !== undefined && input.limit_generations !== true) return { why: `its limit_generations ${shownJson(input.limit_generations)} lets its prompt ask for more images than num_images, each one billed: it is priced only with limit_generations true or left out (its default is true)` };
   const resolution = settingOf(input, "resolution", endpoint.resolutions ?? Object.keys(table.imageTokens), defaults.resolution);
   if ("why" in resolution) return resolution;
   // An endpoint with no thinking setting is held at its default level, whatever the job sends: fal does not read one.
@@ -817,7 +853,7 @@ const RATE_TIERS: ReadonlyMap<string, Tiers> = new Map<string, Tiers>([
  *  (by rendering_speed and megapixels), v4.5 (by quality) and v4.6 (by quality and size), which get_pricing states in
  *  "units": their text-to-image, fast, instant, LoRA and image-to-image endpoints and the edits are priced from their
  *  pages' rates (BOUNDED, read 2026-12-10), with v4's tiling and tiling LoRA; v4's trainer, and any endpoint fal adds to
- *  them, stay refused under a cap. Nano Banana 2.1 and its edit are quoted by their token usage (TOKEN_BILLED); any other endpoint
+ *  them, stay unpriced. Nano Banana 2.1 and its edit are quoted by their token usage (TOKEN_BILLED); any other endpoint
  *  of that family stays refused. */
 const TIERED_FAMILIES: readonly string[] = ["fal-ai/ideogram/v3", "fal-ai/ideogram/character", "fal-ai/nano-banana-pro", "fal-ai/gemini-3-pro-image-preview", "fal-ai/nano-banana-2", "fal-ai/gemini-3.1-flash-image-preview", "ideogram/v4", "ideogram/v4.5", "ideogram/v4.6", "google/nano-banana-2.1", "fal-ai/veo3", "fal-ai/veo3.1", "fal-ai/kling-video/v3", "fal-ai/sync-lipsync/v2", "veed/fabric-1.0", "google/nano-banana-3"];
 /** The endpoints in those families with one rate, whatever their settings (their model pages, read 2026-11-23): Kling v3
@@ -997,7 +1033,7 @@ async function copyToFal(bytes: Uint8Array, ask: Parameters<McpMeter["quote"]>[2
   const answer = await ask("upload_file", put ? { prepare_upload: true, file_name: fileName, file_size: data.byteLength } : { data: data.toString("base64"), file_name: fileName });
   if (!answer) return { why: "upload_file did not answer" };
   if (answer.isError === true) return { why: "upload_file answered an error" };
-  const body = bodyOf(answer);
+  const body = falReplyBody(answer);
   const target = put && isObject(body) ? body.upload_url : undefined;
   if (put && (typeof target !== "string" || !target)) return { why: "upload_file answered no upload_url to PUT the file to" };
   const given = isObject(body) ? (put ? body.file_url : (body.cdn_url ?? body.file_url ?? body.url)) : undefined;
@@ -1044,7 +1080,7 @@ function placementsOf(input: Record<string, unknown>): Counted {
   const type = input.placement_type ?? "manual_placement";
   if (type === "automatic") return { n: 10, from: "placement_type automatic, 10 placements" };
   if (type === "original" || type === "manual_padding") return { n: 1, from: `placement_type ${type}, one placement` };
-  if (type !== "manual_placement") return { why: `names placement_type ${JSON.stringify(type)}, not one of automatic, manual_placement, original and manual_padding` };
+  if (type !== "manual_placement") return { why: `names placement_type ${shownJson(type)}, not one of automatic, manual_placement, original and manual_padding` };
   const selected = input.manual_placement_selection;
   if (!Array.isArray(selected)) return { n: 1, from: "placement_type manual_placement, one placement" };
   if (!selected.length || !selected.every((one) => typeof one === "string" && one !== "")) return { why: "names manual_placement_selection as a list that is empty or not of placements" };
@@ -1068,8 +1104,10 @@ const CALL_COUNTS: ReadonlyMap<string, CallCount> = new Map<string, CallCount>([
 /** A job held at the most it can cost, from its input alone: `units` of fal's unit at `rate` USD each (the rate fal's
  *  model page states for its settings), with `words` saying how; or `why` it can't be bounded. `book`: for a job held at
  *  the most a size it leaves to the model can be, the USD its completed output's own sizes cost at the same rates (none
- *  when the output does not state them), which it is booked at, up to its hold (chargeOfJob). */
-type Held = { units: number; rate: number; words: string; book?: (output: unknown) => number | undefined } | { why: string };
+ *  when the output does not state them), which it is booked at, up to its hold (chargeOfJob). `estimated`: held at the
+ *  most its OpenAPI lets the job run because its own media's length could not be read, so its quote's words start
+ *  "estimated:", as worstJob's do: a backend charging on POST /v2/fal/quote reads that as a hold, never a charge. */
+type Held = { units: number; rate: number; words: string; book?: (output: unknown) => number | undefined; estimated?: true } | { why: string };
 /** An endpoint fal bills in a unit no input counts exactly, held at a bounded maximum (BOUNDED): `unit`, the unit fal's
  *  pricing API states it in; `base`, the rate it states, as the model page read; `of`, the job's bound. `heard`: the
  *  input media the job's bound is read from before the call (as BY_INPUT_MEDIA's media is: on fal's own media, or copied
@@ -1100,14 +1138,14 @@ function seedance(rates: Readonly<Record<string, number>>, longest: number): Bou
     base: rates["720p"]!,
     of: (input) => {
       if (nonEmpty(input.video_urls)) return { why: "names video_urls: fal bills the length of each input video too, and that length is not read here" };
-      if (input.draft !== undefined && input.draft !== null && input.draft !== false) return { why: `asks for draft ${JSON.stringify(input.draft)}, whose rate is not decided here` };
+      if (input.draft !== undefined && input.draft !== null && input.draft !== false) return { why: `asks for draft ${shownJson(input.draft)}, whose rate is not decided here` };
       const resolution = settingOf(input, "resolution", resolutions, "720p");
       if ("why" in resolution) return { why: `has a rate ${resolution.why}` };
       const asked = input.duration ?? "auto";
       // "auto", its default, leaves the length to the model: held at the longest it takes.
       const auto = asked === "auto";
       const named = typeof asked === "string" && /^\d+$/.test(asked) ? Number(asked) : asked;
-      if (!auto && (!Number.isInteger(named) || (named as number) < 4 || (named as number) > longest)) return { why: `asks for duration ${JSON.stringify(asked)}, not a whole number of seconds from 4 to ${longest}` };
+      if (!auto && (!Number.isInteger(named) || (named as number) < 4 || (named as number) > longest)) return { why: `asks for duration ${shownJson(asked)}, not a whole number of seconds from 4 to ${longest}` };
       const seconds = auto ? longest : (named as number);
       const side = SEEDANCE_SIDE[resolution.value as string]!;
       const pixels = Math.ceil((side * side * 21) / 9);
@@ -1147,7 +1185,7 @@ const VIDU_TEMPLATE: Bound = {
     const given = input.template ?? "hug";
     const named = typeof given === "string" && Object.hasOwn(VIDU_TEMPLATE_TIERS, given) ? VIDU_TEMPLATE_TIERS[given] : undefined;
     const [tier, credits] = named ?? ["Advanced", 10];
-    const which = `template ${JSON.stringify(given)}${input.template === undefined ? ", its default" : ""}`;
+    const which = `template ${shownJson(given)}${input.template === undefined ? ", its default" : ""}`;
     return { units: credits, rate: VIDU_CREDIT_USD, words: `${credits} credits: ${which}, ${named ? `a ${tier} template` : "whose tier fal's page does not name, held at the Advanced tier"}` };
   },
 };
@@ -1183,7 +1221,7 @@ const heldIn = (usd: number, base: number, words: string, book?: (output: unknow
 function imagesUpTo(input: Record<string, unknown>, max: number): Counted {
   const given = input.num_images;
   if (given === undefined || given === null) return { n: 1, from: "1 image, its default" };
-  return Number.isInteger(given) && (given as number) >= 1 && (given as number) <= max ? { n: given as number, from: plural(given as number, "image") } : { why: `asks for num_images ${JSON.stringify(given)}, not a whole number from 1 to ${max}` };
+  return Number.isInteger(given) && (given as number) >= 1 && (given as number) <= max ? { n: given as number, from: plural(given as number, "image") } : { why: `asks for num_images ${shownJson(given)}, not a whole number from 1 to ${max}` };
 }
 /** The width and height of an image_size: one of fal's presets (SIZES), or a whole width and height from 1 to `side`
  *  pixels (its OpenAPI's ImageSize); else why not. */
@@ -1192,7 +1230,7 @@ function sizeOf(size: unknown, side: number): { pixels: readonly [number, number
   if (isObject(size) && [size.width, size.height].every((one) => Number.isInteger(one) && (one as number) >= 1 && (one as number) <= side)) {
     return { pixels: [size.width as number, size.height as number], words: `image_size ${size.width}x${size.height}` };
   }
-  return { why: `names image_size ${JSON.stringify(size)}, neither a preset (${Object.keys(SIZES).join(", ")}) nor a whole width and height from 1 to ${side} pixels` };
+  return { why: `names image_size ${shownJson(size)}, neither a preset (${Object.keys(SIZES).join(", ")}) nor a whole width and height from 1 to ${side} pixels` };
 }
 /** The sizes a completed job's output states for its images, each a width and height; none when it states no image,
  *  or one without both. */
@@ -1351,7 +1389,7 @@ function omniFlash(seconds: (input: Record<string, unknown>) => Counted): Bound 
 }
 const omniDuration = (input: Record<string, unknown>): Counted => {
   const duration = boundedOf(input, "duration", 3, 10, 8);
-  return "why" in duration ? { why: `asks for duration ${JSON.stringify(input.duration)}, not a whole number of seconds from 3 to 10` } : duration;
+  return "why" in duration ? { why: `asks for duration ${shownJson(input.duration)}, not a whole number of seconds from 3 to 10` } : duration;
 };
 /** A video-to-video job billed per second of a video it is given, whose length is not read here: held at the most
  *  seconds its source can be (`most`, its schema's) at the rate its model page states for its resolution (`rates`,
@@ -1380,7 +1418,7 @@ const HAPPY_HORSE_EDIT = sourceSeconds(0.14, { "720p": 0.14, "1080p": 0.28 }, "1
 const PROMPT_FRAMING = 100;
 function promptTokens(input: Record<string, unknown>, field: string): Counted {
   const given = input[field];
-  if (typeof given !== "string") return { why: `names ${field} ${jsonOf(given)?.slice(0, 100)}, not a string` };
+  if (typeof given !== "string") return { why: `names ${field} ${shownJson(given, 100)}, not a string` };
   const n = textBytes(input, [field]) + PROMPT_FRAMING;
   return { n, from: `its ${field}'s ${n - PROMPT_FRAMING} bytes and ${PROMPT_FRAMING} more` };
 }
@@ -1542,7 +1580,7 @@ type RateSetting = {
 function areaKey(setting: RateSetting, value: unknown): { key: string; words: string } | { why: string } | undefined {
   if (!setting.area || !isObject(value) || !("width" in value || "height" in value)) return undefined;
   const { width, height } = value as { width?: unknown; height?: unknown };
-  if (!Number.isInteger(width) || !Number.isInteger(height) || (width as number) <= 0 || (height as number) <= 0) return { why: `names ${setting.field} ${jsonOf(value)}, not a whole width and height` };
+  if (!Number.isInteger(width) || !Number.isInteger(height) || (width as number) <= 0 || (height as number) <= 0) return { why: `names ${setting.field} ${shownJson(value)}, not a whole width and height` };
   const pixels = (width as number) * (height as number);
   if (pixels < setting.area.min || pixels > setting.area.max) return { why: `names ${setting.field} ${width}×${height}, ${pixels} pixels, outside the ${setting.area.min} to ${setting.area.max} its OpenAPI allows` };
   const tier = setting.area.tiers.find((one) => pixels <= one.most);
@@ -1574,7 +1612,6 @@ export type RateTable = {
   booked_by?: "images";
   quote: string;
 };
-const jsonOf = (value: unknown): string => JSON.stringify(value);
 const named = (value: unknown): boolean => value !== undefined && value !== null && value !== "" && !(Array.isArray(value) && value.length === 0);
 /** An input that leaves a job's price to what it makes, or to a charge no page states: its `field` given as one of
  *  `values`, as any value but `other_than`'s, left out or null (`or_absent`), named at all (`present`), or given as
@@ -1582,27 +1619,25 @@ const named = (value: unknown): boolean => value !== undefined && value !== null
 type FieldRule = { field: string; values?: readonly unknown[]; other_than?: readonly unknown[]; or_absent?: boolean; present?: boolean; null?: boolean; why: string };
 /** Why `input` is refused by the first of `rules` it meets, in words; else undefined. */
 function refusedBy(rules: readonly FieldRule[], input: Record<string, unknown>): { why: string } | undefined {
-  const among = (list: readonly unknown[] | undefined, value: unknown) => (list ?? []).some((one) => jsonOf(one) === jsonOf(value));
+  const among = (list: readonly unknown[] | undefined, value: unknown) => (list ?? []).some((one) => jsonKey(one) === jsonKey(value));
   for (const rule of rules) {
     const value = input[rule.field];
     // `null`: a field given as null (not left out), which hands the setting to the model.
     const hit = rule.present ? named(value) : rule.null && value === null && rule.field in input ? true : value === undefined || value === null ? rule.or_absent === true : rule.other_than ? !among(rule.other_than, value) : among(rule.values, value);
-    if (hit) return { why: `${value === undefined || value === null ? `leaves out ${rule.field}` : `names ${rule.field} ${jsonOf(value)}`}, and ${rule.why}` };
+    if (hit) return { why: `${value === undefined || value === null ? `leaves out ${rule.field}` : `names ${rule.field} ${shownJson(value)}`}, and ${rule.why}` };
   }
   return undefined;
 }
-/** A job of `table` held at the rate of the settings it names, each it leaves out at its OpenAPI default (or, with none
- *  stated, at its dearest value), times its count or its length in whole seconds, plus its extras and fixed charge; or
- *  why it can't be held: a setting its page names no rate for, a count or length out of range, or an input that leaves
- *  the price to what the job makes (refuse_when). */
-function tableHeld(table: RateTable, input: Record<string, unknown>): Dollars {
+/** Pick the rate before multiplying by duration or count. Only admission can use the dearest
+ *  alternative for a setting without a stated default. */
+function tableRate(table: RateTable, input: Record<string, unknown>): { rate: number; words: string[] } | { why: string } {
   const refused = refusedBy(table.refuse_when, input);
   if (refused) return refused;
   const words: string[] = [];
   let keys: string[][] = [[]];
   for (const setting of table.settings) {
     const value = setting.present ? named(input[setting.field]) : input[setting.field];
-    const listed = (one: unknown) => setting.values.some((each) => jsonOf(each) === jsonOf(one));
+    const listed = (one: unknown) => setting.values.some((each) => jsonKey(each) === jsonKey(one));
     const sized = areaKey(setting, value);
     let options: string[];
     if (sized) {
@@ -1610,14 +1645,14 @@ function tableHeld(table: RateTable, input: Record<string, unknown>): Dollars {
       options = [sized.key];
       words.push(sized.words);
     } else if (value !== undefined && (value !== null || listed(null))) {
-      if (!listed(value)) return { why: `names ${setting.field} ${jsonOf(value)}, which fal's model page names no rate for` };
-      options = [jsonOf(value)];
-      words.push(setting.present ? `${setting.field} ${value ? "given" : "not given"}` : `${setting.field} ${jsonOf(value)}`);
+      if (!listed(value)) return { why: `names ${setting.field} ${shownJson(value)}, which fal's model page names no rate for` };
+      options = [jsonKey(value)!];
+      words.push(setting.present ? `${setting.field} ${value ? "given" : "not given"}` : `${setting.field} ${shownJson(value)}`);
     } else if (!setting.default_unknown) {
-      options = [jsonOf(setting.default)];
-      words.push(`${setting.field} ${jsonOf(setting.default)}, its default`);
+      options = [jsonKey(setting.default)!];
+      words.push(`${setting.field} ${shownJson(setting.default)}, its default`);
     } else {
-      options = setting.values.map(jsonOf);
+      options = setting.values.map((value) => jsonKey(value)!);
       words.push(`${setting.field} left out, with no default stated: held at its dearest`);
     }
     keys = keys.flatMap((key) => options.map((option) => [...key, option]));
@@ -1625,16 +1660,24 @@ function tableHeld(table: RateTable, input: Record<string, unknown>): Dollars {
   if (table.per_length) {
     const length = input[table.per_length.field] ?? table.per_length.default;
     if (length === undefined || length === null) return { why: `leaves out ${table.per_length.field}, and its OpenAPI states no default` };
-    keys = keys.map((key) => [...key, jsonOf(length)]);
-    words.push(`${table.per_length.field} ${jsonOf(length)}${input[table.per_length.field] === undefined ? ", its default" : ""}`);
+    keys = keys.map((key) => [...key, jsonKey(length) ?? ""]);
+    words.push(`${table.per_length.field} ${shownJson(length)}${input[table.per_length.field] === undefined ? ", its default" : ""}`);
   }
   const rates = keys.map((key) => table.rates[key.join("|")]).filter((rate): rate is number => typeof rate === "number");
   if (!rates.length) return { why: `names settings together (${words.join(", ")}) that fal's model page names no rate for` };
-  const rate = Math.max(...rates);
+  return { rate: Math.max(...rates), words };
+}
+
+/** A job of `table` held at its settings' rate times its count or length in whole seconds,
+ *  plus its extras and fixed charge. */
+function tableHeld(table: RateTable, input: Record<string, unknown>): Dollars {
+  const selected = tableRate(table, input);
+  if ("why" in selected) return selected;
+  const { rate, words } = selected;
   let count = 1;
   if (table.count) {
     const asked = input[table.count.field] ?? table.count.default;
-    if (!Number.isInteger(asked) || (asked as number) < table.count.min || (asked as number) > table.count.max) return { why: `names ${table.count.field} ${jsonOf(input[table.count.field])}, not a whole number from ${table.count.min} to ${table.count.max}` };
+    if (!Number.isInteger(asked) || (asked as number) < table.count.min || (asked as number) > table.count.max) return { why: `names ${table.count.field} ${shownJson(input[table.count.field])}, not a whole number from ${table.count.min} to ${table.count.max}` };
     count = asked as number;
     if (table.per === "output") words.push(`${table.count.field} ${count}${input[table.count.field] === undefined ? ", its default" : ""}`);
   }
@@ -1649,7 +1692,7 @@ function tableHeld(table: RateTable, input: Record<string, unknown>): Dollars {
       // booked at the length its output states (unitsAfter), up to that hold.
       times = Math.max(length.max, length.least ?? 0);
       const given = input[length.field];
-      words.push(`${length.field} ${given === undefined ? "left out" : jsonOf(given)}: the model picks the length, held at the longest its OpenAPI takes, ${times} s`);
+      words.push(`${length.field} ${given === undefined ? "left out" : shownJson(given)}: the model picks the length, held at the longest its OpenAPI takes, ${times} s`);
       picked = (output) => {
         const stated = unitsAfter("seconds", output);
         return stated === undefined ? undefined : Math.max(wholeSeconds(stated), length.least ?? 0);
@@ -1657,7 +1700,7 @@ function tableHeld(table: RateTable, input: Record<string, unknown>): Dollars {
     } else {
       if (raw === undefined || raw === null) return { why: `leaves out ${length.field}, and its OpenAPI states no default: the length fal bills is known only after the job` };
       const seconds = typeof raw === "string" && /^\d+(\.\d+)?$/.test(raw) ? Number(raw) : raw;
-      if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds < length.min || seconds > length.max) return { why: `names ${length.field} ${jsonOf(raw)}, not a number of seconds from ${length.min} to ${length.max}` };
+      if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds < length.min || seconds > length.max) return { why: `names ${length.field} ${shownJson(raw)}, not a number of seconds from ${length.min} to ${length.max}` };
       times = Math.max(Math.ceil(seconds), length.least ?? 0);
       words.push(`${length.field} ${seconds} s${input[length.field] === undefined ? ", its default" : ""}${times > Math.ceil(seconds) ? `, billed at least ${times} s` : ""}`);
     }
@@ -1689,6 +1732,34 @@ function tableHeld(table: RateTable, input: Record<string, unknown>): Dollars {
 /** A rate table's bound, in fal's unit for it (`base` USD each), rounded up so the hold is never a hair under. */
 const tableBound = (table: RateTable): Bound => byDollars(table.unit, table.base, (input) => tableHeld(table, input));
 
+// A count of billed seconds can replace a duration estimate only when it measures
+// the table's entire charge. Frame counts, minimums and composite fees need more.
+const SECOND_RATES = new Map(RATE_TABLES.filter((table) =>
+  table.unit === "seconds" && table.per === "second" && table.seconds?.field === "duration" &&
+  !table.seconds.least && !table.count && !table.per_length && !table.fixed_usd && !table.extras.length &&
+  table.settings.length && new Set(Object.values(table.rates)).size > 1
+).map((table) => [table.id, table]));
+
+/** Keep the same increase over the table's base for both admission and collection. */
+const boundScale = (live: number, base: number) => Math.max(1, live / base);
+
+function reportedSecondRate(endpoint: string, price: { unit: string; unitPrice: number }, input: unknown): number | undefined {
+  const table = SECOND_RATES.get(endpoint);
+  if (!table || price.unit !== table.unit || !isObject(input)) return;
+  for (const setting of table.settings) {
+    const value = input[setting.field];
+    if (value === null || (value === undefined && setting.default_unknown)) return;
+    // Voice control is selected by the presence of a list of voice IDs.
+    if (setting.present && value !== undefined) {
+      if (setting.field !== "voice_ids" || !Array.isArray(value) || !value.every((id) => typeof id === "string" && id.trim())) return;
+    }
+  }
+  const selected = tableRate(table, input);
+  if ("why" in selected) return;
+  const rate = selected.rate * boundScale(price.unitPrice, table.base);
+  return positive(rate) ? rate : undefined;
+}
+
 /** fal's smart-resize (its model page and OpenAPI, read 2026-12-10; billing unit "images" at $0.15): "$0.15 per output
  *  image (charged double for 4K outputs), plus a $0.05 minimum vision analysis fee per request", and
  *  len(target_sizes) × num_images_per_size images (1 to 4, 1 by default), each target size "<width>x<height>", 1 to 10
@@ -1704,7 +1775,7 @@ const smartResize: Bound = {
     const sizes = input.target_sizes;
     if (!Array.isArray(sizes) || sizes.length < 1 || sizes.length > 10) return { why: "names no target_sizes as a list of 1 to 10 sizes, each of which makes its images" };
     const each = input.num_images_per_size ?? 1;
-    if (!Number.isInteger(each) || (each as number) < 1 || (each as number) > 4) return { why: `names num_images_per_size ${JSON.stringify(input.num_images_per_size)}, not a whole number from 1 to 4` };
+    if (!Number.isInteger(each) || (each as number) < 1 || (each as number) > 4) return { why: `names num_images_per_size ${shownJson(input.num_images_per_size)}, not a whole number from 1 to 4` };
     const hint = input.resolution ?? "1K";
     const under = (size: unknown) => {
       const match = typeof size === "string" ? /^(\d+)x(\d+)$/.exec(size.trim()) : null;
@@ -1730,7 +1801,7 @@ const atFrameRate = (bound: Bound): Bound => ({
   ...bound,
   of: (input, heard) => {
     const rate = input.frame_rate ?? 24;
-    if (typeof rate !== "number" || !Number.isFinite(rate) || rate < 1 || rate > 60) return { why: `names frame_rate ${jsonOf(input.frame_rate)}, not a number from 1 to 60` };
+    if (typeof rate !== "number" || !Number.isFinite(rate) || rate < 1 || rate > 60) return { why: `names frame_rate ${shownJson(input.frame_rate)}, not a number from 1 to 60` };
     const held = bound.of(input, heard);
     if ("why" in held || rate >= 24) return held;
     const slower = 24 / rate;
@@ -1816,13 +1887,13 @@ const SUBTITLES: Bound = {
   base: UNIT_USD,
   of: (input) => {
     const tier = SUBTITLE_TIERS.get(input.preset);
-    if (tier === undefined) return { why: input.preset === undefined ? "names no preset, which sets its rate and has no default" : `names preset ${jsonOf(input.preset)}, which fal's model page names no tier for` };
+    if (tier === undefined) return { why: input.preset === undefined ? "names no preset, which sets its rate and has no default" : `names preset ${shownJson(input.preset)}, which fal's model page names no tier for` };
     const translated = named(input.translation_language);
     const perMinute = (resolution: number) => 0.1 * resolution * tier + (translated ? 0.2 : 0);
     const [upTo1080p, above] = [120 * perMinute(1), 60 * perMinute(2)];
     const most = Math.max(upTo1080p, above);
     const longest = upTo1080p >= above ? "120 minutes, the longest video its page takes at up to 1080p" : "60 minutes, the longest video its page takes above 1080p";
-    return heldIn(most, UNIT_USD, `$${micro(most)} for ${longest}: preset ${jsonOf(input.preset)} at ${tier}×${translated ? `, translation_language ${jsonOf(input.translation_language)} at $0.20 a minute` : ""}, as the video's length and resolution are not read`);
+    return heldIn(most, UNIT_USD, `$${micro(most)} for ${longest}: preset ${shownJson(input.preset)} at ${tier}×${translated ? `, translation_language ${shownJson(input.translation_language)} at $0.20 a minute` : ""}, as the video's length and resolution are not read`);
   },
 };
 
@@ -1865,7 +1936,10 @@ function byMediaLength({ unit = "units", base, at, heard, steps = {} }: { unit?:
           ? `the most its OpenAPI lets its ${heard} run, as this job's could not be read: it ${unread}`
           : `its ${heard}'s length, ${micro(read)} s as it plays, read before the call, ${video ? "to the next whole second past it (its video's last frame can run past the audio), " : ""}in ${whole}${least ? `, ${least} s at the least` : ""}`;
       const over = times === 1 ? "" : ` × ${times} past ${rate.over!.seconds} s`;
-      return heldIn((rate.rate * seconds * times) / per, base, `$${rate.rate} ${each} for ${rate.words} × ${seconds} s${over}, ${how}`);
+      const held = heldIn((rate.rate * seconds * times) / per, base, `$${rate.rate} ${each} for ${rate.words} × ${seconds} s${over}, ${how}`);
+      // Held at the longest its OpenAPI takes because this job's audio could not be read: a worst case
+      // (Held.estimated). A bound that never reads its media (no `heard`, H3 relight) is unchanged.
+      return heard && read === undefined && !("why" in held) ? { ...held, estimated: true } : held;
     },
   };
 }
@@ -1947,7 +2021,7 @@ function scribeRate(input: Record<string, unknown>): MediaRate {
 /** SAM Audio span-separate's rate: $0.05 per 30 s, and $0.025 per 30 s for each reranking candidate past the first. */
 function samRate(input: Record<string, unknown>): MediaRate {
   const given = input.reranking_candidates ?? 1;
-  if (!Number.isInteger(given) || (given as number) < 1 || (given as number) > 7) return { why: `its reranking_candidates sets, and ${jsonOf(input.reranking_candidates)} is not a whole number from 1 to 7` };
+  if (!Number.isInteger(given) || (given as number) < 1 || (given as number) > 7) return { why: `its reranking_candidates sets, and ${shownJson(input.reranking_candidates)} is not a whole number from 1 to 7` };
   const extra = (given as number) - 1;
   return { rate: 0.05 + 0.025 * extra, words: `reranking_candidates ${given}${input.reranking_candidates === undefined ? ", its default" : ""}` };
 }
@@ -1981,7 +2055,7 @@ function h3Reference(rates: Readonly<Record<string, number>>, perThousand: numbe
     const resolution = settingOf(input, "resolution", Object.keys(rates), "768P");
     if ("why" in resolution) return { why: `has a rate ${resolution.why}` };
     const seconds = input.duration ?? 5;
-    if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds < 0.92 || seconds > 15) return { why: `names duration ${jsonOf(input.duration)}, not a number of seconds from 0.92 to 15` };
+    if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds < 0.92 || seconds > 15) return { why: `names duration ${shownJson(input.duration)}, not a number of seconds from 0.92 to 15` };
     const unbounded = [...H3_UNBOUNDED_REFERENCES, ...(imageTokens === undefined ? [["reference_image_urls", "are not stated on its model page"] as const] : [])].find(([field]) => named(input[field]));
     if (unbounded) return { why: `names ${unbounded[0]}, whose reference tokens ${unbounded[1]}: it is priced only without it` };
     const images = itemsIn(["reference_image_urls"])(input);
@@ -2023,7 +2097,7 @@ const sameSize: OutputSize = (_input, [image]) => ({ size: image!, words: `its i
 /** The input image's size times `field`, a number from `min` to `max` (no `max`: none), `fallback` by default. */
 const timesFactor = (field: string, fallback: number, min: number, max?: number): OutputSize => (input, [image]) => {
   const given = input[field] ?? fallback;
-  if (typeof given !== "number" || !Number.isFinite(given) || given < min || (max !== undefined && given > max)) return { why: `names ${field} ${jsonOf(input[field])}, not a number from ${min}${max === undefined ? " up" : ` to ${max}`}` };
+  if (typeof given !== "number" || !Number.isFinite(given) || given < min || (max !== undefined && given > max)) return { why: `names ${field} ${shownJson(input[field])}, not a number from ${min}${max === undefined ? " up" : ` to ${max}`}` };
   const size = { width: Math.ceil(image!.width * given), height: Math.ceil(image!.height * given) };
   return { size, words: `its input image's ${shownSize(image!)} × ${field} ${given}${input[field] === undefined ? ", its default" : ""}` };
 };
@@ -2035,10 +2109,10 @@ const SEEDVR_TARGETS: Readonly<Record<string, number>> = { "720p": 720, "1080p":
 const seedvrSize: OutputSize = (input, images) => {
   const mode = input.upscale_mode ?? "factor";
   if (mode === "factor") return timesFactor("upscale_factor", 2, 1, 10)(input, images);
-  if (mode !== "target") return { why: `names upscale_mode ${jsonOf(mode)}, not factor or target` };
+  if (mode !== "target") return { why: `names upscale_mode ${shownJson(mode)}, not factor or target` };
   const target = input.target_resolution ?? "1080p";
   const side = typeof target === "string" ? SEEDVR_TARGETS[target] : undefined;
-  if (side === undefined) return { why: `names target_resolution ${jsonOf(target)}, not one of ${Object.keys(SEEDVR_TARGETS).join(", ")}` };
+  if (side === undefined) return { why: `names target_resolution ${shownJson(target)}, not one of ${Object.keys(SEEDVR_TARGETS).join(", ")}` };
   const [image] = images;
   const factor = Math.max(1, side / Math.min(image!.width, image!.height));
   return { size: { width: Math.ceil(image!.width * factor), height: Math.ceil(image!.height * factor) }, words: `its input image's ${shownSize(image!)} with its short side at target_resolution ${target}` };
@@ -2057,7 +2131,7 @@ const sizedOrSame = (auto: boolean): OutputSize => (input, images) => {
  *  whose pixels fal does not state, so a job naming one is refused. */
 const kontextSize: OutputSize = (input, images) => {
   const mode = input.resolution_mode ?? "match_input";
-  return mode === "match_input" ? sameSize(input, images) : { why: `names resolution_mode ${jsonOf(mode)}, which picks a size from a set whose pixels fal does not state (only match_input, its default, is priced: the input image's size)` };
+  return mode === "match_input" ? sameSize(input, images) : { why: `names resolution_mode ${shownJson(mode)}, which picks a size from a set whose pixels fal does not state (only match_input, its default, is priced: the input image's size)` };
 };
 /** An outpaint's canvas: its input image's size grown by the margins it names (`fields`: left, right, top, bottom, each
  *  a whole number from 0 to `most`). The image is held at the larger of its two orientations (a JPEG fal turns upright
@@ -2065,7 +2139,7 @@ const kontextSize: OutputSize = (input, images) => {
 const outpainted = (most: number, [left, right, top, bottom]: readonly [string, string, string, string]): OutputSize => (input, [image]) => {
   const margins = [left, right, top, bottom].map((field) => input[field] ?? 0);
   const bad = margins.findIndex((margin) => !Number.isInteger(margin) || (margin as number) < 0 || (margin as number) > most);
-  if (bad >= 0) return { why: `names ${[left, right, top, bottom][bad]} ${jsonOf(margins[bad])}, not a whole number of pixels from 0 to ${most}` };
+  if (bad >= 0) return { why: `names ${[left, right, top, bottom][bad]} ${shownJson(margins[bad])}, not a whole number of pixels from 0 to ${most}` };
   const [l, r, t, b] = margins as number[];
   const grown = (w: number, h: number) => ({ width: w + l! + r!, height: h + t! + b! });
   const [one, other] = [grown(image!.width, image!.height), grown(image!.height, image!.width)];
@@ -2143,7 +2217,7 @@ const sizedFlux2 = (missing: "input" | "refuse" | "input or 2048"): OutputSize =
     const named = sizeOf(size, 14142);
     return "why" in named ? named : { size: { width: named.pixels[0], height: named.pixels[1] }, words: named.words };
   }
-  if (missing === "refuse" || !images.length) return { why: `names image_size ${jsonOf(size ?? "auto")}: the model sets the output's size, which fal does not state` };
+  if (missing === "refuse" || !images.length) return { why: `names image_size ${shownJson(size ?? "auto")}: the model sets the output's size, which fal does not state` };
   const largest = images.reduce((most, image) => (image.width * image.height > most.width * most.height ? image : most));
   if (missing === "input") return { size: largest, words: `its largest input image's ${shownSize(largest)}, as no image_size is named` };
   // Its OpenAPI states sizes "between 512 and 2048 pixels" a side but not the size it makes with none: the larger of
@@ -2165,7 +2239,7 @@ const PATINA: Bound = {
     const [image] = heard.images.image_url ?? [];
     if (!image) return { why: "names no image_url, whose size sets the maps'" };
     const maps = input.maps ?? Array.from({ length: PATINA_MAPS });
-    if (!Array.isArray(maps) || !maps.length) return { why: `names maps ${jsonOf(input.maps)}, not a list of maps` };
+    if (!Array.isArray(maps) || !maps.length) return { why: `names maps ${shownJson(input.maps)}, not a list of maps` };
     const each = wholeMegapixels(aligned(image), MEGAPIXEL);
     return heldIn(0.01 + 0.01 * each * maps.length, 0.01, `$0.01 a request and $0.01 a megapixel of each of ${plural(maps.length, "map")} × ${plural(each, "megapixel")} (its input image's ${shownSize(image)}, held at ${shownSize(aligned(image))})`);
   },
@@ -2272,7 +2346,7 @@ function framePack(most: number, fallback: number, fps: number): Bound {
       if ("why" in resolution) return { why: `has a rate ${resolution.why}` };
       const given = input.num_frames;
       const asked = given ?? fallback;
-      if (!Number.isInteger(asked) || (asked as number) < 30 || (asked as number) > most) return { why: `names num_frames ${jsonOf(given)}, not a whole number from 30 to ${most}` };
+      if (!Number.isInteger(asked) || (asked as number) < 30 || (asked as number) > most) return { why: `names num_frames ${shownJson(given)}, not a whole number from 30 to ${most}` };
       const frames = Math.ceil((asked as number) / FRAMEPACK_SECTION) * FRAMEPACK_SECTION + 1;
       const seconds = wholeSeconds(frames / fps);
       const which = `num_frames ${asked}${given === undefined || given === null ? ", its default" : ""}`;
@@ -2450,7 +2524,7 @@ function spokenCharacters(spoken: SpokenText, input: Record<string, unknown>): {
       from.push(`${field} (its default, ${fallback})`);
       continue;
     }
-    if (typeof given !== "string") return { why: `names ${field} ${jsonOf(given).slice(0, 100)}, which is not text` };
+    if (typeof given !== "string") return { why: `names ${field} ${shownJson(given, 100)}, which is not text` };
     n += count(given);
     says ||= spoken.says.includes(field);
     from.push(field);
@@ -2458,12 +2532,12 @@ function spokenCharacters(spoken: SpokenText, input: Record<string, unknown>): {
   for (const list of spoken.lists ?? []) {
     const given = input[list.field];
     if (given === undefined || given === null) continue;
-    if (!Array.isArray(given) || !given.every(isObject)) return { why: `names ${list.field} ${jsonOf(given).slice(0, 100)}, which is not a list of objects` };
+    if (!Array.isArray(given) || !given.every(isObject)) return { why: `names ${list.field} ${shownJson(given, 100)}, which is not a list of objects` };
     for (const item of given) {
       for (const field of list.texts) {
         const text = item[field];
         if ((text === undefined || text === null) && field !== list.must) continue;
-        if (typeof text !== "string") return { why: `names a ${list.item} ${text === undefined || text === null ? `with no ${field}` : `whose ${field} ${jsonOf(text).slice(0, 100)} is not text`}` };
+        if (typeof text !== "string") return { why: `names a ${list.item} ${text === undefined || text === null ? `with no ${field}` : `whose ${field} ${shownJson(text, 100)} is not text`}` };
         n += count(text);
       }
     }
@@ -2516,7 +2590,7 @@ export function unitsBefore(endpoint: string, unit: string, input: unknown, deri
   // Pro, 2, 2.1 and lite, the Gemini image previews, Ideogram v3 layerize-text, their edits; 2026-11-23 13:13Z); false
   // lets its prompt ask for more, and fal bills each image made, so no count can be read. Only true or none is priced.
   if ((unit === "images" || unit === "megapixels") && input.limit_generations !== undefined && input.limit_generations !== true) {
-    return { unknown: `${bills}, and this job's limit_generations ${JSON.stringify(input.limit_generations)} lets its prompt ask for more images than num_images, each one billed: it is priced only with limit_generations true or left out (its default is true)` };
+    return { unknown: `${bills}, and this job's limit_generations ${shownJson(input.limit_generations)} lets its prompt ask for more images than num_images, each one billed: it is priced only with limit_generations true or left out (its default is true)` };
   }
   // Images per generation multiply the count where the endpoint takes them (PER_GENERATION): never num_images alone.
   const each = unit === "images" || unit === "megapixels" ? perGeneration(endpoint, input) : undefined;
@@ -2544,7 +2618,7 @@ export function unitsBefore(endpoint: string, unit: string, input: unknown, deri
     const also = times.from ? ` × ${times.from}` : "";
     const given = input[count.field];
     if (given === undefined || given === null) return { units: count.fallback! * times.n, from: `${count.field} ${count.fallback}, its default${also}` };
-    if (!Number.isInteger(given) || (given as number) < 1 || (given as number) > count.max!) return { unknown: `${bills}, and this job's ${count.field} ${JSON.stringify(given)} is not a whole number from 1 to ${count.max}` };
+    if (!Number.isInteger(given) || (given as number) < 1 || (given as number) > count.max!) return { unknown: `${bills}, and this job's ${count.field} ${shownJson(given)} is not a whole number from 1 to ${count.max}` };
     return { units: (given as number) * times.n, from: `${count.field} ${given}${also}` };
   }
   if (unit === "1000 characters") {
@@ -2620,7 +2694,7 @@ export function priceIn(answer: unknown, endpoint: string): { unitPrice: number;
 export const unitOf = (unit: string): string => unit.trim();
 
 /** A tool result's body: its structured content, else its text as JSON; undefined when it is neither. */
-function bodyOf(result: Record<string, unknown>): unknown {
+export function falReplyBody(result: Record<string, unknown>): unknown {
   if (isObject(result.structuredContent)) return result.structuredContent;
   const text = (Array.isArray(result.content) ? result.content : []).flatMap((block) => (isObject(block) && block.type === "text" && typeof block.text === "string" ? [block.text] : [])).join("");
   try {
@@ -2687,8 +2761,8 @@ const BILLING_STEP: ReadonlyMap<string, number> = new Map([
 /** `bounded`: held at a bounded maximum (BOUNDED), whose units no output recounts: booked at the cost fal reports, or
  *  its hold; `book`, for one held at the most a size it leaves to the model can be, the USD its output's own sizes cost
  *  (Held's book), booked up to its hold when fal reports no cost. */
-type Priced = { job: FalJob; holdUsd: number; unitPrice: number; units: number; unit: string; words: string; at: number; step?: number; copies?: ReadonlyMap<string, string>; bounded?: true; book?: (output: unknown) => number | undefined };
-type Unpriced = { job: FalJob; why: string };
+type Priced = { job: FalJob; unitUsd?: number; admissionOnly?: "units" | "reported"; holdUsd: number; unitPrice: number; units: number; unit: string; words: string; at: number; step?: number; copies?: ReadonlyMap<string, string>; bounded?: true; book?: (output: unknown) => number | undefined };
+type Unpriced = { job: FalJob; why: string; unitUsd?: number };
 
 /** A reply in which fal says it refused the job's input: status "rejected", field_errors (where fal puts them: beside
  *  the entry's status, as its wait_for_jobs entry of a refused job and its input_schema error give them), or an error of
@@ -2713,6 +2787,23 @@ const failed = (item: Record<string, unknown>): boolean => ended(item) && (item.
  *  progress). Its charge waits for a later answer that names it (falEnded). */
 const running = (item: Record<string, unknown>): boolean => typeof item.request_id === "string" && item.request_id !== "" && !ended(item) && !Object.hasOwn(item, "result") && item.submission_replayed !== true && !refusedInput(item) && !contentPolicy(item);
 
+/** A reported cost takes precedence over billed units. Neither the estimate nor a
+ *  result-read fee is a unit rate. Never infer a charge from a malformed report. */
+export function reportedFalCost(result: unknown, units: unknown, unitUsd?: number): number | undefined {
+  if (!isObject(result)) return;
+  if (isObject(result.usage) && "cost" in result.usage) return unitsAfter(TOKEN_UNIT, result);
+  if (positive(unitUsd) && positive(units)) {
+    const usd = micro(units * unitUsd);
+    if (Number.isFinite(usd)) return usd;
+  }
+}
+
+export function reportedJobCost(item: Record<string, unknown>, unitUsd?: number): number | undefined {
+  if (item.status !== "completed") return;
+  const units = item.billable_units ?? (isObject(item.result) ? item.result.billable_units : undefined);
+  return reportedFalCost(item.result, units, unitUsd);
+}
+
 /** What one job charged, by its reply `item` (run_model's reply, its own entry of submit_jobs', or its entry of a later
  *  wait_for_jobs or get_submission answer): $0 when the submission was replayed or fal refused its input; a job fal made
  *  and refused on its content policy is billed at the job's price (its unit price times the units it was priced at: it
@@ -2721,7 +2812,7 @@ const running = (item: Record<string, unknown>): boolean => typeof item.request_
  *  price whose reply says it was accepted. A talking head whose output states no length (Fabric) is booked at its hold:
  *  the ledger books its voice's length, read before the call, not a length fal reports. */
 function chargeOfJob(quote: Priced | Unpriced, item: unknown): number | null {
-  const hold = "holdUsd" in quote ? quote.holdUsd : null;
+  const hold = "holdUsd" in quote && !quote.admissionOnly ? quote.holdUsd : null;
   if (!isObject(item)) return hold;
   if (item.submission_replayed === true) return 0;
   // fal refused the input before it made a job (no request_id, and a validation error or a rejection it says so in):
@@ -2730,9 +2821,19 @@ function chargeOfJob(quote: Priced | Unpriced, item: unknown): number | null {
   // fal made the job (its entry names it) and ended it failed. A content policy refusal is billed at the job's price,
   // the price a completed job of that request is billed at, by the units it was priced at. Any other refusal of its
   // input (a validation error) is $0. Any other failure stays at its hold.
-  if (typeof item.request_id === "string" && failed(item) && contentPolicy(item)) return "holdUsd" in quote ? micro(quote.unitPrice * quote.units) : null;
+  if (typeof item.request_id === "string" && failed(item) && contentPolicy(item)) return "holdUsd" in quote && !quote.admissionOnly ? micro(quote.unitPrice * quote.units) : null;
   if (typeof item.request_id === "string" && failed(item) && refusedInput(item)) return 0;
-  if (!("holdUsd" in quote)) return null;
+  if (item.status === "completed") {
+    const cost = reportedJobCost(item, quote.unitUsd);
+    if (cost !== undefined) return cost;
+  }
+  // A reservation is never a charge. Only use the provider's cost or actual units at a known rate.
+  if (!("holdUsd" in quote) || quote.admissionOnly) {
+    if (item.status !== "completed") return null;
+    if (!("holdUsd" in quote) || quote.admissionOnly !== "units") return null;
+    const units = unitsAfter(quote.unit, item.result);
+    return positive(units) ? micro(quote.unitPrice * (quote.step ? roundedUp(units, quote.unit, quote.step) : units)) : null;
+  }
   const after = item.status === "completed" ? unitsAfter(quote.unit, item.result) : undefined;
   // A bounded job's units are its bound's, not get_pricing's: one fal reports no cost for is booked at what its book
   // reads of its output (the length or sizes it left to the model), else at its hold.
@@ -2741,8 +2842,6 @@ function chargeOfJob(quote: Priced | Unpriced, item: unknown): number | null {
     const booked = item.status === "completed" ? quote.book?.(item.result) : undefined;
     return booked === undefined ? quote.holdUsd : Math.min(Math.ceil(Math.round(booked * 1e9) / 1e3) / 1e6, quote.holdUsd);
   }
-  // A cost fal reports (usage.cost) is in USD: booked as it is, up to the hold, never over the maximum it was held at.
-  if (quote.unit === TOKEN_UNIT) return Math.min(micro(after), quote.holdUsd);
   return micro(quote.unitPrice * (quote.step ? roundedUp(after, quote.unit, quote.step) : after));
 }
 
@@ -2808,7 +2907,7 @@ const ENDS_JOBS = new Set(["wait_for_jobs", "get_submission"]);
  *  and a request_id twice in one answer is read from its first ended entry. Any other tool's answer ends none. */
 export function falEnded(tool: string, reply: Record<string, unknown>): McpEnded[] {
   if (!ENDS_JOBS.has(tool)) return [];
-  const body = bodyOf(reply);
+  const body = falReplyBody(reply);
   if (!isObject(body)) return [];
   const entries = [body, ...Object.values(body).flatMap((value) => (Array.isArray(value) ? value : []))];
   const seen = new Set<string>();
@@ -2830,7 +2929,7 @@ export const falResults: McpResults = {
   dir: FAL_RESULTS_DIR,
   of(tool, reply) {
     if (!WITH_RESULTS.has(tool)) return [];
-    const body = bodyOf(reply);
+    const body = falReplyBody(reply);
     if (!isObject(body)) return [];
     const entries = [body, ...Object.values(body).flatMap((value) => (Array.isArray(value) ? value : []))];
     const seen = new Set<string>();
@@ -2920,6 +3019,8 @@ type JobReads = {
   onlyFalMedia: boolean;
   /** The most a job of an endpoint can make, read from fal's OpenAPI (falWorstOf). */
   worst: (endpoint: string) => Promise<FalWorst>;
+  /** Local admission only. A quote returned to a billing gateway must never include an admission multiplier. */
+  admission?: boolean;
   /** A job whose units can't be worked out from its input is held at its worst case (worstJob), not refused. */
   estimate?: boolean;
 };
@@ -2971,7 +3072,7 @@ async function worstJob(unpriced: Unpriced, endpoint: string, price: { unitPrice
   const rate = rateOf(endpoint, price.unit, job.input);
   if ("unknown" in rate) return unpriced;
   if ((price.unit === "images" || price.unit === "megapixels") && job.input.limit_generations !== undefined && job.input.limit_generations !== true) {
-    return refused(`its limit_generations ${JSON.stringify(job.input.limit_generations)} lets its prompt ask for more images than any count field bounds`);
+    return refused(`its limit_generations ${shownJson(job.input.limit_generations)} lets its prompt ask for more images than any count field bounds`);
   }
   const worst = await reads.worst(endpoint);
   const openapi = (words: string) => refused(`fal's OpenAPI for it ${words}`);
@@ -3046,7 +3147,66 @@ async function pricedJob(job: FalJob, endpoint: string, price: { unitPrice: numb
   const byName = refusedByName(endpoint, { input: job.input, unit: price.unit });
   if (byName) return { job, why: byName };
   const exact = await exactJob(job, endpoint, price, reads);
-  return "why" in exact && reads.estimate ? worstJob(exact, endpoint, price, reads) : exact;
+  if (!("why" in exact)) return exact;
+  if (reads.admission) {
+    const reserve = await settingEstimate(job, endpoint, price, reads);
+    if (reserve) return reserve;
+  }
+  return reads.estimate ? worstJob(exact, endpoint, price, reads) : exact;
+}
+
+/** A setting the exact price didn't cover. Quote a copy for admission only. The server still gets the original
+ *  settings. The twofold allowance for extra generations or searches applies once to the list estimate, never
+ *  to a charge or to an existing quote. Without a usable rate or a needed maximum, use unpriced admission. */
+async function settingEstimate(job: FalJob, endpoint: string, price: { unitPrice: number; unit: string; at: number }, reads: JobReads): Promise<Priced | undefined> {
+  if (!isObject(job.input)) return;
+  const input = { ...job.input };
+  const tiers = RATE_TIERS.get(endpoint);
+  const tokens = TOKEN_BILLED.get(endpoint);
+  const extra = input.limit_generations === false && (tokens || price.unit === "images" || price.unit === "megapixels");
+  const search = tokens && (input.enable_web_search === true || input.enable_image_search === true);
+  const reasons: string[] = [];
+  let unknownRate = false;
+  if (tiers && "why" in tiers.rate(input)) {
+    Object.assign(input, tiers.highest);
+    unknownRate = true;
+    reasons.push("highest listed rate");
+  }
+  if (tokens && input.resolution !== undefined) {
+    const sizes = tokens.resolutions ?? Object.keys(tokens.table.imageTokens);
+    if (!sizes.includes(input.resolution as string)) {
+      input.resolution = [...sizes].sort((a, b) => tokens.table.imageTokens[b]! - tokens.table.imageTokens[a]!)[0];
+      reasons.push("highest image token count");
+    }
+  }
+  if (search) {
+    input.enable_web_search = input.enable_image_search = false;
+    reasons.push("search enabled");
+  }
+  const duration = namedSeconds(input, "duration") === "bad";
+  if (extra || duration) {
+    const worst = await reads.worst(endpoint);
+    if (duration) {
+      if ("why" in worst || "why" in worst.seconds) return;
+      input.duration = worst.seconds.seconds;
+      reasons.push("maximum duration");
+    }
+    if (extra) {
+      const max = "outputs" in worst && "n" in worst.outputs ? worst.outputs.n : 1;
+      input.num_images = Math.max(max, positive(input.num_images) ? input.num_images : 1);
+      input.limit_generations = true;
+      reasons.push("additional generations");
+    }
+  }
+  if (!reasons.length) return;
+  const listed = await exactJob({ ...job, input }, endpoint, price, reads);
+  if ("why" in listed || !positive(listed.holdUsd)) return;
+  const factor = extra || search ? 2 : 1;
+  return {
+    ...listed, job, holdUsd: micro(factor * listed.holdUsd),
+    admissionOnly: unknownRate || tokens || listed.bounded ? "reported" : "units",
+    words: `admission estimate (${reasons.join(", ")}): ${factor === 2 ? "2 × " : ""}${listed.words}`,
+  };
 }
 
 /** pricedJob's price from the job's input alone, or why it can't be worked out from it. */
@@ -3093,7 +3253,7 @@ function imageUrls(input: Record<string, unknown>, fields: readonly string[]): {
   for (const field of fields) {
     const given = input[field];
     const list = given === undefined || given === null ? [] : Array.isArray(given) ? given : [given];
-    if (!list.every((url): url is string => typeof url === "string" && url !== "")) return { why: `names ${field} ${jsonOf(given).slice(0, 200)}, which is not ${Array.isArray(given) ? "a list of URLs" : "a URL"}` };
+    if (!list.every((url): url is string => typeof url === "string" && url !== "")) return { why: `names ${field} ${shownJson(given, 200)}, which is not ${Array.isArray(given) ? "a list of URLs" : "a URL"}` };
     urls[field] = list;
   }
   return { urls };
@@ -3118,7 +3278,7 @@ async function heardOf(bound: Bound, wanted: NonNullable<Bound["heard"]>, input:
     if ("why" in settings) return settings;
     const url = input[wanted];
     if (!named(url)) return { heard: { unread: `names no ${wanted}, whose length sets the job's` } };
-    if (typeof url !== "string") return { heard: { unread: `names ${wanted} ${jsonOf(url).slice(0, 200)}, which is not a URL` } };
+    if (typeof url !== "string") return { heard: { unread: `names ${wanted} ${shownJson(url, 200)}, which is not a URL` } };
     urls = [url];
   } else {
     const listed = imageUrls(input, wanted.images);
@@ -3167,10 +3327,10 @@ async function boundedJob(job: FalJob, endpoint: string, bound: Bound, price: { 
   }
   const held = bound.of(job.input, heard);
   if ("why" in held) return refused(held.why);
-  const scale = Math.max(1, price.unitPrice / bound.base);
+  const scale = boundScale(price.unitPrice, bound.base);
   const unitPrice = held.rate * scale;
   const raised = scale > 1 ? ` × ${shown(scale)} (get_pricing states $${price.unitPrice}, over the $${bound.base} its bound was decided at)` : "";
-  const words = `fal's model page for ${endpoint}: $${held.rate} per ${oneOf(bound.unit)}${raised} × ${shown(held.units)} at most (${held.words})`;
+  const words = `${held.estimated ? "estimated: " : ""}fal's model page for ${endpoint}: $${held.rate} per ${oneOf(bound.unit)}${raised} × ${shown(held.units)} at most (${held.words})`;
   const { book } = held;
   return {
     job,
@@ -3263,9 +3423,9 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
       const said = errorWordsOf(answer);
       return unread(said ? `answered ${said}` : "answered an error");
     }
-    const price = priceIn(bodyOf(answer), endpoint);
+    const price = priceIn(falReplyBody(answer), endpoint);
     if (!price) return unread("lists no USD price for it");
-    // fal bills its jobs: a rate of $0 is no price, so the job is unpriceable (refused under a cap, booked as unknown).
+    // fal bills its jobs: a rate of $0 is no price, so the job is unpriceable (booked as unknown).
     if (price.unitPrice === 0) return unread(`states $0 per ${oneOf(price.unit)} for it, which is no price`);
     const read = { ...price, at: now() };
     prices.set(endpoint, read);
@@ -3313,13 +3473,49 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
       lengthRule: (endpoint) => lengths.ruleFor(endpoint, signal),
       worst: (endpoint) => worstOf(lengths, endpoint, signal),
       onlyFalMedia,
+      admission: true,
       estimate,
     });
+    if ("why" in quoted || quoted.admissionOnly) {
+      // Preserve a genuine rate separately from any estimated settings. A highest-tier
+      // bound for an unknown setting is never a rate for settlement.
+      if (BOUNDED.has(job.endpoint)) {
+        const rate = reportedSecondRate(job.endpoint, price, job.input);
+        if (rate !== undefined) quoted.unitUsd = rate;
+      } else {
+        const rate = rateOf(job.endpoint, price.unit, job.input);
+        if (!("unknown" in rate)) {
+          const { rated } = ratedOf(job.endpoint, price, rate);
+          if (positive(rated)) quoted.unitUsd = rated;
+        }
+      }
+    }
     if (!price.omitted || "why" in quoted) return quoted;
     return { ...quoted, words: `${quoted.words} (fal's pricing API names no price for it: $${price.unitPrice} per ${oneOf(price.unit)}, its model page's, read 2026-12-10)` };
   };
   return {
     bills: falBills,
+    refused(tool, args) {
+      if (tool === "submit_jobs" && Array.isArray(args.requests) && args.requests.length > 1) {
+        const indices = new Set<number>();
+        for (const [at, item] of args.requests.entries()) {
+          if (!isObject(item)) return "each batch job must be an object";
+          const index = Object.hasOwn(item, "index") ? item.index : at;
+          if (typeof index !== "number" || !Number.isSafeInteger(index) || index < 0 || indices.has(index)) {
+            return "each job needs a distinct nonnegative integer index (omitted indices use the input position)";
+          }
+          indices.add(index);
+        }
+      }
+      // Check the whole batch. A missing price for one job must not mask an excluded endpoint later in it.
+      for (const { endpoint } of falJobsOf(tool, args) ?? []) {
+        if (!endpoint) return "this job names no endpoint_id to price";
+        const session = falHidden(endpoint);
+        if (session) return `${endpoint} is ${session}`;
+        if (falVideoRouter(endpoint)) return `${endpoint} is a video router with no price bound`;
+      }
+      return undefined;
+    },
     prepare: prepareFalJobs,
     results: falResults,
     ended: falEnded,
@@ -3328,6 +3524,7 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
       // One at a time: each endpoint's price is read once, the next job's from what the last one kept.
       for (const job of falJobsOf(tool, args) ?? []) quotes.push(await quoteJob(job, ask, signal));
       const priced = quotes.filter((quote): quote is Priced => "holdUsd" in quote);
+      const estimates = priced.filter((quote) => quote.admissionOnly).length;
       const unpriced = quotes.find((quote): quote is Unpriced => "why" in quote);
       const basis = priced.length ? `${priced.map((quote) => quote.words).join("; ")}, from get_pricing at ${new Date(Math.min(...priced.map((quote) => quote.at))).toISOString()}` : "fal's price for it could not be worked out";
       const holdUsd = micro(priced.reduce((sum, quote) => sum + quote.holdUsd, 0));
@@ -3349,23 +3546,49 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
       /** Each job's own entry of `reply`: the reply itself for one job, submit_jobs' entry of its index; undefined for a
        *  submit_jobs reply that lists no job by its index (read as one: each job at its hold). */
       const itemsOf = (reply: Record<string, unknown>): unknown[] | undefined => {
-        const body = bodyOf(reply);
+        const body = falReplyBody(reply);
         if (tool !== "submit_jobs") return [body];
         // submit_jobs: each job by its own entry of the reply, matched by the index the call gave it.
         const lists = isObject(body) ? Object.values(body).filter((value): value is Record<string, unknown>[] => Array.isArray(value) && value.length > 0 && value.every((item) => isObject(item) && Number.isInteger(item.index))) : [];
         const items = lists[0];
         return items ? quotes.map((quote, at) => items.find((item) => item.index === (quote.job.index ?? at)) ?? "missing") : undefined;
       };
+      const jobResult = (quote: Priced | Unpriced, item: unknown): McpOpenJob => {
+        if (!isObject(item) || !running(item)) return { charge: chargeOfJob(quote, item) };
+        return {
+          requestId: item.request_id as string,
+          atHoldUsd: "holdUsd" in quote && !quote.admissionOnly ? quote.holdUsd : null,
+          chargeOf: (entry) => chargeOfJob(quote, entry),
+        };
+      };
       return {
+        ...(tool === "submit_jobs" && quotes.length > 1 ? {
+          batch: quotes.map((quote, at): FalBatchItem => ({
+            index: quote.job.index ?? at,
+            holdUsd: "holdUsd" in quote ? quote.holdUsd : null,
+            basis: "words" in quote ? quote.words : "a reservation for a job without a known price",
+            ...(quote.unitUsd === undefined ? {} : { unitUsd: quote.unitUsd }),
+            estimate: "admissionOnly" in quote && !!quote.admissionOnly,
+            result: (item) => jobResult(quote, item),
+          })),
+        } : {}),
         holdUsd,
         basis: unpriced && priced.length ? `${basis}; not counting what could not be priced` : basis,
-        ...(unpriced ? { unpriceable: unpriced.why } : {}),
+        // A multi-job booking cannot be replaced by one item's charge.
+        requestOf(reply) {
+          if (quotes.length !== 1 || !reply) return;
+          const item = itemsOf(reply)?.[0];
+          if (isObject(item) && typeof item.request_id === "string" && item.request_id && item.submission_replayed !== true) return item.request_id;
+        },
+        ...(quotes.length === 1 && quotes[0]!.unitUsd ? { unitUsd: quotes[0]!.unitUsd } : {}),
+        ...(estimates ? { estimates } : {}),
+        ...(unpriced ? { unpriceable: unpriced.why, unpricedJobs: quotes.length - priced.length } : {}),
         ...(leaving ? { args: leaving } : {}),
         chargeOf(reply) {
           // A reply lost after the call left: each job at the hold it was sent at, unknown when one had no price.
-          if (!reply) return unpriced ? null : holdUsd;
+          if (!reply) return unpriced || estimates ? null : holdUsd;
           const items = itemsOf(reply);
-          if (!items) return unpriced ? null : holdUsd;
+          if (!items) return unpriced || estimates ? null : holdUsd;
           let total = 0;
           for (const [at, quote] of quotes.entries()) {
             const charge = chargeOfJob(quote, items[at]);
@@ -3382,11 +3605,7 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
               openOf(reply): McpOpenJob[] | undefined {
                 const items = reply ? itemsOf(reply) : undefined;
                 if (!items || !items.some((item) => isObject(item) && running(item))) return undefined;
-                return quotes.map((quote, at) => {
-                  const item = items[at];
-                  if (!isObject(item) || !running(item)) return { charge: chargeOfJob(quote, item) };
-                  return { requestId: item.request_id as string, atHoldUsd: "holdUsd" in quote ? quote.holdUsd : null, chargeOf: (entry: Record<string, unknown>) => chargeOfJob(quote, entry) };
-                });
+                return quotes.map((quote, at) => jobResult(quote, items[at]));
               },
             }
           : {}),

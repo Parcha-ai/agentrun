@@ -29,6 +29,7 @@ import { type CallStatus, KINDS } from "../journal-kinds.js";
 import { CALL_REFUSED } from "../../timeline/index.js";
 import { type ComputerCallRecord, recordingCalls } from "../../computer-calls.js";
 import { TOOL_VALUE } from "../../result.js";
+import { NESTED_TOO_DEEPLY, omitNestedArguments, omittedArguments } from "../tool-input-depth.js";
 import { type HeldRedact, mustHold } from "../redact.js";
 import type { KeyWatch } from "../../key-refusals.js";
 
@@ -495,6 +496,9 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
       hook(ToolTask, {
         beforeTool: async (call, api, hookContext: Context) => {
           touched.add(call.id);
+          // A call whose arguments nested too deeply (afterResponse) is never run, even by a tool whose schema takes the
+          // marker that replaced them: its result is the words alone (afterTool).
+          if (omittedArguments(call.arguments)) return { block: NESTED_TOO_DEEPLY };
           // A call the model made takes its turn back before it runs (restoreOf): a pi-native tool (bash, web_fetch, a
           // subagent) has no execute of the host's to read it in, and a read after its run could only lose what it did.
           // A read that fails blocks the call before its intent, so nothing ran and the model may ask again.
@@ -532,6 +536,9 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
         // bridge holds each result. This hook runs on every result pi's tool task writes, so no result reaches the model
         // around it. A call the model made (not one nested in a tool's) is held to its share of its turn as well.
         afterTool: async (call, result, api, hookContext: Context) => {
+          // A call whose arguments nested too deeply: its result is the words alone, an error, whether pi refused the
+          // marker against the tool's schema or beforeTool blocked it.
+          if (omittedArguments(call.arguments)) return { output: [{ type: "text", text: NESTED_TOO_DEEPLY }], isError: true } as never;
           const refused = refusals.resultOf(call.id, result, call.parent !== undefined);
           if (refused) return refused as never;
           if (unread.delete(call.id) && result.diagnostics?.some((diagnostic) => diagnostic.code === "blocked")) return { output: [{ type: "text", text: TURN_UNREAD }], isError: true } as never;
@@ -547,6 +554,10 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
       // the answer before pi stores it, so the answer, pi.usage and the live timeline carry it; unknown stays unknown.
       hook(GenerationTask, {
         afterResponse: async (message, api, hookContext: Context) => {
+          // A call whose arguments nest deeper than a request can carry them back (tool-input-depth.ts): its arguments
+          // replaced before the answer is stored, so neither the history every later request replays nor the journal
+          // holds them, and that call alone fails (beforeTool, afterTool).
+          omitNestedArguments(message);
           Object.assign(message, { agentrunRequestOutcome: sessionRequestOutcome(message) });
           // The turn's facts, for its calls' results: the input its request held (cached input included), the answer's
           // output, and the calls it made.

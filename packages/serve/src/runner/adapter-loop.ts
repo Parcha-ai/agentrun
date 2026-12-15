@@ -1556,6 +1556,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             capHeldUsd: (flying) => decisionsReady?.capHeldUsd(flying) ?? 0,
           },
           paid: {
+            amend: async (key, price) => {
+              const amount = await (await paidOf()).amend?.(key, price);
+              if (amount !== undefined) absorbedSettled.paid = await sessions.read(TOOL_SESSION).then(absorbedIn, () => absorbedPaid());
+              return amount;
+            },
             admit: async (request) => {
               const admission = await (await paidOf()).admit(request);
               if (!admission.booked && absorbedBy(request.chargedBy)) absorbedOpen.paid.set(admission.id, { usd: capHoldOf(admission.heldUsd, request.chargedBy), stays: request.hold === true || request.pending === true });
@@ -1693,6 +1698,14 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         const holds = new Map<string, number>();
         let overran = false;
         const paidUnder: PaidBooking = {
+          amend: async (key, price) => {
+            const amount = await paid.amend?.(key, price);
+            if (amount !== undefined) {
+              const over = await overCap({ settled: true });
+              if (over) await stopRunWith(ledger.pause)(over);
+            }
+            return amount;
+          },
           admit: async (request) => {
             const admitted = await paid.admit({ ...request, under: spec.session.key });
             if ((admitted as { booked?: unknown } | undefined)?.booked !== true) holds.set(request.id, request.holdUsd);

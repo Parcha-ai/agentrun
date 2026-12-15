@@ -9,11 +9,10 @@ import { logLine } from "../print.js";
 import { FOLDER_SYNC_FAILED } from "../timeline/index.js";
 import type { ClaimComputer } from "../workspace/computer-for-claim.js";
 import type { SettleHook } from "./loop/release.js";
+import { FINAL_SYNC_MS } from "../workspace/synced-folder.js";
 
-/** How long the final sync has before the run's end or park goes on without it: well inside the release's bound
- *  (loop-contract.ts releaseBoundMs, 35 s by default), so the hooks after it (the computer's time booked, an MCP job's
- *  hold, a browser's release) keep their room. A sync still running then is left; the release lets the computer go. */
-export const FINAL_SYNC_MS = 15_000;
+/** How long the final sync has (workspace/synced-folder.ts FINAL_SYNC_MS, where a park's keep reads it too). */
+export { FINAL_SYNC_MS };
 
 type FinalSync = NonNullable<ClaimComputer["finalSync"]>;
 type Told = { readonly runId: string; readonly log: (line: string) => void; readonly deadlineMs?: number };

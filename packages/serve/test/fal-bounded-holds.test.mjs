@@ -15,6 +15,58 @@ const pricing = (unitPrice, unit) => async (tool, args) => {
   return { structuredContent: { prices: [{ endpoint_id: args.endpoint_id, unit, unit_price: unitPrice, currency: "USD" }] } };
 };
 const TOKENS = { unit: "1000 tokens" };
+
+// The duration cannot be priced before the send. Only the reported count and
+// the settings that actually left can replace the reservation.
+async function reportedSeconds(endpoint_id, settings, unit = "seconds", base = 0.07) {
+  const { falMeter } = await load();
+  const input = { duration: "abc", ...settings };
+  return falMeter({ lengths: {} }).quote("run_model", { endpoint_id, input }, pricing(base, unit), signal);
+}
+const done = (result, units = 5) => text({ status: "completed", request_id: "req", billable_units: units, result });
+
+test("a bounded rate applies only to reported seconds and never replaces the provider's cost", async () => {
+  const endpoint = "fal-ai/kling-video/v2.6/pro/text-to-video";
+  const q = await reportedSeconds(endpoint, {});
+  assert.equal(q.chargeOf(done({ usage: { cost: 1.125 } })), 1.125);
+  assert.equal(q.chargeOf(done({ usage: { cost: "bad" } })), null);
+  assert.equal(q.chargeOf(done({}, "5")), null);
+  assert.equal(q.chargeOf(done({}, null)), null);
+  assert.equal(q.chargeOf(done({})), 0.7);
+  assert.equal((await reportedSeconds(endpoint, {}, "seconds", 0.14)).chargeOf(done({})), 1.4);
+  assert.equal((await reportedSeconds(endpoint, { generate_audio: false }, "seconds", 0.035)).chargeOf(done({})), 0.35);
+  for (const unit of ["minutes", "units", "5 seconds"]) {
+    assert.equal((await reportedSeconds(endpoint, {}, unit)).chargeOf(done({})), null, unit);
+  }
+  for (const generate_audio of ["true", null, 1]) {
+    assert.equal((await reportedSeconds(endpoint, { generate_audio })).chargeOf(done({})), null);
+  }
+});
+
+test("the reported rate follows every setting and leaves unmeasured reference charges unknown", async () => {
+  const video = (input) => reportedSeconds("pixverse/v6/max/text-to-video", input, "seconds", 0.009);
+  assert.equal((await video({})).chargeOf(done({})), 0.495);
+  assert.equal((await video({ resolution: "1080p", generate_audio_switch: true })).chargeOf(done({})), 1.26);
+  assert.equal((await video({ resolution: "auto" })).chargeOf(done({})), null);
+  const reference = (input) => reportedSeconds("alibaba/happy-wan/reference-to-video", input, "seconds", 0.05);
+  assert.equal((await reference({})).chargeOf(done({})), 1);
+  assert.equal((await reference({ reference_video_urls: ["https://example.com/reference.mp4"] })).chargeOf(done({})), null);
+});
+
+test("billable units alone cannot price an unsafe setting, a composite fee or a different billing unit", async () => {
+  const { RATE_TABLES } = await import("../dist/fal-rate-tables.js");
+  for (const table of RATE_TABLES) {
+    if (!(table.fixed_usd || table.per_length || table.extras.length || table.unit !== "seconds" ||
+      table.per !== "second" || table.seconds.field !== "duration" || table.seconds.least ||
+      new Set(Object.values(table.rates)).size < 2)) continue;
+    const q = await reportedSeconds(table.id, {}, table.unit, table.base);
+    assert.equal(q.unitUsd, undefined, table.id);
+  }
+  const endpoint = "fal-ai/kling-video/v2.6/pro/image-to-video";
+  for (const settings of [{ generate_audio: false, voice_ids: ["voice"] }, { voice_ids: "voice" }]) {
+    assert.equal((await reportedSeconds(endpoint, settings)).chargeOf(done({})), null);
+  }
+});
 // The most a Seedance job's frame holds at a resolution: its short side squared times 21/9.
 const frame = (side) => Math.ceil((side * side * 21) / 9);
 const seedance = (side, seconds, rate) => Math.ceil(Math.round((Math.ceil((frame(side) * seconds * 24) / 1024) / 1000) * rate * 1e9) / 1e3) / 1e6;
@@ -276,12 +328,12 @@ test("a bounded job billed per second is booked at its hold, not its output's le
   assert.equal(quote.chargeOf(done), 1.4, "5 s at 1080p, not 5 s at $0.05");
 });
 
-test("a Nano Banana 3 job whose output reports no cost, or a cost over its hold, is booked at its hold", async () => {
+test("a Nano Banana 3 job keeps its hold only when there is no valid cost", async () => {
   const { falMeter } = await load();
   const quote = await falMeter().quote("run_model", nb3, pricing(1, "units"), signal);
   assert.equal(quote.chargeOf(nb3Done()), quote.holdUsd, "no usage: the hold");
   assert.equal(quote.chargeOf(nb3Done({ cost: "0.01" })), quote.holdUsd, "a cost that is not a number: the hold");
-  assert.equal(quote.chargeOf(nb3Done({ cost: quote.holdUsd + 1 })), quote.holdUsd, "over the hold: the hold, never more");
+  assert.equal(quote.chargeOf(nb3Done({ cost: 2 })), 2, "the full reported amount");
 });
 
 test("a bounded video model is offered in the catalog, priced by the most its input lets it cost", async () => {

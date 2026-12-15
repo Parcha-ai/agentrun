@@ -53,13 +53,14 @@ const refusedProcesses: Processes = { start: refuse, read: refuse, write: refuse
 
 /** `workspace` with its reads only: read, list, listDeep (where it has one), stat and grep pass through; everything else
  *  is refused. */
-export function readOnlyWorkspace(workspace: Pick<Workspace, "read" | "list" | "stat" | "grep" | "listDeep">): Workspace {
-  const { listDeep } = workspace;
+export function readOnlyWorkspace(workspace: Pick<Workspace, "read" | "list" | "stat" | "grep" | "listDeep" | "fileEntry">): Workspace {
+  const { listDeep, fileEntry } = workspace;
   return {
     read: (path, range) => workspace.read(path, range),
     list: (dir) => workspace.list(dir),
     ...(listDeep === undefined ? {} : { listDeep: (dir: string, options?: { readonly after?: string }) => listDeep.call(workspace, dir, options) }),
     stat: (path) => workspace.stat(path),
+    ...(fileEntry === undefined ? {} : { fileEntry: (path: string) => fileEntry.call(workspace, path) }),
     grep: (pattern, options) => workspace.grep(pattern, options),
     write: refuse,
     append: refuse,

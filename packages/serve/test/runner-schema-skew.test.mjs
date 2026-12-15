@@ -473,6 +473,23 @@ test("the owed computer time migration (0044) is additive: the floor stays at 43
   assert.equal(runnerOn({ version: 43, runnerFloor: floorAt(43) }, 44), "waits", "this build's runner on a store its server has not taken to 44");
 });
 
+// Each claim's runner build on its attempt (0047) is a nullable column a runner of an earlier build neither reads nor
+// writes (its claims leave it null, which the claim rule reads as no build): additive, so the floor stays at 43, and the
+// build before it runs beside it; this build's runner, which writes it at each claim, waits for a server at 47.
+test("the attempts' runner build column (0047) is additive: the floor stays at 43, a runner that knows 46 opens it, and this build's runner waits for a store at 46", () => {
+  const all = migrationsIn();
+  const version = all.find((m) => m.version === 47);
+  assert.deepEqual([version?.name, version?.breaking], ["run_attempts_version", false], "0047_run_attempts_version.sql, additive");
+  assert.equal(all.filter((m) => m.name === "run_attempts_version").length, 1, "one runner build migration, at 0047");
+  assert.deepEqual(all.slice(45, 47).map((m) => m.version), [46, 47], "0046 then 0047, in order");
+  assert.match(version.sql, /ALTER TABLE run_attempts ADD COLUMN IF NOT EXISTS version TEXT COLLATE "C";/);
+  const state = { version: 47, runnerFloor: floorAt(47) };
+  assert.equal(state.runnerFloor, 43);
+  assert.equal(runnerOn(state, 46), "opens", "a runner of the build before it: it never reads the build");
+  assert.equal(runnerOn(state, 47), "opens", "this build's runner");
+  assert.equal(runnerOn({ version: 46, runnerFloor: floorAt(46) }, 47), "waits", "this build's runner on a store its server has not taken to 47");
+});
+
 test("on SQLite, this build's store is past the release before learning rows: its runner is refused, a later store's runner gets RunnerBelowFloor naming the floor, and an earlier store waits for its server", async (t) => {
   assert.ok(SCHEMA_VERSION > SQLITE_BEFORE_ROWS, `SCHEMA_VERSION (${SCHEMA_VERSION}) is past ${SQLITE_BEFORE_ROWS}, the version a runner before learning rows opens`);
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-skew-sqlite-"));

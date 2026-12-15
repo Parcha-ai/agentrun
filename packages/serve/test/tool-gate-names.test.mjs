@@ -58,6 +58,19 @@ test("every name a call reaches the gate by, on every harness, maps to its setti
   }
 });
 
+test("grep has read's setting on every harness, independent of bash", async () => {
+  assert.equal(gate.defaultPermission("grep", { computer: false }), "allow");
+  assert.equal(gate.permissionOf("grep", { read: { permission: "deny" } }), "deny");
+  for (const harness of Object.keys(NAMES)) {
+    assert.equal(keyOf(harness, "grep"), "read");
+    const args = { pattern: "needle" };
+    assert.equal(await runnerGate({ harness, settings: { bash: { permission: "deny" } } }).decide("grep", args), "allow");
+    assert.equal(await runnerGate({ harness, settings: { read: { permission: "ask" } } }).decide("grep", args), "ask");
+    const denied = runnerGate({ harness, settings: { read: { permission: "deny" } }, overrides: { read: { permission: "allow" } } });
+    assert.match((await denied.decide("grep", args)).deny, /read/);
+  }
+});
+
 test("a name nothing maps fails closed: it asks, and where no one can approve it is refused", async () => {
   assert.equal(keyOf("pi", "mystery_tool"), undefined);
   assert.equal(runnerGate().policy("mystery_tool"), "ask", "never allow");

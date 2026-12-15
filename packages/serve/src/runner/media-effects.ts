@@ -41,9 +41,10 @@ const INPUT_BYTES = 50 * 1024 * 1024;
 
 // A media service failure that says whether the same call may go through in a moment (a 5xx, a timeout or rate limit
 // answer, a page with no body) or fails the same way again (no key or no gateway route, a 401/403 or other refusal, an
-// answer larger than the call takes). The message is the same either way: no service text crosses into it.
+// answer larger than the call takes). The message is the same either way: no service text crosses into it. A non-OK
+// answer keeps its status, so a catalog read can tell a query it rejected (400/422) from a refusal of the run.
 class BrokerFault extends Error {
-  constructor(message: string, readonly transient: boolean) {
+  constructor(message: string, readonly transient: boolean, readonly status?: number) {
     super(message);
   }
 }
@@ -62,7 +63,8 @@ async function broker(host: MediaHost, path: string, limit: number, body?: unkno
   if (!response.ok || !response.body || Number(response.headers.get("content-length")) > limit) {
     void response.body?.cancel().catch(() => {});
     const transient = response.ok ? !response.body : TRANSIENT_STATUS(response.status);
-    throw new BrokerFault("The media service could not read this model or file.", transient);
+    throw new BrokerFault("The media service could not read this model or file.", transient,
+      response.ok ? undefined : response.status);
   }
   const chunks: Uint8Array[] = [];
   let size = 0;
@@ -100,15 +102,18 @@ const retired = (host: MediaHost, row: Record<string, JsonValue>) =>
 // A catalog that does not answer for now (no connection or a timeout, a 5xx or rate limit answer, an unreadable page)
 // ends it as catalog_unavailable, retryable: the same call may go through once it answers. One that refuses the call (no
 // key or gateway route for the run, a 401/403 or other refusal, a page larger than a call takes) ends it as
-// catalog_refused: the same call fails the same way again.
+// catalog_refused: the same call fails the same way again. One that rejects the query itself (a 400/422: a paging cursor
+// it no longer takes, a search field or id it does not accept) ends it as catalog_query: the program's arguments, not the
+// run's access, so the same call fails again until the program changes them.
 async function answered(host: MediaHost, args: Record<string, string>): Promise<Catalog> {
   try {
     return await catalog(host, args);
   } catch (error) {
     host.signal.throwIfAborted();
     // Anything but a broker refusal is the connection or the page: fetch's network error or timeout, an unparsable page.
-    const transient = error instanceof BrokerFault ? error.transient : true;
-    throw new MediaProblem({ kind: transient ? "catalog_unavailable" : "catalog_refused" });
+    const fault = error instanceof BrokerFault ? error : undefined;
+    if (fault?.status === 400 || fault?.status === 422) throw new MediaProblem({ kind: "catalog_query" });
+    throw new MediaProblem({ kind: (fault?.transient ?? true) ? "catalog_unavailable" : "catalog_refused" });
   }
 }
 
@@ -156,6 +161,18 @@ async function cancelAccepted(host: MediaHost, receipt: MediaReceipt) {
   signal.throwIfAborted();
   if (response?.status === 200) throw new Error("Media queue cancellation confirmed.");
   if (response?.ok) await host.persist({ type: "requested", step: receipt.step });
+}
+
+const UNSAVED_SHOWN = 4;
+const UNSAVED_WORDS = 200;
+/** Why outputs went unsaved, as the host's own words (fal-gateway.ts unsaved: refused or error), each with any URL taken
+ *  out and at most UNSAVED_WORDS characters, the first UNSAVED_SHOWN alone: for the run's journal and its runner's log. */
+export function unsavedReasons(unsaved: readonly { refused?: string; error?: string }[]): string[] {
+  return unsaved.slice(0, UNSAVED_SHOWN).map((one) => {
+    // A refusal's own words may start "refused: " already: said once.
+    const words = (one.refused?.replace(/^refused: /, "") ?? one.error ?? "not saved").replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, "<url>");
+    return `${one.refused !== undefined ? "refused" : "error"}: ${words.length > UNSAVED_WORDS ? `${words.slice(0, UNSAVED_WORDS - 1)}…` : words}`;
+  });
 }
 
 export type MediaOutcome = { state: "parked"; wakeAt: number } | { state: "ended"; output: JsonValue };
@@ -280,13 +297,28 @@ export async function mediaEffects(program: MediaProgram, host: MediaHost, histo
             return staged;
           },
         });
-        if (!prior) await checkCap();
+        if (!prior || job.state === "complete") await checkCap();
         if (job.state === "parked") return job;
         receipt = job.receipt;
-        if (job.answer.unsaved?.length && prior && "request_id" in prior && (prior.failures ?? 0) < 3) {
-          const wakeAt = now() + 10_000;
-          await host.persist({ type: "job", job: { ...prior, wakeAt, failures: (prior.failures ?? 0) + 1 } });
-          return { state: "parked", wakeAt };
+        const unsaved = job.answer.unsaved;
+        if (unsaved?.length) {
+          // Each collection's reasons journaled with the job and said on the runner's log, so its run's history says why no
+          // file landed. An output refused (bytes of no type the run's files take, a type fal names that none holds) is
+          // refused the same on every collection: the run ends here. One whose download or write failed is collected
+          // again, at most three times, counted apart from its failed result reads (media-job.ts failures). Either end is
+          // the program's typed failure, never an unexpected error.
+          const reasons = unsavedReasons(unsaved);
+          if (prior && "request_id" in prior) {
+            const saveFailures = (prior.saveFailures ?? 0) + 1;
+            if (!unsaved.some((one) => one.refused !== undefined) && saveFailures <= 3) {
+              const wakeAt = now() + 10_000;
+              await host.persist({ type: "job", job: { ...prior, wakeAt, saveFailures, unsaved: reasons } });
+              host.gateway.log?.(`media run ${host.runId} job ${index} collected again later (${saveFailures} of 3): unsaved=${JSON.stringify(reasons)}`);
+              return { state: "parked", wakeAt };
+            }
+            await host.persist({ type: "job", job: { ...prior, saveFailures, unsaved: reasons } });
+          }
+          throw new MediaProblem({ kind: "output_unsaved" }, reasons);
         }
         result = await assets.collect(job.answer);
         break;

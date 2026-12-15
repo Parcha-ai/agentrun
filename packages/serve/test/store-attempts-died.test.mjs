@@ -134,7 +134,11 @@ function statementsSent(t) {
 const checkValidated = async (sql, name = "run_attempts_died_check") => (await sql.query("SELECT convalidated FROM pg_constraint c JOIN pg_namespace n ON n.oid = c.connamespace WHERE n.nspname = current_schema() AND c.conname = $1", [name])).rows.map((row) => row.convalidated);
 
 test("the server validates only the checks a migration names (VALIDATED_AT_OPEN, 0041's run_attempts_died_check): a constraint left NOT VALID on purpose is never validated or warned on", postgresOnly("validateChecks"), async (t) => {
-  assert.deepEqual(VALIDATED_AT_OPEN, [{ table: "run_attempts", name: "run_attempts_died_check" }, { table: "run_attempts", name: "run_attempts_fault_check" }]);
+  assert.deepEqual(VALIDATED_AT_OPEN, [
+    { table: "run_attempts", name: "run_attempts_died_check" },
+    { table: "run_attempts", name: "run_attempts_fault_check" },
+    { table: "runners", name: "runners_relay_pair" },
+  ]);
   const schema = await freshSchema();
   const sql = await client(schema);
   t.after(async () => {

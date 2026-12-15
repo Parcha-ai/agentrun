@@ -2,6 +2,7 @@
 // state from its launch, revision and (the seam) its runner's live viewer. Over a real store in a temp dir and a real local
 // Workspace, each answers the shape the route answers today.
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -106,6 +107,61 @@ test("listRunFiles with cut run names no file once the run's cut is its census's
 });
 
 // ---- readRunFile ----------------------------------------------------------------------------------------------------
+
+test("readRunFile stops before opening storage when the client leaves during visibility checks", async () => {
+  const res = { destroyed: false };
+  await readRunFile({}, "r", "a.txt", {}, res, new URL("http://x/"), deps({
+    withheld: async () => { res.destroyed = true; return false; },
+    runWorkspace: async () => assert.fail("opened storage after close"),
+  }));
+});
+
+test("readRunFile starts no further cut, census or worker reads after disconnect", async () => {
+  const workspace = {
+    list: async () => [{ name: "a.txt", kind: "file", size: 1 }],
+    read: async () => Buffer.from("a"),
+  };
+  for (const stage of ["values", "before census", "census", "worker"]) {
+    const res = { destroyed: false };
+    const calls = [];
+    const store = { runs: { launch: async () => {
+      calls.push("census");
+      res.destroyed = true;
+      return { census: null };
+    } } };
+    await readRunFile(store, "r", "a.txt", {}, res, new URL("http://x/?cut=run"), deps({
+      runWorkspace: async () => workspace,
+      cutValues: async () => {
+        calls.push("values");
+        if (stage === "values" || stage === "before census") res.destroyed = true;
+        return stage.includes("census") ? { values: [], censusDigest: "a".repeat(64) } : { values: [] };
+      },
+      cut: async () => { calls.push("worker"); res.destroyed = true; return "a"; },
+    }));
+    assert.deepEqual(calls, stage === "worker" || stage === "census" ? ["values", stage] : ["values"], stage);
+  }
+});
+
+test("readRunFile drops drain listeners and never requests the next range after close", async () => {
+  let reads = 0;
+  const workspace = {
+    list: async () => [{ name: "a.txt", kind: "file", size: 3 }],
+    read: async () => { reads++; return Uint8Array.of(1); },
+  };
+  const res = Object.assign(new EventEmitter(), {
+    writeHead() {}, end() {},
+    write() {
+      queueMicrotask(() => {
+        this.destroyed = reads === 2;
+        this.emit(this.destroyed ? "close" : "drain");
+      });
+      return false;
+    },
+  });
+  await readRunFile({}, "r", "a.txt", {}, res, new URL("http://x/"), deps({ runWorkspace: async () => workspace }));
+  assert.equal(reads, 2);
+  assert.deepEqual(res.eventNames(), []);
+});
 
 test("readRunFile is 404 for a run with no folder", async () => {
   const store = await freshStore();
@@ -336,6 +392,31 @@ test("a page never reads working without the message row the view read it from: 
   const tl = runTimelines({ context: BACKGROUND_CONTEXT, pollMs: 5, timelineRows: async () => (read() ? [message] : []), runView: async () => (read() ? working : queued) });
   const page = await tl.page({}, "run-1", 0, 0, 100);
   assert.ok(page.status !== "working" || page.rows.some((one) => one.kind === "user_message"), `a working page holds the message row: ${page.status} ${JSON.stringify(page.rows.map((one) => one.kind))}`);
+});
+
+test("an active follower never consumes the cancellation phase under the previous question's waiting status", async () => {
+  const question = { ...row("q", "Continue?"), kind: "question" };
+  const phase = { ...row("run:cancelled", "Run cancelled"), kind: "phase" };
+  let view = { ...working, status: "input_required", state: "idle" };
+  let cancel = false;
+  const tl = runTimelines({
+    context: BACKGROUND_CONTEXT, pollMs: 5,
+    runView: async () => view,
+    timelineRows: async () => {
+      if (!cancel) return [question];
+      // The cancel commits after the view read but before the rows. No further journal entry follows.
+      view = { ...view, status: "cancelled", poll_after_ms: 0 };
+      return [question, phase];
+    },
+  });
+  const first = await tl.page({}, "run-1", 0, 0, 100);
+  assert.equal(first.status, "input_required");
+  cancel = true;
+  const follow = await tl.page({}, "run-1", first.next_after, 1000, 100);
+  assert.equal(follow.status, "cancelled");
+  assert.deepEqual(follow.rows.map((r) => r.id), ["run:cancelled"]);
+  assert.equal(follow.final, true);
+  assert.deepEqual((await tl.page({}, "run-1", follow.next_after, 0, 100)).rows, []);
 });
 
 test("more changed rows than the limit sets has_more and returns the limit", async () => {

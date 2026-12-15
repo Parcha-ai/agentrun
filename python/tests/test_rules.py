@@ -370,6 +370,21 @@ class Rules(unittest.TestCase):
         assert isinstance(off, AgentRunUnsupported)
         self.assertEqual((off.kind, off.by, off.capability, off.status, len(server.requests)), ("unsupported", "server", "quotes", 501, 1))
 
+    def test_runs_wait_rechecks_a_completed_run_still_looking_back_after_the_final_page(self) -> None:
+        reads = 0
+
+        def answer(request: Request, reply: Reply) -> Any:
+            nonlocal reads
+            if request.url.startswith("/v2/runs/r1/timeline"):
+                return json_answer(200, page(status="completed", final=True))
+            reads += 1
+            settled = {"poll_after_ms": 0, "completed_turn": "4.1234"} if reads > 1 else {"poll_after_ms": 10000}
+            return json_answer(200, {"run_id": "r1", "status": "completed", **settled})
+
+        client = AgentRun(base_url=Listener(self, answer).base, api_key=KEY)
+        self.assertEqual(client.runs.wait("r1", timeout=5).get("completed_turn"), "4.1234")
+        self.assertEqual(reads, 2)
+
     def test_runs_wait_long_polls_the_timeline_tries_a_gateways_502_again_returns_a_run_waiting_on_a_person_and_past_its_timeout_raises_with_the_run_as_it_is(self) -> None:
         # r1 ends on the server's say-so, never the clock's: its first timeline request is a gateway's 502, tried again, then
         # one more page says it still works, and the fourth request's page says it ended. So the polls are counted by what
