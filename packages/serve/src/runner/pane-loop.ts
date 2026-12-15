@@ -407,7 +407,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // Settings are scoped to the tools that use them (run-secrets.ts keysFor).
             const grants = (revision.body as { tools?: readonly string[] }).tools ?? [];
             const webRevision = { ...revision, body: { ...(revision.body as object), tools: [...new Set([...grants, "web_search", "web_fetch"])] } };
-            const toolEnv = await claimSecrets({ store: host.store, sealKey: host.sealKey, env: host.env, redact: deps.redact, handBack: deps.handBack, signal: deps.signal }, webRevision as never, launch, claim.runId);
+            const toolEnv = await claimSecrets({ webResult: host.webResult, store: host.store, sealKey: host.sealKey, env: host.env, redact: deps.redact, handBack: deps.handBack, signal: deps.signal }, webRevision as never, launch, claim.runId);
             const runKey = await claimModelKey({ store: host.store, sealKey: host.sealKey, env: host.env }, claim.runId);
             if (keyedAtClaim(runKey)) withoutModelKeys(toolEnv);
             if (runKey) holdRunKey(deps.redact, runKey);

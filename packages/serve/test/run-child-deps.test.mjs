@@ -83,3 +83,16 @@ test("the runner takes web result identity from its claim even when a child supp
   assert.throws(() => checkedResultOf({ ...other, tool: "other" }, run, "run-a"), /web result/);
   assert.throws(() => checkedResultOf({ ...other, result_text: "a".repeat(16_001) }, run, "run-a"), /web result/);
 });
+
+test("no launch hook leaves the web result check disabled on both sides of a claim", async () => {
+  const { webCheckFor } = await import("../dist/runner/web-check.js");
+  let reads = 0;
+  const settings = { get: async () => { reads++; return undefined; } };
+  const runner = { env: {}, store: { settings } };
+  assert.equal(await webCheckFor(runner), undefined);
+  assert.equal(reads, 1);
+  const child = depsOf(init);
+  assert.equal(await webCheckFor({ ...child, env: {}, store: { settings } }), undefined);
+  assert.equal(await webCheckFor({ ...runner, env: { AGENTRUN_PAGE_GUARD: "off" } }), undefined);
+  assert.equal(reads, 1, "the child and disabled mode make no relay reads");
+});

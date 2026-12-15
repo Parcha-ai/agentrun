@@ -17,6 +17,7 @@ import type { AdapterSpecDeps, ClaimRead } from "./adapter-run-spec.js";
 import type { Store } from "../store/store.js";
 import { postedTracing } from "../otel/tracer.js";
 import { KNOWS_NOTHING } from "../claude-skill-args.js";
+import type { ConnectorResultAnswer } from "../result-guard.js";
 import type { HostVerdict } from "../learning-judge.js";
 
 /** What the runner hands the run's process at the start (run-child-host.ts): the claim, the data directory, the claim's
@@ -29,6 +30,7 @@ export interface ChildInit {
   readonly pastDeadline?: AbortSignal;
   readonly where?: unknown;
   readonly mcpLoopback?: true;
+  readonly resultCheck?: true;
   readonly mcpOwn?: readonly string[];
   readonly githubApi?: string;
   readonly githubWeb?: string;
@@ -186,6 +188,9 @@ export function childDeps(init: ChildInit, store: Store, journal: Journal, held:
     // writes are the server's, which this process may not read. A channel that fails leaves the call unchecked, unrun.
     toolCheck: (question) =>
       (channel.call("runner", "toolCheck", [{ tool: question.tool, arguments: question.arguments }]) as Promise<HostVerdict>).catch(() => ({ unjudged: "the run's runner did not answer its check" })),
+    // An absent hook leaves the check disabled. Never consult the runner's relay rows through the child store.
+    resultCheck: init.resultCheck ? ({ tool, arguments: args, result_text }) =>
+      channel.call("runner", "resultCheck", [{ tool, arguments: args, result_text }]) as Promise<ConnectorResultAnswer> : undefined,
     // And what the run is about to be given of what its agent learned (run-child-host.ts servedAskOf): a channel that fails
     // withholds it all.
     servedCheck: (question) =>

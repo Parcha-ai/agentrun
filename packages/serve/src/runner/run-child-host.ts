@@ -103,6 +103,9 @@ import { stepMarks, stepNow } from "../step-marks.js";
 import { type Held, type HeldComputerAsk, type HeldEmailSend, MONID_PART_CHARS } from "./held.js";
 import { heardComputerHold } from "./computer-journal.js";
 import { type Claim, type Command, type CommandOutcome, type HeldState, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, releaseBoundMs, type StopReason, ClaimRefused, closeMayHandBack, PlatformEnded, RunProcessDied, RunProcessGone, traceEndsAfter } from "./loop-contract.js";
+import { GUARD_CHARS } from "@parcha/agentrun-web/server";
+import type { ConnectorResultQuestion } from "../result-guard.js";
+import { webCheckFor } from "./web-check.js";
 import { emailModeOf, type EmailSendQuestion, emailSendOf, servedCheckOf, type ServedItem, type ServedQuestion, toolCheckOf, type ToolCheckQuestion } from "../learning-judge.js";
 import { MEMORY_END_PCT, oomKills, processesOf, type RunProcesses, type TreeRow, treeRows, treeUnder } from "./memory-pressure.js";
 import { oomScoreOf, raiseOomScore, RUN_OOM_SCORE_ENV, runOomScore } from "./oom-score.js";
@@ -548,6 +551,20 @@ export function checkedCallOf(asked: unknown, run: { readonly agentId: string; r
   const call = asked as { tool?: unknown; arguments?: unknown } | null;
   if (!call || typeof call !== "object" || typeof call.tool !== "string") throw new ClaimRefused("a run's tool check names its tool");
   return { kind: "tool_check", agent_id: run.agentId, run_id: runId, labels: { ...run.labels }, tool: call.tool, arguments: call.arguments };
+}
+
+/** Only the web tool, location and window come from the child. The claim owns the identity. */
+export function checkedResultOf(asked: unknown, run: { agentId: string; labels: Readonly<Record<string, string>> }, runId: string): ConnectorResultQuestion {
+  const { tool, arguments: args, result_text } = (asked ?? {}) as Partial<ConnectorResultQuestion>;
+  if (!tool || !["web_fetch", "browser_read", "snapshot", "run"].includes(tool) ||
+      typeof result_text !== "string" || result_text.length > GUARD_CHARS) throw new ClaimRefused("invalid web result window");
+  const { host, path } = (args ?? {}) as { host?: unknown; path?: unknown };
+  const location = typeof host === "string" && typeof path === "string" ? { host, path } : {};
+  if (JSON.stringify(location).length > 4_000) throw new ClaimRefused("invalid web result location");
+  return {
+    kind: "connector_result", run_id: runId, agent_id: run.agentId, labels: { ...run.labels },
+    tool, arguments: location, result_text, result_chars: result_text.length,
+  };
 }
 
 /** A run's process's ask of the host about what its run is about to be given of what its agent learned (learning-judge.ts
@@ -2289,6 +2306,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           // web_fetch's budget for this claim's run and its workspace, else its fetch group, as the store says it, never as
           // the process does.
           const admitFetch = runnerAdmit(claim.runId, () => deps.store.runs.fetchScope(claim.runId));
+          const resultCheck = await webCheckFor(deps);
           channel.expose("runner", async (method, args) => {
             switch (method) {
               case "flush":
@@ -2333,6 +2351,9 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
                 // secrets, so it cannot cut them itself.
                 return void keyHeard(said.key, "refused" in said.heard ? { ...said.heard, words: runnerWords(said.heard.words, cut) } : said.heard);
               }
+              case "resultCheck":
+                if (!resultCheck) throw new ClaimRefused("web result check unavailable");
+                return resultCheck(checkedResultOf(args[0], runRow, claim.runId));
               case "toolCheck":
                 return toolCheckOf(deps.store.settings, deps.data)(checkedCallOf(args[0], runRow, claim.runId));
               case "servedCheck":
@@ -2351,6 +2372,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
             // The plane its keys were chosen by (`capped`): the process runs its tools on it, never on a later read of the
             // server's settings, which may have moved since.
             ...(capped.plane ? { plane: capped.plane } : {}),
+            ...(resultCheck ? { resultCheck: true } : {}),
             ...(reach.loopback ? { mcpLoopback: true, mcpOwn: reach.own ?? [] } : {}),
             // Whom its server serves, as this runner's facts say (serves-others.ts): the process is told only that it
             // serves its owner alone, when it does; told nothing, it counts as serving others (run-child-deps.ts).
