@@ -39,7 +39,7 @@
 import { spawn } from "node:child_process";
 import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, posix } from "node:path";
 import { Worker } from "node:worker_threads";
 import * as seam from "../../dist/workspace/archil-disk.js";
 
@@ -161,6 +161,12 @@ export class FakeArchilDisk {
   pageSize = 2;
   /** When set, a listing's start-after is ignored (every page from the first key), as a disk that does not take it would. */
   ignoresStartAfter = false;
+  /**
+   * When set, links behave as Archil's were measured to (aws-us-east-1, 2026-12-15): a listing shows a link with 0 bytes,
+   * and grep follows a link to a file, its target resolved from the disk's root (/mnt/archil/<key>, or relative to the
+   * link's folder), searching the target's bytes under the link's key. A link to a folder is not followed.
+   */
+  linksAsArchil = false;
   /** While set, a put or an append waits on it before it is committed. */
   hold = undefined;
   /** When set ({ region, words }), the disk is gone at Archil: every call fails with ArchilDiskMissing. */
@@ -446,7 +452,7 @@ export class FakeArchilDisk {
     const next = start + this.pageSize < entries.length ? String(start + this.pageSize) : undefined;
     return {
       objects: page.filter((e) => e.key !== undefined).map(({ key }) => {
-        const size = this.files.get(key)?.length ?? this.links.get(key)?.length ?? 0;
+        const size = this.files.get(key)?.length ?? (this.linksAsArchil ? 0 : this.links.get(key)?.length) ?? 0;
         return { key, size, ...(this.files.times.has(key) ? { mtimeMs: this.files.times.get(key) } : {}) };
       }),
       commonPrefixes: page.filter((e) => e.prefix !== undefined).map((e) => e.prefix),
@@ -463,7 +469,13 @@ export class FakeArchilDisk {
       throw new FakeDiskError(400, "ValidationError", `bad pattern: ${error.message}`);
     }
     const base = directory === "" ? "" : `${directory}/`;
-    const files = [...this.files.entries()]
+    const followed = !this.linksAsArchil ? [] : [...this.links.entries()].flatMap(([key, target]) => {
+      const resolved = target.startsWith("/mnt/archil/") ? target.slice("/mnt/archil/".length)
+        : target.startsWith("/") ? undefined : posix.normalize(posix.join(posix.dirname(key), target));
+      const bytes = resolved === undefined ? undefined : this.files.get(resolved);
+      return bytes === undefined ? [] : [[key, bytes]];
+    });
+    const files = [...this.files.entries(), ...followed]
       .filter(([key]) => key.startsWith(base) && (recursive || !key.slice(base.length).includes("/")))
       .filter(([key]) => !globs?.length || globs.some((glob) => globMatches(glob, key.slice(base.length))))
       .filter(([, bytes]) => !Buffer.from(bytes.subarray(0, 8000)).includes(0))

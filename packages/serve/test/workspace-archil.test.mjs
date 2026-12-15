@@ -618,6 +618,49 @@ test("archil: grep maps to the disk's grep: sorted, its stop reasons, a file as 
   await refused(workspace.grep("needle"), "UNAVAILABLE");
 });
 
+test("archil: a glob tested here (a file's name, a path glob under a path) costs one pass, and one over 256 characters is refused before any call", async () => {
+  // The model writes the glob, and these two are tested on serve's own thread: a backtracking regex of `*a`s against a
+  // long name held the event loop for minutes.
+  const { disk, workspace } = fresh();
+  const name = "a".repeat(40);
+  await workspace.write(`notes/${name}`, "needle\n");
+  const many = "*a".repeat(20);
+  const started = performance.now();
+  assert.deepEqual((await workspace.grep("needle", { path: `notes/${name}`, glob: `${many}*b` })).matches, []);
+  assert.deepEqual((await workspace.grep("needle", { path: "notes", glob: `notes/${many}*b` })).matches, []);
+  const took = performance.now() - started;
+  assert.ok(took < 5000, `two greps took ${Math.round(took)} ms`);
+  assert.deepEqual((await workspace.grep("needle", { path: `notes/${name}`, glob: many })).matches.map((m) => m.path), [`notes/${name}`]);
+  assert.deepEqual((await workspace.grep("needle", { path: "notes", glob: `notes/${many}` })).matches.map((m) => m.path), [`notes/${name}`]);
+  const calls = disk.calls.length;
+  await assert.rejects(workspace.grep("needle", { glob: "a".repeat(257) }), (error) => {
+    assert.equal(error.code, "REFUSED");
+    assert.equal(error.message, "grep's glob is 257 characters; at most 256");
+    return true;
+  });
+  assert.equal(disk.calls.length, calls, "refused before the disk is called");
+  assert.deepEqual((await workspace.grep("needle", { path: "notes", glob: `notes/${"*".repeat(250)}` })).matches.map((m) => m.path), [`notes/${name}`], "256 and under are taken");
+});
+
+test("archil: grep drops a match the disk's grep found through a link an exec made, to another folder's file on the disk", async () => {
+  // Archil's grep follows a link to a file from the disk's root, and its listing shows the link with 0 bytes (measured on
+  // aws-us-east-1); the fake does the same here. The other folder's file must not reach the run.
+  const { disk, workspace } = fresh();
+  disk.linksAsArchil = true;
+  disk.files.set("agents/other-0123456789abcdef/secret.txt", Buffer.from("needle secret\n"));
+  await workspace.write("own.txt", "needle own\n");
+  await workspace.write("sub/empty.txt", "");
+  await workspace.exec(["ln", "-s", "/mnt/archil/agents/other-0123456789abcdef/secret.txt", "abs-link"], { env: ENV, timeoutMs: 10_000 });
+  await workspace.exec(["ln", "-s", "../../../../../other-0123456789abcdef/secret.txt", "sub/rel-link"], { env: ENV, timeoutMs: 10_000 });
+  const answers = [];
+  const grep = disk.grep.bind(disk);
+  disk.grep = async (request) => { const answer = await grep(request); answers.push(answer); return answer; };
+  assert.deepEqual((await workspace.grep("needle")).matches, [{ path: "own.txt", line: 1, text: "needle own" }]);
+  assert.deepEqual(answers[0].matches.map((m) => m.file).sort(), [`${ROOT}/abs-link`, `${ROOT}/own.txt`, `${ROOT}/sub/rel-link`], "the disk's grep did follow both links");
+  assert.deepEqual((await workspace.grep("needle", { path: "abs-link" })).matches, [], "a link named as the path");
+  assert.deepEqual((await workspace.grep("secret", { glob: "**/*link" })).matches, [], "a glob that picks the links");
+});
+
 test("archil: a workspace made without a region and a disk token refuses mountSpec and attach in words; nothing is called", async () => {
   const { disk, workspace } = fresh();
   for (const call of [() => workspace.mountSpec(), () => workspace.attach({}, { readBackOf: () => ({}) })]) {

@@ -56,7 +56,7 @@ import { type ArchilDisk, ArchilDiskMissing, type ArchilImage, type ArchilListPa
 import { ArchilEgressRefused, archilExec, COMMAND_MAX_MS, DEFAULT_QUEUE_MS, EXEC_MOUNT, type ExecJob, INLINE_STDIN_MAX, MAX_EXEC_MS, SPILL_MOUNT, spillKeys, spillName } from "./archil-exec.js";
 import { type AttachableComputer, attachedWorkspace, checkReadBack, type MountCheck, noProcesses } from "./attach.js";
 import { foldedBelow } from "./folded.js";
-import { globRegex } from "./glob.js";
+import { GLOB_MAX, globMatcher } from "./glob.js";
 import { stderrLog } from "./computer-intervals.js";
 import { relativeSegments, skipSegments } from "./paths.js";
 import { asOwnWords, CLASS_CODE, isOwnWords, type ProviderErrorClass, providerErrorLine, type ProviderTell } from "./provider-error-words.js";
@@ -659,6 +659,9 @@ class ArchilWorkspace implements Workspace {
     if (NOT_RIPGREP.test(pattern)) {
       throw new WorkspaceError("REFUSED", `${JSON.stringify(pattern)}: the disk's grep runs ripgrep's regex, which has no lookaround and no backreference`);
     }
+    if (options.glob !== undefined && options.glob.length > GLOB_MAX) {
+      throw new WorkspaceError("REFUSED", `grep's glob is ${options.glob.length} characters; at most ${GLOB_MAX}`);
+    }
     const max = options.max ?? GREP_MAX;
     if (!Number.isSafeInteger(max) || max < 1) throw new WorkspaceError("REFUSED", "grep's max is a whole number, 1 or more");
     const timeMs = options.timeMs ?? GREP_TIME_MS;
@@ -691,7 +694,7 @@ class ArchilWorkspace implements Workspace {
       // One file: its folder, not walked down, with a glob of its name; a glob given too is matched here.
       const cut = from.lastIndexOf("/");
       const name = from.slice(cut + 1);
-      if (options.glob !== undefined && !globRegex(options.glob).test(options.glob.includes("/") ? from : name)) return { matches: [], truncated: false };
+      if (options.glob !== undefined && !globMatcher(options.glob)(options.glob.includes("/") ? from : name)) return { matches: [], truncated: false };
       directory = this.#key(cut === -1 ? "" : from.slice(0, cut));
       globs = [literalGlob(name)];
       recursive = false;
@@ -699,8 +702,7 @@ class ArchilWorkspace implements Workspace {
     } else if (options.glob !== undefined) {
       if (!options.glob.includes("/") || from === "") globs = [ripgrepGlob(options.glob)];
       else {
-        const regex = globRegex(options.glob);
-        only = (path) => regex.test(path);
+        only = globMatcher(options.glob);
       }
     }
     // The disk's grep takes no folder to skip, and ripgrep's globs never fold names: the skipped folder's matches are
@@ -730,21 +732,25 @@ class ArchilWorkspace implements Workspace {
     }
     const base = `${this.#root}/`;
     const found = answer.matches.filter(({ file }) => file.startsWith(base));
-    // A file over GREP_FILE_MAX is skipped, as Local skips it: the disk's grep has no size option, so the sizes of the
-    // files it matched in are read from their folders' listings (one per folder that matched, all at once, under the
-    // same deadline). A match whose folder was not listed by then is left out, and the answer is truncated "time".
+    // A match counts only from a file its folder's listing shows with 1 to GREP_FILE_MAX bytes (one listing per folder
+    // that matched, all at once, under the same deadline; a match whose folder was not listed by then is left out, and
+    // the answer is truncated "time"):
+    // - a file over GREP_FILE_MAX is skipped, as Local skips it: the disk's grep has no size option;
+    // - the disk's grep follows a symbolic link to a file, resolved from the disk's root, not the run's folder: a link an
+    //   exec made to another folder's file would be searched as if it were here. The listing shows a link with 0 bytes
+    //   (as an empty file, which has no line to match), so a match from a file listed empty, or not listed, is dropped.
     const folderOf = (file: string): string => file.slice(0, file.lastIndexOf("/") + 1);
-    const tooBig = new Set<string>();
+    const searched = new Set<string>();
     const listed = new Set<string>();
     const listings = Promise.all([...new Set(found.map(({ file }) => folderOf(file)))].map(async (folder) => {
-      for await (const page of this.#pages(folder, false)) for (const { key, size } of page.objects) if (size > GREP_FILE_MAX) tooBig.add(key);
+      for await (const page of this.#pages(folder, false)) for (const { key, size } of page.objects) if (size > 0 && size <= GREP_FILE_MAX) searched.add(key);
       listed.add(folder);
     }));
     const done = await Promise.race([quiet(listings), late]).catch((error: unknown) => { throw this.#failed(error, from, "grep"); });
     const matches: GrepMatch[] = [];
     for (const { file, line, text } of found) {
       const path = file.slice(base.length);
-      if (!listed.has(folderOf(file)) || tooBig.has(file) || (only !== undefined && !only(path))) continue;
+      if (!listed.has(folderOf(file)) || !searched.has(file) || (only !== undefined && !only(path))) continue;
       matches.push({ path, line, text: text.replace(/\r?\n$/, "").slice(0, GREP_LINE_MAX) });
     }
     matches.sort((a, b) => byName(a.path, b.path) || a.line - b.line);
