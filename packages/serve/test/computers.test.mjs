@@ -76,6 +76,11 @@ test("Mode 1 (run folders on this machine): a sandbox is Docker's alone; a deskt
   assert.deepEqual(providerOf(view, "sandbox", "docker"), { id: "docker", name: "Docker", metered: false, secrets: [], required: [], ready: true, last_start: null, runs_refused: null, folder: "bind", shell: "computer", host_tools: hostToolsOf("computer") });
   assert.equal(providerOf(view, "sandbox", "daytona").metered, true, "metered as the kind registry says");
   assert.equal(providerOf(view, "sandbox", "daytona").ready, false);
+  // Archil's provider keeps an agent's sandbox, but this server keeps no sandbox for an agent (computer-setting.ts
+  // keptHere): the view offers no persistent option that the save would refuse. Orgo's desktop still offers one.
+  assert.ok(PROVIDERS.find((one) => one.id === "archil").capabilities.some((one) => one.persistence !== undefined), "Archil's descriptor declares persistence");
+  assert.equal("persistent" in providerOf(view, "sandbox", "archil"), false, "no kept Archil sandbox offered");
+  assert.deepEqual(providerOf(view, "desktop", "orgo").persistent, { images: ["linux"] }, "Orgo's desktop is still offered as kept");
   assert.match(providerOf(view, "sandbox", "daytona").why, /Daytona can't mount this server's run folders/);
   assert.deepEqual(providerOf(view, "phone", "phone-harness"), { id: "phone-harness", name: "Phone harness", metered: true, secrets: [{ name: "computer:phone-harness:PHONE_HARNESS_API_KEY", set: false, source: null, changed_at: null }], required: ["computer:phone-harness:PHONE_HARNESS_API_KEY"], ready: false, why: "Phone harness needs PHONE_HARNESS_API_KEY saved: save it in Settings → Computers", last_start: null, runs_refused: null, folder: null, network: "the vendor's own network; this server's allow-list doesn't apply", shell: "none", host_tools: ["read", "write", "edit"], shell_note: APART_NONE });
   assert.equal(kindOf(view, "sandbox").offered, true);
