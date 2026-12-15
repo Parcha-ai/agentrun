@@ -309,6 +309,54 @@ test("the JSON plan hashes even unknown ledger entries, checks the known prefix 
   assert.deepEqual(await snapshot(sql, schema), before);
 });
 
+test("0046 plans on 0019 before runner_relays becomes runners", ONLY, async (t) => {
+  const { schema, sql } = await schemaFor(t);
+  await migrate(sql, schema, at, SHIPPED.slice(0, 19));
+  const before = await snapshot(sql, schema);
+  const plan = await planMigrations(sql, schema, SHIPPED.slice(0, 46));
+  assert.deepEqual(plan.unchecked, []);
+  assert.equal(plan.sql.at(-1).file, "0046_runner_relay_pair.sql");
+  assert.deepEqual(await snapshot(sql, schema), before);
+});
+
+test("0046 refuses incomplete runner relays before applying and validates existing pairs after commit", ONLY, async (t) => {
+  const { schema, sql } = await schemaFor(t);
+  await migrate(sql, schema, at, SHIPPED.slice(0, 45));
+  const runners = `${schema}.runners`;
+  await sql.query(`INSERT INTO ${runners} (runner, incarnation, host, port, seen_at) VALUES
+    ('local', 'a', NULL, NULL, 1), ('relay', 'b', 'localhost', 1234, 1)`);
+  for (const partial of ["host = NULL", "port = NULL"]) {
+    await sql.query(`UPDATE ${runners} SET ${partial} WHERE runner = 'relay'`);
+    const before = await snapshot(sql, schema);
+    const plan = await main(t, schema, ["--plan", "--json"]);
+    assert.equal(plan.code, 1, plan.err);
+    assert.deepEqual(JSON.parse(plan.out).refusals, ["0046_runner_relay_pair.sql"]);
+    const apply = await main(t, schema, []);
+    assert.equal(apply.code, 1);
+    assert.match(apply.err, /host and port/);
+    assert.deepEqual(await snapshot(sql, schema), before);
+    await sql.query(`UPDATE ${runners} SET host = 'localhost', port = 1234 WHERE runner = 'relay'`);
+  }
+
+  const through46 = SHIPPED.slice(0, 46);
+  await migrate(sql, schema, at, through46);
+  const validated = async () => (await sql.query(`SELECT convalidated FROM pg_constraint
+    WHERE conrelid = '${runners}'::regclass AND conname = 'runners_relay_pair'`)).rows[0].convalidated;
+  assert.equal(await validated(), false);
+  for (const partial of ["host = NULL", "port = NULL"]) {
+    await assert.rejects(sql.query(`UPDATE ${runners} SET ${partial} WHERE runner = 'relay'`),
+      { code: "23514", constraint: "runners_relay_pair" });
+  }
+  await sql.query(`UPDATE ${runners} SET host = 'localhost', port = 1234 WHERE runner = 'local'`);
+  await sql.query(`UPDATE ${runners} SET host = NULL, port = NULL WHERE runner = 'relay'`);
+  assert.deepEqual(await validateChecks(sql, schema), []);
+  assert.equal(await validated(), true);
+
+  await sql.query(`DELETE FROM ${schema}.schema_migrations WHERE version = 46`);
+  await migrate(sql, schema, at, through46);
+  assert.equal(await validated(), true);
+});
+
 test("JSON plan names a refusing file without the preflight's row values, and omits SQL on refusal", ONLY, async (t) => {
   const { schema, sql } = await schemaFor(t);
   await migrate(sql, schema, at, SHIPPED.slice(0, 42));

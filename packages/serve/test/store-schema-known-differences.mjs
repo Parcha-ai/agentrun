@@ -81,6 +81,12 @@ export const INTENDED_DIFFERENCES = [
     tieKey: { sqlite: "rowid", postgres: "ord" },
     reason: "Preserve equal-time order through any later copy.",
   },
+  {
+    label: "D11",
+    path: "runners.checks",
+    add: ["( host is null ) = ( port is null )"],
+    reason: "Postgres checks the relay pair on every write. SQLite relies on the presence writer to supply both fields together.",
+  },
 ];
 
 export const KNOWN_DIFFERENCES = [];
