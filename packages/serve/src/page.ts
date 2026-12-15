@@ -12,7 +12,7 @@ import type { Owner } from "./owner.js";
 import { fileURLToPath } from "node:url";
 import { ApiError } from "./errors.js";
 import { CONSOLE_MOVED, preRouteOf } from "./pre-routes.js";
-import { hostPort, hostRefusedPage, movedPage } from "./host-check.js";
+import { hostFix, hostName, hostPort, hostRefusedPage, movedFix, movedPage } from "./host-check.js";
 import { serveFile } from "./serve-file.js";
 
 // img-src names Google's favicon service and the four hosts it redirects to: the console's Keys page shows a provider's
@@ -139,15 +139,54 @@ function send(req: IncomingMessage, res: ServerResponse, status: number, type: s
   res.end(req.method === "HEAD" ? undefined : bytes);
 }
 /** A browser's answer for a Host the server refuses (host-check.ts): 403, a fixed page under the console's CSP. */
-export const sendHostRefused = (req: IncomingMessage, res: ServerResponse) => send(req, res, 403, HTML, hostRefusedPage(req.socket.localPort ?? 0));
+const sendHostRefused = (req: IncomingMessage, res: ServerResponse) => send(req, res, 403, HTML, hostRefusedPage(req.socket.localPort ?? 0));
 /** Whether `raw` is the console's own page, or one of the addresses that send a browser to it (MOVED). */
-export const consoleEntry = (raw: string) => raw === "/" || MOVED.has(raw);
+const consoleEntry = (raw: string) => raw === "/" || MOVED.has(raw);
 /** A browser's answer for the console under the server's earlier public address (public-address.ts): 308 to the new one,
  *  `to`, whose console takes the link's #fragment along (a browser keeps it across a redirect). no-store, so no browser
  *  keeps the redirect: the address may change back. */
-export const sendMoved = (res: ServerResponse, to: string) => (res.writeHead(308, { ...SECURITY, location: `${to}/`, "content-length": 0 }), void res.end());
+const sendMoved = (res: ServerResponse, to: string) => (res.writeHead(308, { ...SECURITY, location: `${to}/`, "content-length": 0 }), void res.end());
 /** A browser's answer for any other page under the earlier public address: 403, a fixed page that links to `to`. */
-export const sendMovedPage = (req: IncomingMessage, res: ServerResponse, to: string) => send(req, res, 403, HTML, movedPage(to));
+const sendMovedPage = (req: IncomingMessage, res: ServerResponse, to: string) => send(req, res, 403, HTML, movedPage(to));
+
+const acceptsHtml = (req: IncomingMessage): boolean => /\btext\/html\b/i.test(String(req.headers.accept ?? ""));
+
+/** The same loopback name check precedes HTTP routes and upgrades. */
+export const refusesHost = (req: IncomingMessage, names: ReadonlySet<string> | undefined) =>
+  names && !names.has(hostName(req.headers.host) ?? "");
+
+/** Answer a redirect or a Host refusal. Return false to continue routing the request. */
+export function answerHost(
+  req: IncomingMessage,
+  res: ServerResponse,
+  moved: { from: string; to: string } | undefined,
+  names: ReadonlySet<string> | undefined,
+  fail: (error: ApiError) => void,
+): boolean {
+  // Under the server's earlier public address (public-address.ts): a browser that opens the console is sent on to the new
+  // address, whatever the listener. No other route is: on loopback, the rest is refused as any other name is, in words
+  // that name the new address. That name passes the Host check for this one fixed answer alone, which reads nothing of
+  // the request but its path: it is a name this server's operator set before, and a page that rebound it reads no data.
+  if (moved !== undefined && hostName(req.headers.host) === moved.from) {
+    const browser = acceptsHtml(req);
+    if (browser && (req.method === "GET" || req.method === "HEAD") && consoleEntry((req.url ?? "/").split("?")[0]!)) {
+      sendMoved(res, moved.to);
+      return true;
+    }
+    if (names) {
+      if (browser) sendMovedPage(req, res, moved.to);
+      else fail(new ApiError("forbidden", `unexpected Host header: ${movedFix(moved.to)}`));
+      return true;
+    }
+  }
+  // On loopback, a Host that is not one of its names (host-check.ts) is a page that rebound a name of its own to this
+  // address. A browser is shown a page that says which names work; a script, the same in the error.
+  if (!refusesHost(req, names)) return false;
+  if (acceptsHtml(req)) sendHostRefused(req, res);
+  else fail(new ApiError("forbidden", `unexpected Host header: ${hostFix(req.socket.localPort ?? 0)}`));
+  return true;
+}
+
 const refuse = (req: IncomingMessage, res: ServerResponse, error: ApiError) =>
   send(req, res, error.status, "application/json", JSON.stringify(error.body(String(res.getHeader("x-request-id") ?? ""))), error.headers);
 
