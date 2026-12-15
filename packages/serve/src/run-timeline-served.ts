@@ -99,6 +99,16 @@ export async function servedTimelineRows(deps: ServedTimelineDeps, store: Store,
       const receipts = await decisionsOverStore(snapshot, runId, context).catch(() => null);
       const decisionShown = { redact, hold: widestForm(values) };
       const own = receipts === null || receipts.length ? withDecisions(rows, receipts, decisionShown, { ended, costWords }) : rows;
+      // Cancelling at a question can end the run without another journal entry. Give followers a new row at the
+      // committed end. A person's stop of a turn still reads running, so it leaves no cancellation row.
+      if (view?.state === "stopped" && run && run.endedAt !== null) {
+        const timestamp = new Date(run.endedAt).toISOString();
+        own.push({
+          id: "run:cancelled", timestamp, created_at: timestamp, kind: "phase", origin: "server", summary: "Run cancelled",
+          agent_label: null, tool_name: null, tool_use_id: null, tool_status: null, tool_input_preview: null,
+          tool_result_preview: null, tool_result_size_bytes: null, text: null,
+        });
+      }
       // The run's learning end, once its learning merged or dropped (runLearningEnd), and each piece of its learning work
       // that dropped before it started (learning-work.ts: its cap left too little for it).
       const end = await runLearningEnd(snapshot, runId);

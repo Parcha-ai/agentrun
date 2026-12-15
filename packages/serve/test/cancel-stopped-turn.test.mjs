@@ -70,12 +70,18 @@ test("a cancel of a run a person stopped ends it cancelled: it leaves the active
   }
   assert.deepEqual((await reads(api, runId)).one, ["input_required", "idle", { kind: "stopped" }], "a taken stop still reads stopped");
 
+  const before = (await api("GET", `/runs/${runId}/timeline`)).body;
+  const cancelled = (row) => row.kind === "phase" && row.summary === "Run cancelled";
+  assert.equal(before.rows.some(cancelled), false, "a stopped turn can still continue");
+
   // The cancel is taken and ends it.
   const cancel = await api("POST", `/runs/${runId}/cancel`, {});
   assert.equal(cancel.status, 202, JSON.stringify(cancel.body));
   assert.deepEqual([cancel.body.cancel_requested, cancel.body.already_terminal, cancel.body.status], [true, false, "cancelled"], JSON.stringify(cancel.body));
   assert.deepEqual(await reads(api, runId), { one: ["cancelled", "idle", null], listed: ["cancelled", "idle", null] }, "it reads cancelled, in its read and in the list");
   assert.equal(await active(api, runId), false, "a cancelled run is not active");
+  const endedTurn = await follow(api, runId, ["cancelled"], { after: before.next_after });
+  assert.equal(endedTurn.rows.filter(cancelled).length, 1, "the cancel reaches a follower of the stopped turn");
 
   // It takes no message now, and its end is told as a cancelled run's.
   const message = await api("POST", `/runs/${runId}/messages`, { content: "Go on, please." });
