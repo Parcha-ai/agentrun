@@ -1,7 +1,7 @@
 import { PHONE_IN_USE } from "./computer-capacity.js";
-import { attachRoute, paneAttach, proxyAgentAttach } from "./agent-attach.js";
+import { paneAttach, proxyAgentAttach } from "./agent-attach.js";
 import { attachUpgradeRoutes } from "./routes/attach.js";
-import { type AttachCli, CODEX_TUI_FLAG, paneHarnessOf, paneIssues, paneModelRevision } from "./attach-clis.js";
+import { type AttachCli, paneHarnessOf, paneIssues, paneModelRevision } from "./attach-clis.js";
 import { prepareProjectSkillEdit } from "./source-sync/skill-edits.js";
 import { sourceSyncRoutes } from "./routes/source-sync.js";
 import { sourceService } from "./source-sync/service.js";
@@ -19,14 +19,12 @@ import { ObservationLearning } from "./observation/learning.js";
 import { cliLearningOf, learningSettingForBody } from "./store/agent-body.js";
 import { maintainObservations, Observations } from './observation/observer.js';
 import { observationHttp } from './observation/http.js';
-import { preRouteOf } from './pre-routes.js';
 import { ROUTES, takesBytes } from "./http-routes.js";
 export { ROUTES, takesBytes, type Route } from "./http-routes.js";
 import { send } from "./http-reply.js";
 import { answerFileContent, type ContentOpener } from "./file-content.js";
 import { forgetSdkCopies, SDK_MAX_OPEN_MS, SdkRuns, sdkOf, sdkRunSecret } from "./sdk/runs.js";
 import { learningModelOf, servedLearningModel, serverLearningModelOf, type ServerLearningModel } from "./learning-model.js";
-import { answerSkill } from './skill-route.js';
 import { RemoteConnectors } from './native/remote.js';
 import { nativeOf, nativeModelOverrides, nativeExecutionOverrides, NATIVE_MODEL_SETTINGS_UNSUPPORTED, NATIVE_EXECUTION_SETTINGS_UNSUPPORTED, NATIVE_TOOL_BUDGET_UNSUPPORTED, NATIVE_CAP_UNSUPPORTED } from "./native/binding.js";
 import { launchNative } from "./native/connection.js";
@@ -36,7 +34,6 @@ import { nativeRoutes } from "./routes/native.js";
 import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import { chmod, mkdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import type { Duplex } from "node:stream";
 import type { AddressInfo } from "node:net";
 import proxyaddr from "proxy-addr";
 import { API_ONLY_ROUTES, WORKSPACE_ROUTES, apiOnlyRefusal, apiOnlyTurnsOn, servedApiOnly, servedScoped, servesConnectedLearning } from "./api-only.js";
@@ -45,8 +42,8 @@ import { scrubberCheckLine } from "./scrubber-check.js";
 import { triggerRoutes } from "./routes/triggers.js";
 import { FETCH_GROUP_NAME, fetchGroupOf } from "./fetch-group.js";
 import { BROWSER_SENDS_NAME, BROWSER_SENDS_NOTE_NAME, type BrowserSendLimits, browserSendsOf } from "./browser-sends.js";
-import { requestHeaderRefusal } from "./request-headers.js";
-import { inWorkspace, outOfScope, outsideWorkspace, slotPath, WORKSPACE, WORKSPACE_HEADER, WORKSPACE_NAME, WORKSPACE_TOKENS_ENV, workspaceNow, workspaceTokensFrom } from "./workspace-scope.js";
+import { httpListener } from "./http-listener.js";
+import { outOfScope, outsideWorkspace, slotPath, WORKSPACE_NAME, workspaceNow, workspaceTokensFrom } from "./workspace-scope.js";
 import { mcpView, requestNames } from "./mcp-workspace.js";
 import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, RUN_KEYS_ENV } from "./env-switch.js";
 import { holdBrowserNoPerson } from "./browser-no-person.js";
@@ -89,11 +86,10 @@ import { claudeCliOf, cleanInstallLinks, HARNESS_INSTALLS, HarnessInstall, type 
 import { DEFAULT_PORT, type Health, healthOf, hostMemory, maxRunsOf, runsThatFit } from "./host.js";
 import { readAheadFallbacks } from "./read-ahead.js";
 import { liveStallMsOf, LoopWatch } from "./liveness.js";
-import { loopDoing } from "./loop-doing.js";
 import { startDiagnostics, watchStalls } from "./jobs/diagnostics.js";
 import { LoadShed, type ShedSettings, shedRefusalLog, shedSettingsOf } from "./load-shed.js";
 import { shedRead } from "./http-read-admission.js";
-import { DEFAULT_HOST, elsewhereOf, listenOn, minFreeMibOf, requestIdOf, takeOver, urlOf } from "./listen-first.js";
+import { DEFAULT_HOST, elsewhereOf, listenOn, minFreeMibOf, takeOver, urlOf } from "./listen-first.js";
 import { IMPORT_HEAP_MB } from "./import.js";
 import type { ImportTask } from "./import-worker.js";
 import { answerStoreCall } from "./import-proxy.js";
@@ -104,7 +100,7 @@ import { pendingCount, statusesOf } from "./learning-routes.js";
 import type { DraftDecisions } from "./learn/workflow-draft.js";
 import { purgedRun } from "./purged-workflow.js";
 import { removeWorkflowTemp } from "./runner/workflow-temp.js";
-import { answerLlms, mcpEndpoint } from "./mcp.js";
+import { mcpEndpoint } from "./mcp.js";
 import type { McpTiming } from "./mcp-tool.js";
 import { callComputer } from "./computer-channel.js";
 import { unavailableHere, workspaceHeldProviders } from "./workspace-held-providers.js";
@@ -121,8 +117,8 @@ import { Owner } from "./owner.js";
 import { ownerRoutes } from "./routes/owner.js";
 import { API_KEYS_LIMIT, ApiKeys } from "./api-keys.js";
 import { acceptedTokens, type ApiToken, bearerCheck, tokenProblem } from "./api-token.js";
-import { asCaller, CALLER_HEADER, keyCaller, tokenCaller } from "./run-caller.js";
-import { answerHost, answerPage, byConsoleSession, byOwnerSession, ConsoleSessions, ownerCookieName, ownOrigin, refusesHost, signedIn } from "./page.js";
+import { CALLER_HEADER, keyCaller, tokenCaller } from "./run-caller.js";
+import { answerPage, byConsoleSession, byOwnerSession, ConsoleSessions, ownerCookieName, ownOrigin, signedIn } from "./page.js";
 import { loopbackNames } from "./host-check.js";
 import { movedAddress, publicAddressChanged, readPublicAddress } from "./public-address.js";
 import { computerViewerLink, type LiveFamily, type LiveHandover, liveViewerById, liveViewerFor, liveViewerLink, OpenViewers, proxyLiveUpgrade, viewerAnswers } from "./browser-live.js";
@@ -186,7 +182,7 @@ import { exportReadsOverStore } from "./run-export-store.js";
 import { runGraphView, type RunReadsDeps } from "./run-reads-over-store.js";
 import { type CutScrub, runExport } from "./run-export.js";
 import { exportOffLoop } from "./export-pool.js";
-import { SHARE_HOST_ROUTES, shareHost } from "./share-host.js";
+import { shareHost } from "./share-host.js";
 import { fixedOperationsOf, templatesOf } from "./otel/request-spans.js";
 import { requestReporting } from "./request-reporting.js";
 import { triggerTargets, type TriggerTargetDeps } from "./trigger-targets.js";
@@ -309,7 +305,7 @@ import { COMPUTER_ROUTES, computerHoldOf, runComputerKind } from "./computer-rou
 import { entriesOf, runOver } from "./computer-commands.js";
 import { heldIn } from "./computer-held.js";
 import { mintViewerCredential, viewerCredentialFor, viewerCredentialKey } from "./viewer-credential.js";
-import { ATTACH_PATH, AttachHub, type CallerImage, containerSigns, type HostedDial, PROVIDERS as COMPUTER_PROVIDERS, ROUTE_TABLE, type RouteRow, SETTING_KINDS, servingRefusals } from "@parcha/agentrun-computer";
+import { AttachHub, type CallerImage, containerSigns, type HostedDial, PROVIDERS as COMPUTER_PROVIDERS, ROUTE_TABLE, type RouteRow, SETTING_KINDS, servingRefusals } from "@parcha/agentrun-computer";
 import { dockerDaemonOf } from "@parcha/agentrun-computer/docker";
 import { type AttachTiming, createAttachRoutes, liveRelays, pairedView } from "./computer-attach.js";
 import { namesPaired, pairedRefusal, scopedPairedWords, withPaired } from "./workspace/attached-computers.js";
@@ -347,10 +343,6 @@ const workerArgs = (args: readonly string[]): string[] =>
 export { DEFAULT_PORT };
 const VERSION: string = JSON.parse(await readFile(serveFile("package.json"), "utf8")).version;
 const IDEMPOTENCY_FILE = ".idempotency.json";
-/** A run's live viewer, under the run's path (browser-live.ts): its run id, the family's address (`computer`, one for every
- *  computer kind; `browser`, the browser's own), then its page, files or WebSocket. Both are served by the same code. */
-// A run's live view's address (pre-routes.ts `live`), its run id, family and the path under it.
-const LIVE_PATH = /^\/v2\/runs\/([^/]+)\/(computer|browser)\/live(\/.*)$/;
 /** POST /v2/templates/import's body: an upload's files at the import's own limit, base64 (4/3) with room for the JSON
  *  around them. */
 const TEMPLATE_UPLOAD_BODY = Math.ceil((IMPORT_LIMITS.packageBytes * 4) / 3) + MAX_BODY;
@@ -5064,141 +5056,32 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   let names: Set<string> | undefined;
   // The listener: the CLI's, bound early and answering warming until the takeover below (listen-first.ts), or a new one.
   const server = options.listener ?? createServer();
-  // Every request is served as its caller (run-caller.ts), read when a run is started: a run it starts records it.
-  const onRequest = (req: IncomingMessage, res: ServerResponse) => asCaller(() => callerOf(req), () => serveRequest(req, res));
-  const serveRequest = (req: IncomingMessage, res: ServerResponse) => {
-    // Under way until its answer is sent or its connection goes, for a stall's line (loop-doing.ts): its method and path,
-    // as its request line says them, never its query.
-    res.once("close", loopDoing.begin(`${req.method ?? "GET"} ${(req.url ?? "/").split("?")[0]}`));
-    const requestId = requestIdOf(req);
-    res.setHeader("x-request-id", requestId);
-    observeRequest(req, res, requestId);
-    const fail = (error: unknown) => {
-      // A client that hung up before its body was read to its end (agents.ts clientGone, GREP-3KW): no fault, so no stack
-      // and no Sentry issue, and no answer, which would go nowhere. Its request line says the client closed it (above).
-      if (clientGone(error, req)) return void res.destroy();
-      if (res.headersSent) return void res.end();
-      // A request cut before its body was read (push-handler.ts readCapped): its socket goes once the answer is out.
-      if (error instanceof HookCut) res.once("finish", () => req.socket.destroy());
-      // A store still busy past a request's wait, or a write still open at its deadline, is home_busy, whichever read or
-      // write met it: the request may be sent again, never a 500 (agents.ts answerOf, as an MCP tool's call answers).
-      const known = answerOf(error);
-      if (logged(error)) {
-        process.stderr.write(`agentrun-serve: ${(error as Error)?.stack ?? String(error)}\n`);
-        // A Sentry issue too, with SENTRY_DSN set (sentry.ts), when its answer is a 5xx: a store past its deadline is
-        // said here but answers home_busy (409, retryable), no issue. Tagged with its route, method and request id.
-        if (known.status >= 500) void captureFault(error, { where: "request", tags: { method: req.method ?? "GET", route: routeTag(req.url ?? "/"), request_id: requestId } });
-      }
-      send(res, known.status, known.body(requestId), known.headers);
-    };
-    let url: URL;
-    try {
-      url = new URL(req.url ?? "/", "http://serve");
-    } catch {
-      return fail(new ApiError("bad_request", "the request target is not a URL"));
-    }
-    if (answerHost(req, res, moved, names, fail)) return;
-    // Routed on the path as sent: a parsed URL folds `..` and `%2E%2E` segments away, and a file path must see them.
-    const raw = (req.url ?? "/").split("?")[0]!;
-    const denied = requestHeaderRefusal(req, raw, serverTokenOrLog);
-    if (denied) return fail(denied);
-    // A request's workspace (workspace-scope.ts): taken on an API-only server alone, from a request a server token opened,
-    // and then served only for WORKSPACE_ROUTES, under the workspace for its every lookup, list and write.
-    const named = req.headers[WORKSPACE_HEADER];
-    if (named !== undefined) {
-      if (!options.apiOnly) return fail(new ApiError("bad_request", `The ${WORKSPACE_NAME} header is taken only by an API-only server (${API_ONLY_ENV}=1): send the request without it.`));
-      if (typeof named !== "string" || !WORKSPACE.test(named)) return fail(new ApiError("bad_request", `The ${WORKSPACE_NAME} header is 1 to 128 letters, digits, ':', '.', '_' or '-', sent once.`));
-      if (bearerOf(req.headers.authorization) === undefined) {
-        if (req.headers.authorization !== undefined && !bearer(req.headers.authorization, req)) authFailed(raw, "wrong_token");
-        return fail(new ApiError("bad_request", `The ${WORKSPACE_NAME} header is taken only on a request a server token (AGENTRUN_TOKENS) opens.`));
-      }
-      const served = servedScoped(ROUTES, req.method, raw);
-      if (served === "none") return fail(new ApiError("not_found", apiOnlyRefusal(raw)));
-      if (served === "not_scoped") return fail(new ApiError("forbidden", `${raw} is not served to a request in a workspace (${WORKSPACE_NAME}).`, { details: { reason: "not_scoped" } }));
-      // Every answer served in the workspace names it (capabilities.features.workspaces.echoed), whatever its status or
-      // body (JSON, an event stream, a file's bytes): set before the route writes a byte, so a proxy in front can check
-      // that the server it reached kept the request in the workspace it sent, not one that ignores the header.
-      res.setHeader(WORKSPACE_NAME, named);
-      if (preRouteOf(raw) === "fileContent") return void inWorkspace(named, () => fileContent(req, res, raw)).catch(fail);
-      return void inWorkspace(named, () => route(req, res, url, raw.slice(3))).catch(fail);
-    }
-    if (workspaceTokens.size && workspaceTokens.has(bearerOf(req.headers.authorization) ?? "")) return fail(new ApiError("forbidden", `This token's every request carries the ${WORKSPACE_NAME} header (${WORKSPACE_TOKENS_ENV}): send it.`));
-    // The share host (share-host.ts): /r/ alone, before the page, the owner's routes, the MCP endpoint, the token-less
-    // hooks or the token check read anything of the request; every other address is its 404.
-    if (shareRoute) {
-      const api = SHARE_HOST_ROUTES.find((each) => each.method === req.method && each.pattern.test(raw));
-      if (api) markRoute(req, api.name, api.path);
-      return void shareRoute(req, res, raw).catch(fail);
-    }
-    // API-only (api-only.ts): any address but the run routes is refused here, before the page, the owner's routes, the
-    // MCP endpoint, the token-less hooks or the token check read anything of the request.
-    // The generic MCP save and preview are served with the operator's MCP origins, or a model gateway for a server on it.
-    if (options.apiOnly && !servedApiOnly(ROUTES, req.method, raw, apiOnlyMcpOrigins.length > 0 || mcpServers.namesGateway, options.launchHook !== undefined)) return fail(new ApiError("not_found", apiOnlyRefusal(raw)));
-    // The addresses answered before the route table, by pre-routes.ts's one list (each documented, or unpublished with why).
-    // Before the page: its cookie must not stand in for the token on the owner's own routes, nor on the MCP endpoint.
-    const pre = preRouteOf(raw);
-    // A documented operation answered here, before the route table, is named for its span as routeOf names the table's.
-    const answeredHere = (): void => {
-      const operation = fixedOperations.get(`${req.method ?? "GET"} ${raw}`);
-      if (operation) markRoute(req, operation, raw);
-    };
-    if (owner && pre === "owner") return void (answeredHere(), ownerRoute(req, res, raw.slice(3), owner).catch(fail));
-    if (pre === "mcp") return void (answeredHere(), mcp(req, res).catch(fail));
-    if (pre === "llms") return void answerLlms(req, res).catch(fail);
-    if (pre === "skill") return void answerSkill(req, res).catch(fail);
-    if (answerPage(req, res, raw, { token, authFailed, console: options.console, takesBytes, ...(owner ? { owner } : {}), ...(consoleSessions ? { sessions: consoleSessions } : {}), ...(options.publicUrl ? { publicUrl: options.publicUrl } : {}) })) return;
-    if (pre === "observations") return void observationHttp(req, res, url, observations(), (header) => bearer(header, req)).catch(fail);
-    if (!raw.startsWith("/v2/")) return fail(new ApiError("not_found", `no route ${raw}; the API is under /v2`));
-    if (pre === "fileContent") return void fileContent(req, res, raw).catch(fail);
-    // A run's id needs no decoding: one that is not an id as sent (a stray or malformed escape) is no run's, and is never
-    // decoded here, where a throw would leave the request listener.
-    const viewing = pre === "live" ? LIVE_PATH.exec(raw) : null;
-    if (viewing) return ID.test(viewing[1]!) ? void liveRoute(req, res, viewing[1]!, viewing[2] as LiveFamily, viewing[3]!).catch(fail) : fail(new ApiError("not_found", "no run's live view at that address"));
-    route(req, res, url, raw.slice(3)).catch(fail);
-  };
   // A request's headers come within 10 s, whatever its route: nothing sends more than a few kilobytes of them. Its body
   // keeps Node's 5-minute request timeout, which an upload of a large file needs; the token-less hook route has its own
   // 30 s for its body (push-handler.ts HOOK_BODY_MS), so dribbling senders hold no socket for long.
   server.headersTimeout = 10_000;
+  const workspaceRequired = (req: IncomingMessage) => workspaceTokens.size && workspaceTokens.has(bearerOf(req.headers.authorization) ?? "");
   const upgrades = attachUpgradeRoutes({
     attach, viewers, stopping, bearer, authFailed,
     get closing() { return closing; },
-    workspaceRequired: (req) => workspaceTokens.size && workspaceTokens.has(bearerOf(req.headers.authorization) ?? ""),
+    workspaceRequired,
     pane: (runId, cli, signal) => paneAttach(store, sealKey, runId, cli, { signal }),
     runOver: (runId) => runOver(store, runId),
     proxy: (req, socket, head, handover, runId, piped) => proxyAgentAttach(req, socket, head, handover, reachForRun(reach, runId), piped),
   });
 
-  // Pane sessions, computer drivers and live viewers each have their own upgrade checks.
-  const onUpgrade = (req: IncomingMessage, socket: Duplex, head: Buffer) => {
-    socket.on("error", () => socket.destroy());
-    const raw = (req.url ?? "/").split("?")[0]!;
-    const viewing = LIVE_PATH.exec(raw);
-    const deny = (status: string) => void socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
-    // On loopback, the Host check every route gets (host-check.ts), first: a page that rebound a name of its own to this
-    // address sends its own name as Origin too, which the Origin check below would take, so its Host is what gives it
-    // away. Its name alone, on any port, as the HTTP routes check it.
-    if (refusesHost(req, names)) return deny("403 Forbidden");
-    // A share host takes no upgrade: it has no live view, computer or paired machine.
-    if (options.shareHost) return deny("404 Not Found");
-    // EXPERIMENTAL (agent-attach.ts): the owner's own TUI (Codex's; pi's, `agentrun pi`; a Claude Code pane's terminal,
-    // `agentrun claude`) attaching to a pane's live session (a launch's pane), on the server's token: the run's runner
-    // handed the session over in the store, its token sealed. The socket ends with the session's claim.
-    const agentAttach = attachRoute(raw);
-    if (agentAttach && process.env[CODEX_TUI_FLAG] === "1") {
-      return upgrades.paneUpgrade(req, socket, head, raw, agentAttach, deny);
-    }
-    // API-only: paired computers are the console's (Settings), and refused with it, whose tokens the attach socket takes as
-    // unknown there (machinesOnly). A run's hosted machine that dials still reaches it, and a run's computer live view takes
-    // its viewer credential (below); a browser's live view stays the console's.
-    if (options.apiOnly && raw !== ATTACH_PATH && viewing?.[2] !== "computer") return deny("404 Not Found");
-    // A paired computer's driver or a hosted machine dialing the attach socket (computer-attach.ts): its token, not the
-    // owner's, lets it in.
-    if (raw === ATTACH_PATH) {
-      return upgrades.machineUpgrade(req, socket, head, raw);
-    }
-    return upgradeViewer(req, socket, head, raw, viewing, deny);
-  };
+  const { onRequest, onUpgrade } = httpListener({
+    callerOf, observeRequest, markRoute, fixedOperations, moved, serverTokenOrLog, workspaceRequired,
+    fileContent, route, shareRoute, mcp, liveRoute, upgrades, upgradeViewer,
+    get names() { return names; },
+    get apiOnly() { return options.apiOnly; },
+    get shareHost() { return options.shareHost; },
+    get servesMcp() { return apiOnlyMcpOrigins.length > 0 || mcpServers.namesGateway; },
+    get hasLaunchHook() { return options.launchHook !== undefined; },
+    ownerRoute: owner ? (req, res, path) => ownerRoute(req, res, path, owner) : undefined,
+    page: (req, res, raw) => answerPage(req, res, raw, { token, authFailed, console: options.console, takesBytes, ...(owner ? { owner } : {}), ...(consoleSessions ? { sessions: consoleSessions } : {}), ...(options.publicUrl ? { publicUrl: options.publicUrl } : {}) }),
+    observation: (req, res, url) => observationHttp(req, res, url, observations(), (header) => bearer(header, req)),
+  });
   // The CLI's early listener answers with this server's routes from here on, where a new one would start to listen.
   if (!options.loopWatch) loopWatch.start();
   const diagnostics = startDiagnostics({ log, quiet, shed, options, stops });
