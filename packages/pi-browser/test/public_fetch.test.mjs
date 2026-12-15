@@ -678,7 +678,7 @@ test("a body read that fails in the words of a cut coding but with another cause
 
 /** Reads `/page` in a child process, through `read` (publicFetch or publicDownload), from a raw server in that child that
  *  sends a 200 with `headers` and `body` (given on the child's stdin), then ends its connection by `how` (end, a FIN, or resetAndDestroy, a reset).
- *  Answers the child's exit code, its stderr, and what the read answered: `ok` with the length read, or `failed` with
+ *  Answers the child's exit code (killed at a 60 s deadline), its stderr, and what the read answered: `ok` with the length read, or `failed` with
  *  the failure's code and retryable flag (or the error's name). */
 function readInChild(read, headers, body, how) {
   const dist = new URL("../dist/index.js", import.meta.url).href;
@@ -713,7 +713,9 @@ function readInChild(read, headers, body, how) {
     let err = "";
     child.stdout.on("data", (chunk) => { out += chunk; });
     child.stderr.on("data", (chunk) => { err += chunk; });
-    child.on("close", (exit) => resolve({ exit, err, answer: out ? JSON.parse(out) : null }));
+    // A child that never ends is killed at the deadline and reported as such, with what it wrote.
+    const deadline = setTimeout(() => { err += "\n[killed at the 60 s deadline]"; child.kill("SIGKILL"); }, 60_000);
+    child.on("close", (exit) => { clearTimeout(deadline); resolve({ exit, err, answer: out ? JSON.parse(out) : null }); });
   });
 }
 /** A page of incompressible text, and its gzip bytes: read in more than one chunk. */
@@ -736,4 +738,35 @@ test("the fetch path keeps its process running and answers the read: publicFetch
     assert.equal(reset.exit, 0, `${read} ${JSON.stringify(headers)} reset: ${reset.err.slice(0, 300)}`);
     assert.equal(reset.answer.ok ? reset.answer.length <= whole : reset.answer.code === "command_failed" && reset.answer.retryable === true, true, `${read} ${JSON.stringify(headers)} reset: ${JSON.stringify(reset.answer)}`);
   }
+});
+
+test("a reply no reader takes is cut off on the wire at twice the cap and a mebibyte: what waits unread stays bounded", async (t) => {
+  // A server that would send 64 MiB, and a fetch whose body is left unread for a while: the hop aborts the request past its
+  // wire ceiling and the server stops being read. The read fails with undici's own error, its cause the ceiling's.
+  const maxBytes = 64 * 1024;
+  const ceiling = 2 * maxBytes + 1024 * 1024;
+  const block = Buffer.alloc(64 * 1024, 0x61);
+  let written;
+  const done = new Promise((resolve) => { written = resolve; });
+  const server = net.createServer((socket) => {
+    socket.on("error", () => undefined);
+    socket.on("close", () => written(socket.bytesWritten));
+    socket.once("data", () => {
+      socket.write("HTTP/1.1 200 OK\r\ncontent-type: text/html\r\nconnection: close\r\n\r\n");
+      let left = 1024;
+      const pump = () => { while (left > 0 && !socket.destroyed) { left -= 1; if (!socket.write(block)) { socket.once("drain", pump); return; } } if (left === 0) socket.end(); };
+      pump();
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const fetchImpl = async (url, init) => {
+    const res = await undiciFetch(`http://127.0.0.1:${server.address().port}/page`, init);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    return res;
+  };
+  await assert.rejects(publicFetch(PUBLIC_PAGE, { lookup: async () => [PUBLIC], fetchImpl, maxBytes }), (error) => error instanceof TypeError && error.cause?.constructor?.name === "WireCeilingPassed" && error.cause.ceiling === ceiling);
+  const sent = await done;
+  // The ceiling, and what the loopback's socket buffers held past it; never the 64 MiB the server had to send.
+  assert.equal(sent < ceiling + 16 * 1024 * 1024, true, `sent ${sent}`);
 });

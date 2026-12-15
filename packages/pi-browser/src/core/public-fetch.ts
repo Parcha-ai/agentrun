@@ -312,6 +312,7 @@ function closeDelimitedCoding(status: number, headers: Buffer[]): string | undef
 /** undici's DecoratorHandler (each call passed on to the handler it wraps), with the response calls EncodedEnding
  *  overrides typed: undici declares none of them on it. */
 interface ResponseHandlers extends Dispatcher.DispatchHandlers {
+  onConnect(abort: (error?: Error) => void, context?: object): void;
   onHeaders(status: number, headers: Buffer[], resume: () => void, statusText: string): boolean;
   onData(chunk: Buffer): boolean;
   onComplete(trailers: string[] | null): void;
@@ -371,12 +372,37 @@ class EncodedEnding extends Decorated {
  *  the request and its dial pass through as they are. */
 const encodedEndings: Dispatcher.DispatcherComposeInterceptor = (dispatch) => (opts, handler) => dispatch(opts, new EncodedEnding(handler));
 
+/** A reply whose body passed a hop's wire ceiling (NeverPaused) before its reader took it: the request is aborted. */
+class WireCeilingPassed extends Error {
+  constructor(readonly ceiling: number) {
+    super(`the reply passed ${ceiling} bytes on the wire before it was read`);
+  }
+}
+
+/** A hop's wire ceiling for a reader capped at `maxBytes`: twice the cap and a mebibyte. A reader that takes the body as
+ *  it comes reaches its cap first, since a body's decoded bytes are never fewer than its bytes on the wire but for an
+ *  encoding's few bytes of framing. */
+const wireCeiling = (maxBytes: number): number => 2 * maxBytes + MIB;
+
 /** A response handler that never asks undici to pause its HTTP/1 parser: it answers true to onHeaders and onData,
  *  whatever the handler it wraps answered. undici 6's HTTP/1 client asserts its parser is not paused at points outside
  *  any request's error path, where a failed assertion is thrown in a socket's listener; a parser these hops never
- *  pause never reaches them. The body still comes as it came: the hops' own readers take it as it arrives, hold it to
- *  their cap and cancel the rest. */
+ *  pause never reaches them. What undici is then not told to hold back waits in fetch's body until the hop's reader
+ *  takes it; so the body's bytes are counted as they come, and past `ceiling` the request is aborted
+ *  (WireCeilingPassed): what waits unread is never more than that. */
 class NeverPaused extends Decorated {
+  #abort: ((error?: Error) => void) | undefined;
+  #wire = 0;
+
+  constructor(handler: Dispatcher.DispatchHandlers, private readonly ceiling: number) {
+    super(handler);
+  }
+
+  override onConnect(abort: (error?: Error) => void, context?: object): void {
+    this.#abort = abort;
+    return super.onConnect(abort, context);
+  }
+
   override onHeaders(status: number, headers: Buffer[], resume: () => void, statusText: string): boolean {
     super.onHeaders(status, headers, resume, statusText);
     return true;
@@ -384,21 +410,23 @@ class NeverPaused extends Decorated {
 
   override onData(chunk: Buffer): boolean {
     super.onData(chunk);
+    if ((this.#wire += chunk.length) > this.ceiling) this.#abort?.(new WireCeilingPassed(this.ceiling));
     return true;
   }
 }
 
-/** The interceptor every hop composes first onto the Agent that dials it: nearest undici's client, so NeverPaused's
- *  answer is the one undici sees, whatever the handlers it wraps answer. The request and its dial pass through as
- *  they are. */
-const neverPaused: Dispatcher.DispatcherComposeInterceptor = (dispatch) => (opts, handler) => dispatch(opts, new NeverPaused(handler));
+/** The interceptor every hop composes first onto the Agent that dials it, with the hop's wire ceiling: nearest undici's
+ *  client, so NeverPaused's answer is the one undici sees, whatever the handlers it wraps answer. The request and its
+ *  dial pass through as they are. */
+const neverPaused = (ceiling: number): Dispatcher.DispatcherComposeInterceptor => (dispatch) => (opts, handler) => dispatch(opts, new NeverPaused(handler, ceiling));
 
 /**
  * The hop loop both answers share: `url` fetched from a public host, following at most 5 redirects, each hop, the first
  * and every redirect's alike, checked (hopUrl, then hopAddresses) and dialled at the address checked (a redirect's once
  * `beforeRedirect` lets it), asking for `accept`. The answer that ends the redirects goes to `answer`, which reads what
  * it needs of it; whatever it leaves unread is cancelled, and the hop's connection closed, once it returns or throws.
- * Every hop's reply is read without pausing undici's parser (NeverPaused).
+ * Every hop's reply is read without pausing undici's parser, to a wire ceiling of twice its cap and a mebibyte
+ * (NeverPaused).
  * With `encodedEnding` (publicFetch's), a close-delimited encoded reply is held to its coding's own end (EncodedEnding).
  */
 async function publicHops<T>(url: string, options: PublicFetchOptions, accept: string, answer: (res: Response, target: URL) => Promise<T>, send: { method: string; body: Uint8Array; headers: Record<string, string> } | undefined = undefined, encodedEnding = false): Promise<T> {
@@ -414,7 +442,8 @@ async function publicHops<T>(url: string, options: PublicFetchOptions, accept: s
     const ask = options.beforeRedirect;
     if (hop > 0 && ask) await untilAborted(async () => ask(target.href), options.signal);
     const dispatcher = new Agent({ connect: { lookup: pinnedLookup(addresses[0]!) } });
-    const reader = dispatcher.compose(encodedEnding ? [neverPaused, encodedEndings] : [neverPaused]);
+    const unpaused = neverPaused(wireCeiling(capOf(options)));
+    const reader = dispatcher.compose(encodedEnding ? [unpaused, encodedEndings] : [unpaused]);
     let res: Response | undefined;
     try {
       res = await request(target, { redirect: "manual", signal: options.signal, dispatcher: reader, ...(send ? { method: send.method, body: send.body } : {}), headers: { accept, "user-agent": options.userAgent ?? "pi-browser", ...send?.headers } });
