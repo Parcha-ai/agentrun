@@ -6,7 +6,7 @@ import dns from "node:dns/promises";
 import net from "node:net";
 import type { Transform } from "node:stream";
 import zlib from "node:zlib";
-import { Agent, type Dispatcher, fetch as undiciFetch } from "undici";
+import { Agent, buildConnector, type Dispatcher, errors as undiciErrors, fetch as undiciFetch } from "undici";
 import { BrowserFailureError, refusedError } from "./custody.js";
 import { browserFailure } from "./failures.js";
 
@@ -142,8 +142,10 @@ export type PublicFetchOptions = {
 };
 
 /** The answer that ended the redirects: its URL, status and type, and its body when it is a 2xx text answer. `cut` when
- *  that body is only its first `maxBytes` (publicFetch's `cut`): the rest was not read. */
-export type PublicAnswer = { url: string; status: number; contentType: string; body: string | null; cut?: true };
+ *  that body is only its first `maxBytes` (publicFetch's `cut`): the rest was not read. `reset` when that body had no
+ *  length, chunking or coding to end it, only its connection's close, and the connection was reset before its host
+ *  closed it: the body is what came, and it may end early. */
+export type PublicAnswer = { url: string; status: number; contentType: string; body: string | null; cut?: true; reset?: true };
 
 /** The content types read as text: any text/*, application/json and application/xml, and any application/<name>+xml
  *  or application/<name>+json (atom, rss, xhtml, ld+json), so a site's feed reads like its pages. Anything else (a PDF,
@@ -379,6 +381,49 @@ class EncodedEnding implements Dispatcher.DispatchHandler {
  *  the request and its dial pass through as they are. */
 const encodedEndings: Dispatcher.DispatcherComposeInterceptor = (dispatch) => (opts, handler) => dispatch(opts, new EncodedEnding(handler));
 
+/** How a hop's connection ended, as its socket saw it: `ended` once its host closed it (a FIN), `reset` when it was reset
+ *  before that. A reset that comes after the host's FIN ends nothing the reply carried. */
+export type SocketEnding = { ended: boolean; reset: boolean };
+
+/** `socket`'s ending (SocketEnding), kept as it goes. Its two listeners come off when the socket closes, so a connection
+ *  kept alive for many requests holds one pair. */
+export function endingOf(socket: net.Socket): SocketEnding {
+  const ending: SocketEnding = { ended: false, reset: false };
+  const end = () => {
+    ending.ended = true;
+  };
+  const error = (error: Error & { code?: unknown }) => {
+    if (error.code === "ECONNRESET" && !ending.ended) ending.reset = true;
+  };
+  socket.on("end", end).on("error", error).once("close", () => socket.off("end", end).off("error", error));
+  return ending;
+}
+
+/** A hop's dispatcher: one connection at a time, dialled at `address`, the address the hop's name was checked at
+ *  (pinnedLookup answers it whatever name the dial asks for), with undici's own connector defaults. Each socket it opens
+ *  is tagged with its own ending (endingOf), never one shared by two sockets. `reply()` is the ending of the socket the
+ *  hop's reply came on: the last one it opened, since a hop sends one request and holds one connection, and a socket that
+ *  closed before its reply is never the one the reply came on. One request per dispatcher: one shared by several requests
+ *  would mix their connections' endings, and `reply()` could name another request's. `onSocket`: each socket as it
+ *  connects (tests). */
+export function hopDispatcher(address: string, onSocket?: (socket: net.Socket) => void): { agent: Agent; reply: () => SocketEnding | undefined } {
+  const connector = buildConnector({ lookup: pinnedLookup(address) });
+  let last: SocketEnding | undefined;
+  const agent = new Agent({
+    connections: 1,
+    connect: (opts, callback) => connector(opts, (error, socket) => {
+      if (socket) {
+        last = endingOf(socket as net.Socket);
+        onSocket?.(socket as net.Socket);
+      }
+      // undici's connector answers a socket or an error, never both: its callback's types say either.
+      if (error) callback(error, null);
+      else callback(null, socket!);
+    }),
+  });
+  return { agent, reply: () => last };
+}
+
 /**
  * The hop loop both answers share: `url` fetched from a public host, following at most 5 redirects, each hop, the first
  * and every redirect's alike, checked (hopUrl, then hopAddresses) and dialled at the address checked (a redirect's once
@@ -387,7 +432,7 @@ const encodedEndings: Dispatcher.DispatcherComposeInterceptor = (dispatch) => (o
  * With `encodedEnding` (every reader's of a body: publicFetch, publicDownload, publicHead), a close-delimited encoded reply
  * is held to its coding's own end (EncodedEnding).
  */
-async function publicHops<T>(url: string, options: PublicFetchOptions, accept: string, answer: (res: Response, target: URL) => Promise<T>, send: { method: string; body: Uint8Array; headers: Record<string, string> } | undefined = undefined, encodedEnding = false): Promise<T> {
+async function publicHops<T>(url: string, options: PublicFetchOptions, accept: string, answer: (res: Response, target: URL, ending: SocketEnding | undefined) => Promise<T>, send: { method: string; body: Uint8Array; headers: Record<string, string> } | undefined = undefined, encodedEnding = false): Promise<T> {
   const lookup = options.lookup ?? systemLookup;
   const request = options.fetchImpl ?? ((target, init) => undiciFetch(target, init as never) as unknown as Promise<Response>);
   const scheme = options.httpsOnly ? ([/^https:$/, "https"] as const) : ([/^https?:$/, "http(s)"] as const);
@@ -399,7 +444,8 @@ async function publicHops<T>(url: string, options: PublicFetchOptions, accept: s
     // A redirect's target, checked, is the caller's to refuse before it is dialled (beforeRedirect).
     const ask = options.beforeRedirect;
     if (hop > 0 && ask) await untilAborted(async () => ask(target.href), options.signal);
-    const dispatcher = new Agent({ connect: { lookup: pinnedLookup(addresses[0]!) } });
+    const pinned = hopDispatcher(addresses[0]!);
+    const dispatcher = pinned.agent;
     const reader = encodedEnding ? dispatcher.compose(encodedEndings) : dispatcher;
     let res: Response | undefined;
     try {
@@ -409,7 +455,7 @@ async function publicHops<T>(url: string, options: PublicFetchOptions, accept: s
         target = new URL(res.headers.get("location")!, target);
         continue;
       }
-      return await answer(res, target);
+      return await answer(res, target, pinned.reply());
     } finally {
       // A reply refused unread (not text, an error status, a redirect) still holds its connection: close() waits
       // for it.
@@ -487,13 +533,15 @@ const chunkedReply = (headers: Headers): boolean => /(?:^|,)\s*chunked\s*$/i.tes
  * - EncodedBodyCut (EncodedEnding): it ended before its coding's own end;
  * - a length mismatch, or a connection closed or reset (UND_ERR_SOCKET, ECONNRESET) when the reply stated a
  *   content-length, encoded or not: it ended short of that length;
- * - on a chunked reply, a connection closed or reset, or undici's parser at the connection's end with no last chunk
- *   (HPE_INVALID_EOF_STATE): it ended before its last chunk;
+ * - on a chunked reply, a connection closed or reset, or undici's parser failing once the connection had ended (its
+ *   HTTPParserError, with `ending` saying the host closed or reset it; or an undici that names the code,
+ *   HPE_INVALID_EOF_STATE): it ended before its last chunk. A parser error while the connection is still open is a reply
+ *   that broke the protocol, not one cut short, and is thrown as it came;
  * - with no stated length, a connection closed or reset: undici fails such a read when its reader is behind the socket
  *   as the connection goes (the body paused, the reply can't complete).
  * Any other error, an abort (UND_ERR_ABORTED) included, is thrown as it came.
  */
-function readFailure(error: unknown, noun: "page" | "file", headers: Headers): unknown {
+function readFailure(error: unknown, noun: "page" | "file", headers: Headers, ending: SocketEnding | undefined): unknown {
   const cause = (error as { cause?: unknown } | null)?.cause;
   if (cause instanceof EncodedBodyCut) return unreadError(`the ${noun} ended before its ${cause.coding} stream did`);
   const code = (cause as { code?: unknown } | undefined)?.code;
@@ -502,16 +550,25 @@ function readFailure(error: unknown, noun: "page" | "file", headers: Headers): u
   if (code === "UND_ERR_RES_CONTENT_LENGTH_MISMATCH" || (dropped && said)) {
     return unreadError(`the ${noun} ended short of the ${said && /^\d{1,16}$/.test(said) ? `${said} bytes` : "length"} its host stated`);
   }
-  if (chunkedReply(headers) && (dropped || code === "HPE_INVALID_EOF_STATE")) return unreadError(`the ${noun} ended before its last chunk`);
+  const parsedToItsEnd = cause instanceof undiciErrors.HTTPParserError && (ending?.ended === true || ending?.reset === true);
+  if (chunkedReply(headers) && (dropped || code === "HPE_INVALID_EOF_STATE" || parsedToItsEnd)) return unreadError(`the ${noun} ended before its last chunk`);
   if (dropped) return unreadError(`the ${noun}'s connection was cut before the ${noun} ended`);
   return error;
 }
 
-/** `read`, a body's read, its failure thrown as readFailure answers it. */
-const readingAs = <T>(read: Promise<T>, noun: "page" | "file", headers: Headers): Promise<T> =>
+/** `read`, a body's read, its failure thrown as readFailure answers it (`ending`, its connection's). */
+const readingAs = <T>(read: Promise<T>, noun: "page" | "file", headers: Headers, ending: SocketEnding | undefined): Promise<T> =>
   read.catch((error: unknown) => {
-    throw readFailure(error, noun, headers);
+    throw readFailure(error, noun, headers, ending);
   });
+
+/** Whether a 2xx reply's body is delimited by its connection's close and nothing else: no content-length, no
+ *  transfer-encoding, and no coding (an encoded one is held to its coding's own end: EncodedEnding). */
+function plainCloseDelimited(headers: Headers): boolean {
+  if (headers.get("content-length") !== null || headers.get("transfer-encoding") !== null) return false;
+  const coding = headers.get("content-encoding")?.trim().toLowerCase();
+  return !coding || coding === "identity";
+}
 
 /** The length a 2xx reply states for the body a fetch hands over: its content-length when that is a plain count and the
  *  body is not encoded (a gzip reply's length counts the bytes on the wire, not the decoded ones); else undefined. */
@@ -537,12 +594,14 @@ function statedLength(headers: Headers): number | undefined {
  * rest is never read, and the answer says `cut`. A body that ends short of the content-length its host stated (unencoded)
  * fails as a read to make again (`command_failed`, retryable), not a refusal and not the page; so does an encoded body
  * with no content-length or transfer-encoding (its connection's close its end) that ends before its coding's own end
- * (gzip, x-gzip, br, deflate or zstd, the reply's one coding: EncodedEnding). Nothing is fetched again. `signal` ends the fetch
+ * (gzip, x-gzip, br, deflate or zstd, the reply's one coding: EncodedEnding). A body with no length, chunking or coding
+ * whose connection was reset before its host closed it is kept as it came, and the answer says `reset`. Nothing is
+ * fetched again. `signal` ends the fetch
  * at any point, a hop's name lookup included (it rejects with the signal's reason), and an aborted hop is never dialled.
  */
 export async function publicFetch(url: string, options: PublicFetchOptions & { cut?: boolean } = {}): Promise<PublicAnswer> {
   const maxBytes = capOf(options);
-  return publicHops(url, options, "text/html,text/plain;q=0.9,*/*;q=0.1", async (res, target) => {
+  return publicHops(url, options, "text/html,text/plain;q=0.9,*/*;q=0.1", async (res, target, ending) => {
     const contentType = res.headers.get("content-type") ?? "";
     if (!res.ok) return { url: target.href, status: res.status, contentType, body: null };
     // A 2xx with no body at all (204, 205) is an empty page, whatever type it names.
@@ -554,7 +613,12 @@ export async function publicFetch(url: string, options: PublicFetchOptions & { c
     // the bytes on the wire, not the ones read. A close-delimited encoded reply is held to its coding's own end on the
     // way in (EncodedEnding).
     const length = statedLength(res.headers);
-    const reading = <T>(read: Promise<T>): Promise<T> => readingAs(read, "page", res.headers);
+    const reading = <T>(read: Promise<T>): Promise<T> => readingAs(read, "page", res.headers, ending);
+    // A reply with nothing but its connection's close to end it, whose connection was reset before its host closed it:
+    // undici reads that reset as the reply's end, so bytes still on their way are lost and nothing says so. Its bytes
+    // are kept, and the answer says `reset`: it may end early. HTTP/1.1 can't tell a whole page from a short one here,
+    // so a host that resets every connection after a whole page is marked too.
+    const resetEnded = (): { reset?: true } => (plainCloseDelimited(res.headers) && ending?.reset === true ? { reset: true } : {});
     const short = (read: number): void => {
       if (length !== undefined && read < length) throw unreadError(`the page ended at ${read} of the ${length} bytes its host stated`);
     };
@@ -563,13 +627,13 @@ export async function publicFetch(url: string, options: PublicFetchOptions & { c
       // Cut by its own cap, the rest left unread: no short body, whatever its stated length.
       if (!cut) short(bytes.length);
       refusePdfBytes(bytes, contentType);
-      if (!cut) return { url: target.href, status: res.status, contentType, body: pageText(bytes, contentType) };
+      if (!cut) return { url: target.href, status: res.status, contentType, body: pageText(bytes, contentType), ...resetEnded() };
       return { url: target.href, status: res.status, contentType, body: pageText(bytes, contentType, true), cut: true };
     }
     const body = await reading(readCapped(res.body, maxBytes, `refused: the page is over ${maxBytes === PUBLIC_MAX_BYTES ? "5 MiB" : `${maxBytes} bytes`}`));
     short(body.length);
     refusePdfBytes(body, contentType);
-    return { url: target.href, status: res.status, contentType, body: pageText(body, contentType) };
+    return { url: target.href, status: res.status, contentType, body: pageText(body, contentType), ...resetEnded() };
   }, undefined, true);
 }
 
@@ -584,12 +648,13 @@ export async function publicFetch(url: string, options: PublicFetchOptions & { c
  * one over the cap is refused whatever else the options carry (a file's first bytes alone are publicHead's). A body cut
  * on its way (short of its stated length, before its last chunk or its coding's end, its connection cut) fails as a read
  * to make again (`command_failed`, retryable: readFailure), as publicFetch's does; an encoded one with no length is held
- * to its coding's own end (EncodedEnding).
+ * to its coding's own end (EncodedEnding). A body with no length, chunking or coding has nothing but its connection's
+ * close to end it: one whose connection was reset is answered as it came, since HTTP/1.1 can't tell it whole or short.
  */
 export async function publicDownload(url: string, options: PublicFetchOptions = {}): Promise<PublicFile> {
   const maxBytes = capOf(options);
   const over = `refused: the file is over ${maxBytes % MIB === 0 ? `${maxBytes / MIB} MiB` : `${maxBytes} bytes`}`;
-  return publicHops(url, options, "*/*", async (res, target) => {
+  return publicHops(url, options, "*/*", async (res, target, ending) => {
     const contentType = res.headers.get("content-type") ?? "";
     if (!res.ok) return { url: target.href, status: res.status, contentType, bytes: null };
     if (!res.body) return { url: target.href, status: res.status, contentType, bytes: new Uint8Array(0) };
@@ -598,8 +663,8 @@ export async function publicDownload(url: string, options: PublicFetchOptions = 
     // A stated length (at most the cap, checked above): the bytes read into one buffer of it. None: the chunks joined at
     // the end, about twice the file's size at its peak.
     const length = statedLength(res.headers);
-    if (length !== undefined) return { url: target.href, status: res.status, contentType, bytes: await readingAs(readStated(res.body, length, options.signal), "file", res.headers) };
-    const body = await readingAs(readCapped(res.body, maxBytes, over, options.signal), "file", res.headers);
+    if (length !== undefined) return { url: target.href, status: res.status, contentType, bytes: await readingAs(readStated(res.body, length, options.signal), "file", res.headers, ending) };
+    const body = await readingAs(readCapped(res.body, maxBytes, over, options.signal), "file", res.headers, ending);
     return { url: target.href, status: res.status, contentType, bytes: new Uint8Array(body.buffer, body.byteOffset, body.byteLength) };
   }, undefined, true);
 }
@@ -609,15 +674,16 @@ export async function publicDownload(url: string, options: PublicFetchOptions = 
  * content type, `bytes` null for a status other than 2xx), for a caller that needs only a file's start (a header): a
  * body over the cap is not refused, its first `maxBytes` come back, the rest is never read, and the answer says `cut`.
  * A body cut on its way before its first `maxBytes` came fails as publicDownload's does (readFailure); one cut by its own
- * cap is not cut on its way.
+ * cap is not cut on its way. A body with nothing but its connection's close to end it is answered as publicDownload
+ * answers it.
  */
 export async function publicHead(url: string, options: PublicFetchOptions = {}): Promise<PublicFile> {
   const maxBytes = capOf(options);
-  return publicHops(url, options, "*/*", async (res, target) => {
+  return publicHops(url, options, "*/*", async (res, target, ending) => {
     const contentType = res.headers.get("content-type") ?? "";
     if (!res.ok) return { url: target.href, status: res.status, contentType, bytes: null };
     if (!res.body) return { url: target.href, status: res.status, contentType, bytes: new Uint8Array(0) };
-    const { bytes, cut } = await readingAs(readUpTo(res.body, maxBytes, options.signal), "file", res.headers);
+    const { bytes, cut } = await readingAs(readUpTo(res.body, maxBytes, options.signal), "file", res.headers, ending);
     const head = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     return cut ? { url: target.href, status: res.status, contentType, bytes: head, cut: true } : { url: target.href, status: res.status, contentType, bytes: head };
   }, undefined, true);

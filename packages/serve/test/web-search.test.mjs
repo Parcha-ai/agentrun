@@ -544,3 +544,8 @@ test("capabilities say what web_search and web_fetch are first, the built-in sea
   assert.match(TOOLS.web_search.summary, /^The built-in web search \(web_search\)\. Its engine: Parallel's Search API where the server holds its key, else Firecrawl's keyless search with Exa's behind it/);
   assert.match(TOOLS.web_fetch.summary, /^The built-in web fetch \(web_fetch\): one public web page from a public host, a part at a time\. Its engine: /);
 });
+
+test("web_fetch's capability lists cut_reset among its answer's fields and says a page marked with it may end early", () => {
+  assert.match(TOOLS.web_fetch.summary, /\bcut_bytes\?, cut_reset\?, converted\?/);
+  assert.match(TOOLS.web_fetch.summary, /; cut_reset when the direct fetch's host reset the connection before closing it, so the page may end early;/);
+});
