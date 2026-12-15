@@ -169,7 +169,7 @@ export function createCap(options: CapOptions, seed: { costs?: { model: string; 
     },
     async amend(id, receiptKey, usd) {
       const previous = settlements.get(id);
-      if (!previous?.endWritten) return;
+      if (!previous || (marks && !previous.endWritten)) return;
       const amount = await reports.track(() => ledger.amend(id, receiptKey, usd, async (report) => {
         if (marks) await withinWait(marks.write({ kind: "charge", id, receiptKey, at: now(), ...report }));
       }));

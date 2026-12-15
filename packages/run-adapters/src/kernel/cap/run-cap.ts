@@ -12,7 +12,7 @@ import type { ModelRequest, ModelTicket, SessionRecord, SessionWriter } from "..
 import type { Refusal } from "../../runner.js";
 import { aloneRefusal, overCapEnd, SPEND_CAP_REACHED } from "./words.js";
 import { freeCeilingEnd, freeRequest, limitedFree } from "./free.js";
-import { decisionAsk } from "./admit.js";
+import { decisionAsk, END_MARK_WAIT_MS } from "./admit.js";
 import { CapRefused, DecisionPriceUnreadable } from "./errors.js";
 import { type Allowance, beforeRequestOf, capRequestOf, DECISION_KEY, type PricedRequest } from "./port.js";
 import type { Admission, CapModel, DecisionCapRequest, ModelCapRequest, RefusalFigures, Settled } from "./types.js";
@@ -280,6 +280,19 @@ export function runCap(options: RunCapOptions): RunCap {
   };
 }
 
+/** A missing reply keeps the existing booking. Discard a callback that arrives
+ *  after the same deadline used for the cap's charge write. */
+export async function chargeWithin<T>(answer: Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([answer, new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("The price report did not arrive in time.")), END_MARK_WAIT_MS);
+    })]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** A run's paid tool calls booked on `writer` (its TOOL_SESSION) under `before`, the run's one rule (runCap's, or the
  *  adapter loop's runBooking over its spec's check): each held at its price before it is sent (main's paidCall, by the
  *  rule's tool judgement), flushed first when `flush` is given, and settled at what it charged. */
@@ -314,7 +327,7 @@ export async function paidCalls(writer: SessionWriter, before: BeforeRequest, op
       if (options.stopped?.aborted) return;
       return reports.track(() => steps.amend(key, async (unitUsd) => {
         if (options.stopped?.aborted) return;
-        const amount = await price(unitUsd);
+        const amount = await chargeWithin(Promise.resolve(price(unitUsd)));
         return options.stopped?.aborted ? undefined : amount;
       }));
     },

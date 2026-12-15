@@ -26,12 +26,12 @@
 //    beforeCall, then what refuses a call unsent) before its approval is spent: an App disconnected, a server removed or
 //    a credential dropped meanwhile refuses it unsent, and its count is given back.
 import { AsyncLocalStorage } from "node:async_hooks";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
-import type { McpCallResult, McpTool } from "@parcha/agentrun-kernel";
+import type { AwaitingCharge, McpCallResult, McpTool } from "@parcha/agentrun-kernel";
 import { TOOL_UNMETERED } from "./timeline/index.js";
 import { until } from "./until.js";
-import { falAdmission, type FalMeterName, logUnpricedFal, type MediaReader, type MediaUploader, meterFor, meterNamed } from "./fal-price.js";
+import { reportedJobCost, falAdmission, type FalMeterName, logUnpricedFal, type MediaReader, type MediaUploader, meterFor, meterNamed } from "./fal-price.js";
 import type { FalLengthRules } from "./fal-length-rule.js";
 import { filedAnswer } from "./filed-answer.js";
 import { type ErrorFacts, type FileSetting, filedSummary, retryAfterHeader, UNREADABLE, unfiledSummary } from "./filed-tool.js";
@@ -77,6 +77,7 @@ export type McpQuote = {
   basis: string;
   unpriceable?: string;
   unpricedJobs?: number;
+  requestOf?(reply: Record<string, unknown> | undefined): string | undefined;
   /** Per-unit price for a single job when its result states billable units. */
   unitUsd?: number;
   /** Holds based on estimated settings. A final charge still needs a report. */
@@ -773,7 +774,8 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
 
   /** The steps left open (McpQuote.openOf), each by its server and the request id of each of its jobs still running:
    *  settled once every job has a charge (an answer that says it ended, or its hold at settleOpen). */
-  type OpenStep = { server: string; id: string; paid: PaidBooking; jobs: McpOpenJob[]; charges: (number | null | undefined)[]; settled: boolean; settling?: Promise<boolean> };
+  const receiptKey = (server: string, id: string) => createHash("sha256").update(JSON.stringify(["fal-mcp", options.run, server, id])).digest("hex");
+  type OpenStep = { receipt?: AwaitingCharge; server: string; id: string; paid: PaidBooking; jobs: McpOpenJob[]; charges: (number | null | undefined)[]; settled: boolean; settling?: Promise<boolean> };
   const open = new Map<string, { step: OpenStep; at: number }>();
   const openKey = (server: string, requestId: string) => `${server}\0${requestId}`;
   /** Settles `step` once each of its jobs has a charge, at their sum (unknown when one's is), and only once: true once
@@ -785,7 +787,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     if (step.settling) return step.settling;
     if (step.charges.some((charge) => charge === undefined)) return Promise.resolve(false);
     const total = step.charges.some((charge) => charge === null) ? null : Math.round((step.charges as number[]).reduce((sum, charge) => sum + charge, 0) * 1e6) / 1e6;
-    step.settling = step.paid.settle(step.id, total).then(() => true, () => false).then((landed) => {
+    step.settling = step.paid.settle(step.id, total, total === null && step.receipt ? { awaitingCharge: step.receipt } : undefined).then(() => true, () => false).then((landed) => {
       step.settling = undefined;
       if (landed) {
         step.settled = true;
@@ -796,15 +798,20 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     return step.settling;
   };
   /** Each job `tool`'s answer `raw` says has ended that a step of `name` left open: charged at its entry (the first
-   *  answer that says so; a later one changes nothing), the step settled once all its jobs are. An id no open step
-   *  names, or one already settled, is passed over. */
+   *  answer that says so), the step settled once all its jobs are. Later answers can resolve
+   *  an unknown booking only by its original receipt, including on a fresh claim. */
   const settleFrom = async (name: string, tool: string, raw: Record<string, unknown> | undefined) => {
     const ended = raw ? meters.get(name)?.ended?.(tool, raw) : undefined;
     if (!ended?.length) return;
     const touched = new Set<OpenStep>();
     for (const { requestId, entry } of ended) {
       const held = open.get(openKey(name, requestId));
-      if (!held || held.step.settled) continue;
+      if (!held || held.step.settled) {
+        if (entry.status === "completed" && entry.submission_replayed !== true) {
+          await paidLedger()?.amend?.(receiptKey(name, requestId), (unit) => reportedJobCost(entry, unit));
+        }
+        continue;
+      }
       const job = held.step.jobs[held.at]!;
       if ("requestId" in job && held.step.charges[held.at] === undefined) held.step.charges[held.at] = job.chargeOf(entry);
       touched.add(held.step);
@@ -812,8 +819,8 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     for (const step of touched) await settleStep(step);
   };
   /** A step `stepped` left open (paidStep's `open`), its jobs by `openOf` the reply: kept until its jobs end. */
-  const keepOpen = async (name: string, id: string, paid: PaidBooking, jobs: McpOpenJob[]) => {
-    const step: OpenStep = { server: name, id, paid, jobs, charges: jobs.map((job) => ("charge" in job ? job.charge : undefined)), settled: false };
+  const keepOpen = async (name: string, id: string, paid: PaidBooking, jobs: McpOpenJob[], receipt?: AwaitingCharge) => {
+    const step: OpenStep = { ...(receipt ? { receipt } : {}), server: name, id, paid, jobs, charges: jobs.map((job) => ("charge" in job ? job.charge : undefined)), settled: false };
     for (const [at, job] of jobs.entries()) if ("requestId" in job) open.set(openKey(name, job.requestId), { step, at });
     await settleStep(step);
   };
@@ -939,16 +946,19 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     let jobs: McpOpenJob[] | undefined;
     const fee = falAdmission(quote.holdUsd, quote.basis, options.capped === false ? 0 : quote.unpricedJobs);
     const unknown = (quote.unpricedJobs ?? 0) + (quote.estimates ?? 0);
+    let receipt: AwaitingCharge | undefined;
     const metered = trackOverage(onLedger);
-    const stepped = await paidStep(metered, callId ?? name, { name, ...fee, by: label.charged_by, ...(quote.openOf ? { pending: true as const } : {}) }, () => call(unknown), () => {
+    const stepped = await paidStep(metered, callId ?? name, { name, ...fee, by: label.charged_by, awaitingCharge: () => receipt, ...(quote.openOf ? { pending: true as const } : {}) }, () => call(unknown), () => {
       if (!went) return 0;
+      const request = quote.requestOf?.(raw);
+      if (request) receipt = { key: receiptKey(server, request), ...(quote.unitUsd === undefined ? {} : { unitUsd: quote.unitUsd }) };
       jobs = quote.openOf?.(raw);
       return jobs ? LEFT_OPEN : quote.chargeOf(raw);
     });
     if ("refused" in stepped) return said(stepped.refused, true);
     // Read before this call's own step is kept open, so a submit's reply never settles the step it leaves open.
     await readEndings();
-    if (stepped.open !== undefined && jobs) await keepOpen(server, stepped.open, metered, jobs);
+    if (stepped.open !== undefined && jobs) await keepOpen(server, stepped.open, metered, jobs, receipt);
     return stepped.result;
   };
 

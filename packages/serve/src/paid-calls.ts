@@ -103,6 +103,7 @@ export type PaidBooking = {
  *  original booking, including when a later poll settles the step. */
 export function trackOverage(paid: PaidBooking): PaidBooking {
   return {
+    amend: async (key, price) => paid.amend?.(key, price),
     admit: (request) => paid.admit(request),
     settle: (id, usd, options) => paid.settle(id, usd, { ...options, trackOverage: true }),
   };

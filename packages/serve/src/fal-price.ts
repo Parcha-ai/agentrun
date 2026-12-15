@@ -2749,6 +2749,12 @@ export function reportedFalCost(result: unknown, units: unknown, unitUsd?: numbe
   }
 }
 
+export function reportedJobCost(item: Record<string, unknown>, unitUsd?: number): number | undefined {
+  if (item.status !== "completed") return;
+  const units = item.billable_units ?? (isObject(item.result) ? item.result.billable_units : undefined);
+  return reportedFalCost(item.result, units, unitUsd);
+}
+
 /** What one job charged, by its reply `item` (run_model's reply, its own entry of submit_jobs', or its entry of a later
  *  wait_for_jobs or get_submission answer): $0 when the submission was replayed or fal refused its input; a job fal made
  *  and refused on its content policy is billed at the job's price (its unit price times the units it was priced at: it
@@ -2769,8 +2775,7 @@ function chargeOfJob(quote: Priced | Unpriced, item: unknown): number | null {
   if (typeof item.request_id === "string" && failed(item) && contentPolicy(item)) return "holdUsd" in quote && !quote.admissionOnly ? micro(quote.unitPrice * quote.units) : null;
   if (typeof item.request_id === "string" && failed(item) && refusedInput(item)) return 0;
   if (item.status === "completed") {
-    const units = item.billable_units ?? (isObject(item.result) ? item.result.billable_units : undefined);
-    const cost = reportedFalCost(item.result, units, quote.unitUsd);
+    const cost = reportedJobCost(item, quote.unitUsd);
     if (cost !== undefined) return cost;
   }
   // A reservation is never a charge. Only use the provider's cost or actual units at a known rate.
@@ -3486,6 +3491,12 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
       return {
         holdUsd,
         basis: unpriced && priced.length ? `${basis}; not counting what could not be priced` : basis,
+        // A multi-job booking cannot be replaced by one item's charge.
+        requestOf(reply) {
+          if (quotes.length !== 1 || !reply) return;
+          const item = itemsOf(reply)?.[0];
+          if (isObject(item) && typeof item.request_id === "string" && item.request_id && item.submission_replayed !== true) return item.request_id;
+        },
         ...(quotes.length === 1 && quotes[0]!.unitUsd ? { unitUsd: quotes[0]!.unitUsd } : {}),
         ...(estimates ? { estimates } : {}),
         ...(unpriced ? { unpriceable: unpriced.why, unpricedJobs: quotes.length - priced.length } : {}),

@@ -115,6 +115,48 @@ test("with estimates off an unpriced media job submits, logs and books once acro
   assert.deepEqual(lines, ["event=fal_unpriced run=example route=gateway jobs=1"]);
 });
 
+for (const [version, hold, charge] of [["v2.6", 1.4, null], ["v2.5-turbo", 3, 0.35]]) {
+  test(`Kling ${version} bills reported units only at a single known rate, on collection and after a wake`, async () => {
+    const { falJob } = await import("../dist/fal-gateway.js");
+    const { bookedIn } = await import("../dist/paid-calls.js");
+    const { falLengthRules } = await import("../dist/fal-length-rule.js");
+    const { readFileSync } = await import("node:fs");
+    const docs = JSON.parse(readFileSync(new URL("./fixtures/fal-openapi.json", import.meta.url), "utf8"));
+    const f = fixture();
+    const endpoint = `fal-ai/kling-video/${version}/pro/text-to-video`;
+    const store = memorySessionStore();
+    const open = async () => runCap({ sessions: store, capUsd: () => 5, modelOf: () => undefined }).tools(await store.open(TOOL_SESSION));
+    f.job.model = endpoint;
+    f.job.input = async () => ({ duration: "abc" });
+    Object.assign(f.job.gateway, {
+      prices: undefined, estimate: false, models: [endpoint],
+      lengths: falLengthRules({ read: async (id) => docs[id] }),
+      fetch: async (url, init) => {
+        const headers = { "x-litellm-response-cost": "0" };
+        if (new URL(url).pathname === "/fal-pricing") return Response.json({ prices: [{ endpoint_id: endpoint, unit: "seconds", unit_price: 0.07, currency: "USD" }] });
+        if (init.method === "POST") return Response.json({ request_id }, { headers });
+        if (url.endsWith("/status")) return Response.json({ status: "COMPLETED" });
+        assert.ok(url.endsWith(request_id));
+        return Response.json({ duration: 5 }, { headers: { ...headers, "x-fal-billable-units": "5" } });
+      },
+    });
+    const expected = charge ?? hold;
+    f.job.paid = await open();
+    assert.equal((await f.claim()).state, "parked");
+    assert.equal(f.job.paid.spentUsd(), hold);
+    f.job.paid = await open();
+    assert.equal((await f.claim(7000)).state, "complete");
+    assert.equal(sessionSpendOf(await store.read(TOOL_SESSION)).spentUsd, expected);
+    assert.equal((await store.read(TOOL_SESSION)).some((r) => r.kind === "runner.charge"), charge !== null);
+
+    const sessions = memorySessionStore();
+    const paid = await runCap({ sessions, capUsd: () => 5, modelOf: () => undefined }).tools(await sessions.open(TOOL_SESSION));
+    const answer = await bookedIn({ call: "render", paid }, () => falJob({ model: endpoint, input: { duration: "abc" } }, f.job.gateway));
+    assert.ok(answer.ok);
+    assert.equal(sessionSpendOf(await sessions.read(TOOL_SESSION)).spentUsd, expected);
+  });
+}
+
 test("a wake amends only the unknown job, once across claims, at the reported amount", async () => {
   for (const [body, stated, expected] of [
     [{ usage: { cost: 0.125 } }, undefined, 0.125],

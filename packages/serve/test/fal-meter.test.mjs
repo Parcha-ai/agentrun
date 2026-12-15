@@ -69,7 +69,7 @@ const reply = (args, { status = "completed", result, replayed = false } = {}) =>
  *  `settleRefusals`: how many of the first settles of each step the ledger refuses (its write failed), the later ones
  *  booked. `turnWriteFailures`: how many of the ledger's first writes of a settled step (its runner.turn) its store
  *  refuses, inside the run's own ledger, the later ones written. */
-async function setup(t, { capUsd = 1, entry = { meter: "fal" }, runId, run, pricing, gate, media, upload, put, now = () => T0, url, worstFor, ledger = true, ends, settleRefusals = 0, turnWriteFailures = 0 } = {}) {
+async function setup(t, { store = memorySessionStore(), capUsd = 1, entry = { meter: "fal" }, runId, run, pricing, gate, media, upload, put, now = () => T0, url, worstFor, ledger = true, ends, settleRefusals = 0, turnWriteFailures = 0 } = {}) {
   const fake = await startFakeMcp({ token: TOKEN, ...(gate ? { gate } : {}) });
   t.after(() => fake.close());
   const asked = { pricing: [], jobs: [], media: [], reads: [], uploads: [], puts: [] };
@@ -101,7 +101,6 @@ async function setup(t, { capUsd = 1, entry = { meter: "fal" }, runId, run, pric
   }
   const work = await mkdtemp(join(tmpdir(), "fal-meter-"));
   t.after(() => rm(work, { recursive: true, force: true }));
-  const store = memorySessionStore();
   const inner = await store.open(cap.TOOL_SESSION);
   let turnWritesLeft = turnWriteFailures;
   const writer = { key: inner.key, sync: () => inner.sync(), read: () => inner.read(), append: async (records) => {
@@ -117,6 +116,7 @@ async function setup(t, { capUsd = 1, entry = { meter: "fal" }, runId, run, pric
   const settles = [];
   const refused = new Map();
   const paid = {
+    amend: tools.amend,
     admit: (request) => (admits.push(request), tools.admit(request)),
     settle: (id, usd, options) => {
       settles.push(id);
@@ -894,6 +894,31 @@ const submittedReply = (request_id, endpoint_id = NANO) => asText({ status: "sub
 /** wait_for_jobs' answer, as fal's reads, with its `jobs` entries. */
 const waitedReply = (...jobs) => asText({ status: "resolved", all_terminal: jobs.every((job) => job.terminal === true), jobs });
 const completedEntry = (request_id, images, index = 0) => ({ index, endpoint_id: NANO, request_id, status: "completed", terminal: true, job_outcome: "completed", has_result: true, result: { images: Array.from({ length: images }, (_, at) => ({ url: `https://v3.fal.media/${request_id}-${at}.png` })) } });
+test("a later wait prices a closed unknown job once, including on a fresh claim", async (t) => {
+  const endpoint_id = "fal-ai/whisper";
+  for (const kind of ["submit", "wait", "immediate"]) {
+    const store = memorySessionStore();
+    let result = {};
+    const entry = () => ({ ...completedEntry("req-1", 0), endpoint_id, result });
+    const open = () => setup(t, { store, runId: "same-run",
+      run: () => kind === "immediate" ? asText(entry()) : submittedReply("req-1", endpoint_id),
+      ends: (_, tool) => tool === "get_submission" ? asText(entry()) : waitedReply(entry()),
+    });
+    const first = await open();
+    await first.call(kind === "immediate" ? "run_model" : "submit_job", { endpoint_id, input: { audio_url: "https://media.example/voice.mp3" } });
+    if (kind === "wait") await first.call("wait_for_jobs", { request_ids: ["req-1"] });
+    await first.settleOpen();
+    assert.deepEqual(await first.turns(), [null]);
+    const next = kind === "submit" ? await open() : first;
+    result = kind === "wait" ? { billable_units: 9 } : { usage: { cost: 0.2 } };
+    await next.call("get_submission", { request_id: "req-1" });
+    result = { usage: { cost: 1.5 } };
+    await next.call("wait_for_jobs", { request_ids: ["req-1"] });
+    near(next.spent(), kind === "wait" ? 0.01 : 0.2, kind);
+    assert.equal((await next.records()).filter((r) => r.kind === "runner.charge").length, 1);
+  }
+});
+
 test("a wait settles the original unknown job once, from reported cost or known billable units", async (t) => {
   const endpoint_id = "fal-ai/whisper";
   for (const [result, expected] of [[{ usage: { cost: 0.2 } }, 0.2], [{ usage: { cost: 1.25 } }, 1.25], [{ billable_units: 9 }, 0.01], [{ usage: { cost: "0.2" } }, null]]) {

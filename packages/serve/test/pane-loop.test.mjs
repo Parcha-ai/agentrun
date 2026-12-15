@@ -1721,7 +1721,7 @@ async function paidSearch(t, { capUsd, fees, collect }) {
   const sent = [];
   const stub = {
     web_search: async () => {
-      if (collect) outcomes.push(await collect(paidLedger()));
+      if (collect) outcomes.push(await collect(paidLedger()).catch((e) => e.message));
       for (const fee of fees) {
         try {
           outcomes.push(await paidRequest(fee, async (heldUsd) => (sent.push(heldUsd), { billed: true })));
@@ -1749,7 +1749,11 @@ test("a pane forwards a later reported price to its paid session", { timeout: 12
   const collect = async (paid) => {
     await paid.admit({ id: "job", name: "search", holdUsd: 1, basis: "estimate" });
     await paid.settle("job", null, { awaitingCharge: { key: "receipt" } });
-    return paid.amend("receipt", () => 0.25);
+    const reported = await paid.amend("receipt", () => 0.25);
+    // Leaves room for the pane's model request but cannot fit if the first hold still counts.
+    await paid.admit({ id: "next", name: "search", holdUsd: 4.5, basis: "estimate" });
+    await paid.settle("next", 0);
+    return reported;
   };
   const { outcomes, entries } = await paidSearch(t, { capUsd: 5, fees: [], collect });
   assert.deepEqual(outcomes, [0.25]);

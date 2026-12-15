@@ -4,6 +4,15 @@ import { reportedTurns, sessionSpendOf } from "@parcha/agentrun-kernel";
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
 import { createCap, memoryMarks, openCap, runCap, spendOf, TOOL_SESSION } from "../dist/kernel/cap/index.js";
 
+test("a cap without a marks store can amend the original booking exactly once", async () => {
+  const cap = createCap({ capUsd: () => 1 });
+  await cap.admit({ kind: "tool", id: "job", name: "render", holdUsd: 1, basis: "estimate" });
+  await cap.settle("job", { end: "charged", usd: null, receiptKey: "receipt" });
+  assert.equal(await cap.amend("job", "receipt", 0.25), 0.25);
+  assert.equal(await cap.amend("job", "receipt", 1.5), undefined);
+  assert.equal(cap.spentUsd(), 0.25);
+});
+
 test("ordinary admissions still reserve synchronously and never wait on a report on another cap", async () => {
   const first = createCap({ capUsd: () => 1 });
   const second = createCap({ capUsd: () => 1 });

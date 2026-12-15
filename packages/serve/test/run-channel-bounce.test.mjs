@@ -46,13 +46,25 @@ async function reportedJob(t, price) {
   const { runCap, TOOL_SESSION } = await import("@parcha/agentrun-kernel/kernel/cap");
   const sessions = memorySessionStore();
   const paid = await runCap({ sessions, capUsd: () => 2, modelOf: () => undefined }).tools(await sessions.open(TOOL_SESSION));
-  await paid.admit({ id: "job", name: "render", holdUsd: 2, basis: "estimate" });
-  await paid.settle("job", null, { awaitingCharge: { key: "receipt", unitUsd: 0.25 } });
-  const { runner, child, close } = channels(runnerLedger({}, { runId: "run", epoch: 1 }, 2));
+  let row;
+  const settings = {
+    get: async () => row,
+    putIfAbsent: async (_, value) => (row ??= value),
+    replaceIf: async (_, old, value) => row === old && Boolean(row = value),
+  };
+  const store = { settings, commands: async () => [] };
+  const open = (epoch) => runnerLedger(store, { runId: "run", epoch }, 2);
+  const submitted = open(1);
+  const both = submitted.over(paid);
+  await both.admit({ id: "job", name: "render", holdUsd: 2, basis: "estimate" });
+  await both.settle("job", null, { awaitingCharge: { key: "receipt", unitUsd: 0.25 } });
+  assert.equal(await submitted.spentUsd(), 2);
+  const own = open(2);
+  const { runner, child, close } = channels(own);
   t.after(close);
   runner.expose("collect", () => paidLedger().amend("receipt", price));
   const collect = () => bookedIn({ call: "tool", paid }, () => child.call("collect", "job", []));
-  return { paid, collect, close };
+  return { paid, collect, close, own, charges: async () => (await sessions.read(TOOL_SESSION)).filter((r) => r.kind === "runner.charge") };
 }
 
 test("a disconnect before the runner reports its price leaves the hold available for one later report", { timeout: 10000 }, async (t) => {
@@ -78,9 +90,28 @@ test("a disconnect before the runner reports its price leaves the hold available
   assert.equal((await paid.admit({ id: "next", name: "next", holdUsd: 1.25, basis: "estimate" })).heldUsd, 1.25);
 });
 
+test("a silent price callback releases waiting admissions at the charge deadline and cannot book late", { timeout: 30000 }, async (t) => {
+  const started = Promise.withResolvers();
+  const price = Promise.withResolvers();
+  const { collect, paid, own, charges } = await reportedJob(t, () => { started.resolve(); return price.promise; });
+  const timeout = assert.rejects(collect(), /did not arrive in time/);
+  await started.promise;
+  const next = { id: "next", name: "render", holdUsd: 0.1, basis: "estimate" };
+  await Promise.all([timeout, ...[paid, own.over(undefined)].map((p) => assert.rejects(p.admit(next), { code: "spend_cap_reached" }))]);
+  price.resolve(0.25);
+  await new Promise(setImmediate);
+  assert.equal(await own.spentUsd(), 2);
+  assert.equal(paid.capSpentUsd(), 2);
+  assert.equal((await charges()).length, 0);
+});
+
 test("a collected charge reaches the original booking across the channel only once", async (t) => {
-  const { collect, paid } = await reportedJob(t, (unit) => unit * 3);
+  const { collect, paid, own } = await reportedJob(t, (unit) => unit * 3);
+  const liar = own.over({ amend: async () => 0 });
+  assert.equal(await liar.amend("receipt", () => 0.75), undefined);
+  assert.equal(await own.spentUsd(), 2);
   assert.equal(await collect(), 0.75);
+  assert.equal(await own.spentUsd(), 0.75);
   assert.equal(await collect(), undefined);
   assert.equal(paid.capSpentUsd(), 0.75);
 });
