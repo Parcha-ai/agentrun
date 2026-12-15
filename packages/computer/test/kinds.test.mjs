@@ -157,7 +157,7 @@ test("PROVIDERS is one entry per descriptor, in the registry's order, with the d
 	assert.deepEqual(declaring("local"), ["docker"]);
 	assert.equal(extra.docker.local, true);
 	assert.deepEqual(declaring("ledger"), ["orgo", "phone-harness"]);
-	assert.deepEqual(declaring("hostEnv"), ["docker", "phone-harness", "browserbase", "kernel", "local-chrome"]);
+	assert.deepEqual(declaring("hostEnv"), ["docker", "phone-harness", "browserbase", "kernel", "kubernetes", "local-chrome"]);
 	assert.deepEqual(declaring("parked"), ["orgo"]);
 	// The browsers that keep profiles (a server's saved sign-ins), with the settle window each declares.
 	assert.deepEqual(PROVIDERS.filter((entry) => entry.profiles).map((entry) => [entry.id, entry.profiles.settleMs]), [["browserbase", 10_000], ["kernel", 0]]);
@@ -168,7 +168,7 @@ test("PROVIDERS is one entry per descriptor, in the registry's order, with the d
 	assert.deepEqual(PROVIDERS.find((entry) => entry.id === "docker").kinds, ["sandbox", "desktop"]);
 	const mounts = Object.fromEntries(PROVIDERS.map((entry) => [entry.id, entry.mounts]));
 	assert.deepEqual(mounts.docker, ["bind"]);
-	for (const id of ["morph", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "freestyle"]) assert.deepEqual(mounts[id], ["sync"], id);
+	for (const id of ["morph", "kubernetes", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "freestyle"]) assert.deepEqual(mounts[id], ["sync"], id);
 	for (const id of ["orgo", "phone-harness", "browserbase", "kernel", "local-chrome", "smolcloud"]) assert.deepEqual(mounts[id], [], id);
 });
 
@@ -242,10 +242,11 @@ test("PROVIDERS is derived from the descriptors, and a provider module declares 
 	}
 });
 
-test("the phone's descriptor names adb as the program its server needs, built for x86-64 Linux, macOS and x86-64 Windows; no other names one", () => {
+test("only the phone and Kubernetes require server commands, with platform limits on adb", () => {
 	// Docker's daemon is the server's own daemon check, so Docker names none here.
 	assert.deepEqual(PROVIDERS.filter((entry) => entry.hostCommand).map((entry) => [entry.id, entry.hostCommand]), [
 		["phone-harness", { command: "adb", from: "Android platform-tools", builds: ["linux-x64", "darwin-x64", "darwin-arm64", "win32-x64"] }],
+		["kubernetes", { command: "kubectl", from: "the Kubernetes command-line tools" }],
 	]);
 });
 

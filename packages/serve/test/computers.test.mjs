@@ -291,8 +291,13 @@ test("a provider whose host command is not on this machine's PATH is not ready, 
   assert.deepEqual(on(join(dir, "win"), "win32"), {}, "adb.exe is adb on Windows");
   assert.deepEqual(Object.keys(on(join(dir, "win"), "linux")), ["phone-harness"], "and no adb elsewhere");
   assert.match(hostCommandWhy("Phone harness", phone.hostCommand, "freebsd", "x64"), /: Phone harness needs a server where Android platform-tools runs \(linux-x64, darwin-x64, darwin-arm64, win32-x64\)$/);
-  // The computer package's own registry names adb for the phone, and nothing else.
-  assert.deepEqual(Object.keys(hostCommandRefusals(PROVIDERS, join(dir, "nowhere"), "linux", "x64")), ["phone-harness"]);
+  // Installing either host command must leave the other provider unavailable.
+  const missing = (folder) => hostCommandRefusals(PROVIDERS, join(dir, folder), "linux", "x64");
+  assert.deepEqual(Object.keys(missing("nowhere")), ["phone-harness", "kubernetes"]);
+  assert.deepEqual(Object.keys(missing("with")), ["kubernetes"]);
+  assert.match(missing("with").kubernetes, /kubectl .*install the Kubernetes command-line tools/);
+  await writeFile(join(dir, "plain", "kubectl"), "#!/bin/sh\n", { mode: 0o755 });
+  assert.deepEqual(missing("plain"), { "phone-harness": NO_ADB });
 
   const sealKey = randomBytes(32);
   const { store } = await storeOn(t);

@@ -1,8 +1,11 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
+import { HostError } from "./host.js";
 import type { HostCall, HostDescriptor, HostFacts, Machine, MachineHost, MachineRequest } from "./host.js";
 import { KUBERNETES } from "./descriptors/kubernetes.js";
+import { COMPUTER_LABEL } from "./drift.js";
+import { NAME_LABEL } from "./hosted/provider.js";
 import { execPod } from "./kubernetes-exec.js";
 import { bounded, pause, until } from "./hosted/process.js";
 
@@ -35,8 +38,8 @@ type ObjectRecord = {
 		initContainers?: unknown[];
 		ephemeralContainers?: unknown[];
 		automountServiceAccountToken?: boolean;
-		securityContext?: { runAsUser: number };
-		containers?: { image: string; resources?: {limits?: Record<string,string>}; securityContext?: { allowPrivilegeEscalation: boolean; privileged?: boolean; runAsUser?: number } }[];
+		securityContext?: { runAsUser: number; runAsGroup?: number };
+		containers?: { image: string; resources?: {limits?: Record<string,string>}; securityContext?: { allowPrivilegeEscalation: boolean; privileged?: boolean; runAsUser?: number; runAsGroup?: number } }[];
 	};
 	status?: { sandbox?: { name: string }; conditions?: { type: string; status: string }[]; containerStatuses?: { imageID: string }[] };
 };
@@ -145,6 +148,12 @@ export class KubernetesHost implements MachineHost {
 
 	#machine(o: ObjectRecord): Machine {
 		const labels = JSON.parse(o.metadata.annotations?.[LABELS] ?? "{}");
+		// Earlier claims kept the generated name in the field the shared sweep uses as its marker.
+		const legacy = labels[COMPUTER_LABEL];
+		if (typeof legacy === "string" && /^computer-[0-9a-f]{12}$/.test(legacy)) {
+			labels[NAME_LABEL] = legacy;
+			labels[COMPUTER_LABEL] = "1";
+		}
 		const endsAt = new Date(o.spec.lifecycle?.shutdownTime ?? "");
 		if (!Number.isFinite(endsAt.getTime())) throw new Error("Missing claim deadline");
 		return {
@@ -178,21 +187,27 @@ export class KubernetesHost implements MachineHost {
 		};
 		const signal = bounded(ctx.timeoutMs, ctx.signal);
 		const call = { ...ctx, signal };
+		let issued: string | undefined;
+		let recovered: string | undefined;
 		try {
-			await this.#call(["create", "-f", "-", "-o", "name"], call, body);
+			issued = (await this.#call(["create", "-f", "-", "-o", "jsonpath={.metadata.uid}"], call, body)).trim();
 		} catch (error) {
 			// An interrupted POST can have succeeded. Never create a replacement.
-			if (!(await this.#read(CLAIM, name, call))) throw error;
+			recovered = (await this.#read(CLAIM, name, call))?.metadata.uid;
+			if (!recovered) throw error;
 		}
+		const expected = issued || recovered;
+		if (!expected) throw new Error("Missing claim UID");
 		return until("waiting for owned computer", { end: Date.now() + ctx.timeoutMs, pollMs: 500, signal }, async () => {
 			const claim = await this.#read(CLAIM, name, call);
 			if (!claim || !this.#owns(claim) || claim.metadata.deletionTimestamp) throw new Error("Claim unavailable or owned elsewhere");
+			if (claim.metadata.uid !== expected) throw new HostError("gone", "Claim was replaced during acquisition");
 			const machine = this.#machine(claim);
 			if (!isDeepStrictEqual(machine.labels, req.labels) || claim.metadata.annotations?.[DURATION] !== String(req.lifetimeMs))
-				throw new Error("Create intent differs");
+				throw new HostError("exists", `${req.name} already exists with a different create request`);
 			if (!ready(claim)) return undefined;
 			await this.pod(machine.id, call);
-			return { id: machine.id, machine };
+			return { id: machine.id, machine, fresh: claim.metadata.uid === issued };
 		});
 	}
 
@@ -214,7 +229,9 @@ export class KubernetesHost implements MachineHost {
 
 	async pod(id: string, ctx: HostCall) {
 		const claim = await this.#owned(id, ctx);
-		if (!claim || !ready(claim) || !claim.status?.sandbox?.name || this.#machine(claim).endsAt!.getTime() <= Date.now()) throw new Error("Inactive claim");
+		if (!claim || claim.metadata.deletionTimestamp || this.#machine(claim).endsAt!.getTime() <= Date.now())
+			throw new HostError("gone", "The computer claim is absent, deleting or expired");
+		if (!ready(claim) || !claim.status?.sandbox?.name) throw new Error("The computer claim is not ready");
 		const box = await this.#read("sandboxes.agents.x-k8s.io", claim.status.sandbox.name, ctx);
 		if (!box || !ready(box) || !controlled(box, claim)) throw new Error("Unowned sandbox");
 		const pod = await this.#read("pod", box.metadata.annotations?.["agents.x-k8s.io/pod-name"] || box.metadata.name, ctx);
@@ -229,11 +246,13 @@ export class KubernetesHost implements MachineHost {
 			spec.hostNetwork || spec.hostPID || spec.hostIPC ||
 			spec.volumes?.length || spec.initContainers?.length || spec.ephemeralContainers?.length ||
 			spec.securityContext?.runAsUser !== 1000 ||
+			spec.securityContext.runAsGroup !== 1000 ||
 			spec.automountServiceAccountToken !== false ||
 			spec.containers?.length !== 1 ||
 			spec.containers[0]?.securityContext?.allowPrivilegeEscalation !== false ||
 			container?.securityContext?.privileged ||
 			(container?.securityContext?.runAsUser ?? spec.securityContext?.runAsUser) !== 1000 ||
+			(container?.securityContext?.runAsGroup ?? spec.securityContext.runAsGroup) !== 1000 ||
 			limits?.cpu !== "2" || limits.memory !== "4Gi" || limits["ephemeral-storage"] !== "10Gi" ||
 			container?.image !== this.#image ||
 			pod.status?.containerStatuses?.[0]?.imageID !== this.#image ||
@@ -247,9 +266,11 @@ export class KubernetesHost implements MachineHost {
 		return execPod(this.#args, await this.pod(id, ctx), argv, ctx);
 	}
 
-	async delete(id: string, ctx: HostCall) {
+	async delete(id: string, ctx: HostCall, expectedName?: string) {
 		const claim = await this.#owned(id, ctx);
 		if (!claim) return;
+		if (expectedName !== undefined && this.#machine(claim).labels[NAME_LABEL] !== expectedName)
+			throw new HostError("not_found", "Computer name and claim identity do not match");
 		const { uid, name } = claim.metadata;
 		const path = "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/" + this.#namespace + "/sandboxclaims/" + name;
 		await this.#call(["delete", "--raw", path, "-f", "-"], ctx, {
@@ -268,7 +289,7 @@ export class KubernetesHost implements MachineHost {
 		if (!claim || !ready(claim)) throw new Error("Inactive claim");
 		const current = this.#machine(claim).endsAt!;
 		if (current.getTime() <= Date.now()) throw new Error("Computer expired");
-		if (current > endsAt) throw new Error("A concurrent extension has already advanced this deadline");
+		if (current > endsAt) throw new HostError("refused", "A concurrent extension has already advanced this deadline");
 		const patch = {
 			metadata: { uid: claim.metadata.uid, resourceVersion: claim.metadata.resourceVersion },
 			spec: { lifecycle: { shutdownTime: endsAt.toISOString() } },

@@ -10,7 +10,7 @@ import { keyReader } from "../dist/key-meta.js";
 import { BOX_IDS, enabledBoxes, placeOffers, withNetworks } from "../dist/place-offers.js";
 import { placeIssues } from "../dist/place.js";
 
-const BOXES = ["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle", "archil"];
+const BOXES = ["docker", "daytona", "modal", "e2b", "agent37", "morph", "cloudflare", "fly", "render", "kubernetes", "boxd", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle", "archil"];
 
 test("every provider whose descriptor gives a box's needs is a box, in Settings' order; one that can't hold a run's shell and folder is not", () => {
   assert.deepEqual([...BOX_IDS], BOXES);
@@ -57,11 +57,12 @@ test("a vendor's box whose provider has a required setting this server names no 
 });
 
 test("what a vendor's box reaches is its descriptor's: the host list where its computers keep to one, nothing where they have no network", async () => {
-  const offers = await placeOffers({ AGENTRUN_BOXES: "e2b,boxd", E2B_API_KEY: "fake-test-key", BOXD_API_KEY: "fake-test-key" });
+  const offers = await placeOffers({ AGENTRUN_BOXES: "e2b,kubernetes,boxd", AGENTRUN_KUBERNETES_POOL: "fixture", E2B_API_KEY: "fake-test-key", BOXD_API_KEY: "fake-test-key" });
   const by = (list) => Object.fromEntries(list.filter((offer) => offer.available).map((offer) => [offer.id, offer]));
   const listed = by(withNetworks(offers, ["pypi.org"]));
   assert.deepEqual(listed.e2b, { id: "e2b", available: true, reason: "configured; not probed at start", network: "allowlist" });
   assert.deepEqual(listed.boxd, { id: "boxd", available: true, reason: "configured; not probed at start", network: "none", network_reason: "boxd's computers run with no network, whatever AGENTRUN_BOX_ALLOW lists" });
+  assert.equal(listed.kubernetes.network, "none", "the fixed Kubernetes pool stays offline even when other boxes have an allowlist");
   const none = by(withNetworks(offers, "none"));
   assert.deepEqual([none.e2b.network, none.e2b.network_reason, none.boxd.network, none.boxd.network_reason], ["none", undefined, "none", undefined]);
 });

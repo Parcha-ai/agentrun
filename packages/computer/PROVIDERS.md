@@ -1071,7 +1071,7 @@ A dedicated gVisor SandboxWarmPool must enforce no networking for the lifetime
 of each pod. Make the network policy effective before provisioning. Only its
 trusted template may set the pod annotation `agentrun.ai/network: none`.
 Provide one Linux amd64 container with two CPUs, 4 GiB memory, 10 GiB ephemeral
-storage, token automount and privilege escalation disabled, UID 1000, a read-only
+storage, token automount and privilege escalation disabled, UID and GID 1000, a read-only
 matching /opt/agentrun/computerd, writable /work and /workspace, and a private
 /run/agentrun owned by that UID. Run a persistent idle command. No kubeconfig
 enters the pod. The controller must honor claim shutdownTime and Delete.
@@ -1084,3 +1084,14 @@ AGENTRUN_COMPUTER_LIVE_KUBERNETES=1 on a disposable pool. Test the exec stream
 first, then the whole suite. This provider supports timed Linux computers with
 synchronized folders. Persistent agent ownership, desktop, GPU, custom images
 and direct mounts are unavailable.
+
+Keep the same cluster, namespace, pool, owner and selector labels for both
+sweep calls. Use the shared sweep before and after conformance with the
+same run ID. The cleanup case uses four computers concurrently, three epochs
+of one run and a separate run. Permit room for all four. A sweep includes
+claims from older clients that stored the generated name in the marker.
+It skips pre-existing IDs and claims from any other owner or run.
+
+Renewals cannot shorten a deadline. The provider reads back the cluster
+deadline before extending the daemon. If that read or the daemon call fails,
+reconcile the exact claim before continuing to use the computer.

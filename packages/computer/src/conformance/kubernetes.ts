@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { create } from "../kubernetes.js";
 import { KubernetesHost, type KubernetesOptions } from "../kubernetes-host.js";
 import { requireLive, type Env } from "./module-kit.js";
@@ -27,10 +28,16 @@ export function settingsFromEnv(env: Env = process.env): KubernetesOptions {
 		},
 	};
 }
-function liveSettings() {
-	requireLive(process.env, ENV.live, "Kubernetes conformance creates real computers");
-	return settingsFromEnv();
+type Options = { env?: Env };
+function liveSettings({ env = process.env }: Options = {}) {
+	requireLive(env, ENV.live, "Kubernetes conformance creates real computers");
+	return settingsFromEnv(env);
 }
-export const createProvider = () => create(liveSettings());
-export const createHost = () => new KubernetesHost(liveSettings());
+export const createProvider = (options?: Options) => create(liveSettings(options));
+export const createHost = (options?: Options) => new KubernetesHost(liveSettings(options));
 export const conformanceImage = () => "default";
+export function sweepScope({ env = process.env }: Options = {}): string {
+	const labels = Object.entries(JSON.parse(env[ENV.labels] || "{}")).sort();
+	const scope = [env[ENV.server], env[ENV.namespace], env[ENV.owner], env[ENV.pool], labels];
+	return createHash("sha256").update(JSON.stringify(scope)).digest("hex");
+}
