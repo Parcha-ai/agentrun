@@ -12,17 +12,24 @@ export function withWebResult(env: NodeJS.ProcessEnv, result: WebResult): void {
   Object.defineProperty(env, WEB_RESULT, { value: result, enumerable: true });
 }
 
+// Preserve the structured location across the relay's argument bound. HTTP paths are URL-encoded.
+export const WEB_LOCATION_CHARS = 4_000;
+function locationOf(url: string) {
+  const target = URL.parse(url);
+  if (target?.protocol !== "http:" && target?.protocol !== "https:") return {};
+  const host = target.host;
+  const room = WEB_LOCATION_CHARS - JSON.stringify({ host, path: "" }).length;
+  return room > 0 ? { host, path: target.pathname.slice(0, room) } : {};
+}
+
 export function webResultOf(env: NodeJS.ProcessEnv, mode: ReturnType<typeof pageGuardFrom>["mode"], log: (line: string) => void): JudgeConfig["checkResult"] {
   const runId = fetchRunOf(env);
   const host = (env as { [WEB_RESULT]?: WebResult })[WEB_RESULT];
   if (!runId || !host || mode === "off") return undefined;
   const { agentId, labels, check } = host;
   return async ({ tool, url, text, signal }) => {
-    const target = URL.parse(url);
-    const args = target?.protocol === "http:" || target?.protocol === "https:"
-      ? { host: target.host, path: target.pathname } : {};
     const result = await guardResult(
-      { surface: "web", tool, arguments: args, text, runId, agentId, labels },
+      { surface: "web", tool, arguments: locationOf(url), text, runId, agentId, labels },
       { mode: mode === "warn" ? "shadow" : mode, check, log, signal },
     );
     if (result.action === "withhold") return { withheld: result.text, ...(result.retryable ? { retryable: true as const } : {}) };

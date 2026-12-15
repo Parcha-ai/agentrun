@@ -3157,7 +3157,18 @@ A new offset or selection gets its own check. A positive score withholds the ent
 For `browser_read`, the judge sees the redacted title and requested representation, including
 comments in raw HTML. For `snapshot`, it sees the redacted snapshot. Each browser check sends up to four
 successive windows of at most 16,000 characters each. A positive or missing score ends the check. The run
-shares the verdict for the same URL and checked prefix.
+shares the verdict for the same URL and checked prefix within a tool.
+
+**Web result moderation.** With a launch hook configured, the runner also sends a signed `connector_result`
+question for each checked window. It includes the run and agent IDs, labels, tool, URL host and path, and
+the redacted window text. The path is shortened to keep the location within 4,000 JSON characters.
+The question omits the URL query and fragment. The `result_guard` log records the verdict and reason class
+without the page text or location.
+
+Web result checks follow `AGENTRUN_PAGE_GUARD`. In `gate`, the page guard takes precedence. If it clears
+the read, a host refusal replaces the result with the host's line. An unavailable host check withholds
+the result and allows a retry. In `shadow` and `warn`, the read continues while the host answers and a
+late refusal logs `would_withhold`. With `off` or no launch hook, the runner skips web result moderation.
 
 For `run` with `code`, only `gate` sends the redacted result string or serialized JSON to the judge.
 In `shadow` and `warn`, each such result adds one `page_guard_read` record with only `form=run`,

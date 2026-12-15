@@ -105,6 +105,7 @@ import { heardComputerHold } from "./computer-journal.js";
 import { type Claim, type Command, type CommandOutcome, type HeldState, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, releaseBoundMs, type StopReason, ClaimRefused, closeMayHandBack, PlatformEnded, RunProcessDied, RunProcessGone, traceEndsAfter } from "./loop-contract.js";
 import { GUARD_CHARS } from "@parcha/agentrun-web/server";
 import type { ConnectorResultQuestion } from "../result-guard.js";
+import { WEB_LOCATION_CHARS } from "../web-result.js";
 import { webCheckFor } from "./web-check.js";
 import { emailModeOf, type EmailSendQuestion, emailSendOf, servedCheckOf, type ServedItem, type ServedQuestion, toolCheckOf, type ToolCheckQuestion } from "../learning-judge.js";
 import { MEMORY_END_PCT, oomKills, processesOf, type RunProcesses, type TreeRow, treeRows, treeUnder } from "./memory-pressure.js";
@@ -560,7 +561,7 @@ export function checkedResultOf(asked: unknown, run: { agentId: string; labels: 
       typeof result_text !== "string" || result_text.length > GUARD_CHARS) throw new ClaimRefused("invalid web result window");
   const { host, path } = (args ?? {}) as { host?: unknown; path?: unknown };
   const location = typeof host === "string" && typeof path === "string" ? { host, path } : {};
-  if (JSON.stringify(location).length > 4_000) throw new ClaimRefused("invalid web result location");
+  if (JSON.stringify(location).length > WEB_LOCATION_CHARS) throw new ClaimRefused("invalid web result location");
   return {
     kind: "connector_result", run_id: runId, agent_id: run.agentId, labels: { ...run.labels },
     tool, arguments: location, result_text, result_chars: result_text.length,
