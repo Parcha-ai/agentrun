@@ -8,6 +8,7 @@ import { bounded, pause, until } from "./hosted/process.js";
 
 export type KubernetesOptions = { pool: string; env: Record<string, string | undefined> };
 const OWNER = "agentrun.ai/owner";
+const DURATION = "agentrun.ai/requested-lifetime-ms";
 const LABELS = "agentrun.ai/labels";
 const NAME = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const CLAIM = "sandboxclaims.extensions.agents.x-k8s.io";
@@ -26,6 +27,13 @@ type ObjectRecord = {
 		warmPoolRef?: { name: string };
 		lifecycle?: { shutdownTime: string };
 		runtimeClassName?: string;
+		nodeSelector?: Record<string, string>;
+		hostNetwork?: boolean;
+		hostPID?: boolean;
+		hostIPC?: boolean;
+		volumes?: unknown[];
+		initContainers?: unknown[];
+		ephemeralContainers?: unknown[];
 		automountServiceAccountToken?: boolean;
 		securityContext?: { runAsUser: number };
 		containers?: { image: string; resources?: {limits?: Record<string,string>}; securityContext?: { allowPrivilegeEscalation: boolean; privileged?: boolean; runAsUser?: number } }[];
@@ -53,6 +61,7 @@ export class KubernetesHost implements MachineHost {
 	readonly #namespace: string;
 	readonly #pool: string;
 	readonly #image: string;
+	readonly #selector: readonly [string, string];
 
 	constructor({ pool, env = {} }: KubernetesOptions) {
 		const {
@@ -60,6 +69,7 @@ export class KubernetesHost implements MachineHost {
 			AGENTRUN_KUBERNETES_NAMESPACE: namespace,
 			AGENTRUN_KUBERNETES_OWNER: owner,
 			AGENTRUN_KUBERNETES_IMAGE: image,
+			AGENTRUN_KUBERNETES_NETWORK_SELECTOR: selector,
 			AGENTRUN_KUBERNETES_LABELS: labels,
 		} = env;
 		if (
@@ -74,6 +84,10 @@ export class KubernetesHost implements MachineHost {
 			throw new Error("Set a trusted HTTPS API, namespace, owner and warm pool");
 		if (!image || !/@sha256:[0-9a-f]{64}$/.test(image)) throw new Error("Pin the pool image by SHA-256");
 		this.#image = image;
+		const [label, value, ...extra] = (selector ?? "").split("=");
+		if (!label || !/^[a-z0-9.-]+\/[a-z0-9-]+$/.test(label) || !value || !NAME.test(value) || extra.length)
+			throw new Error("Set a trusted network readiness selector (domain/key=value)");
+		this.#selector = [label, value];
 		this.#scope = JSON.parse(labels || "{}");
 		if (
 			!this.#scope ||
@@ -159,7 +173,7 @@ export class KubernetesHost implements MachineHost {
 		const body = {
 			apiVersion: "extensions.agents.x-k8s.io/v1beta1",
 			kind: "SandboxClaim",
-			metadata: { name, labels: this.#scope, annotations: { [LABELS]: JSON.stringify(req.labels) } },
+			metadata: { name, labels: this.#scope, annotations: { [LABELS]: JSON.stringify(req.labels), [DURATION]: String(req.lifetimeMs) } },
 			spec,
 		};
 		const signal = bounded(ctx.timeoutMs, ctx.signal);
@@ -174,7 +188,8 @@ export class KubernetesHost implements MachineHost {
 			const claim = await this.#read(CLAIM, name, call);
 			if (!claim || !this.#owns(claim) || claim.metadata.deletionTimestamp) throw new Error("Claim unavailable or owned elsewhere");
 			const machine = this.#machine(claim);
-			if (!isDeepStrictEqual(machine.labels, req.labels)) throw new Error("Create intent differs");
+			if (!isDeepStrictEqual(machine.labels, req.labels) || claim.metadata.annotations?.[DURATION] !== String(req.lifetimeMs))
+				throw new Error("Create intent differs");
 			if (!ready(claim)) return undefined;
 			await this.pod(machine.id, call);
 			return { id: machine.id, machine };
@@ -207,8 +222,12 @@ export class KubernetesHost implements MachineHost {
 		const { spec } = pod;
 		const container = spec.containers?.[0];
 		const limits = container?.resources?.limits;
+		const [label, value] = this.#selector;
 		if (
 			spec.runtimeClassName !== "gvisor" ||
+			spec.nodeSelector?.[label] !== value ||
+			spec.hostNetwork || spec.hostPID || spec.hostIPC ||
+			spec.volumes?.length || spec.initContainers?.length || spec.ephemeralContainers?.length ||
 			spec.securityContext?.runAsUser !== 1000 ||
 			spec.automountServiceAccountToken !== false ||
 			spec.containers?.length !== 1 ||

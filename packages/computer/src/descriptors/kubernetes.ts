@@ -12,6 +12,7 @@ export const KUBERNETES = defineProvider({
 		"AGENTRUN_KUBERNETES_NAMESPACE",
 		"AGENTRUN_KUBERNETES_OWNER",
 		"AGENTRUN_KUBERNETES_IMAGE",
+		"AGENTRUN_KUBERNETES_NETWORK_SELECTOR",
 		"AGENTRUN_KUBERNETES_LABELS",
 	],
 	hostCommand: { command: "kubectl", from: "the Kubernetes command-line tools" },

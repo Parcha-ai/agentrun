@@ -9,6 +9,7 @@ export const ENV = {
 	namespace: "COMPUTER_KUBERNETES_NAMESPACE",
 	owner: "COMPUTER_KUBERNETES_OWNER",
 	image: "COMPUTER_KUBERNETES_IMAGE",
+	selector: "COMPUTER_KUBERNETES_NETWORK_SELECTOR",
 	labels: "COMPUTER_KUBERNETES_LABELS",
 };
 export function settingsFromEnv(env: Env = process.env): KubernetesOptions {
@@ -21,6 +22,7 @@ export function settingsFromEnv(env: Env = process.env): KubernetesOptions {
 			AGENTRUN_KUBERNETES_NAMESPACE: env[ENV.namespace],
 			AGENTRUN_KUBERNETES_OWNER: env[ENV.owner],
 			AGENTRUN_KUBERNETES_IMAGE: env[ENV.image],
+			AGENTRUN_KUBERNETES_NETWORK_SELECTOR: env[ENV.selector],
 			AGENTRUN_KUBERNETES_LABELS: env[ENV.labels],
 		},
 	};

@@ -1056,7 +1056,12 @@ The opt-in provider takes a pool name and a server-owned environment. Set
 `AGENTRUN_KUBERNETES_POOL` and the matching `AGENTRUN_KUBERNETES_ALLOWED_POOL`,
 `AGENTRUN_KUBERNETES_SERVER` (HTTPS), `AGENTRUN_KUBERNETES_NAMESPACE`,
 `AGENTRUN_KUBERNETES_OWNER` (unique per server generation) and
-`AGENTRUN_KUBERNETES_IMAGE` (pull reference by digest). Optional
+`AGENTRUN_KUBERNETES_IMAGE` (pull reference by digest). Set the server's
+`AGENTRUN_KUBERNETES_NETWORK_SELECTOR` to the operator's network readiness
+constraint, for example `network.example.org/ready=true`. The admitted pod
+must retain the exact selector. Independently verify policy enforcement on
+the selected nodes. The provider refuses shared host namespaces, additional
+containers and volumes. Optional
 `AGENTRUN_KUBERNETES_LABELS` contains operator labels as a JSON object.
 The server must have kubectl and a network-authenticated API proxy that binds
 each machine to its own claims. Do not enable this on an anonymous API or a
@@ -1074,7 +1079,7 @@ After a failed or interrupted create, reconcile by owner and request labels,
 then sweep failed claims by ID. The shutdown time is the final backstop.
 
 Run conformance with a fresh scope. Its environment uses COMPUTER_KUBERNETES_
-followed by SERVER, NAMESPACE, OWNER, POOL, IMAGE and optional LABELS. Only set
+followed by SERVER, NAMESPACE, OWNER, POOL, IMAGE, NETWORK_SELECTOR and optional LABELS. Only set
 AGENTRUN_COMPUTER_LIVE_KUBERNETES=1 on a disposable pool. Test the exec stream
 first, then the whole suite. This provider supports timed Linux computers with
 synchronized folders. Persistent agent ownership, desktop, GPU, custom images
