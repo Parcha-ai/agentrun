@@ -840,3 +840,69 @@ test("a purge of the run that wrote a revision no other run is billed against ke
   assert.deepEqual(await store.learning.records(AGENT, "promotion"), [], "the revision's promotion went with its run");
   assert.equal(await store.settings.get(resetLedgerKey(AGENT)), undefined, "no ledger entry names the purged run's workflow");
 });
+
+// A run claimed from a seed that offered a revision may serve it before its first turn writes metrics. Its launch names
+// the seed and the offered workflows, so the purge reads that seed before rewriting any workflow and keeps the revision's
+// K for the claimed run; once that last run is purged, the entry goes.
+test("a purge of a revision's writer keeps its K for a claimed run seeded from it before its metrics are written, and drops it when that run is purged", async (t) => {
+  const { store } = await storeOn(t);
+  const { recordPromotion, resetLedgerKey } = await import("../dist/learn/promote.js");
+  await endedWith(store, [["run_w", 0.1, { path: "agent" }]]);
+  await merge(learningOf(store, AGENT), { runId: "run_w", files: flow("x", "XWORD") });
+  const digest = (await store.learning.versions(AGENT, "workflow", "x"))[0].digest;
+  assert.equal((await recordPromotion(store.learning, AGENT, promoted("x", digest, 5), () => true)).won, true);
+  const seed = (await store.learning.newest(AGENT)).save.id;
+  await store.runs.create({ id: "run_live", agentId: AGENT, revisionId: "rev-1" }, {
+    body: { input: { content: "Q" }, title: "t", place: { mode: "runner" }, learning: { seed, section: "", workflows: ["x"] } },
+  });
+  const live = await store.claim("run_live", "runner-b", { leaseMs: 60_000 });
+  const purge = (id) => store.runs.purge(id, { meters: null, spend: { usd: 0.1, basis: "list" }, learning: null });
+  const ledger = async () => (await store.settings.get(resetLedgerKey(AGENT)))?.items ?? [];
+  await purge("run_w");
+  assert.deepEqual(await store.learning.records(AGENT, "promotion"), [], "the revision's promotion went with its run");
+  assert.equal((await store.runs.get("run_live")).state, "running", "the run is still claimed and has written no metrics");
+  assert.deepEqual(await ledger(), [{ workflow: "x", digest, k: 5, runs: ["run_live"] }], "the claimed run's seed offered the revision: its K stays");
+  await store.runs.update(live, { state: "ended", costUsd: 0.1, metrics: { path: "workflow", workflow: "x", workflow_digest: digest } });
+  await purge("run_live");
+  assert.deepEqual(await ledger(), [], "the last run billed against it is purged: nothing names the workflow");
+});
+
+// The launch seed is the run's durable record of what it may serve, not its current lease: a queued, parked, or
+// expired-claim run counts when the writer is purged, and the ledger keeps their ids because rewriting the workflow
+// removes the revision from those seeds. Each run's purge removes only its own hold; a run offered no workflows was
+// never billed and does not keep the entry alive.
+test("a purge keeps a seeded revision's K for unpurged runs in every state until each is purged, ignoring runs offered no workflows", async (t) => {
+  const { store, clock } = await storeOn(t);
+  const { recordPromotion, resetLedgerKey } = await import("../dist/learn/promote.js");
+  await endedWith(store, [["run_w", 0.1, { path: "agent" }]]);
+  await merge(learningOf(store, AGENT), { runId: "run_w", files: flow("x", "XWORD") });
+  const digest = (await store.learning.versions(AGENT, "workflow", "x"))[0].digest;
+  assert.equal((await recordPromotion(store.learning, AGENT, promoted("x", digest, 5), () => true)).won, true);
+  const seed = (await store.learning.newest(AGENT)).save.id;
+  const create = (id, learning = { seed, section: "", workflows: ["x"] }) => store.runs.create({ id, agentId: AGENT, revisionId: "rev-1" }, {
+    body: { input: { content: "Q" }, title: "t", place: { mode: "runner" }, learning },
+  });
+  await create("run_queued");
+  await create("run_parked");
+  const parked = await store.claim("run_parked", "runner-c", { leaseMs: 60_000 });
+  await store.release(parked, { state: "parked", wakeAt: 0 });
+  await create("run_expired");
+  await store.claim("run_expired", "runner-d", { leaseMs: 1 });
+  clock.now += 10;
+  await create("run_no_flow", { seed, section: "", noWorkflows: true });
+  const ledger = async () => (await store.settings.get(resetLedgerKey(AGENT)))?.items ?? [];
+  await store.runs.purge("run_w", { meters: null, spend: { usd: 0.1, basis: "list" }, learning: null });
+  assert.deepEqual(await ledger(), [{ workflow: "x", digest, k: 5, runs: ["run_expired", "run_parked", "run_queued"] }]);
+  const endAndPurge = async (id) => {
+    const claim = await store.claim(id, "runner-e", { leaseMs: 60_000 });
+    await store.runs.update(claim, { state: "ended", costUsd: 0.1, metrics: { path: "agent" } });
+    await store.runs.purge(id, { meters: null, spend: { usd: 0.1, basis: "list" }, learning: null });
+  };
+  await endAndPurge("run_queued");
+  assert.deepEqual(await ledger(), [{ workflow: "x", digest, k: 5, runs: ["run_expired", "run_parked"] }]);
+  await endAndPurge("run_expired");
+  assert.deepEqual(await ledger(), [{ workflow: "x", digest, k: 5, runs: ["run_parked"] }]);
+  await endAndPurge("run_parked");
+  assert.deepEqual(await ledger(), [], "no seeded run remains; the unseeded run never kept the entry");
+  assert.equal((await store.runs.get("run_no_flow")).state, "queued");
+});
