@@ -57,6 +57,7 @@ import { ArchilEgressRefused, archilExec, COMMAND_MAX_MS, DEFAULT_QUEUE_MS, EXEC
 import { type AttachableComputer, attachedWorkspace, checkReadBack, type MountCheck, noProcesses } from "./attach.js";
 import { foldedBelow } from "./folded.js";
 import { GLOB_MAX, globMatcher } from "./glob.js";
+import { GrepPatternRefused } from "./archil-grep.js";
 import { stderrLog } from "./computer-intervals.js";
 import { relativeSegments, skipSegments } from "./paths.js";
 import { asOwnWords, CLASS_CODE, isOwnWords, type ProviderErrorClass, providerErrorLine, type ProviderTell } from "./provider-error-words.js";
@@ -690,14 +691,15 @@ class ArchilWorkspace implements Workspace {
     // searched; the port's "/" glob is from the root, so under a path it is matched here instead.
     let globs: string[] | undefined;
     let only: ((path: string) => boolean) | undefined;
-    let directory = this.#key(from);
+    // The run's root is the folder mounted; `within` is searched in it (archil-grep.ts).
+    let within = from;
     let recursive = true;
     if (kind === "file") {
       // One file: its folder, not walked down, with a glob of its name; a glob given too is matched here.
       const cut = from.lastIndexOf("/");
       const name = from.slice(cut + 1);
       if (options.glob !== undefined && !globMatcher(options.glob)(options.glob.includes("/") ? from : name)) return { matches: [], truncated: false };
-      directory = this.#key(cut === -1 ? "" : from.slice(0, cut));
+      within = cut === -1 ? "" : from.slice(0, cut);
       globs = [literalGlob(name)];
       recursive = false;
       only = (path) => path === from;
@@ -718,13 +720,13 @@ class ArchilWorkspace implements Workspace {
     let answer;
     try {
       answer = await Promise.race([quiet(this.#disk.grep({
-        directory, pattern, recursive,
+        directory: this.#root, within, pattern, recursive,
         maxResults: only === undefined || kind === "file" ? limit : GREP_MAX,
         maxDurationSeconds: seconds,
         ...(globs === undefined ? {} : { globs }),
       })), late]);
     } catch (error) {
-      if (statusOf(error) === 400) throw new WorkspaceError("REFUSED", `the disk's grep refused ${JSON.stringify(pattern)}: ${describe(error)}`, { path: from, cause: error });
+      if (error instanceof GrepPatternRefused) throw new WorkspaceError("REFUSED", `the disk's grep refused ${JSON.stringify(pattern)}: ${describe(error)}`, { path: from, cause: error });
       throw this.#failed(error, from, "grep");
     }
     if (answer === "late") return { matches: [], truncated: "time" };

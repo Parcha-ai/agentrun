@@ -53,7 +53,7 @@ test("no computer in Mode 2: bash on Archil's exec (never a process of this serv
   assert.equal((await run.registry.invoke("bash_list", {}, { hands: run.hands })).error, NEEDS_A_COMPUTER);
 });
 
-test("on Archil read brings grep, answered by the disk's own search (no exec), scoped to the run's folder", async () => {
+test("on Archil read brings grep, answered by the disk's grep (not the run's shell), scoped to the run's folder", async () => {
   const disk = new FakeArchilDisk();
   const workspace = archilWorkspace(disk, "run/work");
   await workspace.write("notes/a.md", "first\nneedle 12\n");
@@ -68,8 +68,8 @@ test("on Archil read brings grep, answered by the disk's own search (no exec), s
   assert.deepEqual(answer, { text: "notes/a.md:2:needle 12", isError: false });
   const cut = await call(tools, "grep", { pattern: "needle", path: "notes", maxMatches: 1 });
   assert.match(cut.text, /\(cut: more lines match than the 1 shown\)$/);
-  assert.deepEqual(disk.calls.filter((one) => one.op === "grep").map(({ directory, globs, maxResults }) => [directory, globs, maxResults]),
-    [["run/work", ["*.md"], 1000], ["run/work/notes", undefined, 1]]);
+  assert.deepEqual(disk.calls.filter((one) => one.op === "grep").map(({ directory, within, globs, maxResults }) => [directory, within, globs, maxResults]),
+    [["run/work", "", ["*.md"], 1000], ["run/work", "notes", undefined, 1]], "the run's folder is what the disk mounts; the path searched is inside it");
   assert.ok(!disk.calls.some((one) => one.op === "exec"));
 });
 

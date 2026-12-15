@@ -606,7 +606,8 @@ test("archil: grep maps to the disk's grep: sorted, its stop reasons, a file as 
   assert.deepEqual((await workspace.grep("needle", { path: "notes", glob: "notes/sub/*.md" })).matches.map((m) => m.path), ["notes/sub/a.md"]);
   assert.deepEqual((await workspace.grep("needle", { path: "notes/b.md" })).matches, [{ path: "notes/b.md", line: 1, text: "needle b" }]);
   const greps = disk.calls.filter((call) => call.op === "grep");
-  assert.deepEqual(greps.at(-1).directory, `${ROOT}/notes`);
+  assert.deepEqual(greps.at(-1).directory, ROOT, "the run's root is mounted");
+  assert.deepEqual(greps.at(-1).within, "notes", "the folder searched, inside it");
   assert.deepEqual(greps.at(-1).recursive, false);
   assert.deepEqual(greps.at(-1).globs, ["b.md"]);
   assert.ok(greps.every((call) => call.maxDurationSeconds >= 1 && call.maxDurationSeconds <= 10), "the deadline, in whole seconds, under the port's 10 s");
