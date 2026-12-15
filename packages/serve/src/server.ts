@@ -90,7 +90,8 @@ import { readAheadFallbacks } from "./read-ahead.js";
 import { liveStallMsOf, LoopWatch } from "./liveness.js";
 import { loopDoing } from "./loop-doing.js";
 import { startDiagnostics, watchStalls } from "./jobs/diagnostics.js";
-import { LoadShed, type ShedLane, type ShedSettings, shedRefusalLog, shedSettingsOf, WAITING_READS } from "./load-shed.js";
+import { LoadShed, type ShedSettings, shedRefusalLog, shedSettingsOf } from "./load-shed.js";
+import { shedRead } from "./http-read-admission.js";
 import { DEFAULT_HOST, elsewhereOf, listenOn, minFreeMibOf, requestIdOf, takeOver, urlOf } from "./listen-first.js";
 import { IMPORT_HEAP_MB } from "./import.js";
 import type { ImportTask } from "./import-worker.js";
@@ -1838,10 +1839,14 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     env: () => env, notOwn, machine: () => options.machine, pullStallMs: options.pullStallMs,
     log, stopping, ollamaNow, bodyOf, send,
   });
+  const requestIds = {
+    keyIdFor: (req: IncomingMessage) => keyUsed.get(req),
+    tokenIdFor: (req: IncomingMessage) => tokenUsed.get(req),
+  };
   const keyOwner = keyRoutes({
     toolKeys, harnessKeys, bodyOf, send, getOffers: () => offers, checkFetch, signal: stopping.signal,
     readSetting: (name) => store.settings.get(name), keysChanged, relist: () => lister.keysChanged(), probe,
-    apiKeys, apiKeysRefused, keyIdFor: (req) => keyUsed.get(req), tokenIdFor: (req) => tokenUsed.get(req),
+    apiKeys, apiKeysRefused, ...requestIds,
   });
   /** After the model gateway is saved or removed in the console: the saved gateway read again, then env, as a key's save. */
   const gatewayChanged = async () => {
@@ -4272,35 +4277,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     }
   }
 
-  /** Whose a read is, for load shedding (load-shed.ts), from the credential the token check took: the console's session,
-   *  a key made in the console, then a server token's workspace, its person (AgentRun-Caller), its light list of working
-   *  runs (a host's sweep), or the token's own. */
-  const shedLaneOf = (req: IncomingMessage, operation: string, url: URL): ShedLane => {
-    if (byOwnerSession(req) || byConsoleSession(req)) return { kind: "host", key: "session", source: "session" };
-    const key = keyUsed.get(req);
-    if (key !== undefined) return { kind: "caller", key: `key ${key}`, source: "key" };
-    const token = tokenUsed.get(req) ?? "";
-    const workspace = workspaceNow();
-    if (workspace !== undefined) return { kind: "caller", key: `workspace ${workspace}`, source: "workspace" };
-    const person = req.headers[CALLER_HEADER];
-    if (typeof person === "string") return { kind: "caller", key: `person ${token} ${person}`, source: "person" };
-    if (operation === "listAllRuns" && url.searchParams.get("view") === "light") return { kind: "sweep", key: token, source: "sweep" };
-    return { kind: "host", key: token, source: "host" };
-  };
-
-  /** Lets read `operation` in, in flight until its answer is over, or refuses it: 503 `unavailable`, retryable, with
-   *  `retry_after_ms`, Retry-After and why in `details.reason`. An event stream or a long poll is not counted in flight. */
-  function shedRead(shed: LoadShed, req: IncomingMessage, res: ServerResponse, operation: string, url: URL): void {
-    // Only a read that waits is not counted: the timeline's event stream or long poll. Any other read that names a wait
-    // or a stream is read at once, so it is counted as any read.
-    const waits = WAITING_READS.has(operation) && (String(req.headers.accept ?? "").includes("text/event-stream") || Number(url.searchParams.get("wait_ms") ?? 0) > 0);
-    const verdict = shed.admit(shedLaneOf(req, operation, url), !waits);
-    if ("release" in verdict) return void res.once("close", verdict.release);
-    const seconds = verdict.retryAfterMs / 1000;
-    const why = verdict.refused === "loop_behind" ? "this server is behind on its work" : verdict.refused === "server_busy" ? "this server has as many reads under way as it takes" : "this caller has as many reads under way as it takes";
-    throw new ApiError("unavailable", `${why}; nothing was read: try again in ${seconds} s. Starting, messaging, stopping and cancelling a run are still served.`, { retry_after_ms: verdict.retryAfterMs, details: { reason: verdict.refused } }, { "retry-after": String(seconds) });
-  }
-
   async function routeOf(req: IncomingMessage, res: ServerResponse, url: URL, path: string): Promise<void> {
     const matching = ROUTES.filter((r) => r.pattern.test(path));
     // `/v2` twice: a path an answer gives (upload.url, a Location) appended to the /v2 base, where it starts at the root.
@@ -4503,7 +4479,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // (load-shed.ts). Every other method goes on.
     // A route's own call in process shares the admission of the request that made it (in-process.ts ROUTE_CALL): counted
     // again, it could wait on a place its own caller holds. An MCP tool's call is checked as the tool's read.
-    if (shed && (req.method === "GET" || req.method === "HEAD") && !routeCall(req)) shedRead(shed, req, res, found.name, url);
+    if (shed && (req.method === "GET" || req.method === "HEAD") && !routeCall(req)) shedRead(shed, req, res, found.name, url, requestIds);
     if (["discoverNative","connectNative","enrollCliLearning"].includes(found.name) && servesOthers) throw new ApiError("forbidden", "Native connections require AgentRun on the source machine, bound to loopback without a public URL. A hosted browser cannot discover your laptop.");
     const [, first, second] = found.pattern.exec(path)!;
     const id = first ? decodeURIComponent(first) : "";
