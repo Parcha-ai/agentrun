@@ -7,7 +7,6 @@ import { ApiError } from "../errors.js";
 import { homePath, hostOwnedOf, type OwnedReadAt } from "../home-path.js";
 import { entryAt, FILE_LIST_CAP, fileListOf, listFiles, sendFile as sendWorkspaceFile, viewOf } from "../run-files.js";
 import { listRunFiles as listRunFilesOverStore, readRunFile as readRunFileOverStore, type RunReadsDeps, type RunReadsStore } from "../run-reads-over-store.js";
-import type { RunMoment } from "../run-view.js";
 import { syncDir } from "../server-fs.js";
 import { agentHomeFolder, isWorkspaceError, localWorkspace, type Workspace } from "../workspace/index.js";
 
@@ -22,7 +21,7 @@ interface FileRouteDeps {
   readonly runReadsDeps: RunReadsDeps;
   readonly homeWrites: boolean;
   ownedReadAt(id: string): OwnedReadAt;
-  needRun(id: string): Promise<RunMoment>;
+  needRun(id: string): Promise<void>;
   needAgent(id: string): Promise<AgentEntry>;
   agentWrite<T>(id: string, work: () => Promise<T>): Promise<T>;
   bytesOf(req: IncomingMessage): Promise<Buffer>;

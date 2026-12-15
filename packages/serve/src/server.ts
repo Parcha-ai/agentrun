@@ -4077,7 +4077,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     cutRelease: (text) => redacted(text, serverSecrets(), RELEASE_WORDS_MAX),
   });
   const files = fileRoutes({
-    data, store, runReadsDeps, homeWrites, ownedReadAt, needRun, needAgent, agentWrite, bytesOf,
+    data, store, runReadsDeps, homeWrites, ownedReadAt, needAgent, agentWrite, bytesOf,
+    // Files need a scoped run row. Computing the run's live moment would replay its journal for each file.
+    needRun: async (id) => {
+      if (!ID.test(id) || await runOutOfScope(id) || !(await store.runs.get(id))) throw new ApiError("not_found", `no run ${id}`);
+    },
   });
 
   const workspaceDisks = workspaceRoutes({
