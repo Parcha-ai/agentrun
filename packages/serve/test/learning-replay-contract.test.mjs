@@ -118,9 +118,9 @@ test("replay refusals leave no reservation and read the current gateway setting"
   await refused(403, {}, replays, { authorization: "Bearer " + token });
   await refused(422, { extra: true }, bad);
   await refused(400, { inputs: 0 }, bad);
-  const malformed = '{"error":{"code":"internal","message":"URI malformed","retryable":true,"request_id":"learning-contract"}}';
-  assert.equal((await refused(500, {}, bad)).text, malformed);
-  assert.equal((await request(bad + "/missing", 500)).text, malformed);
+  const malformed = '{"error":{"code":"bad_request","message":"the path is not percent-encoded right","retryable":false,"request_id":"learning-contract"}}';
+  assert.equal((await refused(400, {}, bad)).text, malformed);
+  assert.equal((await request(bad + "/missing", 400)).text, malformed);
   await request(bad.replace("source", "missing") + "/missing", 404);
   await refused(404, {}, replays.replace("answer", "missing"));
   await store.agents.archive("source", true);
@@ -129,7 +129,7 @@ test("replay refusals leave no reservation and read the current gateway setting"
   const gateway = { base_url: "http://127.0.0.1:9", api_key: null, models: { default: "gpt-6-luna" } };
   await request("/v2/settings/model-gateway", 200, gateway, undefined, "PUT");
   assert.equal((await refused(409, {})).json.error.code, "not_continuable");
-  assert.equal((await refused(500, {}, bad)).text, malformed);
+  assert.equal((await refused(400, {}, bad)).text, malformed);
 });
 
 for (const inputs of ["held", 1]) test("replay reservations and reads on " + inputs + " inputs", async (t) => {
