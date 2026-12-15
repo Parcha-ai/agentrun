@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { send } from "../http-reply.js";
 import { type AgentEntry, agentView } from "../agents-store.js";
 import type { ApiToken } from "../api-token.js";
 import { CliLearningConnections } from "../cli-learning/connections.js";
@@ -33,7 +34,6 @@ interface NativeDeps {
   readonly sources: Pick<ReturnType<typeof sourceService>, "forConnector">;
   agentWrite<T>(id: string, work: () => Promise<T>): Promise<T>;
   bodyOf(req: IncomingMessage, max?: number): Promise<Json>;
-  send(res: ServerResponse, status: number, body: unknown): void;
   needAgent(id: string): Promise<AgentEntry>;
   linkOrigin(req: IncomingMessage): string;
   agentExtra(entry: AgentEntry): Promise<Parameters<typeof agentView>[2]>;
@@ -46,7 +46,7 @@ interface NativeDeps {
 }
 
 export function nativeRoutes({
-  store, bodyOf, send, needAgent, linkOrigin, agentExtra, servesOthers,
+  store, bodyOf, needAgent, linkOrigin, agentExtra, servesOthers,
   MAX_BODY, tokens, sdkSecret, sources, agentWrite,
   mayCapture, grantLocal, grantSync, revokeLocal, sweepLocalSources,
 }: NativeDeps) {

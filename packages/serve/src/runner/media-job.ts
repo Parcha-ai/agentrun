@@ -2,7 +2,7 @@
 // Even if we die immediately after that write we can only ask the gateway for a receipt.
 import { createHash } from "node:crypto";
 import { modelPortFor, RUNNER_RECORDS, sessionSpendOf, type SessionWriter } from "@parcha/agentrun-kernel";
-import { falJob, falResultStatus, isQueueApp, refusedAsUnserved, refusedForInput, FAL_REQUESTS_PATH, type FalAnswer, type FalJobDeps } from "../fal-gateway.js";
+import { falChargeKey, falJob, falResultStatus, isQueueApp, refusedAsUnserved, refusedForInput, FAL_REQUESTS_PATH, type FalAnswer, type FalJobDeps } from "../fal-gateway.js";
 import { roomLeftUsd } from "@parcha/agentrun-kernel/kernel/cap";
 import { bookedIn, type PaidBooking, roomOf } from "../paid-calls.js";
 import { MediaProblem } from "./media-failure.js";
@@ -12,7 +12,7 @@ import { MediaProblem } from "./media-failure.js";
  *  again); `saveFailures`: its collections whose outputs could not be saved and were made again, at most 3 in all
  *  (media-effects.ts), kept through every park. Two counts, so neither spends the other's. */
 type Intent = { step: string; index: number; digest: string; model: string; failures?: number; saveFailures?: number; unsaved?: readonly string[] };
-export type MediaReceipt = Intent & { request_id: string; usd: number; app?: string };
+export type MediaReceipt = Intent & { request_id: string; usd: number | null; app?: string };
 export type MediaJobState = Intent | (MediaReceipt & { wakeAt: number; polls: number });
 type Collected = Extract<FalAnswer, { ok: true }>;
 type JobResult = { state: "parked"; wakeAt: number } | { state: "complete"; receipt: MediaReceipt; answer: Collected };
@@ -39,7 +39,7 @@ function receiptOf(intent: Intent, value: unknown): MediaReceipt {
   const read = value as Partial<MediaReceipt> | null;
   if (!read || read.model !== intent.model || read.step !== intent.step ||
       typeof read.request_id !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9-]{7,63}$/.test(read.request_id) ||
-      typeof read.usd !== "number" || !Number.isFinite(read.usd) || read.usd < 0) throw new Error(UNKNOWN);
+      (read.usd !== null && (typeof read.usd !== "number" || !Number.isFinite(read.usd) || read.usd < 0))) throw new Error(UNKNOWN);
   if (read.app !== undefined && !isQueueApp(read.app)) throw new Error(UNKNOWN);
   return { ...intent, request_id: read.request_id, usd: read.usd, ...(read.app ? { app: read.app } : {}) };
 }
@@ -76,6 +76,8 @@ async function reconcile(job: Pick<MediaJob, "gateway" | "signal">, intent: Inte
   }
 }
 
+const awaiting = (r: MediaReceipt) => ({ awaitingCharge: { key: falChargeKey(r.model, r.request_id, r.step) } });
+
 /** Before opening the cap (which books cut requests), finish an interrupted submit on
  *  its original tool turn. An already answered turn can never be settled a second time. */
 export async function recoverMediaTurn(writer: SessionWriter, job: Pick<MediaJob, "gateway" | "signal">, state: MediaJobState): Promise<MediaReceipt | undefined> {
@@ -87,7 +89,9 @@ export async function recoverMediaTurn(writer: SessionWriter, job: Pick<MediaJob
   if (typeof turn !== "number" || answered.has(turn)) return;
   const receipt = "request_id" in state ? receiptOf(state, state) : await reconcile(job, state);
   const booking = await modelPortFor(writer, { key: writer.key, label: writer.key, records });
-  await booking.models.afterRequest({ input: 0, output: 0, cacheRead: 0, usd: receipt.usd }, { turn });
+  await booking.models.afterRequest({ input: 0, output: 0, cacheRead: 0, usd: receipt.usd,
+    ...(receipt.usd === null ? awaiting(receipt) : {}),
+  }, { turn });
   await writer.sync();
   return receipt;
 }
@@ -111,7 +115,10 @@ export async function driveMediaJob(job: MediaJob): Promise<JobResult> {
   if (prior && "request_id" in prior) {
     const receipt = receiptOf(intent, prior);
     if (prior.wakeAt > now()) return { state: "parked", wakeAt: prior.wakeAt };
-    const answer = await falJob({ model, request_id: receipt.request_id }, { ...gateway, signal, deadlineMs: 0, ...(receipt.app ? { receiptApp: receipt.app } : {}) });
+    const answer = await bookedIn({ call: `media-${step}`, paid: job.paid }, () =>
+      falJob({ model, request_id: receipt.request_id }, {
+        ...gateway, signal, deadlineMs: 0, receiptStep: step, ...(receipt.app ? { receiptApp: receipt.app } : {}),
+      }));
     signal.throwIfAborted();
     if (answer.ok) return { state: "complete", receipt, answer };
     // Pending: the read count starts again (a slow job polls IN_PROGRESS for long), the save count never does.
@@ -164,6 +171,11 @@ export async function driveMediaJob(job: MediaJob): Promise<JobResult> {
         : new Error("Media submission refused. No job was made for that step."));
     }
     receipt = !answer.ok && "pending" in answer ? receiptOf(intent, { ...answer, step }) : await reconcile(job, intent);
+    // A cut submit can still give a charge in its headers. Otherwise only reconciliation may know the job id.
+    if (receipt.usd === null && settlement) {
+      receipt.usd = settlement[1];
+      if (receipt.usd === null && !settlement[2]?.awaitingCharge) settlement[2] = { ...settlement[2], ...awaiting(receipt) };
+    }
   } finally {
     // Leave an interrupted claim's still-open turn for recovery on its successor.
     if (settlement && !signal.aborted) await job.paid.settle(settlement[0], receipt?.usd ?? settlement[1], settlement[2]);
