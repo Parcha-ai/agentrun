@@ -50,11 +50,17 @@ async function startServer(dataDir) {
   }
 }
 
+const STOP_MS = 10_000;
+
+/** Stops the server: SIGTERM, then SIGKILL once STOP_MS pass, since a server still starting up holds the SIGTERM until
+ *  its start ends. */
 async function stopServer(proc) {
   if (proc.pid === undefined || proc.exitCode !== null || proc.signalCode !== null) return;
   const exited = new Promise((r) => proc.once("exit", r));
   proc.kill("SIGTERM");
+  const force = setTimeout(() => proc.kill("SIGKILL"), STOP_MS);
   await exited;
+  clearTimeout(force);
 }
 
 function seedStore(dataDir) {
