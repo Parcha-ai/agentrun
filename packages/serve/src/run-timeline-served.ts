@@ -20,7 +20,7 @@ import { runLearningEnd } from "./store-reads/learning.js";
 import { redactedCall } from "./key-refusal.js";
 import { widestForm } from "./held-form.js";
 import { runCutValues, runErrorWordsOf, underCut } from "./run-cut.js";
-import { answersOf, asksOf, type SignInReader, shownOf, stopAsked, withApprovalRows, withAsks, withBudgetRows, withOverCap } from "./run-view.js";
+import { answersOf, asksOf, CANCEL_PHASE_ID, type SignInReader, shownOf, stopAsked, withApprovalRows, withAsks, withBudgetRows, withOverCap } from "./run-view.js";
 import { launchOf } from "./handed-values.js";
 import { capNowOf, type EndData, KINDS } from "./runner/journal-kinds.js";
 import { journalRecords } from "./runner/journal-reader.js";
@@ -106,7 +106,7 @@ export async function servedTimelineRows(deps: ServedTimelineDeps, store: Store,
       if (stopped?.cancelPhase && run && run.endedAt !== null) {
         const timestamp = new Date(run.endedAt).toISOString();
         own.push({
-          id: "run:cancelled", timestamp, created_at: timestamp, kind: "phase", origin: "server", summary: "Run cancelled",
+          id: CANCEL_PHASE_ID, timestamp, created_at: timestamp, kind: "phase", origin: "server", summary: "Run cancelled",
           agent_label: null, tool_name: null, tool_use_id: null, tool_status: null, tool_input_preview: null,
           tool_result_preview: null, tool_result_size_bytes: null, text: null,
         });

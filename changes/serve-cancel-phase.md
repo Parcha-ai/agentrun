@@ -2,4 +2,4 @@
 packages: @parcha/agentrun-serve
 kind: fix
 ---
-A cancelled run now adds a “Run cancelled” phase to its timeline so followers see the cancellation even when the agent was waiting for an answer. Runs that ended on older versions keep their original timelines.
+When a run ends cancelled, its journal now records a “Run cancelled” phase so followers see it even while waiting for an answer. Older journals keep their original timelines. If the runner could only save the run status, the status still shows the cancellation.

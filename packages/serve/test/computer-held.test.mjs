@@ -10,6 +10,7 @@
 // and the run read's field as GET /runs/{id} adds it (heldField). The runner's hold is unit-tested on its own for its lapse
 // and for a claim that lost the computer it held.
 import assert from "node:assert/strict";
+import { servedTimelineRows } from "../dist/run-timeline-served.js";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -178,6 +179,8 @@ test("a held run released before its start ends cancelled, its agent never run",
   const ended = await world.row();
   assert.deepEqual([ended.state, ended.outcome], ["stopped", "cancelled"]);
   assert.deepEqual(run.looks, [], "the agent never ran");
+  const rows = await servedTimelineRows({ serverSecrets: () => [], keyEnv: () => ({}) }, world.server, "run-1", ctx);
+  assert.equal(rows.filter((r) => r.kind === "phase" && r.summary === "Run cancelled").length, 1);
 });
 
 // The release's row can reach the runner before the pass's wait for the start begins (it is applied once the pass opens,

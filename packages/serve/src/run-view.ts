@@ -317,6 +317,9 @@ function activePark(entries: readonly JournalEntry[]): { mark: BudgetEntry; id: 
   return park;
 }
 
+/** The committed cancellation phase, shared by the renderer and the timeline cursor. */
+export const CANCEL_PHASE_ID = "run:cancelled";
+
 /** The server's row of a run's pause at its cap, and its waiting row while it stands paused: the pause's own words are
  *  its pending budget's `said`, which a client shows once as its banner, so these rows say no more (#1768). */
 export const BUDGET_PAUSED = "Paused at the run's cap";
