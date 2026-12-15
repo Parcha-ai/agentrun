@@ -2240,6 +2240,42 @@ test("a pane uses the saved AWS disk for its box, file API and mirror on a GCP d
   assert.doesNotMatch(logged.join("\n"), /fake-pane-key|fake-default-key/);
 });
 
+test("a pane that switches to a newly ready workspace disk releases its box in the claimed region", { timeout: 60_000 }, async t => {
+  const { runLabels } = await import("@parcha/agentrun-computer");
+  const { KINDS: kinds } = await import("./workspace-kinds-fixture.mjs");
+  const { serverIdOf } = await import("../dist/workspace/agent-computer.js");
+  const { runEndComputers } = await import("../dist/workspace/run-end-computers.js");
+  const { workspaceDiskKey } = await import("../dist/workspace/workspace-disk.js");
+  const disk = new FakeArchilDisk(), region = "aws-us-east-1";
+  const control = archilControlFetch({ region, strict: true, disks: [{ id: disk.id }] });
+  const defaultKey = "fake-default", paneKey = "fake-pane";
+  const hostEnv = { AGENTRUN_ARCHIL_REGION: "gcp-us-central1", ARCHIL_API_KEY: defaultKey, ARCHIL_API_KEY_AWS_US_EAST_1: paneKey };
+  // Placement was removed. Admission saw only the agent disk. The workspace disk is ready by the claim.
+  const launched = { archil_disk: { disk_id: "dsk-bbbbbbbbbbbbbbbb", kind: "agent", region: hostEnv.AGENTRUN_ARCHIL_REGION } };
+  const setup = server => server.settings.put(workspaceDiskKey(null), { diskId: disk.id, region, scope: { kind: "workspace", id: null } });
+  const revised = () => ({ body: { computer: { kind: "sandbox", provider: "archil" } } });
+  const { server, sandbox, logged } = await paneRun(t, { setup, hostEnv, launched, revised,
+    hosted: { makeArchilDisk: () => disk, mountControl: { fetch: control.fetch } } });
+  await until(async () => sandbox.made.count || (await server.runs.get(RUN)).state === "failed", "the pane's box");
+  assert.deepEqual(sandbox.made.settings, [{ archilRegion: region }], logged.join("\n"));
+  const { epoch, startedAt } = await server.runs.get(RUN);
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", "the stopped pane");
+  // The cleanup must find a box left behind even after the workspace row goes away.
+  await server.settings.remove(workspaceDiskKey(null));
+  const labels = runLabels(RUN, epoch, await serverIdOf(server), startedAt);
+  const released = [];
+  const providers = { archil: options => ({
+    id: "archil",
+    capabilities: () => ({ lifetime: "janitor", maxLifetimeMs: 86_400_000 }),
+    list: async () => ({ ok: true, value: [{ ref: { id: "box-1", name: "box-1" }, labels, state: "running" }] }),
+    release: async (ref, how) => { released.push([options.region, options.apiKey, ref.id, how]); return { ok: true }; },
+  }) };
+  await runEndComputers({ store: server, computers: { kinds, providers, keyOf: async () => defaultKey },
+    env: hostEnv, sealKey: SEAL_KEY, timeoutMs: 2_000, retryMs: 10, log: line => logged.push(line) })({ runId: RUN, epoch, startedAt });
+  assert.deepEqual(released, [[region, paneKey, "box-1", "delete"]], logged.join("\n"));
+});
+
 for (const pending of [false, true]) test(`workspace placement refuses a pane with a ${pending ? "pending" : "missing"} workspace disk before touching its agent disk`, { timeout: 60_000 }, async t => {
   const { workspaceDiskKey } = await import("../dist/workspace/workspace-disk.js");
   const control = archilControlFetch({ region: "gcp-us-central1" });

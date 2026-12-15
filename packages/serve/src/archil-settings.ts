@@ -16,8 +16,8 @@ import { ApiError, type InputIssue } from "./errors.js";
 import { ARCHIL_API_KEY_ROW, envValue, type KeyEnv } from "./key-meta.js";
 import { errLine } from "./line-out.js";
 import { logLine } from "./print.js";
-import type { Runs, Settings } from "./store/index.js";
-import type { LaunchDisk } from "./run-launch.js";
+import type { Claim, Runs, Settings } from "./store/index.js";
+import type { LaunchDisk, RunLaunch } from "./run-launch.js";
 import { pinnedImage } from "./workspace/archil-disk.js";
 import { ARCHIL_CONTROL_URLS, archilHasExec } from "./workspace/archil-mount-credential.js";
 
@@ -395,17 +395,31 @@ export async function storePendingDisk(
   }
 }
 
-/** The agent disk run `runId` first resolved to, or undefined when none is kept: a later claim of the same run (a reopened
- *  one) uses that disk or is refused, never another. */
-export async function runDiskKept(store: { settings: Pick<Settings, "get"> }, runId: string): Promise<Pick<LaunchDisk, "diskId" | "region"> | undefined> {
+/** The disk a run used. A pane may have found a ready workspace disk after admission picked
+ *  the agent's disk. Every other named disk remains pinned by the launch. */
+export async function runDiskKept(store: { settings: Pick<Settings, "get"> }, runId: string, launch?: RunLaunch): Promise<LaunchDisk | undefined> {
+  const named = launch?.archilDisk;
+  if (named && (!launch?.pane || named.kind !== "agent")) return named;
   const read = await store.settings.get(runDiskKey(runId));
-  const { diskId, region } = typeof read === "object" && read !== null ? read as Record<string, unknown> : {};
-  return typeof diskId === "string" && ARCHIL_DISK_ID.test(diskId) ? { diskId, ...(nonEmpty(region) ? { region } : {}) } : undefined;
+  const { diskId, region, kind } = typeof read === "object" && read !== null ? read as Record<string, unknown> : {};
+  if (typeof diskId !== "string" || !ARCHIL_DISK_ID.test(diskId)) return named;
+  if (kind === "workspace" && nonEmpty(region)) return { diskId, region, kind };
+  return named ?? { diskId, kind: "agent", ...(nonEmpty(region) ? { region } : {}) };
 }
 
 /** Keeps disk `diskId` as the one run `runId` mounts. */
 export async function keepRunDisk(store: { settings: Pick<Settings, "put"> }, runId: string, diskId: string, region?: string): Promise<void> {
   await store.settings.put(runDiskKey(runId), { diskId, ...(region ? { region } : {}) });
+}
+
+/** Record a workspace disk that became ready after admission. Fence the write so an old pane
+ *  claim cannot redirect the cleanup of a newer one. An earlier claim may have used an agent disk. */
+export async function keepPaneDisk(settings: Pick<Settings, "putIfAbsent" | "replaceIf">, claim: Claim, disk: ArchilDiskRecord<"workspace">): Promise<void> {
+  const key = runDiskKey(claim.runId);
+  const pin = { diskId: disk.diskId, region: disk.region, kind: "workspace" };
+  const was = await settings.putIfAbsent(key, pin, undefined, claim) as Partial<LaunchDisk> | null;
+  if (was?.kind === pin.kind && was.diskId === pin.diskId && was.region === pin.region) return;
+  if (!await settings.replaceIf(key, was, pin, claim)) throw new ApiError("unavailable", "The pane's disk changed before its computer could start.");
 }
 
 /** Drop the pin after folder cleanup. Until then a retried DELETE still needs the disk id. */

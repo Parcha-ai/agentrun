@@ -73,13 +73,13 @@ export function readOnlyWorkspace(workspace: Pick<Workspace, "read" | "list" | "
   };
 }
 
-/** The disk run `runId` keeps its folder on: its launch record's, else its agent's, or undefined when it has none yet. */
+/** The disk on which the run keeps its folder, or undefined when it has none yet. */
 type DiskLocation = { diskId: string; region: string };
 async function diskForRead(store: Pick<Store, "runs" | "settings">, runId: string, agentId: string, defaults: ArchilSettings, placement: boolean): Promise<DiskLocation | undefined> {
-  const named = await store.runs.launch(runId).then((row) => readLaunchBody(row.body)?.archilDisk, (error: unknown) => (error instanceof StoreLaunchMissing ? undefined : Promise.reject(error)));
-  // Without placement the first claim's pin fences retries only. Files and recordings
-  // follow the launch or, when it named no disk, the agent's current disk.
-  const pin = named ?? (placement ? await runDiskKept(store, runId) : undefined);
+  const launch = await store.runs.launch(runId).then((row) => readLaunchBody(row.body), (error: unknown) => (error instanceof StoreLaunchMissing ? undefined : Promise.reject(error)));
+  // A regional pane can pin its workspace disk at claim time. Without placement,
+  // the server reads the launch or, if it named no disk, the agent's current disk.
+  const pin = placement ? await runDiskKept(store, runId, launch) : launch?.archilDisk;
   if (pin) return { diskId: pin.diskId, region: pin.region ?? defaults.region };
   return agentDiskOf(store, agentId, defaults.region, placement);
 }

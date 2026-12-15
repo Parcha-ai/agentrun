@@ -3202,12 +3202,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // with the run's rows after this, so a failure or a stop here leaves the record that names the disk for the next
       // DELETE. A run on its agent's own disk: with its agent's delete that disk went whole (removeDisk), its folder with
       // it; deleted alone, its folder there is deleted, the disk kept, read from its disk setting, which goes after.
-      const launched = await store.runs.launch(runId).then((row) => readLaunchBody(row.body)?.archilDisk, (error: unknown) => (error instanceof StoreLaunchMissing ? undefined : Promise.reject(error)));
-      if (launched && launched.kind !== "agent") {
-        await notYetWith(() => archil.removeRunFolder(agentId, runId, launched, launched.kind), ["unavailable", "upstream_failed"], again);
-      } else if (alone) {
-        const own = launched ?? (await runDiskKept(store, runId));
-        if (own) await notYetWith(() => archil.removeRunFolder(agentId, runId, own, "agent"), ["unavailable", "upstream_failed"], again);
+      const launch = await store.runs.launch(runId).then((row) => readLaunchBody(row.body), (error: unknown) => (error instanceof StoreLaunchMissing ? undefined : Promise.reject(error)));
+      const disk = await runDiskKept(store, runId, launch);
+      if (disk && (alone || disk.kind !== "agent")) {
+        await notYetWith(() => archil.removeRunFolder(agentId, runId, disk, disk.kind), ["unavailable", "upstream_failed"], again);
       }
       // The run's folder (its work and what sits beside it), its scratch and its native context, on this machine, each
       // removed through a held folder (removeFolderHeld): a computer kept for the run may still share work/ and swap a

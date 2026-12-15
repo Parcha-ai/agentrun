@@ -202,9 +202,8 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: Pick<Claim, 
     if (computers.launch && (computers.launches?.(entry.id) ?? true)) return undefined;
     const make = Object.hasOwn(computers.providers, entry.id) ? computers.providers[entry.id] : undefined;
     if (!make) return undefined;
-    // A box kept at a park names its own account. Without a park use the disk pinned at
-    // admission or on the first claim. Placement may have changed since then.
-    const region = entry.id === "archil" ? keptRegion ?? launch?.archilDisk?.region ?? (await runDiskKept(store, runId))?.region : undefined;
+    // A parked box names its own account. Otherwise use the disk the run actually mounted.
+    const region = entry.id === "archil" ? keptRegion ?? (await runDiskKept(store, runId, launch))?.region : undefined;
     const options = await cleanupProviderOptions(entry.id, region, deps, key => secrets.push(key));
     if (!options.ok) throw new NoProviderHere(options.error.message);
     const labels: Record<string, string> = { [RUN_SERVER_LABEL]: await serverIdOf(store), [RUN_START_LABEL]: String(run.startedAt) };
