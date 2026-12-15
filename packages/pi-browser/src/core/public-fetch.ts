@@ -4,7 +4,9 @@
 // every hop, its name lookup included.
 import dns from "node:dns/promises";
 import net from "node:net";
-import { Agent, fetch as undiciFetch } from "undici";
+import type { Transform } from "node:stream";
+import zlib from "node:zlib";
+import { Agent, DecoratorHandler, type Dispatcher, fetch as undiciFetch } from "undici";
 import { BrowserFailureError, refusedError } from "./custody.js";
 import { browserFailure } from "./failures.js";
 
@@ -275,13 +277,108 @@ export async function publicCheck(url: string, options: { lookup?: Lookup; signa
   await hopAddresses(target, options.lookup ?? systemLookup, options.signal);
 }
 
+/** An encoded body that ended before its coding's own end (gzip's trailer, the last block of a deflate or brotli stream):
+ *  the connection that delimited it closed partway, which undici's fetch takes for the body's end, since it decodes
+ *  leniently, as cURL does. */
+class EncodedBodyCut extends Error {
+  constructor(readonly coding: string) {
+    super(`the ${coding} stream ended before its end`);
+  }
+}
+
+/** A strict decoder (its stream's end required) for each single coding undici's fetch decodes. deflate is read as
+ *  undici reads it: zlib-wrapped when its first byte's low four bits are 8, raw otherwise. */
+const STRICT_DECODERS = new Map<string, (first: number) => Transform>([
+  ["gzip", () => zlib.createGunzip()],
+  ["x-gzip", () => zlib.createGunzip()],
+  ["br", () => zlib.createBrotliDecompress()],
+  ["deflate", (first) => ((first & 0x0f) === 0x08 ? zlib.createInflate() : zlib.createInflateRaw())],
+]);
+
+/** The one coding a 2xx reply delimited by its connection's close (no content-length, no transfer-encoding) names, when
+ *  undici decodes it; else undefined. A reply naming more than one coding, or one undici does not decode, is not held. */
+function closeDelimitedCoding(status: number, headers: Buffer[]): string | undefined {
+  if (status < 200 || status > 299 || status === 204 || status === 205) return undefined;
+  const codings: string[] = [];
+  for (let i = 0; i + 1 < headers.length; i += 2) {
+    const name = headers[i]!.toString("latin1").toLowerCase();
+    if (name === "content-length" || name === "transfer-encoding") return undefined;
+    if (name === "content-encoding") codings.push(...headers[i + 1]!.toString("latin1").toLowerCase().split(","));
+  }
+  const coding = codings.length === 1 ? codings[0]!.trim() : undefined;
+  return coding && STRICT_DECODERS.has(coding) ? coding : undefined;
+}
+
+/** undici's DecoratorHandler (each call passed on to the handler it wraps), with the response calls EncodedEnding
+ *  overrides typed: undici declares none of them on it. */
+interface ResponseHandlers extends Dispatcher.DispatchHandlers {
+  onHeaders(status: number, headers: Buffer[], resume: () => void, statusText: string): boolean;
+  onData(chunk: Buffer): boolean;
+  onComplete(trailers: string[] | null): void;
+  onError(error: Error): void;
+}
+const Decorated = DecoratorHandler as unknown as new (handler: Dispatcher.DispatchHandlers) => ResponseHandlers;
+
+/** A response handler that holds a close-delimited encoded reply (closeDelimitedCoding) to its coding's own end: the
+ *  bytes on the wire go, as they come, to a strict decoder whose output is dropped too, and when the reply ends
+ *  before that decoder's stream does, the body fails with EncodedBodyCut instead of ending. Any other error of that
+ *  decoder leaves the reply as undici reads it. The decoder is destroyed when the reply errs, is aborted or cancelled
+ *  (a read cut by its cap included), and once it has ended. A reply with no body byte is not held. */
+class EncodedEnding extends Decorated {
+  #coding: string | undefined;
+  #decoder: Transform | undefined;
+  #failed: (Error & { code?: unknown }) | undefined;
+
+  override onHeaders(status: number, headers: Buffer[], resume: () => void, statusText: string): boolean {
+    this.#coding = closeDelimitedCoding(status, headers);
+    return super.onHeaders(status, headers, resume, statusText);
+  }
+
+  override onData(chunk: Buffer): boolean {
+    if (this.#coding && !this.#failed && chunk.length) {
+      if (!this.#decoder) {
+        const decoder = STRICT_DECODERS.get(this.#coding)!(chunk[0]!);
+        decoder.on("data", () => undefined);
+        decoder.on("error", (error: Error) => { this.#failed = error; });
+        this.#decoder = decoder;
+      }
+      this.#decoder.write(chunk);
+    }
+    return super.onData(chunk);
+  }
+
+  override onComplete(trailers: string[] | null): void {
+    const decoder = this.#decoder;
+    if (!decoder) return super.onComplete(trailers);
+    const settle = () => {
+      decoder.destroy();
+      if (this.#failed?.code === "Z_BUF_ERROR") super.onError(new EncodedBodyCut(this.#coding!));
+      else super.onComplete(trailers);
+    };
+    if (this.#failed) return settle();
+    decoder.once("end", settle);
+    decoder.once("error", settle);
+    decoder.end();
+  }
+
+  override onError(error: Error): void {
+    this.#decoder?.destroy();
+    return super.onError(error);
+  }
+}
+
+/** The interceptor publicFetch's hops compose onto the Agent that dials them: the response side alone (EncodedEnding);
+ *  the request and its dial pass through as they are. */
+const encodedEndings: Dispatcher.DispatcherComposeInterceptor = (dispatch) => (opts, handler) => dispatch(opts, new EncodedEnding(handler));
+
 /**
  * The hop loop both answers share: `url` fetched from a public host, following at most 5 redirects, each hop, the first
  * and every redirect's alike, checked (hopUrl, then hopAddresses) and dialled at the address checked (a redirect's once
  * `beforeRedirect` lets it), asking for `accept`. The answer that ends the redirects goes to `answer`, which reads what
  * it needs of it; whatever it leaves unread is cancelled, and the hop's connection closed, once it returns or throws.
+ * With `encodedEnding` (publicFetch's), a close-delimited encoded reply is held to its coding's own end (EncodedEnding).
  */
-async function publicHops<T>(url: string, options: PublicFetchOptions, accept: string, answer: (res: Response, target: URL) => Promise<T>, send: { method: string; body: Uint8Array; headers: Record<string, string> } | undefined = undefined): Promise<T> {
+async function publicHops<T>(url: string, options: PublicFetchOptions, accept: string, answer: (res: Response, target: URL) => Promise<T>, send: { method: string; body: Uint8Array; headers: Record<string, string> } | undefined = undefined, encodedEnding = false): Promise<T> {
   const lookup = options.lookup ?? systemLookup;
   const request = options.fetchImpl ?? ((target, init) => undiciFetch(target, init as never) as unknown as Promise<Response>);
   const scheme = options.httpsOnly ? ([/^https:$/, "https"] as const) : ([/^https?:$/, "http(s)"] as const);
@@ -294,9 +391,10 @@ async function publicHops<T>(url: string, options: PublicFetchOptions, accept: s
     const ask = options.beforeRedirect;
     if (hop > 0 && ask) await untilAborted(async () => ask(target.href), options.signal);
     const dispatcher = new Agent({ connect: { lookup: pinnedLookup(addresses[0]!) } });
+    const reader = encodedEnding ? dispatcher.compose(encodedEndings) : dispatcher;
     let res: Response | undefined;
     try {
-      res = await request(target, { redirect: "manual", signal: options.signal, dispatcher, ...(send ? { method: send.method, body: send.body } : {}), headers: { accept, "user-agent": options.userAgent ?? "pi-browser", ...send?.headers } });
+      res = await request(target, { redirect: "manual", signal: options.signal, dispatcher: reader, ...(send ? { method: send.method, body: send.body } : {}), headers: { accept, "user-agent": options.userAgent ?? "pi-browser", ...send?.headers } });
       if (res.status >= 300 && res.status < 400 && res.headers.get("location")) {
         if (hop >= most) throw refusedError(most === 0 ? `refused: a redirect, and this ${send ? "upload" : "download"} follows none` : "refused: too many redirects");
         target = new URL(res.headers.get("location")!, target);
@@ -392,7 +490,9 @@ function statedLength(headers: Headers): number | undefined {
  * not text, or a PDF's bytes under a text type) or is over the cap. With `cut`, a
  * body over the cap is not refused: its first `maxBytes` are read and decoded (a character the cut splits dropped), the
  * rest is never read, and the answer says `cut`. A body that ends short of the content-length its host stated (unencoded)
- * fails as a read to make again (`command_failed`, retryable), not a refusal and not the page. `signal` ends the fetch
+ * fails as a read to make again (`command_failed`, retryable), not a refusal and not the page; so does an encoded body
+ * with no content-length or transfer-encoding (its connection's close its end) that ends before its coding's own end
+ * (gzip, x-gzip, br or deflate, the reply's one coding: EncodedEnding). Nothing is fetched again. `signal` ends the fetch
  * at any point, a hop's name lookup included (it rejects with the signal's reason), and an aborted hop is never dialled.
  */
 export async function publicFetch(url: string, options: PublicFetchOptions & { cut?: boolean } = {}): Promise<PublicAnswer> {
@@ -409,12 +509,16 @@ export async function publicFetch(url: string, options: PublicFetchOptions & { c
     // (UND_ERR_SOCKET, ECONNRESET) when the reply carried a content-length, encoded or not, since the wire was short of
     // it. Any other code, and either of those with no content-length, keeps its own words. A fetch that hands such a body
     // over whole is held to the length here (`short`): an unencoded reply's alone (statedLength), an encoded one's
-    // content-length counting the bytes on the wire, not the ones read.
+    // content-length counting the bytes on the wire, not the ones read. A reply with neither ends where its connection
+    // closes: an encoded one is held to its coding's own end on the way in (EncodedEnding), its cut known by its cause's
+    // class alone, never its words.
     const length = statedLength(res.headers);
     const said = res.headers.get("content-length")?.trim();
     const reading = <T>(read: Promise<T>): Promise<T> =>
       read.catch((error: unknown) => {
-        const code = (error as { cause?: { code?: unknown } } | null)?.cause?.code;
+        const cause = (error as { cause?: unknown } | null)?.cause;
+        if (cause instanceof EncodedBodyCut) throw unreadError(`the page ended before its ${cause.coding} stream did`);
+        const code = (cause as { code?: unknown } | undefined)?.code;
         if (code === "UND_ERR_RES_CONTENT_LENGTH_MISMATCH" || ((code === "UND_ERR_SOCKET" || code === "ECONNRESET") && said)) {
           throw unreadError(`the page ended short of the ${said && /^\d{1,16}$/.test(said) ? `${said} bytes` : "length"} its host stated`);
         }
@@ -435,7 +539,7 @@ export async function publicFetch(url: string, options: PublicFetchOptions & { c
     short(body.length);
     refusePdfBytes(body, contentType);
     return { url: target.href, status: res.status, contentType, body: pageText(body, contentType) };
-  });
+  }, undefined, true);
 }
 
 /**
