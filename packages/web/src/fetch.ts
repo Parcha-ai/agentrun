@@ -339,9 +339,10 @@ const CUT_LINE = `The page was cut at ${HTML_READ_CHARS.toLocaleString("en-US")}
 const BYTES_LINE = `The page is longer than the ${PAGE_MAX_BYTES / (1024 * 1024)} MiB web_fetch reads, so its text here is only the start; the rest wasn't read.`;
 /** The last part's line for a page whose host reset the connection before closing it. */
 const RESET_LINE = "The host reset the connection before the page was closed, so the page may end early.";
-/** Whether some of the page is beyond web_fetch's reach: body or HTML cut, the connection reset, or text past
- *  PAGE_READ_MAX_CHARS. */
-const outOfReach = (page: Page): boolean => page.cut_bytes !== undefined || page.cut_reset === true || page.html_chars !== undefined || page.beyond_read === true || (page.original_chars ?? 0) > PAGE_READ_MAX_CHARS;
+/** Whether some of the page is beyond web_fetch's reach, so a file saved whole would hold more: body or HTML cut, or
+ *  text past PAGE_READ_MAX_CHARS. A reset connection alone is not: a save reads the same reply the same way, and its
+ *  file would be no surer to be whole. */
+const outOfReach = (page: Page): boolean => page.cut_bytes !== undefined || page.html_chars !== undefined || page.beyond_read === true || (page.original_chars ?? 0) > PAGE_READ_MAX_CHARS;
 
 /** Where this part sits in the page, for the model; names `save` when some of the page is out of reach. */
 function partLine(page: Page, name: string, save?: string): string | undefined {
