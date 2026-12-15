@@ -74,6 +74,7 @@ import { ApiError, type InputIssue, invalid, sentence, unsupported } from "./err
 import { scriptRoute } from "./remote-script.js";
 import { opensFiles, unreadFilesWarning } from "./run-manifest.js";
 import { deref, explain } from "./explain.js";
+import { requestIssues } from "./request-issues.js";
 import { HOME_HOST_OWNED } from "./files.js";
 import { DATA_ENV, TOKEN_FILE, writeDurable } from "./server-fs.js";
 import type { OwnedReadAt } from "./home-path.js";
@@ -220,6 +221,7 @@ import { CLAUDE_LOGIN_ROUTES, LOGIN_REFUSES_API_KEYS, oneOwnerDeps, claudeLoginO
 import { claudeLoginRefresh } from "./claude-login-refresh.js";
 import { loginRoutes } from "./routes/login.js";
 import { falSaveWarnings, falStartWords } from "./fal-gateway.js";
+import { FAL_QUOTE_MAX_BODY } from "./fal-quote.js";
 import { ClaudeSignIns } from "./claude-sign-in.js";
 import { bootSealKey, parametersDigest, withSealKey } from "./seal-key.js";
 import { ServerLockHeldError, takeServerLock } from "./server-lock.js";
@@ -284,7 +286,7 @@ import { Marketplace, marketplaceUrlOf } from "./marketplace.js";
 import { GITHUB_HOSTS, IMPORT_LIMITS } from "./template-source.js";
 import { inputIssuesOf, runRevisionSelector, workflowInputIssues } from "./routes/run-input.js";
 import { runCreateRoutes } from "./routes/run-create.js";
-import { checkDefinitionBody, DEFAULT_INPUT_SCHEMA, type DefinitionBody, definitionBodyIssues, ID, IDEMPOTENCY_TTL_S, inputIssues, inputSchemaOf, isObject, type Json, runIdIssues, stable, unknownFields } from "./validate.js";
+import { checkDefinitionBody, DEFAULT_INPUT_SCHEMA, type DefinitionBody, ID, IDEMPOTENCY_TTL_S, inputIssues, inputSchemaOf, isObject, type Json, runIdIssues, stable, unknownFields } from "./validate.js";
 import { BROWSER_VENDOR_IDS, browserKeyRow, webKeyRow, DEFAULT_BROWSER_VENDOR, isUnavailable, keptVendor, loadToolSettings, type Plane, recheckPlane, type ToolSettingsMap, whyUnavailable } from "./tool-plane.js";
 import { wakeAnsweredBySetting } from "./settings-wake.js";
 import { toolSettingsOverStore } from "./tool-settings-store.js";
@@ -1125,6 +1127,8 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
     links: { openapi: "/v2/openapi.json" },
     limits: {
       max_body_bytes: MAX_BODY,
+      // The fal quote's own (fal-quote.ts): max_body_bytes stays every other route's.
+      fal_quote_max_body_bytes: FAL_QUOTE_MAX_BODY,
       max_upload_bytes: MAX_UPLOAD_BYTES,
       max_files_per_run: MAX_FILES_PER_RUN,
       max_message_chars: MAX_MESSAGE,
@@ -1996,6 +2000,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         }).catch(() => undefined);
   const adapters = options.triggerAdapters ?? TRIGGER_ADAPTERS;
   const openapi = openapiDocument((operationId) => ROUTES.find((r) => r.name === operationId)?.capability, adapters);
+  const { bodies, told, examplesOf, rethrow } = requestIssues(openapi, harnesses);
   // Each operation's template (`/runs/{run_id}`), a request span's route: never the path, which holds ids.
   const routeTemplates = templatesOf(openapi.paths as Record<string, unknown>);
   const fixedOperations = fixedOperationsOf(openapi.paths as Record<string, unknown>);
@@ -2470,9 +2475,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     pinnedOf,
     inputIssuesOf,
     explainRun,
-    // told and fallbackPlace are const arrows declared later in startHolding; wrap them so startDeps captures the binding
-    // (called at request time, after they are assigned) rather than reading them before their declaration.
-    told: (error) => told(error),
+    // fallbackPlace is declared later in startHolding. Its wrapper reads it only at request time.
+    told,
     runnable,
     // A capped run of a harness that sends each request with room for a least output its model budget cannot pay for
     // once (cap-short.ts shareShortOf: agy's), or a Claude Code pane's that cannot pay for its first prompt: refused at its
@@ -3110,28 +3114,31 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
 
   // ---- helpers --------------------------------------------------------------------------------------------------------
 
-  /** The body's bytes, at most `max` of them. */
-  async function bytesOf(req: IncomingMessage, max = MAX_BODY): Promise<Buffer> {
+  /** The body's bytes, at most `max` of them. Past it, 413 naming `limit`: the capabilities' `limits` field that states
+   *  `max` (max_body_bytes, or a route's own, as the fal quote's fal_quote_max_body_bytes). */
+  async function bytesOf(req: IncomingMessage, max = MAX_BODY, limit = "max_body_bytes"): Promise<Buffer> {
     const chunks: Buffer[] = [];
     let size = 0;
-    // An oversized body is read to its end before the refusal, so the client gets the answer and not a reset.
+    // An oversized body is read to its end before the refusal, so the client gets the answer and not a reset; what was
+    // kept of it is let go once it is past `max`, so an oversized body holds no more than `max` at any point, then none.
     for await (const chunk of req) {
       size += (chunk as Buffer).length;
       if (size <= max) chunks.push(chunk as Buffer);
+      else if (chunks.length > 0) chunks.length = 0;
     }
-    if (size > max) throw new ApiError("payload_too_large", `the body is over ${max} bytes`, { details: { limit: "max_body_bytes" } });
+    if (size > max) throw new ApiError("payload_too_large", `the body is over ${max} bytes`, { details: { limit } });
     return Buffer.concat(chunks);
   }
 
   /** Whether `req`'s body is JSON by its Content-Type: a media type's case is no part of it (RFC 9110 8.3.1). */
   const jsonBody = (req: IncomingMessage): boolean => String(req.headers["content-type"] ?? "").trim().toLowerCase().startsWith("application/json");
 
-  async function bodyOf(req: IncomingMessage, max = MAX_BODY): Promise<Json> {
+  async function bodyOf(req: IncomingMessage, max = MAX_BODY, limit = "max_body_bytes"): Promise<Json> {
     // Read once: the secret-write check reads a registered operation's body before its route does (secret-writes.ts).
     const read = bodies.get(req);
     if (read !== undefined) return read;
     if (!jsonBody(req)) throw new ApiError("unsupported_media_type", "the body must be application/json");
-    const bytes = await bytesOf(req, max);
+    const bytes = await bytesOf(req, max, limit);
     let value: unknown;
     try {
       value = JSON.parse(bytes.toString("utf8") || "null");
@@ -3936,7 +3943,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
 
   const applyTemplate = templateApply({
     prepareApply, twinsOf, updateDefinition, becameAgentic, createAgentOf, reviseAgentOf, triggers,
-    told: (error) => told(error), log, givenSecret, withSecretOf,
+    told, log, givenSecret, withSecretOf,
     onGitHubApp: (server, workspace) => metaOf(server, workspace)?.auth === "github_app",
     installationPermissions: () => githubConnect.installationPermissions(stopping.signal),
   });
@@ -4415,51 +4422,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       return await routeOf(req, res, url, path);
     } catch (error) {
       const name = ROUTES.find((r) => r.pattern.test(path) && r.method === req.method)?.name;
-      if (!(error instanceof ApiError) || error.code !== "input_invalid" || !error.extra.fields?.length || !name || explained.has(error)) throw error;
-      const body = bodies.get(req);
-      const fields = explain(error.extra.fields, openapi, bodySchemaOf(name), { examples: examplesOf(name), body, check: body && BODY_CHECKS[name]?.(body) });
-      throw new ApiError(error.code, error.message === error.extra.fields[0]!.message ? fields[0]!.message : error.message, { ...error.extra, fields }, error.headers);
+      rethrow(req, name, error);
     }
-  }
-
-  /** The 422s already told where they were thrown, with the checks only that place has (a run's, its agent's input). */
-  const explained = new WeakSet<ApiError>();
-  const told = (error: ApiError) => (explained.add(error), error);
-  /** Each request's body as bodyOf read it, for the 422's suggestions to be checked against. */
-  const bodies = new WeakMap<IncomingMessage, Json>();
-  /** The check of a whole body a route makes before anything else, by operation, for the body sent: what a suggested
-   *  value must pass. PUT .../definition's contract body (the definition itself) has none here. */
-  const definitionCheck = (creating: boolean) => (body: unknown) => definitionBodyIssues(isObject(body) ? body : {}, { creating, harnesses });
-  const BODY_CHECKS: Record<string, (sent: Json) => ((body: unknown) => readonly InputIssue[]) | undefined> = {
-    createAgent: () => definitionCheck(true),
-    updateDefinition: (sent) => ("definition" in sent ? definitionCheck(false) : undefined),
-    // POST /runs' agent, given inline, is POST /agents' body inside its own: checked as that one is.
-    createInlineRun: () => (body: unknown) => {
-      const { definition, skills, note } = isObject(body) ? body : {};
-      return definitionBodyIssues({ definition, ...(skills !== undefined ? { skills } : {}), ...(note !== undefined ? { note } : {}) }, { harnesses });
-    },
-  };
-
-  /** An operation's documented request bodies (its JSON media type's examples), each its value. */
-  function examplesOf(operationId: string): unknown[] {
-    for (const item of Object.values(openapi.paths as Record<string, Record<string, Json>>)) {
-      for (const op of Object.values(item)) {
-        if (op.operationId !== operationId) continue;
-        const media = (((op.requestBody as Json | undefined)?.content as Json | undefined)?.["application/json"] as Json | undefined) ?? {};
-        return Object.values((media.examples as Record<string, Json> | undefined) ?? {}).map((example) => example.value);
-      }
-    }
-    return [];
-  }
-
-  /** An operation's JSON request body schema in the served document, if it has one. */
-  function bodySchemaOf(operationId: string): Json | undefined {
-    for (const item of Object.values(openapi.paths as Record<string, Record<string, Json>>)) {
-      for (const op of Object.values(item)) {
-        if (op.operationId === operationId) return deref(openapi, (((op.requestBody as Json | undefined)?.content as Json | undefined)?.["application/json"] as Json | undefined)?.schema);
-      }
-    }
-    return undefined;
   }
 
   /** Whose a read is, for load shedding (load-shed.ts), from the credential the token check took: the console's session,

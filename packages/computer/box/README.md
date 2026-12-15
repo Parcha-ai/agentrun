@@ -1,9 +1,10 @@
 # The box image
 
-The image a remote computer with an Archil mount starts from: a small Debian with a coding agent's tools, the archil
+The image a remote computer with an Archil mount starts from: a small Debian with Git and the GitHub CLI (gh), the archil
 client pinned by version and sha256, the root helper `agentrun-archil`, the tool user `agentrun-tool` (uid and gid
 2510), FUSE and nftables, a desktop with nothing started (Xvfb, xfwm4 and the apps an agent opens), and no sudo. One
 image serves a sandbox and a desktop. The Dockerfile's comment says what each part is for.
+The image includes no GitHub account or credentials.
 
 Every step of the build is `install.sh`, POSIX shell run as root on the Dockerfile's base (`python:3.12-slim`), with
 `agentrun-archil` beside it. The Dockerfile only copies the two and runs it. A vendor that builds images in its own
