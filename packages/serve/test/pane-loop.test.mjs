@@ -2212,6 +2212,13 @@ test("a pane on a Mode 2 server asks for its sandbox with Archil's region, as ev
   assert.equal(sandbox.made.settings[0]?.archilRegion, "aws-us-east-1", `the claim named Archil's region: ${JSON.stringify(sandbox.made.settings)}`);
 });
 
+test("Mode 1 pane claims ignore workspace placement while Archil storage is off", { timeout: 60_000 }, async t => {
+  const hostEnv = { AGENTRUN_ARCHIL_PLACEMENT: "workspace=aws-us-east-1", AGENTRUN_COMPUTER_ARCHIL_REGION: "aws-us-west-2" };
+  const { server, sandbox } = await paneRun(t, { hostEnv });
+  await until(async () => sandbox.made.count || (await server.runs.get(RUN)).state === "failed", "a box requested or a failed pane");
+  assert.deepEqual(sandbox.made.settings, [{ archilRegion: "aws-us-west-2" }], JSON.stringify((await server.runs.get(RUN)).error));
+});
+
 test("a pane uses the saved AWS disk for its box, file API and mirror on a GCP default", { timeout: 60_000 }, async (t) => {
   const { workspaceDiskKey } = await import("../dist/workspace/workspace-disk.js");
   const disk = new FakeArchilDisk(), region = "aws-us-east-1", opened = [];

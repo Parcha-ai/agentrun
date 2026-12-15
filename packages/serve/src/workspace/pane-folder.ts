@@ -25,7 +25,7 @@ export async function paneDiskOf(store: { readonly settings: Pick<Settings, "get
   return disk?.pending ? undefined : disk;
 }
 
-/** An explicit placement requires a ready workspace disk. Check at admission and at the claim,
+/** In Mode 2, an explicit placement requires a ready workspace disk. Check at admission and at the claim,
  *  before an agent disk can be chosen or created in its place. */
 export function panePlacementRefusal(disk: WorkspaceDisk | undefined, env: KeyEnv = {}): string | undefined {
   if (disk && !disk.pending) return undefined;

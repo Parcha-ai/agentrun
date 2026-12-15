@@ -432,7 +432,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // is there, with the whole disk read-only at /ws beside it, in place of the agent's own disk.
             const placement = archilPlacementEnabled(host.env);
             const paneDisk = archilSettings === undefined ? undefined : await paneDiskOf(host.store, claim.runId, run.agentId, archilSettings.region, placement);
-            const missing = panePlacementRefusal(paneDisk, host.env);
+            const missing = archilSettings && panePlacementRefusal(paneDisk, host.env);
             if (missing) throw new Error(missing);
             // A disk the launch names (kind launch) where the workspace keeps its panes on another: refused, never swapped
             // for the workspace's (the start refuses it too; this is for a workspace disk made after the start).

@@ -2048,7 +2048,8 @@ error level with the disk ID and region. If Serve cannot read the row after dele
 Keep the key for each region with disks in use. Uploads always use the default account and files copied into a run
 use the destination disk's account. A caller-supplied disk id that Serve does not manage uses the default account.
 
-With a `workspace` placement rule, call `POST /v2/workspace/disk` and wait for `workspace_disk.pending` to be
+Placement leaves Mode 1 panes unchanged. In Mode 2 with a `workspace` placement rule, call
+`POST /v2/workspace/disk` and wait for `workspace_disk.pending` to be
 `false` before starting a pane. A missing or pending workspace disk blocks the pane at launch and again at claim.
 Without that rule, a pane can still use its agent's disk if the workspace has no ready disk.
 

@@ -58,6 +58,17 @@ test("archilProviderSettings is the one source of archilRegion in serve, and a p
   assert.match(pane, /const noExec = noExecRegionOf\(archil\)/);
 });
 
+test("Mode 1 pane admission ignores workspace placement while Archil storage is off", async t => {
+  withEnv(t, { AGENTRUN_EXPERIMENTAL_CODEX_TUI: "1", AGENTRUN_ARCHIL_PLACEMENT: "workspace=aws-us-east-1" },
+    ["AGENTRUN_ARCHIL_REGION", "AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE", "ARCHIL_API_KEY"]);
+  const { api, store } = await serve(t, { runner: false, fauxDocker: true });
+  const made = await api("POST", "/agents", agent("notes", { computer: { kind: "sandbox", provider: "docker" } }));
+  assert.equal(made.status, 201, JSON.stringify(made.body));
+  const started = await api("POST", "/agents/notes/runs", { input: { content: "" }, pane: "codex" });
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  assert.equal((await store.runs.launch(started.body.run_id)).body.archil_disk, undefined);
+});
+
 test("pane admission requires its placed workspace disk and checks the box against that account", async t => {
   withEnv(t, { AGENTRUN_EXPERIMENTAL_CODEX_TUI: "1", AGENTRUN_ARCHIL_REGION: "gcp-us-central1",
     AGENTRUN_ARCHIL_PLACEMENT: "workspace=aws-us-east-1", ARCHIL_API_KEY_AWS_US_EAST_1: "fake-placement-key" },

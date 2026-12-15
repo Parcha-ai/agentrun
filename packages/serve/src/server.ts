@@ -2477,7 +2477,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     archilPlacement: archilPlacementEnabled(process.env),
     paneDiskOf: async (agentId) => {
       const settings = await loadArchilSettings(store, process.env);
-      const disk = settings && await workspaceDiskOf(store, workspaceNow() ?? (await store.agents.workspace(agentId)) ?? null, settings.region, archilPlacementEnabled(process.env));
+      if (!settings) return undefined;
+      const disk = await workspaceDiskOf(store, workspaceNow() ?? (await store.agents.workspace(agentId)) ?? null, settings.region, archilPlacementEnabled(process.env));
       const missing = panePlacementRefusal(disk, process.env);
       if (missing) throw new ApiError("agent_not_runnable", missing);
       return disk?.pending ? undefined : disk;
