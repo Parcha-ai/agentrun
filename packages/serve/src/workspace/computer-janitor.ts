@@ -93,6 +93,7 @@ const SCOPED_PROVIDER_MS = 30_000;
 const SCOPED_RUNS = 2;
 const SCOPED_RUN_PAGE = 8;
 const UNUSED_DISK_BATCH = 16;
+const UNUSED_DISK_TTL_MS = 7 * 24 * 60 * 60_000;
 
 export interface JanitorDeps {
   /** The store: whose runs a computer's run label names, and the phone provider's ledger; with `settings` and `agents`,
@@ -598,35 +599,63 @@ export async function sweepKeptComputers(deps: Pick<JanitorDeps, "store" | "comp
   return left.failed.length === 0 ? kept : { ...kept, failed: [...kept.failed, ...left.failed] };
 }
 
+/** Remember each failure until it changes or the work succeeds. */
+function newFailure(said: Map<string, string>, key: string, message: string): boolean {
+  const fingerprint = createHash("sha256").update(message).digest("hex");
+  if (said.get(key) === fingerprint) return false;
+  said.set(key, fingerprint);
+  return true;
+}
+
 /** A placement race can leave an unused disk when Archil fails to confirm its deletion.
  *  Bound the whole batch, resuming after the last attempt even when a request stalls. */
-async function sweepUnusedDisks(deps: JanitorDeps, cursor: { after?: string }, signal: AbortSignal, secrets: Set<string>): Promise<void> {
+async function sweepUnusedDisks(deps: JanitorDeps, cursor: { after?: string }, signal: AbortSignal, secrets: Set<string>, said: Map<string, string>): Promise<void> {
   const { store, env, sealKey, mountControl } = deps;
   const { settings } = store;
   if (!settings || signal.aborted) return;
   const result = await bounded(deps.deleteMs ?? KEPT_DELETE_MS, signal, async cut => {
     const rows = await settings.all({ prefix: UNUSED_DISK_PREFIX });
+    // Another runner can clear a record this janitor has warned about.
+    if (said.size && !cut.aborted) {
+      const present = new Set(rows.map(row => row.key));
+      for (const key of said.keys()) if (key.startsWith(UNUSED_DISK_PREFIX) && !present.has(key)) said.delete(key);
+    }
     if (!rows.length || cut.aborted) return ok(undefined);
     const defaults = await loadArchilSettings({ settings }, env);
-    if (!defaults) return fail("refused", "Archil storage is off");
+    let now: number | undefined;
     rows.sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
     const after = cursor.after;
     const first = after === undefined ? 0 : Math.max(0, rows.findIndex(row => row.key > after));
     for (let i = 0; i < Math.min(UNUSED_DISK_BATCH, rows.length) && !cut.aborted; i++) {
-      const { key, value } = rows[(first + i) % rows.length]!;
+      const { key, value, updatedAt } = rows[(first + i) % rows.length]!;
       cursor.after = key;
       try {
-        const disk = await unusedDiskOf({ settings, runs: store.runs }, key, value, defaults.region);
-        if (disk) {
+        const disk = await unusedDiskOf({ settings, runs: store.runs }, key, value, defaults?.region);
+        if (cut.aborted) break;
+        if (disk === "missing") {
+          // The store stamped updatedAt. Expire only the record, even if Archil is off.
+          now ??= await store.sealedKeys.clock();
+          if (cut.aborted) break;
+          if (!(now >= updatedAt + UNUSED_DISK_TTL_MS)) {
+            if (newFailure(said, key, "missing owner")) deps.log(`the computer janitor left ${key} for another sweep because its owner row is missing`);
+            continue;
+          }
+        } else if (disk) {
+          if (!defaults) throw new Error("Archil storage is off");
           const account = await archilAccount(disk.region, { defaults, store, env, sealKey, ...(mountControl ? { control: mountControl } : {}) });
           if (cut.aborted) break;
           secrets.add(account.control.key());
           await deleteDisk(account.control, disk.diskId, { signal: cut });
           await checkDeletedDisk(settings, disk, deps.log);
         }
-        if (!cut.aborted) await settings.removeIf(key, value);
+        if (!cut.aborted && await settings.removeIf(key, value)) {
+          said.delete(key);
+          if (disk === "missing") deps.log(`the computer janitor dropped ${key} after 7 days and kept the disk because its owner row is missing`);
+        }
       } catch (error) {
-        if (!cut.aborted) deps.log(`the computer janitor could not clean up ${key}: ${redactedProviderText(error instanceof Error ? error : String(error), [...secrets])}`);
+        if (!cut.aborted && newFailure(said, key, error instanceof Error ? error.message : String(error))) {
+          deps.log(`the computer janitor could not clean up ${key}: ${redactedProviderText(error instanceof Error ? error : String(error), [...secrets])}`);
+        }
       }
     }
     return ok(undefined);
@@ -640,7 +669,7 @@ async function sweepUnusedDisks(deps: JanitorDeps, cursor: { after?: string }, s
  *  `close()` stops it, cuts a sweep under way and waits for it at most `closeMs`. Under --faux it does nothing. */
 export function startJanitor(deps: JanitorDeps): { readonly first: Promise<void>; close(): Promise<void> } {
   if (deps.env[FAUX_ENV]) return { first: Promise.resolve(), close: async () => {} };
-  /** The last failure said per provider: a failure is said once, until it changes or the provider sweeps again. */
+  /** The last failure said per provider or disk cleanup record. */
   const said = new Map<string, string>();
   const cut = new AbortController();
   let running: Promise<void> | undefined;
@@ -715,7 +744,7 @@ export function startJanitor(deps: JanitorDeps): { readonly first: Promise<void>
       // An empty disk scan shouldn't keep a finished provider sweep open through the next tick.
       // Start both together and wait for both even if one fails, so passes never overlap.
       const [disks, boxes] = await Promise.allSettled([
-        sweepUnusedDisks(deps, unusedCursor, cut.signal, secrets),
+        sweepUnusedDisks(deps, unusedCursor, cut.signal, secrets, said),
         sweepServerComputers(deps, cut.signal, scopedCursor, secrets),
       ]);
       if (disks.status === "rejected" && !cut.signal.aborted) deps.log(`the computer janitor could not sweep unused Archil disks: ${redactedProviderText(disks.reason, [...secrets])}`);
@@ -724,9 +753,7 @@ export function startJanitor(deps: JanitorDeps): { readonly first: Promise<void>
         // A sweep the close cut says nothing more.
         if (cut.signal.aborted) break;
         if (!swept.ok) {
-          const fingerprint = createHash("sha256").update(`${swept.error.code}: ${swept.error.message}`).digest("hex");
-          if (said.get(provider) !== fingerprint) deps.log(`the computer janitor could not sweep ${provider}'s computers: ${redactedProviderText(swept.error, [...secrets])}`);
-          said.set(provider, fingerprint);
+          if (newFailure(said, provider, `${swept.error.code}: ${swept.error.message}`)) deps.log(`the computer janitor could not sweep ${provider}'s computers: ${redactedProviderText(swept.error, [...secrets])}`);
           continue;
         }
         said.delete(provider);

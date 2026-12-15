@@ -851,6 +851,79 @@ test("a failed owner read after deletion is reported without scheduling the disk
   assert.deepEqual(log.map(line => line.replace(/^at=\S+ /, "")), [`event=archil_disk_delete_check_failed diskId=${id} region=${east} level=error`]);
 });
 
+test("a missing disk owner is logged once per key until the cleanup record expires after seven days", async t => {
+  const db = await sweptStore(t);
+  const ids = ["dsk-1000000000000001", "dsk-2000000000000002"];
+  const keys = [await unusedDisk(db.settings, ids[0]), await unusedDisk(db.settings, ids[1], east, { kind: "workspace", id: null })];
+  const rows = () => db.settings.all({ prefix: "archil.unused-disk." });
+  const expires = (await rows()).map(row => row.updatedAt + 7 * 24 * 60 * 60_000);
+  let now = Math.min(...expires) - 1, scans = 0;
+  const settings = over(db.settings, { all: async filter => {
+    if (filter.prefix === "archil.unused-disk.") scans++;
+    return db.settings.all(filter);
+  } });
+  const store = over(db, { settings, sealedKeys: over(db.sealedKeys, { clock: async () => now }) });
+  const control = archilControlFetch({ region: east, strict: true, disks: ids.map(id => ({ id })) });
+  const log = [];
+  const janitor = startJanitor({ store, computers: computers([], {}), env: diskEnv, mountControl: { fetch: control.fetch },
+    everyMs: 20, log: line => log.push(line) });
+  t.after(() => janitor.close());
+  await janitor.first;
+  await until(async () => scans >= 3, "two full sweeps with the same missing owners");
+  assert.equal((await rows()).length, 2);
+  for (const key of keys) assert.equal(log.filter(line => line.includes(key)).length, 1);
+  now = Math.max(...expires);
+  await until(async () => (await rows()).length === 0, "the expired cleanup records to go");
+  for (const key of keys) {
+    const lines = log.filter(line => line.includes(key));
+    assert.equal(lines.length, 2);
+    assert.match(lines[0], /owner row is missing/);
+    assert.match(lines[1], /7 days.*kept the disk/);
+  }
+  assert.deepEqual(control.requests, []);
+  assert.deepEqual([...control.disks.keys()], ids);
+});
+
+test("an already expired cleanup record with no owner is dropped once even with Archil off", async t => {
+  const db = await sweptStore(t);
+  const key = await unusedDisk(db.settings, "dsk-1000000000000001");
+  const now = (await db.sealedKeys.clock()) + 8 * 24 * 60 * 60_000;
+  const store = over(db, { sealedKeys: over(db.sealedKeys, { clock: async () => now }) });
+  const log = [];
+  const janitor = startJanitor({ store, computers: computers([], {}), env: {}, log: line => log.push(line) });
+  await janitor.first;
+  await janitor.close();
+  assert.equal(await db.settings.get(key), undefined);
+  assert.equal(log.length, 1);
+  assert.ok(log[0].includes(key));
+  assert.match(log[0], /7 days.*kept the disk/);
+});
+
+test("expiry keeps cleanup records with a damaged owner or a concurrent replacement", async t => {
+  const db = await sweptStore(t);
+  const damaged = await unusedDisk(db.settings, "dsk-1000000000000001");
+  await db.settings.put("archil.agent.agent-1", { diskId: "unreadable" });
+  const diskId = "dsk-2000000000000002";
+  const key = await unusedDisk(db.settings, diskId, east, { kind: "workspace", id: null });
+  const replacement = { diskId, region: east, scope: { kind: "workspace", id: "other" } };
+  const settings = over(db.settings, { removeIf: async (name, value) => {
+    if (name === key) await db.settings.put(key, replacement);
+    return db.settings.removeIf(name, value);
+  } });
+  const now = (await db.sealedKeys.clock()) + 8 * 24 * 60 * 60_000;
+  const store = over(db, { settings, sealedKeys: over(db.sealedKeys, { clock: async () => now }) });
+  const control = archilControlFetch({ region: east, strict: true });
+  const log = [];
+  const janitor = startJanitor({ store, computers: computers([], {}), env: diskEnv, mountControl: { fetch: control.fetch }, log: line => log.push(line) });
+  await janitor.first;
+  await janitor.close();
+  assert.ok(await db.settings.get(damaged));
+  assert.deepEqual(await db.settings.get(key), replacement);
+  assert.deepEqual(control.requests, []);
+  assert.equal(log.length, 1);
+  assert.ok(log[0].includes(damaged));
+});
+
 test("the janitor limits unused disk retries and never substitutes a default key for a missing region", async t => {
   const db = await sweptStore(t);
   const missing = await unusedDisk(db.settings, "dsk-0000000000000000");

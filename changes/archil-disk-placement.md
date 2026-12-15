@@ -8,5 +8,6 @@ changes. Older records and uploads use the default region. Invalid rules stop st
 key prevents access to disks there. A missing upload destination key or an inconsistent disk record returns 503.
 When two regions race to create a disk with different IDs, Serve removes the unused disk and the janitor
 retries any unconfirmed deletion. Matching IDs and disks bound to a workspace or named by a launch
-are protected from cleanup.
+are protected from cleanup. If the owner row is missing, the janitor drops the cleanup record after
+seven days and keeps the disk. Serve logs an error if the owner names a disk when its deletion finishes.
 Panes on workspace disks keep the agent's learning. Deleting a run there removes only that run's folder.

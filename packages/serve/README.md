@@ -2032,6 +2032,8 @@ confirm removal, Serve records the disk's scope at `archil.unused-disk.<region>.
 in that region only while the scope names a different disk. It clears the record when Archil confirms the disk
 is gone or the scope now names that disk. A workspace launch binding or a run that named the disk
 (even a purged run) cancels both immediate cleanup and janitor retries.
+If the owner row is missing, the janitor warns once per record and leaves the disk in place. When the
+cleanup record is seven days old and the owner row is missing, the janitor logs that it dropped the record.
 If the owner row names the disk when deletion finishes, Serve logs `archil_published_disk_deleted` at
 error level with the disk ID and region. If Serve cannot read the row after deletion it logs
 `archil_disk_delete_check_failed` with the same fields.

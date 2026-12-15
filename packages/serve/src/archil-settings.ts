@@ -281,9 +281,9 @@ async function launchUsesDisk(store: { settings: Pick<Settings, "get">; runs: Pi
     (await store.runs.list({ disk: diskId, purged: true, limit: 1 })).length > 0;
 }
 
-/** Recheck a placement loss against the scope's current record. A later writer may have
- *  published this very id, even in a legacy row. That cancels the cleanup. */
-export async function unusedDiskOf(store: { settings: Pick<Settings, "get">; runs: Pick<Runs, "list"> }, key: string, value: unknown, defaultRegion: string) {
+/** A published disk cancels cleanup. A missing owner leaves only the cleanup record eligible
+ *  for expiry. Only a different disk in the owner row permits deletion. */
+export async function unusedDiskOf(store: { settings: Pick<Settings, "get">; runs: Pick<Runs, "list"> }, key: string, value: unknown, defaultRegion?: string) {
   const { diskId, region, scope } = (value ?? {}) as Partial<ArchilDiskRecord>;
   const owner = scope?.kind === "agent" && nonEmpty(scope.id) ? agentDiskKey(scope.id)
     : scope?.kind === "workspace" && (scope.id === null || nonEmpty(scope.id)) ? workspaceDiskKey(scope.id) : undefined;
@@ -291,7 +291,11 @@ export async function unusedDiskOf(store: { settings: Pick<Settings, "get">; run
       key !== unusedDiskKey(region, diskId)) throw new Error("invalid unused disk record");
   if (await launchUsesDisk(store, diskId)) return undefined;
   const current = await storedDiskOf(store, owner, scope, defaultRegion);
-  if (!current) throw new Error(`cannot confirm a different disk in ${owner}`);
+  if (!current) {
+    // storedDiskOf also returns undefined for an unreadable id. Keep that record for repair.
+    if (await store.settings.get(owner) === undefined) return "missing" as const;
+    throw new Error(`cannot confirm a different disk in ${owner}`);
+  }
   return current.diskId === diskId ? undefined : { diskId, region, owner };
 }
 
@@ -338,6 +342,7 @@ export async function storePendingDisk(
       const unused = unusedDiskKey(disk.region, disk.diskId);
       try {
         const loser = await unusedDiskOf(store, unused, disk, defaultRegion);
+        if (loser === "missing") throw new Error(`the owner row ${key} is missing`);
         if (loser) {
           await discard();
           await checkDeletedDisk(store.settings, loser);
