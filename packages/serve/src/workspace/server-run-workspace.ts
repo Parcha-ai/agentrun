@@ -77,7 +77,9 @@ export function readOnlyWorkspace(workspace: Pick<Workspace, "read" | "list" | "
 type DiskLocation = { diskId: string; region: string };
 async function diskForRead(store: Pick<Store, "runs" | "settings">, runId: string, agentId: string, defaults: ArchilSettings, placement: boolean): Promise<DiskLocation | undefined> {
   const named = await store.runs.launch(runId).then((row) => readLaunchBody(row.body)?.archilDisk, (error: unknown) => (error instanceof StoreLaunchMissing ? undefined : Promise.reject(error)));
-  const pin = named ?? await runDiskKept(store, runId);
+  // Without placement the first claim's pin fences retries only. Files and recordings
+  // follow the launch or, when it named no disk, the agent's current disk.
+  const pin = named ?? (placement ? await runDiskKept(store, runId) : undefined);
   if (pin) return { diskId: pin.diskId, region: pin.region ?? defaults.region };
   return agentDiskOf(store, agentId, defaults.region, placement);
 }
