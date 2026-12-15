@@ -120,12 +120,18 @@ const bare = (type: string | undefined): string => {
   return ALIASES.get(plain) ?? plain;
 };
 
+/** The ftyp major brands of ISO files that are not MP4 or M4A: HEIF and AVIF images and sequences, QuickTime, 3GPP (its extended, general, streaming and progressive-download brands too: 3ge, 3gg, 3gs, 3gr) and 3GPP2. */
+const NOT_MP4_BRAND = /^(?:hei[cxms]|hev[cxms]|mif1|msf1|avi[fs]|qt {2}|3g[p2egrs])/;
+
+/** Whether `bytes` are an ISO media file (an ftyp box first) of a brand that is not MP4 or M4A. */
+const notMp4 = (bytes: Uint8Array): boolean => ascii(bytes, 4, "ftyp") && NOT_MP4_BRAND.test(String.fromCharCode(...bytes.subarray(8, 12)));
+
 /** The media type `bytes` are by their signature, and its extension, when that extension is one of `allowed`; else
  *  undefined (bytes of no media type, or of one outside `allowed`). A signature some types share (an ISO media file is
  *  video/mp4 or audio/mp4) is the first of `preferred` it allows, else its own first type; `types`, every type it allows. */
 export function signatureOf(bytes: Uint8Array, allowed: ReadonlySet<string>, ...preferred: string[]): { type: string; extension: string; types: readonly string[] } | undefined {
   const kind = MEDIA.find((one) => one.test(bytes));
-  if (!kind) return undefined;
+  if (!kind || notMp4(bytes)) return undefined;
   for (const type of [...preferred.filter((one) => kind.types.includes(one)), ...kind.types]) {
     const extension = extensionOf(type);
     if (extension && allowed.has(extension)) return { type, extension, types: kind.types };
@@ -240,6 +246,9 @@ export async function webSave(args: unknown, work: Workspace, options: SaveOptio
     const named = typeOf(at) === undefined ? "none" : bare(typeOf(at));
     const host = bare(file.contentType) || "none";
     // A type the path or the host said that the bytes may be is kept (an audio-only ISO file named .m4a stays one).
+    // An ISO file of a brand no saved type is (a HEIF or AVIF image, QuickTime, 3GPP) shares MP4's signature but plays as
+    // none: refused, never saved as an .mp4, whatever was declared.
+    if (bySignature && notMp4(file.bytes)) return { ok: false, url: final, path: at, refused: "refused: the bytes are a HEIF, AVIF, QuickTime or 3GPP file, a type the run's files don't take" };
     const signed = bySignature ? signatureOf(file.bytes, bySignature, named, host) : undefined;
     let overruled: Saved["overruled"];
     if (signed) {

@@ -11210,6 +11210,7 @@ class _LimitsRequired(TypedDict):
 
 
 class Limits(_LimitsRequired, total=False):
+    fal_quote_max_body_bytes: int
     free_model_requests: int
 
 

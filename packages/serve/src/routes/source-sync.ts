@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { send } from "../http-reply.js";
 import { type AgentEntry, agentView } from "../agents-store.js";
 import { BODY_FIELDS } from "../body-fields.js";
 import { ApiError } from "../errors.js";
@@ -22,7 +23,6 @@ interface SourceSyncDeps {
   agentWrite<T>(id: string, work: () => Promise<T>): Promise<T>;
   agentExtra(entry: AgentEntry): Promise<Parameters<typeof agentView>[2]>;
   linkOrigin(req: IncomingMessage): string;
-  send(res: ServerResponse, status: number, body: unknown): void;
   reconcileProjectCheckpoints(id: string): Promise<unknown>;
   acknowledgeProjects(id: string, receipts: unknown): Promise<void>;
   bindSourceTool(id: string, requirement: SourceSnapshotTool, server: string): Promise<void>;
@@ -34,7 +34,7 @@ function rethrowSourceError(error: unknown): never {
 }
 
 export function sourceSyncRoutes({
-  sources, bodyOf, needAgent, agentWrite, agentExtra, linkOrigin, send,
+  sources, bodyOf, needAgent, agentWrite, agentExtra, linkOrigin,
   reconcileProjectCheckpoints, acknowledgeProjects, bindSourceTool,
 }: SourceSyncDeps) {
   async function getSourceSync(res: ServerResponse, id: string) {

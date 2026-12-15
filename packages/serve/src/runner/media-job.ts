@@ -8,7 +8,10 @@ import { bookedIn, type PaidBooking, roomOf } from "../paid-calls.js";
 import { MediaProblem } from "./media-failure.js";
 
 // `unsaved`: why the job's last collection saved no output (unsavedReasons), the host's bounded words alone.
-type Intent = { step: string; index: number; digest: string; model: string; failures?: number; unsaved?: readonly string[] };
+/** `failures`: the job's result reads that failed and were made again, at most 5 in a row (a pending answer starts it
+ *  again); `saveFailures`: its collections whose outputs could not be saved and were made again, at most 3 in all
+ *  (media-effects.ts), kept through every park. Two counts, so neither spends the other's. */
+type Intent = { step: string; index: number; digest: string; model: string; failures?: number; saveFailures?: number; unsaved?: readonly string[] };
 export type MediaReceipt = Intent & { request_id: string; usd: number; app?: string };
 export type MediaJobState = Intent | (MediaReceipt & { wakeAt: number; polls: number });
 type Collected = Extract<FalAnswer, { ok: true }>;
@@ -111,9 +114,11 @@ export async function driveMediaJob(job: MediaJob): Promise<JobResult> {
     const answer = await falJob({ model, request_id: receipt.request_id }, { ...gateway, signal, deadlineMs: 0, ...(receipt.app ? { receiptApp: receipt.app } : {}) });
     signal.throwIfAborted();
     if (answer.ok) return { state: "complete", receipt, answer };
-    if ("pending" in answer) return park(receipt, prior.polls + 1);
+    // Pending: the read count starts again (a slow job polls IN_PROGRESS for long), the save count never does.
+    if ("pending" in answer) return park({ ...receipt, ...(prior.saveFailures ? { saveFailures: prior.saveFailures } : {}) }, prior.polls + 1);
     if ("retryable" in answer && answer.retryable && (prior.failures ?? 0) < 5) {
-      return park({ ...receipt, failures: (prior.failures ?? 0) + 1 }, prior.polls + 1);
+      // The receipt is made from the intent: the save count it had is carried over, so a failed read never resets it.
+      return park({ ...receipt, failures: (prior.failures ?? 0) + 1, ...(prior.saveFailures ? { saveFailures: prior.saveFailures } : {}) }, prior.polls + 1);
     }
     // Never include provider bodies or asset URLs in task errors. fal's 422 is its refusal of the caller's input: say so
     // by its kind alone, as its body can quote that input.

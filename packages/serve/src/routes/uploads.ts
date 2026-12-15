@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { send } from "../http-reply.js";
 import { ApiError } from "../errors.js";
 import { isJson } from "../page.js";
 import { logLine } from "../print.js";
@@ -16,11 +17,10 @@ interface UploadRouteDeps {
   uploadsHere(make?: boolean): Promise<UploadStore>;
   bodyOf(req: IncomingMessage): Promise<Json>;
   idempotent(req: IncomingMessage, path: string, body: Json, work: () => Promise<Answer>): Promise<Answer>;
-  send(res: ServerResponse, status: number, body: unknown, headers?: Record<string, string>): void;
   readonly log: ((line: string) => void) | undefined;
 }
 
-export function uploadRoutes({ uploadsHere, bodyOf, idempotent, send, log }: UploadRouteDeps) {
+export function uploadRoutes({ uploadsHere, bodyOf, idempotent, log }: UploadRouteDeps) {
   /** The uploads index's first pass while it runs (UploadStore.index): one at a time. */
   let uploadsIndexing: Promise<void> | undefined;
 

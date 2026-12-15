@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { send } from "../http-reply.js";
 import { type ChatGPTPlan, PlanSignInRefused, SIGN_OUT_UNCONFIRMED } from "../chatgpt-plan.js";
 import { ClaudeLoginRefused, type ClaudeLoginSignOut, type ClaudeLoginView } from "../claude-login.js";
 import { ApiError } from "../errors.js";
@@ -8,7 +9,6 @@ interface LoginDeps {
   readonly plan: Pick<ChatGPTPlan, "view" | "startSignIn" | "finishSignIn" | "signOut">;
   planNow(): Promise<void>;
   bodyOf(req: IncomingMessage): Promise<Json>;
-  send(res: ServerResponse, status: number, body: unknown, headers?: Record<string, string>): void;
   loginActions(): {
     view(): Promise<ClaudeLoginView>;
     turnOn(body: unknown): Promise<ClaudeLoginView>;
@@ -33,7 +33,7 @@ function rethrowLoginError(error: unknown): never {
   throw error;
 }
 
-export function loginRoutes({ plan, planNow, bodyOf, send, loginActions }: LoginDeps) {
+export function loginRoutes({ plan, planNow, bodyOf, loginActions }: LoginDeps) {
   // The ChatGPT sign-in (chatgpt-plan.ts): a step it refuses is 400 in its words; its token is in no answer.
   async function getChatGPTSignIn(res: ServerResponse) {
     await planNow();

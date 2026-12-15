@@ -929,6 +929,7 @@ export interface components {
       min: components["Usd"];
       max: components["Usd"];
     } | null;
+    fal_quote_max_body_bytes?: number;
     free_model_requests?: number;
   };
   MessageCreate: {

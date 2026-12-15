@@ -787,8 +787,8 @@ setting:
 
 A proxy isn't read from the environment either. E2B's SDK and Morph's SSH gateway, the two clients Node's own proxy
 doesn't reach, follow the one the process installed into Node (`--use-env-proxy`, `NODE_USE_ENV_PROXY` or
-`http.setGlobalProxyFromEnv`, which serve calls at start), as `fetch` does: `src/env-proxy.ts` reads it from Node's
-`https.globalAgent`. A process that installed none has them go direct.
+`http.setGlobalProxyFromEnv`, which serve calls at start), routed as serve routes `fetch`: `src/env-proxy.ts` reads it
+from Node's `https.globalAgent`. A process that installed none has them go direct.
 
 `scripts/check-env.mjs` holds the library to this: it reads every file under `src/` outside `src/conformance/`, those
 in its directories (`src/docker/`) included, with TypeScript's parser and fails on any use of `process.env` (dotted,
