@@ -661,6 +661,49 @@ test("archil: grep drops a match the disk's grep found through a link an exec ma
   assert.deepEqual((await workspace.grep("secret", { glob: "**/*link" })).matches, [], "a glob that picks the links");
 });
 
+test("archil: a link the disk's grep followed and that is swapped for a file of the run's own before the check still drops the other folder's line", async () => {
+  const { disk, workspace } = fresh();
+  disk.linksAsArchil = true;
+  disk.files.set("agents/other-0123456789abcdef/secret.txt", Buffer.from("needle secret\n"));
+  await workspace.write("own.txt", "needle own\n");
+  await workspace.exec(["ln", "-s", "/mnt/archil/agents/other-0123456789abcdef/secret.txt", "swap"], { env: ENV, timeoutMs: 10_000 });
+  const grep = disk.grep.bind(disk);
+  let followed;
+  // Between the disk's grep and the folder's listing, the link becomes a regular file with bytes: the listing alone passes it.
+  disk.grep = async (request) => {
+    const answer = await grep(request);
+    followed = answer.matches.map((m) => `${m.file}:${m.text.trim()}`).sort();
+    disk.links.delete(`${ROOT}/swap`);
+    disk.files.set(`${ROOT}/swap`, Buffer.from("needle mine\n"));
+    return answer;
+  };
+  assert.deepEqual((await workspace.grep("needle")).matches, [{ path: "own.txt", line: 1, text: "needle own" }]);
+  assert.deepEqual(followed, [`${ROOT}/own.txt:needle own`, `${ROOT}/swap:needle secret`], "the disk's grep did return the other folder's line");
+});
+
+test("archil: a grep's glob tests of many matched files leave serve's event loop turning", async () => {
+  // A long glob with a "/" under a path, against 900 files with long paths: each test takes milliseconds, and they once
+  // ran one per match, back to back.
+  const { disk, workspace } = fresh();
+  const deep = `${"a".repeat(240)}/${"a".repeat(240)}`;
+  for (let i = 0; i < 900; i++) disk.files.set(`${ROOT}/notes/${deep}/a${i}`, Buffer.from("needle\n"));
+  const glob = `notes/${"**/*a?".repeat(41)}zz`;
+  assert.ok(glob.length <= 256);
+  let widest = 0;
+  let at = performance.now();
+  const ticker = setInterval(() => { const now = performance.now(); widest = Math.max(widest, now - at); at = now; }, 5);
+  const started = performance.now();
+  try {
+    const answer = await workspace.grep("needle", { path: "notes", glob, timeMs: 10_000 });
+    assert.deepEqual(answer.matches, []);
+  } finally {
+    // The gap still open when grep answered counts too: a loop held to the end never lets the ticker see it.
+    widest = Math.max(widest, performance.now() - at);
+    clearInterval(ticker);
+  }
+  assert.ok(widest < 750, `the event loop waited ${Math.round(widest)} ms at once (the whole grep took ${Math.round(performance.now() - started)} ms)`);
+});
+
 test("archil: a workspace made without a region and a disk token refuses mountSpec and attach in words; nothing is called", async () => {
   const { disk, workspace } = fresh();
   for (const call of [() => workspace.mountSpec(), () => workspace.attach({}, { readBackOf: () => ({}) })]) {
