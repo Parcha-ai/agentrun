@@ -2,7 +2,7 @@
 // clients see when the path exists but the method or capability is unavailable.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { takesBytes } from "../dist/server.js";
+import { ROUTES, takesBytes } from "../dist/server.js";
 import { call, serve } from "./support.mjs";
 
 const failure = (code, message, extra) => JSON.stringify({
@@ -76,4 +76,10 @@ test("the page's byte-body exception matches the whole upload path and the exact
     ["post", "/files", false],
     [undefined, "/files", false],
   ]) assert.equal(takesBytes(method, path), expected, `${method} ${path}`);
+});
+
+test("the server exports the route table and byte predicate by identity", async () => {
+  const http = await import("../dist/http-routes.js");
+  assert.strictEqual(ROUTES, http.ROUTES);
+  assert.strictEqual(takesBytes, http.takesBytes);
 });
