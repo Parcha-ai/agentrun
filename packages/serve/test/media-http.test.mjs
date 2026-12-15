@@ -396,7 +396,8 @@ test("a media run whose gateway is down ends as catalog_unavailable, retryable, 
 
 // A program's own catalog call ends by name too, never internal, with nothing sent or charged: a lookup while the
 // catalog is still loading (no answer about the model yet) and a catalog that does not answer are retryable; a catalog
-// that refuses the call (here a 403 to the run's key) is not, and says nothing about running again.
+// that refuses the call (here a 403 to the run's key) is not, and says nothing about running again; nor is one that
+// rejects the call's query (here a stale cursor), which points at the program's arguments rather than the run's access.
 for (const { name, code, answer, kind, says, retryable = true } of [
   {
     name: "media.search({ id }) while the catalog is still loading", kind: "catalog_loading", says: /still loading/,
@@ -412,6 +413,11 @@ for (const { name, code, answer, kind, says, retryable = true } of [
     name: "media.search({ id }) when the catalog refuses the run's key", kind: "catalog_refused", says: /refused this call/, retryable: false,
     code: 'return await media.search({id:"demo/private-model"})',
     answer: () => new Response("gateway down: forbidden", { status: 403 }),
+  },
+  {
+    name: "media.list with a cursor the catalog no longer takes", kind: "catalog_query", says: /rejected this call's query.*first page/, retryable: false,
+    code: 'return await media.list({cursor:"private-stale"})',
+    answer: () => new Response("gateway down: bad cursor", { status: 400 }),
   },
 ]) {
   test(`${name} ends as ${kind}, ${retryable ? "retryable" : "not retryable"}, with nothing sent`, async (t) => {
