@@ -18,18 +18,31 @@ const BODY = Buffer.alloc(64 * 1024, "a");
 const unread = (pattern) => (error) => error instanceof BrowserFailureError && error.failure.code === "command_failed" && error.failure.retryable === true && pattern.test(error.message);
 const fin = (socket) => socket.end();
 const reset = (socket) => socket.resetAndDestroy();
+/** A reset once the reader has taken `n` bytes of body. A reset any sooner can drop bytes still on their way, so a row
+ *  that counts what came waits for it to be read. */
+const resetAfter = (n) => (socket, reader) => reader.read(n).then(() => socket.resetAndDestroy());
 
-/** A raw HTTP/1.1 server: each connection's first request is answered by `serve(socket, n)`, `n` the connection's number
- *  from 1. Its connections are destroyed when the test ends. The readers reach it through `fetchImpl`, as from a public
- *  host whose name was checked. */
+/** A raw HTTP/1.1 server: each connection's first request is answered by `serve(socket, n, reader)`, `n` the
+ *  connection's number from 1. `reader.read(n)` settles once the reader has taken n bytes of body, `reader.ended()` once
+ *  it has read the body to its end. Its connections are destroyed when the test ends. The readers reach it through
+ *  `fetchImpl`, as from a public host whose name was checked. */
 async function rawServer(t, serve) {
   const sockets = new Set();
   let n = 0;
+  let taken = 0;
+  let ended = false;
+  const waiting = new Set();
+  const settle = () => { for (const wait of waiting) if (wait()) waiting.delete(wait); };
+  const when = (ready) => new Promise((resolve) => {
+    const wait = () => ready() && (resolve(), true);
+    if (!wait()) waiting.add(wait);
+  });
+  const reader = { read: (bytes) => when(() => taken >= bytes), ended: () => when(() => ended) };
   const server = net.createServer((socket) => {
     sockets.add(socket);
     socket.on("error", () => undefined);
     const mine = (n += 1);
-    socket.once("data", () => serve(socket, mine));
+    socket.once("data", () => serve(socket, mine, reader));
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() => {
@@ -37,14 +50,23 @@ async function rawServer(t, serve) {
     server.close();
   });
   const port = server.address().port;
-  return { port, lookup: async () => [PUBLIC], fetchImpl: (url, init) => undiciFetch(`http://127.0.0.1:${port}${new URL(url).pathname}`, init) };
+  const fetchImpl = async (url, init) => {
+    const res = await undiciFetch(`http://127.0.0.1:${port}${new URL(url).pathname}`, init);
+    if (!res.body) return res;
+    const body = res.body.pipeThrough(new TransformStream({
+      transform(chunk, controller) { taken += chunk.byteLength; settle(); controller.enqueue(chunk); },
+      flush() { ended = true; settle(); },
+    }));
+    return new Response(body, { status: res.status, statusText: res.statusText, headers: res.headers });
+  };
+  return { port, lookup: async () => [PUBLIC], fetchImpl };
 }
 
 const head = (lines) => `HTTP/1.1 200 OK\r\ncontent-type: text/html\r\n${lines.map((line) => `${line}\r\n`).join("")}\r\n`;
-/** A 200 whose `headers` and `bytes` are written, then its connection ended by `end` (fin or reset). */
-const replying = (headers, bytes, end) => (socket) => {
+/** A 200 whose `headers` and `bytes` are written, then its connection ended by `end(socket, reader)`. */
+const replying = (headers, bytes, end) => (socket, n, reader) => {
   socket.write(head(headers));
-  socket.write(bytes, () => setImmediate(() => end(socket)));
+  socket.write(bytes, () => setImmediate(() => end(socket, reader)));
 };
 
 const READERS = [["publicFetch", publicFetch], ["publicDownload", publicDownload], ["publicHead", publicHead]];
@@ -78,10 +100,10 @@ test("a reply with nothing but its connection's close to end it: closed by its h
   const CASES = [
     // [what, bytes, end, a page's reset]
     ["whole, closed", BODY, fin, false],
-    ["whole, closed, then reset", BODY, (socket) => { socket.end(); setTimeout(() => socket.resetAndDestroy(), 20); }, false],
-    ["half, reset", half, reset, true],
+    ["whole, closed, then reset", BODY, (socket, reader) => { socket.end(); reader.ended().then(() => socket.resetAndDestroy()); }, false],
+    ["half, reset", half, resetAfter(half.length), true],
     // A host that resets every connection after a whole page: HTTP/1.1 can't tell it from a short one, so it is marked.
-    ["whole, reset", BODY, reset, true],
+    ["whole, reset", BODY, resetAfter(BODY.length), true],
   ];
   for (const [what, bytes, end, marked] of CASES) {
     for (const cut of [false, true]) {
@@ -98,13 +120,13 @@ test("a reply with nothing but its connection's close to end it: closed by its h
   }
   // A coding's own end says a body is whole: a gzip reply with no length, whole, then reset with no close, is unmarked.
   const gz = gzipSync(BODY);
-  const coded = await publicFetch(PAGE_URL, await rawServer(t, replying(["content-encoding: gzip"], gz, reset)));
+  const coded = await publicFetch(PAGE_URL, await rawServer(t, replying(["content-encoding: gzip"], gz, resetAfter(BODY.length))));
   assert.equal(coded.body.length, BODY.length, "gzip, whole, reset");
   assert.equal(coded.reset, undefined, "gzip, whole, reset: its coding ended it");
   // A length, chunking or a coding ends a reply on its own: a reset after it marks nothing.
   const chunked = Buffer.from(`${BODY.length.toString(16)}\r\n${BODY.toString("latin1")}\r\n0\r\n\r\n`, "latin1");
   for (const [what, headers, bytes] of [["a length", [`content-length: ${BODY.length}`], BODY], ["chunked", ["transfer-encoding: chunked"], chunked]]) {
-    const page = await publicFetch(PAGE_URL, await rawServer(t, replying(headers, bytes, reset)));
+    const page = await publicFetch(PAGE_URL, await rawServer(t, replying(headers, bytes, resetAfter(BODY.length))));
     assert.equal(page.body.length, BODY.length, what);
     assert.equal(page.reset, undefined, what);
   }

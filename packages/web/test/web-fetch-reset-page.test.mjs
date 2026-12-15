@@ -21,15 +21,20 @@ function lines(n) {
   return out.slice(0, n);
 }
 
-/** A raw server answering `text` as text/plain with no length, chunking or coding, then ending its connection by `end`. */
+/** A raw server answering `text` as text/plain with no length, chunking or coding, then ending its connection by
+ *  `end(socket, read)`, where `read` settles once the fetch has taken every byte of the body: a reset any sooner can drop
+ *  bytes still on their way. */
 async function served(t, text, end) {
   const sockets = new Set();
+  let taken = 0;
+  let wholeRead;
+  const read = new Promise((resolve) => { wholeRead = resolve; });
   const server = net.createServer((socket) => {
     sockets.add(socket);
     socket.on("error", () => undefined);
     socket.once("data", () => {
       socket.write("HTTP/1.1 200 OK\r\ncontent-type: text/plain; charset=utf-8\r\n\r\n");
-      socket.write(text, () => setImmediate(() => end(socket)));
+      socket.write(text, () => setImmediate(() => end(socket, read)));
     });
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -38,12 +43,24 @@ async function served(t, text, end) {
     server.close();
   });
   const port = server.address().port;
-  return (url, init) => undiciFetch(`http://127.0.0.1:${port}${new URL(url).pathname}`, init);
+  const bytes = Buffer.byteLength(text);
+  return async (url, init) => {
+    const res = await undiciFetch(`http://127.0.0.1:${port}${new URL(url).pathname}`, init);
+    if (!res.body) return res;
+    const body = res.body.pipeThrough(new TransformStream({
+      transform(chunk, controller) {
+        taken += chunk.byteLength;
+        if (taken >= bytes) wholeRead();
+        controller.enqueue(chunk);
+      },
+    }));
+    return new Response(body, { status: res.status, statusText: res.statusText, headers: res.headers });
+  };
 }
 
 test("a page whose connection was reset before its host closed it says, on every part, that it may end early, and its last part's line says why", async (t) => {
   const text = lines(120_000);
-  const fetchImpl = await served(t, text, (socket) => socket.resetAndDestroy());
+  const fetchImpl = await served(t, text, (socket, read) => read.then(() => socket.resetAndDestroy()));
   const w = web();
   const parts = [];
   for (let offset = 0; parts.length < 10; ) {
