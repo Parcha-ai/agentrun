@@ -69,34 +69,35 @@ test("a final sync that hangs is cut at its deadline: said as timed out, and the
   assert.deepEqual(outcomeOf(hung.row), outcomeOf(clean.row));
 });
 
-test("a run that captures a moved project makes no final sync before its end: the capture's own sync, through the same queue, is the folder's last, so a final sync that would hang never holds the capture or the end", async (t) => {
-  // The folder's syncs through the real queue (synced-folder.ts syncOf), one after another: the final sync's hangs (a
-  // provider that stalls), the capture's lands. Registered as for any run, the final sync would be cut at its deadline
-  // and left in the queue, and the capture's sync behind it would wait forever: the run would never end.
-  const { syncOf } = await import("../dist/workspace/synced-folder.js");
+/** A run that captures a moved project at its end, its synced folder's syncs through the real queue (synced-folder.ts
+ *  syncOf) behind the final-sync guard (finalGuarded), as resolve-computer wires them: the final sync, made before the
+ *  end, answers `final()`; every other lands. The ended row, the capture's receipt, the sync failures said on the root,
+ *  and the syncs asked, in order. */
+async function capturedEnd(t, final) {
+  const { syncOf, finalGuarded } = await import("../dist/workspace/synced-folder.js");
   const opened = await stores({ runners: 1 });
   await queue(opened.server, "run-1");
   const suite = suiteTools();
   const spec = piAdapterSpec({ script: [{ say: "done" }], tools: suite.tools, hooks: quiet });
   const asked = [];
-  let made = 0;
-  const queued = syncOf({ folder: { sync: async () => (asked[made++] === "final" ? new Promise(() => {}) : { ok: true, value: { put: 0, mkdir: 0 } }) } });
+  const guarded = finalGuarded(syncOf({ folder: { sync: async () => (asked.at(-1) === "final" ? final() : { ok: true, value: { put: 0, mkdir: 0 } }) } }));
   const states = [];
   const project = { version: 1, sourceId: "src-1", runId: "run-1", epoch: 1 };
   const loop = createAdapterLoop(async (claim, run) => {
     const beforeRelease = [];
     const computer = {
-      finalSync: { provider: "daytona", sync: () => (asked.push("final"), queued()) },
+      finalSync: { provider: "daytona", sync: () => (asked.push("final"), guarded.final()) },
       settle: async () => {},
     };
-    const syncProject = async () => {
-      asked.push("capture");
-      states.push((await opened.server.runs.get("run-1")).state);
-      if (!(await queued()).ok) throw new Error("The project folder could not be durably synchronized.");
-    };
-    registerComputerRelease((hook) => void beforeRelease.push(hook), computer, { runId: claim.runId, log: () => {}, deadlineMs: 100, capturesProject: true });
+    // As every run registers it now, a run that captures a moved project too.
+    registerComputerRelease((hook) => void beforeRelease.push(hook), computer, { runId: claim.runId, log: () => {}, deadlineMs: 100 });
     const projectCheckpoint = {
-      capture: async (signal) => (await syncProject(signal), { ...project, status: "discarded", reason: "auxiliary_project_changes_not_applied" }),
+      capture: async () => {
+        asked.push("capture");
+        states.push((await opened.server.runs.get("run-1")).state);
+        if (!(await guarded.sync()).ok) throw new Error("The project folder could not be durably synchronized.");
+        return { ...project, status: "discarded", reason: "auxiliary_project_changes_not_applied" };
+      },
       uncertain: () => ({ ...project, status: "uncertain", reason: "project_not_settled" }),
       timeoutMs: 5_000,
     };
@@ -108,9 +109,25 @@ test("a run that captures a moved project makes no final sync before its end: th
     const now = await opened.server.runs.get("run-1");
     return now.state === "ended" && now.runner === null && now;
   }, "the run ended and released", 15_000);
-  assert.deepEqual(asked, ["capture"], "no final sync before the end: the capture's sync was the folder's only one");
-  assert.deepEqual(states, ["running"], "made under the live claim, before the end");
   const { entries } = await journalRecords(opened.server.journal({ runId: "run-1", runner: "reader", epoch: row.epoch, until: 0, from: row.state }), BACKGROUND_CONTEXT);
-  assert.equal(entries.find((entry) => entry.kind === "agentrun.end")?.data.projectCheckpoint?.status, "discarded", "the capture's receipt, not an uncertain one");
-  assert.deepEqual(entries.filter((entry) => entry.kind === FOLDER_SYNC_FAILED), []);
+  const receipt = entries.find((entry) => entry.kind === "agentrun.end")?.data.projectCheckpoint;
+  return { row, receipt, said: entries.filter((entry) => entry.kind === FOLDER_SYNC_FAILED), asked, states };
+}
+
+test("a run that captures a moved project makes its final sync before its end too; when that sync hangs, the capture's own sync fails at once instead of queueing behind it, so the run ends, its project uncertain, the hung sync said", async (t) => {
+  const started = Date.now();
+  const hung = await capturedEnd(t, () => new Promise(() => {}));
+  assert.deepEqual(hung.asked, ["final", "capture"], "the final sync first, then the capture");
+  assert.deepEqual(hung.states, ["running"], "the capture under the live claim, before the end");
+  assert.equal(hung.receipt?.status, "uncertain", "the capture could not sync the folder, so its receipt is uncertain");
+  assert.equal(hung.said.length, 1, "the hung final sync said once");
+  assert.equal(hung.said[0].data.timed_out, true);
+  assert.ok(Date.now() - started < 5_000, "the run ended well within the capture's timeout: nothing waited on the hung sync");
+});
+
+test("a run that captures a moved project after a final sync that landed: the capture's sync runs as before, and its receipt is its own", async (t) => {
+  const landed = await capturedEnd(t, () => ({ ok: true, value: { put: 0, mkdir: 0 } }));
+  assert.deepEqual(landed.asked, ["final", "capture"]);
+  assert.equal(landed.receipt?.status, "discarded", "the capture's receipt, not an uncertain one");
+  assert.deepEqual(landed.said, []);
 });

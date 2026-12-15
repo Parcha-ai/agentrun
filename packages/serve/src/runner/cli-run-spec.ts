@@ -1034,7 +1034,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // holds the time. The release that deletes them comes after the end.
   if (computer.finalSync || computer.settle) {
     life = hostLifecycle();
-    registerComputerRelease(life.register.beforeRelease, computer, { runId: claim.runId, log, capturesProject: !!movedProject });
+    registerComputerRelease(life.register.beforeRelease, computer, { runId: claim.runId, log });
   }
   // Each fal job a submit left running that no answer since said had ended booked at its hold, before the end or park is
   // written, so the end's cost holds it (mcp-gateway.ts settleOpen); an answer in a later claim finds nothing open.

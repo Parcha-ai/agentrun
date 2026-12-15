@@ -148,10 +148,10 @@ test("parity: a computer with no synced folder registers what it did before the 
   assert.deepEqual(none, [], "nothing at all");
 });
 
-test("a run that captures a moved project registers no final sync, only its booking: the capture syncs the folder itself, and the release after the end syncs as before", async () => {
+test("every run with a synced folder registers its final sync and then its booking, a run that captures a moved project too: the guard on the folder's queue (synced-folder.ts finalGuarded), not a skip, keeps a hung final sync from holding the capture", async () => {
   const hooks = [];
   const order = [];
   registerComputerRelease((hook) => void hooks.push(hook), { finalSync: { provider: "daytona", sync: async () => (order.push("sync"), { ok: true, value: undefined }) }, settle: async () => void order.push("settle") }, { ...told([]), capturesProject: true });
   for (const hook of hooks) await hook({ commit: async () => {} });
-  assert.deepEqual(order, ["settle"]);
+  assert.deepEqual(order, ["sync", "settle"]);
 });

@@ -57,14 +57,9 @@ export function finalSyncRelease(final: FinalSync, told: Told): ReleaseHook {
 
 /** A claim's computer's part of the run's release, registered on the spec's beforeRelease in order: its synced folder's
  *  final sync first, so the booking after it holds the sync's time, then its time booked up to now (`settle`,
- *  compute-cost.ts). A computer with no synced folder registers its booking alone, as before the final sync moved here.
- *  `capturesProject`: the run captures a moved project at its end (the spec's projectCheckpoint), after these hooks. Its
- *  capture settles and syncs the folder itself (project-checkpoint.ts), and each of those waits behind any sync before it
- *  (synced-folder.ts syncOf): a final sync left at its deadline would hold the capture, and the run's end, forever. Such a
- *  run makes no final sync here; the capture's own sync is the folder's last before the end, a failure of it said in the
- *  checkpoint, and the release after the end syncs as before (resolve-computer.ts StartedComputer.final). */
-export function registerComputerRelease(register: (hook: (harness: Harness) => void | Promise<void>) => void, computer: Pick<ClaimComputer, "finalSync" | "settle">, told: Told & { readonly capturesProject?: boolean }): void {
+ *  compute-cost.ts). A computer with no synced folder registers its booking alone, as before the final sync moved here. */
+export function registerComputerRelease(register: (hook: (harness: Harness) => void | Promise<void>) => void, computer: Pick<ClaimComputer, "finalSync" | "settle">, told: Told): void {
   const { finalSync, settle } = computer;
-  if (finalSync && !told.capturesProject) register(finalSyncRelease(finalSync, told));
+  if (finalSync) register(finalSyncRelease(finalSync, told));
   if (settle) register(() => settle());
 }
