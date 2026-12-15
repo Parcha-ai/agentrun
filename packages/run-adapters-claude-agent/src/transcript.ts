@@ -75,11 +75,13 @@ export function withApiStatus(said: string, status: unknown): string {
   if (typeof status !== 'number' || !Number.isInteger(status) || status < 400 || status > 599 || API_STATUS.test(said)) return said;
   return `API Error: ${status} ${said}`;
 }
-/** `said` less its last text block when that block is exactly `error`, the CLI's own words for the turn's error (a turn's
- *  text blocks are joined by a blank line); `said` as it is otherwise. */
-export function withoutEcho(said: string, error: string): string {
-  if (said === error) return '';
-  return said.endsWith(`\n\n${error}`) ? said.slice(0, -(error.length + 2)) : said;
+/** The model name the CLI gives an answer it made itself, with no request (its own error said as an answer). */
+export const SYNTHETIC_MODEL = '<synthetic>';
+
+/** Whether `held`, the text of an answer the CLI made itself, is the echo of the turn's error result `result`: its exact
+ *  words, never a near match or text that merely holds them. */
+export function echoes(held: string, result: unknown): boolean {
+  return typeof result === 'string' && result !== '' && held === result;
 }
 
 // The SDK's message union, structurally (the SDK is a peer dependency).
@@ -111,12 +113,17 @@ export class TranscriptBuilder {
   /** What the stream said live since its message's text was last claimed or cut: a whole retry that begins with it (the
    *  CLI asking again after the stream stalled) says only the rest, so the stalled part is not said twice. */
   private partial = '';
+  /** The text blocks of answers the CLI made itself (`model` SYNTHETIC_MODEL), not yet said: held until the next message,
+   *  so a turn's error result can drop the one that only echoes it, at the result, before it reaches the live stream, whose
+   *  text the host journals as what the model said. Anything else that arrives first says them as before. */
+  private held: { id: string | undefined; text: string }[] = [];
 
   constructor(private readonly sink: TranscriptSink) {}
 
   /** One message from `query()`. Returns how the turn ended for a `result`. */
   observe(m: SdkMessage): TurnEnd | undefined {
     if (m.parent_tool_use_id) return undefined;
+    if (m.type !== 'result' && !(m.type === 'assistant' && (m.message as { model?: unknown } | undefined)?.model === SYNTHETIC_MODEL)) this.sayHeld();
     if (m.type === 'stream_event') {
       const ev = m.event as { type?: string; message?: { id?: unknown }; delta?: { type?: string; text?: string; stop_reason?: string | null } } | undefined;
       if (ev?.type === 'message_start') this.streaming = typeof ev.message?.id === 'string' ? ev.message.id : undefined;
@@ -142,10 +149,8 @@ export class TranscriptBuilder {
       const message = m.message as { id?: unknown; content?: unknown } | undefined;
       const content = message?.content;
       for (const block of Array.isArray(content) ? (content as Block[]) : []) {
-        if (block.type === 'text' && block.text) {
-          this.said = this.said ? `${this.said}\n\n${block.text}` : block.text;
-          this.sayUnstreamed(typeof message?.id === 'string' ? message.id : undefined, block.text);
-        } else if (block.type === 'tool_use' && block.id) {
+        if (block.type === 'text' && block.text && (message as { model?: unknown } | undefined)?.model === SYNTHETIC_MODEL) this.held.push({ id: typeof message?.id === 'string' ? message.id : undefined, text: block.text });
+        else if (block.type === 'text' && block.text) this.say(typeof message?.id === 'string' ? message.id : undefined, block.text); else if (block.type === 'tool_use' && block.id) {
           this.asked.set(block.id, { name: bareToolName(block.name ?? 'tool'), input: block.input });
           this.call(block.id, bareToolName(block.name ?? 'tool'));
         }
@@ -170,12 +175,14 @@ export class TranscriptBuilder {
       const errors = Array.isArray(m.errors) ? (m.errors as unknown[]).map(String) : [];
       const said = isError ? (typeof m.result === 'string' && m.result) || errors.join('; ') || String(m.subtype) : undefined;
       const error = said === undefined ? undefined : withApiStatus(said, m.api_error_status);
-      // A turn the CLI ended on its own error says that error as an answer first, the same words as its result (an input
-      // over the window it allows the model: "Prompt is too long", before any request is sent). Those words are the
-      // CLI's, not the model's: they are the turn's error (its `turn` entry, and the run's error row), never a message the
-      // model said, which would read as the model at work with no request booked. Only that exact text goes; what the
-      // model said before it in the turn stays.
-      if (isError && typeof m.result === 'string' && m.result) this.said = withoutEcho(this.said, m.result);
+      // A turn the CLI ended on its own error says that error as an answer it made itself first (SYNTHETIC_MODEL), the same
+      // words as its result (an input over the window it allows the model: "Prompt is too long", before any request is
+      // sent). Those words are the CLI's, not the model's: they are the turn's error (its `turn` entry, and the run's error
+      // row), never a message the model said, live or in the transcript, which would read as the model at work with no
+      // request booked. Only that exact echo, held until now, goes; everything else the turn said stays.
+      const last = this.held.at(-1);
+      if (isError && last && echoes(last.text, m.result)) this.held.pop();
+      this.sayHeld();
       const consumed = Array.isArray(m.user_message_uuids)
         ? (m.user_message_uuids as unknown[]).map(String)
         : typeof m.user_message_uuid === 'string'
@@ -206,6 +213,7 @@ export class TranscriptBuilder {
    * `interrupted` when the drive stops a turn it cannot finish.
    */
   endTurn(end: Pick<TurnEnd, 'status' | 'error' | 'stopReason' | 'outputTokens' | 'capCut'> | { status: 'interrupted'; error?: string }): void {
+    this.sayHeld();
     if (this.said) this.sink.message({ type: 'message', role: 'assistant', text: this.said });
     this.said = '';
     const cut = 'stopReason' in end && end.stopReason ? { stopReason: end.stopReason, ...(end.outputTokens !== undefined ? { outputTokens: end.outputTokens } : {}), ...(end.capCut ? { capCut: end.capCut } : {}) } : {};
@@ -230,6 +238,19 @@ export class TranscriptBuilder {
       }
     });
     this.call(id, name);
+  }
+
+  /** A text block of an `assistant` message (`id` its id): in the turn's text, and said live unless it streamed. */
+  private say(id: string | undefined, text: string): void {
+    this.said = this.said ? `${this.said}\n\n${text}` : text;
+    this.sayUnstreamed(id, text);
+  }
+
+  /** The held answers the CLI made itself, said as any other answer, in order. */
+  private sayHeld(): void {
+    const held = this.held;
+    this.held = [];
+    for (const one of held) this.say(one.id, one.text);
   }
 
   /**
