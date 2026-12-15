@@ -219,3 +219,17 @@ test("a retryable host refusal preserves its words and leaves the fetch availabl
   assert.equal(first.page.retryable, true);
   assert.match((await fetchPage(env)).message, /Plain notes/);
 });
+
+test("a long browser location keeps its host and a bounded path on both runner routes", async () => {
+  const { checkedResultOf } = await import("../dist/runner/run-child-host.js");
+  const calls = [];
+  const env = await claimed("gate", async q => { calls.push(q); return allow; });
+  const path = "/docs/" + "p".repeat(5000);
+  await browserPage(env, { url: "https://public.example" + path + "?view=full" });
+  const [local] = calls;
+  assert.equal(local.arguments.host, "public.example");
+  assert.ok(local.arguments.path.startsWith("/docs/") && path.startsWith(local.arguments.path));
+  assert.ok(JSON.stringify(local.arguments).length <= 4000);
+  assert.deepEqual(checkedResultOf(local, who, "run-a"), local);
+  assert.throws(() => checkedResultOf({ ...local, arguments: { host: "public.example", path } }, who, "run-a"), /web result/);
+});
