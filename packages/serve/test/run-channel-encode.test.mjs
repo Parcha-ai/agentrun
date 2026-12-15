@@ -100,6 +100,33 @@ test("an error the channel cannot encode crosses as its name and message, the pr
   close();
 });
 
+const unreadable = (error) => {
+  for (const key of ["name", "message"]) Object.defineProperty(error, key, { get: () => { throw new Error(`no ${key}`); } });
+  return error;
+};
+
+test("an error whose name and message cannot be read, and a thrown value whose words cannot be read, fail that call in plain words, the process untouched", async () => {
+  const { runner, child, close } = channels();
+  runner.expose("target", (method) => {
+    if (method === "unreadable") throw unreadable(new Error("hidden"));
+    throw { toString: () => { throw new Error("no words"); } };
+  });
+  const { answer, faults } = await processFaults(async () => ({
+    unreadable: await child.call("target", "unreadable", []).then(() => "answered", (error) => error),
+    wordless: await child.call("target", "wordless", []).then(() => "answered", (error) => error),
+    next: await child.call("target", "unreadable", []).then(() => "answered", (error) => error.name),
+  }));
+  assert.deepEqual(faults, []);
+  for (const error of [answer.unreadable, answer.wordless]) {
+    assert.ok(error instanceof Error, String(error));
+    assert.equal(error.name, "TypeError");
+    assert.match(error.message, /^an answer cannot cross to the other process: /);
+  }
+  assert.match(answer.wordless.message, /no words/);
+  assert.equal(answer.next, "TypeError");
+  close();
+});
+
 test("a call whose args the channel cannot encode rejects that call, leaves nothing pending, and the channel goes on", async () => {
   const { runner, child, close } = channels();
   runner.expose("target", (_method, args) => args.length);
@@ -150,7 +177,22 @@ test("a handed signal aborted with a reason the channel cannot encode aborts the
   close();
 });
 
-test("the run's process's live poll skips a state the channel cannot encode, and posts the next one", async () => {
+test("a handed signal aborted with an error whose name and message cannot be read aborts the other side's signal, the process untouched", async () => {
+  const { runner, child, close } = channels();
+  let held;
+  runner.expose("target", (method, [signal]) => void (method === "hold" && (held = signal)));
+  const controller = new AbortController();
+  const { faults } = await processFaults(async () => {
+    await child.call("target", "hold", [controller.signal]);
+    controller.abort(unreadable(new Error("hidden")));
+    await child.call("target", "after", []);
+  });
+  assert.deepEqual(faults, []);
+  assert.equal(held.aborted, true);
+  close();
+});
+
+test("the run's process's live poll skips a state the channel cannot encode, and posts the next one, even one that says the same", async () => {
   const { runner, child, close } = channels();
   const lives = [];
   runner.expose("runner", (method, args) => void (method === "live" && lives.push(args)));
@@ -158,11 +200,15 @@ test("the run's process's live poll skips a state the channel cannot encode, and
   const tick = liveTick(child, () => state, () => false);
   const { faults } = await processFaults(async () => {
     assert.doesNotThrow(tick);
+    // The same JSON as the state that did not cross ({ ready: {} }): posted, as nothing of it reached the runner.
+    state = { held: { ready: {} } };
+    tick();
+    tick();
     state = { held: "browser" };
     tick();
     await child.call("runner", "after", []);
   });
   assert.deepEqual(faults, []);
-  assert.deepEqual(lives, [[{ held: "browser" }, false]]);
+  assert.deepEqual(lives, [[{ held: { ready: {} } }, false], [{ held: "browser" }, false]]);
   close();
 });

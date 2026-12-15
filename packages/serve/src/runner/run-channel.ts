@@ -80,6 +80,15 @@ type Message =
   | { t: "err"; id: number; e: unknown }
   | { t: "post"; to: string | number; m: string; a: unknown[] };
 
+/** What `error` says, for words: its message, or itself as a string; never a throw (a getter or a toString may throw). */
+function wordsOf(error: unknown): string {
+  try {
+    return error instanceof Error ? String(error.message) : String(error);
+  } catch {
+    return "it cannot be read";
+  }
+}
+
 const isPlain = (value: object): boolean => {
   const proto = Object.getPrototypeOf(value);
   return proto === Object.prototype || proto === null;
@@ -408,7 +417,7 @@ export class Channel {
     if (message.t === "call") {
       answered.then(
         (value) => this.#answer(message.id, { v: value }),
-        (error: unknown) => this.#answer(message.id, { e: error instanceof Error ? error : new Error(String(error)) }),
+        (error: unknown) => this.#answer(message.id, { e: error }),
       );
     } else answered.catch(() => {});
   }
@@ -416,14 +425,17 @@ export class Channel {
   /** Answers call `id` with its value or its error, encoded inside the try: an answer #encode cannot carry (a cycle, a
    *  promise inside it, past its depth) fails that call alone, in the words of one that cannot serialize (#send), never
    *  this process. An error #encode cannot carry crosses as its data alone (#encodeData). */
-  #answer(id: number, outcome: { v: unknown } | { e: Error }): void {
+  #answer(id: number, outcome: { v: unknown } | { e: unknown }): void {
     if (this.#closed) return;
     let message: Message;
     try {
-      message = "e" in outcome ? { t: "err", id, e: this.#encode(outcome.e) } : { t: "ok", id, v: this.#encode(outcome.v) };
+      // A thrown value that is not an Error is said as one: its words read here, inside the try (a toString may throw).
+      message = "e" in outcome ? { t: "err", id, e: this.#encode(outcome.e instanceof Error ? outcome.e : new Error(String(outcome.e))) } : { t: "ok", id, v: this.#encode(outcome.v) };
     } catch (error) {
-      const failed = "e" in outcome ? outcome.e : new TypeError(`an answer cannot cross to the other process: ${error instanceof Error ? error.message : String(error)}`);
-      message = { t: "err", id, e: this.#encodeData(failed) };
+      // An error read as its data alone (#encodeData, which cannot throw); one whose name or message cannot be read either,
+      // and an answer, fail the call in the words of one that cannot cross.
+      const asData = "e" in outcome && outcome.e instanceof Error ? this.#encodeData(outcome.e) : undefined;
+      message = { t: "err", id, e: asData ?? this.#encodeData(new TypeError(`an answer cannot cross to the other process: ${wordsOf(error)}`)) };
     }
     this.#send(message);
   }
@@ -510,8 +522,10 @@ export class Channel {
   /** `value` as data alone: an error's fields and an abort's reason never carry a handle. */
   #encodeData(value: unknown): unknown {
     if (value === null || typeof value !== "object") return typeof value === "function" || typeof value === "symbol" ? undefined : value;
-    if (value instanceof Error) return { [TAG]: "error", name: value.name, message: value.message, fields: {} } satisfies Tagged;
+    // Never a throw: an error whose name or message cannot be read (a getter that throws), and a value that cannot be
+    // cloned, are no data.
     try {
+      if (value instanceof Error) return { [TAG]: "error", name: value.name, message: value.message, fields: {} } satisfies Tagged;
       return deserialize(serialize(value));
     } catch {
       return undefined;
