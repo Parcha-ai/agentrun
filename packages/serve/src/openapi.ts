@@ -6641,7 +6641,7 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   ];
   timeline["x-agentrun-serve-changed"] = { limit: "timelinelimit/1", calls: "callswhole/1" };
   changed.push("GET /runs/{run_id}/timeline");
-  // GET /agents also takes `archived`, as GET /runs already does (server.ts archivedParam, shared by both routes):
+  // GET /agents also takes `archived`, as GET /runs already does (http-list-params.ts archivedParam, shared by both routes):
   // true lists only archived agents, false (the default) the others.
   const listAgents = (doc.paths["/agents"] as Json).get as Json & { parameters: Json[] };
   listAgents.parameters = [...listAgents.parameters, { name: "archived", in: "query", required: false, description: "true lists only archived agents; false, the default, the others.", schema: { type: "boolean" } }];

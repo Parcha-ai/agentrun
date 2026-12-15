@@ -6,7 +6,7 @@ import { logLine } from "../print.js";
 import type { UploadedFile, UploadStore } from "../uploads.js";
 import type { Json } from "../validate.js";
 import { outsideWorkspace, workspaceNow } from "../workspace-scope.js";
-import { nextCursor, pageOf } from "../http-pagination.js";
+import { nextCursor, pageOf } from "../http-list-params.js";
 
 /** The file records a scoped file list reads at once while it fills a page from every workspace's newest-first ids. */
 const FILE_LIST_BATCH = 64;
