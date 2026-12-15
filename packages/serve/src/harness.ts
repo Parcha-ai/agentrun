@@ -53,7 +53,7 @@ export const HARNESS_CATALOG_VENDOR: Readonly<Record<string, string>> = Object.f
 export type HarnessOffer = { id: string; label: string; promises: HarnessPromises; available: boolean; steer: boolean; reason?: string; default_model?: string | null; keys?: readonly string[]; installs?: "on_first_use"; card?: string };
 /** A harness as capabilities list it: an offer with its `default_model` resolved (harnessOffers), never left out, and
  *  the memory a run of it reserves (`run_memory_mib`). */
-export type HarnessCapability = HarnessOffer & { default_model: string | null; models: string[]; ready_models: string[]; free_models: { id: string; context_window: number }[]; run_memory_mib: number; needs?: HarnessNeed[]; noModelRuns?: true };
+export type HarnessCapability = HarnessOffer & { default_model: string | null; models: string[]; ready_models: string[]; free_models: { id: string; context_window: number }[]; effort_levels: string[]; model_effort_levels: Record<string, string[]>; run_memory_mib: number; needs?: HarnessNeed[]; noModelRuns?: true };
 /** `noModelRuns` (never served): a harness this server runs, its default model lacking a key (`needs`), and no model it
  *  offers runs here now either, so capabilities serve it `available: false` (server.ts capabilitiesWith). Absent where
  *  any model it offers runs, though its default does not: a revision that names that model runs. */
@@ -119,6 +119,7 @@ export function harnessOffers(env: NodeJS.ProcessEnv): Promise<HarnessCapability
       const { harnessModel } = await import("./runnable.js");
       const { pickerCandidates, freeCandidates } = await import("./model-form.js");
       const { planWouldRun, withPlanWords } = await import("./model.js");
+      const { nativeEffortLevels } = await import("./native-effort.js");
       return Promise.all(base.map(async (offer): Promise<HarnessCapability> => {
         const resolved = offer.available ? await harnessModel(env, offer.id, undefined, true) : undefined;
         // The models a person may pick for it (model-form.ts), each in the form it takes: those its entry's own choice
@@ -177,7 +178,10 @@ export function harnessOffers(env: NodeJS.ProcessEnv): Promise<HarnessCapability
         const wantsKey = offer.available ? resolved !== undefined && "why" in resolved && resolved.needs === "key" : Boolean(offer.keys?.length);
         const sayWhy = !wantsKey ? {} : offer.available ? { reason: (resolved as { why: string }).why } : offer.reason ? { reason: withPlanWords(env, offer.id, offer.reason) } : {};
         const needs: HarnessNeed[] = wantsKey ? ["key", ...(planWouldRun(env, offer.id) ? (["chatgpt"] as const) : [])] : [];
-        return { ...offer, ...sayWhy, default_model: resolved && "model" in resolved ? `${resolved.model.provider}/${resolved.model.modelId}` : null, models, ready_models: ready, free_models: free.filter((m) => models.includes(m.id)), run_memory_mib: entry.runMib, ...(needs.length ? { needs } : {}), ...(offer.available && needs.length && !runsOne ? { noModelRuns: true as const } : {}) };
+        const defaultModel = resolved && "model" in resolved ? `${resolved.model.provider}/${resolved.model.modelId}` : null;
+        const effortLevels = nativeEffortLevels(env, offer.id, defaultModel) ?? [];
+        const modelEffortLevels = Object.fromEntries([...new Set([...models, ...(defaultModel ? [defaultModel] : [])])].map((model) => [model, nativeEffortLevels(env, offer.id, model) ?? []]));
+        return { ...offer, ...sayWhy, default_model: defaultModel, effort_levels: effortLevels, model_effort_levels: modelEffortLevels, models, ready_models: ready, free_models: free.filter((m) => models.includes(m.id)), run_memory_mib: entry.runMib, ...(needs.length ? { needs } : {}), ...(offer.available && needs.length && !runsOne ? { noModelRuns: true as const } : {}) };
       }));
     }));
     offered.set(env, offers);

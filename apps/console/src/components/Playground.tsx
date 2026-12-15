@@ -1,3 +1,4 @@
+import { nativeEffortChoices, type HarnessInfo } from "@/lib/models";
 import { agentHash } from "@/components/AgentPage";
 import { nativeReadinessOf } from "@/lib/native";
 import { backendSdkLabel, backendSdkOf } from "@/lib/backendSdk";
@@ -40,6 +41,7 @@ export type PlaygroundProps = {
   agents?: Agent[];
   revisions?: { revision: string; version: number; current: boolean; note: string | null; definition?: Record<string, unknown> }[];
   efforts: string[];
+  effortHarnesses?: readonly HarnessInfo[];
   origin: string;
   agentId?: string;
   /** What goes first on the request row (the page's operation picker), so the agent sits beside it on one row. */
@@ -68,7 +70,7 @@ export type PlaygroundProps = {
 
 /** The hosted console's API playground for starting a run: the request on the left (a form, or its JSON), the same
  *  request as code on the right, and the server's answer, with a way into the run it started. */
-export function Playground({ lead, notice, agents: given, revisions = [], efforts, origin, agentId: initialAgent, onAgent, onRevision, onSend, onOpenRun, result: initialResult = null, live, limits, upload = sendUpload, removeUpload, onMoveToRunner }: PlaygroundProps) {
+export function Playground({ lead, notice, agents: given, revisions = [], efforts, effortHarnesses, origin, agentId: initialAgent, onAgent, onRevision, onSend, onOpenRun, result: initialResult = null, live, limits, upload = sendUpload, removeUpload, onMoveToRunner }: PlaygroundProps) {
   const agents = given ?? NO_AGENTS;
   const [agentId, setAgentId] = useState(initialAgent ?? agents[0]?.agent_id ?? "");
   // The selection follows the list and the page's choice: an agent that left the list (archived) is not kept. Another
@@ -115,7 +117,12 @@ export function Playground({ lead, notice, agents: given, revisions = [], effort
     prefilled.current = next;
     setText(next);
   }, [agentId, example?.text]); // eslint-disable-line react-hooks/exhaustive-deps
-  const [effort, setEffort] = useState("");
+  const draftDefinition = revision ? picked : agent?.definition;
+  const effortChoices = revision && !picked ? [] : nativeEffortChoices(effortHarnesses,
+    typeof draftDefinition?.harness === "string" ? draftDefinition.harness : undefined,
+    typeof draftDefinition?.model === "string" ? draftDefinition.model : undefined, efforts);
+  const [pickedEffort, setEffort] = useState("");
+  const effort = effortChoices.includes(pickedEffort) ? pickedEffort : "";
   const [cap, setCap] = useState("");
   const [repo, setRepo] = useState("");
   const [view, setView] = useState<"form" | "json">("form");
@@ -270,9 +277,9 @@ export function Playground({ lead, notice, agents: given, revisions = [], effort
                   <Picker label="Revision" value={revision} onChange={setRevision} className="w-full"
                     options={[{ value: "", label: "The current revision" }, ...revisions.map((r) => ({ value: r.revision, label: `rev ${r.version}${r.current ? " (current)" : ""}${r.note ? `: ${r.note}` : ""}` }))]} />
                 </Label>
-                {!native && <Label name="effort" note="How hard the model thinks. Empty uses the agent's own.">
+                {!native && effortChoices.length > 0 && <Label name="effort" note="How hard the model thinks. Empty uses the agent's own.">
                   <Picker label="Effort" value={effort} onChange={setEffort} className="w-full"
-                    options={["", ...efforts].map((value) => ({ value, label: value || "Agent default" }))} />
+                    options={["", ...effortChoices].map((value) => ({ value, label: value || "Agent default" }))} />
                 </Label>}
                 {kind === "agentic" && !native && <Label htmlFor="playground-repo" name="repo" note={NOTES.repo} error={!built.ok && built.field === "repo" ? built.message : undefined}>
                   <Input id="playground-repo" value={repo} onChange={(e) => setRepo(e.target.value)} placeholder="owner/name" />

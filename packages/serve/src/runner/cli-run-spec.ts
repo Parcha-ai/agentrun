@@ -11,7 +11,7 @@
 //
 // Shared with the pi spec: the run's Workspace and its uploaded files, a sandbox run's computer, the kernel registry's
 // hands on them (runTools), the gate from the store's tool settings, the system prompt (environment line, instructions
-// with what the agent learned and its skills, effort guidance), the first message, the end's metrics and the release.
+// with what the agent learned and its skills), the first message, the end's metrics and the release.
 import { runToolCheck, servedCheckOf, toolCheckOf } from "../learning-judge.js";
 import { constants } from "node:fs";
 import { randomBytes } from "node:crypto";
@@ -30,7 +30,6 @@ import { heldHarnessLook, heldOwnedLook } from "./harness-look.js";
 import { stepMarks, stepNow } from "../step-marks.js";
 import { HarnessUnavailable, providerFor } from "../provider.js";
 import type { Approvals } from "../approvals.js";
-import { effortGuidance } from "../effort-guidance.js";
 import { wireName } from "../catalog.js";
 import { environmentLine, runZone } from "../environment.js";
 import { factsOf, type HarnessEntry, harnessOf, planRecipeOf } from "../harness-table.js";
@@ -580,8 +579,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   const runner = name === undefined ? undefined : resolveHarness(name, deps.env);
   if (!name || !entry?.facts || !entry.adapter || !runner) throw new Error(`run ${claim.runId}: ${JSON.stringify(name)} is not a CLI harness this runner runs`);
   const facts = entry.facts;
-  // The level the harness thinks at: the run's effort, else above its highest (codex stops at xhigh) its highest. The
-  // run's metrics name this level, the one it ran at, never a level the harness has not.
+  // The exact native reasoning level, when set; never silently promote an old unsupported setting.
   const thinking = launch.effort ? thinkingFor(facts, launch.effort) : undefined;
 
   // A harness that installs on first use (claude-agent, codex) and is not installed whole in this server's data: the claim
@@ -793,7 +791,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // the instructions with the agent's own skills through systemOf with the harness's own check (a harness that loads
   // skills itself keeps in the prompt only those it would refuse, and is handed the rest), the output schema it answers in
   // (answer-json.ts outputContract, as the pi spec gives it), what the agent learned (learning.ts learnedBlock, from the
-  // launch's learning start, so the runner reads no learning rows), then the effort guidance.
+  // launch's learning start, so the runner reads no learning rows).
   // A start whose seed failed tells the run nothing: it is never asked what to keep (learning-end.ts drops it). The
   // section is the one the launch hook's host kept (`served`, below, once learnedFirst has chosen).
   const seeded = (served: { readonly section: string | undefined } | undefined) => (start && !seedFailed(start) ? { section: served?.section ?? start.section } : undefined);
@@ -803,7 +801,6 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   const kindSkills = computer.off ? withoutKindSkill(currentSkills, body.skills ?? {}, settingOfDefinition(body)?.computer.kind) : currentSkills;
   const skills = browserListed({ ledger: run.ledger, browserComputer: computer.computer?.kind === "browser" ? computer.computer.browser : undefined }, granted) ? kindSkills : withoutSkill(kindSkills, body.skills ?? {}, BROWSER_SKILL);
   const { system: instructions, native } = systemOf((body.instructions ?? "").trim(), skills, skillTexts, check, { onDemand: movedProject || readsSkills(granted) });
-  const guidance = effortGuidance(launch.effort);
 
   // The run's model (the launch's, pinned at start, else the revision's) and its adapter, as main builds them, on the
   // environment main's server gives its runs: the server's data directory named (DATA_ENV), so the CLI's install is
@@ -1147,7 +1144,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   const session: SessionSpec = {
     key: `run:${claim.runId}`,
     label: runRow.agentId,
-    system: systemPrompt({ operatorSystem: launch.operatorSystem, environment: environmentLine(now, zone, tools.cwd === COMPUTER_ROOT ? COMPUTER_ROOT : undefined), note: checkout?.note, instructions, web: webOn.filter((tool) => webGranted.includes(tool)), reachesWeb: webOn.length > 0, ...(browserSection ? { browser: { section: browserSection } } : {}), outputSchema: body.outputSchema, learned: seeded(served), guidance }),
+    system: systemPrompt({ operatorSystem: launch.operatorSystem, environment: environmentLine(now, zone, tools.cwd === COMPUTER_ROOT ? COMPUTER_ROOT : undefined), note: checkout?.note, instructions, web: webOn.filter((tool) => webGranted.includes(tool)), reachesWeb: webOn.length > 0, ...(browserSection ? { browser: { section: browserSection } } : {}), outputSchema: body.outputSchema, learned: seeded(served) }),
     tools: sessionTools,
     context: "fresh",
     // A run whose start holds learned text: the host's verdict on that text, and so this prompt, may change at each claim.

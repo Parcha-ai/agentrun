@@ -530,9 +530,9 @@ export async function claudeOf(env: NodeJS.ProcessEnv, needs: AdapterNeeds, load
   return adapter;
 }
 
-/** The run's thinking level as the harness takes it (its facts' levels): serve's run to max; one above the harness's
- *  highest (OpenAI's reasoning efforts stop at xhigh) runs at that highest. */
-export const thinkingFor = (facts: AdapterFacts, level: string): SessionSpec["thinking"] => ((facts.thinking as readonly string[]).includes(level) ? level : facts.thinking[facts.thinking.length - 1]) as SessionSpec["thinking"];
+/** Keep the exact native level or defer to the harness default. Never promote an unsupported request. */
+export const thinkingFor = (facts: AdapterFacts, level: string): SessionSpec["thinking"] =>
+  facts.thinking.find((supported) => supported === level) as SessionSpec["thinking"];
 
 /** Why a runner runs no Codex at a path: another user than root and the runner could change it (walkBeyondOthers). */
 class CodexWithinReach extends Error {}

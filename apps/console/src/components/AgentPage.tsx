@@ -33,7 +33,7 @@ import { cost, runEnded, soFar, when, runTitle } from "@/lib/format";
 import { isPersonWaitStatus, isQueuedOrWorking } from "@/lib/run-status";
 import { waitingOf } from "@/lib/learning";
 import { appendRuns } from "@/lib/idempotency";
-import { freeRequestsNote, harnessDefault, type HarnessInfo, modelLabel, NO_MODEL_YET } from "@/lib/models";
+import { freeRequestsNote, harnessDefault, nativeEffortChoices, type HarnessInfo, modelLabel, NO_MODEL_YET } from "@/lib/models";
 import { RunBar } from "@/components/RunBar";
 import { runsHere } from "@/lib/runHere";
 import { placeLabel, type Places } from "@/lib/place";
@@ -298,7 +298,7 @@ function AgentDetail({ agent, onAgent, onSignInsAgent, reread, onChanged, poll, 
         <section ref={workspaceScroll} className={editing ? "flex min-h-0 flex-1 flex-col" : "scroll-quiet min-w-0 lg:-ml-1 lg:-mr-4 lg:min-h-0 lg:overflow-y-auto lg:overflow-x-hidden lg:pb-6 lg:pl-1 lg:pr-2.5"} aria-label="Agent workspace">
           {/* Run it here: type, Run, and the run's page opens. Handing it to a coding agent and the API playground are the
               run box's second line. */}
-          {!editing && runHere && <div className="mb-6" data-run-here><RunBar className="border-b-0 px-0 py-0 max-sm:py-0 md:px-0" agent={agent} efforts={efforts} v2={v2} go={go} blocked={offText} limits={limits} {...(upload ? { upload } : {})}
+          {!editing && runHere && <div className="mb-6" data-run-here><RunBar className="border-b-0 px-0 py-0 max-sm:py-0 md:px-0" agent={agent} efforts={[...nativeEffortChoices(harnesses, agent.definition.harness, agent.definition.model, efforts)]} v2={v2} go={go} blocked={offText} limits={limits} {...(upload ? { upload } : {})}
             freeNote={workflow ? null : freeRequestsNote(d.model ?? fallback, d.harness ?? "pi", harnesses, limits?.free_model_requests)} playgroundHref={`#/playground?agent=${encodeURIComponent(agent.agent_id)}`} /></div>}
           {!editing && <Tabs id="agent-views" label="Agent views" value={at.id} onChange={(value) => go(agentHash(agent.agent_id, value))} tabs={tabs.map((t) => ({ id: t.id, label: <>{t.label}{t.id === "learning" && <WaitingCount n={itemsWaiting} className="ml-1.5" />}</> }))} className="mb-5 overflow-x-auto px-0 md:px-0" />}
           <div {...(editing ? { role: "region", "aria-label": "Agent settings" } : { ...tabPanelProps("agent-views", at.id), "aria-label": waiting ? undefined : at.label })} className={editing ? "min-h-0 flex-1" : undefined}>

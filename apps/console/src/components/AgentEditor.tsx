@@ -1,3 +1,4 @@
+import { nativeEffortChoices } from "@/lib/models";
 import { cliLearningOf } from "@/lib/cliLearning";
 import { Archive, ArchiveRestore, ArrowLeft, BookOpen, Brain, Eye, FileText, History, Monitor, Settings, TriangleAlert, Workflow, Wrench } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -50,7 +51,7 @@ export type Revision = { revision: string; version: number; current: boolean; no
  *  the server runs for it when a definition names none (null: none). */
 /** `computers`: the server's computers list (capabilities.computers.kinds), the Computer step's kinds; null on a server
  *  that lists none, where the step shows where runs go (places). */
-export type EditorCaps = { computers?: ComputerKindView[] | null; harnesses: { id: string; available: boolean; reason?: string; needs?: string[]; default_model?: string | null; models?: string[]; free_models?: FreeModel[] }[]; tools: ToolOffer[]; thinking: string[]; routePrefix?: string | null; decisionProvider?: string; places?: Places | null; learning?: "on" | "off"; mcp?: boolean; mcpHarnesses?: string[]; freeRequests?: number };
+export type EditorCaps = { computers?: ComputerKindView[] | null; harnesses: { id: string; available: boolean; reason?: string; needs?: string[]; effort_levels?: string[]; model_effort_levels?: Record<string, string[]>; default_model?: string | null; models?: string[]; free_models?: FreeModel[] }[]; tools: ToolOffer[]; thinking: string[]; routePrefix?: string | null; decisionProvider?: string; places?: Places | null; learning?: "on" | "off"; mcp?: boolean; mcpHarnesses?: string[]; freeRequests?: number };
 
 export type EditorProps = {
   /** The agent being edited, or null for a new one. */
@@ -251,7 +252,10 @@ export function AgentEditor({ agent, revisions = [], skillFiles, skillFilesError
   // Keep a saved runtime visible even when this server no longer advertises it. Opening Settings never changes it.
   if (f.harness && !choices.some((h) => h.id === f.harness)) choices.push({ id: f.harness, label: f.harness, available: false, reason: "This server does not report this runtime. Your saved choice is kept until you choose another." });
   const unavailable = choices.filter((h) => !h.available);
-  const thinkingChoices = [...new Set([...caps.thinking, ...(f.thinking ? [f.thinking] : [])])];
+  const thinkingChoices = nativeEffortChoices(caps.harnesses, f.harness, f.model, caps.thinking);
+  const thinkingSelection = f.thinking && thinkingChoices.includes(f.thinking) ? f.thinking : "";
+  const thinkingChange = (harness: string | undefined, model: string | undefined) =>
+    f.thinking && !nativeEffortChoices(caps.harnesses, harness, model, caps.thinking).includes(f.thinking) ? { thinking: undefined } : {};
   // Picking a harness: a new agent whose tools are untouched takes that harness's tools. Otherwise the tools it doesn't
   // run here come off at once, before any save, and are held: a switch back ticks them again.
   const toolOpts = { mcpHarnesses: caps.mcpHarnesses, workflow };
@@ -265,14 +269,14 @@ export function AgentEditor({ agent, revisions = [], skillFiles, skillFilesError
   };
   const pickHarness = (harness: string) => {
     if (harness === f.harness) return;
-    if (creating && !toolsTouched) { set({ harness, tools: defaultTools(harness, caps.tools, f.place, runnerShellOf(f.computer, caps.computers)) }); setHeld([]); return; }
+    if (creating && !toolsTouched) { set({ harness, ...thinkingChange(harness, f.model), tools: defaultTools(harness, caps.tools, f.place, runnerShellOf(f.computer, caps.computers)) }); setHeld([]); return; }
     const next = toolsOnSwitch(harness, f.tools ?? [], held, caps.tools, toolOpts);
     if (agent?.source_sync) {
       // Keep required imported tools selected. The normal capability/save checks explain an incompatible harness.
-      set({ harness });
+      set({ harness, ...thinkingChange(harness, f.model) });
       return;
     }
-    set({ harness, tools: next.tools });
+    set({ harness, ...thinkingChange(harness, f.model), tools: next.tools });
     setHeld(next.held);
   };
   // `revisions` counts them; the current one is the agent's `revision`, which can be an earlier one after "Make current".
@@ -598,11 +602,11 @@ export function AgentEditor({ agent, revisions = [], skillFiles, skillFilesError
                       </Field>
                     )}
                     <div className="min-w-0 space-y-6">
-                      <ModelField id="agent-model" harness={f.harness ?? "pi"} model={f.model} onModel={(model) => set({ model })} harnesses={caps.harnesses} routePrefix={caps.routePrefix} state={modelField}
+                      <ModelField id="agent-model" harness={f.harness ?? "pi"} model={f.model} onModel={(model) => set({ model, ...thinkingChange(f.harness, model) })} harnesses={caps.harnesses} routePrefix={caps.routePrefix} state={modelField}
                         error={{ ...problemOf, text: fieldError("model") }} warning={{ harness: d?.harness ?? "pi", model: d?.model, text: fieldWarning("model") }} />
                       {!workflow && (
-                        <Field label="Thinking" id="agent-thinking" note="How much reasoning the model uses before answering." error={fieldError("thinking")} warning={fieldWarning("thinking")}>
-                          <Picker id="agent-thinking" name="thinking" label="Thinking" className="w-full" value={f.thinking ?? ""} onChange={(thinking) => set({ thinking: thinking || undefined })}
+                        <Field label="Effort" id="agent-thinking" note="How much reasoning the model uses before answering." error={fieldError("thinking")} warning={fieldWarning("thinking")}>
+                          <Picker id="agent-thinking" name="thinking" label="Effort" className="w-full" value={thinkingSelection} onChange={(thinking) => set({ thinking: thinking || undefined })}
                             options={[{ value: "", label: "Model default" }, ...thinkingChoices.map((t) => ({ value: t, label: t === "xhigh" ? "Extra high" : t.charAt(0).toUpperCase() + t.slice(1) }))]} />
                         </Field>
                       )}

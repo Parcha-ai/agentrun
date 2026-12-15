@@ -1347,10 +1347,20 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // A round of its agent's still open (a follow-up being answered or kept): the run names it (`rounds`), and its claim
   // reads the seed again once it ends, so a correction that merges a moment after this start is the run's too.
   const learning = agentless || mediaProgram ? undefined : await learningStartFor(deps, entry, revision, rbody, { use: body.learning === RUN_LEARNING_USE, ...(isObject(body.learning) ? { settings: runLearningSettingsOf(body.learning) } : {}), disk: archilDisk ? learningDiskOf({ archilDisk }) : null, rounds: true, denies: runSettings !== undefined });
-  // The run's effort: its own, else its revision's saved thinking, else the host's AGENT_THINKING (each a thinking level,
-  // else none). Nothing set: none, so the run gets no effort note and its harness's own default. Kept in its launch, so
-  // its harness's thinking, its guidance and its metrics all read the one value.
-  const effort = native ? undefined : typeof body.effort === "string" ? body.effort : (thinkingLevel(rbody.thinking) ?? thinkingLevel(deps.planeEnv().AGENT_THINKING));
+  // Explicit effort is checked against the resolved model before launch. Old saved defaults can become invalid
+  // when a model changes: use the model's default instead of promoting them to maximum.
+  const requestedEffort = thinkingLevel(body.effort);
+  const savedEffort = thinkingLevel(rbody.thinking) ?? thinkingLevel(deps.planeEnv().AGENT_THINKING);
+  const modelRef = model ? `${model.provider}/${model.modelId}` : undefined;
+  const levels = revision.kind === "agentic" && !native && (requestedEffort || savedEffort)
+    ? (await import("./native-effort.js")).nativeEffortLevels(deps.planeEnv(), harness, modelRef)
+    : undefined;
+  if (requestedEffort && levels && !levels.includes(requestedEffort)) {
+    throw deps.told(invalid([{ field: "effort", reason: "not_an_option", message: levels.length
+      ? `Effort for this model and harness is one of ${levels.join(", ")}.`
+      : "This model and harness only support default reasoning. Omit effort." }]));
+  }
+  const effort = native ? undefined : requestedEffort ?? (savedEffort && (!levels || levels.includes(savedEffort)) ? savedEffort : undefined);
   const nativeLaunch = native?.remote ? native : native ? await launchNative(native) : undefined;
   // The repository a person's run reaches (run-repo.ts): the one the body names when the agent is bound to it, else the
   // agent's one repository when the first message names none. A trigger's run takes its repository from its event.

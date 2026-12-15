@@ -44,7 +44,8 @@ export function RunBar({ agent, efforts, v2, go, blocked, limits, freeNote, play
   const example = useMemo(() => (workflow ? exampleInput(agent.definition.workflow) : shape?.kind === "json" ? shape.example : null), [workflow, agent.definition.workflow, shape]);
   const [text, setText] = useState(example?.text ?? "");
   const [values, setValues] = useState<ParameterText>(() => (form ? runStartText(form) : {}));
-  const [effort, setEffort] = useState("");
+  const [pickedEffort, setEffort] = useState("");
+  const effort = efforts.includes(pickedEffort) ? pickedEffort : "";
   const [cap, setCap] = useState("");
   const [problem, setProblem] = useState<Problem | null>(null);
   const keys = useMemo(() => keeper(), []);
