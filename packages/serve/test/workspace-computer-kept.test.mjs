@@ -936,7 +936,15 @@ test("a run end finds the box account from its kept computer, launch or first cl
     const end = (env, timeoutMs) => runEndComputers({ store, computers: { kinds: KINDS, providers, keyOf: async () => "fake-default" },
       env, sealKey: one.sealKey, log: line => logged.push(line), timeoutMs, retryMs: 5 })({ runId: "run-1", epoch: 3, startedAt: STARTED });
     if (source === "launch") {
-      await end({ AGENTRUN_ARCHIL_REGION: env.AGENTRUN_ARCHIL_REGION }, 100);
+      const defaults = { AGENTRUN_ARCHIL_REGION: env.AGENTRUN_ARCHIL_REGION };
+      // Without regional accounts, the default has no exec, even with a region on the launch.
+      await end(defaults, 100);
+      assert.deepEqual(made, []);
+      assert.match(logged.join("\n"), /archilRegion/);
+      assert.doesNotMatch(logged.join("\n"), /ARCHIL_API_KEY_AWS_US_EAST_1/);
+      logged.length = 0;
+      // With placement enabled the launch's account is still required after a rule change.
+      await end({ ...defaults, AGENTRUN_ARCHIL_PLACEMENT: "agent=aws-us-west-2" }, 100);
       assert.deepEqual(made, [], "the default is not a substitute for the missing account");
       assert.match(logged.join("\n"), /ARCHIL_API_KEY_AWS_US_EAST_1/);
       assert.doesNotMatch(logged.join("\n"), /asked until its bound|fake-default/);
