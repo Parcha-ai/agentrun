@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { send } from "../http-reply.js";
 import type { ApiKeys } from "../api-keys.js";
 import { ApiError } from "../errors.js";
 import type { HarnessCapability } from "../harness.js";
@@ -17,7 +18,6 @@ interface KeyDeps {
   toolKeys: Pick<ToolKeysOverStore, "view" | "check" | "save" | "remove">;
   harnessKeys: Pick<HarnessKeysOverStore, "list" | "recipe" | "held" | "save" | "remove">;
   bodyOf(req: IncomingMessage): Promise<Json>;
-  send(res: ServerResponse, status: number, body: unknown, headers?: Record<string, string>): void;
   getOffers(): HarnessCapability[];
   readSetting(key: typeof KEY_REFUSALS_KEY): Promise<unknown>;
   checkFetch(id: string): Promise<typeof fetch | undefined>;
@@ -33,7 +33,7 @@ function empty(res: ServerResponse) {
 
 export function keyRoutes({
   apiKeys, apiKeysRefused, keyIdFor, tokenIdFor,
-  toolKeys, harnessKeys, bodyOf, send, getOffers, readSetting, checkFetch, signal, keysChanged, relist, probe,
+  toolKeys, harnessKeys, bodyOf, getOffers, readSetting, checkFetch, signal, keysChanged, relist, probe,
 }: KeyDeps) {
   /** After a harness key is saved or removed (harness-keys.ts): the listings built again, cut of it, and the offers probed
    *  again, as a recipe is offered once every key it runs on is saved here (harnessKeysSavedHere). No environment changes. */

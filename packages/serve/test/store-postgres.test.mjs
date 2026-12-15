@@ -1125,7 +1125,7 @@ test("a statement sent at once after a pause past the idle-in-transaction timeou
   assert.equal(await connection.transaction(async (tx) => (await tx.get("SELECT key FROM held")).key, { read: true }), "kept", "the calls after it go on");
 });
 
-test("two processes share one steer receipt across crashes on either side of commit", { ...ONLY, timeout: 30_000 }, async (t) => {
+for (const operation of ["steer", "follow_up"]) test(`two processes share one ${operation} receipt across crashes on either side of commit`, { ...ONLY, timeout: 30_000 }, async (t) => {
   const { fork } = await import("node:child_process");
   const { once } = await import("node:events");
   const schema = await freshSchema();
@@ -1150,6 +1150,7 @@ test("two processes share one steer receipt across crashes on either side of com
     await dropSchema(schema);
   });
   await queued(store, "same");
+  if (operation === "follow_up") await sql(schema, "UPDATE runs SET state = 'ended', epoch = 4, ended_at = 12345 WHERE id = 'same'");
   await queued(store, "other");
   const [first, second] = await Promise.all([writer(), writer()]);
   // Block the first process inside its transaction after INSERT commands, before INSERT idempotency.
@@ -1158,7 +1159,7 @@ test("two processes share one steer receipt across crashes on either side of com
     CREATE TRIGGER hold BEFORE INSERT ON idempotency FOR EACH ROW EXECUTE FUNCTION hold_receipt();
     SELECT pg_advisory_lock(hashtext(current_schema()), 42)`);
   const receipt = (id) => ({ scope: "messages.same", key: "shared", fingerprint: "v1:same", lifetimeMs: 86400000,
-    answer: { status: 202, body: { message_id: id } } });
+    answer: { status: 202, body: { message_id: id, mode: operation } } });
   first.send(receipt("uncommitted"));
   while (!(await control.query("SELECT 1 FROM pg_locks WHERE locktype='advisory' AND classid=hashtext(current_schema())::oid AND objid=42 AND NOT granted")).rowCount) {
     await new Promise(resolve => setTimeout(resolve, 10));
@@ -1167,9 +1168,17 @@ test("two processes share one steer receipt across crashes on either side of com
   const reply = once(second, "message");
   second.send(receipt("winner"));
   await crash(first);
+  // A blocked PG backend can outlive its disconnected client. Abort that transaction
+  // before releasing the trigger so the test always exercises the rollback side.
+  await control.query("SELECT pg_terminate_backend(pid, 5000) FROM pg_locks WHERE locktype='advisory' AND classid=hashtext(current_schema())::oid AND objid=42 AND NOT granted");
   await control.query("SELECT pg_advisory_unlock(hashtext(current_schema()), 42)");
   assert.equal((await reply)[0], "winner");
   await crash(second);
+  if (operation === "follow_up") {
+    assert.equal((await store.runs.get("same")).state, "running");
+    await sql(schema, "UPDATE runs SET state = 'ended', epoch = 5, ended_at = 12345 WHERE id = 'same'");
+    await assert.rejects(store.runs.reopen("same", { kind: "steer" }, { epoch: 4, endedAt: 12345, receipt: { ...receipt("other"), key: "other" } }), { name: "RunFinal" });
+  }
   const replacement = await writer();
   const replay = once(replacement, "message");
   replacement.send(receipt("duplicate"));

@@ -123,3 +123,47 @@ test("bytes several types share keep the type fal or the host said, when the byt
     assert.deepEqual(lines, [], "nothing overruled: the bytes may be what was said");
   }
 });
+
+const isoOf = (brand) => Uint8Array.from([0, 0, 0, 0x18, ...new TextEncoder().encode(`ftyp${brand}`), 0, 0, 2, 0, ...new TextEncoder().encode("isomiso2mp41"), ...Array(64).fill(0)]);
+
+test("bytes several types share, when the path's type is none of them, keep the host's: an ISO file the host calls audio/mp4 is .m4a", async () => {
+  // fal names a PNG (so the path says .png), the host serves audio/mp4, the bytes are ISO media: the host's type wins.
+  const { answer, lines, files } = await collect({ declared: "image/png", suffix: "png", served: "audio/mp4", bytes: isoOf("isom") });
+  assert.deepEqual(answer.files.map(({ path, content_type }) => [path, content_type]), [[`media/fal-${REQUEST}-1.m4a`, "audio/mp4"]]);
+  assert.deepEqual(files, [`fal-${REQUEST}-1.m4a`]);
+  assert.match(lines[0], /saved as audio\/mp4 by its bytes: fal declared image\/png, the path said image\/png, its host said audio\/mp4/);
+});
+
+test("HEIF, AVIF, QuickTime and 3GPP files are refused on collection, never saved as an .mp4, whatever fal and the host declare", async () => {
+  for (const brand of ["heic", "mif1", "avif", "qt  ", "3gp4", "3g2a", "3ge6", "3gg6", "3gs7", "3gr6"]) {
+    for (const [declared, suffix, served] of [["video/mp4", "mp4", "video/mp4"], ["image/png", "png", "image/png"], ["audio/mp4", "m4a", "audio/mp4"]]) {
+      const { answer, files } = await collect({ declared, suffix, served, bytes: isoOf(brand) });
+      assert.deepEqual(answer.files, [], `${brand} as ${declared}`);
+      assert.match(answer.unsaved[0].refused, /HEIF, AVIF, QuickTime or 3GPP/, `${brand} as ${declared}`);
+      assert.deepEqual(files, []);
+    }
+  }
+});
+
+test("the web_save tool never takes the collection's signature rule: bytes its path or host disagree with are refused", async () => {
+  const { webSaveTool } = await import("../dist/web-save.js");
+  const root = mkdtempSync(join(tmpdir(), "fal-output-signature-"));
+  const tool = webSaveTool(() => localWorkspace(root), () => host(PNG, "image/png").guard);
+  const answer = (await tool.execute({ url: "https://cdn.example/files/output.png", path: "media/output.jpg" }, undefined, undefined)).details;
+  assert.equal(answer.ok, false);
+  assert.match(answer.refused, /the path's extension \.jpg is image\/jpeg, but the bytes are image\/png/);
+  assert.throws(() => readdirSync(join(root, "media")));
+});
+
+test("an unsaved output's journaled reason carries no URL, and a refusal says refused once", async () => {
+  const { unsavedReasons } = await import("../dist/runner/media-effects.js");
+  assert.deepEqual(unsavedReasons([
+    { url: "https://cdn.example/a.png", error: "not saved: fetch failed for https://cdn.example/files/a.png?n=1 then http://other.example/x" },
+    { url: "https://cdn.example/b.png", refused: "refused: the host says image/png, but the bytes are not image/png" },
+    { url: "https://cdn.example/c.bin", refused: "not saved: fal says it is a .bin file" },
+  ]), [
+    "error: not saved: fetch failed for <url> then <url>",
+    "refused: the host says image/png, but the bytes are not image/png",
+    "refused: not saved: fal says it is a .bin file",
+  ]);
+});

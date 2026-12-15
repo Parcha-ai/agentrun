@@ -690,6 +690,7 @@ export interface components {
       answer: boolean;
       follow_up: boolean;
       steer_workflow_runs: boolean;
+      durable_follow_up?: boolean;
       durable_steer?: boolean;
       said?: boolean;
       learn?: boolean;
@@ -928,11 +929,13 @@ export interface components {
       min: components["Usd"];
       max: components["Usd"];
     } | null;
+    fal_quote_max_body_bytes?: number;
     free_model_requests?: number;
   };
   MessageCreate: {
     content: string;
     question_asked_at?: string;
+    follow_up_after?: string;
     resolve_only?: true;
     expect_mode?: "steer" | "answer" | "follow_up";
     said?: string;
@@ -1029,6 +1032,7 @@ export interface components {
     error: components["RunError"] | null;
     cost: components["Cost"];
     poll_after_ms: number;
+    completed_turn?: string;
     existing?: true;
     pane?: "codex" | "pi" | "claude" | "agy";
     sdk?: {
