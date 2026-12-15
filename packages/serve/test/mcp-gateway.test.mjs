@@ -26,7 +26,7 @@ const LONG = Array.from({ length: 3_000 }, (_, i) => `+line ${i} ${"x".repeat(40
 /** A long answer of one line of JSON, as most of GitHub's are, with one value longer than a filed line. */
 const JSON_LONG = JSON.stringify({ items: Array.from({ length: 2_000 }, (_, i) => ({ id: i, name: `item ${i}` })), patch: "p".repeat(3 * FILED_LINE_MAX) });
 
-async function setup(t, { token = TOKEN, url, prices, commit, bounds, reach } = {}) {
+async function setup(t, { token = TOKEN, url, prices, commit, bounds, reach, name = "fake", resultGuard } = {}) {
   const fake = await startFakeMcp({ token: TOKEN });
   t.after(() => fake.close());
   fake.tools.echo = { description: "Echoes what it was sent.", input: { type: "object", properties: {} }, run: () => ({ content: [{ type: "text", text: `seen Bearer ${TOKEN} and ${TOKEN}` }, { type: "image", data: Buffer.from(TOKEN).toString("base64"), mimeType: "image/png" }], structuredContent: { token: TOKEN } }) };
@@ -43,7 +43,7 @@ async function setup(t, { token = TOKEN, url, prices, commit, bounds, reach } = 
     if (typeof init?.body === "string" && init.body.includes('"tools/call"')) sent.push(init);
     return fetch(input, init);
   };
-  const gateway = mcpGateway({ redact: keepText, pin: { fake: { url: pinned, tools, ...(prices ? { prices } : {}) } }, credentials: { fake: { url: pinned, headers: { authorization: `Bearer ${token}` } } }, work: () => localWorkspace(work), fetch: spy, ...(commit ? { commit } : {}), ...(bounds ? { bounds } : {}), ...(reach ? { reach } : {}) });
+  const gateway = mcpGateway({ redact: keepText, resultGuard, pin: { [name]: { url: pinned, tools, ...(prices ? { prices } : {}) } }, credentials: { [name]: { url: pinned, headers: { authorization: `Bearer ${token}` } } }, work: () => localWorkspace(work), fetch: spy, ...(commit ? { commit } : {}), ...(bounds ? { bounds } : {}), ...(reach ? { reach } : {}) });
   /** Whether the server was told the call was cancelled: notifications/cancelled (2025 era), or its request closed. */
   const cancelled = () => fake.log.some((entry) => entry.method === "notifications/cancelled") || sent.some((init) => init.signal?.aborted);
   return { fake, gateway, work, cancelled };
@@ -506,4 +506,48 @@ test("a deeply nested JSON answer is never padded without end: the indent stops 
   assert.equal(Math.max(...laid.text.split("\n").map((line) => line.length - line.trimStart().length)), 2 * LAYOUT_DEPTH_MAX, "no indent past the cap");
   assert.equal(laid.text.replace(/\s/g, ""), nested, "the tokens as written");
   assert.ok(laid.text.length <= layoutBound(nested));
+});
+
+const identity = { runId: "run-a", agentId: "agent-a", labels: { team: "blue" } };
+const moderate = (check, score = 0, mode = "gate") => ({ ...identity, mode, check, decider: { guard: async () => ({ wall: null, injection: score }) } });
+
+for (const name of ["contextforge", "composio-example", "fake"]) {
+  test("result moderation withholds " + name + " before the answer or any evidence file", async (t) => {
+    const questions = [];
+    const { gateway, work } = await setup(t, { name, resultGuard: moderate(async q => {
+      questions.push(q);
+      return { verdict: "refuse", text: "LINE-A" };
+    }) });
+    const answer = await gateway.call(name, "long", {}, { signal: signal() });
+    assert.equal(textOf(answer), "LINE-A");
+    assert.equal(answer.isError, true);
+    assert.deepEqual(await readdir(work), []);
+    assert.equal(questions.length, 1);
+    assert.equal(questions[0].tool, "mcp:" + name + "/long");
+    assert.equal(questions[0].run_id, identity.runId);
+    assert.deepEqual(questions[0].labels, identity.labels);
+    assert.equal(questions[0].result_chars, LONG.length);
+  });
+}
+
+test("a page refusal is withheld, an allowed short result is unchanged and a cut result has no whole file", async (t) => {
+  const check = async () => ({ verdict: "allow" });
+  const { gateway: blocked } = await setup(t, { resultGuard: moderate(check, 0.98) });
+  const call = gateway => gateway.call("fake", "add", { a: 2, b: 3 }, { signal: signal() });
+  assert.match(textOf(await call(blocked)), /this page was withheld/);
+  const { gateway, work } = await setup(t, { resultGuard: moderate(check) });
+  assert.deepEqual(await call(gateway), { content: [{ type: "text", text: "5" }] });
+  const long = await gateway.call("fake", "long", {}, { signal: signal() });
+  assert.equal(textOf(long), LONG.slice(0, 64000) + "\nThe rest of this result was not read.");
+  assert.deepEqual(await readdir(work), []);
+});
+
+test("a shadow check cannot hold up or change a gateway answer", async (t) => {
+  const waiting = Promise.withResolvers();
+  let calls = 0;
+  const { gateway } = await setup(t, { resultGuard: moderate(() => { calls++; return waiting.promise; }, 0.98, "shadow") });
+  const answer = await gateway.call("fake", "add", { a: 2, b: 3 }, { signal: signal() });
+  waiting.resolve({ verdict: "refuse", text: "LINE-A" });
+  assert.equal(textOf(answer), "5");
+  assert.equal(calls, 1);
 });

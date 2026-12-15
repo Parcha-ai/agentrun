@@ -120,3 +120,21 @@ test("a long web result ends with the same delivery note", async () => {
   const result = await guardResult({ ...ask, surface: "web", text }, { mode: "gate", check: allow });
   assert.equal(result.text, text.slice(0, 64000) + "\nThe rest of this result was not read.");
 });
+
+test("a configured MCP host still needs an operator page judge to deliver in gate", async () => {
+  const result = await guardResult(ask, { mode: "gate", check: allow });
+  assert.equal(result.action, "withhold");
+  assert.equal(result.injection, "unjudged");
+  assert.equal(result.retryable, true);
+});
+
+test("the operator result mode defaults to shadow, rejects unknown values and reaches children", async () => {
+  const { resultGuardFrom } = await import("../dist/env-switch.js");
+  const { runEnv } = await import("../dist/runner/run-env.js");
+  assert.equal(resultGuardFrom({}), "shadow");
+  for (const mode of ["gate", "off", "shadow"]) {
+    const env = runEnv({ AGENTRUN_RESULT_GUARD: " " + mode + " " });
+    assert.equal(resultGuardFrom(env), mode);
+  }
+  assert.throws(() => resultGuardFrom({ AGENTRUN_RESULT_GUARD: "warn" }), /AGENTRUN_RESULT_GUARD/);
+});

@@ -308,3 +308,41 @@ test("capabilities' learning says whether what agents learn is kept and who judg
     await stop();
   }
 });
+
+const RESULT = { ...CHECK, kind: "connector_result", tool: "mcp:example/list", arguments: { q: "A" }, result_text: "RESULT-A", result_chars: 8 };
+
+test("result moderation has a separate 30 second budget and the signed result fields", async (t) => {
+  const secret = mintSecret();
+  const hook = await hookServer(t, answerWith(200, { verdict: "allow" }));
+  const bounds = [];
+  const got = await askHost({ url: hook.url, secret, bound(ms) { bounds.push(ms); return new AbortController().signal; } },
+    { ...RESULT, event_id: "result_a" }, 50_000, undefined, () => 1_000);
+  assert.deepEqual(bounds, [30_000]);
+  assert.deepEqual(got, { keep: true });
+  const [{ headers, body, sent }] = hook.got;
+  assert.equal(verify(secret, headers, body, 1_000), undefined);
+  assert.deepEqual(sent, { ...RESULT, event_id: headers["webhook-id"] });
+});
+
+test("result moderation through the relay preserves refusal words, class and retryability", async (t) => {
+  const { server, runner } = await stores(t);
+  const { connectorResultCheckOf } = await import("../dist/learning-judge.js");
+  const apart = await runner();
+  assert.equal(await connectorResultCheckOf(apart.settings), undefined);
+  await writeLearningJudge(server.settings, { judged: false, relay: false });
+  assert.equal(await connectorResultCheckOf(apart.settings), undefined);
+  const broken = await connectorResultCheckOf({ get: async () => { throw Error("offline"); } });
+  assert.deepEqual(await broken(RESULT), { verdict: "unjudged" });
+
+  await writeLearningJudge(server.settings, { judged: false, relay: true });
+  const answer = { verdict: "refuse", text: "A".repeat(800), retryable: true, reason_class: "check_unavailable" };
+  const hook = await hookServer(t, answerWith(200, answer));
+  const relay = startLearningRelay({ settings: server.settings, hook: { url: hook.url, secret: mintSecret() }, pollMs: 10 });
+  t.after(() => relay.close());
+  const check = await connectorResultCheckOf(apart.settings, undefined, { pollMs: 10 });
+  assert.deepEqual(await check(RESULT), answer);
+  assert.equal(hook.got.length, 1);
+  const [{ sent, headers }] = hook.got;
+  assert.deepEqual(sent, { ...RESULT, event_id: headers["webhook-id"] });
+  assert.equal(await asksIn(server), 0);
+});

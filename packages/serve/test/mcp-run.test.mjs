@@ -580,3 +580,25 @@ test("codex: a call refused before anything is sent lists its call row before it
   assert.deepEqual(call.map(([kind]) => kind), ["tool_use", "tool_result"], JSON.stringify(call));
   assert.ok(call[0][1] < call[1][1], `the call row first: ${JSON.stringify(call)}`);
 });
+
+test("the runner checks an MCP answer with the run's identity before the faux model reads it", { timeout: 90_000 }, async (t) => {
+  const { hookServer } = await import("./trigger-support.mjs");
+  const { mintSecret } = await import("../dist/standard-webhooks.js");
+  withEnv(t, { AGENTRUN_RESULT_GUARD: "gate", AGENTRUN_WEB_JEV_OFF: "1" }, ["TYPESAFE_API_KEY"]);
+  const hook = await hookServer(t, res => res.writeHead(200).end(JSON.stringify({ verdict: "refuse", text: "LINE-A" })));
+  const logs = [];
+  const { api } = await serve(t, { faux: FAUX_MCP, harnesses: true, launchHook: { url: hook.url, secret: mintSecret() }, log: line => logs.push(line) });
+  await addFake(t, api);
+  assert.equal((await retried(api)("POST", "/agents", agent("adder", { tools: ["mcp:fake/add"], tool_settings: ALLOW_FAKE }))).status, 201);
+  const runId = await runOf(api, "adder", 'Call mcp__fake__add with {"a":2,"b":3}');
+  const { last } = await follow(api, runId, ["completed", "failed"], { deadlineMs: 60_000 });
+  assert.equal(last.status, "completed");
+  assert.equal((await api("GET", "/runs/" + runId)).body.result.final_answer, "The tool said: LINE-A");
+  const [result] = hook.got.filter(({ sent }) => sent.kind === "connector_result");
+  assert.equal(result.sent.run_id, runId);
+  assert.equal(result.sent.agent_id, "adder");
+  assert.deepEqual(result.sent.arguments, { a: 2, b: 3 });
+  assert.equal(result.sent.result_text, "5");
+  assert.deepEqual((await api("GET", "/capabilities")).body.result_guard, { mode: "gate", injection: "unavailable" });
+  assert.equal(logs.filter(line => line.includes("event=result_guard_config ") && line.includes("injection=unavailable")).length, 1);
+});

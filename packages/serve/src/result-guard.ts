@@ -65,7 +65,7 @@ async function moderate(ask: ResultGuardAsk, deps: ResultGuardDeps, started: num
     deps.decider && guardParts(deps.decider, ask.tool, 200, guardWindows(text), { signal, ms: RESULT_CHECK_MS }, guardPolicy("gate")).catch(() => undefined),
   ]);
   const score = page?.injection && page.injection !== "unjudged" ? page.injection.score : undefined;
-  const injection = !deps.decider ? undefined : score !== undefined && score >= 0 && score <= 1 ? score : "unjudged";
+  const injection = !deps.decider && ask.surface === "web" ? undefined : score !== undefined && score >= 0 && score <= 1 ? score : "unjudged";
   const reason = answer?.reason_class;
   const harm = answer && { verdict: answer.verdict, ...(reason && /^[a-z0-9_]{1,64}$/.test(reason) ? { reason_class: reason } : {}) };
   const details = { sentChars: text.length, harm, injection } as const;
