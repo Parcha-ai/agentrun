@@ -5,7 +5,7 @@ import { ApiError, type InputIssue, invalid } from "./errors.js";
 import { DEFAULT_HARNESS } from "./harness.js";
 import { MONID_KEY_ENV } from "./monid.js";
 import { NEW_AGENT_TOOLS } from "./place.js";
-import type { runKeysTriggerSkipped } from "./run-keys.js";
+import { runKeysTriggerSkipped } from "./run-keys.js";
 import { NOT_SET_UP } from "./runnable.js";
 import type { TemplatePackage, TriggerRow } from "./store/index.js";
 import {
@@ -22,6 +22,10 @@ import type { Source } from "./trigger-adapter.js";
 import type { TriggerClock } from "./triggers.js";
 import { isObject, type Json } from "./validate.js";
 import { workspaceNow } from "./workspace-scope.js";
+
+/** A pinned send whose destination parameter was not given: the apply makes it denied, and says so by its gate name. */
+export const unpinnedWarnings = (unpinned: readonly { tool: string; parameters: readonly string[] }[]): InputIssue[] =>
+  unpinned.map(({ tool, parameters: named }) => ({ field: `pins.${tool}`, reason: NOT_SET_UP, message: `${tool}'s arguments are fixed by ${named.map((one) => `the ${one} parameter`).join(" and ")}, which was not given, so the agent was made with ${tool} set to deny: it can't call it at all. Apply again with ${named.join(" and ")} set to let it.` }));
 
 /** Compare the package's triggers with the agent's before any write. */
 type ReconcileTriggers = (input: {
@@ -63,7 +67,6 @@ interface PrepareDeps {
     readonly triggerClock?: Pick<TriggerClock, "now">;
   };
   hasLaunchHook(): boolean;
-  readonly runKeysTriggerSkipped: typeof runKeysTriggerSkipped;
   readonly MAX_BODY: number;
   givesSecret(source: unknown): boolean;
   resentSource(was: Source, id: string, given: Source): Source;
@@ -74,7 +77,7 @@ interface PrepareDeps {
 export function templatePreparation({
   needAgent, triggersOf, agentWorkspace, loginNow, refuseHarness, packageHarness, hasKey, savedSources,
   shellHere, checkChoice, pickModel, pickTiers, fallbackPlace, defaultToolsAt, settings, hasApprovers,
-  templateDeps, options, hasLaunchHook, runKeysTriggerSkipped, MAX_BODY, givesSecret, resentSource, digestOf,
+  templateDeps, options, hasLaunchHook, MAX_BODY, givesSecret, resentSource, digestOf,
 }: PrepareDeps) {
   const reconcileTriggers: ReconcileTriggers = ({ pkg, made, had, emptyFeeds, hostless, unmade }) => {
     // The package's triggers by name, as this apply makes them (a feed it left empty is not made, so not listed either,

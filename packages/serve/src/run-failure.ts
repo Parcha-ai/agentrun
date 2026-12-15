@@ -7,7 +7,10 @@ import { refusedEndMessage, RUNNER_REFUSED_CODE } from "./runner/presence.js";
 import { HARNESS_NOT_ALLOWED, notAllowedEndMessage } from "./harness-allow.js";
 import { codeNodeEndOf } from "./runner/code-nodes-off.js";
 import { fallbackFailure } from "./end-evidence.js";
+import { lostTooOftenEnd } from "./runner/lost-too-often.js";
+import { runnerEndClass } from "./runner/run-death.js";
 import { type EndData } from "./runner/journal-kinds.js";
+import type { FailureCause } from "./runner/failure-cause.js";
 import { freeCeilingMessage, overCapMessage, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
 
 /** Whether `summary` ends a run because its computer could not be started: its provider at capacity, not reached past
@@ -32,7 +35,7 @@ export const computerStartRefused = (summary: string | null): boolean =>
  *  limit refused its start past the waits (rateLimitedEnd), retryable, `details.reason` `rate_limited` with its `provider`
  *  and `status` 429, or that its provider would not
  *  start for any other reason (startRefusedEnd), `details.reason` `start_refused`; every other failure is run_failed. */
-export const errorOfRow = (summary: string | null, stop?: EndData["stop"]): { code: string; message: string; retryable: boolean; details?: unknown; limit?: CapLimit } => {
+export const errorOfRow = (summary: string | null, stop?: EndData["stop"], kept?: FailureCause): { code: string; message: string; retryable: boolean; details?: unknown; limit?: CapLimit } => {
   const over = overCapMessage(summary);
   if (over !== undefined) return { code: SPEND_CAP_REACHED, message: over, retryable: false, limit: "usd" };
   const free = freeCeilingMessage(summary);
@@ -64,5 +67,13 @@ export const errorOfRow = (summary: string | null, stop?: EndData["stop"]): { co
   const codeEnd = codeNodeEndOf(summary);
   if (codeEnd !== undefined) return { code: codeEnd.code, message: codeEnd.message, retryable: false };
   if (summary !== null && contentFiltered(summary)) return { code: MODERATED, message: CONTENT_FILTER_WORDS, retryable: false };
+  // A run the runner ended in its own words, each with the class it gives that end: its turn lost its runner too many
+  // times (runner/lost-too-often.ts, platform), or a store fault, a Session that closed itself or a process death past
+  // the turn's budget (runner/run-death.ts runnerEndClass). Read from the words, so a row whose journal refused its end
+  // (which kept the class) still serves it, as its run_ended line said it. A class the run's end kept (`kept`, end-evidence.ts
+  // keptFailureCause) comes first: the words are read only when it kept none, so a failure that merely words itself like
+  // the runner keeps its own class.
+  const runnerClass = kept !== undefined ? undefined : lostTooOftenEnd(summary) ? "platform" : runnerEndClass(summary);
+  if (runnerClass !== undefined) return { code: "run_failed", message: summary!, retryable: false, details: { reason: runnerClass } };
   return fallbackFailure(summary, stop);
 };

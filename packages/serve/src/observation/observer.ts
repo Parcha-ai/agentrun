@@ -189,7 +189,16 @@ const timestamp = (v: unknown): v is string =>
   /^\d{4}-\d\d-\d\dT.*(?:Z|[+-]\d\d:\d\d)$/.test(v) &&
   Number.isFinite(Date.parse(v));
 const key = (connectorId: string) => PREFIX + connectorId;
-const empty = () => ({
+const empty = (): {
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number | null;
+  cache_write_tokens: number | null;
+  total_tokens: number;
+  cache_hit_rate: number | null;
+  overflow: boolean;
+  cost_usd?: number;
+} => ({
   input_tokens: 0,
   output_tokens: 0,
   cache_read_tokens: 0 as number | null,
@@ -206,6 +215,9 @@ function plus(total: ReturnType<typeof empty>, usage: Usage, exact = true) {
   for (const k of ["cache_read_tokens", "cache_write_tokens"] as const)
     total[k] =
       total[k] === null || usage[k] === undefined ? null : total[k] + usage[k]!;
+  if (usage.cost_usd !== undefined) {
+    total.cost_usd = Math.round(((total.cost_usd ?? 0) + usage.cost_usd) * 1e8) / 1e8;
+  }
   total.cache_hit_rate =
     total.input_tokens > 0 && total.cache_read_tokens !== null
       ? total.cache_read_tokens / total.input_tokens
@@ -270,7 +282,7 @@ function checkMode(
     refuse(403, "connector_source_denied");
   if (
     row.ingestion_mode === "otlp" &&
-    (sources.some((s) => s.mode !== "harness") ||
+    (sources.some((s) => s.mode !== "harness" || nativeObservationProtocol(s.harness)?.otlp !== true) ||
       new Set(sources.map((s) => s.harness)).size !== sources.length)
   )
     refuse(422, "connector_invalid");
@@ -289,6 +301,7 @@ export const observationCapabilities = (usageIds = false) => ({
   max_payload_bytes: MAX_OTLP_PAYLOAD_BYTES,
   token_usage: {
     polling: true,
+    cost_usd: true,
     ...(usageIds ? { measurement_ids: true, cumulative_request: true } : {}),
     supported_harnesses: [...NATIVE_OBSERVATION_HARNESSES],
     model_attribute: "agentrun.model",
@@ -420,7 +433,7 @@ export class Observations {
       !/^[A-Za-z0-9_.+\-]{1,64}$/.test(b.cli_version) ||
       !Array.isArray(b.adapters) ||
       b.adapters.length < 1 ||
-      b.adapters.length > 2 ||
+      b.adapters.length > NATIVE_OBSERVATION_HARNESSES.length ||
       !["polling", "otlp"].includes(b.ingestion_mode ?? "polling")
     )
       refuse(422, "connector_invalid");
@@ -647,13 +660,14 @@ export class Observations {
       }
       if (Object.hasOwn(e, "usage")) {
         const usage = obj(e.usage);
-        exact(usage, ["model", ...COUNTS]);
+        exact(usage, ["model", ...COUNTS, "cost_usd"]);
         if (
           typeof usage.model !== "string" ||
           !/^[A-Za-z0-9][A-Za-z0-9._:/+\-]{0,127}$/.test(usage.model) ||
           !safeInt(usage.input_tokens) ||
           !safeInt(usage.output_tokens) ||
           COUNTS.some((k) => Object.hasOwn(usage, k) && !safeInt(usage[k])) ||
+          (Object.hasOwn(usage, "cost_usd") && (typeof usage.cost_usd !== "number" || !Number.isFinite(usage.cost_usd) || usage.cost_usd < 0 || usage.cost_usd > 100_000)) ||
           (usage.cache_read_tokens ?? 0) + (usage.cache_write_tokens ?? 0) > usage.input_tokens ||
           !Number.isSafeInteger(usage.input_tokens + usage.output_tokens)
         )
@@ -825,6 +839,7 @@ export class Observations {
               ...(next.cache_write_tokens === null
                 ? {}
                 : { cache_write_tokens: next.cache_write_tokens }),
+              ...(next.cost_usd === undefined ? {} : { cost_usd: next.cost_usd }),
             };
           }
         }
@@ -1169,17 +1184,17 @@ function nativeUsage(
 }
 
 function readableTotals(total: ReturnType<typeof empty>) {
-  return total.overflow
-    ? {
-        ...total,
-        input_tokens: null,
-        output_tokens: null,
-        cache_read_tokens: null,
-        cache_write_tokens: null,
-        total_tokens: null,
-        cache_hit_rate: null,
-      }
-    : total;
+  if (!total.overflow) return total;
+  const { cost_usd: _cost, ...rest } = total;
+  return {
+    ...rest,
+    input_tokens: null,
+    output_tokens: null,
+    cache_read_tokens: null,
+    cache_write_tokens: null,
+    total_tokens: null,
+    cache_hit_rate: null,
+  };
 }
 
 /** The floor advances whenever metadata is removed, even if the wall clock subsequently moves backwards.

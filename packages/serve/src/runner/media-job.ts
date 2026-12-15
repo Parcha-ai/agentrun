@@ -2,12 +2,16 @@
 // Even if we die immediately after that write we can only ask the gateway for a receipt.
 import { createHash } from "node:crypto";
 import { modelPortFor, RUNNER_RECORDS, sessionSpendOf, type SessionWriter } from "@parcha/agentrun-kernel";
-import { falJob, isQueueApp, FAL_REQUESTS_PATH, type FalAnswer, type FalJobDeps } from "../fal-gateway.js";
+import { falJob, falResultStatus, isQueueApp, refusedAsUnserved, refusedForInput, FAL_REQUESTS_PATH, type FalAnswer, type FalJobDeps } from "../fal-gateway.js";
 import { roomLeftUsd } from "@parcha/agentrun-kernel/kernel/cap";
 import { bookedIn, type PaidBooking, roomOf } from "../paid-calls.js";
 import { MediaProblem } from "./media-failure.js";
 
-type Intent = { step: string; index: number; digest: string; model: string; failures?: number };
+// `unsaved`: why the job's last collection saved no output (unsavedReasons), the host's bounded words alone.
+/** `failures`: the job's result reads that failed and were made again, at most 5 in a row (a pending answer starts it
+ *  again); `saveFailures`: its collections whose outputs could not be saved and were made again, at most 3 in all
+ *  (media-effects.ts), kept through every park. Two counts, so neither spends the other's. */
+type Intent = { step: string; index: number; digest: string; model: string; failures?: number; saveFailures?: number; unsaved?: readonly string[] };
 export type MediaReceipt = Intent & { request_id: string; usd: number; app?: string };
 export type MediaJobState = Intent | (MediaReceipt & { wakeAt: number; polls: number });
 type Collected = Extract<FalAnswer, { ok: true }>;
@@ -110,11 +114,15 @@ export async function driveMediaJob(job: MediaJob): Promise<JobResult> {
     const answer = await falJob({ model, request_id: receipt.request_id }, { ...gateway, signal, deadlineMs: 0, ...(receipt.app ? { receiptApp: receipt.app } : {}) });
     signal.throwIfAborted();
     if (answer.ok) return { state: "complete", receipt, answer };
-    if ("pending" in answer) return park(receipt, prior.polls + 1);
+    // Pending: the read count starts again (a slow job polls IN_PROGRESS for long), the save count never does.
+    if ("pending" in answer) return park({ ...receipt, ...(prior.saveFailures ? { saveFailures: prior.saveFailures } : {}) }, prior.polls + 1);
     if ("retryable" in answer && answer.retryable && (prior.failures ?? 0) < 5) {
-      return park({ ...receipt, failures: (prior.failures ?? 0) + 1 }, prior.polls + 1);
+      // The receipt is made from the intent: the save count it had is carried over, so a failed read never resets it.
+      return park({ ...receipt, failures: (prior.failures ?? 0) + 1, ...(prior.saveFailures ? { saveFailures: prior.saveFailures } : {}) }, prior.polls + 1);
     }
-    // Never include provider bodies or asset URLs in task errors.
+    // Never include provider bodies or asset URLs in task errors. fal's 422 is its refusal of the caller's input: say so
+    // by its kind alone, as its body can quote that input.
+    if (falResultStatus(answer) === 422) throw new MediaProblem({ kind: "model_input" });
     throw new Error("Media collection failed. The submitted job has a receipt and was not sent again.");
   }
   if (prior) return park(await reconcile(job, intent), 0);
@@ -145,10 +153,16 @@ export async function driveMediaJob(job: MediaJob): Promise<JobResult> {
     async settle(...args) { settlement = args; },
   };
   const answer = await bookedIn({ call: `media-${step}`, paid, raises: "never" }, () =>
-    falJob({ model, input }, { ...gateway, signal, submitOnly: { step } }));
+    falJob({ model, input }, { ...gateway, runId, signal, submitOnly: { step } }));
   let receipt: MediaReceipt | undefined;
   try {
-    if (!answer.ok && "refused" in answer) throw budget ?? new Error("Media submission refused. No job was made for that step.");
+    // Only a refusal of the call's own input, or the gateway's answer that fal does not serve the model, is the program's;
+    // one of this server's or the gateway's (its prices, keys, caps, a route it lacks) stays ours.
+    if (!answer.ok && "refused" in answer) {
+      throw budget ?? (refusedForInput(answer) ? new MediaProblem({ kind: "submission" })
+        : refusedAsUnserved(answer) ? new MediaProblem({ kind: "model_unserved" })
+        : new Error("Media submission refused. No job was made for that step."));
+    }
     receipt = !answer.ok && "pending" in answer ? receiptOf(intent, { ...answer, step }) : await reconcile(job, intent);
   } finally {
     // Leave an interrupted claim's still-open turn for recovery on its successor.

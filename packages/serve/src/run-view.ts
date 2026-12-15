@@ -266,7 +266,7 @@ export function answersOf(entries: readonly JournalEntry[], { final }: { final?:
     const given = out[d.callId];
     if (given && !((decision === "withdrawn" || decision === "canceled") && d.superseded)) continue;
     // The answer it overrode: one given before it, or, for a deny its tool's setting gave over a person's allow taken with
-    // it (adapter-loop.ts deniedBySetting), the allow its entry keeps.
+    // it (runner/loop/approval-answers.ts deniedBySetting), the allow its entry keeps.
     const superseded = given ? { superseded: { decision: given.decision, answered_at: given.answered_at, ...(given.note !== undefined ? { note: given.note } : {}), ...(given.by ? { by: given.by } : {}) } } : d.superseded ? { superseded: { decision: d.superseded.decision, answered_at: d.superseded.answeredAt ?? "" } } : {};
     // A deny a person's message gave keeps that it was (`by`): its row reads "Declined by your message"; so does an answer
     // the tool's setting gave (an allow, or a deny set since the call asked).
@@ -857,7 +857,7 @@ export function outcomeShows(tool: string, answer: { decision: string; by?: stri
   return rest.trim() ? `${head} Its result:\n${rest}` : `${head} Its result: (no output)`;
 }
 
-/** A call refused by a deny its tool's setting gained while it waited (adapter-loop.ts deniedBySetting), as its outcome
+/** A call refused by a deny its tool's setting gained while it waited (runner/loop/approval-answers.ts deniedBySetting), as its outcome
  *  says it: that the person allowed it first, when they did (the allow the deny overrode). */
 const deniedSince = (tool: string, answer: { superseded?: { decision: string } }): string =>
   answer.superseded?.decision === "allow" ? `You allowed ${tool}, but it is now set to deny on this server, so it was not run` : `${tool} was not run: it is now set to deny on this server`;

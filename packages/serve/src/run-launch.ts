@@ -177,6 +177,9 @@ export interface RunLaunch {
 /** A held run's model refusal, as its create would have answered it (409 agent_not_runnable): its message, its fields and
  *  its details, kept in its launch for its start to answer the same. */
 export type HeldRefusal = { readonly message: string; readonly fields: readonly InputIssue[]; readonly details: Record<string, unknown> };
+/** What a run's start check answers when it does not refuse the run (server.ts runnable): the tools its definition names
+ *  that it starts without, with why (its launch's tools_left_out), and a held run's refusal for its model alone. */
+export type StartCheck = { readonly refused?: HeldRefusal; readonly leftOut?: readonly LeftOut[] };
 
 /** Immutable placement identity for a project copied before admission. */
 export interface SourceProjectLaunch {

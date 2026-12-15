@@ -1,13 +1,39 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { RunOrigin } from "../agent-rows.js";
+import { BODY_FIELDS, MESSAGE_FIELDS } from "../body-fields.js";
+import { ApiError, type InputIssue, invalid, unsupported } from "../errors.js";
+import { handedSecretValues } from "../handed-values.js";
+import { DEFAULT_HARNESS } from "../harness.js";
+import type { createIdempotency } from "../idempotency.js";
+import { SAID_MAX } from "../learning.js";
 import type { RunMoment, State, Status } from "../run-view.js";
-import { archiveRun, pause as pauseRunOverStore, resume as resumeRunOverStore, type RunsStore, stop as stopRunOverStore } from "../runs-over-store.js";
-import type { Json } from "../validate.js";
+import { approve, archiveRun, message, MESSAGE_MODES, type MessageMode, modeNotExpected, modeOf, pause as pauseRunOverStore, resume as resumeRunOverStore, type RunsStore, stop as stopRunOverStore, takesAs } from "../runs-over-store.js";
+import type { LaunchSealed, Store } from "../store/index.js";
+import type { TriggerTargets } from "../trigger-targets.js";
+import type { Triggers } from "../triggers.js";
+import { type Json, unknownFields } from "../validate.js";
+
+export const MAX_MESSAGE = 20_000;
+/** Why MessageCreate's `trigger_firing` is refused from any caller but the launch hook's host (403 forbidden). */
+const HOST_FIRING_ONLY = "trigger_firing is taken only from the launch hook's host: a request a server token (AGENTRUN_TOKENS) opened, naming no person (no AgentRun-Caller). A key made in the console, a console or owner session, or a server token sent for a person can't deliver a trigger's message.";
 
 type Answer = { status: number; body: unknown; headers?: Record<string, string> };
 
-interface RunCommandDeps {
-  readonly store: RunsStore;
+interface RunCommandDeps<Handed> {
+  readonly store: RunsStore & Pick<Store, "agents" | "runners" | "mutationReceipt" | "fenceMessage">;
+  readonly keyedMessage: ReturnType<typeof createIdempotency>["keyedMessage"];
+  apiOnly(): boolean | undefined;
+  readonly triggers: Pick<Triggers, "handedMessage">;
+  readonly targets: Pick<TriggerTargets, "message">;
+  bodyOf(req: IncomingMessage): Promise<Json>;
+  byHost(req: IncomingMessage): boolean;
+  handedBy(req: IncomingMessage): "token" | "owner";
+  handedLaunchSecrets(body: Json, by: "token" | "owner"): { body: Json; handed(workspace?: string | null): Promise<Handed> };
+  messageSeal(run: RunMoment, handed: Handed): Promise<LaunchSealed | undefined>;
+  refuseHarness(harness: string): Promise<void>;
+  runWrite<T>(agentId: string, runId: string, work: () => Promise<T>): Promise<T>;
+  cutHeld(runId: string, text: string, handed?: readonly string[]): Promise<string>;
+  beforeSubmit(): ((runId: string, content: string) => Promise<void> | void) | undefined;
   needRun(id: string): Promise<RunMoment>;
   runStatusState(id: string): Promise<{ status: Status; state: State }>;
   readView(req: IncomingMessage, id: string): Promise<Record<string, unknown> | undefined>;
@@ -15,7 +41,15 @@ interface RunCommandDeps {
   send(res: ServerResponse, status: number, body: unknown, headers?: Record<string, string>): void;
 }
 
-export function runCommandRoutes({ store, needRun, runStatusState, readView, idempotent, send }: RunCommandDeps) {
+function messageBody(runId: string, messageId: string, mode: MessageMode, status: Status, state: State) {
+  return { run_id: runId, message_id: messageId, mode, status, state, poll_after_ms: 1000 };
+}
+
+export function runCommandRoutes<Handed extends Parameters<typeof handedSecretValues>[0]>({
+  store, needRun, runStatusState, readView, idempotent, keyedMessage, apiOnly, send,
+  bodyOf, refuseHarness, handedBy, handedLaunchSecrets, byHost, messageSeal,
+  triggers, targets, runWrite, cutHeld, beforeSubmit,
+}: RunCommandDeps<Handed>) {
   async function stop(res: ServerResponse, id: string) {
     const run = await needRun(id);
     const stopped = await stopRunOverStore(store, run);
@@ -48,5 +82,116 @@ export function runCommandRoutes({ store, needRun, runStatusState, readView, ide
     return send(res, 200, await readView(req, run.id));
   }
 
-  return { stop, pauseOrResume, archive };
+  async function sendMessage(req: IncomingMessage, res: ServerResponse, id: string) {
+    const run = await needRun(id);
+    if (run.kind === "workflow") throw unsupported("messages.steer_workflow_runs", "A workflow run takes no messages here: its workflow runs to its end, or a cancel ends it.");
+    // A run on a harness this server does not offer (harness-allow.ts) takes no message: it would start a turn.
+    await refuseHarness(run.harness ?? DEFAULT_HARNESS);
+    const { body, handed } = handedLaunchSecrets(await bodyOf(req), handedBy(req));
+    // The host's message for a firing the launch hook handed it (triggers.ts handedMessage): the firing is its key, so
+    // it takes no Idempotency-Key, and it is the trigger's, so it carries no person's words for learning.
+    const hostFiring = body.trigger_firing !== undefined;
+    // Only the host's own request carries it (byHost): the message is written as the trigger's, into a run the caller
+    // need not own, so a key a person made, their session, or a token sent for a person never does.
+    if (hostFiring && !byHost(req)) throw new ApiError("forbidden", HOST_FIRING_ONLY, { fields: [{ field: "trigger_firing", reason: "forbidden", message: HOST_FIRING_ONLY }] });
+    if (hostFiring && req.headers["idempotency-key"] !== undefined) throw invalid([{ field: "trigger_firing", reason: "not_allowed", message: "A message for a trigger firing is keyed by the firing, and a second delivery answers its message: send it without Idempotency-Key." }]);
+    // Resolution may fence an absent key without entering the write callback. Check the
+    // message shape first, leaving turn eligibility and launch secrets to a fresh write.
+    const extra = [...unknownFields(body, [...MESSAGE_FIELDS, "trigger_firing"]), ...(hostFiring ? (["said", "learn"] as const).filter((field) => body[field] !== undefined).map((field) => ({ field, reason: "not_allowed", message: `A message for a trigger firing is the trigger's, and learning keeps it as the trigger's: send it without ${field}.` })) : [])];
+    if (extra.length) throw invalid(extra);
+    const given = body.content;
+    if (typeof given !== "string" || !/\S/.test(given)) throw invalid([{ field: "content", reason: given === undefined ? "missing" : "wrong_type", message: "content is a non-empty string" }]);
+    if (given.length > MAX_MESSAGE) throw invalid([{ field: "content", reason: "too_long", message: `content is at most ${MAX_MESSAGE} characters` }]);
+    // The person's own words, when `content` is a host's text around them: what the run's learning keeps of the
+    // message (runner/learning-end.ts ownerWords); the model gets `content`. It need not be inside `content`; text
+    // shaped like a secret is the learning checker's to refuse, as any correction's is.
+    const words = body.said;
+    if (words !== undefined && typeof words !== "string") throw invalid([{ field: "said", reason: "wrong_type", message: "said is a string when sent: the person's own words" }]);
+    if (typeof words === "string" && !words.trim()) throw invalid([{ field: "said", reason: "empty", message: "said is not empty when sent: the person's own words" }]);
+    // Counted in code points, as its schema's maxLength and a host's len() count it: an emoji is one, not two.
+    if (typeof words === "string" && [...words].length > SAID_MAX) throw invalid([{ field: "said", reason: "too_long", message: `said is at most ${SAID_MAX} characters (code points)` }]);
+    // `learn: false`: the run's learning keeps nothing of the message, for a host that cannot send `said` (the
+    // person's words past SAID_MAX); the model still gets `content`. `said` is what learning keeps, so the two
+    // exclude each other. `true` is as absent.
+    const learn = body.learn;
+    if (learn !== undefined && typeof learn !== "boolean") throw invalid([{ field: "learn", reason: "wrong_type", message: "learn is a boolean when sent: false keeps nothing of this message in the run's learning" }]);
+    if (learn === false && words !== undefined) throw invalid([{ field: "learn", reason: "not_allowed", message: "learn: false and said exclude each other: said is what learning keeps of the message, learn: false keeps nothing; send one" }]);
+    // `question_asked_at`: the message is the answer to the question the run asked then (pending.asked_at), or
+    // nothing. Checked in the write's turn below, against the run read there.
+    const asked = body.question_asked_at;
+    if (asked !== undefined && (typeof asked !== "string" || !asked)) throw invalid([{ field: "question_asked_at", reason: "wrong_type", message: "question_asked_at is a non-empty string when sent: the asked_at of the question the run waits on" }]);
+    if (asked !== undefined && hostFiring) throw invalid([{ field: "question_asked_at", reason: "not_allowed", message: "A message for a trigger firing is the trigger's, never a person's answer: send it without question_asked_at." }]);
+    // `expect_mode`: the message is written only as that mode (steer, answer, follow_up), read again in the write's
+    // turn below; a steer or an answer never reopens a run that ended meanwhile (message's steerOnly).
+    const expected = body.expect_mode;
+    if (expected !== undefined && !MESSAGE_MODES.has(expected as string)) throw invalid([{ field: "expect_mode", reason: "not_an_option", message: "expect_mode is steer, answer or follow_up when sent: the mode the message is written as" }]);
+    const token = body.follow_up_after;
+    const target = typeof token === "string" && /^(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(token) ? token.split(".").map(Number) : undefined;
+    if (token !== undefined && (!target?.every(Number.isSafeInteger) || expected !== "follow_up" || asked !== undefined || hostFiring)) {
+      throw invalid([{ field: "follow_up_after", reason: "not_allowed", message: "Use a completed_turn with expect_mode follow_up, without a question or firing." }]);
+    }
+    const answer = await keyedMessage(store, req, id, body, Boolean(apiOnly()), async (key) => {
+      // Checked against the servers the run calls: its workspace's (its own, else its agent's), whoever sends it.
+      const secrets = await handed((await store.runs.workspace(run.id)) ?? null);
+      const seal = await messageSeal(run, secrets);
+      if (hostFiring) {
+        // Written by the trigger's own door (trigger-targets.ts message) as the trigger's (its origin, its bound, its
+        // conversation), never the caller's, the firing marked sent in the same write; a repeat writes nothing and
+        // answers the same id, the firing's. Its launch secrets ride as a message's do.
+        const mode = modeOf(run);
+        const { key, replayed } = await triggers.handedMessage(body.trigger_firing, run.id, (firing) =>
+          targets.message({ kind: "message_run", run_id: run.id, input: {} }, { content: given }, firing.key, firing.from, firing.bound, { ...(firing.conversation !== undefined ? { conversation: firing.conversation } : {}), handed: { admittedAt: firing.admittedAt, ...(seal ? { sealed: seal } : {}), values: handedSecretValues(secrets) }, ...(expected !== undefined ? { expectMode: expected as MessageMode } : {}) }),
+        );
+        const { status, state } = await runStatusState(run.id);
+        return { status: 202, body: messageBody(run.id, key, mode, status, state), ...(replayed ? { headers: { "idempotent-replayed": "true" } } : {}) };
+      }
+      // Its mcp_auth and model_key replace the run's in the steer's own write, so the turn it starts uses them.
+      // In its agent's delete turn (runWrite): a message that may open the run again never lands under its purge.
+      // Its text is cut of what it hands and of what the run holds, read in that turn (cutHeld).
+      // An answer to a named question reads the run again in that turn: an answer written before it (this route's,
+      // or a console's) makes the run read going on, so the question is answered once and a late answer is refused
+      // (412), never sent as a steer or a follow-up.
+      // A keyed steer never opens another turn. Record its acknowledgement with the
+      // command, before the runner can move on or the connection can lose the reply.
+      const snapshot = target ? { status: "queued", state: "working" } as const
+        : key && expected === "steer" ? await runStatusState(run.id) : undefined;
+      const acknowledge = (mode: MessageMode, messageId: string, view: { status: Status; state: State }) =>
+        ({ status: 202, body: messageBody(run.id, messageId, mode, view.status, view.state) });
+      const { mode, messageId } = await runWrite(run.agentId, run.id, async () => {
+        const now = asked === undefined && expected === undefined ? run : await needRun(run.id);
+        if (target && (!now.terminal || now.terminalKind !== "completed")) throw modeNotExpected(modeOf(now));
+        if (expected !== undefined && !takesAs(now, expected as MessageMode)) throw modeNotExpected(modeOf(now));
+        if (asked !== undefined && now.questionAskedAt !== asked) {
+          const why = now.questionAskedAt === undefined ? "the run waits on no question now (answered meanwhile, or it went on)" : `the run waits on another question, asked at ${now.questionAskedAt}`;
+          throw new ApiError("precondition_failed", `Not sent: ${why}. Read the run again.`, { details: { reason: "question_not_pending", question_asked_at: now.questionAskedAt ?? null } });
+        }
+        const content = await cutHeld(run.id, given, handedSecretValues(secrets));
+        const said = typeof words === "string" ? await cutHeld(run.id, words, handedSecretValues(secrets)) : undefined;
+        return message(store, now, content, {
+          ...(target ? { completed: { epoch: target[0]!, endedAt: target[1]! } } : {}),
+          ...(key && snapshot ? { receipt: (mode: MessageMode, messageId: string) => ({ ...key, answer: acknowledge(mode, messageId, snapshot) }) } : {}),
+          ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}), ...(seal ? { launchSealed: seal } : {}), ...(beforeSubmit() ? { beforeSubmit: beforeSubmit() } : {}), ...(expected === "steer" || expected === "answer" ? { steerOnly: true } : {}) });
+      });
+      return acknowledge(mode, messageId, snapshot ?? await runStatusState(run.id));
+    });
+    return send(res, answer.status, answer.body, answer.headers);
+  }
+
+  async function answerApproval(req: IncomingMessage, res: ServerResponse, id: string, second: string | undefined) {
+    // The owner's answer to a tool call that waits for approval (tool-gate.ts): the first answer wins.
+    const run = await needRun(id);
+    const body = await bodyOf(req);
+    const issues: InputIssue[] = unknownFields(body, BODY_FIELDS.answerApproval);
+    if (body.confirm_destructive !== undefined && body.confirm_destructive !== true) issues.push({ field: "confirm_destructive", reason: "wrong_type", message: "confirm_destructive is true when sent: the second confirm of a destructive call's allow" });
+    if (body.decision !== "allow" && body.decision !== "deny") issues.push({ field: "decision", reason: body.decision === undefined ? "missing" : "not_an_option", message: "decision is allow or deny" });
+    if (body.note !== undefined && (typeof body.note !== "string" || body.note.length > 2000)) issues.push({ field: "note", reason: "wrong_type", message: "note is a string of at most 2000 characters" });
+    if (issues.length) throw invalid(issues);
+    // A note is cut as a message is, in the turn that writes it (cutHeld): refused when the seal does not open here.
+    const note = typeof body.note === "string" && body.note.trim() ? body.note.trim() : undefined;
+    await runWrite(run.agentId, run.id, async () => approve(store, run, decodeURIComponent(second!), body.decision as "allow" | "deny", note === undefined ? undefined : await cutHeld(run.id, note), body.confirm_destructive === true));
+    res.writeHead(204, { "cache-control": "no-store", "x-content-type-options": "nosniff" });
+    return void res.end();
+  }
+
+  return { stop, pauseOrResume, archive, sendMessage, answerApproval };
 }

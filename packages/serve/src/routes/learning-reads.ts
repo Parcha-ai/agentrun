@@ -1,34 +1,30 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { send } from "../http-reply.js";
 import { learningOfAgentNow } from "../agent-run-learning.js";
 import type { AgentEntry } from "../agents-store.js";
 import { BODY_FIELDS } from "../body-fields.js";
 import { envAtPlace } from "../claude-login.js";
 import { ApiError, invalid } from "../errors.js";
-import type { auditsOffWords, auditWriterOf, readAudits, servingLinesOf } from "../learn/audit.js";
+import { auditsOffWords, auditWriterOf, type readAudits, servingLinesOf } from "../learn/audit.js";
 import { championOf, promotionsOf, promotionsShown, servingOf, servingStateOf, shownDeep } from "../learn/promote.js";
 import { workflowNodesOf } from "../learn/workflow-nodes.js";
 import { costCsv, learningCostQuery } from "../learning-cost.js";
 import { learningModelOf } from "../learning-model.js";
 import { agentLearning, learningLog, readLearnedFile, sendText, type Shown, workflowAtDigest, workflowRevisions } from "../learning-routes.js";
-import type { auditLoopOf } from "../learning-setting.js";
+import { auditLoopOf, COMPILE_AFTER_MAX } from "../learning-setting.js";
 import { nativeOf } from "../native/binding.js";
 import { type Place, resolvePlace } from "../place.js";
 import type { servedRunDiff, servedRunLearning } from "../run-learning-served.js";
+import { noServerKeyFor } from "../run-model-key.js";
 import { notAuditableOf } from "../runner/audit.js";
 import { askReplay, checkWaitsOf, type ReplayAsk, ReplayRefused, replayView } from "../runner/promotion.js";
 import { sdkOf } from "../sdk/runs.js";
-import { type agentCostOverStore, agentLearningOverStore, costStopOverStore } from "../store-reads/learning.js";
+import { agentCostOverStore, agentLearningOverStore, costStopOverStore } from "../store-reads/learning.js";
 import type { AgenticBody, Store } from "../store/index.js";
 import { type Json, unknownFields } from "../validate.js";
 
 interface LearningReadDeps {
   readonly store: Store;
-  readonly agentCostOverStore: typeof agentCostOverStore;
-  readonly COMPILE_AFTER_MAX: number;
-  readonly auditLoopOf: typeof auditLoopOf;
-  readonly auditsOffWords: typeof auditsOffWords;
-  readonly auditWriterOf: typeof auditWriterOf;
-  readonly servingLinesOf: typeof servingLinesOf;
   auditsOfAgent(id: string): ReturnType<typeof readAudits>;
   getEnv(): NodeJS.ProcessEnv;
   fallbackPlace(kind: "agentic" | "workflow", tools: readonly unknown[]): Promise<Place>;
@@ -41,16 +37,14 @@ interface LearningReadDeps {
   agentWrite<T>(id: string, work: () => Promise<T>): Promise<T>;
   learningShown(id: string): Promise<Shown>;
   replayAskOf(entry: AgentEntry): ReplayAsk;
-  replayKeyRefusal(): string | undefined;
-  send(res: ServerResponse, status: number, body: unknown, headers?: Record<string, string>): void;
 }
 
 const replayParts = (pattern: RegExp, path: string) => pattern.exec(path)!.map((part) => decodeURIComponent(part));
 
 export function learningReadRoutes({
-  store, agentCostOverStore, COMPILE_AFTER_MAX, needAgent, needRunnableAgent, bodyOf,
-  agentWrite, learningShown, replayAskOf, replayKeyRefusal, send,
-  getEnv, fallbackPlace, auditsOfAgent, auditLoopOf, auditsOffWords, auditWriterOf, servingLinesOf,
+  store, needAgent, needRunnableAgent, bodyOf,
+  agentWrite, learningShown, replayAskOf,
+  getEnv, fallbackPlace, auditsOfAgent,
   needRun, readRunLearning, readRunDiff,
 }: LearningReadDeps) {
   /** `act`, its ReplayRefused answered as the API's: 404 not_found, or 409 replay_conflict, in its words. */
@@ -189,7 +183,7 @@ export function learningReadRoutes({
     }
     const [, , name, digest] = replayParts(pattern, path);
     // Its replay runs are started by no caller, with no model key: none to spend on a server that holds none.
-    const keyless = replayKeyRefusal();
+    const keyless = noServerKeyFor(getEnv(), "An owner's replay");
     if (keyless) throw new ApiError("not_continuable", keyless);
     // Reserved in the agent's promotions record, in its delete turn (agentWrite), as every write to its learning is.
     const started = await agentWrite(id, () => replayAsked(() => askReplay(replayAskOf(entry), name!, digest!, inputs as "held" | number)));

@@ -129,6 +129,12 @@ function modelFailureOf(run: FailedRun, said: string | null): { model?: string; 
   return { ...(pinned ? { model: `${pinned.provider}/${pinned.modelId}` } : {}), ...(status !== undefined ? { status } : {}) };
 }
 
+/** The class a failed run's end kept that withFailureReason serves on its error, when it serves one: none for a workflow
+ *  with no error row of its own, which serves its own reason. errorOfRow reads the runner's end words for a class only
+ *  when this is none. */
+export const keptFailureCause = (workflow: boolean, errorRow: TimelineEvent | undefined, run: FailedRun): FailureCause | undefined =>
+  workflow && errorRow === undefined ? undefined : run.failureCause;
+
 /** A workflow has its own reason only when its own summary supplied the words.
  *  Other generic failures can carry the cause recorded at the end of the run. */
 export function withFailureReason(

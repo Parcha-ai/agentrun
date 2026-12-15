@@ -11,13 +11,14 @@ import type { AddressInfo } from "node:net";
 import { networkInterfaces } from "node:os";
 import type { Duplex } from "node:stream";
 import { LIVE_OK } from "./liveness.js";
+import { diskCheck, freeBytesAt, minFreeMibOf } from "./disk-health.js";
+
+export { MIN_FREE_MIB, minFreeMibOf } from "./disk-health.js";
 
 /** The port a server takes when none is named: the first free one from here (cli.ts). */
 export const DEFAULT_PORT = 7340;
 /** The address a server listens on when none is named: this machine only. */
 export const DEFAULT_HOST = "127.0.0.1";
-/** The free disk under the data directory below which GET /v2/health fails, in MiB, unless AGENTRUN_MIN_FREE_MB says. */
-export const MIN_FREE_MIB = 64;
 /** How long a warming answer asks its caller to wait before it asks again (Retry-After), and the page's reload. */
 export const WARMING_RETRY_S = 2;
 
@@ -31,12 +32,6 @@ const CALLER_REQUEST_ID = /^[A-Za-z0-9_-]{1,64}$/;
 export function requestIdOf(req: IncomingMessage): string {
   const sent = req.headers["x-request-id"];
   return typeof sent === "string" && CALLER_REQUEST_ID.test(sent) ? sent : `req_${randomBytes(8).toString("hex")}`;
-}
-
-/** AGENTRUN_MIN_FREE_MB as MiB (MIN_FREE_MIB when unset), or undefined when it is no number of MiB, 0 or more. */
-export function minFreeMibOf(env: NodeJS.ProcessEnv): number | undefined {
-  const mib = env.AGENTRUN_MIN_FREE_MB ? Number(env.AGENTRUN_MIN_FREE_MB) : MIN_FREE_MIB;
-  return Number.isFinite(mib) && mib >= 0 ? mib : undefined;
 }
 
 /** `server` listening on `host`, from port `first`; with `nextFreePort`, a taken port passes to the next, up to 99 past
@@ -119,8 +114,8 @@ function warming(data: string, minFreeBytes: number | undefined) {
       return;
     }
     if (path === "/v2/health") {
-      void statfs(data).then((fs) => fs.bavail * fs.bsize, () => undefined).then((free) => {
-        const disk = free === undefined || minFreeBytes === undefined ? "cannot_check" : free >= minFreeBytes ? "ok" : "below_floor";
+      void freeBytesAt(data, statfs).then((free) => {
+        const disk = diskCheck(free, minFreeBytes);
         json({ status: "warming", checks: { store: "opening", disk } });
       });
       return;

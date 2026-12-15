@@ -40,7 +40,7 @@ import { recordedClient, TripwireRefused } from "../computer-calls.js";
 import type { Recording, RecordWatch } from "../computer-record.js";
 import type { MountCheck, ReadBackOptions } from "./attach.js";
 import type { AgentComputer, LazySandbox, RunComputer } from "./run-tools.js";
-import { emptyMeta, finalSyncWords, type FolderStore, type HeldFolder, holdSynced, notingStore, pullFolder, recordMeta, recordMetaOnDisk, recordWords, type StoredFolder, storedFolder, syncOf } from "./synced-folder.js";
+import { emptyMeta, finalSyncWords, type FolderStore, finalGuarded, type HeldFolder, holdSynced, notingStore, pullFolder, recordMeta, recordMetaOnDisk, recordWords, type StoredFolder, storedFolder, syncOf } from "./synced-folder.js";
 import { type Workspace, WorkspaceError } from "./workspace.js";
 import { ArchilClaimRefused } from "./archil-claim.js";
 import { restartWith } from "../start-switches.js";
@@ -48,6 +48,7 @@ import { stderrLog } from "./computer-intervals.js";
 import { isOwnWords, providerFailed, type ProviderTell } from "./provider-error-words.js";
 import { openStep } from "../open-steps.js";
 import { stepMarks, stepNow } from "../step-marks.js";
+import { logLine } from "../print.js";
 
 /** The setting kind (what an agent is given, not a computer's capabilities().kind), a machine's kind and groups, and one
  *  provider of the kind registry: the computer module's own types. Where a run's shell is: the kernel registry's. */
@@ -401,6 +402,10 @@ export type StartedComputer = {
   /** What the run's disk keeps of the folder beyond what the computer wrote, now (a park lands it before the computer is
    *  kept): a synced folder's delta, or an Archil mount's modes and links in sync.json (recordMeta). */
   readonly sync?: () => Promise<Result<void>>;
+  /** A synced folder's final sync, made once, before the run's end or park is written (runner/final-sync.ts, the spec's
+   *  beforeRelease, under the live claim): its answer, the same to every caller. Once made, the release makes none, and
+   *  says nothing of it (its caller said what it answered). Absent: no synced folder. */
+  readonly final?: () => Promise<Result<void>>;
 };
 
 /** A setting resolved: its kind and provider, the run's folder in it where it mounts one, the ports, and how to start it. */
@@ -825,6 +830,10 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         const synced = syncOf(held, mark, told.runId);
         sync = launched.lazy ? async (asked) => ((await unmade()) ? { ok: true, value: undefined } : synced(asked)) : synced;
       }
+      // The final delta and every sync after it (synced-folder.ts finalGuarded): a sync asked while the final one has not
+      // answered fails at once, never queued behind one its hook left at its deadline.
+      const guarded = sync ? finalGuarded(sync) : undefined;
+      sync = guarded?.sync;
       const checked = mounts ? { ...check, ...(again ? { epoch: again.epoch } : {}), ...(folder === "sync" ? { sync: true as const } : {}) } : undefined;
       const computer = runComputerOf(kind, launched, checked, { ...(setting.surface ? { surface: setting.surface } : {}), ...(noPrograms(setting) ? { exec: false as const } : {}) }, sync);
       if (typeof computer === "string") {
@@ -857,15 +866,22 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
           },
         };
       }
-      if (!sync) return { computer, release: () => launched.release() };
-      const final = sync;
+      if (!guarded) return { computer, release: () => launched.release() };
       // A synced folder's release: a final delta (what a background program wrote since the last change), then the
-      // computer goes, whatever the delta answered; a failed one is said in archilRelease's words.
+      // computer goes, whatever the delta answered; a failed one is said in archilRelease's words. One made before the
+      // release (the run's end or park, under its claim) is not made again: the computer goes without waiting on it, so
+      // one that hung past its deadline holds nothing.
       return {
         computer,
-        sync: final,
+        sync: guarded.sync,
+        final: guarded.final,
         async release() {
-          const synced = await final();
+          if (guarded.made()) return launched.release();
+          const synced = await guarded.final();
+          // Said on the runner's log as an alert before the computer goes, so a delete that fails too still leaves it: the
+          // run's end is written before this release, so the run reads as ended while writes since its last sync may be
+          // lost. Ids and a code alone.
+          if (!synced.ok) told.log(logLine("final_sync_failed", { run: told.runId, provider: entry.id, level: "error", code: synced.error.code }));
           await launched.release();
           if (!synced.ok) throw new Error(finalSyncWords(synced.error.message));
         },

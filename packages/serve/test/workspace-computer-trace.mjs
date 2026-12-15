@@ -69,7 +69,7 @@ export function traceClaim(t, computer = sandbox) {
     list: async () => (mark("list"), ok([])),
     async create(spec, { requestId }) {
       mark("create", requestId);
-      const refusal = await hooks.create?.();
+      const refusal = await hooks.create?.(spec);
       if (refusal) return refusal;
       const id = `c${++made}`;
       return ok({ id, name: id });
@@ -114,5 +114,5 @@ export function traceClaim(t, computer = sandbox) {
     return (await store.computerIntervals.forRun("run")).map((row) =>
       [row.provider, row.providerId, row.startedAt - start, row.kept, row.endedAt === null ? null : row.endedAt - start, row.bookedMs]);
   }
-  return { claim, events, mark, hooks, intervals };
+  return { claim, events, mark, hooks, intervals, store };
 }

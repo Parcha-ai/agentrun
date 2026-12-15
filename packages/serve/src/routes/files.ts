@@ -1,4 +1,5 @@
 import { lstat, mkdir } from "node:fs/promises";
+import { send } from "../http-reply.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { dirname, join, relative, sep } from "node:path";
 import type { AgentEntry } from "../agents-store.js";
@@ -25,11 +26,10 @@ interface FileRouteDeps {
   needAgent(id: string): Promise<AgentEntry>;
   agentWrite<T>(id: string, work: () => Promise<T>): Promise<T>;
   bytesOf(req: IncomingMessage): Promise<Buffer>;
-  send(res: ServerResponse, status: number, body: unknown): void;
 }
 
 export function fileRoutes({
-  data, store, runReadsDeps, homeWrites, ownedReadAt, needRun, needAgent, agentWrite, bytesOf, send,
+  data, store, runReadsDeps, homeWrites, ownedReadAt, needRun, needAgent, agentWrite, bytesOf,
 }: FileRouteDeps) {
   /** Agent `agentId`'s home as its Workspace (paths.ts agentHomeFolder): null while nothing was ever written to it. With
    *  `make`, its folder and each above it under the data directory are made (0700) where absent, each one made synced

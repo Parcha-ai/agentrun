@@ -269,7 +269,8 @@ async function paidRequestsOf(store) {
   }
 }
 
-/** The harnesses a paid call through the three is booked on, each its suite subject's spec (Codex: no codemode).
+/** The harnesses a paid call through the three is booked on, each its suite subject's spec (Codex: its codemode takes
+ *  Python alone, beside its own code mode, so none of these JavaScript scripts).
  *  `afterTurn`: the subject's model requests come in its script's order, so the request after the call is asked with
  *  the call's spend (claude-agent's stand-in CLI times its own requests: only its booking is read). */
 const HARNESSES = [

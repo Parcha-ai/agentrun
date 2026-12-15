@@ -773,6 +773,7 @@ export type Run = {
   error: RunError | null;
   cost: Cost;
   poll_after_ms: number;
+  completed_turn?: string;
   existing?: true;
   pane?: "codex" | "pi" | "claude" | "agy";
   sdk?: {
@@ -1271,6 +1272,8 @@ export type RunFile = {
 export type MessageCreate = {
   content: string;
   question_asked_at?: string;
+  follow_up_after?: string;
+  resolve_only?: true;
   expect_mode?: "steer" | "answer" | "follow_up";
   said?: string;
   learn?: boolean;
@@ -1460,6 +1463,15 @@ export type TimelineRow = {
     }>;
     expect?: "met" | "unmet";
   }>;
+  media_job?: {
+    index: number;
+    model: string;
+    status: "running" | "completed" | "refused" | "failed" | "stopped" | "unknown";
+    reason?: string;
+    outputs?: number;
+    meter: "metered" | "pending" | "unknown" | "none";
+    runner_metered_usd?: number | null;
+  };
   computer_calls_dropped?: number;
   tool_input?: Record<string, unknown>;
   tool_result_text?: string | null;
@@ -1719,6 +1731,8 @@ export type Features = {
     answer: boolean;
     follow_up: boolean;
     steer_workflow_runs: boolean;
+    durable_follow_up?: boolean;
+    durable_steer?: boolean;
     said?: boolean;
     learn?: boolean;
     expect_mode?: boolean;
@@ -1790,6 +1804,8 @@ export type Features = {
     composio_key_envs?: Array<string>;
     composio_max_tools?: number;
     composio_per_run: boolean;
+    server_grant?: boolean;
+    server_grant_leaves_out_retyped?: boolean;
   };
   tool_permissions?: boolean;
   webhooks?: {
@@ -1876,6 +1892,7 @@ export type Limits = {
     min: Usd;
     max: Usd;
   } | null;
+  fal_quote_max_body_bytes?: number;
   free_model_requests?: number;
 };
 
@@ -6173,7 +6190,7 @@ export type GetObservationsResponse = {
     connector_id: string;
     source_id: string;
     external_session_id: string;
-    harness: "claude" | "codex";
+    harness: "claude" | "codex" | "pi" | "opencode" | "goose" | "cursor" | "antigravity" | "copilot";
     activity: "unknown" | "working" | "idle" | "waiting_input" | "finished" | "failed" | "stopped";
     reported_activity: "unknown" | "working" | "idle" | "waiting_input" | "finished" | "failed" | "stopped";
     connection_state: "online" | "offline" | "disconnected";
@@ -6194,6 +6211,7 @@ export type GetObservationsResponse = {
       total_tokens: number;
       cache_hit_rate: number | null;
       overflow: boolean;
+      cost_usd?: number;
       status: "reported" | "unavailable";
     };
     observation_only: true;
@@ -6213,6 +6231,7 @@ export type GetObservationsResponse = {
     total_tokens: number | null;
     cache_hit_rate: number | null;
     overflow: boolean;
+    cost_usd?: number;
     status: "partial" | "unavailable";
     models: Array<{
       input_tokens: number | null;
@@ -6222,6 +6241,7 @@ export type GetObservationsResponse = {
       total_tokens: number | null;
       cache_hit_rate: number | null;
       overflow: boolean;
+      cost_usd?: number;
       model: string;
     }>;
     daily: Array<{

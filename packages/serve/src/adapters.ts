@@ -1,9 +1,10 @@
 // What serve hands a harness's adapter: each adapter's factory (claudeOf, codexOf, opencodeOf, which the harness table
 // names: harness-table.ts), with serve's own model, price and endpoint (provider.ts), under the run's confinement, and the
 // harness's own web search where the run's web_search resolves native and the harness has one (its facts). claude-agent's
-// Claude Agent SDK and codex's Codex are installed on first use into the data's harnesses directory and loaded from there
-// alone (harness-install.ts); opencode's pinned CLI that is missing says so with the one line that installs it: an npm
+// Claude Agent SDK and codex's Codex load from a verified image install or from the data's first-use
+// install (harness-install.ts); opencode's pinned CLI that is missing says so with the one line that installs it: an npm
 // install beside serve, or, when serve runs from npx, the npx line that runs it with the missing package.
+import { writeHarnessLine } from "./harness-log-sink.js";
 import { accessSync, chmodSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 import { tmpdir } from "node:os";
@@ -14,7 +15,7 @@ import { facts as claudeFacts } from "@parcha/agentrun-harness-claude/facts";
 import { CODEX_VERSION, facts as codexFacts } from "@parcha/agentrun-harness-codex/facts";
 import type { HeldStateSeed } from "@parcha/agentrun-harness-codex";
 import { facts as openCodeFacts } from "./harness-opencode/facts.js";
-import { CLAUDE_SDK, claudeCliIn, codexBinaryIn, type HarnessPins, HarnessNotInstalled, harnessesOf, installDirOf, installLacking, installLine, installRoot, loadSdk, type LoadedSdk, runtimeFetchRefused, shellWord } from "./harness-install.js";
+import { checkInstallParent, CLAUDE_SDK, claudeCliIn, codexBinaryIn, type HarnessPins, HarnessNotInstalled, harnessesOf, installDirOf, installLacking, installLine, installRoot, loadSdk, type LoadedSdk, runtimeFetchRefused, shellWord } from "./harness-install.js";
 import { commandData } from "./harness-owned.js";
 import { dropHeldCodexStateSeed, holdCodexStateSeed } from "./codex-seed-held.js";
 import { DATA_ENV, defaultData } from "./files.js";
@@ -225,17 +226,16 @@ export const OPENCODE_STANDIN_ENV = "AGENTRUN_SERVE_OPENCODE_STANDIN";
  *  its adapter then loads nothing installed, so a run of it needs no first-use install. */
 export const standsIn = (id: string, env: NodeJS.ProcessEnv): boolean => (id === codexFacts.id && Boolean(env[CODEX_STANDIN_ENV])) || (id === openCodeFacts.id && Boolean(env[OPENCODE_STANDIN_ENV]));
 
-/** The event of a harness's own lines in the run's log (its model proxy's refusals and failures): a failed run's message
- *  is never taken from one (runs.ts lastLogLine). */
+/** The event of a harness's own lines in its log (harnessLog): its model proxy's refusals, failures and stops' counts. */
 export const HARNESS_LOG_EVENT = "harness";
 
 /**
- * A harness's log, into the run's log: the run process's stderr, which serve opens on the run's process.log. One JSON
- * line per call (`{at, event, message, ...}`). A request's path loses its query string,
+ * A harness's log: one JSON line per call (`{at, event, message, ...}`), to its runner's log in a run's own process
+ * (harnessLogTo), else to this process's stderr. A request's path loses its query string,
  * and every value of the environment's key-shaped variables is cut out of the line, so a key a client sent in either
  * place, or one serve holds, never reaches the log.
  */
-export function harnessLog(harness: string, env: NodeJS.ProcessEnv, write: (line: string) => void = (line) => void process.stderr.write(line)) {
+export function harnessLog(harness: string, env: NodeJS.ProcessEnv, write: (line: string) => void = writeHarnessLine) {
   // Every own name, enumerable or not: an environment object may hold a key it does not list.
   const secrets = Object.getOwnPropertyNames(env)
     .map((name) => [name, env[name]] as const)
@@ -445,7 +445,7 @@ export async function codexVouch(root: string, load: () => Promise<typeof import
   return binary === undefined ? undefined : codex.codexBinaryVouch(binary);
 }
 
-/** Whether a harness that installs on first use (its entry's `installs`) is installed whole in this server's data; true
+/** Whether a harness that installs on first use (its entry's `installs`) is installed whole in the image or data; true
  *  for any other harness. */
 export async function harnessInstalled(harness: HarnessEntry, env: NodeJS.ProcessEnv): Promise<boolean> {
   return !harness.installs || !harness.pins || (await installLacking(harness.installs, installDirOf(dataOf(env), harness.id), await harness.pins())) === undefined;
@@ -607,9 +607,12 @@ export const codexStateSeedRoot = (data: string): string => join(harnessesOf(dat
  *  it holds beside the seed is its own: each install shared read-only (shareInstall), each check's note 0600. A folder
  *  of another user's is left as it is; the runs' reads then find no seed and start as before. */
 export function reachableBySlots(dir: string): void {
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const st = statSync(dir);
-  if (st.uid === process.getuid?.() && (st.mode & 0o011) !== 0o011) chmodSync(dir, (st.mode & 0o7777) | 0o011);
+  let st = checkInstallParent(dir);
+  if (!st) {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    st = checkInstallParent(dir);
+  }
+  if (st && st.uid === process.getuid?.() && (st.mode & 0o011) !== 0o011) chmodSync(dir, (st.mode & 0o7777) | 0o011);
 }
 
 /** What makeCodexStateSeed is given beside its data: the adapter's module (tests hand their own) and a stop. */

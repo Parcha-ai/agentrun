@@ -18,7 +18,7 @@
 // is dropped, so the model is offered exactly the host's tools. With `webSearch`, one hosted tool passes: Anthropic's web
 // search, exactly as the pinned CLI asks for it in the request its WebSearch tool makes. Usage is read from the stream's
 // `message_start` (input and cache tokens) and its last `message_delta` (output, and the searches the provider ran).
-import { messagesCachedAfter, messagesImagesIn, messagesInputAfter, messagesLocalInputTokens, providerInputOverhead, NATIVE_SEARCH_USD, ProxyRefusal, type BilledRequest, type InputCounter, type InputShape, type ProviderPolicy, type ProxyRequestContext, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
+import { messagesCachedAfter, messagesImagesIn, messagesInputAfter, messagesLocalInputTokens, providerInputOverhead, NATIVE_SEARCH_USD, ProxyRefusal, type BilledRequest, type InputCounter, type InputShape, type ProviderPolicy, type ProxyRequestContext, type StoppedInputCounter, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
 
 /** The prefix of the session's own tools, as the CLI names them (its in-process MCP server, `hands`). */
 export const OWN_TOOL_PREFIX = "mcp__hands__";
@@ -558,6 +558,29 @@ export const CLAUDE_OUTPUT_TOKENS_PER_SECOND_MOST = 1_000;
 /** Whether a model id names a Claude model (`claude-…`, or a gateway's `anthropic/claude-…`). */
 const isClaudeModel = (model: string): boolean => /(^|\/)claude-/i.test(model);
 
+/**
+ * A stopped request's input as its provider counts it, asked at a LiteLLM gateway's Messages count
+ * (`/v1/messages/count_tokens`, the request's own path with `/count_tokens`), for a request sent at a path ending in
+ * `/messages`. The count takes the request's model, messages, system and tools. Its answer is read only when the
+ * provider itself counted (`litellm_count_source: "provider"`): the gateway's local estimate, or no source, is no
+ * count, and the stop keeps its bound. A policy uses it only for a model that is not Claude's: a gateway that
+ * translates another model onto Messages starts its stream with no input (`message_start` at 0), where Claude's
+ * states it (anthropicInputRead).
+ */
+export const messagesStoppedCounter: StoppedInputCounter = {
+  path: (path) => {
+    const sent = /^(.*)\/messages$/.exec(path);
+    return sent ? `${sent[1]}/messages/count_tokens` : undefined;
+  },
+  body: (body) => ({
+    ...(typeof body.model === "string" ? { model: body.model } : {}),
+    messages: Array.isArray(body.messages) ? body.messages : [],
+    ...(body.system === undefined ? {} : { system: body.system }),
+    ...(Array.isArray(body.tools) ? { tools: body.tools } : {}),
+  }),
+  tokensOf: (answer) => (isPlain(answer) && answer.litellm_count_source === "provider" && typeof answer.input_tokens === "number" ? answer.input_tokens : undefined),
+};
+
 export function anthropicPolicy(options: AnthropicPolicyOptions): ProviderPolicy {
   // Each request's model's speed: a Claude model's, unless the caller states one for the session (null: none of the
   // policy's own, so the proxy's figure for any model). Read from the body's model, so a small model that is not Claude's
@@ -610,6 +633,9 @@ export function anthropicPolicy(options: AnthropicPolicyOptions): ProviderPolicy
     limitOutput: limitAnthropicOutput,
     usageOf: anthropicUsage,
     inputReadOf: anthropicInputRead,
+    // A model that is not Claude's, translated onto Messages by a gateway, says its input only at its stream's end: a stop
+    // behind a LiteLLM gateway counts it there. Claude's says it at the start, and is asked no count.
+    ...(isClaudeModel(options.model) ? {} : { countStoppedInput: messagesStoppedCounter }),
     filtered: anthropicFiltered,
     answers: (body) => anthropicAnswers(body, options),
   };

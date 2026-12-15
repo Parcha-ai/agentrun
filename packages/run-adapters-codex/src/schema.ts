@@ -15,7 +15,7 @@
 //    forwards it `{}`, its description lost, or types it from its keywords: `maximum` a number, `format` a string,
 //    `properties` an object) is given every JSON type. The host's schema is unchanged; only Codex's copy is.
 
-import { toolArgumentCheckProblem } from "@parcha/agentrun-kernel";
+import { toolArgumentCheckProblem, toolSchemaProblems } from "@parcha/agentrun-kernel";
 
 /** The keywords Codex strips and the adapter describes, with the words for each (`node`: the position they are at). */
 const DESCRIBED: Readonly<Record<string, (value: unknown, node: Record<string, unknown>) => string | undefined>> = Object.freeze({
@@ -158,6 +158,19 @@ export function codexSchemaProblems(tool: string, schema: unknown): string[] {
   const unchecked = !problems.length && needsArgumentCheck(schema) ? toolArgumentCheckProblem(schema) : undefined;
   if (unchecked) problems.push(`${tool}: /: ${unchecked}, and Codex 0.164.0 drops a rule of it that only that check holds`);
   return problems;
+}
+
+/** Everything Codex's session check refuses in the input schema of `tool`: what no harness takes (toolSchemaProblems: an
+ *  object root, valid 2020-12, no remote $ref), then what Codex would drop or retype (codexSchemaProblems). A place the
+ *  first refuses is not refused again by the second, and a schema the first refuses as a whole (its root, or that it is
+ *  not JSON: a cycle only code can build) is not walked again, since Codex's rules would never reach the end of a cycle.
+ *  The adapter's check() and its facts' schemaProblems both say this, so a save refuses what a run's start would. */
+export function codexToolSchemaProblems(tool: string, schema: unknown): string[] {
+  const shared = toolSchemaProblems(tool, schema);
+  const wholly = shared.some((problem) => problem.startsWith(`${tool}: /:`));
+  if (wholly) return shared;
+  const refusedAt = new Set(shared.map((problem) => /^[^:]*: (\S+):/.exec(problem)?.[1]));
+  return [...shared, ...codexSchemaProblems(tool, schema).filter((problem) => !refusedAt.has(/^[^:]*: (\S+):/.exec(problem)?.[1]))];
 }
 
 /** One line per position that has a stripped keyword, sorted by JSON pointer: `<path>: <type>, <words>`. */

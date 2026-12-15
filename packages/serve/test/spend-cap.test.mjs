@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { agent, follow, journalOf, responsesEndpoint, scratch, serve, storeRun, withEnv } from "./support.mjs";
+import { NO_WEB, agent, follow, journalOf, responsesEndpoint, scratch, serve, storeRun, withEnv } from "./support.mjs";
 
 const GATEWAY_VARS = ["AGENT_MODEL_BASE_URL", "AGENT_MODEL", "AGENT_MODEL_PRICE", "AGENT_MODEL_API_KEY"];
 /** The gateway models' max output tokens (model.ts), which the requests below send as max_output_tokens. */
@@ -25,7 +25,7 @@ async function gateway(t, { price, text = "42", tokens = 10, incomplete = false 
 
 /** Start a run of a new agent `id` with `content` and `extra` run fields; the started run's view. */
 async function start(api, id, content, extra = {}, definition = {}) {
-  assert.equal((await api("POST", "/agents", agent(id, definition))).status, 201);
+  assert.equal((await api("POST", "/agents", agent(id, { tool_settings: NO_WEB, ...definition }))).status, 201);
   const started = await api("POST", `/agents/${id}/runs`, { input: { content }, ...extra });
   assert.equal(started.status, 202, JSON.stringify(started.body));
   return started.body;

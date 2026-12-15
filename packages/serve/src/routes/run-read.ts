@@ -1,5 +1,6 @@
 // The run reads behind dispatch. Scope, purge and access checks stay in the router.
 import type { ServerResponse } from "node:http";
+import { send, sendJson } from "../http-reply.js";
 import type { Context } from "@earendil-works/chord/context";
 import { runComputerRead } from "../computer-held-routes.js";
 import { ApiError } from "../errors.js";
@@ -7,9 +8,13 @@ import type { KeptAnswers, Sources } from "../kept-answers.js";
 import type { LearningMode, Shown } from "../learning.js";
 import { learningSpendOf } from "../learning-cost.js";
 import { type Receipt, receiptOverStore, type ReceiptView, withLearningCost } from "../learning-receipt.js";
+import { logLine } from "../print.js";
+import { ExportFailed, restoreIdsOf } from "../run-export.js";
 import { labelFilter } from "../run-labels.js";
 import { rateOfLimits, runLimitsOf } from "../run-limits.js";
 import { isRunStatus, STATUSES } from "../run-status.js";
+import type { RunTrace } from "../run-trace.js";
+import type { RunUsage } from "../run-usage.js";
 import type { RunMoment } from "../run-view.js";
 import { utcOf } from "../stats.js";
 import type { ListedFilter, Store } from "../store/store.js";
@@ -27,8 +32,13 @@ interface RunReadDeps {
   runReadDepsFor(origin: string, from: ReadSources): ViewDeps;
   needRun(id: string): Promise<RunMoment>;
   graphOf(id: string): Promise<Record<string, unknown>>;
-  send(res: ServerResponse, status: number, body: unknown): void;
-  sendJson(res: ServerResponse, status: number, json: Buffer): void;
+  usageOf(id: string, from?: ReadSources): Promise<RunUsage | undefined>;
+  exportView(): string;
+  exportBundle(id: string, origin: string, restore: string[]): Promise<{ body: string }>;
+  scopedRollouts(url: URL): Promise<Record<string, unknown>>;
+  rolloutsOf(id: string, url: URL): Promise<Record<string, unknown>>;
+  traceOf(id: string): Promise<RunTrace>;
+  readonly log: ((line: string) => void) | undefined;
 }
 
 /** A list's `archived`: true lists only what is archived, false (the default) only what is not. */
@@ -88,7 +98,7 @@ export function runListFilters(url: URL, filter: { agent?: string; revision?: st
 
 export function runReadRoutes({
   readSources, keptAnswers, ctx, learning, learningShown, runReadDepsFor, needRun, graphOf,
-  send, sendJson,
+  usageOf, exportView, exportBundle, scopedRollouts, rolloutsOf, traceOf, log,
 }: RunReadDeps) {
   /** The run read's costs (A8, store-reads/learning.ts runAllInOverStore): `cost.usd` its own spend, the
    *  job's (its compile turn is learning's), null while unknown; what learning spent for it
@@ -170,5 +180,64 @@ export function runReadRoutes({
     return send(res, 200, await graphOf(id));
   }
 
-  return { runRead, getRun, getRunGraph };
+  async function getRunUsage(res: ServerResponse, id: string, ended: boolean) {
+    // The run's lines from its booking (run-usage.ts), the figures its cost.usd joins: none, with why, while it is at work
+    // or where its figure is not its booking's.
+    // Names through the run's cut, and a withheld run refused (403), as its trace is.
+    if (!ended) {
+      // Routing already checked workspace and purge. Check existence before the cut (a missing run has
+      // no readable sign-ins). A live run has no end cost to heal, so it needs no view or timeline.
+      if (!ID.test(id) || !(await readSources.store.runs.get(id))) throw new ApiError("not_found", `no run ${id}`);
+      const usage = await usageOf(id);
+      if (!usage) throw new ApiError("not_found", `no run ${id}`);
+      return send(res, 200, usage);
+    }
+    return sendJson(res, 200, await keptAnswers.read(id, "usage", async (from) => {
+      // Its view is read too, over the server's own store: a read of an ended run stores a cost its end could not (healStoredCost).
+      await needRun(id);
+      const usage = await usageOf(id, from);
+      // A computer still open is billed up to now: its usage moves with the clock.
+      return { body: usage, final: usage !== undefined && usage.reason !== "running" && (usage.computer_intervals ?? []).every((one) => one.ended_at !== null) };
+    }));
+  }
+
+  async function getRunExport(res: ServerResponse, id: string, url: URL) {
+    await needRun(id);
+    const restore = restoreIdsOf(url);
+    const origin = exportView();
+    let bundle: { body: string };
+    // Its scrubs run in the export worker (export-pool.ts exportOffLoop), never on this loop: a large run's took 58 s.
+    try {
+      bundle = await exportBundle(id, origin, restore);
+    } catch (error) {
+      if (error instanceof ApiError) throw error;
+      // Fails closed: a scrub that failed, a read-back that found a value, or anything else that threw while the
+      // bundle was made. Not one byte of it: a 500 with an empty body. The log names why (what threw by its class),
+      // never a word of the run. A scrub past its budget is no failure here: 413 export_too_large, an ApiError.
+      log?.(logLine("export_failed", { run: id, why: error instanceof ExportFailed ? error.message : (error as Error)?.name ?? "error", level: "error" }));
+      res.writeHead(500, { "cache-control": "no-store", "content-length": "0" });
+      return void res.end();
+    }
+    return sendJson(res, 200, bundle.body, { "content-length": String(Buffer.byteLength(bundle.body)) });
+  }
+
+  async function listRollouts(res: ServerResponse, url: URL) {
+    // EXPERIMENTAL (rollouts.ts): the pane runs the caller reads, scoped as GET /runs is.
+    return send(res, 200, await scopedRollouts(url));
+  }
+
+  async function listRunRollouts(res: ServerResponse, id: string, url: URL) {
+    await needRun(id);
+    // One pane run's pieces from its cursor, cut by the run's one cut, as its timeline is (rollouts.ts).
+    return send(res, 200, await rolloutsOf(id, url));
+  }
+
+  async function getRunTrace(res: ServerResponse, id: string) {
+    await needRun(id);
+    // The run's spans over its served Timeline rows and its journal (run-trace.ts): cut by the run's one cut, as its
+    // Timeline is; a run withheld is refused (403), as its graph is.
+    return send(res, 200, await traceOf(id));
+  }
+
+  return { runRead, getRun, getRunGraph, getRunUsage, getRunExport, listRollouts, listRunRollouts, getRunTrace };
 }

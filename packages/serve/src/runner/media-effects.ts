@@ -4,10 +4,12 @@ import { createHash } from "node:crypto";
 import type { JsonValue } from "@parcha/agentrun-kernel";
 import { FAL_REQUESTS_PATH, type FalJobDeps } from "../fal-gateway.js";
 import { falModelIdIssue } from "../fal-gateway-models.js";
+import { FAL_LENGTH_RULES } from "../fal-length-rule.js";
 import { falHidden } from "../fal-price.js";
 import type { PaidBooking } from "../paid-calls.js";
 import { mediaAssets, type MediaPin, type MediaResolver } from "./media-assets.js";
 import { driveMediaJob, type MediaJobState, type MediaReceipt } from "./media-job.js";
+import { MediaProblem } from "./media-failure.js";
 import { runMediaProgram, type MediaCall, type MediaProgram, type MediaRecord, type MediaStep } from "./media-program.js";
 
 export type MediaEntry =
@@ -37,10 +39,21 @@ export interface MediaHost {
 type Catalog = { models: Array<Record<string, JsonValue>>; loading: boolean; next_cursor?: string; note?: string };
 const INPUT_BYTES = 50 * 1024 * 1024;
 
+// A media service failure that says whether the same call may go through in a moment (a 5xx, a timeout or rate limit
+// answer, a page with no body) or fails the same way again (no key or no gateway route, a 401/403 or other refusal, an
+// answer larger than the call takes). The message is the same either way: no service text crosses into it. A non-OK
+// answer keeps its status, so a catalog read can tell a query it rejected (400/422) from a refusal of the run.
+class BrokerFault extends Error {
+  constructor(message: string, readonly transient: boolean, readonly status?: number) {
+    super(message);
+  }
+}
+const TRANSIENT_STATUS = (status: number) => status >= 500 || status === 408 || status === 429;
+
 async function broker(host: MediaHost, path: string, limit: number, body?: unknown) {
   const { gateway, signal } = host;
   const key = gateway.key?.();
-  if (!key || !gateway.base || gateway.route !== "gateway") throw new Error("Media needs a run key.");
+  if (!key || !gateway.base || gateway.route !== "gateway") throw new BrokerFault("Media needs a run key.", false);
   const response = await (gateway.fetch ?? fetch)(gateway.base + path, {
     method: body === undefined ? "GET" : "POST", redirect: "error",
     headers: { authorization: `Bearer ${key}`, ...(body === undefined ? {} : { "content-type": "application/json" }) },
@@ -49,13 +62,15 @@ async function broker(host: MediaHost, path: string, limit: number, body?: unkno
   });
   if (!response.ok || !response.body || Number(response.headers.get("content-length")) > limit) {
     void response.body?.cancel().catch(() => {});
-    throw new Error("The media service could not read this model or file.");
+    const transient = response.ok ? !response.body : TRANSIENT_STATUS(response.status);
+    throw new BrokerFault("The media service could not read this model or file.", transient,
+      response.ok ? undefined : response.status);
   }
   const chunks: Uint8Array[] = [];
   let size = 0;
   for await (const chunk of response.body) {
     size += chunk.length;
-    if (size > limit) throw new Error("Media input too large.");
+    if (size > limit) throw new BrokerFault("Media input too large.", false);
     chunks.push(chunk);
   }
   const mime = response.headers.get("content-type")?.split(";")[0]?.trim() || "application/octet-stream";
@@ -79,13 +94,55 @@ async function catalog(host: MediaHost, args: Record<string, string>): Promise<C
     ...(typeof page.note === "string" ? { note: page.note } : {}) };
 }
 
-async function exact(host: MediaHost, id: string): Promise<Record<string, JsonValue>> {
-  if (falModelIdIssue(id) || falHidden(id)) throw new Error("Unsupported media model.");
-  const match = (await catalog(host, { id })).models.find((row) => row.id === id);
-  if (!match || (typeof match.retires_at === "string" && Date.parse(match.retires_at) <= (host.gateway.now ?? Date.now)())) {
-    throw new Error("Media model unavailable.");
+/** Whether the catalog's row for a model says fal retired it by now. */
+const retired = (host: MediaHost, row: Record<string, JsonValue>) =>
+  typeof row.retires_at === "string" && Date.parse(row.retires_at) <= (host.gateway.now ?? Date.now)();
+
+// A catalog read the program or a run depends on. Either way it fails, it ends the run before anything is held or sent.
+// A catalog that does not answer for now (no connection or a timeout, a 5xx or rate limit answer, an unreadable page)
+// ends it as catalog_unavailable, retryable: the same call may go through once it answers. One that refuses the call (no
+// key or gateway route for the run, a 401/403 or other refusal, a page larger than a call takes) ends it as
+// catalog_refused: the same call fails the same way again. One that rejects the query itself (a 400/422: a paging cursor
+// it no longer takes, a search field or id it does not accept) ends it as catalog_query: the program's arguments, not the
+// run's access, so the same call fails again until the program changes them.
+async function answered(host: MediaHost, args: Record<string, string>): Promise<Catalog> {
+  try {
+    return await catalog(host, args);
+  } catch (error) {
+    host.signal.throwIfAborted();
+    // Anything but a broker refusal is the connection or the page: fetch's network error or timeout, an unparsable page.
+    const fault = error instanceof BrokerFault ? error : undefined;
+    if (fault?.status === 400 || fault?.status === 422) throw new MediaProblem({ kind: "catalog_query" });
+    throw new MediaProblem({ kind: (fault?.transient ?? true) ? "catalog_unavailable" : "catalog_refused" });
   }
+}
+
+// A model the caller named that the catalog, as this agent may read it, has not (or has retired) is the caller's input.
+// A catalog still loading may yet hold it: that is no answer about the model, so the call ends as catalog_loading.
+async function exact(host: MediaHost, id: string): Promise<Record<string, JsonValue>> {
+  if (falModelIdIssue(id) || falHidden(id)) throw new MediaProblem({ kind: "model_unknown" });
+  const page = await answered(host, { id });
+  const match = page.models.find((row) => row.id === id);
+  if (!match && page.loading) throw new MediaProblem({ kind: "catalog_loading" });
+  if (!match || retired(host, match)) throw new MediaProblem({ kind: "model_unknown" });
   return match;
+}
+
+// The input schema a run of a named model is staged by: its catalog row's. A catalog answer with no row for the model
+// (none, a catalog still loading, or one a stale listing left out) says nothing about whether fal serves it, so the model
+// is sent all the same and priced as any job is (falJob's order). It is staged by the input schema fal's OpenAPI states
+// for it, else by none. Only a row that says fal retired it ends the run here; past that, fal's own answer to the submit
+// does (model_unserved). A catalog that does not answer at all ends the run before any hold, as catalog_unavailable: no
+// hold may sit on a job whose gateway is failing.
+async function runSchema(host: MediaHost, id: string): Promise<unknown> {
+  if (falModelIdIssue(id) || falHidden(id)) throw new MediaProblem({ kind: "model_unknown" });
+  const page = await answered(host, { id });
+  const match = page.models.find((row) => row.id === id);
+  if (match && retired(host, match)) throw new MediaProblem({ kind: "model_unknown" });
+  if (match?.input_schema !== undefined) return match.input_schema;
+  const read = await (host.gateway.lengths ?? FAL_LENGTH_RULES).schemaFor?.(id, host.signal);
+  host.signal.throwIfAborted();
+  return read && "schema" in read ? read.schema : undefined;
 }
 
 // A cancel acknowledgement for active work is not a refund. Continue reading its receipt
@@ -104,6 +161,18 @@ async function cancelAccepted(host: MediaHost, receipt: MediaReceipt) {
   signal.throwIfAborted();
   if (response?.status === 200) throw new Error("Media queue cancellation confirmed.");
   if (response?.ok) await host.persist({ type: "requested", step: receipt.step });
+}
+
+const UNSAVED_SHOWN = 4;
+const UNSAVED_WORDS = 200;
+/** Why outputs went unsaved, as the host's own words (fal-gateway.ts unsaved: refused or error), each with any URL taken
+ *  out and at most UNSAVED_WORDS characters, the first UNSAVED_SHOWN alone: for the run's journal and its runner's log. */
+export function unsavedReasons(unsaved: readonly { refused?: string; error?: string }[]): string[] {
+  return unsaved.slice(0, UNSAVED_SHOWN).map((one) => {
+    // A refusal's own words may start "refused: " already: said once.
+    const words = (one.refused?.replace(/^refused: /, "") ?? one.error ?? "not saved").replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, "<url>");
+    return `${one.refused !== undefined ? "refused" : "error"}: ${words.length > UNSAVED_WORDS ? `${words.slice(0, UNSAVED_WORDS - 1)}…` : words}`;
+  });
 }
 
 export type MediaOutcome = { state: "parked"; wakeAt: number } | { state: "ended"; output: JsonValue };
@@ -163,7 +232,7 @@ export async function mediaEffects(program: MediaProgram, host: MediaHost, histo
     }
   }
   const resolve: MediaResolver = async (source, maxBytes) => {
-    if ("disk_path" in source) throw new Error("Workspace disk unavailable. Use a ready file_id.");
+    if ("disk_path" in source) throw new MediaProblem({ kind: "disk_path" });
     return broker(host, "/grep/fal/upload", Math.min(INPUT_BYTES, maxBytes), { source });
   };
   const assets = mediaAssets({
@@ -203,7 +272,7 @@ export async function mediaEffects(program: MediaProgram, host: MediaHost, histo
     switch (call.kind) {
       case "list":
       case "search":
-        result = "id" in call.args ? await exact(host, call.args.id) : await catalog(host, call.args);
+        result = "id" in call.args ? await exact(host, call.args.id) : await answered(host, call.args);
         break;
       case "upload":
         result = await assets.upload(call.args);
@@ -223,8 +292,7 @@ export async function mediaEffects(program: MediaProgram, host: MediaHost, histo
             settle: (...args) => host.paid.settle(...args) }, ...(prior ? { prior } : {}),
           persist: (job) => host.persist({ type: "job", job }),
           input: async () => {
-            const details = await exact(host, model);
-            const staged = await assets.stage(input, details.input_schema);
+            const staged = await assets.stage(input, await runSchema(host, model));
             await admit();
             return staged;
           },
@@ -232,10 +300,25 @@ export async function mediaEffects(program: MediaProgram, host: MediaHost, histo
         if (!prior) await checkCap();
         if (job.state === "parked") return job;
         receipt = job.receipt;
-        if (job.answer.unsaved?.length && prior && "request_id" in prior && (prior.failures ?? 0) < 3) {
-          const wakeAt = now() + 10_000;
-          await host.persist({ type: "job", job: { ...prior, wakeAt, failures: (prior.failures ?? 0) + 1 } });
-          return { state: "parked", wakeAt };
+        const unsaved = job.answer.unsaved;
+        if (unsaved?.length) {
+          // Each collection's reasons journaled with the job and said on the runner's log, so its run's history says why no
+          // file landed. An output refused (bytes of no type the run's files take, a type fal names that none holds) is
+          // refused the same on every collection: the run ends here. One whose download or write failed is collected
+          // again, at most three times, counted apart from its failed result reads (media-job.ts failures). Either end is
+          // the program's typed failure, never an unexpected error.
+          const reasons = unsavedReasons(unsaved);
+          if (prior && "request_id" in prior) {
+            const saveFailures = (prior.saveFailures ?? 0) + 1;
+            if (!unsaved.some((one) => one.refused !== undefined) && saveFailures <= 3) {
+              const wakeAt = now() + 10_000;
+              await host.persist({ type: "job", job: { ...prior, wakeAt, saveFailures, unsaved: reasons } });
+              host.gateway.log?.(`media run ${host.runId} job ${index} collected again later (${saveFailures} of 3): unsaved=${JSON.stringify(reasons)}`);
+              return { state: "parked", wakeAt };
+            }
+            await host.persist({ type: "job", job: { ...prior, saveFailures, unsaved: reasons } });
+          }
+          throw new MediaProblem({ kind: "output_unsaved" }, reasons);
         }
         result = await assets.collect(job.answer);
         break;

@@ -1,18 +1,23 @@
 import type { IncomingMessage } from "node:http";
+import { isDeepStrictEqual } from "node:util";
 import type { RunOrigin } from "../agent-rows.js";
 import { type AgentEntry, externalKey, makeRevision, type SaveStamp } from "../agents-store.js";
 import { ApiError, type InputIssue, invalid } from "../errors.js";
-import { cutHanded, handedSecretValues } from "../handed-values.js";
+import { runRevision } from "../default-tools.js";
+import { cutHanded, handedSecretValues, launchOf } from "../handed-values.js";
+import { opensFiles, unreadFilesWarning } from "../run-manifest.js";
 import { agentlessCall } from "../in-process.js";
 import { RUN_LEARNING_NEEDS_CAP, RUN_LEARNING_OFF, triggerLearningIssue } from "../learning-setting.js";
 import { type LearningMode, RUN_LEARNING_USE } from "../learning.js";
 import { capOfBody } from "../run-limits.js";
 import { refuseOperatorSystemWhileEarlierRunner } from "../runner/presence.js";
-import { type StartDeps, type StartedRun, startInline, type StartOptions } from "../runs-over-store.js";
+import { idempotencyMismatch as mismatch, type StartDeps, type StartedRun, startInline, type StartOptions } from "../runs-over-store.js";
 import { stepMarks, stepNow } from "../step-marks.js";
 import type { runOfOrigin } from "../store-reads/runs.js";
 import { type ViewDeps, viewOverStore } from "../store-view.js";
 import type { NewRevision, RevisionRow, Store } from "../store/index.js";
+import { permissionFrom } from "../tool-gate.js";
+import type { ToolSettingsOverStore } from "../tool-settings-store.js";
 import type { TriggerTargets } from "../trigger-targets.js";
 import type { Triggers } from "../triggers.js";
 import { checkDefinitionBody, definitionBodyIssues, isObject, type Json } from "../validate.js";
@@ -33,7 +38,6 @@ interface RunCreateDeps<Handed> {
   readonly targets: Pick<TriggerTargets, "start">;
   needRunnableAgent(id: string): Promise<AgentEntry>;
   startRunOf(entry: AgentEntry, body: Json, options?: StartOptions): Promise<StartedRun>;
-  mismatch(): ApiError;
   readonly store: Store;
   readonly agents: {
     request<T>(read: () => Promise<T>): Promise<T>;
@@ -56,17 +60,45 @@ interface RunCreateDeps<Handed> {
   scopeOf(): { workspace?: string };
   linkOrigin(req: IncomingMessage): string;
   viewDepsFor(origin: string): ViewDeps;
-  withFileWarning(view: View, runId: string, fileIds: unknown): Promise<View>;
-  inputAsSent(view: View, runId: string, sent: unknown): Promise<View>;
+  readonly settings: Pick<ToolSettingsOverStore, "get">;
+  toolGateFor(body: { harness?: string } | undefined): string | undefined;
 }
 
 export function runCreateRoutes<Handed extends Parameters<typeof handedSecretValues>[0]>({
   byServerToken,
   store, agents, harnesses, log, bodyOf, handedBy, handedLaunchSecrets, startSeal, carriedOf,
   runBodyIssues, saveable, idempotent, refuseTakenRunId, startDepsFor, fetchGroupStart, scopeOf,
-  linkOrigin, viewDepsFor, withFileWarning, inputAsSent,
-  learning, needRunnableAgent, triggers, targets, startRunOf, mismatch,
+  linkOrigin, viewDepsFor, settings, toolGateFor,
+  learning, needRunnableAgent, triggers, targets, startRunOf,
 }: RunCreateDeps<Handed>) {
+  /** A run create's answer goes back to the caller who sent its body, and an Idempotency-Key replay of it only to a caller
+   *  holding that same body: its input is the one sent (`sent`), whole, when what the server wrote of it (the run's launch,
+   *  cut of the values the server hands) is that input unchanged, and null otherwise, so no value the server hands goes
+   *  back: it holds nothing the caller did not send. The run's reads, which other readers and later sessions see (its
+   *  view, Run again), serve its input whole or not at all by their own rule (store-view.ts viewOfRun). */
+  async function inputAsSent(view: View, runId: string, sent: unknown): Promise<View> {
+    if (!view) return view;
+    const launch = await launchOf(store, runId);
+    return { ...view, input: isObject(sent) && isDeepStrictEqual(launch?.input, sent) ? sent : null };
+  }
+
+  /** A run create's answer (`view`, the run as read): with what its start lacks in `warnings`, where `fileIds` (the body's
+   *  file_ids) names files and the run's revision grants no tool that reads them (run-manifest.ts opensFiles). The run
+   *  starts all the same, its model told the files' names only; a replay under the same key answers the same. */
+  async function withFileWarning(view: View, runId: string, fileIds: unknown): Promise<View> {
+    if (!view || !Array.isArray(fileIds) || fileIds.length === 0) return view;
+    const row = await store.runs.get(runId);
+    const stored = row ? await store.agents.revision(row.revisionId) : undefined;
+    // As the run runs it (default-tools.ts runRevision): its start's defaults and its own denies (RunCreate tool_settings).
+    const revision = stored ? runRevision(stored, await launchOf(store, runId)) : undefined;
+    const body = revision?.body as { tools?: readonly unknown[]; harness?: string; toolSettings?: Parameters<typeof permissionFrom>[2] } | undefined;
+    // A reader whose permission in force is deny (the agent's setting, the run's or this server's) reads nothing, as the run's gate refuses it.
+    const server = settings.get() as Parameters<typeof permissionFrom>[1];
+    const denied = (tool: string) => permissionFrom(tool, server, body?.toolSettings ?? {}).permission === "deny";
+    if (!revision || opensFiles(revision.kind, body?.tools, toolGateFor(body), denied)) return view;
+    return { ...view, warnings: [unreadFilesWarning()] };
+  }
+
   function checkFingerprint(first: RecoveredRun, origin: RunOrigin) {
     if (first.existing?.fingerprint !== origin.fingerprint) throw mismatch();
   }

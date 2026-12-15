@@ -1,11 +1,13 @@
 import { createHash, randomUUID } from "node:crypto";
 import { rename, writeFile } from "node:fs/promises";
 import type { IncomingMessage } from "node:http";
+import { AlreadyCommitted, messageScope, type MutationKey, type MutationResult } from "./store/mutation-receipt.js";
 import type { RunOrigin } from "./agent-rows.js";
 import { ApiError } from "./errors.js";
 import { idempotencyMismatch as mismatch, RUN_ID_RESERVATION_STALE_MS } from "./runs-over-store.js";
 import type { Store } from "./store/index.js";
 import { shownTrigger } from "./trigger-adapters.js";
+import { SEALED_FIELD, SEALED_MASK } from "./trigger-composio.js";
 import { IDEMPOTENCY_TTL_S, isObject, type Json, stable } from "./validate.js";
 import { scopedSlot, slotPath } from "./workspace-scope.js";
 
@@ -222,5 +224,120 @@ export function createIdempotency({
     return keyAtWork(req, path, start);
   }
 
-  return { keep, forgetKept, idempotent, keyedCreate };
+  // While other message modes use the local file, reject conflicting bodies before either
+  // path can yield to the other. Identical steers and resolution still race in the store.
+  const activeMessages = new Map<string, { fingerprint: string; count: number }>();
+
+  // Consult the durable record before asking how a new message would be handled today. Old
+  // local records still replay through idempotent during the transition. A committed command
+  // wins even if a concurrent sender finished between the lookup and the write.
+  async function keyedMessage(
+    store: Pick<Store, "mutationReceipt" | "fenceMessage">, req: IncomingMessage, runId: string, body: Json, hosted: boolean,
+    write: (key?: MutationKey) => Promise<{ status: number; body: unknown; headers?: Record<string, string> }>,
+  ) {
+    const path = `/runs/${runId}/messages`;
+    const key = keyOf(req);
+    const { resolve_only: resolveOnly, ...input } = body;
+    const guarded = body.expect_mode === "steer" || body.follow_up_after !== undefined;
+    if (body.follow_up_after !== undefined && !key) throw new ApiError("bad_request", "follow_up_after requires an Idempotency-Key");
+    if (resolveOnly !== undefined && (!key || resolveOnly !== true || !guarded)) {
+      throw new ApiError("bad_request", "resolve_only requires a keyed steer or guarded follow-up and must be true when supplied");
+    }
+    if (!key) return write();
+    const identity: MutationKey = {
+      scope: messageScope(runId),
+      key: sha256Hex(scopedSlot(slotOf(path, key))),
+      fingerprint: "v1:" + fingerprintOf(stable(input)),
+      lifetimeMs: (hosted ? 7 : 1) * IDEMPOTENCY_TTL_S * 1000,
+    };
+    const refused = () => new ApiError("precondition_failed", "The message was not admitted for this turn.", { details: { reason: "mode_not_expected" } });
+    const replay = (saved: MutationResult) => {
+      if (saved.fingerprint !== identity.fingerprint) throw mismatch();
+      if (saved.commandId === null) throw refused();
+      return { ...saved.answer, headers: { "idempotent-replayed": "true" } };
+    };
+    // Old answers may only exist in the file. Never fence a key that the old server accepted.
+    const prior = idempotency.get(scopedSlot(slotOf(path, key)));
+    if (prior?.answer && Date.now() - prior.at <= IDEMPOTENCY_TTL_S * 1000) {
+      if (prior.fingerprint !== fingerprintOf(stable(input))) throw mismatch();
+      return { ...prior.answer, headers: { ...prior.answer.headers, "idempotent-replayed": "true" } };
+    }
+    const active = activeMessages.get(identity.key) ?? { fingerprint: identity.fingerprint, count: 0 };
+    if (active.fingerprint !== identity.fingerprint) throw mismatch();
+    active.count++;
+    activeMessages.set(identity.key, active);
+    try {
+      if (resolveOnly === true) {
+        const settled = await store.fenceMessage(runId, identity);
+        if (!settled) throw refused();
+        return replay(settled);
+      }
+      const saved = await store.mutationReceipt(identity);
+      if (saved) return replay(saved);
+      try {
+        // A guarded message is entirely store-backed. The local file remains only for unconverted modes.
+        if (guarded) return await write(identity);
+        return await idempotent(req, path, body, () => write());
+      } catch (error) {
+        if (error instanceof AlreadyCommitted) return replay(error.result);
+        // The other request may have finished the turn before this one checked its mode.
+        const raced = guarded && error instanceof ApiError && error.extra.details?.reason === "mode_not_expected"
+          ? await store.fenceMessage(runId, identity)
+          : await store.mutationReceipt(identity);
+        if (raced) return replay(raced);
+        throw error;
+      }
+    } finally {
+      if (--active.count === 0) activeMessages.delete(identity.key);
+    }
+  }
+
+  /** Apply the trigger's masking rule to each matching answer and return the slots the caller needs to save. */
+  function maskTriggerAnswers(id: string, mask: (config: Json) => { config: Json; sealed: string[] } | undefined): string[] {
+    const changed: string[] = [];
+    for (const [slot, v] of idempotency) {
+      const body = v.answer?.body;
+      if (!v.answer || !isObject(body) || body.id !== id || !isObject(body.source) || !isObject(body.source.config)) continue;
+      const masked = mask(body.source.config);
+      if (masked === undefined) continue;
+      const { config, sealed } = masked;
+      idempotency.set(slot, { ...v, answer: { ...v.answer, body: { ...body, source: { ...body.source, config, [SEALED_FIELD]: sealed } } } });
+      changed.push(slot);
+    }
+    return changed;
+  }
+
+  /** The records kept under an Idempotency-Key (their slots) that answered trigger `id`'s create with a field `source`
+   *  keeps sealed still in the clear, each masked in the map now (not saved: the caller saves). */
+  function maskCached(id: string, source: Record<string, unknown>): string[] {
+    const fields = Array.isArray(source[SEALED_FIELD]) ? (source[SEALED_FIELD] as unknown[]).filter((name): name is string => typeof name === "string") : [];
+    return maskTriggerAnswers(id, (current) => {
+      const config: Record<string, unknown> = { ...current };
+      const hit = fields.filter((name) => Object.hasOwn(config, name) && config[name] !== SEALED_MASK);
+      if (!hit.length) return undefined;
+      for (const name of hit) config[name] = SEALED_MASK;
+      return { config, sealed: fields };
+    });
+  }
+
+  /** The records answering trigger `id`'s create once the trigger is gone (deleted, or not read): no trigger is left to
+   *  say which of its fields are sealed, so every field of each answer's config is masked in the map (not saved: the
+   *  caller saves). A replay of a deleted trigger's create needs none of its values. */
+  function maskCachedGone(id: string): string[] {
+    return maskTriggerAnswers(id, (current) => {
+      const names = Object.keys(current);
+      if (names.every((name) => current[name] === SEALED_MASK)) return undefined;
+      const config = Object.fromEntries(names.map((name) => [name, SEALED_MASK]));
+      return { config, sealed: names };
+    });
+  }
+
+  /** Trigger `id`'s create answer kept under an Idempotency-Key, its fields `source` now seals (sealed_config) masked: the
+   *  after-start seal by the events' schemas finds fields the name rule (shownTrigger, at the start's rewrite of the
+   *  records) does not, and a replay must not hand one back. The file is written again when one changed. */
+  const cachedMasked = async (id: string, source: Record<string, unknown>) => {
+    if (maskCached(id, source).length) await keep();
+  };
+
+  return { keep, forgetKept, idempotent, keyedCreate, keyedMessage, maskCached, maskCachedGone, cachedMasked };
 }

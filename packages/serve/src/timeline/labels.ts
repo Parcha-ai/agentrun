@@ -169,6 +169,8 @@ const fetchOutcome: OutcomeFn = (result) => {
 };
 // web_fetch answers a page, `{ok, url, status, title, text, links, refused?, error?}`.
 registerLabel("web_fetch", fetchLabel, fetchFold, { name: "Fetch web pages" });
+// A media program's paid job, as its run's rows show it (serve store-reads/media-jobs.ts): its model alone, never its input.
+registerLabel("media.run", (a) => `Media job on ${cut(str(a.model) ?? "a model", 120)}`, { many: (n) => `Ran ${n} media jobs` }, { name: "Run media jobs" });
 registerOutcome("web_fetch", fetchOutcome);
 // web_save answers `{ok: true, path, bytes, content_type, duration_s?, url}` or `{ok: false, url, path?, refused | error}` (web-save.ts):
 // the path it answered, else the one asked (a bare name under media/, as it saves one), and the host it was asked for.

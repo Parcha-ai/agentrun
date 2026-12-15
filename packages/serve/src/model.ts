@@ -1026,11 +1026,12 @@ export async function catalogMissWarning(env: NodeJS.ProcessEnv, harness: string
 const GATEWAY_WINDOW = 128_000;
 
 /** The gateway models whose catalog window they take (catalogWindow), by vendor: OpenAI's gpt-6.1, gpt-6.2 and gpt-6.3
- *  models and Particle's own route. Every other model keeps
+ *  models, Particle's own route, and Qwen4 Max on Fireworks, which serves 262,144 tokens
+ *  (https://fireworks.ai/models/fireworks/qwen4-max, read 2026-12-13) and bills them at one price. Every other model keeps
  *  GATEWAY_WINDOW. Claude's route falls back to Vertex, whose window is not known, and the catalog's 1M for it would let a
  *  conversation grow several times larger before pi compacts it, at Anthropic's long-context price. Other OpenAI models'
  *  routes state no window. Raising any of those is a decision of its own. */
-const RAISED_WINDOWS: ReadonlyMap<string, RegExp> = new Map([["openai", /^gpt-6[.-][1-3]-/], ["particle", /^particle-1$/]]);
+const RAISED_WINDOWS: ReadonlyMap<string, RegExp> = new Map([["openai", /^gpt-6[.-][1-3]-/], ["particle", /^particle-1$/], ["fireworks", /^qwen4-max$/]]);
 
 /** Whether `vendor`'s model `own` (its id less any vendor segment) is one RAISED_WINDOWS names: it takes its catalog window,
  *  under its first price tier, on the gateway and on the route's own translation (model-route.ts translatedWindow). */

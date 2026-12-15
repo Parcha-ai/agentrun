@@ -40,6 +40,13 @@ const UNPINNED = "unpinned";
  *  else nothing but a wait, for the provider's own process to run what a computer runs. */
 const CMD = 'CMD ["sh", "-c", "[ -z \\"${AGENTRUN_ATTACH_URL-}\\" ] || exec agentrun-dial; exec sleep infinity"]';
 
+test("the box installs Git and GitHub CLI together and checks both binaries on rebuild", () => {
+  for (const tool of ["git", "gh"]) {
+    assert.match(step("packages"), new RegExp(`apt-get install .* ${tool} `));
+    assert.ok(step("checked").includes(`/usr/bin/${tool} `));
+  }
+});
+
 test("the Dockerfile's one build step is install.sh, with the helper beside it, run as root on the base; the recipe and every build's name cover it", async () => {
   // install.sh is the build a vendor without a Docker build runs on its own base: one source, so the Dockerfile has no
   // step of its own beyond running it.
@@ -474,10 +481,10 @@ test("the desktop step installs and checks every app the linux-desktop suite ope
   }
 });
 
-test("the default box recipe's hash is b9cd4d21a445: a recipe change is a box bump, a new image and snapshot of that name", async () => {
+test("the default box recipe's hash is 864aa1f79834: a recipe change is a box bump, a new image and snapshot of that name", async () => {
   // Another image (media/, documents/) is a recipe of its own; nothing it adds moves this one. A change here names a new
   // ghcr.io/parcha-ai/agentrun-box:<hash> (the release's box job publishes it), a new Daytona snapshot
   // agentrun-box-<hash> (box/build-daytona.py) for AGENTRUN_DAYTONA_SNAPSHOT, and relays/cloudflare/wrangler.json's image.
   const { recipeHash } = await import("../box/recipe.mjs");
-  assert.equal(recipeHash(), "b9cd4d21a445");
+  assert.equal(recipeHash(), "864aa1f79834");
 });

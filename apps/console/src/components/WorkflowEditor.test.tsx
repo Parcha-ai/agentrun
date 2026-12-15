@@ -120,6 +120,11 @@ describe("WorkflowEditor", () => {
     expect(failed.textContent).toBe("Check failedRetry");
     expect(failed.title).toContain("boom");
     expect(header.textContent).not.toContain("Valid");
+    // Its reason is in words under the header, not only in a title a phone cannot hover, and the list says it is partial.
+    const why = box.querySelector<HTMLElement>("[data-check-failed-why]")!;
+    expect(why.textContent).toContain("The server's check failed: boom.");
+    expect(why.textContent).toContain("The console's own checks find no problem.");
+    expect(box.querySelector("[aria-label='Problems']")!.textContent).toContain("The server's check failed, so its own are not listed here");
     await act(async () => { [...failed.querySelectorAll("button")].find((b) => b.textContent === "Retry")!.click(); });
     await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
     expect(validate).toHaveBeenCalledTimes(2);
@@ -128,6 +133,49 @@ describe("WorkflowEditor", () => {
     await act(async () => { retry.click(); });
     await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
     expect(validate).toHaveBeenCalledTimes(3);
+  });
+  it("says a check that failed with no words by its status, and no reason once the check answers", async () => {
+    vi.useFakeTimers();
+    let fail = true;
+    const validate = vi.fn(async (): Promise<WorkflowCheck> => { if (fail) throw Object.assign(new Error(""), { status: 502 }); return { ok: true, issues: [], warnings: [] }; });
+    await mount({ text: JSON.stringify(WORKFLOW_STARTER, null, 2), onText: () => {}, validate });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(box.querySelector("[data-check-failed-why]")!.textContent).toContain("The server's check failed: the server answered 502.");
+    fail = false;
+    await act(async () => { [...box.querySelectorAll<HTMLButtonElement>("[data-check-failed] button")][0]!.click(); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(box.querySelector("[data-check-failed-why]")).toBeNull();
+  });
+  it("puts the graph's header, with Code, before the code in the page, and the graph after both", async () => {
+    await mount({ text: JSON.stringify(wf(["a"]), null, 2), onText: () => {}, defaultShowCode: true });
+    // Under xl the panes stack in one column in the page's order, which is also the keyboard's: header, code, graph.
+    const follows = (a: Element, b: Element) => Boolean(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
+    const header = box.querySelector<HTMLElement>("[data-graph-header]")!, code = box.querySelector<HTMLElement>("[data-code]")!;
+    const canvas = box.querySelector<HTMLElement>("[data-canvas]")!;
+    expect(header.querySelector("[aria-controls]")?.textContent).toBe("Code");
+    expect(follows(header, code)).toBe(true);
+    expect(follows(code, canvas)).toBe(true);
+    // At xl, grid lines put the code in the first column across both rows, and the header and the graph in the second.
+    const top = box.querySelector<HTMLElement>("[data-graph-top]")!, pane = box.querySelector<HTMLElement>("[data-graph-pane]")!;
+    expect((box.firstElementChild as HTMLElement).className).toMatch(/\bxl:grid-rows-\[auto_1fr\]/);
+    expect(code.className).toMatch(/\bxl:col-start-1\b.*\bxl:row-span-2\b/);
+    expect(top.className).toMatch(/\bxl:col-start-2 xl:row-start-1\b/);
+    expect(pane.className).toMatch(/\bxl:col-start-2 xl:row-start-2\b/);
+    expect(top.contains(header) && pane.contains(canvas)).toBe(true);
+    // With the code hidden, nothing asks for a second column.
+    await act(async () => { header.querySelector<HTMLButtonElement>("[aria-controls]")!.click(); });
+    expect(top.className).not.toMatch(/col-start/);
+    expect(pane.className).not.toMatch(/col-start/);
+  });
+  it("lets a long reason for a failed check wrap, and says when the problems listed include a refused save's", async () => {
+    vi.useFakeTimers();
+    const validate = vi.fn(async () => { throw new ClientError(502, "bad_gateway", `upstream ${"x".repeat(120)} refused`); });
+    await mount({ text: JSON.stringify(WORKFLOW_STARTER, null, 2), onText: () => {}, validate, serverIssues: [{ path: "", message: "The save was refused." }] });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    const why = box.querySelector<HTMLElement>("[data-check-failed-why]")!;
+    expect(why.className).toMatch(/\bbreak-words\b/);
+    expect(why.className).toMatch(/\bmin-w-0\b/);
+    expect(why.textContent).toContain("The problems listed are the console's own checks and those the server gave for the last save.");
   });
   it("read-only shows the graph marked against the current revision, takes no edit, asks no check and lists no problems", async () => {
     vi.useFakeTimers();

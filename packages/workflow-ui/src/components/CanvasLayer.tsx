@@ -6,7 +6,7 @@ import { Button } from "../ui/button";
 import { branchAdder, type InsertPoint, insertPoints, movesTo, nodeActions, nodeAt, type NodeAction, tryEdit } from "../lib/canvas";
 import { cn } from "../lib/cn";
 import { useScopedPortalRoot } from "../ui/scoped-portal";
-import { MARGIN, placement, viewOf } from "../lib/placement";
+import { MARGIN, placement, shiftLeft, viewOf } from "../lib/placement";
 import { freshBranch } from "../lib/palette";
 import type { GraphLayout } from "../lib/wfGraph";
 import { NodePalette, panelClass, panelKeys, type Run } from "./NodePalette";
@@ -21,11 +21,14 @@ export type IssueMarks = Record<string, { severity: "error" | "warning"; message
 const nameOf = (n: GraphNode | undefined, path: string) => (n ? n.label ?? n.kind : path);
 /** Half an insert point's side, in pixels; the points sit this far (in the drawing's units) off a node's box. */
 const HALF = 10, ABOVE = 16, BELOW = 14;
+/** Two taps on one node at most this far apart, in milliseconds and pixels, are a double tap: a touch screen may send
+ *  no dblclick, so the canvas counts the taps itself. */
+const DOUBLE_TAP_MS = 400, DOUBLE_TAP_PX = 24;
 const GROUPS: NodeAction["group"][] = ["edit", "move", "wrap", "unwrap", "branch", "delete"];
 type Open = { palette: InsertPoint } | { menu: string } | { branch: string } | null;
 
 /** The editing controls drawn over the workflow's graph: a button on each node's card that selects it and drags it (a
- *  double-click, or "Edit properties" in its menu, opens its properties through `onOpen`), the insert points between and around the nodes, the selected node's menu, the palette an insert point opens, and a mark
+ *  double-click or a double tap, or "Edit properties" in its menu, opens its properties through `onOpen`), the insert points between and around the nodes, the selected node's menu, the palette an insert point opens, and a mark
  *  on each node with an issue. Every change is one of the DSL's pure edits, handed to `onEdit`. While a node is moved
  *  (`moving`: dragged, or "Move to…" from its menu) the insert points are the places it can go. */
 export function CanvasLayer({ layout, scale, doc, nodes, selected, onSelect, onOpen, onEdit, issues, kinds, moving, onMoving }: {
@@ -94,17 +97,25 @@ export function CanvasLayer({ layout, scale, doc, nodes, selected, onSelect, onO
   const anchor = paletteAt ? { left: paletteAt.x + HALF + 4, top: paletteAt.y - HALF, below: 0 } : menuAt ? { ...menuAt, below: 32 } : null;
   // A panel opens where the view has the room for it (lib/placement.ts). It sits beside what opened it, so raising it
   // hides no insert point.
-  const [place, setPlace] = useState({ up: false, raise: 0 });
+  // Sideways, it ends inside the view's right edge, moved left over the drawing when it would run past it.
+  const [place, setPlace] = useState({ up: false, raise: 0, shift: 0 });
   useLayoutEffect(() => {
     const panel = layer.current?.querySelector(":is([role=dialog], [role=menu])[data-canvas-panel]");
     if (!panel || !anchor || !layer.current) return;
-    const height = panel.getBoundingClientRect().height + MARGIN;
-    const top = layer.current.getBoundingClientRect().top + anchor.top;
-    const next = placement(height, top, anchor.below, viewOf(layer.current));
-    setPlace((was) => (was.up === next.up && was.raise === next.raise ? was : next));
-  }, [open, anchor?.top, anchor?.below, layout, scale]); // eslint-disable-line react-hooks/exhaustive-deps
-  const panelAt = ({ left, top, below }: { left: number; top: number; below: number }) =>
-    place.up ? { left, bottom: px(layout.h) - top } : { left, top: top + below - place.raise };
+    const box = panel.getBoundingClientRect(), at = layer.current.getBoundingClientRect(), view = viewOf(layer.current);
+    const { up, raise } = placement(box.height + MARGIN, at.top + anchor.top, anchor.below, view);
+    const next = { up, raise, shift: shiftLeft(box.width + MARGIN, at.left + anchor.left, view) };
+    setPlace((was) => (was.up === next.up && was.raise === next.raise && was.shift === next.shift ? was : next));
+  }, [open, anchor?.left, anchor?.top, anchor?.below, layout, scale]); // eslint-disable-line react-hooks/exhaustive-deps
+  const panelAt = ({ left: from, top, below }: { left: number; top: number; below: number }) => {
+    const left = from - place.shift;
+    return place.up ? { left, bottom: px(layout.h) - top } : { left, top: top + below - place.raise };
+  };
+  // The last tap on a node, for a double tap. The second tap's own click opens the node (a dialog that opened at its
+  // pointerup would take that click as one outside it), and the dblclick a browser may send after it opens nothing twice.
+  const tapped = useRef<{ path: string; at: number; x: number; y: number } | null>(null);
+  const doubleTapped = useRef<string | null>(null);
+  const tapOpened = useRef(-Infinity);
 
   return (
     <div ref={layer} data-canvas-layer="" className="pointer-events-none absolute inset-0" onKeyDown={(e) => {
@@ -120,9 +131,21 @@ export function CanvasLayer({ layout, scale, doc, nodes, selected, onSelect, onO
         return (
           <Fragment key={n.path}>
           <button type="button" data-node-path={n.path} data-node-label={name} aria-label={`${name} (${n.kind})`} aria-pressed={selected === n.path}
-            title={onOpen ? `${name}: double-click to edit its properties` : undefined}
-            draggable onClick={() => { setOpen(null); onSelect(n.path); }}
-            onDoubleClick={onOpen ? () => { setOpen(null); onOpen(n.path); } : undefined}
+            title={onOpen ? `${name}: double-click or double-tap to edit its properties` : undefined}
+            draggable onClick={() => {
+              setOpen(null);
+              if (onOpen && doubleTapped.current === n.path) { doubleTapped.current = null; tapOpened.current = performance.now(); onOpen(n.path); }
+              else onSelect(n.path);
+            }}
+            onDoubleClick={onOpen ? () => { if (performance.now() - tapOpened.current > DOUBLE_TAP_MS * 2) { setOpen(null); onOpen(n.path); } } : undefined}
+            onPointerUp={onOpen ? (e) => {
+              doubleTapped.current = null;
+              if (e.pointerType === "mouse") { tapped.current = null; return; }
+              const now = performance.now(), was = tapped.current;
+              const again = was && was.path === n.path && now - was.at <= DOUBLE_TAP_MS && Math.hypot(e.clientX - was.x, e.clientY - was.y) <= DOUBLE_TAP_PX;
+              tapped.current = again ? null : { path: n.path, at: now, x: e.clientX, y: e.clientY };
+              if (again) doubleTapped.current = n.path;
+            } : undefined}
             onDragStart={(e) => {
               setOpen(null);
               setMoving(n.path);
@@ -138,7 +161,7 @@ export function CanvasLayer({ layout, scale, doc, nodes, selected, onSelect, onO
               setTimeout(() => ghost.remove(), 0);
             }}
             onDragEnd={() => setMoving(null)}
-            className="pointer-events-auto absolute cursor-grab bg-transparent hover:bg-foreground/5"
+            className="pointer-events-auto absolute cursor-grab touch-manipulation bg-transparent hover:bg-foreground/5"
             style={{ left: px(c.x), top: px(c.y), width: px(c.w), height: px(c.h) }} />
           {/* The selected node's menu, next to it in the keyboard's order. */}
           {n.path === selected && menuAt && !moving && (

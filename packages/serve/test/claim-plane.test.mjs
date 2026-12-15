@@ -68,12 +68,17 @@ test("a claude-agent run whose only saved model key is OpenRouter's: claimed aft
   assert.equal(claimed.plane.web_search, "unavailable: no native search for claude-agent on OpenRouter");
 });
 
-test("a claim whose server tool settings cannot be read fails closed: a capability kept on a keyless third party, or on Parallel however it was picked, runs nothing and says the settings could not be read, never the store's words; nothing reaches Firecrawl or Exa", async (t) => {
+test("a claim whose server tool settings cannot be read fails closed: a capability kept on a keyless third party, or on Parallel however it was picked, runs nothing and says the settings could not be read, never the store's words, and is never left out of the run; nothing reaches Firecrawl or Exa", async (t) => {
   const deps = await on(t, {});
   const broken = { ...deps, store: { ...deps.store, settings: { ...deps.store.settings, get: async () => { throw new Error("SQLITE_CORRUPT: database disk image is malformed at /data/agents.sqlite"); } } } };
   const claimed = await underServerCeilings(broken, launchOf(), pi);
   assert.deepEqual(claimed.plane, { web_search: SETTINGS_NOT_READ, web_fetch: SETTINGS_NOT_READ });
   assert.equal(SETTINGS_NOT_READ, "unavailable: the server's tool settings could not be read");
+  // Never a pick the run leaves out: the claim adds nothing to the launch's tools_left_out, which comes through as its
+  // start left it, none or some.
+  assert.equal(claimed.toolsLeftOut, undefined, "nothing added where the start left nothing out");
+  const startLeft = [{ tool: "browser", why: "browser is on by default, and this run has none: it needs a key" }];
+  assert.deepEqual((await underServerCeilings(broken, launchOf({ toolsLeftOut: startLeft }), pi)).toolsLeftOut, startLeft, "as the start left it");
   const auto = { kind: "agentic", body: { tools: ["web_search"], toolSettings: { web_search: { provider: "auto" } } } };
   assert.deepEqual((await underServerCeilings(broken, launchOf({ plane: { web_search: "parallel" } }), auto)).plane, { web_search: SETTINGS_NOT_READ }, "Parallel from auto");
   const named = { kind: "agentic", body: { tools: ["web_search"], toolSettings: { web_search: { provider: "parallel" } } } };

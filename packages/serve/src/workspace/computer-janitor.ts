@@ -67,6 +67,7 @@ import { type MountRevokeStart, sweepMountRevokes } from "./mount-revoke-left.js
 import { providerKeys } from "./resolve-computer.js";
 import { intervalWrites } from "./computer-intervals.js";
 import { redactedProviderText } from "./provider-error-words.js";
+import { releaseBoundMs } from "../runner/loop-contract.js";
 
 /** How often the janitor sweeps after its first sweep at the runner's start. */
 export const JANITOR_EVERY_MS = 10 * 60_000;
@@ -208,21 +209,28 @@ async function sweepable(store: JanitorDeps["store"], info: ComputerInfo, ours: 
 
 const terminalRun = (run: RunRow): boolean => run.purgedAt === null && run.importedFrom === null && FINAL_STATES.includes(run.state);
 
-type TerminalComputer = { readonly runId: string; readonly epoch: number; readonly startedAt: number; readonly endedAfter?: number };
+/** `endedBefore`: the latest end a run may have for its computer to be recovered (releasedBy). */
+type TerminalComputer = { readonly runId: string; readonly epoch: number; readonly startedAt: number; readonly endedBefore: number; readonly endedAfter?: number };
 
-/** Re-read the store's claim and run immediately before the vendor delete. */
-async function stillTerminal(store: JanitorDeps["store"], { runId, epoch, startedAt, endedAfter }: TerminalComputer): Promise<boolean> {
+/** The latest end, by `at`, of a run whose release is over: a run's end is written before its release lets its computers
+ *  go (a synced folder's final sync, then the delete), and the release is cut by its bound (runner/loop-contract.ts
+ *  releaseBoundMs). A run that ended later may still be in that release, so its computer is left to it. */
+const releasedBy = (at: number): number => at - releaseBoundMs();
+
+/** Re-read the store's claim and run immediately before the vendor delete. A terminal run with no end time has no
+ *  release the grace could wait for (releasedBy) and no end a lookback could place: it is recovered, never left for good. */
+async function stillTerminal(store: JanitorDeps["store"], { runId, epoch, startedAt, endedBefore, endedAfter }: TerminalComputer): Promise<boolean> {
   if ((await store.runs.heldAt(runId)) !== undefined) return false;
   const run = await store.runs.get(runId);
   return run !== undefined && run.startedAt === startedAt && terminalRun(run) && Number.isSafeInteger(run.epoch) && epoch <= run.epoch &&
-    (endedAfter === undefined || (run.endedAt !== null && run.endedAt >= endedAfter));
+    (run.endedAt === null || (run.endedAt <= endedBefore && (endedAfter === undefined || run.endedAt >= endedAfter)));
 }
 
 type ScopedCursor = { state: number; before: Partial<Record<RunState, { startedAt: number; id: string }>> };
 type RecoveryList = (signal?: AbortSignal) => Promise<Result<ComputerInfo[]>>;
 
 /** Rotate terminal states and keep each state's position between passes, even when its latest runs keep changing. */
-async function scopedRuns(store: JanitorDeps["store"], cursor: ScopedCursor, endedAfter: number): Promise<TerminalComputer[]> {
+async function scopedRuns(store: JanitorDeps["store"], cursor: ScopedCursor, endedAfter: number, endedBefore: number): Promise<TerminalComputer[]> {
   const start = cursor.state;
   cursor.state = (start + 1) % FINAL_STATES.length;
   const ready: TerminalComputer[] = [];
@@ -235,12 +243,13 @@ async function scopedRuns(store: JanitorDeps["store"], cursor: ScopedCursor, end
     for (const row of rows) {
       examined++;
       cursor.before[state] = { startedAt: row.startedAt, id: row.id };
-      if (row.endedAt === null || !Number.isFinite(row.endedAt)) continue;
-      if (row.endedAt < endedAfter) {
+      // A row with no end time is a candidate whatever the horizon (stillTerminal); one with an end no number reads is not.
+      if (row.endedAt !== null && !Number.isFinite(row.endedAt)) continue;
+      if (row.endedAt !== null && row.endedAt < endedAfter) {
         passedHorizon = true;
         continue;
       }
-      const candidate = { runId: row.id, epoch: row.epoch, startedAt: row.startedAt, endedAfter };
+      const candidate = { runId: row.id, epoch: row.epoch, startedAt: row.startedAt, endedBefore, endedAfter };
       if (terminalRun(row) && Number.isSafeInteger(row.epoch) && !ready.some((run) => run.runId === row.id) && (await stillTerminal(store, candidate))) ready.push(candidate);
       if (ready.length === SCOPED_RUNS) break;
     }
@@ -337,7 +346,7 @@ function thisServers(provider: ComputerProvider, store: JanitorDeps["store"], ou
     const run = await runOf(store, info.labels, ours);
     if (!run) return false;
     const runId = run.id;
-    const candidate = { runId, epoch: epoch.value, startedAt: run.startedAt };
+    const candidate = { runId, epoch: epoch.value, startedAt: run.startedAt, endedBefore: releasedBy(at) };
     if (!(await stillTerminal(store, candidate))) return false;
     await rememberKept(info, runId);
     candidates.set(info.ref.id, candidate);
@@ -505,7 +514,7 @@ export async function sweepServerComputers(deps: Pick<JanitorDeps, "store" | "co
     if (signal?.aborted) break;
     try {
       await sweepProvider(id, provider, true, async (cut) => {
-        const runs = await (terminal ??= scopedRuns(store, cursor, at - widestLookback));
+        const runs = await (terminal ??= scopedRuns(store, cursor, at - widestLookback, releasedBy(at)));
         return listScopedRuns(store, runs, list, at - lookbackMs, cut);
       });
     } catch (error) {
