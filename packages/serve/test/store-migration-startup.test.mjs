@@ -5,6 +5,7 @@ import { test } from "node:test";
 import { planMigrations } from "../dist/store/migrate-command.js";
 import { openStore } from "../dist/store/open.js";
 import { migrate, migrationFindings, migrationsIn, runnerFloorOf, validateChecks } from "../dist/store/postgres/migrate.js";
+import { migrationLimits } from "../dist/store/postgres/migration-limits.js";
 import { client, dropSchema, freshSchema, PG_URL, postgresOnly } from "./store-target.mjs";
 
 const pgOnly = postgresOnly("Postgres migration startup");
@@ -590,9 +591,8 @@ test("an interrupted concurrent build permits writes, excludes migrators and rep
     await writer.query("SET lock_timeout = '500ms'");
     await writer.query("INSERT INTO jobs VALUES (2, 2)");
     assert.equal((await writer.query("SELECT pg_try_advisory_xact_lock(hashtext($1), hashtext('migrate')) AS free", [schema])).rows[0].free, false);
-    setEnv(t, attemptsEnv, "1");
-    setEnv(t, lockEnv, "100");
-    await assert.rejects(migrate(writer, schema, at, indexed), /migration lock.*lock timeout.*100 ms/);
+    const contender = migrationLimits({ [attemptsEnv]: "1", [lockEnv]: "100" });
+    await assert.rejects(migrate(writer, schema, at, indexed, undefined, contender), /migration lock.*lock timeout.*100 ms/);
     await writer.query("SELECT pg_cancel_backend($1)", [conn.processID]);
     await attempt;
   } finally {
@@ -679,9 +679,9 @@ test("committed checks are validated before a concurrent index can fail and leav
     }
     return conn.query(sql, params);
   });
-  setEnv(t, lockEnv, "250");
+  const blocked = migrationLimits({ [lockEnv]: "250" });
   try {
-    await assert.rejects(migrate(seen, schema, at, files), /runs_by_epoch.*lock timeout/);
+    await assert.rejects(migrate(seen, schema, at, files, undefined, blocked), /runs_by_epoch.*lock timeout/);
   } finally {
     await observer.query("ROLLBACK");
   }

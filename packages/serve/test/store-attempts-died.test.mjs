@@ -178,7 +178,7 @@ test("0041's check is validated on the server's own migrating connection, as the
   const sent = statementsSent(t);
   const server = await openPostgresStore({ url: owner.url, schema });
   undo.push(() => server.close());
-  const migrated = sent.filter((one) => one.text.startsWith("INSERT INTO schema_migrations") && one.first === 41);
+  const migrated = sent.filter((one) => one.text.startsWith(`INSERT INTO ${schema}.schema_migrations (`) && one.first === 41);
   const validated = sent.filter((one) => /VALIDATE CONSTRAINT "run_attempts_died_check"/.test(one.text));
   assert.equal(migrated.length, 1, "the server's open applied 0041");
   assert.equal(validated.length, 1, "and validated its check once");
