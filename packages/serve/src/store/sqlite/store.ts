@@ -2298,7 +2298,7 @@ class SqliteStore implements Store, LeaseStore {
           await tx.run("DELETE FROM runs WHERE id = ?", runId);
         });
       },
-      reopen: async (runId, { kind, body = null }, { launchSealed, endedAt, firing } = {}) => {
+      reopen: async (runId, { kind, body = null }, { launchSealed, endedAt, epoch, receipt, firing } = {}) => {
         const command = await db.transaction(async (tx) => {
           // Never a run of an agent being deleted opened again (its mark, read in this transaction).
           const of = await tx.get<{ agent_id: string }>("SELECT agent_id FROM runs WHERE id = ?", runId);
@@ -2308,20 +2308,26 @@ class SqliteStore implements Store, LeaseStore {
           if (firing) await d.lockRow(tx, "triggers", "id", firing.triggerId);
           // A follow-up's conversation still reaching this run, read under that lock: a trigger moved since forgot it.
           if (firing?.conversation !== undefined) await refuseConversationMoved(tx, firing.triggerId, firing.conversation, runId);
-          const reopened = await transitionRunIn(tx, { kind: "reopen", runId, endedAt });
+          // Resolution, purge and command admission share this lock. Check the winner
+          // before testing the turn, which may already have completed again.
+          // Every reopen takes the command lock before updating the run, including
+          // legacy callers that can race a guarded send during a rolling deploy.
+          await lockCommandsOf(tx, runId);
+          if (receipt) await reserveReceipt(tx, receipt, now);
+          const reopened = await transitionRunIn(tx, { kind: "reopen", runId, endedAt, epoch });
           if (reopened === 0) throw new RunFinal(runId);
           // The message's launch secrets, with it: the claim that runs its turn reads them.
           if (launchSealed) await writeLaunchSealed(tx, runId, launchSealed);
-          await lockCommandsOf(tx, runId);
           const written = now();
           const row = await tx.get<CommandRecord>(`INSERT INTO commands (run_id, kind, body, created_at) VALUES (?, ?, ?, ?) RETURNING ${COMMAND_COLUMNS}`, runId, kind, json(body), written);
+          if (receipt) await commitReceipt(tx, receipt, Number(row!.id), now);
           // The conversation's firing sent with it, or none of it written: a firing driven again finds it sent.
           if (firing) {
             await writeDelivery(tx, firing, runId, firing.admittedAt ?? written);
             await tx.run("UPDATE triggers SET failures_in_a_row = 0, updated_at = ? WHERE id = ?", written, firing.triggerId);
           }
           return commandOf(row!);
-        });
+        }, { full: true });
         wakeCommands(this.where, { runId, what: "written" });
         return command;
       },

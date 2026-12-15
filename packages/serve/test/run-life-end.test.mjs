@@ -23,6 +23,10 @@ async function record(d) {
   const where = `end-${d.name}`;
   const dialect = {
     ...d,
+    async lockKey(tx, key) {
+      calls.push(["lockKey", key]);
+      await d.lockKey(tx, key);
+    },
     async lockRow(tx, ...args) {
       calls.push(["lock", ...args]);
       await d.lockRow(tx, ...args);
@@ -77,6 +81,12 @@ async function record(d) {
   try {
     await store.runs.reopen(runId, message);
     await store.runs.reopen(runId, message, { endedAt: T0, launchSealed: Uint8Array.of(42) });
+    await store.runs.reopen(runId, message, { epoch: 4 });
+    const receipt = {
+      scope: "messages." + runId, key: "follow", fingerprint: "v1:follow", lifetimeMs: 86_400_000,
+      answer: { status: 202, body: { message_id: "follow", mode: "follow_up" } },
+    };
+    await store.runs.reopen(runId, message, { endedAt: T0, epoch: 4, receipt });
     await assert.rejects(store.runs.reopen(runId, message, { endedAt: T0 - 1 }), RunFinal);
     assert.deepEqual(await store.runs.failUnclaimed(summary), [runId]);
     return calls;
@@ -86,13 +96,27 @@ async function record(d) {
 }
 
 // Digests of the original calls, including SQL whitespace, ordered binds,
-// the two end-time conditions, a lost claim race and transaction boundaries.
+// both turn guards alone and together, a receipt, a lost claim race and transaction boundaries.
 for (const [dialect, expected] of [
-  [SQLITE, "060d16deb5e7250a6cbf9042cc99308c113be14dad05262f9150d4043771ec39"],
-  [postgresDialect("ends"), "1bc0d84f070f0f81da88b4117ad37656ca476b95fe0feb4433883cf37decb08f"],
+  [SQLITE, "d282886a4b027fc7cf0487665ea34c3fb2f50d44e0f6394eeb449043e45142b1"],
+  [postgresDialect("ends"), "ad0e3ed2ef79efcb3d1d0cfacb47f1a3b08a653b3f08bcde115d61234db7387c"],
 ]) {
   test(`${dialect.name} preserves locks, clock, SQL, binds and wakes for reopen and failure`, async () => {
     const calls = await record(dialect);
+    const updates = calls.filter(([op]) => op === "counted");
+    assert.match(updates[2][1], / AND epoch = \? AND state = 'ended'$/);
+    assert.match(updates[3][1], / AND ended_at = \? AND epoch = \? AND state = 'ended'$/);
+    assert.deepEqual(updates[3].slice(2), [runId, T0, 4], "bind the end time before the epoch");
+    const order = [];
+    for (const [op, sql] of calls) {
+      if (op === "lockKey" && sql === "commands:" + runId) order.push("lock");
+      if (op === "get" && sql.startsWith("SELECT response FROM idempotency")) order.push("reserve");
+      if (op === "counted") order.push("update");
+    }
+    assert.deepEqual(order, [
+      "lock", "update", "lock", "update", "lock", "update",
+      "lock", "reserve", "update", "lock", "update",
+    ], "lock commands and reserve any receipt before reopening");
     const writes = calls.filter(([, sql]) => typeof sql === "string");
     const ledger = writes.findIndex(([, sql]) => sql.startsWith("INSERT INTO learning_ledger"));
     const refusal = writes.findIndex(([, sql]) => sql.startsWith("UPDATE commands"));
@@ -106,6 +130,7 @@ for (const [dialect, expected] of [
       assert.equal(calls[i + 1][3], T0 + 1, "stamp the end with the caller's clock");
     }
     assert.deepEqual(calls.filter(([op]) => ["begin", "commit", "rollback", "wake"].includes(op)).map(([op]) => op), [
+      "begin", "commit", "wake", "begin", "commit", "wake",
       "begin", "commit", "wake", "begin", "commit", "wake", "begin", "rollback",
       "begin", "commit", "begin", "commit", "wake",
     ]);
@@ -142,9 +167,11 @@ test("only the requested end reopens and its ledger survives the follow-up", asy
   const before = await read();
   assert.equal(before.learning_ledger.length, 1);
   const launchSealed = Uint8Array.of(3);
-  const reopen = (endedAt) => store.runs.reopen(runId, message, { launchSealed, endedAt });
+  const reopen = (endedAt, epoch = before.runs[0].epoch) => store.runs.reopen(runId, message, { launchSealed, endedAt, epoch });
   clock.now += 100;
-  await assert.rejects(reopen(T0 - 1), RunFinal);
+  await assert.rejects(reopen(T0, claim.epoch), RunFinal, "a stale epoch cannot reopen the same end time");
+  assert.deepEqual(await read(), before);
+  await assert.rejects(reopen(T0 - 1), RunFinal, "a matching epoch cannot reopen a different end time");
   assert.deepEqual(await read(), before);
 
   const command = await reopen(T0);

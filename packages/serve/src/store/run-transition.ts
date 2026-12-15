@@ -25,7 +25,7 @@ type Release = {
   backoffUntil: number | null;
 };
 
-type Reopen = { kind: "reopen"; runId: string; endedAt?: number };
+type Reopen = { kind: "reopen"; runId: string; endedAt?: number; epoch?: number };
 
 type FailUnclaimed = { kind: "failUnclaimed"; id: string; summary: string; at: number };
 
@@ -46,11 +46,12 @@ export function transitionRunIn(tx: Tx, change: Reopen): Promise<number>;
 export function transitionRunIn(tx: Tx, change: FailUnclaimed): Promise<boolean>;
 export async function transitionRunIn(tx: Tx, change: ClaimPicked | Release | Reopen | FailUnclaimed): Promise<ClaimedRow[] | void | number | boolean> {
   if (change.kind === "reopen") {
-    const { runId, endedAt } = change;
+    const { runId, endedAt, epoch } = change;
     // Back to running, released: the epoch, the journal, cost_usd and metrics stay (its next turn is booked on what it
     // spent); the end's own fields go. Only an agentic run that ended completed, not imported, not a learning run.
     const at = endedAt === undefined ? { sql: "", params: [] } : { sql: " AND ended_at = ?", params: [endedAt] };
-    return tx.runCounted(`UPDATE runs SET ${REOPEN_SET} WHERE id = ? AND ${reopenableWhere(tx.dialect)}${at.sql}`, runId, ...at.params);
+    const turn = epoch === undefined ? "" : " AND epoch = ? AND state = 'ended'";
+    return tx.runCounted(`UPDATE runs SET ${REOPEN_SET} WHERE id = ? AND ${reopenableWhere(tx.dialect)}${at.sql}${turn}`, runId, ...at.params, ...(epoch === undefined ? [] : [epoch]));
   }
   if (change.kind === "failUnclaimed") {
     const { id, summary, at } = change;

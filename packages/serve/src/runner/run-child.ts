@@ -11,6 +11,8 @@
 // First: its OOM score raised above its runner's (run-child-oom.ts), before any module that starts a process loads. Its
 // start's `--import` (childArgv) runs it sooner, before this module's graph is read, and before a split bundle's chunks.
 import "./run-child-oom.js";
+// Then this package's undici as the global dispatcher, before anything calls out (run-dispatcher.ts).
+import "./run-dispatcher.js";
 import { Socket } from "node:net";
 import { setHeld, type Held } from "./held.js";
 import { createDispatchLoop } from "./dispatch.js";

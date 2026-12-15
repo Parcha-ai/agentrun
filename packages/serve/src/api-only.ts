@@ -11,7 +11,7 @@ import { TOKEN_SAVED_MCP_AUTHS } from "./mcp-api-only-origins.js";
 import type { InputIssue } from "./errors.js";
 import { FILE_CONTENT } from "./file-content.js";
 import { NOT_SET_UP } from "./runnable.js";
-import type { Route } from "./server.js";
+import type { Route } from "./http-routes.js";
 import { LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_URL_ENV } from "./trigger-launch-hook.js";
 import { WORKSPACE_NAME } from "./workspace-scope.js";
 

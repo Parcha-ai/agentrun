@@ -11,6 +11,7 @@
 import type { Context } from "@earendil-works/chord/context";
 import { CALL_RESULT_CHARS, scrubUrls, TRIGGER_LABELS, type TimelineEvent } from "./timeline/index.js";
 import { originOf } from "./timeline/origin.js";
+import { bookingEntries, type TimelineBookings } from "./in-flight.js";
 import { outsideSnapshot, readAheadSaid } from "./read-ahead.js";
 import { withDecisions } from "./decision-rows.js";
 import { currentLearning, holdsForOk, type ItemStatus, type Learning, secretsShown } from "./learning.js";
@@ -46,7 +47,7 @@ export type ServedTimelineDeps = {
 /** Run `runId`'s Timeline rows as served: cut by its one cut set, its decision rows among them, its error rows in the
  *  run's error's words; none for a run withheld. `calls`: each call's arguments whole and its output whole to
  *  CALL_RESULT_CHARS too (TimelineOptions.calls), through the same cut, for a reader that grades the run. */
-export async function servedTimelineRows(deps: ServedTimelineDeps, store: Store, runId: string, context: Context, calls = false): Promise<TimelineEvent[]> {
+export async function servedTimelineRows(deps: ServedTimelineDeps, store: Store, runId: string, context: Context, calls = false, bookings?: (read: TimelineBookings) => void): Promise<TimelineEvent[]> {
   // The run's rows, its decisions, its learning end and the triggers' names, all read in one snapshot of the store (one
   // moment, whatever the run's runner writes meanwhile): a row from before an answer never sits beside one from after it.
   // The snapshot makes the reads alone (timelineReadsAhead) and commits; the rows render after it, over the reads it kept
@@ -61,7 +62,7 @@ export async function servedTimelineRows(deps: ServedTimelineDeps, store: Store,
     const { values } = cut;
     // Each text cut once per held value set (rowCutsOnce): a reader that follows the run cuts only what an earlier read had not.
     const { redact, holds, held } = rowCutsOnce(store, runId, cut, since);
-    return { values, redact, ...(await outsideSnapshot(store, (snapshot) => timelineReadsAhead(snapshot, runId, context), async (snapshot) => {
+    return { values, redact, ...(await outsideSnapshot(store, (snapshot) => timelineReadsAhead(snapshot, runId, context, !!bookings), async (snapshot) => {
       // The rows a person reads: each call that waited for approval in order (held, your approval, what came of it), its
       // arguments and the person's notes through the cut (run-view.ts withApprovalRows), as main's served Timeline read them.
       // A call asked before an end in the journal reads withdrawn in that end's words; a stopped or failed run's (states no
@@ -106,10 +107,12 @@ export async function servedTimelineRows(deps: ServedTimelineDeps, store: Store,
       // Each trigger the rows name, read once for this read: its name now, or none for one gone.
       const names = new Map<string, string | undefined>();
       for (const row of own) if (row.trigger && !names.has(row.trigger.id)) names.set(row.trigger.id, (await snapshot.triggers.get(row.trigger.id))?.name);
-      return { run, own, end, dropped, names };
+      const activity = bookings && run && !ended ? await snapshot.runs.timelineActivity(runId) : undefined;
+      return { run, own, end, dropped, names, booked: activity && { activity, since, entries: bookingEntries(records.entries) } };
     }, readAheadSaid("timeline", runId))) };
   });
   if (!read) return [];
+  if (read.booked) bookings?.(read.booked);
   const { values, redact, run, own, end, dropped, names } = read;
   // An error row reads as the run's error does (run-cut.ts runErrorWordsOf, main's errorWords): a refused key in plain
   // words, else no held value and no loopback address. Read after the snapshot, through the server's own handles (the
@@ -137,8 +140,9 @@ export async function servedTimelineRows(deps: ServedTimelineDeps, store: Store,
  *  kept), its command rows, its catalog's pins (runTimeline's runCatalog), its launch, its decisions, its learning end
  *  and learning work, and each trigger its journal names (a firing's own origin, or a marker's). Reads and their decoding
  *  alone: no row is rendered here. */
-async function timelineReadsAhead(store: Store, runId: string, context: Context): Promise<void> {
+async function timelineReadsAhead(store: Store, runId: string, context: Context, bookings: boolean): Promise<void> {
   const run = await store.runs.get(runId);
+  if (bookings && run && !FINAL_STATES.includes(run.state)) await store.runs.timelineActivity(runId);
   const records = await journalRecords(store.readJournal(runId), context);
   await runKindAndState(store, runId);
   await store.commands(runId, 0);

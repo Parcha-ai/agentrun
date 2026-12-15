@@ -20,6 +20,9 @@ import { cliLearningOf, learningSettingForBody } from "./store/agent-body.js";
 import { maintainObservations, Observations } from './observation/observer.js';
 import { observationHttp } from './observation/http.js';
 import { preRouteOf } from './pre-routes.js';
+import { ROUTES, takesBytes } from "./http-routes.js";
+export { ROUTES, takesBytes, type Route } from "./http-routes.js";
+import { send } from "./http-reply.js";
 import { answerFileContent, type ContentOpener } from "./file-content.js";
 import { forgetSdkCopies, SDK_MAX_OPEN_MS, SdkRuns, sdkOf, sdkRunSecret } from "./sdk/runs.js";
 import { learningModelOf, servedLearningModel, serverLearningModelOf, type ServerLearningModel } from "./learning-model.js";
@@ -40,8 +43,9 @@ import { API_ONLY_ROUTES, WORKSPACE_ROUTES, apiOnlyRefusal, apiOnlyTurnsOn, serv
 import { launchHookOffLine } from "./launch-hook-off.js";
 import { scrubberCheckLine } from "./scrubber-check.js";
 import { triggerRoutes } from "./routes/triggers.js";
-import { FETCH_GROUP_HEADER, FETCH_GROUP_NAME, fetchGroupOf, fetchGroupRefusal } from "./fetch-group.js";
-import { BROWSER_SENDS_HEADER, BROWSER_SENDS_NAME, BROWSER_SENDS_NOTE_HEADER, BROWSER_SENDS_NOTE_NAME, type BrowserSendLimits, browserSendsOf, browserSendsRefusal } from "./browser-sends.js";
+import { FETCH_GROUP_NAME, fetchGroupOf } from "./fetch-group.js";
+import { BROWSER_SENDS_NAME, BROWSER_SENDS_NOTE_NAME, type BrowserSendLimits, browserSendsOf } from "./browser-sends.js";
+import { requestHeaderRefusal } from "./request-headers.js";
 import { inWorkspace, outOfScope, outsideWorkspace, slotPath, WORKSPACE, WORKSPACE_HEADER, WORKSPACE_NAME, WORKSPACE_TOKENS_ENV, workspaceNow, workspaceTokensFrom } from "./workspace-scope.js";
 import { mcpView, requestNames } from "./mcp-workspace.js";
 import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, RUN_KEYS_ENV } from "./env-switch.js";
@@ -53,7 +57,6 @@ import { runLaunchSecrets } from "./routes/run-launch-secrets.js";
 import { carriedFields } from "./answer-json.js";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { isDeepStrictEqual } from "node:util";
 import { Worker } from "node:worker_threads";
 import { existsSync } from "node:fs";
 import { rm } from "node:fs/promises";
@@ -70,8 +73,8 @@ import { FAUX_MONID_ENV, MONID_KEY_ENV, monidReads, pinMonid, PRICED_BY_USAGE } 
 import { FAUX_BROWSER_ENV, grantedTools, NODE_TOOLS, shellTools, toolOf, toolsView } from "./tools.js";
 import { ApiError, type InputIssue, invalid, sentence, unsupported } from "./errors.js";
 import { scriptRoute } from "./remote-script.js";
-import { opensFiles, unreadFilesWarning } from "./run-manifest.js";
 import { deref, explain } from "./explain.js";
+import { requestIssues } from "./request-issues.js";
 import { HOME_HOST_OWNED } from "./files.js";
 import { DATA_ENV, TOKEN_FILE, writeDurable } from "./server-fs.js";
 import type { OwnedReadAt } from "./home-path.js";
@@ -81,15 +84,16 @@ import { allowedOnly, type HarnessAllow, harnessAllow, HARNESS_NOT_ALLOWED, harn
 import { readsRemedies, withoutRemedies, withoutServerNames } from "./capability-words.js";
 import { type Lookup, loopbackBind, loopbackBound, servesOthers as servesOthersOf, type ServesOthersFacts, systemLookup } from "./serves-others.js";
 import { HARNESS_MODULES_ENV, HARNESS_MODULES_SETTING, HARNESS_RECIPES_ENV, HARNESS_RECIPES_SETTING, HARNESS_TABLE_ENV, harnessIds, harnessModulesEnv, harnessOf, harnessRecipesEnv, harnessTable, planRecipesOf, recipeHarness, tableIds } from "./harness-table.js";
-import { claudeCliOf, HarnessInstall, type HarnessInstaller, installDirOf, NPM_STOP_GRACE_MS, npmInstall } from "./harness-install.js";
+import { claudeCliOf, cleanInstallLinks, HARNESS_INSTALLS, HarnessInstall, type HarnessInstaller, installDirOf, NPM_STOP_GRACE_MS, npmInstall } from "./harness-install.js";
 import { DEFAULT_PORT, type Health, healthOf, hostMemory, maxRunsOf, runsThatFit } from "./host.js";
 import { readAheadFallbacks } from "./read-ahead.js";
 import { liveStallMsOf, LoopWatch } from "./liveness.js";
 import { loopDoing } from "./loop-doing.js";
 import { startDiagnostics, watchStalls } from "./jobs/diagnostics.js";
-import { LoadShed, type ShedLane, type ShedSettings, shedRefusalLog, shedSettingsOf, WAITING_READS } from "./load-shed.js";
+import { LoadShed, type ShedSettings, shedRefusalLog, shedSettingsOf } from "./load-shed.js";
+import { shedRead } from "./http-read-admission.js";
 import { DEFAULT_HOST, elsewhereOf, listenOn, minFreeMibOf, requestIdOf, takeOver, urlOf } from "./listen-first.js";
-import { IMPORT_HEAP_MB, MAX_CANDIDATES } from "./import.js";
+import { IMPORT_HEAP_MB } from "./import.js";
 import type { ImportTask } from "./import-worker.js";
 import { answerStoreCall } from "./import-proxy.js";
 import { setupImport } from "./jobs/setup-import.js";
@@ -112,12 +116,13 @@ import { openapiDocument, servedOpenapi, UNSUPPORTED } from "./openapi.js";
 import { boxAvailability, boxesLine, defaultPlaceOf, NEW_AGENT_TOOLS, newAgentPlace, noBoxReason, noBoxRefusal, type NoExecAsker, type Place, placesOf, resolvePlace, type RunnerShell } from "./place.js";
 import { boxAllowOf, boxAllowSetIn } from "./box-settings.js";
 import { dockerLimitsOf } from "./workspace/computer-deps.js";
-import { Owner, passwordProblem, SESSION_MS } from "./owner.js";
+import { Owner } from "./owner.js";
+import { ownerRoutes } from "./routes/owner.js";
 import { API_KEYS_LIMIT, ApiKeys } from "./api-keys.js";
 import { acceptedTokens, type ApiToken, bearerCheck, tokenProblem } from "./api-token.js";
-import { asCaller, CALLER, CALLER_HEADER, CALLER_NAME, callerNow, keyCaller, tokenCaller } from "./run-caller.js";
-import { answerPage, byConsoleSession, byOwnerSession, ConsoleSessions, consoleEntry, isJson, ownerCookie, ownerCookieName, ownOrigin, sessionsAtEveryPort, sendHostRefused, sendMoved, sendMovedPage, signedIn } from "./page.js";
-import { hostFix, hostName, loopbackNames, movedFix } from "./host-check.js";
+import { asCaller, CALLER_HEADER, keyCaller, tokenCaller } from "./run-caller.js";
+import { answerHost, answerPage, byConsoleSession, byOwnerSession, ConsoleSessions, ownerCookieName, ownOrigin, refusesHost, signedIn } from "./page.js";
+import { loopbackNames } from "./host-check.js";
 import { movedAddress, publicAddressChanged, readPublicAddress } from "./public-address.js";
 import { computerViewerLink, type LiveFamily, type LiveHandover, liveViewerById, liveViewerFor, liveViewerLink, OpenViewers, proxyLiveUpgrade, viewerAnswers } from "./browser-live.js";
 import { liveViewRoutes } from "./routes/live-view.js";
@@ -126,7 +131,7 @@ import { type ComputerOf, computerView, type JournalEntry, lapsedOf, offeredView
 import { readKept } from "./workspace/computer-kept.js";
 import { dialHost, liveReachOf, reachForRun, refusedHostWords, RELAY_SIGNING_KEY_ENV } from "./live-reach.js";
 import { screenWaitEnded } from "./browser-wait-ended.js";
-import { durationMs, logLine, requestLevel } from "./print.js";
+import { durationMs, logLine } from "./print.js";
 import { stepMarks, stepNow } from "./step-marks.js";
 import { type RunMoment, type State, type Status } from "./run-view.js";
 import { learningWriteRoutes } from "./routes/learning-writes.js";
@@ -165,19 +170,20 @@ import { servedRunTrace } from "./run-trace.js";
 import { keptRunUsage, purgedRunUsage, servedRunUsage } from "./run-usage.js";
 import { KeptAnswers } from "./kept-answers.js";
 import { createIdempotency, type Kept, replayed } from "./idempotency.js";
-import { servedRunDiff, servedRunLearning } from "./run-learning-served.js";
-import { agentPointers, cutHanded, launchOf, launchValuesOf, WITHHELD_LEARNING, WITHHELD_MESSAGE } from "./handed-values.js";
+import { learningViews } from "./run-learning-served.js";
+import { cutHanded, launchValuesOf, WITHHELD_MESSAGE } from "./handed-values.js";
 import { listRollouts, runRollouts } from "./rollouts.js";
 import { runCutValues } from "./run-cut.js";
 import { mediaLaunch, readLaunchBody, type StartCheck } from "./run-launch.js";
-import { defaultTools, runRevision, runTools } from "./default-tools.js";
+import { defaultTools, runTools } from "./default-tools.js";
 import { serverKeyMissing } from "./run-model-key.js";
 import { exportReadsOverStore } from "./run-export-store.js";
 import { runGraphView, type RunReadsDeps } from "./run-reads-over-store.js";
 import { type CutScrub, runExport } from "./run-export.js";
 import { exportOffLoop } from "./export-pool.js";
 import { SHARE_HOST_ROUTES, shareHost } from "./share-host.js";
-import { fixedOperationsOf, requestSpans, type RequestSpans, templatesOf } from "./otel/request-spans.js";
+import { fixedOperationsOf, templatesOf } from "./otel/request-spans.js";
+import { requestReporting } from "./request-reporting.js";
 import { triggerTargets, type TriggerTargetDeps } from "./trigger-targets.js";
 import { labelsIssues } from "./run-labels.js";
 import { toolQuotasIssues } from "./tool-quotas.js";
@@ -218,6 +224,7 @@ import { CLAUDE_LOGIN_ROUTES, LOGIN_REFUSES_API_KEYS, oneOwnerDeps, claudeLoginO
 import { claudeLoginRefresh } from "./claude-login-refresh.js";
 import { loginRoutes } from "./routes/login.js";
 import { falSaveWarnings, falStartWords } from "./fal-gateway.js";
+import { FAL_QUOTE_MAX_BODY } from "./fal-quote.js";
 import { ClaudeSignIns } from "./claude-sign-in.js";
 import { bootSealKey, parametersDigest, withSealKey } from "./seal-key.js";
 import { ServerLockHeldError, takeServerLock } from "./server-lock.js";
@@ -225,8 +232,6 @@ import { recordDataRoot } from "./runner/disk-free.js";
 import { recordRunEnv, runFacingNames, STORE_URL_ENV } from "./runner/runner-check.js";
 import { DRAIN_TIMEOUT } from "./runner/beside.js";
 import { runnerName } from "./runner/runner.js";
-import { agentLoopOverStore } from "./store-reads/loop.js";
-import { printable } from "./learn/index.js";
 import { runLearningEnd } from "./store-reads/learning.js";
 import { RUN_PATHS } from "./learning-cost.js";
 import { keyOf, SEAL_KEY_ENV, TOOL_FIELDS } from "./tool-keys.js";
@@ -253,7 +258,7 @@ import { LOOPBACK } from "./mcp-oauth.js";
 import { type EnvWebhook, WEBHOOK_EVENTS, WEBHOOK_FILE, Webhooks } from "./webhooks.js";
 import { SLACK_EVENTS, SlackPosts } from "./slack.js";
 import { templateApply } from "./template-apply.js";
-import { templateApplied, withTriggerSecret } from "./trigger-secrets-shown.js";
+import { withTriggerSecret } from "./trigger-secrets-shown.js";
 import { outboundRoutes } from "./routes/outbound.js";
 import { type SealedSettingsOverStore } from "./sealed-settings-store.js";
 import { type ServerSecrets } from "./server-secrets.js";
@@ -268,23 +273,21 @@ import { bindingOf, REPO_NAME } from "./run-repo.js";
 import { HookCut, receivePush } from "./push-handler.js";
 import type { Source, TriggerAdapter } from "./trigger-adapter.js";
 import { shownTrigger, TRIGGER_ADAPTERS } from "./trigger-adapters.js";
-import { SEALED_FIELD, SEALED_MASK } from "./trigger-composio.js";
 import { webhook } from "./trigger-webhook.js";
 import { SCHEME_NAMES } from "./trigger-signatures.js";
-import { permissionFrom } from "./tool-gate.js";
 import { mcpNameOf as mcpToolOf, mcpServerOf } from "./tool-names.js";
 import { CATCHUP_WINDOW_S, FAILURES_TO_PAUSE, HISTORY_KEPT, MIN_EVERY_S, RELEASE_WORDS_MAX, SOURCE_KINDS, TARGET_KINDS, type TriggerClock, Triggers } from "./triggers.js";
 import { LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_URL_ENV, type LaunchHook } from "./trigger-launch-hook.js";
 import { emailHookTools } from "./email-hook.js";
 import { PAYLOAD_KEPT_BYTES } from "./trigger-adapter.js";
-import { checkWorkflowPackage, choiceUnrunnable, type Package, packageModel, packageTiers, pickComputer, readPackages, type ShellHere, TEMPLATES_DIR, TemplateRegistry, type TemplatesDeps } from "./templates.js";
+import { checkWorkflowPackage, choiceUnrunnable, type Package, packageModel, packageTiers, readPackages, type ShellHere, TEMPLATES_DIR, TemplateRegistry, type TemplatesDeps } from "./templates.js";
 import { templatePreparation } from "./template-prepare.js";
 import { applyImported, deleteTemplate, dropRemovedUploads, importTemplate, loadImported, type TemplateImportDeps } from "./template-import.js";
 import { Marketplace, marketplaceUrlOf } from "./marketplace.js";
 import { GITHUB_HOSTS, IMPORT_LIMITS } from "./template-source.js";
 import { inputIssuesOf, runRevisionSelector, workflowInputIssues } from "./routes/run-input.js";
 import { runCreateRoutes } from "./routes/run-create.js";
-import { checkDefinitionBody, DEFAULT_INPUT_SCHEMA, type DefinitionBody, definitionBodyIssues, ID, IDEMPOTENCY_TTL_S, inputIssues, inputSchemaOf, isObject, type Json, runIdIssues, stable, unknownFields } from "./validate.js";
+import { checkDefinitionBody, DEFAULT_INPUT_SCHEMA, type DefinitionBody, ID, IDEMPOTENCY_TTL_S, inputIssues, inputSchemaOf, isObject, type Json, runIdIssues, stable, unknownFields } from "./validate.js";
 import { BROWSER_VENDOR_IDS, browserKeyRow, webKeyRow, DEFAULT_BROWSER_VENDOR, isUnavailable, keptVendor, loadToolSettings, type Plane, recheckPlane, type ToolSettingsMap, whyUnavailable } from "./tool-plane.js";
 import { wakeAnsweredBySetting } from "./settings-wake.js";
 import { toolSettingsOverStore } from "./tool-settings-store.js";
@@ -787,337 +790,6 @@ async function tokenIn(file: string): Promise<{ token: string; made: boolean }> 
   return { token, made: true };
 }
 
-
-const SESSION_S = SESSION_MS / 1000;
-
-/** A route: `name` is its operationId in the OpenAPI document (openapi.ts); `capability`, when this server turns it off;
- *  `raw`, a route whose body is bytes and not JSON, which the page's session may send with any content type, still only
- *  with the page's own Origin (page.ts). Only a PUT or a POST carries it. The Origin is the lock: a browser sends it with
- *  every cross-origin request and every POST and PUT, and a page cannot set it, so a page of another origin, even on this
- *  host's other ports (which the cookie's SameSite does not tell apart), never gets the session for a raw write. A PUT
- *  from another origin needs a preflight besides, which this server never answers; a raw POST does not, so a raw POST
- *  route only stores bytes (`POST /files`): nothing runs until a JSON request names them. */
-export type Route =
-  | { method: string; pattern: RegExp; name: string; capability?: string; raw?: never }
-  | { method: "PUT" | "POST"; pattern: RegExp; name: string; capability?: string; raw: true };
-export const ROUTES: readonly Route[] = [
-  {method:"GET",pattern:/^\/observations$/,name:"getObservations"},
-  {method:"GET",pattern:/^\/connectors$/,name:"listRemoteConnectors"},
-  {method:"POST",pattern:/^\/connectors\/enrollment$/,name:"enrollRemoteConnector"},
-  {method:"POST",pattern:/^\/connectors$/,name:"registerRemoteConnector"},
-  {method:"DELETE",pattern:/^\/connectors\/([^/]+)$/,name:"revokeRemoteConnector"},
-  {method:"POST",pattern:/^\/connectors\/([^/]+)\/import$/,name:"importRemoteTarget"},
-  {method:"POST",pattern:/^\/connectors\/([^/]+)\/targets\/([^/]+)\/history$/,name:"importRemoteHistory"},
-  {method:"POST",pattern:/^\/connectors\/([^/]+)\/targets\/([^/]+)\/sync\/grant$/,name:"grantSourceSync"},
-  {method:"POST",pattern:/^\/connectors\/([^/]+)\/targets\/([^/]+)\/sync$/,name:"publishSourceSync"},
-  {method:"POST",pattern:/^\/connectors\/([^/]+)\/targets\/([^/]+)\/sync\/status$/,name:"sourceSyncFailure"},
-  {method:"GET",pattern:/^\/agents\/([^/]+)\/source$/,name:"getSourceSync"},
-  {method:"PATCH",pattern:/^\/agents\/([^/]+)\/source$/,name:"setSourceSync"},
-  {method:"POST",pattern:/^\/agents\/([^/]+)\/source\/move$/,name:"moveSourceAgent"},
-  {method:"POST",pattern:/^\/agents\/([^/]+)\/source\/tools$/,name:"bindSourceTool"},
-  {method:"POST",pattern:/^\/agents\/([^/]+)\/source\/resolve$/,name:"resolveSourceSync"},
-  {method:"POST",pattern:/^\/agents\/([^/]+)\/source\/project-review$/,name:"reviewSourceProject"},
-  {method:"POST",pattern:/^\/connectors\/([^/]+)\/poll$/,name:"pollRemoteConnector"},
-  {method:"POST",pattern:/^\/connectors\/([^/]+)\/commands\/([^/]+)\/events$/,name:"remoteCommandEvents"},
-  {method:"POST",pattern:/^\/connectors\/([^/]+)\/commands\/([^/]+)\/complete$/,name:"completeRemoteCommand"},
-  {method:"POST",pattern:/^\/cli-learning\/connections$/,name:"enrollCliLearning"},
-  {method:"GET",pattern:/^\/cli-learning\/connections$/,name:"listCliLearning"},
-  {method:"DELETE",pattern:/^\/cli-learning\/connections\/([^/]+)$/,name:"revokeCliLearning"},
-  {method:"POST",pattern:/^\/cli-learning\/connections\/([^/]+)\/runs$/,name:"startCliLearningRun"},
-  {method:"GET",pattern:/^\/cli-learning\/runs\/([^/]+)$/,name:"getCliLearningRun"},
-  {method:"POST",pattern:/^\/cli-learning\/runs\/([^/]+)\/events$/,name:"cliLearningEvents"},
-  {method:"POST",pattern:/^\/cli-learning\/runs\/([^/]+)\/complete$/,name:"completeCliLearningRun"},
-  {method:"POST",pattern:/^\/agents\/([^/]+)\/sdk-runs$/,name:"startSdkRun"},
-  {method:"GET",pattern:/^\/sdk-runs\/([^/]+)$/,name:"getSdkRun"},
-  {method:"POST",pattern:/^\/sdk-runs\/([^/]+)\/events$/,name:"sdkRunEvents"},
-  {method:"POST",pattern:/^\/sdk-runs\/([^/]+)\/complete$/,name:"completeSdkRun"},
-  {method:"POST",pattern:/^\/native\/discover$/,name:"discoverNative"},
-  {method:"POST",pattern:/^\/native\/connect$/,name:"connectNative"},
-  {method:"GET",pattern:/^\/agents\/([^/]+)\/native$/,name:"getNative"},
-  {method:"POST",pattern:/^\/agents\/([^/]+)\/native\/verify$/,name:"verifyNative"},
-  {method:"POST",pattern:/^\/agents\/([^/]+)\/native\/disconnect$/,name:"disconnectNative"},
-  { method: "GET", pattern: /^\/capabilities$/, name: "getCapabilities" },
-  { method: "GET", pattern: /^\/openapi\.json$/, name: "getOpenapi" },
-  // Answered here only with accounts off: with accounts on, the owner's routes answer it before any route (ownerRoute).
-  { method: "GET", pattern: /^\/auth\/session$/, name: "getAuthSession" },
-  { method: "GET", pattern: /^\/health$/, name: "getHealth" },
-  { method: "GET", pattern: /^\/live$/, name: "getLive" },
-  { method: "POST", pattern: /^\/agents$/, name: "createAgent" },
-  { method: "GET", pattern: /^\/agents$/, name: "listAgents" },
-  { method: "GET", pattern: /^\/agents\/([^/]+)$/, name: "getAgent" },
-  { method: "DELETE", pattern: /^\/agents\/([^/]+)$/, name: "deleteAgent" },
-  { method: "PUT", pattern: /^\/agents\/([^/]+)\/definition$/, name: "updateDefinition" },
-  { method: "GET", pattern: /^\/agents\/([^/]+)\/revisions$/, name: "listRevisions" },
-  { method: "GET", pattern: /^\/agents\/([^/]+)\/package$/, name: "getAgentPackage" },
-  { method: "GET", pattern: /^\/agents\/([^/]+)\/revisions\/([^/]+)\/skills$/, name: "getRevisionSkills" },
-  { method: "POST", pattern: /^\/agents\/([^/]+)\/current$/, name: "setCurrent" },
-  { method: "POST", pattern: /^\/agents\/([^/]+)\/archive$/, name: "archiveAgent" },
-  { method: "POST", pattern: /^\/agents\/([^/]+)\/unarchive$/, name: "unarchiveAgent" },
-  { method: "DELETE", pattern: /^\/agents\/([^/]+)\/sign-ins\/([^/]+)$/, name: "forgetSignIn" },
-  // The agent's Archil disk (archil-routes.ts): read, and removed for an archived agent.
-  { method: "GET", pattern: /^\/agents\/([^/]+)\/archil$/, name: "getAgentArchil" },
-  { method: "DELETE", pattern: /^\/agents\/([^/]+)\/archil$/, name: "deleteAgentArchil" },
-  { method: "POST", pattern: /^\/agents\/([^/]+)\/runs$/, name: "createRun" },
-  { method: "GET", pattern: /^\/agents\/([^/]+)\/runs$/, name: "listRuns" },
-  { method: "GET", pattern: /^\/agents\/([^/]+)\/home\/files$/, name: "listHomeFiles" },
-  { method: "GET", pattern: /^\/agents\/([^/]+)\/home\/files\/(.+)$/, name: "readHomeFile" },
-  { method: "PUT", pattern: /^\/agents\/([^/]+)\/home\/files\/(.+)$/, name: "writeHomeFile" },
-  { method: "DELETE", pattern: /^\/agents\/([^/]+)\/home\/files\/(.+)$/, name: "deleteHomeFile" },
-  // The contract's packed home and a run's kill: never served here (openapi.ts NOT_SERVED), so each answers 501 naming its
-  // capability (UNSUPPORTED), as quotes do, before any lookup.
-  { method: "GET", pattern: /^\/agents\/([^/]+)\/home$/, name: "exportHome", capability: "home.export" },
-  { method: "PUT", pattern: /^\/agents\/([^/]+)\/home$/, name: "importHome", capability: "home.import" },
-  { method: "POST", pattern: /^\/runs\/([^/]+)\/kill$/, name: "killRun", capability: "runs.kill" },
-  { method: "GET", pattern: /^\/runs$/, name: "listAllRuns" },
-  { method: "POST", pattern: /^\/runs$/, name: "createInlineRun" },
-  { method: "GET", pattern: /^\/runs\/([^/]+)$/, name: "getRun" },
-  { method: "PATCH", pattern: /^\/runs\/([^/]+)$/, name: "raiseRunCap" },
-  // A run purged, its cost kept, with the runs made from it (agent-delete.ts purgeRun).
-  { method: "DELETE", pattern: /^\/runs\/([^/]+)$/, name: "deleteRun" },
-  { method: "GET", pattern: /^\/runs\/([^/]+)\/timeline$/, name: "getTimeline" },
-  { method: "POST", pattern: /^\/runs\/([^/]+)\/messages$/, name: "sendMessage" },
-  { method: "POST", pattern: /^\/runs\/([^/]+)\/stop$/, name: "stopRun" },
-  { method: "POST", pattern: /^\/runs\/([^/]+)\/cancel$/, name: "cancelRun" },
-  { method: "POST", pattern: /^\/runs\/([^/]+)\/approvals\/([^/]+)$/, name: "answerApproval" },
-  { method: "POST", pattern: /^\/runs\/([^/]+)\/archive$/, name: "archiveRun" },
-  // A person's or an eval's grade of an ended run (learn/promote.ts): what promotion by replay reads.
-  { method: "PUT", pattern: /^\/runs\/([^/]+)\/grade$/, name: "gradeRun" },
-  { method: "POST", pattern: /^\/runs\/([^/]+)\/unarchive$/, name: "unarchiveRun" },
-  { method: "GET", pattern: /^\/runs\/([^/]+)\/graph$/, name: "getRunGraph" },
-  // A run's trace (run-trace.ts): each model request and tool call as a span, with its time, tokens and cost.
-  { method: "GET", pattern: /^\/runs\/([^/]+)\/trace$/, name: "getRunTrace" },
-  { method: "GET", pattern: /^\/runs\/([^/]+)\/rollouts$/, name: "listRunRollouts" },
-  { method: "GET", pattern: /^\/rollouts$/, name: "listRollouts" },
-  // A run's usage lines (run-usage.ts): by meter, model, charger and provider, each with its quantity and its cost.
-  { method: "GET", pattern: /^\/runs\/([^/]+)\/usage$/, name: "getRunUsage" },
-  // A run's share bundle (run-export.ts): an ended run as one agentrun.share/1 document, every string cut by the scrubber.
-  { method: "GET", pattern: /^\/runs\/([^/]+)\/export$/, name: "getRunExport" },
-  { method: "POST", pattern: /^\/workflows\/validate$/, name: "validateWorkflow" },
-  { method: "POST", pattern: /^\/runs\/([^/]+)\/pause$/, name: "pauseRun" },
-  { method: "POST", pattern: /^\/runs\/([^/]+)\/resume$/, name: "resumeRun" },
-  { method: "GET", pattern: /^\/runs\/([^/]+)\/files$/, name: "listRunFiles" },
-  { method: "GET", pattern: /^\/runs\/([^/]+)\/browser$/, name: "getRunBrowser" },
-  { method: "POST", pattern: /^\/runs\/([^/]+)\/browser\/hand-back$/, name: "handBackRunBrowser" },
-  // The run's live computer view (GET: getRunComputer), and its owner's take-over and hand-back (the named 501 until the
-  // store-backed take-over lands). The run routes stay together.
-  { method: "GET", pattern: /^\/runs\/([^/]+)\/computer$/, name: "getRunComputer" },
-  { method: "POST", pattern: /^\/runs\/([^/]+)\/computer\/take-over$/, name: "takeOverRunComputer" },
-  // An API-only server's viewer credential for a run's live view (viewer-credential.ts), minted for its backend.
-  { method: "POST", pattern: /^\/runs\/([^/]+)\/computer\/viewer$/, name: "createRunComputerViewer" },
-  { method: "POST", pattern: /^\/runs\/([^/]+)\/computer\/hand-back$/, name: "handBackRunComputer" },
-  // A held computer's (computer-held-routes.ts): a run started with hold: true waits for its start, takes its owner's
-  // protocol calls, and keeps its computer after its agent's end until released.
-  { method: "POST", pattern: /^\/runs\/([^/]+)\/start$/, name: "startRun" },
-  { method: "POST", pattern: /^\/runs\/([^/]+)\/computer\/call$/, name: "callRunComputer" },
-  { method: "POST", pattern: /^\/runs\/([^/]+)\/computer\/release$/, name: "releaseRunComputer" },
-  // The held computers (computers-held.ts): a computer from the best provider here, held for its caller. Before
-  // Settings' /computers/{provider}/... routes, so a held computer's id is never taken for a provider's.
-  { method: "GET", pattern: /^\/computers\/providers$/, name: "listComputerProviders" },
-  { method: "POST", pattern: /^\/computers\/held$/, name: "startHeldComputer" },
-  { method: "GET", pattern: /^\/computers\/held$/, name: "listHeldComputers" },
-  { method: "GET", pattern: /^\/computers\/held\/([^/]+)$/, name: "getHeldComputer" },
-  { method: "DELETE", pattern: /^\/computers\/held\/([^/]+)$/, name: "releaseHeldComputer" },
-  { method: "POST", pattern: /^\/computers\/held\/([^/]+)\/call$/, name: "callHeldComputer" },
-  { method: "POST", pattern: /^\/computers\/held\/([^/]+)\/exec$/, name: "execHeldComputer" },
-  { method: "GET", pattern: /^\/computers\/held\/([^/]+)\/exec\/([^/]+)$/, name: "getHeldComputerExec" },
-  { method: "POST", pattern: /^\/computers\/held\/([^/]+)\/push$/, name: "pushHeldComputer" },
-  { method: "POST", pattern: /^\/computers\/held\/([^/]+)\/ports$/, name: "openHeldComputerPort" },
-  { method: "GET", pattern: /^\/computers\/volumes$/, name: "listComputerVolumes" },
-  { method: "DELETE", pattern: /^\/computers\/volumes\/([^/]+)$/, name: "deleteComputerVolume" },
-  // Settings → Computers (computers.ts settingsComputerRoute) and the owner's Archil settings (archil-routes.ts
-  // archilRoute): the server switch dispatches them, once the server opens its store.
-  { method: "GET", pattern: /^\/computers$/, name: "listComputers" },
-  { method: "GET", pattern: /^\/computers\/running$/, name: "listRunningComputers" },
-  { method: "PUT", pattern: /^\/computers\/([^/]+)\/keys$/, name: "saveComputerKeys" },
-  { method: "POST", pattern: /^\/computers\/([^/]+)\/test$/, name: "testComputer" },
-  { method: "GET", pattern: /^\/computers\/([^/]+)\/choices$/, name: "listComputerChoices" },
-  // A person's own computer paired with this server (computer-attach.ts): the owner's code, the driver's trade of it for
-  // its token (no token of the server's: the code is the credential), the attach socket (a WebSocket: the server's
-  // upgrade takes it; a plain GET is told so), and a computer's removal.
-  { method: "POST", pattern: /^\/computers\/pairings$/, name: "createPairing" },
-  { method: "POST", pattern: /^\/computers\/pair$/, name: "pairComputer" },
-  { method: "GET", pattern: /^\/computers\/attach$/, name: "attachComputer" },
-  // A hosted machine's computerd build, fetched at its boot with the token its create minted (computer-attach.ts daemon).
-  { method: "GET", pattern: /^\/computers\/daemon$/, name: "getComputerDaemon" },
-  { method: "DELETE", pattern: /^\/computers\/([^/]+)$/, name: "deleteComputer" },
-  { method: "GET", pattern: /^\/workspace\/archil$/, name: "getWorkspaceArchil" },
-  { method: "PUT", pattern: /^\/workspace\/archil$/, name: "putWorkspaceArchil" },
-  { method: "DELETE", pattern: /^\/workspace\/archil$/, name: "deleteWorkspaceArchil" },
-  { method: "POST", pattern: /^\/workspace\/archil\/test$/, name: "testWorkspaceArchil" },
-  { method: "GET", pattern: /^\/workspace\/disk$/, name: "getWorkspaceDisk" },
-  { method: "POST", pattern: /^\/workspace\/disk$/, name: "ensureWorkspaceDisk" },
-  { method: "GET", pattern: /^\/workspace\/disk\/files$/, name: "listWorkspaceDiskFiles" },
-  { method: "GET", pattern: /^\/workspace\/disk\/files\/(.+)$/, name: "readWorkspaceDiskFile" },
-  { method: "PUT", pattern: /^\/workspace\/disk\/files\/(.+)$/, name: "writeWorkspaceDiskFile" },
-  { method: "DELETE", pattern: /^\/workspace\/disk\/files\/(.+)$/, name: "deleteWorkspaceDiskFile" },
-  { method: "GET", pattern: /^\/runs\/([^/]+)\/files\/(.+)$/, name: "readRunFile" },
-  { method: "POST", pattern: /^\/files$/, name: "createFile", raw: true },
-  { method: "GET", pattern: /^\/files$/, name: "listFiles" },
-  { method: "GET", pattern: /^\/files\/([^/]+)$/, name: "getFile" },
-  { method: "PUT", pattern: /^\/files\/([^/]+)$/, name: "uploadFile", raw: true },
-  { method: "DELETE", pattern: /^\/files\/([^/]+)$/, name: "deleteFile" },
-  { method: "POST", pattern: /^\/quotes$/, name: "createQuote", capability: "quotes" },
-  { method: "GET", pattern: /^\/usage$/, name: "getUsage" },
-  { method: "GET", pattern: /^\/stats$/, name: "getStats" },
-  // Who opened this request (caller/1): read from its credential each time, never kept.
-  { method: "GET", pattern: /^\/caller$/, name: "getCaller" },
-  // The credential that carries this request revoked (caller/1): a key made in the console opens nothing from then on.
-  { method: "DELETE", pattern: /^\/caller$/, name: "revokeCaller" },
-  // The runs waiting and held, the live runners and their free slots, and the recent hand-backs (capacity.ts).
-  { method: "GET", pattern: /^\/capacity$/, name: "getCapacity" },
-  // A year of the work under this machine's home (wrapped.ts), on a server on the person's own machine alone.
-  { method: "GET", pattern: /^\/wrapped$/, name: "getWrapped" },
-  // The prices this server meters computer and browser time at, as its meters read them (prices.ts).
-  { method: "GET", pattern: /^\/settings\/prices$/, name: "getPrices" },
-  { method: "GET", pattern: /^\/settings\/tool-keys$/, name: "listToolKeys" },
-  // The fal models an agent can pick, priced models alone (fal-catalog.ts): the operator's list, or fal's catalog on a server's own key.
-  { method: "GET", pattern: /^\/settings\/fal\/models$/, name: "listFalModels" },
-  // The price of one fal job at a fal unit price its caller read, by serve's pricer (fal-quote.ts): the operator's alone.
-  { method: "POST", pattern: /^\/fal\/quote$/, name: "quoteFalJob" },
-  // A backend's script, run here jailed, each call it makes answered by the backend (remote-script.ts): its start, whose
-  // answer is its stream, a call's answer, and its stop.
-  { method: "POST", pattern: /^\/scripts$/, name: "startScript" },
-  { method: "POST", pattern: /^\/scripts\/([^/]+)\/answers$/, name: "answerScript" },
-  { method: "DELETE", pattern: /^\/scripts\/([^/]+)$/, name: "stopScript" },
-  { method: "PUT", pattern: /^\/settings\/tool-keys\/([^/]+)$/, name: "saveToolKey" },
-  { method: "DELETE", pattern: /^\/settings\/tool-keys\/([^/]+)$/, name: "deleteToolKey" },
-  // The keys a plan-billed harness recipe runs on, saved for that harness alone (harness-keys.ts): the owner's session's.
-  { method: "GET", pattern: /^\/settings\/harness-keys$/, name: "listHarnessKeys" },
-  { method: "PUT", pattern: /^\/settings\/harness-keys\/([^/]+)\/([^/]+)$/, name: "saveHarnessKey" },
-  { method: "DELETE", pattern: /^\/settings\/harness-keys\/([^/]+)\/([^/]+)$/, name: "deleteHarnessKey" },
-  // The server's email account (email/routes.ts): the owner's session's alone, its password in no answer.
-  { method: "GET", pattern: /^\/settings\/email$/, name: "getEmailAccount" },
-  { method: "PUT", pattern: /^\/settings\/email$/, name: "saveEmailAccount" },
-  { method: "DELETE", pattern: /^\/settings\/email$/, name: "deleteEmailAccount" },
-  { method: "POST", pattern: /^\/settings\/email\/test$/, name: "testEmailAccount" },
-  // The server's calendar (calendar/routes.ts): the owner's session's alone, its address in no answer.
-  { method: "GET", pattern: /^\/settings\/calendar$/, name: "getCalendar" },
-  { method: "PUT", pattern: /^\/settings\/calendar$/, name: "saveCalendar" },
-  { method: "DELETE", pattern: /^\/settings\/calendar$/, name: "deleteCalendar" },
-  { method: "POST", pattern: /^\/settings\/calendar\/test$/, name: "testCalendar" },
-  { method: "GET", pattern: /^\/settings\/chatgpt$/, name: "getChatGPTSignIn" },
-  { method: "DELETE", pattern: /^\/settings\/chatgpt$/, name: "signOutChatGPT" },
-  { method: "POST", pattern: /^\/settings\/chatgpt\/sign-in$/, name: "startChatGPTSignIn" },
-  { method: "POST", pattern: /^\/settings\/chatgpt\/sign-in\/finish$/, name: "finishChatGPTSignIn" },
-  // Claude Code's login on this machine (claude-login.ts): the owner's session's alone; 404 by name while switched off.
-  { method: "GET", pattern: /^\/settings\/claude-login$/, name: "getClaudeLogin" },
-  { method: "PUT", pattern: /^\/settings\/claude-login$/, name: "turnOnClaudeLogin" },
-  { method: "DELETE", pattern: /^\/settings\/claude-login$/, name: "turnOffClaudeLogin" },
-  { method: "POST", pattern: /^\/settings\/claude-login\/login$/, name: "startClaudeLogin" },
-  { method: "POST", pattern: /^\/settings\/claude-login\/sign-out$/, name: "signOutClaudeLogin" },
-  // The model gateway saved in the console (model-gateway.ts): its save, removal and test the owner's session's alone.
-  { method: "GET", pattern: /^\/settings\/model-gateway$/, name: "getModelGateway" },
-  { method: "PUT", pattern: /^\/settings\/model-gateway$/, name: "saveModelGateway" },
-  { method: "DELETE", pattern: /^\/settings\/model-gateway$/, name: "deleteModelGateway" },
-  { method: "POST", pattern: /^\/settings\/model-gateway\/test$/, name: "testModelGateway" },
-  // A free local model (local-model.ts): this machine and its recommended model, and one pull of it, the owner's alone.
-  { method: "GET", pattern: /^\/settings\/local-model$/, name: "getLocalModel" },
-  { method: "POST", pattern: /^\/settings\/local-model\/pull$/, name: "pullLocalModel" },
-  { method: "GET", pattern: /^\/settings\/mcp-servers$/, name: "listMcpServers" },
-  { method: "GET", pattern: /^\/settings\/mcp-server-names$/, name: "listMcpServerNames" },
-  { method: "GET", pattern: /^\/settings\/mcp-servers\/([^/]+)\/composio-id$/, name: "getMcpServerComposioId" },
-  { method: "POST", pattern: /^\/settings\/mcp-servers\/preview$/, name: "previewMcpServer" },
-  { method: "POST", pattern: /^\/settings\/mcp-servers\/composio\/tools$/, name: "listComposioTools" },
-  { method: "POST", pattern: /^\/settings\/mcp-servers\/composio\/toolkits$/, name: "listComposioToolkits" },
-  { method: "GET", pattern: /^\/settings\/mcp-servers\/([^/]+)$/, name: "getMcpServer" },
-  { method: "PUT", pattern: /^\/settings\/mcp-servers\/([^/]+)$/, name: "saveMcpServer" },
-  { method: "PUT", pattern: /^\/settings\/mcp-servers\/([^/]+)\/composio$/, name: "saveComposioServer" },
-  // A saved Composio server's triggers (composio-triggers.ts): its toolkit's events, its triggers and their state on
-  // Composio, and the project's webhook subscription (its secret rotated, or the subscription deleted: secret writes).
-  { method: "GET", pattern: /^\/settings\/mcp-servers\/([^/]+)\/composio\/events$/, name: "listComposioEvents" },
-  { method: "GET", pattern: /^\/settings\/mcp-servers\/([^/]+)\/composio\/triggers$/, name: "listComposioTriggers" },
-  { method: "POST", pattern: /^\/settings\/mcp-servers\/([^/]+)\/composio\/rotate-secret$/, name: "rotateComposioSecret" },
-  { method: "DELETE", pattern: /^\/settings\/mcp-servers\/([^/]+)\/composio\/subscription$/, name: "deleteComposioSubscription" },
-  { method: "DELETE", pattern: /^\/settings\/mcp-servers\/([^/]+)$/, name: "deleteMcpServer" },
-  { method: "POST", pattern: /^\/settings\/mcp-servers\/([^/]+)\/refresh$/, name: "refreshMcpServer" },
-  { method: "POST", pattern: /^\/settings\/mcp-servers\/([^/]+)\/oauth\/start$/, name: "startMcpOAuth" },
-  { method: "GET", pattern: /^\/settings\/mcp-servers\/oauth\/callback$/, name: "mcpOAuthCallback" },
-  { method: "GET", pattern: /^\/settings\/mcp-servers\/oauth\/client\.json$/, name: "mcpOAuthClient" },
-  // Over the store-backed registry (mcp-private-hosts.ts privateHostsRoute); the PUT is a secret write as a whole, so the
-  // one secret-write check takes it from the owner's session alone.
-  { method: "GET", pattern: /^\/settings\/mcp-servers\/oauth\/private-hosts$/, name: "getMcpPrivateHosts" },
-  { method: "PUT", pattern: /^\/settings\/mcp-servers\/oauth\/private-hosts$/, name: "putMcpPrivateHosts" },
-  // The owner's grants of 1Password keys to agents' panes (onepassword/grants.ts); the PUT is a secret write as a whole.
-  { method: "GET", pattern: /^\/settings\/secret-grants$/, name: "getSecretGrants" },
-  { method: "PUT", pattern: /^\/settings\/secret-grants$/, name: "putSecretGrants" },
-  { method: "GET", pattern: /^\/settings\/tools$/, name: "getToolSettings" },
-  { method: "PUT", pattern: /^\/settings\/tools$/, name: "putToolSettings" },
-  // The API keys a person makes for their apps (api-keys.ts): a read with any token; making and revoking one are secret
-  // writes, so the one secret-write check takes them from the owner's session alone.
-  { method: "GET", pattern: /^\/settings\/api-keys$/, name: "listApiKeys" },
-  { method: "POST", pattern: /^\/settings\/api-keys$/, name: "createApiKey" },
-  { method: "DELETE", pattern: /^\/settings\/api-keys\/([^/]+)$/, name: "revokeApiKey" },
-  { method: "GET", pattern: /^\/settings\/webhook$/, name: "getWebhook" },
-  { method: "PUT", pattern: /^\/settings\/webhook$/, name: "saveWebhook" },
-  { method: "DELETE", pattern: /^\/settings\/webhook$/, name: "deleteWebhook" },
-  { method: "POST", pattern: /^\/settings\/webhook\/secret$/, name: "rotateWebhookSecret" },
-  { method: "POST", pattern: /^\/settings\/webhook\/test$/, name: "testWebhook" },
-  { method: "GET", pattern: /^\/settings\/webhook\/deliveries$/, name: "listWebhookDeliveries" },
-  { method: "POST", pattern: /^\/settings\/webhook\/deliveries\/([^/]+)\/redeliver$/, name: "redeliverWebhook" },
-  { method: "GET", pattern: /^\/settings\/slack$/, name: "getSlack" },
-  { method: "PUT", pattern: /^\/settings\/slack$/, name: "saveSlack" },
-  { method: "DELETE", pattern: /^\/settings\/slack$/, name: "deleteSlack" },
-  { method: "POST", pattern: /^\/settings\/slack\/test$/, name: "testSlack" },
-  { method: "GET", pattern: /^\/settings\/slack\/deliveries$/, name: "listSlackDeliveries" },
-  { method: "POST", pattern: /^\/settings\/slack\/deliveries\/([^/]+)\/redeliver$/, name: "redeliverSlack" },
-  { method: "GET", pattern: /^\/triggers$/, name: "listTriggers" },
-  { method: "POST", pattern: /^\/triggers$/, name: "createTrigger" },
-  { method: "GET", pattern: /^\/triggers\/([^/]+)$/, name: "getTrigger" },
-  { method: "PATCH", pattern: /^\/triggers\/([^/]+)$/, name: "updateTrigger" },
-  { method: "DELETE", pattern: /^\/triggers\/([^/]+)$/, name: "deleteTrigger" },
-  { method: "POST", pattern: /^\/triggers\/([^/]+)\/fire$/, name: "fireTrigger" },
-  { method: "GET", pattern: /^\/triggers\/([^/]+)\/firings$/, name: "listTriggerFirings" },
-  { method: "GET", pattern: /^\/triggers\/([^/]+)\/firings\/([^/]+)$/, name: "getTriggerFiring" },
-  { method: "GET", pattern: /^\/triggers\/([^/]+)\/conversations\/([^/]+)$/, name: "getTriggerConversation" },
-  { method: "POST", pattern: /^\/triggers\/([^/]+)\/firings\/([^/]+)\/release$/, name: "releaseTriggerFiring" },
-  { method: "POST", pattern: /^\/triggers\/([^/]+)\/secret$/, name: "rotateTriggerSecret" },
-  { method: "PUT", pattern: /^\/triggers\/([^/]+)\/secret$/, name: "setTriggerSecret" },
-  { method: "GET", pattern: /^\/templates$/, name: "listTemplates" },
-  { method: "POST", pattern: /^\/templates\/import$/, name: "importTemplate" },
-  { method: "GET", pattern: /^\/marketplace\/templates$/, name: "listMarketplaceTemplates" },
-  { method: "GET", pattern: /^\/templates\/([^/]+)$/, name: "getTemplate" },
-  { method: "GET", pattern: /^\/templates\/([^/]+)\/samples\/([^/]+)$/, name: "getTemplateSample" },
-  { method: "DELETE", pattern: /^\/templates\/([^/]+)$/, name: "deleteTemplate" },
-  { method: "POST", pattern: /^\/templates\/([^/]+)\/apply$/, name: "applyTemplate" },
-  // Answered before the bearer check: the request's signature is its credential.
-  // A source that keeps its key per scope (Composio's projects) is served at /hooks/{source}/{scope}.
-  { method: "POST", pattern: /^\/hooks\/([^/]+)(?:\/([^/]+))?$/, name: "receiveHook" },
-  { method: "GET", pattern: /^\/integrations\/github$/, name: "getGitHubConnection" },
-  { method: "DELETE", pattern: /^\/integrations\/github$/, name: "disconnectGitHub" },
-  { method: "POST", pattern: /^\/integrations\/github\/connect$/, name: "connectGitHub" },
-  { method: "GET", pattern: /^\/integrations\/github\/callback$/, name: "gitHubCallback" },
-  { method: "GET", pattern: /^\/integrations\/github\/installed$/, name: "gitHubInstalled" },
-  { method: "GET", pattern: /^\/integrations\/github\/repositories$/, name: "listGitHubRepositories" },
-  // Suggested agents (suggestions.ts): what the agent-scout template finds in a repository, and what a person decides.
-  { method: "GET", pattern: /^\/suggestions$/, name: "listSuggestions" },
-  { method: "POST", pattern: /^\/suggestions\/scans$/, name: "scanForSuggestions" },
-  { method: "GET", pattern: /^\/suggestions\/([^/]+)$/, name: "getSuggestion" },
-  { method: "POST", pattern: /^\/suggestions\/([^/]+)\/discard$/, name: "discardSuggestion" },
-  { method: "POST", pattern: /^\/suggestions\/([^/]+)\/restore$/, name: "restoreSuggestion" },
-  { method: "POST", pattern: /^\/suggestions\/([^/]+)\/create$/, name: "createSuggestedAgent" },
-  // Answered before routing (mcp.ts), with the token only: listed here for the document.
-  { method: "POST", pattern: /^\/mcp$/, name: "callMcp" },
-  { method: "GET", pattern: /^\/agents\/([^/]+)\/learning$/, name: "getAgentLearning" },
-  // The agent's learning reset, the agent and its runs kept (learning-reset.ts).
-  { method: "DELETE", pattern: /^\/agents\/([^/]+)\/learning$/, name: "deleteAgentLearning" },
-  { method: "GET", pattern: /^\/agents\/([^/]+)\/learning\/cost$/, name: "getLearningCost" },
-  { method: "GET", pattern: /^\/agents\/([^/]+)\/learning\/promotions$/, name: "listLearningPromotions" },
-  { method: "GET", pattern: /^\/agents\/([^/]+)\/learning\/audits$/, name: "listLearningAudits" },
-  { method: "GET", pattern: /^\/agents\/([^/]+)\/learning\/loop$/, name: "getLearningLoop" },
-  { method: "GET", pattern: /^\/agents\/([^/]+)\/learning\/log$/, name: "listLearningLog" },
-  { method: "GET", pattern: /^\/agents\/([^/]+)\/learning\/corrections$/, name: "getLearningCorrections" },
-  { method: "PUT", pattern: /^\/agents\/([^/]+)\/learning\/corrections$/, name: "putLearningCorrections" },
-  { method: "GET", pattern: /^\/agents\/([^/]+)\/learning\/files\/([^/]+)$/, name: "readLearningFile" },
-  { method: "POST", pattern: /^\/agents\/([^/]+)\/learning\/files\/([^/]+)\/retire$/, name: "retireLearningFile" },
-  { method: "POST", pattern: /^\/agents\/([^/]+)\/learning\/files\/([^/]+)\/approve$/, name: "approveLearningFile" },
-  { method: "POST", pattern: /^\/agents\/([^/]+)\/learning\/files\/([^/]+)\/restore$/, name: "restoreLearningFile" },
-  { method: "GET", pattern: /^\/agents\/([^/]+)\/learning\/workflows\/([^/]+)\/revisions$/, name: "listLearnedWorkflowRevisions" },
-  { method: "POST", pattern: /^\/agents\/([^/]+)\/learning\/workflows\/([^/]+)\/revisions\/([^/]+)\/replays$/, name: "startLearnedWorkflowReplay" },
-  { method: "GET", pattern: /^\/agents\/([^/]+)\/learning\/workflows\/([^/]+)\/revisions\/([^/]+)\/replays\/([^/]+)$/, name: "getLearnedWorkflowReplay" },
-  { method: "GET", pattern: /^\/runs\/([^/]+)\/learning$/, name: "getRunLearning" },
-  { method: "GET", pattern: /^\/runs\/([^/]+)\/learning\/diff$/, name: "getRunLearningDiff" },
-];
-
 /** Where agent `agentId`'s host-owned path is read on this server: its route, when ROUTES has one (the learning API, for
  *  learning/); sign-ins/ only as the agent's `sign_ins`, never a pointer. */
 /** A run's computer as GET /computer reads it with no viewer open: kind browser where its agent has the browser tool, its
@@ -1168,9 +840,6 @@ const ON_COMPUTER = Symbol("the agent's browser computer");
 type KeptBrowser = Plane["browser"] | typeof ON_COMPUTER;
 
 const ownedReadAt = (agentId: string): OwnedReadAt => (owned) => (owned === SIGN_INS_DIR ? `/v2/agents/${agentId}` : ROUTES.some((r) => r.method === "GET" && r.pattern.test(`/agents/${agentId}/${owned}`)) ? `/v2/agents/${agentId}/${owned}` : undefined);
-
-/** Whether the request to `path` (under /v2) is a PUT of a route marked `raw`. */
-export const takesBytes = (method: string | undefined, path: string): boolean => (method === "PUT" || method === "POST") && ROUTES.some((r) => r.raw === true && r.method === method && r.pattern.test(path));
 
 /** What this server offers. Every flag is present; an off one answers 501 naming it. */
 /** A workflow run's title: its agent's name and a few words of its input, never the input's JSON ("Batch review: 20
@@ -1332,7 +1001,7 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       archive: { agents: true, runs: true, list_param: "archived", routes: ["POST /agents/{id}/archive", "POST /agents/{id}/unarchive", "POST /runs/{id}/archive", "POST /runs/{id}/unarchive"] },
       home: { export: false, import: false, check: false },
       runs: { stop: true, cancel: true, kill: false, list: true, kinds: ["agentic", "workflow"], pause_workflow_runs: true, graph: true },
-      messages: { steer: true, answer: true, follow_up: true, steer_workflow_runs: false, said: true, learn: true, expect_mode: true, ...(switched.apiOnly ? { durable_steer: true } : {}) },
+      messages: { steer: true, answer: true, follow_up: true, steer_workflow_runs: false, said: true, learn: true, expect_mode: true, ...(switched.apiOnly ? { durable_steer: true, durable_follow_up: true } : {}) },
       timeline: { long_poll: true, sse: true, live_rows: true, live_workflow_rows: false },
       /** `content`: a ready upload's bytes are read at GET /v2/files/{file_id}/content with a server token (file-content.ts). */
       files: { upload: true, read: true, range: true, during_run: true, content: true },
@@ -1456,6 +1125,8 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
     links: { openapi: "/v2/openapi.json" },
     limits: {
       max_body_bytes: MAX_BODY,
+      // The fal quote's own (fal-quote.ts): max_body_bytes stays every other route's.
+      fal_quote_max_body_bytes: FAL_QUOTE_MAX_BODY,
       max_upload_bytes: MAX_UPLOAD_BYTES,
       max_files_per_run: MAX_FILES_PER_RUN,
       max_message_chars: MAX_MESSAGE,
@@ -2165,12 +1836,16 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   };
   const localModels = localModelRoutes({
     env: () => env, notOwn, machine: () => options.machine, pullStallMs: options.pullStallMs,
-    log, stopping, ollamaNow, bodyOf, send,
+    log, stopping, ollamaNow, bodyOf,
   });
+  const requestIds = {
+    keyIdFor: (req: IncomingMessage) => keyUsed.get(req),
+    tokenIdFor: (req: IncomingMessage) => tokenUsed.get(req),
+  };
   const keyOwner = keyRoutes({
-    toolKeys, harnessKeys, bodyOf, send, getOffers: () => offers, checkFetch, signal: stopping.signal,
+    toolKeys, harnessKeys, bodyOf, getOffers: () => offers, checkFetch, signal: stopping.signal,
     readSetting: (name) => store.settings.get(name), keysChanged, relist: () => lister.keysChanged(), probe,
-    apiKeys, apiKeysRefused, keyIdFor: (req) => keyUsed.get(req), tokenIdFor: (req) => tokenUsed.get(req),
+    apiKeys, apiKeysRefused, ...requestIds,
   });
   /** After the model gateway is saved or removed in the console: the saved gateway read again, then env, as a key's save. */
   const gatewayChanged = async () => {
@@ -2224,7 +1899,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       signOut: () => signOutClaudeLogin(deps),
     };
   };
-  const login = loginRoutes({ plan, planNow, bodyOf, send, loginActions });
+  const login = loginRoutes({ plan, planNow, bodyOf, loginActions });
   // The boxes a place may name, read from the computers runs execute on (place-offers.ts): AGENTRUN_BOXES lists
   // them, the local box (Docker's) alone when it is not set; the local box by Docker's probe, a vendor's by its
   // provider's required keys, read as a run's claim reads them. Under --faux, `fauxDocker` stands in for Docker's
@@ -2327,6 +2002,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         }).catch(() => undefined);
   const adapters = options.triggerAdapters ?? TRIGGER_ADAPTERS;
   const openapi = openapiDocument((operationId) => ROUTES.find((r) => r.name === operationId)?.capability, adapters);
+  const { bodies, told, examplesOf, rethrow } = requestIssues(openapi, harnesses);
   // Each operation's template (`/runs/{run_id}`), a request span's route: never the path, which holds ids.
   const routeTemplates = templatesOf(openapi.paths as Record<string, unknown>);
   const fixedOperations = fixedOperationsOf(openapi.paths as Record<string, unknown>);
@@ -2483,19 +2159,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     })));
     return (pkg: Package) => read.get(pkg)!;
   };
-  /** Each package's computer list read against this server now, as a listing shows it (`computer_here`): what an apply
-   *  here would pick (pickComputer), the shell asked for once for them all. */
-  const computerHere = async (packages: readonly Package[]) => {
-    const here = packages.some((one) => one.computer && !one.needs) ? await shellHere() : undefined;
-    const sandbox = packages.some((one) => one.computer && one.needs) ? await shellHere({ sandbox: true }) : undefined;
-    return (pkg: Package) => {
-      const shell = pkg.needs ? sandbox : here;
-      const pick = shell && pickComputer(pkg, shell);
-      if (!pick) return null;
-      if ("refused" in pick) return { entry: null, computer: null, shell: null, dropped: [], note: pick.refused };
-      return { entry: pick.entry, computer: pick.computer, shell: pick.shell, dropped: pick.dropped, note: pick.note };
-    };
-  };
   // ARCHIL_API_KEY set where the server starts is one of its secrets, held off process.env (secrets.ts): read by name.
   const archil = createArchilRoutes({ store, sealKey, env: withSecrets(process.env, "own"), ...(options.archilControl ? { control: options.archilControl } : {}) });
   /** Where a run of `revision` has its shell (shellOf): its computer setting as the claim reads it (computer-for-claim.ts
@@ -2555,7 +2218,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   await heldCalendar();
   secretStores.add("calendar", calendarValues);
   const savedSettings = savedSettingsRoutes({
-    bodyOf, send, stopping, mcpServers, heldEmailPassword, heldCalendar,
+    bodyOf, stopping, mcpServers, heldEmailPassword, heldCalendar,
     settings, recompose, log,
     readTools: () => loadToolSettings(store),
     wake: (read, before) => wakeAnsweredBySetting(store, read, before),
@@ -2655,10 +2318,16 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       void probe(`${entry.id}_installed`).catch(() => undefined);
     })];
   }));
-  // Each harness found installed as this server starts has what earlier installs left beside it swept (HarnessInstall
-  // needed): the point sure to come after an install that could not remove one (a crashed server's npm still writing in
-  // it), since no install runs again until the pin changes. Not waited for; the close waits for it (install.stop).
-  for (const install of Object.values(installs)) void install.needed().catch(() => undefined);
+  // Older volumes can point into an already refused image. Clean every pin's links even then, before
+  // the best-effort npm sweep (needed) can compete for its hold. A claim never waits for this retry loop.
+  const linkCleanup = Promise.all(Object.keys(HARNESS_INSTALLS).map(async (harness) => {
+    await cleanInstallLinks(installDirOf(data, harness), stopping.signal, (reason) => {
+      const line = logLine(reason ? "harness_links_pending" : "harness_links_clean", { harness, ...(reason ? { reason, level: "warn" } : {}) });
+      log ? log(line) : void process.stderr.write(`agentrun-serve: ${line}\n`);
+    });
+    if (!stopping.signal.aborted) void installs[harness]?.needed().catch(() => undefined);
+  }));
+  stops.unshift(async () => { stopping.abort(); await linkCleanup; });
   // A capped start prices each OpenRouter Decisions model a workflow pins (runnable.ts) from OpenRouter's public catalog,
   // read once for this server (and again after a read that failed), through the faux one under --faux. The same read
   // lists openrouter's models in capabilities (listedDecisionModels).
@@ -2808,9 +2477,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     pinnedOf,
     inputIssuesOf,
     explainRun,
-    // told and fallbackPlace are const arrows declared later in startHolding; wrap them so startDeps captures the binding
-    // (called at request time, after they are assigned) rather than reading them before their declaration.
-    told: (error) => told(error),
+    // fallbackPlace is declared later in startHolding. Its wrapper reads it only at request time.
+    told,
     runnable,
     // A capped run of a harness that sends each request with room for a least output its model budget cannot pay for
     // once (cap-short.ts shareShortOf: agy's), or a Claude Code pane's that cannot pay for its first prompt: refused at its
@@ -2901,14 +2569,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // console, the secrets are cut live, and the sign-ins give the handed-pointer cut. Trigger and background reads (no
   // request) use the server's public address, else its own.
   // The run's key read from this server's environment with the keys a person saved, as its Timeline reads it (keyEnv below).
-  // The learning routes' cut: the server's secrets and agent `agentId`'s own sign-in pointers, live and forgotten; 403 when
-  // one of them can't be read here (agentPointers), never a shorter cut.
-  const learningValues = async (agentId: string, from: ReadSources = readSources): Promise<string[]> => {
-    const pointers = await agentPointers(from.signIns, agentId);
-    if (pointers === "unreadable") throw new ApiError("forbidden", WITHHELD_LEARNING);
-    return [...from.serverSecrets(), ...pointers];
-  };
-  const learningShown = async (agentId: string, from?: ReadSources) => secretsShown(await learningValues(agentId, from));
   // The agent's audit ledger (learn/audit.ts), oldest first.
   const auditsOfAgent = (agentId: string) => readAudits(store.learning, agentId);
   // What a run held for its owner's OK reads as it stands in its agent's learning (statusesOf).
@@ -2937,6 +2597,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const runWorkspaceOf = (runId: string) => serverRunWorkspace(store, runId, { data, sealKey, env: withSecrets(process.env, "own"), ...(options.archilControl?.makeDisk ? { makeDisk: options.archilControl.makeDisk } : {}) });
   const artifactFile = async (runId: string, path: string) => (await runWorkspaceOf(runId))?.stat(path);
   const readSources: ReadSources = { store, serverSecrets, signIns, keyEnv, statuses, recordings, artifactFile };
+  const { learningValues, learningShown, getLearningLoop, readRunLearning, readRunDiff } = learningViews({
+    store, data, sealKey, readSources, needAgent,
+  });
   // By the store an answer is built over, what it is built with: a timeline's page is handed its store alone.
   const sourcesBy = new WeakMap<Store, ReadSources>();
   const sourcesOf = (from: Store): ReadSources => sourcesBy.get(from) ?? readSources;
@@ -2977,7 +2640,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const timelineDepsFor = (from: ReadSources): ServedTimelineDeps => ({ serverSecrets: from.serverSecrets, signIns: from.signIns, sealKey, keyEnv: from.keyEnv, statuses: from.statuses, ...(options.noCostWords ? { costWords: false } : {}) });
   const servedTimelineDeps = timelineDepsFor(readSources);
   const timeline = runTimelineRoute({
-    store, servedTimelineDeps, keptAnswers, send, sendJson,
+    store, servedTimelineDeps, keptAnswers,
     context: ctx,
     ...(options.timelinePollMs !== undefined ? { pollMs: options.timelinePollMs } : {}),
     // The run's rows as served (run-timeline-served.ts), by its one cut (run-cut.ts, read for each page: a secret rotated
@@ -2985,7 +2648,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // shows and each browser sign-in pointer the run was handed; its decision rows among them, its error rows in the
     // error's words. A run whose hand can't be read back here is withheld: none of its rows. A run's Timeline is read
     // from its journal, which keeps what the run said whole.
-    timelineRows: (forStore, runId, context, calls) => servedTimelineRows(timelineDepsFor(sourcesOf(forStore)), forStore, runId, context, calls),
+    timelineRows: (forStore, runId, context, calls, bookings) => servedTimelineRows(timelineDepsFor(sourcesOf(forStore)), forStore, runId, context, calls, bookings),
     runView: (forStore, runId) => viewOverStore(forStore, runId, viewDepsFor(ownOriginOf(), sourcesOf(forStore))),
   });
   /** `text`, a person's words written into run `runId`, cut of `handed` and of what the run holds now, read inside runWrite:
@@ -3032,13 +2695,13 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const bearerOf = bearerCheck(tokens);
   const workspaceTokens = new Set(options.workspaceTokens ?? []);
   const tokenUsed = new WeakMap<IncomingMessage, string>();
-  // The operation each request was routed to and its route's template, for its span (otel/request-spans.ts): by routeOf
-  // for the route table, by serveRequest for the documented requests it answers before it (the MCP endpoint, the owner's
-  // session read, a share host's API). A request no route matched (the console's page and assets, a 404) has none.
-  const routed = new WeakMap<IncomingMessage, { operation: string; route?: string }>();
-  // The request spans, once this process's tracing has loaded: none before, none with tracing off (nothing loads then).
-  let spans: RequestSpans | undefined;
-  void requestSpans().then((made) => (spans = made), () => undefined);
+  const { markRoute, observeRequest } = requestReporting({
+    log,
+    quiet,
+    stopping,
+    identity: (req): Record<string, string> =>
+      byOwnerSession(req) ? { session: "owner" } : byConsoleSession(req) ? { session: "console" } : tokenUsed.has(req) ? { token: tokenUsed.get(req)! } : keyUsed.has(req) ? { api_key: keyUsed.get(req)! } : {},
+  });
   /** Whether `header` carries a token this server was started with: the one credential that stands in for the setup
    *  code (ownerRoute). A key made in the console never does. */
   const startToken = (header: string | undefined, req?: IncomingMessage): boolean => {
@@ -3054,6 +2717,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const key = apiKeys.used(header);
     if (key !== undefined && req) keyUsed.set(req, key);
     return started || key !== undefined;
+  };
+  /** Checks for a server token and logs a wrong bearer if neither a token nor an API key matches. */
+  const serverTokenOrLog = (req: IncomingMessage, raw: string): boolean => {
+    const serverToken = bearerOf(req.headers.authorization) !== undefined;
+    if (!serverToken && req.headers.authorization !== undefined && !bearer(req.headers.authorization, req)) authFailed(raw, "wrong_token");
+    return serverToken;
   };
   /** A ready upload's bytes (file-content.ts), for the host's server token alone (byHost): a key made in the console, the
    *  console's page session (whose cookie answerPage made the token's Bearer) and a server token sent for a person
@@ -3112,7 +2781,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   /** How many entries the file held that the start did not keep (expired, or never answered): the file is written again
    *  without them at the start, so no body an older server kept stays on disk past it. */
   const keptDropped = (kept?.entries?.length ?? 0) - idempotency.size;
-  const { keep, forgetKept, idempotent, keyedCreate, keyedMessage } = createIdempotency({
+  const { keep, forgetKept, idempotent, keyedCreate, keyedMessage, maskCached, maskCachedGone, cachedMasked } = createIdempotency({
     idempotency, keptFile, fingerprintOf, settings: store.settings,
     beforeKeep: (path, answer) => options.beforeKeep?.(path, answer),
     keyAtWorkAt: (step, mark) => options.keyAtWorkAt?.(step, mark),
@@ -3217,7 +2886,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     },
   };
   const githubRoutes = githubSuggestionRoutes({
-    settings: store.settings, github, githubConnect, listAgents: agents.list, registry, log, bodyOf, send, stopping,
+    settings: store.settings, github, githubConnect, listAgents: agents.list, registry, log, bodyOf, stopping,
     applyTemplate: (pkg, args) => applyTemplate(pkg, args),
     startScan: async (agentId, content) => (await startRunOf(await needRunnableAgent(agentId), { input: { content } })).id,
     readView: (runId) => viewOverStore(store, runId, viewDepsFor(ownOriginOf())),
@@ -3300,45 +2969,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     .catch((error: Error) => void process.stderr.write(`agentrun-serve: sealing the composio triggers' config: ${error.message}\n`));
   // Then, not waited on: a trigger kept with a value in the clear in a field only its event's schema marks, sealed once
   // the schemas are read from Composio (composio-triggers.ts sealMarked). Drained by stop before the store closes.
-  /** Trigger `id`'s create answer kept under an Idempotency-Key, its fields `source` now seals (sealed_config) masked: the
-   *  after-start seal by the events' schemas finds fields the name rule (shownTrigger, at the start's rewrite of the
-   *  records) does not, and a replay must not hand one back. The file is written again when one changed. */
-  const cachedMasked = async (id: string, source: Record<string, unknown>) => {
-    if (maskCached(id, source).length) await keep();
-  };
-  /** The records kept under an Idempotency-Key (their slots) that answered trigger `id`'s create with a field `source`
-   *  keeps sealed still in the clear, each masked in the map now (not saved: the caller saves). */
-  function maskCached(id: string, source: Record<string, unknown>): string[] {
-    const fields = Array.isArray(source[SEALED_FIELD]) ? (source[SEALED_FIELD] as unknown[]).filter((name): name is string => typeof name === "string") : [];
-    const changed: string[] = [];
-    for (const [slot, v] of idempotency) {
-      const body = v.answer?.body;
-      if (!v.answer || !isObject(body) || body.id !== id || !isObject(body.source) || !isObject(body.source.config)) continue;
-      const config: Record<string, unknown> = { ...body.source.config };
-      const hit = fields.filter((name) => Object.hasOwn(config, name) && config[name] !== SEALED_MASK);
-      if (!hit.length) continue;
-      for (const name of hit) config[name] = SEALED_MASK;
-      idempotency.set(slot, { ...v, answer: { ...v.answer, body: { ...body, source: { ...body.source, config, [SEALED_FIELD]: fields } } } });
-      changed.push(slot);
-    }
-    return changed;
-  }
-  /** The records answering trigger `id`'s create once the trigger is gone (deleted, or not read): no trigger is left to
-   *  say which of its fields are sealed, so every field of each answer's config is masked in the map (not saved: the
-   *  caller saves). A replay of a deleted trigger's create needs none of its values. */
-  function maskCachedGone(id: string): string[] {
-    const changed: string[] = [];
-    for (const [slot, v] of idempotency) {
-      const body = v.answer?.body;
-      if (!v.answer || !isObject(body) || body.id !== id || !isObject(body.source) || !isObject(body.source.config)) continue;
-      const names = Object.keys(body.source.config);
-      if (names.every((name) => (body.source as { config: Record<string, unknown> }).config[name] === SEALED_MASK)) continue;
-      const config = Object.fromEntries(names.map((name) => [name, SEALED_MASK]));
-      idempotency.set(slot, { ...v, answer: { ...v.answer, body: { ...body, source: { ...body.source, config, [SEALED_FIELD]: names } } } });
-      changed.push(slot);
-    }
-    return changed;
-  }
   const idempotencySaid = (fields: Record<string, string>) => {
     const line = logLine("idempotency", fields);
     if (log) log(line);
@@ -3399,7 +3029,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     apiOnlyMcpOrigins, workspaceMcpPublicHttps,
     apiOnly: () => options.apiOnly,
     control: () => options.composioControl ?? {},
-    scopedOffApiOnlyOrigins, refreshMcpMeta, bodyOf, send,
+    scopedOffApiOnlyOrigins, refreshMcpMeta, bodyOf,
   });
   // A repair of the GitHub installations (below) stops before the triggers close, in a start that fails as in close.
   stops.push(() => githubConnect.close());
@@ -3453,28 +3083,31 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
 
   // ---- helpers --------------------------------------------------------------------------------------------------------
 
-  /** The body's bytes, at most `max` of them. */
-  async function bytesOf(req: IncomingMessage, max = MAX_BODY): Promise<Buffer> {
+  /** The body's bytes, at most `max` of them. Past it, 413 naming `limit`: the capabilities' `limits` field that states
+   *  `max` (max_body_bytes, or a route's own, as the fal quote's fal_quote_max_body_bytes). */
+  async function bytesOf(req: IncomingMessage, max = MAX_BODY, limit = "max_body_bytes"): Promise<Buffer> {
     const chunks: Buffer[] = [];
     let size = 0;
-    // An oversized body is read to its end before the refusal, so the client gets the answer and not a reset.
+    // An oversized body is read to its end before the refusal, so the client gets the answer and not a reset; what was
+    // kept of it is let go once it is past `max`, so an oversized body holds no more than `max` at any point, then none.
     for await (const chunk of req) {
       size += (chunk as Buffer).length;
       if (size <= max) chunks.push(chunk as Buffer);
+      else if (chunks.length > 0) chunks.length = 0;
     }
-    if (size > max) throw new ApiError("payload_too_large", `the body is over ${max} bytes`, { details: { limit: "max_body_bytes" } });
+    if (size > max) throw new ApiError("payload_too_large", `the body is over ${max} bytes`, { details: { limit } });
     return Buffer.concat(chunks);
   }
 
   /** Whether `req`'s body is JSON by its Content-Type: a media type's case is no part of it (RFC 9110 8.3.1). */
   const jsonBody = (req: IncomingMessage): boolean => String(req.headers["content-type"] ?? "").trim().toLowerCase().startsWith("application/json");
 
-  async function bodyOf(req: IncomingMessage, max = MAX_BODY): Promise<Json> {
+  async function bodyOf(req: IncomingMessage, max = MAX_BODY, limit = "max_body_bytes"): Promise<Json> {
     // Read once: the secret-write check reads a registered operation's body before its route does (secret-writes.ts).
     const read = bodies.get(req);
     if (read !== undefined) return read;
     if (!jsonBody(req)) throw new ApiError("unsupported_media_type", "the body must be application/json");
-    const bytes = await bytesOf(req, max);
+    const bytes = await bytesOf(req, max, limit);
     let value: unknown;
     try {
       value = JSON.parse(bytes.toString("utf8") || "null");
@@ -4252,9 +3885,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   /** A fresh apply's twins: the live agents here made from the package `pkgId` with the parameters `digest` digests. The
    *  apply still makes another and warns of each (applyWith); its plan names them first (planTemplate). None for an
    *  apply onto an agent (`onto`). */
-  /** A pinned send whose destination parameter was not given: the apply makes it denied, and says so by its gate name. */
-  const unpinnedWarnings = (unpinned: readonly { tool: string; parameters: readonly string[] }[]): InputIssue[] =>
-    unpinned.map(({ tool, parameters: named }) => ({ field: `pins.${tool}`, reason: NOT_SET_UP, message: `${tool}'s arguments are fixed by ${named.map((one) => `the ${one} parameter`).join(" and ")}, which was not given, so the agent was made with ${tool} set to deny: it can't call it at all. Apply again with ${named.join(" and ")} set to let it.` }));
   const twinsOf = async (onto: unknown, pkgId: string, digest: string): Promise<string[]> =>
     onto ? [] : (await agents.list()).filter((one) => one.template?.id === pkgId && one.template.parameters_digest === digest).map((one) => one.agent.id);
   const prepareApply = templatePreparation({
@@ -4282,7 +3912,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
 
   const applyTemplate = templateApply({
     prepareApply, twinsOf, updateDefinition, becameAgentic, createAgentOf, reviseAgentOf, triggers,
-    told: (error) => told(error), log, unpinnedWarnings, givenSecret, withSecretOf,
+    told, log, givenSecret, withSecretOf,
     onGitHubApp: (server, workspace) => metaOf(server, workspace)?.auth === "github_app",
     installationPermissions: () => githubConnect.installationPermissions(stopping.signal),
   });
@@ -4335,37 +3965,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     byServerToken,
     store, agents, harnesses, log, bodyOf, handedBy, handedLaunchSecrets, startSeal, carriedOf,
     runBodyIssues, saveable, idempotent, refuseTakenRunId, startDepsFor, fetchGroupStart, scopeOf,
-    linkOrigin, viewDepsFor, withFileWarning, inputAsSent,
+    linkOrigin, viewDepsFor, settings,
+    toolGateFor: (body) => harnessOf(env, harnessOfBody(body ?? {}))?.promises?.tool_gate,
     learning, needRunnableAgent, triggers, targets, startRunOf,
   });
-
-  /** A run create's answer goes back to the caller who sent its body, and an Idempotency-Key replay of it only to a caller
-   *  holding that same body: its input is the one sent (`sent`), whole, when what the server wrote of it (the run's launch,
-   *  cut of the values the server hands) is that input unchanged, and null otherwise, so no value the server hands goes
-   *  back: it holds nothing the caller did not send. The run's reads, which other readers and later sessions see (its
-   *  view, Run again), serve its input whole or not at all by their own rule (store-view.ts viewOfRun). */
-  async function inputAsSent(view: Record<string, unknown> | undefined, runId: string, sent: unknown): Promise<Record<string, unknown> | undefined> {
-    if (!view) return view;
-    const launch = await launchOf(store, runId);
-    return { ...view, input: isObject(sent) && isDeepStrictEqual(launch?.input, sent) ? sent : null };
-  }
-
-  /** A run create's answer (`view`, the run as read): with what its start lacks in `warnings`, where `fileIds` (the body's
-   *  file_ids) names files and the run's revision grants no tool that reads them (run-manifest.ts opensFiles). The run
-   *  starts all the same, its model told the files' names only; a replay under the same key answers the same. */
-  async function withFileWarning(view: Record<string, unknown> | undefined, runId: string, fileIds: unknown): Promise<Record<string, unknown> | undefined> {
-    if (!view || !Array.isArray(fileIds) || fileIds.length === 0) return view;
-    const row = await store.runs.get(runId);
-    const stored = row ? await store.agents.revision(row.revisionId) : undefined;
-    // As the run runs it (default-tools.ts runRevision): its start's defaults and its own denies (RunCreate tool_settings).
-    const revision = stored ? runRevision(stored, await launchOf(store, runId)) : undefined;
-    const body = revision?.body as { tools?: readonly unknown[]; harness?: string; toolSettings?: Parameters<typeof permissionFrom>[2] } | undefined;
-    // A reader whose permission in force is deny (the agent's setting, the run's or this server's) reads nothing, as the run's gate refuses it.
-    const server = settings.get() as Parameters<typeof permissionFrom>[1];
-    const denied = (tool: string) => permissionFrom(tool, server, body?.toolSettings ?? {}).permission === "deny";
-    if (!revision || opensFiles(revision.kind, body?.tools, harnessOf(env, harnessOfBody(body ?? {}))?.promises?.tool_gate, denied)) return view;
-    return { ...view, warnings: [unreadFilesWarning()] };
-  }
 
   /** A run of `entry`'s agent from a create's body, checked as POST /agents/{id}/runs checks it: that route's, and a
    *  trigger's firing's, which names itself as the run's `trigger`. Under `origin`, a key that already started a run
@@ -4447,30 +4050,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const agentReads = agentReadRoutes({
     store, list: agents.list, settings,
     getEnv: () => env, getCaps: () => caps, needAgent, linkOrigin,
-    agentExtra, metaSeen, shellOfRevision, runBlockersOf, send,
+    agentExtra, metaSeen, shellOfRevision, runBlockersOf,
     triggers, registry, metaPackaged,
     packageNow: () => options.triggerClock?.now() ?? Date.now(),
   });
-  async function getLearningLoop(res: ServerResponse, id: string) {
-    await needAgent(id);
-    // The loop's own record over the one store (store-reads/loop.ts): compile turns, aggregates only.
-    // Names cut as the other learning reads cut them; a compile's error texts cut by its run's own cut as its run's
-    // learning read cuts them (run-learning-served.ts), and left out when that run's handed values can't be read.
-    const shown = await learningShown(id);
-    const values = await learningValues(id);
-    // "N of compile_after" for the one who reads it: a run of theirs compiles on their own runs (run-caller.ts).
-    const read = await agentLoopOverStore(store, id, callerNow() ?? null);
-    const compiles = await Promise.all(read.compiles.map(async (one) => {
-      const cut = await runCutValues({ serverSecrets, signIns, sealKey }, store, one.run_id).catch(() => "unreadable" as const);
-      const workflow = one.workflow === null ? null : shown.name(one.workflow);
-      if (cut === "unreadable") return { ...one, workflow, attempts: one.attempts.map(({ ok }) => ({ ok, errors: [] })), draft_errors: [], withheld: true };
-      const all = [...values, ...cut.values];
-      const said = (error: string) => shown.text(printable({ rule: "workflow", detail: error }, all).detail);
-      return { ...one, workflow, attempts: one.attempts.map(({ ok, errors }) => ({ ok, errors: errors.map(said) })), draft_errors: one.draft_errors.map(said), withheld: false };
-    }));
-    return send(res, 200, { agent: id, completed_runs: read.completed_runs, compiles });
-  }
-
   const runComputers = runComputerRoutes({
     store, ctx, needRun, bodyOf, send,
     get apiOnly() { return options.apiOnly; },
@@ -4482,11 +4065,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   });
   const learningReads = learningReadRoutes({
     store, needAgent, needRunnableAgent, bodyOf,
-    agentWrite, learningShown, replayAskOf, send,
+    agentWrite, learningShown, replayAskOf,
     getEnv: () => env, fallbackPlace, auditsOfAgent,
     needRun,
     readRunLearning,
-    readRunDiff: (runId) => servedRunDiff({ serverSecrets, signIns, sealKey }, store, data, runId),
+    readRunDiff,
   });
   const { runRead, getRun, getRunGraph, getRunUsage, getRunExport, listRollouts: getRollouts, listRunRollouts, getRunTrace } = runReadRoutes({
     readSources, keptAnswers, ctx, learning, learningShown, runReadDepsFor, needRun,
@@ -4500,17 +4083,17 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     scopedRollouts: (url) => listRollouts(store, url, scopeOf()),
     rolloutsOf: (id, url) => runRollouts(servedTimelineDeps, store, id, url, ctx),
     traceOf: (id) => servedRunTrace(servedTimelineDeps, store, id, ctx),
-    log, send, sendJson,
+    log,
   });
   const { listRuns, listAllRuns } = runListRoutes({
-    store, ctx, lister, viewDepsFor, serverSecrets, scopeOf, needAgent, linkOrigin, send,
+    store, ctx, lister, viewDepsFor, serverSecrets, scopeOf, needAgent, linkOrigin,
   });
   const computerHttp = computerHttpRoutes({
-    attach, bodyOf, clientOf, authFailed, send, computersOf, boxesAgain, linkOrigin,
+    attach, bodyOf, clientOf, authFailed, computersOf, boxesAgain, linkOrigin,
     running: (origin) => runningComputers(store, (runId) => runRead(runId, origin), scopeOf()),
   });
   const validateWorkflow = workflowValidation({
-    bodyOf, send, getEnv: () => env, getSettings: () => settings.get(),
+    bodyOf, getEnv: () => env, getSettings: () => settings.get(),
     blockersOf: (env, shape, settings) => blockersOf(env, shape, settings, { offers, mcp: mcpTools }),
   });
   const agentWrites = agentWriteRoutes({
@@ -4541,13 +4124,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     readView: (req, id) => viewOverStore(store, id, runReadDepsFor(linkOrigin(req))),
   });
 
-  function readRunLearning(runId: string) {
-    return servedRunLearning({ serverSecrets, signIns, sealKey, statuses }, store, runId);
-  }
   const connections = () => new CliLearningConnections(store, sdkSecret);
   const observations = () => new Observations(store, Date.now, new ObservationLearning(store, connections(), learning !== "off"));
   const sdkOwner = sdkRoutes({
-    bodyOf, send, needAgent, linkOrigin, servesOthers: () => servesOthers, learning, pinnedOf, idempotent,
+    bodyOf, needAgent, linkOrigin, servesOthers: () => servesOthers, learning, pinnedOf, idempotent,
     learningModel: () => learningModelOf.bind(undefined, env), readLaunch: (id) => store.runs.launch(id),
     connections, observations, readRunLearning, sweepLocalSources,
     cliAuth: () => new SdkRuns(store, data, sdkSecret, serverSecrets, [], "cli"),
@@ -4558,7 +4138,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     grantSync: (id) => sources.sync.grant(id),
   });
   const nativeOwner = nativeRoutes({
-    store, bodyOf, send, needAgent, linkOrigin, agentExtra, servesOthers: () => servesOthers,
+    store, bodyOf, needAgent, linkOrigin, agentExtra, servesOthers: () => servesOthers,
     MAX_BODY, tokens, sdkSecret, sources, agentWrite,
     mayCapture: () => localSources.mayCapture(), grantLocal: (id, consent) => localSources.grant(id, consent),
     grantSync: (id) => sources.sync.grant(id), revokeLocal: (id) => localSources.revoke(id), sweepLocalSources,
@@ -4566,7 +4146,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const mcpReads = mcpReadRoutes({
     mcpStore: { mcp: mcpStore.mcp }, mcpServers, composioTriggers, stopping, apiOnlyMcpOrigins, workspaceMcpPublicHttps,
     apiOnly: () => options.apiOnly, control: () => options.composioControl ?? {},
-    scopedOffApiOnlyOrigins, mayHoldSecrets, bodyOf, send,
+    scopedOffApiOnlyOrigins, mayHoldSecrets, bodyOf,
   });
   const triggerApi = triggerRoutes({
     triggers, agents: store.agents, bodyOf, send, idempotent, mayHoldSecrets, withSecretOf,
@@ -4576,25 +4156,26 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     cutRelease: (text) => redacted(text, serverSecrets(), RELEASE_WORDS_MAX),
   });
   const files = fileRoutes({
-    data, store, runReadsDeps, homeWrites, ownedReadAt, needRun, needAgent, agentWrite, bytesOf, send,
+    data, store, runReadsDeps, homeWrites, ownedReadAt, needRun, needAgent, agentWrite, bytesOf,
   });
 
   const workspaceDisks = workspaceRoutes({
     archil, store, needAgent, listAgents: agents.list, boxesAgain,
-    jsonBody, bodyOf, bytesOf, send,
+    jsonBody, bodyOf, bytesOf,
   });
 
-  const { needTemplate, planTemplate, listTemplates, listMarketplaceTemplates, getTemplate, getTemplateSample, importRoute, deleteRoute } = templateCatalogRoutes({
+  const { applyRoute, listTemplates, listMarketplaceTemplates, getTemplate, getTemplateSample, importRoute, deleteRoute } = templateCatalogRoutes({
+    bodyOf, idempotent, applyTemplate, mayHoldSecrets,
     uploadBody: (req) => bodyOf(req, TEMPLATE_UPLOAD_BODY),
     importPackage: (body, signal) => importTemplate(importDeps, body, signal),
     deletePackage: (id, sha) => deleteTemplate(importDeps, id, sha),
-    registry, marketplace, harnesses, computerHere, tiersHere, prepareApply,
+    registry, marketplace, harnesses, shellHere, tiersHere, prepareApply,
     hasMonidKey: () => Boolean(env[MONID_KEY_ENV]?.trim()), hasPublicUrl: () => Boolean(options.publicUrl),
     updateDefinition, editToolsUnnamed, becameAgentic, agentWorkspace: (id) => store.agents.workspace(id),
-    saveWarnings, triggerUnavailable, twinsOf, unpinnedWarnings, linkOrigin, send,
+    saveWarnings, triggerUnavailable, twinsOf, linkOrigin, send,
   });
   const serverReads = serverReadRoutes({
-    store, send, bodyOf, byHost, readWrapped: setup.readWrapped, wrappedWaitMs: () => options.wrappedWaitMs,
+    store, bodyOf, byHost, readWrapped: setup.readWrapped, wrappedWaitMs: () => options.wrappedWaitMs,
     ownershipIssues: () => whyNotOwnersServer(options, data, options.apiOnly === true || options.harnessSignIn === true ? 0 : apiKeys.count),
     runningViews: () => {
       const vd = viewDepsFor(ownOriginOf());
@@ -4602,7 +4183,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     },
   });
   const outbound = outboundRoutes({
-    webhooks, slack, bodyOf, send, mayHoldSecrets,
+    webhooks, slack, bodyOf, mayHoldSecrets,
     watchRunning: () => {
       // The setting is saved. A failed read must not cost the owner the one response carrying the secret.
       void store.runs.list({ state: "running" }).then(watchStartedProcesses)
@@ -4610,170 +4191,18 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     },
   });
   const usage = usageRoute({ store, ctx, agents });
-  const uploadFiles = uploadRoutes({ uploadsHere, bodyOf, idempotent, send, log });
+  const uploadFiles = uploadRoutes({ uploadsHere, bodyOf, idempotent, log });
   const sourceRoutes = sourceSyncRoutes({
-    sources, bodyOf, needAgent, agentWrite, agentExtra, linkOrigin, send,
+    sources, bodyOf, needAgent, agentWrite, agentExtra, linkOrigin,
     reconcileProjectCheckpoints: (id) => reconcileProjectCheckpoints(store, id),
     acknowledgeProjects: (id, receipts) => acknowledgeProjects(store, id, receipts),
     bindSourceTool: (id, requirement, server) => bindSourceTool(store, id, requirement, server),
   });
 
-  // ---- the owner ------------------------------------------------------------------------------------------------------
-
-  /** A read only this server's page makes: the browser says so (Sec-Fetch-Site), or its Origin is this server's. A
-   *  same-origin GET carries no Origin and no body, so fromPage's checks would refuse the page itself. */
-  function pageRead(req: IncomingMessage): void {
-    if (req.headers["sec-fetch-site"] === "same-origin" || req.headers.origin?.toLowerCase() === ownOrigin(req)) return;
-    throw new ApiError("forbidden", "this read must come from this server's page");
-  }
-
-  /** A write from the page: this server's own origin and a JSON body. A cookie never makes one from anywhere else. */
-  function fromPage(req: IncomingMessage): void {
-    if (req.headers.origin?.toLowerCase() !== ownOrigin(req)) throw new ApiError("forbidden", "this write must come from this server's page");
-    if (!isJson(req)) throw new ApiError("unsupported_media_type", "the body must be application/json");
-  }
-
-  /** The body's one field `name`, a password: 422 on any other field, or on one the rules refuse. */
-  async function passwordIn(req: IncomingMessage, allowed: readonly string[], check = true): Promise<{ password: string; body: Json }> {
-    const body = await bodyOf(req);
-    const issues = unknownFields(body, allowed);
-    const problem = check ? passwordProblem(body.password) : typeof body.password === "string" && Buffer.byteLength(body.password) <= 1024 ? undefined : "password is text, at most 1024 bytes";
-    if (problem) issues.push({ field: "password", reason: body.password === undefined ? "missing" : "invalid", message: problem });
-    if (issues.length) throw invalid(issues);
-    return { password: body.password as string, body };
-  }
-
-  /** POST /v2/setup, POST /v2/setup/code, POST /v2/auth/sign-in, POST /v2/auth/sign-out, POST /v2/auth/sign-out-everywhere and GET
-   *  /v2/auth/session, answered before any credential: their own checks are the setup code (or the token), the password,
-   *  and the session. */
-  async function ownerRoute(req: IncomingMessage, res: ServerResponse, path: string, me: Owner): Promise<void> {
-    const method = path === "/auth/session" || path === "/setup/import" ? "GET" : "POST";
-    if (req.method !== method) throw new ApiError("method_not_allowed", `${req.method} is not a method of /v2${path}`, {}, { allow: method });
-    switch (path) {
-      case "/setup": {
-        const byToken = req.headers.authorization !== undefined;
-        if (byToken && !startToken(req.headers.authorization, req)) throw new ApiError("unauthenticated", "the Bearer here is the server's token, or none", {}, { "www-authenticate": "Bearer" });
-        if (!byToken) fromPage(req);
-        const { password, body } = await passwordIn(req, ["password", "code", "import"]);
-        // The owner's choice: the projects to import, by the ids the offer named them with (GET /v2/setup/import's
-        // candidates); `true` is every project, as before; `false`, none named or the field left out is no import.
-        const named = Array.isArray(body.import) ? (body.import as unknown[]) : undefined;
-        if (body.import !== undefined && typeof body.import !== "boolean" && !(named && named.length <= MAX_CANDIDATES && named.every((id) => typeof id === "string" && /^imp-[0-9a-f]{32}$/.test(id))))
-          throw invalid([{ field: "import", reason: "wrong_type", message: `import is true, false, or at most ${MAX_CANDIDATES} of the project ids GET /v2/setup/import names` }]);
-        const chosen = named ? [...new Set(named as string[])] : undefined;
-        const takes = body.import === true || (chosen !== undefined && chosen.length > 0);
-        if (takes && !offersImport) throw invalid([{ field: "import", reason: "not_allowed", message: "Only a server on this machine (no public address, on loopback) imports its sessions at setup: run the import command where they are." }]);
-        // The owner's yes, on the box ticked, is kept with the owner: written durably before the password, so a setup that
-        // cannot keep it sets no owner and can be tried again, and taken back if the password is not written.
-        const along = takes ? setup.choice(chosen) : undefined;
-        // The server's API token stands in for the code in the code field too (on Render it is in the Environment tab, the
-        // code only in the log), compared as the header is, in constant time; a wrong one counts as a wrong code.
-        const tokenAsCode = typeof body.code === "string" && body.code !== "" && startToken(`Bearer ${body.code}`, req);
-        const made = await me.setFirst(password, body.code, byToken || tokenAsCode, along);
-        if (made === "exists") throw new ApiError("forbidden", "this server has its owner, or is being set up: sign in");
-        if (made === "missing") throw new ApiError("forbidden", "this server's setup takes the setup code in its log: send it as code");
-        if (made === "wrong") throw new ApiError("forbidden", "that is not the setup code in the server's log");
-        if (made === "new") throw new ApiError("forbidden", "that setup code expired, or five wrong tries voided it: a new one is in the server's log");
-        // A new password ends every session from before (a reset in another process cleared the old one).
-        viewers.recheck();
-        // The count is for the offer, now answered: it stops.
-        setup.stopCount();
-        // Only on a choice made: the owner, now set, asked for it. It runs after the answer; agents arrive as it goes.
-        if (takes) void setup.importAtSetup();
-        return send(res, 201, { signed_in: true, ...(takes ? { importing: true } : {}) }, { "set-cookie": ownerCookie(req, me.session(), SESSION_S) });
-      }
-      // A setup code to use, asked for with no credential (the person at the Setup code field, or whoever started the
-      // server for them): a new one goes to the log only when the last is expired or spent; one still good is kept, so
-      // this request never voids a link someone holds. The answer says which and when it runs out, never the code.
-      // No origin check and no rate limit, unlike setup and sign-in: the documented caller is a bare curl, the answer
-      // holds nothing secret, and all a caller gets is at most one log line per code's 30 minutes. Counting asks with
-      // sign-in tries would let one visitor behind a shared proxy hold the button shut for everyone.
-      case "/setup/code": {
-        if (me.hasPassword()) throw new ApiError("forbidden", "this server has its owner: sign in");
-        const code = me.renewSetupCode();
-        if (!code) throw new ApiError("forbidden", "no setup code to give: this server's setup takes no code, or its password is being set now");
-        return send(res, 200, { printed: code.printed, expires_at: new Date(code.until).toISOString() });
-      }
-      case "/setup/import": {
-        // No offer is an answer, `{ offer: false }`, never a 404: the console reads this on its first page, and a browser
-        // logs every 404 as an error.
-        // Before the owner is set, to the setup page: none on a server that cannot import, else that it can (202 while it
-        // counts), and then how many projects and sessions it would and the projects to choose from (`candidates`, the
-        // latest active first, at most MAX_CANDIDATES), or null for each count when the count failed.
-        if (!me.hasPassword()) {
-          pageRead(req);
-          if (!offersImport) return send(res, 200, { offer: false });
-          setup.countSessions();
-          const { count } = setup;
-          if (count?.state === "counted") return send(res, 200, { projects: count.projects, sessions: count.sessions, candidates: count.candidates });
-          if (count?.state === "failed") return send(res, 200, { projects: null, sessions: null });
-          return send(res, 202, { counting: true });
-        }
-        // After, to the signed-in owner: the import asked for at setup, running, done or stopped, or none asked.
-        if (!signedIn(req, me)) throw new ApiError("not_found", "no route /v2/setup/import");
-        return send(res, 200, setup.state ?? { offer: false });
-      }
-      case "/auth/sign-in": {
-        fromPage(req);
-        // The body first: the limit's place is taken only for the password's check, so a body sent slowly holds nothing
-        // of the limit (the request's own timeout bounds it, as on any route).
-        const { password } = await passwordIn(req, ["password"], false);
-        if (!me.hasPassword()) throw new ApiError("forbidden", "this server has no password yet: set it on the setup page");
-        // Never refused for good (owner.ts SignInLimit): a try past the limit is told how long to wait, a minute at most.
-        const allowed = me.signIns.allow(clientOf(req));
-        if (!allowed.ok) {
-          const seconds = Math.ceil(allowed.retryAfterMs / 1000);
-          throw new ApiError("rate_limited", `too many sign-ins ${allowed.by === "address" ? "from this address" : "on this server"}; try again in ${seconds} s`, { retry_after_ms: allowed.retryAfterMs }, { "retry-after": String(seconds) });
-        }
-        if (allowed.untracked) authFailed("/v2/auth/sign-in", "sign_in_table_full");
-        // The try holds its place in the server's count while the password is checked: a wrong one is charged.
-        let wrong = false;
-        try {
-          wrong = !(await me.check(password));
-        } finally {
-          allowed.done(wrong);
-        }
-        if (wrong) {
-          authFailed("/v2/auth/sign-in", "wrong_password");
-          throw new ApiError("unauthenticated", "that is not the password");
-        }
-        sayForwarded(req);
-        return send(res, 200, { signed_in: true }, { "set-cookie": ownerCookie(req, me.session(), SESSION_S) });
-      }
-      // This browser: its session revoked on the server (a copy of its cookie is no session either) and its cookie
-      // cleared; every other browser's session left as it is. A viewer watching with it is cut off. Its sessions at this
-      // server's other ports go too (page.ts sessionsAtEveryPort: a browser sends a host's cookies to every port), each
-      // name cleared; a cookie this server did not make (another server's on the same host) is left as it is.
-      case "/auth/sign-out": {
-        fromPage(req);
-        if (!signedIn(req, me)) throw new ApiError("unauthenticated", "this browser is not signed in");
-        const ended = sessionsAtEveryPort(req).filter(({ value }) => me.valid(value));
-        for (const { value } of ended) me.revoke(value);
-        viewers.recheck();
-        const names = new Set([ownerCookieName(req), ...ended.map(({ name }) => name)]);
-        return send(res, 200, { signed_out: true }, { "set-cookie": [...names].map((name) => ownerCookie(req, "", 0, name)) });
-      }
-      // Every browser and phone: the sessions' epoch moves on, so every cookie made before is none, this one's too.
-      case "/auth/sign-out-everywhere": {
-        fromPage(req);
-        if (!signedIn(req, me)) throw new ApiError("unauthenticated", "this browser is not signed in");
-        me.signOutEverywhere();
-        viewers.recheck();
-        return send(res, 200, { signed_out: true }, { "set-cookie": ownerCookie(req, "", 0) });
-      }
-      case "/auth/session": {
-        // Before the owner's password is set: whether setup takes the printed code (a server at a public address, or on a non-loopback listener), so
-        // the page asks for it when opened with no link. Never the code itself.
-        const set = me.hasPassword();
-        // secrets_writable: whether this browser may save a secret (secret-writes.ts mayWriteSecrets, the dispatch check's
-        // own rule), so the console offers a paste only where it would be taken. Answered before the page marks the
-        // request, so its facts are read here: accounts are on, and its session is its password's.
-        const writable = secretsWritableFields({ accounts: true, passwordSession: signedIn(req, me), consoleSession: false, token: req.headers.authorization !== undefined && !signedIn(req, me), loopbackBound: boundLoopback });
-        return send(res, 200, { accounts: true, password_set: set, signed_in: signedIn(req, me), ...writable, ...(set ? {} : { setup_code: !me.openSetup }) });
-      }
-    }
-    throw new ApiError("not_found", `no route /v2${path}`);
-  }
+  const ownerRoute = ownerRoutes({
+    startToken, bodyOf, offersImport, setup, viewers, clientOf, authFailed, sayForwarded,
+    get boundLoopback() { return boundLoopback; },
+  });
 
   // ---- routing --------------------------------------------------------------------------------------------------------
 
@@ -4783,80 +4212,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       return await routeOf(req, res, url, path);
     } catch (error) {
       const name = ROUTES.find((r) => r.pattern.test(path) && r.method === req.method)?.name;
-      if (!(error instanceof ApiError) || error.code !== "input_invalid" || !error.extra.fields?.length || !name || explained.has(error)) throw error;
-      const body = bodies.get(req);
-      const fields = explain(error.extra.fields, openapi, bodySchemaOf(name), { examples: examplesOf(name), body, check: body && BODY_CHECKS[name]?.(body) });
-      throw new ApiError(error.code, error.message === error.extra.fields[0]!.message ? fields[0]!.message : error.message, { ...error.extra, fields }, error.headers);
+      rethrow(req, name, error);
     }
-  }
-
-  /** The 422s already told where they were thrown, with the checks only that place has (a run's, its agent's input). */
-  const explained = new WeakSet<ApiError>();
-  const told = (error: ApiError) => (explained.add(error), error);
-  /** Each request's body as bodyOf read it, for the 422's suggestions to be checked against. */
-  const bodies = new WeakMap<IncomingMessage, Json>();
-  /** The check of a whole body a route makes before anything else, by operation, for the body sent: what a suggested
-   *  value must pass. PUT .../definition's contract body (the definition itself) has none here. */
-  const definitionCheck = (creating: boolean) => (body: unknown) => definitionBodyIssues(isObject(body) ? body : {}, { creating, harnesses });
-  const BODY_CHECKS: Record<string, (sent: Json) => ((body: unknown) => readonly InputIssue[]) | undefined> = {
-    createAgent: () => definitionCheck(true),
-    updateDefinition: (sent) => ("definition" in sent ? definitionCheck(false) : undefined),
-    // POST /runs' agent, given inline, is POST /agents' body inside its own: checked as that one is.
-    createInlineRun: () => (body: unknown) => {
-      const { definition, skills, note } = isObject(body) ? body : {};
-      return definitionBodyIssues({ definition, ...(skills !== undefined ? { skills } : {}), ...(note !== undefined ? { note } : {}) }, { harnesses });
-    },
-  };
-
-  /** An operation's documented request bodies (its JSON media type's examples), each its value. */
-  function examplesOf(operationId: string): unknown[] {
-    for (const item of Object.values(openapi.paths as Record<string, Record<string, Json>>)) {
-      for (const op of Object.values(item)) {
-        if (op.operationId !== operationId) continue;
-        const media = (((op.requestBody as Json | undefined)?.content as Json | undefined)?.["application/json"] as Json | undefined) ?? {};
-        return Object.values((media.examples as Record<string, Json> | undefined) ?? {}).map((example) => example.value);
-      }
-    }
-    return [];
-  }
-
-  /** An operation's JSON request body schema in the served document, if it has one. */
-  function bodySchemaOf(operationId: string): Json | undefined {
-    for (const item of Object.values(openapi.paths as Record<string, Record<string, Json>>)) {
-      for (const op of Object.values(item)) {
-        if (op.operationId === operationId) return deref(openapi, (((op.requestBody as Json | undefined)?.content as Json | undefined)?.["application/json"] as Json | undefined)?.schema);
-      }
-    }
-    return undefined;
-  }
-
-  /** Whose a read is, for load shedding (load-shed.ts), from the credential the token check took: the console's session,
-   *  a key made in the console, then a server token's workspace, its person (AgentRun-Caller), its light list of working
-   *  runs (a host's sweep), or the token's own. */
-  const shedLaneOf = (req: IncomingMessage, operation: string, url: URL): ShedLane => {
-    if (byOwnerSession(req) || byConsoleSession(req)) return { kind: "host", key: "session", source: "session" };
-    const key = keyUsed.get(req);
-    if (key !== undefined) return { kind: "caller", key: `key ${key}`, source: "key" };
-    const token = tokenUsed.get(req) ?? "";
-    const workspace = workspaceNow();
-    if (workspace !== undefined) return { kind: "caller", key: `workspace ${workspace}`, source: "workspace" };
-    const person = req.headers[CALLER_HEADER];
-    if (typeof person === "string") return { kind: "caller", key: `person ${token} ${person}`, source: "person" };
-    if (operation === "listAllRuns" && url.searchParams.get("view") === "light") return { kind: "sweep", key: token, source: "sweep" };
-    return { kind: "host", key: token, source: "host" };
-  };
-
-  /** Lets read `operation` in, in flight until its answer is over, or refuses it: 503 `unavailable`, retryable, with
-   *  `retry_after_ms`, Retry-After and why in `details.reason`. An event stream or a long poll is not counted in flight. */
-  function shedRead(shed: LoadShed, req: IncomingMessage, res: ServerResponse, operation: string, url: URL): void {
-    // Only a read that waits is not counted: the timeline's event stream or long poll. Any other read that names a wait
-    // or a stream is read at once, so it is counted as any read.
-    const waits = WAITING_READS.has(operation) && (String(req.headers.accept ?? "").includes("text/event-stream") || Number(url.searchParams.get("wait_ms") ?? 0) > 0);
-    const verdict = shed.admit(shedLaneOf(req, operation, url), !waits);
-    if ("release" in verdict) return void res.once("close", verdict.release);
-    const seconds = verdict.retryAfterMs / 1000;
-    const why = verdict.refused === "loop_behind" ? "this server is behind on its work" : verdict.refused === "server_busy" ? "this server has as many reads under way as it takes" : "this caller has as many reads under way as it takes";
-    throw new ApiError("unavailable", `${why}; nothing was read: try again in ${seconds} s. Starting, messaging, stopping and cancelling a run are still served.`, { retry_after_ms: verdict.retryAfterMs, details: { reason: verdict.refused } }, { "retry-after": String(seconds) });
   }
 
   async function routeOf(req: IncomingMessage, res: ServerResponse, url: URL, path: string): Promise<void> {
@@ -4864,7 +4221,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // `/v2` twice: a path an answer gives (upload.url, a Location) appended to the /v2 base, where it starts at the root.
     if (!matching.length) throw new ApiError("not_found", path.startsWith("/v2/") ? `no route /v2${path}: /v2 is in it twice. A path an answer gives (upload.url, a Location) starts at the server's root: send it to the server's address, not after the /v2 base.` : `no route ${path}`);
     const found = matching.find((r) => r.method === req.method || (req.method === "HEAD" && r.method === "GET"));
-    if (found) routed.set(req, { operation: found.name, route: routeTemplates.get(found.name) });
+    if (found) markRoute(req, found.name, routeTemplates.get(found.name));
     if (!found) throw new ApiError("method_not_allowed", `${req.method} is not a method of ${path}`, {}, { allow: [...new Set(matching.map((r) => r.method))].join(", ") });
     // Liveness, from memory alone (liveness.ts): first, before anything that may read the store.
     if (found.name === "getLive") {
@@ -5061,7 +4418,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // (load-shed.ts). Every other method goes on.
     // A route's own call in process shares the admission of the request that made it (in-process.ts ROUTE_CALL): counted
     // again, it could wait on a place its own caller holds. An MCP tool's call is checked as the tool's read.
-    if (shed && (req.method === "GET" || req.method === "HEAD") && !routeCall(req)) shedRead(shed, req, res, found.name, url);
+    if (shed && (req.method === "GET" || req.method === "HEAD") && !routeCall(req)) shedRead(shed, req, res, found.name, url, requestIds);
     if (["discoverNative","connectNative","enrollCliLearning"].includes(found.name) && servesOthers) throw new ApiError("forbidden", "Native connections require AgentRun on the source machine, bound to loopback without a public URL. A hosted browser cannot discover your laptop.");
     const [, first, second] = found.pattern.exec(path)!;
     const id = first ? decodeURIComponent(first) : "";
@@ -5179,7 +4536,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "getRun":
         return getRun(res, id, linkOrigin(req), ended);
       case "getTimeline":
-        if (!ended) await needRun(id);
+        // The router already checked workspace and purge. Check existence before query validation or SSE
+        // headers, without decoding a whole journal for a moment the page immediately reads again.
+        if (!ended && (!ID.test(id) || await runOutOfScope(id) || !(await store.runs.get(id)))) throw new ApiError("not_found", `no run ${id}`);
         // Awaited, not dropped: a throw from the timeline (a run gone mid-stream, a bad page) reaches the router's catch,
         // which answers; a floated rejection would hang the request with no answer.
         return await timeline(req, res, url, id, ended);
@@ -5739,24 +5098,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "deleteTemplate":
         return await deleteRoute(res, id, url);
       case "applyTemplate": {
-        const pkg = needTemplate(id);
-        const body = await bodyOf(req);
-        // A dry run writes nothing, so it keeps no Idempotency-Key record either: a retry reads the plan again.
-        if (body.dry_run === true) return send(res, 200, await planTemplate(pkg, body));
-        // The Idempotency-Key's record keeps the agent and triggers, so a retry under the key gets the same apply; it never
-        // keeps a webhook trigger's secret (below).
-        let minted = new Map<string, string>();
-        const answer = await idempotent(req, `/templates/${encodeURIComponent(pkg.id)}/apply`, body, async () => {
-          const made = await applyTemplate(pkg, body);
-          minted = made.minted;
-          // 200 for an update of the agent agent_id named, 201 for an agent made.
-          return { status: made.updated ? 200 : 201, body: made.applied, headers: { location: `/v2/agents/${made.applied.agent_id}` } };
-        });
-        // Each webhook trigger's secret, to the owner's session in this first answer alone (trigger-secrets-shown.ts
-        // templateApplied): the record above never held it, so a replay under the key shows none.
-        const replayed = answer.headers?.["idempotent-replayed"] === "true";
-        const shown = replayed ? "replay" : mayHoldSecrets(req) ? "first" : "token";
-        return send(res, answer.status, answer.status === 201 || answer.status === 200 ? templateApplied(answer.body as Json, minted, shown) : answer.body, answer.headers);
+        return await applyRoute(req, res, id);
       }
       case "rotateTriggerSecret": {
         return await triggerApi.rotateTriggerSecret(req, res, id);
@@ -5859,15 +5201,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // are the held computers' routes.
   const mcp = mcpEndpoint({ route, authorized: (header, req) => bearer(header, req), authFailed, version: VERSION, ...(options.mcpTiming ? { timing: options.mcpTiming } : {}) });
 
-  function send(res: ServerResponse, status: number, body: unknown, headers: Record<string, string | string[]> = {}): void {
-    sendJson(res, status, JSON.stringify(body), headers);
-  }
-  /** `json`, an answer already written as JSON. */
-  function sendJson(res: ServerResponse, status: number, json: string | Buffer, headers: Record<string, string | string[]> = {}): void {
-    res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store", "x-content-type-options": "nosniff", ...headers });
-    res.end(json);
-  }
-
   const { liveRoute, upgradeViewer } = liveViewRoutes({
     authFailed, needRun, viewers,
     get apiOnly() { return options.apiOnly; },
@@ -5913,33 +5246,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     res.once("close", loopDoing.begin(`${req.method ?? "GET"} ${(req.url ?? "/").split("?")[0]}`));
     const requestId = requestIdOf(req);
     res.setHeader("x-request-id", requestId);
-    // Its span, with tracing on, once its answer is sent: by the operation it was routed to, from its start.
-    const tracing = spans;
-    if (tracing) {
-      const startedAt = Date.now();
-      res.once("finish", () => {
-        const at = routed.get(req);
-        if (at) tracing.served({ method: req.method ?? "GET", operation: at.operation, route: at.route, status: res.statusCode, startedAt, endedAt: Date.now(), requestId });
-      });
-    }
-    if (log && !quiet) {
-      const started = performance.now();
-      const method = req.method ?? "GET";
-      const path = (req.url ?? "/").split("?")[0]!;
-      // Who the request was answered for: the owner's or the console's session, the id of the API token it carried
-      // (api-token.ts), or the id of the key made in the console (api-keys.ts): never a secret. A request opened by none
-      // has no such field.
-      res.once("finish", () => {
-        const by: Record<string, string> = byOwnerSession(req) ? { session: "owner" } : byConsoleSession(req) ? { session: "console" } : tokenUsed.has(req) ? { token: tokenUsed.get(req)! } : keyUsed.has(req) ? { api_key: keyUsed.get(req)! } : {};
-        log(logLine("request", { method, path, status: res.statusCode, ms: Math.round(performance.now() - started), ...by, ...requestLevel(res.statusCode) }));
-      });
-      // A client that left before its answer began, while its body came in or while it waited (its own timeout): its line
-      // says so, with how long it waited. A stream's client leaves after its answer began, and a stop closes every
-      // connection itself: neither is one.
-      res.once("close", () => {
-        if (!res.headersSent && !stopping.signal.aborted) log(logLine("request", { method, path, closed: "client", ms: Math.round(performance.now() - started) }));
-      });
-    }
+    observeRequest(req, res, requestId);
     const fail = (error: unknown) => {
       // A client that hung up before its body was read to its end (agents.ts clientGone, GREP-3KW): no fault, so no stack
       // and no Sentry issue, and no answer, which would go nowhere. Its request line says the client closed it (above).
@@ -5964,53 +5271,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     } catch {
       return fail(new ApiError("bad_request", "the request target is not a URL"));
     }
-    // Under the server's earlier public address (public-address.ts): a browser that opens the console is sent on to the new
-    // address, whatever the listener. No other route is: on loopback, the rest is refused as any other name is, in words
-    // that name the new address. That name passes the Host check for this one fixed answer alone, which reads nothing of
-    // the request but its path: it is a name this server's operator set before, and a page that rebound it reads no data.
-    if (moved !== undefined && hostName(req.headers.host) === moved.from) {
-      const browser = /\btext\/html\b/i.test(String(req.headers.accept ?? ""));
-      if (browser && (req.method === "GET" || req.method === "HEAD") && consoleEntry((req.url ?? "/").split("?")[0]!)) return sendMoved(res, moved.to);
-      if (names) return browser ? sendMovedPage(req, res, moved.to) : fail(new ApiError("forbidden", `unexpected Host header: ${movedFix(moved.to)}`));
-    }
-    // On loopback, a Host that is not one of its names (host-check.ts) is a page that rebound a name of its own to this
-    // address. A browser is shown a page that says which names work; a script, the same in the error.
-    if (names && !names.has(hostName(req.headers.host) ?? "")) {
-      if (/\btext\/html\b/i.test(String(req.headers.accept ?? ""))) return sendHostRefused(req, res);
-      return fail(new ApiError("forbidden", `unexpected Host header: ${hostFix(req.socket.localPort ?? 0)}`));
-    }
+    if (answerHost(req, res, moved, names, fail)) return;
     // Routed on the path as sent: a parsed URL folds `..` and `%2E%2E` segments away, and a file path must see them.
     const raw = (req.url ?? "/").split("?")[0]!;
-    // The person a backend serves this request for (run-caller.ts), the caller a run it starts is learned for: taken only
-    // from a request a server token opened, as a workspace is.
-    const person = req.headers[CALLER_HEADER];
-    if (person !== undefined) {
-      if (typeof person !== "string" || !CALLER.test(person)) return fail(new ApiError("bad_request", `The ${CALLER_NAME} header is 1 to 128 letters, digits, ':', '.', '_', '@' or '-', sent once.`));
-      if (bearerOf(req.headers.authorization) === undefined) {
-        if (req.headers.authorization !== undefined && !bearer(req.headers.authorization, req)) authFailed(raw, "wrong_token");
-        return fail(new ApiError("bad_request", `The ${CALLER_NAME} header is taken only on a request a server token (AGENTRUN_TOKENS) opens.`));
-      }
-    }
-    // A run's fetch group (fetch-group.ts): taken on a run's start alone, from a request a server token opened that names no
-    // workspace, on any server; it scopes nothing, so the request goes on as one without it, and its start writes it.
-    if (req.headers[FETCH_GROUP_HEADER] !== undefined) {
-      const path = raw.startsWith("/v2/") ? raw.slice(3) : undefined;
-      const operation = path === undefined ? undefined : ROUTES.find((route) => route.method === req.method && route.pattern.test(path))?.name;
-      const serverToken = bearerOf(req.headers.authorization) !== undefined;
-      if (!serverToken && req.headers.authorization !== undefined && !bearer(req.headers.authorization, req)) authFailed(raw, "wrong_token");
-      const refused = fetchGroupRefusal(req, operation, serverToken);
-      if (refused) return fail(new ApiError("bad_request", refused));
-    }
-    // A run's browser send limits (browser-sends.ts): the operator's, taken as the fetch group is, on a run's start alone
-    // from a request a server token opened; malformed, or anywhere else, the request is refused before it is served.
-    if (req.headers[BROWSER_SENDS_HEADER] !== undefined || req.headers[BROWSER_SENDS_NOTE_HEADER] !== undefined) {
-      const path = raw.startsWith("/v2/") ? raw.slice(3) : undefined;
-      const operation = path === undefined ? undefined : ROUTES.find((route) => route.method === req.method && route.pattern.test(path))?.name;
-      const serverToken = bearerOf(req.headers.authorization) !== undefined;
-      if (!serverToken && req.headers.authorization !== undefined && !bearer(req.headers.authorization, req)) authFailed(raw, "wrong_token");
-      const refused = browserSendsRefusal(req, operation, serverToken);
-      if (refused) return fail(new ApiError("bad_request", refused));
-    }
+    const denied = requestHeaderRefusal(req, raw, serverTokenOrLog);
+    if (denied) return fail(denied);
     // A request's workspace (workspace-scope.ts): taken on an API-only server alone, from a request a server token opened,
     // and then served only for WORKSPACE_ROUTES, under the workspace for its every lookup, list and write.
     const named = req.headers[WORKSPACE_HEADER];
@@ -6036,7 +5301,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // hooks or the token check read anything of the request; every other address is its 404.
     if (shareRoute) {
       const api = SHARE_HOST_ROUTES.find((each) => each.method === req.method && each.pattern.test(raw));
-      if (api) routed.set(req, { operation: api.name, route: api.path });
+      if (api) markRoute(req, api.name, api.path);
       return void shareRoute(req, res, raw).catch(fail);
     }
     // API-only (api-only.ts): any address but the run routes is refused here, before the page, the owner's routes, the
@@ -6049,7 +5314,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // A documented operation answered here, before the route table, is named for its span as routeOf names the table's.
     const answeredHere = (): void => {
       const operation = fixedOperations.get(`${req.method ?? "GET"} ${raw}`);
-      if (operation) routed.set(req, { operation, route: raw });
+      if (operation) markRoute(req, operation, raw);
     };
     if (owner && pre === "owner") return void (answeredHere(), ownerRoute(req, res, raw.slice(3), owner).catch(fail));
     if (pre === "mcp") return void (answeredHere(), mcp(req, res).catch(fail));
@@ -6087,7 +5352,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // On loopback, the Host check every route gets (host-check.ts), first: a page that rebound a name of its own to this
     // address sends its own name as Origin too, which the Origin check below would take, so its Host is what gives it
     // away. Its name alone, on any port, as the HTTP routes check it.
-    if (names && !names.has(hostName(req.headers.host) ?? "")) return deny("403 Forbidden");
+    if (refusesHost(req, names)) return deny("403 Forbidden");
     // A share host takes no upgrade: it has no live view, computer or paired machine.
     if (options.shareHost) return deny("404 Not Found");
     // EXPERIMENTAL (agent-attach.ts): the owner's own TUI (Codex's; pi's, `agentrun pi`; a Claude Code pane's terminal,
@@ -6215,6 +5480,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     await Promise.all(workerExits);
     await setup.importing;
     await schemaSealed;
+    await linkCleanup;
     await installStopped;
     await signInStopped;
     await planStopped;

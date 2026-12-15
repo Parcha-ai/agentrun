@@ -76,3 +76,27 @@ test("a live media job's row is kept while nothing changes, and its answer and i
   assert.ok(booked.renders.length > 0, "rendered again");
   assert.deepEqual(jobOf(booked.rows), { index: 1, model: "demo/edit", status: "completed", outputs: 1, meter: "metered", runner_metered_usd: 0.1 });
 });
+
+test("a job's model goes through the run's cut on the served timeline, on the read that renders it and on the one that takes the kept rows", async (t) => {
+  const held = "held-value-1234";
+  const { store } = await storeOn(t);
+  await store.agents.create({ id: "agent-1", name: "Media" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer." } });
+  await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { message: "Go." }, title: "Media", place: { mode: "runner" } } });
+  const journal = store.journal(await store.claim("run-1", "runner-a", { leaseMs: 600_000 }));
+  t.after(() => journal.close());
+  const add = async (kind, data) => ({ type: "entry", value: { id: await journal.mintId(), conversationId: ROOT, kind, data } });
+  await commitWrites(journal, [{ type: "conversation", value: { id: ROOT } }], context);
+  await commitWrites(journal, [
+    await add(MEDIA_ENTRY, { type: "start", until: Date.now() + 600_000, fingerprint: "f" }),
+    await add(MEDIA_ENTRY, { type: "job", job: { ...job, model: `demo/${held}` } }),
+  ], context);
+  const served = { ...deps, serverSecrets: () => [held] };
+
+  const first = await renders(() => servedTimelineRows(served, store, "run-1", context));
+  assert.ok(first.renders.length > 0, "the first read renders");
+  assert.equal(jobOf(first.rows)?.model, "demo/[redacted]", "the held value is cut from the model");
+  const again = await renders(() => servedTimelineRows(served, store, "run-1", context));
+  assert.deepEqual(again.renders, [], "an unchanged read takes the kept rows");
+  assert.equal(jobOf(again.rows)?.model, "demo/[redacted]", "and its model is cut as the render cut it");
+  assert.ok(!JSON.stringify(again.rows).includes(held), "no row shows the held value");
+});

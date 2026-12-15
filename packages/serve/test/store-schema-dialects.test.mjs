@@ -10,14 +10,14 @@ const maxInt32 = 2_147_483_647;
 const runner = { runner: "worker", incarnation: "first", refused: null };
 
 function fields(rows) {
-  return rows.map(({ port, slots, knows }) => ({ port, slots, knows }));
+  return rows.map(({ host, port, slots, knows }) => ({ host, port, slots, knows }));
 }
 
 test("runner fields round-trip the largest signed int32 through both presence reads", async (t) => {
   const { store } = await storeOn(t);
   const { runners } = store;
   // A storage boundary only. No relay binds this port or runner starts this many loops.
-  const maximum = { port: maxInt32, slots: maxInt32, knows: maxInt32 };
+  const maximum = { host: "127.0.0.1", port: maxInt32, slots: maxInt32, knows: maxInt32 };
   assert.equal(await runners.put({ ...runner, ...maximum }), true);
   assert.deepEqual(fields(await runners.list()), [maximum]);
   assert.deepEqual(fields(await runners.live(60_000)), [maximum]);
@@ -26,23 +26,24 @@ test("runner fields round-trip the largest signed int32 through both presence re
 test("a relay renewal changes only the port among the three integer fields", async (t) => {
   const { store } = await storeOn(t);
   const { runners } = store;
-  const initial = { port: null, slots: 1, knows: maxInt32 };
+  const initial = { host: null, port: null, slots: 1, knows: maxInt32 };
   await runners.put({ ...runner, ...initial });
   assert.deepEqual(fields(await runners.list()), [initial]);
 
   const at = { host: "127.0.0.1", port: 65_535 };
   assert.equal(await runners.renew(runner.runner, runner.incarnation, at), true);
-  assert.deepEqual(fields(await runners.list()), [{ ...initial, port: at.port }]);
+  assert.deepEqual(fields(await runners.list()), [{ ...initial, ...at }]);
   assert.equal(await runners.renew(runner.runner, runner.incarnation, null), true);
   assert.deepEqual(fields(await runners.list()), [initial]);
 });
 
 test("a replacement runner can clear each optional integer without retaining a stale value", async (t) => {
   const { store } = await storeOn(t);
-  await store.runners.put({ ...runner, port: 1, slots: maxInt32, knows: 22 });
-  assert.deepEqual(fields(await store.runners.list()), [{ port: 1, slots: maxInt32, knows: 22 }]);
+  const initial = { host: "127.0.0.1", port: 1, slots: maxInt32, knows: 22 };
+  await store.runners.put({ ...runner, ...initial });
+  assert.deepEqual(fields(await store.runners.list()), [initial]);
   await store.runners.put({ ...runner, incarnation: "second" });
-  assert.deepEqual(fields(await store.runners.live(60_000)), [{ port: null, slots: null, knows: null }]);
+  assert.deepEqual(fields(await store.runners.live(60_000)), [{ host: null, port: null, slots: null, knows: null }]);
 });
 
 async function writeJournal(store, runId) {

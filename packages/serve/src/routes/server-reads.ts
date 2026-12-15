@@ -1,9 +1,10 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { abortOnClose, send } from "../http-reply.js";
 import { capacityOverStore, capacityWindowOf } from "../capacity.js";
 import { ApiError } from "../errors.js";
 import { falModelOptions } from "../fal-catalog.js";
 import { falEstimating, publicMedia } from "../fal-price.js";
-import { FAL_QUOTE_OPERATOR_ONLY, quoteFalJob } from "../fal-quote.js";
+import { FAL_QUOTE_MAX_BODY, FAL_QUOTE_OPERATOR_ONLY, quoteFalJob } from "../fal-quote.js";
 import { hostName, isLoopbackName } from "../host-check.js";
 import { FAUX_ENV } from "../model.js";
 import { pricesInForce } from "../prices.js";
@@ -25,17 +26,10 @@ interface ServerReadDeps {
   wrappedWaitMs(): number | undefined;
   runningViews(): (id: string) => Promise<Json | undefined>;
   byHost(req: IncomingMessage): boolean;
-  bodyOf(req: IncomingMessage): Promise<Json>;
-  send(res: ServerResponse, status: number, body: unknown, headers?: Record<string, string>): void;
+  bodyOf(req: IncomingMessage, max?: number, limit?: string): Promise<Json>;
 }
 
-function abortOnClose(target: IncomingMessage | ServerResponse) {
-  const controller = new AbortController();
-  target.once("close", () => controller.abort());
-  return controller;
-}
-
-export function serverReadRoutes({ store, ownershipIssues, readWrapped, wrappedWaitMs, runningViews, byHost, bodyOf, send }: ServerReadDeps) {
+export function serverReadRoutes({ store, ownershipIssues, readWrapped, wrappedWaitMs, runningViews, byHost, bodyOf }: ServerReadDeps) {
   async function getCapacity(res: ServerResponse, url: URL) {
     return send(res, 200, await capacityOverStore(store.runners, capacityWindowOf(url)));
   }
@@ -95,7 +89,8 @@ export function serverReadRoutes({ store, ownershipIssues, readWrapped, wrappedW
     // The operator's alone (fal-quote.ts): its own token, for no person. A workspace's request never reaches here
     // (WORKSPACE_ROUTES leaves it out: 403 not_scoped). Pure: no fal key read or sent, nothing stored.
     if (!byHost(req)) throw new ApiError("forbidden", FAL_QUOTE_OPERATOR_ONLY);
-    const body = await bodyOf(req);
+    // Its own limit (FAL_QUOTE_MAX_BODY), read only once the request is the operator's; a 413 names its own field.
+    const body = await bodyOf(req, FAL_QUOTE_MAX_BODY, "fal_quote_max_body_bytes");
     const done = abortOnClose(res);
     // Media fal bills a job by the length of is read on fal's own media alone, through web_save's public-host guard.
     const media = publicMedia(() => fetchOptions(process.env, FAUX_ENV));

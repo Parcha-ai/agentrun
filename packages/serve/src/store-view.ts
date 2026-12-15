@@ -1211,6 +1211,7 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
     ...(launch?.pane ? { pane: launch.pane } : {}),
     created_at: iso(runRow.startedAt),
     updated_at: iso(run.updatedAtMs),
+    ...(settled && status === "completed" && runRow.endedAt !== null ? { completed_turn: `${runRow.epoch}.${runRow.endedAt}` } : {}),
     ended_at: endedAtMs === null ? null : iso(endedAtMs),
     result,
     error,

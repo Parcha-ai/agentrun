@@ -21,15 +21,16 @@
 // server's npm still writing in it), the next look at the installed harness (HarnessInstall); a tree that is not whole
 // (an install by hand cut short) is never loaded, and the next install replaces it.
 //
-// An image may hold its own installs (BAKED_HARNESSES_ENV, laid at its build from the same locks): a first use then links
-// the data's harness folder to the one at its pin and fetches nothing. An API-only server never fetches a harness at run
-// time: with no install of the pin in its image, a first use fails, and says how the image is built with one.
+// An image may hold its own installs (BAKED_HARNESSES_ENV). Use them directly, with no link from a volume whose
+// permissions may be rewritten at mount. An API-only server never fetches a harness at run time.
+// Reads may resolve links to check their targets. Never chmod, write or recursively remove through a symbolic link.
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { type BigIntStats, createReadStream, existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
+import { type BigIntStats, type Stats, createReadStream, existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync, unlinkSync } from "node:fs";
 import { chmod, copyFile, link, lstat, mkdir, mkdtemp, open, readdir, readFile, readlink, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { hostname } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { facts as claudeFacts } from "@parcha/agentrun-harness-claude/facts";
 import { BAKED_ROOT_FILE, bakedRoot, heldWithoutOwnersAt, holdWithoutOwners, mappedAlone, rootNamedIn, type SealedExecOnly, sealedExecOnly, STAT_FIELDS, statFieldsDiffering, statLine } from "@parcha/agentrun-kernel/host";
@@ -242,8 +243,7 @@ export type LoadedSdk = { sdk: unknown; sdkVersion: string; cliPath: string; mcp
  *  install there is not whole. `checked`: the folder its claim's look at the image's install already found holding
  *  (cli-run-spec.ts), loaded from without a look of its own. */
 export async function loadSdk(dir: string, pins: HarnessPins, checked?: string): Promise<LoadedSdk> {
-  // From the folder installRoot names, looked at once: the image's own install when it holds one, never through the
-  // data's link, so what was checked is what loads.
+  // Load from the checked image path even if an older writer puts a link in the data.
   const root = checked ?? (await installRoot(CLAUDE, dir, pins));
   const missing = CLAUDE.lacking(root, pins);
   if (missing) throw new HarnessNotInstalled(CLAUDE, dir, pins.version, existsSync(root) ? `Claude Code in ${dir} is not whole: it lacks ${missing}` : undefined);
@@ -480,6 +480,7 @@ async function heldTreeDigest(at: string): Promise<string | undefined> {
 }
 
 /** Why a tree is not held alone (heldTree), in words that name no path. */
+const OWNER_CHANGED = "its owner changed after the image's build sealed it";
 const NOT_HELD = "something in it can be written by someone other than root or this server's user, or links out of it";
 /** Why a tree's files are not the ones its seal names (or the ones a runner's look found). */
 const NOT_SEALED = "its files are not the ones its seal names";
@@ -490,15 +491,17 @@ type HeldEntry = { readonly kind: "f" | "d" | "l"; readonly rel: string; readonl
 
 /** Everything under `at`, in one order (sorted names, depth first), each entry lstat'd once, when all of it is held
  *  alone (heldTreeDigest's rules: heldBy, no group or world write, nothing but files, folders and links, every link
- *  resolving inside `at`); else undefined. Reads no file. */
-function heldWalk(at: string, owners = true): HeldEntry[] | undefined {
+ *  resolving inside `at`); else a path-free refusal. Reads no file. */
+function heldWalk(at: string, owners = true): HeldEntry[] | { why: string } {
   treeProbe.walks += 1;
   let top: string;
   try {
     top = realpathSync(at);
   } catch {
-    return undefined;
+    return { why: NOT_HELD };
   }
+  let changed = 0;
+  let why = NOT_HELD;
   const entries: HeldEntry[] = [];
   const walk = (path: string, rel: string): boolean => {
     let st: BigIntStats;
@@ -508,8 +511,12 @@ function heldWalk(at: string, owners = true): HeldEntry[] | undefined {
       return false;
     }
     // `owners` false: a run's process that can't see them (heldWithoutOwners), its runner's look having seen them.
-    if (owners && !heldBy(st)) return false;
+    if (owners && !heldBy(st)) {
+      why = OWNER_CHANGED;
+      return false;
+    }
     if (st.isSymbolicLink()) {
+      if (!rel) return false;
       try {
         const real = realpathSync(path);
         if (real !== top && !real.startsWith(top + sep)) return false;
@@ -519,12 +526,13 @@ function heldWalk(at: string, owners = true): HeldEntry[] | undefined {
         return false;
       }
     }
-    if ((st.mode & 0o022n) !== 0n) return false;
+    // An npm bin link is normally 0777. Count its target only at the target's own entry.
+    if (!st.isFile() && !st.isDirectory()) return false;
+    if ((st.mode & 0o022n) !== 0n) changed++;
     if (st.isFile()) {
       entries.push({ kind: "f", rel, path, st });
       return true;
     }
-    if (!st.isDirectory()) return false;
     entries.push({ kind: "d", rel, path, st });
     let names: string[];
     try {
@@ -535,7 +543,12 @@ function heldWalk(at: string, owners = true): HeldEntry[] | undefined {
     for (const name of names.sort()) if (!walk(join(path, name), rel === "" ? name : `${rel}/${name}`)) return false;
     return true;
   };
-  return walk(at, "") ? entries : undefined;
+  const complete = walk(at, "");
+  if (changed) {
+    const count = complete ? ` The group or others can now write to ${changed} ${changed === 1 ? "file or directory" : "files or directories"}.` : "";
+    return { why: `Permissions changed after the image build sealed the install.${count} A volume permission rewrite may have followed a link into the image.` };
+  }
+  return complete ? entries : { why };
 }
 
 /** The digest of every entry's stat line in a walk (heldWalk), one line each, `<kind> <path>\0<statLine>[:<target>]`: what
@@ -552,7 +565,7 @@ async function heldTree(at: string): Promise<{ tree: string; stat: string; entri
   // The walk is one pass of lstat (an install holds thousands of entries; a claim waits for it); only the files whose
   // digest is not known at their stat line are read, a few at a time.
   const entries = heldWalk(at);
-  if (!entries) return { why: NOT_HELD };
+  if ("why" in entries) return entries;
   const lines = new Array<string>(entries.length);
   let next = 0;
   const reader = async (): Promise<void> => {
@@ -687,7 +700,7 @@ async function treeAgainstLock(at: string): Promise<string | undefined> {
 
 /** Seals the install npmInstall laid at `at` for an image (scripts/bake-harnesses.mjs): checked whole and held alone, its
  *  packages the lock's, at its versions, the lock the one `lock` is (entry.lock: the one serve ships), its programs made
- *  exec-only (sealExecOnly), then the seal written beside it. A first use links only an install whose tree and lock still match its seal (bakedInstall). */
+ *  exec-only (sealExecOnly), then the seal written beside it. A first use accepts only an install whose tree and lock still match its seal (bakedInstall). */
 export async function sealBake(entry: HarnessInstallEntry, at: string, pins: HarnessPins, lock: string = entry.lock): Promise<void> {
   const missing = entry.lacking(at, pins);
   if (missing) throw new Error(`the install of ${entry.id} at ${at} lacks ${missing}`);
@@ -753,6 +766,23 @@ function bakedRootOf(env: NodeJS.ProcessEnv): { root: string; fromFile?: true } 
   return baked ? { root: baked.root, fromFile: true } : { why: "the image's file naming its root is not root's alone, or names no one root" };
 }
 
+/** Check the location before reading any package. Only an absent pin allows the npm path. On a writable
+ *  install directory, keep the refusal and walk for the count, even if its contents are no longer readable. */
+function bakeLocation(root: string, at: string): true | { why: string } | undefined {
+  let st;
+  try {
+    st = lstatSync(at, { throwIfNoEntry: false });
+  } catch {
+    return { why: NOT_HELD_ABOVE };
+  }
+  if (!st) return undefined;
+  if (!heldAlone(root) || !st.isDirectory() || !aboveHeld(at)) return { why: NOT_HELD_ABOVE };
+  if (!heldBy(st)) return { why: OWNER_CHANGED };
+  if ((st.mode & 0o022) === 0) return true;
+  const walk = heldWalk(at);
+  return "why" in walk ? walk : { why: NOT_HELD };
+}
+
 /** What a look at the image's install of `entry` at `pins` (BAKED_HARNESSES_ENV) finds: none when the image names no root
  *  or holds no folder at the pin; else the folder, when it is whole, held alone (it, its root and every folder above),
  *  laid from `lock` and unchanged since its seal; else why not, in words that name no path. */
@@ -762,8 +792,8 @@ async function bakedLook(entry: HarnessInstallEntry, pins: HarnessPins, env: Nod
   const root = named?.root;
   if (!root || !isAbsolute(root)) return undefined;
   const at = bakedDirOf(root, entry.id, pins);
-  if (!(await lstat(at).catch(() => undefined))) return undefined;
-  if (!heldAlone(root) || !heldAlone(at) || !aboveHeld(at)) return { why: NOT_HELD_ABOVE };
+  const location = bakeLocation(root, at);
+  if (location !== true) return location;
   if (entry.lacking(at, pins) !== undefined) return { why: NOT_WHOLE };
   return sealedLookAt(named, at, async (sealed) => (sealed === (await sha256Of(lock).catch(() => undefined)) ? undefined : "it was not laid from the lock this server ships"));
 }
@@ -854,11 +884,12 @@ export function bakedHolds(entry: HarnessInstallEntry, pins: HarnessPins, env: N
   const root = named?.root;
   if (!root || !isAbsolute(root) || bakedDirOf(root, entry.id, pins) !== seen.at) return { why: "its runner looked at another install than the one this image names" };
   const at = seen.at;
-  if (!heldAlone(root) || !heldAlone(at) || !aboveHeld(at)) return { why: NOT_HELD_ABOVE };
+  const location = bakeLocation(root, at);
+  if (location !== true) return location ?? { why: NOT_HELD_ABOVE };
   if (entry.lacking(at, pins) !== undefined) return { why: NOT_WHOLE };
   if (rootIdOf(at) !== seen.rootId) return { why: "it or a folder above it is not the one its runner looked at" };
   const entries = heldWalk(at);
-  if (!entries) return { why: NOT_HELD };
+  if ("why" in entries) return entries;
   return statDigestOf(entries) === seen.stat ? { at } : { why: NOT_SEALED };
 }
 
@@ -891,7 +922,7 @@ export function heldWithoutOwners(seen: BakedSeen, slotUid: number): { at: strin
   if (seen.rootAlone !== true || typeof seen.seal !== "string" || !Array.isArray(seen.entries)) return undefined;
   const at = seen.at;
   const entries = heldWalk(at, false);
-  if (!entries) return { why: NOT_HELD };
+  if ("why" in entries) return entries;
   const now = heldLinesOf(entries);
   const looked = new Map(seen.entries.map(([key, line]) => [key, line]));
   if (now.length !== looked.size || now.some(([key]) => !looked.has(key))) return { why: `${NOT_LOOKED} (an entry was added, removed or renamed)` };
@@ -1018,28 +1049,17 @@ export async function archiveBakeLook(env: NodeJS.ProcessEnv, id: string, versio
   return sealedLookAt(named, at, async (sealed) => (sealed === archive ? undefined : "it was not laid from the archive this server pins"));
 }
 
-/** What `dir` lacks to be `entry` installed whole at `pins`, undefined when nothing. Where the image holds an install
- *  at the pin (bakedLook), that install is the only one: `dir` must be the link to it (linkBaked), and that install must
- *  still hold, looked at again each time, so a change under it since it was linked is caught at the next claim. A folder
- *  in the data in its place (laid by anyone who can write the data, a run of the server's own user among them) is no
- *  install, and the next install puts the link back. Where the image holds none, `dir` is the data's install from npm,
- *  checked by its `lacking`: that folder is the server user's, and nothing on disk the server user can write would hold
- *  against that user. `baked`: what the look at the image's install finds, when the claim has its own (cli-run-spec.ts:
- *  a run's process holds the install to its runner's look, bakedHolds); else bakedLook. */
+/** A baked install at the pin is the only source. Anyone who can write the data (including a run as the server
+ *  user) can plant a folder or link at `dir`. Ignore it entirely. Each claim checks the image's own tree again,
+ *  whole, held alone and as sealed (or holds it to its runner's look, bakedHolds). Only with no image install
+ *  does the server user's npm install count, checked by the entry's lacking. */
 export async function installLacking(entry: HarnessInstallEntry, dir: string, pins: HarnessPins, env: NodeJS.ProcessEnv = process.env, baked: () => Promise<BakedFound> = () => bakedLook(entry, pins, env)): Promise<string | undefined> {
   const look = await baked();
   if (!look) return entry.lacking(dir, pins);
-  if ("why" in look) return `the image's install at the pin (${look.why})`;
-  const st = await lstat(dir).catch(() => undefined);
-  if (!st?.isSymbolicLink()) return "the link to the image's install at the pin (a folder is in its place)";
-  const [real, image] = await Promise.all([realpath(dir).catch(() => undefined), realpath(look.at).catch(() => undefined)]);
-  return real !== undefined && real === image ? undefined : "the image's install at the pin (it links elsewhere)";
+  return "why" in look ? `the image's install at the pin (${look.why})` : undefined;
 }
 
-/** The folder a claim loads `entry`'s files from, looked at once: the image's own install at the pin, by its own path and
- *  never through the data's link, when the image holds one that holds (bakedLook: whole, held alone, as sealed), so what
- *  a claim checks is what it loads, whatever the data's link says by then; else the data's folder, its real path read
- *  once. An image's install that doesn't hold is refused: a server whose image holds one uses no other. */
+/** Load exactly what the claim checked, by the image's own path. Never fall back to data on a refusal. */
 export async function installRoot(entry: HarnessInstallEntry, dir: string, pins: HarnessPins, env: NodeJS.ProcessEnv = process.env): Promise<string> {
   const look = await bakedLook(entry, pins, env);
   if (look && "at" in look) return look.at;
@@ -1052,25 +1072,6 @@ export async function installRoot(entry: HarnessInstallEntry, dir: string, pins:
 export const bakeRefusal = (entry: HarnessInstallEntry, dir: string, pins: HarnessPins, why: string, lock: string = entry.lock): HarnessNotInstalled =>
   new HarnessNotInstalled(entry, dir, pins.version, `${entry.label} (${entry.package}@${pins.version}) can't run here: its image's install of it for ${pins.platform} can't be used (${why}), and a server whose image holds one installs no other`, lock, false);
 
-/** `dir` made a link to the image's install at `baked`: the link made beside it, then renamed over it, so a look at
- *  `dir` finds an install or nothing. A folder there (an install from npm, or one cut short) goes aside first, then away. */
-async function linkBaked(baked: string, dir: string): Promise<void> {
-  await mkdir(dirname(dir), { recursive: true });
-  await sweepLeftovers(dir);
-  const next = join(dirname(dir), `${leftoverPrefix(dir)}link-${randomUUID()}`);
-  await symlink(baked, next, "dir");
-  const st = await lstat(dir).catch(() => undefined);
-  const old = st && !st.isSymbolicLink() ? `${next}-old` : undefined;
-  try {
-    if (old) await rename(dir, old);
-    await rename(next, dir);
-  } catch (error) {
-    await rm(next, { force: true });
-    throw error;
-  }
-  if (old) await removeLeftover(old);
-}
-
 /** Installs `entry`'s package at `pins.version` into `dir` by `lock` (default the one AgentRun ships) and the package.json
  *  beside it: `npm ci` in a fresh directory beside `dir`, with no key of this server's in its environment, no package's
  *  install script and the optional platform package included; checked whole there (its `lacking`), then renamed into
@@ -1081,14 +1082,9 @@ async function linkBaked(baked: string, dir: string): Promise<void> {
 export async function npmInstall(entry: HarnessInstallEntry, dir: string, pins: HarnessPins, { lock = entry.lock, env = process.env, timeoutMs = INSTALL_TIMEOUT_MS, signal, onKilled, fromImage = true }: { lock?: string; env?: NodeJS.ProcessEnv; timeoutMs?: number; signal?: AbortSignal; onKilled?: () => void; fromImage?: boolean } = {}): Promise<void> {
   const { version } = pins;
   const fail = (why: string) => new HarnessNotInstalled(entry, dir, version, `Couldn't install ${entry.label} (${entry.package}@${version}) from npm: ${why}`, lock);
-  // The image's own install, when it has one at this pin: linked, and nothing is fetched. Else an API-only server stops
-  // here: it fetches no harness at run time (runtimeFetchRefused).
+  // A verified image install is ready as-is. Never link it into the data or fetch a replacement.
   const baked = fromImage ? await bakedLook(entry, pins, env, lock) : undefined;
-  if (baked && "at" in baked) {
-    // Never the image's install linked over itself: that would leave a link to itself and remove the install.
-    if (resolve(baked.at) === resolve(dir)) throw new HarnessNotInstalled(entry, dir, version, `${entry.label} (${entry.package}@${version}) is the image's own install here: it is not installed over itself`, lock, false);
-    return linkBaked(baked.at, dir);
-  }
+  if (baked && "at" in baked) return;
   // Its words name no path of this server and no command to run by hand: its caller has no shell here, and that command
   // would fetch.
   const image = baked ? `its image's install of it for ${pins.platform} can't be used (${baked.why})` : `its image holds no install of it for ${pins.platform}`;
@@ -1102,6 +1098,7 @@ export async function npmInstall(entry: HarnessInstallEntry, dir: string, pins: 
   const alone = (deps: Record<string, string> | undefined) => deps?.[entry.package] === version && Object.keys(deps).length === 1;
   if (!alone(root?.dependencies) || !alone(named)) throw fail(`its lock (${lock}) is not for ${entry.package}@${version} alone`);
   const parent = dirname(dir);
+  checkInstallParent(parent);
   await mkdir(parent, { recursive: true });
   // What an earlier install left part way: never read, removed now if it can be (this install works in a fresh directory
   // of its own, so one that can't be stays for a later sweep: HarnessInstall's look at an installed harness).
@@ -1146,10 +1143,14 @@ export const leftoverPrefix = (dir: string): string => `.${basename(dir)}-`;
 
 /** What installs into `dir` left beside it (a staging directory of an install cut short, an install replaced), each
  *  removed if it can be now (removeLeftover). Only under the install's hold (takeHold): an install that runs works in a
- *  directory of that very prefix. Never fails. */
+ *  directory of that very prefix. Refuse a linked parent. */
 export async function sweepLeftovers(dir: string): Promise<void> {
+  // Temporary image links belong to cleanInstallLinks. A real directory with that name stays untouched.
+  if (!checkInstallParent(dirname(dir))) return;
   const prefix = leftoverPrefix(dir);
-  for (const name of await readdir(dirname(dir)).catch(() => [] as string[])) if (name.startsWith(prefix)) await removeLeftover(join(dirname(dir), name));
+  for (const name of await readdir(dirname(dir)).catch(() => [] as string[])) {
+    if (name.startsWith(prefix) && !name.startsWith(`${prefix}link-`)) await removeLeftover(join(dirname(dir), name));
+  }
 }
 
 
@@ -1166,14 +1167,74 @@ export async function writable(dir: string, on: boolean): Promise<void> {
   await walk(dir);
 }
 
-/** An installed harness at `dir` (a link to it followed) made readable by every user, never writable: what an install
+/** An installed folder at `dir` (links left alone) made readable by every user, never writable: what an install
  *  from before installs were shared left its owner's alone (its top folder 0500, as its staging was made). Once its top
  *  folder is readable by all, it is taken as shared and not walked again. None there: nothing to do. */
 export async function shareInstall(dir: string): Promise<void> {
-  const at = await realpath(dir).catch(() => undefined);
-  const st = at === undefined ? undefined : await lstat(at).catch(() => undefined);
-  if (!at || !st?.isDirectory() || (st.mode & 0o555) === 0o555) return;
-  await writable(at, false);
+  checkInstallParent(dirname(dir));
+  const st = await lstat(dir).catch(() => undefined);
+  if (!st?.isDirectory() || (st.mode & 0o555) === 0o555) return;
+  await writable(dir, false);
+}
+
+/** A missing parent is fine. A link here would make even an unlink act in another tree. */
+export function checkInstallParent(parent: string): Stats | undefined {
+  const st = lstatSync(parent, { throwIfNoEntry: false });
+  if (st && !st.isDirectory()) throw new Error("the harnesses folder must be a directory, not a link");
+  return st;
+}
+
+/** An older server may have left either link, even dangling. Look again under the same hold after unlinking:
+ *  the best-effort npm sweep neither checks the final name nor tells us whether it succeeded. */
+function* installLinks(dir: string): Generator<string> {
+  const parent = dirname(dir);
+  if (!checkInstallParent(parent)) return;
+  const prefix = `${leftoverPrefix(dir)}link-`;
+  // Only the UUID names the former installer created. A similar prefix alone does not identify a link.
+  const names = readdirSync(parent).filter((name) => name.startsWith(prefix) && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(name.slice(prefix.length)));
+  for (const name of [basename(dir), ...names]) {
+    const path = join(parent, name);
+    if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) yield path;
+  }
+}
+
+/** Startup migration, independent of the image and its validation. Retry contention and filesystem failures
+ *  until confirmed or stopped. Report only a reason code, never an OS message containing a path. */
+export async function cleanInstallLinks(dir: string, signal: AbortSignal, report: (pending?: string) => void): Promise<void> {
+  let token: string | undefined;
+  const release = async () => {
+    if (!token) return;
+    await releaseHold(dir, token);
+    token = undefined;
+  };
+  for (let ms = 250; !signal.aborted; ms = Math.min(ms * 2, 30_000)) {
+    let pending: string | undefined;
+    try {
+      // A failed release leaves our own live hold in the way. Verify and release it before trying again.
+      if (token) await release();
+      if (signal.aborted) break;
+      checkInstallParent(dirname(dir));
+      token = await takeHold(dir);
+      if (!token) pending = "busy";
+      else {
+        try {
+          if (signal.aborted) return;
+          for (const link of installLinks(dir)) unlinkSync(link);
+          if (!installLinks(dir).next().done) pending = "links_remain";
+        } finally {
+          await release();
+        }
+      }
+    } catch (error) {
+      pending = (error as NodeJS.ErrnoException).code ?? "unsafe_parent";
+    }
+    if (signal.aborted) break;
+    report(pending);
+    if (!pending) return;
+    await delay(ms, undefined, { signal, ref: false }).catch(() => undefined);
+  }
+  // Shutdown cancels backoff. Give an outstanding release one last attempt without extending the retry loop.
+  if (token) await release().catch(() => undefined);
 }
 
 /** How long npm has to exit after a SIGTERM before it gets SIGKILL. Once npm writes (its reify), a SIGTERM only marks
@@ -1364,12 +1425,13 @@ function ownerProof(held: Partial<Hold> | undefined): boolean {
     && (held.identity === undefined || identityBoot(held.identity) !== undefined);
 }
 
-/** The hold at `at` as written, or undefined when it cannot be read (gone, cut short, not one). */
-async function readHold(at: string): Promise<Partial<Hold> | undefined> {
+/** A taker ages out unreadable holds. A releaser must distinguish a missing hold from a failed read. */
+async function readHold(at: string, releasing = false): Promise<Partial<Hold> | undefined> {
   try {
     const held = JSON.parse(await readFile(at, "utf8")) as unknown;
     return held !== null && typeof held === "object" ? (held as Partial<Hold>) : undefined;
-  } catch {
+  } catch (error) {
+    if (releasing && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     return undefined;
   }
 }
@@ -1459,7 +1521,7 @@ export async function takeHold(dir: string, { isAlive = alive, identity = proces
  *  its bound) stays. */
 export async function releaseHold(dir: string, token: string, { holdPath = installHoldOf(dir) }: { holdPath?: string } = {}): Promise<void> {
   const at = holdPath;
-  if ((await readHold(at))?.token === token) await rm(at, { force: true });
+  if ((await readHold(at, true))?.token === token) await rm(at, { force: true });
 }
 
 /** The server's one installer of a harness into `dir`: `ensure()` resolves once it is installed whole, installing it first
@@ -1652,6 +1714,7 @@ export function sharedInstaller(root: string, install?: HarnessInstaller): Harne
     // share one install, and found installed, it sweeps what an install cut short left beside it.
     await installForClaim(entry, shared, async () => pins, { signal, ...(install ? { install } : {}) });
     // The link made beside `dir`, then renamed over it, so a look at `dir` finds the install or nothing.
+    checkInstallParent(dirname(dir));
     await mkdir(dirname(dir), { recursive: true });
     const next = `${dir}.link-${randomUUID()}`;
     await symlink(shared, next, "dir");

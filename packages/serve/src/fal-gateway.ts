@@ -178,6 +178,8 @@ export type FalJobDeps = {
   /** On the gateway: whether fal's catalog has a model the agent does not list, as one this server can price (falFind).
    *  None: only the agent's models make jobs. */
   find?: (model: string, signal?: AbortSignal) => Promise<{ found: true } | { why: string }>;
+  /** The run's log line: what a collection overruled (an output saved by its bytes' type, not the one declared). */
+  log?: (line: string) => void;
   /** A job whose units can't be worked out from its input is held at its worst case (fal-price.ts worstJob), not
    *  refused: the server's AGENT_FAL_ESTIMATE (falEstimating). */
   estimate?: boolean;
@@ -431,6 +433,18 @@ function filesOf(result: unknown): { url: string; content_type?: string; file_na
   };
   walk(result, 0);
   return [...found.values()];
+}
+
+/** The file an earlier collection saved for the output at `named` (its path with no extension): under `extension` first,
+ *  then under any other saved extension; undefined when there is none. */
+async function keptOutput(work: Workspace, named: string, extension: string): Promise<{ path: string; before: { size: number } } | undefined> {
+  const first = `${named}.${extension}`;
+  const before = await work.stat(first);
+  if (before?.kind === "file") return { path: first, before };
+  const others = [...SAVED_EXTENSIONS].filter((other) => other !== extension).map((other) => `${named}.${other}`);
+  const stats = await Promise.all(others.map((path) => work.stat(path)));
+  const at = stats.findIndex((stat) => stat?.kind === "file");
+  return at < 0 ? undefined : { path: others[at]!, before: stats[at]! };
 }
 
 /** The extension an output is saved under: its declared type's, else its URL's or its file name's. */
@@ -978,13 +992,17 @@ async function collect(deps: FalJobDeps, key: string, model: string, id: string,
         unsaved.push({ url: clip(file.url, URL_SHOWN_MAX), refused: `not saved: fal says it is ${file.content_type ? clip(file.content_type, 80) : `a .${extension} file`}, and fal saves images, audio, video and .glb 3D models alone` });
         continue;
       }
-      const path = `${MEDIA_DIR}/${stem}-${n + 1}.${extension}`;
-      const before = await deps.work.stat(path);
-      if (before?.kind === "file") {
+      // Bytes of a type in SAVED_EXTENSIONS save under that type's extension, whatever fal or its file host declared
+      // (webSave bySignature): an earlier collection's file may hold any of those extensions, the declared one looked at first.
+      const named = `${MEDIA_DIR}/${stem}-${n + 1}`;
+      const kept = await keptOutput(deps.work, named, extension);
+      if (kept) {
+        const { path, before } = kept;
         files.push({ path, bytes: before.size, content_type: clip(typeOf(path) ?? file.content_type ?? "application/octet-stream", TYPE_SHOWN_MAX), url: clip(file.url, URL_SHOWN_MAX), kept: true });
         continue;
       }
-      const saved = await webSave({ url: file.url, path }, deps.work, { ...(deps.guard ?? {}), ...(deps.signal ? { signal: deps.signal } : {}), ...(deps.slots ? { slots: deps.slots } : {}) });
+      const saved = await webSave({ url: file.url, path: `${named}.${extension}` }, deps.work, { ...(deps.guard ?? {}), ...(deps.signal ? { signal: deps.signal } : {}), ...(deps.slots ? { slots: deps.slots } : {}), bySignature: SAVED_EXTENSIONS });
+      if (saved.ok && saved.overruled) deps.log?.(`fal output ${n + 1} of request ${id} saved as ${saved.content_type} by its bytes: fal declared ${clip(file.content_type ?? "none", 80)}, the path said ${saved.overruled.path}, its host said ${clip(saved.overruled.host, 80)}`);
       if (saved.ok) files.push({ path: saved.path, bytes: saved.bytes, content_type: clip(saved.content_type, TYPE_SHOWN_MAX), ...(saved.duration_s === undefined ? {} : { duration_s: saved.duration_s }), url: clip(saved.url, URL_SHOWN_MAX) });
       else unsaved.push({ url: clip(file.url, URL_SHOWN_MAX), ...("refused" in saved ? { refused: clip(saved.refused, WORDS_SHOWN_MAX) } : { error: clip(saved.error, WORDS_SHOWN_MAX) }) });
     } catch (error) {

@@ -20,7 +20,14 @@ export type MediaFailure =
   | { kind: "catalog_loading" }
   // The catalog refused a media call's read of it (no key or gateway route for the run, a 401/403 or other refusal, an
   // answer larger than the call takes): nothing is held or sent, and the same call fails the same way again.
-  | { kind: "catalog_refused" };
+  | { kind: "catalog_refused" }
+  // The catalog rejected the query a media call made of it (a 400/422: a paging cursor it no longer takes, a search
+  // field or model id it does not accept): the program's arguments, not the run's access. Nothing is held or sent, and
+  // the same call fails the same way again.
+  | { kind: "catalog_query" }
+  // fal answered a job's result, and an output in it could not be saved to the run's files: refused (a type the bytes are
+  // not, a type no file of the run's holds) at once, or failing (its download, its write) on each of the job's collections.
+  | { kind: "output_unsaved" };
 
 // A refusal of the caller's program or input: running it again as it is fails the same way.
 const refused = (message: string) => ({ code: MEDIA_FAILED, retryable: false, message });
@@ -76,15 +83,21 @@ export function mediaRunError(reason: MediaFailure | undefined) {
       return { code: MEDIA_FAILED, retryable: true, message: "The model catalog is still loading and has no entry for this model yet, so nothing was sent or charged for this call. Run again in a minute." + RERUN + ENDS };
     case "catalog_refused":
       return refused("The model catalog refused this call: the run has no media access, or the catalog's answer could not be taken. Nothing was sent or charged for this call. Ask the operator to check the run's media access." + ENDS);
+    case "catalog_query":
+      return refused("The model catalog rejected this call's query: a paging cursor it no longer takes, or a search field or model id it does not accept. Nothing was sent or charged for this call. Start paging again from the first page without a cursor, or check the search fields and the model id." + ENDS);
     case "model_schema":
       return { code: MEDIA_FAILED, retryable: true, message: "fal states no input schema for this model right now, so its file fields could not be staged and nothing was sent for this call. Run again in a minute, or check the id with media.search({ id })." + RERUN + ENDS };
+    case "output_unsaved":
+      return refused("fal finished this media job, but an output in its result could not be saved to the run's files. Running the program again makes the job again." + ENDS);
     default:
       return undefined;
   }
 }
 
 export class MediaProblem extends Error {
-  constructor(readonly reason: MediaFailure) {
+  /** `detail`: the host's own bounded words on what failed (unsavedReasons), for its log and journal alone: never in the
+   *  run's error, which says the reason's kind (mediaRunError). */
+  constructor(readonly reason: MediaFailure, readonly detail?: readonly string[]) {
     super(mediaRunError(reason)?.message ?? "Media program failed.");
   }
 }

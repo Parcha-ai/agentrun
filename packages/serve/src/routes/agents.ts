@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { send } from "../http-reply.js";
 import { agentPackage, type ExportInput } from "../agent-package.js";
 import type { Revision } from "../agent-rows.js";
 import { type AgentEntry, type AgentsStore, agentRevisions, agentView, definitionOf, etagOf, ownedElsewhere, revisionView } from "../agents-store.js";
@@ -14,7 +15,7 @@ import { toolingOf } from "../tools.js";
 import type { Triggers } from "../triggers.js";
 import { ID, isObject, type Json } from "../validate.js";
 import type { ShellPlace } from "../workspace/index.js";
-import { cursorOf, limitOf, nextCursor } from "./pagination.js";
+import { nextCursor, pageOf } from "../http-pagination.js";
 import { archivedParam } from "./run-read.js";
 
 interface AgentReadDeps {
@@ -36,18 +37,11 @@ interface AgentReadDeps {
   metaSeen(): ReadonlyMap<string, { readonly tools: readonly McpTool[] }>;
   shellOfRevision(revision: Revision): Promise<ShellPlace>;
   runBlockersOf(entry: AgentEntry): Promise<{ message: string; fields: InputIssue[] } | null>;
-  send(res: ServerResponse, status: number, body: unknown, headers?: Record<string, string>): void;
-}
-
-function pageOf(url: URL) {
-  const limit = limitOf(url.searchParams.get("limit"));
-  const offset = cursorOf(url.searchParams.get("cursor"));
-  return { limit, offset };
 }
 
 export function agentReadRoutes({
   store, list, settings, getEnv, getCaps, needAgent,
-  linkOrigin, agentExtra, metaSeen, shellOfRevision, runBlockersOf, send,
+  linkOrigin, agentExtra, metaSeen, shellOfRevision, runBlockersOf,
   triggers, registry, metaPackaged, packageNow,
 }: AgentReadDeps) {
   async function listAgents(req: IncomingMessage, res: ServerResponse, url: URL) {

@@ -88,7 +88,7 @@ test("a held value in the question and in a workflow's title is served cut the s
   const server = await serve(t, { runner: false });
   assert.equal((await server.api("POST", "/agents", agent("plain"))).status, 201);
   assert.equal((await server.api("POST", "/agents", flowAgent("flow"))).status, 201);
-  // The 202 gives its caller back the input it sent (server.ts inputAsSent); the read serves none of an input a cut
+  // The 202 gives its caller back the input it sent (routes/run-create.ts inputAsSent); the read serves none of an input a cut
   // would change.
   const plainInput = { content: `Use ${KEY} for the call.` };
   assert.deepEqual(await servedOf(server, () => server.api("POST", "/agents/plain/runs", { input: plainInput })), {
