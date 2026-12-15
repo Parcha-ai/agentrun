@@ -105,6 +105,8 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
 }) {
   const area = useRef<HTMLTextAreaElement>(null);
   const gutter = useRef<HTMLDivElement>(null);
+  // Esc in the JSON: the next Tab leaves it instead of indenting, as in a code editor, so the keyboard is never held there.
+  const leaving = useRef(false);
   const [cursor, setCursor] = useState(0);
   const parsed = useMemo(() => parseWithSpans(text), [text]);
   const [codeShown, setCodeShown] = useState(defaultShowCode);
@@ -374,20 +376,28 @@ export function WorkflowEditor({ text, onText, base, baseLabel, serverIssues, re
             ))}
           </div>
           <Textarea bare ref={area} value={text} readOnly={readOnly} spellCheck={false} wrap="off" aria-label="Workflow JSON"
+            aria-describedby={readOnly ? undefined : `${codeId}-keys`}
             onChange={(e) => { if (!readOnly) { typed.current = e.target.value; onText(e.target.value); } setCursor(e.target.selectionStart); }}
             onFocus={() => setPicked(null)}
+            onBlur={() => { leaving.current = false; }}
             onSelect={(e) => setCursor((e.target as HTMLTextAreaElement).selectionStart)}
             onScroll={(e) => { if (gutter.current) gutter.current.scrollTop = (e.target as HTMLTextAreaElement).scrollTop; }}
             onKeyDown={(e) => {
-              if (e.key !== "Tab" || readOnly) return;
+              if (readOnly) return;
+              if (e.key === "Escape") { leaving.current = true; return; }
+              if (e.key !== "Tab") { if (!["Shift", "Control", "Alt", "Meta"].includes(e.key)) leaving.current = false; return; }
+              // Shift+Tab, a modified Tab and the Tab after Esc move the focus as the browser does.
+              if (e.shiftKey || e.ctrlKey || e.altKey || e.metaKey || leaving.current) { leaving.current = false; return; }
               e.preventDefault();
               const t = e.currentTarget, a = t.selectionStart, b = t.selectionEnd;
               typed.current = `${text.slice(0, a)}  ${text.slice(b)}`;
               onText(typed.current);
               requestAnimationFrame(() => t.setSelectionRange(a + 2, a + 2));
             }}
-            className="flex-1 resize-none overflow-auto bg-background px-3 py-3 text-small selection:bg-primary/[0.28] selection:text-foreground focus-visible:outline focus-visible:outline-focus focus-visible:-outline-offset-2 focus-visible:outline-ring"
+            className="peer flex-1 resize-none overflow-auto bg-background px-3 py-3 text-small selection:bg-primary/[0.28] selection:text-foreground focus-visible:outline focus-visible:outline-focus focus-visible:-outline-offset-2 focus-visible:outline-ring"
             style={{ lineHeight: `${LINE_PX}px`, tabSize: 2 }} />
+          {!readOnly && <p id={`${codeId}-keys`} className="pointer-events-none absolute bottom-2 right-3 hidden border bg-card px-2 py-1 font-mono text-label text-muted-foreground peer-focus:block">
+            Tab indents. Esc, then Tab, moves on; Shift+Tab goes back.</p>}
         </div>
         {!readOnly && <ul className="max-h-48 min-h-[44px] overflow-auto border-t font-mono text-small" aria-label="Problems">
           {rows.length === 0 && <li className="px-4 py-3 text-muted-foreground">{server.mode === "server" ? "No problems: the server's validator takes this workflow as it is."
