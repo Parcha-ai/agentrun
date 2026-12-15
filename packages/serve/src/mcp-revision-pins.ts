@@ -1,0 +1,110 @@
+// The MCP listings checked at save and the fallback for an older revision first started without a pin.
+import type { McpTool } from "@parcha/agentrun-kernel";
+import type { Revision } from "./agent-rows.js";
+import { ApiError, type InputIssue, invalid, sentence } from "./errors.js";
+import type { mcpCatalog } from "./mcp-catalog.js";
+import { carriedTools, type McpPin, mcpPinOf } from "./mcp-gateway.js";
+import { pinFirst as pinFirstOf, type PinListing } from "./mcp-pin-first.js";
+import { boundTool } from "./mcp-probe.js";
+import type { NewRevision, Store } from "./store/index.js";
+import { mcpNameOf as mcpToolOf, mcpServerOf } from "./tool-names.js";
+
+type PinDeps = Pick<ReturnType<typeof mcpCatalog>, "metaOf" | "pinListingOf" | "mcpTools"> & {
+  readonly store: { readonly agents: Pick<Store["agents"], "workspace" | "pinOnce"> };
+  readonly stopping: Pick<AbortController, "signal">;
+  dropsFor(revision: { readonly body: unknown }): (server: string, tool: Pick<McpTool, "name" | "inputSchema">) => string[];
+};
+
+export function mcpRevisionPins(deps: PinDeps) {
+  /** What a wildcard of `revision` leaves out besides (mcpPinOf's leaveOut): a tool whose input its harness would drop or
+   *  retype (runnable.ts harnessDrops), as its save's check leaves it out. None for a workflow, whose nodes bind none. */
+  const retypedBy = (revision: { readonly kind: string; readonly body: unknown }): Parameters<typeof mcpPinOf>[2] => {
+    if (revision.kind !== "agentic") return undefined;
+    const drops = deps.dropsFor(revision);
+    return (server, tool) => drops(server, tool).length > 0;
+  };
+  /** What a save of `revision` pins of the MCP tools it grants (an agentic revision's: a workflow's nodes bind none): each
+   *  granted server listed once, now, with its saved credential (McpServersOverStore.pinListing), as `tools` each server's
+   *  listing in the harnesses' shape for the save's checks (blockersOf's `mcp`), and `pin` making the pin from them. A server
+   *  that cannot be listed keeps the agent's `previous` pin for it when every tool the save grants from it is already
+   *  there (an edit that grants nothing new from it, its instructions say); else the save is refused (422) in words naming
+   *  it: nothing is saved, and saving again once it answers pins it. Each server is the one `workspace` (the revision's
+   *  agent's, whoever asks) means by its name (metaOf). */
+  async function mcpListingOf(revision: NewRevision, previous: unknown, workspace: string | null): Promise<{ tools: (server: string) => ReturnType<typeof deps.mcpTools>; url: (server: string) => string | undefined; pin: () => McpPin | undefined }> {
+    const tools = revision.kind === "agentic" ? ((revision.body as { tools?: readonly string[] }).tools ?? []) : [];
+    // Each MCP grant: one tool's (mcp:<server>/<tool>) or a server's wildcard (mcp:<server>/*), whose server is listed too.
+    const granted = tools.filter((tool) => mcpServerOf(tool) !== undefined);
+    const listings = new Map<string, NonNullable<PinListing>>();
+    // A server carried from the previous pin, as that pin holds it (its tools already in the harnesses' shape).
+    const carried = new Map<string, McpPin[string]>();
+    const before = (previous && typeof previous === "object" ? previous : {}) as McpPin;
+    const carry = (server: string) => {
+      const kept = Object.hasOwn(before, server) ? before[server] : undefined;
+      // A wildcard of it is carried as the server's tools the previous save pinned, its listing then.
+      const all = kept && granted.every((tool) => { const named = mcpToolOf(tool); return mcpServerOf(tool) !== server || named === undefined || kept.tools.some((one) => one.name === named.tool); });
+      if (all) carried.set(server, kept);
+      return all;
+    };
+    const refused: InputIssue[] = [];
+    await Promise.all([...new Set(granted.map((tool) => mcpServerOf(tool)!))].map(async (server) => {
+      try {
+        const listing = await deps.pinListingOf(server, deps.stopping.signal, workspace);
+        if (listing) listings.set(server, listing);
+      } catch (error) {
+        if (!(error instanceof ApiError)) throw error;
+        if (carry(server)) return;
+        const why = (error.extra.fields as InputIssue[] | undefined)?.[0]?.message ?? error.message;
+        refused.push({ field: `definition.tools[${tools.findIndex((tool) => mcpServerOf(tool) === server)}]`, reason: "unavailable", message: `${sentence(`The MCP server ${server} could not be listed to pin its tools: ${why}`)} Nothing was saved: save again once it answers.` });
+      }
+    }));
+    if (refused.length) throw invalid(refused.sort((a, b) => a.field.localeCompare(b.field)));
+    const toolsCarried = (kept: McpPin[string], name: string) => carriedTools(kept, deps.metaOf(name, workspace)?.url);
+    const bound = (server: string) => {
+      const kept = carried.get(server);
+      // A carried server's tools are checked as pinned, a meta tool marked at its URL then or now (as runnable does).
+      if (kept) return toolsCarried(kept, server);
+      return listings.get(server)?.tools.map((tool) => ({ ...boundTool(tool), ...(tool.grantable === false ? { grantable: false as const, reason: tool.reason! } : {}) }));
+    };
+    return {
+      // A workflow's grants are checked on the registry's listing, as before: its nodes bind no MCP tool, so the save refuses them.
+      tools: revision.kind === "agentic" ? bound : deps.mcpTools,
+      // The address each server's tools are judged at (a meta tool of its host): the pin's carried, else the listing's.
+      url: (server) => carried.get(server)?.url ?? listings.get(server)?.url,
+      pin: () => {
+        if (!granted.length) return undefined;
+        try {
+          // A wildcard leaves out a tool the revision's harness would drop or retype, as the save's check does (runnable.ts).
+          // A carried server's wildcard pins from its tools as the check read them: a meta tool of its host now is left out.
+          return mcpPinOf(granted, {
+            server: (name) => {
+              const kept = carried.get(name);
+              if (kept) return { ...kept, tools: toolsCarried(kept, name) };
+              const listing = listings.get(name);
+              return listing && { url: listing.url, tools: listing.tools.map(boundTool), prices: listing.prices, toolkit: listing.toolkit };
+            },
+          }, retypedBy(revision));
+        } catch (error) {
+          throw invalid([{ field: "definition.tools", reason: "not_an_option", message: (error as Error).message }]);
+        }
+      },
+    };
+  }
+
+  /** The revision a run starts on, its MCP tools pinned: one saved with no pin that grants a tool of a server saved here is
+   *  pinned at this, its first run (mcp-pin-first.ts pinFirst, the claim's path too). One that can't be (a server that
+   *  can't be listed, or no longer lists a granted tool) is left unpinned, and runnable refuses it (409) as before. Its
+   *  servers are its agent's (`agent`) workspace's, as runnable and the run's claim read them, whoever starts it. */
+  async function pinFirst(revision: Revision, agent: string): Promise<Revision> {
+    if (((revision as { mcpPin?: unknown }).mcpPin ?? null) !== null) return revision;
+    const workspace = (await deps.store.agents.workspace(agent)) ?? null;
+    const pin = await pinFirstOf(revision, {
+      saved: (server) => deps.metaOf(server, workspace) !== undefined,
+      pinListing: (server) => deps.pinListingOf(server, deps.stopping.signal, workspace),
+      pinOnce: (id, made) => deps.store.agents.pinOnce(id, made),
+      leaveOut: retypedBy(revision),
+    });
+    return pin ? ({ ...revision, mcpPin: pin } as unknown as Revision) : revision;
+  }
+
+  return { mcpListingOf, pinFirst };
+}

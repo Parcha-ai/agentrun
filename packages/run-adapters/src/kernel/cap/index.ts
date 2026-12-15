@@ -3,7 +3,7 @@
 export { CapRefused, createCap, DECISION_IMAGE_TOKENS, DecisionPriceUnreadable, END_MARK_WAIT_MS, END_NOT_WRITTEN, MARK_NOT_WRITTEN, openCap } from "./admit.js";
 export { capRule, noteFor, requestFigures, type Judged, type JudgeState, type NoteState } from "./rule.js";
 export { allowanceRoomOf, beforeRequestOf, capRequestOf, type Allowance, type BeforeRequestOptions, type PricedRequest } from "./port.js";
-export { DECISION_SESSION, overCapOf, paidCalls, runCap, TOOL_SESSION, type RunCap, type RunCapOptions, type RunDecisions, type RunTools } from "./run-cap.js";
+export { chargeWithin, DECISION_SESSION, overCapOf, paidCalls, runCap, TOOL_SESSION, type RunCap, type RunCapOptions, type RunDecisions, type RunTools } from "./run-cap.js";
 export { ANSWER_TOKENS_LEAST, CAP_TOLERANCE, FIT_TOLERANCE, STOP_ALLOWANCE_TOKENS, THINKING_BUDGET_LEAST, inputBound, mostOutput, pricingOf, ratesFor, requestPrice, type Pricing } from "./price.js";
 export { allowanceRefusal, aloneRefusal, CAP_FINAL, CAP_REFUSAL_CODE, SPEND_CAP_REACHED, SUGGESTED_RAISE_FACTOR, centsMoney, leastMoney, money, OVER_CAP_END, overCapEnd, overCapMessage, overCapWords, paidRefusal, raiseFigure, raiseTo, roomLeftUsd, spentMoney, suggestedRaise, unraisedRefusal } from "./words.js";
 export { FREE_MODEL_REQUESTS, FREE_MODEL_REQUESTS_ENV, FREE_WRAP_UP_MARGIN, freeCeilingEnd, freeCeilingMessage, freeLimitNearest, freeModel, freeModelRequestsOf, freeRequest, freeRequestLimitOf, freeRequestsIn, freeWrapUpDue, freeWrapUpWords, limitedFree, localRequestsIn, maxRequestsOf, planCapModel, ROUTERS } from "./free.js";

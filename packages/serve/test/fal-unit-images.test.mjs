@@ -153,14 +153,14 @@ test("a tiling job is booked at the megapixels its output states, never under fa
   assert.equal(turbo.chargeOf(done({ images: [{ url: A, width: 512, height: 512 }] })), 0.04);
 });
 
-test("a token-billed job is booked at the cost its output reports, up to its hold, else at its hold", async () => {
+test("a token-billed job is booked at the full cost its output reports, else at its hold", async () => {
   const { falMeter } = await load();
   for (const [endpoint, input] of [["google/nano-banana-lite", { prompt: "a fox" }], ["google/nano-banana-3/segment", { image_url: A, prompt: "the cat" }]]) {
     const metered = await falMeter().quote("run_model", { endpoint_id: endpoint, input }, pricing(1, "units"), signal);
     assert.ok(metered.holdUsd > 0.04, endpoint);
     assert.equal(metered.chargeOf(done({ images: [{ url: A }], usage: { cost: 0.0371 } })), 0.0371, endpoint);
     assert.equal(metered.chargeOf(done({ images: [{ url: A }] })), metered.holdUsd, endpoint);
-    assert.equal(metered.chargeOf(done({ images: [{ url: A }], usage: { cost: 99 } })), metered.holdUsd, endpoint);
+    assert.equal(metered.chargeOf(done({ images: [{ url: A }], usage: { cost: 99 } })), 99, endpoint);
   }
 });
 

@@ -6,7 +6,7 @@ import dns from "node:dns/promises";
 import net from "node:net";
 import type { Transform } from "node:stream";
 import zlib from "node:zlib";
-import { Agent, DecoratorHandler, type Dispatcher, fetch as undiciFetch } from "undici";
+import { Agent, type Dispatcher, fetch as undiciFetch } from "undici";
 import { BrowserFailureError, refusedError } from "./custody.js";
 import { browserFailure } from "./failures.js";
 
@@ -277,7 +277,7 @@ export async function publicCheck(url: string, options: { lookup?: Lookup; signa
   await hopAddresses(target, options.lookup ?? systemLookup, options.signal);
 }
 
-/** An encoded body that ended before its coding's own end (gzip's trailer, the last block of a deflate or brotli stream):
+/** An encoded body that ended before its coding's own end (gzip's trailer, the last block of a deflate, brotli or zstd stream):
  *  the connection that delimited it closed partway, which undici's fetch takes for the body's end, since it decodes
  *  leniently, as cURL does. */
 class EncodedBodyCut extends Error {
@@ -287,54 +287,62 @@ class EncodedBodyCut extends Error {
 }
 
 /** A strict decoder (its stream's end required) for each single coding undici's fetch decodes. deflate is read as
- *  undici reads it: zlib-wrapped when its first byte's low four bits are 8, raw otherwise. */
+ *  undici reads it: zlib-wrapped when its first byte's low four bits are 8, raw otherwise. zstd's window is held to
+ *  undici's own limit (2^23 bytes, RFC 9659's), so this decoder never sets aside more for a frame than undici's would. */
 const STRICT_DECODERS = new Map<string, (first: number) => Transform>([
   ["gzip", () => zlib.createGunzip()],
   ["x-gzip", () => zlib.createGunzip()],
   ["br", () => zlib.createBrotliDecompress()],
   ["deflate", (first) => ((first & 0x0f) === 0x08 ? zlib.createInflate() : zlib.createInflateRaw())],
+  ["zstd", () => zlib.createZstdDecompress({ params: { [zlib.constants.ZSTD_d_windowLogMax]: 23 } })],
 ]);
+
+/** A reply's headers as undici hands them to a handler: lower-case names, a repeated one's values in a list. */
+type ReplyHeaders = Record<string, string | string[] | undefined>;
 
 /** The one coding a 2xx reply delimited by its connection's close (no content-length, no transfer-encoding) names, when
  *  undici decodes it; else undefined. A reply naming more than one coding, or one undici does not decode, is not held. */
-function closeDelimitedCoding(status: number, headers: Buffer[]): string | undefined {
+function closeDelimitedCoding(status: number, headers: ReplyHeaders): string | undefined {
   if (status < 200 || status > 299 || status === 204 || status === 205) return undefined;
-  const codings: string[] = [];
-  for (let i = 0; i + 1 < headers.length; i += 2) {
-    const name = headers[i]!.toString("latin1").toLowerCase();
-    if (name === "content-length" || name === "transfer-encoding") return undefined;
-    if (name === "content-encoding") codings.push(...headers[i + 1]!.toString("latin1").toLowerCase().split(","));
-  }
+  if (headers["content-length"] !== undefined || headers["transfer-encoding"] !== undefined) return undefined;
+  const said = headers["content-encoding"];
+  if (said === undefined) return undefined;
+  const codings = (Array.isArray(said) ? said.join(",") : said).toLowerCase().split(",");
   const coding = codings.length === 1 ? codings[0]!.trim() : undefined;
   return coding && STRICT_DECODERS.has(coding) ? coding : undefined;
 }
-
-/** undici's DecoratorHandler (each call passed on to the handler it wraps), with the response calls EncodedEnding
- *  overrides typed: undici declares none of them on it. */
-interface ResponseHandlers extends Dispatcher.DispatchHandlers {
-  onHeaders(status: number, headers: Buffer[], resume: () => void, statusText: string): boolean;
-  onData(chunk: Buffer): boolean;
-  onComplete(trailers: string[] | null): void;
-  onError(error: Error): void;
-}
-const Decorated = DecoratorHandler as unknown as new (handler: Dispatcher.DispatchHandlers) => ResponseHandlers;
 
 /** A response handler that holds a close-delimited encoded reply (closeDelimitedCoding) to its coding's own end: the
  *  bytes on the wire go, as they come, to a strict decoder whose output is dropped too, and when the reply ends
  *  before that decoder's stream does, the body fails with EncodedBodyCut instead of ending. Any other error of that
  *  decoder leaves the reply as undici reads it. The decoder is destroyed when the reply errs, is aborted or cancelled
- *  (a read cut by its cap included), and once it has ended. A reply with no body byte is not held. */
-class EncodedEnding extends Decorated {
+ *  (a read cut by its cap included), and once it has ended. A reply with no body byte is not held. Every other call
+ *  goes on to the handler it wraps as it came. */
+class EncodedEnding implements Dispatcher.DispatchHandler {
   #coding: string | undefined;
   #decoder: Transform | undefined;
   #failed: (Error & { code?: unknown }) | undefined;
 
-  override onHeaders(status: number, headers: Buffer[], resume: () => void, statusText: string): boolean {
-    this.#coding = closeDelimitedCoding(status, headers);
-    return super.onHeaders(status, headers, resume, statusText);
+  constructor(private readonly handler: Dispatcher.DispatchHandler) {}
+
+  onRequestStart(controller: Dispatcher.DispatchController, context: unknown): void {
+    this.handler.onRequestStart?.(controller, context);
   }
 
-  override onData(chunk: Buffer): boolean {
+  onRequestUpgrade(controller: Dispatcher.DispatchController, status: number, headers: ReplyHeaders, socket: Parameters<NonNullable<Dispatcher.DispatchHandler["onRequestUpgrade"]>>[3]): void {
+    this.handler.onRequestUpgrade?.(controller, status, headers, socket);
+  }
+
+  onRequestSent(): void {
+    this.handler.onRequestSent?.();
+  }
+
+  onResponseStart(controller: Dispatcher.DispatchController, status: number, headers: ReplyHeaders, statusMessage?: string): void {
+    this.#coding = closeDelimitedCoding(status, headers);
+    this.handler.onResponseStart?.(controller, status, headers, statusMessage);
+  }
+
+  onResponseData(controller: Dispatcher.DispatchController, chunk: Buffer): void {
     if (this.#coding && !this.#failed && chunk.length) {
       if (!this.#decoder) {
         const decoder = STRICT_DECODERS.get(this.#coding)!(chunk[0]!);
@@ -344,16 +352,16 @@ class EncodedEnding extends Decorated {
       }
       this.#decoder.write(chunk);
     }
-    return super.onData(chunk);
+    this.handler.onResponseData?.(controller, chunk);
   }
 
-  override onComplete(trailers: string[] | null): void {
+  onResponseEnd(controller: Dispatcher.DispatchController, trailers: ReplyHeaders): void {
     const decoder = this.#decoder;
-    if (!decoder) return super.onComplete(trailers);
+    if (!decoder) return this.handler.onResponseEnd?.(controller, trailers);
     const settle = () => {
       decoder.destroy();
-      if (this.#failed?.code === "Z_BUF_ERROR") super.onError(new EncodedBodyCut(this.#coding!));
-      else super.onComplete(trailers);
+      if (this.#failed?.code === "Z_BUF_ERROR") this.handler.onResponseError?.(controller, new EncodedBodyCut(this.#coding!));
+      else this.handler.onResponseEnd?.(controller, trailers);
     };
     if (this.#failed) return settle();
     decoder.once("end", settle);
@@ -361,9 +369,9 @@ class EncodedEnding extends Decorated {
     decoder.end();
   }
 
-  override onError(error: Error): void {
+  onResponseError(controller: Dispatcher.DispatchController, error: Error): void {
     this.#decoder?.destroy();
-    return super.onError(error);
+    this.handler.onResponseError?.(controller, error);
   }
 }
 
@@ -376,7 +384,8 @@ const encodedEndings: Dispatcher.DispatcherComposeInterceptor = (dispatch) => (o
  * and every redirect's alike, checked (hopUrl, then hopAddresses) and dialled at the address checked (a redirect's once
  * `beforeRedirect` lets it), asking for `accept`. The answer that ends the redirects goes to `answer`, which reads what
  * it needs of it; whatever it leaves unread is cancelled, and the hop's connection closed, once it returns or throws.
- * With `encodedEnding` (publicFetch's), a close-delimited encoded reply is held to its coding's own end (EncodedEnding).
+ * With `encodedEnding` (every reader's of a body: publicFetch, publicDownload, publicHead), a close-delimited encoded reply
+ * is held to its coding's own end (EncodedEnding).
  */
 async function publicHops<T>(url: string, options: PublicFetchOptions, accept: string, answer: (res: Response, target: URL) => Promise<T>, send: { method: string; body: Uint8Array; headers: Record<string, string> } | undefined = undefined, encodedEnding = false): Promise<T> {
   const lookup = options.lookup ?? systemLookup;
@@ -468,6 +477,42 @@ async function readStated(body: ReadableStream<Uint8Array>, length: number, sign
   return bytes;
 }
 
+/** Whether a reply's body is chunked: its transfer-encoding's last coding is chunked. */
+const chunkedReply = (headers: Headers): boolean => /(?:^|,)\s*chunked\s*$/i.test(headers.get("transfer-encoding") ?? "");
+
+/**
+ * What a failed body read throws, for every reader of a body (publicFetch, publicDownload, publicHead): `noun` names the
+ * body ("page" or "file") and `headers` are its reply's. A body cut on its way is a read to make again (unreadError),
+ * never the body, known by its cause's class or code alone, never by its words:
+ * - EncodedBodyCut (EncodedEnding): it ended before its coding's own end;
+ * - a length mismatch, or a connection closed or reset (UND_ERR_SOCKET, ECONNRESET) when the reply stated a
+ *   content-length, encoded or not: it ended short of that length;
+ * - on a chunked reply, a connection closed or reset, or undici's parser at the connection's end with no last chunk
+ *   (HPE_INVALID_EOF_STATE): it ended before its last chunk;
+ * - with no stated length, a connection closed or reset: undici fails such a read when its reader is behind the socket
+ *   as the connection goes (the body paused, the reply can't complete).
+ * Any other error, an abort (UND_ERR_ABORTED) included, is thrown as it came.
+ */
+function readFailure(error: unknown, noun: "page" | "file", headers: Headers): unknown {
+  const cause = (error as { cause?: unknown } | null)?.cause;
+  if (cause instanceof EncodedBodyCut) return unreadError(`the ${noun} ended before its ${cause.coding} stream did`);
+  const code = (cause as { code?: unknown } | undefined)?.code;
+  const dropped = code === "UND_ERR_SOCKET" || code === "ECONNRESET";
+  const said = headers.get("content-length")?.trim();
+  if (code === "UND_ERR_RES_CONTENT_LENGTH_MISMATCH" || (dropped && said)) {
+    return unreadError(`the ${noun} ended short of the ${said && /^\d{1,16}$/.test(said) ? `${said} bytes` : "length"} its host stated`);
+  }
+  if (chunkedReply(headers) && (dropped || code === "HPE_INVALID_EOF_STATE")) return unreadError(`the ${noun} ended before its last chunk`);
+  if (dropped) return unreadError(`the ${noun}'s connection was cut before the ${noun} ended`);
+  return error;
+}
+
+/** `read`, a body's read, its failure thrown as readFailure answers it. */
+const readingAs = <T>(read: Promise<T>, noun: "page" | "file", headers: Headers): Promise<T> =>
+  read.catch((error: unknown) => {
+    throw readFailure(error, noun, headers);
+  });
+
 /** The length a 2xx reply states for the body a fetch hands over: its content-length when that is a plain count and the
  *  body is not encoded (a gzip reply's length counts the bytes on the wire, not the decoded ones); else undefined. */
 function statedLength(headers: Headers): number | undefined {
@@ -492,7 +537,7 @@ function statedLength(headers: Headers): number | undefined {
  * rest is never read, and the answer says `cut`. A body that ends short of the content-length its host stated (unencoded)
  * fails as a read to make again (`command_failed`, retryable), not a refusal and not the page; so does an encoded body
  * with no content-length or transfer-encoding (its connection's close its end) that ends before its coding's own end
- * (gzip, x-gzip, br or deflate, the reply's one coding: EncodedEnding). Nothing is fetched again. `signal` ends the fetch
+ * (gzip, x-gzip, br, deflate or zstd, the reply's one coding: EncodedEnding). Nothing is fetched again. `signal` ends the fetch
  * at any point, a hop's name lookup included (it rejects with the signal's reason), and an aborted hop is never dialled.
  */
 export async function publicFetch(url: string, options: PublicFetchOptions & { cut?: boolean } = {}): Promise<PublicAnswer> {
@@ -503,27 +548,13 @@ export async function publicFetch(url: string, options: PublicFetchOptions & { c
     // A 2xx with no body at all (204, 205) is an empty page, whatever type it names.
     if (!res.body) return { url: target.href, status: res.status, contentType, body: "" };
     if (!TEXT_TYPE.test(contentType)) throw new NotTextError({ contentType, pdf: PDF_TYPE.test(contentType) }, `refused: ${contentType || "an unknown content type"} is not text`);
-    // A body that ends short of the length its host stated was cut on its way (a connection dropped): a read to make
-    // again (unreadError), never the page. undici's own fetch fails it as it reads, by its cause's code: a length
-    // mismatch (a reply that closes its connection, ended early) always; a connection closed or reset mid-body
-    // (UND_ERR_SOCKET, ECONNRESET) when the reply carried a content-length, encoded or not, since the wire was short of
-    // it. Any other code, and either of those with no content-length, keeps its own words. A fetch that hands such a body
-    // over whole is held to the length here (`short`): an unencoded reply's alone (statedLength), an encoded one's
-    // content-length counting the bytes on the wire, not the ones read. A reply with neither ends where its connection
-    // closes: an encoded one is held to its coding's own end on the way in (EncodedEnding), its cut known by its cause's
-    // class alone, never its words.
+    // A body cut on its way is a read to make again (unreadError), never the page: undici's own fetch fails it as it
+    // reads, and readFailure answers it by its cause's class or code. A fetch that hands such a body over whole is held
+    // to its length here (`short`): an unencoded reply's alone (statedLength), an encoded one's content-length counting
+    // the bytes on the wire, not the ones read. A close-delimited encoded reply is held to its coding's own end on the
+    // way in (EncodedEnding).
     const length = statedLength(res.headers);
-    const said = res.headers.get("content-length")?.trim();
-    const reading = <T>(read: Promise<T>): Promise<T> =>
-      read.catch((error: unknown) => {
-        const cause = (error as { cause?: unknown } | null)?.cause;
-        if (cause instanceof EncodedBodyCut) throw unreadError(`the page ended before its ${cause.coding} stream did`);
-        const code = (cause as { code?: unknown } | undefined)?.code;
-        if (code === "UND_ERR_RES_CONTENT_LENGTH_MISMATCH" || ((code === "UND_ERR_SOCKET" || code === "ECONNRESET") && said)) {
-          throw unreadError(`the page ended short of the ${said && /^\d{1,16}$/.test(said) ? `${said} bytes` : "length"} its host stated`);
-        }
-        throw error;
-      });
+    const reading = <T>(read: Promise<T>): Promise<T> => readingAs(read, "page", res.headers);
     const short = (read: number): void => {
       if (length !== undefined && read < length) throw unreadError(`the page ended at ${read} of the ${length} bytes its host stated`);
     };
@@ -550,7 +581,10 @@ export async function publicFetch(url: string, options: PublicFetchOptions & { c
  * host states (an unencoded reply's content-length) is read into one buffer of that length, so it is held once; one longer
  * than stated is refused as it runs past it, one shorter at its end. With no stated length the chunks are joined at the
  * end, about twice the file's size at the peak. `signal` ends the body's read too, with its reason. A file is never cut:
- * one over the cap is refused whatever else the options carry (a file's first bytes alone are publicHead's).
+ * one over the cap is refused whatever else the options carry (a file's first bytes alone are publicHead's). A body cut
+ * on its way (short of its stated length, before its last chunk or its coding's end, its connection cut) fails as a read
+ * to make again (`command_failed`, retryable: readFailure), as publicFetch's does; an encoded one with no length is held
+ * to its coding's own end (EncodedEnding).
  */
 export async function publicDownload(url: string, options: PublicFetchOptions = {}): Promise<PublicFile> {
   const maxBytes = capOf(options);
@@ -564,16 +598,18 @@ export async function publicDownload(url: string, options: PublicFetchOptions = 
     // A stated length (at most the cap, checked above): the bytes read into one buffer of it. None: the chunks joined at
     // the end, about twice the file's size at its peak.
     const length = statedLength(res.headers);
-    if (length !== undefined) return { url: target.href, status: res.status, contentType, bytes: await readStated(res.body, length, options.signal) };
-    const body = await readCapped(res.body, maxBytes, over, options.signal);
+    if (length !== undefined) return { url: target.href, status: res.status, contentType, bytes: await readingAs(readStated(res.body, length, options.signal), "file", res.headers) };
+    const body = await readingAs(readCapped(res.body, maxBytes, over, options.signal), "file", res.headers);
     return { url: target.href, status: res.status, contentType, bytes: new Uint8Array(body.buffer, body.byteOffset, body.byteLength) };
-  });
+  }, undefined, true);
 }
 
 /**
  * The first `maxBytes` (default 5 MiB) of `url` on a public host, as publicDownload reads it (its hops and refusals, any
  * content type, `bytes` null for a status other than 2xx), for a caller that needs only a file's start (a header): a
  * body over the cap is not refused, its first `maxBytes` come back, the rest is never read, and the answer says `cut`.
+ * A body cut on its way before its first `maxBytes` came fails as publicDownload's does (readFailure); one cut by its own
+ * cap is not cut on its way.
  */
 export async function publicHead(url: string, options: PublicFetchOptions = {}): Promise<PublicFile> {
   const maxBytes = capOf(options);
@@ -581,10 +617,10 @@ export async function publicHead(url: string, options: PublicFetchOptions = {}):
     const contentType = res.headers.get("content-type") ?? "";
     if (!res.ok) return { url: target.href, status: res.status, contentType, bytes: null };
     if (!res.body) return { url: target.href, status: res.status, contentType, bytes: new Uint8Array(0) };
-    const { bytes, cut } = await readUpTo(res.body, maxBytes, options.signal);
+    const { bytes, cut } = await readingAs(readUpTo(res.body, maxBytes, options.signal), "file", res.headers);
     const head = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     return cut ? { url: target.href, status: res.status, contentType, bytes: head, cut: true } : { url: target.href, status: res.status, contentType, bytes: head };
-  });
+  }, undefined, true);
 }
 
 /** What publicUpload answers: the URL the bytes were sent to and the status its host answered. */

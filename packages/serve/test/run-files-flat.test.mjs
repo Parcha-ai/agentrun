@@ -5,6 +5,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { listFiles, WALK_DEPTH } from "../dist/run-files.js";
+import { readRunFile } from "../dist/run-reads-over-store.js";
 import { archilWorkspace } from "../dist/workspace/archil.js";
 import { readOnlyWorkspace } from "../dist/workspace/server-run-workspace.js";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
@@ -26,6 +27,40 @@ function diskOf(paths, { pageSize = 1000 } = {}) {
 }
 
 const listings = (disk) => disk.calls.filter((call) => call.op === "listPage");
+
+test("individual run reads ask Archil for the full key, even for a cut, HEAD or a miss", async () => {
+  const path = "images/item.txt";
+  const key = `${ROOT}/${path}`;
+  const disk = diskOf([path, path + ".bak", "images/item.png", "images/other.txt"], { pageSize: 1 });
+  disk.files.set(key, Buffer.from("hello"));
+  const workspace = readOnlyWorkspace(archilWorkspace(disk, ROOT));
+  const deps = {
+    withheld: async () => false, runWorkspace: async () => workspace,
+    cutValues: async () => ({ values: [] }), cut: async (text) => text.toUpperCase(),
+  };
+  async function read(name, method, query = "") {
+    const chunks = [];
+    const res = {
+      writeHead(status, headers) { this.status = status; this.headers = headers; },
+      write(chunk) { chunks.push(chunk); return true; },
+      end(chunk) { if (chunk) chunks.push(chunk); },
+    };
+    await readRunFile({}, "r", name, { method, headers: { range: "bytes=1-3" } }, res, new URL("http://x/" + query), deps);
+    return [res.status, res.headers["content-length"], Buffer.concat(chunks).toString()];
+  }
+  assert.deepEqual(await read(path, "HEAD"), [206, 3, ""]);
+  assert.equal(disk.calls.some((call) => call.op === "getRange"), false);
+  assert.deepEqual(await read(path, "GET"), [206, 3, "ell"]);
+  disk.files.set(key, Buffer.from("edited"));
+  assert.deepEqual(await read(path, "GET", "?cut=run"), [200, 6, "EDITED"]);
+  assert.deepEqual(listings(disk).map((call) => call.prefix), [key, key, key]);
+  for (const name of ["images/item", "images"]) {
+    const before = listings(disk).length;
+    await assert.rejects(read(name, "GET"), { code: "not_found" });
+    assert.ok(listings(disk).slice(before).every((call) => call.prefix === `${ROOT}/${name}`));
+  }
+});
+
 /** The workspace as the walk reads it: its listings one folder at a time, no flat listing. */
 const walked = (workspace) => ({ list: (dir) => workspace.list(dir) });
 const bytes = (a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b));

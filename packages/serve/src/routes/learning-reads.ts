@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { send } from "../http-reply.js";
 import { learningOfAgentNow } from "../agent-run-learning.js";
 import type { AgentEntry } from "../agents-store.js";
 import { BODY_FIELDS } from "../body-fields.js";
@@ -36,14 +37,13 @@ interface LearningReadDeps {
   agentWrite<T>(id: string, work: () => Promise<T>): Promise<T>;
   learningShown(id: string): Promise<Shown>;
   replayAskOf(entry: AgentEntry): ReplayAsk;
-  send(res: ServerResponse, status: number, body: unknown, headers?: Record<string, string>): void;
 }
 
 const replayParts = (pattern: RegExp, path: string) => pattern.exec(path)!.map((part) => decodeURIComponent(part));
 
 export function learningReadRoutes({
   store, needAgent, needRunnableAgent, bodyOf,
-  agentWrite, learningShown, replayAskOf, send,
+  agentWrite, learningShown, replayAskOf,
   getEnv, fallbackPlace, auditsOfAgent,
   needRun, readRunLearning, readRunDiff,
 }: LearningReadDeps) {
