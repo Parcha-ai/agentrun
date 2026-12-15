@@ -19,9 +19,9 @@ import { censusCut, censusDigest } from "./run-census.js";
 import { cutFileText } from "./run-file-cut.js";
 import { type RunCut, underCut } from "./run-cut.js";
 import { graphPaused } from "./run-pause-state.js";
-import { usageWordsOf, WITHHELD_SIGN_IN } from "./run-view.js";
+import { CANCEL_PHASE_ID, usageWordsOf, WITHHELD_SIGN_IN } from "./run-view.js";
 import { ChangeClock, type Page, RowLog } from "./rows.js";
-import { cutsAsText, entryAt, listFiles, RUN_FILE_CUT_MAX, sendFile, type FileView } from "./run-files.js";
+import { cutsAsText, entryAt, FILE_LIST_CAP, fileListOf, listFiles, RUN_FILE_CUT_MAX, sendFile, type FileView } from "./run-files.js";
 import { typeOf } from "./file-types.js";
 import { readLaunchBody } from "./run-launch.js";
 import { costIsBooked } from "./runner/metrics.js";
@@ -31,9 +31,6 @@ import { StoreLaunchMissing, type Store } from "./store/index.js";
 import { isUnavailable, type Plane, recheckPlane, whyUnavailable } from "./tool-plane.js";
 import { isWorkspaceError, type Workspace } from "./workspace/index.js";
 import { RECORDINGS } from "./workspace/paths.js";
-
-/** The most files a list answers with (server.ts FILE_LIST_CAP). */
-export const FILE_LIST_CAP = 2_000;
 
 /** The store slice these reads need. */
 export type RunReadsStore = Pick<Store, "runs" | "agents">;
@@ -95,15 +92,14 @@ export async function listRunFiles(store: RunReadsStore, runId: string, deps: Ru
     return workspace ? await listFiles(workspace, FILE_LIST_CAP, { owned: (name) => name === RECORDINGS }) : { files: [] as FileView[], deep: false };
   });
   files.sort((a, b) => a.path.localeCompare(b.path));
-  const listed = files.slice(0, FILE_LIST_CAP);
-  const truncated = deep || files.length > FILE_LIST_CAP;
-  if (cut === null) return { run_id: runId, files: listed, complete: true, truncated };
+  const { files: listed, complete, truncated } = fileListOf(files, deep);
+  if (cut === null) return { run_id: runId, files: listed, complete, truncated };
   // Once the run's end erased what its caller handed it (censusDigest), its cut no longer holds those values: its census
   // says where they sat in each file's text, never in a name, so no file is named (a grader counts them, as from a server
   // that doesn't know `cut`).
   const named = await underCut(() => deps.cutValues(store, runId), async (held) => (held === "unreadable" ? undefined : held.censusDigest !== undefined ? listed : listed.map((file) => ({ ...file, name: cutFileText(file.path, held.values) }))));
   if (named === undefined) throw new ApiError("forbidden", WITHHELD_SIGN_IN);
-  return { run_id: runId, files: named, complete: true, truncated };
+  return { run_id: runId, files: named, complete, truncated };
 }
 
 
@@ -416,7 +412,7 @@ export function runTimelines(deps: TimelineDeps): { page(store: Store, runId: st
   };
   const pollMs = deps.pollMs ?? 1_000;
 
-  async function once(store: Store, runId: string, after: number, limit: number, calls: boolean): Promise<TimelinePage> {
+  async function once(store: Store, runId: string, after: number, limit: number, calls: boolean): Promise<TimelinePage | undefined> {
     // The view first, then the rows, never both at once: the journal only grows, so the rows read after the view hold
     // every entry its status was read from. Read together, a message committed between the two reads gave a page that
     // said working before the message row it works on (#2307), or a waiting status with its parked call's row still
@@ -427,6 +423,10 @@ export function runTimelines(deps: TimelineDeps): { page(store: Store, runId: st
     const build = await rowsOf(key, store, runId, calls, ++ticks);
     const { rows, apply, bookings } = await build.rows;
     await tookBuild(store, build.store);
+    // A follower closes a stretch at a question. If cancellation committed between the reads, letting the
+    // phase run ahead would consume it at that question. Retry both reads before advancing the cursor:
+    // the phase is visible only after the run has committed its irreversible cancellation.
+    if (view.status !== "cancelled" && rows.some((row) => row.id === CANCEL_PHASE_ID)) return undefined;
     const status = String(view.status);
     const state = String(view.state);
     // Final when the run is terminal and settled (the view says so with poll_after_ms 0, as the old final did).
@@ -456,7 +456,8 @@ export function runTimelines(deps: TimelineDeps): { page(store: Store, runId: st
     async page(store, runId, after, waitMs, limit, calls = false) {
       const deadline = Date.now() + waitMs;
       for (;;) {
-        const page = await once(store, runId, after, limit, calls);
+        const page = await once(store, runId, after, limit, calls) ?? await once(store, runId, after, limit, calls);
+        if (!page) throw new ApiError("unavailable", "The run's cancellation is still being recorded. Try again.");
         if (!page.unchanged || page.final || Date.now() >= deadline) return page;
         await sleep(Math.min(pollMs, deadline - Date.now()));
       }

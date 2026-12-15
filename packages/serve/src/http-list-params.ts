@@ -1,4 +1,5 @@
 // The offset cursor shared by the ordinary run, agent, revision and file lists.
+// Runs and agents also share the archived parameter.
 // Factory pages have their own filter-bound cursor in factory-runs.ts.
 import { ApiError } from "./errors.js";
 
@@ -22,6 +23,13 @@ function pageOf(url: URL) {
   const limit = limitOf(url.searchParams.get("limit"), 20);
   const offset = cursorOf(url.searchParams.get("cursor"));
   return { limit, offset };
+}
+
+/** A list's `archived`: true lists only what is archived, false (the default) only what is not. */
+export function archivedParam(url: URL): boolean {
+  const value = url.searchParams.get("archived");
+  if (value !== null && value !== "true" && value !== "false") throw new ApiError("bad_request", "archived is true or false");
+  return value === "true";
 }
 
 export { limitOf, nextCursor, pageOf };

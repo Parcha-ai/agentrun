@@ -2,8 +2,7 @@
 // each through the run's gate (RunGate's extension, which parks no workflow call: tool-gate.ts), so a tool set to deny is
 // refused in deniedText's words and one set to ask in the model-node words (a model node cannot wait for a person),
 // neither run nor booked; one allowed is offered, called once and booked once on the run's one ledger, on the run's own
-// keys (its claim's secrets and its tool plane). The tools beyond NODE_TOOLS' web tools (read, write, edit, browser) need
-// the run's Workspace and computer, which the workflow loop does not claim yet: a save refuses a node naming one, and a
+// keys (its claim's secrets and its tool plane). Tools outside NODE_TOOLS (write, edit, browser) stay unavailable: a save refuses a node naming one, and a
 // revision stored before that is refused at the claim in words that name it, never offered or dropped silently.
 //
 // Through the real loop (startRunner over createWorkflowLoop and workflowSpecOf) on a real store; the shared scripted
@@ -11,10 +10,15 @@
 // module under the faux switch.
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdir, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { anthropicPolicy } from "@parcha/agentrun-harness-claude";
+import { scratch } from "./support.mjs";
+import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
+import { archilWorkspace, localWorkspace, runKey } from "../dist/workspace/index.js";
+import { TOOLS } from "../dist/tools.js";
 import { scriptedOrigin } from "./conformance-pi-adapter.mjs";
 
 const { openSqliteStore } = await import("../dist/store/index.js");
@@ -49,7 +53,7 @@ const SCRIPT = [{ call: "web_search", args: { objective: "agentrun", n: 3 } }, {
 
 /** run-1, a workflow run of `workflow` (its revision with `toolSettings`), the model on the scripted origin and
  *  Parallel's search on the faux module; its row once it leaves running, with the store's files' text. */
-async function runOn(t, { workflow, toolSettings, specDeps, redact }) {
+async function runOn(t, { workflow, toolSettings, specDeps, redact, documents }) {
   globalThis.fauxParallelSearches = 0;
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-wf-node-tools-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
@@ -62,7 +66,7 @@ async function runOn(t, { workflow, toolSettings, specDeps, redact }) {
     rmSync(dir, { recursive: true, force: true });
   });
   await server.agents.create({ id: "agent-1", name: "Flow" }, { id: "rev-1", kind: "workflow", body: { workflow, ...(toolSettings ? { toolSettings } : {}) } });
-  await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: {}, title: "t", place: { mode: "runner" }, max_cost_usd: 100, plane: { web_search: "parallel" } } });
+  await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: {}, documents, title: "t", place: { mode: "runner" }, max_cost_usd: 100, plane: { web_search: "parallel" } } });
   const requests = [];
   const fetch = scriptedOrigin(SCRIPT, requests);
   const providerOf = () => ({
@@ -132,12 +136,49 @@ test("a model node's web_search set to ask: refused in the model-node words (it 
   assert.equal(eight(row.costUsd), eight(2 * PER_REQUEST));
 });
 
-test("a model node naming a tool the runner does not bind for model nodes yet (read) is refused at the claim, in words naming it", async (t) => {
-  const words = typeof spec.nodeToolUnboundText === "function" ? spec.nodeToolUnboundText("read") : assert.fail("workflow-spec.ts nodeToolUnboundText is not there");
+test("the node reader refuses escapes, missing files, binary data and oversized files instead of returning a prefix", async (t) => {
+  const dir = await scratch(t);
+  const root = join(dir, "work");
+  await mkdir(root);
+  const outside = join(dir, "outside");
+  await writeFile(outside, "private");
+  await symlink(outside, join(root, "link"));
+  const work = localWorkspace(root);
+  await work.write("large", Buffer.alloc(65537, 65));
+  await work.write("binary", Buffer.from([65, 0, 66]));
+  await work.write("invalid", Buffer.from([0xff]));
+  const { tools: [reader] } = await TOOLS.read.bind({ workspace: work, install() {} });
+  for (const [path, error] of [
+    ["../outside", /ESCAPE/], [outside, /ESCAPE/], ["link", /ESCAPE/], ["missing", /not found/i],
+    ["large", /too large.*65536/i], ["binary", /binary/i], ["invalid", /UTF-8/],
+  ]) {
+    const result = await reader.execute({ path });
+    assert.equal(result.isError, true, path);
+    assert.match(result.output[0].text, error, path);
+  }
+});
+
+test("the node reader uses the run's remote workspace and accepts exactly the byte limit", async () => {
+  const work = archilWorkspace(new FakeArchilDisk(), runKey("agent", "run"));
+  const text = "é".repeat(32768);
+  await work.write("notes", Buffer.from(text));
+  const { tools: [reader] } = await TOOLS.read.bind({ workspace: work, install() {} });
+  assert.equal((await reader.execute({ path: "notes" })).output[0].text, text);
+});
+
+test("a read grant cannot turn the shared documents folder into a run's own workspace", async (t) => {
+  const { row, requests } = await runOn(t, { workflow: searchingFlow(["read"]), documents: await scratch(t) });
+  assert.equal(row.state, "failed");
+  assert.match(row.summary, /requires the run's own work folder/);
+  assert.equal(requests.length, 0);
+});
+
+test("a model node naming a tool the runner does not bind for model nodes yet (write) is refused at the claim, in words naming it", async (t) => {
+  const words = typeof spec.nodeToolUnboundText === "function" ? spec.nodeToolUnboundText("write") : assert.fail("workflow-spec.ts nodeToolUnboundText is not there");
   const before = listening();
-  const { row, requests, text } = await runOn(t, { workflow: searchingFlow(["read"]) });
+  const { row, requests, text } = await runOn(t, { workflow: searchingFlow(["write"]) });
   assert.equal(row.state, "failed", JSON.stringify({ state: row.state, summary: row.summary }));
-  assert.ok(`${row.summary ?? ""}\n${text}`.includes(words), `refused in words naming read: ${row.summary}`);
+  assert.ok(`${row.summary ?? ""}\n${text}`.includes(words), `refused in words naming write: ${row.summary}`);
   assert.equal(requests.length, 0, "no model request sent");
   assert.equal(listening(), before, "the refused claim leaves no model proxy listening");
 });

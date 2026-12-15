@@ -15,8 +15,7 @@ import { toolingOf } from "../tools.js";
 import type { Triggers } from "../triggers.js";
 import { ID, isObject, type Json } from "../validate.js";
 import type { ShellPlace } from "../workspace/index.js";
-import { nextCursor, pageOf } from "../http-pagination.js";
-import { archivedParam } from "./run-read.js";
+import { archivedParam, nextCursor, pageOf } from "../http-list-params.js";
 
 interface AgentReadDeps {
   readonly store: AgentsStore & {
