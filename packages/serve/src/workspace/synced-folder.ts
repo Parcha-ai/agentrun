@@ -1,6 +1,6 @@
-// The synced folder, the runner's side (plan/sprint-11-16/c1-design.md): a computer that takes no Archil mount holds the
-// run's folder as a plain /workspace, and the runner keeps it on the run's disk through the disk's file API (a
-// FolderStore: ArchilWorkspace.syncStore). The computer holds no Archil client, token or route to Archil.
+// A computer without an Archil mount keeps the run's folder in its workspace.
+// The runner stores it on the run's disk through the file API, using FolderStore.
+// The computer itself has no Archil client, token or route to the service.
 //
 // - At the claim (resolve-computer.ts start), the store is listed and held to the caps (storedFolder) before anything is
 //   rented, so a folder over one is refused in words naming its size and the cap. Once the computer is up, the folder
@@ -26,6 +26,7 @@
 //   say so, held or not), it is refused, never sent.
 import { type ByteBudget, type ComputerClient, fail, type FolderMeta, folderPathProblem, FolderSync, ok, type Release, type Result, SYNC_MAX_BYTES, SYNC_MAX_ENTRIES, SYNC_WINDOW_BYTES, type SyncAsked, syncBudget, type SyncSink, type TarEntry, WORKSPACE } from "@parcha/agentrun-computer";
 import { asOwnWords, ownWords, saidAlready } from "./provider-error-words.js";
+import { openStep } from "../open-steps.js";
 import { type StepMarks, stepNow } from "../step-marks.js";
 import type { Workspace } from "./workspace.js";
 
@@ -400,8 +401,9 @@ export function fencedStore(store: FolderStore, holds: () => Promise<boolean>): 
  *  at release), as syncingClient takes it. `held` is set before the first. `mark`: the run's step marks, told each sync
  *  (computer.sync) with the call that asked it (`why`: its computerd method; `claim`, the claim's own, asked by none), the
  *  entries the computer listed, the entries it put (files and directories), whether its answer is shared by more than
- *  one call (`coalesced`), and `failed` where it failed. */
-export function syncOf(held: HeldFolder, mark?: StepMarks): (asked?: SyncAsked) => Promise<Result<void>> {
+ *  one call (`coalesced`), and `failed` where it failed. `runId`: each sync is open under it while it runs (open-steps.ts),
+ *  with the bytes it has taken of its budget, for a runner's stall profile. */
+export function syncOf(held: HeldFolder, mark?: StepMarks, runId?: string): (asked?: SyncAsked) => Promise<Result<void>> {
   let last: Promise<unknown> = Promise.resolve();
   return (asked) => {
     const run = last
@@ -410,18 +412,37 @@ export function syncOf(held: HeldFolder, mark?: StepMarks): (asked?: SyncAsked) 
         const why = asked?.why ?? "claim";
         const coalesced = (asked?.calls ?? 1) > 1 ? 1 : 0;
         let listed = 0;
+        const open = runId === undefined ? undefined : openStep(runId, "computer.sync");
         try {
-          const synced = await held.folder!.sync(mark ? { listed: (entries) => void (listed = entries) } : {});
+          const synced = await held.folder!.sync({ ...(mark ? { listed: (entries) => void (listed = entries) } : {}), ...(open ? { taken: (bytes) => void (open.bytes = bytes) } : {}) });
           mark?.("computer.sync", at, synced.ok ? { why, listed, put: synced.value.put + synced.value.mkdir, coalesced } : { why, listed, coalesced, failed: 1 });
           return synced;
         } catch (error) {
           mark?.("computer.sync", at, { why, listed, coalesced, failed: 1 });
           throw error;
+        } finally {
+          open?.close();
         }
       })
       .then((synced) => (synced.ok ? ok(undefined) : fail(synced.error.code, synced.error.message)), (error: unknown) => fail("refused", message(error)));
     last = run;
     return run;
+  };
+}
+
+/** A synced folder's syncs (`sync`, syncOf's) with its final one (`final`, made once, before the release: the run's end
+ *  or park, runner/final-sync.ts). Once the final one is made, any sync asked before it answers fails at once instead of
+ *  waiting behind it in the queue: its hook returns at its deadline, so a sync asked after that is asked behind one left
+ *  there, and would wait as long as it does (a park's keep, a moved project's capture at the run's end: its settle's
+ *  writes through the synced client and its own sync). A final one that answered, landed or not, lets those after it
+ *  run. `made`: whether the final one was made, so the release after it makes none. */
+export function finalGuarded(sync: (asked?: SyncAsked) => Promise<Result<void>>): { sync: (asked?: SyncAsked) => Promise<Result<void>>; final: () => Promise<Result<void>>; made: () => boolean } {
+  let made: Promise<Result<void>> | undefined;
+  let answered = false;
+  return {
+    sync: async (asked) => (made && !answered ? fail("refused", "the run's final sync has not answered, so a sync after it would wait behind it") : sync(asked)),
+    final: () => (made ??= sync().finally(() => void (answered = true))),
+    made: () => made !== undefined,
   };
 }
 

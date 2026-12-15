@@ -1,7 +1,7 @@
 // A run's browser viewer on a runner that starts each claim in a process of its own (run-child-host.ts childLoops): the
 // runner makes the viewer's listening socket and hands it to the run's process (fd 5, AGENTRUN_VIEWER_FD), and every
 // hand-over of the claim names that socket's port and the runner's own host. The run's process says only which session's
-// viewer is ready (its tag, path id and token): a port or a host it names is never written, so the server never connects
+// viewer is ready (its resource, tag, path id and token): a port or a host it names is never written, so the server never connects
 // where the run's code points it (another service on the runner's loopback, another machine on its network).
 //
 // The run's process is a stand-in that serves its viewer's page on the socket it was handed and hands over a viewer at a
@@ -14,6 +14,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
+import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
+import { createModels } from "@earendil-works/pi-ai/models";
+import { createRegistry, defineDoc, Harness } from "@earendil-works/pi-durable";
 
 const { openSqliteStore } = await import("../dist/store/index.js");
 const { childLoops, heldFor } = await import("../dist/runner/run-child-host.js");
@@ -44,11 +47,30 @@ if (said) {
   await new Promise((resolve) => server.listen({ fd: Number(said) }, resolve));
   own = server.address().port;
 }
-const near = await channel.call("held", "liveViewerPut", [{ port: Number(canary), id, token, tag: "near" }]);
-const far = await channel.call("held", "liveViewerPut", [{ port: Number(canary), host: "10.9.8.7", id, token, tag: "far" }]);
+const near = await channel.call("held", "liveViewerPut", [{ port: Number(canary), id, token, tag: "near", resourceId: "near" }]);
+const far = await channel.call("held", "liveViewerPut", [{ port: Number(canary), host: "10.9.8.7", id, token, tag: "far", resourceId: "far" }]);
 writeFileSync(out, JSON.stringify({ fd: said ?? null, own, near, far }));
 setInterval(() => { if (existsSync(done)) process.exit(0); }, 20);
 `;
+
+async function browserSessions(store, claim, tags) {
+  const inventory = defineDoc({ kind: "browser.inventory", version: 1, scope: "session", initial: () => ({ rows: {} }) });
+  const sessions = defineDoc({ kind: "browser.sessions", version: 1, scope: "conversation", history: "latest", fork: "initial", initial: () => ({ sessions: [] }) });
+  const harness = await Harness.open(store.journal(claim), { models: createModels(), registry: createRegistry(), onReport() {} }, ctx);
+  try {
+    const { id } = await harness.root(ctx);
+    await harness.commit(async (tx) => {
+      const rows = (await tx.doc(inventory)).rows;
+      const records = (await tx.doc(sessions, id)).sessions;
+      for (const tag of tags) {
+        rows[tag] = { tag, conversationId: id, resourceId: tag, state: "live" };
+        records.push({ tag, resourceId: tag, state: "live" });
+      }
+    }, ctx);
+  } finally {
+    await harness.close(ctx);
+  }
+}
 
 /** A loopback listener that counts the connections made to it. */
 async function canary(t) {
@@ -93,6 +115,7 @@ test("a run's process that hands over a viewer at another service's port, or on 
     signal: new AbortController().signal, journal: (claim) => store.journal(claim), flush: async () => {}, delivered: Promise.resolve(), redact: heldRedactor((text) => text),
   });
   const claim = await store.claim("run-1", "runner-a", { leaseMs: 60_000 });
+  await browserSessions(store, claim, ["near", "far"]);
   const ended = loop.start(claim).then(() => undefined, (error) => error);
   // Before the folder goes (the hooks run in the order they were added): the run's process ends, and its claim with it.
   stops.push(async () => {
@@ -125,15 +148,16 @@ test("the runner writes no hand-over for a claim it made no viewer listener for,
   await store.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", tools: [] } });
   await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: launchBody({ input: { content: "Do the task." }, title: "t", place: { mode: "runner" }, harness: "pi" }) });
   const claim = await store.claim("run-1", "runner-a", { leaseMs: 60_000 });
+  await browserSessions(store, claim, ["s"]);
   const reads = (viewer) => ({ claim, run: { agentId: "agent-1", revisionId: "rev-1", signInHanded: null }, launch: { input: { content: "x" } }, revision: { kind: "agentic", body: {} }, claimed: {}, login: undefined, ...(viewer ? { viewer } : {}) });
   const deps = { store, sealKey: SEAL_KEY, env: {}, data: dir };
   const none = heldFor(deps, reads(undefined), heldRedactor((text) => text), () => {}).held;
-  assert.equal(await none.liveViewerPut({ port: 1234, id: ID, token: TOKEN, tag: "s" }), false, "no listener: nothing is handed over");
+  assert.equal(await none.liveViewerPut({ port: 1234, id: ID, token: TOKEN, tag: "s", resourceId: "s" }), false, "no listener: nothing is handed over");
   const own = heldFor(deps, reads({ port: 40_001 }), heldRedactor((text) => text), () => {}).held;
-  assert.equal(await own.liveViewerPut({ port: 1234, id: "not an id", token: TOKEN, tag: "s" }), false);
-  assert.equal(await own.liveViewerPut({ port: 1234, id: ID, token: "short", tag: "s" }), false);
+  assert.equal(await own.liveViewerPut({ port: 1234, id: "not an id", token: TOKEN, tag: "s", resourceId: "s" }), false);
+  assert.equal(await own.liveViewerPut({ port: 1234, id: ID, token: "short", tag: "s", resourceId: "s" }), false);
   assert.deepEqual(await readLiveViewers(store, SEAL_KEY, "run-1"), [], "nothing was written");
-  assert.equal(await own.liveViewerPut({ port: 1234, host: "10.0.0.1", id: ID, token: TOKEN, tag: "s" }), true);
+  assert.equal(await own.liveViewerPut({ port: 1234, host: "10.0.0.1", id: ID, token: TOKEN, tag: "s", resourceId: "s" }), true);
   assert.deepEqual((await readLiveViewers(store, SEAL_KEY, "run-1")).map((row) => [row.port, row.host ?? null]), [[40_001, null]], "the listener's port, on loopback");
   // On a runner on another host: the runner's live host, whatever the process names.
   assert.deepEqual(handoverAt({ port: 1, host: "10.0.0.1", id: ID, token: TOKEN, tag: "t" }, { port: 40_002, host: "runner-2.internal" }), { tag: "t", id: ID, token: TOKEN, port: 40_002, host: "runner-2.internal" });

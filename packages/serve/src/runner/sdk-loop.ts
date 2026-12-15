@@ -23,11 +23,12 @@ import { journalEntries } from "./journal-reader.js";
 import { capNowOf, KINDS } from "./journal-kinds.js";
 import { bookedSpend } from "./metrics.js";
 import { failureOf } from "./failure-of.js";
-import { stopEnd, type AlsoRow, type Claim, type EndOfRunAnswer, type EndOfRunKept, type LoopFactory, type StopReason } from "./loop-contract.js";
+import { stopEnd, type AlsoRow, type Claim, type EndOfRunAnswer, type EndOfRunKept, type LoopFactory } from "./loop-contract.js";
+import { LoopStop } from "./loop/loop-stop.js";
 import { END_PATCH_MS, END_PATCH_UNKNOWN, REAL_TIMER } from "./loop.js";
 import { mustHold } from "./redact.js";
 import { storeSecrets } from "./store-secrets.js";
-import { agentOfRun, tracedAgent, written } from "../otel/genai.js";
+import { agentOfRun, tracedOwner, written } from "../otel/genai.js";
 import type { RunTrace } from "../otel/tracer.js";
 import { claimTrace, endingTrace } from "./loop-trace.js";
 
@@ -41,17 +42,17 @@ export function createSdkLoop(
   const MARK=launch.cli_learning?"agentrun.cli":"agentrun.sdk";
   return (deps) => {
     mustHold(deps.redact, "An SDK loop");
-    let stopped: StopReason | undefined;
+    const stop = new LoopStop("latest");
     const abort = new AbortController(),
       signal = AbortSignal.any([deps.signal, abort.signal]);
-    let settled: Promise<unknown> | undefined;
     return {
       command: async () => ({
         refused: launch.cli_learning ? "This run belongs to your coding CLI. Continue in the original session." : "This run is owned by your backend SDK. Start a fresh SDK call for another task.",
       }),
       stop: async (reason) => {
-        stopped = reason;
+        stop.move({ type: "stop", reason });
         abort.abort();
+        const { settled } = stop.snapshot;
         await settled?.catch(() => {});
       },
       start(claim) {
@@ -161,11 +162,12 @@ export function createSdkLoop(
             signal.throwIfAborted();
             const source = await host.store.runs.get(claim.runId);
             if (!source) throw new Error("SDK run no longer exists.");
-            // Its harness as analytics files it (its runtime), and the model its backend runs on as its start named it.
+            // Its agent and its launch's caller, its harness as analytics files it (its runtime), and the model its backend
+            // runs on as its start named it.
             trace = await claimTrace(host, claimedAt);
             trace?.known({
               runId: claim.runId,
-              agent: tracedAgent(await agentOfRun(host.store.agents, source.agentId), deps.redact),
+              ...tracedOwner({ agent: await agentOfRun(host.store.agents, source.agentId), caller: launch.caller }, deps.redact),
               harness: written(execution.runtime, deps.redact),
               ...(execution.model ? { model: written(execution.model, deps.redact) } : {}),
             });
@@ -522,6 +524,7 @@ export function createSdkLoop(
                   error: { code: launch.cli_learning ? "cli_failed" : "sdk_failed", message: result.error ?? (launch.cli_learning ? "Source CLI prompt failed." : "Backend SDK run failed."), cause: "harness_error" as const },
                 };
           } catch (error) {
+            const { reason: stopped } = stop.snapshot;
             if (deps.signal.aborted || stopped?.kind === "claim-lost" || stopped?.kind === "shutdown")
               return { state: "interrupted" as const };
             try {
@@ -529,11 +532,12 @@ export function createSdkLoop(
               // reclaim rather than replace acknowledged evidence with an early read failure. A person's stop still
               // owns cancellation. A failed close or failed end is interrupted, never the runner's generic zero-cost end.
               const inbox = await closeSdkInbox(host.store, claim, stopped?.kind === "command" ? "cancelled" : "failed");
-              if (inbox.completion && stopped?.kind !== "command")
+              if (inbox.completion && stop.snapshot.reason?.kind !== "command")
                 return { state: "interrupted" as const };
               // No completion: a stopped or failed turn gives its check back, an expired one is its deadline.
               if (!inbox.completion) await settleCheck(inbox);
-              if (stopped?.kind === "command") {
+              if (stop.snapshot.reason?.kind === "command") {
+                const { reason: stopped } = stop.snapshot;
                 const end = stopEnd(stopped.cancel);
                 await append([{ kind: KINDS.end, data: end }], { ...end, ...endPatch }, droppedLearning(true), stopped.commandId);
                 return { state: "stopped" as const };
@@ -554,7 +558,7 @@ export function createSdkLoop(
           }
         };
         const run = endingTrace(() => trace, work());
-        settled = run;
+        stop.move({ type: "attach", settled: run });
         return run;
       },
     };

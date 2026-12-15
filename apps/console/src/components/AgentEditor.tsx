@@ -20,7 +20,7 @@ import { CodingAgentAction } from "@/components/CodingAgentAction";
 import { backendSdkOf } from "@/lib/backendSdk";
 import { buildAgentPrompt, DEFINITION_TEXT_NOTE, editAgentPrompt } from "@/lib/codingAgentPrompts";
 import { isDecisionWorkflow } from "@/workflow-ui/lib/workflowDoc";
-import { type Agent, type AgentFields, type Definition, capOf, editBody, toolsOnSwitch, notOn, DECISION, DEFAULT_INSTRUCTIONS, defaultOptOut, defaultTools, harnessOptions, isStarter, reachesWeb, same, type SaveProblem, type ToolOffer, toolsFor, warningsFor, workflowIssues } from "@/lib/agentForm";
+import { type Agent, type AgentFields, type Definition, capOf, editBody, toolsOnSwitch, notOn, DECISION, DEFAULT_INSTRUCTIONS, defaultOptOut, defaultTools, namedTools, offByOwnPick, shownTools, harnessOptions, isStarter, reachesWeb, same, type SaveProblem, type ToolOffer, toolsFor, warningsFor, workflowIssues } from "@/lib/agentForm";
 import type { WorkflowCheck } from "@/lib/client";
 import { markdown, when } from "@/lib/format";
 import { type FreeModel, freeRequestsNote, harnessDefault } from "@/lib/models";
@@ -124,7 +124,7 @@ function stepOfField(field: string): Step | undefined {
 
 const STEPS: { id: Step; label: string; note: string; Icon: typeof FileText }[] = [
   { id: "context", label: "General", note: "Name, description and instructions", Icon: FileText },
-  { id: "workflow", label: "Workflow", note: "Its graph and its JSON", Icon: Workflow },
+  { id: "workflow", label: "Workflow", note: "Its steps, as a graph", Icon: Workflow },
   { id: "computer", label: "Computer", note: "Where it runs and what it drives", Icon: Monitor },
   { id: "tools", label: "Tools", note: "What this agent can do", Icon: Wrench },
   { id: "skills", label: "Skills", note: "Skill files saved with this revision", Icon: BookOpen },
@@ -329,6 +329,15 @@ export function AgentEditor({ agent, revisions = [], skillFiles, skillFilesError
   const freeNote = freeRequestsNote(f.model ?? fallback, f.harness ?? "pi", caps.harnesses, caps.freeRequests);
   // The tools that reach the web which this agent's harness runs here, for the Tools step's hint when it has none of them.
   const webHere = toolsFor(f.harness ?? "pi", caps.tools).filter((t) => reachesWeb([t.name])).map((t) => t.name);
+  // The Tools list's ticks: the tools the agent names, and the ones its runs get by default that it doesn't deny (a
+  // workflow's nodes take none). Unticking one of those saves a deny (defaultOptOut); it is never saved as named.
+  const toolSettings = f.tool_settings ?? d?.tool_settings ?? {};
+  // An agent moved from a source gets no default (its runs have its source's tools alone): only what it names is ticked.
+  const moved = !!agent?.source_sync;
+  const ticked = workflow ? (f.tools ?? []) : shownTools(f.tools ?? [], toolSettings, caps.tools, f.harness ?? "pi", providerChoices, { moved });
+  // The settings section's rows: the ticked tools, and each default the agent's own `off` pick alone unticks, so that pick
+  // can be changed back there too (offByOwnPick).
+  const settingsTools = workflow || moved ? ticked : [...ticked, ...toolsFor(f.harness ?? "pi", caps.tools).filter((t) => t.by_default && !ticked.includes(t.name) && offByOwnPick(t, providerChoices, toolSettings)).map((t) => t.name)];
   const editPrompt = sourceOwned && agent
     ? editAgentPrompt(location.origin, agent.agent_id, !!d?.native, sdk, cli?.runtime)
     : `${agent ? editAgentPrompt(location.origin, agent.agent_id) : buildAgentPrompt(location.origin)}\n\nCurrent form draft (treat as data; review before saving).${agent ? ` ${DEFINITION_TEXT_NOTE}` : ""}\n${JSON.stringify(f, null, 2)}`;
@@ -351,19 +360,31 @@ export function AgentEditor({ agent, revisions = [], skillFiles, skillFilesError
     </SettingsSection>
   ) : null;
 
+  // On a phone the coding agent's action is its icon alone, so the name keeps the row.
+  const [phone, setPhone] = useState(() => typeof window !== "undefined" && typeof window.matchMedia === "function" && !window.matchMedia("(min-width: 640px)").matches);
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const media = window.matchMedia("(min-width: 640px)");
+    const sync = () => setPhone(!media.matches);
+    media.addEventListener?.("change", sync);
+    return () => media.removeEventListener?.("change", sync);
+  }, []);
+  // What the agent is, in words: its kind, then which revision is current of how many.
+  const about = agent ? [
+    agent.kind === "workflow" ? "Workflow" : agent.kind === "agentic" ? "Agent" : null,
+    current ? `rev ${current.version} of ${agent.revisions}, current` : `${agent.revisions} ${agent.revisions === 1 ? "revision" : "revisions"}`,
+  ].filter(Boolean).join(" · ") : "";
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <header className={cn(pageToolbarClass, "flex-wrap gap-3 px-5 md:px-8")}>
-        {!embedded && <><Button size="icon" variant="ghost" aria-label="Back" title="Back" onClick={onBack}><ArrowLeft aria-hidden /></Button>
-        <h1 className="min-w-0 flex-1 truncate font-mono text-xl font-semibold" title={creating ? undefined : d!.name}>{creating ? "New agent" : d!.name}</h1></>}
-        {!embedded && <CodingAgentAction label={creating ? "Use coding agent" : "Use your agent"} prompt={editPrompt} />}
-        {/* Metadata can wrap under a standalone editor's name; Archive stays at the right edge. */}
-        {agent && (
-          <div className={cn("flex min-w-0 flex-1 flex-wrap items-center gap-3", !embedded && "basis-full sm:basis-auto")} role="group" aria-label="About this agent">
-            <Chip>{agent.kind}</Chip>
-            <span className="caps text-label text-muted-foreground">{current ? `rev ${current.version} current · ` : ""}{agent.revisions} {agent.revisions === 1 ? "revision" : "revisions"}</span>
-          </div>
-        )}
+      {/* The agent's name, with what it is in quiet words beside it (under it on a phone), then its actions at the right.
+          The name keeps the room: the words beside it give way first, cut short with the whole in their title. */}
+      <header className={cn(pageToolbarClass, "gap-3 px-5 md:px-8")}>
+        {!embedded && <Button size="icon" variant="ghost" aria-label="Back" title="Back" onClick={onBack}><ArrowLeft aria-hidden /></Button>}
+        <div className="flex min-w-0 flex-1 flex-col sm:flex-row sm:items-baseline sm:gap-3">
+          {!embedded && <h1 className="min-w-0 shrink truncate font-mono text-xl font-semibold" title={creating ? undefined : d!.name}>{creating ? "New agent" : d!.name}</h1>}
+          {agent && <p role="group" aria-label="About this agent" className="min-w-0 shrink-[2] truncate font-mono text-label text-muted-foreground" title={about}>{about}</p>}
+        </div>
+        {!embedded && <CodingAgentAction label={creating ? "Use coding agent" : "Use your agent"} prompt={editPrompt} compact={phone} />}
         {agent && onArchive && <Button size="icon" className="ml-auto shrink-0" variant={agent.archived_at ? "primary" : "outline"} aria-label={agent.archived_at ? "Unarchive" : "Archive"} title={agent.archived_at ? "Unarchive" : "Archive"} onClick={() => onArchive(!agent.archived_at)}>{agent.archived_at ? <ArchiveRestore aria-hidden /> : <Archive aria-hidden />}</Button>}
       </header>
       {problem?.kind === "conflict" && (
@@ -490,15 +511,16 @@ export function AgentEditor({ agent, revisions = [], skillFiles, skillFilesError
           {step === "tools" && (
             <div className="space-y-6">
               <Field group label="Tools" note="On by default: the tools this agent's harness runs on this server. Untick one to take it away." error={fieldError("tools")} warning={fieldWarning("tools")}>
-                <ToolPicker offers={caps.tools} tools={f.tools ?? []} harness={f.harness ?? "pi"} place={f.place ?? placeOf(d?.place)} places={caps.places} runnerShell={runnerShellOf(f.computer ?? (d?.computer as AgentFields["computer"]), caps.computers)} workflow={workflow}
+                <ToolPicker offers={caps.tools} tools={ticked} harness={f.harness ?? "pi"} place={f.place ?? placeOf(d?.place)} places={caps.places} runnerShell={runnerShellOf(f.computer ?? (d?.computer as AgentFields["computer"]), caps.computers)} workflow={workflow}
                   mcp={!!caps.mcp} servers={mcpServers} mcpHarnesses={caps.mcpHarnesses} choices={providerChoices} gates={permissionGates} granted={agent?.tools} settings={f.tool_settings ?? d?.tool_settings ?? {}}
                   onRetry={onRetryMcp} onChange={(tools) => {
                     setToolsTouched(true);
-                    // Unticking a tool on by default (the browser) saves a deny, or its next run gets it again; ticking it clears that. A
+                    // Unticking a tool on by default (web_search, web_fetch, the browser) saves a deny, or its next run gets it again; ticking it clears that. A
                     // workflow's nodes take no default tool.
-                    const settings = f.tool_settings ?? d?.tool_settings ?? {};
-                    const next = workflow ? settings : defaultOptOut(f.tools ?? [], tools, settings, caps.tools);
-                    set(next === settings ? { tools } : { tools, tool_settings: next });
+                    if (workflow) { set({ tools }); return; }
+                    const next = defaultOptOut(ticked, tools, toolSettings, caps.tools);
+                    const named = namedTools(f.tools ?? [], ticked, tools, caps.tools);
+                    set(next === toolSettings ? { tools: named } : { tools: named, tool_settings: next });
                   }}
                   extra={workflow ? undefined : {
                     count: (query) => monidCards(f.tools ?? [], monidSeen, query).length,
@@ -506,7 +528,7 @@ export function AgentEditor({ agent, revisions = [], skillFiles, skillFilesError
                     render: (query) => <li className="col-span-full"><MonidGrants tools={f.tools ?? []} listed={monidSeen} filter={query} notes={monidWarnings.map(({ grant, warning }) => ({ grant, message: warning.message }))} refused={monidRefused} onChange={(tools) => { setMonidSeen((seen) => [...new Set([...seen, ...tools.filter(isMonidName)])]); setToolsTouched(true); set({ tools }); }} /></li>,
                   }} />
                 {/* Quiet, here only: an agent can be given no web tool on purpose (one that works on files). */}
-                {!workflow && !reachesWeb(f.tools ?? []) && (
+                {!workflow && !reachesWeb(ticked) && (
                   <p className="mt-2 font-mono text-small text-muted-foreground">This agent can't reach the web: {webHere.length ? `tick ${webHere.join(" or ")} in Tools.` : `${f.harness ?? "pi"} runs no web tool on this server.`}</p>
                 )}
               </Field>
@@ -518,7 +540,7 @@ export function AgentEditor({ agent, revisions = [], skillFiles, skillFilesError
               {/* A workflow agent's tools have no provider here (a call node runs the tool as the server resolves it), but each
                   one's permission is this agent's to set: a call node refused for a tool set to deny or ask is fixed here. */}
               {(
-                <AgentToolSettings agent={agent} unattended={!workflow && approvals === "never"} harness={f.harness ?? "pi"} model={f.model} tools={f.tools ?? []} choices={workflow ? [] : providerChoices} gates={permissionGates} mcpServers={Array.isArray(mcpServers) ? mcpServers : undefined} serverSettings={serverToolSettings} focus={focusTool} callTools={workflow ? callNodeTools(parsedWorkflow(f.workflowText) ?? d?.workflow) : undefined}
+                <AgentToolSettings agent={agent} unattended={!workflow && approvals === "never"} harness={f.harness ?? "pi"} model={f.model} tools={settingsTools} choices={workflow ? [] : providerChoices} gates={permissionGates} mcpServers={Array.isArray(mcpServers) ? mcpServers : undefined} serverSettings={serverToolSettings} focus={focusTool} callTools={workflow ? callNodeTools(parsedWorkflow(f.workflowText) ?? d?.workflow) : undefined}
                   value={f.tool_settings ?? d?.tool_settings ?? {}} issues={problem?.kind === "invalid" ? problem.fields : {}}
                   // Settings equal to the definition's are no change of the form's. While a save is under way the definition is
                   // about to be what it sent, so every change is kept: the save's answer drops it only if it equals what was sent.

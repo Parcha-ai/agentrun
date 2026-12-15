@@ -1,6 +1,6 @@
 // A CLI's own client that issues a call again under the SAME call id once the run's record already holds that call's end
 // (as a CLI re-issues an unparked call after its native resume) is answered from that end: the host's tool is never run
-// a second time. Here the CLI is a scripted stand-in that calls its tool through the host twice under one call id.
+// a second time. Here the CLI is a scripted stand-in that calls its tool through the host twice under one call id, then answers.
 // The claim's lease is longer than the run can take, so the first case is one claim whatever the machine's load (a
 // 600 ms lease lapsed mid-call on a loaded CI runner). A claim that does lapse mid-call is the second case, made
 // deterministic by moving the store's clock past the lease while the call runs.
@@ -39,6 +39,8 @@ function sameCallTwice(tool, answers) {
               answers.push(result);
               io.onEvent({ type: "tool_end", callId: call.callId, name: tool, isError: Boolean(result.isError), result: result.text });
             }
+            // Its answer after the calls: a turn that ends with no answer is asked to go on (empty-final-turn.test.mjs).
+            io.onEvent({ type: "text", delta: "Wrote it." });
             io.onEvent({ type: "turn_end", status: "completed" });
             return { status: "completed" };
           })();

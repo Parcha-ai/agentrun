@@ -103,7 +103,7 @@ func confineNetworkOnly(p panePolicy) (callerFd int, net paneNet, listening []in
 				abi, kernelRelease(), nnp, p.connect, listens), nil
 		}},
 		{"capabilities", dropCaps},
-		{"threads", func() (string, error) { return capThreads(p.threads) }},
+		{"threads", func() (string, error) { return capThreads(p.threads, false) }},
 		{"session", func() (string, error) { return paneSession(p.keepFds) }},
 		{"subreaper", func() (string, error) {
 			if err := prctl(36, 1, 0, 0, 0); err != nil { // PR_SET_CHILD_SUBREAPER

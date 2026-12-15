@@ -107,7 +107,7 @@ def Node.declaredAs : Node → Option String
   | .code _ as => as
   | .gen _ _ _ as _ _ _ => as
   | .map _ _ _ as _ _ _ => some as
-  | .judge _ _ _ as _ => some as
+  | .judge _ _ _ as _ _ => some as
   | .pick _ _ _ _ _ as _ => some as
   | .sift _ _ _ _ _ _ as _ => some as
   | .route _ _ _ _ as _ | .routeValue _ _ _ _ as _ => as
@@ -180,6 +180,12 @@ def interpErrors (avail : Option (List String)) (refs : List Path) : List String
         if A.contains h then none else some s!"interpolates a path with no upstream producer ({h})"
     | _ => let h := headOf p
         if A.contains h then none else some s!"interpolates a path with no upstream producer ({h})"
+
+/-- A judge's `choicesFrom`: exactly one placeholder of a state path, which an upstream node or input key produces. -/
+def choicesFromErrors (avail : Option (List String)) : Option Tmpl → List String
+  | none => []
+  | some (.ref p) => interpErrors avail [p]
+  | some _ => ["choicesFrom must be exactly one placeholder of a state path"]
 
 /-- `checkRequires`: heads only, and only while reachability is knowable. -/
 def requiresErrors (avail : Option (List String)) (requires : List Path) : List String :=
@@ -326,10 +332,10 @@ def walk : Node → Addr → VEnv → VOut
     { avail := env.avail, produced := env.produced, mayEscalate := true
       errors := dollarErrors n ++ predErrors w ++ interpErrors env.avail (predRefs w) ++
         (if kind.isEmpty || stage.isEmpty || summary.isEmpty then ["kind, stage, summary required"] else []) }
-  | n@(.judge _ st out as requires), addr, env =>
+  | n@(.judge _ st out as requires cf), addr, env =>
     { avail := addAvail env.avail [as, as ++ "$answers"], produced := env.produced
       errors := dollarErrors n ++ (if st.isNonemptyObj then [] else ["state must be a non-empty object map"]) ++
-        interpErrors env.avail (tmplRefs st) ++
+        interpErrors env.avail (tmplRefs st) ++ choicesFromErrors env.avail cf ++
         (if env.schemas.contains out then [] else ["out schema not in workflow.schemas"]) ++
         (if as.isEmpty then ["as required"] else []) ++ requiresErrors env.avail requires
       checked := checkedAt env.avail addr }

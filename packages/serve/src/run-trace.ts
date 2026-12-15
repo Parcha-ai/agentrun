@@ -21,6 +21,7 @@ import { decisionsOverStore } from "./store-reads/decisions.js";
 import { isCliRecord, piShaped, runEntries } from "./store-reads/journal.js";
 import { type LearnedNode, learnedCallEntries } from "./learned-nodes.js";
 import { LEARNED_WORKFLOW_TOOL } from "./learned-workflow.js";
+import { FAL_TOOL } from "./fal-gateway-models.js";
 import type { Store } from "./store/store.js";
 import { answeredRequests, type EntryLike, type TimelineEvent } from "./timeline/index.js";
 
@@ -80,6 +81,10 @@ export type TraceSpan = {
   input_preview: string | null;
   result_preview: string | null;
   result_size_bytes: number | null;
+  /** On a call of the built-in fal tool alone: the units fal billed its job, as the tool's answer carried them (fal's
+   *  `X-Fal-Billable-Units`, fal-gateway.ts); null where it carried none, or the call has no answer. Absent on every other
+   *  span. A record of fal's own figure: `usd` is what was booked, never this. */
+  billable_units?: number | null;
 };
 
 export type RunTrace = {
@@ -249,11 +254,14 @@ export function traceSpans(rows: readonly TimelineEvent[], entries: readonly Ent
   // How long each tool ran, where its result says (pi's monotonic clock): a pi call's row is dated by its request's start,
   // so the row alone would count the model's writing as the tool's time. In order, one for each result of a call's id.
   const ran = new Map<string, (number | undefined)[]>();
+  // The units fal billed each fal call's job, as its answer (the result's details) carried them, in the same order.
+  const units = new Map<string, (number | null)[]>();
   for (const entry of entries) {
     const message = entry.kind === "pi.tool-result" ? obj(entry.model?.[0]) : undefined;
     if (!message || typeof message.toolCallId !== "string") continue;
     const key = keyOf(entry.conversationId, message.toolCallId);
     ran.set(key, [...(ran.get(key) ?? []), count(message.durationMs)]);
+    units.set(key, [...(units.get(key) ?? []), count(obj(message.details)?.billable_units) ?? null]);
   }
   // Each call's result rows, in order (a conversation that made two calls of one id has two), and what was charged under
   // each: a charge is the call's it follows, so the second call of an id has its own.
@@ -309,7 +317,9 @@ export function traceSpans(rows: readonly TimelineEvent[], entries: readonly Ent
         : result.tool_status === "failed" ? ["failed", Date.parse(result.timestamp)]
         : result.tool_status === "success" ? ["ok", Date.parse(result.timestamp)]
         : ["interrupted", Date.parse(result.timestamp)];
-    const over = done !== undefined && Number.isFinite(done);
+    // A media program's job keeps no time of its own end: its result row is dated by when its charge was admitted
+    // (store-reads/media-jobs.ts), so its span's end is unknown, never that instant.
+    const over = use.media_job === undefined && done !== undefined && Number.isFinite(done);
     const model = use.round === undefined ? undefined : keyOf(conv, use.round);
     const asked = model !== undefined && modelEnds.has(model);
     // How long it ran is its result's to say, for a call that ran to a result of its own.
@@ -331,6 +341,7 @@ export function traceSpans(rows: readonly TimelineEvent[], entries: readonly Ent
       // A call that never ran has no result of its own: what its rows say of it is the Timeline's words, not its output.
       result_preview: status === "waiting" || cutShort || (approval && status === "interrupted") ? null : result?.tool_result_preview ?? null,
       result_size_bytes: status === "waiting" || cutShort || (approval && status === "interrupted") ? null : result?.tool_result_size_bytes ?? null,
+      ...(use.tool_name === FAL_TOOL ? { billable_units: result && !cutShort ? units.get(key)?.[nth] ?? null : null } : {}),
     });
   }
   // The requests the host sent beside the harness's own, on any harness: each one its session's model proxy booked under a

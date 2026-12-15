@@ -71,11 +71,12 @@ export function currentIds(ids: readonly string[]): string[] {
 }
 
 /** The models a person may pick from `vendor` on this server, in its own ids: its featured ones first, then the rest of
- *  the catalog's current ones (currentIds). */
+ *  the catalog's current ones (currentIds). A model serve prices ahead of its vendor's launch (local-models.ts
+ *  isUnreleased) is never one, nor does it retire an earlier version of its family. */
 async function pickableOf(vendor: string): Promise<string[]> {
   const featured = FEATURED.find((p) => p.vendor === vendor)?.ids ?? [];
-  const [{ builtinModels }, { withLocalModels }] = await Promise.all([import("@earendil-works/pi-ai/providers/all"), import("./local-models.js")]);
-  const listed = withLocalModels(builtinModels()).getModels(vendor as never).filter((model) => (model.type ?? "chat") === "chat").map((model) => model.id);
+  const [{ builtinModels }, { withLocalModels, isUnreleased }] = await Promise.all([import("@earendil-works/pi-ai/providers/all"), import("./local-models.js")]);
+  const listed = withLocalModels(builtinModels()).getModels(vendor as never).filter((model) => (model.type ?? "chat") === "chat" && !isUnreleased(vendor, model.id)).map((model) => model.id);
   return [...new Set([...featured, ...currentIds(listed)])];
 }
 

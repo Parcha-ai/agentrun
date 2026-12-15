@@ -34,13 +34,19 @@ export const WORDS_MAX_CHARS = 2_000;
 export const LENGTH_TYPES = "mp3, wav, mp4 or m4a";
 /** `duration_s`: an audio or video file's length in seconds (to the millisecond), when its bytes give it (LENGTH_TYPES);
  *  absent for any other file, so an agent can time a cut or price a job billed by length. */
-export type Saved = { ok: true; path: string; bytes: number; content_type: string; duration_s?: number; url: string };
+/** `overruled`: with `bySignature`, the types the path's extension and the host's Content-Type said that the bytes are not,
+ *  for the caller's log; never on a save without it. */
+export type Saved = { ok: true; path: string; bytes: number; content_type: string; duration_s?: number; url: string; overruled?: { path: string; host: string } };
 export type Unsaved = { ok: false; url: string; path?: string; refused: string } | { ok: false; url: string; path?: string; error: string };
 /** The guard's resolver and fetch (a test's, or the fakes'), the caller's signal, a lower cap, other slots than the
  *  server's (a test's), and `admit`, asked with the URL before it is downloaded and with each redirect's target on a host
  *  not asked about yet in this download before it is dialled: words refuse the download, nothing more sent (the run's
  *  robots.txt check, web-run.ts robotsOf). */
-export type SaveOptions = Omit<PublicFetchOptions, "maxBytes"> & { maxBytes?: number; timeoutMs?: number; slots?: SaveSlots; admit?: (url: string) => Promise<string | undefined> };
+/** `bySignature`: the extensions of the media types whose byte signature decides the save (signatureOf), for a caller that
+ *  named the path itself from a type someone else declared (fal's outputs), never for a path a person chose: bytes of one
+ *  of those types save under its extension whatever the path's extension or the host's Content-Type said. Unset (web_save,
+ *  and every other caller): the path's and the host's types are checked against the bytes, and a disagreement refused. */
+export type SaveOptions = Omit<PublicFetchOptions, "maxBytes"> & { maxBytes?: number; timeoutMs?: number; slots?: SaveSlots; admit?: (url: string) => Promise<string | undefined>; bySignature?: ReadonlySet<string> };
 
 /** What `admit` refused a redirect's target with, thrown to end the download there (publicDownload beforeRedirect). */
 class AdmitRefused extends Error {}
@@ -72,8 +78,8 @@ export { type Slots as SaveSlots, slots as saveSlots } from "./slots.js";
  *  own process takes it here; a run in a process of its own takes it over its channel (runner/save-slots.ts). */
 export const SERVER_SLOTS = saveSlots(SAVE_CONCURRENCY);
 
-/** A media type the server plays, by its signature: `types`, the types those bytes may be declared or named as, the first
- *  the one they are answered as. */
+/** A type the server saves by its signature (media it plays, and binary glTF, a 3D model served as a download): `types`,
+ *  the types those bytes may be declared or named as, the first the one they are answered as. */
 type Kind = { types: readonly string[]; test: (b: Uint8Array) => boolean };
 const ascii = (b: Uint8Array, at: number, text: string) => b.length >= at + text.length && [...text].every((c, i) => b[at + i] === c.charCodeAt(0));
 const MEDIA: readonly Kind[] = [
@@ -90,6 +96,8 @@ const MEDIA: readonly Kind[] = [
   { types: ["audio/mp4", "video/mp4"], test: (b) => ascii(b, 4, "ftyp") },
   // EBML: WebM (and Matroska).
   { types: ["video/webm", "audio/webm"], test: (b) => b[0] === 0x1a && b[1] === 0x45 && b[2] === 0xdf && b[3] === 0xa3 },
+  // Binary glTF (a .glb 3D model): its header's magic, "glTF", first.
+  { types: ["model/gltf-binary"], test: (b) => ascii(b, 0, "glTF") },
 ];
 /** Every type MEDIA checks: one of these declared must carry its signature. */
 const MEDIA_TYPES = new Set(MEDIA.flatMap((kind) => kind.types));
@@ -101,6 +109,9 @@ const UNTYPED = new Set(["", "application/octet-stream", "binary/octet-stream", 
 const XML_DECLARED = new Set(["application/xml", "text/xml"]);
 /** Where untyped or XML text is saved: plain text or CSV, served as that text with nosniff (run-files.ts), never as a page. */
 const TEXT_SAVED = new Set(["text/plain", "text/csv"]);
+/** A PDF's type, and its signature: the bytes start %PDF-. */
+const PDF_TYPE = "application/pdf";
+const startsPdf = (bytes: Uint8Array): boolean => ascii(bytes, 0, "%PDF-");
 /** Bytes that are text: no NUL anywhere in the whole file, and UTF-8 throughout (a BOM is UTF-8). */
 const isText = (bytes: Uint8Array): boolean => bytes.indexOf(0) === -1 && isUtf8(bytes);
 /** A Content-Type as its bare type, lower case, its parameters dropped and its aliases resolved. */
@@ -108,6 +119,25 @@ const bare = (type: string | undefined): string => {
   const plain = (type ?? "").split(";")[0]!.trim().toLowerCase();
   return ALIASES.get(plain) ?? plain;
 };
+
+/** The ftyp major brands of ISO files that are not MP4 or M4A: HEIF and AVIF images and sequences, QuickTime, 3GPP (its extended, general, streaming and progressive-download brands too: 3ge, 3gg, 3gs, 3gr) and 3GPP2. */
+const NOT_MP4_BRAND = /^(?:hei[cxms]|hev[cxms]|mif1|msf1|avi[fs]|qt {2}|3g[p2egrs])/;
+
+/** Whether `bytes` are an ISO media file (an ftyp box first) of a brand that is not MP4 or M4A. */
+const notMp4 = (bytes: Uint8Array): boolean => ascii(bytes, 4, "ftyp") && NOT_MP4_BRAND.test(String.fromCharCode(...bytes.subarray(8, 12)));
+
+/** The media type `bytes` are by their signature, and its extension, when that extension is one of `allowed`; else
+ *  undefined (bytes of no media type, or of one outside `allowed`). A signature some types share (an ISO media file is
+ *  video/mp4 or audio/mp4) is the first of `preferred` it allows, else its own first type; `types`, every type it allows. */
+export function signatureOf(bytes: Uint8Array, allowed: ReadonlySet<string>, ...preferred: string[]): { type: string; extension: string; types: readonly string[] } | undefined {
+  const kind = MEDIA.find((one) => one.test(bytes));
+  if (!kind || notMp4(bytes)) return undefined;
+  for (const type of [...preferred.filter((one) => kind.types.includes(one)), ...kind.types]) {
+    const extension = extensionOf(type);
+    if (extension && allowed.has(extension)) return { type, extension, types: kind.types };
+  }
+  return undefined;
+}
 
 /** The type `bytes` are saved as at `path`, the host having declared `declared`, or why they are refused. */
 export function typeFor(bytes: Uint8Array, declared: string, path: string): { type: string } | { refused: string } {
@@ -128,6 +158,9 @@ export function typeFor(bytes: Uint8Array, declared: string, path: string): { ty
     return { type: named };
   }
   if (MEDIA_TYPES.has(said)) return { refused: `refused: the host says ${said}, but the bytes are not ${said}` };
+  // A PDF by its signature, at a path that names a PDF: saved as one whatever else its host calls it (a text type,
+  // none), as web_fetch, which refuses such a body as a PDF, tells the run to save it.
+  if (named === PDF_TYPE && startsPdf(bytes)) return { type: PDF_TYPE };
   if (named !== undefined && named === said) return { type: said };
   // A list a government publishes often comes untyped (the UK's CSV) or as XML (the UN's): it saves as plain text or
   // CSV when its bytes are text, served back as that text with nosniff, so nothing renders or parses it as a page.
@@ -148,7 +181,7 @@ export async function webSave(args: unknown, work: Workspace, options: SaveOptio
   if (url.length > URL_MAX) return { ok: false, url: shown, error: `url is longer than ${URL_MAX.toLocaleString("en-US")} characters` };
   if (typeof path !== "string" || path === "") return { ok: false, url: shown, error: "path is required: where in the run's folder to save the file (a bare name goes under media/)" };
   if (path.length > PATH_MAX_CHARS) return { ok: false, url: shown, error: `path is longer than ${PATH_MAX_CHARS.toLocaleString("en-US")} characters` };
-  const at = savePath(path);
+  let at = savePath(path);
   const failed = (error: unknown): Unsaved => {
     const words = workspaceErrorWords(error);
     if (words) return isWorkspaceError(error, "ESCAPE") || isWorkspaceError(error, "REFUSED") || isWorkspaceError(error, "EXISTS") ? { ok: false, url: shown, path: at, refused: clip(`refused: ${words}`, WORDS_MAX_CHARS) } : { ok: false, url: shown, path: at, error: clip(words, WORDS_MAX_CHARS) };
@@ -162,7 +195,7 @@ export async function webSave(args: unknown, work: Workspace, options: SaveOptio
   } catch (error) {
     return failed(error);
   }
-  const { timeoutMs = SAVE_TIMEOUT_MS, maxBytes = SAVE_MAX_BYTES, slots = SERVER_SLOTS, admit, ...guard } = options;
+  const { timeoutMs = SAVE_TIMEOUT_MS, maxBytes = SAVE_MAX_BYTES, slots = SERVER_SLOTS, admit, bySignature, ...guard } = options;
   // The save's time runs from here: its waits on robots.txt, on a slot and on the download all count against it.
   const signal = AbortSignal.any([AbortSignal.timeout(timeoutMs), ...(guard.signal ? [guard.signal] : [])]);
   const cut = (error: unknown, waited: string): Unsaved => {
@@ -208,7 +241,21 @@ export async function webSave(args: unknown, work: Workspace, options: SaveOptio
     }
     const final = clip(file.url, URL_MAX);
     if (file.bytes === null) return { ok: false, url: final, path: at, error: `the host answered ${file.status}` };
-    const typed = typeFor(file.bytes, file.contentType, at);
+    // With bySignature, bytes of an allowed media type are what they are: saved under that type's extension, whatever the
+    // path's extension or the host's Content-Type said (each told back as overruled). Any other bytes: checked as always.
+    const named = typeOf(at) === undefined ? "none" : bare(typeOf(at));
+    const host = bare(file.contentType) || "none";
+    // A type the path or the host said that the bytes may be is kept (an audio-only ISO file named .m4a stays one).
+    // An ISO file of a brand no saved type is (a HEIF or AVIF image, QuickTime, 3GPP) shares MP4's signature but plays as
+    // none: refused, never saved as an .mp4, whatever was declared.
+    if (bySignature && notMp4(file.bytes)) return { ok: false, url: final, path: at, refused: "refused: the bytes are a HEIF, AVIF, QuickTime or 3GPP file, a type the run's files don't take" };
+    const signed = bySignature ? signatureOf(file.bytes, bySignature, named, host) : undefined;
+    let overruled: Saved["overruled"];
+    if (signed) {
+      if (!signed.types.includes(named) || (!signed.types.includes(host) && !UNTYPED.has(host))) overruled = { path: named, host };
+      at = `${at.slice(0, at.length - extname(at).length)}.${signed.extension}`;
+    }
+    const typed = signed ? { type: signed.type } : typeFor(file.bytes, file.contentType, at);
     if ("refused" in typed) return { ok: false, url: final, path: at, refused: clip(typed.refused, WORDS_MAX_CHARS) };
     try {
       // Again with the write: a file made at the path while the download ran is kept, not replaced, and of this run's
@@ -221,7 +268,7 @@ export async function webSave(args: unknown, work: Workspace, options: SaveOptio
       return { ...failed(error), url: final };
     }
     const seconds = lengthOf(file.bytes, typed.type);
-    return { ok: true, path: at, bytes: file.bytes.length, content_type: typed.type, ...(seconds === undefined ? {} : { duration_s: seconds }), url: final };
+    return { ok: true, path: at, bytes: file.bytes.length, content_type: typed.type, ...(seconds === undefined ? {} : { duration_s: seconds }), url: final, ...(overruled ? { overruled } : {}) };
   } finally {
     release();
   }
@@ -244,7 +291,7 @@ export const savedText = (answer: Saved | Unsaved): string => JSON.stringify(ans
 export function webSaveTool(work: () => Promise<Workspace> | Workspace, guard: () => Promise<Omit<PublicFetchOptions, "maxBytes" | "signal">> | Omit<PublicFetchOptions, "maxBytes" | "signal">, slots?: SaveSlots, robots?: Robots): ToolRegistration<TSchema, JsonValue> {
   return defineTool({
     name: WEB_SAVE_TOOL,
-    description: `Download one file from a public URL into this run's folder, where it stays (the run's Files show and play it): use it for a generated image, audio or video a service answered with a link that expires. path is where to save it, relative to the run's folder; a bare name (cat.png) goes under ${MEDIA_DIR}/. A path that already holds a file is refused, never overwritten. The file must be a type its bytes show: an image (png, jpeg, gif, webp), audio (mp3, wav, ogg, m4a) or video (mp4, webm), and the path must have an extension of that type (cat.png, not cat or cat.bin); any other type (a page, a PDF, text) is saved only to a path whose extension names the type the host declares, except text: a file the host sends with no type (application/octet-stream or none) saves to a .txt or a .csv, and one it declares XML saves to a .txt alone, each only when its bytes are UTF-8 text with no NUL. At most ${SAVE_MAX_BYTES / (1024 * 1024)} MiB and ${SAVE_TIMEOUT_MS / 60_000} minutes. A private or local address, a port other than 80 or 443, or a scheme other than http(s) is refused, at every redirect too. Answers JSON: { ok: true, path, bytes, content_type, duration_s?, url } (url the final one, after redirects; duration_s an audio or video file's length in seconds, when its bytes give it: ${LENGTH_TYPES}), or { ok: false, url, refused } when it was refused, { ok: false, url, error } when it failed; nothing is left at the path when it does not save.`,
+    description: `Download one file from a public URL into this run's folder, where it stays (the run's Files show and play it): use it for a generated image, audio or video a service answered with a link that expires. path is where to save it, relative to the run's folder; a bare name (cat.png) goes under ${MEDIA_DIR}/. A path that already holds a file is refused, never overwritten. The file must be a type its bytes show: an image (png, jpeg, gif, webp), audio (mp3, wav, ogg, m4a), video (mp4, webm) or a 3D model (binary glTF, its bytes starting glTF: saved to a .glb, which the run's Files offer as a download), and the path must have an extension of that type (cat.png, mesh.glb, not cat or cat.bin); any other type (a page, a PDF, text) is saved only to a path whose extension names the type the host declares, except a PDF, which its bytes show (they start %PDF-): it saves to a .pdf whatever type other than an image, audio, video or 3D model the host gives it; and except text: a file the host sends with no type (application/octet-stream or none) saves to a .txt or a .csv, and one it declares XML saves to a .txt alone, each only when its bytes are UTF-8 text with no NUL. At most ${SAVE_MAX_BYTES / (1024 * 1024)} MiB and ${SAVE_TIMEOUT_MS / 60_000} minutes. A private or local address, a port other than 80 or 443, or a scheme other than http(s) is refused, at every redirect too. Answers JSON: { ok: true, path, bytes, content_type, duration_s?, url } (url the final one, after redirects; duration_s an audio or video file's length in seconds, when its bytes give it: ${LENGTH_TYPES}), or { ok: false, url, refused } when it was refused, { ok: false, url, error } when it failed; nothing is left at the path when it does not save.`,
     parameters: {
       type: "object",
       additionalProperties: false,

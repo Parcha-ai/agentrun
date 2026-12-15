@@ -5,9 +5,8 @@ import type { LineChannel } from './host/process.js';
 
 /**
  * A JSON-RPC 2.0 client for `codex app-server --stdio`, over a child's stdio
- * as a `LineChannel`: one JSON object per line each way. In a session's VM
- * the channel is the relay's `RemoteProcess` (docs/workspaces.md §5.6); a
- * test can hand it any channel.
+ * as a `LineChannel`: one JSON object per line each way. The relay supplies
+ * the VM's process channel, and tests can supply a channel of their own.
  *
  * Three kinds of message arrive: responses to our requests, notifications
  * (`item/*`, `turn/*`, deltas), and requests from the server that block

@@ -3,8 +3,10 @@ import { type Place, type Places, computerOfPlace, placeOf } from "./place";
 import type { ClientError } from "./client";
 import type { LearningProblem } from "./learning";
 import type { Agent, Approvals, Computer, ToolSettings } from "./v2";
+import type { ToolChoice } from "./toolSettings";
 import { decisionStarter, STARTER_PROVIDERS } from "./decisionStarter";
 import { workflowStarter } from "./workflowStarter";
+import { monidWebToolsOf } from "@agentrun/tool-names";
 
 export type HarnessId = "pi" | "claude-agent" | "codex" | "opencode";
 /** `learning`: whether the agent's runs learn (an agentic revision's; absent is off): true, its owner's corrections and a
@@ -138,7 +140,7 @@ export function capOf(text: string | undefined): { ok: true; value: number | und
 
 /** One tool the server offers (`GET /v2/capabilities` `tools`): whether it can run here, what it lacks, what it does
  *  (`summary`), and, when the server says, which harnesses run it. */
-export type ToolOffer = { name: string; available: boolean; summary?: string; /** One line for people, served beside the model-facing `summary`; an MCP server's tool has none. */ blurb?: string; missing?: string[]; reason?: string; /** The harnesses that run it here (served on every tool). */ harnesses: string[]; call_only?: true; sandbox_only?: true; /** Only an agent whose place is the runner (on the server) names it (capabilities' `runner_only`: the browser). */ runner_only?: true; /** Every agentic run gets it at its start, named or not, unless its agent denies it (capabilities'
+export type ToolOffer = { name: string; available: boolean; summary?: string; /** One line for people, served beside the model-facing `summary`; an MCP server's tool has none. */ blurb?: string; missing?: string[]; reason?: string; /** The harnesses that run it here (served on every tool). */ harnesses: string[]; call_only?: true; sandbox_only?: true; /** Only an agent whose place is the runner (on the server) names it (capabilities' `runner_only`; no tool today). */ runner_only?: true; /** Every agentic run gets it at its start, named or not, unless its agent denies it (capabilities'
  *  `by_default`: the browser). */ by_default?: true; nodes?: boolean };
 
 export function toolOffers(raw: unknown): ToolOffer[] {
@@ -195,80 +197,123 @@ export function toolsOnSwitch(harness: string, tools: readonly string[], held: r
 /** Why `tool` cannot be ticked on an agent whose definition names `place`: a sandbox-only tool (bash) runs in a box, and
  *  the agent's place is the runner (unless it is one of `runnerShell`, those the agent's run shell runs there, as its
  *  computer is: computers.ts runnerShellOf), or it has none (null: the server has no default place, so a box is to be
- *  chosen); a runner-only one (the browser) runs on the server, and the agent's place is a box. Undefined when it can be
- *  ticked. */
+ *  chosen). Undefined when it can be ticked. */
 export const sandboxReason = (tool: ToolOffer, place: unknown, runnerShell: ReadonlySet<string>): string | undefined => {
   const where = place as { mode?: unknown; box?: unknown } | null | undefined;
   if (tool.sandbox_only && where === null) return "Sandbox-only: it runs in a box, and this agent has no place yet: choose a box under Where it runs";
   if (tool.sandbox_only && where?.mode !== "sandbox" && !runnerShell.has(tool.name)) return "Sandbox-only: it runs in a box, and this agent's place is the runner";
-  if (tool.runner_only && where?.mode === "sandbox") return `Server-only: it runs on the server, and this agent's place is ${typeof where.box === "string" && where.box ? `the ${where.box} box` : "a box"}`;
   return undefined;
 };
 
-/** The tools the server refuses in a sandbox place (serve's runnable.ts, `runnerOnly`; capabilities' `runner_only`, which
- *  a tool card reads): the browser, which files the run's work/ from the server by path. The place helpers below take
- *  tool names alone, so they keep the server's rule here. */
-const RUNNER_ONLY: ReadonlySet<string> = new Set(["browser"]);
 /** The tools that run only in a box (serve's tools.ts, `sandboxOnly`; capabilities' `sandbox_only`): bash and the
  *  background tools. A revision with no place gets the box only when it names one. */
 const SANDBOX_ONLY: ReadonlySet<string> = new Set(["bash", "bash_background", "bash_output", "bash_input", "bash_signal", "bash_list"]);
 
 /** Where a revision that names no place runs, as the server resolves it at each run: this mirrors the server's
- *  defaultPlaceOf (packages/serve/src/place.ts), which the server does not report per revision. The runner for a workflow,
- *  for one whose tools need no shell, and for one that names a tool that runs only there (the browser); else this
+ *  defaultPlaceOf (packages/serve/src/place.ts), which the server does not report per revision. The runner for a workflow
+ *  and for one whose tools need no shell; else this
  *  server's default_place, null where it has none (the server refuses such a revision's save and its run: it names a box
  *  or the runner). The editor's picker and its tool checks both read it, so they agree with the server and with each
  *  other. */
 export const defaultPlaceOf = (workflow: boolean, tools: readonly string[], places: Places | null | undefined): Place | null =>
-  workflow || tools.some((tool) => RUNNER_ONLY.has(tool)) || !tools.some((tool) => SANDBOX_ONLY.has(tool)) || !places ? { mode: "runner" } : places.defaultPlace;
+  workflow || !tools.some((tool) => SANDBOX_ONLY.has(tool)) || !places ? { mode: "runner" } : places.defaultPlace;
 
 /** Where an agent's current revision runs: its own place, else where the server resolves one that names none
  *  (defaultPlaceOf), with `byDefault` saying so; a null place where the server has no default for it (none to run in).
- *  Undefined for a revision that names no place while the server's places are not read yet (and it names a shell tool and
- *  no runner-only one), whose place is not known. The agent page's fact and the Learning tab's host-bash line both read
+ *  Undefined for a revision that names no place while the server's places are not read yet (and it names a shell tool),
+ *  whose place is not known. The agent page's fact and the Learning tab's host-bash line both read
  *  it. */
 export function runsWhere(agent: Pick<Agent, "kind" | "definition">, places: Places | null | undefined): { place: Place | null; byDefault: boolean } | undefined {
   const own = placeOf(agent.definition.place);
   if (own) return { place: own, byDefault: false };
   const workflow = agent.kind === "workflow";
   const tools = agent.definition.tools ?? [];
-  if (!workflow && !tools.some((tool) => RUNNER_ONLY.has(tool)) && tools.some((tool) => SANDBOX_ONLY.has(tool)) && !places) return undefined;
+  if (!workflow && tools.some((tool) => SANDBOX_ONLY.has(tool)) && !places) return undefined;
   return { place: defaultPlaceOf(workflow, tools, places), byDefault: true };
 }
 
 /** A new agent's tools: on by default, every tool its harness runs here that the server can run now, the browser among
  *  them (capabilities' `by_default`: every agentic run gets it where it can, named or not). In a sandbox `place` (the
  *  server's default for a new agent, where it has a box) a sandbox-only one (bash) too, and never one the server marks
- *  runner-only (capabilities' `runner_only`, the server's own rule: the browser, until a sandbox place takes it); on the
+ *  runner-only (capabilities' `runner_only`, the server's own rule; none today, the browser runs beside a box); on the
  *  runner, a sandbox-only one only where the agent's run shell runs it there (`runnerShell`: computers.ts runnerShellOf,
  *  bash on Archil's exec in Mode 2), since in Mode 1 the runner has no shell. */
 export const defaultTools = (harness: string, offers: ToolOffer[], place: Place | undefined, runnerShell: ReadonlySet<string>) =>
   toolsFor(harness, offers).filter((t) => t.available && (place?.mode === "sandbox" ? !t.runner_only : !t.sandbox_only || runnerShell.has(t.name))).map((t) => t.name);
 
 /** An agent's tool settings after a tick in its tool list moved from `before` to `after`. A tool on by default (`by_default`:
- *  the browser) comes back at every run unless the agent denies it, so taking one away is a deny
- *  (`tool_settings.<tool>.permission`), and ticking it again clears that deny; the tool's other settings stay. `settings`
- *  itself when nothing of a default tool moved. */
+ *  web_search, web_fetch and the browser) comes back at every run unless the agent denies it, so taking one away is a deny
+ *  (`tool_settings.<tool>.permission`), and ticking it again clears that deny, and an `off` provider pick, which keeps it
+ *  from its runs as well (runsHere); the tool's other settings stay. `settings` itself when nothing of a default tool moved. */
 export function defaultOptOut(before: readonly string[], after: readonly string[], settings: ToolSettings, offers: readonly ToolOffer[]): ToolSettings {
   let next = settings;
   for (const { name } of offers.filter((offer) => offer.by_default)) {
     const was = before.includes(name);
     const now = after.includes(name);
     if (was && !now) next = { ...next, [name]: { ...next[name], permission: "deny" } };
-    else if (!was && now && next[name]?.permission === "deny") {
-      const { permission: _deny, ...rest } = next[name]!;
+    else if (!was && now && (next[name]?.permission === "deny" || next[name]?.provider === "off")) {
+      const { permission, provider, ...rest } = next[name]!;
+      const kept = { ...rest, ...(permission !== undefined && permission !== "deny" ? { permission } : {}), ...(provider !== undefined && provider !== "off" ? { provider } : {}) };
       const { [name]: _gone, ...others } = next;
-      next = Object.keys(rest).length ? { ...others, [name]: rest } : others;
+      next = Object.keys(kept).length ? { ...others, [name]: kept } : others;
     }
   }
   return next;
 }
 
+/** The server's picks that are a ceiling over an agent's own (serve's tool-plane.ts CEILINGS, served as the agent read's
+ *  `ceiling`, web-ceiling/1): under one, a run gets the server's resolution, never the agent's pick. */
+export const SERVER_CEILINGS: Readonly<Record<string, readonly string[]>> = { web_fetch: ["kernel"], web_search: ["native", "off"] };
+
+/** Whether `tool` runs here for an agent with these tool `settings`: the server can run it, or the agent picks a provider
+ *  of its own for it (`choices`: the capabilities with a provider choice) over the server's pick, which the server
+ *  resolves for the agent's runs (tool-plane.ts planeFor, its overrides) whatever the server's own pick lacks. Not where
+ *  the agent's pick is `off`, even where the server can run it, nor where the server's pick is a ceiling
+ *  (SERVER_CEILINGS), which holds the pick down. */
+export function runsHere(tool: ToolOffer, choices: readonly ToolChoice[], settings: ToolSettings): boolean {
+  const ownPick = settings[tool.name]?.provider;
+  // The agent's own off sends nothing under any server pick, a ceiling's too: its runs leave the tool out
+  // (default-tools.ts), however available the server's pick is.
+  if (ownPick === "off") return false;
+  if (tool.available) return true;
+  const choice = choices.find((c) => c.name === tool.name);
+  if (!choice || ownPick === undefined || ownPick === choice.provider) return false;
+  return !SERVER_CEILINGS[tool.name]?.includes(choice.provider);
+}
+
+/** Whether `tool` is unticked only by the agent's own `off` pick: it would run here without that pick (runsHere). Its card
+ *  stays tickable, ticking it clears the pick (defaultOptOut), and its settings row stays, so the pick can be undone. */
+export function offByOwnPick(tool: ToolOffer, choices: readonly ToolChoice[], settings: ToolSettings): boolean {
+  if (settings[tool.name]?.provider !== "off") return false;
+  const { provider: _off, ...rest } = settings[tool.name]!;
+  return runsHere(tool, choices, { ...settings, [tool.name]: rest });
+}
+
+/** The tools an agent's Tools list shows ticked: the ones it names, then each tool on by default (`by_default`: web_search,
+ *  web_fetch and the browser) that its harness runs here (runsHere: on the agent's own provider pick too) and its
+ *  settings don't deny, since every run gets those unnamed. Ticked, it can be unticked to save a deny.
+ *  A default whose work a named Monid grant does (monidWebToolsOf) is no tool of its runs (default-tools.ts): not ticked.
+ *  An agent moved from a source (`moved`: its read's `source_sync`) gets no default (default-tools.ts movedWhy): only the
+ *  tools it names are ticked, and ticking a default names it (namedTools), so its runs get it. */
+export function shownTools(named: readonly string[], settings: ToolSettings, offers: ToolOffer[], harness: string, choices: readonly ToolChoice[] = [], { moved = false }: { moved?: boolean } = {}): string[] {
+  if (moved) return [...named];
+  const displaced = new Set<string>(named.flatMap((grant) => monidWebToolsOf(grant)));
+  const implicit = toolsFor(harness, offers).filter((t) => t.by_default && runsHere(t, choices, settings) && !named.includes(t.name) && !displaced.has(t.name) && settings[t.name]?.permission !== "deny");
+  return [...named, ...implicit.map((t) => t.name)];
+}
+
+/** The tools an agent names after its Tools list went from `before` to `after` (shownTools): every ticked tool, except one
+ *  on by default that was ticked only because it is (shown ticked, not named): it stays unnamed, as it was saved. */
+export function namedTools(named: readonly string[], before: readonly string[], after: readonly string[], offers: readonly ToolOffer[]): string[] {
+  const byDefault = new Set(offers.filter((offer) => offer.by_default).map((offer) => offer.name));
+  return after.filter((tool) => !byDefault.has(tool) || named.includes(tool) || !before.includes(tool));
+}
+
 /** The tools that reach the web: a page read (web_fetch) or a search (web_search). The server's capabilities
  *  mark no tool as one, so they are named here. */
 export const WEB_TOOLS: readonly string[] = ["web_fetch", "web_search"];
-/** Whether an agent with these tools can reach the web: through any of WEB_TOOLS. */
-export const reachesWeb = (tools: readonly string[]) => tools.some((t) => WEB_TOOLS.includes(t));
+/** Whether an agent with these tools can reach the web: through any of WEB_TOOLS, or a Monid grant that does their work. */
+export const reachesWeb = (tools: readonly string[]) => tools.some((t) => WEB_TOOLS.includes(t) || monidWebToolsOf(t).length > 0);
 
 const LABEL: Record<HarnessId, string> = { pi: "Pi", "claude-agent": "Claude", codex: "Codex", opencode: "OpenCode" };
 /** Harnesses the console names but does not offer: Cursor's, whose chats the import reads (Wrapped's harness rows). */

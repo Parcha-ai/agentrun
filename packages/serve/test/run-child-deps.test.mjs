@@ -8,7 +8,7 @@ import { test } from "node:test";
 const { childDeps } = await import("../dist/runner/run-child-deps.js");
 const { underServerCeilings } = await import("../dist/runner/harness-loops.js");
 
-const channel = { post: () => {}, call: async () => undefined };
+const channel = { post: () => {}, tryPost: () => true, call: async () => undefined };
 const init = { claim: { runId: "run", epoch: 1 }, data: "/nowhere", signal: new AbortController().signal };
 const depsOf = (given) => childDeps(given, {}, {}, {}, channel);
 
@@ -37,4 +37,24 @@ test("a run's process told a garbled servesOwner counts its server as serving ot
   for (const garbled of ["false", "true", 1, 0, "no", {}, [], null]) {
     assert.equal(await servesOthers(depsOf({ ...init, servesOwner: garbled }).serverFacts()), true, `servesOwner ${JSON.stringify(garbled)}: serving others`);
   }
+});
+
+// A harness's lines in a run's own process (its model proxy's: a stop's count, a refusal) go to its runner's log, as the
+// process's own lines do: the process runs as a user of its own, and no log collects its stderr.
+test("a run's process sends every harness's log line to its runner's log, one line each, without its line feed", async (t) => {
+  const { harnessLog } = await import("../dist/adapters.js");
+  const { harnessLogTo } = await import("../dist/harness-log-sink.js");
+  t.after(() => harnessLogTo(undefined));
+  const posted = [];
+  childDeps(init, {}, {}, {}, { post: () => assert.fail("a log line is sent with tryPost"), tryPost: (to, method, args) => posted.push({ to, method, args }) > 0, call: async () => undefined });
+  harnessLog("agy", {})("model proxy (agy-gemini): a stopped request's input, counted by its provider through the gateway", { tokens: 12_500 });
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].to, "runner");
+  assert.equal(posted[0].method, "log");
+  const line = posted[0].args[0];
+  assert.ok(!line.endsWith("\n"), JSON.stringify(line));
+  const parsed = JSON.parse(line);
+  assert.equal(parsed.event, "harness");
+  assert.equal(parsed.harness, "agy");
+  assert.equal(parsed.tokens, 12_500);
 });

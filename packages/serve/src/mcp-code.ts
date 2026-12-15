@@ -1,6 +1,6 @@
-// The MCP endpoint's code mode over its computer tools (mcp-computers.ts), as Cloudflare's Code Mode does it for an API:
-// computers_search answers the typed `computers` API a script calls, and computers_code runs a script over it in one
-// tool call, its output alone coming back.
+// The MCP endpoint's code mode over a set of tools. For the computer tools (mcp-computers.ts), computers_search answers
+// the typed `computers` API a script calls, and computers_code runs a script over it in one tool call, its output alone
+// coming back.
 //
 // The API is the computer tools themselves: `computers.<name>` is the tool computers_<name>, its argument that tool's
 // arguments, its value that tool's structured answer (a refusal throws its words). Its declarations are rendered from the
@@ -21,43 +21,67 @@
 import { renderDeclarations } from "@earendil-works/pi-codemode";
 import type { HostTool, JsonValue, NestedCalls, NestedResult, ToolImage } from "@parcha/agentrun-kernel";
 import { rankDocuments, type ScriptAnswer, type ScriptBinding, runScript, schemaWords, tokenize } from "./runner/meta-tools.js";
+import { TEXT_OUTPUT } from "./mcp-computer-schemas.js";
 import { ArgumentError, type Context, MCP_TIMING, ownResult, READ, text, type Tool, withKey } from "./mcp-tool.js";
+import { freeScriptPlace, MAX_SCRIPTS, takeScriptPlace } from "./script-places.js";
 import { isObject, type Json } from "./validate.js";
 
-/** The tools' names' prefix, which a call of the API drops. */
-const PREFIX = "computers_";
+/** One API over the endpoint's tools. A call drops the tool's prefix and lives under the binding's name. */
+export type CodeApi = {
+  prefix: string;
+  binding: ScriptBinding;
+  search: string;
+  code: string;
+  searchTitle: string;
+  codeTitle: string;
+  example: string;
+  pythonExample?: string;
+  queryExample: string;
+  /** The computers API alone names what a script left held and gives it a screen shot's pixels. */
+  holds?: true;
+};
+
 export const COMPUTERS_SEARCH = "computers_search";
 export const COMPUTERS_CODE = "computers_code";
 /** The name a script calls the API under, as a JavaScript global and a Python module. */
 export const COMPUTERS: ScriptBinding = { name: "computers", owner: "the computers API", members: "calls" };
+export const COMPUTERS_API: CodeApi = {
+  prefix: "computers_", binding: COMPUTERS,
+  search: COMPUTERS_SEARCH, code: COMPUTERS_CODE,
+  searchTitle: "Search the computers API", codeTitle: "Run a script over computers",
+  example: '`await computers.start({kind: "sandbox"})`, `computers.call({id, method: "exec.run", params: {argv: ["sh", "-c", "..."]}})`, `computers.release({id})`',
+  pythonExample: '`await computers.start(kind="sandbox")`',
+  queryExample: '"run a command", "GPU sizes"',
+  holds: true,
+};
 /** The languages a script may be written in, the first the default. */
 export const CODE_LANGUAGES = ["js", "python"] as const;
 /** The share of the endpoint's answer time a script has, the rest left for its answer. */
 const CODE_SHARE = 0.9;
-/** The most scripts this server runs at once: each is a VM of up to 256 MB. */
-export const MAX_SCRIPTS = 8;
-let running = 0;
+/** The most scripts this server runs at once, these and a backend's (remote-script.ts) in one count: each is a VM of up
+ *  to 256 MB. */
+export { MAX_SCRIPTS };
 
 /** A tool's call in the API: computers_start is `start`. */
-const callName = (tool: Tool): string => tool.name.slice(PREFIX.length);
+const callName = (tool: Tool, api: CodeApi): string => tool.name.slice(api.prefix.length);
 
-/** The API's declarations for `tools`: one `declare const computers` with a member for each, its doc comment the tool's
+/** The API's declarations for `tools`: one global with a member for each, its doc comment the tool's
  *  description and docs, its argument typed by the tool's input schema. */
-export function declarations(tools: readonly Tool[]): string {
-  return renderDeclarations({ globals: tools.map((tool) => ({ name: `${COMPUTERS.name}.${callName(tool)}`, description: [tool.description, tool.docs].filter(Boolean).join("\n\n"), inputSchema: tool.inputSchema, execute: () => undefined })) });
+export function declarations(tools: readonly Tool[], api: CodeApi = COMPUTERS_API): string {
+  return renderDeclarations({ globals: tools.map((tool) => ({ name: `${api.binding.name}.${callName(tool, api)}`, description: [tool.description, tool.docs].filter(Boolean).join("\n\n"), inputSchema: tool.inputSchema, execute: () => undefined })) });
 }
 
 /** The calls of `tools` matching `query`, best first: each whose name is a word of the query, in the query's order; then
  *  those whose title or description has its words, a word of the title counting most; then those whose docs or
  *  arguments do. Every call's docs name others, so a call's words are read without the other calls' names: a call never
  *  matches through another's name. */
-function searchCalls(query: string, tools: readonly Tool[]): Tool[] {
-  const byWord = new Map(tools.map((tool) => [tokenize(callName(tool)).join(" "), tool]));
+function searchCalls(query: string, tools: readonly Tool[], api: CodeApi): Tool[] {
+  const byWord = new Map(tools.map((tool) => [tokenize(callName(tool, api)).join(" "), tool]));
   const own = (tool: Tool, words: string) => tokenize(words).filter((word) => byWord.get(word) === tool || !byWord.has(word)).join(" ");
   const found = [...new Set(tokenize(query).flatMap((word) => byWord.get(word) ?? []))];
   for (const words of [(tool: Tool) => tool.description, (tool: Tool) => [tool.description, tool.docs ?? "", schemaWords(tool.inputSchema)].join(" ")]) {
     // rankDocuments weighs a document's name over its text: the title, as the name, is the call's shortest account.
-    const rest = new Map(tools.filter((tool) => !found.includes(tool)).map((tool) => [own(tool, `${callName(tool)} ${tool.title}`), tool]));
+    const rest = new Map(tools.filter((tool) => !found.includes(tool)).map((tool) => [own(tool, `${callName(tool, api)} ${tool.title}`), tool]));
     found.push(...rankDocuments(query, [...rest].map(([name, tool]) => ({ name, text: own(tool, words(tool)) })), rest.size).map((name) => rest.get(name)!));
   }
   return found;
@@ -88,9 +112,8 @@ function shotOf(result: NestedResult): NestedResult {
 
 /** What a script left held: the computers it started and did not let go (id: provider); the starts that answered
  *  `starting` and have no outcome since (idempotency_key: the id they answered); and the starts whose call has not ended
- *  (idempotency_key: how many), which may still bring a computer up. `calls`: each of its calls that has not ended, waited
- *  on or not, cut by its deadline or not: the script keeps its place among MAX_SCRIPTS until they have. */
-type Left = { held: Map<string, string>; pending: Map<string, string>; calling: Map<string, number>; calls: Set<Promise<unknown>> };
+ *  (idempotency_key: how many), which may still bring a computer up. */
+type Left = { held: Map<string, string>; pending: Map<string, string>; calling: Map<string, number> };
 
 /** `work`, or the reason `signal` aborted with once it did first: `work` goes on, its end no longer waited on here. */
 function until<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
@@ -106,9 +129,9 @@ function until<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
  *  in the background answers its process id), and keeping what it left held. A start goes under an idempotency_key (one
  *  made when it names none), so a start the script's end cuts is named by it. A call waits on its tool's run until the
  *  script's stop (a Python script's deadline) and no longer: the run goes on, and what it left is kept as it ends. */
-function nestedCalls(tools: readonly Tool[], context: Context, left: Left): NestedCalls {
-  const byName = new Map(tools.map((tool) => [callName(tool), tool]));
+function nestedCalls(byName: ReadonlyMap<string, Tool>, context: Context, calls: Set<Promise<unknown>>, left?: Left): NestedCalls {
   const count = (key: string, by: number) => {
+    if (!left) return;
     const now = (left.calling.get(key) ?? 0) + by;
     if (now > 0) left.calling.set(key, now);
     else left.calling.delete(key);
@@ -116,18 +139,19 @@ function nestedCalls(tools: readonly Tool[], context: Context, left: Left): Nest
   const run = async (name: string, args: Json): Promise<NestedResult> => {
     const tool = byName.get(name)!;
     const given = tool.keyed === undefined ? args : withKey(args);
-    const key = name === "start" ? String(given.idempotency_key) : undefined;
+    const key = left && name === "start" ? String(given.idempotency_key) : undefined;
     if (key !== undefined) count(key, 1);
     let result: NestedResult;
     try {
       result = nestedOf(await tool.run(given, { ...context, client: {} }));
-      if (name === "call" && given.method === "screen.shot") result = shotOf(result);
+      if (left && name === "call" && given.method === "screen.shot") result = shotOf(result);
     } catch (error) {
       if (!(error instanceof ArgumentError)) throw error;
       result = { text: `${error.field}: ${error.message}`, isError: true, fresh: true };
     } finally {
       if (key !== undefined) count(key, -1);
     }
+    if (!left) return result;
     const value = isObject(result.structured) ? result.structured : {};
     // A start's outcome is known once it answers a computer up (held), or starting again (still pending); a refusal
     // (a retry under its key with other arguments) says nothing of the start that key named.
@@ -149,8 +173,8 @@ function nestedCalls(tools: readonly Tool[], context: Context, left: Left): Nest
     memo: async (_key, value) => (typeof value === "function" ? await value() : value),
     call(name, args, _key, signal) {
       const work = run(name, args as Json);
-      left.calls.add(work);
-      const ended = () => left.calls.delete(work);
+      calls.add(work);
+      const ended = () => calls.delete(work);
       work.then(ended, ended);
       return signal ? until(work, signal) : work;
     },
@@ -167,34 +191,41 @@ function leftLine(left: Left): string | undefined {
 }
 
 /** A script's answer as the tool's result: its text (and what it left held), its images. */
-function codeResult(answer: ScriptAnswer, left: Left): Json {
-  const line = leftLine(left);
+function codeResult(answer: ScriptAnswer, left?: Left): Json {
+  const line = left && leftLine(left);
   const words = [answer.text, line].filter(Boolean).join("\n");
   return {
+    structuredContent: { text: words },
     content: [{ type: "text", text: words }, ...(answer.images ?? []).map((image) => ({ type: "image", data: image.data, mimeType: image.mimeType }))],
     ...(answer.isError ? { isError: true } : {}),
   };
 }
 
-/** computers_search and computers_code over `tools`, the computer tools a script calls. */
-export function codeTools(tools: readonly Tool[]): Tool[] {
-  const hosts: HostTool[] = tools.map((tool) => ({ name: callName(tool), description: [tool.description, tool.docs].filter(Boolean).join(" "), inputSchema: tool.inputSchema, replay: "never", call: async () => ({ text: "" }) }));
+/** The search and code tools over the same calls of an API. */
+export function codeTools(tools: readonly Tool[], api: CodeApi = COMPUTERS_API): Tool[] {
+  const { binding, prefix, search, code, example, pythonExample } = api;
+  const byName = new Map(tools.map((tool) => [callName(tool, api), tool]));
+  const hosts: HostTool[] = tools.map((tool) => ({ name: callName(tool, api), description: [tool.description, tool.docs].filter(Boolean).join(" "), inputSchema: tool.inputSchema, replay: "never", call: async () => ({ text: "" }) }));
   const names = hosts.map((tool) => tool.name).join(", ");
+  const held = api.holds ? "; a computer it started and did not release is named in the answer, held and billed until released" : "";
   return [
     {
-      name: COMPUTERS_SEARCH, title: "Search the computers API", annotations: READ,
-      description: `The typed \`${COMPUTERS.name}\` API a computers_code script calls (${names}): TypeScript declarations of the calls matching query, best first, each with its docs; without query, all of them. Each call is the computers_ tool of its name, with its arguments.`,
-      inputSchema: { type: "object", properties: { query: { type: "string", description: "Optional: what the call should do, in a few words (\"run a command\", \"GPU sizes\")." } } },
+      name: search, title: api.searchTitle, annotations: READ,
+      description: `The typed \`${binding.name}\` API a ${code} script calls (${names}): TypeScript declarations of the calls matching query, best first, each with its docs; without query, all of them. Each call is the ${prefix} tool of its name, with its arguments.`,
+      outputSchema: TEXT_OUTPUT,
+      inputSchema: { type: "object", properties: { query: { type: "string", description: `Optional: what the call should do, in a few words (${api.queryExample}).` } } },
       run: async (args) => {
         const query = args.query === undefined ? "" : text(args, "query");
-        const matched = query ? searchCalls(query, tools) : tools;
-        if (matched.length === 0) return ownResult({ error: { code: "not_found", message: `no call of the ${COMPUTERS.name} API matches ${JSON.stringify(query)}; its calls are ${names}: computers_search with no query answers them all` } }, true);
-        return { content: [{ type: "text", text: declarations(matched) }] };
+        const matched = query ? searchCalls(query, tools, api) : tools;
+        if (matched.length === 0) return ownResult({ error: { code: "not_found", message: `no call of the ${binding.name} API matches ${JSON.stringify(query)}; its calls are ${names}: ${search} with no query answers them all` } }, true);
+        const words = declarations(matched, api);
+        return { content: [{ type: "text", text: words }], structuredContent: { text: words } };
       },
     },
     {
-      name: COMPUTERS_CODE, title: "Run a script over computers", annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-      description: `Runs a script that calls the \`${COMPUTERS.name}\` API, in one tool call: \`await ${COMPUTERS.name}.start({kind: "sandbox"})\`, \`${COMPUTERS.name}.call({id, method: "exec.run", params: {argv: ["sh", "-c", "..."]}})\`, \`${COMPUTERS.name}.release({id})\` (computers_search has the typed API: ${names}). Each call is the computers_ tool of its name, with your token; one that fails throws its words. JavaScript (default; the body of an async function) runs its calls as it makes them, so \`await Promise.all(...)\` fans them out; Python (\`await ${COMPUTERS.name}.start(kind="sandbox")\`, Monty's subset) runs them one after another. The script has no network, environment, keys or files: its console output (print) and its returned value are the answer. It has ${Math.round((MCP_TIMING.answerMs * CODE_SHARE) / 1000)} s in all; a computer it started and did not release is named in the answer, held and billed until released.`,
+      name: code, title: api.codeTitle, annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+      description: `Runs a script that calls the \`${binding.name}\` API, in one tool call: ${example} (${search} has the typed API: ${names}). Each call is the ${prefix} tool of its name, with your token; one that fails throws its words. JavaScript (default; the body of an async function) runs its calls as it makes them, so \`await Promise.all(...)\` fans them out; Python (${pythonExample ? `${pythonExample}, ` : ""}Monty's subset) runs them one after another. The script has no network, environment, keys or files: its console output (print) and its returned value are the answer. It has ${Math.round((MCP_TIMING.answerMs * CODE_SHARE) / 1000)} s in all${held}.`,
+      outputSchema: TEXT_OUTPUT,
       inputSchema: {
         type: "object", required: ["code"],
         properties: {
@@ -206,23 +237,21 @@ export function codeTools(tools: readonly Tool[]): Tool[] {
         const code = text(args, "code");
         const language = args.language ?? CODE_LANGUAGES[0];
         if (!CODE_LANGUAGES.includes(language as (typeof CODE_LANGUAGES)[number])) throw new ArgumentError("language", "not_an_option", `language is ${CODE_LANGUAGES.join(" or ")}`);
-        if (running >= MAX_SCRIPTS) return ownResult({ error: { code: "too_many_scripts", message: `this server runs ${MAX_SCRIPTS} scripts at once (a script counts until every call it made has ended), and that many are running: call again in a few seconds`, retryable: true, request_id: context.requestId } }, true);
-        running += 1;
-        const left: Left = { held: new Map(), pending: new Map(), calling: new Map(), calls: new Set() };
+        if (!takeScriptPlace()) return ownResult({ error: { code: "too_many_scripts", message: `this server runs ${MAX_SCRIPTS} scripts at once (a script counts until every call it made has ended), and that many are running: call again in a few seconds`, retryable: true, request_id: context.requestId } }, true);
+        const calls = new Set<Promise<unknown>>();
+        const left: Left | undefined = api.holds ? { held: new Map(), pending: new Map(), calling: new Map() } : undefined;
         try {
-          const nested = nestedCalls(tools, context, left);
+          const nested = nestedCalls(byName, context, calls, left);
           // The script's time counts from here, its engine's start in it (a jailed child's can take seconds cold), so its
           // answer, and what it left held, comes before the endpoint's.
           const ms = Math.floor((context.timing ?? MCP_TIMING).answerMs * CODE_SHARE);
-          const options = { ms, until: Date.now() + ms, binding: COMPUTERS };
+          const options = { ms, until: Date.now() + ms, binding };
           const signal = context.signal ?? new AbortController().signal;
           const answer = language === "python" ? await (await import("./runner/codemode-python.js")).runPython(code, hosts, nested, signal, options) : await runScript(code, hosts, nested, signal, { ...options, concurrent: true });
           return codeResult(answer, left);
         } finally {
           // Its answer goes now; its place, once the calls it did not wait on (or its deadline cut) have ended.
-          void Promise.allSettled(left.calls).then(() => {
-            running -= 1;
-          });
+          void Promise.allSettled(calls).then(freeScriptPlace);
         }
       },
     },

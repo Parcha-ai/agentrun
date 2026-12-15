@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { redacted, redactedAnswer } from "../dist/key-refusal.js";
-import { redactSecrets, secretShapes } from "../dist/learn/secrets.js";
+import { redactSecrets, secretShapes } from "../dist/redact/secrets.js";
 import { traceSpans } from "../dist/run-trace.js";
 import { timelineOf } from "../dist/timeline/index.js";
 import { assistant, call, result, user } from "./timeline-lib-support.mjs";

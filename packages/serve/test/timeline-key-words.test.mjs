@@ -178,7 +178,7 @@ test("an agentic run's error that is no 401 but echoes a held key: the Timeline 
 
 // The Timeline cuts a row (its summary at 500 characters, its text at 2000) as it makes it. A held key the cut falls
 // inside must leave no part of itself, not even the head before the cut: the row is redacted before it is cut, by the
-// one rule learning's checker uses (learn/secrets.ts redactSecrets), which also finds a key base64-encoded.
+// one rule learning's checker uses (redact/secrets.ts redactSecrets), which also finds a key base64-encoded.
 const CUT_KEY = `not-a-secret-${"cut-key-0123456789abcdef"}`;
 /** Each run of 8 characters of `value`: none may be anywhere a person reads. */
 const pieces = (value) => Array.from({ length: value.length - 7 }, (_, i) => value.slice(i, i + 8));

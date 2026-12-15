@@ -116,7 +116,7 @@ makes no run removes only its own key and never hides an older one, whatever the
 asking run that is there stays named, older ones included: a run's purge removes its key (agent-delete.ts purgeRun),
 and the newest left reads again; an agent's purge removes its keys alone (a dotted id's, `a.b` of `a`, are left). A
 follow-up to an asking run brings
-its own `model_key` or is refused `400 learning_needs_cap` inside the write (server.ts messageSeal), and a grade opens no
+its own `model_key` or is refused `400 learning_needs_cap` inside the write (routes/run-launch-secrets.ts messageSeal), and a grade opens no
 feedback round on it (runner/feedback-round.ts). The object on a trigger's start or a workflow revision's start is
 `422` at `learning`, before anything is stored.
 
@@ -342,7 +342,7 @@ after its rows were committed is made at the next claim. The hold rule (`applyHo
 replay promotes again after a hold starts on none): `learning.hold_disagree` (3) disagreements or more hold it (a hold
 record carrying `audit`, keeping the bar, the rows read and each disagreement's served run, shadow run, input, the
 agent's answer and the workflow's, and a grade's right answer (`expected`) where it gave one, each text cut of the host's
-secrets whole before it is shortened to 1,200 characters, `learn/secrets.ts` excerptShown, as a check's are). The agent
+secrets whole before it is shortened to 1,200 characters, `redact/secrets.ts` excerptShown, as a check's are). The agent
 takes the runs, and its next run it fits asks one recompile with those disagreements as data, asking for the known
 answer (a grade's where one was given, else the agent's); S3a's check decides it on its usual inputs plus the
 disagreeing shadows' ones. A second audit hold within `learning.stop_window` (100) served runs of the first stops it

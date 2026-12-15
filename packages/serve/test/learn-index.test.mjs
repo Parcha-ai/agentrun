@@ -7,7 +7,7 @@ import * as check from "../dist/learn/check.js";
 import * as corrections from "../dist/learn/corrections.js";
 import * as learn from "../dist/learn/index.js";
 import * as invisible from "../dist/learn/invisible.js";
-import * as secrets from "../dist/learn/secrets.js";
+import * as secrets from "../dist/redact/secrets.js";
 import * as workflowDraft from "../dist/learn/workflow-draft.js";
 
 const VALUES = {

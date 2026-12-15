@@ -12,7 +12,7 @@ const CWD = "/workspace";
 const EXIT_WAIT_MS = 30_000;
 /** The most of a program's stderr kept for a failure's words (its tail). */
 const STDERR_KEPT = 4096;
-/** The bytes of a file its probe reads: what pi reads of a file to tell an image (its utils/mime.ts). */
+/** Number of leading bytes the file probe reads for image detection. */
 export const PROBE_BYTES = 4100;
 
 /** A program's end in the sandbox: its exit code (null for a program a signal ended, or Archil's killed one), and the

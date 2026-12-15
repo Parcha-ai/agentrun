@@ -24,11 +24,12 @@ import { randomBytes } from "node:crypto";
 import { DEFAULT_HARNESS } from "../../harness.js";
 import { durableWait } from "../../workflow/pi-versions.js";
 import { HOSTED_SEARCH_ALLOWANCE_TOKENS } from "../../hosted-search.js";
-import { sessionProvider, type SessionLike, type SessionModelPort, tierProvider } from "../../port-models.js";
+import { sessionProvider, sessionRequestOutcome, type SessionLike, type SessionModelPort, tierProvider } from "../../port-models.js";
 import { type CallStatus, KINDS } from "../journal-kinds.js";
 import { CALL_REFUSED } from "../../timeline/index.js";
 import { type ComputerCallRecord, recordingCalls } from "../../computer-calls.js";
 import { TOOL_VALUE } from "../../result.js";
+import { NESTED_TOO_DEEPLY, omitNestedArguments, omittedArguments } from "../tool-input-depth.js";
 import { type HeldRedact, mustHold } from "../redact.js";
 import type { KeyWatch } from "../../key-refusals.js";
 
@@ -142,8 +143,9 @@ export interface PiAdapterOptions {
   /** The provider the session's proxy forwards to: the API it speaks (a wire main's pi speaks, provider.ts: Anthropic's
    *  Messages or OpenAI's Responses) at `origin`, its credential, sent as `auth` says (Messages' default x-api-key;
    *  Responses' is always a bearer token). `api` is the one source of the session's wire: its policy, pi-ai's client and
-   *  its port all read it. */
-  readonly provider: { readonly api: Wire; readonly origin: string; readonly credential: () => string | Promise<string>; readonly headers?: Readonly<Record<string, string>>; readonly auth?: "bearer" | "x-api-key"; readonly plan?: boolean; readonly refused?: (credential: string) => Promise<void>; readonly watch?: KeyWatch };
+   *  its port all read it. `maxOutputTokens`: the most output its policy lets a request ask on Responses (a gateway
+   *  model's ceiling: model-route.ts); absent, the policy's own. */
+  readonly provider: { readonly api: Wire; readonly origin: string; readonly credential: () => string | Promise<string>; readonly headers?: Readonly<Record<string, string>>; readonly gateway?: "litellm"; readonly auth?: "bearer" | "x-api-key"; readonly plan?: boolean; readonly refused?: (credential: string) => Promise<void>; readonly watch?: KeyWatch; readonly maxOutputTokens?: number };
   /** The model pi asks for. */
   readonly model: string;
   /** The catalog's entry for the model: whether it reasons, its window and its output ceiling, as pi-ai's model of it. */
@@ -239,9 +241,8 @@ async function openPi(options: PiAdapterOptions, spec: SessionSpec, io: PiSessio
  *  model is on the host's own machine (the route's `local`), which sets its stall bound (tierStallMs). */
 export type TierModel = Pick<PiAdapterOptions, "provider" | "model" | "like" | "price" | "fetch" | "stallMs"> & { readonly contextWindow?: number; readonly local?: boolean };
 
-/** How long a tier's provider may send nothing before its proxy stops the request: its own `stallMs`, else for a model on
- *  the host's own machine (an Ollama tier, which says nothing while it loads) LOCAL_MODEL_STALL_MS, as the session's
- *  (adapters/index.ts piOptionsOf); else the proxy's own bound. pi's client of the tier waits on its proxy as long. */
+/** An explicit tier stallMs wins. Local models otherwise get LOCAL_MODEL_STALL_MS while they load.
+ *  Other tiers default to the proxy's timeout. Pi waits for the proxy for the same interval. */
 export const tierStallMs = (route: TierModel): number | undefined => route.stallMs ?? (route.local ? LOCAL_MODEL_STALL_MS : undefined);
 
 /** The tier proxies a session holds (openTierProxies): each tier's port for a side request under `label`, and their close. */
@@ -271,6 +272,7 @@ async function routeProxy(route: TierModel, hooks: SessionIO["models"], tools: r
     ...(route.provider.watch ? { providerError: route.provider.watch.providerError, onResponse: route.provider.watch.onResponse } : {}),
     ...(price ? { price: price as never } : {}),
     ...(route.provider.headers ? { headers: route.provider.headers } : {}),
+    ...(route.provider.gateway ? { gateway: route.provider.gateway } : {}),
     ...(route.fetch ? { fetch: route.fetch } : {}),
     ...(tierStallMs(route) === undefined ? {} : { stallMs: tierStallMs(route) }),
     redact,
@@ -330,15 +332,16 @@ function searchesAllowed(body: Record<string, unknown>, isSearch: (tool: Record<
  *  Messages as claude-agent's (piPolicy), OpenAI's Responses as codex's, which takes pi's tools as the session's own by
  *  name. Either way every other tool definition is dropped and the request that offers them is the turn's answer
  *  request. `webSearch`: the run's web_search is the provider's hosted search, whose one tool each wire's policy admits
- *  as its CLI's own search (claude-agent's on Messages, codex's live search on Responses). */
+ *  as its CLI's own search (claude-agent's on Messages, codex's live search on Responses). On Responses, a request asks
+ *  at most the provider's `maxOutputTokens` (a gateway model's ceiling), else codex's own 32,000. */
 export async function policyFor(provider: PiAdapterOptions["provider"], model: string, tools: readonly string[], webSearch = false): Promise<ProviderPolicy> {
   if (provider.api === "anthropic-messages") return piPolicy(model, tools, provider.auth, webSearch);
   // Loaded when a session of its wire opens, as the runner loads the codex harness.
-  const { codexPolicy, webSearchUsd } = (await import("@parcha/agentrun-harness-codex")) as { codexPolicy(options: { model: string; tools: readonly string[]; webSearch?: "live"; plan?: boolean }): ProviderPolicy; webSearchUsd(model: string): number | undefined };
-  // A ChatGPT plan's route keeps the plan's rules (codexPolicy's `plan`).
-  const plan = provider.plan ? { plan: true } : {};
-  if (!webSearch) return codexPolicy({ model, tools, ...plan });
-  return searchOnce(codexPolicy({ model, tools, webSearch: "live", ...plan }), codexPolicy({ model, tools, ...plan }), webSearchUsd(model));
+  const { codexPolicy, webSearchUsd } = (await import("@parcha/agentrun-harness-codex")) as { codexPolicy(options: { model: string; tools: readonly string[]; webSearch?: "live"; plan?: boolean; maxOutputTokens?: number }): ProviderPolicy; webSearchUsd(model: string): number | undefined };
+  // A ChatGPT plan's route keeps the plan's rules (codexPolicy's `plan`); a gateway model's asks up to its ceiling.
+  const own = { ...(provider.plan ? { plan: true } : {}), ...(provider.maxOutputTokens ? { maxOutputTokens: provider.maxOutputTokens } : {}) };
+  if (!webSearch) return codexPolicy({ model, tools, ...own });
+  return searchOnce(codexPolicy({ model, tools, webSearch: "live", ...own }), codexPolicy({ model, tools, ...own }), webSearchUsd(model));
 }
 
 /** Codex's live-search policy (`live`) as pi's session takes it. The Codex CLI offers its search on every request; pi
@@ -416,10 +419,10 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
   // proxy's booking does), so the model's cost stays $0. Image input on either wire (sessionModel): a host tool's images
   // (a screenshot) reach the model in its tool result. A proxy given its own stall bound (a local model's) is waited on
   // that long: the transport's 5 minutes would cut first.
-  models.setProvider(sessionProvider(api, proxy, model, { provider: PROVIDER, keyName: "AGENTRUN_SESSION_KEY", ...(like ? { like } : {}), reasoning: false, ...(options.stallMs === undefined ? {} : { wait: options.stallMs }) }));
+  models.setProvider(sessionProvider(api, proxy, model, { provider: PROVIDER, keyName: "AGENTRUN_SESSION_KEY", ...(like ? { like } : {}), reasoning: false, keepOutcome: true, ...(options.stallMs === undefined ? {} : { wait: options.stallMs }) }));
   // Each tier's model at its own proxy, under its own provider id (tierProvider): a conversation whose agent names it
   // (a subagent's) is sent there, and booked as the session's own requests are.
-  for (const [tier, route, at] of tiers.each) models.setProvider(sessionProvider(route.provider.api, at, route.model, { provider: tierProvider(tier), keyName: "AGENTRUN_SESSION_KEY", ...(route.like ? { like: route.like } : {}), reasoning: false, ...(tierStallMs(route) === undefined ? {} : { wait: tierStallMs(route) }) }));
+  for (const [tier, route, at] of tiers.each) models.setProvider(sessionProvider(route.provider.api, at, route.model, { provider: tierProvider(tier), keyName: "AGENTRUN_SESSION_KEY", ...(route.like ? { like: route.like } : {}), reasoning: false, keepOutcome: true, ...(tierStallMs(route) === undefined ? {} : { wait: tierStallMs(route) }) }));
   // A child made on an earlier claim keeps the tier's model it was made on; when the tier's model has changed since (the
   // server's AGENT_MODEL_STRONG, say), that one is not here, and the child resumes on the tier's model now, as a new call
   // on the tier would run.
@@ -493,6 +496,9 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
       hook(ToolTask, {
         beforeTool: async (call, api, hookContext: Context) => {
           touched.add(call.id);
+          // A call whose arguments nested too deeply (afterResponse) is never run, even by a tool whose schema takes the
+          // marker that replaced them: its result is the words alone (afterTool).
+          if (omittedArguments(call.arguments)) return { block: NESTED_TOO_DEEPLY };
           // A call the model made takes its turn back before it runs (restoreOf): a pi-native tool (bash, web_fetch, a
           // subagent) has no execute of the host's to read it in, and a read after its run could only lose what it did.
           // A read that fails blocks the call before its intent, so nothing ran and the model may ask again.
@@ -530,6 +536,9 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
         // bridge holds each result. This hook runs on every result pi's tool task writes, so no result reaches the model
         // around it. A call the model made (not one nested in a tool's) is held to its share of its turn as well.
         afterTool: async (call, result, api, hookContext: Context) => {
+          // A call whose arguments nested too deeply: its result is the words alone, an error, whether pi refused the
+          // marker against the tool's schema or beforeTool blocked it.
+          if (omittedArguments(call.arguments)) return { output: [{ type: "text", text: NESTED_TOO_DEEPLY }], isError: true } as never;
           const refused = refusals.resultOf(call.id, result, call.parent !== undefined);
           if (refused) return refused as never;
           if (unread.delete(call.id) && result.diagnostics?.some((diagnostic) => diagnostic.code === "blocked")) return { output: [{ type: "text", text: TURN_UNREAD }], isError: true } as never;
@@ -545,6 +554,11 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
       // the answer before pi stores it, so the answer, pi.usage and the live timeline carry it; unknown stays unknown.
       hook(GenerationTask, {
         afterResponse: async (message, api, hookContext: Context) => {
+          // A call whose arguments nest deeper than a request can carry them back (tool-input-depth.ts): its arguments
+          // replaced before the answer is stored, so neither the history every later request replays nor the journal
+          // holds them, and that call alone fails (beforeTool, afterTool).
+          omitNestedArguments(message);
+          Object.assign(message, { agentrunRequestOutcome: sessionRequestOutcome(message) });
           // The turn's facts, for its calls' results: the input its request held (cached input included), the answer's
           // output, and the calls it made.
           turnOf(api.conversationId).open(turnFactsOf(message));

@@ -69,7 +69,8 @@ const until = async (done, what, ms = 60_000) => {
 const usage = { input_tokens: 100, input_tokens_details: { cached_tokens: 0, cache_write_tokens: 0 }, output_tokens: 10, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: 110 };
 const sse = (n, items, searches) => [
   { type: "response.created", response: { id: `resp_${n}`, object: "response", status: "in_progress" } },
-  ...items.flatMap((item, i) => [{ type: "response.output_item.added", output_index: i, item: { ...item, status: "in_progress" } }, { type: "response.output_item.done", output_index: i, item }]),
+  // A message's text streams as the provider's own does (its delta before the item is done): Codex says what it reads there.
+  ...items.flatMap((item, i) => [{ type: "response.output_item.added", output_index: i, item: { ...item, status: "in_progress" } }, ...(item.type === "message" ? [{ type: "response.output_text.delta", item_id: item.id, output_index: i, content_index: 0, delta: item.content[0].text }] : []), { type: "response.output_item.done", output_index: i, item }]),
   { type: "response.completed", response: { id: `resp_${n}`, object: "response", status: "completed", output: items, usage, tool_usage: { web_search: { num_requests: searches } } } },
 ].map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join("");
 const search = (n) => ({ type: "web_search_call", id: `ws_${n}`, status: "completed", action: { type: "search", query: `agentrun ${n}` } });

@@ -28,7 +28,7 @@ import allKindsText from "../../../packages/dsl/test/fixtures/edit/all-kinds.wor
 import artifactText from "../../../packages/dsl/test/fixtures/edit/artifact.workflow.json?raw";
 import keyedText from "../../../packages/dsl/test/fixtures/edit/keyed.workflow.json?raw";
 
-// The property form of a workflow node (workflow-ui/components/NodeForm.tsx): a field for each field the node's kind lets
+// The property form of a workflow node (packages/workflow-ui/src/components/NodeForm.tsx): a field for each field the node's kind lets
 // an edit write, drawn from the workflow's schema, and every change made through the DSL's own edits.
 
 const allKinds = JSON.parse(allKindsText) as WorkflowDocument;

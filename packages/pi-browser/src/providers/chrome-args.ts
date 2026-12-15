@@ -19,9 +19,9 @@ export function findChrome(env: NodeJS.ProcessEnv = process.env, exists: (file: 
   return [...onPath, ...fixed].find((file) => exists(file)) ?? null;
 }
 
-/** Stagehand 4.1.0's DEFAULT_CHROME_FLAGS (packages/sdk-ts/src/browser/localBrowser.ts, MIT, see NOTICE), less its
- *  `--remote-allow-origins=*`, which the launch below narrows to the extension's own Origin. Without them
- *  Stagehand.create takes about 24 s on a local Chrome instead of under 100 ms. */
+/** Chrome flags from Stagehand 4.1.0's DEFAULT_CHROME_FLAGS (MIT, see NOTICE).
+ * The launch adds the extension's origin in place of the upstream wildcard.
+ * The flags skip browser startup work that otherwise delays Stagehand's local Chrome initialization. */
 const CHROME_FLAGS: readonly string[] = [
   "--disable-features=Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,CalculateNativeWinOcclusion,InterestFeedContentSuggestions,CertificateTransparencyComponentUpdater,AutofillServerCommunication,PrivacySandboxSettings4,RenderDocument",
   "--disable-component-extensions-with-background-pages",

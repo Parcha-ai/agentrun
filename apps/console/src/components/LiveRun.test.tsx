@@ -18,6 +18,173 @@ const at = (status: Run["status"], archived: boolean): Run => ({ sha: null, upda
 });
 const final = (status: Run["status"]): TimelinePage => ({ cost: { usd: null, basis: "estimate", charge_state: null, cap_usd: null }, run_id: "r1", status, state: "idle", rows: [], drop: [], reset: true, unchanged: false, final: true, has_more: false, next_after: 1 });
 
+describe("LiveRun readback and timeline lifetime", () => {
+  const working = at("working", false);
+  const files = { run_id: "r1", files: [], complete: true, truncated: false };
+  const page = (rows: TimelinePage["rows"], next = 1): TimelinePage => ({
+    ...final("working"), state: "working", rows, next_after: next, final: false,
+  });
+  const row = (seq: number, kind: "tool_approval_requested" | "tool_result", summary: string): TimelinePage["rows"][number] => ({
+    id: `e${seq}`, seq, kind, summary, text: null, timestamp: "2026-11-04T00:00:00Z", created_at: "2026-11-04T00:00:00Z",
+    agent_label: null, tool_name: null, tool_use_id: null, tool_status: null, tool_input_preview: null, tool_result_preview: null, tool_result_size_bytes: null,
+  });
+  const approval = row(1, "tool_approval_requested", "Allow the first tool?");
+  const result = row(2, "tool_result", "The tool finished");
+
+  function held<T>() {
+    let give!: (value: T) => void, refuse!: (error: Error) => void;
+    const promise = new Promise<T>((resolve, reject) => { give = resolve; refuse = reject; });
+    return { promise, give, refuse };
+  }
+
+  async function mount({ run = working, initialRows = [], getRun, actions = {} }: {
+    run?: Run;
+    initialRows?: TimelinePage["rows"];
+    getRun?: () => Promise<Run>;
+    actions?: Record<string, unknown>;
+  } = {}) {
+    vi.useFakeTimers();
+    const seen: string[] = [];
+    let deliver: ((value: TimelinePage) => void) | undefined;
+    const v2 = {
+      getRun: () => { seen.push("run"); return getRun?.() ?? Promise.resolve(run); },
+      listFiles: async () => { seen.push("files"); return files; },
+      listRevisions: async () => ({ revisions: [], next_cursor: null }),
+      getTimeline: (_id: string, { after, signal }: { after?: number; signal: AbortSignal }) => {
+        if (after === undefined) {
+          seen.push("follow");
+          signal.addEventListener("abort", () => seen.push("abort"), { once: true });
+          return Promise.resolve(page(initialRows));
+        }
+        const next = held<TimelinePage>();
+        deliver = next.give;
+        signal.addEventListener("abort", () => next.refuse(new Error("timeline aborted")), { once: true });
+        return next.promise;
+      },
+      ...actions,
+    };
+    const host = document.body.appendChild(document.createElement("div"));
+    root = createRoot(host);
+    await act(async () => {
+      root!.render(createElement(LiveRun, { v2: v2 as never, runId: "r1", caps: null, agentName: () => "Calc", onChanged: () => seen.push("notify") }));
+    });
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    seen.length = 0;
+    const click = (label: string) => act(async () => {
+      const control = [...host.querySelectorAll<HTMLElement>("button, [role=tab]")].find((node) => node.textContent?.trim() === label);
+      expect(control, label).toBeDefined();
+      control!.click();
+    });
+    const publish = (rows: TimelinePage["rows"]) => act(async () => {
+      expect(deliver).toBeTypeOf("function");
+      const send = deliver!;
+      deliver = undefined;
+      send(page(rows, 2));
+      await vi.advanceTimersByTimeAsync(250);
+    });
+    return { host, seen, click, publish };
+  }
+
+  const rowChanges = [
+    { name: "an approval id change reads the run once", before: [approval], after: [{ ...approval, id: "e7", seq: 7 }], count: 1 },
+    { name: "an approval summary change reads the run once", before: [approval], after: [{ ...approval, summary: "Allow the edited tool?" }], count: 1 },
+    { name: "a growing tool-result count reads the run once", before: [approval], after: [approval, result], count: 1 },
+    { name: "the same approval signature and result count do not read the run", before: [approval, result], after: [approval, { ...result, summary: "Updated output" }], count: 0 },
+    { name: "the same approval signature and a shrinking result count do not read the run", before: [approval, result], after: [approval], count: 0 },
+    { name: "one page changing an approval and adding a result reads the run twice", before: [approval], after: [{ ...approval, summary: "Allow the edited tool?" }, result], count: 2 },
+  ];
+  for (const { name, before, after, count } of rowChanges) {
+    it(name, async () => {
+      const view = await mount({ initialRows: before });
+      await view.publish(after);
+      expect(view.seen).toEqual(Array.from({ length: count }, () => ["run", "files"]).flat());
+    });
+  }
+
+  it.each([
+    { action: "stop", first: "Stop", confirm: undefined, refused: false },
+    { action: "cancel", first: "Cancel run", confirm: "Yes, cancel", refused: true },
+  ])("$action reads back before restarting and notifying (refused=$refused)", async ({ action, first, confirm, refused }) => {
+    const write = held<void>(), read = held<Run>();
+    let afterWrite = false;
+    const called = vi.fn(() => write.promise);
+    const view = await mount({ getRun: () => afterWrite ? read.promise : Promise.resolve(working), actions: { [action]: called } });
+    await view.click(first);
+    if (confirm) await view.click(confirm);
+    expect(called).toHaveBeenCalledExactlyOnceWith("r1");
+    expect(view.seen).toEqual([]);
+    afterWrite = true;
+    await act(async () => { if (refused) write.refuse(new Error("Already ended")); else write.give(undefined); });
+    expect(view.seen).toEqual(["run", "files"]);
+    if (refused) expect(view.host.textContent).toContain("Already ended");
+    await act(async () => { read.give(working); });
+    expect(view.seen).toEqual(["run", "files", "notify", "abort", "follow"]);
+  });
+
+  it("archive notifies after the snapshot without restarting the timeline", async () => {
+    const write = held<Run>(), read = held<Run>();
+    let afterWrite = false;
+    const view = await mount({ getRun: () => afterWrite ? read.promise : Promise.resolve(working), actions: { archiveRun: () => write.promise } });
+    await view.click("Archive");
+    expect(view.seen).toEqual([]);
+    afterWrite = true;
+    const archived = at("working", true);
+    await act(async () => { write.give(archived); });
+    expect(view.seen).toEqual(["run", "files"]);
+    await act(async () => { read.give(archived); });
+    expect(view.seen).toEqual(["run", "files", "notify"]);
+  });
+
+  it("a retry restarts the timeline while the first snapshot is held and does not notify", async () => {
+    const read = held<Run>();
+    let retrying = false;
+    const view = await mount({ getRun: () => retrying ? read.promise : Promise.reject(new Error("Unavailable")) });
+    expect(view.host.textContent).toContain("Unavailable");
+    retrying = true;
+    await view.click("Try again");
+    expect(view.seen).toEqual(["run", "files", "abort", "follow"]);
+    await act(async () => { read.give(working); });
+    expect(view.host.textContent).toContain(working.title);
+    expect(view.seen).toEqual(["run", "files", "abort", "follow"]);
+  });
+
+  it("take-over answers and restarts while the snapshot is held, then notifies", async () => {
+    const desktop = { ...working, computer: { kind: "desktop", provider: "e2b", state: "ready" } } as Run;
+    const write = held<{ hold: "pending" }>(), read = held<Run>();
+    let afterWrite = false;
+    const view = await mount({ getRun: () => afterWrite ? read.promise : Promise.resolve(desktop), actions: {
+      runComputer: async () => ({ state: "live", kind: "desktop", viewer: "/v2/runs/r1/computer/live/v/demo", hold: "agent" }),
+      takeOverComputer: () => write.promise,
+      computers: async () => ({ kinds: [] }),
+    } });
+    await view.click("Screen");
+    const screen = () => view.host.querySelector('section[aria-label="Screen"]')?.textContent;
+    expect(screen()).toContain("The agent drives");
+    await view.click("Take over");
+    expect(view.seen).toEqual([]);
+    afterWrite = true;
+    await act(async () => { write.give({ hold: "pending" }); });
+    expect(view.seen).toEqual(["run", "files", "abort", "follow"]);
+    expect(screen()).toContain("Yours after the agent's step");
+    await act(async () => { read.give(desktop); });
+    expect(view.seen).toEqual(["run", "files", "abort", "follow", "notify"]);
+  });
+
+  it("an earlier snapshot that finishes last cannot replace the newer run", async () => {
+    const old = held<Run>(), fresh = held<Run>();
+    const reads = [old.promise, fresh.promise];
+    let afterPage = false;
+    const view = await mount({ getRun: () => afterPage ? reads.shift()! : Promise.resolve(working), initialRows: [approval] });
+    afterPage = true;
+    await view.publish([{ ...approval, summary: "Allow the edited tool?" }, result]);
+    expect(view.seen).toEqual(["run", "files", "run", "files"]);
+    await act(async () => { fresh.give({ ...working, title: "Latest snapshot" }); });
+    await act(async () => { old.give({ ...working, title: "Older snapshot" }); });
+    expect(view.host.textContent).toContain("Latest snapshot");
+    expect(view.host.textContent).not.toContain("Older snapshot");
+  });
+});
+
 describe("LiveRun's Archive", () => {
   it("an answer that says the run still works never puts back a state the page has read since; the run is read again", async () => {
     let reads = 0, archived = false;

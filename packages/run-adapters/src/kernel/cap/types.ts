@@ -42,6 +42,9 @@ export interface CapModel {
    *  allowances (RunCapOptions.allowances). Absent: a model no provider bills the run for (a plan's, a local one, the faux
    *  model), or one whose vendor is not known: it draws the run's pool alone. */
   readonly chargedBy?: string;
+  /** Maximum output booked when usage is missing. Admission still holds the full
+   *  request and any reduction for spend still marks the answer as cap-limited. */
+  readonly baseCeiling?: number;
 }
 
 /** A model request about to be sent, from any harness (pi in process, a CLI's through the model proxy). */
@@ -124,7 +127,7 @@ export interface Admission {
   readonly fitUsd?: number;
   readonly outputTokensMax?: number;
   readonly thinkingBudget?: number;
-  stoppedUsd(streamedTokens: number, input?: InputRead): number;
+  stoppedUsd(streamedTokens: number, input?: InputRead, seenOnly?: boolean, cachedInput?: number): number;
 }
 
 /** A refusal for room's figures, beside its words: what the run had spent (never a hold), what its steps in flight held,
@@ -153,7 +156,7 @@ export interface AllowanceRoom {
 }
 
 /** How a step ended, for settle: a model request's as booking.ts reads it; a paid call's charge (null: it did not say). */
-export type Settled = Ended | { end: "charged"; usd: number | null };
+export type Settled = Ended | { end: "charged"; usd: number | null; receiptKey?: string };
 
 export interface CapOptions {
   /** The run's cap, read before every paid check, so a raise holds from the next one. Undefined: no cap. */
@@ -175,6 +178,8 @@ export interface Cap {
   /** Books a step that ended, its hold let go: a model request by how it ended, a paid call at its charge (its hold when
    *  it said none). Answers its figure. */
   settle(id: string, ended: Settled): Promise<number | null>;
+  /** Replace one unknown tool charge. Returns undefined for a stale or already priced receipt. */
+  amend(id: string, receiptKey: string, usd: number): Promise<number | undefined>;
   /** A request's least admission: its input and least output at its price, the figure admit refuses it below. */
   leastUsd(request: ModelCapRequest): number;
   spentUsd(): number | null;

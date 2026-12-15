@@ -30,18 +30,25 @@ export const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
  *  runCap's options), until the run is not running or `ms` passes. `asked`: each request the cap judged, with its answer;
  *  `sent`: each body the provider got. */
 export async function capRun(t, options) {
-  strictOptions("capRun", options, ["script", "runCap", "cap", "specOf", "during", "journalOf", "endOfRun", "ms"]);
-  const { script, runCap, cap: parkCap, specOf, during, journalOf, endOfRun, ms = 20_000 } = options;
+  strictOptions("capRun", options, ["script", "runCap", "cap", "specOf", "during", "journalOf", "endOfRun", "storesOf", "ms"]);
+  const { script, runCap, cap: parkCap, specOf, during, journalOf, endOfRun, storesOf, ms = 20_000 } = options;
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-adapter-cap-"));
-  const server = await openSqliteStore({ dataDir: dir, role: "server" });
-  const store = await openSqliteStore({ dataDir: dir, role: "runner" });
+  let server;
+  let store;
   let runner;
   t.after(async () => {
     await runner?.close();
-    await store.close().catch(() => {});
-    await server.close().catch(() => {});
+    if (!storesOf) {
+      await store?.close().catch(() => {});
+      await server?.close().catch(() => {});
+    }
     rmSync(dir, { recursive: true, force: true });
   });
+  if (storesOf) ({ server, store } = await storesOf());
+  else {
+    server = await openSqliteStore({ dataDir: dir, role: "server" });
+    store = await openSqliteStore({ dataDir: dir, role: "runner" });
+  }
   await server.agents.create({ id: "agent-1", name: "Cap" }, { id: "rev-1", kind: "agentic", body: {} });
   await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" });
   const asked = [];

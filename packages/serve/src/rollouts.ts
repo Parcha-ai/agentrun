@@ -10,7 +10,7 @@
 import type { Context } from "@earendil-works/chord/context";
 import { ROOT_CONVERSATION_ID, type EntryQuery, type EntryRecord } from "@earendil-works/pi-durable";
 import { ApiError, invalid } from "./errors.js";
-import { redactSecrets } from "./learn/secrets.js";
+import { redactSecrets } from "./redact/secrets.js";
 import { runCutValues } from "./run-cut.js";
 import { WITHHELD_SIGN_IN } from "./run-view.js";
 import { ROLLOUT } from "./runner/pane-rollout.js";

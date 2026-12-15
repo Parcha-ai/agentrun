@@ -290,10 +290,14 @@ function forScreen(inside: string): boolean {
  * What `styles` (a page's own live style elements, InertDrop's styles) declare of each class's display and visibility:
  * a rule at the top level whose selector is that one class (`.x` in `.x, .y { … }`) declares for it, a later rule's
  * declaration after an earlier one's (after); a class a selector names otherwise (`.open .x`, `.x:hover`, `div.x`) is in
- * doubt for each property that rule sets, since when it applies is not known here. A rule inside an at-rule (`@media`)
- * is passed, and a style element not for the screen (forScreen) counts for nothing. Its style text is read once, at
- * most STYLE_READ_CHARS of it, each character a bounded number of times.
+ * doubt for each property that rule sets, since when it applies is not known here. So is every class a rule inside an
+ * at-rule (`@media`, `@supports`, nested up to AT_RULE_DEPTH) names, the one-class selector too: the condition may hold
+ * (a class hidden at the top level and shown by a media query is in doubt, so it hides nothing). A style element not for
+ * the screen (forScreen) counts for nothing. Its style text is read once, at most STYLE_READ_CHARS of it, each character
+ * a bounded number of times.
  */
+/** How deep pageHidingOf reads at-rules inside at-rules: each level reads its block's characters once more. */
+const AT_RULE_DEPTH = 3;
 export function pageHidingOf(styles: readonly Style[]): PageHiding {
   const hiding = new Map<string, Declarations>();
   const declare = (name: string, declared: Declarations) => {
@@ -303,6 +307,18 @@ export function pageHidingOf(styles: readonly Style[]): PageHiding {
       if (next) known[property] = after(known[property], next);
     }
     hiding.set(name, known);
+  };
+  const inDoubt = (selectors: string, declared: Declarations) => {
+    const doubt: Declarations = {};
+    for (const property of ["display", "visibility"] as const) if (declared[property]) doubt[property] = { outcome: "doubt", important: false };
+    for (const named of selectors.matchAll(CLASSES_IN)) declare(named[1]!, doubt);
+  };
+  const conditional = (depth: number) => (block: string) => {
+    if (depth > AT_RULE_DEPTH) return;
+    rulesOf(block, (selectors, inner) => {
+      const declared = declarationsOf(inner);
+      if (declared.display || declared.visibility) inDoubt(selectors, declared);
+    }, conditional(depth + 1));
   };
   let read = 0;
   for (const { inside, css } of styles) {
@@ -316,18 +332,17 @@ export function pageHidingOf(styles: readonly Style[]): PageHiding {
       for (const selector of selectors.split(",")) {
         const one = ONE_CLASS.exec(selector);
         if (one) { declare(one[1]!, declared); continue; }
-        const doubt: Declarations = {};
-        for (const property of ["display", "visibility"] as const) if (declared[property]) doubt[property] = { outcome: "doubt", important: false };
-        for (const named of selector.matchAll(CLASSES_IN)) declare(named[1]!, doubt);
+        inDoubt(selector, declared);
       }
-    });
+    }, conditional(1));
   }
   return hiding;
 }
 
 /** Each rule at the top level of `css` (its comments dropped): its selector text and its declaration block; an at-rule
- *  (a statement to its ";", or its block whole) is passed. One forward pass: each character is read once. */
-function rulesOf(css: string, rule: (selectors: string, block: string) => void): void {
+ *  statement (to its ";") is passed, and an at-rule's block goes whole to `atRule` when one is given. One forward pass:
+ *  each character is read once. */
+function rulesOf(css: string, rule: (selectors: string, block: string) => void, atRule?: (block: string) => void): void {
   const text = css.includes("/*") ? css.replace(/\/\*[\s\S]*?(?:\*\/|$)/g, " ") : css;
   const { length } = text;
   for (let at = 0; at < length;) {
@@ -347,7 +362,9 @@ function rulesOf(css: string, rule: (selectors: string, block: string) => void):
       if (c === 123) depth += 1;
       else if (c === 125) depth -= 1;
     }
-    if (code !== 64) rule(text.slice(start, stop), text.slice(stop + 1, depth === 0 ? end - 1 : end));
+    const block = text.slice(stop + 1, depth === 0 ? end - 1 : end);
+    if (code !== 64) rule(text.slice(start, stop), block);
+    else atRule?.(block);
     at = end;
   }
 }
@@ -653,14 +670,14 @@ export function tagsOf(html: string): (at: number) => Tag | null {
 const TITLE_END = /<\/title(?=[\s/>])/gi;
 
 /**
- * The value of a tag's first `name` attribute (href or src), decoded; "" for one written with no value; null when it has
+ * The value of a tag's first `name` attribute (href, src, type or data), decoded; "" for one written with no value; null when it has
  * none. `inside` is what the tag holds between its name and its ">" (insideOf). Its attributes are read in one pass, as a
  * browser reads them: a name (up to a space, "/", "=" or ">"; a "=" that starts one is part of it), then "=" and a
  * value, quoted or up to a space, or no value. So a "src=" inside another attribute's quoted value is that value's
  * text, and an attribute right after a closing quote (`class="x"src=...`) is one. A value is quoted by the same rule
  * tagsOf ends a tag by: a quote right after the "=" and its spaces; one that no quote closes runs to the tag's end.
  */
-function attrOf(inside: string, name: "href" | "src", decode: Decode): string | null {
+function attrOf(inside: string, name: "href" | "src" | "type" | "data", decode: Decode): string | null {
   let found: string | null = null;
   eachAttribute(inside, (named, value) => {
     if (named.length !== name.length || named.toLowerCase() !== name) return false;
@@ -735,13 +752,16 @@ export function mainOf(html: string): string {
  *  `iframe` element's, and each `frame` element's inside a `frameset` (a `<frame>` outside one is no element, as in a
  *  browser), `src` (decoded; null without one), in page order, with the text inside an iframe element (the fallback a
  *  browser does not render, where a block page keeps its message: its tags skipped, its entities decoded, read up to
- *  `readChars` characters); and the page's first `<base href>`. Inside an iframe element, only its end tag is a tag. */
+ *  `readChars` characters); the page's first `<base href>`; and each `embed` element's `src` and `object` element's
+ *  `data` whose `type` is application/pdf (parameters dropped, case ignored), in page order (`pdfs`, null without one).
+ *  Inside an iframe element, only its end tag is a tag. */
 export class FrameScan {
   #at = 0;
   #frameset = 0;
   #base: string | null = null;
   #open: { src: string | null; text: string[]; read: number } | null = null;
   readonly #frames: Array<{ src: string | null; text: string }> = [];
+  readonly #pdfs: Array<string | null> = [];
   readonly #next: (at: number) => Tag | null;
 
   constructor(readonly html: string, readonly decode: Decode, readonly readChars: number) {
@@ -767,6 +787,10 @@ export class FrameScan {
       else if (name === "base" && this.#base === null) this.#base = attrOf(insideOf(html, name, lt, gt), "href", this.decode);
       else if (name === "iframe") this.#open = { src: attrOf(insideOf(html, name, lt, gt), "src", this.decode), text: [], read: 0 };
       else if (name === "frame" && this.#frameset > 0) this.#frames.push({ src: attrOf(insideOf(html, name, lt, gt), "src", this.decode), text: "" });
+      else if (name === "embed" || name === "object") {
+        const inside = insideOf(html, name, lt, gt);
+        if (attrOf(inside, "type", this.decode)?.split(";")[0].trim().toLowerCase() === "application/pdf") this.#pdfs.push(attrOf(inside, name === "embed" ? "src" : "data", this.decode));
+      }
     }
     if (this.done && this.#open) this.#close();
     return this.done;
@@ -785,9 +809,9 @@ export class FrameScan {
     this.#open = null;
   }
 
-  /** The frames scanned, and the first base href (null without one). */
-  result(): { frames: Array<{ src: string | null; text: string }>; base: string | null } {
-    return { frames: [...this.#frames], base: this.#base };
+  /** The frames scanned, the first base href (null without one), and the PDF elements' sources. */
+  result(): { frames: Array<{ src: string | null; text: string }>; base: string | null; pdfs: Array<string | null> } {
+    return { frames: [...this.#frames], base: this.#base, pdfs: [...this.#pdfs] };
   }
 }
 

@@ -17,8 +17,9 @@ import { isJson, ownOrigin } from "./page.js";
 import { isObject, type Json } from "./validate.js";
 import { serveFile } from "./serve-file.js";
 import { createdRunTask, declaresTasks, tasksExtension } from "./mcp-tasks.js";
-import { COMPUTER_INSTRUCTIONS, computerTools, EXEC_TASKS } from "./mcp-computers.js";
-import { ArgumentError, type Context, id, json, keyHeader, keyInput, lateResult, MAX_TEXT, MCP_TIMING, type McpTiming, optionalText, pick, READ, resultOf, routed, RUN_ID, text, type Tool, withKey, within, without, WRITE } from "./mcp-tool.js";
+import { COMPUTER_INSTRUCTIONS, computerTools, EXEC_TASKS, START_TASKS } from "./mcp-computers.js";
+import { DISK_INSTRUCTIONS, diskTools } from "./mcp-disks.js";
+import { ArgumentError, type Context, fileResult, fileSchema, id, json, keyHeader, keyInput, lateResult, MAX_TEXT, MCP_TIMING, type McpTiming, optionalText, output, pick, READ, resultOf, routed, RUN_ID, text, type Tool, withKey, within, without, WRITE } from "./mcp-tool.js";
 
 export { MAX_TEXT };
 export const MCP_PATH = "/v2/mcp";
@@ -51,8 +52,8 @@ export type Extension = {
   methods: Record<string, { named?: string }>;
   answer: (method: string, params: Json, context: Context, client: Json) => Promise<{ result: Json } | Failure>;
 };
-/** The Tasks extension over the runs and the computer tools' commands in the background. */
-const EXTENSIONS: readonly Extension[] = [tasksExtension(new Map([["exec", EXEC_TASKS]]))];
+/** The Tasks extension over runs, computer starts and background commands. */
+const EXTENSIONS: readonly Extension[] = [tasksExtension(new Map([["start", START_TASKS], ["exec", EXEC_TASKS]]))];
 const extensionOf = (method: string): Extension | undefined => EXTENSIONS.find((extension) => Object.hasOwn(extension.methods, method));
 const MAX_BODY = 1 << 20;
 /** `runs_events`' page when the caller names no limit: small enough for a client's tool output. */
@@ -68,11 +69,6 @@ const DEFINITION = {
   definition: { type: "object", description: "Optional: any other definition field, as POST /v2/agents takes it (place, say), which the route checks as it checks every field. A field named outright here wins over the same one inside definition." },
 };
 
-/** An output schema for a tool whose structured content is this server's own shape, never a route's body passed
- *  through: one of `shapes`, or a refusal (the routes' error envelope, which an error result holds too, and some
- *  clients check an error result's content against the schema as well). */
-const REFUSAL = { type: "object", required: ["error"], properties: { error: { type: "object", required: ["code", "message"], properties: { code: { type: "string" }, message: { type: "string" } } } } };
-const output = (...shapes: Json[]): Json => ({ type: "object", anyOf: [...shapes, REFUSAL] });
 const STRINGS = { type: "array", items: { type: "string" } };
 
 /** A tool's definition: `definition`'s fields, passed through as they are for the route's own checks (so a field the
@@ -220,29 +216,14 @@ export const TOOLS: Tool[] = [
     inputSchema: { type: "object", required: ["run_id"], properties: { run_id: RUN_ID, path: { type: "string", description: "Optional: a path from the list." } } },
     outputSchema: output(
       { type: "object", required: ["run_id", "files"], properties: { run_id: { type: "string" }, files: { type: "array", items: { type: "object", required: ["path"], properties: { path: { type: "string" } } } } } },
-      {
-        type: "object",
-        required: ["run_id", "path", "content_type", "size_bytes", "url", "truncated", "text"],
-        properties: {
-          run_id: { type: "string" }, path: { type: "string" }, content_type: { type: "string" }, size_bytes: { type: "integer", minimum: 0 }, url: { type: "string" },
-          truncated: { type: "boolean", description: "The text was cut; read the rest at url." }, text: { type: ["string", "null"], description: "The file's text; null for a binary file." },
-        },
-      },
+      fileSchema({ run_id: { type: "string" } }),
     ),
     run: async (args, context) => {
       const run = text(args, "run_id");
       const path = optionalText(args, "path");
       if (path === undefined) return resultOf(await context.call({ method: "GET", path: `/runs/${id(run)}/files` }));
       const route = `/runs/${id(run)}/files/${path.split("/").map(id).join("/")}`;
-      const answer = await context.call({ method: "GET", path: route }, MAX_TEXT);
-      if (answer.status >= 400) return resultOf(answer);
-      const type = (answer.headers["content-type"] ?? "application/octet-stream").split(";")[0]!.trim();
-      const size = Number(answer.headers["content-length"] ?? answer.bytes.length);
-      const url = `${context.origin}/v2${route}`;
-      const textual = type.startsWith("text/") || type === "application/json" || type === "application/x-ndjson";
-      const file = { run_id: run, path, content_type: type, size_bytes: size, url, truncated: textual && answer.tooBig, text: textual ? answer.bytes.toString("utf8") : null };
-      const shown = textual ? `${file.text}${file.truncated ? `\n\n[cut at ${MAX_TEXT >> 10} KiB of ${size} bytes: read the rest at ${url}]` : ""}` : `A ${type} file of ${size} bytes: download it from ${url} with the token.`;
-      return { content: [{ type: "text", text: shown }], structuredContent: file };
+      return fileResult(context, route, path, { run_id: run });
     },
   },
   {
@@ -356,10 +337,10 @@ export async function answerLlms(req: IncomingMessage, res: ServerResponse): Pro
  *  The computer tools (mcp-computers.ts) are always listed (tools/list is the same for every caller and clients keep
  *  it): they call the held computers' routes (computers-held.ts), which, with no provider ready, say why for each. */
 export function mcpEndpoint({ route, authorized, authFailed, version, timing: shortened }: { route: Route; authorized: (header: string, req: IncomingMessage) => boolean; authFailed: (route: string, reason: string) => void; version: string; timing?: Partial<McpTiming> }) {
-  const tools = [...TOOLS, ...computerTools()];
+  const tools = [...TOOLS, ...computerTools(), ...diskTools()];
   const schema = schemaOf(tools);
   const timing: McpTiming = { ...MCP_TIMING, ...shortened };
-  const instructions = `${INSTRUCTIONS} ${COMPUTER_INSTRUCTIONS}`;
+  const instructions = `${INSTRUCTIONS} ${COMPUTER_INSTRUCTIONS} ${DISK_INSTRUCTIONS}`;
   function reply(res: ServerResponse, status: number, body?: unknown, headers: Record<string, string> = {}): void {
     res.writeHead(status, { ...(body === undefined ? {} : { "content-type": "application/json" }), "cache-control": "no-store", "x-content-type-options": "nosniff", ...headers });
     res.end(body === undefined ? undefined : JSON.stringify(body));

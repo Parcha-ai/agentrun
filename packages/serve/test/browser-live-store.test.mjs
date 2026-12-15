@@ -57,9 +57,9 @@ test("an old session's release that crosses a new session's put never removes th
     const old = handover(`ar-run-1-${i}`);
     const fresh = handover(`ar-run-1-${i}b`);
     await putLiveViewer(store, KEY, claim, old);
-    await Promise.all([dropLiveViewer(store, claim, old.tag), putLiveViewer(store, KEY, claim, fresh)]);
+    await Promise.all([dropLiveViewer(store, claim, old), putLiveViewer(store, KEY, claim, fresh)]);
     assert.equal((await liveViewer(store, KEY, RUN))?.tag, fresh.tag, `round ${i}: the new session's viewer is still handed over`);
-    await dropLiveViewer(store, claim, fresh.tag);
+    await dropLiveViewer(store, claim, fresh);
     assert.equal(await liveViewer(store, KEY, RUN), undefined, `round ${i}: its own release removes it`);
   }
 });
@@ -75,14 +75,14 @@ test("a release removes its own row and leaves another session's; with no tag, e
   store.advance(1);
   await putLiveViewer(store, KEY, claim, b);
   await putLiveViewer(store, KEY, other, c);
-  await dropLiveViewer(store, claim, b.tag);
+  await dropLiveViewer(store, claim, b);
   assert.equal((await liveViewer(store, KEY, RUN))?.tag, a.tag, "the other session's is still there");
   await putLiveViewer(store, KEY, claim, b);
-  await dropLiveViewer(store, claim);
+  await store.liveViewers.drop(claim, "browser");
   assert.equal(await liveViewer(store, KEY, RUN), undefined);
   assert.deepEqual((await readLiveViewers(store, KEY, "run-2")).map((v) => v.tag), [c.tag], "another run's is never touched");
   // A tag that is not a session's names no row: nothing is dropped.
-  await dropLiveViewer(store, other, "../ar-run-3-1");
+  await dropLiveViewer(store, other, { ...c, tag: "../ar-run-3-1" });
   assert.deepEqual((await readLiveViewers(store, KEY, "run-2")).map((v) => v.tag), [c.tag]);
 });
 
@@ -93,8 +93,8 @@ test("a stale claim's put answers false and writes nothing; its drop drops nothi
   const kept = handover("ar-run-1-1");
   assert.equal(await putLiveViewer(store, KEY, second, kept), true);
   assert.equal(await putLiveViewer(store, KEY, first, handover("ar-run-1-2")), false, "fenced");
-  await dropLiveViewer(store, first);
-  await dropLiveViewer(store, first, kept.tag);
+  await store.liveViewers.drop(first, "browser");
+  await dropLiveViewer(store, first, kept);
   assert.deepEqual((await readLiveViewers(store, KEY, RUN)).map((v) => v.tag), [kept.tag], "nothing written, nothing dropped");
 });
 

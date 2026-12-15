@@ -1,0 +1,28 @@
+{
+  "package": "@parcha/agentrun",
+  "install": [
+    "agentrun", "client", "computer", "decisions", "dsl", "import", "jev", "pi-browser",
+    "run-adapters", "run-adapters-acp", "run-adapters-claude-agent", "run-adapters-codex", "serve", "web"
+  ],
+  "companions": [
+    "@parcha/agentrun-client", "@parcha/agentrun-computer", "@parcha/agentrun-decisions",
+    "@parcha/agentrun-dsl", "@parcha/agentrun-harness-acp", "@parcha/agentrun-harness-claude",
+    "@parcha/agentrun-harness-codex", "@parcha/agentrun-import", "@parcha/agentrun-jev",
+    "@parcha/agentrun-kernel", "@parcha/agentrun-serve", "@parcha/agentrun-web", "@parcha/pi-browser"
+  ],
+  "peers": ["@earendil-works/chord", "@earendil-works/pi-durable"],
+  "files": [{
+    "name": "check.sh",
+    "readme": "packages/agentrun/README.md",
+    "heading": "@parcha/agentrun",
+    "fence": "sh",
+    "index": 1,
+    "replace": [["npx @parcha/agentrun", "./node_modules/.bin/agentrun"]]
+  }],
+  "command": ["sh", "check.sh"],
+  "expect": {
+    "exitCode": 0,
+    "pattern": "^Usage: agentrun connect"
+  },
+  "timeoutMs": 120000
+}

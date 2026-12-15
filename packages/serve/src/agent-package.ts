@@ -135,7 +135,10 @@ export function agentPackage(input: ExportInput): AgentPackage {
       blocked.push({ kind: "mcp_server", name: server, reason: "It is not a saved MCP server here: a local (stdio) server the agent was given on its own machine stays there. Save it as a remote MCP server, or take its tools out of the agent." });
       continue;
     }
-    if (saved.source.source === "url") {
+    // A gateway server is a path on the model gateway, not an address of its own: the target's runs call it on the target's
+    // gateway with their own model key, so nothing of it is blocked; it is saved again there.
+    if (saved.source.source === "url" && saved.auth === "gateway") remade.push({ kind: "mcp_server", name: server, reason: "It is on the model gateway: save it on the target's, where each run calls it with its own model key." });
+    else if (saved.source.source === "url") {
       const why: string[] = [];
       let host = "";
       try {
@@ -304,12 +307,17 @@ export function agentPackage(input: ExportInput): AgentPackage {
   const secrets = [...new Set([...(template?.secrets ?? []), ...((plain ?? []).some(isMonidName) ? ["MONID_API_KEY"] : [])])].sort();
   if (template && !template.secrets) remade.push({ kind: "secrets", name: template.id, reason: `The key names version ${template.version} of ${template.id} declares were not kept when it was applied here, so the package names none: save the keys the agent uses on the target, and name them under secrets in ${MANIFEST}.` });
   const bash = settings.bash?.policy;
-  // fal's models, beside the fal tool alone (templates.ts reads tool_policy.fal only on a package that grants fal).
-  const falModels = plain?.includes(FAL_TOOL) ? falModelsOf((settings[FAL_TOOL] as { models?: unknown } | undefined)?.models) : undefined;
-  const policy = { ...(typeof bash === "string" && plain?.includes("bash") ? { bash } : {}), ...(falModels ? { [FAL_TOOL]: { models: [...falModels] } } : {}) };
+  // fal's models, beside the fal tool alone (templates.ts reads tool_policy.fal only on a package that grants fal), and
+  // only_listed beside them where the agent holds its fal tool to them: apply writes both back (templates.ts compiled).
+  const fal = settings[FAL_TOOL] as { models?: unknown; only_listed?: unknown } | undefined;
+  const falModels = plain?.includes(FAL_TOOL) ? falModelsOf(fal?.models) : undefined;
+  const policy = { ...(typeof bash === "string" && plain?.includes("bash") ? { bash } : {}), ...(falModels ? { [FAL_TOOL]: { models: [...falModels], ...(fal?.only_listed === true ? { only_listed: true } : {}) } } : {}) };
   // Bash's policy holds every shell tool, and a package writes it only beside bash: a shell tool kept without bash would
   // run there what the policy refuses here.
   const shellKept = (plain ?? []).filter((tool) => Object.hasOwn(SHELL_FAMILY, tool));
+  // A fal tool held to no models makes no job here; a package writes only_listed beside models alone, so without them the
+  // target's fal tool would make jobs on any model fal's catalog has that its server can price.
+  if (plain?.includes(FAL_TOOL) && fal?.only_listed === true && !falModels) blocked.push({ kind: "tool_policy", name: FAL_TOOL, reason: "Its fal tool is held to its listed models (only_listed) and lists none, so it makes no job here, and a package writes only_listed beside its models alone: list the models it may use, or take fal out of the agent." });
   if (typeof bash === "string" && shellKept.length && !shellKept.includes("bash")) blocked.push({ kind: "tool_policy", name: "bash", reason: `Its bash policy (${bash}) holds ${shellKept.join(", ")}, and a package writes that policy only beside bash: grant bash too, or take ${shellKept.length === 1 ? "it" : "them"} out of the agent.` });
   const description = (agent.description?.trim() || agent.name).slice(0, 1024);
   // A package's budget is a spend cap per run first: the agent's max_cost_usd. A trigger keeps its own cap, or none.

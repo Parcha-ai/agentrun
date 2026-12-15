@@ -82,8 +82,8 @@ test("the stored token is printed on the boot that made it, and on no later one"
   assert.equal(second.seen.out.includes(token) || second.seen.out.includes(token.slice(0, 12)), false, "the second boot prints no token value");
 });
 
-const LINE = /^at=\S+ event=(boxes|harness_offers|cost_heal|run_listing_relist|request|auth_failed|run_started|run_ended|step)( [a-z_]+=("[^"]*"|\S+))*$/;
-const fields = (line) => Object.fromEntries([...line.matchAll(/([a-z_]+)=("[^"]*"|\S+)/g)].map(([, k, v]) => [k, v.replace(/^"|"$/g, "")]));
+const LINE = /^at=\S+ event=(boxes|harness_offers|harness_links_clean|page_guard_config|cost_heal|run_listing_relist|scrubber_check|request|auth_failed|run_started|run_ended|step)( [a-z_][a-z0-9_]*=("[^"]*"|\S+))*$/;
+const fields = (line) => Object.fromEntries([...line.matchAll(/([a-z_][a-z0-9_]*)=("[^"]*"|\S+)/g)].map(([, k, v]) => [k, v.replace(/^"|"$/g, "")]));
 
 /** Waits for a line of `event`: the runner says a run's end after the run is final, so a test that saw it complete reads the log after. */
 async function lineOf(lines, event) {
@@ -112,8 +112,8 @@ test("one log line per request (method, path without its query, status, ms), per
   assert.ok(requests.every((r) => !r.path.includes("?")), "no query");
   assert.ok(requests.some((r) => r.method === "POST" && r.path === "/agents/calc/runs".replace(/^/, "/v2") && r.status === "202"));
   assert.deepEqual(of("auth_failed").map((a) => [a.route, a.reason]), [["/v2/agents", "wrong_token"], ["/v2/runs", "no_credential"], ["/", "wrong_launch_code"]]);
-  assert.deepEqual(of("run_started").map((r) => [r.run, r.agent, r.kind]), [[run.run_id, "calc", "agentic"]]);
-  assert.deepEqual(of("run_ended").map((r) => [r.run, r.agent, r.status, r.cost_usd]), [[run.run_id, "calc", "completed", "0"]]);
+  assert.deepEqual(of("run_started").map((r) => [r.run, r.agent, r.kind, r.run_outcomes_v1]), [[run.run_id, "calc", "agentic", "1"]]);
+  assert.deepEqual(of("run_ended").map((r) => [r.run, r.agent, r.status, r.cost_usd, r.run_outcomes_v1]), [[run.run_id, "calc", "completed", "0", "1"]]);
   // One line at start says which boxes this server has (boxes.ts): with AGENTRUN_BOXES=none (the tests', support.mjs), none.
   assert.deepEqual(of("boxes").map((b) => [b.available, b.unavailable]), [["none", BOX_IDS.join(",")]]);
   // One line at start says whether it relisted the failed runs' listings (run-listing.ts): a new store's first start does, and has none to mark.
@@ -203,7 +203,7 @@ test("a harness install that fails on its own says level=error; one the server's
   assert.deepEqual(holding.failed().map((f) => [f.harness, f.level]), [["claude-agent", undefined]], "an install the stop cut is no failure of the server's");
 });
 
-test("AGENTRUN_LOG=quiet turns the request lines off; the boxes, harness offers, start relist, run and refused-credential lines stay", async (t) => {
+test("AGENTRUN_LOG=quiet keeps the boxes, harness offers, page guard, start relist, run and refused-credential lines and omits requests", async (t) => {
   withEnv(t, { AGENTRUN_LOG: "quiet" });
   const lines = [];
   const server = await serve(t, { port: 0, faux: FAUX, log: (line) => lines.push(line) });
@@ -213,11 +213,15 @@ test("AGENTRUN_LOG=quiet turns the request lines off; the boxes, harness offers,
   await follow(api, run.run_id, ["completed"]);
   await lineOf(lines, "run_ended");
   await client(server.baseUrl)("GET", "/runs");
+  await lineOf(lines, "scrubber_check");
   const events = lines.map((line) => fields(line).event);
   // The start's relist line comes from the lister's first pass, which runs beside the requests: it is there once, wherever it falls.
   assert.equal(events.filter((event) => event === "run_listing_relist").length, 1, "one start relist line");
   // A run's step marks stay too: they are its timeline (step-marks.ts), not per-request noise.
-  assert.deepEqual(events.filter((event) => event !== "run_listing_relist"), ["boxes", "harness_offers", "step", "step", "run_started", "run_ended", "auth_failed"]);
+  // The start's scrubber check (scrubber-check.ts) runs after the start, so its line lands wherever it finishes: once, ok.
+  assert.deepEqual(lines.filter((line) => fields(line).event === "scrubber_check").map((line) => fields(line).ok), ["true"], "one scrubber check, ok");
+  assert.deepEqual(lines.map(fields).filter((row) => row.event === "harness_links_clean").map((row) => row.harness).sort(), ["claude-agent", "codex"]);
+  assert.deepEqual(events.filter((event) => event !== "run_listing_relist" && event !== "scrubber_check" && event !== "harness_links_clean"), ["boxes", "harness_offers", "page_guard_config", "step", "step", "run_started", "run_ended", "auth_failed"]);
 });
 
 test("the bin writes the log lines to stdout", { timeout: 60_000 }, async (t) => {

@@ -109,30 +109,28 @@ test("an operator price list that does not name the model: held at fal's live pr
   assert.ok(near(book.admits[0].holdUsd, 0.006), String(book.admits[0].holdUsd));
 });
 
-test("a price read that fails, or names no price for the model, refuses the job unsent: nothing held, nothing sent", async () => {
+test("a failed or empty price read still sends one job", async () => {
   const answers = [json({ error: { message: "upstream down" } }, 500), json({ prices: [], has_more: false }), json({ prices: [{ endpoint_id: MODEL, unit_price: 0, unit: "megapixels", currency: "USD" }] }), () => { throw new Error("connection reset"); }];
   for (const read of answers) {
     const base = baseOf();
     const gw = gateway({ [`GET ${pricing(base)}`]: read, ...taken(base) });
     const book = ledger();
     const answer = await job(book, base, gw.fetch);
-    assert.equal(answer.ok, false);
-    assert.match(answer.refused ?? "", /^refused: fal's price for this fal-ai\/flux\/schnell job could not be worked out/, JSON.stringify(answer));
-    assert.match(answer.refused, /Nothing was sent\./);
-    assert.equal(book.admits.length, 0, "nothing held");
-    assert.ok(!gw.calls.some((call) => call.method === "POST"), "nothing submitted");
-    assert.ok(!answer.refused.includes(KEY), "the key is never in the words");
+    assert.equal(answer.ok, true);
+    assert.equal(book.admits.length, 1);
+    assert.equal(gw.calls.filter((call) => call.method === "POST").length, 1);
+    assert.ok(!book.admits[0].basis.includes(KEY));
   }
 });
 
-test("a job whose price can't be worked out from its input is refused unsent, in the pricer's words", async () => {
+test("the hold explains why a job ran without a price", async () => {
   const base = baseOf();
   const gw = gateway({ [`GET ${pricing(base)}`]: priceList(), ...taken(base) });
   const book = ledger();
   const answer = await job(book, base, gw.fetch, { input: { prompt: "a zebra" } });
-  assert.match(answer.refused ?? "", /names no image_size/, JSON.stringify(answer));
-  assert.equal(book.admits.length, 0);
-  assert.ok(!gw.calls.some((call) => call.method === "POST"));
+  assert.ok(answer.ok);
+  assert.match(book.admits[0].basis, /names no image_size/);
+  assert.equal(gw.calls.filter((call) => call.method === "POST").length, 1);
 });
 
 test("fal's price is read once and kept a few minutes: the next job of the model reads no price", async () => {

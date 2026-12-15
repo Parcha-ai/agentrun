@@ -4,7 +4,7 @@
 // "no model request sent", never "Cost so far: $0 over 1 model request".
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { REQUEST_STARTED, timelineOf } from "../dist/timeline/index.js";
+import { answeredRequests, REQUEST_STARTED, timelineOf } from "../dist/timeline/index.js";
 import { assistant, custom, user } from "./timeline-lib-support.mjs";
 
 const rowsOf = (entries) => timelineOf(entries, { settled: true });
@@ -68,6 +68,35 @@ test("a provider's own 400, and a proxy refusal with no cap code, keep their Mod
   // The proxy's other refusals carry no code: the same words without the cap's code still show.
   const other = rowsOf([user("go"), started(), proxyRefused({ message: CAP_BODY.message, type: "agentrun_proxy" })]);
   assert.equal(failedRows(other).length, 1, "matched by the body's fields, never its words");
+});
+
+for (const [label, agentrunRequestOutcome] of [["an ordinary outcome", { kind: "answer" }], ["a malformed refusal", { kind: "refused" }]]) {
+  test(`a current error with ${label} keeps its price and failure row despite legacy cap text`, () => {
+    const errorMessage = `400 ${JSON.stringify({ error: CAP_BODY })}`;
+    const entries = [user("go"), started(), assistant([], 0, {
+      stopReason: "error", errorMessage, usage: { cost: { total: 0.02 } }, agentrunRequestOutcome,
+    })];
+    assert.deepEqual({
+      usage: usageOf(entries)?.usage,
+      errors: failedRows(rowsOf(entries)).length,
+      answered: answeredRequests(entries).length,
+    }, { usage: { usd: 0.02, requests: 1 }, errors: 1, answered: 1 });
+  });
+}
+
+test("a current cap refusal with neutral words adds no model failure, request or cost", () => {
+  const prior = [user("go"), started(), priced("one")];
+  const entries = [...prior, assistant([], 0, {
+    stopReason: "error",
+    errorMessage: "The request was declined.",
+    usage: { cost: { total: 0 } },
+    agentrunRequestOutcome: { kind: "refused", category: "cap" },
+  })];
+  assert.deepEqual({
+    usage: usageOf(entries)?.usage,
+    errors: failedRows(rowsOf(entries)).length,
+    answered: answeredRequests(entries).length,
+  }, { usage: usageOf(prior)?.usage, errors: 0, answered: 1 });
 });
 
 // A run its computer's start stopped (paid-calls.ts stopRun) is refused in that end's words, whose own code leads them

@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { builtinModels } from "@earendil-works/pi-ai/providers/all";
 import { currentIds, familyOf, FEATURED, pickerCandidates } from "../dist/model-form.js";
 import { MODEL_KEYS } from "../dist/model.js";
-import { withLocalModels } from "../dist/local-models.js";
+import { isUnreleased, withLocalModels } from "../dist/local-models.js";
 
 test("a family is an id's segments that are no version, and its version their numbers, in order", () => {
   assert.deepEqual(familyOf("claude-opus-5-5"), { family: "claude-opus", version: [5, 5] });
@@ -34,7 +34,8 @@ test("each vendor with a key here is offered its featured models first, then the
   for (const { vendor, ids } of FEATURED) {
     const own = offered.filter((ref) => ref.startsWith(`${vendor}/`)).map((ref) => ref.slice(vendor.length + 1));
     assert.deepEqual(own.slice(0, ids.length), [...ids], `${vendor}'s featured first`);
-    const listed = catalog.getModels(vendor).filter((model) => (model.type ?? "chat") === "chat").map((model) => model.id);
+    // A model priced ahead of its vendor's launch (local-models.ts isUnreleased) is in the catalog and never offered.
+    const listed = catalog.getModels(vendor).filter((model) => (model.type ?? "chat") === "chat" && !isUnreleased(vendor, model.id)).map((model) => model.id);
     assert.deepEqual(own.slice(ids.length), currentIds(listed).filter((id) => !ids.includes(id)), `${vendor}'s current models after them`);
     for (const id of own) assert.ok(catalog.getModel(vendor, id), `${vendor}/${id} is in the catalog`);
   }

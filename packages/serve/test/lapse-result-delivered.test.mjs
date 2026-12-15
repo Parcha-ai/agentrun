@@ -101,7 +101,8 @@ for (const subject of [piAdapterSubject, claudeAgentSubject, codexSubject]) {
     };
     runner = startRunner({
       store: renewsStall(store, () => stalled),
-      createLoop: subject.createLoop({ script: [{ call: "read" }, { sayLastResult: true }], tools, hooks }),
+      // Input with several keys: the rerun is bound to the intent's recorded input, read back from each CLI's own transcript.
+      createLoop: subject.createLoop({ script: [{ call: "read", args: { path: "bench-5.txt", lines: 40, from: { line: 1 } } }, { sayLastResult: true }], tools, hooks }),
       name: "runner-a",
       ...TIMING,
       onEvent: (event) => {

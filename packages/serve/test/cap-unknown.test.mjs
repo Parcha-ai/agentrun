@@ -13,7 +13,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { bookedCapSpend } from "../dist/runner/metrics.js";
 import { runEntries } from "../dist/store-reads/journal.js";
-import { agent, follow, serve } from "./support.mjs";
+import { NO_WEB, agent, follow, serve } from "./support.mjs";
 import { until } from "./runner-support.mjs";
 
 
@@ -57,7 +57,7 @@ test("a Parallel request whose settle record could not be written: the cap, and 
   const open = [started, answer({ total: 0.002 }), marked];
   assert.equal(round(spentFrom(rowsOf(open))), 0.003, "a restarted process reads the held $0.001 as spent");
   assert.equal(timelineOf(open, { settled: true }).at(-1).usage.usd, null, "the run's shown cost: unknown, never the hold or $0");
-  assert.deepEqual(metersOf(open), { tools: null, tokens: 0.002, browser: { usd: 0, seconds: 0 }, others: null }, "the tools meter: unknown");
+  assert.deepEqual(metersOf(open), { tools: null, tokens: 0.002, browser: { usd: 0, seconds: 0 }, compute: 0, others: null }, "the tools meter: unknown");
 });
 
 test("a paid tool call a crash cut (marked, never settled) counts at its held figure in the cap's spend, leaves the run's reported cost unknown, and is no reported tool charge; settled, its charge alone", async (t) => {
@@ -68,13 +68,19 @@ test("a paid tool call a crash cut (marked, never settled) counts at its held fi
   const cut = [started, answer({ total: 0.002 }), marked(1)];
   assert.equal(round(spentFrom(rowsOf(cut))), 1.002, "the cap counts the held figure");
   assert.equal(timelineOf(cut, { settled: true }).at(-1).usage.usd, null, "the run's cost is unknown, never 1.002");
-  assert.deepEqual(metersOf(cut), { tools: null, tokens: 0.002, browser: { usd: 0, seconds: 0 }, others: null }, "a cut call: the tools meter unknown, the tokens known, never the held $1");
+  assert.deepEqual(metersOf(cut), { tools: null, tokens: 0.002, browser: { usd: 0, seconds: 0 }, compute: 0, others: null }, "a cut call: the tools meter unknown, the tokens known, never the held $1");
   const settled = [...cut, charged(0.003)];
   assert.equal(round(spentFrom(rowsOf(settled))), 0.005, "its charge, not both");
   assert.equal(timelineOf(settled, { settled: true }).at(-1).usage.usd, 0.005);
-  assert.deepEqual(metersOf(settled), { tools: 0.003, tokens: 0.002, browser: { usd: 0, seconds: 0 }, others: 0.003 });
+  assert.deepEqual(metersOf(settled), { tools: 0.003, tokens: 0.002, browser: { usd: 0, seconds: 0 }, compute: 0, others: 0.003 });
   assert.equal(metersOf([...settled, { kind: TOOL_COST, data: { call: "c2", usd: null } }]).tools, null, "an unknown charge is unknown");
   assert.deepEqual(metersOf([...settled, { kind: TOOL_COST, data: { tool: "browser", charged_by: "browserbase", call: "c3", usd: 0.002, seconds: 60 } }]).browser, { usd: 0.002, seconds: 60 }, "the browser's session time apart, with its seconds");
+  // A computer's time (compute-cost.ts, tool "compute") apart too: in tools, never in others; one of unknown cost unknown
+  // on its own figure alone.
+  const computed = metersOf([...settled, { kind: TOOL_COST, data: { tool: "compute", charged_by: "daytona", tag: "vcpu", usd: 0.004 } }]);
+  assert.deepEqual([round(computed.tools), computed.compute, computed.others], [0.007, 0.004, 0.003], "the computer's time apart");
+  const unknownCompute = metersOf([...settled, { kind: TOOL_COST, data: { tool: "compute", charged_by: "daytona", tag: "vcpu" } }]);
+  assert.deepEqual([unknownCompute.tools, unknownCompute.compute, unknownCompute.others], [null, null, 0.003], "an unknown computer charge leaves others known");
   // A live run's tools, from the same rows as its cost: the charge's line, never a mark.
   const { toolCostOf } = await import("../dist/run-view.js");
   assert.equal(toolCostOf(timelineOf(cut)), 0);
@@ -393,7 +399,7 @@ test("QA 7.4: a pi run under a $1 cap, stopped while its clamped request is out,
 test("a capped pi run refused for room with no stop pauses at its cap: its cost stays the known total it spent, and the refused request counts as no request", async (t) => {
   const { api, store } = await serve(t, { faux: new URL("./fixtures/faux-input-priced.mjs", import.meta.url).pathname });
   // A probe: one paid request (asking the person), to learn what one costs.
-  assert.equal((await api("POST", "/agents", agent("probe", { tools: ["ask_person"] }))).status, 201);
+  assert.equal((await api("POST", "/agents", agent("probe", { tools: ["ask_person"], tool_settings: NO_WEB }))).status, 201);
   const probe = (await api("POST", "/agents/probe/runs", { input: { content: "Pick a region." } })).body.run_id;
   await follow(api, probe, ["input_required"]);
   const first = (await view(api, probe)).cost.usd;
@@ -403,7 +409,7 @@ test("a capped pi run refused for room with no stop pauses at its cap: its cost 
   // line is near $1.05; under it the run is told to finish), so the ask goes with no note. The answer is a long message,
   // input priced: its least, its 20,000 bytes read as tokens (about $2), is more than what the cap leaves after the ask,
   // so it cannot be bought.
-  assert.equal((await api("POST", "/agents", agent("plain", { tools: ["ask_person"] }))).status, 201);
+  assert.equal((await api("POST", "/agents", agent("plain", { tools: ["ask_person"], tool_settings: NO_WEB }))).status, 201);
   const runId = (await api("POST", "/agents/plain/runs", { input: { content: "Pick a region." }, max_cost_usd: 1.2 })).body.run_id;
   await follow(api, runId, ["input_required"]);
   assert.equal((await api("POST", `/runs/${runId}/messages`, { content: "eu ".repeat(6_666) })).body.mode, "answer");

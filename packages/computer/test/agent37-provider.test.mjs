@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { codeOfError } from "../dist/hosted/process.js";
+import { PROVIDERS, offerOf, providerSizes } from "../dist/index.js";
 import * as registry from "../dist/providers.js";
 import { API_URL, fakeAgent37, fakeRest, isKill, KEY, keyPair, killsExited, MAX_SESSIONS, PROXY } from "./fake-agent37.mjs";
 import { refusesHttp } from "./https-refusal.mjs";
@@ -163,7 +164,7 @@ test("create posts the template, type, region, name, labels as metadata, deny-al
 		template: "agent37-base",
 		type: "vm",
 		region: "us",
-		resources: { cpu: 4, memory: 8 },
+		resources: { cpu: 4, memory: 8, disk: 6 },
 		name: "computer-0123456789ab",
 		metadata: request().labels,
 		network: "deny-all",
@@ -173,6 +174,29 @@ test("create posts the template, type, region, name, labels as metadata, deny-al
 	await host.create({ ...request(), egress: true }, CTX);
 	assert.equal(rest.calls[1].body.network, "allow-all", "egress (an Archil computer's root, or open's or a list's proxy) is allow-all");
 	assert.equal(rest.calls[1].body.resources, undefined, "no size asked, none sent");
+	await host.create({ ...request(), cpus: 4 }, CTX);
+	assert.deepEqual(rest.calls[2].body.resources, { cpu: 4, memory: 8 }, "a partial size keeps the template's disk");
+});
+
+test("each named Agent37 size gives discovery and the vendor create the same disk capacity", async () => {
+	const entry = PROVIDERS.find(({ id }) => id === "agent37");
+	// Each size's price: Agent37's $0.80 a vCPU, $0.70 a GB of memory and $0.08 a GB of disk a month, over 730 hours.
+	const presets = [
+		["cpu-2x4", { cpu: 2, memory: 4, disk: 4 }, 0.006466],
+		["cpu-4x8", { cpu: 4, memory: 8, disk: 6 }, 0.012712],
+		["cpu-4x16", { cpu: 4, memory: 16, disk: 12 }, 0.021041],
+		["cpu-4x32", { cpu: 4, memory: 32, disk: 24 }, 0.037699],
+	];
+	for (const kind of ["sandbox", "desktop"]) {
+		assert.deepEqual(providerSizes(entry, kind).types.map(({ name }) => name), presets.map(([name]) => name));
+		for (const [name, expected, usdPerHour] of presets) {
+			const { size } = offerOf({ kind, size: name }, entry);
+			assert.deepEqual(size, { via: "type", name, cpus: expected.cpu, memoryGb: expected.memory, diskGb: expected.disk, usdPerHour });
+			const { rest, host } = restOnly();
+			await host.create({ ...request(), cpus: size.cpus, memoryMb: size.memoryGb * 1024 }, CTX);
+			assert.deepEqual(rest.calls[0].body.resources, expected);
+		}
+	}
 });
 
 test("get reads an instance back as a machine; an unknown id is none; list answers the whole workspace, which the adapter matches by labels; delete twice is done", async () => {

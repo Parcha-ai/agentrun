@@ -132,13 +132,13 @@ describe("starting a race: an agent and a run of it per lane", () => {
       { name: "write", available: true, harnesses: ["pi", "codex", "claude-agent"] },
       { name: "web_search", available: false, reason: "No key.", harnesses: ["pi"] },
       { name: "bash", available: true, sandbox_only: true, harnesses: ["pi"] },
-      { name: "browser", available: true, runner_only: true, harnesses: ["pi"] },
+      { name: "browser", available: true, harnesses: ["pi"] },
     ]);
     // Places not read: the runner's tools, no shell.
     expect(laneKit("pi", offers, null, null)).toEqual({ tools: ["read", "write", "browser"] });
-    // A box by default: pi gets the shell (no browser, which runs on the runner only), so the server runs it in the box.
+    // A box by default: pi gets the shell and the browser beside it, so the server runs it in the box.
     const boxed: Places = { modes: ["runner", "sandbox"], boxes: [{ id: "daytona", available: true }], defaultPlace: { mode: "sandbox", box: "daytona" } };
-    expect(laneKit("pi", offers, boxed, null)).toEqual({ tools: ["read", "write", "bash"] });
+    expect(laneKit("pi", offers, boxed, null)).toEqual({ tools: ["read", "write", "bash", "browser"] });
     expect(defaultPlaceOf(false, laneKit("pi", offers, boxed, null).tools, boxed)).toEqual({ mode: "sandbox", box: "daytona" });
     // An adapter harness gets no shell, so it runs on the runner as a new agent of it does: no box started for it, and
     // Claude Code's login (the runner's alone) still runs it.
@@ -156,7 +156,7 @@ describe("starting a race: an agent and a run of it per lane", () => {
       { name: "read", available: true, harnesses: ["pi", "codex"] },
       { name: "bash", available: true, sandbox_only: true, harnesses: ["pi"] },
       { name: "bash_background", available: true, sandbox_only: true, harnesses: ["pi"] },
-      { name: "browser", available: true, runner_only: true, harnesses: ["pi"] },
+      { name: "browser", available: true, harnesses: ["pi"] },
     ]);
     const none = (shell: string) => [{ kind: "none", providers: [], shell }] as unknown as ComputerKindView[];
     const runner: Places = { modes: ["runner", "sandbox"], boxes: [{ id: "modal", available: true }], defaultPlace: { mode: "runner" } };

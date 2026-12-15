@@ -61,6 +61,31 @@ test("a server opening a released SQLite store leaves a pre-upgrade copy", sqlit
   assert.ok(existsSync(backup), "the server publishes the beta.230 store before upgrading it");
 });
 
+test("a refused SQLite upgrade leaves the release intact while a writer holds the lock", sqlite, async (t) => {
+  const { dir, file } = oldStore(t);
+  const holder = new DatabaseSync(file);
+  t.after(() => holder.close());
+  const read = () => ({
+    catalog: catalog(file),
+    version: holder.prepare("SELECT schema_version FROM store_meta").get(),
+    runs: holder.prepare("SELECT * FROM runs ORDER BY id").all(),
+  });
+  const before = read();
+  holder.exec("BEGIN IMMEDIATE");
+  try {
+    await assert.rejects(openSqliteStore({ dataDir: dir, busyTimeoutMs: 50 }), /lock|busy/i);
+    assert.deepEqual(read(), before);
+  } finally {
+    holder.exec("ROLLBACK");
+  }
+  const opened = await openSqliteStore({ dataDir: dir });
+  try {
+    assert.ok((await opened.schemaState()).version > before.version.schema_version);
+  } finally {
+    await opened.close();
+  }
+});
+
 test("the copy survives a kill after fetch_group, restores the golden answers, and is reused on retry", { ...sqlite, timeout: 90_000 }, async (t) => {
   const { dir, file, backup } = oldStore(t);
   const before = catalog(file);
@@ -125,10 +150,14 @@ test("startup reports the source size only while taking a new copy", sqlite, asy
   const { dir, file, backup } = oldStore(t);
   const size = (statSync(file).size / 2 ** 20).toFixed(1);
   await open(dir);
-  assert.deepEqual(lines, [`Backing up the store before upgrading… ${size} MiB`]);
+  assert.deepEqual(lines, [
+    `Backing up the store before upgrading… ${size} MiB`,
+    "Upgrading SQLite to schema 20. Copying 0 learning_items rows and 0 learning_saves rows.",
+  ]);
   const saved = identity(backup);
+  lines.length = 0;
   await open(dir);
-  assert.equal(lines.length, 1);
+  assert.deepEqual(lines, []);
   assert.deepEqual(identity(backup), saved);
 });
 

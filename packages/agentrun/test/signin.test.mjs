@@ -28,7 +28,8 @@ function scratch() {
   const dir = mkdtempSync(join(tmpdir(), "agentrun-signin-"));
   removeAtEnd(dir);
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !DROPPED.includes(name)));
-  return { dir, config: join(dir, ".config", "agentrun", "config.json"), env: { ...env, HOME: dir, XDG_CONFIG_HOME: join(dir, ".config"), AGENTRUN_BOXES: "none" } };
+  // CI: no login here opens a browser.
+  return { dir, config: join(dir, ".config", "agentrun", "config.json"), env: { ...env, HOME: dir, XDG_CONFIG_HOME: join(dir, ".config"), AGENTRUN_BOXES: "none", CI: "1" } };
 }
 
 /** The CLI in a child process (a server in this one answers it), killed after `timeout` ms, its code then null. */
@@ -99,12 +100,12 @@ function fakeClock(start = Date.parse("2026-11-22T04:00:00Z")) {
 
 /** The device sign-in against `server`, in this process on `clock`: the token, or the SignInError it stopped with, and
  *  what it said to the person. */
-async function signIn(server, clock = fakeClock()) {
+async function signIn(server, clock = fakeClock(), { tty = false, open } = {}) {
   const said = [];
-  const io = { stderr: { write: (chunk) => void said.push(String(chunk)) } };
+  const io = { stderr: { isTTY: tty, write: (chunk) => void said.push(String(chunk)) } };
   try {
     const offer = deviceOffer(await capabilitiesOf(server.base), server.base);
-    return { token: await deviceSignIn(server.base, offer, io, clock), said: said.join(""), waits: clock.waits };
+    return { token: await deviceSignIn(server.base, offer, io, { ...clock, open }), said: said.join(""), waits: clock.waits };
   } catch (error) {
     if (!(error instanceof SignInError)) throw error;
     return { error, said: said.join(""), waits: clock.waits };
@@ -162,6 +163,31 @@ test("login --to cloud: the device flow asks the capabilities' scope, names this
   assert.equal(server.of("GET", "/v2/agents/notes").at(-1).headers.authorization, `Bearer ${TOKEN}`);
 });
 
+test("login --to says which workspace the new key signs in to, from GET /caller with that key where the server serves it; else the server alone", async (t) => {
+  const caller = { kind: "workspace_key", key: { id: "key_1", name: "cli" }, workspace: { id: "ws_7", name: "Acme \x1b[31mOps" } };
+  const served = await deviceServer(t, { routes: (o) => ({
+    "GET /v2/capabilities": () => json(200, { version: "test", features: { caller: true }, sign_in: { device: { metadata: `${o}/auth/device`, scope: "agentrun:deploy" } } }),
+    "GET /v2/caller": () => json(200, caller),
+  }) });
+  const { env, config } = scratch();
+  const login = await cli(env, ["login", "--to", served.base]);
+  assert.equal(login.code, 0, login.err);
+  assert.deepEqual(JSON.parse(login.out), { base_url: served.base, config_file: config });
+  // The server's name, its control characters dropped: nothing a server answers moves the terminal.
+  assert.ok(login.err.endsWith("Signed in to Acme [31mOps (ws_7).\n"), login.err);
+  assert.equal(served.of("GET", "/v2/caller").at(-1).headers.authorization, `Bearer ${TOKEN}`);
+
+  // A server that serves no GET /caller, or whose answer is no caller: the server, and the key kept all the same.
+  for (const routes of [() => ({}), () => ({ "GET /v2/capabilities": (r) => json(200, { features: { caller: true }, sign_in: { device: { metadata: `http://${r.headers.host}/auth/device`, scope: "agentrun:deploy" } } }), "GET /v2/caller": () => json(500, { error: "boom" }) })]) {
+    const server = await deviceServer(t, { routes });
+    const other = scratch();
+    const plain = await cli(other.env, ["login", "--to", server.base]);
+    assert.equal(plain.code, 0, plain.err);
+    assert.ok(plain.err.endsWith(`Signed in to ${server.origin}.\n`), plain.err);
+    assert.deepEqual(JSON.parse(readFileSync(other.config, "utf8")), { base_url: server.base, api_key: TOKEN });
+  }
+});
+
 test("the poll waits the interval before each poll, again after authorization_pending, and ends with the token", async (t) => {
   const server = await deviceServer(t, { tokens: [pending, pending, issued] });
   const result = await signIn(server);
@@ -169,6 +195,40 @@ test("the poll waits the interval before each poll, again after authorization_pe
   assert.deepEqual(result.waits, [1000, 1000, 1000]);
   assert.equal(server.polls().length, 3);
   assert.match(result.said, /the code expires in 10 min/);
+});
+
+test("on a terminal the wait says the time left before each poll and clears its line at the end; off one, the code's expiry once", async (t) => {
+  const server = await deviceServer(t, { tokens: [pending, pending, issued] });
+  const result = await signIn(server, fakeClock(), { tty: true });
+  assert.equal(result.token, TOKEN);
+  const ticks = [...result.said.matchAll(/\r\x1b\[KWaiting for the sign-in to be approved there: (\d+:\d\d) left\./g)].map((m) => m[1]);
+  assert.deepEqual(ticks, ["10:00", "9:59", "9:58"], result.said);
+  assert.ok(result.said.endsWith("\r\x1b[K"), "the waiting line is cleared once the wait ends");
+  assert.doesNotMatch(result.said, /the code expires in/);
+
+  const plain = await signIn(await deviceServer(t, { tokens: [pending, issued] }));
+  assert.match(plain.said, /the code expires in 10 min\.\n/);
+  assert.doesNotMatch(plain.said, /\r|\x1b|left\./);
+});
+
+test("the approval page opens where a browser can, its code filled in; an address on another origin is never opened", async (t) => {
+  const opened = [];
+  const open = async (url) => (opened.push(url), true);
+  // Every address on the server's own origin: the complete one opens.
+  const home = await deviceServer(t, { routes: (o) => ({ "GET /auth/device": () => json(200, { ...metadataOf(o), verification_uri: `${o}/device` }), "POST /auth/device/code": () => json(200, { ...GRANT, verification_uri: `${o}/device`, verification_uri_complete: `${o}/device?code=KQ7-4MZ` }) }) });
+  const same = await signIn(home, fakeClock(), { open });
+  assert.equal(same.token, TOKEN);
+  assert.deepEqual(opened, [`${home.origin}/device?code=KQ7-4MZ`]);
+  assert.match(same.said, /enter the code KQ7-4MZ.*\nOpened the approval page in your browser\.\n/s);
+  // No browser here: the address and code alone, as before.
+  const none = await signIn(home, fakeClock(), { open: async () => false });
+  assert.doesNotMatch(none.said, /Opened/);
+  // The page on another origin than the server's: said, never opened.
+  opened.length = 0;
+  const away = await signIn(await deviceServer(t), fakeClock(), { open });
+  assert.equal(away.token, TOKEN);
+  assert.deepEqual(opened, []);
+  assert.doesNotMatch(away.said, /Opened/);
 });
 
 test("slow_down adds 5 s to the interval, cut at the code's expiry, which stops the wait, exit 4", async (t) => {

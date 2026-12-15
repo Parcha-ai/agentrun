@@ -2,9 +2,10 @@
 // is the host's, not the run's), in the server's memory alone, until it lifts or the server restarts. Each new run's Web
 // starts with them (webOf; a run's own process gets them in its spawn environment, holdsEnv: hold data alone, never a
 // key), and GET /capabilities reads them live. A run's own process hands each hold it meets back over its channel
-// (reportHold, run-child.ts); the server is their one writer. A keyed provider's hold stays the run's own.
-import type { Hold, ProviderId } from "@parcha/agentrun-web";
+// (webHoldOptions, run-child.ts); the server is their one writer. A keyed provider's hold stays the run's own.
+import type { Hold, ProviderId, WebConfig } from "@parcha/agentrun-web";
 import { holdingWords, isProviderId, providerOf } from "@parcha/agentrun-web/server";
+import { logLine } from "./print.js";
 
 /** A hold as the server keeps it: always with an end. */
 export type WebHold = Hold;
@@ -81,9 +82,16 @@ let reporter: (hold: Hold) => void = (hold) => void noteHold(hold);
 export function reportHoldsTo(report: (hold: Hold) => void): void {
   reporter = report;
 }
-/** `hold`, a keyless provider's, handed to the server (reportHoldsTo); a keyed one stays the run's. */
-export function reportHold(hold: Hold): void {
-  if (providerOf(hold.provider).keyless) reporter(hold);
+/** A run's initial hold observations and where to report the live limits it meets. */
+export function webHoldOptions(env: NodeJS.ProcessEnv, log: (line: string) => void): Required<Pick<WebConfig, "holds" | "onHold">> {
+  return {
+    // Read each source in order with its own clock sample.
+    holds: [...holdsFromEnv(env), ...activeHolds()],
+    onHold(hold) {
+      log(logLine("web_provider_held", { provider: hold.provider, tool: hold.tool, kind: hold.kind, until: Number.isFinite(hold.until) ? new Date(hold.until).toISOString() : "run" }));
+      if (providerOf(hold.provider).keyless) reporter(hold);
+    },
+  };
 }
 
 /** A held entry as GET /capabilities shows it on a web tool: the hold, its end as a date, and in words. */

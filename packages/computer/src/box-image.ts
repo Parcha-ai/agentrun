@@ -4,6 +4,7 @@
 // registers it in the owner's workspace, Modal pulls it) asks for it by this name; E2B starts from the public template
 // the release builds from it (boxE2bTemplate).
 import { recipeHash } from "../box/recipe.mjs";
+import type { ProviderEntry } from "./kinds.js";
 
 /** Where the release publishes the box image. */
 export const BOX_IMAGE_REPOSITORY = "ghcr.io/parcha-ai/agentrun-box";
@@ -18,6 +19,19 @@ export function boxRecipeHash(): string {
 
 /** The published box image this package's recipe names: ghcr.io/parcha-ai/agentrun-box:<recipe hash>. */
 export const boxImageRef = (): string => `${BOX_IMAGE_REPOSITORY}:${boxRecipeHash()}`;
+
+/** Apply the operator's image to a provider. Only this release's exact box image has the descriptor's fixed size. */
+export function withConfiguredImage(entry: ProviderEntry, namedImage: string): ProviderEntry {
+	const box = entry.boxImageSize;
+	if (box === undefined || namedImage !== `${box.imagePrefix}${boxRecipeHash()}`) return { ...entry, namedImage };
+	const { kind, size } = box;
+	return {
+		...entry,
+		namedImage,
+		sizes: { ...entry.sizes, [kind]: { ...entry.sizes?.[kind], default: size } },
+		defaultImage: { ...entry.defaultImage, [kind]: namedImage },
+	};
+}
 
 /**
  * The E2B team that publishes the box template: release.yml's box job builds the box image as the E2B template

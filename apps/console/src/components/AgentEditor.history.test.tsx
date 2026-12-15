@@ -31,7 +31,7 @@ describe("AgentEditor's History, a workflow agent's past revision", () => {
     expect(area.readOnly).toBe(true);
     expect(page.host.querySelector("svg")).not.toBeNull();
     expect(page.host.textContent).toContain("Read-only");
-    expect(page.host.textContent).toMatch(/against rev 2, the current one|Same as rev 2, the current one/);
+    expect(page.host.textContent).toMatch(/since rev 2, the current one|same as rev 2, the current one/);
     expect(page.button(/^Save revision$/)).toBeUndefined();
     expect(validate).not.toHaveBeenCalled();
     await page.click(/^Back to History$/);

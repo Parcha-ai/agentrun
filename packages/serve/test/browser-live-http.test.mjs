@@ -186,7 +186,7 @@ test("a runner-path run's viewer, from the store: the owner's GET is live with i
   viaComputer.ws.destroy();
 
   // The runner drops it (the session released): none, and the old link opens nothing.
-  await dropLiveViewer(w.store, w.claim, w.tag);
+  await dropLiveViewer(w.store, w.claim, { tag: w.tag, id: w.id });
   assert.deepEqual((await browserOf(w, { cookie: w.cookie })).json, { state: "none" });
   assert.equal((await liveWs(w, wsPath)).status, 404, "the old link's upgrade");
   assert.equal((await call(w.server.port, { path: pagePath, headers: { cookie: w.cookie } })).status, 404, "and its page");

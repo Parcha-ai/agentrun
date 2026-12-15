@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { redactedAnswer } from "../dist/key-refusal.js";
-import { redactLearned, redactSecrets, secretShapes } from "../dist/learn/secrets.js";
+import { redactLearned, redactSecrets, secretShapes } from "../dist/redact/secrets.js";
 import { scanned } from "../dist/redact/match.js";
 
 const KEY = ["not-a-secret", "x-0123456789abcdef"].join("-");

@@ -535,3 +535,24 @@ test("a duplicate begin whose first call's outcome could not be written stops wi
   assert.equal(drive.signal.aborted, true);
   assert.equal((await inner.read()).some((r) => r.kind === KERNEL_RECORDS.end), false, 'the log has no outcome');
 });
+
+test("a built-in call says on the live stream that it is one, and its end says what it returned; a host tool's call of the same name says neither", async () => {
+  const live = [];
+  const drive = await openDrive({ writer: await memorySessionStore().open('run-1'), signal: new AbortController().signal, live: (event) => live.push(event) });
+  const calls = new BuiltinCalls(drive);
+  assert.equal((await calls.begin({ callId: 'c1', name: 'WebSearch', input: { query: 'q' }, replay: 'never' })).run, true);
+  await calls.end('c1', { text: 'found it' });
+  assert.equal((await calls.begin({ callId: 'c2', name: 'WebSearch', input: { query: 'q' }, replay: 'never' })).run, true);
+  await calls.end('c2', { text: 'no network', isError: true });
+  const host = { name: 'WebSearch', description: 'Search.', inputSchema: { type: 'object' }, replay: 'safe', execute: async () => ({ text: 'hosted' }) };
+  await toolBridge(drive, [host]).call('WebSearch', { query: 'q' }, 'c3');
+  const said = live.filter((e) => e.type === 'tool_start' || e.type === 'tool_end').map(({ type, callId, builtin, result, isError }) => ({ type, callId, ...(builtin ? { builtin } : {}), ...(result !== undefined && callId !== 'c3' ? { result } : {}), ...(isError ? { isError } : {}) }));
+  assert.deepEqual(said, [
+    { type: 'tool_start', callId: 'c1', builtin: true },
+    { type: 'tool_end', callId: 'c1', result: 'found it' },
+    { type: 'tool_start', callId: 'c2', builtin: true },
+    { type: 'tool_end', callId: 'c2', result: 'no network', isError: true },
+    { type: 'tool_start', callId: 'c3' },
+    { type: 'tool_end', callId: 'c3' },
+  ]);
+});

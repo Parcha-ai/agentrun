@@ -15,7 +15,7 @@ import { CHATGPT_PLAN_ROW } from "../chatgpt-plan.js";
 import { calendarRowSecrets } from "../calendar/address.js";
 import { CALENDAR_ROW } from "../calendar/names.js";
 import { accountRowSecrets, EMAIL_ACCOUNT_ROW } from "../email/account.js";
-import { MIN_SECRET } from "../learn/secrets.js";
+import { MIN_SECRET } from "../redact/secrets.js";
 import { GATEWAY_KEY_ROW, gatewayKeyRowSecrets } from "../model-gateway.js";
 import { unseal } from "../sealing.js";
 import { besideTheStore, ServerSecrets } from "../server-secrets.js";

@@ -18,7 +18,7 @@
 // is dropped, so the model is offered exactly the host's tools. With `webSearch`, one hosted tool passes: Anthropic's web
 // search, exactly as the pinned CLI asks for it in the request its WebSearch tool makes. Usage is read from the stream's
 // `message_start` (input and cache tokens) and its last `message_delta` (output, and the searches the provider ran).
-import { messagesCachedAfter, messagesImagesIn, messagesInputAfter, messagesLocalInputTokens, providerInputOverhead, NATIVE_SEARCH_USD, ProxyRefusal, type BilledRequest, type InputCounter, type InputShape, type ProviderPolicy, type ProxyRequestContext, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
+import { messagesCachedAfter, messagesImagesIn, messagesInputAfter, messagesLocalInputTokens, providerInputOverhead, NATIVE_SEARCH_USD, ProxyRefusal, type BilledRequest, type InputCounter, type InputShape, type ProviderPolicy, type ProxyRequestContext, type StoppedInputCounter, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
 
 /** The prefix of the session's own tools, as the CLI names them (its in-process MCP server, `hands`). */
 export const OWN_TOOL_PREFIX = "mcp__hands__";
@@ -313,6 +313,16 @@ export function limitAnthropicOutput(body: Record<string, unknown>, max: number)
   return out;
 }
 
+/** A Claude model id as the refusal below may name it: a family and its version numbers (claude-opus-4-8, with a date or
+ *  [1m] after). A refusal carries none of the request's own words, so any other model is "another model". */
+const CLAUDE_ID = /^claude-(?:opus|sonnet|haiku|fable|mythos)-\d{1,2}(?:-\d{1,2})?(?:-\d{8})?(?:\[1m\])?$/;
+
+/** Why a request for model `asked` is refused, the session's model being `pinned`. The pinned CLI asks for another model by
+ *  itself when a safeguard flags a response, and shows a 401 or 403 as "Please run /login": the refusal is a 400, which
+ *  it shows as it is, and says how to go back to the session's model. */
+const offPin = (pinned: string, asked: unknown): string =>
+  `This session's model is pinned to ${pinned}; the CLI asked for ${typeof asked === "string" && CLAUDE_ID.test(asked) ? asked : "another model"} instead, as it does by itself when a safeguard flags a response. Run /model ${pinned} to go on with this session's model.`;
+
 /** The client tools a body offers, by name: the host's own side request (ProxyRequestContext.host) offers its own (a
  *  learned workflow node's `submit`), never a provider-hosted one. */
 const clientToolNames = (tools: unknown): string[] => (Array.isArray(tools) ? tools.filter((tool) => isPlain(tool) && (tool.type === undefined || tool.type === "custom") && typeof tool.name === "string").map((tool) => (tool as { name: string }).name) : []);
@@ -340,7 +350,7 @@ export function applyAnthropic(body: unknown, route: ProxyRoute, options: Anthro
   const chosen = isPlain(choice) && typeof choice.name === "string" && (allowed.has(choice.name) || (options.webSearch === true && choice.name === "web_search"));
   if (isPlain(choice) && choice.type === "tool" && !chosen) refuse(403, "tool_choice names a tool this session does not have");
   const small = options.smallModel ?? options.model;
-  if (body.model !== options.model && body.model !== small) refuse(403, "the model is not this session's");
+  if (body.model !== options.model && body.model !== small) refuse(400, offPin(options.model, body.model));
   // On a set clock, the CLI's date lines say its day, in its own system messages only (messageOnDay). The host's own side
   // requests carry none of the CLI's lines, and are left as they are.
   const day = context.host === undefined ? options.day?.() : undefined;
@@ -548,6 +558,29 @@ export const CLAUDE_OUTPUT_TOKENS_PER_SECOND_MOST = 1_000;
 /** Whether a model id names a Claude model (`claude-…`, or a gateway's `anthropic/claude-…`). */
 const isClaudeModel = (model: string): boolean => /(^|\/)claude-/i.test(model);
 
+/**
+ * A stopped request's input as its provider counts it, asked at a LiteLLM gateway's Messages count
+ * (`/v1/messages/count_tokens`, the request's own path with `/count_tokens`), for a request sent at a path ending in
+ * `/messages`. The count takes the request's model, messages, system and tools. Its answer is read only when the
+ * provider itself counted (`litellm_count_source: "provider"`): the gateway's local estimate, or no source, is no
+ * count, and the stop keeps its bound. A policy uses it only for a model that is not Claude's: a gateway that
+ * translates another model onto Messages starts its stream with no input (`message_start` at 0), where Claude's
+ * states it (anthropicInputRead).
+ */
+export const messagesStoppedCounter: StoppedInputCounter = {
+  path: (path) => {
+    const sent = /^(.*)\/messages$/.exec(path);
+    return sent ? `${sent[1]}/messages/count_tokens` : undefined;
+  },
+  body: (body) => ({
+    ...(typeof body.model === "string" ? { model: body.model } : {}),
+    messages: Array.isArray(body.messages) ? body.messages : [],
+    ...(body.system === undefined ? {} : { system: body.system }),
+    ...(Array.isArray(body.tools) ? { tools: body.tools } : {}),
+  }),
+  tokensOf: (answer) => (isPlain(answer) && answer.litellm_count_source === "provider" && typeof answer.input_tokens === "number" ? answer.input_tokens : undefined),
+};
+
 export function anthropicPolicy(options: AnthropicPolicyOptions): ProviderPolicy {
   // Each request's model's speed: a Claude model's, unless the caller states one for the session (null: none of the
   // policy's own, so the proxy's figure for any model). Read from the body's model, so a small model that is not Claude's
@@ -600,6 +633,9 @@ export function anthropicPolicy(options: AnthropicPolicyOptions): ProviderPolicy
     limitOutput: limitAnthropicOutput,
     usageOf: anthropicUsage,
     inputReadOf: anthropicInputRead,
+    // A model that is not Claude's, translated onto Messages by a gateway, says its input only at its stream's end: a stop
+    // behind a LiteLLM gateway counts it there. Claude's says it at the start, and is asked no count.
+    ...(isClaudeModel(options.model) ? {} : { countStoppedInput: messagesStoppedCounter }),
     filtered: anthropicFiltered,
     answers: (body) => anthropicAnswers(body, options),
   };

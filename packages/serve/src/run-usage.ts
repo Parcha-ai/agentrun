@@ -38,13 +38,13 @@ import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { type BrowserSessionLine, browserSessionsOf } from "./browser-sessions.js";
 import { sendCountsOf } from "./browser-sends.js";
-import { BROWSER_CHARGED, browserChargeRef, unheldBrowserTag } from "./cap.js";
+import { BROWSER_CHARGED, browserChargeRef, COMPUTE_TOOL, unheldBrowserTag } from "./cap.js";
 import { launchOf } from "./handed-values.js";
 import { inReflect, reflectRanges } from "./runner/end-of-run.js";
 import { journalRecords } from "./runner/journal-reader.js";
 import { buildsOutside, outsideSnapshot, readAheadSaid } from "./read-ahead.js";
 import { KINDS } from "./runner/journal-kinds.js";
-import { type BookedSpend, bookedSpend, type CostBasis, costBasisOf, costWordsOf, type CostWords } from "./runner/metrics.js";
+import { type BookedSpend, bookedSpend, type CostBasis, costBasisOf, costWordsOf, type CostWords, usageParts } from "./runner/metrics.js";
 import { unbookedCli } from "./store-reads/cap.js";
 import { booksDecisions, chargedByParallel, decisionsOverStore, PARALLEL_CHARGER, receiptIdOf } from "./store-reads/decisions.js";
 import { MODEL_PROVIDER } from "./model.js";
@@ -56,7 +56,7 @@ import { redacted } from "./key-refusal.js";
 import { runCutValues } from "./run-cut.js";
 import { type SignInReader, WITHHELD_SIGN_IN } from "./run-view.js";
 import { type ComputerIntervalRow, FINAL_STATES, type RunAttemptRow, type Store } from "./store/index.js";
-import { COMPUTE_TOOL, COMPUTE_UNITS, type ComputeResource, type ComputeUnit, computeTag, resourcesOf, unmetered } from "./compute-cost.js";
+import { COMPUTE_UNITS, type ComputeResource, type ComputeUnit, computeStretchOf, computeTag, resourcesOf, unmetered } from "./compute-cost.js";
 import { type EntryLike, TOOL_UNMETERED } from "./timeline/index.js";
 
 /** The meters a run's lines are on: the contract's `tokens` and `browser_time`, and this server's `tools` and
@@ -123,8 +123,9 @@ export type RunUsageLine = {
 export type Absorbed = "create_race";
 
 /** Why a run has no lines: `running`, it is at work and its booking still moves; `not_booked`, its figure is not its
- *  booking's (an imported run's, a native or SDK run's harness's own, a CLI run whose model requests went past its proxy).
- *  A learning run a follow-up opened again has lines: its job's and its follow-ups' together, up to its latest end. */
+ *  booking's (an imported run's, a native or SDK run's harness's own). A learning run a follow-up opened again has lines:
+ *  its job's and its follow-ups' together, up to its latest end. So does a CLI run whose model requests went past its
+ *  proxy (unbookedModelLine): its paid calls and computers were booked here, and only its model's line is unknown. */
 export type UsageReason = "running" | "not_booked";
 
 export type RunUsage = {
@@ -342,18 +343,33 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
   // Each booked request's attempt: the claim that wrote its first record (its hold, or its booking), never a later
   // claim's settling of it.
   const tags = attemptTags(attempts);
+  const measuredComputeAttempt = measuredComputeAttempts(computers.rows, tags.spans);
   // A browser charge is the attempt's whose claim wrote it on the root (BROWSER_CHARGED), even when its booking landed
   // under a later claim (browser-cost.ts bookRootCharges books one its process lost): the booking names it by its ref
   // (browserChargeRef, the one rule the booking takes). Read over the whole journal (`all`): a charge whose record sits in
   // a range the read leaves out (a round's end-of-run turn) and whose booking is in `entries` is still that booking's.
   const chargeAt = new Map<string, AttemptTag>();
   const chargeOf = new Map<string, EntryLike>();
+  const stretchAt = new Map<string, AttemptTag>();
   for (const e of all) {
-    const d = (e.data ?? {}) as { tag?: unknown; at?: unknown; final?: unknown };
-    if (e.kind !== BROWSER_CHARGED || typeof d.tag !== "string") continue;
-    const ref = browserChargeRef({ tag: d.tag, at: d.at, final: d.final });
-    chargeAt.set(ref, tags.atEntry(e.id));
-    chargeOf.set(ref, e);
+    const d = (e.data ?? {}) as { tag?: unknown; at?: unknown; final?: unknown; ref?: unknown; tool?: unknown };
+    if (typeof d.tag !== "string") continue;
+    if (e.kind === BROWSER_CHARGED) {
+      const ref = browserChargeRef({ tag: d.tag, at: d.at, final: d.final });
+      chargeAt.set(ref, tags.atEntry(e.id));
+      chargeOf.set(ref, e);
+    } else if (
+      e.kind === RUNNER_RECORDS.request && conv(e) === paidConv && d.tool === COMPUTE_TOOL && typeof d.ref === "string"
+    ) {
+      // bookOwed can finish a stretch after its claim lost the run. Reuse an earlier resource's booking, or
+      // match the exact computer's measured time when it closed before the recording attempt could hold it.
+      const stretch = computeStretchOf(d.ref, d.tag);
+      if (stretch === undefined) continue;
+      const recorded = tags.atEntry(e.id);
+      const first = stretchAt.get(stretch.key) ?? measuredComputeAttempt(stretch, d.tag, recorded) ?? recorded;
+      stretchAt.set(stretch.key, first);
+      chargeAt.set(d.ref, first);
+    }
   }
   // A model request its attempt sent and never finished: no answer booked (a crash cut it off), or booked as cut (a stop
   // cut it, at its hold). The claim that takes the turn over sends it again, so when a later claim redid that turn it is
@@ -550,6 +566,33 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
 
 /** A compute line's key: its provider, its resource's tag (computeTag) and its attempt. */
 const computeKey = (provider: string, tag: string, at: AttemptTag) => `${provider}\u0000${tag}\u0000${attemptKey(at)}`;
+
+/** Find a measured attempt for an otherwise unmatched booking. A fresh booking stays with its journal attempt
+ *  when that attempt has measured time on the computer, even if the runner's stretch clock lags behind. For a
+ *  closed computer, join the booking to an earlier measured attempt only when its stretch overlaps exactly one. */
+function measuredComputeAttempts(rows: readonly ComputerIntervalRow[], spans: ReturnType<typeof attemptTags>["spans"]) {
+  const closed = new Map<string, ComputerIntervalRow>();
+  for (const row of rows) {
+    if (row.endedAt !== null) closed.set(`compute:${row.provider}:${row.providerId}`, row);
+  }
+  const measured = new Map<ComputerIntervalRow, Set<string>>();
+  return (stretch: NonNullable<ReturnType<typeof computeStretchOf>>, resource: string, recorded: AttemptTag): AttemptTag | undefined => {
+    const row = closed.get(stretch.computer);
+    if (row === undefined || row.endedAt === null) return undefined;
+    const from = Math.max(row.startedAt, stretch.from);
+    const to = Math.min(row.endedAt, stretch.to);
+    if (to <= from || !resourcesOf(row).some((one) => one.perSecond !== null && computeTag(one) === resource)) return undefined;
+    let owners = measured.get(row);
+    if (owners === undefined) {
+      owners = new Set(spans(row.startedAt, row.endedAt).map((span) => attemptKey(span.at)));
+      measured.set(row, owners);
+    }
+    if (owners.has(attemptKey(recorded))) return undefined;
+    const [first, ...rest] = spans(from, to);
+    return first && rest.every((span) => attemptKey(span.at) === attemptKey(first.at)) ? first.at : undefined;
+  };
+}
+
 const RESOURCE_ORDER: Record<ComputeResource, number> = { vcpu: 0, memory: 1, gpu: 2, disk: 3 };
 /** Up to the millionth, as the browser's seconds are. */
 const micro = (value: number) => Math.round(value * 1e6) / 1e6;
@@ -731,7 +774,6 @@ async function usageIn(snapshot: Store, runId: string): Promise<RunUsage | undef
   const launch = await launchOf(snapshot, runId);
   if (run.importedFrom || launch?.native || launch?.sdk) return none("not_booked");
   const records = await journalRecords(snapshot.readJournal(runId), BACKGROUND_CONTEXT);
-  if (unbookedCli(records.entries as never)) return none("not_booked");
   const turns = reflectRanges(records.submissions ?? [], records.entries);
   const entries = records.entries.filter((entry) => !inReflect(turns, Number(entry.id))) as EntryLike[];
   // A workflow's decision receipts, read only when it made a decision: the model and provider each was answered on.
@@ -742,10 +784,24 @@ async function usageIn(snapshot: Store, runId: string): Promise<RunUsage | undef
   // Its claims' attempts in the same snapshot; a store that keeps none (a test's) reads as a run of no attempts.
   const attempts = snapshot.runAttempts ? await snapshot.runAttempts.forRun(runId) : [];
   buildsOutside.seen?.("usage");
-  const { lines, total } = usageLinesOf(entries, launch, receipts, { rows, at: Date.now() }, attempts, records.entries as unknown as readonly EntryLike[]);
+  const booked = usageLinesOf(entries, launch, receipts, { rows, at: Date.now() }, attempts, records.entries as unknown as readonly EntryLike[]);
+  const { lines, total } = unbookedCli(records.entries as never) ? unbookedModelLine(booked, launch) : booked;
   const computers = computerIntervalsOf(rows, attempts);
   const sends = sendCountsOf(records.entries as unknown as readonly EntryLike[]);
   return { run_id: runId, ended_at: ended, currency: "USD", total, lines, browser_sessions: jobSessions(entries, records.entries as unknown as readonly EntryLike[], attempts), browser_sends: lines === null ? null : { count: sends.count, refused: sends.refused }, computer_intervals: computers, infra_usd: infraUsdOf(lines), reason: null };
+}
+
+/** A CLI run whose model answered with no request booked (unbookedCli: its model requests went past its proxy) as its
+ *  lines say it (runusage/11): what was booked, its paid calls and its computers' time, as for any run, and one `tokens`
+ *  line for its model whose cost is unknown, one charge with no price (`usd` null, `so_far_usd` 0, `unpriced` 1), as its
+ *  usage row says it. The total is unknown with it, beside what is known. Before, the run had no lines (`not_booked`), so
+ *  a host waited on a figure for the calls and time that would never come. */
+function unbookedModelLine(booked: { lines: RunUsageLine[]; total: CostWords }, launch: Pick<RunLaunch, "model"> | undefined): { lines: RunUsageLine[]; total: CostWords } {
+  const model = launch?.model?.modelId ?? null;
+  const upstream = upstreamOf(model, launch);
+  const chargedBy = chargedByOf(model, upstream, undefined, launch);
+  const line: RunUsageLine = { meter: "tokens", model, provider: upstream, charged_by: chargedBy?.provider ?? null, ...(chargedBy?.fallback ? { charged_by_fallback: true as const } : {}), quantity: null, unit: "token", basis: "unpriced", attempt: null, billable: true, usd: null, so_far_usd: 0, unpriced: 1, requests: 0 };
+  return { lines: [line, ...booked.lines], total: costWordsOf([usageParts(booked.total)], 1) };
 }
 
 /** A purged run's usage as GET /runs/{run_id}/usage answers it (runusage/8): the answer its purge kept (keptRunUsage),

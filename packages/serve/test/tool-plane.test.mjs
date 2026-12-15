@@ -70,8 +70,15 @@ test("the resolver: the agent's pick over the server's; auto is agentrun's own s
   assert.equal(search({ harness: "pi", pick: "native" }), "unavailable: no native search for a model with none named");
   assert.equal(search({ harness: "pi", model: "anthropic/claude-sonnet-5-5", gateway: true, pick: "native" }), "unavailable: no native search for pi behind a gateway");
   assert.equal(search({ harness: "codex", override: "native" }), "native");
-  assert.equal(search({ harness: "codex", capped: true, override: "native" }), "unavailable: no native search for codex under a spend cap");
-  assert.equal(search({ harness: "claude-agent", capped: true, override: "native" }), "unavailable: no native search for claude-agent under a spend cap: Claude's own search has per-use fees a spend cap cannot reserve yet, so web_search works under a cap through the default provider, auto");
+  // native picked under a spend cap, which is all that keeps the native search off: a priced search on a key the server
+  // holds (Firecrawl's, else Parallel's), each request held by the cap; with neither, unavailable, saying what it needs.
+  // Never a keyless one.
+  assert.equal(search({ harness: "codex", capped: true, override: "native" }), "unavailable: no native search for codex under a spend cap, and no priced search to use instead: it needs a Firecrawl key: save one in Settings → API Keys (or set FIRECRAWL_API_KEY where the server starts); or a Parallel key: save one in Settings → API Keys (or set PARALLEL_API_KEY where the server starts)");
+  assert.equal(search({ harness: "claude-agent", capped: true, override: "native" }), "unavailable: no native search for claude-agent under a spend cap: Claude's own search has per-use fees a spend cap cannot reserve yet, and no priced search to use instead: it needs a Firecrawl key: save one in Settings → API Keys (or set FIRECRAWL_API_KEY where the server starts); or a Parallel key: save one in Settings → API Keys (or set PARALLEL_API_KEY where the server starts)");
+  assert.equal(search({ harness: "codex", capped: true, override: "native", firecrawlKey: true }), "firecrawl");
+  assert.equal(search({ harness: "claude-agent", capped: true, override: "native", parallelKey: true }), "parallel");
+  assert.equal(search({ harness: "claude-agent", capped: true, override: "native", firecrawlKey: true, parallelKey: true }), "firecrawl", "DEFAULT_WEB_ORDER's order");
+  assert.equal(search({ harness: "codex", capped: true, override: "off", firecrawlKey: true }), "unavailable: web_search is turned off in settings", "off sends none, cap or no cap");
   assert.equal(search({ harness: "codex", gateway: true, override: "native" }), "unavailable: no native search for codex behind a gateway");
   // off: nothing is searched, on any harness, whatever else is picked or held.
   for (const harness of ["pi", "claude-agent", "codex"]) assert.equal(search({ harness, pick: "off", parallelKey: true }), "unavailable: web_search is turned off in settings");
@@ -94,10 +101,12 @@ test("auto where the server holds Parallel's key: the pick, then Parallel, on ev
   assert.equal(search({ harness: "claude-agent", capped: true }), "parallel", "claude-agent under a spend cap: never Claude's own search");
   assert.equal(search({ harness: "pi", model: "google/gemini-2.5-pro", pick: "auto" }), "parallel", "auto, said");
   // A native search is never auto: the key is used on every harness. A native search is an explicit pick (native), which
-  // stays native, and refused under a cap as before.
+  // stays native; under a cap, the agent's own pick searches on a priced provider the server holds a key for, and the
+  // server's native, a ceiling, leaves it none.
   assert.equal(search({ harness: "claude-agent" }), "parallel", "claude-agent on auto: the key");
   assert.equal(search({ harness: "claude-agent", pick: "native" }), "native");
-  assert.equal(search({ harness: "claude-agent", capped: true, pick: "native" }), "unavailable: no native search for claude-agent under a spend cap: Claude's own search has per-use fees a spend cap cannot reserve yet, so web_search works under a cap through the default provider, auto");
+  assert.equal(search({ harness: "claude-agent", capped: true, pick: "native" }), "unavailable: no native search for claude-agent under a spend cap: Claude's own search has per-use fees a spend cap cannot reserve yet, and the server's setting, native, is a ceiling: no other search is used in its place", "the server's native under a cap: a ceiling, never Parallel past it");
+  assert.equal(search({ harness: "claude-agent", capped: true, override: "native" }), "parallel", "the agent's own native under a cap, no ceiling: Parallel on the server's key, held by the cap");
   assert.equal(search({ harness: "codex" }), "parallel", "codex on auto: the key");
   assert.equal(search({ harness: "pi", model: "anthropic/claude-sonnet-5-5" }), "parallel", "pi on Anthropic, auto: the key");
   assert.equal(search({ harness: "pi", model: "openai/gpt-6.1-sol" }), "parallel", "pi on OpenAI, auto: the key");
@@ -133,6 +142,45 @@ test("the server's kernel for web_fetch and native for web_search are a ceiling 
   const saved = { web_search: "exa-keyless", web_fetch: "firecrawl-keyless" };
   assert.deepEqual(claimPlane(saved, env, tooling, ceilings), { web_search: "unavailable: no native search for pi behind a gateway", web_fetch: "kernel" }, "a run kept on keyless before the ceiling was set: its claim under it");
   assert.equal(claimPlane(saved, env, tooling, {}), saved, "no ceiling: the kept plane itself");
+});
+
+const KEPT_TO_NATIVE = "and the server's setting, native, is a ceiling: no other search is used in its place";
+
+test("under a spend cap, the server's native ceiling is never routed past: a run whose native search the cap keeps off has no web_search, saying why, whatever the agent picked and whatever keys the server holds; off sends none; the plane and the claim agree", () => {
+  const claude = { ...base, facts: builtinFacts("claude-agent"), harness: "claude-agent", capped: true, firecrawlKey: true, parallelKey: true };
+  const kept = `unavailable: no native search for claude-agent under a spend cap: Claude's own search has per-use fees a spend cap cannot reserve yet, ${KEPT_TO_NATIVE}`;
+  for (const override of [undefined, "firecrawl-keyless", "exa-keyless", "auto", "parallel", "firecrawl", "native"]) {
+    assert.equal(explainCapability("web_search", { ...claude, pick: "native", ...(override ? { override } : {}) }).resolves, kept, `${override ?? "no pick of its own"} under the native ceiling, both keys held: unavailable, never Firecrawl, Parallel or a keyless search`);
+  }
+  assert.match(explainCapability("web_search", { ...claude, pick: "native" }).why, /^under a spend cap Claude's own search is not offered, since a cap cannot reserve its per-use fees yet, and the server's setting, native, is a ceiling: no other search is used in its place$/);
+  assert.equal(explainCapability("web_search", { ...claude, pick: "off", override: "native" }).resolves, "unavailable: web_search is turned off in settings", "the off ceiling sends none");
+  assert.equal(explainCapability("web_search", { ...claude, capped: false, pick: "native" }).resolves, "native", "uncapped: the native search itself");
+
+  const env = { AGENT_MODEL: "anthropic/claude-sonnet-5-5", ANTHROPIC_API_KEY: "not-a-secret", FIRECRAWL_API_KEY: "not-a-secret", PARALLEL_API_KEY: "not-a-secret" };
+  const ceilings = { web_search: { provider: "native" } };
+  const tooling = { tools: ["web_search"], harness: "claude-agent", overrides: { web_search: { provider: "exa-keyless" } } };
+  assert.equal(planeFor(env, tooling, ceilings, { capped: true }).web_search, kept, "the run's plane: unavailable under the ceiling");
+  assert.equal(planeFor(env, tooling, ceilings).web_search, "native", "uncapped: the native search");
+  assert.equal(claimPlane({ web_search: "firecrawl" }, env, tooling, ceilings, { capped: true }).web_search, kept, "a run kept on Firecrawl before the ceiling was set: its claim under it sends nothing past it");
+  assert.equal(claimPlane({ web_search: "exa-keyless" }, env, tooling, ceilings, { capped: true }).web_search, kept, "a run kept on keyless: its claim under the ceiling");
+});
+
+test("under a spend cap, an agent's own pick of native, under no ceiling, whose native search the cap keeps off searches on a priced provider the server holds a key for (Firecrawl, then Parallel), never a keyless one; with none, unavailable with a reason; the plane and the claim agree", () => {
+  const claude = { ...base, facts: builtinFacts("claude-agent"), harness: "claude-agent", capped: true, override: "native" };
+  for (const pick of [undefined, "auto", "parallel", "firecrawl-keyless"]) {
+    const own = (extra) => explainCapability("web_search", { ...claude, ...(pick ? { pick } : {}), ...extra }).resolves;
+    assert.equal(own({ firecrawlKey: true }), "firecrawl", `the server's ${pick ?? "default"}, Firecrawl's key held: its search`);
+    assert.equal(own({ parallelKey: true }), "parallel", `the server's ${pick ?? "default"}, Parallel's key held: its search`);
+    assert.equal(own({ firecrawlKey: true, parallelKey: true }), "firecrawl", "DEFAULT_WEB_ORDER's order");
+    assert.match(own({}), /^unavailable: no native search for claude-agent under a spend cap: .*, and no priced search to use instead: it needs a Firecrawl key/, `the server's ${pick ?? "default"}, no priced provider: unavailable, never keyless`);
+  }
+  assert.match(explainCapability("web_search", { ...claude, firecrawlKey: true }).why, /^native picked; under a spend cap Claude's own search is not offered, since a cap cannot reserve its per-use fees yet, so it searches with Firecrawl's search on your Firecrawl key \(server\), each request at its list price, held by the cap$/);
+
+  const env = { AGENT_MODEL: "anthropic/claude-sonnet-5-5", ANTHROPIC_API_KEY: "not-a-secret", FIRECRAWL_API_KEY: "not-a-secret" };
+  const tooling = { tools: ["web_search"], harness: "claude-agent", overrides: { web_search: { provider: "native" } } };
+  assert.equal(planeFor(env, tooling, {}, { capped: true }).web_search, "firecrawl", "the run's plane: Firecrawl on its key");
+  assert.equal(planeFor(env, tooling, {}).web_search, "native", "uncapped: the native search");
+  assert.equal(claimPlane({ web_search: "firecrawl" }, env, tooling, {}, { capped: true }).web_search, "firecrawl", "no ceiling: its claim keeps it");
 });
 
 test("the server's ceiling covers Parallel by name: under kernel for web_fetch or native for web_search, an agent that names parallel gets the server's setting, in its why, its plane and its claim; the operator who wants Parallel sets it server-wide", () => {
@@ -259,13 +307,13 @@ test("capabilities say why each web tool resolves as it does on each harness, on
   assert.equal(caps.tools.filter((tool) => tool.why).length, 3, "web_search, web_fetch and browser, where resolves is");
 });
 
-// QA: the browser runs only on the runner, which the server refused at the save and never said beforehand, so the
-// console's Tools step could not say it. Capabilities mark each runner-only tool, as they mark each sandbox-only one.
-test("capabilities mark the runner-only tools runner_only (the browser, and only it), each one the save refuses in a sandbox place", () => {
+// The browser runs beside a sandbox (its files through the run's filed Workspace), so no tool is marked runner-only:
+// capabilities carry no runner_only on any tool, and only the sandbox-only ones carry a place mark.
+test("capabilities mark no tool runner_only: the browser is offered in a sandbox place as on the runner", () => {
   const view = toolsView({});
-  assert.deepEqual(view.filter((tool) => tool.runner_only).map((tool) => tool.name), ["browser"], "the browser alone is runner-only");
-  assert.deepEqual(view.filter((tool) => tool.runner_only === true).map((tool) => tool.name), Object.entries(TOOLS).filter(([, entry]) => entry.runnerOnly).map(([name]) => name), "every tool the table marks runnerOnly, and no other");
-  assert.equal(view.find((tool) => tool.name === "bash").runner_only, undefined, "a sandbox-only tool is not runner-only");
+  assert.deepEqual(view.filter((tool) => "runner_only" in tool).map((tool) => tool.name), [], "no tool is runner-only");
+  assert.ok(view.some((tool) => tool.name === "browser"), "the browser is listed");
+  assert.deepEqual(Object.entries(TOOLS).filter(([, entry]) => "runnerOnly" in entry).map(([name]) => name), [], "the table marks none");
 });
 
 test("with no box on the server, a sandbox-only tool reads unavailable for that reason, and each web tool keeps its resolves and its why beside it", () => {
@@ -513,20 +561,84 @@ test("a run keeps the tools its first launch resolved through a PUT that sets no
   assert.equal((await asked()).length, sent.length, "only the first run asked Parallel");
 });
 
-test("the run check resolves search as the run does: a workflow picking native search is refused before it starts, and so is a capped codex or claude-agent run picking it", async () => {
+test("the run check resolves search as the run does: a tool an agent names that its run would not have is left out, saying why, never refused, capped or not; a workflow's model nodes' tool is left out, and a call node's refuses its run, naming the node", async () => {
   const env = { AGENT_MODEL: "anthropic/claude-sonnet-5-5", ANTHROPIC_API_KEY: "not-a-secret" };
-  const said = (blockers) => blockers.map((blocker) => blocker.message).join(" ");
+  /** What refuses a run: every blocker but a tool it starts without. */
+  const refusing = (blockers) => blockers.filter((blocker) => !blocker.leftOut && /^definition\.(tools|workflow)/.test(blocker.field)).map((blocker) => blocker.message).join(" ");
+  const leftOut = (blockers) => blockers.flatMap((blocker) => (blocker.leftOut ? [blocker.leftOut] : []));
+  /** The blockers about a revision's tools (not its harness's or model's keys, which this host lacks for some). */
+  const ofTools = async (...args) => (await blockersOf(...args)).filter((blocker) => /^definition\.(tools|workflow)/.test(blocker.field));
+  const native = { web_search: { provider: "native" } };
+  // A workflow whose model node alone takes web_search: left out, naming the node; the run starts.
   const flow = answerFlow();
   flow.root.steps[0].tools = ["web_search"];
-  const native = { web_search: { provider: "native" } };
-  assert.match(said(await blockersOf(env, { kind: "workflow", workflow: flow, toolSettings: native }, {})), /The tool web_search does not run here on pi: no native search for a model with none named\./, "a workflow's nodes may run on another tier: never the default model's native search");
+  const modelOnly = await blockersOf(env, { kind: "workflow", workflow: flow, toolSettings: native }, {});
+  assert.equal(refusing(modelOnly), "", "a model node's tool refuses nothing");
+  assert.deepEqual(leftOut(modelOnly), [{ tool: "web_search", why: "web_search is a tool of this workflow's node answer, and this run has none: no native search for a model with none named" }], "a workflow's nodes may run on another tier: never the default model's native search");
+  assert.match(modelOnly[0].message, /^The tool web_search does not run here on pi: no native search for a model with none named\. A run starts, and when node answer calls it, the call answers that it does not run here\.$/, "the save's warning says so");
+  // A call node calling it: refused, naming the node and why, decided from the definition (whatever path a run takes).
+  const calling = answerFlow();
+  calling.schemas.Found = { type: "object" };
+  calling.root.steps[0].tools = ["web_search"];
+  calling.root.steps.unshift({ node: "call", label: "look", via: "tool", tool: "web_search", args: { query: "{question}" }, out: "Found", as: "found", deadline_s: 30 });
+  const called = await blockersOf(env, { kind: "workflow", workflow: calling, toolSettings: native }, {});
+  assert.deepEqual(leftOut(called), [], "a call node's tool is never left out: its result is the next node's input");
+  assert.equal(refusing(called), "This workflow's call node look calls web_search, which does not run here on pi: no native search for a model with none named. A call's result is the next node's input, so the run does not start.");
+  assert.equal(called[0].host, true, "a setting of this host fixes it: a warning at save, a 409 at a run");
   const codex = { kind: "agentic", harness: "codex", instructions: "Search the web.", tools: ["web_search"], toolSettings: native };
-  assert.doesNotMatch(said(await blockersOf(env, codex, {})), /web_search/, "uncapped: Codex's own search");
-  assert.match(said(await blockersOf(env, codex, {}, { capped: true })), /The tool web_search does not run here on codex: no native search for codex under a spend cap\./, "capped: refused, never a search that cannot run");
+  const capOnly = /^web_search is one of this agent's tools, and this run has none: no native search for codex under a spend cap/;
+  assert.deepEqual(await ofTools(env, codex, {}), [], "uncapped: Codex's own search");
+  const cappedCodex = await ofTools(env, codex, {}, { capped: true });
+  assert.equal(refusing(cappedCodex), "", "capped with no priced provider: never refused");
+  assert.match(leftOut(cappedCodex)[0]?.why ?? "", capOnly, "left out, saying why");
+  assert.match(cappedCodex[0].message, /A run starts without it\.$/, "the save's warning names the tool, why, and that a run starts without it");
+  // A priced key and a native pick, capped: the priced search runs, and nothing is left out.
+  for (const key of ["FIRECRAWL_API_KEY", "PARALLEL_API_KEY"]) assert.deepEqual(await ofTools({ ...env, [key]: "not-a-secret" }, codex, {}, { capped: true }), [], `capped with ${key}: its search, held by the cap, not left out`);
+  // Denied and capped: its run starts and the gate refuses each call; it is not left out.
+  for (const denied of [{ web_search: { permission: "deny" } }, { web_search: { provider: "native", permission: "deny" } }]) {
+    assert.deepEqual(await ofTools(env, codex, denied, { capped: true }), [], `denied and capped (${JSON.stringify(denied)}): neither refused nor left out`);
+    assert.deepEqual(await ofTools(env, { ...codex, toolSettings: { web_search: { provider: "native", permission: "deny" } } }, {}, { capped: true }), [], "denied by its own settings and capped: neither");
+  }
   const claude = { ...codex, harness: "claude-agent" };
-  assert.doesNotMatch(said(await blockersOf(env, claude, {})), /web_search/, "uncapped: Claude's own search");
-  assert.match(said(await blockersOf(env, claude, {}, { capped: true })), /The tool web_search does not run here on claude-agent: no native search for claude-agent under a spend cap: Claude's own search has per-use fees a spend cap cannot reserve yet/, "capped: refused, its fees never let past the cap");
-  assert.doesNotMatch(said(await blockersOf(env, { ...claude, toolSettings: {} }, {}, { capped: true })), /web_search/, "capped on auto: keyless Exa, nothing to refuse");
+  assert.deepEqual(await ofTools(env, claude, {}), [], "uncapped: Claude's own search");
+  assert.match(leftOut(await blockersOf(env, claude, {}, { capped: true }))[0]?.why ?? "", /no native search for claude-agent under a spend cap/);
+  // The server's native, a ceiling: a capped run naming web_search is never given a search past the ceiling, whatever keys
+  // the server holds: left out, saying the ceiling is why.
+  const named = { ...claude, toolSettings: {} };
+  const keyed = { ...env, FIRECRAWL_API_KEY: "not-a-secret", PARALLEL_API_KEY: "not-a-secret" };
+  const ceiling = await blockersOf(keyed, named, native, { capped: true });
+  assert.equal(refusing(ceiling), "");
+  assert.match(leftOut(ceiling)[0]?.why ?? "", /the server's setting, native, is a ceiling/, "capped under the native ceiling: left out, not refused");
+  // A provider whose key the server lacks: left out too, capped or not, its missing key named.
+  const parallel = { ...codex, toolSettings: { web_search: { provider: "parallel" } } };
+  for (const capped of [false, true]) {
+    const keyless = await ofTools(env, parallel, {}, { capped });
+    assert.equal(refusing(keyless), "", `a keyless pick${capped ? ", capped" : ""}: never refused`);
+    assert.match(leftOut(keyless)[0]?.why ?? "", /^web_search is one of this agent's tools, and this run has none: parallel is picked, and it needs a Parallel key/);
+    assert.deepEqual(keyless[0].missing, { tool: "web_search", vars: ["PARALLEL_API_KEY"] }, "the save's warning keeps naming the variable");
+  }
+  assert.deepEqual(await ofTools(keyed, named, native), [], "uncapped under the ceiling: the native search");
+  assert.deepEqual(await ofTools(env, { ...claude, toolSettings: {} }, {}, { capped: true }), [], "capped on auto: keyless Exa, nothing to leave out");
+  // A tool a harness does not bind (pi's alone) and one whose variables are unset: left out, saying why.
+  assert.deepEqual(leftOut(await blockersOf(env, { ...codex, tools: ["subagent"], toolSettings: {} }, {})), [{ tool: "subagent", why: "subagent is one of this agent's tools, and this run has none: subagent runs on pi here; on codex it is not bound yet" }]);
+  const fal = await blockersOf({ AGENT_MODEL: env.AGENT_MODEL, ANTHROPIC_API_KEY: "not-a-secret" }, { kind: "agentic", instructions: "Draw.", tools: ["fal"] }, {});
+  assert.equal(refusing(fal), "");
+  assert.match(leftOut(fal)[0]?.why ?? "", /^fal is one of this agent's tools, and this run has none: it needs /);
+  // Set to deny, by the server or the agent: never left out, so its run keeps it and the gate refuses each call as
+  // denied; never refused either. A key it lacks (fal) or a harness that does not bind it (subagent on codex) alike.
+  const deny = (tool) => ({ [tool]: { permission: "deny" } });
+  const keyless = { AGENT_MODEL: env.AGENT_MODEL, ANTHROPIC_API_KEY: "not-a-secret" };
+  for (const by of ["server", "agent"]) {
+    const set = (tool) => (by === "server" ? [{}, deny(tool)] : [deny(tool), {}]);
+    const [falOwn, falServer] = set("fal");
+    assert.deepEqual(await ofTools(keyless, { kind: "agentic", instructions: "Draw.", tools: ["fal"], toolSettings: falOwn }, falServer), [], `fal with no key, denied by the ${by}: neither left out nor refused`);
+    const [subOwn, subServer] = set("subagent");
+    assert.deepEqual(await ofTools(env, { ...codex, tools: ["subagent"], toolSettings: subOwn }, subServer), [], `subagent on codex, denied by the ${by}: neither left out nor refused`);
+  }
+  // A workflow's model node: a keyless pick set to deny is not left out either.
+  const deniedNode = answerFlow();
+  deniedNode.root.steps[0].tools = ["web_search"];
+  assert.deepEqual(await ofTools(env, { kind: "workflow", workflow: deniedNode, toolSettings: { web_search: { provider: "parallel", permission: "deny" } } }, {}), [], "a model node's denied keyless pick: neither");
 });
 
 test("on a model the route translates onto the harness's wire (an Ollama model on Messages), the harness's own search never runs: native is unavailable, auto goes to Parallel or keyless Firecrawl and says why, in the resolver, capabilities and the run check", async () => {

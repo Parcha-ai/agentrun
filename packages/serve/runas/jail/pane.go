@@ -691,7 +691,7 @@ func confinePane(p panePolicy, reads []string) (callerFd int, net paneNet, done 
 			return fmt.Sprintf("tier %s; Landlock ABI %d; kernel %s; no_new_privs at start %d; %s", tier, abi, kernelRelease(), nnp, network), nil
 		}},
 		{"capabilities", dropCaps},
-		{"threads", func() (string, error) { return capThreads(p.threads) }},
+		{"threads", func() (string, error) { return capThreads(p.threads, false) }},
 		{"session", func() (string, error) { return paneSession(p.keepFds) }},
 		{"subreaper", func() (string, error) {
 			if err := prctl(36, 1, 0, 0, 0); err != nil { // PR_SET_CHILD_SUBREAPER
@@ -1167,7 +1167,7 @@ const (
 // That is the pane's one terminal (onlyItsTerminal): a pty master anywhere, or any other terminal among its stdio and
 // kept descriptors, refuses the pane.
 func paneSession(keep []int) (string, error) {
-	said, err := newSession()
+	said, err := newSession(false)
 	if err != nil {
 		return "", err
 	}

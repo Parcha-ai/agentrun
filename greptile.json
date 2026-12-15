@@ -1,3 +1,4 @@
 {
-  "triggerOnUpdates": true
+  "autoReview": ["open"],
+  "ignorePatterns": "pnpm-lock.yaml\n**/pnpm-lock.yaml\n**/package-lock.json\nchanges/*.md\ndocs/dependencies.md\npackages/dsl/schema/workflow.schema.json\npackages/dsl/skills/author/references/language.md\n**/*.generated.ts\n**/*.generated.mjs"
 }

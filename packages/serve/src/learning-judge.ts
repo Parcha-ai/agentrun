@@ -246,13 +246,61 @@ export async function askHost(hook: LaunchHook, ask: HostAsk, until: number, sto
   }
 }
 
-/** An ask's settings row: `asked` by its runner, `taken` by a relay (one, by compare and set), `answered` with its
- *  verdict and when the relay wrote it (`answeredAt`, ms). `until`: its bound, ms. */
-type AskRow = { readonly v: 1; readonly state: "asked" | "taken" | "answered"; readonly until: number; readonly ask: HostAsk; readonly verdict?: HostVerdict; readonly answeredAt?: number };
-const askRowOf = (value: unknown): AskRow | undefined => {
-  const row = value as Partial<AskRow> | null;
-  return typeof row === "object" && row !== null && row.v === 1 && typeof row.until === "number" && typeof row.ask === "object" && row.ask !== null && (row.state === "asked" || row.state === "taken" || row.state === "answered") ? (row as AskRow) : undefined;
-};
+type AskBase = { readonly v: 1; readonly until: number; readonly ask: HostAsk };
+type AskRow = AskBase & (
+  | { readonly state: "asked" }
+  | { readonly state: "taken" }
+  | { readonly state: "answered"; readonly verdict: HostVerdict; readonly answeredAt: number }
+);
+type AskIn<S extends AskRow["state"]> = AskRow & { readonly state: S };
+type TakenAsk = { readonly row: AskIn<"taken">; readonly raw: object };
+
+type AskSnapshot = { readonly raw: object; readonly until: number } & (
+  | { readonly state: "asked"; readonly ask: HostAsk }
+  | { readonly state: "taken" | "legacy-taken" }
+  | { readonly state: "answered"; readonly verdict: unknown; readonly answeredAt: unknown }
+);
+
+function askRowOf(value: unknown): AskSnapshot | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const row = value as { v?: unknown; state?: unknown; until?: unknown; ask?: unknown; verdict?: unknown; answeredAt?: unknown };
+  if (row.v !== 1 || typeof row.until !== "number" || typeof row.ask !== "object" || row.ask === null) return undefined;
+  const snapshot = { raw: value, until: row.until };
+  if (row.state === "asked") return { ...snapshot, state: "asked", ask: row.ask as HostAsk };
+  if (row.state === "taken") {
+    // Extra answer fields on a legacy take carry no verdict. Its exact value still owns the take until expiry.
+    return { ...snapshot, state: "verdict" in row || "answeredAt" in row ? "legacy-taken" : "taken" };
+  }
+  if (row.state === "answered") return { ...snapshot, state: "answered", verdict: row.verdict, answeredAt: row.answeredAt };
+}
+
+type AskMove =
+  | [kind: "reserve", settings: Pick<Settings, "putIfAbsent">, row: AskIn<"asked">]
+  | [kind: "take", settings: Pick<Settings, "replaceIf">, was: AskSnapshot]
+  | [kind: "answer", settings: Pick<Settings, "replaceIf">, taken: TakenAsk, verdict: HostVerdict, at: number]
+  | [kind: "remove", settings: Pick<Settings, "removeIf">, was: unknown];
+
+/** Use the original stored value for comparisons, including fields outside the canonical phase shapes. */
+async function moveAsk(key: string, ...move: AskMove): Promise<boolean | TakenAsk> {
+  switch (move[0]) {
+    case "reserve":
+      return (await move[1].putIfAbsent(key, move[2], { prefix: LEARNING_ASK_PREFIX, limit: LEARNING_ASKS_MAX })) !== undefined;
+    case "take": {
+      const [, settings, was] = move;
+      if (was.state !== "asked") return false;
+      const row: AskIn<"taken"> = { v: 1, state: "taken", until: was.until, ask: was.ask };
+      const raw = { ...was.raw, state: row.state };
+      return (await settings.replaceIf(key, was.raw, raw)) ? { row, raw } : false;
+    }
+    case "answer": {
+      const [, settings, taken, verdict, answeredAt] = move;
+      const row: AskIn<"answered"> = { ...taken.row, state: "answered", verdict, answeredAt };
+      return settings.replaceIf(key, taken.raw, { ...taken.raw, ...row });
+    }
+    case "remove":
+      return move[1].removeIf(key, move[2]);
+  }
+}
 
 /** A runner apart's ask: written as a row the server's relay answers, read until `until`, then taken back. A verdict the
  *  relay wrote past `until`, or with no time written, is unjudged however it is read. Never throws. */
@@ -262,9 +310,9 @@ export async function askThroughStore(settings: Pick<Settings, "putIfAbsent" | "
   const key = `${LEARNING_ASK_PREFIX}${ask.event_id}`;
   // The bound as words say it: the whole ask's, from now.
   const bound = `${Math.max(1, Math.round((until - now()) / 1000))} s`;
-  const asked: AskRow = { v: 1, state: "asked", until, ask };
+  const asked: AskIn<"asked"> = { v: 1, state: "asked", until, ask };
   try {
-    if ((await settings.putIfAbsent(key, asked, { prefix: LEARNING_ASK_PREFIX, limit: LEARNING_ASKS_MAX })) === undefined) return { unjudged: `${LEARNING_ASKS_MAX} asks are already waiting for the host` };
+    if (!(await moveAsk(key, "reserve", settings, asked))) return { unjudged: `${LEARNING_ASKS_MAX} asks are already waiting for the host` };
   } catch {
     return { unjudged: "the ask could not be written" };
   }
@@ -272,7 +320,7 @@ export async function askThroughStore(settings: Pick<Settings, "putIfAbsent" | "
   const answered = async (value: unknown): Promise<HostVerdict | undefined> => {
     const row = askRowOf(value);
     if (row?.state !== "answered") return undefined;
-    await settings.removeIf(key, value).catch(() => undefined);
+    await moveAsk(key, "remove", settings, value).catch(() => undefined);
     if (typeof row.answeredAt !== "number" || row.answeredAt > until) return { unjudged: `the host did not answer within ${bound}` };
     return verdictOf(row.verdict) ?? { unjudged: "the relay's answer could not be read" };
   };
@@ -288,7 +336,7 @@ export async function askThroughStore(settings: Pick<Settings, "putIfAbsent" | "
   const last = await settings.get(key).catch(() => seen);
   const late = await answered(last);
   if (late) return late;
-  if (last !== undefined) await settings.removeIf(key, last).catch(() => undefined);
+  if (last !== undefined) await moveAsk(key, "remove", settings, last).catch(() => undefined);
   return { unjudged: `the host did not answer within ${bound}` };
 }
 
@@ -310,10 +358,10 @@ export function startLearningRelay(deps: { readonly settings: Pick<Settings, "al
   let timer: NodeJS.Timeout | undefined;
   let tick: Promise<void> = Promise.resolve();
   let failing = false;
-  const answer = async (key: string, taken: AskRow): Promise<void> => {
-    const verdict = await hostAnswer(deps, taken.ask, taken.until, stopped.signal, now);
+  const answer = async (key: string, taken: TakenAsk): Promise<void> => {
+    const verdict = await hostAnswer(deps, taken.row.ask, taken.row.until, stopped.signal, now);
     // Its runner took it back past its bound: the verdict lands nowhere. One written past it is read as unjudged.
-    await deps.settings.replaceIf(key, taken, { ...taken, state: "answered", verdict, answeredAt: now() }).catch(() => false);
+    await moveAsk(key, "answer", deps.settings, taken, verdict, now()).catch(() => false);
   };
   const pass = async (): Promise<void> => {
     let rows: Awaited<ReturnType<Settings["all"]>>;
@@ -331,12 +379,12 @@ export function startLearningRelay(deps: { readonly settings: Pick<Settings, "al
       const row = askRowOf(value);
       const at = now();
       if (!row || at > row.until + LEARNING_ASK_SWEEP_MS) {
-        await deps.settings.removeIf(key, value).catch(() => false);
+        await moveAsk(key, "remove", deps.settings, value).catch(() => false);
         continue;
       }
       if (row.state !== "asked" || at >= row.until || inFlight.size >= RELAY_IN_FLIGHT_MAX) continue;
-      const taken: AskRow = { ...row, state: "taken" };
-      if (!(await deps.settings.replaceIf(key, value, taken).catch(() => false))) continue;
+      const taken = await moveAsk(key, "take", deps.settings, row).catch(() => false);
+      if (typeof taken !== "object") continue;
       const one = answer(key, taken).finally(() => inFlight.delete(one));
       inFlight.add(one);
     }

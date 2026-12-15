@@ -170,8 +170,64 @@ test("a file under desk/ or an agent's folder is deleted (204), then gone; elsew
   assert.match(failed.json.error.message, /desk\/notes\/keep\.md/);
 });
 
+test("the fake disk enumerates its keys once per listing index generation", async (t) => {
+  const disk = new FakeArchilDisk();
+  disk.files.set("desk/a.txt", Buffer.from("a"));
+  disk.files.set("desk/c.txt", Buffer.from("c"));
+  disk.links.set("desk/link", "a.txt");
+  disk.dirs.add("desk/parts");
+  const scans = t.mock.method(disk.files, "keys");
+  const list = async (prefix) => {
+    let token;
+    const keys = [];
+    do {
+      const page = await disk.listPage(prefix, { token });
+      keys.push(...page.objects.map(({ key }) => key), ...page.commonPrefixes);
+      token = page.next;
+    } while (token !== undefined);
+    return keys;
+  };
+  assert.deepEqual(await list("desk/"), ["desk/a.txt", "desk/c.txt", "desk/link", "desk/parts/"]);
+  assert.deepEqual(await list("other/"), []);
+  assert.equal(scans.mock.callCount(), 1, "one key enumeration across pages and prefixes");
+
+  disk.files.set("desk/a.txt", Buffer.from("edited"));
+  const page = await disk.listPage("desk/");
+  assert.equal(page.objects[0].size, 6);
+  assert.equal(scans.mock.callCount(), 1, "replacing file contents keeps the key index");
+
+  const changes = [
+    [() => disk.files.set("desk/b.txt", Buffer.from("b")), ["desk/a.txt", "desk/b.txt", "desk/c.txt", "desk/link", "desk/parts/"]],
+    [() => disk.files.delete("desk/c.txt"), ["desk/a.txt", "desk/b.txt", "desk/link", "desk/parts/"]],
+    [() => disk.dirs.add("desk/new"), ["desk/a.txt", "desk/b.txt", "desk/link", "desk/new/", "desk/parts/"]],
+    [() => disk.dirs.delete("desk/parts"), ["desk/a.txt", "desk/b.txt", "desk/link", "desk/new/"]],
+    [() => disk.links.set("desk/alias", "a.txt"), ["desk/a.txt", "desk/alias", "desk/b.txt", "desk/link", "desk/new/"]],
+    [() => disk.links.delete("desk/link"), ["desk/a.txt", "desk/alias", "desk/b.txt", "desk/new/"]],
+    [() => disk.links.clear(), ["desk/a.txt", "desk/b.txt", "desk/new/"]],
+    [() => disk.dirs.clear(), ["desk/a.txt", "desk/b.txt"]],
+    [() => disk.files.clear(), []],
+  ];
+  for (const [i, [change, names]] of changes.entries()) {
+    change();
+    assert.deepEqual(await list("desk/"), names);
+    assert.equal(scans.mock.callCount(), i + 2, "one new enumeration per key change");
+  }
+});
+
 // A disk with more agent files than a list holds (FILE_LIST_CAP, 2,000): desk/ is walked and listed first, so the cut
 // falls on agents/ and desk/AGENTS.md is still listed. One sort over both roots once put agents/ first and cut desk/ away.
+/** `send`'s answer, sent again after the wait it names while the server sheds it because its loop is behind (load-shed.ts,
+ *  503 loop_behind), as a client does (support.mjs follow): a read right after thousands of the disk's writes can land in
+ *  that window on a loaded machine. At most 10 tries. */
+async function unshed(send) {
+  for (let tries = 1; ; tries++) {
+    const answer = await send();
+    const error = answer.body?.error;
+    if (answer.status !== 503 || error?.details?.reason !== "loop_behind" || tries >= 10) return answer;
+    await new Promise((resolve) => setTimeout(resolve, error.retry_after_ms ?? 1000));
+  }
+}
+
 test("a list cut at 2,000 files keeps desk/: desk/ first, then agents/, each by path, truncated", { timeout: 120_000 }, async (t) => {
   const env = await setup(t);
   const made = await env.api("POST", "/workspace/disk");
@@ -179,7 +235,7 @@ test("a list cut at 2,000 files keeps desk/: desk/ first, then agents/, each by 
   const disk = env.disks.get(made.body.workspace_disk.disk_id);
   for (let i = 0; i < 2_005; i++) await disk.putObject(`agents/many-0123456789abcdef/f${String(i).padStart(4, "0")}.txt`, Buffer.from("x\n"));
   await disk.putObject("desk/notes.md", Buffer.from("n\n"));
-  const listed = await env.api("GET", "/workspace/disk/files");
+  const listed = await unshed(() => env.api("GET", "/workspace/disk/files"));
   assert.equal(listed.status, 200, JSON.stringify(listed.body));
   const paths = listed.body.files.map((file) => file.path);
   assert.equal(paths.length, 2_000);
@@ -189,5 +245,7 @@ test("a list cut at 2,000 files keeps desk/: desk/ first, then agents/, each by 
   assert.deepEqual(paths.slice(2, 4), ["agents/many-0123456789abcdef/f0000.txt", "agents/many-0123456789abcdef/f0001.txt"], "then agents/, by path");
   assert.ok(!paths.includes("agents/many-0123456789abcdef/f2004.txt"), "the cut falls on agents/");
   // One folder named with `under` is listed whole when it fits.
-  assert.deepEqual((await env.api("GET", "/workspace/disk/files?under=desk")).body.files.map((file) => file.path), ["desk/AGENTS.md", "desk/notes.md"]);
+  const underDesk = await unshed(() => env.api("GET", "/workspace/disk/files?under=desk"));
+  assert.equal(underDesk.status, 200, JSON.stringify(underDesk.body));
+  assert.deepEqual(underDesk.body.files.map((file) => file.path), ["desk/AGENTS.md", "desk/notes.md"]);
 });

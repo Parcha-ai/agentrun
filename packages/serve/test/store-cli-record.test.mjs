@@ -1,5 +1,5 @@
 // A CLI harness's run (claude-agent, codex, opencode: record "loop") viewed over the one store. The runner's adapter loop
-// writes the run's visible record as agentrun.message / agentrun.call.start / agentrun.call.end entries (adapter-loop.ts
+// writes the run's visible record as agentrun.message / agentrun.call.start / agentrun.call.end entries (runner/loop/cli-record.ts
 // openCliRecord), not pi's own entries. The store readers render that record as the pi-shaped entries the timeline renderer
 // reads, so the run reads the same rows, words and final answer as a pi run of the same conversation. These tests pin that
 // equivalence, the end status and output of a call, and that a pi run is untouched.

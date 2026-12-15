@@ -12,7 +12,7 @@
 //     limit refuses what is not held and keeps what is.
 //   - Cut: a value shorter than MIN_SECRET is refused: the run's redactor could not cut it from what the run writes.
 import { createHash } from "node:crypto";
-import { MIN_SECRET } from "../learn/secrets.js";
+import { MIN_SECRET } from "../redact/secrets.js";
 import { getSealedKey } from "../server-keys.js";
 import type { SealedKeys } from "../store/store.js";
 import { parseRef, type VaultRef } from "./refs.js";

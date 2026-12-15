@@ -9,6 +9,7 @@
   },
   "files": [
     "bin",
+    "connector",
     "lib",
     "skills",
     "install.sh",
@@ -49,7 +50,9 @@
       "/agents/{agent_id}/runs",
       "/capabilities",
       "/computers",
+      "/files",
       "/health",
+      "/openapi.json",
       "/runs",
       "/runs/{run_id}",
       "/runs/{run_id}/cancel",

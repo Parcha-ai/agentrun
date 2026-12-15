@@ -265,3 +265,42 @@ test("a seed a run of the data owner's uid wrote, rows and stamp, is never given
     seeded.close();
   }
 });
+
+test("a runner never runs a Codex another user could change: with the harnesses' folder writable by every user, its start neither checks nor runs that Codex, makes no seed, and says why once", async (t) => {
+  const codex = await import("@parcha/agentrun-harness-codex");
+  const data = mkdtempSync(join(tmpdir(), "agentrun-codex-seed-"));
+  t.after(() => rmSync(data, { recursive: true, force: true }));
+  await linkHarnesses(data);
+  // The make runs Codex as the runner itself, outside any run's jail: what it checks by its bytes, then runs, must be
+  // out of every other user's reach, or one could put another file there between the check and the run.
+  const ran = [];
+  const load = async () => ({
+    ...codex,
+    verifyCodexAsync: (found) => (ran.push(["check", found.path]), codex.verifyCodexAsync(found)),
+    makeStateSeed: (options) => (ran.push(["make", options.command]), codex.makeStateSeed(options)),
+    holdStateSeed: (options) => (ran.push(["hold", options.command]), codex.holdStateSeed(options)),
+  });
+  for (const runsAs of ["uid", "process", undefined]) {
+    chmodSync(harnessesOf(data), 0o777);
+    ran.length = 0;
+    const lines = [];
+    const seeding = startCodexStateSeed(data, {}, (line) => lines.push(line), { ...(runsAs ? { runsAs } : {}), load });
+    t.after(() => seeding.stop());
+    await seeding.done;
+    assert.deepEqual(ran, [], `nothing of Codex ran (${runsAs})`);
+    assert.equal(lines.length, 1, `${runsAs}: ${lines.join("\n")}`);
+    assert.equal(lines[0], `no state seed for Codex ${CODEX_VERSION} (this runner runs no Codex another user could change: ${realpathSync(harnessesOf(data))} is writable by every user): each Codex run makes its own databases`);
+    assert.throws(() => statSync(join(codexStateSeedRoot(data), CODEX_VERSION)), { code: "ENOENT" }, String(runsAs));
+    assert.equal(heldCodexStateSeed(data, "codex"), undefined, String(runsAs));
+    await seeding.stop();
+  }
+  // The control: the folder its owner's alone again, the same start checks Codex at its real path, then makes the seed with it.
+  chmodSync(harnessesOf(data), 0o700);
+  ran.length = 0;
+  const lines = [];
+  await makeCodexStateSeed(data, {}, (line) => lines.push(line), { runsAs: "uid", load });
+  assert.match(lines.join("\n"), /state seed made in \d+ ms/);
+  assert.deepEqual(ran.map(([what]) => what), ["check", "make"]);
+  assert.equal(ran[0][1], ran[1][1], "the make runs the Codex the check ran");
+  assert.equal(ran[0][1], realpathSync(ran[0][1]), "by its real path, the walk's end");
+});

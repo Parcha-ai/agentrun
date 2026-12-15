@@ -7,10 +7,12 @@ export const LLM_TOOL = "llm";
 const MAX_PROMPT = 400_000;
 /** The most tokens a call may ask the answer to take, and the tiers it may name: what `completer` checks and what
  *  llm's `input_schema` serves. */
-const MAX_TOKENS = 64_000;
+export const MAX_TOKENS = 64_000;
 const TIERS = ["fast", "default", "strong"] as const;
 
-export type LlmAnswer = { text: string; model: string; usage: { input_tokens: number; output_tokens: number; cached_input_tokens: number } | null; cost_usd: number | null };
+/** `warning`: present only when the model wrote no text (whitespace alone is none). The answer stands, "" included: an
+ *  empty write-up is not a failure, and the run's drawer shows the warning on the call. */
+export type LlmAnswer = { text: string; model: string; usage: { input_tokens: number; output_tokens: number; cached_input_tokens: number } | null; cost_usd: number | null; warning?: string };
 /** LlmAnswer as JSON Schema, served as llm's `output_schema` in capabilities.tools (tools.ts): open, as PDF_PAGES_OUTPUT_SCHEMA. */
 export const LLM_OUTPUT_SCHEMA: Readonly<Record<string, unknown>> = Object.freeze({
   type: "object",
@@ -20,6 +22,7 @@ export const LLM_OUTPUT_SCHEMA: Readonly<Record<string, unknown>> = Object.freez
     model: { type: "string" },
     usage: { type: ["object", "null"], properties: { input_tokens: { type: "integer" }, output_tokens: { type: "integer" }, cached_input_tokens: { type: "integer" } } },
     cost_usd: { type: ["number", "null"] },
+    warning: { type: "string", description: "Present only when the model wrote no text: says so, and how the model stopped." },
   },
 });
 
@@ -44,10 +47,16 @@ type Models = {
   completeSimple(model: never, context: never, options?: never): Promise<{ content: { type: string; text?: string }[]; usage?: { input: number; output: number; cacheRead?: number; cacheWrite?: number; cost?: { total: number } }; stopReason?: string; errorMessage?: string }>;
 };
 
+/** The system text the call holds for and sends to the model. */
+export function llmSystemPrompt(operatorSystem: string | undefined, system: unknown): string | undefined {
+  const text = typeof system === "string" ? system : undefined;
+  return operatorSystem ? [operatorSystem, text].filter(Boolean).join("\n\n") : text;
+}
+
 /** The completer over `models`, each call on `pick(tier)`'s model at `thinking`. An answer names the model as `named`
  *  (the run's own name for it) when the pick reaches it through another provider (a runner's session proxy), else as
  *  `<provider>/<model id>`. */
-export function completer(models: Models, pick: (tier: string | undefined) => { provider: string; modelId: string; named?: string } | undefined, thinking: ModelThinkingLevel): Complete {
+export function completer(models: Models, pick: (tier: string | undefined) => { provider: string; modelId: string; named?: string } | undefined, thinking: ModelThinkingLevel, operatorSystem?: string): Complete {
   return async (args, signal) => {
     const { prompt, system, maxTokens, tier } = args;
     if (typeof prompt !== "string" || !prompt.trim()) throw new Error("llm: prompt is a non-empty string");
@@ -61,7 +70,8 @@ export function completer(models: Models, pick: (tier: string | undefined) => { 
     if (!ref) throw new Error(tier === undefined ? "llm: this run has no model" : `llm: tier ${tier as string} has no model in this run`);
     const model = models.getModel(ref.provider, ref.modelId) as { cost?: { input: number; output: number } } | undefined;
     if (!model) throw new Error(`llm: the model ${ref.provider}/${ref.modelId} is not known here`);
-    const context = { ...(system ? { systemPrompt: system } : {}), messages: [{ role: "user", content: prompt, timestamp: Date.now() }] };
+    const systemPrompt = llmSystemPrompt(operatorSystem, system);
+    const context = { ...(systemPrompt ? { systemPrompt } : {}), messages: [{ role: "user", content: prompt, timestamp: Date.now() }] };
     const message = await models.completeSimple(model as never, context as never, { signal, reasoning: thinking, ...(maxTokens ? { maxTokens } : {}) } as never);
     if (message.stopReason === "error" || message.stopReason === "aborted") throw new Error(`llm: ${message.errorMessage ?? message.stopReason}`);
     const text = message.content.filter((part) => part.type === "text").map((part) => part.text ?? "").join("");
@@ -70,6 +80,6 @@ export function completer(models: Models, pick: (tier: string | undefined) => { 
     const cached = (message.usage?.cacheRead ?? 0) + (message.usage?.cacheWrite ?? 0);
     const usage = message.usage ? { input_tokens: message.usage.input + cached, output_tokens: message.usage.output, cached_input_tokens: cached } : null;
     const cost = priced && typeof message.usage?.cost?.total === "number" ? message.usage.cost.total : null;
-    return { text, model: ref.named ?? `${ref.provider}/${ref.modelId}`, usage, cost_usd: cost };
+    return { text, model: ref.named ?? `${ref.provider}/${ref.modelId}`, usage, cost_usd: cost, ...(text.trim() ? {} : { warning: `The model wrote no text (it stopped: ${message.stopReason ?? "unknown"}).` }) };
   };
 }

@@ -393,7 +393,7 @@ class LearningAssociations(unittest.TestCase):
             state, candidate, selected, queue = self.daemon_setup(str(supported))
             delivered = []
             def request(_origin, _token, method, path, body=None):
-                if path.endswith('/capabilities'):
+                if path.partition('?')[0].endswith('/capabilities'):
                     return response_payload(json.dumps(self.capabilities(supported)), method, path)
                 if path.endswith('/heartbeat'):
                     return {'selections_revision': 1, 'selections': selected}
@@ -409,7 +409,7 @@ class LearningAssociations(unittest.TestCase):
     def test_association_lookup_cannot_publish_after_consent_is_removed(self):
         self.install(); state, candidate, selected, queue = self.daemon_setup('fence')
         def request(_origin, _token, method, path, body=None):
-            if path.endswith('/capabilities'):
+            if path.partition('?')[0].endswith('/capabilities'):
                 return self.capabilities(True)
             if path.endswith('/heartbeat'):
                 return {'selections_revision': 1, 'selections': selected}

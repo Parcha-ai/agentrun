@@ -7,9 +7,9 @@
 // far when the total is unknown) and the served row transforms a view applies to the timeline (the over-cap row, the
 // paused run's waiting row). All read the same rows the timeline renders.
 import { approvalCardDigest } from "./approval-card.js";
-import { type TimelineEvent, CAP_REFUSED, CAP_WRAPUP, PAID_CALL_REFUSED, chargedTool, isMessageRow, NOTE_SUFFIX, registerLabel, registerTurnEnding, scrubUrls } from "./timeline/index.js";
+import { type TimelineEvent, PAID_CALL_REFUSED, chargedTool, isMessageRow, NOTE_SUFFIX, registerLabel, registerTurnEnding, scrubUrls } from "./timeline/index.js";
 import type { RevisionKind } from "./agent-rows.js";
-import { CAP_TOLERANCE, FIT_TOLERANCE, money, roomRefusal } from "./cap.js";
+import { CAP_TOLERANCE, FIT_TOLERANCE, money, roomRefusal, SPEND_CAP_REACHED } from "./cap.js";
 import type { Turns } from "./turns.js";
 import type { RunLimits } from "./run-limits.js";
 import { isTerminalStatus, type RunStatus, type TerminalStatus } from "./run-status.js";
@@ -20,7 +20,7 @@ import { LEARNING_LABEL } from "./learning.js";
 import { builtinHarness } from "./harness-table.js";
 import { cutStrings, redacted, withoutLoopback } from "./key-refusal.js";
 import { pointerHash, type signInReads } from "./sign-ins-store.js";
-import { MIN_SECRET } from "./learn/secrets.js";
+import { MIN_SECRET } from "./redact/secrets.js";
 import { costWordsOf, type CostWords, usageParts } from "./runner/metrics.js";
 import type { CostParts } from "@parcha/agentrun-kernel";
 
@@ -31,27 +31,7 @@ import { KINDS } from "./runner/journal-kinds.js";
 import { ENDED_WHILE_WAITING, STOPPED_WHILE_WAITING } from "./refusal-words.js";
 import { micro } from "./micro.js";
 
-/** How a run wound down for its spend cap (`max_cost_usd`), from its journal's root entries: the tool calls the cap's
- *  wrap-up refused (CAP_REFUSED, each call once however often it was refused: a replay is the same call), and whether it
- *  wound down under the cap it has now (`capUsd`, its newest raise's, else its start's): its model was told to wrap up
- *  under that cap (a CAP_WRAPUP naming it; the free-request limit's note names none, and is no dollar cap's; the note a
- *  low cap is told before anything is priced, `nonePriced`, tells its budget, and is no wind-down), or a call was
- *  refused under it. A cap raised past a wrap-up is a new cap the run has not wound down under. `skip`: entries not
- *  the job's (its end-of-run turn's), which count for neither. The view's `stopped_for` and `budget_refused_calls`. */
-export function windDownOf(entries: readonly { readonly kind?: string; readonly id?: unknown; readonly data?: unknown }[], capUsd: number | undefined, skip?: (id: number) => boolean): { readonly refusedCalls: number; readonly woundDown: boolean } {
-  const underCap = (cap: unknown): boolean => capUsd !== undefined && typeof cap === "number" && Math.abs(cap - capUsd) <= CAP_TOLERANCE;
-  const calls = new Set<string>();
-  let woundDown = false;
-  for (const entry of entries) {
-    if (entry.kind !== CAP_REFUSED && entry.kind !== CAP_WRAPUP) continue;
-    if (skip?.(Number(entry.id))) continue;
-    const data = (entry.data ?? {}) as { callId?: unknown; capUsd?: unknown; nonePriced?: unknown };
-    if (entry.kind === CAP_REFUSED && typeof data.callId === "string") calls.add(data.callId);
-    if (entry.kind === CAP_WRAPUP && data.nonePriced === true) continue;
-    if (underCap(data.capUsd)) woundDown = true;
-  }
-  return { refusedCalls: calls.size, woundDown };
-}
+export { windDownOf } from "./end-evidence.js";
 
 /** One provider's paid calls the run went on without (PAID_CALL_REFUSED), as the run's view serves them. */
 export type PaidCallsRefused = { readonly provider: string; readonly allowance: "none" | "short" | null; readonly calls: number };
@@ -286,7 +266,7 @@ export function answersOf(entries: readonly JournalEntry[], { final }: { final?:
     const given = out[d.callId];
     if (given && !((decision === "withdrawn" || decision === "canceled") && d.superseded)) continue;
     // The answer it overrode: one given before it, or, for a deny its tool's setting gave over a person's allow taken with
-    // it (adapter-loop.ts deniedBySetting), the allow its entry keeps.
+    // it (runner/loop/approval-answers.ts deniedBySetting), the allow its entry keeps.
     const superseded = given ? { superseded: { decision: given.decision, answered_at: given.answered_at, ...(given.note !== undefined ? { note: given.note } : {}), ...(given.by ? { by: given.by } : {}) } } : d.superseded ? { superseded: { decision: d.superseded.decision, answered_at: d.superseded.answeredAt ?? "" } } : {};
     // A deny a person's message gave keeps that it was (`by`): its row reads "Declined by your message"; so does an answer
     // the tool's setting gave (an allow, or a deny set since the call asked).
@@ -336,6 +316,9 @@ function activePark(entries: readonly JournalEntry[]): { mark: BudgetEntry; id: 
   }
   return park;
 }
+
+/** The committed cancellation phase, shared by the renderer and the timeline cursor. */
+export const CANCEL_PHASE_ID = "run:cancelled";
 
 /** The server's row of a run's pause at its cap, and its waiting row while it stands paused: the pause's own words are
  *  its pending budget's `said`, which a client shows once as its banner, so these rows say no more (#1768). */
@@ -412,6 +395,8 @@ export type RunViewMeta = {
 
 /** The run fields the status, pending and moment views read, built from the run's row and journal. */
 export interface RunView {
+  /** A media program takes no user or model turns, including while waiting on a receipt. */
+  mediaProgram?: boolean;
   id: string;
   agentId: string;
   /** The harness its revision names, for whether a message steers it mid-turn (momentOf). */
@@ -542,7 +527,16 @@ export const pausedAt = (run: RunView, { inFlight = true }: { inFlight?: boolean
   // answer its person reads the pause through it).
   if (run.kind !== "agentic" || run.cancel || (inFlight && run.submitted > 0) || run.turns.open > 0 || stopped(run)) return undefined;
   const end = run.turns.end();
-  return end?.status === "failed" ? roomRefusal(end.error) : undefined;
+  if (end?.status !== "failed") return undefined;
+  // Current rows decide by their structured field. The words are only presentation after that decision; a real park's
+  // budget row supplies its exact sentence, while a stop whose park row was lost gets a safe actionable fallback.
+  if ("stop" in end) {
+    const stop = end.stop;
+    if (stop?.kind !== SPEND_CAP_REACHED || stop.limit !== "usd" || stop.forGood !== false || typeof stop.needsUsd !== "number") return undefined;
+    return run.pausedWords ?? "The run's spend cap refused a request; raise the cap to continue.";
+  }
+  // A row written before `stop` existed has no field to decide from, so its historical exact opening remains its decoder.
+  return roomRefusal(end.error);
 };
 
 /** What a run waits on, as `pending` says it (one field for every kind; a tool call waiting on approval is another):
@@ -589,6 +583,7 @@ export const computerPending = (ask: ComputerAsk | undefined, redact: (text: str
 export function statusOf(run: RunView, facts: RunFacts): { status: Status; state: State } {
   if (run.outcome) return { status: run.outcome, state: "idle" };
   if (run.finishing) return { status: run.finishing, state: "idle" };
+  if (run.mediaProgram) return { status: run.working ? "working" : "queued", state: "working" };
   // A pane's status is its session's: live, it works while a turn of its session does and is between turns (working, idle:
   // its person's next message is a follow-up in their TUI) once it ends; parked, it waits for them to attach; before a
   // runner's claim, queued.
@@ -865,7 +860,7 @@ export function outcomeShows(tool: string, answer: { decision: string; by?: stri
   return rest.trim() ? `${head} Its result:\n${rest}` : `${head} Its result: (no output)`;
 }
 
-/** A call refused by a deny its tool's setting gained while it waited (adapter-loop.ts deniedBySetting), as its outcome
+/** A call refused by a deny its tool's setting gained while it waited (runner/loop/approval-answers.ts deniedBySetting), as its outcome
  *  says it: that the person allowed it first, when they did (the allow the deny overrode). */
 const deniedSince = (tool: string, answer: { superseded?: { decision: string } }): string =>
   answer.superseded?.decision === "allow" ? `You allowed ${tool}, but it is now set to deny on this server, so it was not run` : `${tool} was not run: it is now set to deny on this server`;

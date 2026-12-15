@@ -227,7 +227,26 @@ func (a *asm) resolve() ([]insn, error) {
 }
 
 // program is the filter for `self`, the pid the jailed program keeps across its exec, on architecture `a`.
-func program(a *arch, self uint32) ([]insn, error) {
+// filterOpts are what two of exec's flags change in the script filter, for a program that needs them (a code-mode host,
+// started by its harness as a process-group leader of its own, that opens one socketpair as it starts):
+//   - unixPairs (--unix-pairs): socketpair takes AF_UNIX, and no other family. A pair is connected to itself when it is
+//     made and has no address, so it reaches no other process; socket, connect, bind, listen and accept stay refused,
+//     and a descriptor passed over it (SCM_RIGHTS) is one the program already holds.
+//   - noTTYInput (--group-leader-ok): the program shares its caller's session, so the two ioctls that act on a terminal
+//     as someone else, typing into it (TIOCSTI) and the console's own (TIOCLINUX), are refused on any descriptor, as in
+//     a pane (paneIoctlRefused).
+//
+// With neither, the filter is the script filter, instruction for instruction (testdata/script-filter-*.txt).
+type filterOpts struct {
+	unixPairs  bool
+	noTTYInput bool
+}
+
+// program is the script filter: a script host's, and the probe's.
+func program(a *arch, self uint32) ([]insn, error) { return programWith(a, self, filterOpts{}) }
+
+// programWith is the script filter with what `o` changes.
+func programWith(a *arch, self uint32, o filterOpts) ([]insn, error) {
 	var p asm
 	p.emit(bpfLdAbs, offArch, "", "")
 	p.emit(bpfJeq, a.audit, "arch ok", "")
@@ -240,6 +259,9 @@ func program(a *arch, self uint32) ([]insn, error) {
 	p.emit(bpfJgt, a.max, "enosys", "")
 	p.emit(bpfJeq, a.nums["clone3"], "enosys", "")
 	for _, name := range denied {
+		if name == "socketpair" && o.unixPairs {
+			continue
+		}
 		if nr, ok := a.nums[name]; ok {
 			p.emit(bpfJeq, nr, "eperm", "")
 		}
@@ -260,6 +282,9 @@ func program(a *arch, self uint32) ([]insn, error) {
 	guard("personality")
 	guard("prctl")
 	guard("mmap")
+	if o.unixPairs {
+		guard("socketpair")
+	}
 	p.emit(bpfRet, retAllow, "", "")
 
 	for _, name := range selfOrCaller {
@@ -284,10 +309,14 @@ func program(a *arch, self uint32) ([]insn, error) {
 		p.emit(bpfJeq, 0, "allow", "")
 		p.emit(bpfJeq, self, "allow", "eperm")
 	}
+	ioctls := ioctlRefused
+	if o.noTTYInput {
+		ioctls = paneIoctlRefused
+	}
 	for _, c := range []struct {
 		name    string
 		refused []uint32
-	}{{"fcntl", fcntlRefused}, {"ioctl", ioctlRefused}} {
+	}{{"fcntl", fcntlRefused}, {"ioctl", ioctls}} {
 		p.label("check " + c.name)
 		p.emit(bpfLdAbs, offArg0+8, "", "")
 		for _, cmd := range c.refused {
@@ -313,6 +342,11 @@ func program(a *arch, self uint32) ([]insn, error) {
 	p.label("check clone")
 	p.emit(bpfLdAbs, offArg0, "", "")
 	p.emit(bpfJset, cloneThread, "allow", "eperm")
+	if o.unixPairs {
+		p.label("check socketpair")
+		p.emit(bpfLdAbs, offArg0, "", "")
+		p.emit(bpfJeq, afUnix, "allow", "eperm")
+	}
 
 	p.label("allow")
 	p.emit(bpfRet, retAllow, "", "")

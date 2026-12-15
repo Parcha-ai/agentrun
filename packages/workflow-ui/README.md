@@ -4,8 +4,6 @@ React components that draw, edit and follow an [AgentRun](https://agentrun.ai) w
 editor's text, canvas, palette and node forms, and a run's graph with each node's state. The AgentRun console renders
 them, and a host app installs them to show the same views in its own pages.
 
-This package is held: it is built and verified with the workspace but not published yet.
-
 ## Install
 
 ```sh

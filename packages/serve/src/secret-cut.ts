@@ -7,7 +7,7 @@ import type * as SecretlintCore from "@secretlint/core";
 import type * as SecretlintBuiltin from "@secretlint/core/builtin";
 import { keyShaped } from "./secret-name.js";
 import { secretValues } from "./api-token.js";
-import { MIN_SECRET, valueMatcher } from "./learn/secrets.js";
+import { MIN_SECRET, valueMatcher } from "./redact/secrets.js";
 import { SEPARATOR } from "./redact/match.js";
 import { userInfo } from "node:os";
 import { type CommandFacts, commandFacts, type Cut, type CutKind, decodedTimes, type Hit, inputSpan, isPlaceholder, KEY_RUN_MAX, lineBounds, lineCount, type LintFind, RESTORABLE, SCRUB_RULES, type ScrubContext, type ScrubRule, shapeOf, type View, viewsOf } from "./secret-rules.js";
@@ -188,8 +188,8 @@ export type ScrubOptions = {
   /** The path of the file `text` is the content of, when the caller knows it: a .env* file, one under ~/.ssh or a
    *  credentials file is dropped whole. */
   readonly path?: string;
-  /** The shell command whose output `text` is, when the caller knows it (a tool call's, ruling LVI): a command that reads
-   *  one file alone (`cat ~/.pgpass`) gives `path` when none is given, and an env command's output is a dump. */
+  /** Shell command that produced the text. A single-file read can supply a missing path.
+   *  An environment dump command marks its output as a dump. */
   readonly command?: string;
   /** `text` is lines flattened onto one, every run of blanks made a space (a run's title: runs-over-store.ts
    *  prepareLaunch): a prompt inside the line opens a command as a line's start would, and an env command's output
@@ -199,9 +199,8 @@ export type ScrubOptions = {
    *  (run-export.ts, share-host.ts), so the command is read once for them all. They stand for `command`: given both, the
    *  facts' command is the one read. Given `command` alone, a scrub makes them once for every view of its text. */
   readonly commandFacts?: CommandFacts;
-  /** The homes the caller holds (rulings E, VII): a bare `/home/<user>` with no segment after it, or a Claude project
-   *  folder's `-home-<user>-` outside `.claude/projects/`, is cut only for one of these. When not given, this process's
-   *  user's home and $HOME. */
+  /** Only these homes match a bare /home/<user> or a -home-<user>- project name outside .claude/projects/.
+   *  Defaults to the current user's home and $HOME. */
   readonly homes?: readonly string[];
   /** Cut mode: asked of each restorable cut alone (label, personal, jev); true leaves its text in place, the cut still
    *  reported, `kept: true`. Never asked of a format, held or dump cut: those are always cut. */
@@ -212,23 +211,20 @@ export type ScrubOptions = {
 export type ScrubCount = { counts: Record<string, number>; cuts: Cut[]; blocked: boolean };
 /** A span of the input, its offsets: [start, end). */
 export type Span = { start: number; end: number };
-/** Cut mode's answer: the cut text, its cuts and counts, and `dumps`, the spans of the input a dump rule found (a dump's
- *  cut may be named for a stronger kind that overlaps it: ruling C). */
+/** Report dump spans alongside the cut text, counts and cuts even when a stronger hit names an overlapping cut. */
 export type ScrubResult = { ok: true; text: string; cuts: Cut[]; counts: Record<string, number>; dumps: Span[] } | { ok: false; counts: Record<string, never>; why: string; overBudget?: true };
 /** The engine's limits, for a test: the chunk length and the overlap between chunks, the time budget and its clock. */
 export type ScrubLimits = { readonly maxChars?: number; readonly overlap?: number; readonly budgetMs?: number; readonly now?: () => number };
 
-/** The longest piece of a text one pass reads: a longer text is read in pieces this long, each overlapping the next by
- *  SCRUB_OVERLAP (more than any rule's longest match), so a value across a piece's end is read whole in the next one.
- *  Never truncated, never skipped (ruling B). */
+/** Read long inputs in overlapping pieces of at most SCRUB_MAX_CHARS. SCRUB_OVERLAP lets the next piece
+ *  capture matches across a boundary without truncating the input. */
 export const SCRUB_MAX_CHARS = 32 * 1024 * 1024;
 export const SCRUB_OVERLAP = 1024 * 1024;
 /** The most time a scrub may take, its final check included: past it, the scrub throws (cut mode fails closed, count
  *  mode rejects). Every rule is linear, so it is not met in good faith. */
 export const SCRUB_BUDGET_MS = 30_000;
 
-/** Which hit names a cut where hits overlap (ruling C): the kind that drops the most and may not be restored first,
- *  then the longest, then the deeper view, then the table's order. */
+/** Rank overlapping hits by kind first, then longer input span, deeper view and earlier rule. */
 const KIND_RANK: Readonly<Record<CutKind, number>> = { held: 0, format: 1, dump: 2, label: 3, personal: 4, jev: 5 };
 
 /** A cut's text in the output: its rule's replacement (a home folder's `~`), a value's `[redacted:<rule>]`, a dump's
@@ -247,8 +243,7 @@ const runOf = (limits: ScrubLimits): Run => {
   const now = limits.now ?? (() => performance.now());
   const maxChars = limits.maxChars ?? SCRUB_MAX_CHARS;
   const overlap = Math.min(limits.overlap ?? SCRUB_OVERLAP, Math.floor(maxChars / 2));
-  // A chunk's overlap holds a key's longest run (ruling XXXIII), so a key that straddles a bound is whole in one chunk;
-  // a chunk too short for that (a test's 4096) holds no such run anyway.
+  // When a chunk fits two maximum key runs, the overlap must fit one so a boundary cannot split it across both.
   if (maxChars >= 2 * KEY_RUN_MAX && overlap < KEY_RUN_MAX) throw new Error(`scrub: overlap ${overlap} is below KEY_RUN_MAX ${KEY_RUN_MAX}`);
   return { maxChars, overlap, deadline: now() + (limits.budgetMs ?? SCRUB_BUDGET_MS), now };
 };
@@ -269,9 +264,7 @@ export function scrubFailure(error: unknown): string {
   if (!(error instanceof Error)) return typeof error;
   return error.message.startsWith("scrub: ") ? `${error.name}: ${error.message}` : error.name;
 }
-/** The [start, end) of each chunk of `text`: one chunk when it fits, else maxChars long each, each starting `overlap`
- *  before the last one's end; a bound that falls inside a JSON escape moves to the escape's start, so no chunk starts
- *  or ends inside one (ruling XV). */
+/** Return half-open chunk ranges. Shift a boundary inside a JSON escape back to the start of that escape. */
 function chunksOf(text: string, run: Run): [number, number][] {
   const length = text.length;
   if (length <= run.maxChars) return [[0, length]];
@@ -330,8 +323,7 @@ async function viewHits(rules: readonly ScrubRule[], view: View, offset: number,
       if (!Number.isInteger(hit.start) || !Number.isInteger(hit.end) || hit.start < 0 || hit.end > view.text.length || hit.end < hit.start) throw new Error(`scrub: rule ${rule.id} gave a span outside the text`);
       if (hit.end === hit.start) continue;
       if (rule.kind === "label") {
-        // What follows the value is read on its own line or in its own string only (ruling LIV, XLVI's bound): a JSON
-        // string's end and its object's `}` or `,` after it are no code's evidence for the value.
+        // Check up to eight following characters within this line or string. JSON delimiters outside it give no evidence.
         const slot = { name: hit.name, bare: hit.quoted !== true && !QUOTES.includes(view.source.charAt(hit.start - 1) || " "), after: view.text.slice(hit.end, Math.min(hit.end + 8, ctx.lines?.end(hit.end) ?? view.text.length)), code: hit.code, typed: hit.typed };
         if (isPlaceholder(view.text.slice(hit.start, hit.end), slot)) continue;
       }
@@ -342,27 +334,23 @@ async function viewHits(rules: readonly ScrubRule[], view: View, offset: number,
   }
 }
 
-/** Every rule's hits in every view of every chunk of `text` (ruling A: the union), resolved to cuts: hits that overlap
- *  are one cut over all of them, named for the strongest (ruling C: KIND_RANK, then the longest in the input, then the
- *  deeper view, then the table's order). Each cut's offsets are the input's; its shape and its marker are read from its
- *  text decoded as often as the view that named it was. `dumps`: every dump rule's hits, overlaps joined, whatever kind
- *  names the cut they fall in (a held value inside a dump names its cut held, and the text is still a dump). */
+/** Merge overlapping hits across all chunks, views and rules. Choose the label by KIND_RANK, then length in the
+ *  input, view depth and rule order. Offsets refer to the input. Decode the merged span to the winning view's
+ *  depth for its shape and marker. Merge dump spans independently of the winning label. */
 async function cutsOf(rules: readonly ScrubRule[], text: string, opts: ScrubOptions, run: Run): Promise<{ cuts: { cut: Cut; marker: string }[]; dumps: Span[] }> {
   const hits: Found[] = [];
   for (const [from, to] of chunksOf(text, run)) {
     const found = hits.length;
     const views = viewsOf(text.slice(from, to));
     for (const view of views) await viewHits(rules, view, from, opts, run, hits);
-    // A hit that starts inside a JSON string ends by its closing quote at the latest (ruling XLIX): a string any view
-    // reads, in the input's offsets (a decoded string's quote is its escape there, `\"`), so a cut never eats a
-    // string's end and the output still parses.
+    // Clamp each hit inside a JSON string to its closing quote in input coordinates, including decoded views.
     const strings = views.map((view) => view.strings.map(([open, close]) => [from + view.at(open), from + view.at(close)] as const));
     for (let at = found; at < hits.length; at++) {
       const hit = hits[at]!;
       hit.end = Math.min(hit.end, stringEnd(strings, hit.start));
       if (hit.end <= hit.start) hits.splice(at--, 1);
     }
-    // A hit widened past its chunk's bounds read an escape the chunk split: fails closed (ruling XV).
+    // Fail closed if a hit extends beyond the chunk that produced it.
     for (let at = found; at < hits.length; at++) if (hits[at]!.start < from || hits[at]!.end > to) throw new Error("scrub: a cut crosses its chunk's bounds");
   }
   hits.sort((a, b) => a.start - b.start || b.end - a.end);

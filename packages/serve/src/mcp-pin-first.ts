@@ -9,13 +9,14 @@ import {cliLearningOf} from "./store/agent-body.js";
 import { readFile } from "node:fs/promises";
 import { nativeOf } from "./native/binding.js";
 import { sdkOf } from "./sdk/runs.js";
+import type { McpTool } from "@parcha/agentrun-kernel";
 import { type McpPin, mcpPinOf } from "./mcp-gateway.js";
 import type { OAuthNetwork } from "./mcp-oauth.js";
 import { boundTool } from "./mcp-probe.js";
 import { type McpServersOverStore, mcpServersOverStore } from "./mcp-servers-store.js";
 import { FAKE_ENV, TOKEN_ENV } from "./onepassword/vault.js";
 import { SEAL_KEY_ENV } from "./tool-keys.js";
-import { mcpNameOf } from "./tool-names.js";
+import { mcpServerOf } from "./tool-names.js";
 import { type GithubAppAccess, GITHUB_UNUSABLE } from "./runner/mcp-github.js";
 import { serveFile } from "./serve-file.js";
 
@@ -30,6 +31,9 @@ export interface PinFirstDeps {
   pinListing(server: string): Promise<PinListing>;
   /** Agents.pinOnce: `pin` written only while the revision has none; the pin it has then. */
   pinOnce(revisionId: string, pin: McpPin): Promise<unknown>;
+  /** What a wildcard leaves out besides (mcpPinOf's leaveOut): a tool whose input the revision's harness would drop or
+   *  retype. None: every tool a grant carries. */
+  leaveOut?: (server: string, tool: McpTool) => boolean;
 }
 
 /** The revision's MCP pin: its own when it has one; else, when every server it grants a tool of is saved here and lists
@@ -45,15 +49,15 @@ export async function pinFirst(revision: { readonly id: string; readonly kind: s
   if (revision.kind !== "agentic") return undefined;
   const granted: string[] = [];
   for (const tool of (revision.body as { tools?: readonly string[] }).tools ?? []) {
-    const named = mcpNameOf(tool);
-    if (!named) continue;
-    if (!(await deps.saved(named.server))) return undefined;
+    const server = mcpServerOf(tool);
+    if (server === undefined) continue;
+    if (!(await deps.saved(server))) return undefined;
     granted.push(tool);
   }
   if (!granted.length) return undefined;
   const listings = new Map<string, NonNullable<PinListing>>();
   try {
-    await Promise.all([...new Set(granted.map((tool) => mcpNameOf(tool)!.server))].map(async (server) => {
+    await Promise.all([...new Set(granted.map((tool) => mcpServerOf(tool)!))].map(async (server) => {
       const listing = await deps.pinListing(server);
       if (!listing) throw new Error(`${server} is no longer saved`);
       listings.set(server, listing);
@@ -63,7 +67,7 @@ export async function pinFirst(revision: { readonly id: string; readonly kind: s
   }
   let pin: McpPin;
   try {
-    pin = mcpPinOf(granted, { server: (name) => { const listing = listings.get(name); return listing && { url: listing.url, tools: listing.tools.map(boundTool), prices: listing.prices, toolkit: listing.toolkit }; } });
+    pin = mcpPinOf(granted, { server: (name) => { const listing = listings.get(name); return listing && { url: listing.url, tools: listing.tools.map(boundTool), prices: listing.prices, toolkit: listing.toolkit }; } }, deps.leaveOut);
   } catch {
     return undefined;
   }
@@ -88,7 +92,7 @@ export function vaultEnvOf(env: NodeJS.ProcessEnv | undefined): Record<string, s
 
 /** A runner's listing of a server as a save lists it. `vault`: the runner's environment, of which only its 1Password
  *  names (vaultEnvOf) reach the registry, so a reference resolves on its own token where the runner has one. */
-export function registryListing(store: Parameters<typeof mcpServersOverStore>[0], sealKey: Buffer, { loopback = false, own = [], network, githubApp, appOrigin, composioOrigin, vault }: { loopback?: boolean; own?: readonly string[]; network?: OAuthNetwork; githubApp?: GithubAppAccess; appOrigin?: string; composioOrigin?: string; vault?: NodeJS.ProcessEnv } = {}): (server: string, stop?: AbortSignal) => Promise<PinListing> {
+export function registryListing(store: Parameters<typeof mcpServersOverStore>[0], sealKey: Buffer, { loopback = false, own = [], network, githubApp, appOrigin, composioOrigin, vault, gatewayBase }: { loopback?: boolean; own?: readonly string[]; network?: OAuthNetwork; githubApp?: GithubAppAccess; appOrigin?: string; composioOrigin?: string; vault?: NodeJS.ProcessEnv; gatewayBase?: string } = {}): (server: string, stop?: AbortSignal) => Promise<PinListing> {
   let registry: Promise<McpServersOverStore> | undefined;
   // The listing tokens minted and not yet revoked, and how many listings are under way: no one holds a listing token
   // after its listing (the claim's cleanup reaches only githubTokens' tokens), so once no listing is under way, each is
@@ -97,7 +101,8 @@ export function registryListing(store: Parameters<typeof mcpServersOverStore>[0]
   let listing = 0;
   const open = async () => {
     const { version } = JSON.parse(await readFile(serveFile("package.json"), "utf8")) as { version: string };
-    const opened = mcpServersOverStore(store, { ...vaultEnvOf(vault), [SEAL_KEY_ENV]: sealKey.toString("base64") }, version, network);
+    // The run's model gateway, where a gateway server's path is listed (mcp-probe.ts gatewayAddress).
+    const opened = mcpServersOverStore(store, { ...vaultEnvOf(vault), [SEAL_KEY_ENV]: sealKey.toString("base64"), ...(gatewayBase ? { AGENT_MODEL_BASE_URL: gatewayBase } : {}) }, version, network);
     opened.attach("", "", loopback, own);
     if (appOrigin) opened.appOrigin = appOrigin;
     if (composioOrigin) opened.composioOrigin = composioOrigin;

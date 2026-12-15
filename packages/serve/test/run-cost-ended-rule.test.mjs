@@ -7,7 +7,9 @@
 //   - a compacted run whose final request was cut the same way: the compaction's summary is priced and counted, and the
 //     cut request is still the one charge of no known cost, on the run and on its usage row;
 //   - an end whose read of the booking failed (it stores the cost unknown): the run read reads the priced booking, so
-//     the next GET heals it; with no booked request to read either, `unknown: "booking_unread"` says why.
+//     the next GET heals it; with no booked request to read either, `unknown: "booking_unread"` says why;
+//   - a run that learns whose end could not split its job's cost from its compile turn's (the job's figure stored
+//     unknown beside a known whole): `usd` null, and `unknown: "job_unsplit"` says why (costunknown/2).
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -69,14 +71,16 @@ function journalOf(steps) {
  *  the cost its booking gives (runCostOf), then the store's end. Before that end is written the run reads working, never
  *  completed. Returns GET /v2/runs/run-1 from a server over the store (none with `read` false), the store's row as the end
  *  left it, the usage row its settled timeline ends with, the server's client, and the lines it logged. `stored`: the
- *  figure the end stores in place of its booking's. `store`: no server; the store open, with the row and usage row. */
-async function endedRun(t, steps, { endRead = "read", stored, read: reads = true, store: keep = false } = {}) {
+ *  figure the end stores in place of its booking's. `store`: no server; the store open, with the row and usage row.
+ *  `job`: the run learns, and its end keeps one round whose job cost (reflect-hook.ts `job_cost_usd`) is this (null: its
+ *  end could not split it from the compile turn's). */
+async function endedRun(t, steps, { endRead = "read", stored, read: reads = true, store: keep = false, job } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "run-cost-ended-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const data = join(dir, "agents");
   const store = await openSqliteStore({ dataDir: data, role: "server" });
   await store.agents.create({ id: "agent-1", name: "Classifier" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", harness: "pi" } });
-  await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Classify this merchant." }, title: "t", place: { mode: "runner" }, maxCostUsd: 5 } });
+  await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Classify this merchant." }, title: "t", place: { mode: "runner" }, maxCostUsd: 5, ...(job !== undefined ? { learning: { given: [], seed: "a".repeat(40), section: "", seedNotes: 0 } } : {}) } });
   const claim = await store.claim("run-1", "runner-a", { leaseMs: 60_000 });
   const journal = store.journal(claim);
   const HARNESS = await journal.mintId();
@@ -93,7 +97,8 @@ async function endedRun(t, steps, { endRead = "read", stored, read: reads = true
   const { costUsd, costUpperBound } = stored !== undefined ? { costUsd: stored, costUpperBound: false } : endRead === "failed" ? { costUsd: null, costUpperBound: false } : endCostOf(runCostOf(await runEntries(store, "run-1", ctx)));
   await commitWrites(journal, [{ type: "entry", value: { id: await journal.mintId(), conversationId: ROOT, kind: "agentrun.end", data: { state: "ended", costUsd, ...(costUpperBound ? { costUpperBound } : {}) } } }], ctx);
   assert.equal((await viewOverStore(store, "run-1", { origin: "", serverSecrets: () => [] })).status, "working", "no completed read before the store's end");
-  await store.runs.update(claim, { state: "ended", outcome: "completed", summary: "done", costUsd, costUpperBound, metrics: { path: "agent", workflow: null }, endedAt: Date.now() });
+  const round = job === undefined ? [] : [{ table: "learning_proposals", row: { round: 1, turn: {}, proposal: { state: "dropped", reason: "empty", detail: "d", answered_at: new Date().toISOString(), job_cost_usd: job, look_back_usd: job === null ? null : 0 } } }];
+  await store.runs.update(claim, { state: "ended", outcome: "completed", summary: "done", costUsd, costUpperBound, metrics: { path: "agent", workflow: null }, endedAt: Date.now() }, { also: round });
   const row = await store.runs.get("run-1");
   const usageRow = (await runTimeline(store, "run-1", ctx, { settled: true })).findLast((one) => one.kind === "usage")?.usage;
   if (keep) {
@@ -140,7 +145,7 @@ function billable(cost) {
   assert.notEqual(cost.usd, 0, `usd never reads $0 beside booked usage: ${said}`);
   assert.notEqual(cost.all_in_usd, 0, `all_in_usd never reads $0 beside booked usage: ${said}`);
   if (typeof cost.all_in_usd === "number") assert.ok(typeof cost.usd === "number" && cost.all_in_usd >= cost.usd, `all_in_usd never below usd: ${said}`);
-  if (cost.usd === null) assert.ok((cost.unpriced >= 1 && typeof cost.so_far_usd === "number") || cost.unknown === "booking_unread", `a null says why: ${said}`);
+  if (cost.usd === null) assert.ok((cost.unpriced >= 1 && typeof cost.so_far_usd === "number") || ["booking_unread", "job_unsplit"].includes(cost.unknown), `a null says why: ${said}`);
 }
 
 test("an ended run with every request booked at a known price reads the booked total, never $0, all_in_usd not below it", { timeout: 60_000 }, async (t) => {
@@ -180,6 +185,20 @@ test("an ended run whose end could not read its booking, with no booked request 
   assert.equal(row.costUsd, null);
   billable(cost);
   assert.deepEqual([cost.usd, cost.all_in_usd, cost.unknown, cost.unpriced], [null, null, "booking_unread", undefined], JSON.stringify(cost));
+});
+
+test("a run that learns whose end could not split its job's cost from its compile turn's reads usd null and says why: unknown job_unsplit", { timeout: 60_000 }, async (t) => {
+  const { cost, row } = await endedRun(t, [["answered", 0.05], ["answered", 0.07], ["answered", 0.11]], { job: null });
+  assert.ok(near(row.costUsd, 0.23), "the whole is stored");
+  billable(cost);
+  assert.deepEqual([cost.usd, cost.all_in_usd, cost.learning_usd, cost.unknown, cost.unpriced], [null, null, null, "job_unsplit", undefined], JSON.stringify(cost));
+});
+
+test("a run that learns whose end split its job's cost reads the job's figure with no unknown", { timeout: 60_000 }, async (t) => {
+  const { cost } = await endedRun(t, [["answered", 0.05], ["answered", 0.07], ["answered", 0.11]], { job: 0.23 });
+  billable(cost);
+  assert.ok(near(cost.usd, 0.23) && near(cost.all_in_usd, 0.23), JSON.stringify(cost));
+  assert.deepEqual([cost.compile_usd, cost.unknown], [0, undefined], JSON.stringify(cost));
 });
 
 // The store heals: an ended run whose end stored its cost unknown while its booking is priced gets the booked figure

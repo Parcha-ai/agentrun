@@ -37,6 +37,14 @@ func TestHelper(t *testing.T) {
 		os.Exit(paneLayersHelper(args[1:]))
 	case "panetty":
 		os.Exit(paneTtyHelper(args[1:]))
+	case "ctty":
+		os.Exit(cttyHelper(args[1:]))
+	case "nproc":
+		os.Exit(nprocHelper())
+	case "thread-loop":
+		os.Exit(threadLoopHelper(args[1:]))
+	case "late-threads":
+		os.Exit(lateThreadsHelper(args[1:]))
 	case "gatewhy":
 		os.Exit(gateWhyHelper(args[1:]))
 	case "listening":
@@ -1247,7 +1255,7 @@ func TestExecRefusesWhatItCannotConfine(t *testing.T) {
 		{[]string{"exec", "--parent", caller, "--cpu", "0", "--", "/bin/true"}, exitRefused, "limits: --cpu 0 would leave the program's CPU time unbounded; nothing ran"},
 		{[]string{"exec", "--parent", caller, "--cpu", "86401", "--", "/bin/true"}, exitRefused, "limits: --cpu 86401 is above 86400, the most the jail allows; nothing ran"},
 		{[]string{"exec", "--parent", caller, "--cpu", "9999999999999999999", "--", "/bin/true"}, exitRefused, "limits: --cpu 9999999999999999999 is above 86400, the most the jail allows; nothing ran"},
-		{[]string{"exec", "--parent", caller, "--memory", "68719476737", "--", "/bin/true"}, exitRefused, "limits: --memory 68719476737 is above 68719476736, the most the jail allows; nothing ran"},
+		{[]string{"exec", "--parent", caller, "--memory", "2199023255553", "--", "/bin/true"}, exitRefused, "limits: --memory 2199023255553 is above 2199023255552, the most the jail allows; nothing ran"},
 		{[]string{"exec", "--parent", caller, "--data", "68719476737", "--", "/bin/true"}, exitRefused, "limits: --data 68719476737 is above 68719476736, the most the jail allows; nothing ran"},
 		{[]string{"exec", "--parent", caller, "--data", "0", "--", "/bin/true"}, exitRefused, "limits: --data 0 would leave the program no writable memory; nothing ran"},
 		{[]string{"exec", "--parent", caller, "--files", "65537", "--", "/bin/true"}, exitRefused, "limits: --files 65537 is above 65536, the most the jail allows; nothing ran"},

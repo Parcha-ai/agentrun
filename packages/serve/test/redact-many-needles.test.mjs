@@ -4,7 +4,7 @@
 // checked against a search for each alone. A failure names its seed: MANY_SEED=<seed> MANY_RUNS=1 reproduces it alone.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { redactSecrets } from "../dist/learn/secrets.js";
+import { redactSecrets } from "../dist/redact/secrets.js";
 import { maybeIn, scanned } from "../dist/redact/match.js";
 
 const RUNS = Number(process.env.MANY_RUNS ?? 4_000);

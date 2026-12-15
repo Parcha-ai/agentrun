@@ -113,8 +113,8 @@ CI runs Lean separately from `pnpm run check`. Documentation-only changes don't 
 
 `spec/receipts/Receipts.tla` (TLA+, checked by TLC with guard mutants) and
 `spec/lean/AgentRunRecovery/Frozen.lean` (Lean) state what a recovery driver does with effects
-across crashes, failed commits and the host's cancel (admit before dispatch, one dispatch per
-effect, never resume a cancelled run).
+across crashes, failed commits, the host's cancel and reads whose admission it takes back (admit
+before dispatch, one dispatch per admission and per write, never resume a cancelled run).
 
 **A change to modeled behavior changes the model in the same pull request.** When a change touches
 what a model states (the recovery hooks in `workflow.ts`, the `RecoveryStore` contract, a driver

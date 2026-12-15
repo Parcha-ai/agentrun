@@ -22,9 +22,10 @@ ARG NODE_VERSION=26.13.0
 ARG NODE_SIGNER=C82FA3AE1CBEDC6BE46B9360C43CEC45C17AB93C
 ARG NODE_RELEASE_KEYS=481637f813e912c4aa3622d7964ab426c97b8e8d
 RUN sh /usr/local/sbin/install-node.sh "$NODE_VERSION" "$NODE_SIGNER" "$NODE_RELEASE_KEYS" /opt/node
-# Node 26's binary links libatomic, which Debian's slim base lacks. Each stage that takes this Node also takes the library
-# from this stage, into the same multiarch directory under /usr/lib that Debian's libatomic1 uses (the jailed panes read
-# /usr/lib, not /usr/local/lib), as a RUN with a mount so the Node copies below stay what the tests pin.
+# Node 26's binary links libatomic, which Debian's slim base lacks. Each build stage that takes this Node also takes the
+# library from this stage, into the same multiarch directory under /usr/lib that Debian's libatomic1 uses (the jailed panes
+# read /usr/lib, not /usr/local/lib), as a RUN with a mount so the Node copies below stay what the tests pin. The shipped
+# image installs Debian's libatomic1 instead (its last stage), so a scanner sees the package.
 # npm 11.21.3 in place of the 11.20.0 this Node ships: 11.20.0 bundles brace-expansion 5.0.9 and undici 6.28.0, each with
 # a published advisory; 11.21.3 bundles 5.0.12 and 6.29.1. The server's npm installs a harness on first use
 # (src/harness-install.ts), so it stays in the image. Its tarball is pinned by sha256 and bundles every dependency, so the
@@ -151,6 +152,7 @@ COPY apps/console apps/console
 COPY packages/dsl/src packages/dsl/src
 COPY packages/dsl/schema packages/dsl/schema
 COPY packages/client/src/run-status.ts packages/client/src/
+COPY packages/client/src/restart-policy.ts packages/client/src/
 COPY packages/serve/src/timeline packages/serve/src/timeline
 COPY packages/serve/src/tool-names.ts packages/serve/src/
 COPY packages/serve/src/redact/shapes.json packages/serve/src/redact/
@@ -192,11 +194,11 @@ RUN node packages/serve/scripts/copy-page.mjs && test -f packages/serve/dist/con
 # claude-agent,codex; none by default, so the image ships no coding-agent CLI): each laid by the first use's own `npm ci`
 # from the lock serve ships, at its adapter's pin, every package held to its sha512, into /opt/harnesses (outside the
 # tree image-check.sh reads), root's and read-only, each sealed beside it (<id>@<version>-<platform>.seal.json: the
-# digest of its files and of its lock). The server links its data's harness folder to the one at its pin only while it
-# matches its seal, looked at again at every claim (AGENTRUN_BAKED_HARNESSES, below), and a run loads it from here, never
-# through that link; one here that no longer matches is refused, never replaced from npm. An API-only server fetches no
-# harness at run time: one this image lacks fails on first use, and OpenCode, which installs its plugin from npm each time
-# it starts, is off there. Each harness's programs (Codex and the programs it starts, the Claude CLI) are left 0711, so a
+# digest of its files and of its lock). Each claim verifies the install at the pin and loads it directly
+# from here (AGENTRUN_BAKED_HARNESSES, below), without a link from the data volume. A refused install cannot be
+# replaced from npm. An API-only server fetches no harness at run time. A missing harness fails on first use.
+# OpenCode installs its plugin from npm on each start and is off there.
+# Each harness's programs (Codex and the programs it starts, the Claude CLI) are left 0711, so a
 # process the server's user starts from one is not dumpable; the seal holds their sha256, mode and size, which the server
 # checks without reading them. Nothing after the seal adds read back: only group and other write come off.
 # npm's cache is a cache mount: a rebuild on a builder that keeps it fetches no package again, and npm checks each one
@@ -223,6 +225,7 @@ RUN --mount=type=cache,id=agentrun-npm-cache,target=/root/.npm,sharing=locked \
 # archives its verify job checked and the publish job uploads (--build-context packed=.release/packages), so a released
 # image runs the bytes npm serves.
 FROM build AS pack
+COPY connector connector
 COPY --from=computerd /src/packages/computer/dist/computerd-linux-amd64 /src/packages/computer/dist/computerd-linux-arm64 /src/packages/computer/dist/computerd.json packages/computer/dist/
 RUN node scripts/pack-packages.mjs /packed
 
@@ -343,7 +346,8 @@ RUN case "$TARGETARCH" in amd64) t=x86_64-linux-gnu a=x86_64 ;; arm64) t=aarch64
 
 FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2
 COPY --from=node /opt/node/ /usr/local/
-RUN --mount=from=node,source=/usr/lib,target=/n for f in /n/*-linux-gnu/libatomic.so.1; do d=/usr/lib/$(basename "$(dirname "$f")"); mkdir -p "$d" && cp -L "$f" "$d/"; done && ldconfig
+# Node's libatomic comes from Debian's libatomic1 below (apt), not copied: the image ships it, so it has a dpkg record and
+# an image scanner reports its advisories. Nothing before that step runs Node.
 # The node user (1000:1000) the official node image has, which the server runs as and /data belongs to.
 RUN groupadd --gid 1000 node && useradd --uid 1000 --gid node --shell /bin/bash --create-home node
 # A run's process runs as a user of its own: slot s of a runner as uid and gid 1001 + s (s < 256, the helper's compiled
@@ -365,10 +369,14 @@ RUN s=0 && while [ "$s" -lt 256 ]; do \
 # run's Docker box is a container beside this one.
 # ca-certificates: git's HTTPS (a run's pull request checkout, runner/pr-checkout.ts) trusts nothing without them, and the
 # slim base purges them. libcap2-bin: setcap gives the run helper its capabilities below, and getcap checks them.
+# libatomic1: Node 26 links it (the node stage's comment); installed, not copied, so this image's package list holds it.
+# The build then checks that the libatomic Node loads is that package's file (dpkg -S on ldd's path), not another copy.
 # /data is the server's, and a run's process (another uid) crosses it to its own folders without listing it (0711).
 RUN apt-get update -qq \
- && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends tini git ca-certificates libcap2-bin >/dev/null \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends tini git ca-certificates libcap2-bin libatomic1 >/dev/null \
  && rm -rf /var/lib/apt/lists/* \
+ && a="$(readlink -f "$(ldd /usr/local/bin/node | awk '/libatomic/{print $3}')")" \
+ && dpkg -S "$a" | grep -q '^libatomic1:' && node --version >/dev/null \
  && install -d -o node -g node -m 0711 /data
 RUN v="$(git --version | cut -d' ' -f3)" && dpkg --compare-versions "$v" ge 2.40 \
  || { echo "git $v is older than 2.40" >&2; exit 1; }

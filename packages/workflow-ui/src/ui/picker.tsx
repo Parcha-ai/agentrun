@@ -5,7 +5,7 @@ import { cn } from "../lib/cn";
 import { useFieldWiring } from "./field";
 import { useScopedPortalRoot } from "./scoped-portal";
 
-// A copy of the console's picker (components/ui/picker.tsx), reduced to a field and a list of choices with what each
+// A copy of the console's picker (apps/console/src/components/ui/picker.tsx), reduced to a field and a list of choices with what each
 // says and whether it can be picked, so the workflow views import nothing of the console's and never draw a native select.
 
 /** The picker's field, a button. Headless UI's ListboxButton writes its own aria-describedby over one given to it, so a

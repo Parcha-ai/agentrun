@@ -3,6 +3,13 @@
 // (releaseOlder, in janitor.ts). Both names live here alone, with the run label's hash: a provider whose computers keep
 // only that (Orgo's names) lists it under RUN_HASH_LABEL, so a caller can still tell whose run a computer is.
 //
+// A run id is a caller's, unique only within one server's store, so a computer of a server's run carries that server's
+// id too (agentrun.run.server): two servers on one vendor account can each have a run of the same id, and neither ever
+// takes, attaches or deletes the other's computer by it (serve lists and releases by the run and its server together).
+// Within one server a run id can be freed (its run removed) and made again, so the computer carries its run's start as
+// well (agentrun.run.start): a computer of the run's earlier start is another run's leftover, never a claim of this one,
+// so its epoch neither fences nor is released by this run's claims (serve lists by the run, its server and its start).
+//
 // An agent's persistent computer carries its owner as more labels, set at create: agentrun.owner=agent:<id>, the
 // agent's server when the owner names one, and the owner's idle TTL when it set one. The run and epoch labels then name
 // the claim that holds it now.
@@ -25,9 +32,23 @@ export function serverRequestId(requestId: string, server: string | undefined): 
 }
 /** The claim epoch of the run's runner that made the computer, in decimal. */
 export const EPOCH_LABEL = "agentrun.epoch";
-/** The run label's hash (runHash), listed in place of RUN_LABEL by a provider that keeps only the hash and is listed
- *  with no run label to match. */
+/** When the run the computer works for was made, by its server (serve: the run row's started_at), in whole milliseconds,
+ *  in decimal, beside RUN_LABEL and RUN_SERVER_LABEL: a run id freed and made again is a run of another start. Letters,
+ *  digits and dots alone, so every provider's label keys take it (Browserbase's take no other). */
+export const RUN_START_LABEL = "agentrun.run.start";
+/** The run label's hash (runHashOf: with the server and start labels, where the computer carries them), listed in place
+ *  of RUN_LABEL by a provider that keeps only the hash and is listed with no run label to match. */
 export const RUN_HASH_LABEL = "agentrun.run.hash";
+
+/**
+ * The hash a provider that keeps only a hash (Orgo's names) keeps of a run's computer: of its run, and of its server's
+ * before it after a NUL (which none may hold) when it carries one (RUN_SERVER_LABEL), and of its run's start between them
+ * after another when it carries that too (RUN_START_LABEL): one run id on two servers, or made twice on one, has a hash
+ * for each, and a computer of one is never listed under another's. A start with no server is no part of it.
+ */
+export function runHashOf(run: string, server?: string, start?: string): string {
+	return runHash(server === undefined ? run : start === undefined ? `${server}\0${run}` : `${server}\0${start}\0${run}`);
+}
 
 /** The run label's hash, as a provider keeps it where the run itself doesn't fit (a computer's name): base32 of its
  *  sha256, lower case, 16 letters. */
@@ -117,14 +138,26 @@ export function runProblem(run: unknown): string | undefined {
 	return undefined;
 }
 
+/** Why start is not a run's start, in words, or undefined when it is one: a whole number of milliseconds, 0 or more. */
+function startProblem(start: unknown): string | undefined {
+	return typeof start === "number" && Number.isSafeInteger(start) && start >= 0 ? undefined : `a run's start must be a whole number of milliseconds, 0 or more, not ${JSON.stringify(start)}`;
+}
+
 /**
- * The labels of a computer of this run, made under this claim epoch, with its server when known.
- * A run or an epoch that is not one is a caller's mistake, so it throws, in words.
+ * The labels of a computer of this run, made under this claim epoch: { "agentrun.run": run, "agentrun.epoch": "<epoch>" },
+ * with a server { "agentrun.run.server": server }, whose run it is, and with its start too { "agentrun.run.start":
+ * "<start>" }, when the run was made (serve gives every computer of its runs both). A run, an epoch, a server or a start
+ * that is not one (a server id is held to a run id's rule), or a start with no server, is a caller's mistake, so it
+ * throws, in words.
  */
-export function runLabels(run: string, epoch: number, server?: string): Record<string, string> {
-	const problem = runProblem(run) ?? epochProblem(epoch);
+export function runLabels(run: string, epoch: number, server?: string, start?: number): Record<string, string> {
+	const problem =
+		runProblem(run) ??
+		epochProblem(epoch) ??
+		(server === undefined || runProblem(server) === undefined ? undefined : "a server id must be a non-empty string with no NUL byte") ??
+		(start === undefined ? undefined : server === undefined ? "a run's start is its server's record of it: give the server too" : startProblem(start));
 	if (problem !== undefined) throw new TypeError(problem);
-	return { [RUN_LABEL]: run, [EPOCH_LABEL]: String(epoch), ...(server === undefined ? {} : { [RUN_SERVER_LABEL]: server }) };
+	return { [RUN_LABEL]: run, [EPOCH_LABEL]: String(epoch), ...(server === undefined ? {} : { [RUN_SERVER_LABEL]: server }), ...(start === undefined ? {} : { [RUN_START_LABEL]: String(start) }) };
 }
 
 /**

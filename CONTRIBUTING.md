@@ -66,7 +66,7 @@ The collector runs the DSL, Pi and example suites with a plain `node --test`, so
 
 ### Changing recovery behavior
 
-`spec/receipts/Receipts.tla` and `spec/lean/AgentRunRecovery/Frozen.lean` model what a recovery driver does with effects across crashes, failed commits and the host's cancel. A change to modeled behavior changes the model in the same pull request: the recovery hooks in `workflow.ts`, the `RecoveryStore` contract in `packages/dsl/src/recovery/`, or a driver over it. With Java 11+ and [`tla2tools.jar`](https://github.com/tlaplus/tlaplus/releases):
+`spec/receipts/Receipts.tla` and `spec/lean/AgentRunRecovery/Frozen.lean` model what a recovery driver does with effects across crashes, failed commits, the host's cancel and reads whose admission it takes back. A change to modeled behavior changes the model in the same pull request: the recovery hooks in `workflow.ts`, the `RecoveryStore` contract in `packages/dsl/src/recovery/`, or a driver over it. With Java 11+ and [`tla2tools.jar`](https://github.com/tlaplus/tlaplus/releases):
 
 ```sh
 TLA2TOOLS=/path/to/tla2tools.jar scripts/spec/check-receipts.sh
@@ -78,9 +78,30 @@ If the model does not need to change, say why in the pull request. Never delete 
 
 ### Changing the store's Postgres schema
 
-A schema change is a new file in `packages/serve/src/store/postgres/migrations/` (`NNNN_name.sql`, never an edit of an applied one). The server applies it at its start, while runners of the earlier release keep running on the schema it leaves. So a migration is additive by default: add tables, nullable columns, or NOT NULL columns with a default.
+Follow the [migration policy](docs/postgres-migrations.md) to plan expand and contract releases and record each new file's step in the serve changelog. Check both the previous published release and the build being replaced.
 
-A migration that an earlier runner can't run beside carries `-- runners: breaking` on a line of its leading comment. That covers a migration that drops or renames anything, changes a column's type, makes a column NOT NULL, or adds a NOT NULL column with no default. Applying a breaking migration raises the store's runner floor to its version: every runner of an earlier build stops claiming, hands its runs back and exits 3, and its platform starts one of the new release. Split such a change across two releases: the additive half first, and the destructive cleanup, marked, one release later. `test/store-migration-lint.test.mjs` fails an unmarked migration with any of these statements. It reads statements, not meaning: a new UNIQUE, CHECK or foreign key that an earlier runner's writes would break is not found, and neither is a destructive statement inside a function or DO block's body, so mark those too. A runner notices a raised floor at its next read, up to 10 s after the migration, and drains on the new schema: the two-release split is what makes that safe. The SQLite store has no migration files: a SQLite runner opens only its own schema version.
+Add a file in `packages/serve/src/store/postgres/migrations/` (`NNNN_name.sql`). Never edit an applied file. The server applies pending files at startup, or you can run `agentrun-serve migrate` before starting the server with `AGENTRUN_MIGRATE=off`.
+
+From 0045 on, the previous release's server and runners must still read and write the schema a migration leaves. That lets you roll back the app without restoring the database. Add tables, nullable columns, NOT NULL columns with a default, or constraints as described below. A table or column drop or rename needs a [reviewed contract](docs/postgres-migrations.md#retire-one-object). Avoid schema moves, type changes, new required values without defaults and rewrites of existing data. CI, startup, `migrate` and `migrate --plan` refuse the `-- runners: breaking` header and flag breaking statements even if marked.
+
+Follow these steps for a CHECK or foreign key on an existing table.
+
+1. Check that the previous release's writes already satisfy it. `NOT VALID` skips the scan of old rows, but the constraint binds new writes as soon as the migration commits. Explain the check in the pull request so the reviewer can confirm it.
+2. Use the unqualified table name and add a named constraint with `NOT VALID`. Guard the addition by checking both the table and the constraint name in `pg_constraint`, as in `0041_run_attempts_died.sql`. This makes replay safe if the ledger loses the file's entry. The policy checks constraint operations in a `DO` block's `ALTER TABLE` statements. Review the guards, other procedural statements and dynamically constructed SQL by hand.
+3. Register the table and constraint name in `VALIDATED_AT_OPEN` in `migrate.ts`. The server or `agentrun-serve migrate` validates existing rows after commit. Keep `VALIDATE CONSTRAINT` out of migration files because even a later pending file shares the transaction.
+
+Defer existing-table UNIQUE additions and attachments and new indexes until concurrent index execution is supported. Prefer nullable columns or literal defaults. The policy refuses defaults it cannot establish as safe, including volatile functions, and additions of identity, serial or stored generated columns. Declare scalar text columns as `TEXT COLLATE "C"`.
+
+**Historical files.** Stop the previous release's servers and runners before applying pending files through 0044. In 0023–0044, a breaking migration carried `-- runners: breaking` in its leading comment. Applying one raises the store's runner floor to its version. An earlier runner notices the raised floor within 10 seconds, stops claiming, hands its runs back and exits 3. The SQLite store has no migration files and a SQLite runner opens only its own schema version.
+
+For updates of `runs` or a journal table, use a resumable backfill at server open as in `backfillNativeCommandOwners`. The only SQL exception is one marked batch in the following form. Select the complete primary key in key order, use a literal limit from 1 to 1000, assign a single literal to one column and match every key column in order. Keep the aliases shown here.
+
+```sql
+-- backfill: batched
+WITH batch AS (SELECT run_id, id FROM pi_entries ORDER BY run_id, id LIMIT 100)
+UPDATE pi_entries AS target SET example_column = 1
+FROM batch WHERE target.run_id = batch.run_id AND target.id = batch.id;
+```
 
 The [findings table](spec/lean/README.md#findings) distinguishes runtime fixes, validation gaps, and documented limits. Documentation-only changes do not require installing Lean. CI runs the Lean checks separately from `pnpm run check`.
 

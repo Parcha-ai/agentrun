@@ -5,7 +5,7 @@
 import { placeholdersOf, placeholderValue } from "@parcha/agentrun-dsl";
 import { hiddenCharacter } from "./invisible.js";
 import { REPICK_PASSES, repickCheckOf, repickLabelOf, repickMarked, type RepickSite } from "./repick.js";
-import { learnedSecretShapes, redactLearned, valueMatcher } from "./secrets.js";
+import { learnedSecretShapes, redactLearned, valueMatcher } from "../redact/secrets.js";
 import { childNodes, type DraftDecisions, type DraftDryRun, draftProblems, type DraftReader, decodedStrings, DECODED_DEPTH, DRY_RUN_FAILED, frontKeys, frontValues, LEARNED_KEYS, isNode, isObject, learnedPlace, type LearnedPlace, readmeProblems, WORKFLOW_NAME, WORKFLOWS_DIR } from "./workflow-draft.js";
 
 /** Byte caps (UTF-8). Over a cap is refused, never cut. */

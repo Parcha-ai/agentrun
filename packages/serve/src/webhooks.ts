@@ -37,9 +37,9 @@ import type { ChannelOutcome } from "./store/store.js";
 
 /** A run's two notices, which the server's run-change follower tells. */
 export const RUN_EVENTS = ["run.needs_input", "run.ended"] as const;
-/** Every message type a webhook is sent: a run's notices, and a trigger's failed firing (triggers.ts). */
-export const WEBHOOK_EVENTS = [...RUN_EVENTS, "trigger.failed"] as const;
-/** The message types: a run's two notices, and the test send's. */
+/** Every event sent to the signed webhook. */
+export const WEBHOOK_EVENTS = [...RUN_EVENTS, "trigger.failed", "computer.released", "computer.process_exited"] as const;
+/** The event types and the test send's. */
 export const MESSAGE_TYPES = [...WEBHOOK_EVENTS, "webhook.test"] as const;
 type MessageType = (typeof MESSAGE_TYPES)[number];
 /** The file an earlier version kept the webhook in, beside its store: never read, only said at a start when it is left. */
@@ -175,7 +175,7 @@ type Config = { url: string; secret_at: string; secret_scope: string; updated_at
 /** What the ledger holds of one run: its end (its time), and the waits it was told of (each its ask's mark, waitMarkerOf;
  *  the one it stands at last), kept until the run moves past them: they go with the end that came after them, once that
  *  end is no longer due. */
-type Noticed = { ended?: string; waits?: string[] };
+type Noticed = { ended?: string; waits?: string[]; computer?: Set<string> };
 export type Attempt = { webhook_id: string; type: MessageType; at: string; status_code: number | null; latency_ms: number; error: string | null; retry_at: string | null; redelivery: boolean };
 /** Whether the secret signs here: sealed, or not, for a seal key it does not open under (or damaged); or the secret the
  *  server was started with (env). */
@@ -326,6 +326,7 @@ export class Webhooks {
       const noticed = this.notices.get(row.runId) ?? {};
       if (row.marker.startsWith(ENDED)) noticed.ended = row.marker.slice(ENDED.length);
       else if (row.marker.startsWith(WAIT)) noticed.waits = [...(noticed.waits ?? []), row.marker.slice(WAIT.length)];
+      else if (row.marker.startsWith("computer.")) (noticed.computer ??= new Set()).add(row.marker);
       this.notices.set(row.runId, noticed);
     }
     // The store's one server (its lock): a claim an earlier server held is that server's try, cut by its stop.
@@ -480,7 +481,7 @@ export class Webhooks {
   /** Whether a run's `type` notice would be queued now: a webhook set and on. The server's follower reads a run held in its
    *  claim waiting on its person only while something hears it (held-waits.ts); read at each of its passes, so a webhook
    *  set, set again after a 410 turned it off, or removed counts from the next. */
-  hears(_type: (typeof RUN_EVENTS)[number]): boolean {
+  hears(_type: (typeof WEBHOOK_EVENTS)[number]): boolean {
     return !this.closed && this.config !== undefined && !this.config.disabled;
   }
 
@@ -518,12 +519,34 @@ export class Webhooks {
       this.say({ condition: "outbox_unwritable", webhook_id: id, error: (error as Error).message, level: "error" });
       return "unsaved";
     }
-    this.notices.set(run.run_id, ends ? { ...seen, ended: marker } : { waits: kept });
+    this.notices.set(run.run_id, ends ? { ...this.notices.get(run.run_id), ended: marker } : { waits: kept });
     // The waits past WAITS_KEPT leave the store's ledger too; one not forgotten now is forgotten with the next.
     if (!ends && waits.length > kept.length) await this.store.channels.forget(this.outbound.channel, waits.slice(0, waits.length - kept.length).map((gone) => ({ runId: run.run_id, marker: `${WAIT}${gone}` }))).catch(() => undefined);
     await this.prune(config);
     // A message already there (an earlier telling whose durable commit failed after its write) is armed too, unless it is.
     if (added || !this.timers.has(id)) this.schedule(id, 0);
+    return "queued";
+  }
+
+  /** One release per held computer and one exit per process, even when the release reads an exit already
+   *  told while the computer was up. Their markers live beside the run's until its end ages out. */
+  async emitComputer(type: "computer.released" | "computer.process_exited", data: { id: string; process_id?: string }, at: string): Promise<Emitted> {
+    if (this.closed) return "closed";
+    if (!this.config || this.config.disabled || this.removing) return "off";
+    const runId = data.id;
+    const marker = data.process_id === undefined ? type : `${type}:${data.process_id}`;
+    if (!this.due(at, this.config) || this.notices.get(runId)?.computer?.has(marker)) return "queued";
+    const id = this.messageId(`${runId}\n${type}\n${data.process_id ?? runId}`);
+    try {
+      const added = await this.posted({ id, channel: this.outbound.channel, runId, moment: type, body: this.body(type, data), nextAt: Date.now() }, { runId, marker });
+      const seen = this.notices.get(runId) ?? {};
+      (seen.computer ??= new Set()).add(marker);
+      this.notices.set(runId, seen);
+      if (added || !this.timers.has(id)) this.schedule(id, 0);
+    } catch (error) {
+      this.say({ condition: "outbox_unwritable", webhook_id: id, error: (error as Error).message, level: "error" });
+      return "unsaved";
+    }
     return "queued";
   }
 
@@ -560,13 +583,14 @@ export class Webhooks {
       // A row a stop ended (`stop`) may stand at the person's stop, a wait: its waits are kept, so it is never told again.
       if (this.told.has(id) || (row && (row.state === "running" || row.stop || !noticed.waits?.length))) continue;
       for (const wait of noticed.waits ?? []) forget.push({ runId: id, marker: `${WAIT}${wait}` });
+      if (!row) for (const marker of noticed.computer ?? []) forget.push({ runId: id, marker });
       if (!row && noticed.ended !== undefined) forget.push({ runId: id, marker: `${ENDED}${noticed.ended}` });
     }
     if (forget.length) {
       await this.store.channels.forget(this.outbound.channel, forget);
       for (const { runId } of forget) {
         const noticed = this.notices.get(runId);
-        if (store.has(runId) && noticed?.ended !== undefined) this.notices.set(runId, { ended: noticed.ended });
+        if (store.has(runId) && noticed?.ended !== undefined) this.notices.set(runId, { ...noticed, waits: [] });
         else this.notices.delete(runId);
       }
     }
@@ -724,7 +748,7 @@ export class Webhooks {
     const stale = [...this.notices].filter(([, noticed]) => noticed.ended !== undefined && !this.due(noticed.ended, config));
     if (!stale.length) return;
     try {
-      await this.store.channels.forget(this.outbound.channel, stale.map(([runId, noticed]) => ({ runId, marker: `${ENDED}${noticed.ended}` })));
+      await this.store.channels.forget(this.outbound.channel, stale.flatMap(([runId, noticed]) => [`${ENDED}${noticed.ended}`, ...(noticed.computer ?? [])].map((marker) => ({ runId, marker }))));
     } catch {
       return;
     }

@@ -33,7 +33,7 @@ const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
 const { cliRunSpecFromLaunch } = await import("../dist/runner/cli-run-spec.js");
-const { computerForClaim } = await import("../dist/workspace/index.js");
+const { claimComputer } = await import("../dist/workspace/index.js");
 const { runEntries, runTimeline } = await import("../dist/store-reads/journal.js");
 const { browserHandBack, handBackTarget } = await import("../dist/browser-commands.js");
 const { readLiveViewers } = await import("../dist/browser-live.js");
@@ -134,7 +134,7 @@ test("pi: an agent whose computer is a Browserbase browser runs: its snapshot an
   const requests = [];
   const script = [{ call: "snapshot" }, { call: "run", args: { actions: [{ op: "click", id: "0-11" }] } }, { call: "run", args: { actions: [{ op: "fill", id: "0-10", value: "Bern" }, { op: "click", id: "0-11" }] } }, { say: "done" }];
   const route = { model: "faux-1", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => "not-a-secret" }, fetch: scriptedOrigin(script, requests) };
-  const deps = { env: {}, data: opened.dir, journal: (claim) => opened.store.journal(claim), store: opened.store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim, computerDeps: computerDepsOver(`${page.url}?${SIGNED}`, record) };
+  const deps = { env: {}, data: opened.dir, journal: (claim) => opened.store.journal(claim), store: opened.store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: claimComputer, computerDeps: computerDepsOver(`${page.url}?${SIGNED}`, record) };
   const runner = startRunner({
     store: opened.store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000,
     createLoop: createDispatchLoop({ launchOf: (runId) => opened.store.runs.launch(runId), resolve: (name, given) => (name === "pi" ? createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(given, run, deps, claim)) : undefined) }),
@@ -203,7 +203,7 @@ async function cliClaim(t, harness, cdpUrl, record, tools, instructions = "Snaps
   const prior = process.env.AGENTRUN_TEST_FAUX_HARNESS_OPENED;
   process.env.AGENTRUN_TEST_FAUX_HARNESS_OPENED = handed;
   t.after(() => (prior === undefined ? delete process.env.AGENTRUN_TEST_FAUX_HARNESS_OPENED : (process.env.AGENTRUN_TEST_FAUX_HARNESS_OPENED = prior)));
-  const deps = { env, data: opened.dir, journal: (claim) => opened.store.journal(claim), store: opened.store, sealKey: SEAL_KEY, routeOf: async () => assert.fail("a CLI run takes no pi route"), computerForClaim, computerDeps: computerDepsOver(cdpUrl, record) };
+  const deps = { env, data: opened.dir, journal: (claim) => opened.store.journal(claim), store: opened.store, sealKey: SEAL_KEY, routeOf: async () => assert.fail("a CLI run takes no pi route"), computerForClaim: claimComputer, computerDeps: computerDepsOver(cdpUrl, record) };
   const start = (name, timing = {}) => {
     const runner = startRunner({
       store: opened.store, name, ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000, ...options.runner, ...timing,
@@ -277,7 +277,7 @@ const whileRunning = (server, check) => async () => {
 const mouseOf = (page) => page.calls.filter((call) => call.method === "Input.dispatchMouseEvent").map((call) => call.params.type);
 const CLICK = ["mouseMoved", "mousePressed", "mouseReleased"];
 
-test("the adapter harnesses driven here are every one the table has: the browser is bound on each, and a save of an agent granted it, or whose computer is a browser, is refused on none; subagent, pdf_pages and llm are still pi's, refused in words on each", { timeout: 30_000 }, async () => {
+test("the adapter harnesses driven here are every one the table has: the browser is bound on each, and a save of an agent granted it, or whose computer is a browser, is refused on none; subagent is still pi's and pdf_pages and llm are call-only, each refused in words on each", { timeout: 30_000 }, async () => {
   const { harnessTable } = await import("../dist/harness-table.js");
   const { adapterBinds } = await import("../dist/tool-list.js");
   const adapters = Object.entries(harnessTable({})).filter(([, entry]) => entry.facts).map(([id]) => id);
@@ -294,7 +294,7 @@ test("the adapter harnesses driven here are every one the table has: the browser
       assert.equal(adapterBinds(tool), false, `${tool} is no tool a CLI harness binds`);
       const refused = await blockersOf(env, { kind: "agentic", instructions: "Work.", harness, tools: [tool], model: named }, {}, {});
       // subagent is an agent's to name, refused as pi's; pdf_pages and llm run only in a workflow's nodes, no agent's tool.
-      const words = tool === "subagent" ? `${tool} runs on pi here; on ${harness} it is not bound yet.` : `${tool} is not a tool here: grant one of`;
+      const words = tool === "subagent" ? `${tool} runs on pi here; on ${harness} it is not bound yet.` : `${tool} runs only in a workflow's call node (capabilities' call_only): no agentic agent names it.`;
       assert.ok(refused.some((one) => one.field === "definition.tools[0]" && one.message.startsWith(words)), `${tool} is refused on ${harness} in words: ${JSON.stringify(refused)}`);
     }
   }

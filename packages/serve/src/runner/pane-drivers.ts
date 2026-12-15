@@ -38,8 +38,9 @@ export const PANE_STATE_BUDGET = 8 * 1024 * 1024;
  *  journal is read a page at a time, never in one frame. */
 export const PANE_STATE_CEILING = 64 * 1024 * 1024;
 
-/** For tests: the pane's bounds. `turnSettleMs`: how long nothing works before its turn reads ended (PANE_TURN_SETTLE_MS). */
-export type PaneTimes = { readonly idleMs?: number; readonly mirrorMs?: number; readonly boxIdleMs?: number; readonly turnSettleMs?: number };
+/** For tests: the pane's bounds. `turnSettleMs`: how long nothing works before its turn reads ended (PANE_TURN_SETTLE_MS).
+ *  `generationWaitMs`: how long a stopped request's booking waits for OpenRouter's record of it (GENERATION_WAIT_MS). */
+export type PaneTimes = { readonly idleMs?: number; readonly mirrorMs?: number; readonly boxIdleMs?: number; readonly turnSettleMs?: number; readonly generationWaitMs?: number };
 
 /** What the pane's loop is given by its runner, the run spec's deps and the pane's own. */
 export type PaneHost = AdapterSpecDeps & {
@@ -64,6 +65,8 @@ export type PaneSession = { stop(end?: SessionEnd): Promise<void>; readonly ende
 
 /** What every session is started with, whatever its CLI: the claim's sandbox maker, booking, handover and clock. */
 export type PaneCommon = {
+  /** The runner's claim, checked on the store's clock. The signal ends access even while the session drains. */
+  readonly claim: { readonly signal: AbortSignal; underClaim<T>(operation: () => Promise<T>): Promise<T> };
   readonly runId: string;
   /** The keys the owner granted this run's agent, for a command that asks for them (pane-bridge.ts `secrets`). */
   readonly secrets?: PaneSecrets;
@@ -71,6 +74,8 @@ export type PaneCommon = {
   /** A private folder of this claim's (token files), removed with the claim's folder. */
   readonly dir: string;
   readonly hooks: ModelProxyHooks;
+  /** A request of the CLI's the session's model proxy refused before it was sent (PtyPaneCommon.refused). */
+  readonly refused?: (refusal: { readonly status: number; readonly message: string }) => void;
   readonly effort?: string;
   readonly live?: { readonly host: string; readonly bind: string };
   readonly hand: { put(handover: AttachHandover): Promise<boolean>; drop(): Promise<void> };
@@ -170,7 +175,7 @@ export async function paneModel(pinned: ModelRef | undefined, ref: string | unde
   const provider = providerFor(CODEX_WIRE, env, chosen.model, CODEX_CLI);
   const plan = provider.billing === "plan";
   const price = plan ? undefined : (await askRouteOf(`${provider.priceModel.provider}/${provider.priceModel.modelId}`, env, routeOf)).price;
-  return { model: provider.modelId, origin: provider.origin, credential: provider.credential, ...(plan ? { plan } : {}), ...(price ? { price } : {}), ...(provider.fetch ? { fetch: provider.fetch } : {}), ...(provider.headers ? { headers: provider.headers } : {}) };
+  return { model: provider.modelId, origin: provider.origin, credential: provider.credential, ...(plan ? { plan } : {}), ...(price ? { price } : {}), ...(provider.fetch ? { fetch: provider.fetch } : {}), ...(provider.headers ? { headers: provider.headers } : {}), ...(provider.gateway ? { gateway: provider.gateway } : {}) };
 }
 
 /** Codex (codex-attach.ts): app-server on the runner, in the pane's jail where it holds (pane-jail.ts), the person's own
@@ -394,7 +399,7 @@ export const agyDriver: PaneDriver<AgyRoute, string> = {
       model: provider.modelId,
       ...(priced?.price ? { price: priced.price } : {}),
       ...(provider.fetch ? { fetch: provider.fetch } : {}),
-      provider: { origin: provider.origin, credential: provider.credential, auth: provider.auth, ...(provider.headers ? { headers: provider.headers } : {}), ...(provider.refused ? { refused: provider.refused } : {}) },
+      provider: { origin: provider.origin, credential: provider.credential, auth: provider.auth, ...(provider.headers ? { headers: provider.headers } : {}), ...(provider.gateway ? { gateway: provider.gateway } : {}), ...(provider.refused ? { refused: provider.refused } : {}) },
     };
     const cap: ModelRoute | undefined = priced ? { ...priced, model: provider.modelId } : undefined;
     return { model: route, name: route.model, plan: false, ...(cap ? { route: cap } : {}) };

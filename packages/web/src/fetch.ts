@@ -1,4 +1,5 @@
 // web_fetch's core: a page read once a run, by the providers in order and then the guarded direct fetch, given in parts.
+import { fence, withheldLine } from "./decide/page-guard.js";
 import type { FoundPage } from "./decide/fetch.js";
 import { unmetered } from "./fees.js";
 import type { Guard, GuardOptions } from "./guard.js";
@@ -352,6 +353,13 @@ function foundLine(page: FoundPage, save?: string): string | undefined {
   const line = "These chunks are from the start of the page alone: web_fetch didn't read the rest, so it wasn't searched.";
   return save ? `${line}${saveWords(save)}` : line;
 }
+/** The next step for a page refused as not text, where the run has a tool that saves a URL whole as a file. */
+function refusedLine(page: Page, name: string, save?: string): string | undefined {
+  if (page.ok || !save) return undefined;
+  if (page.refused_code === "pdf") return `${name} reads text only, and this is a PDF: save it whole with ${save} (its url, and a path ending .pdf, such as report.pdf), then work from that file.`;
+  if (page.refused_code === "not_text") return `${name} reads text only, and this file is not text: save it whole with ${save} (its url, and a path whose extension names the file's type), then work from that file.`;
+  return undefined;
+}
 const saveWords = (save: string) => ` To keep the whole page, save it as a file with ${save} (its url, and a path whose extension names its type, such as page.txt or page.html), then read that file.`;
 
 function placeLine(page: Page, name: string): string | undefined {
@@ -379,12 +387,15 @@ function cameBy(page: { ok: boolean; via?: unknown }): string {
 /** A page as the tool `name` answers the model: its JSON, a line per provider ahead that gave none, and where this
  *  part sits in the page. */
 export function webFetchText(page: WebPage | Page | FoundPage, name: string = "web_fetch", save?: string): string {
-  const lines = [JSON.stringify(page)];
+  if ("withheld" in page && page.withheld === true) return withheldLine(page.url, page.retryable);
+  const json = JSON.stringify(page);
+  const { untrusted_start, untrusted_end } = fence(json);
+  const lines = [page.ok ? JSON.stringify({ untrusted_start, ...page, untrusted_end }) : json];
   const came = cameBy(page as { ok: boolean; via?: unknown });
   for (const [id, why] of Object.entries(missesOf(page))) {
     if (why) lines.push(`${providerName(id)} gave no page (${why}); ${came}.`);
   }
-  const where = "found" in page ? foundLine(page, save) : partLine(page, name, save);
+  const where = "found" in page ? foundLine(page, save) : partLine(page, name, save) ?? refusedLine(page, name, save);
   if (where) lines.push(where);
   return lines.join("\n");
 }

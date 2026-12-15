@@ -2,6 +2,7 @@
 // did, its tool calls and its messages, read the same way for every harness, so no harness grades itself. Two sources,
 // one output: a pi run's own records (its pi.tool tasks and its pi.user / pi.assistant entries), and a CLI run's
 // agentrun.* entries (runner/journal-kinds.ts). A run's stop reason is on its run row (its end commit's summary).
+import { reportedTurns } from "@parcha/agentrun-kernel";
 import type { Context } from "@earendil-works/chord/context";
 import { type MessageOrigin, originOf } from "../timeline/index.js";
 import type { ConversationId, ConversationRecord, EntryRecord, SubmissionRecord, TaskRecord } from "@earendil-works/pi-durable";
@@ -63,8 +64,14 @@ async function scanAll<T>(scan: (cursor: unknown) => Promise<{ items: readonly T
 export async function journalRecords(journal: JournalReads, context: Context): Promise<JournalRecords> {
   const entries = await journalEntries(journal, context);
   const tasks = await scanAll<TaskRecord<unknown, unknown, unknown>>((cursor) => journal.scanTasks({ order: "ascending" } as never, PAGE, cursor as never, context) as never);
-  const submissions = await scanAll<SubmissionRecord>((cursor) => journal.scanSubmissions({ order: "ascending" } as never, PAGE, cursor as never, context) as never);
+  const submissions = await journalSubmissions(journal, context);
   return { entries, tasks, submissions, ...(journal.keep !== undefined ? { keep: journal.keep } : {}) };
+}
+
+/** Every submission of the run, oldest first, no entry or task read: where its end-of-run turns began (end-of-run.ts
+ *  reflectRanges), for a reader that has its entries already. */
+export async function journalSubmissions(journal: JournalReads, context: Context): Promise<SubmissionRecord[]> {
+  return scanAll<SubmissionRecord>((cursor) => journal.scanSubmissions({ order: "ascending" } as never, PAGE, cursor as never, context) as never);
 }
 
 /** Every entry of the run (the CLI record and pi's entries alike): its conversations and their entries, no task and no
@@ -73,7 +80,7 @@ export async function journalEntries(journal: JournalReads, context: Context): P
   const conversations = await scanAll<ConversationRecord>((cursor) => journal.scanConversations({ order: "ascending" } as never, PAGE, cursor as never, context));
   const entries: EntryRecord[] = [];
   for (const conversation of conversations) {
-    entries.push(...(await scanAll<EntryRecord>((cursor) => journal.scanEntries({ conversationId: conversation.id as ConversationId, order: "ascending" }, PAGE, cursor as never, context))));
+    entries.push(...reportedTurns(await scanAll<EntryRecord>((cursor) => journal.scanEntries({ conversationId: conversation.id as ConversationId, order: "ascending" }, PAGE, cursor as never, context))));
   }
   return entries;
 }

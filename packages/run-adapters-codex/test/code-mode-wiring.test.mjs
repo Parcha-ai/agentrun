@@ -23,6 +23,10 @@ import { CODEX_ROUTES, gatewayHandler } from '../dist/host/process.js';
 import { Scripts, UNWATCHED } from '../dist/scripts.js';
 import { verifyCodexBinary } from '../dist/verify.js';
 
+// Requests here come from this test's own process, never Codex's app-server: the peer check (PEER_CHECK_ENV), which
+// enforces by default, is off in this file (proxy-peer.test.mjs enforces it).
+process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK = 'off';
+
 const binary = verifyCodexBinary(findCodex());
 const problem = binary instanceof Error ? binary.message : undefined;
 const skip = problem && env.AGENTRUN_CODEX_REQUIRE_BINARY !== '1' ? problem : false;

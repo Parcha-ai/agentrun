@@ -21,7 +21,7 @@ import { crashExit, flushFaults, SENTRY_FLUSH_MS, sentryCheck, sentryOn } from "
 import { type ApiToken, parseTokens } from "./api-token.js";
 import type { LearningMode } from "./learning.js";
 import type { Serve, ServeOptions } from "./server.js";
-import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, NO_COST_WORDS_ENV, RUN_KEYS_ENV, SHARE_HOST_ENV, switchFrom, WEB_JEV_OFF_ENV, WORKSPACE_MCP_PUBLIC_HTTPS_ENV } from "./env-switch.js";
+import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, NO_COST_WORDS_ENV, pageGuardFrom, RUN_KEYS_ENV, SHARE_HOST_ENV, switchFrom, WEB_JEV_OFF_ENV, WORKSPACE_MCP_PUBLIC_HTTPS_ENV } from "./env-switch.js";
 import { WORKSPACE_TOKENS_ENV, workspaceTokenIds } from "./workspace-scope.js";
 import { harnessModulesOf, harnessRecipesOf } from "./harness-table.js";
 import { hookOrigin, LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_URL_ENV, type LaunchHook, launchHookFrom } from "./trigger-launch-hook.js";
@@ -59,6 +59,7 @@ const USAGE = `usage: agentrun-serve [--data DIR] [--listen ADDR] [--port N] [--
 ${RUNNER_USAGE_LINES.map((line) => `       ${line}`).join("\n")}
        agentrun-serve store-schema [--data DIR]
        agentrun-serve store-schema --build
+       agentrun-serve migrate [--plan] [--json] [--data DIR]
        agentrun-serve scrub RUN [--data DIR] [--json]
        agentrun-serve recensus RUN [--data DIR] [--values FILE] [--timeout-ms N]
        agentrun-serve workspace-backfill FILE [--data DIR] [--apply]
@@ -201,10 +202,21 @@ included, and the address to open the console at (--port as the server takes it)
 
 \`agentrun-serve store-schema\` prints, as one line of JSON, the store's schema version and runner floor (the oldest version
 a runner's build must know to run on it) beside the version this build knows, and what this build's server and runner do
-on it: for a deploy's check before it starts a build, which must not be older than the store. It reads and changes
+on it: for a deploy's check before it starts a build. On Postgres a build older than the store opens it while the
+store's runner floor is at most this build's version (a rollback across additive migrations). It reads and changes
 nothing (no lock, no migration). The store is the server's: AGENTRUN_STORE_URL's Postgres, else SQLite in --data. Exit 0
 once read, 1 when the store could not be read, 2 for bad arguments. --build reads no store and prints only the versions
 this build knows. A running server says the same in GET /v2/capabilities (store_schema).
+
+\`agentrun-serve migrate\` applies the Postgres store's pending migrations (AGENTRUN_STORE_URL, in AGENTRUN_STORE_SCHEMA) as
+a deploy step of its own, before the server of this build starts: in one transaction under the migration lock, each
+applied file's text checked against this build's and each pending file's check run first, then it validates the checks a
+migration added NOT VALID. A server started with AGENTRUN_MIGRATE=off applies none itself, and refuses a store behind its
+build, naming the pending files. --plan runs the checks in one read-only snapshot. It lists pending files and, when
+the plan passes, their SQL. Stop the previous release before applying any pending files it names through 0044.
+--json prints a single plan or result for automation (deploy/README.md). Exit 0 on a clean plan or completed apply,
+1 on a refusal, a check that could not run or a database error, 2 for bad arguments or SQLite. After commit, incomplete
+validation warns in text mode (exit 0) and exits 3 with --json. Run migrate again even with no pending files to retry.
 
 \`agentrun-serve recensus RUN\` counts the files of run RUN again when its end wrote "unscanned" (its census came too late
 or failed, and the runner's one retry did too), so its files read again with ?cut=run, in a share and in an export. Its end
@@ -411,8 +423,7 @@ if (process.argv[2] === "sentry-check") {
   const usage = (message: string): never => (console.error(`agentrun-serve sentry-check: ${message}\n\n${USAGE}`), process.exit(2));
   const read = () => {
     try {
-      // --data, which the agentrun bin passes every server command (its lib/start.mjs), is taken and read by nothing:
-      // the check reads the environment alone.
+      // Accept the common --data option passed by packages/agentrun/lib/start.mjs. The check reads the environment alone.
       return parseArgs({ args: process.argv.slice(3), options: { message: { type: "string" }, data: { type: "string" } } });
     } catch (error) {
       return usage((error as Error).message);
@@ -557,6 +568,10 @@ if (process.argv[2] === "eval-template") {
     console.error(error.message);
     process.exitCode = 2;
   }
+} else if (process.argv[2] === "migrate") {
+  // A full plan can exceed a pipe's buffer. Let stdout drain before exiting.
+  const { migrateMain } = await import("./store/migrate-command.js");
+  process.exitCode = await migrateMain(process.argv.slice(3), defaultData(), USAGE);
 } else {
   // The runner process (runner/main.ts): beside the server, its own store connection in --data, claiming runs until SIGTERM
   // or SIGINT. Its exit: 2 bad arguments, 3 a store schema it does not know (or one whose runner floor rose above it while it
@@ -714,6 +729,7 @@ if (process.argv[2] === "eval-template") {
     noCostWords = switchFrom(NO_COST_WORDS_ENV);
     shareHost = values["share-host"] === true || switchFrom(SHARE_HOST_ENV);
     switchFrom(WEB_JEV_OFF_ENV);
+    pageGuardFrom(process.env);
     apiOnlyMcpOrigins = apiOnly ? apiOnlyMcpOriginsFrom(process.env[API_ONLY_MCP_ORIGINS_ENV]) : [];
     workspaceMcpPublicHttps = apiOnly && switchFrom(WORKSPACE_MCP_PUBLIC_HTTPS_ENV);
   } catch (error) {

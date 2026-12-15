@@ -63,7 +63,63 @@ test("the router: a size picks only providers whose catalog holds it, each pick 
 		modal: { via: "range", cpus: 2 },
 		plans: { via: "type", name: "mid", cpus: 2, memoryGb: 8 },
 	});
-	assert.deepEqual(route({}, [modal, none]).picks.map((pick) => Object.hasOwn(pick, "size")), [false, false], "no size asked: no size on a pick, and none skipped for it");
+	assert.deepEqual(route({}, [modal, plans, none]).picks.map((pick) => pick.size), [undefined, undefined, undefined]);
+});
+
+test("without a size the router ranks declared defaults at the table price", () => {
+	const providers = [by.modal, by.groundbox, by.render, by.agent37, by.daytona];
+	const at = "2026-01-01T00:00:00Z";
+	const table = providers.map(({ id }, i) => ({ provider: id, kind: "sandbox", measuredAt: at, measuredFrom: "us", conformancePassedAt: at, bootMs: 10 + i, usdPerHour: (5 - i) / 10 }));
+	const { picks, skipped } = routeComputer({ kind: "sandbox", prefer: "cheap" }, everyone(providers), table, { maxAgeDays: 7 });
+	assert.deepEqual(skipped, []);
+	assert.deepEqual(picks.map(({ provider, size, why }) => [provider, size, why.usdPerHour]), [
+		["daytona", { via: "default", name: "default", cpus: 1, memoryGb: 1 }, 0.1],
+		["agent37", { via: "default", name: "cpu-2x4", cpus: 2, memoryGb: 4, diskGb: 4, usdPerHour: 0.006466 }, 0.2],
+		["render", { via: "default", name: "2c-4g", cpus: 2, memoryGb: 4, diskGb: 40 }, 0.3],
+		["groundbox", { via: "default", name: "default", cpus: 2, memoryGb: 4 }, 0.4],
+		["modal", { via: "default", name: "default", cpus: 2, memoryGb: 4 }, 0.5],
+	]);
+});
+
+test("a vendor that prices each size is priced by the size a pick gets: Agent37's default and its largest, unmeasured or measured with no price; a measured price stays the row's", () => {
+	const at = "2026-01-01T00:00:00Z";
+	const measured = (more = {}) => [{ provider: "agent37", kind: "sandbox", measuredAt: at, measuredFrom: "us", conformancePassedAt: at, bootMs: 10, ...more }];
+	const price = (ask, table) => {
+		const [pick] = routeComputer({ kind: "sandbox", prefer: "cheap", ...ask }, everyone([by.agent37]), table, { maxAgeDays: 7 }).picks;
+		return pick.unmeasured ? pick.usdPerHour : pick.why.usdPerHour;
+	};
+	for (const table of [[], measured()]) {
+		assert.equal(price({}, table), 0.006466, "the default cpu-2x4: (2 x 0.80 + 4 x 0.70 + 4 x 0.08) / 730");
+		assert.equal(price({ size: "cpu-4x32" }, table), 0.037699, "cpu-4x32: (4 x 0.80 + 32 x 0.70 + 24 x 0.08) / 730");
+		assert.equal(price({ cpus: 4, memoryGb: 16 }, table), 0.021041);
+	}
+	assert.equal(price({ size: "cpu-4x32" }, measured({ usdPerHour: 0.5 })), 0.5);
+	const flat = entry("flat", { usdPerHour: 3, sizes: { sandbox: { types: [{ name: "small", cpus: 1, memoryGb: 2 }, { name: "big", cpus: 4, memoryGb: 16, usdPerHour: 7 }] } } });
+	const flatPrice = (ask) => route(ask, [flat]).picks[0].usdPerHour;
+	assert.deepEqual([flatPrice({ size: "big" }), flatPrice({ size: "small" }), flatPrice({})], [7, 3, 3], "a size with no price of its own takes the provider's");
+	const words = "sizes.sandbox.types is a list of named sizes, each {name, cpus, memoryGb, diskGb?} above 0 and usdPerHour? a finite list price, 0 or more";
+	for (const bad of [-1, Number.NaN, Number.POSITIVE_INFINITY, "3"]) {
+		assert.throws(() => entry("bad", { sizes: { sandbox: { types: [{ name: "one", cpus: 1, memoryGb: 1, usdPerHour: bad }] } } }), (error) => error.message.includes(words), String(bad));
+	}
+});
+
+test("a default plan is still sent as a named type when requested, and listed once", () => {
+	for (const [id, name, cpus, memoryGb] of [
+		["agent37", "cpu-2x4", 2, 4],
+		["render", "2c-4g", 2, 4],
+		["cloudflare", "standard-3", 2, 8],
+		["northflank", "nf-compute-200", 2, 4],
+		["vercel", "cpu-2x4", 2, 4],
+	]) {
+		const provider = by[id];
+		const [plan] = provider.sizes.sandbox.types.filter((one) => one.name === name);
+		assert.deepEqual(provider.sizes.sandbox.default, plan, id);
+		assert.equal(providerSizes(provider, "sandbox").types.filter((one) => one.name === name).length, 1, id);
+		assert.deepEqual(route({}, [provider]).picks[0].size, { via: "default", ...plan }, id);
+		for (const ask of [{ size: name }, { cpus, memoryGb }]) {
+			assert.deepEqual(route(ask, [provider]).picks[0].size, { via: "type", ...plan }, id);
+		}
+	}
 });
 
 test("a desktop is sized by its own catalog: a provider sizing sandboxes alone gives a desktop none to pick", () => {
@@ -75,6 +131,19 @@ test("a desktop is sized by its own catalog: a provider sizing sandboxes alone g
 	assert.deepEqual(route({ cpus: 2 }, [both], "sandbox").picks[0].size, { via: "range", cpus: 2 }, "the sandbox's catalog for a sandbox");
 	assert.deepEqual(providerSizes(both, "browser"), { types: [] }, "a browser takes no size");
 	assert.throws(() => entry("ph", { sizes: { phone: RANGE } }), /sizes keeps no phone: only a sandbox or a desktop is sized/);
+});
+
+test("a declared default size applies when the operator names that same image", () => {
+	const desktop = entry("fixed", {
+		defaultImage: { desktop: "fixed-image" },
+		sizes: { desktop: { default: { name: "default", cpus: 2, memoryGb: 4, diskGb: 10 } } },
+	}, [DESKTOP]);
+	const ask = { cpus: 2, memoryGb: 4 };
+	const known = { ...desktop, namedImage: "fixed-image" };
+	assert.deepEqual(route(ask, [known], "desktop").picks[0]?.size, { via: "default", name: "default", cpus: 2, memoryGb: 4, diskGb: 10 });
+	const custom = { ...desktop, namedImage: "custom-image" };
+	assert.deepEqual(route(ask, [custom], "desktop").picks, []);
+	assert.deepEqual(providerSizes(custom, "desktop", "fixed-image").types, [], "a custom operator image keeps its unknown size");
 });
 
 test("an exact type's size is in its provider's catalog, and a size that fits it picks that type's configuration and pinned image", () => {
@@ -139,8 +208,17 @@ test("the catalog shows GPUs too: Daytona's with what comes with each, Modal's s
 	assert.deepEqual(route({ gpu: { type: "T4", count: 1 }, cpus: 4, memoryGb: 16 }, [modalEntry]).picks[0].size, { via: "range", cpus: 4, memoryGb: 16 });
 });
 
+test("Modal offers its published 336 GiB ceiling and skips larger requests", () => {
+	for (const kind of ["sandbox", "desktop"]) {
+		assert.equal(route({ memoryGb: 336 }, [by.modal], kind).picks[0]?.size?.memoryGb, 336);
+		const tooLarge = route({ memoryGb: 512 }, [by.modal], kind);
+		assert.deepEqual(tooLarge.picks, []);
+		assert.match(reasons(tooLarge.skipped).modal, /336/);
+	}
+});
+
 test("the shipped catalogs (size catalog 12-07): each well formed; Modal a range for both kinds, its default the size its create gives with none asked; the unhonored ones unsized", async () => {
-	const modalRange = { cpus: { least: 0.25, most: 128 }, memoryGb: { least: 0.125, most: 512 } };
+	const modalRange = { cpus: { least: 0.25, most: 128 }, memoryGb: { least: 0.125, most: 336 } };
 	const { DEFAULT_CPUS, DEFAULT_MEMORY_MB } = await import("../dist/drift.js");
 	const modalDefault = { name: "default", cpus: DEFAULT_CPUS, memoryGb: DEFAULT_MEMORY_MB / 1024 };
 	assert.deepEqual(by.modal.sizes, { sandbox: { range: modalRange, default: modalDefault }, desktop: { range: modalRange, default: modalDefault } }, "modal.ts create sizes a computer asked none at DEFAULT_CPUS and DEFAULT_MEMORY_MB");

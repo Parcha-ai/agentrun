@@ -1,4 +1,4 @@
-// learn/secrets.ts as it was before redact/match.ts, compiled: the regex shapes, the indexOf finds, and the whole-text
+// redact/secrets.ts as it was before redact/match.ts, compiled: the regex shapes, the indexOf finds, and the whole-text
 // checks run over the text after its cut. The differential test (redact-differential.test.mjs) reads it as the reference
 // the new matcher must agree with. Kept as built, so it is the code that ran, not a reading of it.
 import { posix } from "node:path";

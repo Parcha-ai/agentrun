@@ -9,8 +9,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { toolSchemaProblems } from "@parcha/agentrun-kernel";
-import type { AdapterEvent, AdapterSession, AgentAdapter, CapCut, GateCall, ModelPort, TurnStatus } from "@parcha/agentrun-kernel";
-import { abortedOutcome, openDrive, pendingSubmissions, SessionHalt, type Drive } from "@parcha/agentrun-kernel/kernel";
+import type { AdapterEvent, AgentAdapter, CapCut, GateCall, ModelPort, TurnStatus } from "@parcha/agentrun-kernel";
+import { abortedOutcome, createSessionController, openDrive, pendingSubmissions, SessionHalt, type Drive } from "@parcha/agentrun-kernel/kernel";
 import { bridgeTool, keptCapCuts, recoveryNote, settleTurn, transcriptOf, type TurnBudget, windowBudget } from "@parcha/agentrun-kernel/process";
 import { serialWriter, type ParentWatch } from "@parcha/agentrun-kernel/host";
 import { acpHarness, sentSubmissions, type DriveControl } from "./harness.js";
@@ -158,17 +158,24 @@ export function acpAdapter(options: AcpAdapterOptions): AgentAdapter {
       const initial = drive.state();
       // A turn is open while the session holds input no turn placed, or a turn with no end (its recovery note).
       const holdsTurn = (folded: typeof initial) => Boolean(recoveryNote(folded)) || pendingSubmissions(folded).length > 0;
-      let state: AdapterSession["state"] = holdsTurn(initial) ? "open_turn" : initial.submissions.length === 0 && turnsIn(drive).length === 0 ? "new" : "idle";
+      const session = createSessionController({
+        name: "acp",
+        initial: holdsTurn(initial) ? "open_turn" : initial.submissions.length === 0 && turnsIn(drive).length === 0 ? "new" : "idle",
+        holdsTurn: () => holdsTurn(drive.state()),
+        // ACP decides whether to halt on interrupt after giving the agent a chance to cancel.
+        halt(reason) {
+          if (reason.kind === "closed") drive.halt?.(reason);
+        },
+        closeHost: () => harness.close(),
+      });
 
-      let running: Promise<{ status: TurnStatus; error?: string }> | undefined;
-      let closed = false;
       let interrupted = false;
       const run = () => {
         const before = turnsIn(drive).length;
         const current = drive;
-        state = "idle";
         interrupted = false;
-        running = (async () => {
+        return session.start(async (finish) => {
+          let next: "idle" | "open_turn" = "idle";
           let outcome: { status: TurnStatus; error?: string };
           let cut: { stopReason: "length"; capCut?: CapCut } | undefined;
           capCuts.reset();
@@ -185,22 +192,22 @@ export function acpAdapter(options: AcpAdapterOptions): AgentAdapter {
             // cut before the words are shortened (key-cut.ts).
             const keys = keysToCut((recipe.keys ?? []).map((name) => (options.env ?? process.env)[name]));
             outcome = current.signal.aborted ? abortedOutcome(current.signal, io.signal) : { status: "failed", error: cutKeys(String((error as Error)?.message ?? error), keys).slice(0, 500) };
-            if (current.signal.aborted) state = holdsTurn(current.state()) ? "open_turn" : "idle";
+            if (current.signal.aborted && holdsTurn(current.state())) next = "open_turn";
           }
+          finish(next);
           io.onEvent({ type: "turn_end", status: outcome.status, ...(cut && outcome.status === "completed" ? cut : {}) });
           return outcome;
-        })();
-        return running;
+        });
       };
       // A drive that was halted holds the session no more: the next turn opens a fresh one, on the same writer.
       const ready = async () => {
-        if (closed) throw new Error("acp: the session is closed");
-        if (running) await running;
+        if (session.phase === "closed") throw new Error("acp: the session is closed");
+        if (session.running) await session.running;
         if (drive.signal.aborted && !io.signal.aborted) drive = await open();
       };
       return {
         get state() {
-          return state;
+          return session.state;
         },
         async send(text) {
           await ready();
@@ -210,12 +217,12 @@ export function acpAdapter(options: AcpAdapterOptions): AgentAdapter {
           void run();
         },
         async recover() {
-          if (state !== "open_turn") throw new Error("acp: there is no turn to recover");
+          if (session.state !== "open_turn") throw new Error("acp: there is no turn to recover");
           await ready();
           void run();
         },
         async settleOpenTurn(settle = {}) {
-          if (state !== "open_turn") throw new Error("acp: there is no turn to settle");
+          if (session.state !== "open_turn") throw new Error("acp: there is no turn to settle");
           await ready();
           // The turn's end in the session's own transcript: nothing is sent, the agent is not started. A prompt the turn
           // placed and never sent (no send mark) is carried into the next message.
@@ -223,27 +230,21 @@ export function acpAdapter(options: AcpAdapterOptions): AgentAdapter {
           const sent = sentSubmissions(folded);
           const unsent = (recoveryNote(folded)?.turn.placed ?? []).filter((id) => !sent.has(id));
           await settleTurn(drive, { unsent, ...(settle.opening === undefined ? {} : { host: settle.opening }) });
-          state = "idle";
+          session.settled();
         },
-        async turnEnd() {
-          if (!running) throw new Error("acp: no turn is in flight");
-          return running;
-        },
+        turnEnd: session.turnEnd,
         async interrupt() {
           // The agent is asked to end the turn (session/cancel), and no end is written for it: the turn stays open. If it
           // does not end it within INTERRUPT_MS, the drive is halted, which ends the agent's process.
           interrupted = true;
           const stopped = control ? await control.interrupt(INTERRUPT_MS).catch(() => false) : false;
           if (!stopped) drive.halt?.(new SessionHalt("interrupted"));
-          await running?.catch(() => {});
-          if (holdsTurn(drive.state())) state = "open_turn";
+          return session.interrupt();
         },
         async close() {
-          if (closed) return;
-          closed = true;
-          drive.halt?.(new SessionHalt("closed"));
-          await running?.catch(() => {});
-          await harness.close();
+          // Only the first ACP caller waits for the harness to finish closing.
+          if (session.phase === "closed") return;
+          return session.close();
         },
       };
     },

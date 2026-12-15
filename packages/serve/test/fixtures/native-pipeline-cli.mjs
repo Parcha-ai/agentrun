@@ -20,6 +20,8 @@ appendFileSync(join(process.env.CODEX_HOME,'fixture-calls.jsonl'),JSON.stringify
 let answer=prompt.includes('Launch state')?'Launch state: ready':'ready';
 if(scenario==='output-retry-no-usage'&&turn>1)process.exit(1);
 if(scenario==='output-retry'&&turn>1)answer='```json\n{"ready":true}\n```';
+if(scenario==='empty'||(scenario==='empty-once'&&turn===1))answer='';
+if(scenario==='retry-empty'&&turn>1)answer='';
 if(scenario==='blocked')while(!existsSync(join(process.env.CODEX_HOME,'release-task')))await new Promise(r=>setTimeout(r,25));
 if(scenario==='output-denied')console.log(JSON.stringify({type:'item.completed',item:{id:'denied',type:'command_execution',command:'blocked',status:'declined'}}));
 for(const row of [{type:'thread.started',thread_id:session},{type:'item.completed',item:{id:'answer',type:'agent_message',text:answer}},{type:'turn.completed',usage:{input_tokens:100*turn,output_tokens:20*turn,...(scenario==='unknown-cache'?{}:{cached_input_tokens:scenario.startsWith('cache-write')?30:0}),...(scenario==='cache-write-known'?{cache_write_input_tokens:20}:{})}}])console.log(JSON.stringify(row));

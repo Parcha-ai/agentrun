@@ -41,6 +41,9 @@ export const cutByCap = (cut: { capUsd: number; raiseToUsd: number }, tokens?: n
  *  beside the cap's words (cutByCap) and the code run_failed. */
 export const CAP_CUT = "cap_cut";
 
+/** Answer stops in the order served by RunError.details.reason. */
+export const ANSWER_CUT_REASONS = [OUTPUT_LIMIT, CAP_CUT] as const;
+
 /** The words of a run cut at the model's output limit (cutAtLimit), and of one its cap cut (cutByCap, the cap as money
  *  says it). */
 export const CUT_AT_LIMIT = /^the model stopped at its output limit( \(\d+ tokens\))? before finishing its answer$/;
@@ -55,6 +58,13 @@ export const cutAnswerEnd = (summary: string | null | undefined): boolean => typ
 export const noAnswerEnd = (status: "failed" | "interrupted"): string => `the run gave no answer (${status})`;
 const NO_ANSWER_ENDS: ReadonlySet<string> = new Set([noAnswerEnd("failed"), noAnswerEnd("interrupted")]);
 export const isNoAnswerEnd = (summary: string): boolean => NO_ANSWER_ENDS.has(summary);
+
+/** The server's one message to a model whose turn ended of its own accord with no answer (no text after its last call):
+ *  sent once a run, in the same session, as a turn of its own. Only once the turn is over, every call's result in the
+ *  session's history, so "finish it with your tools first" asks for work not yet done, never again for a call it made. */
+export const CONTINUE_WORDS = "Your last turn ended without an answer. If the task is not finished, finish it with your tools first. Then reply with your final answer.";
+/** A run's failed end (cause `no_answer`) when the turn after CONTINUE_WORDS gave no answer either. */
+export const NO_ANSWER_WORDS = "The model ended its turn without an answer, and again when asked to go on.";
 
 /** What the step keeps with its end-of-run turn as the turn is first asked (EndOfRunTurn ask's `keep`): written with the
  *  turn's prompt, durable before the turn's first request leaves. */
@@ -127,8 +137,10 @@ export type LoopEnd =
    *  stopDeath), which the runner counts as its close's, not the run's, while it closes (runner.ts closesUnder).
    *  `unstarted`: handed back before the run's harness started, for its runner's own cause (run-child-host.ts: no free
    *  slot, a slot whose reap did not hold): released cut drain, never counted as a Session that closed itself (runner.ts
-   *  selfClosed). */
-  | { readonly state: "interrupted"; readonly died?: AttemptDeath; readonly byStop?: boolean; readonly unstarted?: true }
+   *  selfClosed). `computerRefused`: handed back because its computer could not be started on a claim that resumes a
+   *  cut turn (adapter-loop.ts, run-failure.ts computerStartRefused), in the run's end's words were it ended so: the
+   *  runner hands it back under the turn's budget, or ends it in those words past it (runner.ts computerRefusedBack). */
+  | { readonly state: "interrupted"; readonly died?: AttemptDeath; readonly byStop?: boolean; readonly unstarted?: true; readonly computerRefused?: string }
   /** `cause`: the failure's class (failure-cause.ts), when the loop knows it. */
   | { readonly state: "failed"; readonly error: { readonly code: string; readonly message: string; readonly cause?: FailureCause }; readonly endRepair?: EndRepair }
   /** Parked on a person (an approval, a raise): the runner flushes and releases; a command row (or `wakeAt`, ms since
@@ -351,6 +363,12 @@ export interface LoopDeps {
    *  runner stops the loop for a shutdown and aborts `signal`, as the drain's end does; else it does nothing. Absent:
    *  the request fails as it would. */
   handBack?: () => Promise<void>;
+  /** Whether the run is handed back for its runner's close (runner.ts closesUnder): the runner closes, or begins to within
+   *  RUN_GONE_CLOSE_WAIT_MS, and the claim is neither lost nor stopped by any stop but the shutdown's, before that wait or
+   *  in it; if so it is marked stopped for the shutdown, so its release cuts it drain. Asked by a loop whose CLI ended
+   *  with nobody stopping it (a pane's): a machine's stop may signal that CLI and its runner at once, and the CLI's end be
+   *  heard first. Absent: no. */
+  closesUnder?: () => Promise<boolean>;
   /** The incarnation of the runner's word in the store (runner/presence.ts), the claim's runner being the claim's own
    *  `runner`: a park that keeps a computer only this runner can reach again pins it to both (workspace/computer-kept.ts
    *  pinnedOf), so the claim rule gives the run back to this runner while it is there. Absent: nothing is pinned. */

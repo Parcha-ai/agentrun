@@ -81,6 +81,12 @@ services:
       - agentrun-data:/data
     environment:
       <<: *agentrun-env
+      AGENTRUN_MIGRATE:
+      AGENTRUN_STORE_MIGRATION_LOCK_MS:
+      AGENTRUN_STORE_MIGRATION_STATEMENT_MS:
+      AGENTRUN_STORE_MIGRATION_VALIDATION_MS:
+      AGENTRUN_STORE_MIGRATION_ATTEMPTS:
+      AGENTRUN_STORE_MIGRATION_BACKOFF_MS:
       AGENTRUN_TOKEN: ${AGENTRUN_TOKEN:-}
       # The runners whose live viewers (a run's browser, desktop or phone, watched and taken over) this server reaches
       # on this stack's own network: each by the host it names (its AGENTRUN_RUNNER_LIVE_HOST). A host not listed here

@@ -6,7 +6,7 @@
 import { isUtf8 } from "node:buffer";
 import { widestForm } from "../held-form.js";
 import { heldNumber, redactedAnswer } from "../key-refusal.js";
-import { heldNeedles, MIN_SECRET, valueMatcher } from "../learn/secrets.js";
+import { heldNeedles, MIN_SECRET, valueMatcher } from "../redact/secrets.js";
 import { cutAt, merged } from "../redact/match.js";
 import { heldSpans } from "../secret-rules.js";
 import { handedSecret, hostSecrets, keptSecrets, offeredHostSecrets, SECRET_NAMES } from "../secrets.js";
@@ -406,6 +406,8 @@ export interface HeldRedact extends Redact {
   /** Forget what run `runId` carried, once the runner lets its claim go: a later run's writes are never cut of it. The
    *  values stay held (`hold`). */
   dropCarried(runId: string): void;
+  /** How many values it holds (`hold`): a count, never a value, for the runner's stall line (runner/main.ts). */
+  heldCount(): number;
   /** What this redactor is made of, for a cut made in a worker (run-cut-pool.ts) that makes the same redactor again from
    *  them: its base's values (undefined when the base does not know them) and the values held since. Raw secrets, as
    *  heldValues: a function's answer, never a field, and the function is not enumerable. */
@@ -425,20 +427,28 @@ export function mustHold(redact: HeldRedact | undefined, where: string): HeldRed
 export function heldRedactor(base: Redact): HeldRedact {
   if (isHeld(base)) return base;
   const held = new Set<string>();
+  /** `held` as one array, made again only when `hold` adds a value it did not hold: redactedAnswer's needles are derived
+   *  once per array (redact/secrets.ts derivedOf), so a new array per text derived every held value's forms again for
+   *  every text, and a run's end, cutting each of its records, held the runner's loop for seconds. */
+  let heldList: readonly string[] = [];
   /** Each run's carried values and their cut, made at its first use after a carry. */
   const carried = new Map<string, { values: Set<string>; cut?: Redact }>();
   const cut = ((text: string) => {
     const once = base(text);
-    return once && held.size ? redactedAnswer(once, [...held]) : once;
+    return once && heldList.length ? redactedAnswer(once, heldList) : once;
   }) as HeldRedact;
   /** Every value handed to `hold` that a redactor can cut, read apart from what it keeps (mustSeed). */
   const offered = new Set<string>();
   cut.hold = (values) => {
+    let grew = false;
     for (const value of values) {
       if (!cuttable(value)) continue;
       offered.add(value);
+      if (held.has(value)) continue;
       held.add(value);
+      grew = true;
     }
+    if (grew) heldList = [...held];
   };
   cut.carry = (runId, values) => {
     cut.hold(values);
@@ -454,6 +464,7 @@ export function heldRedactor(base: Redact): HeldRedact {
     return run.cut;
   };
   cut.dropCarried = (runId) => void carried.delete(runId);
+  cut.heldCount = () => held.size;
   // Its values are the base's and every one held since; a base that does not know its own leaves them unknown.
   const known = base.heldValues;
   if (known) withHeldValues(cut, () => [...new Set([...known(), ...held])]);

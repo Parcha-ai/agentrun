@@ -17,6 +17,8 @@
 // its vendor, its own computer, its Archil disk, a run's folder on a disk its launch named) is left with no record here
 // naming it: each record goes only once its thing is deleted there, and until then the DELETE is 503 unavailable, the
 // agent kept and refusing runs. A trigger that reached it anyway keeps its row (store TriggersLeft): the same 503.
+import { agentDeleting, purgedAgent } from "./agents.js";
+import { type AgentEntry, ownedElsewhere } from "./agents-store.js";
 import { unnameRun } from "./agent-run-learning.js";
 import { ApiError } from "./errors.js";
 import { LearningInFlight } from "./learn/delete.js";
@@ -217,7 +219,7 @@ export async function purgeBegun(store: Pick<Store, "runs" | "settings">, runId:
 /** Purges run `runId` with every run made from it, as the header says. 404 not_found when it is not there; 409
  *  run_not_final, nothing purged, while it or a run made from it is live. Its learning work still going is ended first
  *  (endLearningWork). A purged run's only work is its name's take-out and forgetCopies again, which find nothing left
- *  once a purge finished it; its store scrub was marked before the purge changed a row (sqlite/store.ts #purging). */
+ *  once a purge finished it; its store scrub was marked before the purge changed a row (packages/serve/src/store/sqlite/store.ts #purging). */
 export async function purgeRun(host: AgentDeleteHost, runId: string): Promise<void> {
   const run = await host.store.runs.get(runId);
   if (!run) throw new ApiError("not_found", `no run ${runId}`);
@@ -373,7 +375,7 @@ async function stopRuns(host: AgentDeleteHost, agentId: string): Promise<void> {
 /** One delete of an agent at a time: a second DELETE of the same agent waits for the first, then finds it gone (404) or
  *  finishes what the first left. `queued`, a test's seam: told each time a work waits behind another of its agent's,
  *  with how many of that agent's wait now (the one running not counted). */
-export function oneAtATime(queued?: (agentId: string, waiting: number) => void): <T>(agentId: string, work: () => Promise<T>) => Promise<T> {
+function oneAtATime(queued?: (agentId: string, waiting: number) => void): <T>(agentId: string, work: () => Promise<T>) => Promise<T> {
   const turns = new Map<string, Promise<unknown>>();
   const waiting = new Map<string, number>();
   return <T>(agentId: string, work: () => Promise<T>): Promise<T> => {
@@ -401,4 +403,40 @@ export function oneAtATime(queued?: (agentId: string, waiting: number) => void):
     });
     return turn;
   };
+}
+
+/** One queue per server, shared by deletes and writes to the same agent and its runs. */
+export function agentWriteTurns({ store, needAgent, queued }: {
+  store: Pick<Store, "settings" | "runs">;
+  needAgent: (id: string) => Promise<AgentEntry>;
+  queued?: (agentId: string, waiting: number) => void;
+}) {
+  const deleteInTurn = oneAtATime(queued);
+  /** `work`, a write to agent `id`'s home or learning (files a delete removes with the agent's folders, settings it leaves
+   *  to deleteLearning, answers kept under its path), done in the agent's delete turn, the agent read there: a write sent
+   *  while a DELETE runs waits for it, then finds the agent gone (404) or still being deleted (409 agent_not_runnable),
+   *  so nothing is written after the delete passed over it. The request's body is read before, outside the turn. */
+  const agentWrite = <T>(id: string, work: () => Promise<T>): Promise<T> =>
+    deleteInTurn(id, async () => {
+      const entry = await needAgent(id);
+      // A purged agent's row stays as its tombstone: a write that waited on its purge is 410, never a folder made again.
+      if (entry.agent.purgedAt !== null) throw purgedAgent(entry.agent);
+      if (entry.agent.archivedAt && ownedElsewhere(entry.agent)) throw agentDeleting(id);
+      // A purge stopped part way (its mark still there): nothing of the agent is written, nor is it unarchived, until a
+      // DELETE finishes it.
+      if (entry.agent.archivedAt && (await store.settings.get(purgingKey(id))) !== undefined) throw agentDeleting(id);
+      return work();
+    });
+  /** `work`, a write that names run `runId` of agent `agentId` (a message, which may open it again; a grade, which keeps its
+   *  id and expected answer), done in the agent's delete turn, the agent and the run read there: a purge of the run (or of
+   *  its agent) holds that turn from its live check to its tombstone, so such a write waits for it and is then 410, never
+   *  a run opened again under a purge nor a grade saved after one. */
+  const runWrite = <T>(agentId: string, runId: string, work: () => Promise<T>): Promise<T> =>
+    agentWrite(agentId, async () => {
+      const row = await store.runs.get(runId);
+      if (!row) throw new ApiError("not_found", `no run ${runId}`);
+      if (row.purgedAt !== null) throw purgedRun(row);
+      return work();
+    });
+  return { deleteInTurn, agentWrite, runWrite };
 }

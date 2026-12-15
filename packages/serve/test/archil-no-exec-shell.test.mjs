@@ -59,14 +59,14 @@ test("shellPlaceOf and runShellOf: with no computer, Mode 2 has Archil's exec wh
   assert.equal(resolve.runShellOf({ kind: "sandbox", provider: "modal" }, 2, KINDS, GCP), "computer", "a sandbox that mounts Archil keeps its shell");
 });
 
-test("the no-computer choice says why it has no shell, naming the region and the fix; with exec it reads as before", () => {
+test("the no-computer choice says why it has no shell, in its owner's words (no region, no infrastructure) and the fix; with exec it reads as before", () => {
   const aws = resolve.shellChoiceOf({ kind: "none" }, 2, KINDS, undefined);
   assert.deepEqual(aws, { shell: "local", host_tools: ["read", "write", "edit", "bash"], shell_note: resolve.SHELL_NOTES.local });
   const gcp = resolve.shellChoiceOf({ kind: "none" }, 2, KINDS, GCP);
   assert.deepEqual([gcp.shell, gcp.host_tools], ["none", ["read", "write", "edit"]]);
-  assert.match(gcp.shell_note, /gcp-us-central1/);
-  assert.match(gcp.shell_note, /no serverless exec/);
+  assert.match(gcp.shell_note, /no shell/);
   assert.match(gcp.shell_note, /sandbox computer/);
+  assert.doesNotMatch(gcp.shell_note, /Archil|serverless|gcp-us-central1|docker box/);
 });
 
 test("the claim's runHands gives a Mode 2 run with no computer no bash where the region has no exec, and Archil's exec where it has", async () => {
@@ -85,7 +85,8 @@ test("placesOf, defaultPlaceOf and noBoxRefusal in Mode 2 with no exec: never Do
     const places = place.placesOf(boxes, "none", noExec);
     assert.equal(places.default_place, null, `${label}: ${JSON.stringify(places)}`);
     assert.match(places.default_reason ?? "", /sandbox computer/, label);
-    assert.match(places.default_reason ?? "", /^bash needs a box \(a sandbox computer\): this server's Archil region gcp-us-central1 has no serverless exec/, label);
+    assert.match(places.default_reason ?? "", /^Agents without a computer have no shell on this server\. Give the agent a sandbox computer to use bash/, label);
+    assert.doesNotMatch(places.default_reason ?? "", /Archil|serverless|gcp-us-central1|docker box/, label);
     for (const tools of [["bash"], ["read", "write", "bash"], ["read", "bash", "bash_background"]]) {
       assert.deepEqual(place.defaultPlaceOf("agentic", tools, boxes, flags, noExec), { mode: "runner" }, `${label}: never Docker's box for ${JSON.stringify(tools)}`);
       const refused = place.noBoxRefusal(tools, boxes, flags, noExec);
@@ -131,7 +132,8 @@ test("a run's check on a no-exec region: an agent saved with several shell tools
     const computer = blockers.filter((one) => one.field === "definition.computer");
     assert.equal(computer.length, 1, JSON.stringify(computer));
     // The refusal leads with the rule: bash needs a box here.
-    assert.match(computer[0].message, /^bash needs a box \(a sandbox computer\): this server's Archil region gcp-us-central1 has no serverless exec/);
+    assert.match(computer[0].message, /^Agents without a computer have no shell on this server\. Give the agent a sandbox computer to use bash/);
+    assert.doesNotMatch(computer[0].message, /Archil|serverless|gcp-us-central1|docker box/);
     assert.deepEqual(blockers.filter((one) => one.field.startsWith("definition.tools")), [], "no tool refused on its own beside it");
   }
 });

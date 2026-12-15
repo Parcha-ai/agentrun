@@ -11,6 +11,8 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { checkCapabilities, DecisionProviderError, imageDimensions } from "@parcha/agentrun-dsl";
 import type { DecisionCapabilities, DecisionContext, DecisionImage, DecisionOutcome, DecisionProvider, DecisionRequest, ProviderAnswer } from "@parcha/agentrun-dsl";
 import { urlCitations } from "./evidence.js";
+import { isConnectFailure, retryAfterMs } from "./retry-evidence.js";
+import { retryMove } from "./retry-move.js";
 
 const KEY_VARIABLE = "OPENROUTER_API_KEY";
 const BASE_URL = "https://openrouter.ai/api";
@@ -40,7 +42,7 @@ export interface OpenRouterOptions {
   takesImages?: (model: string) => boolean | Promise<boolean>;
   /** Sent as OpenRouter's app attribution headers when set (https://openrouter.ai/docs/app-attribution): `url` as
    *  HTTP-Referer, `title` as X-OpenRouter-Title, `categories` (at most 2 of OpenRouter's, comma separated) as
-   *  X-OpenRouter-Categories. AgentRun's server hands it AgentRun's app (agentrun-kernel host/openrouter-attribution.ts). */
+   *  X-OpenRouter-Categories. AgentRun's server hands it AgentRun's app (agentrun-kernel packages/run-adapters/src/host/openrouter-attribution.ts). */
   app?: { url?: string; title?: string; categories?: string };
   /** Whether a citation keeps its passage (default true); false keeps none, whatever the model sent. */
   includeExcerpts?: boolean;
@@ -69,26 +71,14 @@ export class CatalogUnreadable extends Error {
 
 const isRecord = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
 const isCount = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
-/** Failures a request meets before it is sent: no DNS answer, no connection, no TLS handshake. Any other is after. */
-const BEFORE_SENDING = new Set(["ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "ENETUNREACH", "EHOSTUNREACH", "UND_ERR_CONNECT_TIMEOUT",
-  "CERT_HAS_EXPIRED", "DEPTH_ZERO_SELF_SIGNED_CERT", "SELF_SIGNED_CERT_IN_CHAIN", "UNABLE_TO_VERIFY_LEAF_SIGNATURE", "ERR_TLS_CERT_ALTNAME_INVALID"]);
 const neverSent = (error: unknown): boolean => {
   for (let cause: unknown = error, depth = 0; isRecord(cause) || cause instanceof Error; cause = (cause as { cause?: unknown }).cause, depth++) {
     const code = (cause as { code?: unknown }).code;
-    if (typeof code === "string" && BEFORE_SENDING.has(code)) return true;
+    if (typeof code === "string" && isConnectFailure(code)) return true;
     if (depth >= 4) break;
   }
   return false;
 };
-
-/** The wait a Retry-After header asks for, in milliseconds: a number of seconds, or an HTTP date (a past one is 0). */
-function retryAfterMs(response: Response): number | undefined {
-  const value = response.headers.get("retry-after")?.trim();
-  if (!value) return undefined;
-  if (/^\d+(?:\.\d+)?$/.test(value)) return Math.round(Number(value) * 1000);
-  const at = Date.parse(value);
-  return Number.isFinite(at) ? Math.max(0, at - Date.now()) : undefined;
-}
 
 /** The request body. OpenRouter takes JSON only (a multipart body is refused, "invalid content-type"): each image goes in
  *  `assets` under its token as `{ type: "image", format, data_base64 }`, the file in standard base64 with no `data:` prefix. */
@@ -278,6 +268,7 @@ export function openrouterProvider(options: OpenRouterOptions = {}): DecisionPro
       const lost = (attempts: number, what: string, status?: number) => new DecisionProviderError("outcome_unknown", `OpenRouter ${what} after the request was sent; it may have been answered, and is not sent again.`, { attempts, ...(status !== undefined ? { status } : {}), costUsd: null, costBasis: "unknown" });
       const app = { ...(options.app?.url ? { "HTTP-Referer": options.app.url } : {}), ...(options.app?.title ? { "X-OpenRouter-Title": options.app.title } : {}), ...(options.app?.categories ? { "X-OpenRouter-Categories": options.app.categories } : {}) };
       for (let attempt = 1; ; attempt++) {
+        const limits = { attempt, maxAttempts, retryBaseMs, retryMaxMs };
         // A form body is read as it is sent, so each attempt builds its own.
         const { body, headers } = bodyOf(payload, images);
         let response: Response;
@@ -286,9 +277,10 @@ export function openrouterProvider(options: OpenRouterOptions = {}): DecisionPro
           response = await fetcher(url, { method: "POST", headers: { ...headers, ...app, authorization: `Bearer ${key}` }, body, signal, redirect: "error" });
         } catch (error) {
           if (signal.aborted) throw ctx.signal.aborted ? stopped(attempt) : lost(attempt, "passed its deadline");
-          if (!neverSent(error)) throw lost(attempt, "lost the connection");
-          if (attempt >= maxAttempts) throw new DecisionProviderError("connection", "OpenRouter could not be reached.", { attempts: attempt });
-          await sleep(Math.min(retryMaxMs, retryBaseMs * 2 ** (attempt - 1)), undefined, { signal }).catch(() => { throw ctx.signal.aborted ? stopped(attempt) : new DecisionProviderError("timeout", "OpenRouter could not be reached before the deadline.", { attempts: attempt }); });
+          const move = retryMove({ kind: neverSent(error) ? "never-sent" : "possibly-charged" }, limits);
+          if (move.kind === "finish") throw lost(attempt, "lost the connection");
+          if (move.kind === "give-up") throw new DecisionProviderError("connection", "OpenRouter could not be reached.", { attempts: attempt });
+          await sleep(move.delayMs, undefined, { signal }).catch(() => { throw ctx.signal.aborted ? stopped(attempt) : new DecisionProviderError("timeout", "OpenRouter could not be reached before the deadline.", { attempts: attempt }); });
           continue;
         }
         if (response.ok) {
@@ -304,9 +296,14 @@ export function openrouterProvider(options: OpenRouterOptions = {}): DecisionPro
         if (status === 408 || (status >= 500 && status <= 599)) { void response.body?.cancel().catch(() => {}); throw lost(attempt, `answered HTTP ${status}`, status); }
         // A 429 was refused unanswered; it is sent again only when OpenRouter says when, and only if that is before the deadline.
         const wait = status === 429 ? retryAfterMs(response) : undefined;
-        if (wait !== undefined && attempt < maxAttempts && wait < deadlineAt - Date.now()) {
+        const move = retryMove(
+          wait === undefined ? { kind: "refused-without-delay" } : { kind: "refused-with-delay", delayMs: wait },
+          limits,
+          () => deadlineAt - Date.now(),
+        );
+        if (move.kind === "retry") {
           void response.body?.cancel().catch(() => {});
-          await sleep(wait, undefined, { signal }).catch(() => { throw ctx.signal.aborted ? stopped(attempt) : new DecisionProviderError("rate_limited", `OpenRouter rate-limited the request after ${attempt} attempts.`, { status, attempts: attempt }); });
+          await sleep(move.delayMs, undefined, { signal }).catch(() => { throw ctx.signal.aborted ? stopped(attempt) : new DecisionProviderError("rate_limited", `OpenRouter rate-limited the request after ${attempt} attempts.`, { status, attempts: attempt }); });
           continue;
         }
         void response.body?.cancel().catch(() => {});

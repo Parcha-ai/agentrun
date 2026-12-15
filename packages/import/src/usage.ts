@@ -14,8 +14,8 @@
 //              records its `total`, output is what the total leaves after the input and the cache, when that is at
 //              least the output, whatever the version. All nought is no usage: a request cut before its usage came.
 //   copilot    GitHub Copilot CLI's {inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, reasoningTokens}:
-//              inputTokens holds the cache read and write (github/copilot-sdk docs/features/usage-and-billing.md),
-//              subtracted; reasoningTokens is part of outputTokens, kept as `reasoning` beside it.
+//              The Copilot SDK's usage documentation counts cache reads and writes inside inputTokens, so both are
+//              subtracted. reasoningTokens is part of outputTokens and is also reported as `reasoning`.
 // A trace exporter's figure is otelUsage's: the same counts, its input inclusive of the cache.
 import { isObject } from "./text.js";
 import type { Usage } from "./types.js";

@@ -262,13 +262,16 @@ test("served, no model key: a held run opens and holds its computer, its start a
   assert.deepEqual([after.status, after.body.error?.code, after.body.error?.message], [409, "agent_not_runnable", said.message], `a message after the release opens no turn either: ${JSON.stringify(after.body)}`);
 });
 
-test("served, no model key: a held run that a non-model blocker keeps from running is still refused at its create", async (t) => {
+test("served, no model key: a held run that a non-model blocker keeps from running is still refused at its create; a tool it names that it can run without is no such blocker", async (t) => {
   const { api } = await keylessServer(t);
-  const saved = await api("POST", "/agents", agent("searcher", { model: MODEL, computer: SANDBOX, tools: ["web_search"], tool_settings: { web_search: { provider: "parallel" } } }));
-  assert.equal(saved.status, 201, `the searcher agent saves, its tool's key unchecked at a save: ${JSON.stringify(saved.body)}`);
+  const parallel = { tools: ["web_search"], tool_settings: { web_search: { provider: "parallel" } } };
+  // Its computer's provider has no key here: no setting of its model fixes that, so the hold defers nothing.
+  const saved = await api("POST", "/agents", agent("searcher", { model: MODEL, computer: { kind: "sandbox", provider: "e2b" }, ...parallel }));
+  assert.equal(saved.status, 201, `the searcher agent saves, its computer's key unchecked at a save: ${JSON.stringify(saved.body)}`);
   const held = await api("POST", "/agents/searcher/runs", { input: { content: "Find it." }, hold: true });
   assert.deepEqual([held.status, held.body.error?.code], [409, "agent_not_runnable"], `a hold defers the model's refusal only: ${JSON.stringify(held.body)}`);
-  assert.deepEqual(held.body.error.details?.missing?.web_search, ["PARALLEL_API_KEY"], "the tool's missing key still refuses the held create");
+  assert.ok(held.body.error.fields.some((field) => field.field === "definition.computer"), `the computer refuses the held create: ${JSON.stringify(held.body.error)}`);
+  assert.ok(!held.body.error.fields.some((field) => /web_search/.test(field.message)), `a keyless web_search pick is no refusal: the run would start without it: ${JSON.stringify(held.body.error)}`);
   assert.deepEqual((await api("GET", "/agents/searcher/runs")).body.runs, [], "no run was made");
 });
 
@@ -343,7 +346,7 @@ function createDeps(keyless) {
     inputIssuesOf: async () => [],
     explainRun: async (issues) => issues,
     told: (error) => error,
-    runnable: async (_revision, _place, { held }) => (keyless && held ? REFUSAL : undefined),
+    runnable: async (_revision, _place, { held }) => (keyless && held ? { refused: REFUSAL } : undefined),
     readyFiles: async () => {},
     fallbackPlace: () => ({ mode: "runner" }),
     workflowTitle: (name) => name,

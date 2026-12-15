@@ -56,7 +56,7 @@ The validator model covers reachability of `requires`, `itemsPath` and interpola
 
 ## What is not modeled
 
-- **JSON Schema.** Schema compilation, `$ref` resolution, question schemas and typed path checks need a schema engine. Schema acceptance is the `schemaOk` oracle.
+- **JSON Schema.** Schema compilation, `$ref` resolution, question schemas and typed path checks need a schema engine. Schema acceptance is the `schemaOk` oracle. A judge's `choicesFrom` is modeled up to its placeholder: it must be one, its head must be produced upstream, and at run time it must resolve to a non-empty object (`choicesOk`). What each question in that object must be, and the schema it binds, are question-schema rules and are not modeled.
 - **JavaScript.** Code nodes return what the `code` oracle says, and validation's code probes are not modeled. Conformance cases script each code node's return value, and the TypeScript test checks that the real code returned exactly that.
 - **Effects in detail.** A `call`, including retries, polling, memoization and its deadline, is one atomic oracle call. Recovery polling relies on the host admission contract described in F8.
 - **Host adapters, recovery, checkpoints, cancellation, cost and events other than control flow.** Recovery's `resume` and `commit`, checkpoint failure modes, abort signals and `onEvent` details are outside this model. What a recovery driver does with effects across crashes is a separate model in the same project, below.
@@ -70,13 +70,15 @@ The validator model covers reachability of `requires`, `itemsPath` and interpola
 `AgentRunRecovery/Frozen.lean` is a second, independent model in this lake project: a recovery driver running a
 workflow's call steps over a journal (`RecoveryJournal` in `packages/dsl/src/recovery/store.ts`), with a crash or a
 failed commit between any two actions. It proves, for every number of steps and crashes, that an effect is on the
-journal before it goes out, that no effect goes out twice, that a completed effect went out exactly once and is
-never sent again, that an effect this process did not admit is never sent, and that the driver never moves past an
-effect it did not complete; a witness shows a resume does meet a completed effect, so those hold over the step that
-answers it. With the host's cancel, it proves that a stop the host let go of is on the journal or the host heard
+journal before it goes out, that no admission and no write goes out twice, that a completed effect's admission went
+out exactly once and is never sent again, that a write this process did not admit is never sent, and that the driver
+never moves past an effect it did not complete; a witness shows a resume does meet a completed effect, so those hold
+over the step that answers it. A call the host declared a read may have its admission taken back
+(`RecoveryJournal.retract`), when it is cut or when a resume meets it mid-read: it proves that only a read's is, and
+that a read goes out once per admission, with witnesses that both ways back are reached. With the host's cancel, it proves that a stop the host let go of is on the journal or the host heard
 that it is not, that a run with a stop admits and settles nothing, and that a cancelled run never resumes; a witness
 shows a refused stop commit is reached and heard. `AgentRunRecovery/Check.lean` audits its axioms and lists its
-theorems (ten of the names it lists are the fields of the invariants `Inv` and `StopInv`, which Lean counts as
+theorems (thirteen of the names it lists are the fields of the invariants `Inv` and `StopInv`, which Lean counts as
 theorems). The TLA+ model
 `spec/receipts/Receipts.tla` states the same machine, and TLC checks it at small bounds with mutants
 ([`spec/receipts/README.md`](../receipts/README.md)). `lake build` builds and checks both Lean models.

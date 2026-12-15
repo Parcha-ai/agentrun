@@ -1,7 +1,7 @@
 // The Morph host: Morph Cloud instances, each a VM started from a snapshot (kind linux). The control plane is Morph's
 // REST API over fetch (https://cloud.morph.so/api, a Bearer key; OpenAPI https://cloud.morph.so/api/openapi.json). Every
 // command (the daemon's upload, its install, init's start, the stdio bridge) goes over SSH through the shared SshExec
-// (./hosted/ssh-exec.ts), to Morph's gateway ssh.cloud.morph.so:22 (morph-typescript-sdk src/api.ts:12-13) as the user
+// (./hosted/ssh-exec.ts), to the gateway named by the Morph SDK, ssh.cloud.morph.so:22, as the user
 // "<instance id>" with the instance's own key pair, which GET /instance/{id}/ssh/key answers over TLS (OpenAPI
 // InstanceSshKey: "an ephemeral SSH key for establishing connections", api.ts sshKey()). Both SDKs log in as
 // "<instance id>:<API key>" with any key (morph-python-sdk morphcloud/api.py ssh_connect; api.ts:704-711); that is not

@@ -13,7 +13,9 @@ import { test } from "node:test";
 import { scratch, serve, withEnv } from "./support.mjs";
 
 const UNSET = ["AGENTRUN_SEAL_KEY", "AGENTRUN_BOXES", "DOCKER_HOST", "DOCKER_CONTEXT", "ARCHIL_API_KEY", "AGENTRUN_ARCHIL_REGION", "AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE", "E2B_API_KEY", "MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET", "DAYTONA_API_KEY", "AGENT37_API_KEY"];
-const NO_EXEC = /gcp-us-central1 has no serverless exec/;
+const NO_EXEC = /[Aa]gents without a computer have no shell on this server/;
+/** Infrastructure a person can do nothing about: never in what a person or the run is told. */
+const INFRA = /Archil|serverless|gcp-us-central1|docker box/;
 const SANDBOX = /sandbox computer/;
 
 /** A server in Mode 2 on Archil region `region` (its environment's), on a fake `docker` that answers or not. `data` and
@@ -39,7 +41,7 @@ const noComputer = async (api) => (await api("GET", "/computers")).body.kinds.fi
 for (const docker of [true, false]) {
   const label = docker ? "Docker answering" : "no Docker";
 
-  test(`Mode 2 on gcp-us-central1, ${label}: a new agent with bash and no computer is refused, naming a sandbox computer and the region, and nothing is saved`, async (t) => {
+  test(`Mode 2 on gcp-us-central1, ${label}: a new agent with bash and no computer is refused, saying agents without a computer have no shell here and naming a sandbox computer, never the region, and nothing is saved`, async (t) => {
     const api = await server(t, { region: "gcp-us-central1", docker });
     const made = await api("POST", "/agents", fresh("gcp-bash", ["read", "write", "bash"]));
     t.diagnostic(`save refusal ${made.status} ${JSON.stringify(made.body)}`);
@@ -48,6 +50,7 @@ for (const docker of [true, false]) {
     assert.deepEqual(fields.map((one) => one.field), ["definition.computer"], JSON.stringify(fields));
     assert.match(fields[0].message, SANDBOX);
     assert.match(fields[0].message, NO_EXEC);
+    assert.doesNotMatch(fields[0].message, INFRA);
     assert.doesNotMatch(JSON.stringify(made.body), /"box":"docker"/, "never told to take Docker's box");
     assert.equal((await api("GET", "/agents/gcp-bash")).status, 404, "not saved, on the runner or on Docker's box");
     // One with no shell tool runs on the runner, as before.
@@ -80,9 +83,10 @@ for (const docker of [true, false]) {
     assert.equal(made.status, 422, JSON.stringify(made.body));
     assert.deepEqual(made.body.error.fields.map((one) => one.field), ["definition.computer"], JSON.stringify(made.body.error.fields));
     assert.match(made.body.error.fields[0].message, NO_EXEC);
+    assert.doesNotMatch(made.body.error.fields[0].message, INFRA);
   });
 
-  test(`Mode 2 on gcp-us-central1, ${label}: an agent that names no computer and bash on the runner is refused for bash, in words that name the region and a sandbox computer`, async (t) => {
+  test(`Mode 2 on gcp-us-central1, ${label}: an agent that names no computer and bash on the runner is refused for bash, in words that name a sandbox computer and never the region`, async (t) => {
     const api = await server(t, { region: "gcp-us-central1", docker });
     for (const setting of [{ computer: { kind: "none" } }, { place: { mode: "runner" } }]) {
       const made = await api("POST", "/agents", { definition: { ...fresh(`gcp-${Object.keys(setting)[0]}`, ["read", "bash"]).definition, ...setting } });
@@ -90,6 +94,7 @@ for (const docker of [true, false]) {
       const bash = made.body.error.fields.find((one) => one.field === "definition.tools[1]");
       assert.ok(bash, JSON.stringify(made.body.error.fields));
       assert.match(bash.message, NO_EXEC);
+      assert.doesNotMatch(bash.message, INFRA);
       assert.match(bash.message, SANDBOX);
       assert.doesNotMatch(bash.message, /docker box is unavailable|"box": ?"docker"/);
     }
@@ -100,13 +105,16 @@ for (const docker of [true, false]) {
     const caps = (await api("GET", "/capabilities")).body;
     assert.equal(caps.places.default_place, null, JSON.stringify(caps.places));
     assert.match(caps.places.default_reason, NO_EXEC);
+    assert.doesNotMatch(caps.places.default_reason, INFRA);
     assert.match(caps.places.default_reason, SANDBOX);
     const bash = caps.tools.find((tool) => tool.name === "bash");
     assert.equal(bash.available, false, JSON.stringify(bash));
     assert.match(bash.reason, NO_EXEC);
+    assert.doesNotMatch(bash.reason, INFRA);
     const none = await noComputer(api);
     assert.deepEqual([none.shell, none.host_tools], ["none", ["read", "write", "edit"]], JSON.stringify(none));
     assert.match(none.shell_note, NO_EXEC);
+    assert.doesNotMatch(none.shell_note, INFRA);
     assert.match(none.shell_note, SANDBOX);
   });
 
@@ -154,7 +162,7 @@ for (const docker of [true, false]) {
     assert.ok(aws.definition.tools.includes("bash"), "bash on Archil's exec");
   });
 
-  test(`Mode 2, ${label}: an agent saved with bash and no computer on aws-us-east-1, its server started again on gcp-us-central1, is refused its run (409), naming the region and a sandbox computer, and no run starts`, async (t) => {
+  test(`Mode 2, ${label}: an agent saved with bash and no computer on aws-us-east-1, its server started again on gcp-us-central1, is refused its run (409), naming a sandbox computer and never the region, and no run starts`, async (t) => {
     // A model key (a fake: no run starts), so the computer is the run's one blocker.
     const env = { OPENROUTER_API_KEY: "fake-test-key" };
     const first = await started(t, { region: "aws-us-east-1", docker, env });
@@ -168,9 +176,11 @@ for (const docker of [true, false]) {
     assert.equal(run.status, 409, JSON.stringify(run.body));
     assert.equal(run.body.error.code, "agent_not_runnable", JSON.stringify(run.body));
     assert.match(run.body.error.message, NO_EXEC);
+    assert.doesNotMatch(run.body.error.message, INFRA);
     assert.match(run.body.error.message, SANDBOX);
     assert.deepEqual(run.body.error.fields.map((one) => one.field), ["definition.computer"], JSON.stringify(run.body.error.fields));
     assert.match(run.body.error.fields[0].message, NO_EXEC);
+    assert.doesNotMatch(run.body.error.fields[0].message, INFRA);
     assert.deepEqual((await api("GET", "/runs")).body.runs, [], "no run started");
   });
 }

@@ -20,6 +20,19 @@ export function totp(secret, at = Date.now()) {
 }
 
 const REPORT_CSV = Buffer.from("quarter,revenue\nQ1,100\nQ2,140\n");
+/** A one-page PDF whose only text is "Example table one two three", with a correct xref table, so Chrome opens it in its PDF viewer. */
+const TABLE_PDF = (() => {
+  const text = "BT /F1 18 Tf 72 720 Td (Example table one two three) Tj ET";
+  const objects = ["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+    `<< /Length ${text.length} >>\nstream\n${text}\nendstream`, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"];
+  let out = "%PDF-1.4\n";
+  const offsets = objects.map((body, i) => { const at = out.length; out += `${i + 1} 0 obj\n${body}\nendobj\n`; return at; });
+  const xref = out.length;
+  out += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n${offsets.map((at) => `${String(at).padStart(10, "0")} 00000 n \n`).join("")}`;
+  out += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  return Buffer.from(out, "latin1");
+})();
 const escape = (text) => String(text).replace(/[<>&"]/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;", '"': "&quot;" })[c]);
 const cookies = (req) => Object.fromEntries((req.headers.cookie ?? "").split(/;\s*/).filter(Boolean).map((pair) => pair.split("=")));
 
@@ -76,6 +89,7 @@ export async function startSite({ slowMs = 30_000, username = "fixture-user", pa
         if (hold) { held.push(answer); hold(); return; }
         return answer();
       }
+      if (req.method === "GET" && url.pathname === "/table.pdf") { res.writeHead(200, { "content-type": "application/pdf", "content-length": TABLE_PDF.length }); res.end(TABLE_PDF); return; }
       if (req.method === "GET" && url.pathname === "/no-content") { res.writeHead(204); res.end(); return; }
       if (req.method === "GET" && url.pathname === "/slow") { setTimeout(() => html(`<head><title>Slow</title></head><body>late</body>`), slowMs); return; }
 

@@ -13,7 +13,7 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { ApiError } from "../errors.js";
-import { RUNNER_STALE_MS, type RunnerRow, type Runners } from "../store/store.js";
+import { RUNNER_STALE_MS, type RunnerRow, type Runners, type Settings } from "../store/store.js";
 import { serveFile } from "../serve-file.js";
 
 /** How often a runner says again that it is there. */
@@ -65,7 +65,9 @@ export interface Presence {
  *  live; its relay's place is written on its own row only. A write that
  *  fails is tried again at the next renewal: it never stops the runner, and `warn` hears it once. `incarnation` is the
  *  runner process's one (runner/main.ts hands its relay the same), a new one by default. */
-export function keepPresence(runners: Runners, runner: string, refused: string | null, { renewMs = PRESENCE_RENEW_MS, warn = (_line: string) => {}, incarnation = randomUUID(), slots = null }: { renewMs?: number; warn?: (line: string) => void; incarnation?: string; slots?: number | null } = {}): Presence {
+export function keepPresence(runners: Runners, runner: string, refused: string | null, {
+  renewMs = PRESENCE_RENEW_MS, warn = (_line: string) => {}, incarnation = randomUUID(), slots = null, settings, env = process.env,
+}: { renewMs?: number; warn?: (line: string) => void; incarnation?: string; slots?: number | null; settings?: Settings | undefined; env?: NodeJS.ProcessEnv } = {}): Presence {
   let warned = false;
   const failed = (error: unknown) => {
     if (warned) return;
@@ -79,7 +81,9 @@ export function keepPresence(runners: Runners, runner: string, refused: string |
   // one Runners.renew, with the place it holds now) touches its own row only, or puts one where no other process of the
   // name is live (Runners.put unlessLiveMs): an older process overlapping a restart never takes the later one's row back,
   // nor clears its relay.
-  const again = () => runners.put(row(), { unlessLiveMs: RUNNER_STALE_MS });
+  const again = async () => {
+    if (await runners.put(row(), { unlessLiveMs: RUNNER_STALE_MS })) announce(true);
+  };
   // A refusal changed (refuse) and not yet on the row: a renewal only marks the row seen, so until a put of the row lands
   // each renewal is that put. A put that fails leaves it unsaid, for the next renewal.
   let unsaid = false;
@@ -91,8 +95,28 @@ export function keepPresence(runners: Runners, runner: string, refused: string |
   const renew = async () => {
     if (unsaid) return void (await sayRefusal());
     if (!(await runners.renew(runner, incarnation, at))) await again();
+    else announce(false);
   };
-  let writing: Promise<unknown> = runners.put(row()).catch(failed);
+  // The probe must never delay claims, the relay, or renewal of an ordinary runner.
+  const media = new AbortController();
+  let probe: Promise<boolean> | undefined;
+  let announcing: Promise<void> | undefined;
+  let published = false;
+  const announce = (replaced: boolean) => {
+    if (!settings || said !== null || media.signal.aborted || announcing || (published && !replaced)) return;
+    if (env.AGENTRUN_SCRIPT_JAIL?.trim() !== "required") return;
+    // Probe once per process. Retry a failed store write at the next renewal.
+    probe ??= checkMediaHost(env, media.signal).catch(() => {
+      if (!media.signal.aborted) warn("Media programs unavailable because the script jail could not start.");
+      return false;
+    });
+    published = false;
+    announcing = probe.then(async ready => {
+      if (ready && !media.signal.aborted) await announceMedia(runners, settings, runner, incarnation);
+      published = true;
+    }).catch(failed).finally(() => { announcing = undefined; });
+  };
+  let writing: Promise<unknown> = runners.put(row()).then(written => { if (written) announce(true); }).catch(failed);
   const timer = setInterval(() => {
     writing = writing.then(renew).catch(failed);
   }, renewMs);
@@ -123,11 +147,17 @@ export function keepPresence(runners: Runners, runner: string, refused: string |
       if (stopped) return;
       stopped = true;
       clearInterval(timer);
+      media.abort();
       await writing;
       await runners.remove(runner, incarnation).catch(() => undefined);
+      if (probe && settings) {
+        await announcing;
+        await settings.removeIf(MEDIA_PREFIX + incarnation, runner).catch(() => undefined);
+      }
     },
     stop() {
       stopped = true;
+      media.abort();
       clearInterval(timer);
     },
   };
@@ -149,8 +179,7 @@ export async function refuseWhileNoRunner(runners: Pick<Runners, "live">): Promi
   if (refused !== undefined) throw new ApiError(RUNNER_REFUSED_CODE, refused);
 }
 
-/** A version as this repository's builds say it (the serve package's): x.y.z, x.y.z-beta.N, a canary's
- *  x.y.z-canary.<run>.g<sha7> (scripts/canary.mjs); build metadata (+...) is read past. */
+/** Core versions and optional prereleases, including beta and legacy canary values. Build metadata is ignored for precedence. */
 const VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z.-]+)?$/;
 
 /** `a` against `b`, both matched by VERSION, in semver's precedence (2.0.0, 11): the core numerically, then a version
@@ -188,7 +217,7 @@ export function buildAtLeast(version: string | null, floor: string): boolean {
  *  the release that is. A floor set too low lets a runner that does not know the mark keep what it marks. */
 export const LEARN_FLOOR = "0.1.0-beta.70";
 
-/** A canary's pre-release (scripts/canary.mjs): canary.<workflow run>.g<the commit's sha7>. */
+/** Legacy canary prereleases encode a workflow run number and the first seven hexadecimal digits of the commit. */
 const CANARY = /^canary\.\d+\.g[0-9a-f]{7}$/;
 /** A release's pre-release (a release is x.y.z, or x.y.z-beta.N). */
 const BETA = /^beta\.\d+$/;
@@ -218,6 +247,106 @@ export function knowsSaid(version: string | null, server: string = RUNNER_VERSIO
   return knowsSince(SAID_FLOOR, version, server);
 }
 
+/** The first release that knows a message's `expect_mode` (messagemode/1): its runner's end refuses a steer row marked
+ *  `reopens: false` instead of opening the completed run again for it (store run-patch.ts refuseLeftovers, which runs in
+ *  the end's own commit, on the runner that ends the run). Set past the release the change was written after
+ *  (v0.1.0-beta.548), with room for the releases tagged before it lands: a floor at or below a release without the change
+ *  lets that release's runner reopen a run for a steer marked never to, and one above the first release with it only waits
+ *  for a later runner. If a release at or past this floor is tagged without it, the floor moves past that release. Every
+ *  release before it reopens a run for any untaken steer. */
+export const EXPECT_MODE_FLOOR = "0.1.0-beta.570";
+
+/** Whether a runner whose row says `version` knows a message's `expect_mode` (EXPECT_MODE_FLOOR), by knowsLearn's rule. */
+export function knowsExpectMode(version: string | null, server: string = RUNNER_VERSION): boolean {
+  return knowsSince(EXPECT_MODE_FLOOR, version, server);
+}
+
+/** Refuses a message sent with `expect_mode` while a runner that does not know it (knowsExpectMode) is there, by
+ *  refuseLearnWhileEarlierRunner's rule: such a runner's end would open a completed run again for a steer its host held
+ *  no turn for. 503 `unavailable`, retryable: nothing is written. */
+export async function refuseExpectModeWhileEarlierRunner(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<void> {
+  await refuseWhileEarlierRunner(runners, build, knowsExpectMode, "expect_mode", EXPECT_MODE_FLOOR, "its end could open the run again for this message");
+}
+
+/** The first release that knows a run's own `tool_settings` (runtooldenies/1): its runner reads the launch's denies over
+ *  the run's definition at its claim (default-tools.ts runRevision), so the run's gate refuses each tool its start denied.
+ *  A runner before it reads the launch without them and runs every tool its definition grants. By EXPECT_MODE_FLOOR's
+ *  rule: a floor at or below a release without the change lets that release's runner run a tool a start denied, and one
+ *  above the first release with it only waits for a later runner (each release between refuses a start that denies).
+ *  A cut's version is the newest release its main commit carries, plus one, and never one not newer than what is out
+ *  (scripts/release-cut.mjs, release-version.mjs), so once the change is on main at most one release without it can still
+ *  be tagged: the cut already running then. The floor is therefore at least two past the newest release tag when the
+ *  change lands. Now that it has shipped, the floor is the first release tag that carries it: v0.1.0-beta.573 (the change's
+ *  commit is not in v0.1.0-beta.572). A floor above that only made runners of 573 and later wait as if earlier. */
+export const RUN_TOOL_DENIES_FLOOR = "0.1.0-beta.573";
+
+/** Whether a runner whose row says `version` knows a run's `tool_settings` (RUN_TOOL_DENIES_FLOOR), by knowsLearn's rule. */
+export function knowsRunToolDenies(version: string | null, server: string = RUNNER_VERSION): boolean {
+  return knowsSince(RUN_TOOL_DENIES_FLOOR, version, server);
+}
+
+/** Refuses a start that carries `tool_settings` (a run's own denies) while a runner that does not know them
+ *  (knowsRunToolDenies) is there, by refuseLearnWhileEarlierRunner's rule: such a runner could claim the run and run the
+ *  tools its start denied. 503 `unavailable`, retryable: nothing is written. Read at the start alone, as for
+ *  expect_mode, learn: false and said: a runner claims with its own build's query (store runs.claimMany, claimableIn),
+ *  so one of an earlier build that comes up while the run is still queued claims it, and nothing this server writes
+ *  keeps that query from it but a raised runner floor (a migration that marks the runners it breaks). */
+export async function refuseRunToolDeniesWhileEarlierRunner(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<void> {
+  await refuseWhileEarlierRunner(runners, build, knowsRunToolDenies, "tool_settings", RUN_TOOL_DENIES_FLOOR, "it could claim this run and run the tools its start denies");
+}
+
+// One private setting per process. A restart under the same runner name must prove readiness again.
+const MEDIA_PREFIX = "runner.media.v1.";
+
+async function checkMediaHost(env: NodeJS.ProcessEnv, signal: AbortSignal) {
+  const { scriptChild, scriptJailOf } = await import("./script-jail.js");
+  const jail = scriptJailOf(env);
+  if (jail.mode !== "required") return false;
+  // Wait for the host's ready message without submitting a script or touching a model.
+  const host = await scriptChild(jail.binary, "javascript", 10, signal);
+  host.kill("media readiness checked");
+  return true;
+}
+
+async function announceMedia(runners: Runners, settings: Settings, runner: string, incarnation: string) {
+  await settings.put(MEDIA_PREFIX + incarnation, runner);
+  // Reap markers left by crashes. Read markers first so a concurrent join cannot be
+  // mistaken for a dead process. Keep even stale rows until the store prunes them.
+  const marks = await settings.all({ prefix: MEDIA_PREFIX });
+  const known = new Set((await runners.list()).map(row => MEDIA_PREFIX + row.incarnation));
+  for (const mark of marks) {
+    if (!known.has(mark.key)) await settings.removeIf(mark.key, mark.value);
+  }
+}
+
+export async function mediaRunnersReady(runners: Pick<Runners, "live">, settings: Pick<Settings, "all">, build: string = RUNNER_VERSION): Promise<boolean> {
+  const live = await runners.live(RUNNER_STALE_MS);
+  if (!live.some(row => row.refused === null) || live.some(row => row.version !== build)) return false;
+  const marks = new Map((await settings.all({ prefix: MEDIA_PREFIX })).map(row => [row.key, row.value]));
+  return live.every(row => row.refused !== null || marks.get(MEDIA_PREFIX + row.incarnation) === row.runner);
+}
+
+/** features.run_tool_denies (GET /capabilities) on a server of build `build`: true while every runner seen within
+ *  RUNNER_STALE_MS knows a run's `tool_settings` (knowsRunToolDenies), or while none is there, by messageFieldsKnown's
+ *  rule: the runner that claims the run reads them, never the server. */
+export async function runToolDeniesKnown(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<boolean> {
+  return (await runners.live(RUNNER_STALE_MS)).every((row) => knowsRunToolDenies(row.version, build));
+}
+
+export const OPERATOR_SYSTEM_FLOOR = "0.1.0-beta.735";
+
+export function knowsOperatorSystem(version: string | null, server: string = RUNNER_VERSION): boolean {
+  return knowsSince(OPERATOR_SYSTEM_FLOOR, version, server);
+}
+
+export async function refuseOperatorSystemWhileEarlierRunner(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<void> {
+  await refuseWhileEarlierRunner(runners, build, knowsOperatorSystem, "operator_system", OPERATOR_SYSTEM_FLOOR, "it could claim this run without applying the operator instructions");
+}
+
+export async function operatorSystemKnown(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<boolean> {
+  return (await runners.live(RUNNER_STALE_MS)).every((row) => knowsOperatorSystem(row.version, build));
+}
+
 /** knowsLearn's rule for any field's `floor`: a release of `floor` or later, or a canary that is the server's own build. */
 function knowsSince(floor: string, version: string | null, server: string): boolean {
   if (version === null) return false;
@@ -237,9 +366,9 @@ function knowsSince(floor: string, version: string | null, server: string): bool
  *  that died without its close) does not count. With no runner there both are true: nothing runs until one comes, and
  *  learn: false is taken then too (refuseLearnWhileEarlierRunner). The runner beside a server (no --no-runner) says this
  *  build on its row, and is read by the same rule as any other, as learn: false's refusal reads it. */
-export async function messageFieldsKnown(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<{ said: boolean; learn: boolean }> {
+export async function messageFieldsKnown(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<{ said: boolean; learn: boolean; expect_mode: boolean }> {
   const live = await runners.live(RUNNER_STALE_MS);
-  return { said: live.every((row) => knowsSaid(row.version, build)), learn: live.every((row) => knowsLearn(row.version, build)) };
+  return { said: live.every((row) => knowsSaid(row.version, build)), learn: live.every((row) => knowsLearn(row.version, build)), expect_mode: live.every((row) => knowsExpectMode(row.version, build)) };
 }
 
 /** Refuses a message sent with `learn: false` (runs-over-store.ts message, messagelearn/1) while a runner that does not
@@ -319,11 +448,11 @@ export async function offersRunnersRun<T extends { readonly id: string; readonly
 }
 
 /** The refusal both fields share: 503 `unavailable` naming each live runner whose build does not know `field`. */
-async function refuseWhileEarlierRunner(runners: Pick<Runners, "live">, build: string, knows: (version: string | null, server: string) => boolean, field: string, floor: string): Promise<void> {
+async function refuseWhileEarlierRunner(runners: Pick<Runners, "live">, build: string, knows: (version: string | null, server: string) => boolean, field: string, floor: string, harm = "it could apply this message and would keep its content in the run's learning"): Promise<void> {
   const earlier = (await runners.live(RUNNER_STALE_MS)).filter((row) => !knows(row.version, build));
   if (earlier.length === 0) return;
   const which = earlier.map((row) => `${row.runner} at ${row.version || "no version"}`).join(", ");
-  throw new ApiError("unavailable", `A runner of an earlier build is there (${which}): it could apply this message and would keep its content in the run's learning, as it does not know ${field} (a release ${floor} or later knows it, as does a canary of this server's own build; this server is ${build}). Send it again once every runner runs such a build.`, { retry_after_ms: PRESENCE_RENEW_MS });
+  throw new ApiError("unavailable", `A runner of an earlier build is there (${which}): ${harm}, as it does not know ${field} (a release ${floor} or later knows it, as does a canary of this server's own build; this server is ${build}). Send it again once every runner runs such a build.`, { retry_after_ms: PRESENCE_RENEW_MS });
 }
 
 /** The code a run fails with when no runner here could take it (its error's code, and a launch's refusal's). */

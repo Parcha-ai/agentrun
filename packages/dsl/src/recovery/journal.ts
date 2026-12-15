@@ -1,5 +1,5 @@
 // A journal over a record that a backend keeps whole: ownership, the generation check, the revision counter and the
-// six writes. A backend only takes the journal for one owner, reads the record and replaces it, whole and durably.
+// writes. A backend only takes the journal for one owner, reads the record and replaces it, whole and durably.
 // The memory store and the file store are this journal over two backends.
 import { bindingMismatch } from "./binding.js";
 import { RecoveryError, asRecoveryError } from "./errors.js";
@@ -130,6 +130,26 @@ export async function openJournal(backend: JournalBackend, bound: RecoveryBindin
       const value = json(calls);
       await commit((record) => { stored(record, id).calls = value; });
       effects.set(id, { ...effects.get(id)!, ...(Array.isArray(value) ? { calls: value } : {}) });
+    }),
+    retract: (id, detail, state = opened.state, parts) => inOrder(async () => {
+      const known = effects.get(id);
+      if (!known) throw new RecoveryError(`Effect ${id} retracts without an admission`);
+      if (known.status === "completed") throw new RecoveryError(`Effect ${id} is completed: a receipt is never retracted`);
+      const entry = { kind: "effect_retracted" as const, detail: json(detail), at: new Date().toISOString() };
+      const unlisted = (listed: string[]) => listed.filter((other) => other !== id);
+      // The driver's parts are computed while the effect is still admitted: no item record they write lists it again.
+      const laid = parts && ((revision: number): RecoveryParts => {
+        const out = parts(revision);
+        return out.items ? { ...out, items: Object.fromEntries(Object.entries(out.items).map(([path, item]) => [path, { ...item, effects: unlisted(item.effects ?? []) }])) } : out;
+      });
+      const committed = await commit((record, next) => {
+        record.effects = record.effects.filter((effect) => effect.id !== id);
+        for (const item of Object.values(record.items ?? {})) item.effects = unlisted(item.effects);
+        record.notes.push({ revision: next, ...entry });
+        record.state = json(state);
+      }, laid);
+      effects.delete(id);
+      notes.push({ revision: committed, ...entry });
     }),
     async close() {
       if (closed) return;

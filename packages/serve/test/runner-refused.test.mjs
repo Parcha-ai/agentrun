@@ -8,7 +8,7 @@
 // AGENTRUN_RUN_USER this runner does not know, the one refusal a host without the image's helper reaches.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -71,6 +71,38 @@ async function until(read, done, ms = 20_000) {
   }
   return last;
 }
+
+test("media availability follows the runners through a rolling restart, independently of the API process", { timeout: 90_000 }, async (t) => {
+  const data = mkdtempSync(join(tmpdir(), "media-ready-"));
+  t.after(() => rmSync(data, { recursive: true, force: true }));
+  const serve = await server(t, data, ["--no-runner"]);
+  const media = async () => (await serve.api("GET", "/capabilities")).body.features.media_program;
+  const start = async (name, env) => {
+    const runner = cli(t, ["runner", "--data", data, "--name", name, "--faux", FAUX], { AGENTRUN_RUN_USER: "same", ...env });
+    await line(runner, "out", new RegExp("^Runner " + name + " ready: ", "m"));
+    return runner;
+  };
+  assert.equal(await media(), false);
+  const off = await start("one", {});
+  assert.equal(await media(), false, "a matching build alone cannot run media");
+  await stopped(off);
+
+  // As in media-chain, exercise the script host with a stand-in for the launcher.
+  const launcher = join(data, "launcher");
+  writeFileSync(launcher, '#!/bin/sh\nwhile [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n', { mode: 0o700 });
+  const required = { AGENTRUN_SCRIPT_JAIL: "required", AGENTRUN_SCRIPT_JAIL_PATH: process.env.AGENTRUN_SCRIPT_JAIL_PATH || launcher };
+  const ready = await start("one", required);
+  assert.equal(await until(media, Boolean), true, "the API itself has no script settings");
+  const missing = await start("two", { ...required, AGENTRUN_SCRIPT_JAIL_PATH: join(data, "missing") });
+  assert.equal(await until(media, value => !value), false, "any runner could take the next claim");
+  await stopped(missing);
+  assert.equal(await until(media, Boolean), true);
+  await stopped(ready);
+  const replaced = await start("one", { AGENTRUN_SCRIPT_JAIL: "off" });
+  assert.equal(await media(), false, "a new process with the same name cannot inherit readiness");
+  await stopped(replaced);
+  await stopped(serve);
+});
 
 /** What a server whose runners all refused answers: the queued run `queued` failed, a launch refused, capabilities and
  *  health saying so. Each is checked whatever the others answer, and every one that does not hold is said at once. */

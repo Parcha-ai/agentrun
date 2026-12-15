@@ -47,71 +47,43 @@ import { CLAUDE_AGENT_CLI_SKILL_NAMES } from './cli-names.js';
 import { assertAgentSdkVersion, CLAUDE_VM_EXECUTABLE } from './versions.js';
 
 /**
- * Claude Code on harness-world: a kernel `Harness` that drives the Claude
- * Agent SDK's `query()` in the drive (in the Function), with the `claude` CLI
- * as its child **in the session's sandbox VM** (docs/workspaces.md
- * §5.6 "Claude Code"), never on the machine that drives the session.
+ * Drive Claude Code through the Agent SDK and a branded session machine.
+ * The machine factory chooses the process location. The standard local
+ * adapter disables the CLI's shell and workspace built-ins and supplies host
+ * tools. A hosted session can instead put the CLI on its workspace machine.
  *
- * Every drive (one queue delivery):
+ * A drive with no open turn or pending input never attaches a machine.
+ * Otherwise it attaches under the drive's fence and refuses any machine
+ * the session factory did not brand. The SDK resumes from the session's
+ * mirrored transcript or starts with a session ID derived from the run.
+ * A hosted spawn maps the machine's transcript paths through the trusted side
+ * and uploads the transcript files needed for the resume.
  *
- * 1. returns at once when there is nothing to do (no open turn, nothing
- *    pending): an idle wake attaches no VM;
- * 2. attaches the session's VM through the sandbox tier (`sandbox.attach`:
- *    the `sandbox.attach` fact, the relay armed with the drive's fence) and
- *    refuses any machine the session factory didn't make (`isBrandedMachine`:
- *    `Unavailable('sandbox_required')`);
- * 3. starts `query()` with streaming input: a resume of the session the log
- *    holds (the SDK `load()`s the transcript from the journal; `sandboxSpawn`
- *    uploads only its `projects/**` into the VM), or a new session whose id
- *    is derived from the run;
- * 4. mirrors every transcript line the CLI writes into the journal (the
- *    SDK's `sessionStore`, flushed eagerly; `sandboxSpawn` maps the VM's
- *    paths to the Function's, on the trusted side);
- * 5. if the last turn never ended, opens with the recovery note; places each
- *    submission, then sends it (steers go in mid-turn, at priority `next`);
- *    serves the app's tools (an in-process MCP server, in the Function) and
- *    records each built-in call through the hooks;
- * 6. writes the normalized transcript and live events, and at each turn's
- *    end a `turn` entry and a flush;
- * 7. closes the input, lets the CLI exit, and kills what is left of the
- *    session's processes in the VM (the VM and the Drive stay).
+ * Streaming input places submissions in the session before sending them.
+ * Steers enter a running turn at priority `next`. The SDK's session store
+ * mirrors CLI transcript lines into the journal. The harness emits normalized
+ * live events and writes and flushes the turn entry at each turn end.
+ * A CLI exit in mid-turn can restart the drive within the same delivery,
+ * with a bounded number of reattachments and a recovery note from the log.
+ * Teardown closes input, lets the CLI exit, and ends the session's processes.
  *
- * **The model.** The CLI's base URL is the VM's model port, its key the
- * attach's model key (`SessionMachine.modelKey`); every request it sends is
- * relayed to this drive's `gatewayHandler` (Claude's fixed table, the body
- * policy, the model allowlist, the credential), so the VM never holds a
- * credential (decision 6). The spend is the runner's: each request is booked
- * through the host's model port, and the host's cap bounds it.
+ * A proxied session sends model requests through its machine's model port.
+ * The session key identifies the route. The gateway applies the request
+ * policy and the host's credential, and the host keeps the booking and cap.
+ * In the local login path the CLI calls Anthropic using its login.
  *
- * **Tools.** Tool-less by default: the app's `HostTool`s (`tools`) are the
- * CLI's only tools (`tools: []`), and the system prompt says so. With
- * `builtins`, Claude Code's own tools are on in the VM, on `/workspace` (the
- * session's Drive): `true` is the pinned allowlist `CLAUDE_BUILTINS`, a list
- * names them, the `claude_code` preset brings the CLI's whole set; the
- * ones whose state the transcript does not carry (`CLAUDE_BUILTINS_OFF`) are
- * always off. Each call is recorded through the hooks (`PreToolUse` commits
- * the intent before the call runs, after the assistant entry that made it is
- * in the log; `PostToolUse` / `PostToolUseFailure` the outcome, after the
- * Drive's writes are flushed for a mutating call), so after a crash the
- * recovery note says which calls completed and which were interrupted ("may
- * have half-run"); nothing reruns one. A host-tool call the transcript left
- * with no result and no intent (a park held it at the host's gate) runs on
- * the resume, gate first, and its result is in the transcript before the CLI
- * starts (`resumeDanglingCalls`). Bash's timeout is clamped to what is
- * left of the invocation, so a command never outlives it: one the clamp ends
- * is recorded as out of time, never left open. Claude Code runs its commands
- * under its own sandbox (bubblewrap, checked by a self-test in the VM before
- * the spawn): writes only to `/workspace` and the temp and home dirs, no read
- * of the CLI's state (`/var/lib/dh/s`), the model key unset in their
- * environment, a pid namespace that hides the CLI's own environ and keeps
- * them from tracing it, and no way to the model port. Where it can't start,
- * the drive fails the turn with an `Unavailable` (`unsandboxedCommands`
- * opts out).
+ * App tools run through the host's MCP bridge. The built-in setting can enable
+ * the pinned allowlist, a named subset or the Claude Code preset. Built-ins
+ * whose state the transcript cannot carry stay disabled in all three modes.
+ * For hosted built-ins the CLI's command sandbox is checked before it spawns.
+ * A failed check refuses the turn unless the caller explicitly allows
+ * unsandboxed commands. Command time is bounded by the remaining invocation.
  *
- * **A lost CLI.** When the CLI exits mid-turn (the link to the VM dropped, so
- * the relay killed it, or the VM killed it), the drive is rebuilt from the
- * log in the same delivery (`Restart`): it re-attaches and resumes the turn
- * with the recovery note, a few times per delivery while time is left.
+ * The tool hooks persist intent after the assistant entry that made the call,
+ * then persist the outcome after flushing any workspace writes. Recovery
+ * reports interrupted calls without replaying their effects. A host call
+ * with neither intent nor result can still pass the host gate and run during
+ * recovery, before the CLI resumes.
  */
 
 /** The SDK functions the harness calls (the module `@anthropic-ai/claude-agent-sdk`, a peer dependency). */
@@ -180,10 +152,9 @@ export type ClaudeBuiltins = boolean | readonly string[] | { readonly type: 'pre
 
 export interface ClaudeCodeHarnessOptions {
   /**
-   * The session's sandbox (required: Claude Code runs only in the session's
-   * sandbox VM). Without one, or when it hands back a machine the
-   * session factory didn't make, a drive fails the turn with
-   * `Unavailable('sandbox_required')` (docs/workspaces.md §6 rule 1).
+   * The session's attachment. It must return a machine branded by the session
+   * factory. A missing attachment or unbranded machine fails the drive with
+   * `Unavailable('sandbox_required')`.
    */
   sandbox?: ClaudeSandbox;
   /**
@@ -371,7 +342,7 @@ export const SKILLS_NOTE = `The Skill tool is also yours: it loads one of this a
 /** `TOOLS_NOTE` for a session with no tools at all (built-ins off, no `tools`). */
 export const NO_TOOLS_NOTE = 'You have no tools in this session: no shell, file, search or web tools. Answer from the conversation.';
 
-/** With the built-ins on (docs/workspaces.md §5.6 "Workspace note"): what `/workspace` is. */
+/** Instructions for enabled built-ins about the session workspace at `/workspace`. */
 export const DRIVE_NOTE =
   'Your working directory, /workspace, is this session\'s own disk: files there are durable (they stay for later turns, on any machine) but not transactional: a command that a crash interrupted may have half-run, so check before you repeat one. Commands end with this turn: nothing keeps running in the background.';
 
@@ -1181,7 +1152,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
   };
 }
 
-/** The refusal by provenance (docs/workspaces.md §6 rule 1). */
+/** Refuse a missing session attachment or a machine without the factory brand. */
 function sandboxRequired(): Unavailable {
   return new Unavailable('agentrun-harness-claude: the Claude Agent CLI runs only on the session machine its adapter makes', {
     code: 'sandbox_required',

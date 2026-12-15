@@ -225,6 +225,17 @@ test("tool settings go through the one copy: an argument pin is checked, kept ca
   await assert.rejects(createAgent(store, { definition: DEF({ id: "b", tool_settings: { web_search: { provider: "nope" } } }) }), (e) => e instanceof ApiError && e.code === "input_invalid");
 });
 
+test("fal's only_listed survives a save and a read through the one copy, beside its models; dropping it is a new revision", async (t) => {
+  const { store } = await storeOn(t);
+  const withFal = (fal) => DEF({ id: "a", tools: ["read", "fal"], tool_settings: { fal } });
+  const entry = await createAgent(store, { definition: withFal({ models: ["fal-ai/flux/schnell"], only_listed: true }), skills: SKILLS });
+  assert.deepEqual(entry.revision.body.toolSettings.fal, { models: ["fal-ai/flux/schnell"], only_listed: true }, "the revision body keeps it, as a run's host reads it");
+  const read = await getAgent(store, "a");
+  assert.deepEqual(definitionOf(read.agent, read.revision, read.version).tool_settings.fal, { models: ["fal-ai/flux/schnell"], only_listed: true }, "read back as saved");
+  const loose = await commitAgent(store, read, { definition: withFal({ models: ["fal-ai/flux/schnell"] }), skills: SKILLS });
+  assert.notEqual(loose.revision.id, entry.revision.id, "the same models without it are another revision");
+});
+
 test("agentView: the contract shape, its skills with sizes, the sign-ins and run counts the caller passes in", async (t) => {
   const { store } = await storeOn(t);
   const entry = await createAgent(store, { definition: DEF({ id: "a" }), skills: SKILLS });

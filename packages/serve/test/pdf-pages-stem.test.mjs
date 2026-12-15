@@ -85,3 +85,52 @@ test("a document still resolves by its name, and a page drawn under the old page
   assert.notEqual(now.pages[0].image, "pages/certificate/110/1.png", "a new draw goes under the new name");
   assert.equal(Buffer.from((await imageLoader(ws)("pages/certificate/110/1.png")).bytes).toString(), "a page drawn before", "and leaves the old page as it was");
 });
+
+test("pdf_pages writes no page once its signal is aborted: a cut or retried read stops drawing into work/", async (t) => {
+  const { documents, work, ws } = await layout(t);
+  const file = join(documents, "company-a", "three.pdf");
+  execFileSync("gs", ["-q", "-dSAFER", "-dBATCH", "-dNOPAUSE", "-sDEVICE=pdfwrite", `-sOutputFile=${file}`, "-"], {
+    input: "%!PS\n/Helvetica findfont 20 scalefont setfont\n" + [1, 2, 3].map((n) => `72 700 moveto (PAGE ${n}) show\nshowpage\n`).join(""),
+  });
+  // The run's Workspace, its first page write cutting the call (a deadline, a sibling's failure) as it lands.
+  const controller = new AbortController();
+  const written = [];
+  const cutting = new Proxy(ws, { get: (target, key) => key === "write" ? async (path, bytes) => { await target.write(path, bytes); written.push(path); controller.abort(); } : Reflect.get(target, key, target) });
+  await assert.rejects(pdfPages({ path: "company-a/three.pdf", maxPages: 3, dpi: 36 }, { work: cutting, documents, signal: controller.signal }), (error) => error?.name === "AbortError");
+  assert.equal(written.length, 1, `one page written, then none: ${JSON.stringify(written)}`);
+});
+
+test("pdf_pages passes no image into work/ once its signal is aborted", async (t) => {
+  const { documents, work, ws } = await layout(t);
+  await writeFile(join(documents, "company-a", "scan.png"), "the bytes of company-a's scan");
+  const controller = new AbortController();
+  controller.abort();
+  const written = [];
+  const watched = new Proxy(ws, { get: (target, key) => key === "write" ? async (path, bytes) => { written.push(path); return target.write(path, bytes); } : Reflect.get(target, key, target) });
+  await assert.rejects(pdfPages({ path: "company-a/scan.png" }, { work: watched, documents, signal: controller.signal }), (error) => error?.name === "AbortError");
+  assert.deepEqual(written, [], `nothing written: ${JSON.stringify(written)}`);
+});
+
+test("an image too large to pass as is, cut while it is scaled, ends as the cut it is, not as an image ffmpeg could not scale", async (t) => {
+  const { documents, ws } = await layout(t);
+  // A PNG's signature and IHDR (2000x2000): over the side pdf_pages passes as is, so ffmpeg is asked to scale it.
+  const header = Buffer.alloc(33);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(header, 0);
+  header.writeUInt32BE(13, 8);
+  header.write("IHDR", 12, "latin1");
+  header.writeUInt32BE(2000, 16);
+  header.writeUInt32BE(2000, 20);
+  header.set([8, 2, 0, 0, 0], 24);
+  await writeFile(join(documents, "company-a", "big.png"), header);
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(pdfPages({ path: "company-a/big.png" }, { work: ws, documents, signal: controller.signal }), (error) => error?.name === "AbortError" && !/did not scale/.test(error.message));
+});
+
+test("a PDF cut before poppler has read it ends as the cut it is, not as a file poppler cannot read", async (t) => {
+  const { documents, ws } = await layout(t);
+  await writeFile(join(documents, "company-a", "filing.pdf"), "%PDF-1.4 a document poppler is never asked about");
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(pdfPages({ path: "company-a/filing.pdf" }, { work: ws, documents, signal: controller.signal }), (error) => error?.name === "AbortError" && !/not a PDF/.test(error.message));
+});

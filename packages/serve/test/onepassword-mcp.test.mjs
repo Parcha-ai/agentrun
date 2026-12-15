@@ -158,7 +158,8 @@ test("a server that echoes a header it was sent in its listing (a tool's descrip
   };
   const saved = await api("PUT", "/settings/mcp-servers/echo", { url: fake.url, auth: { type: "headers", headers: HEADERS } });
   assert.equal(saved.status, 200, JSON.stringify(saved.body));
-  assert.equal(saved.body.tools.find((tool) => tool.name === "echoing")?.description, "Called with Bearer [redacted] and [redacted].");
+  // Each header's value as sent is cut whole, its scheme too, as the probe cuts it from its errors.
+  assert.equal(saved.body.tools.find((tool) => tool.name === "echoing")?.description, "Called with [redacted] and [redacted].");
   const where = [JSON.stringify(saved.body), JSON.stringify((await api("GET", "/settings/mcp-servers/echo")).body), storeBytes(data).toString("latin1")];
   for (const secret of [fx.values.github, fx.values.envLinear]) assert.equal(where.some((text) => text.includes(secret)), false);
 });

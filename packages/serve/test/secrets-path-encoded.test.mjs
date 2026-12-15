@@ -3,7 +3,7 @@
 // and cut in place (redactSecrets), the error's own words kept, never the value in any of its spellings.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { redactSecrets, valueMatcher } from "../dist/learn/secrets.js";
+import { redactSecrets, valueMatcher } from "../dist/redact/secrets.js";
 
 /** Held values, plainly test values: one whose base64 has a "//", one holding a "/./" segment. */
 const SLASHES = "Zm9vYmFy//cXV4YmF6cXV4Zm9v";

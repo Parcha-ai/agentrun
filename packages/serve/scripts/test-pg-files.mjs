@@ -21,9 +21,16 @@ export function parseShard(text) {
 }
 
 /**
- * The k-th of n shares of `files`: every n-th file from the k-th, in the order given. The n shares hold every file once,
- * and files that sort together (one feature's, which tend to take alike) are spread over them.
+ * Multi-process Postgres tests must end in -pg.test.mjs. Assign these heavy files first, then continue round-robin
+ * with the rest. Each heavy file gets its own shard while there are enough shards, regardless of where ordinary
+ * files sort. The CI plan test checks that the matrix has enough shards.
  */
 export function shareOf(files, { k, n }) {
-  return files.filter((_, index) => index % n === k - 1);
+  const heavy = [];
+  const ordinary = [];
+  for (const file of files) {
+    if (file.endsWith("-pg.test.mjs")) heavy.push(file);
+    else ordinary.push(file);
+  }
+  return heavy.concat(ordinary).filter((_, index) => index % n === k - 1);
 }

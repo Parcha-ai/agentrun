@@ -516,7 +516,7 @@ test("a claude-agent run whose answer misses its output schema is asked once mor
     env: (data) => ({ [DATA_ENV]: data, ANTHROPIC_API_KEY: `not-a-secret-${"anthropic"}`, ANTHROPIC_BASE_URL: fake.url }),
   });
   assert.equal(row.state, "ended", `the run ended: ${JSON.stringify(row)}`);
-  const retry = "Your final JSON did not match the output schema: the answer has no fenced json block. Reply again, ending with the corrected json block.";
+  const retry = "Your final JSON did not match the output schema: the answer has no fenced json block. If the task is not finished, finish it with your tools first. Then end with the corrected json block, reporting only what this run's tool results show.";
   assert.deepEqual(messages.map((message) => [message.role, message.text, message.origin?.reason]), [
     ["person", "Say hello.", undefined],
     ["model", "Hello in prose.", undefined],
@@ -1111,4 +1111,10 @@ test("a moved claim without its private completion receipt refuses before writin
   const binding = { id: "a".repeat(64), snapshot: "b".repeat(64), project: "b".repeat(64), configuration: "c".repeat(64) };
   await assert.rejects(specOn(t, "codex", { body: { sourceSync: binding }, prepare: async dir => { data = dir; await linkHarnesses(dir); } }), /project.*placement|completion.*receipt/i);
   assert.equal(existsSync(join(runFolder(data, "agent-1", RUN), "inputs", "message.md")), false);
+});
+
+test("a CLI run receives the launch's operator section before its environment and definition", async (t) => {
+  const { environmentLine } = await import("../dist/environment.js");
+  const { spec } = await specOn(t, "codex", { prepare: (data) => linkHarnesses(data), launch: { operatorSystem: "Use headings." } });
+  assert.deepEqual(spec.session.system.slice(0, 3), ["Use headings.", environmentLine(), "Answer."]);
 });

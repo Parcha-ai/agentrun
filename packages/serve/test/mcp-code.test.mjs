@@ -14,7 +14,8 @@ import { claimSeam, heldServer, letGoSeen, mcpClient } from "./computers-held-fi
 import { scratch, withEnv } from "./support.mjs";
 
 const { computerTools } = await import("../dist/mcp-computers.js");
-const { MAX_SCRIPTS } = await import("../dist/mcp-code.js");
+const { codeTools, MAX_SCRIPTS } = await import("../dist/mcp-code.js");
+const { ownResult, READ, WRITE } = await import("../dist/mcp-tool.js");
 
 const tool = (name) => computerTools().find((one) => one.name === name);
 const CALLS = ["providers", "start", "call", "exec", "push", "volumes", "volume_delete", "port", "list", "release"];
@@ -25,6 +26,76 @@ const recording = (answer = () => answered({}), timing) => {
   return { sent, context: { call: async (request) => (sent.push(request), answer(request)), client: {}, origin: "http://serve.test", version: "0", requestId: "req_test", ...(timing ? { timing } : {}) } };
 };
 const textOf = (result) => result.content.filter((one) => one.type === "text").map((one) => one.text).join("\n");
+
+const NOTES = {
+  prefix: "notes_", binding: { name: "notes", owner: "the notes API", members: "calls" },
+  search: "notes_search", code: "notes_code", searchTitle: "Search notes", codeTitle: "Run a script over notes",
+  example: '`await notes.get({id: "a"})`', queryExample: '"save a note"',
+};
+const noteId = { type: "string" };
+const notes = [
+  {
+    name: "notes_get", title: "Read a note", description: "Read a note by id.", annotations: READ,
+    inputSchema: { type: "object", required: ["id"], properties: { id: noteId } },
+    run: async ({ id }) => id === "a" ? ownResult({ id, body: "first" }) : ownResult({ error: { message: "no such note" } }, true),
+  },
+  {
+    name: "notes_put", title: "Save a note", description: "Save the note's body.", annotations: WRITE,
+    inputSchema: { type: "object", required: ["id", "body"], properties: { id: noteId, body: { type: "string" } } },
+    run: async ({ id, body }) => ownResult({ saved: id, body }),
+  },
+];
+
+test("codeTools defaults to the computers API", () => {
+  assert.deepEqual(codeTools([tool("computers_list")]).map((one) => one.name), ["computers_search", "computers_code"]);
+});
+
+test("a second API has its own search, declarations and examples", async () => {
+  const [search, code] = codeTools(notes, NOTES);
+  assert.deepEqual([search.name, code.name], ["notes_search", "notes_code"]);
+  assert.deepEqual([search.title, code.title], [NOTES.searchTitle, NOTES.codeTitle]);
+  assert.ok(search.inputSchema.properties.query.description.includes(NOTES.queryExample));
+  assert.ok(code.description.includes(NOTES.example));
+  assert.doesNotMatch(search.description + code.description, /computer|billed|release/i);
+  const { context } = recording();
+  const all = textOf(await search.run({}, context));
+  assert.match(all, /^declare const notes: \{/m);
+  assert.match(all, /^\s*get\(args/m);
+  assert.match(all, /^\s*put\(args/m);
+  const save = textOf(await search.run({ query: "save" }, context));
+  assert.match(save, /^\s*put\(args/m);
+  assert.doesNotMatch(save, /^\s*get\(args/m);
+  const none = await search.run({ query: "zzqx" }, context);
+  assert.match(none.structuredContent.error.message, /the notes API.*get, put.*notes_search/);
+});
+
+test("notes_code answers the calls' values, together too, and a refusal throws its words", async () => {
+  const [, notesScript] = codeTools(notes, NOTES);
+  const { context } = recording();
+  const run = async (script, language) => {
+    const result = await notesScript.run({ code: script, language }, context);
+    assert.equal(result.isError, undefined, textOf(result));
+    assert.doesNotMatch(textOf(result), /Still held/);
+    return textOf(result);
+  };
+  const first = { id: "a", body: "first" };
+  assert.deepEqual(JSON.parse(await run('return await notes.get({id: "a"});')), first);
+  assert.deepEqual(JSON.parse(await run('return await Promise.all([notes.get({id: "a"}), notes.put({id: "b", body: "second"})]);')), [first, { saved: "b", body: "second" }]);
+  assert.match(await run('try { await notes.get({id: "b"}); } catch (error) { return "threw: " + error.message; }'), /^threw: .*no such note/);
+  assert.equal(await run('note = await notes.get(id="a")\nnote["body"]', "python"), "first");
+});
+
+test("another API's start holds no computer and its call leaves an image's name alone", async () => {
+  const [, notesScript] = codeTools([
+    { ...notes[0], name: "notes_start", run: async ({ id }) => ownResult({ id }) },
+    {
+      ...notes[0], name: "notes_call", inputSchema: { type: "object", properties: { method: { type: "string" } } },
+      run: async () => ({ structuredContent: { value: { data: "cover" } }, content: [{ type: "image", mimeType: "image/png", data: "YQ==" }] }),
+    },
+  ], NOTES);
+  const result = await notesScript.run({ code: 'await notes.start({id: "a"}); return (await notes.call({method: "screen.shot"})).value.data;' }, recording().context);
+  assert.equal(textOf(result), "cover");
+});
 
 test("computers_search answers the computers API as TypeScript, rendered from the tools: without a query every call, with one the calls that match it, each with its tool's docs", async () => {
   const search = tool("computers_search");
@@ -42,7 +113,7 @@ test("computers_search answers the computers API as TypeScript, rendered from th
   for (const name of ["computers_providers", "computers_call", "computers_exec", "computers_release"]) assert.ok(tool(name).description.length < 400 && tool(name).docs.length > tool(name).description.length, name);
   // The release's processes (how each computers_exec command ended) is in its short listing, and its docs say the rest.
   assert.match(tool("computers_release").description, /processes.*ended_by/);
-  assert.match(tool("computers_release").docs, /\{task_id, process_id, exit_code, signal, ended_by: "itself" or "release"\}/);
+  assert.match(tool("computers_release").docs, /\{task_id, process_id, argv, started_at, exit_code, signal, ended_by: "itself" or "release"\}/);
 
   const background = textOf(await search.run({ query: "run a long command in the background" }, recording().context));
   assert.match(background, /^\s*exec\(args/m, background);
@@ -210,17 +281,76 @@ test(`computers_code: at most ${MAX_SCRIPTS} scripts run at once, a script's pla
   assert.equal(textOf(await tool("computers_code").run({ code: "return 1;" }, hung.context)), "1", "once their calls ended, one runs");
 });
 
-test("computers_code in Python: a call past the script's deadline is cut there, so it answers in time, naming the start it cut", async () => {
-  // The start's route answers at 2 s, before its own 3.5 s: the script's deadline (900 ms) comes first.
-  const hung = recording((request) => (request.path === "/computers/held" && request.method === "POST" ? new Promise((resolve) => setTimeout(() => resolve(answered({ id: "run-8", provider: "modal", kind: "sandbox" }, 201)), 2_000)) : answered({})), { answerMs: 1_000, startMs: 4_000, stepMs: 500 });
-  const began = Date.now();
-  const cut = await tool("computers_code").run({ language: "python", code: "await computers.start(kind='sandbox', idempotency_key='job-py')" }, hung.context);
-  const took = Date.now() - began;
-  assert.equal(cut.isError, true, textOf(cut));
-  assert.match(textOf(cut), /ran past 900 ms/);
-  assert.match(textOf(cut), /Still held, and billed until released: a start under idempotency_key "job-py"/);
-  assert.ok(took < 1_800, `it answered at the deadline, not when the start did: ${took} ms`);
-  await new Promise((resolve) => setTimeout(resolve, 2_000 - took + 100));
+// This case controls the call cut. The cold-start case above covers time spent getting a child ready.
+async function readyPython(t, signal) {
+  if (JAILED) {
+    const { ScriptChild, keepWarmChild, scriptChild, scriptChildDone } = await import("../dist/runner/script-jail.js");
+    const { CODEMODE_CPU_SECONDS } = await import("../dist/runner/meta-tools.js");
+    const ready = Promise.withResolvers();
+    const keepsAlive = ScriptChild.prototype.keepsAlive;
+    const watch = t.mock.method(ScriptChild.prototype, "keepsAlive", function (on) {
+      keepsAlive.call(this, on);
+      if (!on && this.language === "python") ready.resolve(this.ready);
+    });
+    t.after(() => { keepWarmChild(false); keepWarmChild(true); });
+    try {
+      scriptChildDone(await scriptChild(JAILED, "python", CODEMODE_CPU_SECONDS, signal), JAILED, CODEMODE_CPU_SECONDS);
+      await ready.promise;
+    } finally {
+      watch.mock.restore();
+    }
+    return;
+  }
+  const { Monty } = await import("@pydantic/monty");
+  const pool = await Monty.create({ minProcesses: 1, maxProcesses: 1, maxCheckoutsPerWorker: 1 });
+  const create = Monty.create;
+  let taken = false;
+  t.mock.method(Monty, "create", (options) => {
+    if (taken) return create.call(Monty, options);
+    taken = true;
+    return Promise.resolve(pool);
+  });
+  t.after(() => { if (!taken) return pool.close(); });
+}
+
+test("computers_code in Python: a call past the script's deadline is cut there, so it answers in time, naming the start it cut", { timeout: 15_000 }, async (t) => {
+  const stop = new AbortController(), deadline = new AbortController();
+  t.after(() => stop.abort());
+  await readyPython(t, stop.signal);
+  const route = gated(), entered = Promise.withResolvers();
+  let posts = 0;
+  const hung = recording((request) => {
+    if (request.path !== "/computers/held" || request.method !== "POST") return answered({});
+    posts++;
+    entered.resolve();
+    return route.until(answered({ id: "run-8", provider: "modal", kind: "sandbox" }, 201));
+  }, { answerMs: 1_000, startMs: 4_000, stepMs: 500 });
+  let now = Date.now(), armed = 0;
+  const timeout = AbortSignal.timeout;
+  const clock = t.mock.method(Date, "now", () => now);
+  const timer = t.mock.method(AbortSignal, "timeout", (ms) => {
+    if (ms !== 900) return timeout(ms);
+    armed++;
+    return deadline.signal;
+  });
+  const result = tool("computers_code").run({ language: "python", code: "await computers.start(kind='sandbox', idempotency_key='job-py')" }, { ...hung.context, signal: stop.signal });
+  try {
+    await Promise.race([entered.promise, result.then((cut) => assert.fail(textOf(cut)))]);
+    assert.equal(armed, 1, "the Python script arms its 900 ms deadline");
+    now += 900;
+    deadline.abort(new DOMException("The operation was aborted due to timeout", "TimeoutError"));
+    const cut = await result;
+    assert.equal(cut.isError, true, textOf(cut));
+    assert.match(textOf(cut), /ran past 900 ms/);
+    assert.match(textOf(cut), /Still held, and billed until released: a start under idempotency_key "job-py"/);
+    assert.equal(posts, 1, "exactly one start entered the fake route");
+  } finally {
+    route.go();
+    stop.abort();
+    clock.mock.restore();
+    timer.mock.restore();
+    await result.catch(() => undefined);
+  }
 });
 
 test("computers_code: a start that answered starting stays named when a retry under its key fails", async () => {

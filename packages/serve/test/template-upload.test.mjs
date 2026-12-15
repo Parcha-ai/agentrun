@@ -214,7 +214,9 @@ test("an apply's dry run answers its plan and writes nothing: create or revise, 
   assert.deepEqual(needs.body.plan.missing_secrets, []);
   // Their tools are listed all the same, none granted: a need with no server here grants nothing, and is unmatched_mcp's to say.
   assert.deepEqual(needs.body.plan.mcp_tools, [{ tool: "mcp:slack/SLACK_SEND_MESSAGE", toolkit: "slack", required: false, granted: false }, { tool: "mcp:gmail/GMAIL_SEND_EMAIL", toolkit: "gmail", required: true, granted: false }]);
-  assert.deepEqual(needs.body.plan.warnings, []);
+  // The apply's own warning for each need it makes the agent without, in its words (template-plan/3): the plan warns what
+  // the apply would, once the required one is set up.
+  assert.deepEqual(needs.body.plan.warnings.map((one) => [one.field, one.reason]), [["mcp.slack", "not_set_up_here"], ["mcp.gmail", "not_set_up_here"]]);
 
   // A revise: the agent's current revision, the trigger the package keeps (update), one it adds, one it drops.
   const path = await upload(pkg());

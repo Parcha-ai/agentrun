@@ -97,62 +97,47 @@ type Answer = { status: 200; body: string; from: string; etag?: string; modified
  *  read in full there (another server's ETag may match by chance), and a 304 counts only from that address. */
 async function fetchCalendar(url: string, reach: CalendarReach, given: CalendarNetwork | undefined, held: Kept | undefined, stop: AbortSignal | undefined, followed: string[]): Promise<Answer> {
   const signal = AbortSignal.any([AbortSignal.timeout(FETCH_TIMEOUT_MS), ...(stop ? [stop] : [])]);
-  const { calendarAt, dialAt, systemNetwork } = await import("../mcp-oauth.js");
+  const { boundedRead, calendarAt, guardedRead, systemNetwork } = await import("../guarded-read.js");
   const network = given ?? systemNetwork;
-  let target = new URL(url);
-  try {
-    for (let hop = 0; ; hop += 1) {
-      // Each hop under the one rule, dialled at the address it checked (undefined: loopback as written, a local install's).
-      const at = await calendarAt(target, signal, network, reach);
-      if ("refused" in at) throw new CalendarError(refusal(at));
-      let res: Response | undefined;
+  const revalidates = (target: URL) => target.href === held?.from;
+  return guardedRead<Answer>(new URL(url), {
+    network, signal, maxRedirects: REDIRECTS_MAX,
+    approve: (target) => calendarAt(target, signal, network, reach),
+    refused: (denied) => new CalendarError(refusal(denied)),
+    request: (target) => {
+      const headers: Record<string, string> = { accept: "text/calendar, text/plain;q=0.5, */*;q=0.1", "user-agent": "AgentRun-calendar/1" };
+      if (held && revalidates(target)) {
+        if (held.etag) headers["if-none-match"] = held.etag;
+        if (held.modified) headers["if-modified-since"] = held.modified;
+      }
+      return { headers };
+    },
+    failure: (target, _stage, error) => {
+      if (error instanceof CalendarError) return error;
+      if (signal.aborted && !stop?.aborted) return new CalendarError(`${target.host} didn't answer within ${FETCH_TIMEOUT_MS / 1000} s.`);
+      if (stop?.aborted) return new CalendarError("The read was stopped.");
+      return new CalendarError(`${target.host} couldn't be reached (${codeOf(error) ?? "the connection failed"}).`);
+    },
+    answer: async (res, target, follow) => {
       try {
-        const headers: Record<string, string> = { accept: "text/calendar, text/plain;q=0.5, */*;q=0.1", "user-agent": "AgentRun-calendar/1" };
-        const asking = held !== undefined && target.href === held.from;
-        if (asking && held.etag) headers["if-none-match"] = held.etag;
-        if (asking && held.modified) headers["if-modified-since"] = held.modified;
-        res = await dialAt(network, at.address)(target.href, { redirect: "manual", signal, headers });
         const location = res.headers.get("location");
         if (res.status >= 300 && res.status < 400 && res.status !== 304 && location) {
-          if (hop >= REDIRECTS_MAX) throw new CalendarError(`${hostOf(url)}'s calendar redirected more than ${REDIRECTS_MAX} times: check the address saved with ${CALENDAR_SETTING}.`);
-          const next = URL.parse(location, target);
-          if (!next) throw new CalendarError(`${target.host} redirected the calendar to an address that isn't one.`);
-          target = next;
-          if (target.href !== url && !followed.includes(target.href)) followed.push(target.href);
-          continue;
+          return follow(() => {
+            const next = URL.parse(location, target);
+            if (!next) throw new CalendarError(`${target.host} redirected the calendar to an address that isn't one.`);
+            if (next.href !== url && !followed.includes(next.href)) followed.push(next.href);
+            return next;
+          }, () => new CalendarError(`${hostOf(url)}'s calendar redirected more than ${REDIRECTS_MAX} times: check the address saved with ${CALENDAR_SETTING}.`));
         }
         const validators = { ...(res.headers.get("etag") ? { etag: res.headers.get("etag")! } : {}), ...(res.headers.get("last-modified") ? { modified: res.headers.get("last-modified")! } : {}) };
-        if (res.status === 304 && asking) return { status: 304, etag: validators.etag ?? held.etag, modified: validators.modified ?? held.modified };
+        if (res.status === 304 && held && revalidates(target)) return { status: 304, etag: validators.etag ?? held.etag, modified: validators.modified ?? held.modified };
         if (res.status === 401 || res.status === 403 || res.status === 404 || res.status === 410) throw new CalendarError(`${target.host} answered ${res.status}: the address may be old or wrong; copy it again and save it with ${CALENDAR_SETTING}.`);
         if (res.status < 200 || res.status >= 300) throw new CalendarError(`${target.host} answered ${res.status}.`);
-        return { status: 200, body: await bodyOf(res, target), from: target.href, ...validators };
+        const bytes = await boundedRead(res, BODY_MAX_BYTES, () => new CalendarError(`${target.host}'s calendar is over ${BODY_MAX_BYTES / 1024 / 1024} MB: too big to read.`));
+        return { status: 200, body: bytes.toString("utf8"), from: target.href, ...validators };
       } finally {
-        await res?.body?.cancel().catch(() => undefined);
+        await res.body?.cancel().catch(() => undefined);
       }
-    }
-  } catch (error) {
-    if (error instanceof CalendarError) throw error;
-    if (signal.aborted && !stop?.aborted) throw new CalendarError(`${target.host} didn't answer within ${FETCH_TIMEOUT_MS / 1000} s.`);
-    if (stop?.aborted) throw new CalendarError("The read was stopped.");
-    throw new CalendarError(`${target.host} couldn't be reached (${codeOf(error) ?? "the connection failed"}).`);
-  }
-}
-
-/** A 2xx answer's body, as text, at most BODY_MAX_BYTES. */
-async function bodyOf(res: Response, target: URL): Promise<string> {
-  const stream = res.body;
-  if (!stream) return "";
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  for (const reader = stream.getReader(); ; ) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    size += value.length;
-    if (size > BODY_MAX_BYTES) {
-      await reader.cancel().catch(() => undefined);
-      throw new CalendarError(`${target.host}'s calendar is over ${BODY_MAX_BYTES / 1024 / 1024} MB: too big to read.`);
-    }
-    chunks.push(value);
-  }
-  return Buffer.concat(chunks).toString("utf8");
+    },
+  });
 }

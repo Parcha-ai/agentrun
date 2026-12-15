@@ -112,7 +112,7 @@ test("an error from get_pricing is asked once more before the job is called unpr
   const twice = pricing(0.14, { answers: ["error", "error"] });
   const refused = await meter.quote("submit_job", klingJob, twice.ask, signal);
   assert.equal(twice.asked.length, 2, "two asks, no more");
-  assert.match(refused.unpriceable ?? "", /answered an error/);
+  assert.match(refused.unpriceable ?? "", /answered upstream error/);
   // The same meter's next job asks again: an error is never kept as the price.
   const again = pricing(0.14);
   const later = await meter.quote("submit_job", klingJob, again.ask, signal);
@@ -155,7 +155,7 @@ test("a price read that failed while its call was live is not asked again by the
   const { ask, asked } = pricing(0.14, { answers: ["error", "error"], delayMs: 20 });
   const quotes = await Promise.all([1, 2, 3].map(() => meter.quote("submit_job", klingJob, ask, signal)));
   assert.equal(asked.length, 2, "one read and its one retry for the three");
-  for (const quote of quotes) assert.match(quote.unpriceable ?? "", /answered an error/);
+  for (const quote of quotes) assert.match(quote.unpriceable ?? "", /answered upstream error/);
 });
 
 test("a job's ending is booked by its own entry: a content policy refusal at the job's price, $0 for another refusal of its input, its hold for any other failure, its units when completed", async () => {

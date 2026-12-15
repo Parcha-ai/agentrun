@@ -33,7 +33,9 @@ export function scriptedResponses(script, requests = []) {
     const body = JSON.parse(String(init.body ?? "{}"));
     requests.push(body);
     const input = body.input ?? [];
-    const step = stepsIn(input);
+    // An interrupted response never becomes an assistant item on the Codex
+    // rollout. Count the scripted request itself for cut-answer scenarios.
+    const step = script.some((item) => item.cut) ? requests.length - 1 : stepsIn(input);
     const next = script[step];
     const usage = { input_tokens: 100, output_tokens: 10, input_tokens_details: { cached_tokens: 0 } };
     const done = { type: "response.completed", response: { id: `resp_${step}`, object: "response", status: "completed", usage } };

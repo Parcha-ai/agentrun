@@ -213,7 +213,7 @@ export function bodyOf(input: RevisionBodyInput): { body: AgenticBody | Workflow
       ...(input.checkout !== undefined ? { checkout: input.checkout } : {}),
       // The repository the agent is bound to, its own (run-repo.ts): a pane of it clones it into its workspace.
       ...(input.repo !== undefined ? { repo: input.repo } : {}),
-      // The agent's unattended policy (PR #2003): the runner's gate reads it from the revision body at claim (`unattended`
+      // The agent's unattended policy: the runner's gate reads it from the revision body at claim (`unattended`
       // below: "never" alone is kept).
       ...capped,
       ...unattended,

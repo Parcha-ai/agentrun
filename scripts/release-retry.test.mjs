@@ -1,6 +1,6 @@
-// A release or a main push's checks that fail are re-run once (release-retry.yml), a pypi job left queued after npm has
-// published and every other job has finished is cancelled so that re-run picks it up (release.yml's pypi-watchdog), a
-// cancel is re-run only when the watchdog made it, and a PyPI upload that fails is tried once more.
+// A release that fails is re-run once (release-retry.yml), a pypi job left queued after npm has published and every
+// other job has finished is cancelled so that re-run picks it up (release.yml's pypi-watchdog), a cancel is re-run only
+// when the watchdog made it, and a PyPI upload that fails is tried once more. A push to main's check is never re-run.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -12,18 +12,17 @@ import { parse } from 'yaml';
 const read = name => readFileSync(new URL(`../.github/workflows/${name}`, import.meta.url), 'utf8');
 const retry = parse(read('release-retry.yml'));
 const release = parse(read('release.yml'));
-const ci = parse(read('ci.yml'));
 const needs = job => [release.jobs[job].needs ?? []].flat();
 const upstream = (name, seen = new Set()) => { for (const dep of needs(name)) if (!seen.has(dep)) { seen.add(dep); upstream(dep, seen); } return seen; };
 
-test('release-retry runs when the release or the checks workflow completes, by their names, or when the watchdog dispatches it', () => {
+test('release-retry runs when the release workflow completes, by its name, or when the watchdog dispatches it', () => {
   assert.deepEqual(Object.keys(retry.on), ['workflow_run', 'workflow_dispatch']);
   // A run GITHUB_TOKEN cancels (the watchdog's) starts no workflow_run workflow: a dispatch is the one event its token can start.
   assert.deepEqual(Object.keys(retry.on.workflow_dispatch.inputs), ['run_id']);
   assert.equal(retry.on.workflow_dispatch.inputs.run_id.required, true);
   assert.equal(retry.on.workflow_dispatch.inputs.run_id.type, 'string');
   assert.deepEqual(retry.on.workflow_run.types, ['completed']);
-  assert.deepEqual([...retry.on.workflow_run.workflows].sort(), [ci.name, release.name].sort(), 'the two workflows, by the names they declare');
+  assert.deepEqual(retry.on.workflow_run.workflows, [release.name], 'the release alone, by the name it declares: no checks workflow');
   assert.deepEqual(retry.permissions, {}, 'nothing at the workflow level');
 });
 
@@ -40,17 +39,18 @@ const own = { full_name: 'Parcha-ai/agentrun' };
 const ciPush = { path: '.github/workflows/ci.yml', event: 'push', head_branch: 'main', head_repository: own, run_attempt: 1, conclusion: 'failure' };
 const releaseRun = { path: '.github/workflows/release.yml', event: 'workflow_dispatch', head_branch: 'v0.1.0-beta.60', head_repository: own, run_attempt: 1, conclusion: 'cancelled' };
 
-test('it re-runs only a first attempt that failed or was cancelled, of a release dispatched at a beta tag or a push to main, from this repository', () => {
+test('it re-runs only a first attempt that failed or was cancelled, of a release dispatched at a beta tag, from this repository', () => {
   const jobs = Object.values(retry.jobs);
   assert.equal(jobs.length, 1);
   const [job] = jobs;
-  assert.equal(rerunsFor(ciPush), true, 'a failed checks run of a push to main');
-  assert.equal(rerunsFor({ ...ciPush, conclusion: 'cancelled' }), true);
   assert.equal(rerunsFor(releaseRun), true, 'a cancelled release run at a beta tag');
   assert.equal(rerunsFor({ ...releaseRun, conclusion: 'failure' }), true);
   const never = {
-    'a second attempt': { ...ciPush, run_attempt: 2 },
-    'a run that passed': { ...ciPush, conclusion: 'success' },
+    'a failed checks run of a push to main': ciPush,
+    'a cancelled checks run of a push to main': { ...ciPush, conclusion: 'cancelled' },
+    'main-check.yml\'s run of a push to main': { ...ciPush, path: '.github/workflows/main-check.yml' },
+    'a second attempt': { ...releaseRun, run_attempt: 2 },
+    'a run that passed': { ...releaseRun, conclusion: 'success' },
     'a skipped run': { ...releaseRun, conclusion: 'skipped' },
     'a pull request\'s checks': { ...ciPush, event: 'pull_request', head_branch: 'feature' },
     'a fork pull request\'s checks, whatever its branch is called': { ...ciPush, event: 'pull_request', head_repository: { full_name: 'someone/agentrun' } },
@@ -67,7 +67,7 @@ test('it re-runs only a first attempt that failed or was cancelled, of a release
     'another workflow': { ...ciPush, path: '.github/workflows/docs.yml' },
   };
   for (const [what, run] of Object.entries(never)) assert.equal(rerunsFor(run), false, `never re-run: ${what}`);
-  assert.equal(rerunsFor(ciPush, 'someone/agentrun'), false, 'in this repository alone');
+  assert.equal(rerunsFor(releaseRun, 'someone/agentrun'), false, 'in this repository alone');
   assert.equal(rerunsFor(undefined, 'Parcha-ai/agentrun', 'workflow_dispatch'), true, 'dispatched: the step reads the run itself');
   assert.equal(rerunsFor(undefined, 'someone/agentrun', 'workflow_dispatch'), false, 'dispatched, in this repository alone');
   for (const event of ['push', 'pull_request', 'schedule']) assert.equal(rerunsFor(undefined, 'Parcha-ai/agentrun', event), false, `never on ${event}`);

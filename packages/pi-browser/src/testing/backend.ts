@@ -20,7 +20,7 @@ export class FakeProviderError extends Error {
 }
 
 export type LedgerRow = { n: number; op: string; [field: string]: unknown };
-export type FixturePage = { url: string; title: string; text: string; html: string };
+export type FixturePage = { url: string; title: string; text: string; html: string; contentType?: string };
 export const fixturePage = (url: string, text: string, title = "Fixture"): FixturePage => ({ url, title, text, html: `<main><p>${text}</p></main>` });
 
 export type BrokerConnection = { name: string; startUrl: string | null; fields: Array<{ name: string; type: "text" | "email" | "password" | "totp" }>; allowedOrigins: string[]; enrollment: boolean };

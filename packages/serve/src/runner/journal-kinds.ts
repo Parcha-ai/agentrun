@@ -19,7 +19,7 @@ export const PANE_TURN = "agentrun.pane.turn";
 /** The session (sessions.ts journalSessions) a workflow run's call nodes log their effects on (KINDS.nodeEffect). */
 export const NODE_LOG_SESSION = "node-log";
 
-/** The phase row before a message a CLI run sends again (adapter-loop.ts CliRecord.sending): its runner was lost after
+/** The phase row before a message a CLI run sends again (runner/loop/cli-record.ts CliRecord.sending): its runner was lost after
  *  sending it, before the message was recorded, so the model may read it twice, and the turn it starts is paid like any
  *  other. */
 export const MESSAGE_SENT_AGAIN = "Your message was sent again after the runner restarted: it may have reached the model before, and this turn is paid again.";
@@ -307,6 +307,10 @@ export type MessageRole = "person" | "steer" | "model";
  *  wrote after the refusal (Claude Code's "API Error: 400 …") is no model's, so it is on no row. */
 export interface TurnStop {
   readonly kind: string;
+  /** True when a raise cannot send the refused request. */
+  readonly forGood: boolean;
+  /** The limit the refusal reached. Absent on stops written before this field existed. */
+  readonly limit?: "usd" | "requests";
   readonly spentUsd?: number;
   readonly heldUsd?: number;
   readonly needsUsd?: number;
@@ -319,7 +323,16 @@ export interface TurnStop {
 export interface TurnRecordData {
   readonly status: "completed" | "failed" | "interrupted";
   readonly error?: string;
-  readonly stop?: TurnStop;
+  /** Present on every current writer: its structured stop, or null when no host refusal ended the turn. Absent on old rows. */
+  readonly stop?: TurnStop | null;
+  /** "length" when its adapter's turn_end said the model's output limit cut the turn: kept here as well as on the turn's
+   *  last model message, since a turn cut before it said anything has none. Absent otherwise. */
+  readonly cut?: "length";
+  /** With `cut`: what the cut answer used, when its adapter's turn_end said, and the run's cap when the cap's output limit
+   *  made the cut (turn_end's capCut), kept here since a turn cut before it said anything has no model message to carry
+   *  them. Absent otherwise. */
+  readonly outputTokens?: number;
+  readonly capCut?: { readonly capUsd: number; readonly raiseToUsd: number };
 }
 
 export interface MessageData {
@@ -479,6 +492,10 @@ export function withdrawnAnswers(entries: readonly { readonly kind: string; read
 }
 
 export interface EndData {
+  /** Show the cancellation on the timeline if this end's committed outcome is cancelled, including a later
+   *  cancel of a stopped turn. Older ends keep their original timeline. */
+  readonly cancelPhase?: true;
+  readonly mediaFailure?: import("./media-failure.js").MediaFailure;
   /** Immutable moved-project candidate or explicit uncertainty, committed atomically with this run end. */
   readonly projectCheckpoint?: import("../source-sync/checkpoints.js").ProjectCheckpoint;
   readonly state: FinalRunState;

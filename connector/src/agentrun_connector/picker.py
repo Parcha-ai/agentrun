@@ -13,6 +13,7 @@ from prompt_toolkit.layout.processors import BeforeInput
 from prompt_toolkit.styles import Style
 from prompt_toolkit.utils import is_dumb_terminal
 
+from .harnesses import HARNESS_NAMES
 from .network import MAX_SELECTIONS
 
 
@@ -28,7 +29,7 @@ def choose_sessions(candidates):
     harness = project = None
     cursor = 0
     previous = None
-    names = {"claude": "Claude Code", "codex": "Codex"}
+    names = dict(HARNESS_NAMES)
     project_labels = {c.project_id: c.project_label for c in candidates}
     query = Buffer(multiline=False)
 
@@ -54,7 +55,10 @@ def choose_sessions(candidates):
             checked = Counter(c.harness for c in scope if c.id in selected)
             items = [
                 ("harness", name, f"{names[name]} · {counts[name]} sessions · {checked[name]} selected")
-                for name in sorted(counts)
+                for name in sorted(
+                    (name for name in names if query.text.casefold() in names[name].casefold()),
+                    key=lambda name: (counts[name] == 0, name),
+                )
             ]
         elif page == "projects":
             projects = {c.project_id: c.project_label for c in scope}

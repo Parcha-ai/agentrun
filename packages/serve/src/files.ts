@@ -6,12 +6,6 @@ import { join } from "node:path";
 
 export { DATA_ENV, SERVER_FILE, TOKEN_FILE, agentFolderOf, defaultData, readJson, removeOwnRecord, serialBy, syncDir, tempOf, writeDurable, writeDurableSync, writeWhole } from "./server-fs.js";
 
-/** Why a run fails whose launch mark a start finds (`error.details.reason`, openapi.ts). */
-export const LAUNCH_LOST = "server_lost_at_launch";
-/** Why a run fails that the store has running with no launch row or setup: its server went down before it set the run up. */
-export const SETUP_LOST = "server_lost_at_setup";
-
-
 export const HOMES_DIR = "homes";
 /** Paths in an agent's home that only the host reads and writes (another component owns them): the home API reads and
  *  writes neither, and lists each by its name alone. `learning` (learning.ts, read through its own API) and `sign-ins`

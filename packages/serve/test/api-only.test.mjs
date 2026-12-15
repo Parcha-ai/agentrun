@@ -102,6 +102,11 @@ test("the profile serves a run's routes by method and path, and nothing else", (
     ["POST", "/v2/triggers/trg_1/firings/fir_1/release"],
     // An ended run's share bundle (`agentrun share`'s one request, its ?restore= on the same route), cut as the console's.
     ["GET", "/v2/runs/run_1/export"], ["HEAD", "/v2/runs/run_1/export"],
+    // The held computers (computers-held.ts), on the operator's provider keys: each workspace's own (api-only-held.test.mjs).
+    ["GET", "/v2/computers/providers"], ["POST", "/v2/computers/held"], ["GET", "/v2/computers/held"], ["GET", "/v2/computers/held/run_1"],
+    ["DELETE", "/v2/computers/held/run_1"], ["POST", "/v2/computers/held/run_1/call"], ["POST", "/v2/computers/held/run_1/exec"],
+    ["GET", "/v2/computers/held/run_1/exec/p1"], ["POST", "/v2/computers/held/run_1/push"], ["POST", "/v2/computers/held/run_1/ports"],
+    ["GET", "/v2/computers/volumes"], ["DELETE", "/v2/computers/volumes/cache"],
   ]) assert.equal(served(method, raw), true, `${method} ${raw}`);
   for (const [method, raw] of [
     ["GET", "/"], ["GET", "/assets/index.js"], ["GET", "/llms.txt"],
@@ -175,6 +180,8 @@ test("an API-only server serves a run's routes with the token", async (t) => {
   // front from this answer: the API document stays refused here.
   assert.equal(capabilities.body.features.mcp_client.composio_per_run, true, "the per-run Composio binding is said");
   // A message's said (messagesaid/1), which the backend in front reads here before it sends one.
+  assert.equal(capabilities.body.features.messages.durable_follow_up, true);
+  assert.equal(capabilities.body.features.messages.durable_steer, true, "seven-day steering recovery");
   assert.equal(capabilities.body.features.messages.said, true, "a message's said is offered");
   // A message's learn: false (messagelearn/1), for a host that cannot send said.
   assert.equal(capabilities.body.features.messages.learn, true, "a message's learn is offered");

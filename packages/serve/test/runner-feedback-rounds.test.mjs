@@ -274,7 +274,7 @@ test("servedAnswerStands: the path is who wrote the final answer; a follow-up wi
 
 test("the path compares the workflow's answer as it produced it and as the agent was shown it: a held value the redactor cut does not make a restated answer look changed", async () => {
   const { runPathOverStore } = await import("../dist/store-reads/learning.js");
-  const { redactSecrets } = await import("../dist/learn/secrets.js");
+  const { redactSecrets } = await import("../dist/redact/secrets.js");
   const held = "tok_live_9f3Kq2Zr7Lm4Xw8B";
   const produced = `{"mcc":"5812","source":"https://site.test/menu?key=${held}"}`;
   const shown = redactSecrets(produced, [held], Number.POSITIVE_INFINITY);

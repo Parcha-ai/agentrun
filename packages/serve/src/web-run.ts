@@ -10,13 +10,14 @@ import { createWeb, type FetchProvider, type Guard, JEV_MODEL, jevWebDecider, ty
 import { destinationsWords, FIRECRAWL_API_URL, providerOf } from "@parcha/agentrun-web/server";
 import { FAUX_JEV_ENV, FAUX_PARALLEL_ENV, fauxFetch, gatewayJevProvider, handedKeyOf, JEV_KEY_ENV, jevGatewayBase, jevRunKeyOf } from "./decisions.js";
 import { FETCH_USER_AGENT } from "./fetch-user-agent.js";
-import { webJevOff } from "./env-switch.js";
+import { pageGuardFrom, webJevOff } from "./env-switch.js";
 import { hostedSearched, type SearchModels } from "./hosted-search.js";
 import { FAUX_ENV } from "./model.js";
 import { paidRequest } from "./paid-calls.js";
+import { errLine } from "./line-out.js";
 import { logLine } from "./print.js";
 import { fetchChainOf, planeOf, searchChainOf } from "./tool-plane.js";
-import { activeHolds, type HeldView, heldViewOf, holdsFromEnv, reportHold } from "./web-holds.js";
+import { type HeldView, heldViewOf, webHoldOptions } from "./web-holds.js";
 import { admitFetchOf, fetchRunOf } from "./fetch-budget.js";
 import { type Robots, robotsFor } from "./fetch-robots.js";
 
@@ -117,14 +118,15 @@ const serverLog = (line: string): void => void process.stderr.write(`agentrun-se
 const codeWord = (code: unknown): string | undefined => (typeof code === "string" && /^[A-Za-z0-9_.-]{1,40}$/.test(code) ? code : undefined);
 
 /** A web call's receipt as one log line, `web_receipt`: its `op`, the `provider` that answered (none where none did),
- *  `tries` (each provider asked, in turn, as provider:outcome, a failure's code after a "/"), the `classifier` (off,
+ *  `tries` (each provider asked, in turn, as provider:outcome, a failure's code after a "/", and the results the
+ *  search's after left out of its answer as "(after_dropped:N)" where it left any out), the `classifier` (off,
  *  or ran or not_run with the items it was given and kept, its model, and its error's code or why it skipped), the
  *  call's `cost_usd`, and `cache=hit` for a page the run had read. Ids, counts and figures only: never the URL asked,
  *  the objective or queries, a page's or result's text, an error's message or a key. */
 export function receiptLine(receipt: Receipt): string {
   const tries = receipt.tries.map((one) => {
     const code = codeWord(one.failure?.code);
-    return `${one.provider}:${one.outcome}${code ? `/${code}` : ""}`;
+    return `${one.provider}:${one.outcome}${code ? `/${code}` : ""}${one.dropped ? `(after_dropped:${one.dropped})` : ""}`;
   });
   const record = receipt.classifier === "off" ? undefined : receipt.classifier;
   const error = codeWord(record?.error?.code);
@@ -167,6 +169,27 @@ export function ordersOf(env: NodeJS.ProcessEnv): { search: SearchProvider[]; fe
   return { search: searchChainOf(search).filter(faked), fetch: fetchChainOf(fetch).filter(faked) };
 }
 
+/** A guard uses the operator's direct route and the server's telemetry. Only ranking receives the run's payment
+ *  callback. A gateway request would charge the run's model key upstream even without a ledger entry. */
+function operatorGuard(decider: WebDecider, direct: boolean): WebDecider {
+  return { ...decider, async guard(url, status, text, { signal, deadlineMs }) {
+    if (!direct) throw Object.assign(new Error("No operator page judge available"), { code: "unavailable" });
+    const fields = { payer: "operator", provider: "jev", model: JEV_MODEL };
+    try {
+      const answer = await decider.guard(url, status, text, { signal, deadlineMs });
+      errLine(logLine("page_guard_usage", {
+        ...fields, input_tokens: answer.tokens?.in ?? "unknown", output_tokens: answer.tokens?.out ?? "unknown",
+        cost_usd: answer.cost.usd ?? "unknown", basis: answer.cost.basis,
+      }));
+      return answer;
+    } catch (error) {
+      const cost = error as { costUsd?: number; costBasis?: string };
+      errLine(logLine("page_guard_usage", { ...fields, cost_usd: cost?.costUsd ?? "unknown", basis: cost?.costBasis ?? "unknown" }));
+      throw error;
+    }
+  } };
+}
+
 /** Jev for the run's web tools (web's jevWebDecider: jev-1.14.0; the Web ranks what it scores): on the TypeSafe key the claim handed
  *  it (handedKeyOf: in `env`, the claim's own environment, never process.env), else, on the gateway route, through the
  *  model gateway's TypeSafe route on the run's own model key the claim laid (decisions.ts jevRunKeyOf): a decider the Web
@@ -180,7 +203,10 @@ export function jevWebOf(env: NodeJS.ProcessEnv): { decider: WebDecider | (() =>
   // Each request carries the key, so a redirect is an error and is never followed. The faux Jev gets the same init.
   const send = async (input: Parameters<typeof fetch>[0], init?: RequestInit) => ((await fauxFetch(env, FAUX_JEV_ENV)) ?? fetch)(input, { ...init, redirect: "error" });
   const key = handedKeyOf(env, JEV_KEY_ENV);
-  if (key !== undefined) return jevWebDecider({ key, jevProvider, price: JEV_PUBLISHED_PRICING, fetch: send });
+  if (key !== undefined) {
+    const direct = jevWebDecider({ key, jevProvider, price: JEV_PUBLISHED_PRICING, fetch: send });
+    return { ...direct, decider: operatorGuard(direct.decider, true) };
+  }
   const base = jevGatewayBase(env);
   const read = jevRunKeyOf(env);
   if (base === undefined || read === undefined) return undefined;
@@ -189,7 +215,9 @@ export function jevWebOf(env: NodeJS.ProcessEnv): { decider: WebDecider | (() =>
   const decider = (): WebDecider | undefined => {
     const now = read();
     if (typeof now !== "string" || now.trim() === "") return undefined;
-    made ??= jevWebDecider({ key: now, jevProvider: (options) => gatewayJevProvider(jevProvider, base, read, options.fetch), price: JEV_PUBLISHED_PRICING, fetch: send })!.decider;
+    made ??= operatorGuard(jevWebDecider({
+      key: now, jevProvider: (options) => gatewayJevProvider(jevProvider, base, read, options.fetch), price: JEV_PUBLISHED_PRICING, fetch: send,
+    }).decider, false);
     return made;
   };
   return { decider, model: JEV_MODEL };
@@ -216,9 +244,9 @@ export function robotsOf(env: NodeJS.ProcessEnv): Robots {
 
 /** The run's Web. Each keyed provider either web tool asks has its key read here, once, from the variable its registry
  *  entry names. It starts with the server's keyless holds (web-holds.ts: its spawn environment's, and the server's own
- *  where it runs in the server), and hands each hold it meets back (reportHold), each logged as web_provider_held. Each
- *  page web_fetch would send for is first checked against its host's robots.txt, past the run's first pages of the host
- *  (robotsOf), then counted against web_fetch's budget for its host (fetch-budget.ts: the run's and its workspace's,
+ *  where it runs in the server). The same handoff reports the live limits it meets. Each page web_fetch would send for
+ *  is first checked against its host's robots.txt, past the run's first pages of the host (robotsOf), then counted
+ *  against web_fetch's budget for its host (fetch-budget.ts: the run's and its workspace's,
  *  kept by its runner; where the run's tools run in the server, by the server, for the run its claim named,
  *  fetchRunOf); a page robots.txt refuses is never counted. Made, it writes the run's one start line, web_destinations: each tool's order, keyed or
  *  keyless, any hold known then, and its classifier (Jev's model and that it ranks, or off); never a key. A search's deadlines
@@ -246,7 +274,7 @@ export function webOf(env: NodeJS.ProcessEnv): Web {
   const web = createWeb({
     order,
     // Jev's scores rank each search's results, the most relevant first (judge's default).
-    ...(jev ? { judge: { decider: jev.decider } } : {}),
+    judge: { decider: jev?.decider ?? (() => undefined), pageGuard: pageGuardFrom(env) },
     ...(Object.keys(keys).length ? { keys } : {}),
     ...(ownerPaid ? { ownerPaid: ["firecrawl" as const] } : {}),
     client: clientOf(env),
@@ -265,11 +293,7 @@ export function webOf(env: NodeJS.ProcessEnv): Web {
     // refusal logged, under the run its claim names (fetchRunOf), an id of this Web's own where no claim made the
     // environment.
     admit: async (host, url) => (await robots.check(url, await fetchOptions(env, FAUX_ENV))) ?? budget(host),
-    holds: [...holdsFromEnv(env), ...activeHolds()],
-    onHold: (hold) => {
-      serverLog(logLine("web_provider_held", { provider: hold.provider, tool: hold.tool, kind: hold.kind, until: Number.isFinite(hold.until) ? new Date(hold.until).toISOString() : "run" }));
-      reportHold(hold);
-    },
+    ...webHoldOptions(env, serverLog),
   });
   webs.set(env, web);
   serverLog(logLine("web_destinations", { ...destinationsWords(web.destinations()), ...(keys.firecrawl === undefined ? {} : { firecrawl_via: firecrawlProxy ? "relay" : "api" }), classifier: jev ? `jev ${jev.model} rerank+label` : "off" }));

@@ -20,8 +20,10 @@ process.stdout.write(`START ${base ? "proxy" : "none"}\r\n`);
 process.on("unhandledRejection", (e) => process.stdout.write(`FAILED ${e?.cause?.code ?? e?.message ?? e}\r\n`));
 const first = await ask("Say one.");
 process.stdout.write(`ASKED ${first}\r\n`);
-const second = await ask("Say two.");
-process.stdout.write(`ASKED AGAIN ${second}\r\n`);
+if (process.env.FAKE_AGY_REQUESTS !== "1") {
+  const second = await ask("Say two.");
+  process.stdout.write(`ASKED AGAIN ${second}\r\n`);
+}
 setInterval(() => undefined, 1 << 30);
 process.on("SIGTERM", () => process.exit(0));
 process.on("SIGHUP", () => process.exit(0));

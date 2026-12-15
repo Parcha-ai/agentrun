@@ -32,6 +32,7 @@ test("orgoRest: the key goes in the Authorization header alone; an Orgo error is
 	assert.equal(read.ok, false);
 	assert.equal(read.error.code, "not_found");
 	assert.match(read.error.message, /Workspace not found/);
+	assert.equal(read.error.status, 404, "the status Orgo answered with, as a field");
 	assert.equal(api.requests[0].headers.authorization, `Bearer ${KEY}`);
 	const wrong = orgoRest({ apiKey: "not-a-secret", apiUrl: API, fetch: api.fetch });
 	const denied = await wrong.request("GET", `/workspaces/${WORKSPACE}`, { timeoutMs: 1000 });
@@ -40,6 +41,7 @@ test("orgoRest: the key goes in the Authorization header alone; an Orgo error is
 	const thrown = orgoRest({ apiKey: KEY, apiUrl: API, fetch: async () => Promise.reject(new Error(`connect ECONNREFUSED Bearer ${KEY}`)) });
 	const failed = await thrown.request("GET", "/workspaces/x", { timeoutMs: 1000 });
 	assert.equal(failed.ok, false);
+	assert.equal(Object.hasOwn(failed.error, "status"), false, "no answer, no status");
 	secretless(failed, "a failed fetch");
 });
 

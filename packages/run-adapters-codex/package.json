@@ -26,6 +26,10 @@
       "types": "./dist/facts.d.ts",
       "default": "./dist/facts.js"
     },
+    "./host-jail": {
+      "types": "./dist/host-jail.d.ts",
+      "default": "./dist/host-jail.js"
+    },
     "./package.json": "./package.json"
   },
   "files": [

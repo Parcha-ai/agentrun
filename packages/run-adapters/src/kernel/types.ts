@@ -90,6 +90,8 @@ export interface KernelWorld {
 export interface DriveContext {
   readonly runId: string;
   readonly world: KernelWorld;
+  /** The session's folded state: one object, updated in place by each append (and replaced by `refresh`), not a
+   *  snapshot. Read what you need from it before an await; a value kept across one sees the appends made meanwhile. */
   state(): SessionState;
   effect<T>(key: string, options: EffectOptions, fn: (io: EffectIO) => Promise<T>): Promise<T>;
   isMemoized(key: string): boolean;

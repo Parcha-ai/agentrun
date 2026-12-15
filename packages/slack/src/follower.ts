@@ -43,12 +43,17 @@ class Queue<T> implements AsyncIterable<T> {
 }
 
 /** The message a stretch of work streams into. */
-interface Stream {
+interface OpenStream {
+  kind: "open";
+  followUp: number;
   queue: Queue<Chunk>;
   done: Promise<unknown>;
   /** The text pushed so far, unescaped. */
   text: string;
 }
+
+type StreamState = { kind: "closed" } | OpenStream | { kind: "failed"; followUp: number };
+type StreamEvent = { kind: "chunk" } | { kind: "rejected"; queue: Queue<Chunk> } | { kind: "close" };
 
 interface Followed {
   runId: string;
@@ -57,7 +62,8 @@ interface Followed {
   cursor?: number;
   /** The thread to post in: the one the latest message came from (it names the person the native stream is for). */
   thread: Thread;
-  stream?: Stream;
+  stream: StreamState;
+  followUp: number;
   active?: Promise<void>;
   /** A message was sent to the run and its new stretch has not shown up yet: until when to keep looking for it. */
   awaitUntil?: number;
@@ -91,10 +97,11 @@ export class Followers {
   follow(runId: string, thread: Thread, { since, picked }: { since?: number; picked?: boolean } = {}): void {
     let run = this.#runs.get(runId);
     if (!run) {
-      run = { runId, thread, projection: new Projection(picked ? { since } : {}) };
+      run = { runId, thread, stream: { kind: "closed" }, followUp: 0, projection: new Projection(picked ? { since } : {}) };
       this.#runs.set(runId, run);
     }
     run.thread = thread;
+    run.followUp++;
     run.awaitUntil = Date.now() + AWAIT_MS;
     if (!run.active) {
       const followed = run;
@@ -106,9 +113,9 @@ export class Followers {
   async close(): Promise<void> {
     this.#stop.abort();
     const runs = [...this.#runs.values()];
-    for (const run of runs) run.stream?.queue.close();
+    for (const run of runs) if (run.stream.kind === "open") run.stream.queue.close();
     await Promise.allSettled(runs.map((run) => run.active));
-    await Promise.allSettled(runs.map((run) => run.stream?.done));
+    await Promise.allSettled(runs.map((run) => run.stream.kind === "open" ? run.stream.done : undefined));
   }
 
   async #follow(run: Followed): Promise<void> {
@@ -163,7 +170,7 @@ export class Followers {
     if (action.kind === "text") return this.#push(run, action.text);
     if (action.kind === "task") {
       const title = slackSafe(oneLine(action.title, 120));
-      this.#open(run).queue.push({ type: "task_update", id: action.id, title, status: action.status });
+      this.#moveStream(run, { kind: "chunk" })?.queue.push({ type: "task_update", id: action.id, title, status: action.status });
       if (action.status === "in_progress") await run.thread.startTyping(`Running ${title}…`).catch(() => undefined);
       return;
     }
@@ -186,28 +193,48 @@ export class Followers {
 
   /** More of the agent's words, made safe, into the stretch's stream. */
   #push(run: Followed, text: string): void {
-    const stream = this.#open(run);
+    const stream = this.#moveStream(run, { kind: "chunk" });
+    if (!stream) return;
     const delta = safeDelta(stream.text, stream.text + text);
     stream.text += text;
     if (delta) stream.queue.push(delta);
   }
 
-  /** The stretch's stream, started on its first chunk. */
-  #open(run: Followed): Stream {
-    if (run.stream) return run.stream;
-    const queue = new Queue<Chunk>();
-    const done = run.thread.post(queue as AsyncIterable<string>).catch((error: Error) => this.#log(`run ${run.runId}: streaming to Slack failed: ${error.message}`));
-    run.stream = { queue, done, text: "" };
-    return run.stream;
+  /** Owns the Slack post and queue for the current stretch. The timeline cursor stays at the pages we read. */
+  #moveStream(run: Followed, event: StreamEvent): OpenStream | undefined {
+    const stream = run.stream;
+    switch (event.kind) {
+      case "close":
+        run.stream = { kind: "closed" };
+        if (stream.kind !== "open") return;
+        stream.queue.close();
+        return stream;
+      case "rejected":
+        if (stream.kind !== "open" || stream.queue !== event.queue) return;
+        run.stream = { kind: "failed", followUp: stream.followUp };
+        stream.queue.close();
+        return;
+      case "chunk": {
+        if (stream.kind === "open") return stream;
+        // A failed post may already be visible in Slack. A newer follow-up can start a new post for new chunks.
+        if (stream.kind === "failed" && stream.followUp === run.followUp) return;
+        const queue = new Queue<Chunk>();
+        const followUp = run.followUp;
+        const done = run.thread.post(queue as AsyncIterable<string>).catch((error: Error) => {
+          this.#moveStream(run, { kind: "rejected", queue });
+          this.#log(`run ${run.runId}: streaming to Slack failed: ${error.message}`);
+        });
+        const opened: OpenStream = { kind: "open", queue, done, followUp, text: "" };
+        run.stream = opened;
+        return opened;
+      }
+    }
   }
 
   /** The stretch's stream ended, once Slack has it all. */
   async #close(run: Followed): Promise<void> {
-    const stream = run.stream;
-    if (!stream) return;
-    run.stream = undefined;
-    stream.queue.close();
-    await stream.done;
+    const stream = this.#moveStream(run, { kind: "close" });
+    if (stream) await stream.done;
   }
 
   async #post(run: Followed, text: string): Promise<void> {

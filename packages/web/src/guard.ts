@@ -28,3 +28,16 @@ export type Guard = { fetch: PublicFetch; check: PublicCheck; html?: HtmlReader 
 
 /** Whether `error` is the guard's refusal of a non-public address or a non-http(s) scheme, or a redirect to one. */
 export const isRefused = (error: unknown): boolean => (error as { failure?: { code?: unknown } } | null | undefined)?.failure?.code === "refused";
+
+/** What the guard's refusal of a body that is not text says of it: the type it was served as, and whether it is a PDF. */
+export type NotText = { contentType: string; pdf: boolean };
+/** The not-text fact `error` carries when it is the guard's refusal of a body that is not text (pi-browser's
+ *  NotTextError's `notText`), read from that typed fact and never from the words; undefined for any other error, a
+ *  refusal without the fact included. */
+export function notTextOf(error: unknown): NotText | undefined {
+  if (!isRefused(error)) return undefined;
+  const fact = (error as { notText?: unknown }).notText;
+  if (fact === null || typeof fact !== "object") return undefined;
+  const { contentType, pdf } = fact as { contentType?: unknown; pdf?: unknown };
+  return typeof contentType === "string" && typeof pdf === "boolean" ? { contentType, pdf } : undefined;
+}

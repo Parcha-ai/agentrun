@@ -18,7 +18,7 @@ const { openSqliteStore } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
-const { computerForClaim, shellEnv } = await import("../dist/workspace/index.js");
+const { claimComputer, shellEnv } = await import("../dist/workspace/index.js");
 
 const RUN = "run-1";
 const SEAL_KEY = Buffer.alloc(32, 7);
@@ -115,7 +115,7 @@ test("a run's computer never gets a browser key the runner holds: not in any cal
   stores.push(store);
   const route = { model: "claude-sonnet-5.5", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => "not-a-secret" }, fetch: scriptedOrigin([BASH, { say: "done" }], requests) };
   // The runner's own environment holds the browser keys, as a hosted runner's does.
-  const deps = { env: { ...BROWSER_KEYS }, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim, computerDeps };
+  const deps = { env: { ...BROWSER_KEYS }, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: claimComputer, computerDeps };
   const onEvent = (event) => event.type === "released" && ends.push(event.end);
   runners.push(startRunner({ store, name: "runner-a", ...TIMING, onEvent, createLoop: createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(launch, run, deps, claim)) }));
   const row = await until(async () => {

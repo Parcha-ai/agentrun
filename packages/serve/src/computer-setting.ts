@@ -178,7 +178,9 @@ export function computerIssues(value: unknown, field: string): InputIssue[] {
     const named = keeps.filter((key) => key !== "kind" && value[key] !== undefined);
     return named.length === 0 ? [] : bad("not_allowed", `no computer names no ${named.join(" or ")}`, `Remove ${named.map((key) => `${field}.${key}`).join(" and ")}.`);
   }
-  if (typeof value.provider !== "string" || value.provider === "") return bad("missing", `a ${kind} computer names its provider (Settings → Computers lists them)`);
+  // Its own form and fix, so explain() suggests no setting of another kind ({"kind":"none"} drops the computer). The
+  // provider is a placeholder: which providers a server offers is the server's, not this shape check's.
+  if (typeof value.provider !== "string" || value.provider === "") return bad("missing", `a ${kind} computer names its provider (Settings → Computers lists them): ${JSON.stringify({ kind, provider: "<provider id>" })}`, `Add ${field}.provider, a ${kind} provider's id.`);
   if (isImageSpec(value.image) && kind !== "sandbox") return bad("not_allowed", `only a sandbox computer starts from an image built from a spec, not a ${kind} one`, `Give ${field}.image an image's name.`);
   const issues = Object.entries(OPTIONAL).flatMap(([key, { check }]) => (value[key] === undefined ? [] : check(value[key], `${field}.${key}`)));
   if (issues.length > 0 || value.persistent !== true) return issues;

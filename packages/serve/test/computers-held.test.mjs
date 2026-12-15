@@ -13,11 +13,13 @@ import { builtImageName, defineProvider, entryOf, PROVIDERS, ROUTE_TABLE } from 
 import { claimSeam, DAY_MS, heldServer, letGoSeen, memoryWalks, tableNow } from "./computers-held-fixture.mjs";
 import { scratch, startRun } from "./support.mjs";
 
-const { attemptBody, attemptId, EXEC_KEEP_MS, HELD_CAP_WORDS, heldComputersRoute, KEY_SPACE, SIZE_FILE, sizeEnv, WALK } = await import("../dist/computers-held.js");
+const { attemptBody, attemptId, EXEC_KEEP_MS, HELD_CAP_WORDS, heldComputersRoute, KEY_SPACE, runOverIn, SIZE_FILE, sizeEnv, WALK } = await import("../dist/computers-held.js");
+const { uuidv7Ms } = await import("../dist/ids.js");
 const { fauxComputers } = await import("../dist/faux-computers.js");
 const { ApiError } = await import("../dist/errors.js");
 const { registryHere } = await import("../dist/workspace/index.js");
 const { imageKey, keepStartedImage, pinImage } = await import("../dist/image-builds.js");
+const { workspaceHeldProviders, unavailableHere } = await import("../dist/workspace-held-providers.js");
 const { inWorkspace, workspaceNow } = await import("../dist/workspace-scope.js");
 
 /** An owner's tag as volume-owner.ts makes it, spelled out here: it is stable across servers, so a change to it fails here. */
@@ -48,6 +50,30 @@ test("a held Daytona type joins the setting identity and launches its pinned sna
 });
 
 // ---- Over HTTP ----
+
+test("the image a held computer started from stays readable for the day it reads ended: a start's sweep marks its row once the run is over and drops it a day after the mark", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-12T00:00:00Z") });
+  const walks = memoryWalks();
+  await keepStartedImage({ put: (key, value) => walks.putIfAbsent(key, value) }, "run-a", "snapshot-a");
+  let over = false;
+  const deps = { providers: async () => [], ready: async () => ({ ok: true }), table: [], now: () => new Date(), timing: { pollMs: 5, startMs: 60 }, walks, runOver: async () => over, ...NO_RUNNER_FACTS };
+  // Each start sweeps first; with no provider here it is then refused, which this test does not read.
+  const sweep = () => heldComputersRoute("startHeldComputer", async () => assert.fail("no run is made"), deps, { query: new URLSearchParams(), body: { kind: "desktop" } }).catch(() => undefined);
+  const row = () => walks.get("computers.started-image.run-a");
+  const HOUR = 60 * 60_000;
+  t.mock.timers.tick(3 * HOUR);
+  await sweep();
+  assert.deepEqual(await row(), { id: "snapshot-a" }, "its computer is held: kept as it was");
+  over = true;
+  await sweep();
+  assert.deepEqual(await row(), { id: "snapshot-a", over: Date.now() }, "its run is over: marked, kept");
+  t.mock.timers.tick(23 * HOUR);
+  await sweep();
+  assert.equal((await row())?.id, "snapshot-a", "within the day the ended computer is read: kept");
+  t.mock.timers.tick(2 * HOUR);
+  await sweep();
+  assert.equal(await row(), undefined, "a day after the mark: gone");
+});
 
 test("GET /computers/providers ranks as computers_providers does: the same answer, by kind or for each kind; a parameter not right is 422 naming it", async (t) => {
   const { server } = await heldServer(t);
@@ -351,9 +377,11 @@ function fakeRoutes({ script = {}, kind = "desktop", ready = ["faux-desktop", "f
     }
     return answer(200, readOf(runId, run, true));
   };
-  const deps = (timing) => ({ providers, ready: async () => ({ ok: true }), table, now, timing, walks, deleteVolume, runOwner: async (runId) => runs.get(runId)?.owner, ...NO_RUNNER_FACTS, ...(intervals ? { intervals } : {}) });
+  // runOver: the store's own read, no caller's scope (the sweep's): over once its status is terminal.
+  const runOver = async (runId) => (runs.has(runId) ? ["completed", "failed", "cancelled"].includes(readOf(runId, runs.get(runId), false).status) : undefined);
+  const deps = (timing) => ({ providers, ready: async () => ({ ok: true }), table, now, timing, walks, deleteVolume, runOwner: async (runId) => runs.get(runId)?.owner, runOver, ...NO_RUNNER_FACTS, ...(intervals ? { intervals } : {}) });
   const route = (name, request = {}, timing = { pollMs: 5, startMs: 1_000 }) => heldComputersRoute(name, call, deps(timing), { query: new URLSearchParams(), ...request });
-  return { calls, bodies, keys, runs, walks, call, route, computerCalls };
+  return { calls, bodies, keys, runs, walks, call, route, computerCalls, deps };
 }
 
 const STARTING = { status: "queued", computer: { held: { state: "starting" } } };
@@ -373,16 +401,17 @@ test("the walk: a provider whose computer is not up in time has its run cancelle
   assert.ok(!routes.calls.includes(`POST /runs/${first}/computer/release`), "a hold still starting has no computer to release");
   assert.ok(!routes.calls.some((one) => one.startsWith(`POST /runs/${second}/`)), "the second is left held");
   assert.deepEqual(routes.bodies[1].labels, routes.bodies[0].labels, "every attempt carries the walk");
-  assert.deepEqual([...routes.runs.values()].map((one) => one.agentless), [{}, {}], "every attempt is made with no agent, and with no cap when its start gave none");
+  const cap = { at: uuidv7Ms(first) + DAY_MS, seconds: 86_400 };
+  assert.deepEqual([...routes.runs.values()].map((one) => one.agentless), [{ cap }, { cap }], "the default deadline covers every attempt");
 });
 
-test("the walk: a start whose limits.max_seconds pass before its computer is up is over there: the attempt on its way is let go, no next provider is made, and the refusal says ended_by cap", async () => {
+test("the walk: a start whose limits.max_seconds pass before its computer is up is over there: the attempt on its way is let go, no next provider is made, and the refusal says ended_by expired", async () => {
   // The first provider's computer never comes up, well within the start's own startMs: only the cap ends the walk.
   const routes = fakeRoutes({ script: { "faux-dial": [STARTING], "faux-desktop": [UP] } });
   const started = Date.now();
   await assert.rejects(routes.route("startHeldComputer", { body: { kind: "desktop", limits: { max_seconds: 1 } } }, { pollMs: 20, startMs: 60_000 }), (error) => {
     assert.equal(error.code, "computer_unavailable", error.message);
-    assert.equal(error.extra.details.ended_by, "cap", JSON.stringify(error.extra.details));
+    assert.equal(error.extra.details.ended_by, "expired", JSON.stringify(error.extra.details));
     assert.match(error.message, /limits\.max_seconds of 1 s passed before it came up/);
     return true;
   });
@@ -509,7 +538,7 @@ test("GET /computers/providers shows each pick's sizes (range, named sizes, GPUs
   const routes = fakeRoutes({ kind: "sandbox", ready: ["daytona", "e2b", "modal"], providers: async () => PROVIDERS, table: [] });
   const ask = async (query) => (await routes.route("listComputerProviders", { query: new URLSearchParams(query) })).body;
   const plain = Object.fromEntries((await ask({ kind: "sandbox" })).picks.map((one) => [one.provider, one]));
-  assert.deepEqual(plain.modal.sizes.range, { cpus: { least: 0.25, most: 128, whole: false }, memory_gb: { least: 0.125, most: 512, whole: false } });
+  assert.deepEqual(plain.modal.sizes.range, { cpus: { least: 0.25, most: 128, whole: false }, memory_gb: { least: 0.125, most: 336, whole: false } });
   assert.deepEqual(plain.modal.sizes.gpus.find((one) => one.type === "T4"), { type: "T4", max: 8, per_gpu: null }, "Modal's GPU computer: its CPUs and memory the range's");
   assert.deepEqual(plain.daytona.sizes.gpus, [{ type: "H100", max: 1, per_gpu: { cpus: 16, memory_gb: 100, disk_gb: 400 } }]);
   assert.deepEqual(plain.daytona.sizes.types.map((one) => [one.name, one.via, one.cpus, one.memory_gb]), [["daytona-small", "configuration", 1, 1], ["daytona-medium", "configuration", 2, 4], ["daytona-large", "configuration", 4, 8], ["default", "default", 1, 1]]);
@@ -573,9 +602,8 @@ test("POST /computers/held with a size: the router picks a provider that holds i
   const medium = (await daytona.route("startHeldComputer", { body: { kind: "sandbox", needs: { size: "daytona-medium" } } })).body;
   assert.deepEqual(daytona.bodies[0].definition.computer, { kind: "sandbox", provider: "daytona", image: "daytona-medium" }, "an exact type's size: its pinned snapshot, no CPUs sent");
   assert.deepEqual(medium.size, { via: "configuration", name: "daytona-medium", cpus: 2, memory_gb: 4, disk_gb: 8 });
-  // A size asked, not an image: the type's pinned snapshot is how the size is made, said under size alone.
-  assert.equal(medium.image, null, "no image asked: the kind's default, as the answer says it, never the sized type's snapshot");
-  assert.equal((await daytona.route("getHeldComputer", { id: medium.id })).body.image, null, "its read says the same");
+  assert.deepEqual(medium.image, { ref: "daytona-medium", id: "daytona-medium" }, "the size selected its pinned snapshot");
+  assert.deepEqual((await daytona.route("getHeldComputer", { id: medium.id })).body.image, medium.image);
   const byImage = fakeRoutes({ script: { daytona: [UP] }, kind: "sandbox", ready: ["daytona"], providers: async () => PROVIDERS, table: [] });
   const started = (await byImage.route("startHeldComputer", { body: { kind: "sandbox", needs: { image: "daytona-medium" } } })).body;
   assert.deepEqual(started.size, { via: "configuration", name: "daytona-medium", cpus: 2, memory_gb: 4, disk_gb: 8 }, "its image's exact type: that type's size, not the provider's default");
@@ -617,6 +645,29 @@ test("a sized computer's start writes the size it got to SIZE_FILE on it, once i
   const kept = await refusing.route("startHeldComputer", { body: { kind: "sandbox", needs: { cpus: 2 } } });
   assert.deepEqual([kept.status, kept.body.provider, kept.body.size, kept.body.size_file], [201, "modal", { via: "range", cpus: 2 }, null], "the computer is up and held all the same");
   assert.ok(!refusing.calls.some((one) => one.endsWith("/cancel") || one.endsWith("/computer/release")), "nothing let go");
+});
+
+test("without a size or declared default, a start leaves CPU and memory to the provider", async () => {
+  for (const provider of ["archil", "smolcloud", "fly", "maritime", "instabox"]) {
+    const routes = fakeRoutes({ script: { [provider]: [UP] }, kind: "sandbox", ready: [provider], providers: async () => PROVIDERS, table: [] });
+    const started = await routes.route("startHeldComputer", { body: { kind: "sandbox" } });
+    assert.deepEqual(routes.bodies[0].definition.computer, { kind: "sandbox", provider }, provider);
+    assert.equal(started.body.size, null, provider);
+  }
+});
+
+test("without a size, providers and start agree on the declared plan without overriding the adapter's create", async () => {
+  for (const [provider, size] of [
+    ["render", { via: "default", name: "2c-4g", cpus: 2, memory_gb: 4, disk_gb: 40 }],
+    ["agent37", { via: "default", name: "cpu-2x4", cpus: 2, memory_gb: 4, disk_gb: 4 }],
+  ]) {
+    const routes = fakeRoutes({ script: { [provider]: [UP] }, kind: "sandbox", ready: [provider], providers: async () => PROVIDERS, table: [] });
+    const listed = await routes.route("listComputerProviders", { query: new URLSearchParams({ kind: "sandbox" }) });
+    const started = await routes.route("startHeldComputer", { body: { kind: "sandbox" } });
+    assert.deepEqual(routes.bodies[0].definition.computer, { kind: "sandbox", provider }, provider);
+    assert.deepEqual(listed.body.picks[0].size, size);
+    assert.deepEqual(started.body.size, size);
+  }
 });
 
 test("a start that asks no size, on a provider whose catalog says the size it gives with none asked (its default), answers that size via default, writes it to SIZE_FILE and reads it back; one whose catalog says none answers size null and writes nothing", async () => {
@@ -696,6 +747,37 @@ test("a sized start answered 202 (wait: false) gets its size file once: the firs
   assert.deepEqual(sizeRows(), []);
 });
 
+test("a start's sweep never takes another workspace's live computer's rows: a run its caller can't read (404) is judged by the server's own run, not as gone", async () => {
+  let hidden;
+  const routes = fakeRoutes({ script: { modal: [UP] }, kind: "sandbox", ready: ["modal"], providers: async () => PROVIDERS, table: [], fail: ({ method, path }) => (method === "GET" && hidden !== undefined && path === `/runs/${hidden}` ? answer(404, { error: { code: "not_found", message: `no run ${hidden}` } }) : undefined) });
+  const other = (await routes.route("startHeldComputer", { body: { kind: "sandbox" } })).body;
+  // The other workspace's computer, still up: its push's files_hash, a command with no end kept, and its exec gate.
+  const rows = [`computers.push.${other.id}.work`, `computers.exec.${other.id}.p1`, `computers.execgate.${other.id}`];
+  await routes.walks.putIfAbsent(rows[0], { files_hash: "h1" });
+  await routes.walks.putIfAbsent(rows[1], { started_at: 1 });
+  await routes.walks.putIfAbsent(rows[2], { releasing: false, started: [] });
+  // The next start is another workspace's: its scoped read of this run answers 404, as a run it does not own.
+  hidden = other.id;
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  await routes.route("startHeldComputer", { body: { kind: "sandbox", wait: false } }, { pollMs: 5, startMs: 1_000, walkMs: 5 });
+  assert.deepEqual(rows.filter((key) => routes.walks.rows.has(key)), rows, "every row of the live computer stays");
+  // Once its run has ended, the same sweep takes them, whoever's start it is.
+  hidden = undefined;
+  await routes.route("releaseHeldComputer", { id: other.id });
+  hidden = other.id;
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  await routes.route("startHeldComputer", { body: { kind: "sandbox", wait: false } }, { pollMs: 5, startMs: 1_000, walkMs: 5 });
+  assert.deepEqual(rows.filter((key) => routes.walks.rows.has(key)), [], "and go once it has ended");
+});
+
+test("the sweep's runOver reads the store's own state: ended, stopped (a cancel's) and failed are over, a live one is not, and no row is gone", async () => {
+  const states = { e: "ended", s: "stopped", f: "failed", q: "queued", r: "running", p: "parked" };
+  const runOver = runOverIn({ get: async (id) => (states[id] ? { id, state: states[id] } : undefined) });
+  const read = {};
+  for (const id of [...Object.keys(states), "none"]) read[id] = await runOver(id);
+  assert.deepEqual(read, { e: true, s: true, f: true, q: false, r: false, p: false, none: undefined });
+});
+
 test("a held computer's size as its commands' env (sizeEnv): AGENTRUN_CPUS, AGENTRUN_MEMORY_MB (memory_gb in MiB, rounded up), AGENTRUN_DISK_GB and AGENTRUN_SIZE where the size says each; none for no size", () => {
   assert.deepEqual(sizeEnv({ via: "configuration", name: "daytona-medium", cpus: 2, memory_gb: 4, disk_gb: 8 }), { AGENTRUN_CPUS: "2", AGENTRUN_MEMORY_MB: "4096", AGENTRUN_DISK_GB: "8", AGENTRUN_SIZE: "daytona-medium" });
   assert.deepEqual(sizeEnv({ via: "range", cpus: 0.5, memory_gb: 0.3 }), { AGENTRUN_CPUS: "0.5", AGENTRUN_MEMORY_MB: "308" });
@@ -752,6 +834,29 @@ test("a walk keeps the size asked: each next provider gets its own fit of it, an
 const NAMED_IMAGES = { AGENTRUN_E2B_TEMPLATE: "my-template", AGENTRUN_DAYTONA_SNAPSHOT: "my-snapshot" };
 const namedHere = async () => (await registryHere({ PROVIDERS }, async (name) => NAMED_IMAGES[name])).PROVIDERS;
 
+test("Daytona desktop discovery and start price the shipped box snapshot's fixed size", async () => {
+  const { recipeHash } = await import("../../computer/box/recipe.mjs");
+  const snapshot = `agentrun-box-${recipeHash()}`;
+  const here = async (image) => (await registryHere({ PROVIDERS }, async (name) => name === "AGENTRUN_DAYTONA_SNAPSHOT" ? image : undefined)).PROVIDERS;
+  const routes = fakeRoutes({ script: { daytona: [UP] }, kind: "desktop", ready: ["daytona"], providers: () => here(snapshot), table: [] });
+  const ask = async (extra = {}) => (await routes.route("listComputerProviders", { query: new URLSearchParams({ kind: "desktop", ...extra }) })).body;
+  const fixed = { via: "default", name: "default", cpus: 2, memory_gb: 4, disk_gb: 10 };
+  assert.deepEqual((await ask()).picks.find((one) => one.provider === "daytona")?.size, fixed);
+  assert.deepEqual((await ask({ image: snapshot, cpus: "2", memory_gb: "4" })).picks.find((one) => one.provider === "daytona")?.size, fixed);
+  assert.equal((await ask({ cpus: "3" })).picks.some((one) => one.provider === "daytona"), false);
+
+  const answer = await routes.route("startHeldComputer", { body: { kind: "desktop", provider: "daytona", needs: { image: snapshot, cpus: 2, memory_gb: 4 } } });
+  assert.equal(answer.status, 201);
+  assert.deepEqual(answer.body.size, fixed);
+  assert.deepEqual(routes.bodies[0].definition.computer, { kind: "desktop", provider: "daytona", image: snapshot }, "a snapshot start sends no mutable size");
+
+  for (const image of [undefined, "agentrun-box-ffffffffffff"]) {
+    const other = fakeRoutes({ kind: "desktop", ready: ["daytona"], providers: () => here(image), table: [] });
+    const listed = await other.route("listComputerProviders", { query: new URLSearchParams({ kind: "desktop" }) });
+    assert.equal(listed.body.picks.find((one) => one.provider === "daytona")?.size, null, "only the configured stock snapshot has a known size");
+  }
+});
+
 test("an image the operator names here (E2B's template, Daytona's snapshot) is offered first, routed by and started, as a run's start takes it", async () => {
   const routes = fakeRoutes({ script: { e2b: [UP], daytona: [UP] }, kind: "sandbox", ready: ["daytona", "e2b", "modal"], providers: namedHere, table: [] });
   const ask = async (query) => (await routes.route("listComputerProviders", { query: new URLSearchParams(query) })).body;
@@ -771,7 +876,8 @@ test("an image the operator names here (E2B's template, Daytona's snapshot) is o
   assert.deepEqual([auto.provider, auto.image, auto.gpu], ["daytona", { ref: "my-snapshot", id: "my-snapshot" }, null], "the snapshot selects the default configuration");
 
   // Daytona's GPU computers start from its GPU snapshot or its default alone (its check()), and every Daytona computer
-  // here starts from the operator's snapshot: an H100 from it, or from no image named, is no Daytona's.
+  // here without GPUs starts from the operator's snapshot: an H100 asked from that snapshot is no Daytona's, and one
+  // that names no image starts from Daytona's own GPU image, not the operator's snapshot, so Daytona offers it.
   const made = routes.bodies.length;
   const h100 = { type: "H100", count: 1 };
   const alone = 'Daytona: a GPU computer here starts from daytona-gpu or default alone, not "my-snapshot"';
@@ -780,13 +886,9 @@ test("an image the operator names here (E2B's template, Daytona's snapshot) is o
     assert.equal(error.extra.details.skipped.find((one) => one.provider === "daytona").reason, alone);
     return true;
   });
-  await assert.rejects(routes.route("startHeldComputer", { body: { kind: "sandbox", provider: "daytona", needs: { gpu: h100 } } }), (error) => {
-    assert.equal(error.code, "computer_unavailable");
-    assert.equal(error.message, `daytona can't give a sandbox computer with 1 H100: ${alone}`);
-    return true;
-  });
-  assert.equal(routes.bodies.length, made, "no run made for either");
-  assert.deepEqual((await ask({ kind: "sandbox", gpu_type: "H100", gpu_count: "1" })).picks.map((one) => one.provider), ["modal"]);
+  assert.equal(routes.bodies.length, made, "no run made for it");
+  const gpuPick = await ask({ kind: "sandbox", gpu_type: "H100", gpu_count: "1" });
+  assert.deepEqual(gpuPick.picks.map((one) => one.provider).sort(), ["daytona", "modal"], JSON.stringify(gpuPick));
 
   // On the descriptors alone no provider names it: each that takes its caller's images by name takes it as the caller's
   // own (E2B's template, Daytona's snapshot, Modal's registry pull), and a run names it in its setting as asked.
@@ -837,6 +939,11 @@ test("only a start's first attempt is made under its key: a retry while the walk
   assert.deepEqual([retried.status, retried.body.id, retried.body.provider, retried.headers["idempotent-replayed"]], [202, started.body.id, "faux-desktop", "true"], JSON.stringify(retried.body));
   const done = await routes.route("startHeldComputer", { body: { kind: "desktop" }, key: "job-1" });
   assert.deepEqual([done.status, done.body.why, done.body.id], [201, "replayed", attemptId(started.body.id, 1)], JSON.stringify(done.body));
+  const expires = new Date(uuidv7Ms(started.body.id) + DAY_MS).toISOString();
+  for (const answer of [started, retried, done]) {
+    assert.equal(answer.body.expires_at, expires, "one 24-hour lifetime from the first attempt");
+    assert.deepEqual(answer.body.limits, { max_seconds: 86_400 });
+  }
   assert.equal(routes.bodies.length, 2, "two attempts, one each");
   assert.deepEqual(routes.keys, Array(4).fill(`${KEY_SPACE}job-1`), "a read-back before each start, and the first attempt's create: no other is keyed");
   assert.equal(routes.bodies[1].run_id, attemptId(started.body.id, 1));
@@ -943,6 +1050,134 @@ async function threeWay(byPlace, timing, fail, key) {
   plan.forEach((provider, i) => (script[provider] = byPlace[i]));
   return { routes, first, plan };
 }
+
+// A restarted server keeps the store and the plan on its runs, but parses the workspace policy anew.
+function restarted(routes, policy) {
+  const allowed = workspaceHeldProviders(policy);
+  const ready = async ({ kind, provider }) => allowed(kind, provider) ? { ok: true } : { refused: unavailableHere(kind) };
+  const deps = { ...routes.deps({ pollMs: 5, startMs: 1_000 }), ready };
+  return (name, request) => heldComputersRoute(name, routes.call, deps, { query: new URLSearchParams(), ...request });
+}
+
+test("workspace fallback after restart refuses a saved plan with no remaining allowed provider before POST /runs", () => inWorkspace("ws-a", async () => {
+  const { routes, first, plan } = await threeWay([[FAILED], [UP], [UP]]);
+  const route = restarted(routes, `sandbox:${plan[0]}`);
+  await assert.rejects(route("getHeldComputer", { id: first }), refusedWith("computer_unavailable"));
+  assert.deepEqual(routes.calls.filter((call) => call === "POST /runs"), ["POST /runs"]);
+  assert.deepEqual(routes.bodies.map((body) => body.definition.computer.provider), [plan[0]]);
+}));
+
+for (const read of ["key retry", "GET"]) {
+  test(`workspace fallback stays unavailable on ${read} after every remaining provider was skipped and one becomes ready again`, () => inWorkspace("ws-a", async () => {
+    const key = "closed-walk";
+    let creates = 0;
+    const { routes, first, plan } = await threeWay([[FAILED], [UP], [UP]], undefined, (request) => {
+      if (isCreate(request)) creates++;
+    }, key);
+    const closed = restarted(routes, `sandbox:${plan[0]}`);
+    let refused;
+    await assert.rejects(closed("getHeldComputer", { id: first }), (error) => {
+      assert.equal(error.code, "computer_unavailable");
+      refused = error.extra.details.tried;
+      assert.deepEqual(refused.map((one) => one.provider), plan);
+      return true;
+    });
+
+    const reopened = restarted(routes, `sandbox:${plan[1]}`);
+    const get = () => reopened("getHeldComputer", { id: first });
+    const retry = () => reopened("startHeldComputer", { body: { kind: "sandbox", wait: false }, key });
+    for (const ask of read === "GET" ? [get, retry] : [retry, get]) {
+      await assert.rejects(ask(), (error) => {
+        assert.equal(error.code, "computer_unavailable");
+        assert.deepEqual(error.extra.details.tried, refused);
+        return true;
+      });
+    }
+    assert.equal(creates, 1, "no run create after the refusal, including a replay under the same key");
+    assert.deepEqual([...routes.runs.keys()], [first]);
+  }));
+}
+
+test("workspace fallback stays unavailable to a reader whose readiness check straddles another reader's refusal", () => inWorkspace("ws-a", async () => {
+  const { routes, first } = await threeWay([[FAILED], [UP], [UP]]);
+  const ready = async () => {
+    // While this server checks the next provider, the restarted server exhausts the plan.
+    await assert.rejects(restarted(routes, "")("getHeldComputer", { id: first }), refusedWith("computer_unavailable"));
+    return { ok: true };
+  };
+  const deps = { ...routes.deps({ startMs: 1_000 }), ready };
+  await assert.rejects(heldComputersRoute("getHeldComputer", routes.call, deps, { id: first, query: new URLSearchParams() }), refusedWith("computer_unavailable"));
+  assert.deepEqual([...routes.runs.keys()], [first]);
+}));
+
+for (const winner of ["ready", "exhaustion check"]) {
+  test(`workspace fallback keeps the ready computer when the ${winner} wins the record race`, () => inWorkspace("ws-a", async () => {
+    const key = "racing-readers";
+    const { routes, first, plan } = await threeWay([[FAILED], [UP], [UP]], undefined, undefined, key);
+    const open = restarted(routes, `sandbox:${plan[1]}`);
+    const closed = restarted(routes, "");
+    const get = () => open("getHeldComputer", { id: first });
+    const { replaceIf, removeIf } = routes.walks;
+    let reader;
+    let changed;
+    // The narrower server has seen the failure and exhausted the remaining picks. Just before it
+    // publishes that decision, the other server creates the fallback and reads it as up.
+    routes.walks.replaceIf = async (name, was, next) => {
+      if (name !== walkRows(routes)[0] || was.at !== 1 || reader) return replaceIf(name, was, next);
+      reader = true;
+      assert.equal((await get()).status, 202);
+      if (winner === "exhaustion check") {
+        routes.walks.removeIf = async (found, expected) => {
+          if (found === name && changed === undefined) {
+            changed = await replaceIf(name, was, next);
+            assert.ok(changed, "the record changed between seeing up and claiming it");
+          }
+          return removeIf(found, expected);
+        };
+      }
+      reader = await get();
+      return changed ?? replaceIf(name, was, next);
+    };
+    const other = await closed("getHeldComputer", { id: first });
+    const id = attemptId(first, 1);
+    assert.deepEqual([reader.status, reader.body.id, other.status, other.body.id], [200, id, 200, id]);
+    assert.equal(routes.runs.get(id).cancelled, false);
+    assert.equal(routes.calls.includes(`POST /runs/${id}/computer/release`), false);
+    assert.equal((await open("startHeldComputer", { body: { kind: "sandbox", wait: false }, key })).body.id, id);
+    assert.deepEqual(routes.bodies.map((one) => one.run_id), [first, id]);
+    assert.deepEqual(walkRows(routes), []);
+  }));
+}
+
+test("workspace fallback drains an attempt already being made when another reader exhausts the plan", () => inWorkspace("ws-a", async () => {
+  const timing = { pollMs: 5, startMs: 1_000 };
+  const { routes, first } = await threeWay([[FAILED], [UP], [UP]], timing, async (request, runs, shared) => {
+    if (isCreate(request) && request.body.run_id !== request.body.labels[WALK.first]) {
+      const closed = restarted(shared, "");
+      await assert.rejects(closed("getHeldComputer", { id: request.body.labels[WALK.first] }), refusedWith("computer_unavailable"));
+    }
+  });
+  await assert.rejects(routes.route("getHeldComputer", { id: first }, timing), refusedWith("computer_unavailable"));
+  assert.ok(routes.runs.get(attemptId(first, 1)).cancelled);
+  await assert.rejects(routes.route("getHeldComputer", { id: first }, timing), refusedWith("computer_unavailable"));
+  assert.equal(routes.bodies.length, 2, "the third provider is never tried");
+}));
+
+test("workspace fallback after restart skips a removed provider on replay and keeps the new computer readable and releasable", () => inWorkspace("ws-a", async () => {
+  const key = "workspace-start";
+  const { routes, first, plan } = await threeWay([[FAILED], [UP], [UP]], undefined, undefined, key);
+  const route = restarted(routes, `sandbox:${plan[2]}`);
+  const retry = await route("startHeldComputer", { body: { kind: "sandbox", wait: false }, key });
+  assert.deepEqual([retry.status, retry.body.provider], [202, plan[2]]);
+  assert.deepEqual(routes.bodies.map((body) => body.definition.computer.provider), [plan[0], plan[2]]);
+  const closed = restarted(routes, "");
+  const read = await closed("getHeldComputer", { id: first });
+  assert.deepEqual([read.status, read.body.id, read.body.provider], [200, attemptId(first, 1), plan[2]]);
+  assert.deepEqual(read.body.tried.map((one) => one.provider), [plan[0], plan[2]]);
+  assert.equal((await closed("releaseHeldComputer", { id: first })).body.released, true);
+  assert.ok(routes.runs.get(read.body.id).cancelled);
+  assert.equal(routes.bodies.length, 2);
+}));
 
 test("DELETE of a start during its fallback lets the attempt on go, not only the first, and stops the walk: no later provider is tried", async () => {
   const timing = { pollMs: 5, startMs: 1_000 };
@@ -1377,6 +1612,34 @@ test("a provider whose machines dial this server takes no caller image, a name, 
   // Its own image (none asked) still starts there.
   const own = await routes.route("startHeldComputer", { body: { kind: "sandbox", provider: "modal" } });
   assert.equal(own.status, 201, JSON.stringify(own.body));
+});
+
+test("a start without an image reports the image its claim prepared, including on replay and read", async () => {
+  const routes = fakeRoutes({ script: { modal: [STARTING, UP] }, kind: "sandbox", ready: ["modal"], providers: async () => PROVIDERS, table: [] });
+  const ask = { body: { kind: "sandbox", wait: false }, key: "prepared" };
+  const pending = await routes.route("startHeldComputer", ask);
+  assert.equal(pending.status, 202);
+  assert.equal(pending.body.image, null);
+  await keepStartedImage({ put: (key, value) => routes.walks.putIfAbsent(key, value) }, pending.body.id, "im-prepared");
+  const up = await routes.route("startHeldComputer", ask);
+  assert.equal(up.status, 201);
+  assert.deepEqual(up.body.image, { ref: "im-prepared", id: "im-prepared" });
+  assert.deepEqual((await routes.route("getHeldComputer", { id: up.body.id })).body.image, up.body.image);
+  assert.equal(routes.bodies.length, 1);
+});
+
+test("computers_list names the image each computer started from, as its start and its read do: a size's pinned snapshot, the image its claim prepared where none was asked, null where none is known", async () => {
+  const now = Date.parse("2026-12-13T12:00:00Z");
+  const runOf = (runId, computer) => ({ run_id: runId, status: "running", created_at: new Date(now - 60_000).toISOString(), labels: { "agentrun.mcp": "computer" }, computer: { kind: "sandbox", held: { state: "waiting", minutes: 10, agent: false }, ...computer } });
+  const runs = { sized: runOf("sized", { provider: "daytona", image: "daytona-medium" }), prepared: runOf("prepared", { provider: "modal" }), unknown: runOf("unknown", { provider: "modal" }) };
+  const reply = (body) => ({ status: 200, headers: {}, bytes: Buffer.from(JSON.stringify(body)), tooBig: false });
+  const call = async ({ method, path }) => reply(method === "GET" && path === "/runs" ? { runs: Object.values(runs), next_cursor: null } : runs[path.split("/").at(-1)]);
+  const walks = memoryWalks();
+  await keepStartedImage({ put: (key, value) => walks.putIfAbsent(key, value) }, "prepared", "im-prepared");
+  const deps = { providers: async () => [], ready: async () => ({ ok: true }), table: [], now: () => new Date(now), walks, runnerEnds: async () => ({}), intervals: async () => [] };
+  const listed = (await heldComputersRoute("listHeldComputers", call, deps, { query: new URLSearchParams() })).body.computers;
+  assert.deepEqual(listed.map((one) => [one.id, one.image]), [["sized", { ref: "daytona-medium", id: "daytona-medium" }], ["prepared", { ref: "im-prepared", id: "im-prepared" }], ["unknown", null]], JSON.stringify(listed));
+  for (const one of listed) assert.deepEqual(one.image, (await heldComputersRoute("getHeldComputer", call, deps, { id: one.id })).body.image, `${one.id}: the list and the read agree`);
 });
 
 test("needs.image as a spec: routed to a provider that builds one, its run's setting naming the spec and its walk label the spec's built name; the 202 and every read say {ref, id}, id null until the claim pins its build, then the pinned id; a bad spec or a spec for a desktop is a 422 by field, no run made", async () => {

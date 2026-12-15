@@ -13,6 +13,7 @@ import { nodeRunner } from "../workflow/node-runner.js";
 import { taskScope } from "../workflow/node.js";
 import { judgeFromProviders } from "@parcha/agentrun-dsl";
 import { withRecovery, workspaceFiles } from "@parcha/agentrun-dsl/recovery";
+import { builtInEffect } from "../read-tools.js";
 
 /** A model node's tier, as the DSL names it. */
 export type NodeTier = string | undefined;
@@ -79,6 +80,7 @@ export interface PauseDriver {
 /** What one workflow run's host needs, the run infrastructure injected (the model proxy via `modelOf`, the node-tool
  *  table via `nodeTool`/`runEffect`, the decision providers, the cap). */
 export interface WorkflowHostDeps {
+  readonly operatorSystem?: string | undefined;
   /** Resolve the model for the node's tier. */
   readonly modelOf: (tier: NodeTier) => { readonly provider: string; readonly modelId: string };
   /** Told as each model node's execution starts, before it runs: its execution path and the tier it asked for (the graph
@@ -158,7 +160,7 @@ export function workflowHost(deps: WorkflowHostDeps): { readonly extensions: rea
       tools: bindings.flatMap((binding) => binding.tools),
     };
   };
-  const nodes = nodeRunner({ agent: (node) => nodeAgent(node) as never });
+  const nodes = nodeRunner({ operatorSystem: deps.operatorSystem, agent: (node) => nodeAgent(node) as never });
 
   /** Record node starts and ends from workflow events. */
   const onEvent = (event: { type: string; label?: string; detail?: unknown; executionPath?: string }) => {
@@ -194,6 +196,10 @@ export function workflowHost(deps: WorkflowHostDeps): { readonly extensions: rea
         runEffect: (cap.admittedEffect ? cap.admittedEffect(deps.runEffect) : deps.runEffect) as never,
         // The judge the driver asks once it has admitted a request: the cap holds, sends and settles it there (admitted).
         ...(deps.decisionProviders ? { runJudge: admitted(judgeFromProviders({ ...deps.decisionProviders, loadImage: deps.loadImage } as never)) as never, decisionProviders: deps.decisionProviders as never } : {}),
+        // A built-in that only reads (read-tools.ts) is abandoned when a stop or a sibling's failure cuts it, never left an
+        // effect of unknown outcome; every other call is a write. withRecovery keeps it only on a run journal that can take
+        // back a read's admission (driver.retracts): on one that cannot, every call stays a write.
+        effectOf: (node: { tool?: unknown }) => builtInEffect(node.tool),
         recordDecision: async (receipt: Parameters<typeof decisions.recordDecision>[0], exchange: Parameters<typeof decisions.recordDecision>[1]) => {
           if (unsent.delete(String((receipt as { id?: unknown }).id))) return;
           await decisions.recordDecision(receipt, exchange);

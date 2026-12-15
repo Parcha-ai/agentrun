@@ -1,8 +1,8 @@
 // A run's system prompt, in the one order every harness's spec lays it (adapter-run-spec.ts, cli-run-spec.ts): the
-// environment line, the checkout's note, the revision's instructions with its skills, the run's web tools where it has
+// optional operator section, the environment line, the checkout's note, the revision's instructions with its skills, the run's web tools where it has
 // any (webSection: on every harness, the one place a run is told the built-in web_search and web_fetch are the ones to use),
 // the browser's section where the session has the browser and its harness renders none of its own (pi renders pi-browser's
-// section itself, from the same text: browserSection), the output schema it answers in
+// section itself, from the same text: browserSection), # Running code where it has either (CODE_STAYS), the output schema it answers in
 // (answer-json.ts outputContract), what it learned (learning.ts learnedBlock), then the effort guidance. # Learned comes
 // after the contract, so its owner's corrections are the last of the run's own words and are read as covering the whole
 // answer, not as overruled by the contract's "end with the json block".
@@ -12,6 +12,7 @@ import { learnedBlock } from "../learning.js";
 /** What a run's system prompt is made of. `learned` is set for a run that learns (its section, undefined when its owner
  *  corrected nothing yet); a run that does not learn gets no # Learned. */
 export interface SystemParts {
+  operatorSystem?: string | undefined;
   environment: string;
   note?: string | undefined;
   instructions: string;
@@ -21,6 +22,9 @@ export interface SystemParts {
    *  extension renders it on pi), for a harness that renders no extension section of its own; undefined on pi, which
    *  renders it once itself. */
   browser?: { section: string | undefined } | undefined;
+  /** Set when the run reaches the web by a way `web` and `browser` don't name: the harness's own search (native on its
+   *  plane), which no # Web section names. It still gets # Running code. */
+  reachesWeb?: boolean | undefined;
   outputSchema?: unknown;
   learned?: { section: string | undefined } | undefined;
   guidance?: string | undefined;
@@ -47,6 +51,12 @@ export function webSection(web: readonly string[], browser = false): string | un
   return `# Web\n${what}, built for agents. Use ${use}, not another tool that ${other}.${data}${session}`;
 }
 
+/** For a run that can reach the web (its built-in web tools, the browser, or the harness's own search): the code it writes
+ *  runs only in its own tools.
+ *  A model with no way to run a language here once opened an online compiler and pasted the run's code into it. */
+export const CODE_STAYS =
+  "# Running code\nRun code only with this run's own tools. Never paste the run's code or data into a website, online compiler or code runner to run it there. If no tool here runs the language you need, say so instead.";
+
 /** The run's system prompt, one entry per section, in order (see the file's head). */
 export const systemPrompt = (parts: SystemParts): string[] =>
-  [parts.environment, parts.note, parts.instructions, parts.web && webSection(parts.web, parts.browser !== undefined), parts.browser?.section && `# Browser\n${parts.browser.section}`, outputContract(parts.outputSchema), parts.learned && learnedBlock(parts.learned.section), parts.guidance].filter((line): line is string => Boolean(line));
+  [parts.operatorSystem, parts.environment, parts.note, parts.instructions, parts.web && webSection(parts.web, parts.browser !== undefined), parts.browser?.section && `# Browser\n${parts.browser.section}`, (parts.web?.length || parts.browser || parts.reachesWeb) && CODE_STAYS, outputContract(parts.outputSchema), parts.learned && learnedBlock(parts.learned.section), parts.guidance].filter((line): line is string => Boolean(line));

@@ -1,6 +1,6 @@
 // The guarded direct fetch: one page through the injected public-host guard. A refusal or a failure is a Page with ok
 // false, never a throw. With no guard nothing is fetched.
-import { type Guard, type GuardOptions, isRefused } from "../guard.js";
+import { type Guard, type GuardOptions, isRefused, notTextOf } from "../guard.js";
 import { askedUrl, clip, linksWithin, PAGE_MAX_BYTES, type Page, type Part, partOfRead, type Read, TIMEOUT_MS, TITLE_CAP, textOf, type Unread, URL_MAX, withoutCredentials, withoutUserinfo } from "../page.js";
 import { defineProvider, type ProviderRun } from "../provider.js";
 import { bare, type Failure, type FailureClass } from "../search.js";
@@ -59,6 +59,9 @@ async function readTyped(url: unknown, guard: Guard | undefined, options: GuardO
   } catch (error) {
     // Never a URL's user name or password: an error may quote a URL whole (undici's refusal of one does).
     const message = withoutUserinfo((error as Error)?.message ?? String(error));
+    // A body that is not text, by the guard's typed fact: its code names what a run can do with it (webFetchText).
+    const notText = notTextOf(error);
+    if (notText) return failed("refused", "NOT_TEXT", { refused: message, refused_code: notText.pdf ? "pdf" : "not_text" });
     if (isRefused(error)) return failed("refused", "GUARD", { refused: message });
     // Typed as every provider types a thrown failure (thrownFailure); the page says what the error said, whole.
     return failed("infra", thrownFailure(error, { who: "the direct fetch", what: "fetch", signal: options.signal }).failure.code, { error: message });

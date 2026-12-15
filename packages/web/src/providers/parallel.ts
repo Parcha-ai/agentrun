@@ -61,7 +61,7 @@ const clientFields = (client: WebClient): Record<string, string> => ({
  *  not read in `errors`, with no content), told the read's client (clientFields). */
 export function parallelExtract(apiKey: string, send: typeof fetch = fetch, pay: Pay = unmetered, settings: ParallelSettings = {}): Extract {
   // One keyed client for both tools (keyed.ts keyedClient): each request paid through `pay` at its endpoint's price
-  // (fees.ts; serve's paid-calls.ts holds it to the run's cap; one with no price here at $0 when the host pays Parallel itself), one the cap refuses not sent
+  // (fees.ts; serve's paid-calls.ts holds it to the run's cap; one with no price here sent at $0, then charged as unpricedCost says), one the cap refuses not sent
   // (PaidRefused), a stopped call sending nothing and one that never left not billed (paidSend). An extract is charged
   // the URLs Parallel's usage says it billed (parallelChargeOf): none for a URL it lists in errors.
   return extractOver(keyedClient({ who: "Parallel", base: PARALLEL_API_URL, headers: { "x-api-key": apiKey }, feeOf: (path, body) => parallelFeeOf(`${PARALLEL_API_URL}${path}`, body), chargeOf: parallelChargeOf, timeoutMs: PARALLEL_TIMEOUT_MS, refuseOn: [401, 403] }, send, pay), settings);
@@ -70,8 +70,9 @@ export function parallelExtract(apiKey: string, send: typeof fetch = fetch, pay:
 /** Parallel's extract and search over its keyed `client` (parallelExtract). */
 function extractOver(client: Keyed, settings: ParallelSettings): Extract {
   const post: Extract["post"] = async (url, body, signal) => {
-    // It carries the key: a URL not below Parallel's API is never sent, as a request with no price here.
-    if (!url.startsWith(`${PARALLEL_API_URL}/`)) throw new PaidRefused(`Parallel's ${URL.parse(url)?.pathname ?? url} was not sent: it has no price here`);
+    // It carries the key: a URL not below Parallel's API is never sent, so the key goes nowhere else. A path below it
+    // with no price here is sent (keyed.ts, unpricedCost).
+    if (!url.startsWith(`${PARALLEL_API_URL}/`)) throw new PaidRefused(`Parallel's ${URL.parse(url)?.pathname ?? url} was not sent: it is not on Parallel's API, and the request carries the key`);
     return client.post(url.slice(PARALLEL_API_URL.length), body, signal);
   };
   const extract = async (url: string, signal?: AbortSignal, client: WebClient = {}): Promise<Read | Failed> => {
@@ -115,12 +116,14 @@ const extractOn = (client: Extract | null, fees: FeeLedger | undefined): Extract
 /** The /v1/search request for `ask` (searchArgs), under `settings`, as Parallel's guidance for agents asks: the
  *  objective, a goal in plain words, as its objective; the keyword queries as search_queries; and the model and
  *  session of `client` (cut at SESSION_MAX) where the run knows them. Excerpts are Parallel's own length
- *  (max_chars_total where set). */
-export function parallelSearchBody({ objective, queries, n }: SearchAsk, settings: ParallelSettings = {}, client: WebClient = {}): Record<string, unknown> {
+ *  (max_chars_total where set). Its source policy's after_date is the later of the ask's after and the afterDate
+ *  setting, where either is given: a call narrows the server's window, never widens it. */
+export function parallelSearchBody({ objective, queries, n, after }: SearchAsk, settings: ParallelSettings = {}, client: WebClient = {}): Record<string, unknown> {
+  const afterDate = [settings.afterDate, after].filter((one): one is string => Boolean(one)).sort().at(-1);
   const source = {
     ...(settings.includeDomains ? { include_domains: settings.includeDomains } : {}),
     ...(settings.excludeDomains ? { exclude_domains: settings.excludeDomains } : {}),
-    ...(settings.afterDate ? { after_date: settings.afterDate } : {}),
+    ...(afterDate ? { after_date: afterDate } : {}),
   };
   return {
     objective,
@@ -132,7 +135,7 @@ export function parallelSearchBody({ objective, queries, n }: SearchAsk, setting
   };
 }
 
-/** `{objective, queries?, n?}` (searchArgs) searched through `parallel` (null: the run holds no key) under `settings`,
+/** `{objective, queries?, n?, after?}` (searchArgs) searched through `parallel` (null: the run holds no key) under `settings`,
  *  told `client`, and the limit Parallel answered for the run's key, if any. */
 export async function parallelSearched(args: Record<string, unknown>, parallel: Extract | null, signal?: AbortSignal, settings: ParallelSettings = {}, client: WebClient = {}): Promise<Searched> {
   const answer = (search: Search): Searched => ({ answer: search });

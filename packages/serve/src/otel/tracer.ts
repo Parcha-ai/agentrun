@@ -28,7 +28,7 @@ import type { Ended, ModelUsage } from "@parcha/agentrun-kernel";
 import { runnerSecrets, secretRedactor } from "../runner/redact.js";
 import { keyValues, otlpHeaderCut } from "../secrets.js";
 import { capturedValue, claimContent, contentOn, held, HELD_MAX, MESSAGES_MAX } from "./content.js";
-import { agentAttributes, chatAttributes, contentEvent, spanName, toolAttributes, tracedAgent, written, type AgentOfRun, type RouteTrace, type TraceEvent, type TracedRun } from "./genai.js";
+import { agentAttributes, chatAttributes, contentEvent, spanName, toolAttributes, tracedOwner, written, type AgentOfRun, type RouteTrace, type TraceEvent, type TracedRun } from "./genai.js";
 import { otelEnv } from "./sentry-env.js";
 import { serveFile } from "../serve-file.js";
 
@@ -241,14 +241,14 @@ function usageOf(value: unknown): ModelUsage {
  *  - a turn's status is one of TurnStatus's, else `failed`; the claim's failure is a code's shape, else `run-error`;
  *  - at most OPEN_MAX requests, and OPEN_MAX calls, are open at once: one started past that, or again under an id still
  *    open, has no span.
- *  - the run's agent is the one its runner read (`agent`: its id and name, cut as tracedAgent cuts them), never one a
- *    post names;
+ *  - the run's agent is the one its runner read (`agent`: its id and name, cut as tracedAgent cuts them), and its caller
+ *    the one its runner read from its launch (`caller`, cut as tracedCaller cuts it), never one a post names;
  *  - content (a call's arguments and result, the model's text, the input, the system prompt) is kept only by a tracing
  *    that captures it, each piece a string held to HELD_MAX, redacted and cut by the trace (opened with `redact`);
  *  `end`: the claim's end, for a process that is gone without ending its trace (after its own end, nothing is left). */
-export function tracePosts(tracing: GenAiTracing, runId: string, redact?: (text: string) => string, agent?: AgentOfRun): { post(method: string, args: readonly unknown[]): void; end(failed?: string): Promise<void> } {
+export function tracePosts(tracing: GenAiTracing, runId: string, redact?: (text: string) => string, agent?: AgentOfRun, caller?: string): { post(method: string, args: readonly unknown[]): void; end(failed?: string): Promise<void> } {
   let trace: RunTrace | undefined;
-  const ofRun = agent ? { agent: tracedAgent(agent, redact) } : {};
+  const ofRun = tracedOwner({ agent, caller }, redact);
   const requests = new Map<number, (usage: ModelUsage, ended?: Ended, answered?: string) => void>();
   const name = (value: unknown): string | undefined => (typeof value === "string" ? written(value, redact) : undefined);
   const shaped = (value: unknown, shape: RegExp): string | undefined => {
@@ -323,6 +323,10 @@ export interface TracingTest {
 
 let shared: Promise<GenAiTracing | undefined> | undefined;
 
+type RequestPair = { readonly tracer: import("@opentelemetry/api").Tracer; readonly api: typeof import("@opentelemetry/api") };
+// The request pair belongs to the installed handle. Keep the handle's run-facing shape unchanged.
+const requestPairs = new WeakMap<GenAiTracing, RequestPair>();
+
 /** This process's tracing, or undefined while `env` leaves it off or its endpoint is refused (made): then no
  *  @opentelemetry module is ever loaded. Made once per process; a test's (`test`) is its own. */
 export function genAiTracing(env: NodeJS.ProcessEnv = otelEnv(process.env), test?: TracingTest): Promise<GenAiTracing | undefined> {
@@ -335,13 +339,10 @@ export function genAiTracing(env: NodeJS.ProcessEnv = otelEnv(process.env), test
   return shared;
 }
 
-/** The tracer of this process's tracing, made with it (made), for spans of its own beside a run's: the server's request
- *  spans (request-spans.ts). Undefined while tracing is off or did not start. */
-let madeTracer: { readonly tracer: import("@opentelemetry/api").Tracer; readonly api: typeof import("@opentelemetry/api") } | undefined;
-
 /** This process's tracer (made with its tracing, genAiTracing), or undefined while `env` leaves tracing off. */
-export async function processTracer(env: NodeJS.ProcessEnv = otelEnv(process.env)): Promise<typeof madeTracer> {
-  return (await genAiTracing(env)) ? madeTracer : undefined;
+export async function processTracer(env: NodeJS.ProcessEnv = otelEnv(process.env)): Promise<RequestPair | undefined> {
+  const tracing = await genAiTracing(env);
+  return tracing && requestPairs.get(tracing);
 }
 
 /** This process's closing flush (GenAiTracing.flush) of its tracing, when it was made; at once when it never was (off:
@@ -422,7 +423,6 @@ async function made(env: NodeJS.ProcessEnv, test?: TracingTest): Promise<GenAiTr
     spanProcessors: [test ? new sdk.SimpleSpanProcessor({ exporter }) : new sdk.BatchSpanProcessor({ exporter })],
   });
   const tracer = provider.getTracer("agentrun", serveVersion());
-  if (!test) madeTracer = { tracer, api };
   const flush = async (): Promise<void> => {
     let timer: NodeJS.Timeout | undefined;
     const late = new Promise<void>((resolve) => (timer = setTimeout(resolve, FLUSH_MS)));
@@ -438,7 +438,7 @@ async function made(env: NodeJS.ProcessEnv, test?: TracingTest): Promise<GenAiTr
   log(`[otel] tracing is on: spans export to ${where}`);
   // Content on spans (content.ts), only where the runner's environment opts in: read once, here.
   const content = contentOn(env);
-  return {
+  const handle: GenAiTracing = {
     content,
     flush,
     open: ({ startedAt = Date.now(), redact } = {}) => {
@@ -585,6 +585,8 @@ async function made(env: NodeJS.ProcessEnv, test?: TracingTest): Promise<GenAiTr
       return { known: guarded(trace.known, undefined), request: guarded(trace.request, () => {}), event: guarded(trace.event, undefined), end: trace.end };
     },
   };
+  if (!test) requestPairs.set(handle, { tracer, api });
+  return handle;
 }
 
 /** The root span's sampler: OTEL_TRACES_SAMPLER's ratio (traceidratio, with or without parentbased_), off, or on (the

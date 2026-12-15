@@ -301,6 +301,7 @@ export function cdpDriver(): DriverFactory<CdpPageDriver> {
           title: document.title,
           text: document.body ? document.body.innerText : "",
           html: document.documentElement ? document.documentElement.outerHTML : "",
+          contentType: document.contentType,
         })),
 
       // The browser keeps running: custody releases it through the provider.

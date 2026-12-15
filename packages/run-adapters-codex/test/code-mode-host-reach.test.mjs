@@ -209,7 +209,9 @@ test("a code-mode script reaches no file, socket, environment variable or proces
   let end;
   try {
     const codex = codexWithHost(envMark);
-    const adapter = codexAdapter({ model: 'gpt-6-sol', provider: { origin: 'https://provider.invalid', credential: () => 'provider-secret' }, sessionsDir: mkdtempSync(join(ROOT, 'box-')), fetch, binary: { path: codex.path } });
+    // Its own wrapper in front of the real host, in no package's layout: the jail off whatever this process's setting
+    // (code-mode-host-jailed.test.mjs runs the real host jailed).
+    const adapter = codexAdapter({ model: 'gpt-6-sol', provider: { origin: 'https://provider.invalid', credential: () => 'provider-secret' }, sessionsDir: mkdtempSync(join(ROOT, 'box-')), fetch, binary: { path: codex.path }, codeModeHostJail: { mode: 'off' } });
     codex.afterCheck();
     const spec = { key: 'step:reach', label: 'reach', system: [], tools: [lookup], context: 'fresh' };
     const store = memorySessionStore();

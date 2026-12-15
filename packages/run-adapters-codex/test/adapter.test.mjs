@@ -286,7 +286,9 @@ test('making the adapter checks the binary against the pins: one that is not the
   const impostor = join(dir, 'codex');
   writeFileSync(impostor, '#!/bin/sh\necho "codex-cli 0.0.1"\n');
   chmodSync(impostor, 0o755);
-  const options = { model: 'luna-test', provider: { origin: 'https://provider.invalid', credential: () => 'provider-secret' }, sessionsDir: join(dir, 'sessions') };
+  // The pin check's own rows, with the jail off as set here, not as the job's environment sets it: under required, a
+  // binary in this test's own folder is refused before the pin check runs (code-mode-host-jail.test.mjs).
+  const options = { model: 'luna-test', provider: { origin: 'https://provider.invalid', credential: () => 'provider-secret' }, sessionsDir: join(dir, 'sessions'), codeModeHostJail: { mode: 'off' } };
   const before = process.env.CODEX_BIN;
   try {
     process.env.CODEX_BIN = impostor;
@@ -328,7 +330,9 @@ test('a session runs exactly the binary that was checked when the adapter was ma
   const before = process.env.CODEX_BIN;
   delete process.env.CODEX_BIN;
   try {
-    const codex = codexAdapter({ model: 'luna-test', provider: { origin: 'http://127.0.0.1:9', credential: () => 'provider-secret' }, sessionsDir: join(dir, 'sessions') });
+    // The jail off, as set here: under required, the checkout's own Codex is refused before it is checked
+    // (code-mode-host-jail.test.mjs); this row is about which checked binary a session runs.
+    const codex = codexAdapter({ model: 'luna-test', provider: { origin: 'http://127.0.0.1:9', credential: () => 'provider-secret' }, sessionsDir: join(dir, 'sessions'), codeModeHostJail: { mode: 'off' } });
     // The host changes CODEX_BIN after the adapter was made: the next session must not run what was never checked.
     process.env.CODEX_BIN = impostor;
     const spec = { key: 'step:binary', label: 'x', system: [], tools: [], context: 'fresh' };

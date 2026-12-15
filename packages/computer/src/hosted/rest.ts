@@ -60,9 +60,39 @@ export interface RestOptions {
 	timeoutMs: number;
 	/** A signal that fires after ms, which bounds a call; default a timer. Tests give one they fire. */
 	timeout?: (ms: number) => AbortSignal;
-	retry?: { attempts: number; baseMs: number; pause?: (ms: number, signal?: AbortSignal) => Promise<void> };
-	/** The vendor's own code or words for an answer that is not accepted; what it leaves out is httpCode and `what: status text`. */
-	explain?: (answer: { status: number; bytes: Uint8Array; text: string; what: string }) => { code?: ComputerErrorCode; message?: string };
+	retry?: { attempts: number; baseMs: number; pause?: (ms: number, signal?: AbortSignal) => Promise<void>; limited?: RateWait };
+	/**
+	 * The vendor's own code or words for an answer that is not accepted; what it leaves out is httpCode and `what: status
+	 * text`. `rateLimited`: the answer is the vendor's rate limit (ComputerError.rateLimited), never its capacity.
+	 */
+	explain?: (answer: { status: number; bytes: Uint8Array; text: string; what: string }) => { code?: ComputerErrorCode; message?: string; rateLimited?: boolean };
+}
+
+/**
+ * How a 429 is waited out, for a vendor whose 429 is a rate window: sent again past `attempts`, each pause the longest of
+ * the backoff, Retry-After and the vendor's own reset (resetMs) with jitter added, so callers refused in one window do
+ * not all come back at once, until the pauses would pass the call's bound. Then the call fails with the 429, its words
+ * saying how long it waited.
+ */
+export interface RateWait {
+	/** The ms until the vendor's window resets, from the 429's headers (an x-ratelimit-reset); undefined for none. */
+	resetMs?: (headers: Headers) => number | undefined;
+	/** The jitter added to a pause of ms: default a random part of up to a quarter of it, 5 s at most. Tests give their own. */
+	jitter?: (ms: number) => number;
+}
+
+/** RateWait's default jitter: a random part of up to a quarter of the pause, 5 s at most. */
+const JITTER = (ms: number): number => Math.floor(Math.random() * Math.min(ms / 4, 5_000));
+
+/**
+ * An x-ratelimit-reset's wait in ms: whole or decimal seconds until the window resets, or a Unix time in seconds (a value
+ * past 10^9) whose wait is until then; undefined for no header or words that are neither.
+ */
+export function rateResetMs(headers: Headers, name = "x-ratelimit-reset"): number | undefined {
+	const text = headers.get(name)?.trim();
+	if (text === undefined || !/^[0-9]+(\.[0-9]+)?$/.test(text)) return undefined;
+	const value = Number(text);
+	return value > 1e9 ? Math.max(0, Math.ceil(value * 1000 - Date.now())) : Math.ceil(value * 1000);
 }
 
 const decoder = new TextDecoder();
@@ -217,6 +247,7 @@ export function rest(options: RestOptions): Rest {
 	const base = options.base.replace(/\/+$/, "");
 	const fetcher = options.fetch ?? fetch;
 	const wait = options.retry?.pause ?? pause;
+	const rateWait = options.retry?.limited;
 
 	/** One call, sent again as init.retry says; an accepted answer is what take makes of it, within the call's bound. */
 	async function exchange<T>(method: string, url: string, init: RestInit, signal: AbortSignal | undefined, take: (response: Response, cut: AbortSignal) => Promise<T>): Promise<Result<T, RestError>> {
@@ -224,19 +255,27 @@ export function rest(options: RestOptions): Rest {
 		const attempts = init.retry === undefined || init.retry === false || options.retry === undefined ? 1 : options.retry.attempts;
 		const timeoutMs = init.timeoutMs ?? options.timeoutMs;
 		const accepted = init.accept ?? ((status: number) => status >= 200 && status < 300);
+		// The ms this call has paused for a rate window so far (RateWait), and when it began: a rate window's tries share the
+		// call's one bound, answers and pauses alike, so none outlives its caller.
+		let waited = 0;
+		const began = Date.now();
+		/** The bound of this try: the call's, or what a rate window's earlier tries left of it. */
+		let attemptMs = timeoutMs;
 		for (let attempt = 1; ; attempt++) {
 			if (signal?.aborted) return fail("aborted", `${what} was aborted`);
 			// A bound that lets go once the answer is taken, so a body read after it (a stream's) is never cut by it.
 			const timeout = new AbortController();
 			const cut = () => timeout.abort();
-			const bound = options.timeout?.(timeoutMs);
-			const timer = bound === undefined ? setTimeout(cut, timeoutMs) : undefined;
+			const bound = options.timeout?.(attemptMs);
+			const timer = bound === undefined ? setTimeout(cut, attemptMs) : undefined;
 			if (bound?.aborted) cut();
 			bound?.addEventListener("abort", cut, { once: true });
 			let failure: RestError;
 			let retryable: boolean;
-			// The wait a refused answer's Retry-After asks of a retry.
+			// The wait a refused answer's Retry-After (or a rate window's reset) asks of a retry.
 			let asked: number | undefined;
+			// A 429 waited out as RateWait says, past the attempts.
+			let limited = false;
 			try {
 				const headers = init.json === undefined ? options.headers() : { ...options.headers(), "Content-Type": "application/json" };
 				const either = signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal;
@@ -253,16 +292,21 @@ export function rest(options: RestOptions): Rest {
 				const own = typeof init.retry === "function";
 				retryable = own ? (init.retry as (status: number, bytes: Uint8Array) => boolean)(response.status, bytes) : init.retry === true && (response.status === 429 || response.status >= 500);
 				asked = retryable ? retryAfterMs(response.headers.get("retry-after")) : undefined;
+				limited = retryable && response.status === 429 && rateWait !== undefined;
+				if (limited) {
+					const reset = rateWait?.resetMs?.(response.headers);
+					if (reset !== undefined) asked = Math.max(asked ?? 0, reset);
+				}
 				const text = decoder.decode(bytes).replace(/\s+/g, " ").slice(0, 300);
 				const said = options.explain?.({ status: response.status, bytes, text, what }) ?? {};
-				failure = errorOf(said.code ?? httpCode(response.status, init.named), said.message ?? `${what}: ${response.status} ${text}`, options.vendor);
+				failure = { ...errorOf(said.code ?? httpCode(response.status, init.named), said.message ?? `${what}: ${response.status} ${text}`, options.vendor), status: response.status, ...(said.rateLimited ? { rateLimited: true as const } : {}) };
 			} catch (cause) {
 				if (signal?.aborted) return fail("aborted", `${what} was aborted`);
 				// A body past the caller's cap is an answer, not a lost one: sending again would fetch the same.
 				if (cause instanceof PastLimit) return { ok: false, error: { code: "limit", message: `${what}: ${cause.message}` } };
 				// No answer: the request may have reached the vendor, so only a call that may run twice is sent again.
 				retryable = init.retry === true;
-				if (timeout.signal.aborted) failure = { code: "timeout", message: `${what} did not answer within ${Math.round(timeoutMs / 100) / 10} s` };
+				if (timeout.signal.aborted) failure = { code: "timeout", message: `${what} did not answer within ${Math.round(attemptMs / 100) / 10} s` };
 				else if (redirected(cause)) {
 					const message = `${what}: the API answered with a redirect, which is never followed: it would carry the key`;
 					return { ok: false, error: { code: "vendor", vendor: options.vendor, message, redirect: true } };
@@ -272,7 +316,25 @@ export function rest(options: RestOptions): Rest {
 				clearTimeout(timer);
 				bound?.removeEventListener("abort", cut);
 			}
+			if (limited) {
+				// A rate window: waited out past the attempts, every try and pause within the call's one bound. What is spent
+				// is the clock's since the call began, or the pauses taken where they are not the clock's (a test's).
+				const due = Math.max((options.retry?.baseMs ?? 0) * 2 ** (attempt - 1), asked ?? 0);
+				const spent = Math.max(Date.now() - began, waited);
+				// The try after the pause needs some of the bound too: a pause that leaves it none is not taken.
+				if (spent + due >= timeoutMs) {
+					const message = `${failure.message}; still refused after ${attempt} ${attempt === 1 ? "try" : "tries"} and ${Math.round(waited / 100) / 10} s of waits for its rate limit, the next wait (${Math.round(due / 100) / 10} s) past the call's bound of ${Math.round(timeoutMs / 100) / 10} s`;
+					return { ok: false, error: { ...failure, message } };
+				}
+				const ms = Math.min(timeoutMs - spent - 1, due + Math.max(0, (rateWait?.jitter ?? JITTER)(due)));
+				waited += ms;
+				await wait(ms, signal);
+				attemptMs = Math.max(1, timeoutMs - Math.max(Date.now() - began, waited));
+				continue;
+			}
 			if (!retryable || attempt >= attempts) return { ok: false, error: failure };
+			// A call that waited out a rate window keeps to its one bound for every try after it, whatever the next refusal.
+			if (waited > 0 && Math.max(Date.now() - began, waited) >= timeoutMs) return { ok: false, error: failure };
 			// A send before the vendor's Retry-After is refused again, so the pause is the longer of it and the backoff. A
 			// Retry-After past the call's bound is not waited out: the call fails now, its words giving the wait.
 			if (asked !== undefined && asked > timeoutMs) {
@@ -280,6 +342,7 @@ export function rest(options: RestOptions): Rest {
 				return { ok: false, error: { ...failure, message } };
 			}
 			await wait(Math.max((options.retry?.baseMs ?? 0) * 2 ** (attempt - 1), asked ?? 0), signal);
+			if (waited > 0) attemptMs = Math.max(1, timeoutMs - Math.max(Date.now() - began, waited));
 		}
 	}
 

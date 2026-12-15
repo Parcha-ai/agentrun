@@ -9,9 +9,12 @@ export type { ChildCommand, ConfineChild } from "./host/machine.js";
 export { CODEX_VERSION, codexBinary, codexTarget } from "./binary.js";
 export { codexRunsCodeMode } from "./catalog.js";
 /** The shapes of a tool's schema Codex 0.164 drops or retypes (schema.ts): a host may refuse them sooner (an MCP grant, at its save). */
-export { codexSchemaProblems } from "./schema.js";
+export { codexSchemaProblems, codexToolSchemaProblems } from "./schema.js";
 /** Codex's state databases, made once by the host for its binary and copied into each session (state-seed.ts). */
 export { holdStateSeed, makeStateSeed, readStateSeed, seedBytesWhy, STATE_SEED_FILES } from "./state-seed.js";
 export type { HeldStateSeed } from "./state-seed.js";
-export { verifyCodex, verifyCodexAsync, verifyCodexBinary, verifyCodexBinaryAsync } from "./verify.js";
-export { CODE_MODE_CATALOG, CODE_MODE_HOST_SHA256, CODEX_BASE_INPUT_TOKENS, CODEX_BINARY_SHA256, CODEX_INSTALL, CODEX_NPM_INTEGRITY, CodexNotInstalled, CodexPinMismatch } from "./versions.js";
+export { codexBinaryVouch, keepCodexBinaryVouch, verifyCodex, verifyCodexAsync, verifyCodexBinary, verifyCodexBinaryAsync } from "./verify.js";
+/** The code-mode host under agentrun-jail (host-jail.ts): the wrapper an install writes where Codex looks for its host. */
+export { CODE_MODE_HOST_WRAPPER, codeModeHostJailOf, HOST_JAIL_ENV, HOST_JAIL_FLAGS, HOST_PATH_ENV, hostWrapperOf, installHostWrapper, walkBeyondOthers } from "./host-jail.js";
+export type { CodeModeHostJail } from "./host-jail.js";
+export { CODE_MODE_CATALOG, CODE_MODE_HOST_SHA256, CODE_MODE_HOST_WRAPPER_SHA256, CODEX_BASE_INPUT_TOKENS, CODEX_BINARY_SHA256, CODEX_INSTALL, CODEX_NPM_INTEGRITY, CodexHostJailNotInstalled, CodexNotInstalled, CodexPinMismatch } from "./versions.js";

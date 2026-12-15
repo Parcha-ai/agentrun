@@ -25,14 +25,14 @@
 // is one of this server's own and a command there would run on the server itself, and none in Mode 2 on a region with no
 // serverless exec. runShellOf reads it off a setting before anything starts (the tool plane shows bash unavailable by
 // it), and the claim's runTools takes the same rule over the computer it started.
-import { noExecWords } from "../archil-settings.js";
+import { NO_SHELL_WORDS } from "../archil-settings.js";
 import { missingSettings, missingSettingsWords, type ProviderSettings } from "../computer-keys.js";
 import { hostToolDefs, type ShellPlace } from "@parcha/agentrun-kernel/kernel";
-import { asksSize, type BrowserFeatures, type BrowserFile, type BrowserSessionUsage, type BrowserSpec, type CallerImage, type ComputerClient, type ComputerSettingKind, connectOf, dialImages, dialVolumes, type GpuSpec, type Group, type HelloResult, imageChoice, imageChoicesOf, type KindCapabilities, type MountKind, type MountReadBack, type MountSpec, mountsOf, offerOf, type ProviderEntry, type Result, type SettingKindSpec, type SyncAsked, syncingClient } from "@parcha/agentrun-computer";
+import { asksSize, type BrowserFeatures, type BrowserFile, type BrowserSessionUsage, type BrowserSpec, type CallerImage, callerImageKey, type ComputerClient, type ComputerSettingKind, connectOf, dialImages, dialVolumes, type GpuSpec, type Group, type HelloResult, imageChoice, imageChoicesOf, type KindCapabilities, type MountKind, type MountReadBack, type MountSpec, mountsOf, offerOf, type ProviderEntry, type Result, type SettingKindSpec, type SyncAsked, startingImage, syncingClient, withConfiguredImage } from "@parcha/agentrun-computer";
 
 /** A sandbox's or a desktop's size as its create takes it (ComputerSpec.cpus, ComputerSpec.memoryMb). */
 export type ComputerSize = { readonly cpus?: number; readonly memoryMb?: number };
-import { CapacityRefused, capacityEnd, startRefusedEnd, unreachedEnd } from "../computer-capacity.js";
+import { CapacityRefused, capacityEnd, isRateLimited, RateLimited, rateLimitedEnd, startRefusedEnd, unreachedEnd } from "../computer-capacity.js";
 import { ServerCantDial, unofferedEnd } from "../computer-unoffered.js";
 import { type DockerDaemon, noDockerWords } from "../docker-daemon.js";
 import { gpuRefused } from "../gpu-words.js";
@@ -40,13 +40,15 @@ import { recordedClient, TripwireRefused } from "../computer-calls.js";
 import type { Recording, RecordWatch } from "../computer-record.js";
 import type { MountCheck, ReadBackOptions } from "./attach.js";
 import type { AgentComputer, LazySandbox, RunComputer } from "./run-tools.js";
-import { emptyMeta, finalSyncWords, type FolderStore, type HeldFolder, holdSynced, notingStore, pullFolder, recordMeta, recordMetaOnDisk, recordWords, type StoredFolder, storedFolder, syncOf } from "./synced-folder.js";
+import { emptyMeta, finalSyncWords, type FolderStore, finalGuarded, type HeldFolder, holdSynced, notingStore, pullFolder, recordMeta, recordMetaOnDisk, recordWords, type StoredFolder, storedFolder, syncOf } from "./synced-folder.js";
 import { type Workspace, WorkspaceError } from "./workspace.js";
 import { ArchilClaimRefused } from "./archil-claim.js";
 import { restartWith } from "../start-switches.js";
 import { stderrLog } from "./computer-intervals.js";
 import { isOwnWords, providerFailed, type ProviderTell } from "./provider-error-words.js";
+import { openStep } from "../open-steps.js";
 import { stepMarks, stepNow } from "../step-marks.js";
+import { logLine } from "../print.js";
 
 /** The setting kind (what an agent is given, not a computer's capabilities().kind), a machine's kind and groups, and one
  *  provider of the kind registry: the computer module's own types. Where a run's shell is: the kernel registry's. */
@@ -65,7 +67,7 @@ export type ComputerSetting = { readonly kind: string; readonly provider?: strin
  *  `exec` (computer-setting.ts refuses it on any other kind at save), so a computer without programs is one of those. */
 export const noPrograms = <C extends { readonly kind: string; readonly exec?: boolean }>(computer: C | undefined): computer is Extract<C, { readonly kind: "desktop" | "phone" }> => computer?.exec === false;
 
-/** The computer module's kind registry (src/kinds.ts), by its own names: the setting kinds, why a machine does not serve
+/** The computer module's kind registry (packages/computer/src/kinds.ts), by its own names: the setting kinds, why a machine does not serve
  *  one (servingRefusals, whose words a refusal here carries), and the providers. */
 export type KindRegistry = {
   readonly SETTING_KINDS: Readonly<Record<ComputerSettingKind, SettingKindSpec>>;
@@ -303,7 +305,7 @@ export async function registryHere<Registry extends { readonly PROVIDERS: readon
     PROVIDERS: registry.PROVIDERS.map((entry) => {
       const here = entryHere(entry, (name) => values.has(name), optionsOf?.(entry.id));
       const image = entry.imageEnv === undefined ? undefined : values.get(entry.imageEnv);
-      return image === undefined ? here : { ...here, namedImage: image };
+      return image === undefined ? here : withConfiguredImage(here, image);
     }),
   };
 }
@@ -400,6 +402,10 @@ export type StartedComputer = {
   /** What the run's disk keeps of the folder beyond what the computer wrote, now (a park lands it before the computer is
    *  kept): a synced folder's delta, or an Archil mount's modes and links in sync.json (recordMeta). */
   readonly sync?: () => Promise<Result<void>>;
+  /** A synced folder's final sync, made once, before the run's end or park is written (runner/final-sync.ts, the spec's
+   *  beforeRelease, under the live claim): its answer, the same to every caller. Once made, the release makes none, and
+   *  says nothing of it (its caller said what it answered). Absent: no synced folder. */
+  readonly final?: () => Promise<Result<void>>;
 };
 
 /** A setting resolved: its kind and provider, the run's folder in it where it mounts one, the ports, and how to start it. */
@@ -526,16 +532,15 @@ export const APART_SHELL_NOTES: Readonly<Record<Exclude<ShellPlace, "computer">,
  *  second one: the file tools always, bash with a shell, the five background tools on a computer. */
 export const hostToolsOf = (shell: ShellPlace): string[] => hostToolDefs({ maxExecS: 600, shell }).map((def) => def.name);
 
-/** The choice of no computer on a Mode 2 server whose Archil region `region` has no serverless exec (shellPlaceOf's
- *  `noExec`): no shell, why, and the fix, in place of SHELL_NOTES.none. */
-export const noExecShellNote = (region: string): string =>
-  `No computer on this server: the agent gets the file tools only, no shell, since ${noExecWords(region)}. Give it a sandbox computer (a box) to run bash, or leave bash out of its tools.`;
+/** The choice of no computer on a Mode 2 server whose Archil region has no serverless exec (shellPlaceOf's `noExec`):
+ *  no shell, why, and the fix, in place of SHELL_NOTES.none, in its owner's words, not the infrastructure's. */
+export const NO_EXEC_SHELL_NOTE = `No computer: the agent gets the file tools only, since ${NO_SHELL_WORDS}. Give it a sandbox computer to use bash, or leave bash out of its tools.`;
 
 /** A computer choice as an agent's settings show it: where its runs have their shell (runShellOf), the host tools that
  *  gives, and what it leaves out, in words (none for a computer that mounts the folder). */
 export function shellChoiceOf(setting: ComputerSetting, mode: 1 | 2, registry: Pick<KindRegistry, "SETTING_KINDS" | "servingRefusals" | "PROVIDERS">, noExec: string | undefined): { shell: ShellPlace; host_tools: string[]; shell_note?: string } {
   const shell = runShellOf(setting, mode, registry, noExec);
-  const note = (): string => (setting.kind !== "none" ? APART_SHELL_NOTES[shell as Exclude<ShellPlace, "computer">] : shell === "none" && mode === 2 && noExec !== undefined ? noExecShellNote(noExec) : SHELL_NOTES[shell as Exclude<ShellPlace, "computer">]);
+  const note = (): string => (setting.kind !== "none" ? APART_SHELL_NOTES[shell as Exclude<ShellPlace, "computer">] : shell === "none" && mode === 2 && noExec !== undefined ? NO_EXEC_SHELL_NOTE : SHELL_NOTES[shell as Exclude<ShellPlace, "computer">]);
   return { shell, host_tools: hostToolsOf(shell), ...(shell === "computer" ? {} : { shell_note: note() }) };
 }
 
@@ -619,6 +624,11 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
     const refused = gpuRefused(gpu, configuration.gpu, folder ? { kind: folder } : undefined, entry.label);
     if (refused?.folder) return { refused: refused.words };
     if (refused) return { refused: `${aLabel(entry.label, true)} sandbox can't have this agent's GPUs: ${refused.words}. Change the GPUs or the provider for this agent's computer in ${SETTINGS}.` };
+    // A setting that names an image its GPUs never start from (Daytona's box snapshot) is refused here, in the router's
+    // words, before the claim's spec puts the provider's own GPU image in place of one named none (gpuStartingImage).
+    const images = configuration.gpu?.images;
+    const starting = setting.image === undefined ? undefined : caller !== undefined ? callerImageKey(caller) : startingImage(entry, configuration, kind);
+    if (images !== undefined && starting !== undefined && !images.includes(starting)) return { refused: `${aLabel(entry.label, true)} sandbox can't have this agent's GPUs: a GPU computer here starts from ${images.join(" or ")} alone, not ${JSON.stringify(starting)}. Change the image or the provider for this agent's computer in ${SETTINGS}.` };
   }
 
   // Its named volumes, a sandbox's alone: only where the configuration the setting selected mounts them.
@@ -728,9 +738,15 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         }
       };
       const launchFailure = async (error: unknown): Promise<Error> => {
-        // A create its provider refused for capacity: the server's words, the same for every provider (its vendor's went
-        // to the server's log where it was thrown).
-        if (error instanceof CapacityRefused) return unavailable(capacityEnd(entry.label, kind));
+        // A capacity refusal uses the server's words. The vendor's went to the log where it was thrown.
+        if (error instanceof CapacityRefused) return unavailable(capacityEnd(entry.label, kind, error));
+        // Its provider's rate limit past the waits, at the create or a launch's call (ComputerError.rateLimited): the
+        // server's words too, so no reader takes it for capacity or a refused start; a provider's own went to the log.
+        if (error instanceof RateLimited) return unavailable(rateLimitedEnd(entry.label, kind));
+        if (!isOwnWords(error) && isRateLimited(error)) {
+          providerFailed(error, { provider: entry.label, kind, site: "claim" }, told);
+          return unavailable(rateLimitedEnd(entry.label, kind));
+        }
         // A computer this server can't offer (its machines' dial it can't take): the fact, and its fix only where every
         // reader is the server's owner (computer-unoffered.ts); the fix went to the runner's log either way.
         if (error instanceof ServerCantDial) {
@@ -758,6 +774,8 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         // in serve's words (notingStore); the computer's is sorted here.
         let diskSaid: string | undefined;
         const noted = notingStore(store, (words) => { diskSaid ??= words; });
+        // Open while it runs, for a runner's stall profile.
+        const open = openStep(told.runId, "computer.folder");
         try {
           const at = stepNow();
           held.folder = again ? await pullFolder(noted, own, signal) : await holdSynced(noted, own, stored!, signal);
@@ -768,6 +786,8 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
           const thrown = failure(error, lead, "claim-sync");
           if (!again && !isOwnWords(error) && UNANSWERED.has((error as { code?: unknown } | null)?.code)) unansweredPushes.add(thrown);
           throw thrown;
+        } finally {
+          open.close();
         }
       };
       // A sandbox the claim asks to start at the run's first call of it: its folder's steps run then (LazyStart), none now.
@@ -807,9 +827,13 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
           }
         }
         // Each sync a step mark (computer.sync), with the call that asked it.
-        const synced = syncOf(held, mark);
+        const synced = syncOf(held, mark, told.runId);
         sync = launched.lazy ? async (asked) => ((await unmade()) ? { ok: true, value: undefined } : synced(asked)) : synced;
       }
+      // The final delta and every sync after it (synced-folder.ts finalGuarded): a sync asked while the final one has not
+      // answered fails at once, never queued behind one its hook left at its deadline.
+      const guarded = sync ? finalGuarded(sync) : undefined;
+      sync = guarded?.sync;
       const checked = mounts ? { ...check, ...(again ? { epoch: again.epoch } : {}), ...(folder === "sync" ? { sync: true as const } : {}) } : undefined;
       const computer = runComputerOf(kind, launched, checked, { ...(setting.surface ? { surface: setting.surface } : {}), ...(noPrograms(setting) ? { exec: false as const } : {}) }, sync);
       if (typeof computer === "string") {
@@ -842,15 +866,22 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
           },
         };
       }
-      if (!sync) return { computer, release: () => launched.release() };
-      const final = sync;
+      if (!guarded) return { computer, release: () => launched.release() };
       // A synced folder's release: a final delta (what a background program wrote since the last change), then the
-      // computer goes, whatever the delta answered; a failed one is said in archilRelease's words.
+      // computer goes, whatever the delta answered; a failed one is said in archilRelease's words. One made before the
+      // release (the run's end or park, under its claim) is not made again: the computer goes without waiting on it, so
+      // one that hung past its deadline holds nothing.
       return {
         computer,
-        sync: final,
+        sync: guarded.sync,
+        final: guarded.final,
         async release() {
-          const synced = await final();
+          if (guarded.made()) return launched.release();
+          const synced = await guarded.final();
+          // Said on the runner's log as an alert before the computer goes, so a delete that fails too still leaves it: the
+          // run's end is written before this release, so the run reads as ended while writes since its last sync may be
+          // lost. Ids and a code alone.
+          if (!synced.ok) told.log(logLine("final_sync_failed", { run: told.runId, provider: entry.id, level: "error", code: synced.error.code }));
           await launched.release();
           if (!synced.ok) throw new Error(finalSyncWords(synced.error.message));
         },

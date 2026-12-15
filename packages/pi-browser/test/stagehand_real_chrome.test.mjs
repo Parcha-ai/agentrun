@@ -195,6 +195,28 @@ test("after a goto that never commits, browser_read and screenshot name the page
   assert.deepEqual(chromeOf(dir), [], "the release ended the local Chrome");
 });
 
+// Chrome shows a PDF in its viewer, whose page holds none of the document's text. A read of a PDF in the viewer is refused by name and
+// sent to web_fetch, which reads a PDF's text; it is never a blank page. A url read still answers.
+test("browser_read of a PDF open in Chrome's viewer is refused as a PDF and sent to web_fetch, never answered with a blank page", { skip: NO_CHROME, timeout: 180_000 }, async (t) => {
+  const { capable: ok, site, env, read } = await rig(t);
+  if (!ok) return;
+  const doc = `${site.base}/table.pdf`;
+  const script = [["run", { code: `await page.goto(${JSON.stringify(doc)}); return page.url();` }],
+    ["browser_read", { what: "markdown" }], ["browser_read", { what: "text" }], ["browser_read", { what: "html" }], ["browser_read", { what: "url" }]];
+  const run = await child({ ...env, MODE: "second", SCRIPT: JSON.stringify(script) });
+  assert.equal(run.code, 0, run.err.slice(-1500));
+  const { results } = read();
+  assert.equal(results[0].isError, false, results[0].text);
+  for (const [i, what] of [[1, "markdown"], [2, "text"], [3, "html"]]) {
+    assert.equal(results[i].isError, true, `${what}: a PDF in the viewer is not read as a page: ${results[i].text.slice(0, 300)}`);
+    const failure = JSON.parse(results[i].text);
+    assert.deepEqual([failure.code, failure.next?.action], ["not_content", "other_source"], what);
+    assert.ok(failure.message.includes(doc) && failure.message.includes("web_fetch"), `${what}: names the document and web_fetch: ${failure.message}`);
+  }
+  assert.equal(results[4].isError, false, "the viewer's URL still reads");
+  assert.match(results[4].text, /table\.pdf/);
+});
+
 test("a form submitted by a run a SIGKILL cut reaches the server once: the repeat is refused and the reattached page shows it landed", { skip: NO_CHROME, timeout: 240_000 }, async (t) => {
   const { capable: ok, site, env, read, dir } = await rig(t);
   if (!ok) return;

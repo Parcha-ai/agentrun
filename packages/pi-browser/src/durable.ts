@@ -78,8 +78,9 @@ export type BrowserExtensionOptions<D extends PageDriver = PageDriver> = VaultOp
    *  release. `madeAt`: when the provider made each of them (an ISO time, by id), where its tag lookup said
    *  (LeaseRef.madeAt), kept on the row with the id, so a later process hands it on too; absent when it said for none. */
   onRaceReleased?: (released: { conversationId: number; tag: string; ids: string[]; madeAt?: Record<string, string> }) => void | Promise<void>;
-  /** Exact strings to scrub from every output besides the built-in shapes, read at each use. */
-  redact?: { values: () => readonly string[] };
+  /** Exact strings to scrub from every output besides the built-in shapes, read at each use. The host's page
+   *  redactor also runs on page reads and snapshots before their content is checked, clipped or filed. */
+  redact?: { values: () => readonly string[]; page?: Redact };
   section?: { addendum?: string };
   decisions?: Decisions;
   /** How long a create may still land at the provider after its caller stopped waiting; default 60 s. */
@@ -563,6 +564,9 @@ function portFor<D extends PageDriver>(c: Custody<D>, api: ToolExecutionApi, con
     return value ? api.memo(memo(slot), value, context) : "";
   } };
   const key = `${scope.cid}:${scope.plane}`;
+  // Keep the original observer even if another call reconnects before this one finishes.
+  let observer: EffectObserver | null | undefined;
+  const unrecorded = new Set<string>();
   const port: CustodyPort<D> = {
     session: (signal) => c.serial.run(key, async () => {
       const ran = await api.memo<string>(memo("ran"), context);
@@ -601,7 +605,8 @@ function portFor<D extends PageDriver>(c: Custody<D>, api: ToolExecutionApi, con
       await scope.commit(async (tx) => {
         const state = await tx.doc(c.Sessions, scope.cid);
         const record = currentRecord(state, scope.plane);
-        if (!record) return;
+        if (!record) throw new Error("The browser session is no longer active");
+        observer = c.held.observer(record.tag);
         // The chain moves onto this record whole: the record that held it (an earlier session's) keeps no copy.
         const holder = [...state.sessions].reverse().find((r) => r.plane === scope.plane && r.pendingEffect !== null);
         if (holder && holder !== record) holder.pendingEffect = null;
@@ -609,19 +614,27 @@ function portFor<D extends PageDriver>(c: Custody<D>, api: ToolExecutionApi, con
         record.pendingEffect = { ...effect, url: effect.url === null ? null : scrubPageUrl(effect.url, c.redact), at: now(), sent: [], incarnation: c.incarnation, ...(newest === undefined ? {} : { after: newest as number }), ...(prior ? { prior } : {}) };
       });
     },
-    journal: (row) => editState(c, scope, (state) => {
-      const pending = currentRecord(state, scope.plane)?.pendingEffect;
-      if (!pending) return;
-      const sent = pending.sent ?? (pending.sent = []);
-      const scrubbed = { ...row, origin: c.redact(row.origin), path: c.redact(row.path) };
-      const at = sent.findIndex((r) => r.requestId === row.requestId);
-      if (at === -1) sent.push(scrubbed); else sent[at] = scrubbed;
-    }),
+    journal: async (row) => {
+      unrecorded.add(row.requestId);
+      await editState(c, scope, (state) => {
+        // Only a write to this call's active entry can authorize a held request.
+        const pending = currentRecord(state, scope.plane)?.pendingEffect;
+        if (!pending || pending.callId !== api.callId || pending.finished) throw new Error("The browser action is no longer active");
+        const sent = pending.sent ?? (pending.sent = []);
+        const at = sent.findIndex((r) => r.requestId === row.requestId);
+        if (sent[at]?.held === "denied") throw new Error("The browser request is no longer active");
+        const scrubbed = { ...row, origin: c.redact(row.origin), path: c.redact(row.path) };
+        if (at === -1) sent.push(scrubbed); else sent[at] = scrubbed;
+      });
+      unrecorded.delete(row.requestId);
+    },
     mark: async (step, callId, by) => {
       const found = { pending: false };
       await editState(c, scope, (state) => {
         const pending = state.sessions.filter((r) => r.plane === scope.plane).map((r) => inChain(r.pendingEffect, callId)).find(Boolean);
         if (!pending) return;
+        // A lost hold or an outstanding write makes an empty journal inconclusive on recovery.
+        if (step === "finished" && (observer?.closed || unrecorded.size > 0)) pending.observed = false;
         pending[step] = true;
         found.pending = true;
         if (step === "told" && by) pending.toldBy = by;
@@ -874,7 +887,9 @@ function toolsFor<D extends PageDriver>(c: Custody<D>, impls: Partial<Record<str
         c.idle.activity(api.conversationId, +1, (config?.policy.idleReleaseS ?? 0) * 1000);
         try {
           const workspace = c.options.workspace?.(api.conversationId);
-          const call = { callId: api.callId, conversationId: api.conversationId, signal: context.abortSignal, label: config?.label ?? "", redact: c.redact, evidence: c.options.evidence, classifyPage: c.options.decisions?.classifyPage, workspace, files: c.options.files, ...(c.options.driver.actionsOnly ? { actionsOnly: true as const } : {}) };
+          const page = c.options.redact?.page;
+          const redact = page && (contract.name === "browser_read" || contract.name === "snapshot" || contract.name === "run") ? (text: string) => c.redact(page(text)) : c.redact;
+          const call = { callId: api.callId, conversationId: api.conversationId, signal: context.abortSignal, label: config?.label ?? "", redact, evidence: c.options.evidence, classifyPage: c.options.decisions?.classifyPage, guardRead: c.options.decisions?.guardRead, workspace, files: c.options.files, ...(c.options.driver.actionsOnly ? { actionsOnly: true as const } : {}) };
           // Inside an async function, so a host tool that throws before it returns a promise is caught too.
           const out = await (async () => impls[contract.name]!(args, portFor(c, api, context), call))().catch((error): ToolOutput => {
             // A throw would reach pi's diagnostic unscrubbed: every failure comes back as the typed envelope, redacted.

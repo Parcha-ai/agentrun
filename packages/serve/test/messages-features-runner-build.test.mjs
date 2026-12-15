@@ -29,12 +29,13 @@ async function messages(api) {
   return caps.body.features.messages;
 }
 
-/** features.messages with `said` and `learn` as given, the rest as always. */
-const want = (said, learn) => ({ ...OTHERS, said, learn });
+/** features.messages with `said`, `learn` and `expect_mode` as given (expect_mode, messagemode/1, from
+ *  EXPECT_MODE_FLOOR, 0.1.0-beta.570: false for every runner below it), the rest as always. */
+const want = (said, learn, expectMode = false) => ({ ...OTHERS, said, learn, expect_mode: expectMode });
 
 test("a server with runners of their own (--no-runner): said and learn are true with no runner there; false while any live runner's build is below the field's floor (a refusing one too); true once every live runner's build knows it", { timeout: 120_000 }, async (t) => {
   const { api, store } = await serve(t, { runner: false });
-  assert.deepEqual(await messages(api), want(true, true), "no runner there yet: nothing runs until one comes");
+  assert.deepEqual(await messages(api), want(true, true, true), "no runner there yet: nothing runs until one comes");
   // A release before said (0.1.0-beta.63): it knows neither.
   await store.runners.put({ ...OLD, version: "0.1.0-beta.63" });
   assert.deepEqual(await messages(api), want(false, false), "a runner of 0.1.0-beta.63 knows neither");
@@ -62,7 +63,13 @@ test("a server with runners of their own (--no-runner): said and learn are true 
   assert.deepEqual(await messages(api), want(false, false), "a refusing runner of 0.1.0-beta.63 counts");
   // It went (its close removed its row): the rolled runner alone.
   await store.runners.remove(OLD.runner, OLD.incarnation);
-  assert.deepEqual(await messages(api), want(true, true), "the runner of 0.1.0-beta.71 alone");
+  assert.deepEqual(await messages(api), want(true, true), "the runner of 0.1.0-beta.71 alone: below expect_mode's floor");
+  // The last release before expect_mode: its end reopens a run for any untaken steer, so expect_mode is not offered.
+  await store.runners.put({ ...NEW, version: "0.1.0-beta.569" });
+  assert.deepEqual(await messages(api), want(true, true, false), "0.1.0-beta.569 knows said and learn, not expect_mode");
+  // The first release with expect_mode: its end refuses a steer its host held no turn for.
+  await store.runners.put({ ...NEW, version: "0.1.0-beta.570" });
+  assert.deepEqual(await messages(api), want(true, true, true), "0.1.0-beta.570 knows all three");
 });
 
 test("a server with its runner beside it (no --no-runner): said and learn are true, that runner's row saying this build", { timeout: 120_000 }, async (t) => {
@@ -72,7 +79,9 @@ test("a server with its runner beside it (no --no-runner): said and learn are tr
     await sleep(50);
   }
   assert.deepEqual((await store.runners.live(RUNNER_STALE_MS)).map((row) => row.version), [VERSION], "the one runner there says this build");
-  assert.deepEqual(await messages(api), want(true, true));
+  // Its own build: expect_mode is offered once this build's version reaches expect_mode's floor (or it is a canary of it).
+  const { knowsExpectMode } = await import("../dist/runner/presence.js");
+  assert.deepEqual(await messages(api), want(true, true, knowsExpectMode(VERSION, VERSION)));
 });
 
 test("messageFieldsKnown: every runner seen within RUNNER_STALE_MS on the store's clock counts, and a row gone stale (a runner that died without its close) does not; a canary knows both only as the server's own build", async (t) => {
@@ -83,19 +92,19 @@ test("messageFieldsKnown: every runner seen within RUNNER_STALE_MS on the store'
   const clock = { now: T0 };
   const { store } = await storeOn(t, { clock });
   const server = "0.1.0-beta.83";
-  assert.deepEqual(await messageFieldsKnown(store.runners, server), { said: true, learn: true }, "no runner");
+  assert.deepEqual(await messageFieldsKnown(store.runners, server), { said: true, learn: true, expect_mode: true }, "no runner");
   await store.runners.put({ ...OLD, version: "0.1.0-beta.63" });
-  assert.deepEqual(await messageFieldsKnown(store.runners, server), { said: false, learn: false }, "a live runner of 0.1.0-beta.63");
+  assert.deepEqual(await messageFieldsKnown(store.runners, server), { said: false, learn: false, expect_mode: false }, "a live runner of 0.1.0-beta.63");
   // Still there at the edge of RUNNER_STALE_MS.
   clock.now = T0 + RUNNER_STALE_MS;
   await store.runners.put({ ...NEW, version: "0.1.0-beta.71" });
-  assert.deepEqual(await messageFieldsKnown(store.runners, server), { said: false, learn: false }, "the earlier runner at RUNNER_STALE_MS still counts");
+  assert.deepEqual(await messageFieldsKnown(store.runners, server), { said: false, learn: false, expect_mode: false }, "the earlier runner at RUNNER_STALE_MS still counts");
   // One past it: the earlier runner died without its close. Its row is kept (a day), and counts no more.
   clock.now = T0 + RUNNER_STALE_MS + 1;
   assert.equal((await store.runners.list()).length, 2, "its row is still in the store");
-  assert.deepEqual(await messageFieldsKnown(store.runners, server), { said: true, learn: true }, "a stale row does not count");
+  assert.deepEqual(await messageFieldsKnown(store.runners, server), { said: true, learn: true, expect_mode: false }, "a stale row does not count (the runner of 0.1.0-beta.71 left is below expect_mode's floor)");
   // A canary: the server's own build knows both; another build's (one before said sorts above every beta) neither.
   await store.runners.put({ ...NEW, version: "0.1.0-canary.7.gabc1234" });
-  assert.deepEqual(await messageFieldsKnown(store.runners, "0.1.0-canary.7.gabc1234"), { said: true, learn: true }, "a canary of the server's own build");
-  assert.deepEqual(await messageFieldsKnown(store.runners, "0.1.0-canary.8.gdef5678"), { said: false, learn: false }, "a canary of another build");
+  assert.deepEqual(await messageFieldsKnown(store.runners, "0.1.0-canary.7.gabc1234"), { said: true, learn: true, expect_mode: true }, "a canary of the server's own build");
+  assert.deepEqual(await messageFieldsKnown(store.runners, "0.1.0-canary.8.gdef5678"), { said: false, learn: false, expect_mode: false }, "a canary of another build");
 });

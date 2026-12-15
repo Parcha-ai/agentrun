@@ -71,6 +71,8 @@ test("a route's error answer that read the usage its provider reported before th
   const stated = await endOf(t, 500, { usage: { input: 2_000, output: 300, cacheRead: 0 }, usd: 0.0042 });
   assert.deepEqual(stated.ended, { end: 'answered', usd: 0.0042, label: 'error', reason: WORDS, tableUsd: 2_300 / 1e6 });
   assert.equal(stated.usage.estimated, undefined, 'what was paid, as stated');
+  const statedOnly = await endOf(t, 500, { usd: 0.0042 });
+  assert.deepEqual(statedOnly.ended, { end: 'answered', usd: 0.0042, label: 'error', reason: WORDS, tableUsd: null });
   const none = await endOf(t, 500, { usage: { input: 0, output: 0, cacheRead: 0 } });
   assert.equal(none.ended.usd, null, 'no tokens and no cost read: unknown');
 });

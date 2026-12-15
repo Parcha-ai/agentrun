@@ -482,7 +482,7 @@ export const isObject = (value: unknown): value is Record<string, unknown> => va
 /** A workflow node: an object naming its `node` kind. */
 export const isNode = (value: unknown): value is Record<string, unknown> => isObject(value) && typeof value.node === "string";
 
-/** The nodes directly inside `node`, as the DSL reads them (recovery/execution-path.ts childrenOf): a chain's steps, a
+/** The nodes directly inside `node`, as the DSL reads them (packages/dsl/src/recovery/execution-path.ts childrenOf): a chain's steps, a
  *  parallel's branches, a map's or a loop's body, a route's branch bodies. A composed workflow node's child is a
  *  workflow, walked as one (eachWorkflow). Only these are node positions: an object anywhere else (a schema, a const, a
  *  step's literal value) is data, never a node, whatever keys it holds. */

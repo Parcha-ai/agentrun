@@ -194,8 +194,17 @@ export interface Workspace {
   /** What is at `path`, never following it (a link as its last part is "link"; one on the way is ESCAPE), or undefined
    *  when nothing is there (a folder on the way not there, or a file in its place, included). "" is the root. */
   stat(path: string): Promise<Stat | undefined>;
+  /** One file's entry as returned by list, including any unreadable flag. Absent for a directory or missing file.
+   *  Optional for backends that can look up a file without listing its siblings. */
+  fileEntry?(path: string): Promise<Entry | undefined>;
   /** The files and directories in directory `dir` ("" or "." for the root), sorted by name. */
   list(dir: string): Promise<Entry[]>;
+  /** Optional, on a backend that lists a whole folder in one call a page (a disk's file API): everything under directory
+   *  `dir` ("" for the root), files and folders, flat, a page at a time, each entry's `name` its path under `dir`, in the
+   *  backend's key order (UTF-8 bytes), the paths after `after` alone when it is given. A backend may answer paths up to
+   *  `after` too (one that ignores it); the caller passes them by. A list of a folder not there is empty. Without it, a
+   *  whole folder is listed one folder at a time (run-files.ts listFiles). */
+  listDeep?(dir: string, options?: { readonly after?: string }): AsyncIterable<readonly Entry[]>;
   /** Directory `dir` made, with its parents (mkdir -p); one already there is fine. */
   mkdir(dir: string): Promise<void>;
   /** Lines matching the regex `pattern` (JavaScript syntax), in files under `options.path`, binary files skipped. */

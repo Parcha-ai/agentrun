@@ -449,6 +449,17 @@ describe("the Dev tools tab", () => {
     ]);
   });
 
+  it("shows a line of a meter and unit this console does not know by their own names, with its dollars, never a blank or a broken table", async () => {
+    const unknown = { meter: "network_egress", model: null, provider: "daytona", charged_by: "daytona", quantity: 2.5, unit: "gib_transferred", basis: "estimate" as const, attempt: 1, billable: true, usd: 0.0225 } as unknown as NonNullable<RunUsage["lines"]>[number];
+    const usage = { ...USAGE_CLI, total: { usd: 0.435 }, lines: [USAGE_CLI.lines![0]!, unknown] };
+    const host = await open(TRACE_CLI, { readUsage: vi.fn(async () => usage), view: "breakdown" });
+    const cost = host.querySelector("section[aria-label='Where the cost went']")!;
+    expect([...cost.querySelectorAll("[role=region] tbody tr")].slice(1).map((tr) => [...tr.children].map((cell) => cell.textContent))).toEqual([
+      ["daytona · network egressNetwork egress", "2.5 gib transferred", "$0.0225", "Estimate"],
+    ]);
+    expect([...cost.querySelectorAll("ul li")].map((li) => li.textContent)).toContain("daytona · network egress$0.0225 · 5%");
+  });
+
   it("says which attempt a cost line was made in and what its repeated requests cost, where an attempt was cut and another took over", async () => {
     const host = await open(TRACE_CLI, { readUsage: vi.fn(async () => USAGE_REDO), view: "breakdown" });
     const cost = host.querySelector("section[aria-label='Where the cost went']")!;
@@ -593,6 +604,9 @@ describe("the Dev tools tab", () => {
     act(() => root?.unmount());
     const credit = await open(TRACE_CLI, { readUsage: async () => ({ ...running, reason: "credits" as const, credits_charged: 43, credits_held: 3, charge_state: "held" as const }), view: "breakdown" });
     expect(credit.querySelector("section[aria-label='Where the cost went']")!.textContent).toContain("This run is billed in credits, so it has no dollar figure to split by line.");
+    act(() => root?.unmount());
+    const settling = await open(TRACE_CLI, { readUsage: async () => ({ ...running, ended_at: USAGE_CLI.ended_at, total: { usd: null, so_far_usd: 0, unpriced: 1 }, reason: "settling" as const }), view: "breakdown" });
+    expect(settling.querySelector("section[aria-label='Where the cost went']")!.textContent).toContain("The run has ended. Cost by line appears once its charges settle, within a few minutes.");
   });
 
   it("a usage read that fails leaves the trace's own split, and no error", async () => {

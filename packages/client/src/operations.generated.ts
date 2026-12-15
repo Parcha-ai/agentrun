@@ -242,6 +242,7 @@ export type DefinitionInput = {
     fal?: {
       permission?: "allow" | "ask" | "deny";
       models?: Array<string> | Record<string, number>;
+      only_listed?: true;
     };
     email_search?: {
       permission?: "allow" | "ask" | "deny";
@@ -653,7 +654,7 @@ export type Cost = {
     }>;
     rates?: Record<string, number>;
   };
-  unknown?: "booking_unread";
+  unknown?: "booking_unread" | "job_unsplit";
   repair?: "pending" | "gave_up";
   cut_at_end?: number;
   tokens?: {
@@ -700,12 +701,15 @@ export type RunError = {
   retryable: boolean;
   next_action?: NextAction;
   details?: {
-    reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "unreached" | "start_refused" | "output_limit" | "cap_cut" | "workflow_failed" | "model_error" | "harness_error" | "harness_install" | "harness_signin" | "child_exit" | "refused" | "setup" | "protocol" | "platform" | "limit" | "internal";
+    reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "unreached" | "rate_limited" | "start_refused" | "output_limit" | "cap_cut" | "workflow_failed" | "model_error" | "harness_error" | "harness_install" | "harness_signin" | "child_exit" | "refused" | "setup" | "protocol" | "platform" | "limit" | "no_answer" | "internal";
+    model?: string;
+    provider?: string;
+    status?: number;
   };
   limit?: "usd" | "requests";
 };
 
-export type RunErrorCode = "run_failed" | "moderated" | "agent_not_runnable" | "needs_connection" | "needs_reconnect" | "connection_revoked" | "output_invalid" | "spend_cap_reached" | "wall_clock_timeout" | "input_expired" | "internal" | "computer_unavailable" | "runner_refused" | "harness_not_allowed" | "code_nodes_off" | "code_node_failed";
+export type RunErrorCode = "run_failed" | "moderated" | "agent_not_runnable" | "needs_connection" | "needs_reconnect" | "connection_revoked" | "output_invalid" | "spend_cap_reached" | "wall_clock_timeout" | "input_expired" | "internal" | "computer_unavailable" | "runner_refused" | "harness_not_allowed" | "code_nodes_off" | "code_node_failed" | "media_failed";
 
 export type NextAction = RequestAction | PersonAction;
 
@@ -769,6 +773,7 @@ export type Run = {
   error: RunError | null;
   cost: Cost;
   poll_after_ms: number;
+  completed_turn?: string;
   existing?: true;
   pane?: "codex" | "pi" | "claude" | "agy";
   sdk?: {
@@ -891,12 +896,20 @@ export type Run = {
     reason?: string;
     used: number;
   }>;
+  tool_settings?: Record<string, {
+    permission: "deny";
+  }>;
   cap_pricing?: "expected";
   raises?: "never";
   paid_calls_refused?: Array<{
     provider: string;
     allowance: "none" | "short" | null;
     calls: number;
+  }>;
+  refused_messages?: Array<{
+    message_id: string;
+    reason: string;
+    refused_at: string;
   }>;
   approvals?: "ask" | "never";
   last_progress_at?: string | null;
@@ -1181,6 +1194,12 @@ export type RunCreateInline = {
   effort?: Effort;
   max_cost_usd?: number;
   quote_id?: string;
+  operator_system?: string;
+  media_program?: {
+    version: 1;
+    language: "javascript" | "python";
+    code: string;
+  };
   limits?: {
     time_usd: number;
     other_usd: number;
@@ -1216,6 +1235,9 @@ export type RunCreateInline = {
     check?: boolean;
     reason?: string;
   }>;
+  tool_settings?: Record<string, {
+    permission: "deny";
+  }>;
   pane?: "codex" | "pi" | "claude" | "agy";
 };
 
@@ -1250,6 +1272,9 @@ export type RunFile = {
 export type MessageCreate = {
   content: string;
   question_asked_at?: string;
+  follow_up_after?: string;
+  resolve_only?: true;
+  expect_mode?: "steer" | "answer" | "follow_up";
   said?: string;
   learn?: boolean;
   model_key?: string;
@@ -1278,6 +1303,12 @@ export type RunCreate = {
   effort?: Effort;
   max_cost_usd?: number;
   quote_id?: string;
+  operator_system?: string;
+  media_program?: {
+    version: 1;
+    language: "javascript" | "python";
+    code: string;
+  };
   revision?: string;
   limits?: {
     time_usd: number;
@@ -1331,6 +1362,9 @@ export type RunCreate = {
     ask?: boolean;
     check?: boolean;
     reason?: string;
+  }>;
+  tool_settings?: Record<string, {
+    permission: "deny";
   }>;
   pane?: "codex" | "pi" | "claude" | "agy";
   trigger_firing?: {
@@ -1429,6 +1463,15 @@ export type TimelineRow = {
     }>;
     expect?: "met" | "unmet";
   }>;
+  media_job?: {
+    index: number;
+    model: string;
+    status: "running" | "completed" | "refused" | "failed" | "stopped" | "unknown";
+    reason?: string;
+    outputs?: number;
+    meter: "metered" | "pending" | "unknown" | "none";
+    runner_metered_usd?: number | null;
+  };
   computer_calls_dropped?: number;
   tool_input?: Record<string, unknown>;
   tool_result_text?: string | null;
@@ -1473,6 +1516,10 @@ export type Capabilities = {
   features: Features;
   regions: Array<Region>;
   limits: Limits;
+  page_guard: {
+    mode: "off" | "warn" | "shadow" | "gate";
+    route: "direct" | "unavailable";
+  };
   hosted?: boolean;
   deployments?: boolean;
   sign_in?: {
@@ -1578,6 +1625,7 @@ export type Capabilities = {
     blurb?: string;
     nodes: boolean;
     calls: boolean;
+    effect: "read" | "write";
     output_schema?: Record<string, unknown>;
     input_schema?: Record<string, unknown>;
     call_only?: boolean;
@@ -1683,8 +1731,11 @@ export type Features = {
     answer: boolean;
     follow_up: boolean;
     steer_workflow_runs: boolean;
+    durable_follow_up?: boolean;
+    durable_steer?: boolean;
     said?: boolean;
     learn?: boolean;
+    expect_mode?: boolean;
   };
   timeline: {
     long_poll: boolean;
@@ -1721,7 +1772,10 @@ export type Features = {
   caller_revoke?: boolean;
   replay_only?: boolean;
   tool_quotas?: boolean;
+  run_tool_denies?: boolean;
   tool_quota_check?: boolean;
+  operator_system?: boolean;
+  media_program?: boolean;
   caller_run_id?: boolean;
   run_learning?: boolean;
   browser_live?: {
@@ -1744,17 +1798,19 @@ export type Features = {
   };
   mcp_client?: {
     transports: Array<"streamable-http">;
-    auth: Array<"none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run">;
+    auth: Array<"none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway">;
     at_rest: "sealed";
     harnesses: Array<string>;
     composio_key_envs?: Array<string>;
     composio_max_tools?: number;
     composio_per_run: boolean;
+    server_grant?: boolean;
+    server_grant_leaves_out_retyped?: boolean;
   };
   tool_permissions?: boolean;
   webhooks?: {
     routes: boolean;
-    events: Array<"run.needs_input" | "run.ended" | "trigger.failed">;
+    events: Array<"run.needs_input" | "run.ended" | "trigger.failed" | "computer.released" | "computer.process_exited">;
     signing: "standard-webhooks/v1";
     at_rest: "sealed";
     env?: boolean;
@@ -1814,7 +1870,7 @@ export type Features = {
   };
 };
 
-export type Meter = "tokens" | "agent_time" | "browser_time" | "disk" | "tools" | "learning";
+export type Meter = "tokens" | "agent_time" | "browser_time" | "disk" | "tools" | "learning" | "compute_time";
 
 export type Region = {
   id: string;
@@ -1836,6 +1892,7 @@ export type Limits = {
     min: Usd;
     max: Usd;
   } | null;
+  fal_quote_max_body_bytes?: number;
   free_model_requests?: number;
 };
 
@@ -3069,7 +3126,7 @@ export type GetHeldComputerResponse = {
   provider: string | null;
   kind: string | null;
   state: "starting" | "waiting" | "ended" | null;
-  ended_by: "release" | "cancel" | "cap" | "idle" | "lost" | null;
+  ended_by: "release" | "cancel" | "expired" | "idle" | "lost" | null;
   until: string | null;
   image: {
     ref: string;
@@ -3091,6 +3148,7 @@ export type GetHeldComputerResponse = {
   limits: {
     max_seconds: number;
   } | null;
+  expires_at: string | null;
   age_s: number | null;
   gpu_seconds: number;
   run_status: RunStatus;
@@ -3104,6 +3162,8 @@ export type GetHeldComputerResponse = {
   }>;
   processes?: Array<{
     process_id: string;
+    argv: Array<string>;
+    started_at: number;
     exit_code: number | null;
     signal: string | null;
     ended_by: "itself" | "release" | "cap" | "idle" | null;
@@ -3121,6 +3181,7 @@ export type GetHeldComputerResponse = {
   limits: {
     max_seconds: number;
   } | null;
+  expires_at: string | null;
   age_s: number | null;
   gpu_seconds: number;
   tried: Array<{
@@ -3170,8 +3231,12 @@ export type ListHeldComputersResponse = {
     provider: string | null;
     kind: string | null;
     state: "starting" | "waiting" | "ended";
-    ended_by: "release" | "cancel" | "cap" | "idle" | "lost" | null;
+    ended_by: "release" | "cancel" | "expired" | "idle" | "lost" | null;
     until: string | null;
+    image: {
+      ref: string;
+      id: string | null;
+    } | null;
     size: {
       via: "range" | "type" | "configuration" | "default";
       name?: string;
@@ -3183,6 +3248,7 @@ export type ListHeldComputersResponse = {
     limits: {
       max_seconds: number;
     } | null;
+    expires_at: string | null;
     age_s: number | null;
     gpu_seconds: number;
   }>;
@@ -3388,6 +3454,8 @@ export type ReleaseHeldComputerResponse = {
   run_status: RunStatus;
   processes: Array<{
     process_id: string;
+    argv: Array<string>;
+    started_at: number;
     exit_code: number | null;
     signal: string | null;
     ended_by: "itself" | "release" | "cap" | "idle" | null;
@@ -3451,6 +3519,7 @@ export type StartHeldComputerResponse = {
   limits: {
     max_seconds: number;
   } | null;
+  expires_at: string | null;
   age_s: number | null;
   gpu_seconds: number;
   why: {
@@ -3540,6 +3609,7 @@ export type StartHeldComputerResponse = {
   limits: {
     max_seconds: number;
   } | null;
+  expires_at: string | null;
   age_s: number | null;
   gpu_seconds: number;
   tried: Array<{
@@ -4930,6 +5000,11 @@ export type ListComputersResponse = {
       }>;
       required: Array<string>;
       ready: boolean;
+      last_start: {
+        at: string;
+        ok: boolean;
+        words: string | null;
+      } | null;
       runs_refused: string | null;
       folder: "bind" | "archil" | "sync" | null;
       shell: "computer" | "local" | "none";
@@ -5373,8 +5448,10 @@ export type SaveComposioServerResponse = {
     url: string;
     source: "composio" | "github" | "url";
     toolkit: string | null;
+    tool_prefix?: string;
+    tools_from?: "declared" | "listed";
     auth: {
-      type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
+      type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway";
       headers?: Array<string>;
       api_key_env?: "COMPOSIO_API_KEY" | "AGENTRUN_COMPOSIO_API_KEY";
     };
@@ -5439,6 +5516,11 @@ export type SaveComputerKeysResponse = {
   }>;
   required: Array<string>;
   ready: boolean;
+  last_start: {
+    at: string;
+    ok: boolean;
+    words: string | null;
+  } | null;
   runs_refused: string | null;
   folder: "bind" | "archil" | "sync" | null;
   shell: "computer" | "local" | "none";
@@ -5806,8 +5888,10 @@ export type GetMcpServerResponse = {
   url: string;
   source: "composio" | "github" | "url";
   toolkit: string | null;
+  tool_prefix?: string;
+  tools_from?: "declared" | "listed";
   auth: {
-    type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
+    type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway";
     headers?: Array<string>;
     api_key_env?: "COMPOSIO_API_KEY" | "AGENTRUN_COMPOSIO_API_KEY";
   };
@@ -5858,8 +5942,10 @@ export type ListMcpServersResponse = {
     url: string;
     source: "composio" | "github" | "url";
     toolkit: string | null;
+    tool_prefix?: string;
+    tools_from?: "declared" | "listed";
     auth: {
-      type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
+      type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway";
       headers?: Array<string>;
       api_key_env?: "COMPOSIO_API_KEY" | "AGENTRUN_COMPOSIO_API_KEY";
     };
@@ -5911,10 +5997,11 @@ export type McpOAuthClientResponse = Record<string, unknown>;
 export type PreviewMcpServerBody = {
   url: string;
   auth?: {
-    type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
+    type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway";
     token?: string;
     headers?: Record<string, string>;
   };
+  tool_prefix?: string | null;
   name?: string;
 } | {
   name: string;
@@ -5958,8 +6045,10 @@ export type RefreshMcpServerResponse = {
     url: string;
     source: "composio" | "github" | "url";
     toolkit: string | null;
+    tool_prefix?: string;
+    tools_from?: "declared" | "listed";
     auth: {
-      type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
+      type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway";
       headers?: Array<string>;
       api_key_env?: "COMPOSIO_API_KEY" | "AGENTRUN_COMPOSIO_API_KEY";
     };
@@ -6008,20 +6097,31 @@ export type RefreshMcpServerResponse = {
 export type SaveMcpServerBody = {
   url: string;
   auth?: {
-    type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
+    type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway";
     token?: string;
     headers?: Record<string, string>;
   };
   prices?: Record<string, number>;
   toolkit?: string | null;
+  tool_prefix?: string | null;
+  tools?: Array<{
+    name: string;
+    title?: string;
+    description?: string;
+    input_schema: Record<string, unknown>;
+    output_schema?: Record<string, unknown>;
+    annotations?: Record<string, unknown>;
+  }>;
 };
 export type SaveMcpServerResponse = {
   name: string;
   url: string;
   source: "composio" | "github" | "url";
   toolkit: string | null;
+  tool_prefix?: string;
+  tools_from?: "declared" | "listed";
   auth: {
-    type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run";
+    type: "none" | "bearer" | "headers" | "oauth" | "github_app" | "per_run" | "gateway";
     headers?: Array<string>;
     api_key_env?: "COMPOSIO_API_KEY" | "AGENTRUN_COMPOSIO_API_KEY";
   };
@@ -6090,7 +6190,7 @@ export type GetObservationsResponse = {
     connector_id: string;
     source_id: string;
     external_session_id: string;
-    harness: "claude" | "codex";
+    harness: "claude" | "codex" | "pi" | "opencode" | "goose" | "cursor" | "antigravity" | "copilot";
     activity: "unknown" | "working" | "idle" | "waiting_input" | "finished" | "failed" | "stopped";
     reported_activity: "unknown" | "working" | "idle" | "waiting_input" | "finished" | "failed" | "stopped";
     connection_state: "online" | "offline" | "disconnected";
@@ -6111,6 +6211,7 @@ export type GetObservationsResponse = {
       total_tokens: number;
       cache_hit_rate: number | null;
       overflow: boolean;
+      cost_usd?: number;
       status: "reported" | "unavailable";
     };
     observation_only: true;
@@ -6130,6 +6231,7 @@ export type GetObservationsResponse = {
     total_tokens: number | null;
     cache_hit_rate: number | null;
     overflow: boolean;
+    cost_usd?: number;
     status: "partial" | "unavailable";
     models: Array<{
       input_tokens: number | null;
@@ -6139,6 +6241,7 @@ export type GetObservationsResponse = {
       total_tokens: number | null;
       cache_hit_rate: number | null;
       overflow: boolean;
+      cost_usd?: number;
       model: string;
     }>;
     daily: Array<{
@@ -6749,6 +6852,7 @@ export type GetRunTraceResponse = {
     input_preview: string | null;
     result_preview: string | null;
     result_size_bytes: number | null;
+    billable_units?: number | null;
   }>;
   dropped: number;
 };
@@ -6841,7 +6945,7 @@ export type GetRunUsageResponse = {
     billable: boolean;
   }> | null;
   infra_usd: number | null;
-  reason: "running" | "not_booked" | "credits" | null;
+  reason: "running" | "settling" | "not_booked" | "credits" | null;
   credits_charged?: number;
   credits_held?: number;
   charge_state?: "held" | "settled" | "released" | null;
@@ -7385,6 +7489,7 @@ export type GetTemplateResponse = {
       bash?: "read-only";
       fal?: {
         models: Array<string> | Record<string, number>;
+        only_listed?: true;
       };
     } | null;
     computer: Array<"shell" | "none"> | null;
@@ -7511,6 +7616,7 @@ export type ImportTemplateResponse = {
       bash?: "read-only";
       fal?: {
         models: Array<string> | Record<string, number>;
+        only_listed?: true;
       };
     } | null;
     computer: Array<"shell" | "none"> | null;
@@ -7630,6 +7736,7 @@ export type ListTemplatesResponse = {
       bash?: "read-only";
       fal?: {
         models: Array<string> | Record<string, number>;
+        only_listed?: true;
       };
     } | null;
     computer: Array<"shell" | "none"> | null;
@@ -9022,7 +9129,7 @@ export type GetUsageResponse = Usage;
 export type ListWebhookDeliveriesResponse = {
   attempts: Array<{
     webhook_id: string;
-    type: "run.needs_input" | "run.ended" | "trigger.failed" | "webhook.test";
+    type: "run.needs_input" | "run.ended" | "trigger.failed" | "computer.released" | "computer.process_exited" | "webhook.test";
     at: string;
     status_code: number | null;
     latency_ms: number;
@@ -9051,7 +9158,7 @@ export type GetWebhookResponse = {
 /** Send a message of the log again, once now, under the same webhook-id and body (POST /settings/webhook/deliveries/{webhook_id}/redeliver). */
 export type RedeliverWebhookResponse = {
   webhook_id: string;
-  type: "run.needs_input" | "run.ended" | "trigger.failed" | "webhook.test";
+  type: "run.needs_input" | "run.ended" | "trigger.failed" | "computer.released" | "computer.process_exited" | "webhook.test";
   at: string;
   status_code: number | null;
   latency_ms: number;
@@ -9115,7 +9222,7 @@ export type SaveWebhookResponse = {
 /** Send a `webhook.test` message now, once, and say how it went (POST /settings/webhook/test). */
 export type TestWebhookResponse = {
   webhook_id: string;
-  type: "run.needs_input" | "run.ended" | "trigger.failed" | "webhook.test";
+  type: "run.needs_input" | "run.ended" | "trigger.failed" | "computer.released" | "computer.process_exited" | "webhook.test";
   at: string;
   status_code: number | null;
   latency_ms: number;

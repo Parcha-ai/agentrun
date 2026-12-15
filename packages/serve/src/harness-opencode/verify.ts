@@ -1,4 +1,4 @@
-// The installed OpenCode checked against the pins (src/versions.ts) before anything runs, with the typed errors a host
+// The installed OpenCode checked against the pins (packages/serve/src/harness-opencode/versions.ts) before anything runs, with the typed errors a host
 // maps to a run's failure line. Written for AgentRun.
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";

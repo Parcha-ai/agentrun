@@ -30,7 +30,9 @@ const { FakeArchilDisk } = await import("./fixtures/archil-fake.mjs");
 
 const GCP = "gcp-us-central1";
 const AWS = "aws-us-east-1";
-const NO_EXEC = /gcp-us-central1 has no serverless exec/;
+const NO_EXEC = /[Aa]gents without a computer have no shell on this server/;
+/** Infrastructure a person can do nothing about: never in what a person or the run is told. */
+const INFRA = /Archil|serverless|gcp-us-central1|docker box/;
 /** Why a computer this claim did not start gets no checkout. */
 const REUSED_WORDS = /the run's computer is not one this claim started \(a sandbox kept through a wait, the agent's own computer or a paired one\): it may already have run the agent's code, so the server hands it no GitHub token/;
 /** What a computer this claim did not start is told about a repo/ folder its mount may still hold. */
@@ -85,7 +87,7 @@ for (const [name, harness, build] of [["pi's spec", undefined, adapterRunSpecFro
     });
   }
 
-  test(`${name}, Mode 2 on ${GCP}, no computer: no checkout, and the run is told why up front (the region has no exec, so a checkout needs a computer that mounts its folder), the timeline naming a sandbox computer; the disk's exec is never asked`, { timeout: 120_000 }, async (t) => {
+  test(`${name}, Mode 2 on ${GCP}, no computer: no checkout, and the run is told why up front (agents without a computer have no shell here, so a checkout needs a computer that mounts its folder), the timeline naming a sandbox computer; the disk's exec is never asked`, { timeout: 120_000 }, async (t) => {
     const gh = join(await scratch(t), "gh");
     const named = pullRepo(gh, "acme/widgets");
     for (const kind of Object.keys(KINDS)) {
@@ -99,6 +101,7 @@ for (const [name, harness, build] of [["pi's spec", undefined, adapterRunSpecFro
       assert.ok(line, `the run is told about its checkout: ${spec.session.system.join(" | ")}`);
       assert.match(line, /^No checkout was made/, kind);
       assert.match(line, NO_EXEC, kind);
+      assert.doesNotMatch(line, INFRA, kind);
       assert.match(line, /a computer that mounts the run's folder/, kind);
       assert.doesNotMatch(line, /Exec is not enabled|could not run/, "never a failed fetch's words");
       assert.deepEqual(execsOf(disk), [], "the disk's exec was never asked");
@@ -137,6 +140,7 @@ for (const [name, harness, build] of [["pi's spec", undefined, adapterRunSpecFro
         assert.match(line, /^No checkout was made: /, `${which}, ${kind}`);
         assert.match(line, NOT_ITS_REPO, `${which}, ${kind}`);
         assert.match(line, NO_EXEC, `${which}, ${kind}`);
+        assert.doesNotMatch(line, INFRA, `${which}, ${kind}`);
         assert.match(line, REUSED_WORDS, `${which}, ${kind}`);
         const told = run.said.find((words) => /^No checkout in repo\//.test(words));
         assert.ok(told, `the timeline says why: ${JSON.stringify(run.said)}`);
@@ -182,7 +186,7 @@ test("checkoutWhereNoExec, a computer that mounts the run's folder but that the 
     const { launch } = KINDS[kind](named);
     const said = [];
     const held = [];
-    const made = await checkoutWhereNoExec(deps, "run-1", { workspace, fresh: false }, GCP, launch, { hold: () => {} }, undefined, (part) => held.push(part), kind, (words) => void said.push(words));
+    const made = await checkoutWhereNoExec(deps, "run-1", { workspace, fresh: false }, launch, { hold: () => {} }, undefined, (part) => held.push(part), kind, (words) => void said.push(words));
     assert.deepEqual(asked, [], `${kind}: the App was never opened, so no token was minted`);
     assert.deepEqual(ran, [], `${kind}: nothing ran in the computer`);
     assert.deepEqual(held, [], `${kind}: no removal to hold`);
@@ -194,7 +198,7 @@ test("checkoutWhereNoExec, a computer that mounts the run's folder but that the 
     assert.match(said[0], REUSED_WORDS);
     await made.end();
   }
-  const fresh = await checkoutWhereNoExec(deps, "run-1", { workspace, fresh: true }, GCP, KINDS.pull_request(named).launch, { hold: () => {} }, undefined, () => {}, "pull_request");
+  const fresh = await checkoutWhereNoExec(deps, "run-1", { workspace, fresh: true }, KINDS.pull_request(named).launch, { hold: () => {} }, undefined, () => {}, "pull_request");
   assert.deepEqual(asked, ["github"], "one the claim started: the App is opened for its fetch");
   assert.equal(ran.length, 1, `its fetch ran in the computer: ${fresh.note}`);
 });
@@ -213,7 +217,7 @@ test("checkoutWhereNoExec, a computer the claim did not start: whatever its moun
       ["none there", () => undefined],
       ["a look that would never answer", () => new Promise(() => {})],
     ]) {
-      const made = await checkoutWhereNoExec(deps, "run-1", { workspace: computer(stat), fresh: false }, GCP, launch, { hold: () => {} }, undefined, () => {}, kind, () => {});
+      const made = await checkoutWhereNoExec(deps, "run-1", { workspace: computer(stat), fresh: false }, launch, { hold: () => {} }, undefined, () => {}, kind, () => {});
       assert.match(made.note, /^No checkout was made: /, `${kind}, ${what}: ${made.note}`);
       assert.match(made.note, NOT_ITS_REPO, `${kind}, ${what}: ${made.note}`);
       assert.doesNotMatch(made.note, /there is no repo\/ folder/, `${kind}, ${what}`);

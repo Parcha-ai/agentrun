@@ -199,6 +199,21 @@ export function fileLedger(path: string, { waitMs = LOCK_WAIT_MS }: { waitMs?: n
 				write({ ...entries, [entry.id]: entry });
 				return true;
 			}),
+		consume: (was, into) => locked(() => {
+			const entries = read();
+			if (JSON.stringify(entries[was.id]) !== JSON.stringify(was)) return false;
+			delete entries[was.id];
+			if (into && into.id !== was.id && !Object.hasOwn(entries, into.id)) entries[into.id] = into;
+			write(entries);
+			return true;
+		}),
+		swap: (was, entry) => locked(() => {
+			const entries = read();
+			if (was.id !== entry.id || JSON.stringify(entries[was.id]) !== JSON.stringify(was)) return false;
+			entries[entry.id] = entry;
+			write(entries);
+			return true;
+		}),
 		get: (id) => read()[id],
 		list: () => Object.values(read()),
 		remove: (id) =>

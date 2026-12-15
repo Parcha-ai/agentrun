@@ -187,8 +187,6 @@ describe("the workflow card: standing", () => {
     expect(host.querySelector('[data-testid="standing"]')?.textContent).toContain("worse than the agent");
   });
 
-  // Review on #2654: the money rule stops a serving revision from running first without a promotion record; the cost
-  // read's needs_revision says so, and the card follows it.
   it("the champion the money rule stopped says Stopped, not Serving", () => {
     const host = mount(createElement(Steps, { data: read([REVS2[0]!]), promotions: [record({})], serving: "1".repeat(16), stopped: "1".repeat(16) }));
     expect(host.querySelector('[data-testid="standing"]')?.textContent).toContain("Stopped");

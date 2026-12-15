@@ -617,3 +617,31 @@ test("kr-11: control padding after a word, with no held value split around it, i
   const text = wrapped("json", `${body}see ${PY_HEAD} ${"\u0000".repeat(300)}zzzzzzzzzzzzzzzz more`);
   assert.equal(redactedCall(text, [`${PY_HEAD}${PY_REST}`], 200).startsWith(`{"a": "word word`), true);
 });
+
+test("a provider's failure status is read from each harness's own envelope at the head of a run's error, never from its words", async () => {
+  const { providerStatus } = await import("../dist/key-refusal.js");
+  for (const said of Object.values(SAID)) assert.equal(providerStatus(said), 401, said);
+  assert.equal(providerStatus("fireworks API error (404): Model not found, inaccessible, and/or not deployed"), 404);
+  assert.equal(providerStatus("claude-agent: API Error: 529 Overloaded"), 529);
+  assert.equal(providerStatus("codex: unexpected status 404 Not Found: the model was not found, url: http://127.0.0.1:1/v1/responses"), 404);
+  assert.equal(providerStatus('429 {"error":{"message":"rate limited"}}'), 429);
+  // Only a failure's status, and only where an envelope puts it: the words the provider wrote after it are never read.
+  assert.equal(providerStatus("200 tokens were left when the turn ended"), undefined);
+  assert.equal(providerStatus("the provider refused the request: it answered 404"), undefined);
+  assert.equal(providerStatus("the harness could not reach its door"), undefined);
+  assert.equal(providerStatus(undefined), undefined);
+});
+
+test("the model proxy's own words for a provider's refusal of the model carry its status, read on every CLI harness; never from a provider's words", async () => {
+  const { providerStatus, keyRefusal } = await import("../dist/key-refusal.js");
+  const { modelRefusedWords } = await import("@parcha/agentrun-kernel/host");
+  for (const status of [400, 404]) {
+    const said = modelRefusedWords("fireworks/glm-5.2", status);
+    for (const harness of ["", "claude-agent: ", "codex: ", "opencode: ", "agy: "]) assert.equal(providerStatus(`${harness}${said}`), status, `${harness}${said}`);
+    // Not a refused key: the run's error stays the proxy's words.
+    assert.equal(keyRefusal(`claude-agent: ${said}`, { who: "Anthropic", field: "ANTHROPIC_API_KEY" }), undefined);
+  }
+  // Only at the head of the run's error, as the proxy ends the turn: the same words quoted later are the provider's.
+  assert.equal(providerStatus(`codex: the turn broke: ${modelRefusedWords("m", 404)}`), undefined);
+  assert.equal(providerStatus("claude-agent: the model provider does not serve m (HTTP 200): name a model it serves"), undefined);
+});

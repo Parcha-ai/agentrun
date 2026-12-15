@@ -154,7 +154,7 @@ test("a hook path that does not decode is the one 401, said as a malformed path,
   assert.ok(!said.some((line) => line.includes("reason=no_webhook_trigger")), `not as no webhook trigger: ${JSON.stringify(said)}`);
 });
 
-test("an unknown trigger, or one that is off, on a trigger's own hook path is the one 401, the same as a bad signature: no trigger id is found by asking; only a server-wide source says, after its check, that no trigger takes an event", { timeout: 120_000 }, async (t) => {
+test("an unknown trigger, or one that is off signed by any secret but its own, on a trigger's own hook path is the one 401, the same as a bad signature: no trigger id is found by asking; signed by its own, one that is off says so (409 trigger_off); only a server-wide source says, after its check, that no trigger takes an event", { timeout: 120_000 }, async (t) => {
   const { server, api, secret: pingSecret, lines } = await pingServer(t);
   assert.equal((await api("POST", "/agents", agent("hooked"))).status, 201);
   const made = await api("POST", "/triggers", { name: "on push", source: { kind: "webhook" }, target: { kind: "start_run", agent_id: "hooked", input: { content: "Hi." }, max_cost_usd: 0.5 } });
@@ -162,11 +162,13 @@ test("an unknown trigger, or one that is off, on a trigger's own hook path is th
   const bad = await post(server.baseUrl, `/hooks/${made.body.id}`, "{}", { secret: `whsec_${randomBytes(32).toString("base64")}` });
   const unknown = await post(server.baseUrl, "/hooks/trg_000000000000000000000000", "{}", { secret: made.body.signing_secret });
   assert.equal((await api("PATCH", `/triggers/${made.body.id}`, { enabled: false })).status, 200);
+  const offForged = await post(server.baseUrl, `/hooks/${made.body.id}`, "{}", { secret: `whsec_${randomBytes(32).toString("base64")}` });
   const off = await post(server.baseUrl, `/hooks/${made.body.id}`, "{}", { secret: made.body.signing_secret });
   // All of the answer but what differs by request: its time and its request id.
   const strip = (answer) => ({ status: answer.status, headers: { ...answer.headers, date: undefined, "x-request-id": undefined }, error: { ...answer.body.error, request_id: undefined } });
-  assert.deepEqual([strip(unknown), strip(off)], [strip(bad), strip(bad)], "the same 401, body and all");
+  assert.deepEqual([strip(unknown), strip(offForged)], [strip(bad), strip(bad)], "the same 401, body and all");
   assert.equal(bad.status, 401);
+  assert.deepEqual([off.status, off.body.error?.code], [409, "trigger_off"], "only its own secret's sender learns it is off");
   const nobody = await post(server.baseUrl, "/hooks/ping", JSON.stringify({ events: [{ id: "evt-3", channel: "nobody-listens", text: "hi" }] }), { secret: pingSecret });
   assert.equal(nobody.status, 200, "a server-wide source, checked: it says no trigger takes it");
   assert.ok(lines.some((line) => line.includes("condition=hook_no_trigger")));
@@ -462,4 +464,30 @@ test("a hook body that does not arrive whole within the hook's time is 408 at on
   });
   assert.match(answer, /^HTTP\/1\.1 408 /, answer);
   assert.match(answer, /request_timeout/);
+});
+
+// One lookup of the path's trigger, whatever it is: an id that names no trigger, one that is on, and one that is off
+// each cost the hook the same one read before its check, so how long a request takes tells nothing of the id.
+test("a trigger's hook path looks its trigger up once, whether the id names none, one that is on or one that is off", async (t) => {
+  const secret = `whsec_${randomBytes(32).toString("base64")}`;
+  const ids = { on: "trg_0a0a0a0a0a0a0a0a0a0a0a0a", off: "trg_0b0b0b0b0b0b0b0b0b0b0b0b", none: "trg_0c0c0c0c0c0c0c0c0c0c0c0c" };
+  const triggers = { [ids.on]: { source: { kind: "webhook" }, on: true }, [ids.off]: { source: { kind: "webhook" }, on: false } };
+  const lookups = [];
+  const deps = {
+    adapters: TRIGGER_ADAPTERS,
+    hooked: async (id) => { lookups.push(id); return triggers[id]; },
+    scoped: async () => [],
+    setting: (adapterId, scope, field) => (adapterId === "webhook" && field === "secret" && (scope === ids.on || scope === ids.off) ? secret : undefined),
+    receive: async (id, key) => ({ created: true, firing: { key, trigger: id } }),
+    refused: () => {},
+    say: () => {},
+  };
+  const base = await hookOnly(t, deps);
+  const answers = {};
+  for (const [which, id] of Object.entries(ids)) {
+    lookups.length = 0;
+    const res = await post(base, `/hooks/${id}`, JSON.stringify({ hello: which }), { secret });
+    answers[which] = [res.status, lookups.length];
+  }
+  assert.deepEqual(answers, { on: [202, 1], off: [409, 1], none: [401, 1] });
 });

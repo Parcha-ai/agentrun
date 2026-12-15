@@ -5,6 +5,8 @@
 import { defineProvider } from "../descriptor.js";
 import { SANDBOX } from "./shared.js";
 
+const DEFAULT_PLAN = { name: "cpu-2x4", cpus: 2, memoryGb: 4 };
+
 export const VERCEL = defineProvider({
 	id: "vercel",
 	label: "Vercel Sandbox",
@@ -18,9 +20,10 @@ export const VERCEL = defineProvider({
 	// check refuses any other memory). Source: vercel.com/docs/sandbox/pricing (size catalog 12-07).
 	sizes: {
 		sandbox: {
+			default: DEFAULT_PLAN,
 			types: [
 				{ name: "cpu-1x2", cpus: 1, memoryGb: 2 },
-				{ name: "cpu-2x4", cpus: 2, memoryGb: 4 },
+				DEFAULT_PLAN,
 				{ name: "cpu-4x8", cpus: 4, memoryGb: 8 },
 				{ name: "cpu-6x12", cpus: 6, memoryGb: 12 },
 				{ name: "cpu-8x16", cpus: 8, memoryGb: 16 },

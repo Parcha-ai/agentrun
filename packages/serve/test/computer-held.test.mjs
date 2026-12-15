@@ -10,6 +10,7 @@
 // and the run read's field as GET /runs/{id} adds it (heldField). The runner's hold is unit-tested on its own for its lapse
 // and for a claim that lost the computer it held.
 import assert from "node:assert/strict";
+import { servedTimelineRows } from "../dist/run-timeline-served.js";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -24,7 +25,7 @@ import { answerFlow, scratch, serve, withEnv } from "./support.mjs";
 
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { heldField, heldRoute, runComputerRead } = await import("../dist/computer-held-routes.js");
-const { clearBrowserHeld, markBrowserHeld } = await import("../dist/browser-hold.js");
+const { browserHoldKey, clearBrowserHeld } = await import("../dist/browser-hold.js");
 const { HOLD_MAX_MINUTES, HOLD_MINUTES, heldIn, holdIssues, holdOf } = await import("../dist/computer-held.js");
 const { CALL_KIND, PROTOCOL_METHODS } = await import("../dist/computer-channel.js");
 const { keptChord } = await import("../dist/timeline/computer.js");
@@ -178,6 +179,8 @@ test("a held run released before its start ends cancelled, its agent never run",
   const ended = await world.row();
   assert.deepEqual([ended.state, ended.outcome], ["stopped", "cancelled"]);
   assert.deepEqual(run.looks, [], "the agent never ran");
+  const rows = await servedTimelineRows({ serverSecrets: () => [], keyEnv: () => ({}) }, world.server, "run-1", ctx);
+  assert.equal(rows.filter((r) => r.kind === "phase" && r.summary === "Run cancelled").length, 1);
 });
 
 // The release's row can reach the runner before the pass's wait for the start begins (it is applied once the pass opens,
@@ -843,13 +846,13 @@ test("the run read's computer field reads the run's journal at most once, and ne
   assert.deepEqual(await reads("desk"), ["ready", 1], "a desktop reads who drives");
   assert.deepEqual(await reads("held-desk"), ["ready", 1], "who drives and the hold, from one read");
   assert.deepEqual(await reads("web"), ["ready", 0], "a browser no one took");
-  await markBrowserHeld(store.settings, "web", { session: "ar-web-1", at: new Date().toISOString() }, 1);
+  await store.settings.put(browserHoldKey("web"), { session: "ar-web-1", at: new Date().toISOString(), epoch: 1 });
   assert.deepEqual(await reads("web"), ["taken_over", 0], "the owner drives the browser: Running now's You drive");
   await clearBrowserHeld(store.settings, "web", 1, "ar-web-other");
   assert.deepEqual(await reads("web"), ["taken_over", 0], "another session's end leaves this take");
   await clearBrowserHeld(store.settings, "web", 1, "ar-web-1");
   assert.deepEqual(await reads("web"), ["ready", 0], "handed back");
-  await markBrowserHeld(store.settings, "web", { session: "ar-web-2", at: new Date().toISOString() }, 1);
+  await store.settings.put(browserHoldKey("web"), { session: "ar-web-2", at: new Date().toISOString(), epoch: 1 });
   assert.deepEqual((await runComputerRead(store, "web", { status: "completed" }, { context: ctx })).computer?.state, "ended", "an ended run's browser is no one's, whatever row is left");
 });
 

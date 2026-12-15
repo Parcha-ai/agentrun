@@ -10,6 +10,7 @@ import { routeOf } from "./model-route.js";
 import type { Channel } from "./run-channel.js";
 import { remoteSaveSlots } from "./save-slots.js";
 import { runEnv } from "./run-env.js";
+import { harnessLogTo } from "../harness-log-sink.js";
 import { heldHands, type ComputerHold, type HoldAsk, type HoldEvent, type HoldState } from "../workspace/computer-hold.js";
 import type { ClaimComputer } from "../workspace/computer-for-claim.js";
 import type { AdapterSpecDeps, ClaimRead } from "./adapter-run-spec.js";
@@ -140,7 +141,7 @@ export async function computerHere(got: ClaimComputer): Promise<ClaimComputer> {
 }
 
 /** The deps the run's loop runs with in this process: the runner's, with each thing it holds asked over the channel. */
-export function childDeps(init: ChildInit, store: Store, journal: Journal, held: Held, channel: Pick<Channel, "post" | "call">): AdapterSpecDeps {
+export function childDeps(init: ChildInit, store: Store, journal: Journal, held: Held, channel: Pick<Channel, "post" | "tryPost" | "call">): AdapterSpecDeps {
   const computerForClaim = (async (_launch: unknown, _store: unknown, given: Record<string, unknown>) => {
     const recordings = given.recordings as { say?: (words: string) => void } | undefined;
     // The run's ledger is this process's: handed to the runner, whose meter books the claim's computers' time on it. Its
@@ -163,6 +164,9 @@ export function childDeps(init: ChildInit, store: Store, journal: Journal, held:
     };
     return await computerHere((await held.computer(ask)) as ClaimComputer);
   }) as unknown as AdapterSpecDeps["computerForClaim"];
+  // A harness's lines (its model proxy's) to the runner's log, as this process's own lines go: its stderr is collected
+  // by no log. tryPost: a line past the channel's frame is not logged, never a throw into the writer.
+  harnessLogTo((line) => void channel.tryPost("runner", "log", [line]));
   return {
     env: runEnv(process.env),
     data: init.data,
@@ -170,7 +174,7 @@ export function childDeps(init: ChildInit, store: Store, journal: Journal, held:
     store: store as AdapterSpecDeps["store"],
     sealKey: undefined,
     routeOf,
-    log: (line) => channel.post("runner", "log", [line]),
+    log: (line) => void channel.tryPost("runner", "log", [line]),
     // What its provider said of the server's own model key: told to its runner, which keeps it (run-child-host.ts keyHeard).
     keyHeardFor: () => (key, heard) => channel.post("runner", "keyHeard", [key, heard]),
     computerForClaim,
@@ -198,7 +202,7 @@ export function childDeps(init: ChildInit, store: Store, journal: Journal, held:
     // answer); else a runner apart that knows nothing, serving others.
     serverFacts: () => (init.servesOwner === true ? {} : KNOWS_NOTHING),
     // The run's trace, posted to the runner, which exports it: never one of this process's own (no OTLP setting reaches
-    // it, and nothing here flushes).
-    tracing: Promise.resolve(init.traced ? postedTracing((method, args) => channel.post("trace", method, args), init.content === true) : undefined),
+    // it, and nothing here flushes). tryPost: an event past the channel's frame is not traced, never a throw into the run.
+    tracing: Promise.resolve(init.traced ? postedTracing((method, args) => void channel.tryPost("trace", method, args), init.content === true) : undefined),
   };
 }

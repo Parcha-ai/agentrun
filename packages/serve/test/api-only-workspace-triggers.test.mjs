@@ -3,8 +3,10 @@
 // the same 404 as a missing one, its lists hold its own triggers alone, and a new trigger naming another workspace's
 // agent is refused in the words a missing agent gets. It makes a schedule, a feed or a webhook that starts runs, with the
 // launch hook, so every firing (on its clock, fired now, or a signed request to its hook) goes to the backend, never a run
-// here. A webhook's signing secret is in its make's first answer and its rotation's alone: the backend in front of this
-// server shows it to the workspace's admin and keeps none.
+// here. Its edit takes any field, a new source or target held to what a make takes, so a webhook is renamed without a new
+// URL or secret; the server's own token, with no workspace, turns a trigger on or off alone. A webhook's signing secret is
+// in its make's first answer and its rotation's alone: the backend in front of this server shows it to the workspace's
+// admin and keeps none.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
@@ -17,17 +19,22 @@ const { mintSecret, signatureOf } = await import("../dist/standard-webhooks.js")
 const { openapiDocument } = await import("../dist/openapi.js");
 
 const SCOPED = randomBytes(24).toString("hex");
+/** The server's own token, which names no workspace (the backend's, as an unscoped request). */
+const OPERATOR = randomBytes(24).toString("hex");
 const W1 = "org:acme.one_1";
 const W2 = "org:other-2";
 
-/** An API-only server with no runner and the scoped token alone; with the launch hook at `hook` when it is given. */
+/** An API-only server with no runner, the scoped token, which names a workspace, and the server's own (OPERATOR), which
+ *  names none; with the launch hook at `hook` when it is given. */
 const scopedServer = (t, { hook, clock } = {}) =>
-  serve(t, { runner: false, apiOnly: true, tokens: [{ id: "v2", token: SCOPED }], workspaceTokens: ["v2"], ...(hook ? { launchHook: { url: hook.url, secret: mintSecret() } } : {}), ...(clock ? { triggerClock: clock } : {}) });
+  serve(t, { runner: false, apiOnly: true, tokens: [{ id: "v2", token: SCOPED }, { id: "ops", token: OPERATOR }], workspaceTokens: ["v2"], ...(hook ? { launchHook: { url: hook.url, secret: mintSecret() } } : {}), ...(clock ? { triggerClock: clock } : {}) });
 
+/** `method` on `path` in `workspace`, with the scoped token; with no workspace (undefined), the server's own token. */
 async function send(server, method, path, workspace, { body, headers = {} } = {}) {
+  const scope = workspace === undefined ? { authorization: `Bearer ${OPERATOR}` } : { authorization: `Bearer ${SCOPED}`, "agentrun-workspace": workspace };
   const res = await fetch(`${server.url}${path}`, {
     method,
-    headers: { authorization: `Bearer ${SCOPED}`, "agentrun-workspace": workspace, ...(body === undefined ? {} : { "content-type": "application/json" }), ...headers },
+    headers: { ...scope, ...(body === undefined ? {} : { "content-type": "application/json" }), ...headers },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
   const text = await res.text();
@@ -202,6 +209,105 @@ test("a scoped request rotates its own webhook trigger's secret and is shown the
   // A rotation takes no body, as it does from the owner's session.
   const bodied = await send(server, "POST", `/v2/triggers/${id}/secret`, W1, { body: {} });
   assert.equal(bodied.status, 422, bodied.text);
+});
+
+/** That no refusal in `answer` names a server setting (an AGENTRUN_ variable): its words reach a workspace's own people. */
+const namesNoSetting = (answer) => assert.ok(!/AGENTRUN_[A-Z_]+/.test(answer.text), `a refusal names a server setting: ${answer.text}`);
+
+test("a scoped request changes any field of its own webhook trigger, renamed among them: it keeps its id, hook URL and signing secret; the server's own token, with no workspace, still turns it on or off alone", { timeout: 120_000 }, async (t) => {
+  const hook = await hookServer(t);
+  const server = await scopedServer(t, { hook });
+  const agent = await agentIn(server, W1);
+  const made = await send(server, "POST", "/v2/triggers", W1, { body: webhook(agent) });
+  assert.equal(made.status, 201, made.text);
+  const { id, hook_url: hookUrl, signing_secret: secret } = made.body;
+
+  const target = { kind: "start_run", agent_id: agent, input: { content: "A new lead arrived: qualify it." }, max_cost_usd: 2 };
+  const changed = await send(server, "PATCH", `/v2/triggers/${id}`, W1, { body: { name: "inbound leads", target, max_active_runs: 3 } });
+  assert.equal(changed.status, 200, changed.text);
+  assert.deepEqual([changed.body.id, changed.body.name, changed.body.hook_url, changed.body.target, changed.body.max_active_runs, changed.body.enabled], [id, "inbound leads", hookUrl, target, 3, true], changed.text);
+  assert.ok(!changed.text.includes("whsec_"), "an edit shows no secret");
+  const renamed = await send(server, "PATCH", `/v2/triggers/${id}`, W1, { body: { name: "leads", enabled: true } });
+  assert.deepEqual([renamed.status, renamed.body.name], [200, "leads"], renamed.text);
+
+  // The secret its make showed still signs, and the firing goes to the backend.
+  assert.equal(await hookPost(server, id, secret, "evt-1"), 202, "the edit kept the webhook's secret");
+  const [{ sent }] = await until(() => hook.got.length && hook.got, 20_000, "the webhook's firing never reached the backend");
+  assert.deepEqual([sent.agent_id, sent.trigger_id], [agent, id]);
+
+  // With no workspace, the server's own token: `enabled` alone, as before.
+  for (const body of [{ name: "theirs" }, { enabled: true, target }, { max_active_runs: 1 }]) {
+    const refused = await send(server, "PATCH", `/v2/triggers/${id}`, undefined, { body });
+    assert.equal(refused.status, 422, refused.text);
+    assert.deepEqual(refused.body.error.fields.map((one) => [one.field, one.reason]), Object.keys(body).filter((key) => key !== "enabled").map((key) => [key, "not_allowed"]), refused.text);
+    namesNoSetting(refused);
+  }
+  assert.equal((await server.store.triggers.get(id)).name, "leads", "nothing the token sent changed it");
+  const off = await send(server, "PATCH", `/v2/triggers/${id}`, undefined, { body: { enabled: false } });
+  assert.deepEqual([off.status, off.body.enabled], [200, false], off.text);
+  const on = await send(server, "PATCH", `/v2/triggers/${id}`, undefined, { body: { enabled: true } });
+  assert.deepEqual([on.status, on.body.enabled], [200, true], on.text);
+});
+
+test("a scoped request's new source or target is held to what a make takes there: another workspace's agent reads as a missing one, a message_run target is refused, and without the launch hook a change of either is refused; each changes nothing and names no server setting", { timeout: 120_000 }, async (t) => {
+  const hook = await hookServer(t);
+  const server = await scopedServer(t, { hook, clock: fakeClock("2026-06-01T08:00:00Z") });
+  const agent = await agentIn(server, W1);
+  const theirs = await agentIn(server, W2);
+  const made = await send(server, "POST", "/v2/triggers", W1, { body: schedule(agent) });
+  assert.equal(made.status, 201, made.text);
+  const id = made.body.id;
+
+  // A new source of its kind, as a make would take it.
+  const moved = await send(server, "PATCH", `/v2/triggers/${id}`, W1, { body: { source: { kind: "schedule", every_s: 600 } } });
+  assert.deepEqual([moved.status, moved.body.source.every_s], [200, 600], moved.text);
+
+  // Another workspace's agent: the words an unknown agent gets, to the byte.
+  const aimed = (agentId) => ({ target: { kind: "start_run", agent_id: agentId, input: { content: "Answer." }, max_cost_usd: 1 } });
+  const across = await send(server, "PATCH", `/v2/triggers/${id}`, W1, { body: aimed(theirs) });
+  const unknown = await send(server, "PATCH", `/v2/triggers/${id}`, W1, { body: aimed(missingLike(theirs)) });
+  assert.equal(across.status, 422, across.text);
+  assert.equal(shape(across, theirs), shape(unknown, missingLike(theirs)), "W2's agent reads as a missing agent");
+
+  // A target that messages a run: never one a make takes here.
+  const messaged = await send(server, "PATCH", `/v2/triggers/${id}`, W1, { body: { target: { kind: "message_run", run_id: "run_none", input: { content: "More." } } } });
+  assert.equal(messaged.status, 422, messaged.text);
+  assert.deepEqual(messaged.body.error.fields.map((one) => [one.field, one.reason]), [["target.kind", "not_an_option"]], messaged.text);
+  namesNoSetting(messaged);
+  const kept = await server.store.triggers.get(id);
+  assert.deepEqual([kept.agentId, kept.target.kind, kept.target.agent_id], [agent, "start_run", agent], "no refused edit moved it");
+
+  // One that messages a run from before is not turned on here, in words that name no setting.
+  const old = "trg_000000000000000000000002";
+  await server.store.triggers.create({ id: old, agentId: agent, name: "nudge", enabled: false, source: { kind: "schedule", every_s: 600 }, target: { kind: "message_run", run_id: "run_earlier", input: { content: "Again." } }, nextAt: null, catchupWindowS: 0 });
+  const onAgain = await send(server, "PATCH", `/v2/triggers/${old}`, W1, { body: { enabled: true } });
+  assert.equal(onAgain.status, 422, onAgain.text);
+  assert.deepEqual(onAgain.body.error.fields.map((one) => [one.field, one.reason]), [["enabled", "not_an_option"]], onAgain.text);
+  namesNoSetting(onAgain);
+  assert.deepEqual([(await send(server, "PATCH", `/v2/triggers/${old}`, W1, { body: { name: "nudge later" } })).status, (await server.store.triggers.get(old)).enabled], [200, false], "renamed, still off");
+
+  // Without the launch hook no make is taken, so neither is a new source or target; a rename is.
+  const unhooked = await scopedServer(t);
+  const own = await agentIn(unhooked, W1);
+  const before = "trg_000000000000000000000001";
+  await unhooked.store.triggers.create({ id: before, agentId: own, name: "old", enabled: false, source: { kind: "schedule", every_s: 600 }, target: { kind: "start_run", agent_id: own, input: { content: "Answer." } }, nextAt: null, catchupWindowS: 0 });
+  for (const body of [{ source: { kind: "schedule", every_s: 60 } }, aimed(own), { enabled: true }]) {
+    const answer = await send(unhooked, "PATCH", `/v2/triggers/${before}`, W1, { body });
+    assert.equal(answer.status, 422, answer.text);
+    assert.deepEqual(answer.body.error.fields.map((one) => [one.field, one.reason]), [[body.enabled ? "enabled" : "source.kind", "not_set_up_here"]], answer.text);
+    namesNoSetting(answer);
+  }
+  const row = await unhooked.store.triggers.get(before);
+  assert.deepEqual([row.source.every_s, row.enabled], [600, false], "nothing changed");
+  const renamedOld = await send(unhooked, "PATCH", `/v2/triggers/${before}`, W1, { body: { name: "renamed" } });
+  assert.deepEqual([renamedOld.status, renamedOld.body.name, renamedOld.body.enabled], [200, "renamed", false], renamedOld.text);
+});
+
+test("the API description of a trigger's edit says a request in a workspace changes any field, and the server's own token `enabled` alone", () => {
+  const { description } = openapiDocument(() => undefined).paths["/triggers/{trigger_id}"].patch;
+  assert.match(description, /a request in a workspace \(`AgentRun-Workspace`\) changes any of its fields/);
+  assert.match(description, /The server's own token, with no workspace, takes `enabled` alone/);
+  assert.doesNotMatch(description, /making, deleting or firing one and its secret are not/);
 });
 
 test("the API description says a rotation is served to the scoped server token too: its security names the token beside the owner's session", () => {

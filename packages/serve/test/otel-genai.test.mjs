@@ -44,9 +44,9 @@ const ANTHROPIC = normalizeUsage("anthropic", { input_tokens: 100, output_tokens
 const OPENAI = normalizeUsage("openai", { input_tokens: 1500, cached_input_tokens: 1200, output_tokens: 400, reasoning_output_tokens: 250 });
 const portUsage = ({ input, output, cacheRead, cacheWrite }, usd, extra = {}) => ({ input, output, cacheRead, cacheWrite, usd, ...extra });
 
-/** A CLI stand-in whose one turn: says `said.words`, asks the model (`requests[0]`), calls `write` with `said.arg`, asks
- *  again (`requests[1]`), says `extra` (more events of the turn), ends. Each request is `{ model, usage, ended }`,
- *  through the session's model port as its proxy would. */
+/** A CLI stand-in whose one turn: asks the model (`requests[0]`), calls `write` with `said.arg`, asks again
+ *  (`requests[1]`), answers `said.words` (after its last call, so the turn answered), says `extra` (more events of the
+ *  turn), ends. Each request is `{ model, usage, ended }`, through the session's model port as its proxy would. */
 function standIn(requests, extra = [], said = {}) {
   return {
     id: "stand-in-cli",
@@ -63,7 +63,6 @@ function standIn(requests, extra = [], said = {}) {
         async send() {
           state = "idle";
           turn = (async () => {
-            io.onEvent({ type: "text", delta: said.words ?? SECRET_WORDS });
             if (requests[0]) await ask(requests[0]);
             const host = spec.tools.find((each) => each.name === "write");
             const call = { callId: "call-1", tool: "write", args: { line: said.arg ?? SECRET_ARG } };
@@ -73,6 +72,7 @@ function standIn(requests, extra = [], said = {}) {
             const result = await host.call(call.args, { callId: call.callId, signal: io.signal });
             io.onEvent({ type: "tool_end", callId: call.callId, name: "write", isError: Boolean(result.isError), result: result.text });
             if (requests[1]) await ask(requests[1]);
+            io.onEvent({ type: "text", delta: said.words ?? SECRET_WORDS });
             for (const event of extra) io.onEvent(event);
             io.onEvent({ type: "turn_end", status: "completed" });
             return { status: "completed" };
@@ -94,8 +94,10 @@ const TWO_REQUESTS = [
 ];
 
 /** The run's route as its spec's trace names it: its own model, and the route the second request's model is its own on;
- *  and its agent, as the spec reads it from the store (stores() makes agent-1, "Agent one"). */
-const TRACE = { provider: "openrouter", serverAddress: "openrouter.ai", model: "anthropic/claude-sonnet-4.5", routes: new Map([["second", { model: "openai/gpt-5" }]]), agent: { id: "agent-1", name: "Agent one" } };
+ *  its agent, as the spec reads it from the store (stores() makes agent-1, "Agent one"); and its caller, as its launch
+ *  holds it: server token `host`, sent for the person a backend names `person-1` (run-caller.ts tokenCaller). */
+const CALLER = "token:host/person-1";
+const TRACE = { provider: "openrouter", serverAddress: "openrouter.ai", model: "anthropic/claude-sonnet-4.5", routes: new Map([["second", { model: "openai/gpt-5" }]]), agent: { id: "agent-1", name: "Agent one" }, caller: CALLER };
 
 /** One run of the stand-in, traced into memory: its spans, the run's row, and the trace's log lines after the one its
  *  start says (`[otel] tracing is on`, asserted in otel-agent-name.test.mjs). `redact`: the runner's redactor; `extra`:
@@ -174,6 +176,31 @@ test("golden: a run's trace is invoke_agent over its two chat spans and its tool
   const version = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
   assert.equal(spans[0].resource.attributes["service.name"], "agentrun");
   assert.equal(spans[0].resource.attributes["service.version"], version);
+});
+
+test("a run's caller is on every span of its trace (agentrun.caller: the run's own invoke_agent, each chat, each execute_tool), as its launch holds it; a run with no caller has the attribute on none, and nothing else of its trace changes", async (t) => {
+  const { spans } = await tracedRun(t);
+  assert.deepEqual([...new Set(spans.map((span) => span.attributes["gen_ai.operation.name"]))].sort(), ["chat", "execute_tool", "invoke_agent"]);
+  for (const span of spans) assert.equal(span.attributes["agentrun.caller"], CALLER, `${span.name} names the run's caller`);
+  const { caller: _caller, ...uncalled } = TRACE;
+  const { spans: none, row } = await tracedRun(t, { trace: uncalled });
+  assert.equal(row.state, "ended", `the run ended: ${JSON.stringify(row)}`);
+  assert.equal(none.length, spans.length, "the same spans");
+  for (const span of none) assert.equal(Object.hasOwn(span.attributes, "agentrun.caller"), false, `${span.name} names no caller: ${JSON.stringify(span.attributes)}`);
+  const without = (tree) => tree.map(({ attributes, children, ...rest }) => ({ ...rest, attributes: Object.fromEntries(Object.entries(attributes).filter(([key]) => key !== "agentrun.caller")), children: without(children) }));
+  assert.deepEqual(treeOf(none), without(JSON.parse(readFileSync(GOLDEN, "utf8"))), "past the caller, the golden trace");
+});
+
+test("a run's caller goes through the runner's redactor and the secret shapes, as an agent's name does, and is never cut short: a backend's longest name (128 characters) is whole on the span", async (t) => {
+  const held = `held-${"secret"}-value-0452`;
+  const longest = `token:host/${"p".repeat(128)}`;
+  const { spans } = await tracedRun(t, { redact: secretRedactor([held]), trace: { ...TRACE, caller: longest } });
+  for (const span of spans) assert.equal(span.attributes["agentrun.caller"], longest, `${span.name}: the whole caller`);
+  const { spans: cut } = await tracedRun(t, { redact: secretRedactor([held]), trace: { ...TRACE, caller: `token:host/${held}` } });
+  for (const span of cut) assert.equal(span.attributes["agentrun.caller"], "token:host/[redacted]", `${span.name}: a held value is cut`);
+  const shaped = `ghp_${"a1B2".repeat(9)}`;
+  const { spans: shapes } = await tracedRun(t, { trace: { ...TRACE, caller: `token:host/${shaped}` } });
+  for (const span of shapes) assert.equal(span.attributes["agentrun.caller"], "token:host/[redacted]", `${span.name}: a key's shape is cut whatever the runner holds`);
 });
 
 test("golden: gen_ai.usage.input_tokens is the inclusive input (input + cache read + cache write) on each chat span, never the raw one", async (t) => {
@@ -1282,12 +1309,9 @@ test("after a header value's first URL query, a later URL's query is read while 
   assert.equal(over.includes(key(4089).replace("+", " ")), false, "a later query over 4,096 characters is not read as a query");
 });
 
-test("an OTLP header value of 16 KB holding 8,000 @, 4,000 URL starts, or 1,000 URLs each in the last's query, starts the tracer and cuts an [otel] line in time that grows with its length, not its square, and still holds its URL's user as RFC 3986 reads it (before the last @)", () => {
-  // Each shape is timed at 1 KB and at 16 KB in the same child, the sizes taking turns, and the 16 KB median is compared
-  // with the 1 KB median: 16 times the text takes about 16 times the time read in one pass, and about 256 times read once
-  // per URL start, per @ or per nested query. A busy machine slows both sizes alike, so the ratio holds where a bound in
-  // milliseconds does not. The child is bounded by its own timeout, so a reading that grows with the count fails by
-  // time, never hangs the file.
+test("large OTLP headers start the tracer, keep the whole URL user and cut quoted values", () => {
+  // The parser's and the cut's work are counted, at 1 KB and 16 KB, in otel-header-work.test.mjs; this child only checks what
+  // 16 KB values do to a started tracer and its cuts.
   const script = [
     "const dist = process.env.TRACER_DIST;",
     "const { genAiTracing } = await import(`${dist}otel/tracer.js`);",
@@ -1296,68 +1320,26 @@ test("an OTLP header value of 16 KB holding 8,000 @, 4,000 URL starts, or 1,000 
     "const exporter = { export: (spans, done) => done({ code: 0 }), shutdown: async () => {}, forceFlush: async () => {} };",
     "const on = { OTEL_EXPORTER_OTLP_ENDPOINT: 'http://otlp.invalid:4318' };",
     "await genAiTracing(on, { exporter, log: () => {} });",
-    // `part` is 1 for 16 KB values and 16 for 1 KB ones.
-    "const shapes = (part) => {",
-    "  const user = `${'a@'.repeat(8000 / part - 1)}a`;",
-    "  return {",
-    "    user,",
-    "    at: { ...on, OTEL_EXPORTER_OTLP_TRACES_HEADERS: `X-Upstream=https://${user}@relay.invalid` },",
-    "    nested: { ...on, OTEL_EXPORTER_OTLP_TRACES_HEADERS: `X-Upstream=${'a://'.repeat(4000 / part)}` },",
-    "    queried: { ...on, OTEL_EXPORTER_OTLP_TRACES_HEADERS: `X-Upstream=${'a://h?token=a;b&'.repeat(1000 / part)}` },",
-    "  };",
-    "};",
+    "const user = `${'a@'.repeat(7999)}a`;",
+    "const at = { ...on, OTEL_EXPORTER_OTLP_TRACES_HEADERS: `X-Upstream=https://${user}@relay.invalid` };",
+    "const nested = { ...on, OTEL_EXPORTER_OTLP_TRACES_HEADERS: `X-Upstream=${'a://'.repeat(4000)}` };",
+    "const queried = { ...on, OTEL_EXPORTER_OTLP_TRACES_HEADERS: `X-Upstream=${'a://h?token=a;b&'.repeat(1000)}` };",
     "const value = (of) => of.OTEL_EXPORTER_OTLP_TRACES_HEADERS.slice('X-Upstream='.length);",
-    "const timed = async (shape) => {",
-    "  const line = `401 from relay: user ${shape.user}; 2 spans passed`;",
-    "  const ms = {};",
-    "  let started = performance.now();",
-    "  await genAiTracing(shape.at, { exporter, log: () => {} });",
-    "  const otel = otlpHeaderCut(shape.at)(line);",
-    "  const runner = secretRedactor(runnerSecrets(shape.at))(line);",
-    "  ms.at = performance.now() - started;",
-    "  started = performance.now();",
-    "  await genAiTracing(shape.nested, { exporter, log: () => {} });",
-    "  otlpHeaderCut(shape.nested)(line);",
-    "  ms.nested = performance.now() - started;",
-    "  started = performance.now();",
-    "  await genAiTracing(shape.queried, { exporter, log: () => {} });",
-    "  otlpHeaderCut(shape.queried)(line);",
-    "  ms.queried = performance.now() - started;",
-    // The [otel] cut, which finds every place each value starts, over lines quoting each value twice.
-    "  started = performance.now();",
-    "  const cuts = [shape.at, shape.queried].map((of) => otlpHeaderCut(of)(`401 from relay: ${value(of)} ${value(of)}; 2 spans passed`));",
-    "  ms.cut = performance.now() - started;",
-    "  return { ms, otel, runner, cuts };",
-    "};",
-    "const small = shapes(16);",
-    "const large = shapes(1);",
-    "await timed(small);",
-    "const rounds = [];",
-    "for (let round = 0; round < 3; round += 1) rounds.push({ small: await timed(small), large: await timed(large) });",
-    "const median = (values) => values.slice().sort((a, b) => a - b)[values.length >> 1];",
-    "const ratios = Object.fromEntries(['at', 'nested', 'queried', 'cut'].map((phase) => {",
-    "  const of = (size) => median(rounds.map((round) => round[size].ms[phase]));",
-    "  return [phase, { small: of('small'), large: of('large') }];",
-    "}));",
-    "const { otel, runner, cuts } = rounds[0].large;",
-    "const held = runnerSecrets(large.at).includes(large.user);",
-    "console.log(JSON.stringify({ ratios, held, otel, runner, cuts }));",
+    "const line = `401 from relay: user ${user}; 2 spans passed`;",
+    "for (const of of [at, nested, queried]) await genAiTracing(of, { exporter, log: () => {} });",
+    "const otel = otlpHeaderCut(at)(line);",
+    "const runner = secretRedactor(runnerSecrets(at))(line);",
+    // The [otel] cut over lines quoting each value twice.
+    "const cuts = [at, queried].map((of) => otlpHeaderCut(of)(`401 from relay: ${value(of)} ${value(of)}; 2 spans passed`));",
+    "const held = runnerSecrets(at).includes(user);",
+    "console.log(JSON.stringify({ held, otel, runner, cuts }));",
     "process.exit(0);",
   ].join("\n");
   const env = { ...process.env, AGENTRUN_TELEMETRY: "0", TRACER_DIST: new URL("../dist/", import.meta.url).href };
   delete env.NODE_TEST_CONTEXT;
   const child = spawnSync(process.execPath, ["--max-old-space-size=1024", "--input-type=module", "-e", script], { encoding: "utf8", env, timeout: 20_000, maxBuffer: 16 * 1024 * 1024 });
   assert.equal(child.error?.code ?? child.signal ?? child.status, 0, `the tracer started within 20 s and the child ended on its own (stderr: ${(child.stderr ?? "").slice(-300)})`);
-  const { ratios, held, otel, runner, cuts } = JSON.parse(child.stdout.trim().split("\n").at(-1));
-  const what = {
-    at: "starting the tracer on 8,000 @ and cutting a line quoting its user",
-    nested: "starting the tracer on 4,000 URL starts, each inside the last",
-    queried: "starting the tracer on 1,000 URLs with a query, each inside the last's query",
-    cut: "the [otel] cut of two lines each quoting the value twice",
-  };
-  // Three times what a reading in one pass takes, a twelfth of what one read once per piece takes.
-  const grew = Object.entries(ratios).filter(([, { small, large }]) => large > 48 * Math.max(small, 1)).map(([phase, { small, large }]) => `${what[phase]}: ${Math.round(large)} ms at 16 KB, ${Math.round(small)} ms at 1 KB`);
-  assert.deepEqual(grew, [], "16 times the text takes under 48 times the time");
+  const { held, otel, runner, cuts } = JSON.parse(child.stdout.trim().split("\n").at(-1));
   // The nested queries' value holds `token=a`, so the cut, which has no floor, takes every `a` of the line too.
   assert.deepEqual(cuts.map((cut) => !cut.includes("a@a") && !cut.includes("://") && cut.includes("[redacted] [redacted]") || cut.slice(0, 200)), [true, true], "each quoted value is cut, none of it left");
   assert.equal(held, true, "the URL's user before the last @ is held");

@@ -142,3 +142,111 @@ test("bash on the Workspace streams: pi's api.output gets the first line before 
   assert.equal(outside.ok, false);
   assert.equal(outside.error.code, "spawn_error");
 });
+
+/** A Workspace whose every call is counted by name: what one tool call costs on a disk where each is a round trip. */
+function counted(workspace) {
+  const ops = [];
+  const wrapped = new Proxy(workspace, { get(target, key, receiver) {
+    const value = Reflect.get(target, key, receiver);
+    return typeof value === "function" ? (...args) => (ops.push(String(key)), value.apply(target, args)) : value;
+  } });
+  return { wrapped, ops };
+}
+
+test("read of a small file is a few round trips: its path checked once, its bytes read once, its stat taken again only to see it unchanged; a write is one", async () => {
+  const root = scratch();
+  seed(root);
+  const { wrapped, ops } = counted(localWorkspace(root));
+  const env = piEnv(wrapped, { cwd: "/workspace", env: {}, defaultTimeoutS: 120 });
+  const tools = hostToolsOf({ env: async () => env }, NAMES, ctx, new Map(), fileTools());
+  const read = await call(tools, "read", { path: "/workspace/a.txt" });
+  assert.match(read.text, /one\n.*two\n.*three/s);
+  const tally = (name) => ops.filter((op) => op === name).length;
+  // Before: 3 stats and 4 reads before the text, one stat after it (8). Each is a round trip on a remote disk.
+  assert.equal(tally("read"), 1, `one read of the file's bytes, not one per look at them: ${ops.join(",")}`);
+  assert.ok(tally("stat") <= 3, `the opening stat is the reader's first info: ${ops.join(",")}`);
+  ops.length = 0;
+  await call(tools, "write", { path: "/workspace/w.txt", content: "w" });
+  assert.deepEqual(ops, ["write"]);
+});
+
+test("a file over the whole-read bound, or one replaced by a bigger file after its stat, is read in bounded ranges, never fetched whole", async () => {
+  const root = scratch();
+  seed(root);
+  const huge = Array.from({ length: 70_000 }, (_, i) => `line ${i} ${"x".repeat(12)}`).join("\n");
+  writeFileSync(join(root, "huge.txt"), huge);
+  const inner = localWorkspace(root);
+  const reads = [];
+  let swap;
+  let seen = 0;
+  const recorded = new Proxy(inner, { get(target, key, receiver) {
+    const value = Reflect.get(target, key, receiver);
+    if (key === "stat") return async (...args) => {
+      const stat = await value.apply(target, args);
+      // Replaced by a bigger file right after the reader's opening stat (the second: the first is the path check), as
+      // another writer would: the reader still thinks it small, and its bounded first read finds it isn't.
+      if (swap && args[0] === swap && ++seen === 2) writeFileSync(join(root, swap), huge), (swap = undefined);
+      return stat;
+    };
+    if (key !== "read") return typeof value === "function" ? value.bind(target) : value;
+    return async (rel, range) => (reads.push(range), value.call(target, rel, range));
+  } });
+  const env = piEnv(recorded, { cwd: "/workspace", env: {}, defaultTimeoutS: 120 });
+  const tools = hostToolsOf({ env: async () => env }, NAMES, ctx, new Map(), fileTools());
+  const over = await call(tools, "read", { path: "/workspace/huge.txt" });
+  assert.match(over.text, /^line 0 x/);
+  assert.ok(reads.length > 0 && reads.every((range) => range !== undefined && range.length <= 1024 * 1024 + 1), JSON.stringify(reads));
+  reads.length = 0;
+  swap = "a.txt";
+  const swapped = await call(tools, "read", { path: "/workspace/a.txt" });
+  // The bigger file is a change pi sees (the stat after): its retry reads the file anew, in ranges.
+  assert.equal(swapped.isError, false, swapped.text);
+  assert.ok(reads.length > 1, `the bounded first read, then ranges: ${JSON.stringify(reads)}`);
+  assert.ok(reads.every((range) => range !== undefined && range.length <= 1024 * 1024 + 1), `no read past the bound: ${JSON.stringify(reads)}`);
+});
+
+test("a file rewritten while it is read is read again fresh: the retry's stat and bytes are the file's, never what the first look kept", async () => {
+  const root = scratch();
+  seed(root);
+  const inner = localWorkspace(root);
+  let reads = 0;
+  // Rewrites the file, shorter, just after its bytes are first read, as another writer would: pi reads it again once.
+  const rewriting = new Proxy(inner, { get(target, key, receiver) {
+    const value = Reflect.get(target, key, receiver);
+    if (key !== "read") return typeof value === "function" ? value.bind(target) : value;
+    return async (...args) => {
+      const bytes = await value.apply(target, args);
+      if (++reads === 1) writeFileSync(join(root, "a.txt"), "X\n");
+      return bytes;
+    };
+  } });
+  const env = piEnv(rewriting, { cwd: "/workspace", env: {}, defaultTimeoutS: 120 });
+  const tools = hostToolsOf({ env: async () => env }, NAMES, ctx, new Map(), fileTools());
+  const read = await call(tools, "read", { path: "/workspace/a.txt" });
+  assert.equal(read.isError, false, read.text);
+  assert.match(read.text, /X/);
+  assert.doesNotMatch(read.text, /three/);
+});
+
+test("read of a folder answers what is in it: the run's tools have no listing tool, and bash may be off", async () => {
+  const root = scratch();
+  seed(root);
+  mkdirSync(join(root, "empty"));
+  const tools = onWorkspace(root);
+  const top = await call(tools, "read", { path: "." });
+  assert.equal(top.isError, true, "still a refusal: read opens files");
+  assert.match(top.text, /^EISDIR: illegal operation on a directory, read '[^']*'\. It is a folder; read opens a file in it by its path\. Its 5 entries:\n/);
+  assert.deepEqual(top.text.split("\n").slice(1), ["a.txt", "big.txt", "empty/", "img.png", "sub/"]);
+  const sub = await call(tools, "read", { path: "sub" });
+  assert.deepEqual(sub.text.split("\n").slice(1), ["b.md"]);
+  assert.match((await call(tools, "read", { path: "empty" })).text, /\. It is a folder, and it is empty\.$/);
+});
+
+test("read of a folder lists at most FOLDER_ENTRIES names, and says how many more", async () => {
+  const root = scratch();
+  for (let i = 0; i < 205; i++) writeFileSync(join(root, `f${String(i).padStart(3, "0")}.txt`), "x");
+  const lines = (await call(onWorkspace(root), "read", { path: "." })).text.split("\n");
+  assert.match(lines[0], /Its 205 entries:$/);
+  assert.equal(lines.length, 1 + 200 + 1);
+  assert.equal(lines.at(-1), "…and 5 more");
+});

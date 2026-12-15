@@ -7,12 +7,12 @@
 // A message is open from the moment the run took it until its turn's end closes it, so a follow-up queued behind a turn
 // keeps the run open whatever the door says meanwhile.
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
-import { KINDS } from "./runner/journal-kinds.js";
+import { KINDS, type TurnStop } from "./runner/journal-kinds.js";
 import { ADAPTER_API, MESSAGE, MESSAGE_END, TURN_END } from "./turn-end.js";
 
 /** How a message's turn ended. `answer`: the entry of its answer, null when the turn showed no text. `asked`: a pi turn
  *  that ended on a tool asking the person (ask_person ends the turn, and the run waits for their answer). */
-export type TurnEnd = { status: "answered" | "asked" | "failed" | "interrupted"; answer: number | null; error?: string };
+export type TurnEnd = { status: "answered" | "asked" | "failed" | "interrupted"; answer: number | null; error?: string; stop?: TurnStop | null };
 
 /** The request id prefix of a run's end-of-run turn (learning-run.ts): the server's message, never the person's. */
 export const REFLECT_REQUEST = "learn-reflect-";
@@ -22,6 +22,16 @@ export const REFLECT_REQUEST = "learn-reflect-";
 type Message = { key: string; order: number; placed?: number; end?: TurnEnd; sent?: true; status?: unknown };
 type Obj = Record<string, unknown>;
 const isObject = (value: unknown): value is Obj => typeof value === "object" && value !== null && !Array.isArray(value);
+/** A current turn's structured stop. An explicit but malformed value is still an explicit non-stop: it must never make
+ *  the reader fall back to error words. */
+const stopOf = (data: Obj): { stop?: TurnStop | null } => {
+  if (!("stop" in data)) return {};
+  const stop = data.stop;
+  if (stop === null) return { stop: null };
+  if (!isObject(stop) || typeof stop.kind !== "string" || typeof stop.forGood !== "boolean") return { stop: null };
+  if (stop.limit !== undefined && stop.limit !== "usd" && stop.limit !== "requests") return { stop: null };
+  return { stop: stop as unknown as TurnStop };
+};
 /** An answer's whole text: its text blocks, as a run's answer has always read. */
 const textOf = (content: unknown): string =>
   typeof content === "string" ? content : Array.isArray(content) ? content.filter((b) => isObject(b) && b.type === "text").map((b) => String((b as Obj).text ?? "")).join("\n").trim() : "";
@@ -88,14 +98,14 @@ export class Turns {
       } else if (value.kind === "pi.assistant" && first?.api === ADAPTER_API && first.stopReason === "error" && typeof first.errorMessage === "string") {
         if (fresh) this.#sinceError = first.errorMessage;
       } else if (value.kind === KINDS.turnStart && id !== undefined) {
-        // A CLI run's turn, open from the commit of the message that starts it until its turn end (adapter-loop.ts CliRecord).
+        // A CLI run's turn, open from the commit of the message that starts it until its turn end (runner/loop/cli-record.ts CliRecord).
         this.#take(`c:${id}`, typeof data?.at === "number" ? data.at : now, id);
       } else if (value.kind === KINDS.turnEnd && data) {
         // Turns are taken one at a time, so the end closes the oldest turn still open.
         const message = [...this.#messages.values()].find((one) => one.key.startsWith("c:") && !one.end);
         if (!message) continue;
         const status = data.status === "completed" ? "answered" : data.status === "interrupted" ? "interrupted" : "failed";
-        message.end = { status, answer: null, ...(typeof data.error === "string" ? { error: data.error } : {}) };
+        message.end = { status, answer: null, ...(typeof data.error === "string" ? { error: data.error } : {}), ...stopOf(data) };
       } else if (value.kind === MESSAGE && typeof data?.id === "string") {
         this.#take(`m:${data.id}`, now, id ?? this.#seen);
       } else if (value.kind === MESSAGE_END && typeof data?.id === "string") {
@@ -123,7 +133,7 @@ export class Turns {
         // #1424's bridge wrote a failed turn's error on the root, then its end with none (and a relaunch writes one for a
         // turn whose end it never wrote): the error is the bridge's newest since that message was sent.
         const error = typeof data.error === "string" ? data.error : status === "failed" && message === this.#sent ? this.#sinceError : undefined;
-        message.end = { status, answer: status === "answered" ? answer : null, ...(error === undefined ? {} : { error }) };
+        message.end = { status, answer: status === "answered" ? answer : null, ...(error === undefined ? {} : { error }), ...stopOf(data) };
       }
     }
     for (const value of submissions) this.#settle(value, skip, now);

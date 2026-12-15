@@ -72,7 +72,7 @@ test("a pane's own Mode 2 Workspace, its agent's workspace, passes the E2B provi
   // The recorder refuses the create, so no computer comes of it, at the claim or at the first tool call that uses it
   // (where the provider makes it then): what the provider was asked, past its check, is the point.
   const made = (async () => {
-    const answer = await computerForClaim({ runId: RUN, epoch: 1, computer: { kind: "sandbox", provider: "e2b" } }, store, {
+    const answer = await computerForClaim({ runId: RUN, epoch: 1, server: "0123456789ab", startedAt: 1_764_547_200_000, computer: { kind: "sandbox", provider: "e2b" } }, store, {
       mode: 2, kinds: KINDS, sealKey,
       providers: { e2b: async () => new E2BProvider({ apiKey: E2B_KEY, Sandbox: sdk.Sandbox, daemonPath: DAEMON_PATH, kind: "linux" }) },
       spec: computerSpecOf({}),

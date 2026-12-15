@@ -11,7 +11,7 @@ import (
 	"testing"
 )
 
-var updateGolden = flag.Bool("update-golden", false, "rewrite testdata/script-filter-*.txt from the filters as built")
+var updateGolden = flag.Bool("update-golden", false, "rewrite testdata/*-filter-*.txt from the filters as built")
 
 // render is a filter as text, one instruction a line: code, jump if true, jump if false, constant.
 func render(ins []insn) string {
@@ -32,35 +32,39 @@ func TestTheScriptFilterIsPinned(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got := render(ins)
-			path := filepath.Join("testdata", "script-filter-"+a.name+".txt")
-			if *updateGolden {
-				if err := os.MkdirAll("testdata", 0o755); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(path, []byte(got), 0o644); err != nil {
-					t.Fatal(err)
-				}
-			}
-			want, err := os.ReadFile(path)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got != string(want) {
-				gotLines, wantLines := strings.Split(got, "\n"), strings.Split(string(want), "\n")
-				for i := 0; i < len(gotLines) || i < len(wantLines); i++ {
-					var g, w string
-					if i < len(gotLines) {
-						g = gotLines[i]
-					}
-					if i < len(wantLines) {
-						w = wantLines[i]
-					}
-					if g != w {
-						t.Fatalf("the script filter changed at instruction %d: %q, pinned %q (%d instructions, pinned %d)", i, g, w, len(gotLines)-1, len(wantLines)-1)
-					}
-				}
-			}
+			pinned(t, filepath.Join("testdata", "script-filter-"+a.name+".txt"), render(ins))
 		})
+	}
+}
+
+// pinned compares `got` with the file at `path`, rewriting it first with -update-golden.
+func pinned(t *testing.T, path, got string) {
+	t.Helper()
+	if *updateGolden {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(got), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != string(want) {
+		gotLines, wantLines := strings.Split(got, "\n"), strings.Split(string(want), "\n")
+		for i := 0; i < len(gotLines) || i < len(wantLines); i++ {
+			var g, w string
+			if i < len(gotLines) {
+				g = gotLines[i]
+			}
+			if i < len(wantLines) {
+				w = wantLines[i]
+			}
+			if g != w {
+				t.Fatalf("the filter pinned in %s changed at instruction %d: %q, pinned %q (%d instructions, pinned %d)", path, i, g, w, len(gotLines)-1, len(wantLines)-1)
+			}
+		}
 	}
 }

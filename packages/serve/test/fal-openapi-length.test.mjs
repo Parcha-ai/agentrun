@@ -51,6 +51,20 @@ async function quote(endpoint, input, { rules, reader = recorded(), unitPrice = 
   return falMeter({ lengths }).quote("run_model", { endpoint_id: endpoint, input }, pricing(unitPrice, unit), signal);
 }
 
+test("reported units need an unambiguous rate when duration is estimated", async () => {
+  const q = await quote(KLING26, { duration: "abc" }, { unitPrice: 0.07 });
+  const item = { status: "completed", request_id: "job", result: { duration: 5 } };
+  const charge = (fields) => q.chargeOf({ structuredContent: { ...item, ...fields } });
+  assert.equal(q.holdUsd, 1.4);
+  assert.equal(charge({}), null, "a video's duration alone is not its billable units");
+  assert.equal(q.unitUsd, undefined, "audio changes the rate on this model");
+  assert.equal(charge({ billable_units: 5 }), null);
+  assert.equal(charge({ billable_units: 5, result: { usage: { cost: 0.6 } } }), 0.6);
+  const single = await quote(HAND, { duration: "abc" }, { unitPrice: 0.07 });
+  assert.equal(single.unitUsd, 0.07);
+  assert.equal(single.chargeOf({ structuredContent: { ...item, billable_units: 5 } }), 0.35);
+});
+
 test("an endpoint whose OpenAPI leaves one length field is priced at the duration the job names", async () => {
   const reader = recorded();
   const flash = await quote(FLASH, { prompt: "a fox in the snow", duration: 8 }, { reader, unitPrice: 0.07 });
@@ -91,11 +105,11 @@ test("a job that names no duration is refused, never priced at the schema's defa
   assert.match(refused.unpriceable ?? "", /names no length \(its duration; the model's default is not priced\)/);
 });
 
+// Kling v4 text-to-video, Kling 2.6 pro and Mirelo SFX 2.0 are priced from rate tables (fal-rate-tables.ts), which
+// win over a derived rule, so their schemas are read here by falLengthRuleOf alone.
 test("a schema with multi_prompt is refused whatever the job sends: its shots may set the length billed", async () => {
-  for (const input of [{ prompt: "a fox", duration: 5 }, { duration: 5, multi_prompt: [{ prompt: "a", duration: 3 }, { prompt: "b", duration: 9 }] }]) {
-    const refused = await quote(V4, input);
-    assert.match(refused.unpriceable ?? "", /fal's OpenAPI for it gives its input multi_prompt, which can split or extend the output past its duration/, refused.unpriceable);
-  }
+  const { falLengthRuleOf } = await load();
+  assert.match(falLengthRuleOf(DOCS[V4], V4).why ?? "", /^gives its input multi_prompt, which can split or extend the output past its duration/);
 });
 
 test("a video-to-video schema with a video_url is refused: fal could bill the input's length", async () => {
@@ -104,10 +118,9 @@ test("a video-to-video schema with a video_url is refused: fal could bill the in
 });
 
 test("a schema with a setting that moves the rate, or a count of outputs, is refused", async () => {
-  const audio = await quote(KLING26, { prompt: "a fox", duration: "5" });
-  assert.match(audio.unpriceable ?? "", /gives its input generate_audio, a setting fal bills per-second models at their own rates by/, audio.unpriceable);
-  const samples = await quote(MIRELO, { prompt: "rain", duration: 10 });
-  assert.match(samples.unpriceable ?? "", /gives its input num_samples, which can ask for more than one output/, samples.unpriceable);
+  const { falLengthRuleOf } = await load();
+  assert.match(falLengthRuleOf(DOCS[KLING26], KLING26).why ?? "", /gives its input generate_audio, a setting fal bills per-second models at their own rates by/);
+  assert.match(falLengthRuleOf(DOCS[MIRELO], MIRELO).why ?? "", /gives its input num_samples, which can ask for more than one output/);
 });
 
 test("an OpenAPI read that fails is refused with words, and is not kept: the next job reads again", async () => {
@@ -134,7 +147,7 @@ test("a hand rule wins: an endpoint in NAMED_LENGTH never reads the OpenAPI", as
   assert.deepEqual(reader.reads, []);
   const { derivesLength } = await load();
   // A hand length rule, input media, a talking head, compose's timeline, and a rate priced by settings here (RATE_TIERS).
-  for (const endpoint of [HAND, "fal-ai/elevenlabs/dubbing", "veed/fabric-1.0", "fal-ai/ffmpeg-api/compose", "fal-ai/veo3.1/reference-to-video"]) assert.equal(derivesLength(endpoint, "seconds"), false, endpoint);
+  for (const endpoint of [HAND, "fal-ai/elevenlabs/dubbing", "veed/fabric-1.0", "fal-ai/ffmpeg-api/compose", "fal-ai/veo3.1/image-to-video"]) assert.equal(derivesLength(endpoint, "seconds"), false, endpoint);
   assert.equal(derivesLength(FLASH, "seconds"), true);
   assert.equal(derivesLength(FLASH, "minutes"), false, "only per-second endpoints");
 });
@@ -155,15 +168,15 @@ test("a reading is kept an hour, a rule or why there is none, for at most so man
   const rules = falLengthRules({ read: reader.read, now: () => clock, max: 2 });
   await quote(FLASH, { duration: 5 }, { rules });
   await quote(FLASH, { duration: 6 }, { rules });
-  await quote(V4, { duration: 5 }, { rules });
-  await quote(V4, { duration: 5 }, { rules });
-  assert.deepEqual(reader.reads, [FLASH, V4], "each read once: the rule and the refusal are both kept");
+  await quote(MMAUDIO, { duration: 5 }, { rules });
+  await quote(MMAUDIO, { duration: 5 }, { rules });
+  assert.deepEqual(reader.reads, [FLASH, MMAUDIO], "each read once: the rule and the refusal are both kept");
   clock = FAL_SCHEMA_TTL_MS;
   await quote(FLASH, { duration: 5 }, { rules });
-  assert.deepEqual(reader.reads, [FLASH, V4, FLASH], "read again after an hour");
+  assert.deepEqual(reader.reads, [FLASH, MMAUDIO, FLASH], "read again after an hour");
   await quote(MASTER, { duration: "5" }, { rules });
-  await quote(V4, { duration: 5 }, { rules });
-  assert.deepEqual(reader.reads.slice(3), [MASTER, V4], "past two endpoints the oldest kept goes");
+  await quote(MMAUDIO, { duration: 5 }, { rules });
+  assert.deepEqual(reader.reads.slice(3), [MASTER, MMAUDIO], "past two endpoints the oldest kept goes");
 });
 
 test("fal's OpenAPI is read on fal's host alone: https, no redirect followed, no key, under a byte cap", async () => {

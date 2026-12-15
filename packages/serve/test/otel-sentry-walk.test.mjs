@@ -75,6 +75,8 @@ function standIn() {
             io.onEvent({ type: "tool_start", callId: call.callId, name: "write", args: call.args });
             const result = await host.call(call.args, { callId: call.callId, signal: io.signal });
             io.onEvent({ type: "tool_end", callId: call.callId, name: "write", isError: Boolean(result.isError), result: result.text });
+            // The answer, after the call's result: a turn whose last word is a call is one with no answer.
+            io.onEvent({ type: "text", delta: "Wrote it." });
             await ask(REQUESTS.openai);
             await ask(REQUESTS.plan);
             io.onEvent({ type: "turn_end", status: "completed" });

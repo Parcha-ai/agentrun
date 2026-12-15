@@ -7,10 +7,9 @@
 // janitor asks the same question of an owner it lists (ownerGoneOf). Nothing here knows a vendor: a provider is made by the caller.
 import { randomBytes } from "node:crypto";
 import { type ComputerOwner, type ComputerProvider, type ComputerSettingKind, configurationOf, PROVIDERS, type Result, serves } from "@parcha/agentrun-computer";
+import { agentComputerEvents } from "./agent-computer-event.js";
 import { agentComputerHoldKey as holdKey, agentComputerRecordKey as recordKey, type AgentComputerRecordChange, type Store } from "../store/store.js";
 import { asOwnWords, ownWords } from "./provider-error-words.js";
-
-export { agentComputerHoldKey } from "../store/store.js";
 
 /** The settings key of this server's id. */
 export const SERVER_ID_KEY = "server_id";
@@ -115,9 +114,9 @@ export function liveHolderOf(store: { readonly runs?: Pick<Store["runs"], "get">
   return async (holder) => !holder.startsWith(DELETER) && (!runs || LIVE_RUN.has((await runs.get(holder))?.state ?? ""));
 }
 
-/** The hold row: its holder, the claim's epoch (a run's), this take of it (`id`, so no two takes are one row), when it
- *  took it, and while it is letting go, until when it keeps others off. */
-type HoldRow = { readonly v: 1; readonly run: string; readonly epoch?: number; readonly id: string; readonly at: string; readonly until?: string };
+/** The hold row: its holder, the claim's epoch and its run's start (a run's), this take of it (`id`, so no two takes are
+ *  one row), when it took it, and while it is letting go, until when it keeps others off. */
+export type HoldRow = { readonly v: 1; readonly run: string; readonly epoch?: number; readonly started?: number; readonly id: string; readonly at: string; readonly until?: string };
 
 /** Why a run cannot have the agent's computer: another run, still going, holds it, a holder is letting it go, or a later
  *  claim of the same run holds it. Serve's own words (provider-error-words.ts), which name the run and the fix. */
@@ -150,8 +149,10 @@ export interface AgentComputerHold {
  * that claim at once never both make one. The hold is one settings row per agent naming its holder and the claim's
  * epoch, taken with the store's putIfAbsent (of two writers the first wins). A hold of another run still going
  * (`isLive`), or any hold letting go (until its time: its holder is detaching or deleting the computer), refuses this
- * one in words naming it. A hold of `run`'s own at a higher epoch refuses this claim (fenced); one at this epoch or
- * below (a claim this one resumes) is taken over, as is a hold of a run that ended: with the store's replaceIf on the
+ * one in words naming it. A hold of `run`'s own at a higher epoch refuses this claim (fenced), including when a start is
+ * absent during a rolling upgrade. The run's hold at this epoch or below can be taken over. The same applies to a hold
+ * of an ended run or of `run`'s ID under a different known start. A takeover uses the
+ * store's replaceIf on the
  * row as read, so of two that find the same holder only one replaces it, and one that finds the row changed (taken, or
  * let go) reads it again. Each take is its own row, so a hold taken over is no longer the old take's: its cleanup
  * (releasing, letGo) finds the row changed and does nothing. `until`: a hold that keeps others off until then from
@@ -162,13 +163,14 @@ export async function holdAgentComputer(
   agentId: string,
   run: string,
   isLive: (holder: string) => Promise<boolean>,
-  { epoch, until }: { readonly epoch?: number; readonly until?: number } = {},
+  { epoch, started, until }: { readonly epoch?: number; readonly started?: number; readonly until?: number } = {},
 ): Promise<AgentComputerHold> {
   const key = holdKey(agentId);
   let mine: HoldRow = {
     v: 1,
     run,
     ...(epoch === undefined ? {} : { epoch }),
+    ...(started === undefined ? {} : { started }),
     id: randomBytes(6).toString("hex"),
     at: new Date().toISOString(),
     ...(until === undefined ? {} : { until: new Date(until).toISOString() }),
@@ -195,14 +197,13 @@ export async function holdAgentComputer(
   };
   for (let tries = 0; tries < 3; tries++) {
     const held = (await store.settings.putIfAbsent(key, mine)) as Partial<HoldRow> | null | undefined;
-    const holder = typeof held?.run === "string" ? held.run : undefined;
-    // This take's own row is in the store with the bytes of the value just supplied.
-    if (held?.id === mine.id) return hold;
-    if (holder === run && epoch !== undefined && typeof held?.epoch === "number" && held.epoch > epoch) throw fencedBy(run, held.epoch, epoch);
-    if (holder !== undefined && typeof held?.until === "string" && Date.parse(held.until) > Date.now()) throw lettingGo(holder);
-    if (holder !== undefined && holder !== run && (await isLive(holder))) throw heldBy(holder);
-    // An ended run's hold, an earlier claim's of this run (or a row that names none): replaced only while it is still the
-    // row read.
+    const decision = agentComputerEvents.take(held, mine, Date.now);
+    if (decision.action === "mine") return hold;
+    if (decision.action === "fenced") throw fencedBy(run, decision.epoch, decision.mine);
+    if (decision.action === "releasing") throw lettingGo(decision.holder);
+    if (decision.action === "check-live" && (await isLive(decision.holder))) throw heldBy(decision.holder);
+    // An ended run's hold (a removed run's of this id too), an earlier claim's of this run (or a row that names none):
+    // replaced only while it is still the row read.
     if (await store.settings.replaceIf(key, held ?? null, mine)) return hold;
   }
   throw ownWords("this agent's own computer changed hands three times while this run claimed it: start this run again");
@@ -296,8 +297,9 @@ type Runs = { readonly runs?: Pick<Store["runs"], "get"> | undefined };
 /** Whether the agent's hold keeps others off now: a run still going holds it, or a holder is letting it go. */
 async function heldNow(store: Holding & Runs, agentId: string): Promise<boolean> {
   const held = (await store.settings.get(holdKey(agentId))) as Partial<HoldRow> | null | undefined;
-  if (typeof held?.run !== "string") return false;
-  return (typeof held.until === "string" && Date.parse(held.until) > Date.now()) || (await liveHolderOf(store)(held.run));
+  const decision = agentComputerEvents.holder(held, Date.now);
+  if (decision.action === "free") return false;
+  return decision.action === "releasing" || (await liveHolderOf(store)(decision.holder));
 }
 
 /**

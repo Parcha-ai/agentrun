@@ -7,9 +7,8 @@ import { fileURLToPath } from 'node:url';
 import { Unavailable } from './host/kernel.js';
 
 /**
- * The Agent SDK and Claude Code versions this harness is built and tested
- * with (docs/workspaces.md §5.2). The harness drives CLI internals that move
- * between releases: the transcript the mirror carries, the `system/init`
+ * The harness pins the SDK and Claude Code versions because it depends on CLI internals:
+ * the transcript the mirror carries, the `system/init`
  * tool set `builtins: true` is pinned against, the spawn arguments and env
  * `sandboxSpawn` checks. So the installed SDK must be the pinned one (pnpm
  * only warns on a peer mismatch), and the CLI in the VM image is the one

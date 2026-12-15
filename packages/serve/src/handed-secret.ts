@@ -3,7 +3,7 @@
 // shorter key would be laid for the run and never cut from what it writes. A key goes in a header, so it is visible
 // ASCII alone: each character one UTF-16 unit, one code point and one byte, so every count of it agrees.
 import type { InputIssue } from "./errors.js";
-import { MIN_SECRET } from "./learn/secrets.js";
+import { MIN_SECRET } from "./redact/secrets.js";
 
 /** A handed key's characters: visible ASCII alone, no space. The API's schema states the same (openapi.ts). */
 export const HANDED_SECRET = /^[\x21-\x7e]+$/;

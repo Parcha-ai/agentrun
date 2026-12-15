@@ -10,6 +10,7 @@ import { readFileSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { mock, test } from "node:test";
+import { SCRIPT_ROUTES } from "../dist/api-only.js";
 import { COMPUTER_ROUTES } from "../dist/computer-routes.js";
 import * as owner from "../dist/owner.js";
 import { ROUTES } from "../dist/server.js";
@@ -454,6 +455,8 @@ test("every route, called with no credential, enforces its public, owner, API or
       else if (route.name === "revokeCaller" && headers.cookie) assert.equal(res.status, 403, `${route.method} ${path} with the session: ${res.status} ${res.text}`);
       // A fal job's price is the operator's (fal-quote.ts): the server's own token alone, never the console's session.
       else if (route.name === "quoteFalJob" && headers.cookie) assert.equal(res.status, 403, `${route.method} ${path} with the session: ${res.status} ${res.text}`);
+      // So is a script whose calls its backend answers (remote-script.ts): the server's own token alone.
+      else if (SCRIPT_ROUTES.includes(route.name) && headers.cookie) assert.equal(res.status, 403, `${route.method} ${path} with the session: ${res.status} ${res.text}`);
       // An OAuth callback takes neither: only the cookie its own start set in the browser that started it.
       else if (route.name === "mcpOAuthCallback") assert.equal(res.status, 403, `${route.method} ${path}: ${res.status} ${res.text}`);
       else assert.ok(![401, 403].includes(res.status), `${route.method} ${path} with ${headers.cookie ? "the session" : "the token"}: ${res.status} ${res.text}`);

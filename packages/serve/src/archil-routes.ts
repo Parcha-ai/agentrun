@@ -36,6 +36,7 @@ import { envValue, type KeyEnv, type KeyMeta, keyMetaOf } from "./key-meta.js";
 import { registerNotSecretWrite, registerSecretPage, registerSecretWrite, secretName } from "./secret-writes.js";
 import { readLaunchBody } from "./run-launch.js";
 import { putSealedKey, removeSealedKey } from "./server-keys.js";
+import { clearLastStart } from "./workspace/provider-last-start.js";
 import type { RunState, Store } from "./store/index.js";
 import { unknownFields } from "./validate.js";
 import { ArchilClaimRefused } from "./workspace/archil-claim.js";
@@ -166,6 +167,9 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
       if (value === null) await removeSealedKey(store, row);
       else await putSealedKey(store, sealKey, row, value as string);
     }
+    // Archil's last start (provider-last-start.ts) under the key before is another setup's, as a key saved in Settings →
+    // Computers clears it (computers.ts); one the environment's key wins over changes nothing a run reads.
+    if (entries.some(([name]) => envValue(env, name) === undefined)) await clearLastStart(store.settings, "archil", "keys");
     await saveArchilSettings(store, settings);
     return view();
   }

@@ -528,14 +528,28 @@ class ArchilWorkspace implements Workspace {
     }
   }
 
-  /** The size of file `rel` from its folder's listing (0 when it is not there yet). */
+  /** The size before or after an append (0 when the file is not there yet). */
   async #sizeOf(rel: string): Promise<number> {
+    return (await this.#fileAt(rel))?.size ?? 0;
+  }
+
+  /** A key prefix can also match longer names. Only the exact key supplies file metadata. */
+  async #fileAt(rel: string): Promise<Entry | undefined> {
     const key = this.#key(rel);
     for await (const page of this.#pages(key, false)) {
       const found = page.objects.find((o) => o.key === key);
-      if (found !== undefined) return found.size;
+      if (found !== undefined) return { name: rel.slice(rel.lastIndexOf("/") + 1), kind: "file", size: found.size, mtimeMs: found.mtimeMs ?? 0 };
     }
-    return 0;
+    return undefined;
+  }
+
+  async fileEntry(path: string): Promise<Entry | undefined> {
+    const rel = ArchilWorkspace.#below(path, "a file").join("/");
+    try {
+      return await this.#fileAt(rel);
+    } catch (error) {
+      throw this.#failed(error, rel, "list");
+    }
   }
 
   /** What is at `path`, from its folder's listing: a file (its size, and its time when the listing gives one, else 0),
@@ -585,6 +599,34 @@ class ArchilWorkspace implements Workspace {
       if (kind === "file") throw new WorkspaceError("REFUSED", `${show(rel)} is not a directory`, { path: rel });
     }
     return [...entries.values()].sort((a, b) => byName(a.name, b.name));
+  }
+
+  /** Everything under `dir`, flat: the disk's recursive listing of its prefix, a page (up to 1,000 keys) a call, so a
+   *  folder of many folders is a few calls, not one a folder. A folder is its own entry where the disk keeps its key
+   *  ("<key>/"). `after` is the disk's start-after, so a caller passing a folder by starts the next listing past it. */
+  async *listDeep(dir: string, { after }: { readonly after?: string } = {}): AsyncGenerator<readonly Entry[]> {
+    const rel = relativeSegments(dir).join("/");
+    const prefix = `${this.#key(rel)}/`;
+    let token: string | undefined;
+    const seen = new Set<string>();
+    do {
+      let page: ArchilListPage;
+      try {
+        page = await this.#disk.listPage(prefix, { recursive: true, ...(token !== undefined ? { token } : after !== undefined ? { startAfter: `${prefix}${after}` } : {}) });
+      } catch (error) {
+        throw this.#failed(error, rel, "list");
+      }
+      const entries: Entry[] = [];
+      for (const { key, size, mtimeMs } of page.objects) {
+        if (!key.startsWith(prefix) || key === prefix) continue;
+        const name = key.slice(prefix.length);
+        entries.push(name.endsWith("/") ? { name: name.slice(0, -1), kind: "dir", size: 0, mtimeMs: mtimeMs ?? 0 } : { name, kind: "file", size, mtimeMs: mtimeMs ?? 0 });
+      }
+      yield entries;
+      token = page.next;
+      if (token !== undefined && seen.has(token)) break;
+      if (token !== undefined) seen.add(token);
+    } while (token !== undefined);
   }
 
   async mkdir(dir: string): Promise<void> {

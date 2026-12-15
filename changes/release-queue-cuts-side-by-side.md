@@ -1,0 +1,5 @@
+---
+packages: repo
+kind: ci
+---
+The merge queue packs, signs and smokes each of its cuts of a commit in jobs of its own, side by side, so a release takes its archives about 7 minutes into the queue run instead of up to 21. One job used to pack the queue's three cuts in turn and one job smoked them all after the last was packed. The release's tree is usually the first cut, packed 4 minutes in, but its receipts waited for the other two builds: beta.551 and beta.552 got them 11 and 13.6 minutes into the queue run, and their verify jobs took 5.0 and 7.7 minutes instead of about 2. A slow verify job also holds back the next release's cut, which waits until every earlier release has started its uploads: beta.553's cut waited 7.2 minutes on beta.552's. `release-archives-alone` and `release-archives-after` now pack the second and third cuts, each with its own sign and smoke job, and keep their artifacts under the prefixes `alone-` and `after-`. `scripts/release-prebuilt.mjs` takes the archives from the cut whose pack job kept the tag's tree, and does not wait for the other cuts' jobs.

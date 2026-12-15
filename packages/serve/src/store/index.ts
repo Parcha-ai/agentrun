@@ -22,6 +22,6 @@ export { cleanText, type Dialect, SQLITE } from "./dialect.js";
 export { DEFAULT_STORE_POOL_SIZE, MAX_STORE_POOL_SIZE, openStore, type OpenStoreOptions, storePlace, storePoolSize, storeTarget, type StoreTarget } from "./open.js";
 export { CLOCK_WARN_MS, DEFAULT_SCHEMA, openPostgresStore, type PostgresStoreOptions, postgresWhere } from "./postgres/store.js";
 export { GETTING_CEILING, LEASE_DEADLINE_MS, OWNER_WAIT_MS, PgConnection, SCHEMA_NAME, STORE_CONNECT_TIMEOUT_MS, Unanswered } from "./postgres/connection.js";
-export { dropPostgresSchema, LAST_UNMARKED, marksBreaking, migrate, type Migration, migrationsIn, runnerFloorOf, runnerOn, RUNNERS_BREAKING, type SchemaState, versionOf as postgresVersionOf } from "./postgres/migrate.js";
+export { AppliedMigrationChanged, dropPostgresSchema, LAST_UNMARKED, marksBreaking, MIGRATE_ENV, migrate, migrateMode, type Migration, migrationsIn, runnerFloorOf, runnerOn, RUNNERS_BREAKING, type SchemaState, StoreAwaitsMigration, versionOf as postgresVersionOf } from "./postgres/migrate.js";
 export { applyRunPatch, RUN_COLUMNS, runOf, type RunRecord } from "./sqlite/run-patch.js";
 export { readLaunch, writeLaunch } from "./sqlite/run-launch.js";

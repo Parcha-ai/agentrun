@@ -11,7 +11,7 @@ import { assertArchiveContent, scanSourceContent } from "../../../scripts/releas
 import { planImport, runImport } from "../dist/import.js";
 import { redactedAnswer, redactedCall } from "../dist/key-refusal.js";
 import { unstorable } from "../dist/learn/check.js";
-import { redactSecrets } from "../dist/learn/secrets.js";
+import { redactSecrets } from "../dist/redact/secrets.js";
 import { Observations } from "../dist/observation/observer.js";
 import { scrub } from "../dist/secret-cut.js";
 import { claudeSession } from "./fixtures/import-sessions.mjs";

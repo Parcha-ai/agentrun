@@ -1,12 +1,12 @@
 // Backend SDK calls remain in their application. This inbox only records their evidence and immutable completion;
 // the ordinary fenced runner owns journals, reflection, checking and learning commits.
 import { cliCaptureOf } from "../source-sync/capture.js";
-import { sourceKey } from "../source-sync/registry.js";
+import { captureRevisionGuard } from "../source-sync/store.js";
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { inspectWorkflow, resolveSchemaForWorkflow } from "@parcha/agentrun-dsl";
 import { ApiError, invalid } from "../errors.js";
 import { canonical, isObject, cliLearningOf, learningSettingForBody, type AgenticBody } from "../store/agent-body.js";
-import { RunPurged, type Claim, type LearningAt, type RunOrigin, type Store, type SettingRow, type SettingsGuard } from "../store/store.js";
+import { RunPurged, type Claim, type LearningAt, type RunOrigin, type Store, type SettingRow, type Settings, type SettingsGuard } from "../store/store.js";
 import { Unanswered } from "../store/postgres/connection.js";
 import type { AgentEntry } from "../agents-store.js";
 import { uuidv7 } from "../ids.js";
@@ -104,6 +104,12 @@ export type SdkInbox = {
 const keyOf = (id: string) => `sdk-run:${id}`;
 /** The settings key an SDK run's record is kept under (the run's delete with its agent's: agent-delete.ts). */
 export const sdkRunKey = keyOf;
+
+/** Remove only this run's inbox. Other inboxes that copied its learning are scrubbed by forgetSdkCopies. */
+export function forgetSdkInbox(settings: Pick<Settings, "remove">, runId: string): Promise<void> {
+  return settings.remove(sdkRunKey(runId));
+}
+
 /** An inbox takes evidence until an hour after its start or its latest events batch, and never past a day after its start. */
 const SDK_OPEN_MS = 3_600_000;
 export const SDK_MAX_OPEN_MS = 86_400_000;
@@ -371,7 +377,7 @@ export class SdkRuns {
     const sourceGuards: SettingsGuard[] = cli ? [{ key: `cli-learning-connection:${cli.connection_id}`, fields: { active: true, generation: cli.connection_generation, agent_id: entry.agent.id } }] : [];
     if (capture) {
       entry = { ...entry, revision: capture.revision };
-      if (capture.source) sourceGuards.push({ key: sourceKey(entry.agent.id), fields: { id: capture.source.id, capture_revision: capture.source.capture_revision } });
+      if (capture.source) sourceGuards.push(captureRevisionGuard(entry.agent.id, capture.source));
     }
     const binding = sdkOf(entry.revision?.body);
     if (cli) {

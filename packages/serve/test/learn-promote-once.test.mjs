@@ -30,6 +30,7 @@ import { hookServer } from "./trigger-support.mjs";
 const CALLER = "token:default";
 
 const { openSqliteStore } = await import("../dist/store/sqlite/store.js");
+const { StoreLaunchMissing } = await import("../dist/store/store.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { childLoops } = await import("../dist/runner/run-child-host.js");
@@ -592,6 +593,8 @@ test("(a) compile_after 5, 5 own completed runs then 250 workflow-served runs, t
     settings: { get: async () => undefined },
     runs: {
       get: async (id) => rows.find((row) => row.id === id),
+      // No run here has a launch row: none denied tools at its start (learn/compile.ts deniedAtStart).
+      launch: async (runId) => { throw new StoreLaunchMissing(runId); },
       list: async ({ state, archived, limit } = {}) => newestFirst.filter((row) => (state === undefined || row.state === state) && (archived === undefined || (row.archivedAt !== null) === archived)).slice(0, limit),
     },
     agents: { revision: async () => ({ body: { learning: { compile_after: 5 } } }) },

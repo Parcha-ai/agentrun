@@ -143,6 +143,14 @@ test("a deploy on Postgres: a second server waits for the first's owner lock ins
   };
   const first = start("first");
   const firstPort = Number(/^agentrun-serve on http:\/\/127\.0\.0\.1:(\d+)\/v2 /m.exec(await printed(first.child, /^Open /m))[1]);
+  const api = client(`http://127.0.0.1:${firstPort}/v2`, TOKEN);
+  assert.equal((await api("POST", "/agents", agent("guide"))).status, 201);
+  const run = await api("POST", "/agents/guide/runs", { input: { content: "Read." } });
+  const path = `/runs/${run.body.run_id}/messages`;
+  const steer = { content: "Use Q3.", expect_mode: "steer" };
+  const key = { "idempotency-key": "guided" };
+  const accepted = await api("POST", path, steer, key);
+  assert.equal(accepted.status, 202, JSON.stringify(accepted.body));
   // The second starts while the first holds the schema (a rolling deploy): it waits, saying so, and never exits.
   const second = start("second");
   const secondUp = printed(second.child, /^Open /m);
@@ -156,6 +164,12 @@ test("a deploy on Postgres: a second server waits for the first's owner lock ins
     AND classid::bigint = (hashtext($1)::bigint & 4294967295) AND objid::bigint = (hashtext('owner')::bigint & 4294967295)`, [schema]);
   const secondPort = Number(/^agentrun-serve on http:\/\/127\.0\.0\.1:(\d+)\/v2 /m.exec(await secondUp)[1]);
   assert.equal((await fetch(`http://127.0.0.1:${secondPort}/v2/health`)).status, 200, "the second serves the schema");
+  // Independent roots share no local replay file. The replacement still knows the committed message.
+  const replacement = client(`http://127.0.0.1:${secondPort}/v2`, TOKEN);
+  const replay = await replacement("POST", path, steer, key);
+  assert.equal(replay.headers.get("idempotent-replayed"), "true");
+  assert.deepEqual(replay.body, accepted.body);
+  assert.equal((await admin(`SELECT id FROM "${schema}".commands WHERE run_id = $1`, [run.body.run_id])).length, 1);
   const code = await Promise.race([first.exited, new Promise((resolve) => setTimeout(() => resolve("still running"), 30_000))]);
   assert.equal(code, 1, `the first exits 1 once another server holds its schema: ${first.err.join("\n")}`);
   assert.ok(first.err.some((line) => /another server took the store in the Postgres schema/.test(line)), "saying why");

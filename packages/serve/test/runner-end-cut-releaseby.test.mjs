@@ -23,7 +23,7 @@ const { startRunner, runnerStopBy, runnerReserveMs } = await import("../dist/run
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { releaseBoundMs } = await import("../dist/runner/loop-contract.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
-const { computerForClaim } = await import("../dist/workspace/index.js");
+const { claimComputer } = await import("../dist/workspace/index.js");
 const { STORE_FILE } = await import("../dist/store/sqlite/store.js");
 
 const RUN = "run-1";
@@ -132,7 +132,7 @@ async function oneRun(t, docker, script, leaseMs) {
   await server.flush?.();
   const computerDeps = { kinds: KINDS, providers: { docker: () => docker.provider }, spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }), check: { readBackOf } };
   const route = { model: "claude-sonnet-5.5", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => "not-a-secret" }, fetch: scriptedOrigin(script) };
-  const deps = { env: {}, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim, computerDeps };
+  const deps = { env: {}, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: claimComputer, computerDeps };
   runner = startRunner({ store, name: "runner-a", ...timing(leaseMs), createLoop: createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(launch, run, deps, claim)) });
   const rows = () => {
     const db = new DatabaseSync(join(dir, STORE_FILE), { readOnly: true });
