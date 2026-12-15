@@ -1,7 +1,7 @@
 /** A provider can report the cost of a paid job after its submit answered. Keep only a
  *  run-local receipt digest and, when known, the dollar rate of a reported unit. */
 export type AwaitingCharge = { key: string; unitUsd?: number };
-export type AmendCharge = (key: string, price: (unitUsd?: number) => number | undefined) => Promise<number | undefined>;
+export type AmendCharge = (key: string, price: (unitUsd?: number) => number | undefined | Promise<number | undefined>) => Promise<number | undefined>;
 
 /** Fold the first valid amendment into the original unknown turn of this session.
  *  No new request or turn, and no edits to the append-only journal. */

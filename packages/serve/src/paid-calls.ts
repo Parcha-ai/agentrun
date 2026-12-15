@@ -172,7 +172,18 @@ export const inToolCall = (): boolean => ledgers.getStore() !== undefined;
 export const carriedLedger = (): Ledger | undefined => {
   const ledger = ledgers.getStore();
   if (!ledger) return undefined;
-  return { call: ledger.call, ...(ledger.paid ? { paid: { admit: (request) => ledger.paid!.admit(request), settle: (id, usd, options) => ledger.paid!.settle(id, usd, options) } } : {}), ...(ledger.pause ? { pause: ledger.pause } : {}), ...(ledger.raises ? { raises: ledger.raises } : {}), ...(ledger.refused ? { refused: ledger.refused } : {}) };
+  const { paid, call, pause, raises, refused } = ledger;
+  return {
+    call,
+    ...(paid ? { paid: {
+      admit: (request) => paid.admit(request),
+      settle: (id, usd, options) => paid.settle(id, usd, options),
+      amend: async (key, price) => paid.amend?.(key, price),
+    } } : {}),
+    ...(pause ? { pause } : {}),
+    ...(raises ? { raises } : {}),
+    ...(refused ? { refused } : {}),
+  };
 };
 
 /** A runner's side of carriedLedger: `run` inside the ledger a run's process carried with its call (bookedIn), so a

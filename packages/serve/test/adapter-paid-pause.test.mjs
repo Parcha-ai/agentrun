@@ -12,7 +12,7 @@ import { after, test } from "node:test";
 import { cap, capRun, rootEntries } from "./adapter-pi-cap-support.mjs";
 import { closeOpenSessions, piAdapterSpec, scriptedOrigin } from "./conformance-pi-adapter.mjs";
 
-const { paidRequest } = await import("../dist/paid-calls.js");
+const { paidRequest, paidLedger, paidStep } = await import("../dist/paid-calls.js");
 const { parallelSearchFee } = await import("@parcha/agentrun-web/server");
 const { timelineOf } = await import("../dist/timeline/index.js");
 const { mcpGateway } = await import("../dist/mcp-gateway.js");
@@ -55,6 +55,29 @@ function assertParked({ row, budgets, answered, rows }, capUsd, leastUsd, words)
   assert.equal(budgets[0].pending.cap_usd, capUsd, "at the run's cap");
   assert.ok(budgets[0].pending.least_cap_usd >= leastUsd, `the least cap that sends the call: ${JSON.stringify(budgets[0])}`);
   assert.equal(row.summary, budgets[0].words, "the row says the cap's words");
+}
+
+for (const capUsd of [1, 5]) {
+  test(`a later charge has the same cap outcome as a stated charge under a cap of ${capUsd} USD`, async (t) => {
+    const { errorOfRow } = await import("../dist/run-failure.js");
+    const report = async (later) => {
+      const run = await paidRun(t, capUsd, async () => {
+        const paid = paidLedger();
+        const fee = { name: "job", holdUsd: 0.4, basis: "estimate", by: "fal", awaitingCharge: () => ({ key: "receipt" }) };
+        await paidStep(paid, "request", fee, async () => "accepted", () => later ? null : 1.5);
+        const amount = later ? await paid.amend("receipt", () => 1.5) : 1.5;
+        return `reported ${amount}`;
+      });
+      assert.deepEqual(run.answered, ["reported 1.5"]);
+      assert.deepEqual(run.budgets, []);
+      const [end] = await rootEntries(run.server, "agentrun.end");
+      return [end.state, end.cause, end.state === "failed" ? errorOfRow(run.row.summary, undefined, end.cause).code : undefined];
+    };
+    const amended = await report(true);
+    assert.deepEqual(amended, await report(false));
+    assert.equal(amended[0], capUsd === 1 ? "failed" : "ended");
+    if (capUsd === 1) assert.equal(amended[2], "spend_cap_reached");
+  });
 }
 
 test("a paid web search the run's cap has no room for parks the run at its next request with the cap's figures, nothing sent", async (t) => {

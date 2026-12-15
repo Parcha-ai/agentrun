@@ -10,7 +10,7 @@ import { Duplex } from "node:stream";
 import { test } from "node:test";
 
 const { Channel } = await import("../dist/runner/run-channel.js");
-const { bookedIn, carriedLedger, inToolCall, withinCarried } = await import("../dist/paid-calls.js");
+const { bookedIn, carriedLedger, inToolCall, paidLedger, withinCarried } = await import("../dist/paid-calls.js");
 
 /** A socket pair whose chunks arrive from `scope`, made here at the module's top, outside any store. */
 const scope = new AsyncResource("socket-pair");
@@ -33,12 +33,29 @@ function pair() {
 }
 
 /** The runner's and the run's process's channels, as runner and run-child make them. */
-function channels() {
+function channels(own) {
   const [runnerEnd, childEnd] = pair();
-  const runner = new Channel(runnerEnd, { within: (carried, run) => withinCarried(carried, run) });
+  const runner = new Channel(runnerEnd, { within: (carried, run) => withinCarried(carried, run, own) });
   const child = new Channel(childEnd, { context: carriedLedger, reenters: true });
   return { runner, child, close: () => (runner.close(), child.close()) };
 }
+
+test("a collected charge reaches the original booking across the channel only once", async (t) => {
+  const { runnerLedger } = await import("../dist/runner/runner-ledger.js");
+  const { memorySessionStore } = await import("@parcha/agentrun-kernel/testing");
+  const { runCap, TOOL_SESSION } = await import("@parcha/agentrun-kernel/kernel/cap");
+  const sessions = memorySessionStore();
+  const paid = await runCap({ sessions, capUsd: () => 2, modelOf: () => undefined }).tools(await sessions.open(TOOL_SESSION));
+  await paid.admit({ id: "job", name: "render", holdUsd: 2, basis: "estimate" });
+  await paid.settle("job", null, { awaitingCharge: { key: "receipt", unitUsd: 0.25 } });
+  const { runner, child, close } = channels(runnerLedger({}, { runId: "run", epoch: 1 }, 2));
+  t.after(close);
+  runner.expose("collect", () => paidLedger().amend("receipt", (unit) => unit * 3));
+  const collect = () => bookedIn({ call: "tool", paid }, () => child.call("collect", "job", []));
+  assert.equal(await collect(), 0.75);
+  assert.equal(await collect(), undefined);
+  assert.equal(paid.capSpentUsd(), 0.75);
+});
 
 test("a callback the runner makes while it serves a tool call's call runs in that tool call's context, and its call to the runner carries the tool call's ledger", async () => {
   const { runner, child, close } = channels();

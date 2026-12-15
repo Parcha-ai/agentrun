@@ -57,7 +57,7 @@ const { localFolderOf } = await import("../dist/workspace/local.js");
 const { agentDirName, runFolder, scratchFolder } = await import("../dist/workspace/paths.js");
 const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
 const { TOOL_PLANE_ENV } = await import("../dist/tool-plane.js");
-const { paidRequest } = await import("../dist/paid-calls.js");
+const { paidRequest, paidLedger } = await import("../dist/paid-calls.js");
 const { parallelSearchFee } = await import("@parcha/agentrun-web/server");
 const { putSealedKey } = await import("../dist/server-keys.js");
 const { intervalWrites } = await import("../dist/workspace/computer-intervals.js");
@@ -1716,11 +1716,12 @@ test("a pane's web call runs when the run's settings allow it, journaled done", 
 /** A capped pane whose stand-in calls web_search once, the search sending one paid request per fee of `fees` (each
  *  through paidRequest, as the web tools' providers do): each request's outcome (its charge, or the refusal's words), what
  *  each send was told, the call's id, and the run's entries and view once the pane has stopped. */
-async function paidSearch(t, { capUsd, fees }) {
+async function paidSearch(t, { capUsd, fees, collect }) {
   const outcomes = [];
   const sent = [];
   const stub = {
     web_search: async () => {
+      if (collect) outcomes.push(await collect(paidLedger()));
       for (const fee of fees) {
         try {
           outcomes.push(await paidRequest(fee, async (heldUsd) => (sent.push(heldUsd), { billed: true })));
@@ -1743,6 +1744,17 @@ async function paidSearch(t, { capUsd, fees }) {
   const parts = await paidPartsOverStore(server, RUN);
   return { outcomes, sent, callId, entries: await entries(), parts, row: await server.runs.get(RUN) };
 }
+
+test("a pane forwards a later reported price to its paid session", { timeout: 120_000 }, async (t) => {
+  const collect = async (paid) => {
+    await paid.admit({ id: "job", name: "search", holdUsd: 1, basis: "estimate" });
+    await paid.settle("job", null, { awaitingCharge: { key: "receipt" } });
+    return paid.amend("receipt", () => 0.25);
+  };
+  const { outcomes, entries } = await paidSearch(t, { capUsd: 5, fees: [], collect });
+  assert.deepEqual(outcomes, [0.25]);
+  assert.deepEqual(entries.filter((e) => e.kind === "runner.charge").map((e) => e.data.usd), [0.25]);
+});
 
 test("a pane's paid web request is admitted on the run's cap, booked on the run's ledger under its call, and shows in tools_usd once the run has ended", { timeout: 120_000 }, async (t) => {
   const fee = parallelSearchFee(10);

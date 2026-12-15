@@ -1114,7 +1114,9 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
         const turn = data.turn;
         if (!paidTurns.has(turn) || data.usd !== null) return;
         const previous = held.get(turn);
-        const report = amendment(data.awaitingCharge.key, key, price(data.awaitingCharge.unitUsd) ?? NaN, previous);
+        // The rate calculation may be a callback across the runner channel.
+        const amount = await price(data.awaitingCharge.unitUsd);
+        const report = amendment(data.awaitingCharge.key, key, amount ?? NaN, previous);
         if (!report) return;
         const { usd } = report;
         const update = { kind: "runner.charge", data: { turn, key, ...report } };

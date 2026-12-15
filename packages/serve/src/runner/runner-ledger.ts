@@ -200,6 +200,9 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
   return {
     over(child) {
       return {
+        // Forward the report to the run's booking. A child reply cannot release
+        // any of the runner's independent reservations.
+        amend: async (key, price) => typeof child?.amend === "function" ? child.amend(key, price) : undefined,
         async admit(request) {
           // A ref this claim's runner booked already books nothing new here, whatever the run's ledger answers.
           if (request.ref !== undefined && refs.has(request.ref)) return child ? await child.admit(request) : { booked: true };
