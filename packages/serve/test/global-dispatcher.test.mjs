@@ -17,7 +17,7 @@ const RUN_CHILD = new URL("../dist/runner/run-child.js", import.meta.url);
 /** A child running `script` as a module from this package, with `env` and none of this process's proxy variables: its
  *  exit code and what it printed last. Killed after a minute, so a child that never ends fails the test. */
 function inChild(script, env = {}) {
-	const base = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(https?_proxy|no_proxy|grpc_proxy|no_grpc_proxy)$/i.test(name)));
+	const base = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(https?_proxy|no_proxy|grpc_proxy|no_grpc_proxy|NODE_USE_ENV_PROXY|NODE_OPTIONS)$/i.test(name)));
 	return new Promise((resolve, reject) => {
 		const child = spawn(process.execPath, ["--input-type=module", "-e", script], { cwd: new URL("..", import.meta.url), env: { ...base, ...env }, stdio: ["ignore", "pipe", "pipe"] });
 		let out = "";
@@ -144,6 +144,7 @@ console.log(JSON.stringify({ kind: installed.constructor.name, ours: installed i
 		"both, NO_PROXY": { NODE_USE_ENV_PROXY: "1", http_proxy: url, HTTPS_PROXY: url, NO_PROXY: "skip.test" },
 		"every host direct": { NODE_USE_ENV_PROXY: "1", HTTPS_PROXY: url, NO_PROXY: "*" },
 		"switch in NODE_OPTIONS": { NODE_OPTIONS: "--use-env-proxy", HTTPS_PROXY: url },
+		"switch quoted in NODE_OPTIONS": { NODE_OPTIONS: '"--use-env-proxy"', HTTPS_PROXY: url },
 		"switch off": { HTTPS_PROXY: url },
 		"switch not 1": { NODE_USE_ENV_PROXY: "true", HTTPS_PROXY: url },
 	};
@@ -161,7 +162,7 @@ console.log(JSON.stringify({ kind: installed.constructor.name, ours: installed i
 	}
 	const proxied = { kind: "EnvHttpProxyAgent", ours: true };
 	const direct = { kind: "Agent", ours: true };
-	assert.deepEqual(kinds, { "HTTP_PROXY": proxied, "https_proxy, no_proxy": proxied, "both, NO_PROXY": proxied, "every host direct": proxied, "switch in NODE_OPTIONS": proxied, "switch off": direct, "switch not 1": direct });
+	assert.deepEqual(kinds, { "HTTP_PROXY": proxied, "https_proxy, no_proxy": proxied, "both, NO_PROXY": proxied, "every host direct": proxied, "switch in NODE_OPTIONS": proxied, "switch quoted in NODE_OPTIONS": proxied, "switch off": direct, "switch not 1": direct });
 });
 
 /** A model's streamed answer: `frames` chunk events of incompressible text, its finish and [DONE]. */
@@ -179,7 +180,7 @@ import { installEnvProxy } from ${JSON.stringify(INSTALL)};
 installEnvProxy();
 const { complete } = await import("@earendil-works/pi-ai/compat");
 const model = { id: "m", name: "m", api: "openai-completions", provider: "custom", baseUrl: ${JSON.stringify(`${origin}/v1`)}, reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 100000, maxTokens: 1000 };
-const answer = await complete(model, { messages: [{ role: "user", content: "hi", timestamp: Date.now() }] }, { apiKey: "not-a-key" });
+const answer = await complete(model, { messages: [{ role: "user", content: "hi", timestamp: Date.now() }] }, { apiKey: "fake-test-key" });
 const said = answer.content.filter((part) => part.type === "text").map((part) => part.text).join("");
 const { createHash } = await import("node:crypto");
 console.log(JSON.stringify({ stop: answer.stopReason, whole: createHash("sha256").update(said).digest("hex") === ${JSON.stringify(createHash("sha256").update(text).digest("hex"))} }));

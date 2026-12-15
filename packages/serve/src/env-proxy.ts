@@ -70,16 +70,17 @@ export function dispatcherOf(proxy: ReturnType<typeof envProxyOf>): Dispatcher {
   return new EnvHttpProxyAgent({ httpProxy: proxy.plain ?? "", httpsProxy: proxy.https ?? "", noProxy: proxy.direct.join(","), proxyTunnel: true });
 }
 
-/** Whether Node routes this process's fetch by the proxy variables itself: NODE_USE_ENV_PROXY=1, or --use-env-proxy on its
- *  command line or in NODE_OPTIONS. */
-function nodeRoutesByEnv(env: NodeJS.ProcessEnv, argv: readonly string[]): boolean {
-  return env.NODE_USE_ENV_PROXY === "1" || [...argv, ...(env.NODE_OPTIONS ?? "").split(/\s+/)].includes("--use-env-proxy");
+/** Whether Node routes this process's fetch by the proxy variables itself (NODE_USE_ENV_PROXY=1, or --use-env-proxy on its
+ *  command line or in NODE_OPTIONS, as Node parses them): Node then starts its http(s) global agent with their values
+ *  (its proxyEnv option), set or not. */
+function nodeRoutesByEnv(agent: http.Agent): boolean {
+  return (agent as http.Agent & { options?: { proxyEnv?: unknown } }).options?.proxyEnv != null;
 }
 
 /** A process that installs no proxy of its own, a run's process (runner/run-dispatcher.ts): this package's undici as its
  *  global dispatcher, routed as Node routes the process's fetch. With Node's env proxy on (a run's environment passes its
  *  switch and the proxy variables: runner/run-env.ts PROCESS_ENV), undici's EnvHttpProxyAgent reads the same variables
  *  Node's does, every proxied request tunnelled as Node's are; else every request direct. */
-export function installRunDispatcher(env: NodeJS.ProcessEnv = process.env, argv: readonly string[] = process.execArgv): void {
-  setGlobalDispatcher(nodeRoutesByEnv(env, argv) ? new EnvHttpProxyAgent({ proxyTunnel: true }) : new Agent());
+export function installRunDispatcher(agent: http.Agent = http.globalAgent): void {
+  setGlobalDispatcher(nodeRoutesByEnv(agent) ? new EnvHttpProxyAgent({ proxyTunnel: true }) : new Agent());
 }
