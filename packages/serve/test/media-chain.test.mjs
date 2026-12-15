@@ -733,7 +733,7 @@ test("an output refused on collection ends the run there as a typed failure, its
   const error = await f.claim(once, end.wakeAt).then(() => assert.fail("ended"), (thrown) => thrown);
   assert.deepEqual(error.reason, { kind: "output_unsaved" });
   assert.equal(error.message, mediaRunError({ kind: "output_unsaved" }).message);
-  assert.deepEqual(error.detail, ["refused: refused: the host says image/png, but the bytes are not image/png"]);
+  assert.deepEqual(error.detail, ["refused: the host says image/png, but the bytes are not image/png"]);
   assert.equal(downloads, 1, "one collection, one download");
   const jobs = f.history.filter((entry) => entry.type === "job" && entry.job.unsaved);
   assert.deepEqual(jobs.map((entry) => [entry.job.failures, entry.job.unsaved]), [[1, error.detail]]);

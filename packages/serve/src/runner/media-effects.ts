@@ -164,7 +164,8 @@ const UNSAVED_WORDS = 200;
  *  out and at most UNSAVED_WORDS characters, the first UNSAVED_SHOWN alone: for the run's journal and its runner's log. */
 export function unsavedReasons(unsaved: readonly { refused?: string; error?: string }[]): string[] {
   return unsaved.slice(0, UNSAVED_SHOWN).map((one) => {
-    const words = (one.refused ?? one.error ?? "not saved").replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, "<url>");
+    // A refusal's own words may start "refused: " already: said once.
+    const words = (one.refused?.replace(/^refused: /, "") ?? one.error ?? "not saved").replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, "<url>");
     return `${one.refused !== undefined ? "refused" : "error"}: ${words.length > UNSAVED_WORDS ? `${words.slice(0, UNSAVED_WORDS - 1)}…` : words}`;
   });
 }
