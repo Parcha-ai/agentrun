@@ -213,3 +213,67 @@ test("a bodyless first match and an unknown operation both leave the issue witho
     });
   }
 });
+
+function harnessDocument(harness) {
+  const media = {
+    schema: { type: "object", properties: { definition: { type: "object", properties: { harness: { type: "string" } } } } },
+    examples: { one: { value: { definition: { harness } } } },
+  };
+  const post = { operationId: "createAgent", requestBody: { content: { "application/json": media } } };
+  return { paths: { "/agents": { post } } };
+}
+
+function checkSuggestion(issues, expected) {
+  const req = {};
+  issues.bodies.set(req, { definition: { ...good, harness: 7 } });
+  const issue = { field: "definition.harness", reason: "wrong_type", message: "definition.harness is not a string" };
+  const failure = new ApiError("input_invalid", issue.message, { fields: [issue] });
+  assert.throws(() => issues.rethrow(req, "createAgent", failure), (error) => {
+    assert.ok(error instanceof ApiError);
+    assert.notEqual(error, failure);
+    assert.equal(error.extra.fields[0].example, expected);
+    return true;
+  });
+}
+
+test("each server checks a suggested harness against its own harness list", async () => {
+  const { requestIssues } = await import("../dist/request-issues.js");
+  const doc = harnessDocument(MESSAGES_MODULE);
+  const plain = requestIssues(doc, ["pi"]);
+  const extended = requestIssues(doc, ["pi", MESSAGES_MODULE]);
+  checkSuggestion(plain, undefined);
+  checkSuggestion(extended, MESSAGES_MODULE);
+  checkSuggestion(plain, undefined);
+});
+
+test("each server suggests the example from its own OpenAPI document", async () => {
+  const { requestIssues } = await import("../dist/request-issues.js");
+  const harnesses = ["pi", MESSAGES_MODULE];
+  const first = requestIssues(harnessDocument("pi"), harnesses);
+  const second = requestIssues(harnessDocument(MESSAGES_MODULE), harnesses);
+  checkSuggestion(first, "pi");
+  checkSuggestion(second, MESSAGES_MODULE);
+  checkSuggestion(first, "pi");
+});
+
+async function failedEdit(t, failure) {
+  const { send, db } = await fixture(t);
+  assert.equal((await send("POST", "/agents", agent("sample"))).status, 201);
+  const headers = { "if-match": (await send("GET", "/agents/sample")).headers.etag };
+  const definition = { instructions: "Updated.", tools: [], version: 2, description: 5 };
+  // Fail after the body is available, when a description issue would get an example.
+  t.mock.method(db.agents, "workspace", async () => { throw failure; }, { times: 1 });
+  return send("PUT", "/agents/sample/definition", { definition }, headers);
+}
+
+test("home_check_failed keeps its exact response even with a field that could get an example", async (t) => {
+  const issue = { field: "definition.description", reason: "wrong_type", message: "definition.description is not a string" };
+  const failure = new ApiError("home_check_failed", issue.message, { fields: [{ ...issue }] });
+  refusal(await failedEdit(t, failure), 422, "home_check_failed", issue.message, { fields: [issue] });
+});
+
+test("input_invalid with an empty fields array keeps its message and exact response", async (t) => {
+  const message = "Choose another definition.";
+  const failure = new ApiError("input_invalid", message, { fields: [] });
+  refusal(await failedEdit(t, failure), 422, "input_invalid", message, { fields: [] });
+});
