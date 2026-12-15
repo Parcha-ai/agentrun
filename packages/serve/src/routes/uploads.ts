@@ -6,7 +6,7 @@ import { logLine } from "../print.js";
 import type { UploadedFile, UploadStore } from "../uploads.js";
 import type { Json } from "../validate.js";
 import { outsideWorkspace, workspaceNow } from "../workspace-scope.js";
-import { cursorOf, limitOf, nextCursor } from "./pagination.js";
+import { nextCursor, pageOf } from "../http-pagination.js";
 
 /** The file records a scoped file list reads at once while it fills a page from every workspace's newest-first ids. */
 const FILE_LIST_BATCH = 64;
@@ -49,8 +49,7 @@ export function uploadRoutes({ uploadsHere, bodyOf, idempotent, log }: UploadRou
   async function listFiles(res: ServerResponse, url: URL) {
     const kept = await uploadsHere();
     // This server's own: its uploads, newest first, a page at a time, so an id is never lost with the answer that gave it.
-    const limit = limitOf(url.searchParams.get("limit"));
-    const offset = cursorOf(url.searchParams.get("cursor"));
+    const { limit, offset } = pageOf(url);
     const workspace = workspaceNow();
     const readBatch = (ids: string[]) => Promise.all(ids.map((fileId) => kept.get(fileId)));
     if (workspace === undefined) {
