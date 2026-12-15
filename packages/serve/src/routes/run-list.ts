@@ -9,7 +9,7 @@ import { factoryRunsPage } from "../factory-runs.js";
 import type { Lister } from "../run-listing.js";
 import type { ListedFilter, Store } from "../store/store.js";
 import { builtOfNow, keptFactory, listedItem, liveOf, type ViewDeps } from "../store-view.js";
-import { cursorOf, limitOf, nextCursor } from "./pagination.js";
+import { nextCursor, pageOf } from "../http-pagination.js";
 import { runListFilters, runsOnly } from "./run-read.js";
 
 /** The most rows a status-filtered list reads at once (runsPage): each read is the rows up to its page's end and the one
@@ -65,8 +65,7 @@ export function runListRoutes({
       }
       return runs;
     });
-    const limit = limitOf(url.searchParams.get("limit"));
-    const offset = cursorOf(url.searchParams.get("cursor"));
+    const { limit, offset } = pageOf(url);
     const { status, archived, labels } = runListFilters(url, filter);
     // The page from the runs' rows alone (store/schema.ts RUN_LISTING_COLUMNS): filtered (`status` on the listing's status),
     // ordered and cut to the page in one query, so a list costs the same at ten runs and at thousands, however long their
@@ -133,8 +132,7 @@ export function runListRoutes({
     if (url.searchParams.get("view") !== "light" || url.searchParams.get("status") !== "working" || keys.some((key) => !taken.has(key)) || new Set(keys).size !== keys.length) {
       throw new ApiError("bad_request", "view is light, with status=working, and takes no other filter but limit and cursor; each once");
     }
-    const limit = limitOf(url.searchParams.get("limit"));
-    const offset = cursorOf(url.searchParams.get("cursor"));
+    const { limit, offset } = pageOf(url);
     const { rows, more } = await store.runs.lastWorking({ ...scopeOf(), limit, offset });
     const working = rows.map((run) => ({ run_id: run.id, agent_id: run.agentId, status: "working", state: run.state, cost: { usd: run.costUsd, cap_usd: run.capUsd }, behind: run.behind, held: run.held }));
     return { runs: [], working, next_cursor: nextCursor(offset + limit, offset + limit + (more ? 1 : 0)) };

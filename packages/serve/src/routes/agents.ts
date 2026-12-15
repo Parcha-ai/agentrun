@@ -15,7 +15,7 @@ import { toolingOf } from "../tools.js";
 import type { Triggers } from "../triggers.js";
 import { ID, isObject, type Json } from "../validate.js";
 import type { ShellPlace } from "../workspace/index.js";
-import { cursorOf, limitOf, nextCursor } from "./pagination.js";
+import { nextCursor, pageOf } from "../http-pagination.js";
 import { archivedParam } from "./run-read.js";
 
 interface AgentReadDeps {
@@ -37,12 +37,6 @@ interface AgentReadDeps {
   metaSeen(): ReadonlyMap<string, { readonly tools: readonly McpTool[] }>;
   shellOfRevision(revision: Revision): Promise<ShellPlace>;
   runBlockersOf(entry: AgentEntry): Promise<{ message: string; fields: InputIssue[] } | null>;
-}
-
-function pageOf(url: URL) {
-  const limit = limitOf(url.searchParams.get("limit"));
-  const offset = cursorOf(url.searchParams.get("cursor"));
-  return { limit, offset };
 }
 
 export function agentReadRoutes({
