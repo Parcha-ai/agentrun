@@ -91,19 +91,27 @@ test("an endpoint can return a different queue app for live and recovered receip
 });
 
 
-for (const [version, hold, charge] of [["v2.6", 1.4, null], ["v2.5-turbo", 3, 0.35]]) {
-  test(`Kling ${version} bills reported units only at a single known rate, on collection and after a wake`, async () => {
+for (const [version, mode, settings, hold, charge] of [
+  ["v2.6", "text", {}, 1.4, 0.7],
+  ["v2.6", "text", { generate_audio: true }, 1.4, 0.7],
+  ["v2.6", "text", { generate_audio: false }, 0.7, 0.35],
+  ["v2.6", "image", { generate_audio: true, voice_ids: ["voice"] }, 3, 0.84],
+  ["v2.6", "image", { generate_audio: false, voice_ids: ["voice"] }, 3, null],
+  ["v2.5-turbo", "text", {}, 3, 0.35],
+]) {
+  test(`Kling ${version} ${mode} ${JSON.stringify(settings)} uses the sent settings on collection and after a wake`, async () => {
     const { falJob } = await import("../dist/fal-gateway.js");
     const { bookedIn } = await import("../dist/paid-calls.js");
     const { falLengthRules } = await import("../dist/fal-length-rule.js");
     const { readFileSync } = await import("node:fs");
     const docs = JSON.parse(readFileSync(new URL("./fixtures/fal-openapi.json", import.meta.url), "utf8"));
     const f = fixture();
-    const endpoint = `fal-ai/kling-video/${version}/pro/text-to-video`;
+    const endpoint = `fal-ai/kling-video/${version}/pro/${mode}-to-video`;
+    const input = { duration: "abc", ...settings };
     const store = memorySessionStore();
     const open = async () => runCap({ sessions: store, capUsd: () => 5, modelOf: () => undefined }).tools(await store.open(TOOL_SESSION));
     f.job.model = endpoint;
-    f.job.input = async () => ({ duration: "abc" });
+    f.job.input = async () => input;
     Object.assign(f.job.gateway, {
       prices: undefined, estimate: false, models: [endpoint],
       lengths: falLengthRules({ read: async (id) => docs[id] }),
@@ -127,7 +135,7 @@ for (const [version, hold, charge] of [["v2.6", 1.4, null], ["v2.5-turbo", 3, 0.
 
     const sessions = memorySessionStore();
     const paid = await runCap({ sessions, capUsd: () => 5, modelOf: () => undefined }).tools(await sessions.open(TOOL_SESSION));
-    const answer = await bookedIn({ call: "render", paid }, () => falJob({ model: endpoint, input: { duration: "abc" } }, f.job.gateway));
+    const answer = await bookedIn({ call: "render", paid }, () => falJob({ model: endpoint, input }, f.job.gateway));
     assert.ok(answer.ok);
     assert.equal(sessionSpendOf(await sessions.read(TOOL_SESSION)).spentUsd, expected);
   });
