@@ -68,6 +68,7 @@ test("a completed run's view reads the whole answer, cost and shape from the sto
     claim: null,
     created_at: iso(T0),
     updated_at: iso(T0 + 5_000),
+    completed_turn: `2.${T0 + 5_000}`,
     ended_at: iso(T0 + 5_000),
     result: { output: null, final_answer: "Booked.", artifact: ANSWER_IS_REPORT },
     error: null,

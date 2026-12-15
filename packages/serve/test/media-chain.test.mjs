@@ -514,8 +514,8 @@ test("a named model with no catalog row and no operator price is held at fal's l
 });
 
 // No operator price and no price fal's pricing gives: held at the unpriced hold, booked at the charge the model gateway
-// states for the job (what it bills the run's key), else absorbed at $0.
-for (const [stated, usd] of [["states its charge", 0.125], ["states none", 0]]) {
+// states for the job (what it bills the run's key), else recorded as unknown.
+for (const [stated, usd] of [["states its charge", 0.125], ["states none", null]]) {
   test(`an unpriced named model with no catalog row is sent and booked at the gateway's charge where it ${stated}`, async () => {
     const f = named({
       catalog: misses["holds no row for it"],

@@ -300,6 +300,10 @@ export interface ModelRequest {
 
 /** What a paid request cost, once it completed. */
 export interface ModelUsage {
+  /** Only a paid step answered at unknown cost can carry a later charge. */
+  awaitingCharge?: import("./reported-charge.js").AwaitingCharge;
+  /** Record any amount the provider stated above the admission hold. */
+  trackOverage?: true;
   input: number;
   output: number;
   cacheRead?: number;

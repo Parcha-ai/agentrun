@@ -5,6 +5,7 @@
 // note's name, a patch or a proposal's words holding one shows none of it. A run whose hand can't be read back here is
 // refused (403, in the view's words), as its graph and its files are; so is one whose agent's sign-in can't be.
 import type { ServerResponse } from "node:http";
+import { send } from "./http-reply.js";
 import { ApiError } from "./errors.js";
 import { agentPointers, WITHHELD_LEARNING } from "./handed-values.js";
 import { printable } from "./learn/index.js";
@@ -45,13 +46,12 @@ export async function servedRunDiff(deps: CutDeps, store: Store, data: string, r
 }
 
 /** Bind the agent and run learning reads once. A kept answer supplies its own sources when it reads the receipt. */
-export function learningViews({ store, data, sealKey, readSources, needAgent, send }: {
+export function learningViews({ store, data, sealKey, readSources, needAgent }: {
   store: Store;
   data: string;
   sealKey: Buffer | undefined;
   readSources: Pick<LearningDeps, "serverSecrets" | "signIns" | "statuses">;
   needAgent(id: string): Promise<unknown>;
-  send(res: ServerResponse, status: number, body: unknown): void;
 }) {
   const cutDeps = { serverSecrets: readSources.serverSecrets, signIns: readSources.signIns, sealKey };
   const runDeps = { ...cutDeps, statuses: readSources.statuses };

@@ -7313,6 +7313,7 @@ class _RunRequired(TypedDict):
 
 class Run(_RunRequired, total=False):
     effort: Effort
+    completed_turn: str
     existing: Literal[True]
     pane: Literal["codex", "pi", "claude", "agy"]
     sdk: RunSdk | RunSdk2
@@ -10158,6 +10159,7 @@ class _MessageCreateRequired(TypedDict):
 
 class MessageCreate(_MessageCreateRequired, total=False):
     question_asked_at: str
+    follow_up_after: str
     resolve_only: Literal[True]
     expect_mode: Literal["steer", "answer", "follow_up"]
     said: str
@@ -11035,6 +11037,7 @@ class _FeaturesMessagesRequired(TypedDict):
 
 
 class FeaturesMessages(_FeaturesMessagesRequired, total=False):
+    durable_follow_up: bool
     durable_steer: bool
     said: bool
     learn: bool

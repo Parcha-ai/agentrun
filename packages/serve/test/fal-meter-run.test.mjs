@@ -272,7 +272,7 @@ test("a stop for good stays: a paid call admitted after it and refused for room 
 /** A run's speech-to-text job (fal bills it per minute of its input audio, read before the job is sent) whose audio_url
  *  is on this machine's loopback, where a real MP3 answers. The runner reads that length only through the public-host
  *  guard web_fetch and web_save download through, so the read is refused before it connects: the MP3's server is never
- *  asked. Under a cap the job is refused unsent, naming the URL; with no cap it is sent and booked as an unknown charge.
+ *  asked. With or without a cap, the job is sent and booked as an unknown charge.
  *  `childRuns`: the run in a process of its own, its MCP the runner's (run-child-host.ts). */
 async function mediaOnLoopback(t, { cap, childRuns } = {}) {
   const { api } = await serve(t, { faux: FAUX, ...(childRuns ? { childRuns } : {}) });
@@ -295,7 +295,7 @@ async function mediaOnLoopback(t, { cap, childRuns } = {}) {
   const job = { endpoint_id: "fal-ai/elevenlabs/speech-to-text", input: { audio_url: audioUrl } };
   const run = await api("POST", "/agents/listen/runs", { input: { content: `Call mcp__fal__run_model with ${JSON.stringify(job)}` }, ...(cap === undefined ? {} : { max_cost_usd: cap }) });
   assert.equal(run.status, 202, JSON.stringify(run.body));
-  const { rows } = await follow(api, run.body.run_id, ["completed", "failed"], { deadlineMs: 60_000 });
+  const { rows } = await follow(api, run.body.run_id, ["completed", "failed", "input_required"], { deadlineMs: 60_000 });
   const view = (await api("GET", `/runs/${run.body.run_id}`)).body;
   const sent = fake.log.filter((entry) => entry.method === "tools/call" && entry.tool === "run_model").length;
   return { rows, view, sent, asked, audioUrl };
@@ -303,12 +303,13 @@ async function mediaOnLoopback(t, { cap, childRuns } = {}) {
 
 for (const childRuns of [undefined, {}]) {
   const where = childRuns ? " (in a run's own process)" : "";
-  test(`a fal job priced by its input media's length reads it only through the public-host guard: on loopback, under a cap, it is refused unsent, by its URL${where}`, { timeout: 120_000 }, async (t) => {
-    const { rows, sent, asked, audioUrl } = await mediaOnLoopback(t, { cap: 1, childRuns });
+  test(`the guard still blocks a local read when the capped job runs unpriced${where}`, { timeout: 120_000 }, async (t) => {
+    const { view, sent, asked } = await mediaOnLoopback(t, { cap: 1, childRuns });
     assert.deepEqual(asked, [], "the guard refused the read before it connected");
-    assert.equal(sent, 0, "the job was never sent");
-    const words = `mcp:fal/run_model was not sent: fal bills fal-ai/elevenlabs/speech-to-text per minute of its input media, and the length ${audioUrl} plays could not be read (an MP3's frames or a PCM WAV's samples are counted; a length only a file's header states, as an mp4's, is not trusted), so a run with a spend cap can't send it. Nothing was sent.`;
-    assert.ok(rows.some((row) => JSON.stringify(row).includes(JSON.stringify(words).slice(1, -1))), "the run's timeline gives the refusal in words, by the URL");
+    assert.equal(sent, 1);
+    assert.equal(view.cost.tools_usd, null);
+    assert.equal(view.status, "input_required");
+    assert.equal(view.pending.kind, "budget", "the hold counts toward the next step");
   });
 
   test(`a fal job priced by its input media's length whose media the guard refuses runs with no cap, booked as an unknown charge, never $0${where}`, { timeout: 120_000 }, async (t) => {

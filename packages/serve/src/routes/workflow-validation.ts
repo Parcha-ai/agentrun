@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { send } from "../http-reply.js";
 import { BODY_FIELDS } from "../body-fields.js";
 import { invalid } from "../errors.js";
 import type { Blocker, RevisionShape } from "../runnable.js";
@@ -7,13 +8,12 @@ import { isObject, type Json, unknownFields } from "../validate.js";
 
 interface WorkflowValidationDeps {
   bodyOf(req: IncomingMessage): Promise<Json>;
-  send(res: ServerResponse, status: number, body: unknown): void;
   getEnv(): NodeJS.ProcessEnv;
   getSettings(): ToolSettingsMap;
   blockersOf(env: NodeJS.ProcessEnv, shape: RevisionShape, settings: ToolSettingsMap): Promise<Blocker[]>;
 }
 
-export function workflowValidation({ bodyOf, send, getEnv, getSettings, blockersOf }: WorkflowValidationDeps) {
+export function workflowValidation({ bodyOf, getEnv, getSettings, blockersOf }: WorkflowValidationDeps) {
   return async function validateWorkflow(req: IncomingMessage, res: ServerResponse) {
     const body = await bodyOf(req);
     const extra = unknownFields(body, BODY_FIELDS.validateWorkflow);

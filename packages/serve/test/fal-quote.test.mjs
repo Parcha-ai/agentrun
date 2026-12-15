@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { bookedIn } from "../dist/paid-calls.js";
 import { localWorkspace } from "../dist/workspace/index.js";
-import { FAL_PRICING, FAL_QUEUE_DIRECT, falJob } from "../dist/fal-gateway.js";
+import { FAL_PRICING, FAL_QUEUE_DIRECT, FAL_UNPRICED_HOLD_USD, falJob } from "../dist/fal-gateway.js";
 
 const load = () => import("../dist/fal-price.js");
 const FAL_KEY = "fal-server-key-quote";
@@ -41,7 +41,7 @@ async function directHold({ endpoint, price, input }) {
   const paid = { admit: async (request) => (admits.push(request), {}), settle: async () => {} };
   const work = localWorkspace(mkdtempSync(join(tmpdir(), "fal-quote-")));
   const answer = await bookedIn({ call: "call-1", paid }, () => falJob({ model: endpoint, input }, { route: "direct", base: FAL_QUEUE_DIRECT, key: () => FAL_KEY, models: [endpoint], wait: async () => {}, fetch, work }));
-  return { hold: admits[0]?.holdUsd, answer };
+  return { hold: admits[0]?.holdUsd, basis: admits[0]?.basis, answer };
 }
 
 for (const one of CASES) {
@@ -58,14 +58,14 @@ for (const one of CASES) {
   });
 }
 
-test("a job serve can't price (Kling v3 with shots) is quoted unpriceable, in the words the direct route refuses it in", async () => {
+test("a job serve can't price (Kling v3 with shots) is quoted unpriceable, with the same reason on the direct route's unpriced hold", async () => {
   const { falQuote } = await load();
   const quote = await falQuote(MULTI_SHOT.endpoint, MULTI_SHOT.input, { unit: MULTI_SHOT.price.unit, unitPrice: MULTI_SHOT.price.unit_price });
   assert.deepEqual(Object.keys(quote), ["unpriceable"]);
   assert.match(quote.unpriceable, /multi_prompt/);
   const direct = await directHold(MULTI_SHOT);
-  assert.equal(direct.hold, undefined, "the direct route holds nothing: it refuses the job unsent");
-  assert.ok(direct.answer.refused.includes(quote.unpriceable), `${direct.answer.refused} names ${quote.unpriceable}`);
+  assert.equal(direct.hold, FAL_UNPRICED_HOLD_USD);
+  assert.ok(direct.basis.includes(quote.unpriceable), direct.basis);
 });
 
 test("a fal price of $0 is no price, as the meter reads it: unpriceable, never held at $0", async () => {

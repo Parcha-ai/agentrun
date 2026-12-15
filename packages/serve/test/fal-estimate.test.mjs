@@ -217,10 +217,10 @@ test("the schema reading: longest output, most outputs, largest image, and what 
   assert.match(falWorstOf(DOCS["fal-ai/latentsync"], "fal-ai/latentsync").seconds.why, /no duration field/);
 });
 
-test("the fal tool tells the agent a job its input can't price is held at its worst case where estimates are on, refused where they are off", async () => {
+test("the fal tool tells the agent a job its input can't price is held at its worst case where estimates are on, sent unpriced where they are off", async () => {
   const { falDescription } = await import("../dist/fal-gateway.js");
   const on = falDescription([], "gateway", undefined, false, true);
   assert.match(on, /held and charged at its worst case, fal's price for the most the model's own input schema lets one job make/);
   assert.doesNotMatch(on, /ten seconds/);
-  assert.match(falDescription([], "gateway"), /a job whose price can't be read from its input is refused unsent/);
+  assert.match(falDescription([], "gateway"), /a job without a quote runs at the gateway's stated charge/);
 });
