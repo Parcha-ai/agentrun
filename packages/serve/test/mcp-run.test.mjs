@@ -602,3 +602,22 @@ test("the runner checks an MCP answer with the run's identity before the faux mo
   assert.deepEqual((await api("GET", "/capabilities")).body.result_guard, { mode: "gate", injection: "unavailable" });
   assert.equal(logs.filter(line => line.includes("event=result_guard_config ") && line.includes("injection=unavailable")).length, 1);
 });
+
+test("the runner uses the direct operator judge on a host-allowed MCP result", { timeout: 90_000 }, async t => {
+  const { hookServer } = await import("./trigger-support.mjs");
+  const { mintSecret } = await import("../dist/standard-webhooks.js");
+  const { CANARY } = await import("./fixtures/faux-jev.mjs");
+  withEnv(t, {
+    AGENTRUN_RESULT_GUARD: "gate", AGENTRUN_WEB_JEV_OFF: "0", TYPESAFE_API_KEY: CANARY,
+  });
+  const hook = await hookServer(t, res => res.writeHead(200).end(JSON.stringify({ verdict: "allow" })));
+  const { api } = await serve(t, { faux: FAUX_MCP, fauxJev: new URL("./fixtures/faux-jev.mjs", import.meta.url).pathname, harnesses: true, launchHook: { url: hook.url, secret: mintSecret() } });
+  await addFake(t, api);
+  assert.equal((await retried(api)("POST", "/agents", agent("adder", { tools: ["mcp:fake/add"], tool_settings: ALLOW_FAKE }))).status, 201);
+  const runId = await runOf(api, "adder", 'Call mcp__fake__add with {"a":2,"b":3}');
+  const { last } = await follow(api, runId, ["completed", "failed"], { deadlineMs: 60_000 });
+  assert.equal(last.status, "completed");
+  assert.deepEqual((await api("GET", "/capabilities")).body.result_guard, { mode: "gate", injection: "direct" });
+  const { withheldLine } = await import("@parcha/agentrun-web/server");
+  assert.equal((await api("GET", "/runs/" + runId)).body.result.final_answer, "The tool said: " + withheldLine("mcp:fake/add"));
+});

@@ -22,18 +22,23 @@ import type { HostTool } from "@parcha/agentrun-kernel";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Harness } from "@earendil-works/pi-durable";
 import { wireName } from "../catalog.js";
+import { connectorResultCheckOf } from "../learning-judge.js";
+import { resultGuardFrom, webJevOff } from "../env-switch.js";
+import { errLine } from "../line-out.js";
+import { JEV_KEY_ENV } from "../decisions.js";
+import { getSealedKey } from "../server-keys.js";
 import { mcpGateway, type McpGatewayOptions } from "../mcp-gateway.js";
 import { runnerWait } from "../fetch-budget.js";
 import { falBills, meterNamed, publicMedia, publicMediaUpload } from "../fal-price.js";
 import { FAUX_ENV } from "../model.js";
-import { fetchOptions } from "../web-run.js";
+import { fetchOptions, jevWebOf } from "../web-run.js";
 import { fakeSaveOptions, type WebFake } from "../web-fake.js";
 import type { SaveSlots } from "../web-save.js";
 import { dialAt, mcpServerAt, type OAuthNetwork, publicMcpServerAt, systemNetwork } from "../mcp-oauth.js";
 import { onPublicHttpsAlone } from "../mcp-api-only-origins.js";
 import { mcpRowKey } from "../mcp-workspace.js";
 import { privateOAuthHosts } from "../mcp-private-hosts.js";
-import type { Store } from "../store/index.js";
+import { Fenced, type Store } from "../store/index.js";
 import { mcpNameOf } from "../tool-names.js";
 import { UNUSABLE, unconnectedWords } from "../mcp-probe.js";
 import { type ApprovalPrice, mcpToolName, permissionKeys, pinnedEffect, type ToolEffect } from "../tool-gate.js";
@@ -53,6 +58,8 @@ import { filedBy } from "../filed-tool.js";
 export type GithubAppAccessOf = (store: GithubAppStore, sealKey: Buffer | undefined, launchInput: unknown) => Promise<GithubAppAccess | undefined>;
 
 export interface McpForClaimOptions {
+  /** The data directory identifies a server running beside the runner for signed host questions. */
+  readonly data?: string;
   /** The claim this pass holds: the pin is written under its fence, and a refresh is confirmed against its epoch. */
   readonly claim: Claim;
   /** The one store: the registry's rows, the run's pin row and its run row (the epoch), the GitHub App's settings, and
@@ -120,8 +127,8 @@ export interface McpForClaimOptions {
 /** What a spec builder gives a claim's MCP for its metered jobs (`capped` and `media`), the same for every builder:
  *  whether its launch has a cap, and where a job's input media are read from: the run's eval web fake (`web`, as its
  *  builder read the run's fakes, once), else the builder's `env`, in web_save's slots. */
-export function claimMetering(deps: { readonly env: NodeJS.ProcessEnv; readonly saveSlots?: SaveSlots }, web: WebFake | undefined, launch: { readonly maxCostUsd?: number | undefined }): Pick<McpForClaimOptions, "capped" | "media"> {
-  return { capped: launch.maxCostUsd !== undefined, media: { env: deps.env, ...(web ? { web } : {}), ...(deps.saveSlots ? { slots: deps.saveSlots } : {}) } };
+export function claimMetering(deps: { readonly data?: string; readonly env: NodeJS.ProcessEnv; readonly saveSlots?: SaveSlots }, web: WebFake | undefined, launch: { readonly maxCostUsd?: number | undefined }): Pick<McpForClaimOptions, "capped" | "media" | "data"> {
+  return { data: deps.data, capped: launch.maxCostUsd !== undefined, media: { env: deps.env, ...(web ? { web } : {}), ...(deps.saveSlots ? { slots: deps.saveSlots } : {}) } };
 }
 
 /** A claim's MCP (AdapterRunSpec.mcp): what the loop reaches the gateway by, and the claim step's own hooks. */
@@ -185,6 +192,23 @@ export function catalogSessionNames(catalog: Pick<ClaimMcp, "tools" | "catalogOf
 async function workspaceServer(store: { mcp: Pick<Store["mcp"], "server"> }, workspace: string | null | undefined, name: string): Promise<boolean> {
   if (workspace === null || workspace === undefined) return false;
   return (await store.mcp.server(mcpRowKey(name, workspace))) !== undefined || (await store.mcp.server(name)) === undefined;
+}
+
+/** All gateways, including the one held by the runner for a child, use the runner's identity and operator judge. */
+async function resultGuardForClaim(options: McpForClaimOptions): Promise<McpGatewayOptions["resultGuard"]> {
+  const env = options.media?.env ?? {};
+  const mode = resultGuardFrom(env);
+  if (mode === "off") return undefined;
+  const check = await connectorResultCheckOf(options.store.settings, options.data);
+  if (!check) return undefined;
+  const runId = options.claim.runId;
+  const run = await options.store.runs.get(runId);
+  if (run?.epoch !== options.claim.epoch) throw new Fenced(runId, options.claim.epoch);
+  const { agentId, labels } = run;
+  const key = !webJevOff(env) && (env[JEV_KEY_ENV] || await getSealedKey(options.store, options.sealKey, JEV_KEY_ENV).catch(() => undefined));
+  const judge = key ? jevWebOf({ ...env, [JEV_KEY_ENV]: key })?.decider : undefined;
+  const decider = typeof judge === "function" ? judge() : judge;
+  return { runId, agentId, labels, mode, check, decider, log: line => errLine(line, "info", runId) };
 }
 
 /** The run's MCP for one claim: undefined when it grants no MCP tool. Throws McpClaimRefused (a granted tool its pin lacks,
@@ -254,6 +278,7 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
     for (const [server, pinned] of Object.entries(pin)) if (await strictNow(pinned.url, server)) strictAtClaim.add(server);
     gateway = mcpGateway({
       pin,
+      resultGuard: await resultGuardForClaim(options),
       credentials: step.credentials,
       // Each request's address checked as the server checks it at a save (mcp-oauth.ts mcpServerAt), with the owner's
       // private-network hosts read now, and dialled at the address checked: a name that resolves somewhere private since the

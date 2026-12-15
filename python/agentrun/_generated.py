@@ -88,6 +88,7 @@ __all__ = [
     "CapabilitiesPlacesDefaultPlace1",
     "CapabilitiesPlacesDefaultPlace2",
     "CapabilitiesResource",
+    "CapabilitiesResultGuard",
     "CapabilitiesSecrets",
     "CapabilitiesServer",
     "CapabilitiesSignIn",
@@ -10911,6 +10912,7 @@ class _CapabilitiesRequired(TypedDict):
     features: Features
     regions: list[Region]
     limits: Limits
+    result_guard: CapabilitiesResultGuard
     page_guard: CapabilitiesPageGuard
     budgets: CapabilitiesBudgets
     learning_model: CapabilitiesLearningModel
@@ -11217,6 +11219,11 @@ class LimitsMaxCostUsd(TypedDict):
 
 
 Usd: TypeAlias = "float"
+
+
+class CapabilitiesResultGuard(TypedDict):
+    mode: Literal["off", "shadow", "gate"]
+    injection: Literal["off", "direct", "unavailable"]
 
 
 class CapabilitiesPageGuard(TypedDict):
