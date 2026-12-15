@@ -17,10 +17,10 @@ const SERVER = [
   "QUERIES_MAX", "QUERY_MAX", "QUESTIONS_PER_REQUEST", "REQUESTS_AT_ONCE", "RESULTS_DEFAULT", "RESULTS_MAX", "SAID", "SEARCH_MAX_CHARS", "SNIPPET_MAX", "STATE_BUDGET_BYTES",
   "TEXT_CAP", "THRESHOLD", "TITLE_CAP", "UNPRICED_BILLED_MULTIPLE", "URL_MAX", "WALL_THRESHOLD", "askedUrl", "billedStatus", "clip", "deciderFrom", "decisionPay", "defineProvider", "destinationsLine",
   "destinationsWords", "exaBilledOf", "exaFeeOf", "exaSearch", "fetchPage", "firecrawlBilledOf", "firecrawlFeeOf", "firecrawlFetch", "firecrawlOwnerChargeOf", "firecrawlOwnerFeeOf", "firecrawlScrape",
-  "firecrawlSearch", "fitSearch", "holdOf", "holdingWords", "hostOf", "isProviderId", "judgeRequest", "pageGuardRequest", "parallelChargeOf", "parallelExtract",
+  "firecrawlSearch", "fitSearch", "guardParts", "guardPolicy", "guardWindows", "holdOf", "holdingWords", "hostOf", "isProviderId", "judgeRequest", "pageGuardRequest", "parallelChargeOf", "parallelExtract",
   "parallelExtractFee", "parallelFeeOf", "parallelReads", "parallelSearchFee", "parallelSearched", "partEnd", "partProblem", "passagesOf", "providerName", "providerOf",
   "readDirect", "readerOf", "resultsAfter", "searchArgs", "searchInTurn", "serves", "settingsProblemsOf", "settledCharge", "settledUsd", "siftRequest", "siftSearch", "snippetOf", "unmetered",
-  "unpricedCost", "webFetch",
+  "unpricedCost", "webFetch", "withheldLine",
 ];
 
 test("package.json exports ./server beside . and ./text-urls, each with its types", () => {
