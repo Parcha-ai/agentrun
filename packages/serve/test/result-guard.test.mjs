@@ -60,7 +60,7 @@ test("gate delivers exactly the prefix both checks saw and clips JSON arguments 
   assert.equal(seen.join(""), question.result_text);
   assert.equal(result.action, "deliver");
   assert.equal(result.sentChars, 63999);
-  assert.equal(result.text, question.result_text + "\nThe rest of the connector result was not read.");
+  assert.equal(result.text, question.result_text + "\nThe rest of this result was not read.");
 });
 
 test("web can ask only the host and off or unconfigured delivery asks nothing", async () => {
@@ -97,4 +97,26 @@ test("missing scores and unavailable host answers withhold retryably in gate", a
     assert.equal(result.retryable, true);
     assert.doesNotMatch(result.text, /RESULT-A/);
   }
+});
+
+test("disabled or unconfigured result checks stay silent", async () => {
+  const logs = [];
+  for (const deps of [{ mode: "off", check: allow }, { mode: "shadow" }]) {
+    await guardResult(ask, { ...deps, log: line => logs.push(line) });
+  }
+  assert.deepEqual(logs, []);
+});
+
+test("a refusal without a line stays a refusal without suggesting a retry", async () => {
+  const result = await guardResult(ask, { mode: "gate", check: async () => ({ verdict: "refuse" }) });
+  assert.equal(result.action, "withhold");
+  assert.equal(result.retryable, false);
+  assert.match(result.text, /this page was withheld/);
+  assert.doesNotMatch(result.text, /Retry/);
+});
+
+test("a long web result ends with the same delivery note", async () => {
+  const text = "e".repeat(64001);
+  const result = await guardResult({ ...ask, surface: "web", text }, { mode: "gate", check: allow });
+  assert.equal(result.text, text.slice(0, 64000) + "\nThe rest of this result was not read.");
 });
