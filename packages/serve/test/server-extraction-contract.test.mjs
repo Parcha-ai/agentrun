@@ -268,6 +268,8 @@ test("the served contract and run reads stay stable with accounts and in API-onl
   assert.equal(digest(document), "57697e6674c4ac2306f269b62214ecceb36d82274ab479558dc569eed84952b1");
   const { schemas, securitySchemes } = JSON.parse(document).components;
   assert.ok(schemas.Capabilities.required.includes("page_guard"));
+  assert.ok(schemas.Capabilities.required.includes("result_guard"));
+  assert.deepEqual(schemas.Capabilities.properties.result_guard.properties.injection.enum, ["off", "direct", "unavailable"]);
   assert.deepEqual(schemas.Capabilities.properties.page_guard.properties.route.enum, ["direct", "unavailable"]);
   assert.ok(schemas.RunErrorCode.enum.includes("media_failed"));
   assert.equal(schemas.Features.properties.operator_system.type, "boolean");

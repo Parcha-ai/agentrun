@@ -45,7 +45,7 @@ const BY_ID = { data: { cus_NffrFeUfNV2Hib: { total: 1 }, txn_1Q0001: { total: 2
 const BUSY = { error: { type: "rate_limit_error", message: `Too many requests for ${description(3)}`, retry_after: 3 } };
 const BY_EMAIL = { results: { "jane@acme.com": { orders: 2 }, "raj@acme.com": { orders: 1 }, total_orders: 3 }, owners: { "lee@acme.com": "admin" }, count: 2, "Jane Doe": "vip", a_key_name_that_runs_well_past_32_chars: 1 };
 
-async function setup(t, { filed, work: workOf, gate, fetch: send } = {}) {
+async function setup(t, { filed, work: workOf, gate, fetch: send, resultGuard } = {}) {
   const fake = await startFakeMcp({ token: TOKEN, ...(gate ? { gate } : {}) });
   t.after(() => fake.close());
   const answers = {
@@ -65,6 +65,7 @@ async function setup(t, { filed, work: workOf, gate, fetch: send } = {}) {
   const work = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "mcp-filed-"));
   t.after(() => rm(work, { recursive: true, force: true }));
   const gateway = mcpGateway({
+    resultGuard,
     redact: keepText,
     pin: { fake: { url: fake.url, tools } },
     credentials: { fake: { url: fake.url, headers: { authorization: `Bearer ${TOKEN}` } } },
@@ -348,4 +349,43 @@ test("the filed answer is scrubbed as the model's text is: no credential the cal
   const filed = await readFile(join(work, "echo", name), "utf8");
   assert.ok(!filed.includes(TOKEN), filed);
   assert.ok(!textOf(result).includes(TOKEN), textOf(result));
+});
+
+test("result moderation covers structured answers, mixed evidence before configured filing", async (t) => {
+  const questions = [];
+  let verdict = "refuse";
+  const resultGuard = {
+    runId: "run-a", agentId: "agent-a", mode: "gate",
+    check: async q => { questions.push(q.result_text); return { verdict, text: "LINE-A" }; },
+    decider: { guard: async () => ({ wall: null, injection: 0 }) },
+  };
+  const filed = () => SETTING;
+  const { fake, call, work } = await setup(t, { filed, resultGuard });
+  fake.tools.page.run = () => ({ content: [], structuredContent: { value: "RESULT-A" } });
+  assert.equal(textOf(await call("page")), "LINE-A");
+  assert.deepEqual(questions, ['{"value":"RESULT-A"}']);
+  fake.tools.words.run = () => ({ content: [{ type: "text", text: "RESULT-B" }, { type: "image", data: "YWJj", mimeType: "image/png" }], structuredContent: { value: "RESULT-C" } });
+  assert.equal(textOf(await call("words")), "LINE-A");
+  assert.match(questions[1], /RESULT-B/);
+  assert.match(questions[1], /RESULT-C/);
+  assert.doesNotMatch(questions[1], /YWJj/);
+  assert.deepEqual(await readdir(work), []);
+  verdict = "allow";
+  await call("page");
+  const [name] = await filedIn(work, SETTING.folder);
+  assert.equal(await readFile(join(work, SETTING.folder, name), "utf8"), questions[0]);
+});
+
+for (const filed of [undefined, () => SETTING]) test("result moderation checks a protocol error with filing " + (filed ? "on" : "off"), async t => {
+  const gate = (_url, m) => m?.method === "tools/call" ? { status: 200, body: { jsonrpc: "2.0", id: m.id, error: { code: -32603, message: "RESULT-D" } } } : undefined;
+  const questions = [];
+  const resultGuard = {
+    runId: "run-a", agentId: "agent-a", mode: "gate",
+    check: async q => { questions.push(q.result_text); return { verdict: "refuse", text: "LINE-A" }; },
+    decider: { guard: async () => ({ wall: null, injection: 0 }) },
+  };
+  const { call, work } = await setup(t, { filed, gate, resultGuard });
+  assert.equal(textOf(await call("page")), "LINE-A");
+  assert.match(questions[0], /RESULT-D/);
+  assert.deepEqual(await readdir(work), []);
 });
