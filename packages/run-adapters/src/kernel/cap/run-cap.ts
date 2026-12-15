@@ -275,14 +275,14 @@ export function runCap(options: RunCapOptions): RunCap {
         capHeldUsd: steps.capHeldUsd,
       };
     },
-    tools: (writer, toolOptions = {}) => paidCalls(writer, before, { ...toolOptions, ...(rating ? { rating } : {}) }),
+    tools: (writer, toolOptions = {}) => paidCalls(writer, before, { ...toolOptions, ...(options.stopped ? { stopped: options.stopped } : {}), ...(rating ? { rating } : {}) }),
   };
 }
 
 /** A run's paid tool calls booked on `writer` (its TOOL_SESSION) under `before`, the run's one rule (runCap's, or the
  *  adapter loop's runBooking over its spec's check): each held at its price before it is sent (main's paidCall, by the
  *  rule's tool judgement), flushed first when `flush` is given, and settled at what it charged. */
-export async function paidCalls(writer: SessionWriter, before: BeforeRequest, options: { flush?: () => Promise<void>; rating?: StepRating } = {}): Promise<RunTools> {
+export async function paidCalls(writer: SessionWriter, before: BeforeRequest, options: { flush?: () => Promise<void>; rating?: StepRating; stopped?: AbortSignal } = {}): Promise<RunTools> {
   const steps = await stepsOn(writer, before, options.flush, "paid call", () => {}, options.rating);
   // Each `ref` the run's paid steps have booked (on its records, or admitted on this claim): a ref names one booking, so a
   // second admit of it books nothing (`booked`) and opens no step.
@@ -304,7 +304,16 @@ export async function paidCalls(writer: SessionWriter, before: BeforeRequest, op
         throw error;
       }
     },
-    amend: steps.amend,
+    // A receipt stays available to a later claim if this one stops while the
+    // runner is returning its price over the channel.
+    async amend(key, price) {
+      if (options.stopped?.aborted) return;
+      return steps.amend(key, async (unitUsd) => {
+        if (options.stopped?.aborted) return;
+        const amount = await price(unitUsd);
+        return options.stopped?.aborted ? undefined : amount;
+      });
+    },
     settle: (id, usd, options) => steps.settle(id, options?.givenBack ? 0 : usd, options),
     spentUsd: steps.spentUsd,
     heldUsd: steps.heldUsd,

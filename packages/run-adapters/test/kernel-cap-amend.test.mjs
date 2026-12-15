@@ -4,6 +4,26 @@ import { reportedTurns, sessionSpendOf } from "@parcha/agentrun-kernel";
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
 import { createCap, memoryMarks, openCap, runCap, spendOf, TOOL_SESSION } from "../dist/kernel/cap/index.js";
 
+test("a stopped claim cannot amend an unknown step, even if the price was in flight", async () => {
+  for (const during of [false, true]) {
+    const sessions = memorySessionStore();
+    const stop = new AbortController();
+    const paid = await runCap({ sessions, capUsd: () => 2, modelOf: () => undefined, stopped: stop.signal }).tools(await sessions.open(TOOL_SESSION));
+    await paid.admit({ id: "job", name: "render", holdUsd: 2, basis: "estimate" });
+    await paid.settle("job", null, { awaitingCharge: { key: "receipt" } });
+    if (!during) stop.abort();
+    let asked = false;
+    assert.equal(await paid.amend("receipt", async () => {
+      asked = true;
+      stop.abort();
+      return 0.2;
+    }), undefined);
+    assert.equal(asked, during);
+    assert.equal(paid.capSpentUsd(), 2);
+    assert.equal((await sessions.read(TOOL_SESSION)).some((r) => r.kind === "runner.charge"), false);
+  }
+});
+
 test("a later charge replaces just its original paid hold, including in a rated cap after restart", async () => {
   const sessions = memorySessionStore();
   const open = async () => runCap({

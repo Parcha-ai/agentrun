@@ -40,7 +40,7 @@ function channels(own) {
   return { runner, child, close: () => (runner.close(), child.close()) };
 }
 
-test("a collected charge reaches the original booking across the channel only once", async (t) => {
+async function reportedJob(t, price) {
   const { runnerLedger } = await import("../dist/runner/runner-ledger.js");
   const { memorySessionStore } = await import("@parcha/agentrun-kernel/testing");
   const { runCap, TOOL_SESSION } = await import("@parcha/agentrun-kernel/kernel/cap");
@@ -50,8 +50,31 @@ test("a collected charge reaches the original booking across the channel only on
   await paid.settle("job", null, { awaitingCharge: { key: "receipt", unitUsd: 0.25 } });
   const { runner, child, close } = channels(runnerLedger({}, { runId: "run", epoch: 1 }, 2));
   t.after(close);
-  runner.expose("collect", () => paidLedger().amend("receipt", (unit) => unit * 3));
+  runner.expose("collect", () => paidLedger().amend("receipt", price));
   const collect = () => bookedIn({ call: "tool", paid }, () => child.call("collect", "job", []));
+  return { paid, collect, close };
+}
+
+test("a disconnect before the runner reports its price leaves the hold available for one later report", async (t) => {
+  const waiting = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const { paid, collect, close } = await reportedJob(t, async (unit) => {
+    waiting.resolve();
+    await release.promise;
+    return unit * 3;
+  });
+  const caught = assert.rejects(collect());
+  await waiting.promise;
+  close();
+  release.resolve();
+  await caught;
+  assert.equal(paid.capSpentUsd(), 2);
+  assert.deepEqual(await Promise.all([paid.amend("receipt", (unit) => unit * 3), paid.amend("receipt", () => 3)]), [0.75, undefined]);
+  assert.equal((await paid.admit({ id: "next", name: "next", holdUsd: 1.25, basis: "estimate" })).heldUsd, 1.25);
+});
+
+test("a collected charge reaches the original booking across the channel only once", async (t) => {
+  const { collect, paid } = await reportedJob(t, (unit) => unit * 3);
   assert.equal(await collect(), 0.75);
   assert.equal(await collect(), undefined);
   assert.equal(paid.capSpentUsd(), 0.75);
