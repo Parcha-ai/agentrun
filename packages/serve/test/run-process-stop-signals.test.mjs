@@ -121,6 +121,26 @@ for (const whom of ["every process", "the runner alone"]) {
   });
 }
 
+test("a SIGTERM to every process mid-turn with the reader of their output gone: the run's process still runs on, and its turn finishes inside the drain", { skip: !LINUX && "reads /proc", timeout: 120_000 }, async (t) => {
+  const { child, exited, runPid, tree, said, requests, stored } = await heldTurn(t, { drain: "30s", holdMs: 2_500 });
+  // The CLI's stdout and stderr, which its run's processes share, lose their reader before the stop, as a machine
+  // stopping may take its log reader first: the run's process's line about the signal then has nowhere to go.
+  child.stdout.destroy();
+  child.stderr.destroy();
+  const signalled = Date.now();
+  for (const pid of [child.pid, ...tree]) try { process.kill(pid, "SIGTERM"); } catch {}
+  const end = await exited;
+  assert.deepEqual([end.code, end.signal], [0, null], said());
+  const third = requests().filter((one) => one.round === 2);
+  assert.equal(third.length, 1, JSON.stringify(requests()));
+  assert.equal(third[0].pid, runPid);
+  assert.ok(third[0].at > signalled);
+  const { state, attempts } = await stored();
+  assert.notEqual(state, "running", "the run's turn ended, not handed back");
+  assert.deepEqual(attempts, [[1, null, null]], "one attempt, never cut, no death");
+  assert.ok(await goneWithin(tree, 2_000), `left running: ${tree.filter(alive).join(" ")}`);
+});
+
 test("a turn still running at the drain's deadline after a SIGTERM to every process is handed back once, and the runner ends the run's process itself", { skip: !LINUX && "reads /proc", timeout: 120_000 }, async (t) => {
   const { child, exited, runPid, tree, said, requests, aborted, stored } = await heldTurn(t, { drain: "3s", holdMs: 60_000 });
   const signalled = Date.now();

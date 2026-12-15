@@ -24,6 +24,7 @@ import { commitWithin, journalReaderOf as readerOf, ReadsBusy, startAnswer } fro
 import { Channel, TurnTooLarge } from "./run-channel.js";
 import { childDeps, type ChildInit } from "./run-child-deps.js";
 import { registerRunErrors } from "./run-errors.js";
+import { surviveClosedPipes } from "../closed-pipes.js";
 import { carriedLedger } from "../paid-calls.js";
 import { reportHoldsTo } from "../web-holds.js";
 import { askBudgetsVia } from "../fetch-budget.js";
@@ -44,6 +45,9 @@ startSecretlint();
 const LIVE_POLL_MS = 200;
 
 registerRunErrors();
+// Its stdout and stderr are its runner's (inherited): a reader of them gone (a machine stopping takes its log reader
+// with it) loses the lines written after, never this process and the turn it runs.
+surviveClosedPipes();
 
 /** The stop signals this process says it was sent and runs on through. A platform that stops a machine may signal every
  *  process on it, not only the runner. The runner's stop drains: a turn in flight finishes within its drain, and the
