@@ -2041,17 +2041,23 @@ test("a park after a final sync that landed, whose keep's own sync never answers
   assert.equal((await a.finalSync.sync()).ok, true, "the final sync landed");
   // Written after it: the keep's sync has a delta to land, and the disk never answers it.
   one.account.computer.plant.file("/workspace/after-final.log", "x");
-  one.disk.putObject = () => new Promise(() => {});
+  let putAsked = false;
+  one.disk.putObject = () => ((putAsked = true), new Promise(() => {}));
   t.mock.timers.enable({ apis: ["setTimeout"] });
   let parked;
+  const turns = async (n) => {
+    for (let turn = 0; turn < n; turn++) await new Promise((resolve) => setImmediate(resolve));
+  };
   try {
-    const parking = a.park("approval").then((kept) => (parked = { kept }));
-    // The bound's timer is set once the keep's sync is asked: the clock is moved on past it, a turn of the loop at a time.
-    for (let turn = 0; turn < 200 && parked === undefined; turn++) {
-      await new Promise((resolve) => setImmediate(resolve));
-      t.mock.timers.tick(FINAL_SYNC_MS);
-    }
-    void parking;
+    void a.park("approval").then((kept) => (parked = { kept }));
+    // The keep's sync is under way (its bound's timer set before it was asked), with the clock not yet moved.
+    for (let turn = 0; turn < 200 && !putAsked; turn++) await turns(1);
+    assert.equal(putAsked, true, "the keep's sync asked the disk");
+    t.mock.timers.tick(FINAL_SYNC_MS - 1);
+    await turns(20);
+    assert.equal(parked, undefined, "the park still waits for its sync just before the bound");
+    t.mock.timers.tick(1);
+    await turns(20);
   } finally {
     t.mock.timers.reset();
   }
