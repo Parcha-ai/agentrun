@@ -61,7 +61,7 @@ import { Connection, DEFAULT_BUSY_TIMEOUT_MS, type SqliteExecutor, type SqliteVa
 import { computerLeaseWriter, type LeaseStore } from "../computer-leases.js";
 import { createRunIn } from "../run-create.js";
 import { activeRun, costAgentic, costPersonStop, idleStoppedTurn, liveRun, NOT_A_LEARNING_RUN, NOT_A_SHADOW_RUN } from "../run-life-sql.js";
-import { applyRunPatch, BY_HAND_BEFORE, EXACT_COST_USD, ledgerPasses, recordLedger, refuseLeftovers, REOPEN_SET, reopenableWhere, RUN_COLUMNS, runOf, SIGN_IN_HANDED_LOCK, type RunRecord } from "./run-patch.js";
+import { applyRunPatch, BY_HAND_BEFORE, EXACT_COST_USD, ledgerPasses, recordLedger, refuseLeftovers, RUN_COLUMNS, runOf, SIGN_IN_HANDED_LOCK, type RunRecord } from "./run-patch.js";
 import { readableJson,readLaunch, readLearningStarts, readSeededBefore, readUsageMetadata, writeLaunch, writeLaunchLearning, writeRecensus, writeLaunchSealed } from "./run-launch.js";
 import { canonical } from "../agent-body.js";
 import { fenced, transitionRunIn } from "../run-transition.js";
@@ -2308,10 +2308,7 @@ class SqliteStore implements Store, LeaseStore {
           if (firing) await d.lockRow(tx, "triggers", "id", firing.triggerId);
           // A follow-up's conversation still reaching this run, read under that lock: a trigger moved since forgot it.
           if (firing?.conversation !== undefined) await refuseConversationMoved(tx, firing.triggerId, firing.conversation, runId);
-          // Back to running, released: the epoch, the journal, cost_usd and metrics stay (its next turn is booked on what it
-          // spent); the end's own fields go. Only an agentic run that ended completed, not imported, not a learning run.
-          const at = endedAt === undefined ? { sql: "", params: [] } : { sql: " AND ended_at = ?", params: [endedAt] };
-          const reopened = await tx.runCounted(`UPDATE runs SET ${REOPEN_SET} WHERE id = ? AND ${reopenableWhere(d)}${at.sql}`, runId, ...at.params);
+          const reopened = await transitionRunIn(tx, { kind: "reopen", runId, endedAt });
           if (reopened === 0) throw new RunFinal(runId);
           // The message's launch secrets, with it: the claim that runs its turn reads them.
           if (launchSealed) await writeLaunchSealed(tx, runId, launchSealed);
@@ -2367,17 +2364,7 @@ class SqliteStore implements Store, LeaseStore {
           const ended = await db.transaction(async (tx) => {
             await d.lockRow(tx, "runs", "id", id, "update");
             const at = now();
-            const n = storeNow(d, () => at);
-            const row = await tx.get<RunRecord>(
-              `UPDATE runs SET state = 'failed', summary = ?, ended_at = ?, left_running_at = ${n.sql}, epoch = epoch + 1 WHERE id = ? AND state = 'queued' AND epoch = 0 AND runner IS NULL RETURNING ${RUN_COLUMNS}`,
-              summary, at, ...n.params, id,
-            );
-            if (!row) return false;
-            // Its ledger row, as an end writes one (applyRunPatch).
-            await recordLedger(tx, runOf(row), at);
-            // As an end does: its untaken commands refused, its launch's secrets erased, in this same commit.
-            await refuseLeftovers(tx, id, "failed", at, d);
-            return true;
+            return transitionRunIn(tx, { kind: "failUnclaimed", id, summary, at });
           });
           if (!ended) continue;
           failed.push(id);
