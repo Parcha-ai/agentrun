@@ -8,8 +8,11 @@ import { hereOf, type Marketplace } from "../marketplace.js";
 import { MONID_KEY_ENV, pinMonid } from "../monid.js";
 import { NOT_SET_UP } from "../runnable.js";
 import { type AgenticBody, type NewRevision, type RevisionRow, type TriggerRow, UPLOAD_PREFIX } from "../store/index.js";
+import type { templateApply } from "../template-apply.js";
 import type { importTemplate } from "../template-import.js";
-import { type compiled, feedTriggerEmpty, type McpNeed, notSetUpYet, type Package, packageDetail, packageView, type pickComputer, type TemplateRegistry } from "../templates.js";
+import { unpinnedWarnings } from "../template-prepare.js";
+import { type compiled, feedTriggerEmpty, type McpNeed, notSetUpYet, type Package, packageDetail, packageView, pickComputer, type ShellHere, type TemplateRegistry } from "../templates.js";
+import { templateApplied } from "../trigger-secrets-shown.js";
 import { checkDefinitionBody, isObject, type Json } from "../validate.js";
 import { workspaceNow } from "../workspace-scope.js";
 
@@ -32,14 +35,20 @@ interface PreparedPlan {
   warned: InputIssue[];
 }
 
+type Answer = { status: number; body: unknown; headers?: Record<string, string> };
+
 interface TemplateCatalogDeps {
+  bodyOf(req: IncomingMessage): Promise<Json>;
+  idempotent(req: IncomingMessage, path: string, body: Json, work: () => Promise<Answer>): Promise<Answer>;
+  applyTemplate: ReturnType<typeof templateApply>;
+  mayHoldSecrets(req: IncomingMessage): boolean;
   uploadBody(req: IncomingMessage): Promise<Json>;
   importPackage(body: Json, signal: AbortSignal): ReturnType<typeof importTemplate>;
   deletePackage(id: string, sha?: string): Promise<void>;
   readonly registry: Pick<TemplateRegistry, "get" | "list">;
   readonly marketplace: Pick<Marketplace, "list">;
   readonly harnesses: readonly string[];
-  computerHere(packages: readonly Package[]): Promise<(pkg: Package) => unknown>;
+  shellHere(wants?: { sandbox?: boolean }): Promise<ShellHere>;
   tiersHere(packages: readonly Package[]): Promise<(pkg: Package) => unknown>;
   prepareApply(template: Package, body: Json, options: { plan: true }): Promise<PreparedPlan>;
   hasMonidKey(): boolean;
@@ -51,17 +60,31 @@ interface TemplateCatalogDeps {
   saveWarnings(revision: NewRevision, previous: RevisionRow | null, options: { toolsUnnamed: boolean; workspace: string | null; asker: "package" }): Promise<{ warnings: InputIssue[] }>;
   triggerUnavailable(kind: string): Promise<ApiError | undefined>;
   twinsOf(onto: AgentEntry | undefined, pkgId: string, digest: string): Promise<string[]>;
-  unpinnedWarnings(unpinned: PreparedPlan["made"]["unpinned"]): InputIssue[];
   linkOrigin(req: IncomingMessage): string;
-  send(res: ServerResponse, status: number, body: unknown): void;
+  send(res: ServerResponse, status: number, body: unknown, headers?: Record<string, string>): void;
 }
 
 export function templateCatalogRoutes({
+  bodyOf, idempotent, applyTemplate, mayHoldSecrets,
   uploadBody, importPackage, deletePackage,
-  registry, marketplace, harnesses, computerHere, tiersHere, prepareApply, hasMonidKey, hasPublicUrl,
+  registry, marketplace, harnesses, shellHere, tiersHere, prepareApply, hasMonidKey, hasPublicUrl,
   updateDefinition, editToolsUnnamed, becameAgentic, agentWorkspace, saveWarnings, triggerUnavailable,
-  twinsOf, unpinnedWarnings, linkOrigin, send,
+  twinsOf, linkOrigin, send,
 }: TemplateCatalogDeps) {
+  /** Each package's computer list read against this server now, as a listing shows it (`computer_here`): what an apply
+   *  here would pick (pickComputer), the shell asked for once for them all. */
+  const computerHere = async (packages: readonly Package[]) => {
+    const here = packages.some((one) => one.computer && !one.needs) ? await shellHere() : undefined;
+    const sandbox = packages.some((one) => one.computer && one.needs) ? await shellHere({ sandbox: true }) : undefined;
+    return (pkg: Package) => {
+      const shell = pkg.needs ? sandbox : here;
+      const pick = shell && pickComputer(pkg, shell);
+      if (!pick) return null;
+      if ("refused" in pick) return { entry: null, computer: null, shell: null, dropped: [], note: pick.refused };
+      return { entry: pick.entry, computer: pick.computer, shell: pick.shell, dropped: pick.dropped, note: pick.note };
+    };
+  };
+
   function needTemplate(id: string) {
     const pkg = registry.get(id);
     if (!pkg) throw new ApiError("not_found", `no template ${id}: GET /v2/templates lists them`);
@@ -218,5 +241,26 @@ export function templateCatalogRoutes({
     return void res.end(bytes);
   }
 
-  return { needTemplate, planTemplate, listTemplates, listMarketplaceTemplates, getTemplate, getTemplateSample, importRoute, deleteRoute };
+  async function applyRoute(req: IncomingMessage, res: ServerResponse, id: string) {
+    const pkg = needTemplate(id);
+    const body = await bodyOf(req);
+    // A dry run writes nothing, so it keeps no Idempotency-Key record either: a retry reads the plan again.
+    if (body.dry_run === true) return send(res, 200, await planTemplate(pkg, body));
+    // The Idempotency-Key's record keeps the agent and triggers, so a retry under the key gets the same apply; it never
+    // keeps a webhook trigger's secret (below).
+    let minted = new Map<string, string>();
+    const answer = await idempotent(req, `/templates/${encodeURIComponent(pkg.id)}/apply`, body, async () => {
+      const made = await applyTemplate(pkg, body);
+      minted = made.minted;
+      // 200 for an update of the agent agent_id named, 201 for an agent made.
+      return { status: made.updated ? 200 : 201, body: made.applied, headers: { location: `/v2/agents/${made.applied.agent_id}` } };
+    });
+    // Each webhook trigger's secret, to the owner's session in this first answer alone (trigger-secrets-shown.ts
+    // templateApplied): the record above never held it, so a replay under the key shows none.
+    const replayed = answer.headers?.["idempotent-replayed"] === "true";
+    const shown = replayed ? "replay" : mayHoldSecrets(req) ? "first" : "token";
+    return send(res, answer.status, answer.status === 201 || answer.status === 200 ? templateApplied(answer.body as Json, minted, shown) : answer.body, answer.headers);
+  }
+
+  return { applyRoute, listTemplates, listMarketplaceTemplates, getTemplate, getTemplateSample, importRoute, deleteRoute };
 }

@@ -1889,6 +1889,7 @@ export type Limits = {
     min: Usd;
     max: Usd;
   } | null;
+  fal_quote_max_body_bytes?: number;
   free_model_requests?: number;
 };
 

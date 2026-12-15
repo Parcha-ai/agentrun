@@ -8,7 +8,7 @@ import { timelineWake } from "../live/timeline-wake.js";
 import { runCutValues } from "../run-cut.js";
 import { runTimelines, type TimelineDeps } from "../run-reads-over-store.js";
 import type { ServedTimelineDeps } from "../run-timeline-served.js";
-import { runEntries } from "../store-reads/journal.js";
+import { runEntries, servedSince } from "../store-reads/journal.js";
 import type { Store } from "../store/store.js";
 import { CALLS_PAGE_ROWS } from "../timeline/index.js";
 import type { ReadSources } from "./run-read.js";
@@ -41,8 +41,12 @@ export function runTimelineRoute({
     // A live run's model requests sent and not answered (in-flight.ts), from its booking's records in its journal; a
     // workflow decision among them at the execution path its saved progress asks it at, read only while one is in flight.
     // The path is the run's own words (a route's branch names): one the run's cut would change is not given (placesShown).
-    inFlight: async (forStore, runId, context) => {
-      const entries = await runEntries(forStore, runId, context);
+    inFlight: async (forStore, runId, context, bookings) => {
+      // A writer may have answered while the page rendered. Check the head now, as late as the old
+      // scan, and fall back to a fresh read on any change (including a purge).
+      const current = bookings && await forStore.runs.timelineActivity(runId);
+      const entries = bookings && current && bookings.since === servedSince(forStore) && current.every((value, i) => value === bookings.activity[i])
+        ? bookings.entries : await runEntries(forStore, runId, context);
       if (!decidingNow(entries)) return modelsInFlight(entries);
       const [pin, cut] = await Promise.all([driverPin(forStore, runId, context), runCutValues(servedTimelineDeps, forStore, runId)]);
       return modelsInFlight(entries, placesShown(decisionPlaces(pin), cut));
