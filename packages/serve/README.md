@@ -2059,7 +2059,9 @@ GCP. A GCP disk has neither serverless exec nor an Archil box, even when the ser
 
 Keep the regional key available until all boxes and mount credentials there have been cleaned up. A parked
 computer records its region. The janitor can end it and revoke its mount even after its disk record is removed.
-If the regional key is missing, cleanup stays pending for a later sweep. A credential also expires at its own TTL.
+If a run resumes in a different region, it starts a fresh box and releases the old one in the original account.
+Keep the original region's key in its regional environment variable when changing the default or stand-alone
+box region. If that key is missing, cleanup stays pending for a later sweep. A credential also expires at its own TTL.
 
 **Archil disks: one per agent.** In Mode 2 every agent has its own disk. It is made on the agent's first run that uses
 it, in the agent's selected region, named `agentrun-<server id>-i-<agent id>` (an id with

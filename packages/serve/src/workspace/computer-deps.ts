@@ -442,6 +442,7 @@ export function computerDepsFrom(options: ComputerDepsOptions): { computerForCla
     spec: computerSpecOf(env),
     check: { readBackOf },
     keyOf: keyReader(store, sealKey, env),
+    archilCleanup: () => ({ env }),
     // Under --faux, its launch makes a faux provider's computer, its keys beside the package's: any other provider's is
     // made as without it.
     ...(faux ? {

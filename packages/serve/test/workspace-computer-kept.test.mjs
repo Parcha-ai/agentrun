@@ -39,6 +39,8 @@ const STARTED = 1_764_547_200_000;
 /** The identity of a claim made outside one server's store here (--faux's desktop, a paired computer). */
 const WHOSE = { server: "0123456789ab", startedAt: STARTED };
 const DEFAULT_KEY = "fake-default";
+const EAST_KEY = "fake-east";
+const WEST_KEY = "fake-west";
 
 /** A log line that is no step mark (step-marks.ts): the claim's computer says its steps on the same log. */
 const notStep = (line) => !/ event=step /.test(line);
@@ -427,7 +429,32 @@ test("Mode 2, a claim whose desktop is off finds its park's kept desktop ended: 
   assert.deepEqual(one.mounts.steps, [], "no credential to take on");
 });
 
-test("a regional Archil box and its mount are made and ended in the same account even after its disk row is gone", async t => {
+test("reclaim after a stand-alone Archil region change ends the old box there and makes a fresh box here", async () => {
+  const { archilProviderSettings } = await import("../dist/archil-settings.js");
+  const groups = ["exec", "files", "processes"];
+  const one = await server({ setting: { provider: "archil", kind: "sandbox" }, groups });
+  const east = one.account, west = vendor(scratch(), groups);
+  const made = [];
+  const providers = { archil: options => {
+    made.push([options.region, options.apiKey]);
+    return options.region === "aws-us-east-1" ? east.provider : west.provider;
+  } };
+  const claim = (epoch, env) => one.claim(epoch, { providers, noFolder: true, startNow: true,
+    keyOf: async name => env[name], archilCleanup: () => ({ env }), settings: archilProviderSettings(undefined, env) });
+  const first = await claim(3, { AGENTRUN_COMPUTER_ARCHIL_REGION: "aws-us-east-1", ARCHIL_API_KEY: EAST_KEY });
+  assert.equal(await first.park("approval"), true);
+  assert.equal((await readKept(one.store.settings, "run-1")).region, "aws-us-east-1");
+  const resumed = await claim(5, { AGENTRUN_COMPUTER_ARCHIL_REGION: "aws-us-west-2", ARCHIL_API_KEY: WEST_KEY, ARCHIL_API_KEY_AWS_US_EAST_1: EAST_KEY });
+  assert.deepEqual(deletes(east), ["c1"]);
+  assert.deepEqual(deletes(west), []);
+  assert.equal(east.computers.size, 0);
+  assert.ok(west.computers.has("c1"), "the same id in the new account belongs to the new box");
+  assert.deepEqual(made, [["aws-us-east-1", EAST_KEY], ["aws-us-east-1", EAST_KEY], ["aws-us-west-2", WEST_KEY]]);
+  assert.equal(await resumed.park("approval"), true);
+  assert.equal((await readKept(one.store.settings, "run-1")).region, "aws-us-west-2");
+});
+
+async function parkedRegionalBox(t) {
   const { withArchilRegion } = await import("../dist/archil-settings.js");
   const region = "aws-us-east-1", key = "fake-regional-key";
   const defaults = { region: "gcp-us-central1", s3Url: "https://s3.default.example" };
@@ -455,9 +482,51 @@ test("a regional Archil box and its mount are made and ended in the same account
   const kept = await readKept(store.settings, "run-1");
   assert.deepEqual([kept.disk, kept.region], [DISK, region]);
   assert.ok(!JSON.stringify(kept).includes(key));
-  await assert.rejects(one.claim(4, { providers, workspace: opened.workspace, startNow: true,
-    settings: withArchilRegion({}, { region: "aws-us-west-2" }), mountRegion: "aws-us-west-2" }), /cannot be resumed from another account/);
-  assert.equal(made.length, 1, "the wrong account is never opened");
+  return { one, store, sealKey, env, control, defaults, region, key, made, providers };
+}
+
+test("a new disk region on reclaim ends the parked box and removes its mount in the old region", async t => {
+  const { withArchilRegion } = await import("../dist/archil-settings.js");
+  const { workspaceDiskKey } = await import("../dist/workspace/workspace-disk.js");
+  const { one, store, sealKey, env, control, defaults, region, key, made, providers } = await parkedRegionalBox(t);
+  const west = "aws-us-west-2", id = "dsk-0000000000000002", next = vendor(scratch(), ["exec", "files", "processes"]);
+  const fresh = archilControlFetch({ region: west, strict: true, disks: [{ id }] });
+  // A workspace disk became ready while the pane was parked on the agent's disk.
+  await store.settings.put(workspaceDiskKey(null), { diskId: id, region: west, scope: { kind: "workspace", id: null } });
+  store.agents.workspace = async () => null;
+  const claim = await archilClaim({ settings: defaults, keys: store.sealedKeys, sealKey, env: { ...env, ARCHIL_API_KEY_AWS_US_WEST_2: "fake-west" },
+    signal: new AbortController().signal, run: { agentId: "agent-1", store, launch: { kind: "workspace", diskId: id, region: west } },
+    mount: { runId: "run-1", epoch: 5, ttlMs: MOUNT_TTL_MS },
+    control: { fetch: fresh.fetch }, makeDisk: () => Object.assign(new FakeArchilDisk(), { id }) });
+  const opened = await openRunWorkspace({ mode: 2, agentId: "agent-1", runId: "run-1", archil: claim, redact: Object.assign(text => text, { heldValues: () => [] }) });
+  t.after(async () => { await opened.end(); claim.release(); });
+  const resumed = await one.claim(5, { startNow: true, workspace: opened.workspace, settings: withArchilRegion({}, claim),
+    ...archilMount(claim), archilCleanup: () => ({ env, mountControl: { fetch: control.fetch } }),
+    providers: { archil: options => options.region === west ? next.provider : providers.archil(options) } });
+  assert.deepEqual(deletes(one.account), ["c1"]);
+  assert.deepEqual(made, [[region, key], [region, key]]);
+  assert.equal(control.users.size, 0, "the old disk's mount is revoked");
+  assert.equal(next.computers.get("c1").mount.disk, id);
+  assert.equal(fresh.users.size, 1, "the new mount survives");
+  assert.deepEqual(one.mounts.steps, [], "the new claim never takes on the old mount");
+  await resumed.release();
+  await claim.revoke();
+});
+
+test("a regional Archil box and its mount are made and ended in the same account even after its disk row is gone", async t => {
+  const { withArchilRegion } = await import("../dist/archil-settings.js");
+  const { one, store, sealKey, env, control, region, key, made, providers } = await parkedRegionalBox(t);
+  const next = vendor(scratch(), ["exec", "files", "processes"]);
+  const logged = [];
+  const resumed = await one.claim(5, { noFolder: true, startNow: true, log: line => logged.push(line),
+    settings: withArchilRegion({}, { region: "aws-us-west-2" }), keyOf: async () => "fake-west",
+    archilCleanup: () => ({ env: {}, mountControl: { fetch: control.fetch } }),
+    providers: { archil: options => options.region === "aws-us-west-2" ? next.provider : providers.archil(options) } });
+  assert.equal(resumed.made, "sandbox", "a missing old key cannot block a fresh box");
+  assert.equal((await readKept(store.settings, "run-1")).ending, true);
+  assert.match(logged.join("\n"), /ARCHIL_API_KEY_AWS_US_EAST_1/);
+  assert.deepEqual(deletes(one.account), []);
+  await resumed.release();
   await store.settings.remove(agentDiskKey("agent-1"));
   store.runs.set("run-1", "stopped");
   const sweep = (env) => sweepKeptComputers({ store, computers: { kinds: KINDS, providers, keyOf: async () => "fake-default" },

@@ -60,11 +60,11 @@ import { FINAL_STATES, type RunRow, type RunState, type Store } from "../store/i
 import type { keeperImporter } from "../store/lease-import.js";
 import { deleteUnderHold, ownerGoneOf, SERVER_ID_KEY, serverIdOf, wantsOn } from "./agent-computer.js";
 import { deleteDisk } from "./archil-disks.js";
-import { archilAccount, archilKeyEnv, withArchilKey } from "./archil-key.js";
+import { archilAccount, archilKeyEnv, regionalArchilKey, withArchilKey } from "./archil-key.js";
 import { archilHasExec, removeRunMountTokens } from "./archil-mount-credential.js";
 import type { ComputerDeps } from "./computer-deps.js";
 import { endingKeptMachine, finishedKept, type Kept, KEPT_DELETE_MS, keptKeyOf, type KeptHolder, type KeptMountRevoke, keptOf, type KeptSweep, sweepKept } from "./computer-kept.js";
-import { ArchilClaimRefused, MOUNT_TTL_MS } from "./archil-claim.js";
+import { MOUNT_TTL_MS } from "./archil-claim.js";
 import { storeLedger } from "./computer-ledger.js";
 import { type MountRevokeStart, sweepMountRevokes } from "./mount-revoke-left.js";
 import { providerKeys } from "./resolve-computer.js";
@@ -468,7 +468,11 @@ export async function cleanupProviderOptions(id: string, region: string | undefi
       keyOf = withArchilKey(keyOf, account.control.key);
       settings = withArchilRegion(computers.settings, account, env);
     } else if (region !== archilBoxRegion(settings)) {
-      throw new ArchilClaimRefused(`This server has no Archil account for region ${region}.`);
+      // A stand-alone box can outlive a change of region. Its former account now needs
+      // a regional key, just as a disk outside the default account does.
+      const key = regionalArchilKey(region, env);
+      keyOf = withArchilKey(keyOf, () => key);
+      settings = withArchilRegion(computers.settings, { region }, env);
     }
   }
   const keys = await providerKeys(computers.kinds, keyOf)(id);

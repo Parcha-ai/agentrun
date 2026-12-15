@@ -69,6 +69,7 @@ import { missingNeeds, needsNoSandboxWords, needsWords } from "../computer-needs
 import { inToolCall, stopRun } from "../paid-calls.js";
 import { archilBoxRegion } from "../archil-settings.js";
 import { withArchilKey } from "./archil-key.js";
+import { cleanupProviderOptions, type JanitorDeps, keptMountRevoke } from "./computer-janitor.js";
 import { getSealedKey } from "../server-keys.js";
 import type { Claim, Store } from "../store/index.js";
 import { type AgentComputerHold, agentComputerOf, type AgentComputerSize, agentComputerSize, holdAgentComputer, liveHolderOf, prepareAgentComputerForget, reconcileAgentComputer, serverIdOf } from "./agent-computer.js";
@@ -92,7 +93,7 @@ import { loadToolSettings } from "../tool-plane.js";
 import { computerDeniedWords, computerStillOffWords } from "../refusal-words.js";
 import type { LazySandbox, RunComputer, RunHold } from "./run-tools.js";
 import { claimHolds, FINAL_SYNC_MS, fencedStore, type FolderStore, type HeldFolder, holdSynced, type StoredFolder, storedFolder, syncedWithin } from "./synced-folder.js";
-import { asOwnWords, downAnswered, isOwnWords, isProviderError, ownWords, providerError, type ProviderAt, providerErrorClass, providerErrorWords, providerFailed, type ProviderTell, reworded } from "./provider-error-words.js";
+import { asOwnWords, downAnswered, isOwnWords, isProviderError, ownWords, providerError, type ProviderAt, providerErrorClass, providerErrorWords, providerFailed, type ProviderTell, redactedProviderText, reworded } from "./provider-error-words.js";
 import { stepFrom, stepLine, stepMarks, stepNow } from "../step-marks.js";
 import { redactSecrets } from "../redact/secrets.js";
 import type { Workspace } from "./workspace.js";
@@ -225,6 +226,8 @@ export interface ComputerForClaimDeps {
   /** The mounted disk's account. Only the runner can open its key for the Archil provider. */
   readonly mountRegion?: string;
   readonly archilKey?: () => string;
+  /** The runner's account configuration for a parked computer in a different region. */
+  readonly archilCleanup?: () => Pick<JanitorDeps, "env" | "mountControl">;
   /** EXPERIMENTAL. A pane's folder on its workspace disk found held at the mount: the server's takeover of a dead box's
    *  hold (pane-folder.ts paneTakeOver), given to each create of the claim's sandbox. */
   readonly archilTakeOver?: ArchilTakeOver;
@@ -1640,9 +1643,6 @@ export async function computerForClaim(
    *  is none. A run's first claim follows no park. */
   let kept = store.settings && launch.epoch > 1 ? await readKept(store.settings, launch.runId).catch(() => undefined) : undefined;
   if (kept?.started !== launch.startedAt) kept = undefined;
-  if (kept?.region !== undefined && !kept.ended && !kept.ending && kept.region !== regionOf(kept.provider, kept.folder)) {
-    throw new Error(`This run's kept computer is in Archil region ${kept.region}. It cannot be resumed from another account.`);
-  }
   /** The kept computer's time passed before this claim: the new one says so (Replaced.lapsed). */
   const expiredAt = (record: Kept) => (at: number) => at >= record.until;
   let keptResult: KeptResult = noKeptReason;
@@ -2215,35 +2215,51 @@ export async function computerForClaim(
     },
   };
 
-  /** The computer an earlier claim kept at the run's park, ended now by a claim that starts none (the run's computer is
-   *  off): deleted, its interval ended, and the parking claim's mount credential taken on and removed (archil-claim.ts
-   *  revoke removes only one its claim minted or took on), so the run's folder is its own again before its tools touch
-   *  it. It is taken on only once this claim's end holds the row (endKept's compare-and-set): a later claim that took the
-   *  computer back first holds its mount. The delete and the revoke are bounded (KEPT_DELETE_MS) and end at the run's
-   *  stop; one that fails or does not answer leaves the row ending, said, for the janitor, which removes the credential
-   *  too. Never throws. */
-  const endKeptNow = async (): Promise<void> => {
+  /** A park the claim cannot use because the computer is off or the account changed. Only
+   *  endKept's compare-and-set lets us delete the box and remove its mount. A failed or
+   *  timed-out delete or revoke leaves the row ending for the janitor. */
+  const endKeptNow = async (oldRegion?: string): Promise<void> => {
     const record = kept;
     kept = undefined;
     const settings = store.settings;
     const entry = record && kinds.PROVIDERS.find((one) => one.id === record.provider);
     if (!record || record.ended || !settings || !entry) return;
+    const secrets = new Set<string>();
+    const remove = async () => {
+      if (oldRegion !== undefined) {
+        // The new claim cannot inherit this mount. Use the janitor's account and revocation
+        // paths with the disk and epoch saved by the old claim.
+        const { env, mountControl } = deps.archilCleanup?.() ?? { env: {} };
+        const { sealKey } = deps;
+        const computers = { ...deps, keyOf: readKey };
+        const options = await cleanupProviderOptions(entry.id, oldRegion, { store, computers, env, sealKey }, key => secrets.add(key));
+        if (!options.ok) throw new Error(options.error.message);
+        const make = Object.hasOwn(deps.providers, entry.id) ? deps.providers[entry.id] : undefined;
+        if (!make) throw new Error(`No provider for ${entry.id}`);
+        const provider = await make(options.options, { ledger: storeLedger(store.computerLedger, entry.id) });
+        if (await deleteKept(provider, record)) await writes.ended(entry.id, record.id);
+        if (record.folder === "archil") {
+          const revoke = keptMountRevoke({ settings, sealedKeys: store.sealedKeys, env, sealKey, mountControl }, storeClock, secrets);
+          await revoke(launch.runId, record, deps.signal);
+        }
+        return;
+      }
+      deps.inheritMount?.();
+      try {
+        const provider = await vendorProvider(entry, await side.keysOf(entry.id), {});
+        if (await deleteKept(provider, record)) await writes.ended(entry.id, record.id);
+      } finally {
+        await deps.revokeMount?.();
+      }
+    };
     try {
-      await endKept(settings, launch.runId, record, () => {
-        deps.inheritMount?.();
-        return bounded(KEPT_DELETE_MS, (async () => {
-          try {
-            const provider = await vendorProvider(entry, await side.keysOf(entry.id), {});
-            if (await deleteKept(provider, record)) await writes.ended(entry.id, record.id);
-          } finally {
-            await deps.revokeMount?.();
-          }
-        })(), deps.signal);
-      });
+      await endKept(settings, launch.runId, record, () => bounded(KEPT_DELETE_MS, remove(), deps.signal));
     } catch (error) {
-      (deps.log ?? stderrLog)(`the ${record.kind} kept for run ${launch.runId} was left for the janitor's next pass: ${error instanceof Error ? error.message : String(error)}`);
+      const why = redactedProviderText(error instanceof Error ? error : String(error), [...secrets]);
+      (deps.log ?? stderrLog)(`the ${record.kind} kept for run ${launch.runId} was left for the janitor's next pass: ${why}`);
     }
   };
+  if (kept?.region !== undefined && kept.region !== regionOf(kept.provider, kept.folder)) await endKeptNow(kept.region);
   // The run's computer turned off by an earlier claim's deny: none is started, and the one a park kept goes now.
   if (deps.turnedOff) {
     deps.onComputerNote?.(computerStillOffWords(deps.turnedOff));
