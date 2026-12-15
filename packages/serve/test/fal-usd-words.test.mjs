@@ -15,7 +15,7 @@ test("the fal tool's description says what usd is on its route, and that the run
   assert.match(falUsdWords("gateway"), /or 0 for a job whose price could not be worked out when the gateway states no charge for it; /);
   const direct = falDescription(["fal-ai/flux/schnell"], "direct");
   assert.ok(direct.includes(`(${falUsdWords("direct")}; result: fal's answer)`), direct);
-  assert.match(falUsdWords("direct"), /^usd: fal's list price for the job's input; /);
+  assert.match(falUsdWords("direct"), /^usd: fal's list price for the job's input, or 0 here if unknown \(fal still bills the server's key\); /);
   for (const words of [falUsdWords("gateway"), falUsdWords("direct")]) assert.ok(words.endsWith(FAL_MARGIN_WORDS), words);
 });
 

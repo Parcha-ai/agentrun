@@ -75,6 +75,11 @@ export function falJobsOf(tool: string, args: unknown): FalJob[] | undefined {
 /** Whether fal bills a call of `tool`: one that submits jobs. */
 export const falBills = (tool: string): boolean => falJobsOf(tool, {}) !== undefined;
 
+/** A missing local quote at admission. A gateway can still return a charge. Never log input or upstream text. */
+export function logUnpricedFal(run: string | undefined, route: "gateway" | "direct" | "mcp", jobs: number): void {
+  errLine(logLine("fal_unpriced", { run: run ?? "unknown", route, jobs }), "info", run);
+}
+
 /** The top-level settings of one job, shared by the MCP and built-in fal tools. Keep the original input
  *  unless a setting changes. Some models take tolerance as a string and default to more than 2. */
 export function falSafeInput(input: Record<string, unknown>, endpoint: string | undefined, run?: string): Record<string, unknown> {
@@ -257,8 +262,12 @@ const mediaOf = (input: Record<string, unknown>): string[] => [input.audio_url, 
  *  2026-11-23) bills it per second at $0.16, with no rate by resolution or turbo_mode. */
 const TALKING_HEADS: ReadonlySet<string> = new Set(["veed/fabric-1.0", "fal-ai/bytedance/omnihuman/v1.5"]);
 
+/** These video routers can select another model. They are excluded even where other jobs may run unpriced. */
+const VIDEO_ROUTERS = ["openrouter/router/video", "openrouter/router/video/enterprise"];
+export const falVideoRouter = (endpoint: string): boolean => VIDEO_ROUTERS.includes(endpoint);
+
 /** The endpoints whose input and OpenAPI give fal's price for a job no bound, each with why, in words that complete
- *  "fal bills <endpoint> ...". Every job of one is refused by name (refusedByName), and never held at a count, a length
+ *  "fal bills <endpoint> ...". Every job of one is unpriceable by name (refusedByName), and never held at a count, a length
  *  rule or its OpenAPI's worst case: none of those is a bound for it, and a hold under fal's cost could miss it by a
  *  whole job. Each is billed by the video it is given (its length, frame rate and resolution, or the frames, pixels or
  *  tokens made of it), and a video's length is never read here: its only length is its header's, which whoever sends
@@ -319,7 +328,7 @@ const NO_BOUND: ReadonlyMap<string, string> = new Map([
   ["minimax/h3-max/3d-to-video", "per second of its output and for the reference tokens of its input video and images past 4,096, at $0.02 per 1,000, and its page states no tokens a second of video or an image counts (and the reference images it generates at \"about $0.02-$0.04 each\"), so its reference tokens have no bound"],
   // OpenRouter's video routers (fal's model pages and OpenAPI, read 2026-12-10; "units" at $1): the job names the model
   // it routes to, "Charged based on actual token usage" of that model, plus any web searches it makes.
-  ...["openrouter/router/video", "openrouter/router/video/enterprise"].map(
+  ...VIDEO_ROUTERS.map(
     (endpoint) => [endpoint, "at the price of the model its `model` field routes to (\"charged based on actual token usage\", its OpenAPI), in fal's generic units: no rate here is that model's, and no field bounds the tokens it reads from the videos it is given or writes"] as const,
   ),
   // FILM and RIFE interpolate frames between two images, DWPose draws the pose in one image (fal's model pages, read
@@ -817,7 +826,7 @@ const RATE_TIERS: ReadonlyMap<string, Tiers> = new Map<string, Tiers>([
  *  (by rendering_speed and megapixels), v4.5 (by quality) and v4.6 (by quality and size), which get_pricing states in
  *  "units": their text-to-image, fast, instant, LoRA and image-to-image endpoints and the edits are priced from their
  *  pages' rates (BOUNDED, read 2026-12-10), with v4's tiling and tiling LoRA; v4's trainer, and any endpoint fal adds to
- *  them, stay refused under a cap. Nano Banana 2.1 and its edit are quoted by their token usage (TOKEN_BILLED); any other endpoint
+ *  them, stay unpriced. Nano Banana 2.1 and its edit are quoted by their token usage (TOKEN_BILLED); any other endpoint
  *  of that family stays refused. */
 const TIERED_FAMILIES: readonly string[] = ["fal-ai/ideogram/v3", "fal-ai/ideogram/character", "fal-ai/nano-banana-pro", "fal-ai/gemini-3-pro-image-preview", "fal-ai/nano-banana-2", "fal-ai/gemini-3.1-flash-image-preview", "ideogram/v4", "ideogram/v4.5", "ideogram/v4.6", "google/nano-banana-2.1", "fal-ai/veo3", "fal-ai/veo3.1", "fal-ai/kling-video/v3", "fal-ai/sync-lipsync/v2", "veed/fabric-1.0", "google/nano-banana-3"];
 /** The endpoints in those families with one rate, whatever their settings (their model pages, read 2026-11-23): Kling v3
@@ -3265,7 +3274,7 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
     }
     const price = priceIn(bodyOf(answer), endpoint);
     if (!price) return unread("lists no USD price for it");
-    // fal bills its jobs: a rate of $0 is no price, so the job is unpriceable (refused under a cap, booked as unknown).
+    // fal bills its jobs: a rate of $0 is no price, so the job is unpriceable (booked as unknown).
     if (price.unitPrice === 0) return unread(`states $0 per ${oneOf(price.unit)} for it, which is no price`);
     const read = { ...price, at: now() };
     prices.set(endpoint, read);
@@ -3320,6 +3329,16 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
   };
   return {
     bills: falBills,
+    refused(tool, args) {
+      // Check the whole batch. A missing price for one job must not mask an excluded endpoint later in it.
+      for (const { endpoint } of falJobsOf(tool, args) ?? []) {
+        if (!endpoint) return "this job names no endpoint_id to price";
+        const session = falHidden(endpoint);
+        if (session) return `${endpoint} is ${session}`;
+        if (falVideoRouter(endpoint)) return `${endpoint} is a video router with no price bound`;
+      }
+      return undefined;
+    },
     prepare: prepareFalJobs,
     results: falResults,
     ended: falEnded,
@@ -3359,7 +3378,7 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
       return {
         holdUsd,
         basis: unpriced && priced.length ? `${basis}; not counting what could not be priced` : basis,
-        ...(unpriced ? { unpriceable: unpriced.why } : {}),
+        ...(unpriced ? { unpriceable: unpriced.why, unpricedJobs: quotes.length - priced.length } : {}),
         ...(leaving ? { args: leaving } : {}),
         chargeOf(reply) {
           // A reply lost after the call left: each job at the hold it was sent at, unknown when one had no price.

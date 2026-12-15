@@ -1,8 +1,7 @@
 // fal on the model gateway with a price this server can't work out: the job is sent, never refused. fal's price could not
 // be read through the gateway (an error, no answer), fal states none for the model, or the job's units are not set by its
 // input: it is held at up to FAL_UNPRICED_HOLD_USD on the run's cap and booked at the charge the gateway states for it
-// (x-litellm-response-cost), else at $0, never at the hold. Direct, on a server's own fal key, with estimates off, or for
-// a model refused by name, it is refused as before, and a read the gateway refused says its status and words.
+// (x-litellm-response-cost), else at $0, never at the hold. Turning estimates off skips the bound. The two video routers remain excluded.
 import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -91,29 +90,64 @@ test("an unpriced job whose submit answer is a 5xx (it may have run) is booked a
   assert.deepEqual(book.settles, [0]);
 });
 
-test("direct, with estimates off, or for a model refused by name, an unpriced job is still refused, and the refusal says the gateway's status and words", async () => {
-  for (const [label, options, model] of [["estimates off", { estimate: false }, MODEL], ["OpenRouter's video router", {}, "openrouter/router/video"]]) {
+test("with estimates off the gateway can still state a charge", async () => {
+  for (const cost of [undefined, "0.42"]) {
+    const base = baseOf();
+    const gw = gateway({ [`GET ${pricing(base)}`]: REFUSED_403, ...taken(base, MODEL, cost ? { [FAL_COST_HEADER]: cost } : {}) });
+    const book = ledger();
+    const answer = await job(book, base, gw.fetch, { estimate: false });
+    assert.ok(answer.ok);
+    assert.deepEqual(book.settles, [Number(cost ?? 0)]);
+    assert.equal(gw.calls.filter((c) => c.method === "POST").length, 1);
+    assert.match(book.admits[0].basis, /its get_pricing answered 403: key not allowed to access this route/);
+  }
+});
+
+test("an exhausted budget still stops unpriced jobs before submission", async (t) => {
+  const lines = [];
+  t.mock.method(console, "error", (line) => lines.push(line));
+  for (const route of ["direct", "gateway"]) {
+    const base = baseOf();
+    const gw = gateway({ [`GET ${pricing(base)}`]: REFUSED_403, ...taken(base, MODEL) });
+    const book = ledger();
+    book.paid.admit = async (request) => {
+      book.admits.push(request);
+      throw Object.assign(new Error("no room in the cap"), { code: "spend_cap_reached" });
+    };
+    const answer = await job(book, base, gw.fetch, { route, estimate: false });
+    assert.match(answer.refused, /no room in the cap/);
+    assert.equal(book.admits.length, 1);
+    assert.ok(book.admits[0].least.usd > 0);
+    assert.equal(book.admits[0].onModelKey === true, route === "gateway");
+    assert.ok(!gw.calls.some((call) => call.method === "POST"));
+    assert.deepEqual(book.settles, []);
+  }
+  assert.deepEqual(lines, []);
+});
+
+test("a video router with no price bound is still refused", async () => {
+  for (const model of ["openrouter/router/video", "openrouter/router/video/enterprise"]) {
+    const label = model;
     const base = baseOf();
     const gw = gateway({ [`GET ${pricing(base, model)}`]: REFUSED_403, ...taken(base, model) });
     const book = ledger();
-    const answer = await job(book, base, gw.fetch, { ...options, model });
+    const answer = await job(book, base, gw.fetch, { model });
     assert.equal(answer.ok, false, label);
     assert.match(answer.refused ?? "", /Nothing was sent\./, label);
     assert.equal(book.admits.length, 0, label);
     assert.ok(!gw.calls.some((call) => call.method === "POST"), `${label}: nothing sent`);
-    if (model === MODEL) assert.match(answer.refused, /its get_pricing answered 403: key not allowed to access this route/, label);
     assert.ok(!answer.refused.includes(KEY));
   }
 });
 
-test("a gateway error that echoes the run's key across the words' cutoff leaves no fragment of it in the refusal or the hold's basis", async () => {
+test("a gateway error that echoes the run's key across the words' cutoff leaves no fragment of it in the hold's basis", async () => {
   const echoed = json({ error: { message: `${"x".repeat(190)}${KEY} and more` } }, 403);
   for (const estimate of [false, true]) {
     const base = baseOf();
     const gw = gateway({ [`GET ${pricing(base)}`]: echoed, ...taken(base, MODEL) });
     const book = ledger();
     const answer = await job(book, base, gw.fetch, { estimate });
-    const words = estimate ? book.admits[0]?.basis ?? "" : answer.refused ?? "";
+    const words = book.admits[0]?.basis ?? "";
     assert.ok(words.length > 0, JSON.stringify(answer));
     assert.ok(!words.includes(KEY.slice(0, 8)), `${estimate}: ${words}`);
   }

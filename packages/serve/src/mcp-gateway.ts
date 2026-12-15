@@ -16,8 +16,8 @@
 //    run's tool cost (paid-calls.ts paidStep): refused unsent when the cap cannot take it, or when no ledger books it. A
 //    tool with no price runs, marked "not metered" on the run's root (TOOL_UNMETERED), outside the run's cost.
 //  - A server with a meter (McpMeter; fal's, fal-price.ts) prices each billed call itself before it leaves: held and
-//    booked the same way, at the meter's quote. A call it cannot price is refused unsent under a spend cap, and with
-//    none runs booked as an unknown charge. A meter's keys (McpMeter.keys; fal's submission keys on fal's own host) are
+//    booked the same way, at the meter's quote. A partial quote holds the priced jobs and leaves the rest unknown.
+//    A meter's keys (McpMeter.keys; fal's submission keys on fal's own host) are
 //    scoped to the run on every call of its server as it leaves, and read back as the agent's own in what the model reads.
 //  - A call leaves only once its server's host has room in the per-host budget web_fetch counts on (`admit`,
 //    fetch-budget.ts runnerWait: the run's, and its workspace's or fetch group's runs' together). One over a minute's
@@ -31,7 +31,7 @@ import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import type { McpCallResult, McpTool } from "@parcha/agentrun-kernel";
 import { TOOL_UNMETERED } from "./timeline/index.js";
 import { until } from "./until.js";
-import { type FalMeterName, type MediaReader, type MediaUploader, meterFor, meterNamed } from "./fal-price.js";
+import { type FalMeterName, logUnpricedFal, type MediaReader, type MediaUploader, meterFor, meterNamed } from "./fal-price.js";
 import type { FalLengthRules } from "./fal-length-rule.js";
 import { filedAnswer } from "./filed-answer.js";
 import { type ErrorFacts, type FileSetting, filedSummary, retryAfterHeader, UNREADABLE, unfiledSummary } from "./filed-tool.js";
@@ -76,6 +76,7 @@ export type McpQuote = {
   holdUsd: number;
   basis: string;
   unpriceable?: string;
+  unpricedJobs?: number;
   /** The call's arguments as they leave, when the meter changed what the agent sent (fal's meter names its copy of a
    *  job's media on fal's storage, fal-price.ts falMeter): sent in place of the agent's, the server's keys scoped after
    *  (McpKeys.out). None: they leave as the agent made them. */
@@ -111,6 +112,8 @@ export interface McpMeter {
    *  settles the job a submit of this claim left open (McpQuote.openOf) at its entry's charge, once. */
   ended?(tool: string, reply: Record<string, unknown>): McpEnded[];
   bills(tool: string): boolean;
+  /** Explicit exclusions for a capped call, independent of the price read. */
+  refused?(tool: string, args: Record<string, unknown>): string | undefined;
   /** The arguments to price and forward for a billed call, including one with a fixed price. */
   prepare?(tool: string, args: Record<string, unknown>, run?: string): Record<string, unknown>;
   quote(tool: string, args: Record<string, unknown>, ask: (tool: string, args: Record<string, unknown>) => Promise<Record<string, unknown> | undefined>, signal: AbortSignal): Promise<McpQuote>;
@@ -338,7 +341,7 @@ export interface McpGatewayOptions {
    *  admitted here, nor a server's listing. A call that waited is checked again (beforeCall, then what refuses a call
    *  unsent) before it leaves: one refused then gives its count back (`release`). */
   admit?: (host: string, options: { mostMs: number; signal: AbortSignal }) => Promise<{ readonly waitedMs: number; readonly refused?: string; readonly release?: () => void }>;
-  /** Whether the run has a spend cap: under one, a metered call that cannot be priced is refused unsent. None: it has. */
+  /** Whether the run has a spend cap, for the meter's explicit exclusions. */
   capped?: boolean;
   /** Reads a metered job's input media, for one priced by its length. None: such a job cannot be priced. */
   media?: MediaReader;
@@ -921,8 +924,9 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       await forward(server, url, credentials.get(server)?.headers ?? {}, { name: asked, inputSchema: { type: "object" } }, input, signal, undefined, outcome);
       return outcome.raw;
     };
+    const excluded = (options.capped ?? true) && meter!.refused?.(tool, leaving);
+    if (excluded) return said(`${name} was not sent: ${excluded}. Nothing was sent.`, true);
     const quote = await meter!.quote(tool, leaving, ask, signal);
-    if (quote.unpriceable && (options.capped ?? true)) return said(`${name} was not sent: ${quote.unpriceable}, so a run with a spend cap can't send it. Nothing was sent.`, true);
     if (quote.args) leaving = quote.args;
     // Settled by the server's reply; one that left and brought none back, at the meter's word for it (fal: its hold). A
     // reply that leaves a job running (fal's submit) is no charge yet: the step is left open, admitted pending, and
@@ -930,6 +934,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     let jobs: McpOpenJob[] | undefined;
     const stepped = await paidStep(onLedger, callId ?? name, { name, holdUsd: quote.holdUsd, basis: quote.basis, by: label.charged_by, ...(quote.openOf ? { pending: true as const } : {}) }, () => call(), () => {
       if (!went) return 0;
+      if (quote.unpricedJobs) logUnpricedFal(options.run, "mcp", quote.unpricedJobs);
       jobs = quote.openOf?.(raw);
       return jobs ? LEFT_OPEN : quote.chargeOf(raw);
     });

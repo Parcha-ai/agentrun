@@ -87,6 +87,30 @@ test("an endpoint can return a different queue app for live and recovered receip
 });
 
 
+test("with estimates off an unpriced media job submits, logs and books once across wakes", async (t) => {
+  const lines = [];
+  t.mock.method(console, "error", (line) => lines.push(line.replace(/^at=\S+ /, "")));
+  const f = fixture();
+  const gateway = f.job.gateway;
+  delete gateway.prices;
+  gateway.estimate = false;
+  gateway.lengths = { sizeFor: async () => ({ why: "no default" }) };
+  const fetch = gateway.fetch;
+  gateway.fetch = async (url, init) => {
+    if (new URL(url).pathname === "/fal-pricing") return Response.json({ prices: [], has_more: false });
+    const reply = await fetch(url, init);
+    if (init.method === "POST") reply.headers.delete("x-litellm-response-cost");
+    return reply;
+  };
+  assert.equal((await f.claim()).state, "parked");
+  assert.equal(f.prior().usd, 0);
+  assert.equal((await f.claim(7000)).state, "complete");
+  assert.equal(f.events.filter((event) => event === "submit").length, 1);
+  assert.equal(f.actions.length, 2);
+  assert.equal(f.actions[1].usd, 0);
+  assert.deepEqual(lines, ["event=fal_unpriced run=example route=gateway jobs=1"]);
+});
+
 test("one admission and receipt, then each wake uses only the recorded request", async () => {
   const f = fixture();
   const first = await f.claim();
