@@ -51,9 +51,10 @@ const detailed = "HTTP/1.1 426 Upgrade Required\r\nConnection: close\r\nx-first:
 
 function attempt(upgrade, url, headers = {}) {
   const req = { url, headers: { host: "127.0.0.1", ...headers } };
+  const finished = Promise.withResolvers();
   const socket = Object.assign(new EventEmitter(), {
-    output: [], destroyed: false,
-    end(text) { this.output.push(text); },
+    output: [], destroyed: false, finished: finished.promise,
+    end(text) { this.output.push(text); finished.resolve(); },
     destroy() { this.destroyed = true; },
   });
   assert.equal(upgrade(req, socket, front), undefined, "upgrade returns synchronously");
@@ -127,7 +128,7 @@ async function setup(t, shareHost = false) {
   return { server, scoped, dial, trace, pending, listeners };
 }
 
-test("host, flag, id, token and workspace guards precede pane lookup", async (t) => {
+test("host, flag, id, token and workspace guards precede pane lookup", { timeout: 30_000 }, async (t) => {
   const { scoped, dial, trace } = await setup(t);
   assert.deepEqual(dial(pane, { host: "other.example" }).output, [forbidden]);
   process.env.AGENTRUN_EXPERIMENTAL_CODEX_TUI = "0";
@@ -135,8 +136,11 @@ test("host, flag, id, token and workspace guards precede pane lookup", async (t)
   process.env.AGENTRUN_EXPERIMENTAL_CODEX_TUI = "1";
   assert.deepEqual(dial("/v2/runs/bad%/attach/pi", { authorization: undefined }).output, [absent]);
   assert.deepEqual(dial(pane, { authorization: undefined }).output, [denied("401 Unauthorized")]);
-  assert.deepEqual(dial(pane, { "agentrun-workspace": "team" }).output, [forbidden]);
+  assert.deepEqual(dial(pane, { "agentrun-workspace": "bad/team" }).output, [forbidden]);
   assert.deepEqual(dial(pane, { authorization: "Bearer " + scoped }).output, [forbidden]);
+  const missing = dial(pane, { "agentrun-workspace": "team" });
+  await missing.finished; // A valid workspace now checks the run's membership in the store.
+  assert.deepEqual(missing.output, [forbidden]);
   assert.deepEqual(dial("/v2/runs/desk/browser/live/v/fixture/ws").output, [absent]);
   assert.deepEqual(trace, ["agent_attach"]);
 });
