@@ -165,11 +165,13 @@ console.log(JSON.stringify({ kind: installed.constructor.name, ours: installed i
 	assert.deepEqual(kinds, { "HTTP_PROXY": proxied, "https_proxy, no_proxy": proxied, "both, NO_PROXY": proxied, "every host direct": proxied, "switch in NODE_OPTIONS": proxied, "switch quoted in NODE_OPTIONS": proxied, "switch off": direct, "switch not 1": direct });
 });
 
-/** A proxy on loopback that logs each request it is sent (a CONNECT's target, or a request's method and URL) and refuses it. */
+/** A proxy on loopback that logs each request it is sent (a CONNECT's target, or a request's method and absolute URL) and
+ *  refuses it. A request with a relative path is none sent to a proxy (a client of another test's server whose port this
+ *  one took): not logged. */
 async function loggingProxy(t) {
 	const seen = [];
 	const proxy = createHttpServer((req, res) => {
-		seen.push(`${req.method} ${req.url}`);
+		if (!req.url.startsWith("/")) seen.push(`${req.method} ${req.url}`);
 		res.writeHead(502).end();
 	});
 	proxy.on("connect", (req, socket) => {
@@ -200,11 +202,8 @@ console.log("done");
 		const env = { HTTP_PROXY: url, HTTPS_PROXY: url, NO_PROXY: noProxy };
 		const installs = {
 			// The server's process: Node's install as the server made it (no_proxy's entries, then this machine's loopback),
-			// against the server's own. A "*" entry sends every host direct before either installs a proxy, so that row is a
-			// run's alone.
-			...(noProxy.split(",").map((entry) => entry.trim()).includes("*")
-				? {}
-				: { server: { node: [env, `(await import("node:http")).setGlobalProxyFromEnv(${JSON.stringify({ ...env, NO_PROXY: `${noProxy},localhost,127.0.0.1,::1,[::1]` })});`], ours: [env, `(await import(${JSON.stringify(INSTALL)})).installEnvProxy();`] } }),
+			// against the server's own. fetch reads a "*" entry as Node's fetch does (it matches no host), as in a run's.
+			server: { node: [env, `(await import("node:http")).setGlobalProxyFromEnv(${JSON.stringify({ ...env, NO_PROXY: `${noProxy},localhost,127.0.0.1,::1,[::1]` })});`], ours: [env, `(await import(${JSON.stringify(INSTALL)})).installEnvProxy();`] },
 			// A run's process: Node's env proxy switch on, Node's own install against the run's.
 			run: { node: [{ ...env, NODE_USE_ENV_PROXY: "1" }, ""], ours: [{ ...env, NODE_USE_ENV_PROXY: "1" }, `await import(${JSON.stringify(RUN_INSTALL)});`] },
 		};
