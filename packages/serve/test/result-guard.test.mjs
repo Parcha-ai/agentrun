@@ -1,0 +1,100 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { guardResult } from "../dist/result-guard.js";
+
+const ask = { surface: "mcp", server: "example", tool: "mcp:example/list", runId: "run-a", agentId: "agent-a", labels: { team: "blue" }, arguments: { query: "ARG-A" }, text: "RESULT-A" };
+const allow = async () => ({ verdict: "allow" });
+const score = (injection) => ({ guard: async () => ({ wall: null, injection }) });
+
+test("gate starts both checks together and records only result moderation metadata", async () => {
+  const host = Promise.withResolvers(), page = Promise.withResolvers(), logs = [];
+  const requests = [];
+  const result = guardResult(ask, {
+    mode: "gate", check(q) { requests.push(q); return host.promise; },
+    decider: { guard(_url, _status, text) { requests.push(text); return page.promise; } }, log: line => logs.push(line),
+  });
+  await Promise.resolve();
+  assert.equal(requests.length, 2);
+  assert.deepEqual(requests.find(r => typeof r === "object"), {
+    kind: "connector_result", run_id: ask.runId, agent_id: ask.agentId, labels: ask.labels, tool: ask.tool,
+    arguments: ask.arguments, result_text: ask.text, result_chars: ask.text.length,
+  });
+  page.resolve({ wall: null, injection: 0.1 });
+  host.resolve({ verdict: "refuse", text: "LINE-A", reason_class: "sample" });
+  const got = await result;
+  assert.equal(got.action, "withhold");
+  assert.equal(got.text, "LINE-A");
+  assert.equal(logs.length, 1);
+  assert.doesNotMatch(logs[0], /RESULT-A|ARG-A|LINE-A/);
+  const { latency_ms, ...row } = JSON.parse(logs[0]);
+  assert.ok(latency_ms >= 0);
+  assert.deepEqual(row, { event: "result_guard", mode: "gate", surface: "mcp", server: "example", tool: ask.tool,
+    chars: 8, sent_chars: 8, injection: 0.1, harm: "refuse", reason_class: "sample", action: "withhold" });
+});
+
+test("a later window at the page threshold withholds the whole result", async () => {
+  const parts = [];
+  const result = await guardResult({ ...ask, text: "a".repeat(15999) + "🌱b" }, {
+    mode: "gate", check: allow, decider: { async guard(_url, _status, text) {
+      parts.push(text);
+      return { wall: null, injection: parts.length === 2 ? 0.75 : 0.74 };
+    } },
+  });
+  assert.deepEqual(parts, ["a".repeat(15999), "🌱b"]);
+  assert.equal(result.action, "withhold");
+  assert.match(result.text, /this page was withheld/);
+  assert.equal(result.injection, 0.75);
+});
+
+test("gate delivers exactly the prefix both checks saw and clips JSON arguments without splitting pairs", async () => {
+  let question;
+  const seen = [];
+  const text = "b".repeat(63999) + "🌱end";
+  const result = await guardResult({ ...ask, text, arguments: { q: "c".repeat(3993) + "🌱more" } }, {
+    mode: "gate", check(q) { question = q; return allow(); },
+    decider: { async guard(_url, _status, part) { seen.push(part); return { wall: null, injection: 0.74 }; } },
+  });
+  assert.equal(question.result_chars, text.length);
+  assert.equal(question.result_text, text.slice(0, 63999));
+  assert.equal(question.arguments, '{"q":"' + "c".repeat(3993));
+  assert.equal(seen.join(""), question.result_text);
+  assert.equal(result.action, "deliver");
+  assert.equal(result.sentChars, 63999);
+  assert.equal(result.text, question.result_text + "\nThe rest of the connector result was not read.");
+});
+
+test("web can ask only the host and off or unconfigured delivery asks nothing", async () => {
+  let count = 0;
+  const check = async () => { count++; return allow(); };
+  for (const deps of [{ mode: "off", check, decider: score(1) }, { mode: "gate" }, { mode: "gate", check }]) {
+    const answer = await guardResult({ ...ask, surface: "web", text: "  PAGE-A\n" }, deps);
+    assert.equal(answer.action, "deliver");
+    assert.equal(answer.text, "  PAGE-A\n");
+  }
+  assert.equal(count, 1);
+});
+
+for (const verdict of ["refuse", "timeout"]) test(`shadow returns before the ${verdict} and logs the decision later`, async () => {
+  const waiting = Promise.withResolvers(), recorded = Promise.withResolvers();
+  let calls = 0;
+  const text = "d".repeat(64001);
+  const answer = await guardResult({ ...ask, text }, { mode: "shadow", check() { calls++; return waiting.promise; }, log: recorded.resolve });
+  assert.equal(calls, 1);
+  assert.equal(answer.action, "deliver");
+  assert.equal(answer.text, text);
+  if (verdict === "timeout") waiting.reject(new Error("RESULT-A"));
+  else waiting.resolve({ verdict, text: "LINE-A" });
+  const line = await recorded.promise;
+  assert.equal(JSON.parse(line).action, "would_withhold");
+  assert.doesNotMatch(line, /RESULT-A|LINE-A/);
+});
+
+test("missing scores and unavailable host answers withhold retryably in gate", async () => {
+  for (const deps of [{ check: async () => { throw Error("RESULT-A"); } }, { decider: score(null) },
+    { decider: score(NaN) }, { check: async () => ({ verdict: "refuse", retryable: true, text: "LINE-B" }) }]) {
+    const result = await guardResult(ask, { mode: "gate", ...deps });
+    assert.equal(result.action, "withhold");
+    assert.equal(result.retryable, true);
+    assert.doesNotMatch(result.text, /RESULT-A/);
+  }
+});

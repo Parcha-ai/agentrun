@@ -145,7 +145,7 @@ export {
   STATE_BUDGET_BYTES,
 } from "./decide/decider.js";
 export { FIND_CHUNKS_MAX, FOUND_CHUNKS } from "./decide/fetch.js";
-export { INJECTION_THRESHOLD, WALL_THRESHOLD } from "./decide/page-guard.js";
+export { guardParts, guardPolicy, guardWindows, INJECTION_THRESHOLD, WALL_THRESHOLD, withheldLine } from "./decide/page-guard.js";
 export { PASSAGES_MAX, passagesOf } from "./decide/passages.js";
 export { DECIDE_MS, decisionPay, type FailedRecord, type StepOptions, THRESHOLD } from "./decide/record.js";
 export { LOW_RELEVANCE, siftSearch } from "./decide/search.js";
